@@ -4,7 +4,8 @@
 #
 # Static and offline: it reads files only. Nothing from your repo is run or installed, it has no network code and it
 # needs no token or secret. Anything built at run time (a mode from an environment variable, a spread of options) is
-# reported as "could not read", never guessed. By default it only reports; set `require` to fail the job.
+# reported as "could not read", never guessed. By default it only reports; set `require` to fail the job. Bounded on
+# hostile input: linear-time reading, caps on files and bytes, and a time budget (a stopped scan is "partial").
 # The action's code lives in action/ and is not part of the npm or JSR package.
 name: XDefend check by Xtarwall
 description: Checks that the XDefend in-app guard is installed, wired into your server and in the mode you expect. Offline.
@@ -15,13 +16,17 @@ branding:
 
 inputs:
   path:
-    description: Folder to check, relative to the workspace. Default the whole checked-out repo.
+    description: Folder to check, inside the workspace. Default the whole checked-out repo.
     required: false
     default: "."
   require:
-    description: "When to fail the job. 'none' (default) only reports and warns; 'installed' needs @xtarwall/xdefend; 'wired' also needs a guard mounted in your server; 'block' also needs every mounted live guard to read as mode block. A mode that cannot be read statically never meets 'block'."
+    description: "When to fail the job. 'none' (default) only reports and warns; 'installed' needs @xtarwall/xdefend; 'wired' also needs a guard mounted in your server; 'block' also needs every live guard found to read as mode block. A mode that cannot be read statically never meets 'block', and a partial scan (stopped by a limit) never meets any level."
     required: false
     default: none
+  ignore:
+    description: "More folders or files to skip, relative to path, one per line or comma-separated. node_modules, build output, tests, fixtures and examples are always skipped."
+    required: false
+    default: ""
   tips:
     description: "'true' (default) ends the job summary with a short block on what XShield and XDefeat from xtarwall.com add to this result; 'false' hides it."
     required: false
@@ -43,6 +48,9 @@ outputs:
   result:
     description: "pass or fail against the require input."
     value: ${{ steps.check.outputs.result }}
+  partial:
+    description: "yes when a limit (files, bytes, time) stopped the scan early; a partial scan never meets require."
+    value: ${{ steps.check.outputs.partial }}
 
 runs:
   using: node24

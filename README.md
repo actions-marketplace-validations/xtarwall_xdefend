@@ -27,15 +27,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: xtarwall/xdefend@v0
+      - uses: xtarwall/xdefend@v1
         with:
           require: wired      # none (default: report only) | installed | wired | block
 ```
 
 | Input | Default | Meaning |
 |---|---|---|
-| `path` | `.` | the folder to check, relative to the workspace (one package of a monorepo, for example) |
-| `require` | `none` | when to fail the job: `none` only reports and warns; `installed` needs `@xtarwall/xdefend`; `wired` also needs a guard mounted in your server; `block` also needs every mounted live guard to read as `mode: "block"` |
+| `path` | `.` | the folder to check, inside the workspace (one package of a monorepo, for example) |
+| `require` | `none` | when to fail the job: `none` only reports and warns; `installed` needs `@xtarwall/xdefend`; `wired` also needs a guard mounted in your server; `block` also needs every live guard it finds to read as `mode: "block"` |
+| `ignore` | (none) | more folders or files to skip, relative to `path`, one per line or comma-separated (for example a generated file over 1 MB) |
 | `tips` | `true` | `false` hides the short closing block on what XShield and XDefeat from xtarwall.com add to the result |
 
 | Output | Values |
@@ -45,21 +46,32 @@ jobs:
 | `mode` | `block`, `observe`, `mixed`, `unknown` (could not be read), `none` (no live guard) |
 | `decoys` | `yes`, `unknown`, `no` |
 | `result` | `pass` or `fail` against `require` |
+| `partial` | `yes` when a limit stopped the scan early (then `result` is `fail` for any `require` but `none`), else `no` |
 
 What it reads, and its limits:
 
 - **Installed:** `@xtarwall/xdefend` in any `package.json` outside `node_modules` (every dependency field, npm aliases
   too), a `deno.json` import, or a copied-in `guard.js`.
-- **Wired in:** `createLiveGuard` / `createDecoyGuard` (renamed or namespaced imports too) whose guard is mounted:
-  `guard.express()` in `app.use` or a `node:http` handler, `guard.worker(handler)` in a Worker's `fetch`, or
-  `guard.decide()`. A decoy guard passed to a mounted live guard counts as mounted.
-- **Mode:** read only from a literal options object (or a `const` holding one). No `mode` is observe (the default);
-  `allowBlock: false` is observe in effect. A mode from an environment variable, a variable or a spread is reported as
-  **could not read**, never guessed, and never meets `require: block`. With a `reporter`, the local mode is only the
-  starting mode: a verified console answer can switch it.
-- It is a text reader, not a JavaScript engine. Comments are skipped and strings respected, but a guard passed through
-  helpers it cannot follow comes out as `unclear`, never as `yes`. `node_modules`, `.git`, build output and symlinks
-  are not read; files over 1 MB are skipped, and the summary says so.
+- **Wired in:** `createLiveGuard` / `createDecoyGuard` (renamed or namespaced imports too) whose guard is mounted with
+  `guard.express()` (in `app.use` or a `node:http` handler) or `guard.worker(handler)` (a Worker's `fetch`), in the file
+  that makes the guard or in a file that imports it from there by a relative path. A decoy guard passed to a mounted
+  live guard counts as mounted. `guard.decide()` is not counted as a mount: a text reader cannot tell whether it runs
+  on every request, so a guard used only through it comes out as `unclear`.
+- **Mode:** read only from a literal options object, or from a `const` holding one that is declared once, not exported
+  and used nowhere else in the file. No `mode` is observe (the default); `allowBlock: false` is observe in effect. A
+  mode or `allowBlock` from an environment variable, a variable, a spread, a computed key or a getter is reported as
+  **could not read**, never guessed, and never meets `require: block`. Every live guard found counts, mounted or not
+  (one may be mounted in a way this check cannot follow). With a `reporter`, the local mode is only the starting mode:
+  a verified console answer can switch it.
+- **Not read:** `node_modules`, `.git`, build output, symlinks, and tests, fixtures and examples (folders named `test`,
+  `tests`, `__tests__`, `__mocks__`, `fixtures`, `__fixtures__`, `spec`, `e2e`, `examples` or `example` below `path`,
+  and `*.test.*` / `*.spec.*` files): a guard there is not your server's.
+- **Limits, for speed on any pull request:** source files over 1 MB are not parsed (one that mentions the guard makes
+  the mode **could not read**; split it or add it to `ignore`), and the scan stops at 20,000 files, 500,000 folder
+  entries, 256 MB read or 60 seconds. A scan stopped by a limit is **partial**: the summary says so and it never meets
+  a `require` level. For a very large monorepo, point `path` at the package that runs the server.
+- It is a text reader, not a JavaScript engine: it catches mistakes, not code written to fool it (a guard behind dead
+  code, for example). What it cannot follow comes out as `unclear` or **could not read**, never as `yes`.
 - The action's code is in `action/`. It is not part of the npm or JSR package.
 
 ## Design choices
@@ -373,8 +385,8 @@ waiting), then dropped with `onError`.
 
 ## When you need more
 
-XDefend is free, and stays free. XShield is the paid, hosted product that uses it, adding XGuard's proof, decoy alerts
-at any hour, a console and signed evidence packs. In xtarwall.com's own words:
+XDefend is free and open source (Apache-2.0). XShield is the paid, hosted product built on it, adding XGuard's proof,
+decoy alerts at any hour, a console and signed evidence packs. From xtarwall.com:
 
 - **XShield: live protection and evidence for your app.** Known attacks on your live app are blocked and repeat
   sources slowed. It is opt-in and starts in observe mode. Alerts go out at any hour, and after an incident you get a
@@ -386,7 +398,7 @@ at any hour, a console and signed evidence packs. In xtarwall.com's own words:
   it needs `@xtarwall/xdefend` 0.1.2 or later and `trap: { slam: true }` (see [Slam](#slam)).
   [xtarwall.com/products/xdefeat](https://xtarwall.com/products/xdefeat/)
 
-Both are hosted, paid products in early access, and they are not open source: [xtarwall.com/pricing](https://xtarwall.com/pricing/).
+Both are hosted, paid products in early access: [xtarwall.com/pricing](https://xtarwall.com/pricing/).
 
 ## Tests
 
