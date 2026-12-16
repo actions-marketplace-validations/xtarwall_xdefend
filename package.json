@@ -1,8 +1,9 @@
 {
   "name": "@xtarwall/xdefend",
   "version": "0.1.3",
-  "description": "In-app request guard for JavaScript servers (Express-style middleware, Cloudflare Workers, or decide() in any framework), with no network code: attack signatures checked inside the request, observe or block (403/429), plus decoy routes, canary keys and honey records. Console reporting is the optional @xtarwall/xdefend-console plug-in. No dependencies.",
+  "description": "In-app request guard for JavaScript servers, no network code: ready-made for Express-style middleware and Cloudflare Workers, decide() for other frameworks. Observe or block (403/429), plus decoy routes, canary keys and honey records. No dependencies.",
   "keywords": [
+    "javascript",
     "security",
     "waf",
     "middleware",

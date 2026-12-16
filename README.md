@@ -193,7 +193,7 @@ Everything is in memory, per process, and bounded:
 npm install @xtarwall/xdefend
 ```
 
-Also on [JSR](https://jsr.io/@xtarwall/xdefend), the same files: `npx jsr add @xtarwall/xdefend` (Node), `deno add jsr:@xtarwall/xdefend` (Deno) or `bunx jsr add @xtarwall/xdefend` (Bun).
+Also on [JSR](https://jsr.io/@xtarwall/xdefend), the same files: `npx jsr add @xtarwall/xdefend`. XDefend is tested on Node 20+ and Cloudflare Workers; other runtimes are untested.
 
 On its own the guard is local-only: no network call of any kind. To connect an XShield console, also install the
 plug-in and pass it in:
