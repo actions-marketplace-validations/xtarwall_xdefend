@@ -1,5 +1,7 @@
 # XDefend (@xtarwall/xdefend)
 
+[![npm](https://img.shields.io/npm/v/@xtarwall/xdefend)](https://www.npmjs.com/package/@xtarwall/xdefend) [![JSR](https://jsr.io/badges/@xtarwall/xdefend)](https://jsr.io/@xtarwall/xdefend) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+
 An in-app request guard for Node 20+ (Express, Connect, `node:http`) and Cloudflare Workers. It checks each request
 against a short list of attack signatures **inside that same request**, and either records the match (observe) or
 answers it `403` before your handler runs (block). It also carries the client side of decoys: decoy routes, canary
@@ -124,6 +126,8 @@ Everything is in memory, per process, and bounded:
 ```sh
 npm install @xtarwall/xdefend
 ```
+
+Also on [JSR](https://jsr.io/@xtarwall/xdefend), the same files: `npx jsr add @xtarwall/xdefend` (Node), `deno add jsr:@xtarwall/xdefend` (Deno) or `bunx jsr add @xtarwall/xdefend` (Bun).
 
 On its own the guard is local-only: no network call of any kind. To connect an XShield console, also install the
 plug-in and pass it in:

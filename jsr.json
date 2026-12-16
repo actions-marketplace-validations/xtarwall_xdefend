@@ -1,0 +1,19 @@
+{
+  "name": "@xtarwall/xdefend",
+  "version": "0.1.2",
+  "license": "Apache-2.0",
+  "exports": "./index.js",
+  "publish": {
+    "include": [
+      "index.js",
+      "index.d.ts",
+      "guard.js",
+      "rules.js",
+      "client.js",
+      "README.md",
+      "LICENSE",
+      "NOTICE",
+      "SECURITY.md"
+    ]
+  }
+}
