@@ -179,7 +179,7 @@ export function objectProps(text) {
     const kv = /^(["']?)([A-Za-z_$][\w$]*)\1\s*:([\s\S]*)$/.exec(e);
     if (kv) { props.set(kv[2], kv[3].trim()); continue; }
     if (/^[A-Za-z_$][\w$]*$/.test(e)) { shorthand.add(e); continue; }
-    const m = /^(?:async\s+)?\*?\s*([A-Za-z_$][\w$]*)\s*\(/.exec(e);   // a method: onError(e) { ... }
+    const m = /^(?:async\s+)?(?:\*\s*)?([A-Za-z_$][\w$]*)\s*\(/.exec(e);   // a method: onError(e) { ... }
     if (m) { props.set(m[1], "(method)"); continue; }
     unreadable.push(short(e));
   }
@@ -359,7 +359,7 @@ function readSource(text, file, out, lim, deadline) {
   const hasServer = /\bcreateServer\s*\(/.test(code);
   const rec = { file, imports: imports.filter((i) => i.rel), guards: [], sites: [], defaultName: null };
   if (hasMake) {
-    const def = /^[ \t]*export[ \t]+(?:async[ \t]+)?function[ \t]*\*?[ \t]*createLiveGuard[ \t]*\(/m.exec(code);
+    const def = /^[ \t]*export[ \t]+(?:async[ \t]+)?function[ \t]*(?:\*[ \t]*)?createLiveGuard[ \t]*\(/m.exec(code);
     if (def) out.vendored.push({ file, line: lineOf(def.index) });
   }
   if (hasMake || hasPkg) findGuards(src, code, lineOf, imports, rec, out, lim, deadline, hasServer);

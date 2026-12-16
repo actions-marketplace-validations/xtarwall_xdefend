@@ -225,6 +225,9 @@ const HOSTILE = {
   "comment openers": fill("/*/", 960 * KB) + "*/" + TAIL,
   "big object literal": "createLiveGuard({" + fill("a:1,", 960 * KB) + "})" + TAIL,
   "namespace + spaces": 'import * as xd from "@xtarwall/xdefend";\n' + fill("xd ", 960 * KB) + TAIL,
+  "function + spaces (copied-in guard check)": "export function" + fill(" ", 950 * KB) + "x\n" + TAIL,
+  "async + spaces in options": fill("createLiveGuard({ async" + " ".repeat(48 * KB) + "x });\n", 900 * KB) + TAIL,
+  "export default + spaces": fill("export default" + " ".repeat(30 * KB), 900 * KB) + TAIL,
 };
 
 test("hostile input: every ~1 MB adversarial file scans in well under a second (linear, no ReDoS)", () => {
