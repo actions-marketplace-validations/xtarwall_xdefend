@@ -1,0 +1,8 @@
+{
+  "name": "fixture-wired-observe",
+  "private": true,
+  "devDependencies": {
+    "@xtarwall/xdefend": "^0.1.2",
+    "wrangler": "^4.0.0"
+  }
+}
