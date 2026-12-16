@@ -2,10 +2,13 @@
 
 [![npm](https://img.shields.io/npm/v/@xtarwall/xdefend)](https://www.npmjs.com/package/@xtarwall/xdefend) [![JSR](https://jsr.io/badges/@xtarwall/xdefend)](https://jsr.io/@xtarwall/xdefend) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-An in-app request guard for Node 20+ (Express, Connect, `node:http`) and Cloudflare Workers. It checks each request
-against a short list of attack signatures **inside that same request**, and either records the match (observe) or
-answers it `403` before your handler runs (block). It also carries the client side of decoys: decoy routes, canary
-keys and honey records.
+An in-app request guard for JavaScript servers. It checks each request against a short list of attack signatures
+**inside that same request**, and either records the match (observe) or answers it `403` before your handler runs
+(block). It also carries the client side of decoys: decoy routes, canary keys and honey records.
+
+Ready-made for Express-style middleware (`guard.express()`: Express, Connect, plain `node:http`, and any framework that
+accepts `(req, res, next)` middleware) and for fetch handlers (`guard.worker()`: Cloudflare Workers). Any other server
+calls `guard.decide()` itself: see [Any other framework](#any-other-framework). Node 20 or later.
 
 Plain JavaScript, no dependencies, and **no network code**: three source files (`guard.js`, `rules.js`, `client.js`)
 plus a re-exporting `index.js`, none of which can open a connection. This is the exact code that runs in your process:
@@ -255,6 +258,23 @@ export default {
 ```
 
 In a Worker, body inspection is off unless `workerInspectBody: true` (then a JSON body up to `maxBody`, 16 KB, is read).
+
+### Any other framework
+
+Every adapter above is a few lines around one call. In any other server, hand `decide()` what you know about the
+request and answer with its response when it gives one:
+
+```js
+const d = await guard.decide({ method, url, headers, ip }); // url = path with query; headers = object or Headers
+if (d.respond) {
+  // answer d.respond.status with d.respond.text (and d.respond.headers) and stop: your handler does not run
+} else {
+  // carry on to your handler
+}
+```
+
+Pass the client's real address as `ip` (rate limits and blocks are keyed by it). If you also use the console plug-in,
+keep `d.tasks` running after you answer (for example with your platform's `waitUntil`).
 
 ### Local only, with no console
 
