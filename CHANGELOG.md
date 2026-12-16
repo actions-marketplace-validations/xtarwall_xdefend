@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.1.3
+
+### @xtarwall/xdefend 0.1.3
+
+- **One local hint line (new; on unless `hints: false`).** In local-only mode (no reporter), the first rule match a
+  process records (observe) or the first request it blocks (block mode) logs one line through `console.info`: what
+  happened, and what XShield from xtarwall.com adds. Once per process (a Worker: once per isolate), never per request,
+  never with a reporter; the line holds the rule id and the mode only, never request data, and a console that throws is
+  ignored. A guard with `hints: false` does not use up the line. Typings: `hints?: boolean`.
+- No other behaviour changes; still no network code and no dependencies.
+
+### XDefend check GitHub Action (new; in this repository, not in the npm or JSR package)
+
+- `uses: xtarwall/xdefend@v0`: a static, offline CI check of the checked-out repo. It reports whether
+  `@xtarwall/xdefend` is installed, whether a guard is wired in (Express / Connect `app.use`, a `node:http` handler, a
+  Worker's `fetch`), the mode it starts in and whether decoys are set, in a job summary table with annotations.
+  `require: none | installed | wired | block` decides when it fails the job (default: report only); a mode it cannot
+  read statically is "could not read", never a guess. `tips: false` hides the closing XShield / XDefeat block.
+- A self-test workflow runs the action on five fixtures (`test/fixtures`); `npm test` runs the scanner tests.
+
+`@xtarwall/xdefend-console` stays at 0.1.2 (unchanged).
+
 ## 0.1.2 (both packages)
 
 ### @xtarwall/xdefend 0.1.2

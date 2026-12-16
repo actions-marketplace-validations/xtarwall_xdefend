@@ -1,0 +1,71 @@
+# Runs this repo's own XDefend check Action (`uses: ./`) against the fixtures in test/fixtures, asserting the exact
+# outputs and whether the job step passed or failed, and runs `npm test` on Node 20, 22 and 24. pull_request only,
+# never pull_request_target; the token is read-only and the action needs no token or secret at all.
+name: XDefend check self-test
+on:
+  pull_request:
+  push:
+    branches: [main, xdefend-check-action]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: xdefend-check-self-test-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["20", "22", "24"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm test
+
+  action:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { fixture: wired-block, require: block, outcome: success, installed: "yes", wired: "yes", mode: block, decoys: "yes" }
+          - { fixture: wired-observe, require: wired, outcome: success, installed: dev, wired: "yes", mode: observe, decoys: "no" }
+          - { fixture: wired-observe, require: block, outcome: failure, installed: dev, wired: "yes", mode: observe, decoys: "no" }
+          - { fixture: wired-dynamic, require: wired, outcome: success, installed: "yes", wired: "yes", mode: unknown, decoys: "no" }
+          - { fixture: wired-dynamic, require: block, outcome: failure, installed: "yes", wired: "yes", mode: unknown, decoys: "no" }
+          - { fixture: not-wired, require: installed, outcome: success, installed: "yes", wired: "no", mode: none, decoys: "no" }
+          - { fixture: not-wired, require: wired, outcome: failure, installed: "yes", wired: "no", mode: none, decoys: "no" }
+          - { fixture: not-installed, require: none, outcome: success, installed: "no", wired: "no", mode: none, decoys: "no" }
+          - { fixture: not-installed, require: installed, outcome: failure, installed: "no", wired: "no", mode: none, decoys: "no" }
+    name: ${{ matrix.fixture }} (require ${{ matrix.require }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./
+        id: check
+        continue-on-error: true
+        with:
+          path: test/fixtures/${{ matrix.fixture }}
+          require: ${{ matrix.require }}
+      - name: Assert the outcome and the outputs
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.check.outcome }}
+          GOT: ${{ steps.check.outputs.installed }}/${{ steps.check.outputs.wired }}/${{ steps.check.outputs.mode }}/${{ steps.check.outputs.decoys }}
+          WANT_OUTCOME: ${{ matrix.outcome }}
+          WANT: ${{ matrix.installed }}/${{ matrix.wired }}/${{ matrix.mode }}/${{ matrix.decoys }}
+        run: |
+          set -u
+          echo "outcome: $OUTCOME (want $WANT_OUTCOME)"
+          echo "outputs: $GOT (want $WANT)"
+          [ "$OUTCOME" = "$WANT_OUTCOME" ] || { echo "::error::wrong outcome: $OUTCOME, want $WANT_OUTCOME"; exit 1; }
+          [ "$GOT" = "$WANT" ] || { echo "::error::wrong outputs: $GOT, want $WANT"; exit 1; }
