@@ -56,6 +56,10 @@
 // wildcards and query strings are refused; every answer carrying `slam` replaces the whole list ([] clears it). A reporter with an
 // optional trap() method gets each slam applied (rule_slammed) and each request a slam blocked (slam_blocked) as a
 // minimal event: at most one per (action, source, slam) a minute, with a count.
+// HINT (local-only mode, on unless hints: false): the first rule match this process records (observe) or the first
+// request it blocks (block mode) logs ONE line through console.info: what happened, and what XShield from xtarwall.com
+// adds. Once per process (a Worker: once per isolate), never per request, never with a reporter. The line carries the
+// rule id and the mode only, never anything from the request; a console that throws is ignored (fail open).
 
 import { RULES, RULE_IDS, CONSOLE_TOGGLES, requestContext, matchRules } from "./rules.js";
 
@@ -111,6 +115,20 @@ class MinHeap {
 const NET_CAP = 64;       // at most this many COUNTING entries per /24 (IPv6: /64s per /48) ...
 const WIDE_CAP = 1024;    // ... and per /16 (IPv6 /32); past it, the network's own least-recently-used entry makes room
 const clamp = (v, d, lo, hi) => { const n = Number(v); return Number.isFinite(n) ? Math.max(lo, Math.min(n, hi)) : d; };
+
+// ---- HINT: one console.info line per process, local-only mode, never request data ----------------------------------
+let hinted = false;
+const XSHIELD_LINE = "XShield from xtarwall.com is the paid, hosted product that uses XDefend, adding XGuard's proof, decoy alerts at any hour, a console and signed evidence packs (early access).";
+/** the one hint of this process: the rule id (sanitised) and the mode, then what XShield adds. Never throws. */
+function hintOnce(ruleId, action) {
+  if (hinted) return;
+  hinted = true;
+  try {
+    const id = String(ruleId).replace(/[^\w.:-]/g, "").slice(0, 64);
+    const what = action === "blocked" ? `blocked a request with 403 (rule ${id}, block mode)` : `recorded a match and let the request through (rule ${id}, observe mode)`;
+    console.info(`[xdefend] ${what}; nothing left this process. ${XSHIELD_LINE} This line shows once per process; set hints: false to turn it off.`);
+  } catch { /* fail open: a broken console never touches the request */ }
+}
 
 // ---- SLAM helpers: no network code, every bound fixed here ----------------------------------------------------------
 const TRAP_COALESCE_MS = 60_000;
@@ -171,7 +189,7 @@ function parseSlams(list, t, caseSensitive) {
  *   disable?: string[], rules?: object[], decoys?: { inspect: Function, report: Function },
  *   blockSeconds?: number, rateLimit?: { matches: number, perSeconds: number, holdSeconds: number } | false,
  *   inspectBody?: boolean, ipOf?: (req: any) => string | undefined, workerInspectBody?: boolean, maxBody?: number,
- *   trap?: { slam?: boolean, caseSensitivePaths?: boolean }, now?: () => number, onError?: (e: unknown) => void }} opts
+ *   trap?: { slam?: boolean, caseSensitivePaths?: boolean }, hints?: boolean, now?: () => number, onError?: (e: unknown) => void }} opts
  */
 export function createLiveGuard(opts = {}) {
   if (!opts || typeof opts !== "object") throw new Error("live guard: options must be an object");
@@ -191,6 +209,7 @@ export function createLiveGuard(opts = {}) {
   const local = reporter === null;
   const localMode = o.mode === "block" ? "block" : "observe";
   const allowBlock = o.allowBlock !== false;
+  const hints = o.hints !== false;   // local-only mode: one console.info line per process (hintOnce); false = never
   const off = new Set(o.disable || []);
   const rules = (o.rules || RULES).filter((r) => !off.has(r.id));
   const decoys = o.decoys || null;
@@ -416,6 +435,7 @@ export function createLiveGuard(opts = {}) {
       if (!r) r = matchRules(ctx, consoleOff.size ? rules.filter((x) => !consoleOff.has(x.id) || sr.has(x.id)) : rules);
       if (!r) return { respond: null, tasks, rule: null };
       const action = blocking || forced ? "blocked" : "observed";
+      if (local && hints && !hinted) hintOnce(r.id, action);
       if (reporter) {
         const q = fire(() => reporter.event(r.id, action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), method: ctx.method, path }));
         if (q) tasks.push(q);

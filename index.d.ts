@@ -142,6 +142,11 @@ export interface LiveGuardBaseOptions {
    *  organisation, 403 even in observe mode (default off; never with allowBlock: false; at most 100, each for at most a
    *  day per answer; "/", wildcards and query strings refused). caseSensitivePaths: true if your routes are. */
   trap?: { slam?: boolean; caseSensitivePaths?: boolean };
+  /** local-only mode (no reporter): the first rule match this process records (observe) or the first request it
+   *  blocks (block mode) logs ONE line through console.info: what happened, and what XShield from xtarwall.com adds.
+   *  Once per process (a Worker: once per isolate), never per request; the line holds the rule id and the mode only,
+   *  never request data. false = never (default true). A guard with false does not use up the process's one line. */
+  hints?: boolean;
   now?: () => number;
   onError?: (e: unknown) => void;
 }
