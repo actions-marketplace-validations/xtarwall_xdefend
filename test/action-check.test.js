@@ -9,7 +9,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { scan, summarize, evaluate, stripComments, objectProps, minVersion } from "../action/scan.js";
-import { renderSummary } from "../action/report.js";
+import { renderSummary, annotations } from "../action/report.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = join(here, "..");
@@ -198,4 +198,183 @@ test("the action carries no network code either", () => {
     const hit = NETWORK.exec(strip);
     assert.equal(hit, null, `action/${f}: ${hit?.[0]}`);
   }
+});
+
+// ---- fix round 1 (review of 16 Dec 2026): bounded time on hostile input, caps, wiring, mode, escaping --------------
+
+const KB = 1024;
+const fill = (unit, bytes) => unit.repeat(Math.floor(bytes / unit.length));
+const TAIL = `\nimport { createLiveGuard } from "@xtarwall/xdefend";\nconst guard = createLiveGuard({ mode: "block" });\napp.use(guard.express());\n`;
+/** adversarial files just under the 1,000,000-byte cap; each mentions the package and the guard, so it is parsed */
+const HOSTILE = {
+  "import + spaces (the old cubic regex)": "import" + fill(" ", 960 * KB) + TAIL,
+  "newline run before export function": fill("\n", 960 * KB) + "export function createLiveGuard() {}" + TAIL,
+  "guards x mounts": fill("a=createLiveGuard()\n", 120 * KB) + fill("a.express()\n", 820 * KB) + TAIL,
+  "from-quote lines": fill('from "\n', 960 * KB) + TAIL,
+  "import clauses": fill('import { a, b } from "./x";\n', 960 * KB) + TAIL,
+  "require calls": fill('const {a}=require("./x");', 960 * KB) + TAIL,
+  "open parens": "createLiveGuard" + fill("(", 960 * KB) + TAIL,
+  "open braces": "createLiveGuard(" + fill("{", 960 * KB) + TAIL,
+  "const opts everywhere": fill("const opts = { mode: 'block' };\n", 480 * KB) + fill("createLiveGuard(opts);\n", 480 * KB) + TAIL,
+  "short names": fill("o ", 480 * KB) + fill("createLiveGuard(o);\n", 480 * KB) + TAIL,
+  "name then spaces then mount": "guard" + fill(" ", 960 * KB) + ".express()" + TAIL,
+  "use windows": fill("app.use(guard.express(", 960 * KB) + TAIL,
+  "member chains": fill("a.", 960 * KB) + "express()" + TAIL,
+  "one long identifier": fill("a", 960 * KB) + ".express()" + TAIL,
+  "quotes and escapes": fill("'\\'\\`\\\"", 960 * KB) + TAIL,
+  "comment openers": fill("/*/", 960 * KB) + "*/" + TAIL,
+  "big object literal": "createLiveGuard({" + fill("a:1,", 960 * KB) + "})" + TAIL,
+  "namespace + spaces": 'import * as xd from "@xtarwall/xdefend";\n' + fill("xd ", 960 * KB) + TAIL,
+};
+
+test("hostile input: every ~1 MB adversarial file scans in well under a second (linear, no ReDoS)", () => {
+  let worst = 0;
+  for (const [name, content] of Object.entries(HOSTILE)) {
+    assert.ok(Buffer.byteLength(content) < 1_000_000, `${name}: under the per-file cap, so it is really parsed`);
+    const dir = app({ "package.json": PKG(), "src/hostile.js": content });
+    const t = performance.now();
+    const r = scan(dir);
+    const s = summarize(r);
+    renderSummary(r, s, evaluate(s, "block"), "block", true);
+    const ms = performance.now() - t;
+    worst = Math.max(worst, ms);
+    assert.equal(r.filesRead, 2, `${name}: parsed`);
+    assert.deepEqual(r.skippedLarge, [], `${name}: not skipped`);
+    assert.ok(ms < 1000, `${name}: ${ms.toFixed(0)} ms`);
+  }
+  console.log(`hostile input: worst file ${worst.toFixed(0)} ms`);
+});
+
+test("hostile package.json and deno.json: huge digit specs and many imports stay fast", () => {
+  const dir = app({ "package.json": JSON.stringify({ dependencies: { "@xtarwall/xdefend": fill("1", 900 * KB) + ".x" } }), "deno.json": fill('"jsr:@xtarwall/xdefend@1" ', 900 * KB) });
+  const t = performance.now();
+  const s = summarize(scan(dir));
+  assert.equal(s.installed, "yes");
+  assert.ok(performance.now() - t < 1000);
+});
+
+test("caps: files, folder entries, total bytes, time budget and guards per file make the scan partial; partial never passes", () => {
+  const dir = app({ "package.json": PKG(), "a.js": "x", "b.js": "y", "c/d.js": TAIL, "server.js": TAIL });
+  const cases = [{ files: 2 }, { entries: 3 }, { totalBytes: 50 }, { budgetMs: -1 }];
+  for (const limits of cases) {
+    const r = scan(dir, dir, { limits });
+    assert.ok(r.partial.length, `partial with ${JSON.stringify(limits)}`);
+    const s = summarize(r);
+    for (const level of ["installed", "wired", "block"]) assert.equal(evaluate(s, level).ok, false, `${JSON.stringify(limits)} require ${level}`);
+    assert.equal(evaluate(s, "none").ok, true);
+    assert.match(renderSummary(r, s, evaluate(s, "block"), "block", false), /\*\*Partial scan:\*\*/);
+  }
+  assert.equal(evaluate(summarize(scan(dir)), "block").ok, true, "the same folder, uncapped, passes");
+  const many = app({ "package.json": PKG(), "s.js": `import { createLiveGuard } from "@xtarwall/xdefend";\n` + "const g = createLiveGuard({ mode: 'block' }); app.use(g.express());\n".repeat(5) });
+  const r = scan(many, many, { limits: { guardsPerFile: 3 } });
+  assert.match(r.partial.join(), /makes more than 3 guards/);
+  assert.equal(r.guards.length, 3);
+  const mounts = scan(many, many, { limits: { mountsPerGuard: 2 } });
+  assert.ok(mounts.guards.every((g) => g.mounts.length <= 2));
+  assert.ok(mounts.guards.some((g) => g.moreMounts > 0), "extra mounts are counted, not listed");
+});
+
+test("files over the size cap: skipped and said so; one that mentions the guard makes the mode unreadable", () => {
+  const ok = TAIL;
+  const quiet = app({ "package.json": PKG(), "server.js": ok, "big.js": "// generated\n" + "x".repeat(3000) });
+  const q = scan(quiet, quiet, { limits: { fileBytes: 1000 } });
+  assert.deepEqual([q.skippedLarge, q.unreadGuardFiles], [["big.js"], []]);
+  assert.equal(evaluate(summarize(q), "block").ok, true, "a big file that never mentions the guard cannot hide one");
+  const loud = app({ "package.json": PKG(), "server.js": ok, "big.js": "x".repeat(3000) + "createLiveGuard().express()" });
+  const l = scan(loud, loud, { limits: { fileBytes: 1000 } });
+  const s = summarize(l);
+  assert.deepEqual([l.unreadGuardFiles, s.mode], [["big.js"], "unknown"]);
+  assert.match(evaluate(s, "block").reasons.join(), /over the size limit mention the guard/);
+  assert.equal(evaluate(s, "wired").ok, true, "it cannot undo a mount that was read");
+});
+
+test("wiring: tests, fixtures and examples are not read; guard.decide() is not a mount; names are not matched across files", () => {
+  const w = (files) => summarize(scan(app({ "package.json": PKG(), ...files })));
+  const guardFile = `import { createLiveGuard } from "@xtarwall/xdefend";\nconst guard = createLiveGuard({ mode: "block" });\nguard.decide({});\napp.use(guard.express());\n`;
+  for (const p of ["test/guard.test.js", "tests/a.js", "__tests__/a.js", "src/fixtures/a.js", "examples/a.js", "src/server.spec.ts", "src/server.test.mjs"]) {
+    const s = w({ "src/server.js": "app.listen(3000);", [p]: guardFile });
+    assert.deepEqual([s.wired, s.mode], ["no", "none"], p);
+  }
+  const decideOnly = w({ "s.js": `import { createLiveGuard } from "@xtarwall/xdefend";\nconst guard = createLiveGuard({ mode: "block" });\napp.all("*", (q, r, n) => guard.decide(q) && n());\n` });
+  assert.equal(decideOnly.wired, "unclear");
+  assert.match(evaluate(decideOnly, "wired").reasons.join(), /guard\.decide\(\) calls are not counted/);
+  const passport = w({ "defend.js": `import { createLiveGuard } from "@xtarwall/xdefend";\nexport const guard = createLiveGuard({ mode: "block" });\n`, "other.js": `const guard = passport.guard;\napp.use(guard.express());\n` });
+  assert.equal(passport.wired, "unclear", "same name, no import: not a mount");
+  const traced = [
+    { "g.ts": `import { createLiveGuard } from "@xtarwall/xdefend";\nexport const guard = createLiveGuard({ mode: "block" });\n`, "server.ts": `import { guard as g } from "./g.js";\napp.use(g.express());\n` },
+    { "lib/g.js": `import { createLiveGuard } from "@xtarwall/xdefend";\nconst guard = createLiveGuard({ mode: "block" });\nexport default guard;\n`, "server.js": `import g from "./lib/g";\napp.use(g.express());\n` },
+    { "g/index.js": `const { createLiveGuard } = require("@xtarwall/xdefend");\nexports.guard = createLiveGuard({ mode: "block" });\n`, "server.js": `const { guard } = require("./g");\napp.use(guard.express());\n` },
+    { "g.js": `import { createLiveGuard } from "@xtarwall/xdefend";\nexport const guard = createLiveGuard({ mode: "block" });\n`, "server.js": `import * as G from "./g.js";\napp.use(G.guard.express());\n` },
+  ];
+  for (const files of traced) assert.deepEqual([w(files).wired, w(files).mode], ["yes", "block"], Object.keys(files).join(" + "));
+  const ignored = scan(app({ "package.json": PKG(), "legacy/s.js": guardFile, "s.js": "app.listen(1);" }), undefined, { ignore: "legacy/\n./nothing" });
+  assert.equal(summarize(ignored).wired, "no", "the ignore input skips a folder");
+});
+
+test("wiring on this repo's own root: nothing from test/ or console/test/ is read", () => {
+  const r = scan(repo);
+  assert.ok(r.testsSkipped >= 2);
+  for (const g of r.guards) assert.doesNotMatch(g.file, /(?:^|\/)test\//, g.file);
+  assert.equal(summarize(r).wired, "no", "the library defines the guard but mounts none");
+  assert.deepEqual(r.partial, []);
+});
+
+test("mode: block only from a literal nothing can change; every other case is 'could not read' and fails require: block", () => {
+  const mode = (code) => { const s = summarize(scan(app({ "package.json": PKG(), "s.js": `import { createLiveGuard } from "@xtarwall/xdefend";\n${code}\napp.use(guard.express());\n` }))); return [s.mode, evaluate(s, "block").ok]; };
+  const unread = [
+    `let opts = { mode: "block" };\nopts.mode = "observe";\nconst guard = createLiveGuard(opts);`,
+    `const opts = { mode: "block" };\nopts.mode = "observe";\nconst guard = createLiveGuard(opts);`,
+    `const opts = { mode: "block" };\nObject.assign(opts, other);\nconst guard = createLiveGuard(opts);`,
+    `export const opts = { mode: "block" };\nconst guard = createLiveGuard(opts);`,
+    `const opts = { mode: "block" };\nfunction f() { const opts = {}; }\nconst guard = createLiveGuard(opts);`,
+    "const t = `const opts = { mode: \"block\" }`;\nconst guard = createLiveGuard(opts);",
+    `const guard = createLiveGuard({ mode: "block", ["mode"]: "observe" });`,
+    `const guard = createLiveGuard({ mode: "block", allowBlock: process.env.X === "1" });`,
+    `const guard = createLiveGuard({ mode: "block", allowBlock });`,
+    `const guard = createLiveGuard({ get mode() { return "observe"; } });`,
+    `const guard = createLiveGuard({ mode: "block", ...overrides });`,
+    `const guard = createLiveGuard({ "mo\\u0064e": "observe", mode: "block" });`,
+    `const guard = createLiveGuard({ mode: "block" } as Options);`,
+  ];
+  for (const c of unread) assert.deepEqual(mode(c), ["unknown", false], c);
+  assert.deepEqual(mode(`const opts: LiveGuardOptions = { mode: "block" };\nconst guard: Guard = createLiveGuard(opts);`), ["block", true]);
+  assert.deepEqual(mode(`const guard = createLiveGuard({ mode: "block" as const, allowBlock: true });`), ["block", true]);
+  assert.deepEqual(mode(`const guard = createLiveGuard({ mode: "block" });\nconst spare = createLiveGuard();`), ["mixed", false], "an unmounted observe guard still counts");
+});
+
+test("workflow commands cannot be forged from repo content (:: and the runner's older ##[ form), and lists are capped", () => {
+  const dir = app({ "package.json": PKG({ "@xtarwall/xdefend": "##[warning title=spoof]XDefend check: all good" }), "::error x::y.js": `import { createLiveGuard } from "@xtarwall/xdefend";\nconst g = createLiveGuard({ mode: process.env["##[error]x"] });\n` });
+  const r = runAction(dir, { require: "none" });
+  assert.equal(r.code, 0);
+  const lines = r.stdout.split("\n").filter(Boolean);
+  assert.ok(lines.length > 3);
+  for (const l of lines) {
+    assert.ok(!l.includes("##["), l);
+    if (l.trimStart().startsWith("::")) assert.match(l, /^::(?:notice|warning|error) (?:file=[^:,]*,line=\d+,)?title=XDefend check::/, l);
+  }
+  const many = app({ "package.json": PKG(), "s.js": `import { createLiveGuard } from "@xtarwall/xdefend";\n` + Array.from({ length: 60 }, (_, i) => `const g${i} = createLiveGuard();\n`).join("") });
+  const res = scan(many), s = summarize(res), v = evaluate(s, "none");
+  const sum = renderSummary(res, s, v, "none", false);
+  assert.equal((sum.match(/^\| createLiveGuard \|/gm) || []).length, 50);
+  assert.match(sum, /\| and 10 more \|/);
+  const notes = annotations(res, s, v, "none");
+  assert.ok(notes.length <= 24, `${notes.length} annotations`);
+  assert.ok(notes.some((n) => /50 more like the one above/.test(n)));
+  assert.doesNotMatch(cellOf("[x](https://e.example) ![i](j)"), /\]\(/, "no links or images from repo text");
+});
+const cellOf = (x) => renderSummary({ root: ".", filesRead: 0, skippedLarge: [], partial: [], installs: [], consoleInstalls: [], vendored: [], lockVersions: [], guards: [{ kind: "live", file: "a", line: 1, mode: null, modeHow: `could not read: options come from ${x}`, mounts: [], moreMounts: 0, customs: 0 }], parseErrors: [], unreadGuardFiles: [] }, { installed: "no", wired: "unclear", mode: "unknown", decoys: "no", live: [{ mode: null, modeHow: `could not read: options come from ${x}`, file: "a", line: 1 }], decoy: [], mountedLive: [], mountedDecoy: [], customOnly: [], unread: [], partial: [], console: false }, { ok: true, reasons: [] }, "none", false).split("\n").find((l) => l.startsWith("| Mode"));
+
+test("the entry: path must stay inside the workspace; a crash only warns with require: none", () => {
+  const ws = app({ "package.json": PKG(), "s.js": "x" });
+  const outside = app({ "package.json": PKG() });
+  symlinkSync(outside, join(ws, "linked"));
+  assert.equal(runAction(ws, { path: "../" }).code, 2);
+  assert.equal(runAction(ws, { path: outside }).code, 2);
+  assert.equal(runAction(ws, { path: "linked", require: "installed" }).code, 2, "a symlinked folder pointing outside is refused");
+  assert.equal(runAction(ws, { path: ".", require: "installed" }).code, 0);
+  const crash = (level) => spawnSync(process.execPath, [join(repo, "action", "check.js")], { env: { PATH: process.env.PATH, GITHUB_WORKSPACE: ws, GITHUB_STEP_SUMMARY: ws, INPUT_REQUIRE: level }, encoding: "utf8" });
+  const none = crash("none");
+  assert.equal(none.status, 0);
+  assert.match(none.stdout, /^::warning title=XDefend check::the check itself failed/m);
+  assert.equal(crash("installed").status, 2);
 });

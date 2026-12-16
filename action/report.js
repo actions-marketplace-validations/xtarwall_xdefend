@@ -1,16 +1,25 @@
 // XDefend check: the job summary, the annotations and the closing tips block. Every string that comes from the scanned
-// repo (file names, option expressions) is cleaned before it is printed: workflow-command characters are escaped in
-// annotations, and table cells lose control characters, pipes, backticks and HTML. No network code.
-import { PKG } from "./scan.js";
+// repo (file names, option expressions, version specs) is cleaned before it is printed: annotations escape the
+// workflow-command characters, log lines lose control characters and cannot start or carry a workflow command (:: and
+// the runner's older ##[ form), and table cells lose control characters, pipes, backticks, HTML and link syntax.
+// Long lists are capped (top N, "and M more") so a big or hostile repo cannot flood the log or the summary.
+import { PKG, LIMITS, fmt } from "./scan.js";
 
-export const escData = (s) => String(s).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
-export const escProp = (s) => escData(s).replace(/:/g, "%3A").replace(/,/g, "%2C");
-/** a repo-derived value for a Markdown table cell */
-export const cell = (s) => String(s).replace(/[\u0000-\u001f\u007f]/g, " ").replace(/`/g, "'").replace(/\|/g, "\\|").replace(/</g, "&lt;").replace(/>/g, "&gt;").slice(0, 160);
-/** a repo-derived value for a plain log line: one line, no control characters */
-export const plain = (s) => String(s).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 200);
+/** the workflow-command forms the runner acts on: "::" (and its older "##[" form, found anywhere in a line) */
+const defuse = (s) => s.replace(/::/g, ": :").replace(/##\[/g, "## [");
+const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
+export const escData = (s) => defuse(String(s).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A"));
+export const escProp = (s) => String(s).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A").replace(/:/g, "%3A").replace(/,/g, "%2C").replace(/##\[/g, "## [");
+/** a repo-derived value for a Markdown table cell (outside a code span) */
+export const cell = (s) => String(s).slice(0, 200).replace(CONTROL, " ").replace(/\\/g, "\\\\").replace(/`/g, "'").replace(/\|/g, "\\|").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/([[\]()!])/g, "\\$1");
+/** a repo-derived value inside a code span in a table cell: backticks and pipes cannot close it */
+export const code = (s) => "`" + String(s).slice(0, 160).replace(CONTROL, " ").replace(/`/g, "'").replace(/\|/g, "\\|") + "`";
+/** a repo-derived value for a plain log line: one line, no control characters, no workflow command */
+export const plain = (s) => defuse(String(s).slice(0, 200).replace(CONTROL, " "));
 const at = (x) => `${x.file}:${x.line}`;
-const where = (list) => list.length ? list.slice(0, 3).map((x) => `\`${cell(at(x))}\``).join(", ") + (list.length > 3 ? ` and ${list.length - 3} more` : "") : "";
+const where = (list) => list.length ? list.slice(0, 3).map((x) => code(at(x))).join(", ") + (list.length > 3 ? ` and ${fmt(list.length - 3)} more` : "") : "";
+export const MAX_ROWS = 50;          // per-guard rows in the summary
+export const MAX_NOTES = 10;         // file annotations per kind
 
 /** one workflow-command annotation line */
 export function annotation(level, message, pos) {
@@ -21,28 +30,37 @@ export function annotation(level, message, pos) {
   return `::${level} ${props.join(",")}::${escData(message)}`;
 }
 
-/** the annotations: notices and warnings on the files themselves, then one error per unmet requirement */
+/** the annotations: notices and warnings on the files themselves (at most MAX_NOTES per kind, then one line saying how
+ *  many more), a warning per partial-scan reason, then one error per unmet requirement */
 export function annotations(r, s, v, level) {
   const out = [];
   if (s.installed === "no") out.push(annotation("warning", `XDefend (${PKG}) is not installed here: no package.json dependency, deno.json import or copied-in guard.js was found.`));
   if (s.installed === "dev") { const i = r.installs[0]; out.push(annotation("notice", `${PKG} is only in devDependencies: fine when a bundler (Wrangler, esbuild) builds it into your app, but a production install that leaves dev dependencies out will not have it.`, i)); }
+  const kinds = { unmounted: [], observe: [], unread: [] };
   for (const g of r.guards) {
     const what = g.kind === "live" ? "createLiveGuard" : "createDecoyGuard";
-    if (!g.mounts.length) out.push(annotation("warning", `${what}: this guard is created, but no mount was found (guard.express() in app.use or a node:http handler, guard.worker(handler) in a Worker, or guard.decide()). A guard that is never mounted checks nothing.`, g));
+    if (!g.mounts.length) kinds.unmounted.push(annotation("warning", `${what}: this guard is created, but no mount was found (guard.express() in app.use or a node:http handler, or guard.worker(handler) in a Worker, in this file or a file that imports the guard from it)${g.customs ? "; guard.decide() is used, but it is not counted, since this check cannot tell whether it runs on every request" : ""}. A guard that is never mounted checks nothing.`, g));
     if (g.kind !== "live") continue;
-    if (g.mode === "observe") out.push(annotation("notice", `Observe mode (${plain(g.modeHow)}): matching requests are recorded and let through; nothing is blocked. Set mode: "block" when you are ready.`, g));
-    if (g.mode === null) out.push(annotation("notice", `Mode ${plain(g.modeHow)}. This check reads the source only, so it does not guess a mode built at run time.`, g));
+    if (g.mode === "observe") kinds.observe.push(annotation("notice", `Observe mode (${plain(g.modeHow)}): matching requests are recorded and let through; nothing is blocked. Set mode: "block" when you are ready.`, g));
+    if (g.mode === null) kinds.unread.push(annotation("notice", `Mode ${plain(g.modeHow)}. This check reads the source only, so it does not guess a mode built at run time.`, g));
   }
+  for (const list of Object.values(kinds)) {
+    out.push(...list.slice(0, MAX_NOTES));
+    if (list.length > MAX_NOTES) out.push(annotation("notice", `${fmt(list.length - MAX_NOTES)} more like the one above are not annotated; the job summary lists the guards.`));
+  }
+  for (const f of s.unread.slice(0, MAX_NOTES)) out.push(annotation("warning", `This file is over the ${fmt(r.limits?.fileBytes ?? LIMITS.fileBytes)}-byte limit and mentions the guard, so it was not read and the mode is "could not read". Split it, or list it in the ignore input if it holds no guard.`, { file: f, line: 1 }));
+  for (const why of s.partial) out.push(annotation("warning", `Partial scan: ${why}. A partial scan never meets a require level.`));
   if (!v.ok) for (const why of v.reasons) out.push(annotation("error", `require: ${level} not met: ${why}.`));
   return out;
 }
 
 function installedCell(r, s) {
-  const lock = r.lockVersions.length ? ` (lockfile: ${cell(r.lockVersions[0].version)})` : "";
   if (s.installed === "yes" || s.installed === "dev") {
     const i = r.installs.find((x) => s.installed === "dev" || x.field !== "devDependencies");
+    const lockOf = r.lockVersions.filter((l) => l.dir === "." || i.dir === l.dir || (i.dir ?? "").startsWith(l.dir + "/")).sort((a, b) => b.dir.length - a.dir.length)[0];
+    const lock = lockOf ? ` (lockfile: ${code(lockOf.version)})` : "";
     const label = s.installed === "dev" ? "Yes, devDependencies only" : "Yes";
-    return [`${label}: \`${cell(i.spec)}\` in ${cell(i.field)}${lock}`, where(r.installs)];
+    return [`${label}: ${code(i.spec)} in ${cell(i.field)}${lock}`, where(r.installs)];
   }
   if (s.installed === "vendored") return ["Copied-in guard.js (no npm dependency)", where(r.vendored)];
   return ["No", ""];
@@ -51,20 +69,20 @@ function installedCell(r, s) {
 function wiredCell(r, s) {
   if (s.wired === "yes") {
     const mounts = [...s.mountedLive, ...s.mountedDecoy].flatMap((g) => g.mounts);
-    return [`Yes: ${[...new Set(mounts.map((m) => m.how))].map(cell).join("; ")}`, where(mounts)];
+    return [`Yes: ${[...new Set(mounts.map((m) => m.how))].slice(0, 5).map(cell).join("; ")}`, where(mounts)];
   }
-  if (s.wired === "unclear") return ["Unclear: a guard is created, but no mount was found", where(r.guards)];
+  if (s.wired === "unclear") return [`Unclear: a guard is created, but no mount was found${s.customOnly.length ? " (guard.decide() calls are not counted)" : ""}`, where(r.guards)];
   return ["No: no createLiveGuard or createDecoyGuard call found", ""];
 }
 
 function modeCell(s) {
-  const pool = s.mountedLive.length ? s.mountedLive : s.live;
   const consoleNote = s.console ? "; a reporter is passed, so this is the starting mode: a verified console answer can switch it" : "";
+  if (s.mode === "unknown" && s.unread.length) return [`Could not read: ${fmt(s.unread.length)} file(s) over the size limit mention the guard`, where(s.unread.map((f) => ({ file: f, line: 1 })))];
   if (s.mode === "none") return ["No live guard", ""];
-  if (s.mode === "unknown") { const g = pool.find((x) => x.mode === null); return [`Could not read: ${cell(g.modeHow.replace(/^could not read: /, ""))}`, where([g])]; }
-  if (s.mode === "mixed") return [`Mixed: ${pool.map((g) => `${g.mode} at ${cell(at(g))}`).join(", ")}`, where(pool)];
+  if (s.mode === "unknown") { const g = s.live.find((x) => x.mode === null); return [`Could not read: ${cell(g.modeHow.replace(/^could not read: /, ""))}`, where([g])]; }
+  if (s.mode === "mixed") return [`Mixed: ${s.live.slice(0, 5).map((g) => `${g.mode} at ${code(at(g))}`).join(", ")}${s.live.length > 5 ? ` and ${fmt(s.live.length - 5)} more` : ""}`, where(s.live)];
   const label = s.mode === "block" ? "Block" : "Observe";
-  return [`${label} (${cell(pool[0].modeHow)})${consoleNote}`, where(pool)];
+  return [`${label} (${cell(s.live[0].modeHow)})${consoleNote}`, where(s.live)];
 }
 
 function decoysCell(s) {
@@ -112,17 +130,25 @@ export function tipsBlock(s) {
 export function renderSummary(r, s, v, level, tips) {
   const rows = [["Installed", ...installedCell(r, s)], ["Wired in", ...wiredCell(r, s)], ["Mode", ...modeCell(s)], ["Decoys", ...decoysCell(s)], ["Console plug-in", ...consoleCell(r, s)]];
   const verdict = level === "none" ? "**Result: report only** (`require: none`: this check never fails the job)" : v.ok ? `**Result: pass** (\`require: ${level}\` is met)` : `**Result: fail** (\`require: ${level}\` is not met)`;
-  const L = ["## XDefend check", "", verdict, "", "| Check | Result | Where |", "|---|---|---|", ...rows.map(([a, b, c]) => `| ${a} | ${b} | ${c || "-"} |`)];
+  const L = ["## XDefend check", "", verdict, ""];
+  if (s.partial.length) L.push(`**Partial scan:** ${s.partial.map(cell).join("; ")}. The answers below cover only what was read, and a partial scan never meets a require level.`, "");
+  L.push("| Check | Result | Where |", "|---|---|---|", ...rows.map(([a, b, c]) => `| ${a} | ${b} | ${c || "-"} |`));
   if (r.guards.length > 1) {
     L.push("", "| Guard | Where | Mode | Mounted |", "|---|---|---|---|");
-    for (const g of r.guards) L.push(`| ${g.kind === "live" ? "createLiveGuard" : "createDecoyGuard"} | \`${cell(at(g))}\` | ${g.kind === "live" ? (g.mode ?? "could not read") : "-"} | ${g.mounts.length ? cell(g.mounts[0].how) : "no mount found"} |`);
+    for (const g of r.guards.slice(0, MAX_ROWS)) {
+      const mounted = g.mounts.length ? `${cell(g.mounts[0].how)}${g.mounts.length + g.moreMounts > 1 ? ` (+${fmt(g.mounts.length + g.moreMounts - 1)} more)` : ""}` : g.customs ? "no mount found (guard.decide() not counted)" : "no mount found";
+      L.push(`| ${g.kind === "live" ? "createLiveGuard" : "createDecoyGuard"} | ${code(at(g))} | ${g.kind === "live" ? (g.mode ?? "could not read") : "-"} | ${mounted} |`);
+    }
+    if (r.guards.length > MAX_ROWS) L.push(`| and ${fmt(r.guards.length - MAX_ROWS)} more | | | |`);
   }
   if (!v.ok) L.push("", "**Why it failed**", "", ...v.reasons.map((x) => `- ${cell(x)}`));
+  const lim = r.limits ?? LIMITS;
   const notes = [];
-  if (r.skippedLarge.length) notes.push(`${r.skippedLarge.length} file(s) over 1 MB were not read`);
-  if (r.truncated) notes.push("the file limit (20,000) was reached, so some files were not read");
-  if (r.parseErrors.length) notes.push(`${r.parseErrors.length} package.json file(s) could not be parsed`);
-  L.push("", `<sub>Read statically and offline: ${r.filesRead} file(s) under \`${cell(r.root)}\` (node_modules, .git and build output skipped${notes.length ? "; " + notes.join("; ") : ""}). Nothing from this repo was run and nothing left the runner. Options built at run time (an environment variable, a variable, a spread) show as "could not read": they are never guessed.</sub>`);
+  if (r.testsSkipped) notes.push(`${fmt(r.testsSkipped)} test, fixture or example folder(s) and file(s) skipped`);
+  if (r.ignore?.length) notes.push(`ignored: ${r.ignore.slice(0, 5).map(code).join(", ")}${r.ignore.length > 5 ? ` and ${r.ignore.length - 5} more` : ""}`);
+  if (r.skippedLarge.length) notes.push(`${fmt(r.skippedLarge.length)} file(s) over ${fmt(lim.fileBytes)} bytes were not parsed (${fmt(s.unread.length)} of them mention the guard)`);
+  if (r.parseErrors.length) notes.push(`${fmt(r.parseErrors.length)} package.json file(s) could not be parsed`);
+  L.push("", `<sub>Read statically and offline in ${fmt(r.ms ?? 0)} ms: ${fmt(r.filesRead)} file(s) under ${code(r.root)} (node_modules, .git, build output, tests, fixtures and examples skipped${notes.length ? "; " + notes.join("; ") : ""}). Nothing from this repo was run and nothing left the runner. Options built at run time (an environment variable, a variable, a spread) show as "could not read": they are never guessed.</sub>`);
   const t = tips ? tipsBlock(s) : "";
   if (t) L.push("", "---", "", t);
   return L.join("\n") + "\n";
@@ -131,8 +157,9 @@ export function renderSummary(r, s, v, level, tips) {
 /** the same answers as plain log lines */
 export function renderLog(r, s, v, level) {
   const rows = [["Installed", installedCell(r, s)[0]], ["Wired in", wiredCell(r, s)[0]], ["Mode", modeCell(s)[0]], ["Decoys", decoysCell(s)[0]], ["Console", consoleCell(r, s)[0]]];
-  const L = [`XDefend check (require: ${level}) on ${plain(r.root)}: ${r.filesRead} file(s) read`];
-  for (const [a, b] of rows) L.push(`  ${a.padEnd(10)} ${plain(b.replace(/`/g, "").replace(/\\\|/g, "|").replace(/&lt;/g, "<").replace(/&gt;/g, ">"))}`);
+  const L = [`XDefend check (require: ${level}) on ${plain(r.root)}: ${r.filesRead} file(s) read in ${r.ms ?? 0} ms`];
+  for (const why of s.partial) L.push(`  PARTIAL    ${plain(why)}`);
+  for (const [a, b] of rows) L.push(`  ${a.padEnd(10)} ${plain(b.replace(/`/g, "").replace(/\\([|[\]()!\\])/g, "$1").replace(/&lt;/g, "<").replace(/&gt;/g, ">"))}`);
   L.push(level === "none" ? "  Result     report only (require: none)" : v.ok ? "  Result     pass" : "  Result     FAIL");
   return L;
 }
