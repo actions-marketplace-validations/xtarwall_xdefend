@@ -1,0 +1,9 @@
+{
+  "name": "fixture-wired-block",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@xtarwall/xdefend": "^0.1.3",
+    "express": "^5.1.0"
+  }
+}

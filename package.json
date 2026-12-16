@@ -1,7 +1,7 @@
 {
   "name": "@xtarwall/xdefend",
-  "version": "0.1.2",
-  "description": "In-app request guard for Node and Cloudflare Workers, with no network code: attack signatures checked inside the request, observe or block (403/429), plus decoy routes, canary keys and honey records. Console reporting is the optional @xtarwall/xdefend-console plug-in. No dependencies.",
+  "version": "0.1.3",
+  "description": "In-app request guard for JavaScript servers (Express-style middleware, Cloudflare Workers, or decide() in any framework), with no network code: attack signatures checked inside the request, observe or block (403/429), plus decoy routes, canary keys and honey records. Console reporting is the optional @xtarwall/xdefend-console plug-in. No dependencies.",
   "keywords": [
     "security",
     "waf",
@@ -53,7 +53,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test test/defend-core.test.js test/defend-rules.test.js test/defend-slam.test.js test/exports.test.js"
+    "test": "node --test test/defend-core.test.js test/defend-rules.test.js test/defend-slam.test.js test/defend-hints.test.js test/exports.test.js test/action-check.test.js"
   },
   "publishConfig": {
     "access": "public"

@@ -2,14 +2,80 @@
 
 [![npm](https://img.shields.io/npm/v/@xtarwall/xdefend)](https://www.npmjs.com/package/@xtarwall/xdefend) [![JSR](https://jsr.io/badges/@xtarwall/xdefend)](https://jsr.io/@xtarwall/xdefend) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-An in-app request guard for Node 20+ (Express, Connect, `node:http`) and Cloudflare Workers. It checks each request
-against a short list of attack signatures **inside that same request**, and either records the match (observe) or
-answers it `403` before your handler runs (block). It also carries the client side of decoys: decoy routes, canary
-keys and honey records.
+An in-app request guard for JavaScript servers. It checks each request against a short list of attack signatures
+**inside that same request**, and either records the match (observe) or answers it `403` before your handler runs
+(block). It also carries the client side of decoys: decoy routes, canary keys and honey records.
+
+Ready-made for Express-style middleware (`guard.express()`: Express, Connect, plain `node:http`, and any framework that
+accepts `(req, res, next)` middleware) and for fetch handlers (`guard.worker()`: Cloudflare Workers). Any other server
+calls `guard.decide()` itself: see [Any other framework](#any-other-framework). Node 20 or later.
 
 Plain JavaScript, no dependencies, and **no network code**: three source files (`guard.js`, `rules.js`, `client.js`)
 plus a re-exporting `index.js`, none of which can open a connection. This is the exact code that runs in your process:
 read it before you install it.
+
+## Use it in CI (GitHub Action)
+
+**XDefend check by Xtarwall** reads your checked-out repo and says, in the job summary, whether XDefend is installed,
+whether a guard is wired into your server, the mode it starts in and whether decoys are set. It is static and offline:
+it reads files only, runs nothing from your repo, installs nothing, has no network code and needs no token or secret.
+
+```yaml
+name: XDefend check
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  xdefend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: xtarwall/xdefend@v1
+        with:
+          require: wired      # none (default: report only) | installed | wired | block
+```
+
+| Input | Default | Meaning |
+|---|---|---|
+| `path` | `.` | the folder to check, inside the workspace (one package of a monorepo, for example) |
+| `require` | `none` | when to fail the job: `none` only reports and warns; `installed` needs `@xtarwall/xdefend`; `wired` also needs a guard mounted in your server; `block` also needs every live guard it finds to read as `mode: "block"` |
+| `ignore` | (none) | more folders or files to skip, relative to `path`, one per line or comma-separated (for example a generated file over 1 MB) |
+| `tips` | `true` | `false` hides the short closing block on what XShield and XDefeat from xtarwall.com add to the result |
+
+| Output | Values |
+|---|---|
+| `installed` | `yes`, `dev` (devDependencies only), `vendored` (a copied-in `guard.js`), `no` |
+| `wired` | `yes`, `unclear` (a guard is created but no mount was found), `no` |
+| `mode` | `block`, `observe`, `mixed`, `unknown` (could not be read), `none` (no live guard) |
+| `decoys` | `yes`, `unknown`, `no` |
+| `result` | `pass` or `fail` against `require` |
+| `partial` | `yes` when a limit stopped the scan early (then `result` is `fail` for any `require` but `none`), else `no` |
+
+What it reads, and its limits:
+
+- **Installed:** `@xtarwall/xdefend` in any `package.json` outside `node_modules` (every dependency field, npm aliases
+  too), a `deno.json` import, or a copied-in `guard.js`.
+- **Wired in:** `createLiveGuard` / `createDecoyGuard` (renamed or namespaced imports too) whose guard is mounted with
+  `guard.express()` (in `app.use` or a `node:http` handler) or `guard.worker(handler)` (a Worker's `fetch`), in the file
+  that makes the guard or in a file that imports it from there by a relative path. A decoy guard passed to a mounted
+  live guard counts as mounted. `guard.decide()` is not counted as a mount: a text reader cannot tell whether it runs
+  on every request, so a guard used only through it comes out as `unclear`.
+- **Mode:** read only from a literal options object, or from a `const` holding one that is declared once, not exported
+  and used nowhere else in the file. No `mode` is observe (the default); `allowBlock: false` is observe in effect. A
+  mode or `allowBlock` from an environment variable, a variable, a spread, a computed key or a getter is reported as
+  **could not read**, never guessed, and never meets `require: block`. Every live guard found counts, mounted or not
+  (one may be mounted in a way this check cannot follow). With a `reporter`, the local mode is only the starting mode:
+  a verified console answer can switch it.
+- **Not read:** `node_modules`, `.git`, build output, symlinks, and tests, fixtures and examples (folders named `test`,
+  `tests`, `__tests__`, `__mocks__`, `fixtures`, `__fixtures__`, `spec`, `e2e`, `examples` or `example` below `path`,
+  and `*.test.*` / `*.spec.*` files): a guard there is not your server's.
+- **Limits, for speed on any pull request:** source files over 1 MB are not parsed (one that mentions the guard makes
+  the mode **could not read**; split it or add it to `ignore`), and the scan stops at 20,000 files, 500,000 folder
+  entries, 256 MB read or 60 seconds. A scan stopped by a limit is **partial**: the summary says so and it never meets
+  a `require` level. For a very large monorepo, point `path` at the package that runs the server.
+- It is a text reader, not a JavaScript engine: it catches mistakes, not code written to fool it (a guard behind dead
+  code, for example). What it cannot follow comes out as `unclear` or **could not read**, never as `yes`.
+- The action's code is in `action/`. It is not part of the npm or JSR package.
 
 ## Design choices
 
@@ -193,6 +259,23 @@ export default {
 
 In a Worker, body inspection is off unless `workerInspectBody: true` (then a JSON body up to `maxBody`, 16 KB, is read).
 
+### Any other framework
+
+Every adapter above is a few lines around one call. In any other server, hand `decide()` what you know about the
+request and answer with its response when it gives one:
+
+```js
+const d = await guard.decide({ method, url, headers, ip }); // url = path with query; headers = object or Headers
+if (d.respond) {
+  // answer d.respond.status with d.respond.text (and d.respond.headers) and stop: your handler does not run
+} else {
+  // carry on to your handler
+}
+```
+
+Pass the client's real address as `ip` (rate limits and blocks are keyed by it). If you also use the console plug-in,
+keep `d.tasks` running after you answer (for example with your platform's `waitUntil`).
+
 ### Local only, with no console
 
 Leave out `reporter`:
@@ -208,6 +291,11 @@ Rule matching, observe and block, the `403` and `429` answers, the local block a
 pass in all work as with a console. Nothing leaves the process: no events, no pull, and the guard never calls
 `decoys.report` (a decoy touch is still answered `404`/`401` and the toucher blocked locally in block mode). The mode
 is your local `mode` option alone; nothing outside your process can change it.
+
+One thing is printed. The first time a process records a rule match (observe) or blocks a request (block mode), the
+guard logs **one** line through `console.info`: what happened, and what XShield from xtarwall.com adds. Once per process
+(a Worker: once per isolate), never per request and never with a reporter; the line holds the rule id and the mode
+only, never request data. `hints: false` turns it off.
 
 ## Slam
 
@@ -256,6 +344,7 @@ never applied, whatever the console sends; in local-only mode there is no consol
 | `maxSources` | `50000` | the size of each in-memory source table |
 | `decoys` | none | a decoy guard (below) whose touchers are blocked too |
 | `trap` | none | `{ slam: true }` applies verified slams (see Slam); `caseSensitivePaths: true` if your routes are case-sensitive |
+| `hints` | `true` | local-only mode: one `console.info` line per process on the first match or block (rule id and mode only, never request data); `false` = never |
 | `onError` | none | told about anything that went wrong; the request is served regardless |
 
 The console's own settings (`consoleUrl`, `orgId`, `tripKey`, `pullSeconds`, `timeoutMs`, `maxInFlight`,
@@ -314,6 +403,23 @@ waiting), then dropped with `onError`.
 | `onError` hooks, bounded tables, fail-open behaviour | Email alerts to your owners and admins |
 | Rule switches through the `disable` option | Rule switches from the console (signed) |
 
+## When you need more
+
+XDefend is free and open source (Apache-2.0). XShield is the paid, hosted product built on it, adding XGuard's proof,
+decoy alerts at any hour, a console and signed evidence packs. From xtarwall.com:
+
+- **XShield: live protection and evidence for your app.** Known attacks on your live app are blocked and repeat
+  sources slowed. It is opt-in and starts in observe mode. Alerts go out at any hour, and after an incident you get a
+  signed evidence pack and draft reports. The signed ledger behind them verifies without us.
+  [xtarwall.com/products/xshield](https://xtarwall.com/products/xshield/)
+- **XDefeat: the trap layer, inside your own app.** XDefeat is XShield, plus the trap layer. Whoever gets past the wall
+  is slowed by tarpits, cut off by your own app's hooks and put on the record. Every trap action is off until you switch
+  it on. Its Slam the hole blocks the exact path and method Xtarwall proved for your workspace, while you ship the fix;
+  it needs `@xtarwall/xdefend` 0.1.2 or later and `trap: { slam: true }` (see [Slam](#slam)).
+  [xtarwall.com/products/xdefeat](https://xtarwall.com/products/xdefeat/)
+
+Both are hosted, paid products in early access: [xtarwall.com/pricing](https://xtarwall.com/pricing/).
+
 ## Tests
 
 ```sh
@@ -325,6 +431,11 @@ backtracks badly on 50 KB inputs), the no-network checks (the shipped files carr
 decoy, rate limit and pull runs with the global network function set to fail if called) and the export checks. The
 guard tests with a console (signed and unsigned answers, the rate-limit invariants under floods, the console being down
 or hanging) ship with `@xtarwall/xdefend-console`.
+
+`npm test` also runs the local hint tests (once per process, `hints: false`, no request data) and the GitHub Action's
+tests (`test/action-check.test.js`: the scanner on the fixtures in `test/fixtures` and on edge cases, the `require`
+levels, and the entry run end to end with repo-controlled file names). `.github/workflows/xdefend-check-self-test.yml`
+runs the action itself on the fixtures.
 
 ## Security
 
