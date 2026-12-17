@@ -1,4 +1,4 @@
-// Writes rules/rules.json (and the copy bundled in the Python package) FROM rules.js and guard.js, so JavaScript stays
+// Writes rules/rules.json (and the copies bundled in the Python, Go, JVM and Ruby packages) FROM rules.js and guard.js, so JavaScript stays
 // the one source of truth. Run: node scripts/export-rules.mjs  (check only, no write: --check; exits 1 on drift).
 // The format is documented in rules/README.md; test/rules-json.test.js fails when the committed file drifts.
 import { readFileSync, writeFileSync } from "node:fs";
@@ -171,7 +171,7 @@ const out = {
 for (const id of RULES.map((r) => r.id)) if (!PROCEDURE[id]) throw new Error(`no procedure text for ${id}`);
 
 export const RULES_JSON = JSON.stringify(out, null, 2) + "\n";
-const targets = ["rules/rules.json", "python/xdefend/rules.json", "go/rules.json", "jvm/src/main/resources/com/xtarwall/xdefend/rules.json", "php/resources/rules.json"];
+const targets = ["rules/rules.json", "python/xdefend/rules.json", "go/rules.json", "jvm/src/main/resources/com/xtarwall/xdefend/rules.json", "php/resources/rules.json", "ruby/lib/xdefend/rules.json"];
 if (import.meta.url === `file://${process.argv[1]}`) {
   const check = process.argv.includes("--check");
   let drift = false;

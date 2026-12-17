@@ -531,6 +531,23 @@ Symfony and Laravel). See `php/README.md`, which also says what is a sketch. Not
 Other languages: `rules/rules.json` holds the rules as data (patterns in a portable form Python, Go and the JVM read the same
 way, constants, responses; see `rules/README.md`) and `conformance/cases.json` is the contract every port must pass.
 
+## Ruby
+
+The same guard and the same answers for Ruby apps, in `ruby/`: Ruby 3.1+, standard library only, no network code. It
+embeds `rules.json` and passes the whole shared conformance suite (`conformance/cases.json`, and
+`conformance/http-cases.json` as raw bytes over a socket to Puma running the middleware). Local-only: no console
+reporter and no slam yet. Not yet on RubyGems; see `ruby/README.md`.
+
+Rack middleware in front of any Rack app (tested with Rack 2.2 and 3.x, and in real Rails and Sinatra apps behind Puma):
+
+```ruby
+use XDefend::Rack, mode: :block                                  # config.ru, Sinatra
+config.middleware.insert_before 0, XDefend::Rack, mode: :block   # Rails
+```
+
+It puts back exactly the bytes it read, so Rails parses what the guard checked, and it also checks what Rack's own
+parsers make of the request (`;` in the query, nested keys, multipart fields, Ruby's JSON).
+
 ## Protect any server (front-door mode)
 
 The sections above run the guard **inside** your app. Front-door mode runs the same guard **in front of** it, so it

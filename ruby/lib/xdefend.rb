@@ -1,0 +1,37 @@
+# frozen_string_literal: true
+
+# XDefend for Ruby: the in-app request guard, local-only, the same decisions as the JavaScript reference.
+#
+#   guard = XDefend.create(mode: :block)
+#   guard.decide("method" => "GET", "url" => "/item?id=1' OR 1=1--", "headers" => {}, "ip" => "203.0.113.9")
+#   # => {"respond"=>{"status"=>403, "text"=>"Forbidden"}, "rule"=>"sqli.tautology"}
+#
+#   use XDefend::Rack, mode: :block      # any Rack app: Rails, Sinatra, Hanami, Roda
+
+require_relative "xdefend/version"
+require_relative "xdefend/rules"
+require_relative "xdefend/guard"
+require_relative "xdefend/decoys"
+require_relative "xdefend/body"
+
+module XDefend
+  autoload :Rack, File.expand_path("xdefend/rack", __dir__)
+
+  RULES = Rules::RULES
+
+  # XDefend.create(mode: :observe | :block, allow_block: true, disable: [], decoys: XDefend.decoys(...),
+  # block_seconds: 600, rate_limit: {matches: 10, per_seconds: 60, hold_seconds: 60} | false, inspect_body: true,
+  # max_body: 16384, max_read: 102400, max_upload: 26214400, proxy_hops: 0, ip_of: nil, max_sources: 50000,
+  # hints: true, now: nil (a callable giving ms), on_error: nil)
+  def self.create(mode: "observe", **options)
+    Guard.new(mode: mode, **options)
+  end
+
+  def self.decoys(**options)
+    DecoyGuard.new(**options)
+  end
+
+  def self.request_context(info, inspect_body: false, max_body: nil)
+    Rules.request_context(info, inspect_body: inspect_body, max_body: max_body)
+  end
+end
