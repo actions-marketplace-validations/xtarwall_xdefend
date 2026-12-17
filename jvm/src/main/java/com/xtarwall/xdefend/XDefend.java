@@ -48,7 +48,7 @@ public final class XDefend {
     static final String TOO_LARGE = "body.too-large", ENCODING = "body.encoding", UNINSPECTABLE = "body.uninspectable";
 
     static {
-        Js.JsObject g = Spec.obj("guard"), r = Spec.obj(g.get("responses")), rl = Spec.obj(g.get("rateLimit"));
+        Js.JsObject g = Spec.at("guard"), r = Spec.obj(g.get("responses")), rl = Spec.obj(g.get("rateLimit"));
         CONTENT_TYPE = Spec.str(r.get("contentType"));
         BLOCKED = resp(r, "blocked");
         DECOY_ROUTE = resp(r, "decoyRoute");
@@ -66,7 +66,7 @@ public final class XDefend {
         RL_HOLD = Spec.clamp(rl, "holdSeconds");
         PROXY_HOPS = Spec.clamp(g, "proxyHops");
         MAX_SOURCES = Spec.clamp(g, "maxSources");
-        Js.JsObject h = Spec.obj("hint");
+        Js.JsObject h = Spec.at("hint");
         HINT_LINE = Spec.str(h.get("line"));
         HINT_OBSERVED = Spec.str(h.get("observed"));
         HINT_BLOCKED = Spec.str(h.get("blocked"));

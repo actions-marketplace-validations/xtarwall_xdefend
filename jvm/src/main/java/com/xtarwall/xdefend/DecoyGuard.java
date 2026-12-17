@@ -26,7 +26,7 @@ public final class DecoyGuard {
     static final int BLOCK_TABLE_MAX;
 
     static {
-        Js.JsObject d = Spec.obj("decoys");
+        Js.JsObject d = Spec.at("decoys");
         CREDENTIAL_HEADERS = Spec.strings(d.get("credentialHeaders"));
         BLOCK_SECONDS_MAX = Spec.dbl(d.get("blockSecondsMax"));
         BLOCK_TABLE_MAX = Spec.num(d.get("blockTableMax"));

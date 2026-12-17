@@ -33,8 +33,8 @@ final class Spec {
         return (Js.JsObject) v;
     }
 
-    /** a nested object: obj("guard", "responses") */
-    static Js.JsObject obj(String... path) {
+    /** a nested object of the root: at("guard", "responses") */
+    static Js.JsObject at(String... path) {
         Js.JsObject o = ROOT;
         for (String k : path) o = obj(o.get(k));
         return o;

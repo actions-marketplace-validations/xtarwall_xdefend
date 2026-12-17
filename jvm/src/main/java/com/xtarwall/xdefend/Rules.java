@@ -29,7 +29,7 @@ final class Rules {
     static final Pats pat = new Pats();
 
     static Pattern compile(String name, boolean anchored) {
-        Js.JsObject p = Spec.obj(Spec.obj("patterns").get(name));
+        Js.JsObject p = Spec.obj(Spec.at("patterns").get(name));
         String src = Spec.str(p.get("portable"));
         if (!Boolean.TRUE.equals(p.get("re2"))) src = Spec.str(p.get("re2Portable"));
         if (anchored) src = "^(?:" + src + ")";
@@ -81,7 +81,7 @@ final class Rules {
         pat.handler = compile("handler", true);
         pat.backstop = compile("backstop", false);
         compile("decOctet", false);
-        Spec.obj(Spec.obj("patterns").get("jwtSegment"));
+        Spec.obj(Spec.at("patterns").get("jwtSegment"));
         JWT_HEADER_MAX = Spec.constant("jwtHeaderMax");
         URL_PARSE_MAX = Spec.constant("urlParseMax");
         SLASHLESS_MAX = Spec.constant("slashlessMax");
@@ -89,8 +89,8 @@ final class Rules {
         MAX_BODY_CAP = Spec.constant("maxBodyCap");
         PATH_MAX = Spec.constant("pathMax");
         QUERY_MAX = Spec.constant("queryMax");
-        Hosts.init(Spec.obj("constants"));
-        for (String s : Spec.strings(Spec.obj("constants").get("dotSegmentOk"))) DOT_SEGMENT_OK.add(s);
+        Hosts.init(Spec.at("constants"));
+        for (String s : Spec.strings(Spec.at("constants").get("dotSegmentOk"))) DOT_SEGMENT_OK.add(s);
         Map<String, Predicate<Ctx>> tests = tests();
         List<Js.JsObject> rs = new ArrayList<>();
         for (Object o : Spec.list(Spec.ROOT.get("rules"))) rs.add(Spec.obj(o));
