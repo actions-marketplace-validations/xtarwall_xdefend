@@ -54,8 +54,10 @@ fn actix_reads_filename_star_alone_as_no_file_name() {
 fn http_cases_through_actix() {
     let block = start(Options { mode: Mode::Block, hints: false, ..Default::default() });
     let observe = start(Options { hints: false, ..Default::default() });
+    let block_strict = start(Options { mode: Mode::Block, hints: false, strict_uploads: true, ..Default::default() });
+    let observe_strict = start(Options { hints: false, strict_uploads: true, ..Default::default() });
     std::thread::sleep(std::time::Duration::from_millis(300));
-    common::run_cases("actix", block, observe);
+    common::run_cases("actix", block, observe, block_strict, observe_strict);
 }
 
 fn post(addr: SocketAddr, path: &str, ct: &str, body: &[u8]) -> common::Reply {

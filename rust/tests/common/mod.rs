@@ -147,7 +147,12 @@ pub struct Case {
     pub body: Vec<u8>,
     pub block: u16,
     pub observe: bool,
+    /// the case asks for a guard with strict_uploads on (server-level; the runner routes it to the strict server pair)
+    pub strict: bool,
 }
+
+/// the capabilities this port's adapter advertises; a case requiring one it does not is skipped (conformance/README.md)
+pub const CAPS: &[&str] = &["strictUploads"];
 
 pub fn repo_file(rel: &str) -> Option<String> {
     std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(rel)).ok()
@@ -163,9 +168,8 @@ pub fn cases() -> Vec<Case> {
         .and_then(|c| c.as_array())
         .expect("cases")
         .iter()
-        // capability-gating (conformance/README.md): this port advertises no extra capability yet, so a case that
-        // requires one (e.g. strictUploads) is skipped. A follow-on wave adds strictUploads to the adapter.
-        .filter(|c| c.get("requires").and_then(|r| r.as_array()).map_or(true, |a| a.is_empty()))
+        // capability-gating (conformance/README.md): a case requiring a capability this port does not advertise is skipped
+        .filter(|c| c.get("requires").and_then(|r| r.as_array()).map_or(true, |a| a.iter().all(|x| x.as_str().is_some_and(|s| CAPS.contains(&s)))))
         .map(|c| {
             let s = |k: &str| c.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
             let headers: Vec<(String, String)> = c
@@ -182,6 +186,7 @@ pub fn cases() -> Vec<Case> {
                 body,
                 block: c.get("block").and_then(|x| x.as_f64()).unwrap_or(0.0) as u16,
                 observe: matches!(c.get("observe"), Some(JsValue::Bool(true))),
+                strict: matches!(c.get("options").and_then(|o| o.get("strictUploads")), Some(JsValue::Bool(true))),
             }
         })
         .collect()
@@ -212,8 +217,10 @@ pub fn deviations(stack: &str) -> Vec<(String, u16, bool)> {
         .unwrap_or_default()
 }
 
-/// Runs every http case through a block-mode and an observe-mode server of one stack.
-pub fn run_cases(stack: &str, block: SocketAddr, observe: SocketAddr) {
+/// Runs every http case through a block-mode and an observe-mode server of one stack. The strict pair runs a guard with
+/// strict_uploads on; a case that asks for it (its options.strictUploads) is routed there (strict_uploads is a guard-wide
+/// option, set when the server builds the guard), the rest to the plain pair.
+pub fn run_cases(stack: &str, block: SocketAddr, observe: SocketAddr, block_strict: SocketAddr, observe_strict: SocketAddr) {
     let dev = deviations(stack);
     let mut bad = Vec::new();
     let all = cases();
@@ -221,8 +228,9 @@ pub fn run_cases(stack: &str, block: SocketAddr, observe: SocketAddr) {
         return;
     }
     for c in &all {
-        let b = send(block, c.raw.clone());
-        let o = send(observe, c.raw.clone());
+        let (bl, ob) = if c.strict { (block_strict, observe_strict) } else { (block, observe) };
+        let b = send(bl, c.raw.clone());
+        let o = send(ob, c.raw.clone());
         let (bs, ok_b) = match &b {
             Some(r) => (r.status, r.status != 200 || (r.header("x-hash") == fnv(&c.body))),
             None => (0, false),

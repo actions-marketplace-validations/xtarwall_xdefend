@@ -22,6 +22,9 @@ final class MultipartScan
     private string $state = 'start';
     public bool $bad = false;
     private bool $tooLarge = false;
+    // a part the guard could not fully inspect (opaque binary): the strict-uploads switch turns this into
+    // body.unscanned; by default it is only recorded, never acted on (the upload keeps working)
+    private bool $unscanned = false;
     private array $fields = [];
     private array $docs = [];
     private int $used = 0;
@@ -41,6 +44,12 @@ final class MultipartScan
     public function overLimit(): bool
     {
         return $this->limit !== null && $this->seen > $this->limit;
+    }
+
+    /** a part the guard could not fully inspect (opaque binary); strict uploads turns this into body.unscanned */
+    public function unscanned(): bool
+    {
+        return $this->unscanned;
     }
 
     public function feed(string $chunk, bool $final = false): void
@@ -227,6 +236,7 @@ final class MultipartScan
             $variants = [quoted_printable_decode($raw), $raw];
         }
         if ($p['file'] && !Body::textType($p['ct']) && Body::sniff(substr($variants[0], 0, Body::SNIFF)) === null) {
+            $this->unscanned = true; // opaque binary bytes: a scanning blind spot (strict uploads can refuse it)
             return; // a real binary upload: never inspected, never size-limited
         }
         if ($p['over']) {

@@ -9,7 +9,7 @@
   "note": "a fresh guard per case and mode; block = the status the client gets (200 = the app ran); observe = whether a rule is reported (the app always runs)"
  },
  "capabilities": {
-  "note": "a case may carry `options` (passed to the guard the runner builds, e.g. {\"strictUploads\": true}) and `requires` (capabilities its runner must advertise). A runner advertises a set of capabilities; a case requiring one it does not advertise is SKIPPED (counted, not failed), so a port can add the behaviour later and the case flips on. The strictUploads cases are run and asserted by the Python and Go conformance runners; the JS core's strict refusal (403) is covered by its unit test (test/defend-core.test.js), not here (the JS http-cases runner replays only the express cases). The other ports advertise none and skip the strictUploads cases.",
+  "note": "a case may carry `options` (passed to the guard the runner builds, e.g. {\"strictUploads\": true}) and `requires` (capabilities its runner must advertise). A runner advertises a set of capabilities; a case requiring one it does not advertise is SKIPPED (counted, not failed), so a port can add the behaviour later and the case flips on. The strictUploads cases are run and asserted by all language conformance runners (Python, Go, JVM, PHP, Ruby, .NET and Rust advertise `strictUploads`); the JS core's strict refusal (403) is covered by its unit test (test/defend-core.test.js), not here (the JS http-cases runner replays only the express cases).",
   "known": [
    "strictUploads"
   ]

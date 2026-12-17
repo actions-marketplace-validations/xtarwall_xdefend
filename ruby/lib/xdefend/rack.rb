@@ -409,6 +409,9 @@ module XDefend
             unread = "too-large" # never read or spooled: the app reads the stream
           elsif scan
             views, unread = read_multipart(env, input, scan, ct)
+            if unread.nil? && !views.equal?(UNINSPECTABLE) && guard.strict_uploads? && scan.unscanned?
+              unread = "unscanned" # strict uploads: a part the guard could not fully inspect (403 in block mode)
+            end
           else
             views, unread = read_plain(guard, env, input, "any", enc, ct)
           end
