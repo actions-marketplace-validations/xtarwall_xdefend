@@ -67,7 +67,7 @@ final class Spec {
         return out;
     }
 
-    static int constant(String name) { return num(obj("constants").get(name)); }
+    static int constant(String name) { return num(at("constants").get(name)); }
 
     /** {default, min, max} */
     static double[] clamp(Js.JsObject parent, String name) {
