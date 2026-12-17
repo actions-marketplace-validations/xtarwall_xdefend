@@ -345,7 +345,7 @@ module XDefend
     JSON_OPTS = begin
       base = { max_nesting: JSON_DEPTH, allow_nan: false }
       [base.merge(allow_duplicate_key: true), base, { max_nesting: JSON_DEPTH }, {}].find do |o|
-        JSON.parse('{"a":1,"b":[true],"a":[2]}', o) == { "a" => [2], "b" => [true] }
+        JSON.parse('{"a":1,"b":[true],"a":[2]}', **o) == { "a" => [2], "b" => [true] }
       rescue StandardError => e
         JSON_OPTS_NOTE << "#{o.keys.join(',')}: #{e.class}: #{e.message[0, 120]}"
         false
@@ -353,7 +353,7 @@ module XDefend
     end.freeze
 
     def self.ruby_json(text)
-      v = JSON.parse(text, JSON_OPTS)
+      v = JSON.parse(text, **JSON_OPTS) # keywords: json 3 takes no options Hash
       LONE_ESCAPE.match?(text) ? deep_scrub(v) : v
     end
 
