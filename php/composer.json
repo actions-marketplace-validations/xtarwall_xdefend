@@ -1,0 +1,35 @@
+{
+    "name": "xtarwall/xdefend",
+    "description": "In-app request guard for PHP, no network code: plain PHP / WordPress (auto_prepend_file), PSR-15, Laravel and Symfony. Observe or block (403/429), plus decoy routes, canary keys and honey records. No dependencies.",
+    "type": "library",
+    "license": "Apache-2.0",
+    "keywords": ["security", "waf", "middleware", "psr-15", "laravel", "symfony", "wordpress", "ssrf", "sql-injection", "xss", "honeypot", "canary", "decoy", "appsec"],
+    "homepage": "https://xtarwall.com/security/",
+    "support": {
+        "issues": "https://github.com/xtarwall/xdefend/issues",
+        "source": "https://github.com/xtarwall/xdefend"
+    },
+    "require": {
+        "php": ">=8.2"
+    },
+    "require-dev": {
+        "psr/http-server-middleware": "^1.0",
+        "nyholm/psr7": "^1.8",
+        "symfony/http-kernel": "^6.4 || ^7.0",
+        "symfony/event-dispatcher": "^6.4 || ^7.0",
+        "illuminate/http": "^10.0 || ^11.0 || ^12.0"
+    },
+    "suggest": {
+        "psr/http-server-middleware": "for XDefend\\Psr15\\Middleware",
+        "ext-mbstring": "Unicode lower-casing in two rules (an ASCII fallback is used without it)"
+    },
+    "autoload": {
+        "psr-4": { "XDefend\\": "src/" }
+    },
+    "scripts": {
+        "test": "php tests/run.php"
+    },
+    "config": {
+        "sort-packages": true
+    }
+}

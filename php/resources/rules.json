@@ -1,0 +1,497 @@
+{
+  "$schema": "https://github.com/xtarwall/xdefend/blob/main/rules/README.md",
+  "format": "xdefend-rules",
+  "formatVersion": 1,
+  "xdefendVersion": "0.1.3",
+  "generatedBy": "scripts/export-rules.mjs from rules.js and guard.js (do not edit by hand)",
+  "regexDialect": {
+    "portable": "JS syntax without flags-dependent classes: \\s \\w \\d and . are explicit classes, ASCII letters of i patterns are [xX] pairs, \\uXXXX is the literal character. $ means end of input only (Python: write \\Z). \\b is the ASCII word boundary. Compile Python with re.ASCII (plus re.IGNORECASE when flags has i, so backreferences fold ASCII case); Go with no flags.",
+    "jsWhitespace": [
+      "U+0009",
+      "U+000A",
+      "U+000B",
+      "U+000C",
+      "U+000D",
+      "U+0020",
+      "U+00A0",
+      "U+1680",
+      "U+2000..U+200A",
+      "U+2028",
+      "U+2029",
+      "U+202F",
+      "U+205F",
+      "U+3000",
+      "U+FEFF"
+    ],
+    "dotExcludes": [
+      "U+000A",
+      "U+000D",
+      "U+2028",
+      "U+2029"
+    ],
+    "flags": "i = ASCII-only case folding (JS without u); g = iterate matches, each search starting where the last ended; y = match only at the given position"
+  },
+  "rules": [
+    {
+      "order": 0,
+      "id": "probe.secret-file",
+      "family": "data-exposure",
+      "title": "a request for a dot-file or dot-directory (other than /.well-known/), or a private-key or keystore file",
+      "consoleToggle": false,
+      "procedure": "secretPath(path): segments of path and of lenientDecode(path), split at / and \\; a segment starting '.' not in dotSegmentOk (case-insensitive), or keyFile"
+    },
+    {
+      "order": 1,
+      "id": "sqli.tautology",
+      "family": "injection",
+      "title": "a quoted always-true comparison (' OR 1=1) in the URL",
+      "consoleToggle": false,
+      "procedure": "sqliTautology on path + ' ' + query"
+    },
+    {
+      "order": 2,
+      "id": "sqli.union-select",
+      "family": "injection",
+      "title": "UNION SELECT followed by a column list in the URL",
+      "consoleToggle": false,
+      "procedure": "sqliUnionSelect on path + ' ' + query"
+    },
+    {
+      "order": 3,
+      "id": "sqli.stacked-query",
+      "family": "injection",
+      "title": "a stacked statement that drops or alters a table in the URL",
+      "consoleToggle": false,
+      "procedure": "sqliStackedQuery on path + ' ' + query"
+    },
+    {
+      "order": 4,
+      "id": "sqli.time-delay",
+      "family": "injection",
+      "title": "a database delay function in the URL (sleep, pg_sleep, waitfor delay)",
+      "consoleToggle": false,
+      "procedure": "sqliTimeDelay on path + ' ' + query"
+    },
+    {
+      "order": 5,
+      "id": "traversal.parent-dir",
+      "family": "injection",
+      "title": "path traversal: two or more ../ in a row, or a system file name, in the URL",
+      "consoleToggle": false,
+      "procedure": "traversal on travelView(v) for v = path and each param value (the key when it has no value)"
+    },
+    {
+      "order": 6,
+      "id": "ssrf.metadata-host",
+      "family": "injection",
+      "title": "a cloud metadata or link-local address in the URL or body, in any IPv4 or IPv6 spelling (the usual first step of server-side request forgery)",
+      "consoleToggle": false,
+      "procedure": "bareHit(path + ' ' + query + ' ' + body) || ssrfHit(context)"
+    },
+    {
+      "order": 7,
+      "id": "xss.script-tag",
+      "family": "injection",
+      "title": "a script tag, an inline event handler or a javascript: URL in the query",
+      "consoleToggle": false,
+      "procedure": "xssScriptOrJsUrl on query || xssUnit(each part) || xssUnit(each param key, and value when not null)"
+    },
+    {
+      "order": 8,
+      "id": "authz.jwt-alg-none",
+      "family": "authz",
+      "title": "a bearer token whose header declares alg \"none\" (an unsigned token)",
+      "consoleToggle": false,
+      "procedure": "the authorization header: bearerPrefix, jwtSegment, length cap, forgiving base64 (atob) to a latin-1 string, jwtAlgNone or JSON alg == none"
+    },
+    {
+      "order": 9,
+      "id": "encoding.overlong",
+      "family": "injection",
+      "title": "an overlong UTF-8 or %u00XX percent-encoding in the URL (no browser produces one)",
+      "consoleToggle": false,
+      "procedure": "context.malformed (overlong on the raw path or raw query)"
+    },
+    {
+      "order": 10,
+      "id": "money.negative-amount",
+      "family": "business-logic",
+      "title": "a negative amount, price, quantity or total (disable it if your API takes signed adjustments)",
+      "consoleToggle": true,
+      "procedure": "moneyNegativeBody on body || moneyNegativeQuery on query"
+    },
+    {
+      "order": 11,
+      "id": "probe.scanner-ua",
+      "family": "data-exposure",
+      "title": "the user agent of a well-known automated vulnerability scanner",
+      "consoleToggle": false,
+      "procedure": "scannerUa on the user-agent header"
+    }
+  ],
+  "patterns": {
+    "sqliTautology": {
+      "js": "'\\s*(?:or|and)\\s+(['\"]?)(\\w{1,12})\\1\\s*=\\s*(['\"]?)\\2(?!\\w)",
+      "flags": "i",
+      "portable": "'[\\x09-\\x0d    -     　﻿]*(?:[oO][rR]|[aA][nN][dD])[\\x09-\\x0d    -     　﻿]+([\"']?)([0-9A-Z_a-z]{1,12})\\1[\\x09-\\x0d    -     　﻿]*=[\\x09-\\x0d    -     　﻿]*([\"']?)\\2(?![0-9A-Z_a-z])",
+      "re2": false,
+      "notRe2Because": [
+        "backreference",
+        "lookaround"
+      ],
+      "re2Equivalent": "'[\\s]*(?:or|and)[\\s]+([\"']?)(\\w{1,12})([\"']?)[\\s]*=[\\s]*([\"']?)(\\w{1,13})",
+      "re2Portable": "'[\\x09-\\x0d    -     　﻿]*(?:[oO][rR]|[aA][nN][dD])[\\x09-\\x0d    -     　﻿]+([\"']?)([0-9A-Z_a-z]{1,12})([\"']?)[\\x09-\\x0d    -     　﻿]*=[\\x09-\\x0d    -     　﻿]*([\"']?)([0-9A-Z_a-z]{1,13})",
+      "re2Check": "find EVERY match start (resume one character after each start, matches may overlap): a hit when group 1 == group 3 (the same quote or both empty), group 5 equals group 2 ignoring ASCII case (group 5 reads up to 13 word characters, so a longer word never equals a 12-character group 2), and group 2 is the whole word run (the character after it is not a word character). Written here in JS syntax with i; use the portable rewrite of this source (see `re2Portable`)."
+    },
+    "sqliUnionSelect": {
+      "js": "\\bunion\\s+(?:all\\s+)?select\\s+(?:null\\b|\\d+\\s*(?:,|--|#|$)|@@|\\*|[\\w.]+\\s*,)",
+      "flags": "i",
+      "portable": "\\b[uU][nN][iI][oO][nN][\\x09-\\x0d    -     　﻿]+(?:[aA][lL][lL][\\x09-\\x0d    -     　﻿]+)?[sS][eE][lL][eE][cC][tT][\\x09-\\x0d    -     　﻿]+(?:[nN][uU][lL][lL]\\b|[0-9]+[\\x09-\\x0d    -     　﻿]*(?:,|--|#|$)|@@|\\*|[.0-9A-Z_a-z]+[\\x09-\\x0d    -     　﻿]*,)",
+      "re2": true
+    },
+    "sqliStackedQuery": {
+      "js": ";\\s*(?:drop|truncate|alter)\\s+table\\b",
+      "flags": "i",
+      "portable": ";[\\x09-\\x0d    -     　﻿]*(?:[dD][rR][oO][pP]|[tT][rR][uU][nN][cC][aA][tT][eE]|[aA][lL][tT][eE][rR])[\\x09-\\x0d    -     　﻿]+[tT][aA][bB][lL][eE]\\b",
+      "re2": true
+    },
+    "sqliTimeDelay": {
+      "js": "\\b(?:pg_)?sleep\\s*\\(\\s*\\d+(?:\\.\\d+)?\\s*\\)|\\bwaitfor\\s+delay\\s+'",
+      "flags": "i",
+      "portable": "\\b(?:[pP][gG]_)?[sS][lL][eE][eE][pP][\\x09-\\x0d    -     　﻿]*\\([\\x09-\\x0d    -     　﻿]*[0-9]+(?:\\.[0-9]+)?[\\x09-\\x0d    -     　﻿]*\\)|\\b[wW][aA][iI][tT][fF][oO][rR][\\x09-\\x0d    -     　﻿]+[dD][eE][lL][aA][yY][\\x09-\\x0d    -     　﻿]+'",
+      "re2": true
+    },
+    "xssScriptOrJsUrl": {
+      "js": "<\\s*script\\b|(?:^|[=&])\\s*javascript:",
+      "flags": "i",
+      "portable": "<[\\x09-\\x0d    -     　﻿]*[sS][cC][rR][iI][pP][tT]\\b|(?:^|[&=])[\\x09-\\x0d    -     　﻿]*[jJ][aA][vV][aA][sS][cC][rR][iI][pP][tT]:",
+      "re2": true
+    },
+    "bearerPrefix": {
+      "js": "^bearer\\s+",
+      "flags": "i",
+      "portable": "^[bB][eE][aA][rR][eE][rR][\\x09-\\x0d    -     　﻿]+",
+      "re2": true
+    },
+    "jwtAlgNone": {
+      "js": "\"alg\"\\s*:\\s*\"none\"",
+      "flags": "i",
+      "portable": "\"[aA][lL][gG]\"[\\x09-\\x0d    -     　﻿]*:[\\x09-\\x0d    -     　﻿]*\"[nN][oO][nN][eE]\"",
+      "re2": true
+    },
+    "moneyNegativeBody": {
+      "js": "\"(?:amount|price|unit_?price|unitPrice|quantity|qty|total|subtotal)\"\\s*:\\s*(?:\\[\\s*(?:(?:\"(?:[^\"\\\\]|\\\\[\\s\\S])*\"|[^\"\\[\\]{},\\s]+)\\s*,\\s*)*)?\"?-\\s*\\d",
+      "flags": "i",
+      "portable": "\"(?:[aA][mM][oO][uU][nN][tT]|[pP][rR][iI][cC][eE]|[uU][nN][iI][tT]_?[pP][rR][iI][cC][eE]|[uU][nN][iI][tT][pP][rR][iI][cC][eE]|[qQ][uU][aA][nN][tT][iI][tT][yY]|[qQ][tT][yY]|[tT][oO][tT][aA][lL]|[sS][uU][bB][tT][oO][tT][aA][lL])\"[\\x09-\\x0d    -     　﻿]*:[\\x09-\\x0d    -     　﻿]*(?:\\[[\\x09-\\x0d    -     　﻿]*(?:(?:\"(?:[^\"\\\\]|\\\\[\\d\\D])*\"|[^\\x09-\\x0d \",\\[\\]{}   -     　﻿]+)[\\x09-\\x0d    -     　﻿]*,[\\x09-\\x0d    -     　﻿]*)*)?\"?-[\\x09-\\x0d    -     　﻿]*[0-9]",
+      "re2": true
+    },
+    "moneyNegativeQuery": {
+      "js": "(?:^|&)(?:amount|price|quantity|qty|total)=-\\s*\\d",
+      "flags": "i",
+      "portable": "(?:^|&)(?:[aA][mM][oO][uU][nN][tT]|[pP][rR][iI][cC][eE]|[qQ][uU][aA][nN][tT][iI][tT][yY]|[qQ][tT][yY]|[tT][oO][tT][aA][lL])=-[\\x09-\\x0d    -     　﻿]*[0-9]",
+      "re2": true
+    },
+    "scannerUa": {
+      "js": "\\b(?:sqlmap|nikto|nuclei|masscan|zgrab|wpscan|gobuster|dirbuster|ffuf)\\b|nmap scripting engine",
+      "flags": "i",
+      "portable": "\\b(?:[sS][qQ][lL][mM][aA][pP]|[nN][iI][kK][tT][oO]|[nN][uU][cC][lL][eE][iI]|[mM][aA][sS][sS][cC][aA][nN]|[zZ][gG][rR][aA][bB]|[wW][pP][sS][cC][aA][nN]|[gG][oO][bB][uU][sS][tT][eE][rR]|[dD][iI][rR][bB][uU][sS][tT][eE][rR]|[fF][fF][uU][fF])\\b|[nN][mM][aA][pP] [sS][cC][rR][iI][pP][tT][iI][nN][gG] [eE][nN][gG][iI][nN][eE]",
+      "re2": true
+    },
+    "traversal": {
+      "js": "\\.\\.\\/\\.\\.(?:\\/|$)|\\/etc\\/(?:passwd|shadow)\\b|\\/windows\\/win\\.ini\\b",
+      "flags": "i",
+      "portable": "\\.\\./\\.\\.(?:/|$)|/[eE][tT][cC]/(?:[pP][aA][sS][sS][wW][dD]|[sS][hH][aA][dD][oO][wW])\\b|/[wW][iI][nN][dD][oO][wW][sS]/[wW][iI][nN]\\.[iI][nN][iI]\\b",
+      "re2": true
+    },
+    "overlong": {
+      "js": "%c[01]%[89ab][0-9a-f]|%e0%[89][0-9a-f]%[89ab][0-9a-f]|%f0%8[0-9a-f]%[89ab][0-9a-f]|%u00[0-7][0-9a-f]",
+      "flags": "i",
+      "portable": "%[cC][01]%[89ABab][0-9A-Fa-f]|%[eE]0%[89][0-9A-Fa-f]%[89ABab][0-9A-Fa-f]|%[fF]0%8[0-9A-Fa-f]%[89ABab][0-9A-Fa-f]|%[uU]00[0-7][0-9A-Fa-f]",
+      "re2": true
+    },
+    "metadataNameText": {
+      "js": "\\bmetadata\\.google\\.internal\\b",
+      "flags": "i",
+      "portable": "\\b[mM][eE][tT][aA][dD][aA][tT][aA]\\.[gG][oO][oO][gG][lL][eE]\\.[iI][nN][tT][eE][rR][nN][aA][lL]\\b",
+      "re2": true
+    },
+    "metadataLiteral": {
+      "js": "169\\.254\\.169\\.254|(?<![0-9])(?:169\\.254\\.170\\.23?|100\\.100\\.100\\.200)(?![0-9])|\\[?fd00:ec2::254\\]?|\\b0x(?:a9fea9fe|a9feaa02|a9feaa17|646464c8)\\b|\\b0251\\.0376\\.0251\\.0376\\b",
+      "flags": "i",
+      "portable": "169\\.254\\.169\\.254|(?<![0-9])(?:169\\.254\\.170\\.23?|100\\.100\\.100\\.200)(?![0-9])|\\[?[fF][dD]00:[eE][cC]2::254\\]?|\\b0[xX](?:[aA]9[fF][eE][aA]9[fF][eE]|[aA]9[fF][eE][aA][aA]02|[aA]9[fF][eE][aA][aA]17|646464[cC]8)\\b|\\b0251\\.0376\\.0251\\.0376\\b",
+      "re2": false,
+      "notRe2Because": [
+        "lookaround"
+      ],
+      "re2Equivalent": "169\\.254\\.169\\.254|(?:^|[^0-9])(?:169\\.254\\.170\\.23?|100\\.100\\.100\\.200)(?:[^0-9]|$)|\\[?fd00:ec2::254\\]?|\\b0x(?:a9fea9fe|a9feaa02|a9feaa17|646464c8)\\b|\\b0251\\.0376\\.0251\\.0376\\b",
+      "re2Portable": "169\\.254\\.169\\.254|(?:^|[^0-9])(?:169\\.254\\.170\\.23?|100\\.100\\.100\\.200)(?:[^0-9]|$)|\\[?[fF][dD]00:[eE][cC]2::254\\]?|\\b0[xX](?:[aA]9[fF][eE][aA]9[fF][eE]|[aA]9[fF][eE][aA][aA]02|[aA]9[fF][eE][aA][aA]17|646464[cC]8)\\b|\\b0251\\.0376\\.0251\\.0376\\b",
+      "re2Check": "none: the lookbehind and lookahead become a consumed non-digit or an edge; the answer of a test (is there a match) is the same."
+    },
+    "jwtSegment": {
+      "js": "[A-Za-z0-9_\\-+/=]{0,12289}",
+      "flags": "y",
+      "portable": "[+\\-/-9=A-Z_a-z]{0,12289}",
+      "re2": false,
+      "notRe2Because": [
+        "repeat count over 1000"
+      ],
+      "re2Equivalent": null,
+      "re2Portable": null,
+      "re2Check": "no regex: from the position right after the bearer prefix, count characters in [A-Za-z0-9_+/=-], stopping at the first other character or after jwtHeaderMax + 1 characters."
+    },
+    "urlStart": {
+      "js": "[a-z][a-z0-9+.-]{0,15}:[\\/\\\\]{2}|(?:^|[\\s=&\"'(,])[\\/\\\\]{2}|\\b(?:https?|wss?|ftp):[\\/\\\\]?(?![\\/\\\\])",
+      "flags": "gi",
+      "portable": "[A-Za-z][+\\-.0-9A-Za-z]{0,15}:[/\\\\]{2}|(?:^|[\\x09-\\x0d \"&-(,=   -     　﻿])[/\\\\]{2}|\\b(?:[hH][tT][tT][pP][sS]?|[wW][sS][sS]?|[fF][tT][pP]):[/\\\\]?(?![/\\\\])",
+      "re2": false,
+      "notRe2Because": [
+        "lookaround"
+      ],
+      "re2Equivalent": "[a-z][a-z0-9+.-]{0,15}:[\\/\\\\]{2}|(?:^|[\\s=&\"'(,])[\\/\\\\]{2}|\\b(?:https?|wss?|ftp):[\\/\\\\]?",
+      "re2Portable": "[A-Za-z][+\\-.0-9A-Za-z]{0,15}:[/\\\\]{2}|(?:^|[\\x09-\\x0d \"&-(,=   -     　﻿])[/\\\\]{2}|\\b(?:[hH][tT][tT][pP][sS]?|[wW][sS][sS]?|[fF][tT][pP]):[/\\\\]?",
+      "re2Check": "none under leftmost-first alternation (Go's regexp and Python's re): wherever the last branch would be followed by a slash, the first branch matches at the same start and wins. Iterate matches as JS exec with lastIndex does (each search starts where the last match ended)."
+    },
+    "authorityEnd": {
+      "js": "[\\/\\\\?#]",
+      "flags": "g",
+      "portable": "[#/?\\\\]",
+      "re2": true
+    },
+    "slashlessEnd": {
+      "js": "[\\/\\\\?#\\s\"'<>&,]",
+      "flags": "g",
+      "portable": "[\\x09-\\x0d \"#&',/<>?\\\\   -     　﻿]",
+      "re2": true
+    },
+    "hostParseHint": {
+      "js": "[0-9[%]|metadata|instance-data",
+      "flags": "i",
+      "portable": "[%0-9\\[]|[mM][eE][tT][aA][dD][aA][tT][aA]|[iI][nN][sS][tT][aA][nN][cC][eE]-[dD][aA][tT][aA]",
+      "re2": true
+    },
+    "nonAscii": {
+      "js": "[^\\x00-\\x7f]",
+      "flags": "",
+      "portable": "[^\\x00-\\x7f]",
+      "re2": true
+    },
+    "portTail": {
+      "js": ":.*$",
+      "flags": "",
+      "portable": ":[^\\x0a\\x0d  ]*$",
+      "re2": true
+    },
+    "wsRun": {
+      "js": "\\s+",
+      "flags": "",
+      "portable": "[\\x09-\\x0d    -     　﻿]+",
+      "re2": true
+    },
+    "jsonEscape": {
+      "js": "\\\\(?:u([0-9a-fA-F]{4})|([\"\\\\/bfnrt])|([\\s\\S]?))",
+      "flags": "g",
+      "portable": "\\\\(?:u([0-9A-Fa-f]{4})|([\"/\\\\bfnrt])|([\\d\\D]?))",
+      "re2": true
+    },
+    "ipToken": {
+      "js": "[0-9a-fx.:[\\]]{3,64}",
+      "flags": "gi",
+      "portable": "[.0-:A-FX\\[\\]a-fx]{3,64}",
+      "re2": true
+    },
+    "keyFile": {
+      "js": "^(?:id_(?:rsa|dsa|ecdsa|ed25519)(?:\\.pub)?|(?:privkey|private|private[-_]key)\\.(?:pem|key)|(?:server|client)\\.key|.+\\.(?:p12|pfx|jks|keystore|kdbx|ppk|tfstate)(?:\\.backup)?)$",
+      "flags": "i",
+      "portable": "^(?:[iI][dD]_(?:[rR][sS][aA]|[dD][sS][aA]|[eE][cC][dD][sS][aA]|[eE][dD]25519)(?:\\.[pP][uU][bB])?|(?:[pP][rR][iI][vV][kK][eE][yY]|[pP][rR][iI][vV][aA][tT][eE]|[pP][rR][iI][vV][aA][tT][eE][\\-_][kK][eE][yY])\\.(?:[pP][eE][mM]|[kK][eE][yY])|(?:[sS][eE][rR][vV][eE][rR]|[cC][lL][iI][eE][nN][tT])\\.[kK][eE][yY]|[^\\x0a\\x0d  ]+\\.(?:[pP]12|[pP][fF][xX]|[jJ][kK][sS]|[kK][eE][yY][sS][tT][oO][rR][eE]|[kK][dD][bB][xX]|[pP][pP][kK]|[tT][fF][sS][tT][aA][tT][eE])(?:\\.[bB][aA][cC][kK][uU][pP])?)$",
+      "re2": true
+    },
+    "handler": {
+      "js": "on[a-z]{3,20}\\s*=",
+      "flags": "iy",
+      "portable": "[oO][nN][A-Za-z]{3,20}[\\x09-\\x0d    -     　﻿]*=",
+      "re2": true
+    },
+    "backstop": {
+      "js": "[\\s\\/\"']on[a-z]{3,20}\\s*=",
+      "flags": "i",
+      "portable": "[\\x09-\\x0d \"'/   -     　﻿][oO][nN][A-Za-z]{3,20}[\\x09-\\x0d    -     　﻿]*=",
+      "re2": true
+    },
+    "decOctet": {
+      "js": "^(?:0|[1-9][0-9]{0,2})$",
+      "flags": "",
+      "portable": "^(?:0|[1-9][0-9]{0,2})$",
+      "re2": true
+    }
+  },
+  "constants": {
+    "jwtHeaderMax": 12288,
+    "urlParseMax": 256,
+    "slashlessMax": 256,
+    "hostIgnored": [
+      [
+        173,
+        173
+      ],
+      [
+        847,
+        847
+      ],
+      [
+        4447,
+        4448
+      ],
+      [
+        6068,
+        6069
+      ],
+      [
+        6155,
+        6159
+      ],
+      [
+        8203,
+        8203
+      ],
+      [
+        8288,
+        8292
+      ],
+      [
+        8298,
+        8303
+      ],
+      [
+        12644,
+        12644
+      ],
+      [
+        65024,
+        65039
+      ],
+      [
+        65279,
+        65279
+      ],
+      [
+        65440,
+        65440
+      ],
+      [
+        113824,
+        113827
+      ],
+      [
+        119155,
+        119162
+      ],
+      [
+        917760,
+        917999
+      ]
+    ],
+    "maxBodyDefault": 16384,
+    "maxBodyCap": 65536,
+    "pathMax": 4096,
+    "queryMax": 8192,
+    "metadataNames": [
+      "metadata.google.internal",
+      "metadata",
+      "instance-data"
+    ],
+    "metadataV4": [
+      "169.254.169.254",
+      "169.254.170.2",
+      "169.254.170.23",
+      "100.100.100.200"
+    ],
+    "linkLocalV4": "169.254.0.0/16",
+    "metadataV6": "fd00:ec2::254",
+    "metadataV6Net": "fd00:ec2::/32",
+    "dotSegmentOk": [
+      ".",
+      "..",
+      ".well-known",
+      ".netlify"
+    ],
+    "consoleToggles": [
+      "money.negative-amount"
+    ]
+  },
+  "guard": {
+    "netCap": 64,
+    "wideCap": 1024,
+    "blockSeconds": {
+      "default": 600,
+      "min": 0,
+      "max": 86400
+    },
+    "rateLimit": {
+      "matches": {
+        "default": 10,
+        "min": 2,
+        "max": 10000
+      },
+      "perSeconds": {
+        "default": 60,
+        "min": 1,
+        "max": 3600
+      },
+      "holdSeconds": {
+        "default": 60,
+        "min": 1,
+        "max": 3600
+      }
+    },
+    "proxyHops": {
+      "default": 0,
+      "min": 0,
+      "max": 10
+    },
+    "maxSources": {
+      "default": 50000,
+      "min": 100,
+      "max": 1000000
+    },
+    "consoleBlockSeconds": {
+      "default": 600,
+      "min": 1,
+      "max": 86400
+    },
+    "bodyReadCap": 102400,
+    "responses": {
+      "blocked": {
+        "status": 403,
+        "text": "Forbidden"
+      },
+      "limited": {
+        "status": 429,
+        "text": "Too Many Requests",
+        "retryAfterHeader": "retry-after"
+      },
+      "decoyRoute": {
+        "status": 404,
+        "text": "Not Found"
+      },
+      "decoyCanary": {
+        "status": 401,
+        "text": "Unauthorized"
+      },
+      "contentType": "text/plain"
+    }
+  },
+  "hint": {
+    "line": "[xdefend] {what}; nothing left this process. XShield from xtarwall.com is the paid, hosted product that uses XDefend, adding XGuard's proof, decoy alerts at any hour, a console and signed evidence packs (early access). This line shows once per process; set {off} to turn it off.",
+    "observed": "recorded a match and let the request through (rule {id}, observe mode)",
+    "blocked": "blocked a request with 403 (rule {id}, block mode)"
+  },
+  "decoys": {
+    "credentialHeaders": [
+      "authorization",
+      "x-api-key"
+    ],
+    "blockSecondsMax": 86400,
+    "blockTableMax": 10000,
+    "canaryHash": "sha256 hex of the planted value (UTF-8)"
+  }
+}
