@@ -88,6 +88,8 @@ jobs:
         working-directory: jvm
         run: |
           java -version
+          # Maven Central sometimes refuses a download for a moment: fetch the plugins first, with one retry
+          mvn -B -ntp -q dependency:go-offline || { sleep 15; mvn -B -ntp -q dependency:go-offline; }
           mvn -B -ntp verify
       - name: The JVM IDNA table is what scripts/gen-jvm-idna.py writes
         run: python3 scripts/gen-jvm-idna.py --check
