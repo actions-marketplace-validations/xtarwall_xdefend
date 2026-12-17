@@ -8,10 +8,17 @@ declare(strict_types=1);
 // holds the guard to that answer, and PhpParserTest proves each listed reading.
 require_once __DIR__ . '/Server.php';
 
-function http_router_port(string $mode): int
+// the capabilities this port's adapter advertises; a case requiring one it does not is skipped (see conformance/README.md)
+const HTTP_CASES_CAPS = ['strictUploads'];
+
+function http_router_port(string $mode, bool $strict = false): int
 {
     $dir = __DIR__ . '/http';
-    return Server::start('router-' . $mode, ['XDEFEND_TEST_MODE' => $mode], [[], [$dir . '/router.php']]);
+    $env = ['XDEFEND_TEST_MODE' => $mode];
+    if ($strict) {
+        $env['XDEFEND_TEST_STRICT'] = '1';
+    }
+    return Server::start('router-' . $mode . ($strict ? '-strict' : ''), $env, [[], [$dir . '/router.php']]);
 }
 
 T::test('http-cases: every case through php -S (block status, observe report)', static function (): void {
@@ -22,19 +29,23 @@ T::test('http-cases: every case through php -S (block status, observe report)', 
     }
     $block = http_router_port('block');
     $observe = http_router_port('observe');
+    // the strictUploads option is server-level under php -S (the SAPI consumes the body before any PHP runs), so the
+    // strict cases run against a guard built with strictUploads on; the control case (m-strict-off) uses the plain pair
+    $blockStrict = http_router_port('block', true);
+    $observeStrict = http_router_port('observe', true);
     $bad = [];
     $seen = [];
     foreach ($cases['cases'] as $c) {
-        // capability-gating (conformance/README.md): this port advertises no extra capability yet, so a case that
-        // requires one (e.g. strictUploads) is skipped. A follow-on wave adds strictUploads to the adapter.
-        if (!empty($c['requires'])) {
+        // capability-gating (conformance/README.md): a case requiring a capability this port does not advertise is skipped
+        if (array_diff($c['requires'] ?? [], HTTP_CASES_CAPS)) {
             continue;
         }
+        $strict = !empty(($c['options'] ?? [])['strictUploads']);
         $body = base64_decode($c['body64'] ?? '', true);
         $headers = $c['headers'];
         $raw = Server::raw($c['method'], $c['target'], $headers, (string) $body, !empty($c['chunked']))[0];
-        [$st] = Server::send($block, $raw);
-        [, $h] = Server::send($observe, $raw);
+        [$st] = Server::send($strict ? $blockStrict : $block, $raw);
+        [, $h] = Server::send($strict ? $observeStrict : $observe, $raw);
         $reported = ($h['x-xdefend-rule'] ?? '-') !== '-';
         $want = isset($dev[$c['id']]) ? ['block' => $dev[$c['id']]['php']['block'], 'observe' => $dev[$c['id']]['php']['observe']] : ['block' => $c['block'], 'observe' => $c['observe']];
         if (isset($dev[$c['id']])) {

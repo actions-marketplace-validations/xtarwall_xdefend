@@ -187,6 +187,7 @@ final class Globals
         $views = [];
         $bad = false;
         $tooLarge = false;
+        $unscanned = false; // a part the guard could not fully inspect (opaque binary): strict uploads turns it into body.unscanned
         $ct = $headers['content-type'] ?? '';
         $cl = Body::contentLength($headers['content-length'] ?? null);
         if ($unread === null) {
@@ -228,6 +229,7 @@ final class Globals
                                 $bad = $v === null;
                                 $views = $v ?? [];
                                 $unread = $u;
+                                $unscanned = $unscanned || $scan->unscanned();
                             }
                         }
                     }
@@ -256,12 +258,13 @@ final class Globals
             $tooLargePost = false;
             $postViews = Body::postViews($post);
         }
-        [$fileViews, $tl] = Body::fileViews($files, $g->maxRead);
+        [$fileViews, $tl, $fileUnscanned] = Body::fileViews($files, $g->maxRead);
         if ($fileViews === null) {
             $bad = true;
             $fileViews = [];
         }
         $tooLarge = $tl || $tooLargePost;
+        $unscanned = $unscanned || $fileUnscanned;
         $all = Body::merge($views, $postViews, $fileViews);
         if ($all) {
             $info['views'] = $all;
@@ -269,10 +272,13 @@ final class Globals
         if ($bad) {
             $info['uninspectable'] = true;
         }
+        // uninspectable wins over too-large wins over unscanned (an operator may turn off either of the last two)
         if ($unread !== null) {
             $info['unread'] = $unread;
         } elseif ($tooLarge) {
             $info['unread'] = 'too-large';
+        } elseif ($unscanned && !$bad && $g->strictUploads()) {
+            $info['unread'] = 'unscanned'; // strict uploads: a part the guard could not fully inspect (403 in block mode)
         }
         return $info;
     }
