@@ -1,5 +1,5 @@
 # Runs this repo's own XDefend check Action (`uses: ./`) against the fixtures in test/fixtures, asserting the exact
-# outputs and whether the job step passed or failed, runs `npm test` on Node 20, 22 and 24, and the Python and Go ports
+# outputs and whether the job step passed or failed, runs `npm test` on Node 20, 22 and 24, and the Python, Go and JVM ports
 # against the shared conformance suite. pull_request only,
 # never pull_request_target; the token is read-only and the action needs no token or secret at all.
 name: XDefend check self-test
@@ -67,6 +67,32 @@ jobs:
           go vet ./...
           go test -race -count=1 -v ./...
           test -z "$(gofmt -l .)" || { gofmt -d .; echo "::error::gofmt: run gofmt -w go/"; exit 1; }
+
+  jvm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ["17", "21"]
+    name: jvm (Java ${{ matrix.java }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+      - name: JVM port against the shared conformance suite
+        working-directory: jvm
+        run: |
+          java -version
+          # Maven Central sometimes refuses a download for a moment: fetch the plugins first, with one retry
+          mvn -B -ntp -q dependency:go-offline || { sleep 15; mvn -B -ntp -q dependency:go-offline; }
+          mvn -B -ntp verify
+      - name: The JVM IDNA table is what scripts/gen-jvm-idna.py writes
+        run: python3 scripts/gen-jvm-idna.py --check
 
   action:
     runs-on: ubuntu-latest

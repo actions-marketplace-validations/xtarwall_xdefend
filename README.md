@@ -442,7 +442,60 @@ off), `Now` (milliseconds) and `OnError`. Unset means the JavaScript default (`x
 optional ones). A guard is safe to share between goroutines. Tests: `go test ./...` in `go/` (the conformance suite,
 the middleware with `httptest`, and a check that the package holds no network code).
 
-Other languages: `rules/rules.json` holds the rules as data (patterns in a portable form Python and Go read the same
+## Java / Kotlin
+
+The same guard and the same answers for JVM servers, in `jvm/`: Java 17+, one small dependency (RE2/J, so every rule
+runs in linear time), no network code. It embeds `rules.json` and passes the whole shared conformance suite
+(`conformance/cases.json` and `conformance/http-cases.json`), so a request gets the same decision as in JavaScript,
+Python and Go. Local-only: no console reporter and no slam yet.
+
+Maven Central coordinates (coming: `com.xtarwall:xdefend`); until then build it from `jvm/` with `mvn install`.
+
+A Jakarta Servlet 6 `Filter` puts it in front of an app built on the Servlet API (tested through the Servlet API on
+Java 17 and 21). Register it first in the chain; in Spring Boot 3, for example (a sketch, not yet run in a Spring app):
+
+```java
+@Bean
+FilterRegistrationBean<XDefendFilter> xdefend() {
+    var f = new XDefendFilter(XDefend.create(new Options().mode(Mode.BLOCK)))
+        .defaultCharset("UTF-8")                                                   // as CharacterEncodingFilter sets it
+        .multipartConfig(new MultipartConfigElement("", 1L << 20, 10L << 20, 0)); // your spring.servlet.multipart limits
+    var r = new FilterRegistrationBean<>(f);
+    r.setOrder(Ordered.HIGHEST_PRECEDENCE);
+    return r;
+}
+```
+
+The filter reads the raw request target (and the path the container routes on: `;params` stripped, decoded, dot
+segments resolved), every header value, the peer address (or the `proxyHops`-th `X-Forwarded-For` entry from the right;
+or your own `ipOf`) and the body under the shared body policy (every view an app may read, each checked whole; 413 past
+`maxRead`, 415 for an encoding it cannot undo, strict multipart). Your app reads exactly what the guard inspected:
+`getInputStream` and `getReader` give the original bytes; the form parameters of a urlencoded POST are parsed from the
+bytes the guard read whole; the parts of a multipart body (and its fields as parameters) are the parts the guard's own
+scanner read, served from its spooled copy. A body it could not read whole and inspect gives the query parameters only,
+and `getParts` throws `IllegalStateException`, as a container does past its limits. The body charset is fixed when the
+request arrives (the Content-Type charset, else `defaultCharset`, else ISO-8859-1 as the Servlet spec says) and the guard
+reads the body in it too; `setCharacterEncoding` later accepts only that charset or UTF-8. A filter cannot read your
+servlet's multipart config, so pass the same limits to `multipartConfig` (`null` = none: `getParts` throws).
+
+Anything else (Ktor, Vert.x, Micronaut, a gateway) calls `decide` itself; a Ktor sketch (not yet tested in a Ktor app):
+
+```kotlin
+val guard = XDefend.create(Options().mode(Mode.BLOCK))
+intercept(ApplicationCallPipeline.Plugins) {
+    val r = call.request
+    val info = Info.of(r.httpMethod.value, r.uri).ip(r.origin.remoteAddress)
+    r.headers.forEach { name, values -> info.headerValues(name, values) }
+    guard.decide(info).respond()?.let { call.respondText(it.text(), status = HttpStatusCode.fromValue(it.status())); finish() }
+}
+```
+
+`decide` with no body checks the target and headers; pass `.jsonBody(text)` or `.body(text)` when you have the body.
+Options mirror the JavaScript ones (`mode`, `allowBlock`, `disable`, `decoys`, `blockSeconds`, `rateLimit`,
+`inspectBody`, `maxBody`, `maxRead`, `maxUpload`, `proxyHops`, `ipOf`, `maxSources`, `hints`, `now`, `onError`). A
+guard is safe to share between threads. Tests: `mvn verify` in `jvm/`.
+
+Other languages: `rules/rules.json` holds the rules as data (patterns in a portable form Python, Go and the JVM read the same
 way, constants, responses; see `rules/README.md`) and `conformance/cases.json` is the contract every port must pass.
 
 ## Protect any server (front-door mode)
