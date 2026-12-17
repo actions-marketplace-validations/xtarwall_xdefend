@@ -34,22 +34,22 @@ export const RULES = [
   {
     id: "sqli.tautology", family: "injection",
     title: "a quoted always-true comparison (' OR 1=1) in the URL",
-    test: (c) => /'\s*(?:or|and)\s+(['"]?)(\w{1,12})\1\s*=\s*(['"]?)\2(?!\w)/i.test(pq(c)),
+    test: (c) => P.sqliTautology.test(pq(c)),
   },
   {
     id: "sqli.union-select", family: "injection",
     title: "UNION SELECT followed by a column list in the URL",
-    test: (c) => /\bunion\s+(?:all\s+)?select\s+(?:null\b|\d+\s*(?:,|--|#|$)|@@|\*|[\w.]+\s*,)/i.test(pq(c)),
+    test: (c) => P.sqliUnionSelect.test(pq(c)),
   },
   {
     id: "sqli.stacked-query", family: "injection",
     title: "a stacked statement that drops or alters a table in the URL",
-    test: (c) => /;\s*(?:drop|truncate|alter)\s+table\b/i.test(pq(c)),
+    test: (c) => P.sqliStackedQuery.test(pq(c)),
   },
   {
     id: "sqli.time-delay", family: "injection",
     title: "a database delay function in the URL (sleep, pg_sleep, waitfor delay)",
-    test: (c) => /\b(?:pg_)?sleep\s*\(\s*\d+(?:\.\d+)?\s*\)|\bwaitfor\s+delay\s+'/i.test(pq(c)),
+    test: (c) => P.sqliTimeDelay.test(pq(c)),
   },
   {
     id: "traversal.parent-dir", family: "injection",
@@ -81,7 +81,7 @@ export const RULES = [
     // a quote-agnostic backstop is OR-ed in, and both read each decoded query key and value on its own.
     // and each raw '&' part decoded whole (k=v together), so a payload split at its first '=' is seen; a part
     // never runs into the next one, so a '<' in one parameter never pairs with a handler in another
-    test: (c) => /<\s*script\b|(?:^|[=&])\s*javascript:/i.test(c.query) || (c.parts ?? []).some(xssUnit) || c.params.some(([k, v]) => xssUnit(k) || (v !== null && xssUnit(v))),
+    test: (c) => P.xssScriptOrJsUrl.test(c.query) || (c.parts ?? []).some(xssUnit) || c.params.some(([k, v]) => xssUnit(k) || (v !== null && xssUnit(v))),
   },
   // ---- authz (money and data)
   {
@@ -93,7 +93,7 @@ export const RULES = [
       // the header is never cut before it is read: the length is measured right after "bearer", before any
       // '.' is looked for, and base64 padding or the standard alphabet (which JWT libraries decode too) is read as well
       const a = c.header("authorization");
-      const p = /^bearer\s+/i.exec(a);
+      const p = P.bearerPrefix.exec(a);
       if (!p) return false;
       JWT_SEGMENT.lastIndex = p[0].length;
       const seg = JWT_SEGMENT.exec(a)?.[0] ?? "";
@@ -103,7 +103,7 @@ export const RULES = [
       if (m[1].length < 2 || a.charCodeAt(p[0].length + seg.length) !== 46 /* . */) return false;
       let text;
       try { text = atob(m[1].replace(/-/g, "+").replace(/_/g, "/") + "===".slice((m[1].length + 3) % 4)); } catch { return false; }
-      if (/"alg"\s*:\s*"none"/i.test(text)) return true;
+      if (P.jwtAlgNone.test(text)) return true;
       try { const h = JSON.parse(text); return !!h && typeof h.alg === "string" && h.alg.toLowerCase() === "none"; } catch { return false; }
     },
   },
@@ -118,14 +118,14 @@ export const RULES = [
   {
     id: "money.negative-amount", family: "business-logic",
     title: "a negative amount, price, quantity or total (disable it if your API takes signed adjustments)",
-    test: (c) => /"(?:amount|price|unit_?price|unitPrice|quantity|qty|total|subtotal)"\s*:\s*"?-\s*\d/i.test(c.body)
-      || /(?:^|&)(?:amount|price|quantity|qty|total)=-\s*\d/i.test(c.query),
+    test: (c) => P.moneyNegativeBody.test(c.body)
+      || P.moneyNegativeQuery.test(c.query),
   },
   // ---- common probes
   {
     id: "probe.scanner-ua", family: "data-exposure",
     title: "the user agent of a well-known automated vulnerability scanner",
-    test: (c) => /\b(?:sqlmap|nikto|nuclei|masscan|zgrab|wpscan|gobuster|dirbuster|ffuf)\b|nmap scripting engine/i.test(c.header("user-agent")),
+    test: (c) => P.scannerUa.test(c.header("user-agent")),
   },
 ];
 const pq = (c) => `${c.path} ${c.query}`;
@@ -142,6 +142,9 @@ const OVERLONG = /%c[01]%[89ab][0-9a-f]|%e0%[89][0-9a-f]%[89ab][0-9a-f]|%f0%8[0-
 /** cloud metadata host names a URL can carry (a name, so IP parsing cannot see it): Google Cloud's, its short form,
  *  and the name AWS resolves to its instance metadata service. */
 const METADATA_NAMES = new Set(["metadata.google.internal", "metadata", "instance-data"]);
+const METADATA_V4_ADDRS = Object.freeze(["169.254.169.254", "169.254.170.2", "169.254.170.23", "100.100.100.200"]);
+const LINK_LOCAL_V4_NET = "169.254.0.0/16";
+const METADATA_V6_ADDR = "fd00:ec2::254";
 const METADATA_NAME_TEXT = /\bmetadata\.google\.internal\b/i;
 /** the exact metadata addresses as plain substrings (restored from the pre-parser rule): a host that EMBEDS one inside a
  *  DNS name (169.254.169.254.nip.io, x.169.254.169.254.sslip.io) is not an IP-shaped token or a parseable address, so
@@ -151,11 +154,11 @@ const METADATA_NAME_TEXT = /\bmetadata\.google\.internal\b/i;
 const METADATA_LITERAL = /169\.254\.169\.254|(?<![0-9])(?:169\.254\.170\.23?|100\.100\.100\.200)(?![0-9])|\[?fd00:ec2::254\]?|\b0x(?:a9fea9fe|a9feaa02|a9feaa17|646464c8)\b|\b0251\.0376\.0251\.0376\b/i;
 /** exact metadata and credential endpoints: AWS / Google Cloud / Azure / Oracle and others' instance metadata, the
  *  AWS ECS task credentials endpoint, the AWS EKS Pod Identity agent, Alibaba Cloud's metadata service. */
-const METADATA_V4 = new Set(["169.254.169.254", "169.254.170.2", "169.254.170.23", "100.100.100.200"].map((a) => parseV4(a)));
+const METADATA_V4 = new Set(METADATA_V4_ADDRS.map((a) => parseV4(a)));
 /** in a URL's host the whole link-local range counts (every address in it is the local machine's own link). */
-const LINK_LOCAL_V4 = cidrV4("169.254.0.0/16");
+const LINK_LOCAL_V4 = cidrV4(LINK_LOCAL_V4_NET);
 /** AWS's IPv6 instance metadata service address, and the range AWS reserves around it (in a URL's host). */
-const METADATA_V6 = parseV6("fd00:ec2::254");
+const METADATA_V6 = parseV6(METADATA_V6_ADDR);
 const METADATA_V6_NET = "fd00:ec2::/32";
 const V6_NET = parseV6(METADATA_V6_NET.split("/")[0]), V6_NET_BITS = Number(METADATA_V6_NET.split("/")[1]);
 const JWT_SEGMENT = new RegExp(`[A-Za-z0-9_\\-+/=]{0,${JWT_HEADER_MAX + 1}}`, "y");
@@ -165,6 +168,11 @@ const URL_START = /[a-z][a-z0-9+.-]{0,15}:[\/\\]{2}|(?:^|[\s=&"'(,])[\/\\]{2}|\b
 const AUTHORITY_END = /[\/\\?#]/g;
 const SLASHLESS_MAX = 256;
 const SLASHLESS_END = /[\/\\?#\s"'<>&,]/g;
+/** a host worth parsing (see ssrfHit), any non-ASCII character, a port and what follows it (the parse-failure fallback) */
+const HOST_PARSE_HINT = /[0-9[%]|metadata|instance-data/i;
+const NON_ASCII = /[^\x00-\x7f]/;
+const PORT_TAIL = /:.*$/;
+const WS_RUN = /\s+/;
 
 /** the units the SSRF rule reads, each on its own (a URL never runs from one parameter into the next): the
  *  path, each decoded query key and value, and every string (keys too) of the body.
@@ -217,7 +225,7 @@ function ssrfUnits(c) {
 /** fail closed: an escape that could not be undone (MARK) after a URL start in the same space-free run. */
 const URL_LIKE = new RegExp(URL_START.source, "i");
 function markInUrl(u) {
-  for (const run of u.split(/\s+/)) { const m = run.lastIndexOf(MARK); if (m > 0 && URL_LIKE.test(run.slice(0, m))) return true; }
+  for (const run of u.split(WS_RUN)) { const m = run.lastIndexOf(MARK); if (m > 0 && URL_LIKE.test(run.slice(0, m))) return true; }
   return false;
 }
 /** true when any URL in any unit has a metadata host as the WHATWG URL parser normalizes it. Every URL start is
@@ -249,12 +257,12 @@ function ssrfHit(c) {
       }
       const authority = u.slice(from, to);
       const host = authority.slice(authority.lastIndexOf("@") + 1);
-      if (!/[0-9[%]|metadata|instance-data/i.test(host) && !/[^\x00-\x7f]/.test(host)) continue;
+      if (!HOST_PARSE_HINT.test(host) && !NON_ASCII.test(host)) continue;
       if (++parses > URL_PARSE_MAX) return true;
       let h;
       try { h = new URL("http://" + authority + "/").hostname.toLowerCase(); } catch {
         // a host the parser refuses (a.169.254.1.2: ends in a number but is no IPv4) may still resolve elsewhere
-        if (!host.startsWith("[") && embeddedHit(host.replace(/:.*$/, "").toLowerCase())) return true;
+        if (!host.startsWith("[") && embeddedHit(host.replace(PORT_TAIL, "").toLowerCase())) return true;
         continue;
       }
       if (h.endsWith(".")) h = h.slice(0, -1);
@@ -477,6 +485,35 @@ function travelView(v) {
   return segs.filter((x, i) => (x !== "" && x !== ".") || i === 0).join("/");
 }
 
+// ---- the data every port shares (scripts/export-rules.mjs writes it to rules/rules.json; rules/README.md documents it).
+// The patterns above, by name, and the numbers and sets the rule procedures use. Behaviour lives in the code above;
+// these objects only name what it already uses, so the JSON can never say something the JS does not do.
+const P = {
+  sqliTautology: /'\s*(?:or|and)\s+(['"]?)(\w{1,12})\1\s*=\s*(['"]?)\2(?!\w)/i,
+  sqliUnionSelect: /\bunion\s+(?:all\s+)?select\s+(?:null\b|\d+\s*(?:,|--|#|$)|@@|\*|[\w.]+\s*,)/i,
+  sqliStackedQuery: /;\s*(?:drop|truncate|alter)\s+table\b/i,
+  sqliTimeDelay: /\b(?:pg_)?sleep\s*\(\s*\d+(?:\.\d+)?\s*\)|\bwaitfor\s+delay\s+'/i,
+  xssScriptOrJsUrl: /<\s*script\b|(?:^|[=&])\s*javascript:/i,
+  bearerPrefix: /^bearer\s+/i,
+  jwtAlgNone: /"alg"\s*:\s*"none"/i,
+  moneyNegativeBody: /"(?:amount|price|unit_?price|unitPrice|quantity|qty|total|subtotal)"\s*:\s*"?-\s*\d/i,
+  moneyNegativeQuery: /(?:^|&)(?:amount|price|quantity|qty|total)=-\s*\d/i,
+  scannerUa: /\b(?:sqlmap|nikto|nuclei|masscan|zgrab|wpscan|gobuster|dirbuster|ffuf)\b|nmap scripting engine/i,
+};
+export const PATTERNS = Object.freeze({
+  ...P, traversal: TRAVERSAL, overlong: OVERLONG, metadataNameText: METADATA_NAME_TEXT, metadataLiteral: METADATA_LITERAL,
+  jwtSegment: JWT_SEGMENT, urlStart: URL_START, authorityEnd: AUTHORITY_END, slashlessEnd: SLASHLESS_END,
+  hostParseHint: HOST_PARSE_HINT, nonAscii: NON_ASCII, portTail: PORT_TAIL, wsRun: WS_RUN, jsonEscape: JSON_ESC,
+  ipToken: IP_TOKEN, keyFile: KEY_FILE, handler: HANDLER, backstop: BACKSTOP, decOctet: DEC_OCTET,
+});
+export const CONSTANTS = Object.freeze({
+  jwtHeaderMax: JWT_HEADER_MAX, urlParseMax: URL_PARSE_MAX, slashlessMax: SLASHLESS_MAX,
+  maxBodyDefault: 16_384, maxBodyCap: 65_536, pathMax: 4096, queryMax: 8192,
+  metadataNames: Object.freeze([...METADATA_NAMES]), metadataV4: METADATA_V4_ADDRS, linkLocalV4: LINK_LOCAL_V4_NET,
+  metadataV6: METADATA_V6_ADDR, metadataV6Net: METADATA_V6_NET, dotSegmentOk: Object.freeze([...DOT_SEGMENT_OK]),
+  consoleToggles: CONSOLE_TOGGLES,
+});
+
 const UTF8 = new TextDecoder("utf-8");
 /** lenient percent-decoding: every run of valid %XX is decoded (invalid UTF-8 becomes U+FFFD), anything else stays
  *  literal. Never throws, so one malformed sequence never leaves the rest of the text undecoded. */
@@ -497,14 +534,14 @@ function headerOf(headers, name) {
 
 /** Build the context the rules read. `info` = { method, url, headers, body? }. Never throws on odd input. */
 export function requestContext(info, opts = {}) {
-  const maxBody = Math.max(0, Math.min(Number(opts.maxBody) || 16_384, 65_536));
+  const maxBody = Math.max(0, Math.min(Number(opts.maxBody) || CONSTANTS.maxBodyDefault, CONSTANTS.maxBodyCap));
   let raw = String(info.url || "/");
   if (raw.startsWith("http://") || raw.startsWith("https://")) { try { const u = new URL(raw); raw = u.pathname + u.search; } catch { raw = "/"; } }
   const hashAt = raw.indexOf("#");
   if (hashAt >= 0) raw = raw.slice(0, hashAt);
   const q = raw.indexOf("?");
-  const rawPath = (q >= 0 ? raw.slice(0, q) : raw).slice(0, 4096);
-  const rawQuery = (q >= 0 ? raw.slice(q + 1) : "").slice(0, 8192);
+  const rawPath = (q >= 0 ? raw.slice(0, q) : raw).slice(0, CONSTANTS.pathMax);
+  const rawQuery = (q >= 0 ? raw.slice(q + 1) : "").slice(0, CONSTANTS.queryMax);
   let body = "", bodyObj;
   if (opts.inspectBody && info.body !== undefined && info.body !== null) {
     if (typeof info.body === "string") body = info.body.slice(0, maxBody);

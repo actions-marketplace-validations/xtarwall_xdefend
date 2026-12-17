@@ -114,19 +114,41 @@ class MinHeap {
 }
 const NET_CAP = 64;       // at most this many COUNTING entries per /24 (IPv6: /64s per /48) ...
 const WIDE_CAP = 1024;    // ... and per /16 (IPv6 /32); past it, the network's own least-recently-used entry makes room
+/** the numbers and answers a port of this guard must reproduce (scripts/export-rules.mjs writes them to rules/rules.json):
+ *  option defaults and clamp bounds { default, min, max }, the network caps, and the exact responses. */
+export const GUARD = Object.freeze({
+  netCap: NET_CAP, wideCap: WIDE_CAP,
+  blockSeconds: Object.freeze({ default: 600, min: 0, max: 86_400 }),
+  rateLimit: Object.freeze({ matches: Object.freeze({ default: 10, min: 2, max: 10_000 }), perSeconds: Object.freeze({ default: 60, min: 1, max: 3600 }), holdSeconds: Object.freeze({ default: 60, min: 1, max: 3600 }) }),
+  proxyHops: Object.freeze({ default: 0, min: 0, max: 10 }),
+  maxSources: Object.freeze({ default: 50_000, min: 100, max: 1_000_000 }),
+  responses: Object.freeze({
+    blocked: Object.freeze({ status: 403, text: "Forbidden" }),
+    limited: Object.freeze({ status: 429, text: "Too Many Requests", retryAfterHeader: "retry-after" }),
+    decoyRoute: Object.freeze({ status: 404, text: "Not Found" }),
+    decoyCanary: Object.freeze({ status: 401, text: "Unauthorized" }),
+    contentType: "text/plain",
+  }),
+});
 const clamp = (v, d, lo, hi) => { const n = Number(v); return Number.isFinite(n) ? Math.max(lo, Math.min(n, hi)) : d; };
 
 // ---- HINT: one console.info line per process, local-only mode, never request data ----------------------------------
 let hinted = false;
 const XSHIELD_LINE = "XShield from xtarwall.com is the paid, hosted product that uses XDefend, adding XGuard's proof, decoy alerts at any hour, a console and signed evidence packs (early access).";
+/** the hint's words ({what}: one of the two `what` texts with {id} filled; {off}: how this language turns hints off). */
+export const HINT = Object.freeze({
+  line: `[xdefend] {what}; nothing left this process. ${XSHIELD_LINE} This line shows once per process; set {off} to turn it off.`,
+  observed: "recorded a match and let the request through (rule {id}, observe mode)",
+  blocked: "blocked a request with 403 (rule {id}, block mode)",
+});
 /** the one hint of this process: the rule id (sanitised) and the mode, then what XShield adds. Never throws. */
 function hintOnce(ruleId, action) {
   if (hinted) return;
   hinted = true;
   try {
     const id = String(ruleId).replace(/[^\w.:-]/g, "").slice(0, 64);
-    const what = action === "blocked" ? `blocked a request with 403 (rule ${id}, block mode)` : `recorded a match and let the request through (rule ${id}, observe mode)`;
-    console.info(`[xdefend] ${what}; nothing left this process. ${XSHIELD_LINE} This line shows once per process; set hints: false to turn it off.`);
+    const what = (action === "blocked" ? HINT.blocked : HINT.observed).replace("{id}", id);
+    console.info(HINT.line.replace("{what}", what).replace("{off}", "hints: false"));
   } catch { /* fail open: a broken console never touches the request */ }
 }
 
@@ -213,8 +235,9 @@ export function createLiveGuard(opts = {}) {
   const off = new Set(o.disable || []);
   const rules = (o.rules || RULES).filter((r) => !off.has(r.id));
   const decoys = o.decoys || null;
-  const blockMs = clamp(o.blockSeconds, 600, 0, 86_400) * 1000;
-  const rl = o.rateLimit === false ? null : { matches: clamp(o.rateLimit?.matches, 10, 2, 10_000), perMs: clamp(o.rateLimit?.perSeconds, 60, 1, 3600) * 1000, holdMs: clamp(o.rateLimit?.holdSeconds, 60, 1, 3600) * 1000 };
+  const B = GUARD.blockSeconds, RL = GUARD.rateLimit;
+  const blockMs = clamp(o.blockSeconds, B.default, B.min, B.max) * 1000;
+  const rl = o.rateLimit === false ? null : { matches: clamp(o.rateLimit?.matches, RL.matches.default, RL.matches.min, RL.matches.max), perMs: clamp(o.rateLimit?.perSeconds, RL.perSeconds.default, RL.perSeconds.min, RL.perSeconds.max) * 1000, holdMs: clamp(o.rateLimit?.holdSeconds, RL.holdSeconds.default, RL.holdSeconds.min, RL.holdSeconds.max) * 1000 };
   const bodyOpts = { inspectBody: o.inspectBody !== false, maxBody: o.maxBody };
   const workerBodyOpts = { inspectBody: o.workerInspectBody === true, maxBody: o.maxBody };
   // a non-finite clock reading counts as the last finite one, so NaN can never end a hold
@@ -232,8 +255,8 @@ export function createLiveGuard(opts = {}) {
   // a proxy without "trust proxy", both are the proxy's address: pass ipOf(req) so a block never hits every user.
   // proxyHops = how many proxies YOU run in front of the app: X-Forwarded-For is then read from the right (the entry
   // your outermost proxy appended), never from the left, which any client can write. 0 (default) never reads it.
-  const proxyHops = clamp(o.proxyHops, 0, 0, 10);
-  const maxSources = clamp(o.maxSources, 50_000, 100, 1_000_000);
+  const proxyHops = clamp(o.proxyHops, GUARD.proxyHops.default, GUARD.proxyHops.min, GUARD.proxyHops.max);
+  const maxSources = clamp(o.maxSources, GUARD.maxSources.default, GUARD.maxSources.min, GUARD.maxSources.max);
   const fromXff = (req) => {
     const h = req.headers?.["x-forwarded-for"];
     const parts = (Array.isArray(h) ? h.join(",") : String(h ?? "")).split(",").map((x) => x.trim()).filter(Boolean);

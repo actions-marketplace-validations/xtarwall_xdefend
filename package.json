@@ -54,7 +54,9 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test test/defend-core.test.js test/defend-rules.test.js test/defend-slam.test.js test/defend-hints.test.js test/exports.test.js test/action-check.test.js"
+    "test": "node --test test/defend-core.test.js test/defend-rules.test.js test/defend-slam.test.js test/defend-hints.test.js test/exports.test.js test/action-check.test.js test/rules-json.test.js test/conformance.test.js",
+    "rules:export": "node scripts/export-rules.mjs",
+    "conformance:gen": "node scripts/gen-conformance.mjs"
   },
   "publishConfig": {
     "access": "public"
