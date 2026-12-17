@@ -5,7 +5,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -384,15 +383,15 @@ class ReplayTest {
     @Test
     void everyFieldTheAppSeesIsAFieldTheGuardInspected() throws Exception {
         // a field the guard inspects is blocked; the same bytes as a binary file part are a file the app sees as one
-        byte[] field = latin1(mp("Content-Disposition: form-data; name=\"q\"\r\n\r\n" + SQLI));
+        String ssrf = "http://169.254.169.254/latest/meta-data/"; // a rule the guard applies to body fields
+        byte[] field = latin1(mp("Content-Disposition: form-data; name=\"q\"\r\n\r\n" + ssrf));
         assertNotEquals(200, run(block(), post("multipart/form-data; boundary=XyZ", field, "UTF-8"), r -> {}));
-        byte[] file = latin1(mp("Content-Disposition: form-data; name=\"q\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n" + SQLI + "\u0001"));
+        byte[] file = latin1(mp("Content-Disposition: form-data; name=\"q\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n" + ssrf + "\u0001"));
         List<Object> seen = new ArrayList<>();
         assertEquals(200, run(block(), post("multipart/form-data; boundary=XyZ", file, "UTF-8"), r -> {
             seen.add(r.getParameter("q"));
             seen.add(r.getPart("q").getSubmittedFileName());
         }));
         assertEquals(Arrays.asList(null, "a.bin"), seen);
-        assertNull(null);
     }
 }
