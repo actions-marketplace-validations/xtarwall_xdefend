@@ -90,9 +90,10 @@ public sealed class Options
     public Options MaxSources(int n) { maxSources = n; return this; }
 
     /// <summary>
-    /// Block mode, ASP.NET middleware: the most time the guard waits for the body it inspects (default 300 seconds; 0 =
-    /// no limit beyond Kestrel's own minimum data rate). Past it the request is answered 408. The read is asynchronous,
-    /// so a slow client never holds a thread either way.
+    /// Block mode, ASP.NET middleware: the longest the guard waits for the next bytes of the body it inspects (default
+    /// 300 seconds; 0 = no limit beyond Kestrel's own minimum data rate). Every chunk restarts it, so a slow but steady
+    /// upload is never cut; a body that stalls is answered 408. The read is asynchronous, so a waiting client holds no
+    /// thread either way.
     /// </summary>
     public Options BodyReadSeconds(double seconds) { bodyReadSeconds = seconds; return this; }
 

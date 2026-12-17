@@ -929,7 +929,7 @@ public sealed class XDefend
             limit = CancellationTokenSource.CreateLinkedTokenSource(aborted);
             limit.CancelAfter(TimeSpan.FromMilliseconds(Math.Min(bodyReadMs, int.MaxValue)));
         }
-        Reader rd = new Reader(r.body, sync, limit == null ? aborted : limit.Token, aborted);
+        Reader rd = new Reader(r.body, sync, limit == null ? aborted : limit.Token, aborted, limit, bodyReadMs);
         try
         {
             if (unread.Length != 0)
@@ -1015,14 +1015,18 @@ public sealed class XDefend
         internal readonly Stream s;
         internal readonly bool sync;
         internal readonly CancellationToken token, aborted;
+        internal readonly CancellationTokenSource idle;
+        internal readonly double idleMs;
         internal bool timedOut;
 
-        internal Reader(Stream s, bool sync, CancellationToken token, CancellationToken aborted)
+        internal Reader(Stream s, bool sync, CancellationToken token, CancellationToken aborted, CancellationTokenSource idle, double idleMs)
         {
             this.s = s;
             this.sync = sync;
             this.token = token;
             this.aborted = aborted;
+            this.idle = idle;
+            this.idleMs = idleMs;
         }
 
         internal async ValueTask<int> read(byte[] b, int off, int len)
@@ -1030,7 +1034,10 @@ public sealed class XDefend
             if (sync) return s.Read(b, off, len);
             try
             {
-                return await s.ReadAsync(new Memory<byte>(b, off, len), token).ConfigureAwait(false);
+                int n = await s.ReadAsync(new Memory<byte>(b, off, len), token).ConfigureAwait(false);
+                // an idle limit, not a deadline: every chunk that arrives restarts it (a slow but steady upload is fine)
+                if (n > 0 && idle != null) idle.CancelAfter(TimeSpan.FromMilliseconds(Math.Min(idleMs, int.MaxValue)));
+                return n;
             }
             catch (OperationCanceledException) when (!aborted.IsCancellationRequested && token.IsCancellationRequested)
             {

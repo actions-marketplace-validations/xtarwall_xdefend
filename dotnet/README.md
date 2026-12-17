@@ -47,8 +47,8 @@ adds the guard where it is called: call it before `UseRouting` and `UseAuthentic
   only tighten: the guard never reads past `MaxRead` (102,400 bytes) or `MaxUpload` (25 MiB), whatever an endpoint allows.
   A form read before routing (by middleware placed ahead of `UseRouting`) gets the global `FormOptions` only.
 - The body is read asynchronously: a slow client holds no thread, and synchronous I/O stays as the app configured it.
-  In block mode the read is bounded by `BodyReadSeconds` (default 300; 0 = only Kestrel's minimum data rate) and
-  answered 408 past it.
+  In block mode `BodyReadSeconds` (default 300; 0 = only Kestrel's minimum data rate) is the longest the guard waits
+  for the next bytes: a body that stalls that long is answered 408, a slow but steady upload is never cut.
 - A body with `Content-Encoding: gzip` or `deflate` is inspected twice: the inflated text and the raw bytes as they
   arrive (ASP.NET never inflates a request body by itself, so `Request.Body` is the encoded bytes unless you add
   `UseRequestDecompression`). Its form is refused. Other encodings are 415 in block mode.

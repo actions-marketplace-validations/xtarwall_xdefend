@@ -73,6 +73,34 @@ public class FixRoundTests
         }
     }
 
+    [Fact]
+    public async Task SteadySlowBodyIsNeverCut()
+    {
+        await using var k = await Kestrel.Start(o => o.Mode(Mode.Block).BodyReadSeconds(1));
+        using var c = new TcpClient();
+        await c.ConnectAsync(IPAddress.Loopback, k.Port);
+        var s = c.GetStream();
+        await s.WriteAsync(Kestrel.Raw("POST", "/body", new List<string[]> { new[] { "Content-Type", "text/plain" }, new[] { "Content-Length", "50" } }, null, false));
+        var body = new byte[50];
+        Array.Fill(body, (byte)'x');
+        for (int i = 0; i < 5; i++) // 2 s in all, 10 bytes every 400 ms: past a 1 s deadline, never idle for 1 s
+        {
+            await s.WriteAsync(body.AsMemory(i * 10, 10));
+            await Task.Delay(400);
+        }
+        var answer = new byte[1024];
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        int n = await s.ReadAsync(answer, cts.Token);
+        string text = Encoding.ASCII.GetString(answer, 0, n);
+        Assert.StartsWith("HTTP/1.1 200", text, StringComparison.Ordinal);
+        if (!text.Contains("len=50;", StringComparison.Ordinal))
+        {
+            int m = await s.ReadAsync(answer, cts.Token);
+            text += Encoding.ASCII.GetString(answer, 0, m);
+        }
+        Assert.Contains("len=50;", text, StringComparison.Ordinal);
+    }
+
     // ---- #3: one decision per request -----------------------------------------------------------------------------------
 
     [Fact]
