@@ -1,4 +1,4 @@
-<h1 align="center">XDefend: open-source request guard for JavaScript servers that runs inside your app and has no network code</h1>
+<h1 align="center">XDefend: open-source guard that catches attacks inside your own app, with no network code</h1>
 
 <p align="center">
   Observe by default, block when you choose. No dependencies, and on its own nothing leaves your process.
@@ -19,7 +19,7 @@
   <a href="https://xtarwall.com/">xtarwall.com</a>
 </p>
 
-**XDefend (`@xtarwall/xdefend`) is a free, open-source guard that checks every request inside your own JavaScript server, with no network code and no dependencies.**
+**XDefend (`@xtarwall/xdefend`) is a free, open-source guard that checks every request inside your own app, with no network code and no dependencies.**
 It matches each request against a short list of known attack signatures **inside that same request**. In observe mode,
 the default, a match is only recorded and the request goes through untouched; in block mode the match is answered `403`
 before your handler runs. It also carries the client side of decoys: decoy routes, canary keys and honey records. On
@@ -36,7 +36,7 @@ read it before you install it.
 | At a glance | |
 |---|---|
 | **What it is** | An in-app request guard. Each request is checked against a short list of known attack signatures inside that same request: observe mode (the default) records a match, block mode answers it `403` before your handler runs. Decoy routes, canary keys and honey records come with it. |
-| **Where it runs** | Inside your own JavaScript server. Ready-made for Express-style middleware (Express, Connect, plain `node:http`) and for Cloudflare Workers; any other framework calls `decide()`. Tested on Node 20+ and Cloudflare Workers. |
+| **Where it runs** | Inside your own server, on any framework and any host. Available today for JavaScript and TypeScript servers (tested on Node 20+ and Cloudflare Workers; ready-made examples for Express-style middleware and Workers, `decide()` for everything else). Versions for more languages, and a mode that sits in front of any server, are being built. |
 | **What leaves your app** | Nothing: this package has no network code. Reporting to a console is a separate, optional plug-in you pass in. Details: [What leaves your app](#what-leaves-your-app). |
 | **Licence** | Apache-2.0 |
 | **Cost** | Free |
