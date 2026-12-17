@@ -38,6 +38,7 @@ MAX_PARTS = 1000  # Django's DATA_UPLOAD_MAX_NUMBER_FIELDS and Starlette's max_f
 _CHARSET = re.compile(r';\s*charset\s*=\s*"?([^";\s]*)', re.I | re.A)
 _BOUNDARY = re.compile(r';\s*boundary\s*=\s*(?:"([^"]{1,200})"|([^";\s]{1,200}))', re.I | re.A)
 _PART_NAME = re.compile(r'(?:^|;)\s*name\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;\s]*))', re.I | re.A)
+_QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"')
 _PART_FILENAME = re.compile(r"(?:^|;)\s*filename\*?\s*=", re.I | re.A)
 _UTF8_FAMILY = frozenset(["utf-8", "utf-8-sig", "ascii"])  # read as utf8_text (ASCII is a subset; a BOM is dropped)
 _HIGH_ESCAPE = re.compile(r"%[89a-fA-F][0-9a-fA-F]")
@@ -227,7 +228,17 @@ def parse_multipart(data, content_type, complete):
     m = _BOUNDARY.search(content_type or "")
     if not m:
         return None
-    pieces = data.split(b"--" + (m.group(1) or m.group(2)).encode("latin-1", "replace"))
+    delim = b"--" + (m.group(1) or m.group(2)).encode("latin-1", "replace")
+    # a delimiter must sit on its own line (python-multipart and Werkzeug split only there, Django anywhere): one in
+    # the middle of a line would hide a part from the guard or from the app, so that body is uninspectable
+    at = data.find(delim, 1)
+    while at > 0:
+        after = data[at + len(delim):at + len(delim) + 2]
+        if data[at - 1:at] != b"\n" or (after not in (b"\r\n", b"--") and not after.startswith(b"\n")
+                                         and at + len(delim) + len(after) < len(data)):
+            return UNINSPECTABLE
+        at = data.find(delim, at + 1)
+    pieces = data.split(delim)
     if len(pieces) < 2:
         return None
     declared = _declared_charsets(content_type)
@@ -251,10 +262,13 @@ def parse_multipart(data, content_type, complete):
         if not cut:
             value = value[:-2] if value.endswith(b"\r\n") else value[:-1] if value.endswith(b"\n") else value
         cd = headers.get("content-disposition", "")
-        if _PART_FILENAME.search(cd):
+        bare = _QUOTED.sub('""', cd)  # parameters are found outside quoted values only (name="x;filename=y" is a field)
+        if '"' in bare.replace('""', ""):
+            return UNINSPECTABLE
+        if _PART_FILENAME.search(bare):
             continue
         nm = _PART_NAME.search(cd)
-        name = (nm.group(1) or nm.group(2) or "") if nm else ""
+        name = (nm.group(1) or nm.group(2) or "") if nm and _PART_NAME.search(bare) else ""
         cte = headers.get("content-transfer-encoding", "").lower()
         if cte == "base64":
             v = re.sub(rb"\s+", b"", value)

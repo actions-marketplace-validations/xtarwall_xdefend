@@ -140,3 +140,19 @@ def test_max_read_option():
     assert create_guard(max_read="x")._max_read == 102400
     assert create_guard(max_read=10 ** 12)._max_read == 64 * 1024 * 1024
     assert create_guard(maxRead=5)._max_read == 5
+
+
+def test_multipart_parser_tricks_are_not_skipped():
+    g = create_guard(**BLK)
+    # a quoted name holding ";filename=" is a text field for Django, Starlette and Werkzeug
+    body, ct = _multipart([('Content-Disposition: form-data; name="x;filename=y"', SSRF["u"].encode())])
+    assert body_for_guard("multipart", body, True, ct) == {"x;filename=y": SSRF["u"]}
+    assert post(g, body, [("content-type", ct)])[0] == 403
+    # a delimiter in the middle of a line: Starlette reads one text field, Django two parts
+    hidden = b"abc--XyZ\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\"\r\n\r\n" + SSRF["u"].encode()
+    body, ct = _multipart([('Content-Disposition: form-data; name="note"', hidden)])
+    assert body_for_guard("multipart", body, True, ct) is UNINSPECTABLE
+    assert post(g, body, [("content-type", ct)])[0] == 403
+    # an unbalanced quote
+    body, ct = _multipart([('Content-Disposition: form-data; name="x', b"1")])
+    assert body_for_guard("multipart", body, True, ct) is UNINSPECTABLE
