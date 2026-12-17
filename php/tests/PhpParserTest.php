@@ -113,19 +113,22 @@ T::test('php parser: a %A0 in a form value (not UTF-8) is also read as Latin-1 (
 T::test('auto_prepend_file: php/prepend.php guards an app with no XDefend code (block and observe)', static function (): void {
     $prepend = realpath(__DIR__ . '/../prepend.php');
     $app = __DIR__ . '/http/app.php';
-    $b = Server::start('prepend-block', ['XDEFEND_MODE' => 'block', 'XDEFEND_HINTS' => '0'], [['-d', 'auto_prepend_file=' . $prepend], [$app]]);
-    $o = Server::start('prepend-observe', ['XDEFEND_HINTS' => '0'], [['-d', 'auto_prepend_file=' . $prepend], [$app]]);
+    // docroot mode (php -S -t dir): the app is an ordinary script, as under FPM or Apache (PHP 8.1's built-in server
+    // does not prepend to a router script)
+    $doc = dirname($app);
+    $b = Server::start('prepend-block', ['XDEFEND_MODE' => 'block', 'XDEFEND_HINTS' => '0'], [['-d', 'auto_prepend_file=' . $prepend], ['-t', $doc]]);
+    $o = Server::start('prepend-observe', ['XDEFEND_HINTS' => '0'], [['-d', 'auto_prepend_file=' . $prepend], ['-t', $doc]]);
     $get = static fn (int $port, string $t) => Server::send($port, "GET $t HTTP/1.1\r\nHost: h.test\r\nConnection: close\r\n\r\n");
-    [$st, , $txt] = $get($b, "/search?q=1'%20OR%201=1--");
+    [$st, , $txt] = $get($b, "/app.php?q=1'%20OR%201=1--");
     T::eq(403, $st);
     T::eq('Forbidden', $txt);
-    [$st2, , $txt2] = $get($b, '/search?q=shoes');
+    [$st2, , $txt2] = $get($b, '/app.php?q=shoes');
     T::eq(200, $st2);
     T::eq('app', $txt2);
-    [$st3, $h3] = $get($o, '/.env');
+    [$st3, $h3] = $get($o, "/app.php?q=1'%20OR%201=1--");
     T::eq(200, $st3, 'observe is the default');
-    T::eq('probe.secret-file', $h3['x-xdefend-rule'] ?? null);
-    [$st4] = Server::post($b, '/f', 'application/x-www-form-urlencoded', 'amount=-5');
+    T::eq('sqli.tautology', $h3['x-xdefend-rule'] ?? null);
+    [$st4] = Server::post($b, '/app.php', 'application/x-www-form-urlencoded', 'amount=-5');
     T::eq(403, $st4, 'the body too');
 });
 

@@ -11,7 +11,7 @@
                 "block": 0,
                 "observe": false
             },
-            "why": "php -S refuses this absolute-form request line and closes the connection without a response: no PHP code runs (neither the guard nor the app). Behind nginx or Apache the web server answers it before PHP. The guard's reading of absolute-form targets is held by conformance/cases.json (requestContext vectors).",
+            "why": "php -S refuses this absolute-form request line and closes the connection without a response: no PHP code runs (neither the guard nor the app). Whenever a server does hand PHP such a REQUEST_URI, the guard reads it as the JS guard does: held by conformance/cases.json (requestContext vectors and the absolute-form request cases).",
             "appReads": null,
             "proof": "PhpParserTest \"http-cases-php.json: PHP reads each listed case as appReads\""
         },
