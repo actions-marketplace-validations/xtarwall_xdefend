@@ -337,8 +337,11 @@ module XDefend
     # stack is small). JS reads any depth; the raw-text views still see every byte.
     JSON_DEPTH = 1000
 
+    # duplicate keys: the last one wins, as in JS (json 2.13+ warns, newer versions may refuse, without this option)
+    JSON_OPTS = { max_nesting: JSON_DEPTH, allow_nan: false, allow_duplicate_key: true }.freeze
+
     def self.ruby_json(text)
-      v = JSON.parse(text, max_nesting: JSON_DEPTH, allow_nan: false, create_additions: false)
+      v = JSON.parse(text, JSON_OPTS)
       LONE_ESCAPE.match?(text) ? deep_scrub(v) : v
     end
 

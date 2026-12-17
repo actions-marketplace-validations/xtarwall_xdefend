@@ -1,4 +1,16 @@
 {
-  "about": "http-cases.json cases the Rack adapter cannot match because the server hands the app different bytes than Node; each with its proof test",
-  "cases": []
+  "about": "http-cases.json cases the Rack adapter cannot always match because the server answers before any Rack middleware runs. Each entry: the JS answer, the Ruby answer, why, and the proof test.",
+  "cases": [
+    {
+      "id": "t-abs-zone",
+      "jsBlock": 403,
+      "jsObserve": true,
+      "rubyBlock": "403, or 400 from the server",
+      "rubyObserve": "true, or no decision when the server answers 400",
+      "serverMayReject": true,
+      "serverStatus": 400,
+      "why": "Puma's HTTP parser in some versions (seen with the Puma that bundler picks on Ruby 3.1 in CI) refuses the absolute-form target http://[fe80::1%25en0]/.env (an IPv6 zone id) with 400 Bad Request before it calls any Rack app, so neither XDefend::Rack nor the app ever sees the request; nothing can reach the app. Newer Puma accepts the target and the guard answers 403 / reports it exactly as JS does (also asserted by the same test).",
+      "proof": "ruby/test/test_http_cases.rb test_t_abs_zone: when the client gets 400, the guard's decide was never called and the app never ran (seen is empty, the app read nothing); otherwise the JS answers are asserted."
+    }
+  ]
 }

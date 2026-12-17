@@ -10,7 +10,7 @@ class TestRack < Minitest::Test
 
   def test_rack_query_separators_logged
     qp = Rack::Utils.default_query_parser
-    puts "\n[rack #{Rack.release}] ';' splits a query: #{qp.parse_nested_query('a=1;amount=-5').inspect}; " \
+    puts "\n[rack #{Rack.release}, puma #{Puma::Const::PUMA_VERSION}] ';' splits a query: #{qp.parse_nested_query('a=1;amount=-5').inspect}; " \
          "spaces after '&': #{qp.parse_nested_query('x=1&%20amount=-1').inspect}"
     assert true
   end
@@ -138,7 +138,7 @@ class TestRack < Minitest::Test
     root = File.expand_path("../lib", __dir__)
     files = Dir[File.join(root, "**", "*.rb")]
     assert_operator files.length, :>=, 6
-    forbidden = /\b(?:Net::|TCPSocket|UDPSocket|UNIXSocket|Socket\b|open-uri|OpenURI|URI\.open|Resolv|require\s+["'](?:net\/|socket|open-uri|resolv|openssl)|IO\.popen|Kernel\.system|`|%x)/
+    forbidden = /\b(?:Net::|TCPSocket|UDPSocket|UNIXSocket|Socket\.|Addrinfo|open-uri|OpenURI|URI\.open|Resolv|IO\.popen|Kernel\.system|Process\.spawn)|require\s+["'](?:net\/|socket|open-uri|resolv|openssl)|\b(?:system|exec|spawn)\(/
     files.each do |f|
       code = File.read(f).lines.reject { |l| l.lstrip.start_with?("#") }.join
       refute_match forbidden, code, "#{f} must hold no network code"

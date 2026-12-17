@@ -16,21 +16,24 @@ class TestHttpCases < Minitest::Test
   CASES.each do |c|
     define_method("test_#{c['id'].tr('-', '_')}") do
       body = c["body64"].to_s.unpack1("m")
-      want_block = c["block"]
-      want_observe = c["observe"]
-      if (e = LISTED[c["id"]])
-        want_block = e["rubyBlock"]
-        want_observe = e["rubyObserve"]
-      end
+      e = LISTED[c["id"]]
       hs = c["headers"].reject { |k, _| c["chunked"] && k.casecmp("content-length").zero? }
-      status, got, = Srv.through(XDefend.create(mode: :block, hints: false), c["method"], c["target"], hs, body, chunked: c["chunked"])
-      assert_equal want_block, status, "#{c['id']} block (#{c['about']})"
-      assert_equal body.b, got.b, "#{c['id']}: the app read the body unchanged" if status == 200
-      status, got, seen = Srv.through(XDefend.create(mode: :observe, hints: false), c["method"], c["target"], hs, body, chunked: c["chunked"])
-      ran = LISTED[c["id"]] && LISTED[c["id"]]["rubyObserveStatus"] ? LISTED[c["id"]]["rubyObserveStatus"] : 200
-      assert_equal ran, status, "#{c['id']} observe runs the app"
-      assert_equal body.b, got.b, "#{c['id']}: observe, the app read the body unchanged" if status == 200
-      assert_equal want_observe, !!(seen[0] && seen[0]["rule"]), "#{c['id']} observe (#{c['about']}): #{seen.inspect}"
+      %w[block observe].each do |mode|
+        status, got, seen = Srv.through(XDefend.create(mode: mode, hints: false), c["method"], c["target"], hs, body, chunked: c["chunked"])
+        if e && e["serverMayReject"] && status == e["serverStatus"]
+          # the server refused the request itself: neither the guard nor the app ever saw it (the listed proof)
+          assert_empty seen, "#{c['id']}: the server answered #{status} before the middleware"
+          assert_nil got, "#{c['id']}: the app never ran"
+          next
+        end
+        if mode == "block"
+          assert_equal c["block"], status, "#{c['id']} block (#{c['about']})"
+        else
+          assert_equal 200, status, "#{c['id']} observe runs the app"
+          assert_equal c["observe"], !!(seen[0] && seen[0]["rule"]), "#{c['id']} observe (#{c['about']}): #{seen.inspect}"
+        end
+        assert_equal body.b, got.b, "#{c['id']} #{mode}: the app read the body unchanged" if status == 200
+      end
     end
   end
 end
