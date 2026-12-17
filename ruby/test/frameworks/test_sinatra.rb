@@ -8,7 +8,8 @@ class XDefendSinatraApp < Sinatra::Base
   set :environment, :test
   set :host_authorization, { permitted_hosts: [] } if respond_to?(:host_authorization)
   use XDefend::Rack, mode: :block, hints: false
-  post("/echo") { "#{params['note']}|#{request.body.read}" }
+  # Rack 3 leaves rack.input read to its end once params are parsed: rewind (the replayed input is rewindable)
+  post("/echo") { "#{params["note"]}|#{request.body.tap(&:rewind).read}" }
   get("/item") { "item #{params['id']}" }
 end
 
