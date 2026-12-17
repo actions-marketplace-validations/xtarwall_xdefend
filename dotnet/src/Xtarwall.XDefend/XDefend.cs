@@ -40,6 +40,7 @@ public sealed class XDefend
     internal static readonly Response UNSUPPORTED_ENCODING = new Response(415, "Unsupported Media Type", null);
     internal static readonly Response REQUEST_TIMEOUT = new Response(408, "Request Timeout", null);
     internal const string TOO_LARGE = "body.too-large", ENCODING = "body.encoding", UNINSPECTABLE = "body.uninspectable";
+    internal const string UNSCANNED = "body.unscanned";
 
     private const RegexOptions RX = RegexOptions.NonBacktracking | RegexOptions.CultureInvariant;
 
@@ -82,7 +83,7 @@ public sealed class XDefend
     // ---- options in force --------------------------------------------------------------------------------------------
 
     internal readonly Mode localMode;
-    internal readonly bool allowBlock, hints, inspectBody, rlOn, tooLargeOn, encodingOn, uninspectOn;
+    internal readonly bool allowBlock, hints, inspectBody, rlOn, tooLargeOn, encodingOn, uninspectOn, unscannedOn, strictUploads;
     internal readonly List<Rules.Rule> rules = new List<Rules.Rule>();
     internal readonly DecoyGuard decoys;
     internal readonly double blockMs, rlMatches, rlPerMs, rlHoldMs, maxSources;
@@ -127,6 +128,8 @@ public sealed class XDefend
         tooLargeOn = !off.Contains(TOO_LARGE);
         encodingOn = !off.Contains(ENCODING);
         uninspectOn = !off.Contains(UNINSPECTABLE);
+        unscannedOn = !off.Contains(UNSCANNED);
+        strictUploads = o.strictUploads;
         foreach (Rules.Rule r in global::Xtarwall.XDefend.Rules.ALL) if (!off.Contains(r.id)) rules.Add(r);
         rlOn = !o.rateLimitOff;
         bodyReadMs = o.bodyReadSeconds < 0 || double.IsNaN(o.bodyReadSeconds) ? 0 : o.bodyReadSeconds * 1000;
@@ -767,7 +770,9 @@ public sealed class XDefend
         {
             get
             {
-                if (!read || uninspectable || unread.Length != 0 || parts == null) return null;
+                // "unscanned" means the body WAS read whole (a part was just left un-scanned), so the parts still stand;
+                // only too-large / encoding (an unread body) withhold them
+                if (!read || uninspectable || (unread.Length != 0 && unread != "unscanned") || parts == null) return null;
                 return parts;
             }
         }
@@ -989,7 +994,7 @@ public sealed class XDefend
         if (rd.timedOut) unread = "timeout";
         ins.uninspectable = bv != null && bv.uninspectable;
         if (bv != null && (bv.views.Count != 0 || bv.uninspectable)) info.body = bv;
-        if (unread == "too-large" && !tooLargeOn || unread == "encoding" && !encodingOn) unread = "";
+        if (unread == "too-large" && !tooLargeOn || unread == "encoding" && !encodingOn || unread == "unscanned" && !unscannedOn) unread = "";
         if (unread == "timeout" && Mode != Mode.Block) unread = "";
         ins.unread = unread;
         return ins;
@@ -1162,7 +1167,9 @@ public sealed class XDefend
         if (scan.seen == 0) return (new BodyViews(null, false), "");
         Multipart.Result res = scan.result();
         if (!res.bad && !res.tooLarge && scan.complete()) ins.parts = new List<BodyPart>(scan.slices).AsReadOnly();
-        return (new BodyViews(res.views, res.bad), res.tooLarge ? "too-large" : "");
+        // strict uploads: a part the guard could not fully inspect (opaque binary) fails closed (403 in block mode)
+        string unread = res.tooLarge ? "too-large" : (strictUploads && scan.unscanned && !res.bad ? "unscanned" : "");
+        return (new BodyViews(res.views, res.bad), unread);
     }
 
     /// <summary>the one decision for this inspection (made on first use, then shared by the report and the answer)</summary>
@@ -1193,7 +1200,10 @@ public sealed class XDefend
             Response resp = d.Respond;
             if (resp == null && ins.unread.Length != 0 && Mode == Mode.Block)
             {
-                resp = ins.unread == "encoding" ? UNSUPPORTED_ENCODING : ins.unread == "timeout" ? REQUEST_TIMEOUT : PAYLOAD_TOO_LARGE;
+                // body.unscanned -> 403 Forbidden (matching body.uninspectable), encoding -> 415, timeout -> 408, else 413
+                resp = ins.unread == "encoding" ? UNSUPPORTED_ENCODING
+                    : ins.unread == "unscanned" ? BLOCKED
+                    : ins.unread == "timeout" ? REQUEST_TIMEOUT : PAYLOAD_TOO_LARGE;
             }
             return resp;
         }
