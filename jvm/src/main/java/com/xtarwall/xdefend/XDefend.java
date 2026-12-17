@@ -169,7 +169,8 @@ public final class XDefend {
     /** The version of the JavaScript rules this library carries (rules.json xdefendVersion). */
     public static String rulesVersion() { return Spec.str(Spec.ROOT.get("xdefendVersion")); }
 
-    void onError(Throwable e) {
+    /** hands an error to Options.onError (an adapter's own failure included); never throws */
+    public void onError(Throwable e) {
         if (onErr == null) return;
         try {
             onErr.accept(e);
@@ -550,6 +551,24 @@ public final class XDefend {
         InputStream body;
         long contentLength = -1;
         Object native_;
+        String charset;
+        final List<String> pathViews = new ArrayList<>();
+
+        /**
+         * The charset the app's framework decodes this body with when the Content-Type names none (a servlet container:
+         * ISO-8859-1, or what setCharacterEncoding set). The guard then also reads the body in it, under the shared policy
+         * (a form in a charset other than UTF-8 with %80-%FF escapes is uninspectable).
+         */
+        public Request bodyCharset(String label) {
+            charset = label == null || label.trim().isEmpty() ? null : label.trim();
+            return this;
+        }
+
+        /** a DECODED path the framework routes on (see {@link Info#pathView}) */
+        public Request pathView(String decodedPath) {
+            if (decodedPath != null) pathViews.add(decodedPath);
+            return this;
+        }
 
         /** the method and the RAW request target (path and query as sent; never a decoded path) */
         public Request(String method, String rawTarget) {
@@ -592,8 +611,48 @@ public final class XDefend {
         Multipart.Spool spool;
         byte[] head;
         boolean whole;
+        String kind = "", enc = "", contentType = "", charset;
+        boolean read, uninspectable;
+        List<BodyPart> parts;
 
         Inspection(Info info) { this.info = info; }
+
+        /** the guard's reading of the body's type: "form", "multipart", "json", "binary" or "any" ("" = no body read) */
+        public String bodyKind() { return kind; }
+
+        /** the first Content-Type value, the one the guard read */
+        public String contentType() { return contentType; }
+
+        /** the charset the adapter said the app decodes the body with (null = none given) */
+        public String charset() { return charset; }
+
+        /**
+         * The urlencoded form body the guard read WHOLE and inspected (no Content-Encoding, not over maxRead, readable),
+         * else null. An adapter that parses form parameters itself parses these bytes and nothing else.
+         */
+        public byte[] formBody() {
+            if (!read || !whole || uninspectable || !unread.isEmpty() || !kind.equals("form") || !enc.isEmpty() || head == null) return null;
+            return head.clone();
+        }
+
+        /**
+         * The parts of a multipart body exactly as the guard's scanner read them (name, file or field, headers, where each
+         * sits in the spooled copy), when it read the whole body and it was readable; else null. Hand the app these parts
+         * and never a second parse of the bytes.
+         */
+        public List<BodyPart> parts() {
+            if (!read || uninspectable || !unread.isEmpty() || parts == null) return null;
+            return parts;
+        }
+
+        /** the size of the spooled multipart copy (0 when none) */
+        public long spooledSize() { return spool == null ? 0 : spool.size(); }
+
+        /** one part's content as sent (no transfer decoding, as servlet containers hand it), from the spooled copy */
+        public InputStream open(BodyPart p) throws IOException {
+            if (spool == null || p == null || p.start < 0 || p.end < p.start) throw new IOException("xdefend: no such part");
+            return spool.slice(p.start, p.end);
+        }
 
         public Info info() { return info; }
 
@@ -607,6 +666,41 @@ public final class XDefend {
             if (spool != null) spool.close();
         }
     }
+
+    /** one part of a multipart body as the guard's scanner read it */
+    public static final class BodyPart {
+        final String name, fileName, cte, contentType;
+        final Map<String, String> headers;
+        long start = -1, end = -1;
+
+        BodyPart(String name, String fileName, Map<String, String> headers, String cte, String contentType) {
+            this.name = name;
+            this.fileName = fileName;
+            this.headers = Collections.unmodifiableMap(new LinkedHashMap<>(headers));
+            this.cte = cte;
+            this.contentType = contentType;
+        }
+
+        public String name() { return name; }
+
+        /** the submitted file name (filename, else filename* decoded); null = a field */
+        public String fileName() { return fileName; }
+
+        public boolean isFile() { return fileName != null; }
+
+        /** the part's headers, lower-case names (the scanner refuses a repeated one) */
+        public Map<String, String> headers() { return headers; }
+
+        /** the Content-Type ("" when none) */
+        public String contentType() { return contentType; }
+
+        /** the Content-Transfer-Encoding, lower-case ("" when none) */
+        public String transferEncoding() { return cte; }
+
+        public long size() { return end - start; }
+    }
+
+    static final com.google.re2j.Pattern CHARSET_LABEL = com.google.re2j.Pattern.compile("^[A-Za-z0-9._:+-]{1,64}$");
 
     /** ipFrom: the proxyHops-th X-Forwarded-For entry from the RIGHT when proxyHops is set, else the peer. */
     String ipFrom(String peer, String xff) {
@@ -632,6 +726,7 @@ public final class XDefend {
     public Inspection inspect(Request r) {
         Info info = Info.of(r.method, r.target);
         for (Map.Entry<String, List<String>> e : r.headers.entrySet()) info.headerValues(e.getKey(), e.getValue());
+        for (String v : r.pathViews) info.pathView(v);
         Inspection ins = new Inspection(info);
         if (ipOf != null) {
             try {
@@ -649,15 +744,27 @@ public final class XDefend {
         List<String> ce = r.headers.get("content-encoding");
         String[] plan = Body.bodyPlan(ct, ce == null ? "" : String.join(", ", ce));
         String kind = plan[0], enc = plan[1], unread = plan[2];
+        ins.kind = kind;
+        ins.enc = enc;
+        ins.contentType = ct;
+        ins.charset = r.charset;
+        String bodyCt = ct; // the charset the app decodes with is read too, as if declared
+        if (r.charset != null) {
+            String label = CHARSET_LABEL.matcher(r.charset).find() ? r.charset : "invalid-label";
+            String want = Body.codecName(label);
+            boolean have = !want.isEmpty() && Body.utf8Family(want);
+            for (String d : Body.declaredCharsets(ct)) if (!want.isEmpty() && Body.codecName(d).equals(want)) have = true;
+            if (!have) bodyCt = ct + "; charset=" + label;
+        }
         BodyViews bv = null;
         try {
             if (!unread.isEmpty()) {
                 // not read: the app reads the live stream
             } else if (kind.equals("multipart")) {
-                Multipart.Scan scan = Multipart.start(ct, maxRead, maxUpload);
+                Multipart.Scan scan = Multipart.start(bodyCt, maxRead, maxUpload);
                 if (scan == Multipart.BAD) bv = new BodyViews(null, true);
                 else if (scan == null) {
-                    Object[] x = readPlain(ins, "any", "", r.body, ct);
+                    Object[] x = readPlain(ins, "any", "", r.body, bodyCt);
                     bv = (BodyViews) x[0];
                     unread = (String) x[1];
                 } else if (r.contentLength > maxUpload) unread = "too-large";
@@ -669,15 +776,17 @@ public final class XDefend {
             } else if (!kind.equals("binary") && r.contentLength > maxRead && tooLargeOn && mode() == Mode.BLOCK) {
                 unread = "too-large"; // answered without reading it
             } else {
-                Object[] x = readPlain(ins, kind, enc, r.body, ct);
+                Object[] x = readPlain(ins, kind, enc, r.body, bodyCt);
                 bv = (BodyViews) x[0];
                 unread = (String) x[1];
             }
+            ins.read = true;
         } catch (RuntimeException | StackOverflowError e) {
             onError(e); // fail open: the body is put back whatever happened
             bv = null;
             unread = "";
         }
+        ins.uninspectable = bv != null && bv.uninspectable;
         if (bv != null && (!bv.views.isEmpty() || bv.uninspectable)) info.body = bv;
         if (unread.equals("too-large") && !tooLargeOn || unread.equals("encoding") && !encodingOn) unread = "";
         ins.unread = unread;
@@ -752,6 +861,7 @@ public final class XDefend {
         scan.feed(buf, 0, true);
         if (scan.seen == 0) return new Object[] {new BodyViews(null, false), ""};
         Multipart.Result res = scan.result();
+        if (!res.bad && !res.tooLarge && scan.complete()) ins.parts = Collections.unmodifiableList(new ArrayList<>(scan.slices));
         return new Object[] {new BodyViews(res.views, res.bad), res.tooLarge ? "too-large" : ""};
     }
 

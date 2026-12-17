@@ -153,6 +153,11 @@ public final class DecoyGuard {
         String r = routes.get(p);
         if (r == null && p.length() > 1 && p.endsWith("/")) r = routes.get(p.substring(0, p.length() - 1));
         if (r != null) return new Hit(r, "route");
+        for (String v : info.pathViews) {
+            String rv = routes.get(v);
+            if (rv == null && v.length() > 1 && v.endsWith("/")) rv = routes.get(v.substring(0, v.length() - 1));
+            if (rv != null) return new Hit(rv, "route");
+        }
         if (!canaries.isEmpty()) {
             for (String c : credentials(info)) {
                 String id = canaries.get(canarySha256(c));

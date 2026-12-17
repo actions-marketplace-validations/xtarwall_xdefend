@@ -73,6 +73,12 @@ class HttpCasesTest {
 
     /** the request a servlet container hands the filter for this case */
     static HttpServletRequest request(String method, String target, List<String[]> headers, byte[] body, boolean chunked) {
+        return request(method, target, headers, body, chunked, "UTF-8", null);
+    }
+
+    /** the same, with the container's getCharacterEncoding() (null = none) and extra methods (name -> answer) */
+    static HttpServletRequest request(String method, String target, List<String[]> headers, byte[] body, boolean chunked,
+            String charset, Map<String, java.util.function.Function<Object[], Object>> extra) {
         String uri = target, query = null;
         Matcher abs = Pattern.compile("(?i)^https?://[^/?#]*").matcher(target);
         if (abs.find()) uri = target.substring(abs.end()); // absolute-form: containers hand the path and query
@@ -101,7 +107,9 @@ class HttpCasesTest {
         };
         Map<String, Object> attrs = new LinkedHashMap<>();
         return (HttpServletRequest) Proxy.newProxyInstance(HttpCasesTest.class.getClassLoader(), new Class<?>[] {HttpServletRequest.class}, (p, m, a) -> {
+            if (extra != null && extra.containsKey(m.getName())) return extra.get(m.getName()).apply(a);
             switch (m.getName()) {
+                case "isAsyncStarted": return false;
                 case "getMethod": return method;
                 case "getRequestURI": return finalUri;
                 case "getQueryString": return finalQuery;
@@ -124,7 +132,7 @@ class HttpCasesTest {
                     long n = chunked ? -1 : body.length;
                     return m.getName().equals("getContentLength") ? (Object) (int) n : (Object) n;
                 }
-                case "getCharacterEncoding": return "UTF-8";
+                case "getCharacterEncoding": return charset;
                 case "getInputStream": return sin;
                 case "getAttribute": return attrs.get(a[0]);
                 case "setAttribute": attrs.put((String) a[0], a[1]); return null;

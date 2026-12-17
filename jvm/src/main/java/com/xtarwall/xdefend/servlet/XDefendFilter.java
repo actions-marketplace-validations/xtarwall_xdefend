@@ -4,9 +4,13 @@ import com.xtarwall.xdefend.Mode;
 import com.xtarwall.xdefend.Options;
 import com.xtarwall.xdefend.Response;
 import com.xtarwall.xdefend.XDefend;
+import jakarta.servlet.AsyncEvent;
+import jakarta.servlet.AsyncListener;
 import jakarta.servlet.Filter;
 import jakarta.servlet.FilterChain;
+import jakarta.servlet.MultipartConfigElement;
 import jakarta.servlet.ReadListener;
+import jakarta.servlet.ServletContext;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.ServletInputStream;
 import jakarta.servlet.ServletRequest;
@@ -16,16 +20,19 @@ import jakarta.servlet.http.HttpServletRequestWrapper;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.servlet.http.Part;
 import java.io.BufferedReader;
-import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.PushbackInputStream;
+import java.io.UnsupportedEncodingException;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -34,24 +41,41 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * XDefend as a Jakarta Servlet 6 {@link Filter}, for an app built on the Servlet API (tested through the Servlet API;
- * the Spring Boot registration below is a sketch). Register it first in the chain. It reads the raw request target, the headers, the peer address and the
- * body (every view an app may read), answers 403 / 429 / 404 / 401 / 413 / 415 itself when the guard stops the
- * request, and otherwise hands your app the request with the body put back: getInputStream, getReader, the form
- * parameters of a urlencoded POST and the parts of a multipart body all read the original bytes.
+ * the Spring Boot registration below is a sketch). Register it first in the chain. It reads the raw request target, the
+ * headers, the peer address and the body, answers 403 / 429 / 404 / 401 / 413 / 415 itself when the guard stops the
+ * request, and otherwise hands your app the request with the body put back.
+ *
+ * <p>The app reads exactly what the guard inspected: getInputStream and getReader give the original bytes; the form
+ * parameters of a urlencoded POST are parsed from the bytes the guard read whole; the parts of a multipart body (and its
+ * fields as parameters) are the parts the guard's own scanner read, never a second parse. A body the guard could not
+ * read whole and inspect (over maxRead / maxUpload, uninspectable, a Content-Encoding, two Content-Type values) gives
+ * the query parameters only, and getParts throws IllegalStateException, as a container does past its limits.
+ *
+ * <p>The body charset is fixed when the request arrives: the container's getCharacterEncoding() (the Content-Type
+ * charset, or what an earlier filter set), else {@link #defaultCharset}, else ISO-8859-1 as the Servlet spec says. The
+ * guard reads the body in it as well; setCharacterEncoding later accepts only that charset or UTF-8.
  *
  * <pre>{@code
  * @Bean FilterRegistrationBean<XDefendFilter> xdefend() {
- *   var r = new FilterRegistrationBean<>(new XDefendFilter(XDefend.create(new Options().mode(Mode.BLOCK))));
+ *   var f = new XDefendFilter(XDefend.create(new Options().mode(Mode.BLOCK)))
+ *       .defaultCharset("UTF-8")   // what Spring Boot's CharacterEncodingFilter sets
+ *       .multipartConfig(new MultipartConfigElement("", 1L << 20, 10L << 20, 0)); // spring.servlet.multipart.*
+ *   var r = new FilterRegistrationBean<>(f);
  *   r.setOrder(Ordered.HIGHEST_PRECEDENCE);
  *   return r;
  * }
  * }</pre>
  */
 public class XDefendFilter implements Filter {
+    private static final System.Logger LOG = System.getLogger("com.xtarwall.xdefend");
+
     private final XDefend guard;
+    private MultipartConfigElement multipart = new MultipartConfigElement("");
+    private String defaultCharset;
 
     public XDefendFilter(XDefend guard) { this.guard = guard; }
 
@@ -59,6 +83,23 @@ public class XDefendFilter implements Filter {
     public XDefendFilter() { this(XDefend.create(new Options())); }
 
     public XDefend guard() { return guard; }
+
+    /**
+     * The app servlet's multipart config (a filter cannot read it through the Servlet API): getParts honours its
+     * location, maxFileSize and maxRequestSize as the container would. null = the app has no multipart config, so
+     * getParts throws IllegalStateException. Default: no size limits beyond the guard's maxUpload, the container's
+     * temporary directory.
+     */
+    public XDefendFilter multipartConfig(MultipartConfigElement c) {
+        multipart = c;
+        return this;
+    }
+
+    /** the charset for a body whose Content-Type names none (default: ISO-8859-1, the Servlet spec's) */
+    public XDefendFilter defaultCharset(String charset) {
+        defaultCharset = charset;
+        return this;
+    }
 
     /** the raw target as the container read it: getRequestURI is never decoded; the query string as sent */
     static String target(HttpServletRequest r) {
@@ -68,13 +109,27 @@ public class XDefendFilter implements Filter {
         return q == null ? uri : uri + "?" + q;
     }
 
+    /** the charset the app's parameters and reader decode this body with */
+    static String effectiveCharset(HttpServletRequest r, String dflt) {
+        String e = r.getCharacterEncoding();
+        if (e != null && !e.trim().isEmpty()) return e.trim();
+        return dflt != null && !dflt.trim().isEmpty() ? dflt.trim() : "ISO-8859-1";
+    }
+
     /** the request as the guard reads it: method, raw target, every header value, peer, body stream */
     public static XDefend.Request toRequest(HttpServletRequest r) throws IOException {
+        return toRequest(r, effectiveCharset(r, null));
+    }
+
+    /** the request as the guard reads it, with the body charset the app will decode with */
+    public static XDefend.Request toRequest(HttpServletRequest r, String charset) throws IOException {
         XDefend.Request q = new XDefend.Request(r.getMethod(), target(r)).peer(r.getRemoteAddr()).nativeRequest(r);
         for (Enumeration<String> names = r.getHeaderNames(); names != null && names.hasMoreElements(); ) {
             String n = names.nextElement();
             q.header(n, Collections.list(r.getHeaders(n)));
         }
+        q.bodyCharset(charset);
+        for (String v : pathViews(r.getRequestURI())) q.pathView(v);
         if (hasBody(r)) q.body(r.getInputStream(), r.getContentLengthLong());
         else q.body(null, 0);
         return q;
@@ -87,6 +142,62 @@ public class XDefendFilter implements Filter {
         return r.getHeader("Transfer-Encoding") != null || !String.valueOf(r.getProtocol()).startsWith("HTTP/1");
     }
 
+    /**
+     * The paths a servlet container routes this URI on (getServletPath()+getPathInfo()): each segment's ;params
+     * stripped, then percent-decoded (UTF-8), then (second view) dot segments resolved. Empty when equal to the raw path.
+     */
+    static List<String> pathViews(String uri) {
+        List<String> out = new ArrayList<>();
+        if (uri == null || uri.isEmpty() || uri.indexOf(';') < 0 && uri.indexOf('%') < 0 && uri.indexOf("/.") < 0) return out;
+        String[] segs = uri.split("/", -1);
+        for (int i = 0; i < segs.length; i++) {
+            int s = segs[i].indexOf(';');
+            if (s >= 0) segs[i] = segs[i].substring(0, s);
+        }
+        String decoded = pctDecode(String.join("/", segs));
+        String resolved = removeDots(decoded);
+        if (!decoded.equals(uri)) out.add(decoded);
+        if (!resolved.equals(uri) && !resolved.equals(decoded)) out.add(resolved);
+        return out;
+    }
+
+    static String pctDecode(String s) {
+        if (s.indexOf('%') < 0) return s;
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        byte[] in = s.getBytes(StandardCharsets.UTF_8);
+        for (int i = 0; i < in.length; i++) {
+            if (in[i] == '%' && i + 2 < in.length && hex(in[i + 1]) >= 0 && hex(in[i + 2]) >= 0) {
+                o.write(hex(in[i + 1]) << 4 | hex(in[i + 2]));
+                i += 2;
+            } else o.write(in[i]);
+        }
+        return new String(o.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    /** RFC 3986 remove_dot_segments for an absolute path */
+    static String removeDots(String p) {
+        String[] segs = p.split("/", -1);
+        List<String> o = new ArrayList<>();
+        o.add("");
+        for (int i = 1; i < segs.length; i++) {
+            String s = segs[i];
+            boolean last = i == segs.length - 1;
+            if (s.equals(".") || s.equals("..")) {
+                if (s.equals("..") && o.size() > 1) o.remove(o.size() - 1);
+                if (last) o.add("");
+            } else o.add(s);
+        }
+        String r = String.join("/", o);
+        return r.isEmpty() ? "/" : r;
+    }
+
+    static int hex(int c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    }
+
     @Override
     public void doFilter(ServletRequest req, ServletResponse res, FilterChain chain) throws IOException, ServletException {
         if (!(req instanceof HttpServletRequest) || !(res instanceof HttpServletResponse)) {
@@ -95,11 +206,15 @@ public class XDefendFilter implements Filter {
         }
         HttpServletRequest r = (HttpServletRequest) req;
         HttpServletResponse w = (HttpServletResponse) res;
+        String charset = effectiveCharset(r, defaultCharset);
         XDefend.Inspection ins;
         try {
-            ins = guard.inspect(toRequest(r));
+            ins = guard.inspect(toRequest(r, charset));
         } catch (RuntimeException e) {
-            chain.doFilter(req, res); // fail open (nothing was read)
+            // fail open: inspect catches its own errors, so only an adapter bug lands here; never silently
+            guard.onError(e);
+            LOG.log(System.Logger.Level.WARNING, "xdefend: the request was let through uninspected after an adapter error", e);
+            chain.doFilter(req, res);
             return;
         }
         Response resp = guard.answer(ins);
@@ -111,85 +226,156 @@ public class XDefendFilter implements Filter {
             w.getOutputStream().write(resp.text().getBytes(StandardCharsets.UTF_8));
             return;
         }
+        boolean deferred = false;
         try {
-            chain.doFilter(ins.body() == null ? r : new Replay(r, ins), res);
+            chain.doFilter(ins.body() == null ? r : new Replay(r, ins, charset, multipart), res);
+            deferred = closeWhenAsyncDone(r, ins);
         } finally {
-            ins.close(); // a spooled multipart copy never outlives the request
+            if (!deferred) ins.close(); // a spooled multipart copy never outlives the request
         }
     }
 
-    /** the request with its body put back: stream, reader, form parameters and multipart parts */
+    /** under startAsync the app reads the body later: close the spooled copy when the async cycle ends */
+    static boolean closeWhenAsyncDone(HttpServletRequest r, XDefend.Inspection ins) {
+        try {
+            if (!r.isAsyncStarted()) return false;
+            r.getAsyncContext().addListener(new Closer(ins));
+            return true;
+        } catch (RuntimeException e) {
+            return false; // already completed, or no async support: close now
+        }
+    }
+
+    static final class Closer implements AsyncListener {
+        final XDefend.Inspection ins;
+
+        Closer(XDefend.Inspection ins) { this.ins = ins; }
+
+        @Override public void onComplete(AsyncEvent e) { ins.close(); }
+
+        @Override public void onError(AsyncEvent e) { ins.close(); }
+
+        @Override public void onTimeout(AsyncEvent e) {} // onComplete follows
+
+        @Override public void onStartAsync(AsyncEvent e) {
+            if (e.getAsyncContext() != null) e.getAsyncContext().addListener(this);
+        }
+    }
+
+    /** the request with its body put back: stream and reader as sent; parameters and parts as the guard read them */
     static final class Replay extends HttpServletRequestWrapper {
         private final XDefend.Inspection ins;
-        private byte[] cached; // the whole body, once parameters or parts needed it
-        private boolean streamOut;
+        private final MultipartConfigElement mpc;
+        private final boolean oneType;
+        private final Charset frozen;
+        private String label;
+        private Charset cs;
+        private boolean used; // parameters, parts or the reader were read: the charset no longer changes
+        private Stream stream;
         private Map<String, String[]> params;
         private List<Part> parts;
 
-        Replay(HttpServletRequest r, XDefend.Inspection ins) {
+        Replay(HttpServletRequest r, XDefend.Inspection ins, String charset, MultipartConfigElement mpc) {
             super(r);
             this.ins = ins;
+            this.mpc = mpc;
+            int n = 0;
+            for (Enumeration<String> e = r.getHeaders("Content-Type"); e != null && e.hasMoreElements(); e.nextElement()) n++;
+            oneType = n <= 1;
+            label = charset;
+            cs = lookup(charset);
+            frozen = cs;
         }
 
-        private InputStream source() throws IOException {
-            if (cached != null) return new ByteArrayInputStream(cached);
-            streamOut = true;
-            return ins.body();
+        static Charset lookup(String l) {
+            try {
+                return l == null ? null : Charset.forName(l.trim());
+            } catch (RuntimeException e) {
+                return null;
+            }
         }
 
-        private byte[] whole() throws IOException {
-            if (cached == null && !streamOut) cached = ins.body().readAllBytes();
-            return cached;
+        @Override public String getCharacterEncoding() { return label; }
+
+        /** only the charset the guard also read the body in (the frozen one, or UTF-8); too late = ignored */
+        @Override
+        public void setCharacterEncoding(String env) throws UnsupportedEncodingException {
+            if (used) return;
+            Charset c = lookup(env);
+            if (c == null) throw new UnsupportedEncodingException(env);
+            if (!c.equals(StandardCharsets.UTF_8) && !c.equals(frozen)) {
+                throw new UnsupportedEncodingException("xdefend inspected this body as " + label + " and UTF-8, not " + env);
+            }
+            label = env;
+            cs = c;
         }
 
         @Override
         public ServletInputStream getInputStream() throws IOException {
-            final InputStream in = source();
-            return new ServletInputStream() {
-                boolean done;
-
-                @Override public int read() throws IOException {
-                    int c = in.read();
-                    if (c < 0) done = true;
-                    return c;
-                }
-
-                @Override public int read(byte[] b, int off, int len) throws IOException {
-                    int k = in.read(b, off, len);
-                    if (k < 0) done = true;
-                    return k;
-                }
-
-                @Override public boolean isFinished() { return done; }
-
-                @Override public boolean isReady() { return true; }
-
-                @Override public void setReadListener(ReadListener l) {
-                    try {
-                        l.onDataAvailable();
-                        l.onAllDataRead();
-                    } catch (IOException e) {
-                        l.onError(e);
-                    }
-                }
-            };
-        }
-
-        private Charset charset() {
-            String e = getCharacterEncoding();
-            try {
-                return e == null ? StandardCharsets.ISO_8859_1 : Charset.forName(e);
-            } catch (RuntimeException x) {
-                return StandardCharsets.ISO_8859_1;
-            }
+            if (stream == null) stream = new Stream(ins.body());
+            return stream;
         }
 
         @Override
         public BufferedReader getReader() throws IOException {
-            return new BufferedReader(new InputStreamReader(getInputStream(), charset()));
+            if (cs == null) throw new UnsupportedEncodingException(String.valueOf(label));
+            used = true;
+            return new BufferedReader(new InputStreamReader(getInputStream(), cs));
         }
 
-        private String type() { return String.valueOf(getContentType()).toLowerCase(Locale.ROOT); }
+        /** the replayed stream; a read listener is called on a container thread, as async I/O is */
+        final class Stream extends ServletInputStream {
+            final PushbackInputStream in;
+            boolean done;
+            ReadListener listener;
+
+            Stream(InputStream src) { in = new PushbackInputStream(src, 1); }
+
+            @Override public int read() throws IOException {
+                int c = in.read();
+                if (c < 0) done = true;
+                return c;
+            }
+
+            @Override public int read(byte[] b, int off, int len) throws IOException {
+                if (len == 0) return 0;
+                int k = in.read(b, off, len);
+                if (k < 0) done = true;
+                return k;
+            }
+
+            @Override public boolean isFinished() {
+                if (done) return true;
+                try {
+                    int c = in.read();
+                    if (c < 0) {
+                        done = true;
+                        return true;
+                    }
+                    in.unread(c);
+                } catch (IOException e) {
+                    return false;
+                }
+                return false;
+            }
+
+            @Override public boolean isReady() { return true; }
+
+            @Override public void setReadListener(ReadListener l) {
+                if (l == null) throw new NullPointerException("listener");
+                if (listener != null) throw new IllegalStateException("a read listener is already set");
+                if (!Replay.this.isAsyncStarted()) throw new IllegalStateException("setReadListener needs async mode");
+                listener = l;
+                Replay.this.getAsyncContext().start(() -> {
+                    try {
+                        l.onDataAvailable();
+                        if (isFinished()) l.onAllDataRead();
+                    } catch (Throwable t) {
+                        l.onError(t);
+                    }
+                });
+            }
+        }
 
         private static void addQuery(Map<String, List<String>> out, String q, Charset cs) {
             if (q == null || q.isEmpty()) return;
@@ -218,30 +404,24 @@ public class XDefendFilter implements Filter {
             return new String(o.toByteArray(), cs);
         }
 
-        static int hex(int c) {
-            if (c >= '0' && c <= '9') return c - '0';
-            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-            return -1;
-        }
-
         private Map<String, String[]> params() {
             if (params != null) return params;
+            used = true;
             Map<String, List<String>> m = new LinkedHashMap<>();
             addQuery(m, getQueryString(), StandardCharsets.UTF_8);
-            try {
-                if ("POST".equalsIgnoreCase(getMethod()) && type().startsWith("application/x-www-form-urlencoded")) {
-                    byte[] b = whole();
-                    if (b != null && b.length > 0) addQuery(m, new String(b, StandardCharsets.ISO_8859_1), charset());
-                } else if (type().startsWith("multipart/form-data")) {
-                    for (Part p : getParts()) {
-                        if (p.getSubmittedFileName() == null) {
-                            m.computeIfAbsent(p.getName(), x -> new ArrayList<>()).add(new String(((Parts.SimplePart) p).data, charset()));
+            if (oneType && cs != null) {
+                try {
+                    byte[] form = "POST".equalsIgnoreCase(getMethod()) ? ins.formBody() : null;
+                    if (form != null) {
+                        addQuery(m, new String(form, StandardCharsets.ISO_8859_1), cs);
+                    } else if ("multipart".equals(ins.bodyKind()) && mpc != null && ins.parts() != null) {
+                        for (Part p : getParts()) {
+                            if (p.getSubmittedFileName() == null) m.computeIfAbsent(p.getName(), x -> new ArrayList<>()).add(((SlicePart) p).text(cs));
                         }
                     }
+                } catch (IOException | ServletException | RuntimeException e) {
+                    // the query parameters only, as a container gives them past its limits
                 }
-            } catch (IOException | ServletException | RuntimeException e) {
-                // the query parameters only, as a container gives them when the body was already read
             }
             Map<String, String[]> out = new LinkedHashMap<>();
             for (Map.Entry<String, List<String>> e : m.entrySet()) out.put(e.getKey(), e.getValue().toArray(new String[0]));
@@ -266,124 +446,100 @@ public class XDefendFilter implements Filter {
         @Override
         public Collection<Part> getParts() throws IOException, ServletException {
             if (parts != null) return parts;
-            if (!type().startsWith("multipart/")) throw new ServletException("not a multipart request");
-            byte[] b = whole();
-            if (b == null) throw new IllegalStateException("the body was already read as a stream");
-            parts = Parts.parse(b, getContentType());
+            if (!"multipart".equals(ins.bodyKind())) throw new ServletException("not a multipart request");
+            if (mpc == null) throw new IllegalStateException("no multipart config for this request");
+            if (!oneType) throw new IllegalStateException("xdefend: more than one Content-Type: the parts are not handed on");
+            List<XDefend.BodyPart> scanned = ins.parts();
+            if (scanned == null) {
+                throw new IllegalStateException("xdefend: this multipart body was not read whole and inspected (too large or uninspectable), so its parts are not handed on");
+            }
+            if (mpc.getMaxRequestSize() > 0 && ins.spooledSize() > mpc.getMaxRequestSize()) {
+                throw new IllegalStateException("the request is larger than the multipart config's maxRequestSize");
+            }
+            List<Part> out = new ArrayList<>();
+            for (XDefend.BodyPart p : scanned) {
+                if (mpc.getMaxFileSize() > 0 && p.size() > mpc.getMaxFileSize()) {
+                    throw new IllegalStateException("a part is larger than the multipart config's maxFileSize");
+                }
+                out.add(new SlicePart(p));
+            }
+            used = true;
+            parts = Collections.unmodifiableList(out);
             return parts;
         }
 
         @Override
         public Part getPart(String name) throws IOException, ServletException {
-            for (Part p : getParts()) if (p.getName().equals(name)) return p;
-            return null;
-        }
-    }
-
-    /** the parts of a multipart body the guard already scanned strictly (so a plain CRLF--boundary split reads it). */
-    static final class Parts {
-        static List<Part> parse(byte[] body, String contentType) throws ServletException {
-            String b = null;
-            for (String p : contentType.split(";")) {
-                String t = p.trim();
-                if (t.toLowerCase(Locale.ROOT).startsWith("boundary=")) {
-                    b = t.substring(9).trim();
-                    if (b.length() >= 2 && b.startsWith("\"") && b.endsWith("\"")) b = b.substring(1, b.length() - 1);
-                }
-            }
-            if (b == null) throw new ServletException("no multipart boundary");
-            byte[] d = ("\r\n--" + b).getBytes(StandardCharsets.ISO_8859_1);
-            List<Part> out = new ArrayList<>();
-            byte[] buf = new byte[body.length + 2];
-            buf[0] = '\r';
-            buf[1] = '\n';
-            System.arraycopy(body, 0, buf, 2, body.length);
-            int pos = indexOf(buf, d, 0);
-            while (pos >= 0) {
-                int after = pos + d.length;
-                if (after + 2 > buf.length || (buf[after] == '-' && buf[after + 1] == '-')) break;
-                int hs = after + 2, he = indexOf(buf, new byte[] {'\r', '\n', '\r', '\n'}, hs);
-                if (he < 0) break;
-                int next = indexOf(buf, d, he + 4);
-                if (next < 0) break;
-                SimplePart part = new SimplePart();
-                for (String line : new String(buf, hs, he - hs, StandardCharsets.UTF_8).split("\r\n")) {
-                    int c = line.indexOf(':');
-                    if (c > 0) part.headers.computeIfAbsent(line.substring(0, c).trim().toLowerCase(Locale.ROOT), x -> new ArrayList<>()).add(line.substring(c + 1).trim());
-                }
-                String cd = part.getHeader("content-disposition");
-                part.name = param(cd, "name");
-                part.fileName = param(cd, "filename");
-                part.data = java.util.Arrays.copyOfRange(buf, he + 4, next);
-                out.add(part);
-                pos = next;
-            }
-            return out;
-        }
-
-        static String param(String cd, String key) {
-            if (cd == null) return null;
-            for (String p : cd.split(";")) {
-                String t = p.trim();
-                int e = t.indexOf('=');
-                if (e > 0 && t.substring(0, e).trim().equalsIgnoreCase(key)) {
-                    String v = t.substring(e + 1).trim();
-                    if (v.length() >= 2 && v.startsWith("\"") && v.endsWith("\"")) v = v.substring(1, v.length() - 1);
-                    return v;
-                }
-            }
+            for (Part p : getParts()) if (Objects.equals(p.getName(), name)) return p;
             return null;
         }
 
-        static int indexOf(byte[] h, byte[] n, int from) {
-            outer:
-            for (int i = from; i + n.length <= h.length; i++) {
-                for (int j = 0; j < n.length; j++) if (h[i + j] != n[j]) continue outer;
-                return i;
+        /** the container's temporary directory, else java.io.tmpdir */
+        Path tempDir() {
+            try {
+                ServletContext c = getServletContext();
+                Object t = c == null ? null : c.getAttribute(ServletContext.TEMPDIR);
+                if (t instanceof File) return ((File) t).toPath();
+            } catch (RuntimeException e) {
+                // no context: the JVM's temporary directory
             }
-            return -1;
+            return Paths.get(System.getProperty("java.io.tmpdir"));
         }
 
-        static final class SimplePart implements Part {
-            String name, fileName;
-            byte[] data;
-            final Map<String, List<String>> headers = new LinkedHashMap<>();
+        Path location() {
+            String l = mpc == null ? "" : mpc.getLocation();
+            if (l == null || l.isEmpty()) return tempDir();
+            Path p = Paths.get(l);
+            return p.isAbsolute() ? p : tempDir().resolve(p);
+        }
 
-            @Override public InputStream getInputStream() { return new ByteArrayInputStream(data); }
+        /** one part the guard's scanner read, served from the spooled copy */
+        final class SlicePart implements Part {
+            final XDefend.BodyPart p;
 
-            @Override public String getContentType() { return getHeader("content-type"); }
+            SlicePart(XDefend.BodyPart p) { this.p = p; }
 
-            @Override public String getName() { return name; }
+            String text(Charset c) throws IOException {
+                try (InputStream in = getInputStream()) {
+                    return new String(in.readAllBytes(), c);
+                }
+            }
 
-            @Override public String getSubmittedFileName() { return fileName; }
+            @Override public InputStream getInputStream() throws IOException { return ins.open(p); }
 
-            @Override public long getSize() { return data.length; }
+            @Override public String getContentType() { return p.contentType().isEmpty() ? null : p.contentType(); }
 
+            @Override public String getName() { return p.name(); }
+
+            @Override public String getSubmittedFileName() { return p.fileName(); }
+
+            @Override public long getSize() { return p.size(); }
+
+            /** writes the part under the multipart config's location; an absolute name or a ".." segment is refused */
             @Override public void write(String fileName) throws IOException {
-                Path p = Paths.get(fileName);
-                Files.write(p, data);
+                if (fileName == null || fileName.isEmpty()) throw new IOException("xdefend: Part.write needs a file name");
+                Path rel = Paths.get(fileName);
+                if (rel.isAbsolute() || rel.getRoot() != null) throw new IOException("xdefend: Part.write takes a name inside the multipart location, not " + fileName);
+                for (Path seg : rel) if (seg.toString().equals("..")) throw new IOException("xdefend: Part.write refuses '..' in " + fileName);
+                Path base = location().toAbsolutePath().normalize();
+                Path target = base.resolve(rel).normalize();
+                if (!target.startsWith(base) || target.equals(base)) throw new IOException("xdefend: Part.write target is outside the multipart location");
+                try (InputStream in = getInputStream()) {
+                    Files.copy(in, target, StandardCopyOption.REPLACE_EXISTING);
+                }
             }
 
-            @Override public void delete() { data = new byte[0]; }
+            @Override public void delete() {} // the spooled copy is deleted when the request ends
 
-            @Override public String getHeader(String n) {
-                List<String> v = headers.get(n.toLowerCase(Locale.ROOT));
-                return v == null || v.isEmpty() ? null : v.get(0);
-            }
+            @Override public String getHeader(String n) { return n == null ? null : p.headers().get(n.toLowerCase(Locale.ROOT)); }
 
             @Override public Collection<String> getHeaders(String n) {
-                List<String> v = headers.get(n.toLowerCase(Locale.ROOT));
-                return v == null ? Collections.emptyList() : new ArrayList<>(v);
+                String v = getHeader(n);
+                return v == null ? Collections.emptyList() : Collections.singletonList(v);
             }
 
-            @Override public Collection<String> getHeaderNames() { return new ArrayList<>(headers.keySet()); }
+            @Override public Collection<String> getHeaderNames() { return new ArrayList<>(p.headers().keySet()); }
         }
-    }
-
-    static byte[] readAll(InputStream in) throws IOException {
-        ByteArrayOutputStream o = new ByteArrayOutputStream();
-        in.transferTo(o);
-        return o.toByteArray();
     }
 
     /** a convenience for tests and simple setups: the mode in force */

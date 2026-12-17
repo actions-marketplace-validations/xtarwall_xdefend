@@ -24,6 +24,8 @@ public final class Info {
     final Map<String, List<String>> rawHeaders = new LinkedHashMap<>();
     String ip = "";
     Object body;
+    /** decoded paths the app's framework routes on, when they differ from the raw path (path rules and decoys check them) */
+    final List<String> pathViews = new ArrayList<>();
 
     private Info() {}
 
@@ -53,6 +55,16 @@ public final class Info {
     /** The source IP ("" or null when unknown: nothing is then counted or blocked for it). */
     public Info ip(String ip) {
         this.ip = ip == null ? "" : ip;
+        return this;
+    }
+
+    /**
+     * Adds a DECODED path the app's framework routes on, when it differs from the raw target's path (a servlet container
+     * strips each segment's ;params, decodes and resolves dot segments). The secret-file and traversal rules and the decoy
+     * routes check it as well as the raw path.
+     */
+    public Info pathView(String decodedPath) {
+        if (decodedPath != null && !decodedPath.isEmpty() && !pathViews.contains(decodedPath)) pathViews.add(decodedPath);
         return this;
     }
 
@@ -101,6 +113,7 @@ public final class Info {
         i.headers.putAll(headers);
         i.rawHeaders.putAll(rawHeaders);
         i.ip = ip;
+        i.pathViews.addAll(pathViews);
         return i;
     }
 }

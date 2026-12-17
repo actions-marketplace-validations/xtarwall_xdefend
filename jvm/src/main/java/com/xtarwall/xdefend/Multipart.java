@@ -2,11 +2,9 @@ package com.xtarwall.xdefend;
 
 import com.google.re2j.Matcher;
 import com.google.re2j.Pattern;
-import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.SequenceInputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
@@ -64,6 +62,25 @@ final class Multipart {
             }
         }
         return new String[] {params.get("name"), n > 0 && isFile ? "file" : "field"};
+    }
+
+    /** the file name a file part was submitted with: filename, else filename* decoded (never null for a file) */
+    static String submittedName(Map<String, String> params) {
+        String f = params == null ? null : params.get("filename");
+        if (f != null) return f;
+        String fs = params == null ? null : params.get("filename*");
+        if (fs == null) return "";
+        String[] parts = fs.split("'", 3);
+        if (parts.length < 3) return fs;
+        ByteArrayOutputStream raw = new ByteArrayOutputStream();
+        String val = parts[2];
+        for (int k = 0; k < val.length(); ) {
+            if (val.charAt(k) == '%' && k + 3 <= val.length()) {
+                raw.write(Integer.parseInt(val.substring(k + 1, k + 3), 16));
+                k += 3;
+            } else raw.write(val.charAt(k++));
+        }
+        return new String(raw.toByteArray(), parts[0].equalsIgnoreCase("us-ascii") ? java.nio.charset.StandardCharsets.US_ASCII : java.nio.charset.StandardCharsets.UTF_8);
     }
 
     /** the filename* shape matches AND its %XX bytes decode strictly in the declared charset */
@@ -217,6 +234,9 @@ final class Multipart {
         final Body.ViewSet docs = new Body.ViewSet();
         int used, nfields, nfiles;
         Part part;
+        /** every part as scanned, in order: what the servlet adapter hands the app (never a second parse) */
+        final List<XDefend.BodyPart> slices = new ArrayList<>();
+        XDefend.BodyPart cur;
 
         Scan(byte[] d, int max, int limit, List<String> declared) {
             this.d = d;
@@ -270,6 +290,7 @@ final class Multipart {
                         }
                         if (!headers(Arrays.copyOf(buf, i))) { bad = true; return; }
                         drop(i + 4);
+                        if (cur != null) cur.start = seen - blen; // buf[0] sits at seen - blen in the stream (and the spool)
                         state = "body";
                         break;
                     }
@@ -287,6 +308,10 @@ final class Multipart {
                         if (blen < i + n + 2) {
                             if (fin) bad = true;
                             return;
+                        }
+                        if (cur != null) {
+                            cur.end = seen - blen + i - 2;
+                            cur = null;
                         }
                         content(buf, 0, i - 2);
                         endPart();
@@ -324,7 +349,7 @@ final class Multipart {
                 if (block[i] == '\r' && i + 1 < block.length && block[i + 1] == '\n') { i++; continue; }
                 if (block[i] == '\r' || block[i] == '\n') return false;
             }
-            Map<String, String> h = new HashMap<>();
+            Map<String, String> h = new java.util.LinkedHashMap<>();
             int start = 0;
             while (start <= block.length) {
                 int e = indexOf(block, block.length, new byte[] {'\r', '\n'}, start);
@@ -360,6 +385,14 @@ final class Multipart {
             part.file = isFile;
             part.cte = cte;
             part.ct = h.getOrDefault("content-type", "");
+            cur = new XDefend.BodyPart(disp[0], isFile ? submittedName(dispositionParams(h.get("content-disposition"))) : null, h, cte, part.ct);
+            slices.add(cur);
+            return true;
+        }
+
+        /** every part was closed by a delimiter (offsets known) */
+        boolean complete() {
+            for (XDefend.BodyPart p : slices) if (p.start < 0 || p.end < p.start) return false;
             return true;
         }
 
@@ -463,7 +496,14 @@ final class Multipart {
     /** in memory up to 1 MiB, then in a temporary file (deleted when closed) */
     static final class Spool {
         static final int MEM = 1 << 20;
-        ByteArrayOutputStream mem = new ByteArrayOutputStream();
+        /** the memory tail, read in place by slice() */
+        static final class Mem extends ByteArrayOutputStream {
+            byte[] buf() { return buf; }
+
+            int count() { return count; }
+        }
+
+        Mem mem = new Mem();
         FileChannel file;
         long fileN;
         boolean noFile;
@@ -473,35 +513,40 @@ final class Multipart {
                 try {
                     Path t = Files.createTempFile("xdefend-", ".spool");
                     file = FileChannel.open(t, StandardOpenOption.READ, StandardOpenOption.WRITE, StandardOpenOption.DELETE_ON_CLOSE);
-                    writeAll(mem.toByteArray(), mem.size());
-                    mem = new ByteArrayOutputStream();
+                    ByteBuffer b = ByteBuffer.wrap(mem.buf(), 0, mem.count());
+                    while (b.hasRemaining()) fileN += file.write(b, fileN);
+                    mem = new Mem();
                 } catch (IOException | RuntimeException e) {
                     noFile = true;
                     closeFile();
+                    fileN = 0; // everything is still in memory
                 }
             }
             if (file != null && !noFile) {
+                ByteBuffer b = ByteBuffer.wrap(p, 0, n);
                 try {
-                    writeAll(p, n);
+                    while (b.hasRemaining()) fileN += file.write(b, fileN);
                     return;
                 } catch (IOException e) {
-                    noFile = true; // the rest stays in memory, in order (what was written stays in the file)
+                    noFile = true; // what was written stays in the file; only the rest goes to memory, in order
                 }
+                mem.write(p, b.position(), b.remaining());
+                return;
             }
             mem.write(p, 0, n);
         }
 
-        private void writeAll(byte[] p, int n) throws IOException {
-            ByteBuffer b = ByteBuffer.wrap(p, 0, n);
-            while (b.hasRemaining()) fileN += file.write(b, fileN);
-        }
+        long size() { return fileN + mem.size(); }
 
-        InputStream reader() {
-            InputStream m = new ByteArrayInputStream(mem.toByteArray());
-            if (file == null) return m;
+        InputStream reader() { return slice(0, size()); }
+
+        /** bytes [from, to) of the spooled body, read in place: the file part, then the memory tail */
+        InputStream slice(long from, long to) {
             final FileChannel f = file;
-            InputStream fin = new InputStream() {
-                long pos;
+            final Mem m = mem;
+            final long fn = fileN;
+            return new InputStream() {
+                long pos = from;
 
                 @Override public int read() throws IOException {
                     byte[] one = new byte[1];
@@ -509,18 +554,24 @@ final class Multipart {
                 }
 
                 @Override public int read(byte[] b, int off, int len) throws IOException {
-                    if (pos >= fileN) return -1;
-                    int k = f.read(ByteBuffer.wrap(b, off, (int) Math.min(len, fileN - pos)), pos);
-                    if (k > 0) pos += k;
+                    if (len == 0) return 0;
+                    if (pos >= to) return -1;
+                    int want = (int) Math.min(len, to - pos);
+                    if (pos < fn) {
+                        if (f == null || !f.isOpen()) throw new IOException("xdefend: the request's body copy is closed (the request is done)");
+                        int k = f.read(ByteBuffer.wrap(b, off, (int) Math.min(want, fn - pos)), pos);
+                        if (k < 0) return -1;
+                        pos += k;
+                        return k;
+                    }
+                    int at = (int) (pos - fn);
+                    int k = Math.min(want, m.count() - at);
+                    if (k <= 0) return -1;
+                    System.arraycopy(m.buf(), at, b, off, k);
+                    pos += k;
                     return k;
                 }
             };
-            return new SequenceInputStream(fin, m);
-        }
-
-        /** the whole spooled body (for the servlet wrapper's getParts); bounded by maxUpload */
-        byte[] bytes() throws IOException {
-            return reader().readAllBytes();
         }
 
         private void closeFile() {

@@ -479,13 +479,18 @@ final class Rules {
 
     static Map<String, Predicate<Ctx>> tests() {
         Map<String, Predicate<Ctx>> t = new HashMap<>();
-        t.put("probe.secret-file", c -> secretPath(c.path));
+        t.put("probe.secret-file", c -> {
+            if (secretPath(c.path)) return true;
+            for (String v : c.paths) if (secretPath(v)) return true;
+            return false;
+        });
         t.put("sqli.tautology", c -> sqliTautology(pq(c)));
         t.put("sqli.union-select", c -> find(pat.sqliUnionSelect, pq(c)));
         t.put("sqli.stacked-query", c -> find(pat.sqliStackedQuery, pq(c)));
         t.put("sqli.time-delay", c -> find(pat.sqliTimeDelay, pq(c)));
         t.put("traversal.parent-dir", c -> {
             if (find(pat.traversal, travelView(c.path))) return true;
+            for (String v : c.paths) if (find(pat.traversal, travelView(v))) return true;
             for (String[] p : c.params) if (find(pat.traversal, travelView(p[1] != null ? p[1] : p[0]))) return true;
             return false;
         });
@@ -509,6 +514,8 @@ final class Rules {
         String method = "GET", path = "/", query = "", body = "";
         final List<String[]> params = new ArrayList<>();
         final List<String> parts = new ArrayList<>();
+        /** the adapter's decoded path views (Info.pathView), for the path rules only */
+        final List<String> paths = new ArrayList<>();
         boolean malformed;
         Map<String, String> headers = Collections.emptyMap();
         Object bodyObj; // a parsed JSON object or array, walked whole by the SSRF rule
@@ -590,6 +597,7 @@ final class Rules {
         c.method = info.method == null || info.method.isEmpty() ? "GET" : info.method.toUpperCase(java.util.Locale.ROOT);
         c.path = Js.lenientDecode(rawPath);
         if (c.path.isEmpty()) c.path = "/";
+        for (String v : info.pathViews) if (!v.equals(c.path)) c.paths.add(v);
         c.query = String.join("&", qs);
         c.malformed = find(pat.overlong, rawPath) || find(pat.overlong, rawQuery);
         return c;
