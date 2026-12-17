@@ -1,0 +1,195 @@
+// @xtarwall/xdefend feeds: PURE formatters that map one minimal guard event (the object the guard hands your
+// `onEvent` callback) into the shapes a SIEM / SOAR / identity provider reads — OCSF, ECS (Elastic Common Schema)
+// and a flat Sentinel-style row. No dependencies, NO network code, no I/O: these functions only shape an object.
+// Shipping the result anywhere is your app's own job, done with your app's own network client, OUTSIDE the guard
+// (see examples/feeds). The guard package stays "no dependencies, no network code".
+//
+// The event every formatter takes (exactly the PII-light fields the guard already hands `onEvent`, never a body and
+// never a query string):
+//   { type: "rule_match" | "decoy_hit" | "slam_blocked",
+//     action: "observed" | "blocked",
+//     ruleId: string | null,   // the matched rule id (rule_match / a slammed rule); null otherwise
+//     ref: string | null,      // the decoy id (decoy_hit) or the slam id (slam_blocked); null otherwise
+//     method: string, path: string,              // path has no query string
+//     ip?: string, asn?: number, country?: string, userAgent?: string,
+//     timestamp: number }      // ms since the epoch, from the guard's own clock
+//
+// Field names and the envelope are matched to what @xtarwall/xwatch already ships (its OCSF Detection Finding and its
+// Sentinel row), so XDefend live events and XWatch findings speak the same schema. XDefend never calls a finding
+// "proven": an observed rule match is Informational/Low, a block is Medium, a decoy or slam hit (a route your pages
+// never link to, or a path Xtarwall proved for your org) is High.
+
+/** the product every formatter stamps on its output; override any field through opts.product (and opts.productVersion). */
+const PRODUCT = Object.freeze({ name: "XDefend", vendor: "Xtarwall", url: "https://github.com/xtarwall/xdefend" });
+
+/** severity level for an event: a block is weightier than an observe; a decoy touch or a proved-path slam is highest.
+ *  Never above Low/Informational for an un-acted (observe) rule match — XDefend does not claim a match is real. */
+export function feedSeverity(ev) {
+  if (ev.type === "decoy_hit" || ev.type === "slam_blocked") return "high";
+  if (ev.action === "blocked") return "medium";
+  return "low";
+}
+
+const OCSF_SEV_ID = Object.freeze({ info: 1, low: 2, medium: 3, high: 4, critical: 5 });
+const OCSF_SEV_NAME = Object.freeze({ info: "Informational", low: "Low", medium: "Medium", high: "High", critical: "Critical" });
+// XWatch's Sentinel severity mapping, reused verbatim so the two tools' rows line up.
+const SENTINEL_SEV = Object.freeze({ critical: "High", high: "High", medium: "Medium", low: "Low", info: "Informational" });
+
+/** a short, body-free sentence describing the event (used as the OCSF/ECS message and the Sentinel row's Message). */
+export function describeFeedEvent(ev) {
+  const where = `${ev.method || "?"} ${ev.path || "/"}`;
+  if (ev.type === "decoy_hit") return `Blocked a request that touched decoy ${ev.ref ?? "?"} (${where}).`;
+  if (ev.type === "slam_blocked") return `Blocked a request to a path Xtarwall proved for your organisation${ev.ruleId ? ` (rule ${ev.ruleId})` : ""} (${where}).`;
+  const verb = ev.action === "blocked" ? "Blocked a request matching" : "Recorded a match for";
+  return `${verb} rule ${ev.ruleId ?? "?"} (${where}, ${ev.action === "blocked" ? "block" : "observe"} mode).`;
+}
+
+const ms = (ev) => (Number.isFinite(ev && ev.timestamp) ? ev.timestamp : Date.now());
+const product = (opts) => {
+  const p = (opts && opts.product) || {};
+  return { name: p.name ?? PRODUCT.name, vendor: p.vendor ?? PRODUCT.vendor, url: p.url ?? PRODUCT.url, version: (opts && opts.productVersion) ?? p.version };
+};
+/** a stable id for one event (OCSF finding_info.uid). No crypto (the package forbids it): the kind, the rule/decoy/slam
+ *  reference, the source and the time are enough to tell two events apart and to de-duplicate a re-sent one. */
+function eventUid(ev) {
+  return `${ev.type}:${ev.ruleId ?? ev.ref ?? "-"}:${ev.ip ?? "-"}:${ms(ev)}`;
+}
+
+/**
+ * OCSF Detection Finding (class_uid 2004, category 2 "Findings", activity 1 "Create"), schema 1.10.0, matched to the
+ * envelope @xtarwall/xwatch writes (metadata.product, finding_info, severity_id/severity, status, is_alert, message).
+ * The request's source and path ride along as a standard OCSF src_endpoint / http_request and in `unmapped`.
+ * @param {object} ev one guard event  @param {{ product?: object, productVersion?: string, repoId?: string }} [opts]
+ */
+export function toOcsf(ev, opts = {}) {
+  const sev = feedSeverity(ev);
+  const pr = product(opts);
+  const t = ms(ev);
+  const isAlert = ev.action === "blocked";
+  const uid = eventUid(ev);
+  const out = {
+    activity_id: 1,
+    activity_name: "Create",
+    category_uid: 2,
+    category_name: "Findings",
+    class_uid: 2004,
+    class_name: "Detection Finding",
+    type_uid: 200401,
+    type_name: "Detection Finding: Create",
+    time: t,
+    severity_id: OCSF_SEV_ID[sev],
+    severity: OCSF_SEV_NAME[sev],
+    status_id: 1,
+    status: "New",
+    is_alert: isAlert,
+    message: describeFeedEvent(ev),
+    metadata: {
+      version: "1.10.0",
+      product: { name: pr.name, vendor_name: pr.vendor, url_string: pr.url, ...(pr.version ? { version: pr.version } : {}) },
+      uid,
+      labels: [ev.type, ev.action],
+    },
+    finding_info: {
+      uid,
+      title: describeFeedEvent(ev),
+      desc: describeFeedEvent(ev),
+      types: [ev.type, ev.ruleId].filter(Boolean),
+      analytic: { name: ev.ruleId ?? ev.ref ?? ev.type, type_id: 1, type: "Rule", uid: `${ev.type}/${ev.ruleId ?? ev.ref ?? "-"}` },
+    },
+    // the source and the request ride as a standard OCSF Evidence Artifact (Detection Finding 2004 has no top-level
+    // src_endpoint / http_request, and the class is additionalProperties:false, so they belong here). `url` is always
+    // present so the evidence satisfies the Evidence Artifact anyOf even for an ip-less event (a request with no
+    // cf-connecting-ip / undefined ipOf): http_request alone is a valid property but NOT one of the anyOf branches,
+    // whereas url and src_endpoint are, so url keeps ip-less OCSF schema-valid for a strict SIEM.
+    evidences: [{
+      url: { path: ev.path },
+      ...(ev.ip || Number.isFinite(ev.asn) || ev.country ? {
+        src_endpoint: {
+          ...(ev.ip ? { ip: ev.ip } : {}),
+          ...(Number.isFinite(ev.asn) ? { autonomous_system: { number: ev.asn } } : {}),
+          ...(ev.country ? { location: { country: ev.country } } : {}),
+        },
+      } : {}),
+      http_request: { http_method: ev.method, url: { path: ev.path }, ...(ev.userAgent ? { user_agent: ev.userAgent } : {}) },
+    }],
+    resources: [{ name: ev.path || "app", uid: `${opts.repoId ?? pr.name}:${ev.path || "app"}`, type: "application" }],
+    unmapped: {
+      type: ev.type,
+      action: ev.action,
+      ...(ev.ref ? { ref: ev.ref } : {}),
+      ...(opts.repoId ? { repo: opts.repoId } : {}),
+    },
+  };
+  return out;
+}
+
+/**
+ * Elastic Common Schema (ECS) document: an observer=waf alert/event with source, http, url and user_agent fields any
+ * Elastic / OpenSearch SIEM reads. A block is event.kind "alert", outcome "success", type "denied"; an observe is
+ * event.kind "event", outcome "unknown", type "allowed".
+ * @param {object} ev one guard event  @param {{ product?: object, productVersion?: string }} [opts]
+ */
+export function toEcs(ev, opts = {}) {
+  const sev = feedSeverity(ev);
+  const pr = product(opts);
+  const isAlert = ev.action === "blocked";
+  return {
+    "@timestamp": new Date(ms(ev)).toISOString(),
+    message: describeFeedEvent(ev),
+    event: {
+      kind: isAlert ? "alert" : "event",
+      category: ["intrusion_detection"],
+      type: [isAlert ? "denied" : "allowed"],
+      action: ev.type,
+      outcome: isAlert ? "success" : "unknown",
+      provider: "xdefend",
+      module: "xdefend",
+      dataset: "xdefend.guard",
+      severity: OCSF_SEV_ID[sev],
+    },
+    ...(ev.ruleId || ev.ref ? { rule: { ...(ev.ruleId ? { id: ev.ruleId, name: ev.ruleId } : {}), ...(ev.ref ? { uuid: ev.ref } : {}), ruleset: "xdefend" } } : {}),
+    source: {
+      ...(ev.ip ? { ip: ev.ip } : {}),
+      ...(Number.isFinite(ev.asn) ? { as: { number: ev.asn } } : {}),
+      ...(ev.country ? { geo: { country_iso_code: ev.country } } : {}),
+    },
+    http: { request: { method: ev.method } },
+    url: { path: ev.path },
+    ...(ev.userAgent ? { user_agent: { original: ev.userAgent } } : {}),
+    observer: { vendor: pr.vendor, product: pr.name, type: "waf", ...(pr.version ? { version: pr.version } : {}) },
+    tags: [ev.type, ev.action],
+  };
+}
+
+/** The columns a Sentinel-style flat row carries, reusing @xtarwall/xwatch's column names where they overlap
+ *  (TimeGenerated, Tool, ToolVersion, RuleId, Severity, Method). Stable order; add, never rename. */
+export const SIEM_COLUMNS = Object.freeze([
+  "TimeGenerated", "Tool", "ToolVersion", "Type", "Action", "RuleId", "Ref",
+  "Severity", "Method", "Path", "SourceIp", "Asn", "Country", "UserAgent", "Message",
+]);
+
+/**
+ * A flat, generic SIEM / webhook row (one JSON object), good for Microsoft Sentinel's Logs Ingestion API, Splunk HEC's
+ * `event` field, a SOAR webhook or any log pipeline. Reuses XWatch's Sentinel column names.
+ * @param {object} ev one guard event  @param {{ product?: object, productVersion?: string }} [opts]
+ */
+export function toSiemEvent(ev, opts = {}) {
+  const pr = product(opts);
+  return {
+    TimeGenerated: new Date(ms(ev)).toISOString(),
+    Tool: pr.name,
+    ToolVersion: pr.version ?? "",
+    Type: ev.type,
+    Action: ev.action,
+    RuleId: ev.ruleId ?? "",
+    Ref: ev.ref ?? "",
+    Severity: SENTINEL_SEV[feedSeverity(ev)],
+    Method: ev.method ?? "",
+    Path: ev.path ?? "",
+    SourceIp: ev.ip ?? "",
+    Asn: Number.isFinite(ev.asn) ? ev.asn : "",
+    Country: ev.country ?? "",
+    UserAgent: ev.userAgent ?? "",
+    Message: describeFeedEvent(ev),
+  };
+}

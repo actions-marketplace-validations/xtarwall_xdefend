@@ -60,6 +60,14 @@
 // request it blocks (block mode) logs ONE line through console.info: what happened, and what XShield from xtarwall.com
 // adds. Once per process (a Worker: once per isolate), never per request, never with a reporter. The line carries the
 // rule id and the mode only, never anything from the request; a console that throws is ignored (fail open).
+// ONEVENT (optional, OFF by default): a local callback, called in BOTH local-only and reporter mode, once for each
+// security-relevant event the guard already produces (a rule match in observe or block, a decoy / canary hit, a slam
+// block). It gets the SAME minimal, PII-light fields the reporter is given — rule id, action, method, path WITHOUT its
+// query, IP / ASN / country, user agent, a timestamp — never a request body and never a query string. It is
+// fire-and-forget (never in the request path, waitUntil in a Worker), a throw or a rejection in it never reaches the
+// request (onError is told), and it adds NO network code to the guard: shipping an event to a SIEM / SOAR / identity
+// provider is the host app's own job, done with the host app's own network client (see feeds.js for pure OCSF / ECS /
+// SIEM formatters and examples/feeds for a shipping recipe). No onEvent (the default) = nothing happens.
 
 import { RULES, RULE_IDS, CONSOLE_TOGGLES, CONSTANTS, requestContext, matchRules } from "./rules.js";
 
@@ -122,6 +130,11 @@ export const GUARD = Object.freeze({
   rateLimit: Object.freeze({ matches: Object.freeze({ default: 10, min: 2, max: 10_000 }), perSeconds: Object.freeze({ default: 60, min: 1, max: 3600 }), holdSeconds: Object.freeze({ default: 60, min: 1, max: 3600 }) }),
   proxyHops: Object.freeze({ default: 0, min: 0, max: 10 }),
   maxSources: Object.freeze({ default: 50_000, min: 100, max: 1_000_000 }),
+  // strict uploads: when on, a multipart body with a part the guard could not fully inspect (opaque binary bytes, or
+  // bytes past the read budget / maxBody) is refused in block mode instead of letting the upload through. Default off:
+  // such a part passes un-scanned (uploads keep working). The JS core takes a parsed body from the app, so a port's
+  // own raw-multipart adapter (python/, go/) enforces this; the JS guard honours an adapter-set info.unscanned.
+  strictUploads: Object.freeze({ default: false }),
   // the block length a console answer may carry (applyConsole; not a local option, ports without a console ignore it)
   consoleBlockSeconds: Object.freeze({ default: 600, min: 1, max: 86_400 }),
   // what a port's own adapter reads as the body (the JS guard gets req.body from the app's parser): JSON (application/json
@@ -219,7 +232,7 @@ function parseSlams(list, t, caseSensitive) {
  *   disable?: string[], rules?: object[], decoys?: { inspect: Function, report: Function },
  *   blockSeconds?: number, rateLimit?: { matches: number, perSeconds: number, holdSeconds: number } | false,
  *   inspectBody?: boolean, ipOf?: (req: any) => string | undefined, workerInspectBody?: boolean, maxBody?: number,
- *   trap?: { slam?: boolean, caseSensitivePaths?: boolean }, hints?: boolean, now?: () => number, onError?: (e: unknown) => void }} opts
+ *   strictUploads?: boolean, trap?: { slam?: boolean, caseSensitivePaths?: boolean }, hints?: boolean, now?: () => number, onError?: (e: unknown) => void }} opts
  */
 export function createLiveGuard(opts = {}) {
   if (!opts || typeof opts !== "object") throw new Error("live guard: options must be an object");
@@ -240,6 +253,7 @@ export function createLiveGuard(opts = {}) {
   const localMode = o.mode === "block" ? "block" : "observe";
   const allowBlock = o.allowBlock !== false;
   const hints = o.hints !== false;   // local-only mode: one console.info line per process (hintOnce); false = never
+  const strictUploads = o.strictUploads === true;   // opt-in, default off: see GUARD.strictUploads and info.unscanned below
   const off = new Set(o.disable || []);
   const rules = (o.rules || RULES).filter((r) => !off.has(r.id));
   const decoys = o.decoys || null;
@@ -255,6 +269,11 @@ export function createLiveGuard(opts = {}) {
   // onError can never break fail-open: a non-function is ignored and a throwing one is swallowed
   const userOnError = typeof o.onError === "function" ? o.onError : null;
   const onError = (e) => { if (userOnError) try { userOnError(e); } catch { /* fail open */ } };
+  // onEvent: a local sink called for each security-relevant event, in local-only mode AND with a reporter. It never
+  // sits in the request path (fire and forget, like the reporter), gets only the minimal PII-light fields (no body, no
+  // query), and adds no network code: a bad value is refused up front, a throw or rejection inside it is caught below.
+  if (o.onEvent !== undefined && o.onEvent !== null && typeof o.onEvent !== "function") throw new Error("live guard: onEvent must be a function");
+  const onEvent = typeof o.onEvent === "function" ? o.onEvent : null;
   // SLAM: absent `trap` or trap.slam !== true = no slam ever applies
   const tp = o.trap && typeof o.trap === "object" ? Object.assign(Object.create(null), o.trap) : null;
   const slamOn = !!(tp && tp.slam === true);
@@ -277,6 +296,12 @@ export function createLiveGuard(opts = {}) {
   const safe = (p) => Promise.resolve(p).catch((e) => { onError(e); });
   /** one reporter call: a throw or a rejection never reaches the request (onError is told). */
   const fire = (f) => { try { const p = f(); return p && typeof p.then === "function" ? safe(p) : null; } catch (e) { onError(e); return null; } };
+  /** hand one security event to the local onEvent sink (if set), fire-and-forget like the reporter; never throws into
+   *  the request. `build` is a thunk: when no sink is set it is never called, so no event object is allocated and no
+   *  request field (e.g. the user-agent header) is read on the match path; when one is, the event is built lazily
+   *  INSIDE fire's try, so a throw while building it is caught (onError told) and can never flip decide's response open.
+   *  The event is frozen so the sink cannot mutate it into another call. */
+  const emitEvent = (build, tasks) => { if (!onEvent) return; const q = fire(() => onEvent(Object.freeze(build()))); if (q) tasks.push(q); };
 
   let consoleMode = null;           // the mode from the last VERIFIED console answer
   let consoleOff = new Set();        // the rules the org switched off in its console (CONSOLE_TOGGLES only), last VERIFIED pull
@@ -450,6 +475,14 @@ export function createLiveGuard(opts = {}) {
         try { hit = await decoys.inspect(info); } catch (e) { onError(e); }
         if (hit) {
           blockIp(info.ip, blockMs);
+          // decoy runs before requestContext, so build the same minimal fields (path without query) lazily in the
+          // thunk — nothing here is touched when onEvent is unset, and a throw while building (e.g. a custom adapter's
+          // header()) is caught by fire, so it can never turn the decoy's 404/401 into a pass.
+          emitEvent(() => {
+            let dctx = null; try { dctx = requestContext(info, { inspectBody: false }); } catch { /* fail open */ }
+            const dpath = dctx ? ((dctx.path.startsWith("/") ? dctx.path : "/").replace(/[^!-~]/g, "").slice(0, 512) || "/") : "/";
+            return { type: "decoy_hit", action: "blocked", ruleId: null, ref: hit.decoyId, method: dctx ? dctx.method : String(info.method || "").toUpperCase(), path: dpath, ip: info.ip, asn: info.asn, country: info.country, userAgent: dctx ? dctx.header("user-agent").slice(0, 512) : uaOf(info.headers), timestamp: now() };
+          }, tasks);
           if (reporter) { const t = fire(() => decoys.report(hit.decoyId, info)); if (t) tasks.push(t); }  // local-only mode: nothing is reported
           return { respond: respond(hit.kind === "route" ? R.decoyRoute : R.decoyCanary), tasks, rule: null };
         }
@@ -459,14 +492,33 @@ export function createLiveGuard(opts = {}) {
       // SLAM: a path Xtarwall proved for your org is denied (any mode); a slammed rule blocks even in observe mode
       const sl = activeSlams();
       const sp = sl.length ? slamPathHit(ctx, sl) : null;
-      if (sp) { const q = trapEvent("slam_blocked", info, path, sp.id); if (q) tasks.push(q); return { respond: respond(R.blocked), tasks, rule: null }; }
+      if (sp) {
+        emitEvent(() => ({ type: "slam_blocked", action: "blocked", ruleId: sp.ruleId ?? null, ref: sp.id, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
+        const q = trapEvent("slam_blocked", info, path, sp.id); if (q) tasks.push(q); return { respond: respond(R.blocked), tasks, rule: null };
+      }
       const sr = new Set(sl.filter((s) => s.ruleId).map((s) => s.ruleId));
       let r = null, forced = false;
       if (!blocking && sr.size) { r = matchRules(ctx, rules.filter((x) => sr.has(x.id))); forced = !!r; }
       if (!r) r = matchRules(ctx, consoleOff.size ? rules.filter((x) => !consoleOff.has(x.id) || sr.has(x.id)) : rules);
-      if (!r) return { respond: null, tasks, rule: null };
+      if (!r) {
+        // strict uploads (after every rule, as the ports answer an unread body): an adapter that parsed a raw
+        // multipart body (python/, go/) marks info.unscanned when a part could not be fully inspected
+        // (opaque binary). The JS core takes an already-parsed body, so a plain Express app never sets this.
+        if (strictUploads && info.unscanned) {
+          const action = blocking ? "blocked" : "observed";
+          if (local && hints && !hinted) hintOnce("body.unscanned", action);
+          emitEvent(() => ({ type: "rule_match", action, ruleId: "body.unscanned", ref: null, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
+          if (reporter) {
+            const q = fire(() => reporter.event("body.unscanned", action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), method: ctx.method, path }));
+            if (q) tasks.push(q);
+          }
+          return { respond: blocking ? respond(R.blocked) : null, tasks, rule: "body.unscanned" };
+        }
+        return { respond: null, tasks, rule: null };
+      }
       const action = blocking || forced ? "blocked" : "observed";
       if (local && hints && !hinted) hintOnce(r.id, action);
+      emitEvent(() => ({ type: "rule_match", action, ruleId: r.id, ref: null, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
       if (reporter) {
         const q = fire(() => reporter.event(r.id, action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), method: ctx.method, path }));
         if (q) tasks.push(q);
@@ -508,7 +560,7 @@ export function createLiveGuard(opts = {}) {
   }
   /** wait for every report the reporter still has queued or in flight (tests; a graceful shutdown). */
   async function drain() { if (reporter) { try { await reporter.drain(); } catch (e) { onError(e); } } }
-  return { local, decide, express, worker, mode, isBlocked, consoleDisabled: () => [...consoleOff], pull: () => (reporter ? fire(() => reporter.pull()) : null), drain,
+  return { local, strictUploads, decide, express, worker, mode, isBlocked, consoleDisabled: () => [...consoleOff], pull: () => (reporter ? fire(() => reporter.pull()) : null), drain,
     sources: () => ({ blocked: blocked.size, held: holds.size, counting: counts.size, networks: nets.size, heapNodes: blockHeap.size, overflowTokens: bucket.tokens }),
     isHeld: (ip) => { const k = sourceKey(ip); const h = k ? holds.get(k) : undefined; return h !== undefined && h > now(); },
     trap: () => ({ slam: slamOn, slams: activeSlams().map((s) => ({ ...s })) }),

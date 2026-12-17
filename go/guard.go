@@ -107,6 +107,10 @@ type Options struct {
 	IPOf func(r *http.Request) string
 	// MaxSources: the size of the block and rate-limit tables (default 50000, 100..1000000). 0 = the default.
 	MaxSources int
+	// StrictUploads (default false): when a multipart body holds a part the guard cannot fully inspect (opaque binary
+	// bytes it does not decode), refuse it in block mode (403, rule body.unscanned) instead of letting the upload
+	// through. Default off: such a part passes un-scanned and uploads keep working. Does nothing when InspectBody is off.
+	StrictUploads bool
 	// Hints: Bool(false) = never print the one-time hint line.
 	Hints *bool
 	// Now: the clock in milliseconds (tests). Default: the wall clock.
@@ -329,28 +333,30 @@ func (h *blockHeap) Pop() interface{} {
 
 // Guard is the live guard. Safe for concurrent use.
 type Guard struct {
-	localMode   Mode
-	allowBlock  bool
-	hints       bool
-	rules       []Rule
-	decoys      *DecoyGuard
-	blockMs     float64
-	rlOn        bool
-	rlMatches   float64
-	rlPerMs     float64
-	rlHoldMs    float64
-	inspectBody bool
-	maxBody     int
-	maxRead     int
-	maxUpload   int
-	tooLargeOn  bool // body.too-large, body.encoding, body.uninspectable: on unless disabled
-	encodingOn  bool
-	uninspectOn bool
-	proxyHops   int
-	ipOf        func(*http.Request) string
-	maxSources  float64
-	clock       func() float64
-	onErr       func(error)
+	localMode     Mode
+	allowBlock    bool
+	hints         bool
+	rules         []Rule
+	decoys        *DecoyGuard
+	blockMs       float64
+	rlOn          bool
+	rlMatches     float64
+	rlPerMs       float64
+	rlHoldMs      float64
+	inspectBody   bool
+	maxBody       int
+	maxRead       int
+	maxUpload     int
+	tooLargeOn    bool // body.too-large, body.encoding, body.uninspectable, body.unscanned: on unless disabled
+	encodingOn    bool
+	uninspectOn   bool
+	unscannedOn   bool
+	strictUploads bool // opt-in, default off: refuse a multipart part the guard could not fully inspect
+	proxyHops     int
+	ipOf          func(*http.Request) string
+	maxSources    float64
+	clock         func() float64
+	onErr         func(error)
 
 	mu       sync.Mutex
 	lastNow  float64
@@ -367,22 +373,23 @@ type Guard struct {
 func New(o Options) *Guard {
 	G := spec.Guard
 	g := &Guard{
-		localMode:   Observe,
-		allowBlock:  o.AllowBlock == nil || *o.AllowBlock,
-		hints:       o.Hints == nil || *o.Hints,
-		decoys:      o.Decoys,
-		blockMs:     clampOpt(o.BlockSeconds, G.BlockSeconds) * 1000,
-		inspectBody: o.InspectBody == nil || *o.InspectBody,
-		maxBody:     o.MaxBody,
-		proxyHops:   int(clampInt(o.ProxyHops, G.ProxyHops)),
-		ipOf:        o.IPOf,
-		maxSources:  clampInt(o.MaxSources, G.MaxSources),
-		clock:       o.Now,
-		onErr:       o.OnError,
-		blocked:     map[string]float64{},
-		holds:       newOmap[float64](),
-		counts:      newOmap[*window](),
-		nets:        map[string]*omap[struct{}]{},
+		localMode:     Observe,
+		allowBlock:    o.AllowBlock == nil || *o.AllowBlock,
+		hints:         o.Hints == nil || *o.Hints,
+		decoys:        o.Decoys,
+		blockMs:       clampOpt(o.BlockSeconds, G.BlockSeconds) * 1000,
+		inspectBody:   o.InspectBody == nil || *o.InspectBody,
+		maxBody:       o.MaxBody,
+		proxyHops:     int(clampInt(o.ProxyHops, G.ProxyHops)),
+		ipOf:          o.IPOf,
+		maxSources:    clampInt(o.MaxSources, G.MaxSources),
+		strictUploads: o.StrictUploads,
+		clock:         o.Now,
+		onErr:         o.OnError,
+		blocked:       map[string]float64{},
+		holds:         newOmap[float64](),
+		counts:        newOmap[*window](),
+		nets:          map[string]*omap[struct{}]{},
 	}
 	if o.Mode == Block {
 		g.localMode = Block
@@ -392,6 +399,7 @@ func New(o Options) *Guard {
 		off[id] = true
 	}
 	g.tooLargeOn, g.encodingOn, g.uninspectOn = !off[tooLargeID], !off[encodingID], !off[uninspectableID]
+	g.unscannedOn = !off[unscannedID]
 	for _, r := range allRules {
 		if !off[r.ID] {
 			g.rules = append(g.rules, r)
@@ -778,6 +786,7 @@ const (
 	tooLargeID      = "body.too-large"
 	encodingID      = "body.encoding"
 	uninspectableID = "body.uninspectable"
+	unscannedID     = "body.unscanned"
 )
 
 var uninspectableRule = Rule{ID: uninspectableID, Family: "evasion",

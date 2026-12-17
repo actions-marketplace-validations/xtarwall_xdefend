@@ -1,6 +1,6 @@
 {
   "name": "@xtarwall/xdefend",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "license": "Apache-2.0",
   "exports": "./index.js",
   "publish": {
@@ -10,6 +10,7 @@
       "guard.js",
       "rules.js",
       "client.js",
+      "feeds.js",
       "README.md",
       "LICENSE",
       "NOTICE",
