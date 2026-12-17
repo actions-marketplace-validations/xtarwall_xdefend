@@ -250,7 +250,7 @@ jobs:
           cargo +"$TOOLCHAIN" --version
           cargo +"$TOOLCHAIN" test --message-format=short
           if [ "$TOOLCHAIN" = stable ]; then cargo +stable clippy --all-features --all-targets --message-format=short -- -D warnings; fi
-          cargo +"$TOOLCHAIN" test --all-features --message-format=short
+          cargo +"$TOOLCHAIN" test --all-features --no-fail-fast --message-format=short
           cargo +stable package --list --allow-dirty > /dev/null
       - name: The Rust IDNA table is what scripts/gen-rust-idna.py writes
         run: python3 scripts/gen-rust-idna.py --check

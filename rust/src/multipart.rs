@@ -747,6 +747,7 @@ impl Drop for Spool {
 
 /// How multer (axum's Multipart) reads a Content-Disposition: its `extract_from`, ported verbatim (a case-sensitive
 /// substring search; `filename*=` ends the search with no file name; a value that is not UTF-8 is no value).
+#[cfg_attr(not(feature = "tower"), allow(dead_code))]
 pub(crate) fn multer_reader(header: &[u8]) -> Option<(Option<String>, bool)> {
     fn ws(c: u8) -> bool {
         c.is_ascii_whitespace()

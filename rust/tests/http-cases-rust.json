@@ -1,4 +1,21 @@
 {
  "about": "conformance/http-cases.json cases where a Rust stack hands the app different bytes than Node does, so the Rust answer differs from the JS one. Each entry: case id, stack (tower = axum/hyper, actix = actix-web), the JS decision, the Rust decision, why the app cannot see the bytes the JS case assumes (or reads them differently), and the test that proves it. Read by tests/common/mod.rs; an entry whose case now gives the JS answer fails the run.",
- "cases": []
+ "cases": [
+  {
+   "id": "m-filename-star-valid-binary",
+   "stack": "tower",
+   "js": {"block": 200, "observe": false},
+   "rust": {"block": 403, "observe": true},
+   "why": "multer (axum's Multipart) never reads filename*: its extract_from stops at 'filename*=' and gives no file name, so the part is a FIELD to the app, which reads its bytes with field.text() / bytes(). The guard's RFC 2231 reading says 'file' (binary, skipped). The readers disagree, so the body is uninspectable (fail closed): never a part the app reads as a field while the guard skips it as a file (REVIEW-JVM #1).",
+   "proof": "rust/tests/tower_body.rs::multipart_filename_star_alone_is_a_field_to_multer"
+  },
+  {
+   "id": "m-filename-star-valid-binary",
+   "stack": "actix",
+   "js": {"block": 200, "observe": false},
+   "rust": {"block": 403, "observe": true},
+   "why": "actix-web's ContentDisposition (what actix-multipart reads) gives get_filename() == None for filename* alone (it is only get_filename_ext()), so apps that branch on get_filename() read the part as a field. The guard's reading says 'file'; the readers disagree, so the body is uninspectable (fail closed).",
+   "proof": "rust/tests/actix_cases.rs::actix_reads_filename_star_alone_as_no_file_name"
+  }
+ ]
 }

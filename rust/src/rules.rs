@@ -11,7 +11,9 @@ use crate::{Body, Info, View};
 /// One request rule, in match order.
 pub(crate) struct Rule {
     pub id: String,
+    #[allow(dead_code)]
     pub family: String,
+    #[allow(dead_code)]
     pub title: String,
     pub test: fn(&Ctx) -> bool,
 }

@@ -102,9 +102,7 @@ pub fn parse_v6(s: &str) -> Option<[i64; 8]> {
             return None;
         }
         let mut g = head.clone();
-        for _ in 0..(8 - head.len() - rest.len()) {
-            g.push("0");
-        }
+        g.extend(std::iter::repeat("0").take(8 - head.len() - rest.len()));
         g.extend(rest);
         g
     } else {

@@ -8,7 +8,7 @@ use axum::routing::post;
 use std::net::SocketAddr;
 use tower_layer::Layer;
 use xdefend::tower::XDefendLayer;
-use xdefend::{Mode, Options, Report};
+use xdefend::{Mode, Options, RateLimit, Report};
 
 fn tag(rep: Option<axum::Extension<Report>>, mut r: Response) -> Response {
     let rep = rep.map(|x| x.0).unwrap_or_default();
@@ -42,6 +42,7 @@ async fn multipart(rep: Option<axum::Extension<Report>>, mut m: Multipart) -> Re
 }
 
 fn start(o: Options) -> SocketAddr {
+    let o = Options { rate_limit: RateLimit::Off, ..o };
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
     l.set_nonblocking(true).unwrap();

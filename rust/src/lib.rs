@@ -242,9 +242,7 @@ pub fn source_keys(ip: &str) -> Option<Vec<String>> {
         let rest = host::split_non_empty(halves[1], ":");
         let mut g = head.clone();
         let fill = 8i64 - head.len() as i64 - rest.len() as i64;
-        for _ in 0..fill.max(0) {
-            g.push("0");
-        }
+        g.extend(std::iter::repeat("0").take(fill.max(0) as usize));
         g.extend(rest);
         g
     } else {
@@ -335,7 +333,7 @@ impl<V> OMap<V> {
             self.order.remove(&s);
         }
     }
-    fn to_end(&mut self, k: &str) {
+    fn move_to_end(&mut self, k: &str) {
         if let Some(e) = self.map.get_mut(k) {
             self.order.remove(&e.0);
             self.seq += 1;
@@ -638,10 +636,10 @@ impl XDefend {
         }
         if let Some(w) = st.counts.get(k) {
             let nets = w.nets.clone();
-            st.counts.to_end(k);
+            st.counts.move_to_end(k);
             for p in nets.iter() {
                 if let Some(s) = st.nets.get_mut(p) {
-                    s.to_end(k);
+                    s.move_to_end(k);
                 }
             }
         } else {

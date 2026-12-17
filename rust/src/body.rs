@@ -67,12 +67,6 @@ impl ViewSet {
             self.list.push(View::Doc(v));
         }
     }
-    pub(crate) fn add(&mut self, v: View) {
-        match v {
-            View::Text(s) => self.add_text(s),
-            View::Doc(d) => self.add_doc(d),
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

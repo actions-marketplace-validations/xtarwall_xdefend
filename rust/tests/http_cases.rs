@@ -6,7 +6,7 @@ use axum::response::Response;
 use std::net::SocketAddr;
 use tower_layer::Layer;
 use xdefend::tower::XDefendLayer;
-use xdefend::{Mode, Options, Report};
+use xdefend::{Mode, Options, RateLimit, Report};
 
 async fn echo(req: Request) -> Response {
     let rep = req.extensions().get::<Report>().cloned().unwrap_or_default();
@@ -26,6 +26,7 @@ async fn echo(req: Request) -> Response {
 }
 
 pub fn start(o: Options) -> SocketAddr {
+    let o = Options { rate_limit: RateLimit::Off, ..o };
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
     l.set_nonblocking(true).unwrap();
