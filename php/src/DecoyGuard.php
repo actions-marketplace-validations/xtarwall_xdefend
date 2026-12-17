@@ -91,26 +91,55 @@ final class DecoyGuard
         }
         $ws = '[' . Js::WS_CLASS . ']';
         $out = [];
+        $failed = null;
         foreach ($values as $v) {
-            if (!is_string($v) || $v === '' || Js::len($v) > 4096) {
+            if (!is_string($v) || $v === '') {
                 continue;
             }
-            if (Rules::m('~^(?:[bB][eE][aA][rR][eE][rR]|[tT][oO][kK][eE][nN])' . $ws . '+([^\n\r\x{2028}\x{2029}]+)$~uD', $v, $m)) {
-                $out[] = Js::trim($m[1]);
+            if (preg_match('//u', $v) !== 1) {
+                $v = Js::latin1($v); // header bytes as Node reads them (latin1); never a /u regex on invalid UTF-8
+            }
+            try {
+                $one = $this->credentialOf($v, $ws);
+            } catch (\Throwable $e) {
+                $failed = $failed ?? $e; // the other values are still checked
                 continue;
             }
-            if (Rules::m('~^[bB][aA][sS][iI][cC]' . $ws . '+([A-Za-z0-9+/=]+)$~uD', $v, $m)) {
-                $t = Js::atob($m[1]);
-                if ($t !== null) {
-                    $parts = explode(':', $t);
-                    $out[] = $parts[0];
-                    $out[] = implode(':', array_slice($parts, 1));
-                }
-                continue;
+            foreach ($one as $x) {
+                $out[] = $x;
             }
-            $out[] = Js::trim($v);
         }
-        return array_values(array_filter($out, static fn ($x) => $x !== ''));
+        $out = array_values(array_filter($out, static fn ($x) => $x !== ''));
+        if ($failed !== null) {
+            // a hit in another value still wins; with none, the caller answers uninspectable
+            foreach ($out as $c) {
+                if (isset($this->canaries[self::canarySha256($c)])) {
+                    return $out;
+                }
+            }
+            throw $failed;
+        }
+        return $out;
+    }
+
+    /** the credential strings in one header value */
+    private function credentialOf(string $v, string $ws): array
+    {
+        if (Js::len($v) > 4096) {
+            return [];
+        }
+        if (Rules::m('~^(?:[bB][eE][aA][rR][eE][rR]|[tT][oO][kK][eE][nN])' . $ws . '+([^\n\r\x{2028}\x{2029}]+)$~uD', $v, $m)) {
+            return [Js::trim($m[1])];
+        }
+        if (Rules::m('~^[bB][aA][sS][iI][cC]' . $ws . '+([A-Za-z0-9+/=]+)$~uD', $v, $m)) {
+            $t = Js::atob($m[1]);
+            if ($t === null) {
+                return [];
+            }
+            $parts = explode(':', $t);
+            return [$parts[0], implode(':', array_slice($parts, 1))];
+        }
+        return [Js::trim($v)];
     }
 
     /** ['decoyId' => id, 'kind' => 'route'|'canary'] or null */

@@ -283,7 +283,8 @@ final class MultipartScan
         if ($this->fields) {
             $everything = new \stdClass();
             $max = 0;
-            foreach ($this->fields as [$name, $ts]) {
+            $fields = array_map(static fn ($f) => [Js::propKey((string) $f[0]), $f[1]], $this->fields);
+            foreach ($fields as [$name, $ts]) {
                 $max = max($max, count($ts));
                 foreach ($ts as $t) {
                     if (property_exists($everything, $name)) {
@@ -298,7 +299,7 @@ final class MultipartScan
             for ($vi = 0; $vi < $max; $vi++) {
                 $first = new \stdClass();
                 $last = new \stdClass();
-                foreach ($this->fields as [$name, $ts]) {
+                foreach ($fields as [$name, $ts]) {
                     $t = $ts[$vi] ?? $ts[0];
                     if (!property_exists($first, $name)) {
                         $first->{$name} = $t;

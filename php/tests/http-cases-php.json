@@ -120,7 +120,7 @@
                 "block": 200,
                 "observe": false
             },
-            "why": "PHP stops at the closing delimiter and ignores the junk; the app reads only the fields in appReads, which the guard inspects.",
+            "why": "PHP ignores text after the close delimiter that is not another delimiter; any part it does parse there reaches $_POST, which the guard inspects (FixRoundTest: a part after the close delimiter carrying an SSRF is blocked).",
             "appReads": {
                 "post": {
                     "a": "1"

@@ -1,6 +1,6 @@
 # XDefend for PHP
 
-The XDefend in-app request guard for PHP 8.1+, with the same decisions as the JavaScript guard (`conformance/cases.json`,
+The XDefend in-app request guard for PHP 8.2+, with the same decisions as the JavaScript guard (`conformance/cases.json`,
 100%). No dependencies, no network code: every request is checked in your own PHP process and nothing leaves it.
 
 - **observe** (the default): a match lets the request through and is recorded.
@@ -71,8 +71,32 @@ Options (as in JS, camelCase): `mode`, `allowBlock`, `disable`, `decoys` (a `Dec
 | Symfony `RequestSubscriber` | a real `HttpKernel` + `EventDispatcher` handling `Request::create(...)` |
 | Laravel `Middleware` | `Illuminate\Http\Request` objects through `handle()` (illuminate/http); a full Laravel app kernel is not booted in CI |
 
-Not tested, so a **sketch**: Laravel Octane, RoadRunner, Swoole, FrankenPHP worker mode (no superglobals; the PSR-15 or
-Symfony/Laravel adapters are the route there).
+Not tested, so a **sketch**: Laravel Octane, RoadRunner, Swoole, FrankenPHP worker mode.
+
+**Worker runtimes (one PHP process serves many requests):** use the PSR-15, Symfony or Laravel adapter, which decide on
+the request object they are handed. `prepend.php` runs once per worker boot, not per request, so it guards nothing
+there. `Globals::guard()` keeps its decision in `$_SERVER['XDEFEND_DECISION']`, never in a process static, so a second
+call in the same request (`prepend.php` and then `index.php`) returns the first decision, and a runtime that resets
+`$_SERVER` per request (FrankenPHP) gets a fresh one. Call it inside your request loop, never once at boot.
+
+**Errors fail closed.** A throw while reading the request (a key PHP objects cannot hold, a broken stream, a parser error)
+or inside the decision itself is `body.uninspectable`: 403 in block mode, reported in observe mode, and `onError` is told.
+Only an `XDefend` that cannot be created at all (bad options) lets requests through.
+
+**Authorization on the zero-code path** is read as Symfony's `ServerBag` reads it: `HTTP_AUTHORIZATION`, else
+`REDIRECT_HTTP_AUTHORIZATION` (Apache + PHP-FPM rewrites), else `PHP_AUTH_USER` / `PHP_AUTH_PW` (mod_php Basic, rebuilt as
+`Basic …`), else `PHP_AUTH_DIGEST`. The decoy canaries are checked in every one of them.
+
+**PUT / PATCH bodies and `request_parse_body()` (PHP 8.4+), with `prepend.php` or `Globals::guard()`:** the guard reads
+`php://input` to inspect the body, and PHP then gives `request_parse_body()` nothing (`[[], []]`): any read of
+`php://input`, and any earlier `request_parse_body()` call, uses up what that function parses, and PHP has no way to put it
+back. `php://input` itself still holds an urlencoded body. So an app that parses PUT / PATCH with `request_parse_body()`
+should use the Symfony, Laravel or PSR-15 adapter instead of the zero-code path, or read `php://input`. Nothing reaches the
+app uninspected either way (tested in `FixRoundTest`).
+
+**JSON keys starting with `\0`:** JavaScript parses `{"\u0000": 1}`, PHP objects cannot hold such a key, so such a raw
+JSON body is `body.uninspectable` (403 in block mode). Keys in forms, multipart and parsed bodies that start with `\0` are
+inspected (written `\0…` in the views).
 
 **Rate limits and decoy blocks hold per process.** Under PHP-FPM or mod_php every request starts with fresh state, so
 the 429 hold and the decoy block of a source do not carry to the next request (the 403 for a matching request does).
@@ -80,7 +104,7 @@ They hold in long-running servers. A shared store (APCu / Redis) is a follow-up.
 
 ## How it reads the body
 
-The one rule: the guard inspects exactly what your app will read. Verified under `php -S` (PHP 8.5; the CI runs 8.1 and
+The one rule: the guard inspects exactly what your app will read. Verified under `php -S` (PHP 8.5; the CI runs 8.2 and
 the latest release) and held by `tests/PhpParserTest.php`:
 
 - `application/x-www-form-urlencoded` and `multipart/form-data` POST bodies are parsed by PHP's SAPI into `$_POST` and
@@ -98,6 +122,10 @@ the latest release) and held by `tests/PhpParserTest.php`:
   http-case whose PHP answer differs from the shared policy, with what PHP hands the app (`appReads`) and the proof test.
 - Raw multipart bytes that do reach PHP code (PUT / PATCH, `enable_post_data_reading=Off`, a PSR-7 stream) are read by
   the strict scanner of the other ports: anything frameworks may read two ways is `body.uninspectable`.
+- PSR-15: at most the read cap plus one byte (`maxRead`, or `maxUpload` for multipart) is copied, in 64 KiB chunks, to
+  `php://temp`. A `Content-Length` past the cap is `body.too-large` without reading. A non-seekable body (with a
+  `StreamFactory`) is replaced by the copy, or past the cap by the copied prefix joined to the unread rest (observe mode;
+  413 in block mode).
 - JSON bodies (Laravel and Symfony read `php://input`): parsed (objects kept apart from arrays), and the first value when
   bytes follow it. A declared charset adds a view; UTF-16/32 bodies are read too.
 - `Content-Encoding: gzip` / `deflate` is inflated (at most `maxRead`); PHP itself never inflates, so `$_POST` is always

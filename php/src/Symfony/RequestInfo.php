@@ -51,6 +51,20 @@ final class RequestInfo
         return Globals::build($g, $r->getRealMethod(), Js::latin1($uri), $headers, $ip, $r->request->all(), $files, $open, $raw);
     }
 
+    /** the info for a request whose reading threw (Globals::failInfo with what can still be read safely) */
+    public static function failInfo($r): array
+    {
+        $m = null;
+        $u = null;
+        try {
+            $m = $r->server->get('REQUEST_METHOD');
+            $u = $r->server->get('REQUEST_URI');
+        } catch (\Throwable $e) {
+            // the request line stays '/'
+        }
+        return Globals::failInfo($m, $u);
+    }
+
     private static function flatFiles(array $files, string $prefix, array &$out): void
     {
         foreach ($files as $k => $f) {

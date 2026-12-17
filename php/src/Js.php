@@ -198,10 +198,30 @@ final class Js
         return strtr($s, 'abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ');
     }
 
-    /** String.prototype.trim */
+    /** String.prototype.trim. Invalid UTF-8 (or any PCRE error) throws RegexError, never a silent '' */
     public static function trim(string $s): string
     {
-        return (string) preg_replace('/^[' . self::WS_CLASS . ']+|[' . self::WS_CLASS . ']+$/uD', '', $s);
+        $r = preg_replace('/^[' . self::WS_CLASS . ']+|[' . self::WS_CLASS . ']+$/uD', '', $s);
+        if ($r === null) {
+            throw new RegexError('trim: ' . preg_last_error_msg());
+        }
+        return $r;
+    }
+
+    /**
+     * a request key made safe as a \stdClass property name (PHP throws on a name starting with "\0"), one to one: a
+     * leading "\0" becomes the two characters \0 and a leading backslash is doubled, every other key is unchanged
+     */
+    public static function propKey(string $k): string
+    {
+        $c = $k[0] ?? '';
+        if ($c === "\0") {
+            return '\\0' . substr($k, 1);
+        }
+        if ($c === '\\') {
+            return '\\\\' . substr($k, 1);
+        }
+        return $k;
     }
 
     /** every run of %XX decoded as UTF-8 with the WHATWG decoder; anything else stays literal */
@@ -221,6 +241,10 @@ final class Js
         try {
             $v = json_decode($text, false, 10000, JSON_THROW_ON_ERROR);
         } catch (\JsonException $e) {
+            if ($e->getCode() === JSON_ERROR_INVALID_PROPERTY_NAME) {
+                // a key starting with "\0": JS parses it, PHP objects cannot hold it; never read as "not JSON"
+                throw new \UnexpectedValueException('JSON key starting with NUL: uninspectable');
+            }
             return [false, null];
         }
         return [true, $v];

@@ -12,36 +12,42 @@ namespace XDefend;
  */
 final class Globals
 {
-    /** the last decision in this process (observe mode: ['respond' => null, 'rule' => id|null]) */
+    /** the last decision made in this process (for reading only; never reused for another request) */
     public static ?array $last = null;
-    private static bool $done = false;
+    /** where guard() keeps this request's decision: in $_SERVER, which lives exactly as long as the request it describes */
+    public const DECISION_KEY = 'XDEFEND_DECISION';
     private const FIRST_ONLY = ['age', 'authorization', 'content-length', 'content-type', 'etag', 'expires', 'from', 'host', 'if-modified-since',
         'if-unmodified-since', 'last-modified', 'location', 'max-forwards', 'proxy-authorization', 'referer', 'retry-after', 'server', 'user-agent'];
 
     /**
      * check this request; in block mode a match is answered here and the script ends (exit). $guard: an XDefend, or
-     * its options (['mode' => 'block', ...]). Runs once per request (a second call returns the first decision).
-     * Fails open: an error inside the guard lets the request through (onError is told).
+     * its options (['mode' => 'block', ...]). Runs once per request: the decision is kept in
+     * $_SERVER['XDEFEND_DECISION'] (a second call in the same request, e.g. prepend.php then index.php, returns it), never
+     * in a process static, so a worker runtime that resets $_SERVER per request gets a fresh decision each time.
+     * An error while reading the request is body.uninspectable (403 in block mode), never a pass; only an XDefend that
+     * cannot be created at all (bad options) lets the request through.
      */
     public static function guard($guard = null, bool $exit = true): array
     {
-        if (self::$done && self::$last !== null) {
-            return self::$last;
+        $prev = $_SERVER[self::DECISION_KEY] ?? null;
+        if (is_array($prev) && array_key_exists('respond', $prev) && array_key_exists('rule', $prev)) {
+            return self::$last = $prev;
         }
-        self::$done = true;
         $pass = ['respond' => null, 'rule' => null];
         try {
             $g = $guard instanceof XDefend ? $guard : XDefend::create(is_array($guard) ? $guard : []);
         } catch (\Throwable $e) {
-            self::$last = $pass;
-            return $pass;
+            $_SERVER[self::DECISION_KEY] = $pass;
+            return self::$last = $pass;
         }
         try {
-            $d = $g->decide(self::info($g));
+            $info = self::info($g);
         } catch (\Throwable $e) {
             $g->onError($e);
-            $d = $pass;
+            $info = self::failInfo($_SERVER['REQUEST_METHOD'] ?? null, $_SERVER['REQUEST_URI'] ?? null);
         }
+        $d = $g->decide($info);
+        $_SERVER[self::DECISION_KEY] = $d;
         self::$last = $d;
         if ($d['respond']) {
             self::respond($d['respond']);
@@ -50,6 +56,52 @@ final class Globals
             }
         }
         return $d;
+    }
+
+    /** the info for a request whose reading threw: uninspectable (403 in block mode), checked on its request line only */
+    public static function failInfo($method, $url): array
+    {
+        return ['method' => is_string($method) && $method !== '' ? $method : 'GET', 'url' => is_string($url) && $url !== '' ? Js::latin1($url) : '/',
+            'headers' => [], 'ip' => null, 'uninspectable' => true];
+    }
+
+    /**
+     * the headers PHP code can read from $_SERVER, as Symfony's ServerBag::getHeaders() builds them: HTTP_*, CONTENT_TYPE
+     * / CONTENT_LENGTH / CONTENT_MD5, and Authorization from HTTP_AUTHORIZATION, else REDIRECT_HTTP_AUTHORIZATION (Apache +
+     * FPM rewrites), else PHP_AUTH_USER / PHP_AUTH_PW (mod_php Basic) rebuilt as Basic, else PHP_AUTH_DIGEST.
+     * [headers, every Authorization value found (for the decoy canaries)]
+     */
+    public static function serverHeaders(array $server): array
+    {
+        $headers = [];
+        foreach ($server as $k => $v) {
+            if (is_string($k) && strncmp($k, 'HTTP_', 5) === 0 && is_string($v)) {
+                $headers[Js::lower(str_replace('_', '-', substr($k, 5)))] = Js::latin1($v);
+            }
+        }
+        foreach (['CONTENT_TYPE' => 'content-type', 'CONTENT_LENGTH' => 'content-length', 'CONTENT_MD5' => 'content-md5'] as $k => $n) {
+            if (isset($server[$k]) && is_string($server[$k]) && $server[$k] !== '') {
+                $headers[$n] = Js::latin1($server[$k]);
+            }
+        }
+        $auth = [];
+        $str = static fn ($k) => isset($server[$k]) && is_string($server[$k]) && $server[$k] !== '' ? $server[$k] : null;
+        foreach (['HTTP_AUTHORIZATION', 'REDIRECT_HTTP_AUTHORIZATION'] as $k) {
+            if (($v = $str($k)) !== null) {
+                $auth[] = Js::latin1($v);
+            }
+        }
+        if (($u = $str('PHP_AUTH_USER')) !== null) {
+            $auth[] = Js::latin1('Basic ' . base64_encode($u . ':' . ($str('PHP_AUTH_PW') ?? '')));
+        }
+        if (($v = $str('PHP_AUTH_DIGEST')) !== null) {
+            $auth[] = Js::latin1($v);
+        }
+        $auth = array_values(array_unique($auth));
+        if ($auth && !isset($headers['authorization'])) {
+            $headers['authorization'] = $auth[0];
+        }
+        return [$headers, $auth];
     }
 
     /** the request info from the PHP globals */
@@ -62,20 +114,10 @@ final class Globals
             $qs = (string) ($server['QUERY_STRING'] ?? '');
             $uri = ($p === '' ? '/' : $p) . ($qs !== '' ? '?' . $qs : '');
         }
-        $headers = [];
-        foreach ($server as $k => $v) {
-            if (is_string($k) && strncmp($k, 'HTTP_', 5) === 0 && is_string($v)) {
-                $headers[Js::lower(str_replace('_', '-', substr($k, 5)))] = Js::latin1($v);
-            }
-        }
-        foreach (['CONTENT_TYPE' => 'content-type', 'CONTENT_LENGTH' => 'content-length'] as $k => $n) {
-            if (isset($server[$k]) && is_string($server[$k]) && $server[$k] !== '') {
-                $headers[$n] = Js::latin1($server[$k]);
-            }
-        }
+        [$headers, $auth] = self::serverHeaders($server);
         $ip = self::ip($g, $server, $server['REMOTE_ADDR'] ?? null, $headers['x-forwarded-for'] ?? null);
         return self::build($g, (string) ($server['REQUEST_METHOD'] ?? 'GET'), Js::latin1($uri), $headers, $ip, $_POST,
-            Body::flattenFiles($_FILES), static fn () => @fopen('php://input', 'rb'), null);
+            Body::flattenFiles($_FILES), static fn () => @fopen('php://input', 'rb'), count($auth) > 1 ? ['authorization' => $auth] : null);
     }
 
     /** ipOf(server) when given (an ipOf that throws is reported and the request still checked, with no IP), else
@@ -126,6 +168,18 @@ final class Globals
         if ($rawHeaders) {
             $info['rawHeaders'] = $rawHeaders;
         }
+        try {
+            return self::withBody($g, $info, $headers, $post, $files, $openInput);
+        } catch (\Throwable $e) {
+            // a throw while reading the body (a key PHP cannot hold, a broken stream, a parser error): never a pass
+            $g->onError($e);
+            $info['uninspectable'] = true;
+            return $info;
+        }
+    }
+
+    private static function withBody(XDefend $g, array $info, array $headers, $post, array $files, ?callable $openInput): array
+    {
         [$kind, $enc, $unread] = Body::plan($g, $headers);
         if ($kind === null) {
             return $info;
@@ -279,10 +333,10 @@ final class Globals
         return $o;
     }
 
-    /** for tests: let guard() run again in this process */
+    /** for tests: let guard() run again for the same $_SERVER */
     public static function resetForTests(): void
     {
-        self::$done = false;
+        unset($_SERVER[self::DECISION_KEY]);
         self::$last = null;
     }
 }

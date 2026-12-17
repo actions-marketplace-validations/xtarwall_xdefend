@@ -8,6 +8,7 @@ use Psr\Http\Message\ResponseFactoryInterface;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use Psr\Http\Message\StreamFactoryInterface;
+use Psr\Http\Message\StreamInterface;
 use Psr\Http\Message\UploadedFileInterface;
 use Psr\Http\Server\MiddlewareInterface;
 use Psr\Http\Server\RequestHandlerInterface;
@@ -20,8 +21,10 @@ use XDefend\XDefend;
 /**
  * PSR-15 middleware (Slim, Mezzio, any PSR-15 pipeline): $app->add(new Middleware($guard, $responseFactory)).
  * Inspects what the app reads: the parsed body, the uploaded files' names, types and text content, and the raw body
- * stream (read and rewound when seekable; a non-seekable body is copied to a new stream when a StreamFactory is given,
- * else it is uninspectable). Requires psr/http-server-middleware (Composer "suggest").
+ * stream. At most the read cap plus one byte is ever copied (maxRead, or maxUpload for multipart), in 64 KiB chunks,
+ * to php://temp: a seekable body is read and rewound; a non-seekable one is replaced (a StreamFactory is needed, else it
+ * is uninspectable) by the copy, or past the cap by the copied prefix joined to the unread rest (observe mode; block
+ * mode answers 413). A Content-Length past the cap is too-large without reading. Requires psr/http-server-middleware.
  */
 final class Middleware implements MiddlewareInterface
 {
@@ -41,11 +44,20 @@ final class Middleware implements MiddlewareInterface
         $g = $this->guard;
         try {
             [$info, $request] = $this->info($request);
-            $d = $g->decide($info);
         } catch (\Throwable $e) {
+            // reading the request threw: uninspectable (403 in block mode), never a pass
             $g->onError($e);
-            $d = ['respond' => null, 'rule' => null];
+            $m = null;
+            $u = null;
+            try {
+                $m = $request->getMethod();
+                $u = $request->getServerParams()['REQUEST_URI'] ?? null;
+            } catch (\Throwable $e2) {
+                // the request line stays '/'
+            }
+            $info = Globals::failInfo($m, $u);
         }
+        $d = $g->decide($info);
         $request = $request->withAttribute('xdefend', $d);
         if (!$d['respond']) {
             return $handler->handle($request);
@@ -76,36 +88,63 @@ final class Middleware implements MiddlewareInterface
         $ip = Globals::ip($g, $request, $server['REMOTE_ADDR'] ?? null, $headers['x-forwarded-for'] ?? null);
         $body = $request->getBody();
         $uninspectable = false;
-        if (!$body->isSeekable() && $g->inspectBody) {
-            if ($this->streams) {
-                $copy = $this->streams->createStream((string) $body);
-                $request = $request->withBody($copy);
-                $body = $copy;
+        $over = false;
+        $open = null;
+        $temp = null;
+        [$kind] = Body::plan($g, $headers);
+        if ($kind !== null) {
+            $cap = ($kind === 'multipart' ? $g->maxUpload : $g->maxRead) + 1;
+            $cl = Body::contentLength($headers['content-length'] ?? null);
+            if ($cl !== null && $cl >= $cap) {
+                $over = true; // never read: the app reads it uninspected (413 in block mode)
+            } elseif ($body->isSeekable()) {
+                $open = static function () use ($body, $cap) {
+                    $body->rewind();
+                    [$fh] = self::copy($body, $cap);
+                    $body->rewind();
+                    return $fh;
+                };
+            } elseif ($this->streams) {
+                [$temp, $over] = self::copy($body, $cap);
+                $request = $request->withBody($over ? new JoinedStream($temp, $body) : $this->streams->createStreamFromResource($temp));
+                $open = static function () use ($temp) {
+                    rewind($temp);
+                    return $temp;
+                };
             } else {
                 $uninspectable = true; // reading it would take it from the app
             }
         }
-        $open = $uninspectable ? null : static function () use ($body) {
-            $body->rewind();
-            $fh = fopen('php://temp', 'w+b');
-            while (!$body->eof()) {
-                $c = $body->read(65536);
-                if ($c === '') {
-                    break;
-                }
-                fwrite($fh, $c);
-            }
-            $body->rewind();
-            rewind($fh);
-            return $fh;
-        };
         $files = [];
         self::flatFiles($request->getUploadedFiles(), '', $files);
         $info = Globals::build($g, $request->getMethod(), Js::latin1($uri), $headers, $ip, $request->getParsedBody(), $files, $open, $raw);
+        if ($temp !== null) {
+            rewind($temp); // the app reads the copy from its first byte
+        }
         if ($uninspectable) {
             $info['uninspectable'] = true;
         }
+        if ($over && empty($info['uninspectable'])) {
+            $info['unread'] = 'too-large';
+        }
         return [$info, $request];
+    }
+
+    /** [a php://temp copy of at most $cap bytes of $s (from where it stands), rewound; true when it held $cap or more] */
+    private static function copy(StreamInterface $s, int $cap): array
+    {
+        $fh = fopen('php://temp', 'w+b');
+        $n = 0;
+        while ($n < $cap && !$s->eof()) {
+            $c = $s->read(min(65536, $cap - $n));
+            if ($c === '') {
+                break;
+            }
+            fwrite($fh, $c);
+            $n += strlen($c);
+        }
+        rewind($fh);
+        return [$fh, $n >= $cap];
     }
 
     private static function flatFiles(array $files, string $prefix, array &$out): void

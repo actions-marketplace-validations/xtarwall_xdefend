@@ -38,11 +38,13 @@ final class RequestSubscriber implements EventSubscriberInterface
         }
         $r = $event->getRequest();
         try {
-            $d = $this->guard->decide(RequestInfo::build($this->guard, $r));
+            $info = RequestInfo::build($this->guard, $r);
         } catch (\Throwable $e) {
+            // reading the request threw: uninspectable (403 in block mode), never a pass
             $this->guard->onError($e);
-            return;
+            $info = RequestInfo::failInfo($r);
         }
+        $d = $this->guard->decide($info);
         $r->attributes->set('xdefend', $d);
         if ($d['respond']) {
             $headers = ['Content-Type' => Rules::$SPEC['guard']['responses']['contentType']] + ($d['respond']['headers'] ?? []);

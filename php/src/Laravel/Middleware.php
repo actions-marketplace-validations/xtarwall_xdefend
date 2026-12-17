@@ -28,11 +28,13 @@ final class Middleware
     public function handle($request, \Closure $next)
     {
         try {
-            $d = $this->guard->decide(RequestInfo::build($this->guard, $request));
+            $info = RequestInfo::build($this->guard, $request);
         } catch (\Throwable $e) {
+            // reading the request threw: uninspectable (403 in block mode), never a pass
             $this->guard->onError($e);
-            return $next($request);
+            $info = RequestInfo::failInfo($request);
         }
+        $d = $this->guard->decide($info);
         $request->attributes->set('xdefend', $d);
         if (!$d['respond']) {
             return $next($request);

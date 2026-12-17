@@ -510,12 +510,14 @@ final class XDefend
                 $lim = $resp['limited'];
                 return ['respond' => ['status' => $lim['status'], 'text' => $lim['text'], 'headers' => [$lim['retryAfterHeader'] => (string) (int) ceil($wait / 1000)]], 'rule' => null];
             }
+            $decoyFailed = false;
             if ($this->decoys !== null) {
                 $hit = null;
                 try {
                     $hit = $this->decoys->inspect($info);
                 } catch (\Throwable $e) {
                     $this->onError($e);
+                    $decoyFailed = true; // a canary check that could not run: uninspectable, never "no hit"
                 }
                 if ($hit) {
                     try {
@@ -550,9 +552,13 @@ final class XDefend
                 } else {
                     $r = Rules::match(Rules::requestContext($info, $ib, $this->maxBody), $this->rules);
                 }
-            } catch (RegexError $e) {
+            } catch (\Throwable $e) {
+                // any engine error on request input (PCRE limit, a key PHP cannot hold, a TypeError): never a pass
                 $this->onError($e);
                 $r = $this->uninspectableOn ? Rules::UNINSPECTABLE : null;
+            }
+            if (!$r && $decoyFailed && $this->uninspectableOn) {
+                $r = Rules::UNINSPECTABLE;
             }
             if (!$r && $ib) {
                 $unread = $info['unread'] ?? null;
@@ -586,9 +592,30 @@ final class XDefend
             }
             return ['respond' => self::resp($resp['blocked']), 'rule' => $r];
         } catch (\Throwable $e) {
-            $this->onError($e);
+            try {
+                $this->onError($e);
+            } catch (\Throwable $e2) {
+                // the decision below still stands
+            }
+            return $this->failClosed();
+        }
+    }
+
+    /** an error inside decide() itself: body.uninspectable (403 in block mode, reported in observe), never a pass */
+    private function failClosed(): array
+    {
+        if (!$this->uninspectableOn) {
             return ['respond' => null, 'rule' => null];
         }
+        try {
+            $blocking = $this->mode() === 'block';
+            $text = Rules::$SPEC['guard']['responses']['blocked'];
+            $blocked = self::resp($text);
+        } catch (\Throwable $e) {
+            $blocking = true;
+            $blocked = ['status' => 403, 'text' => 'Forbidden'];
+        }
+        return ['respond' => $blocking ? $blocked : null, 'rule' => Rules::UNINSPECTABLE];
     }
 
     private static function resp(array $r): array

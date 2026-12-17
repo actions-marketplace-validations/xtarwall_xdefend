@@ -138,7 +138,7 @@ final class Body
                 continue;
             }
             $i = strpos($piece, '=');
-            $k = Js::lenientDecode(str_replace('+', ' ', $i === false ? $piece : substr($piece, 0, $i)));
+            $k = Js::propKey(Js::lenientDecode(str_replace('+', ' ', $i === false ? $piece : substr($piece, 0, $i))));
             $v = Js::lenientDecode(str_replace('+', ' ', $i === false ? '' : substr($piece, $i + 1)));
             if (property_exists($out, $k)) {
                 $cur = $out->{$k};
@@ -234,7 +234,7 @@ final class Body
             $isObj = $v instanceof \stdClass || !Js::isList($v);
             $out = $isObj ? new \stdClass() : [];
             foreach (($v instanceof \stdClass ? get_object_vars($v) : $v) as $k => $x) {
-                $kk = $f((string) $k);
+                $kk = Js::propKey($f((string) $k));
                 if ($isObj) {
                     $out->{$kk} = self::mapLeaves($x, $f);
                 } else {
@@ -254,7 +254,7 @@ final class Body
                 $nested = true;
                 self::flatten($x, $key, $out, $nested);
             } else {
-                $out->{$key} = $x;
+                $out->{Js::propKey($key)} = $x;
             }
         }
     }
@@ -447,7 +447,7 @@ final class Body
             return;
         }
         foreach ($views as $x) {
-            if ($x === $v || (!is_string($x) && !is_string($v) && $x == $v)) {
+            if ($x === $v || (!is_string($x) && !is_string($v) && Js::stringify($x) === Js::stringify($v))) {
                 return;
             }
         }
@@ -660,7 +660,7 @@ final class Body
             if ($full !== null && $full !== '') {
                 $m->full_path = Js::scrub((string) $full);
             }
-            $meta->{Js::scrub((string) $field)} = $m;
+            $meta->{Js::propKey(Js::scrub((string) $field))} = $m;
             if ((int) $err !== 0 || $tmp === null || $tmp === '') {
                 continue;
             }

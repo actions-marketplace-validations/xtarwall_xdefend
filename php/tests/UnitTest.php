@@ -6,14 +6,20 @@ use XDefend\Body;
 use XDefend\DecoyGuard;
 use XDefend\XDefend;
 
-T::test('unit: fail open on an internal error (onError is told, the request passes)', static function (): void {
+T::test('unit: an internal error while inspecting fails closed (onError is told; body.uninspectable, 403 in block mode)', static function (): void {
     $seen = [];
     $g = XDefend::create(['mode' => 'block', 'hints' => false, 'onError' => static function ($e) use (&$seen) {
         $seen[] = $e;
     }]);
     $d = $g->decide(['method' => 'GET', 'url' => new \stdClass(), 'headers' => []]);
-    T::eq(['respond' => null, 'rule' => null], $d);
+    T::eq(['respond' => ['status' => 403, 'text' => 'Forbidden'], 'rule' => 'body.uninspectable'], $d);
     T::eq(1, count($seen));
+    $o = XDefend::create(['hints' => false, 'onError' => static function (): void {
+    }]);
+    T::eq(['respond' => null, 'rule' => 'body.uninspectable'], $o->decide(['method' => 'GET', 'url' => new \stdClass(), 'headers' => []]), 'observe reports it');
+    $off = XDefend::create(['mode' => 'block', 'hints' => false, 'disable' => ['body.uninspectable'], 'onError' => static function (): void {
+    }]);
+    T::eq(['respond' => null, 'rule' => null], $off->decide(['method' => 'GET', 'url' => new \stdClass(), 'headers' => []]), 'only with the rule turned off does it pass');
 });
 
 T::test('unit: a PCRE engine error on request input is never a silent pass (body.uninspectable)', static function (): void {
