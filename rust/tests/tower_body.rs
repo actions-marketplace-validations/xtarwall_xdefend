@@ -221,6 +221,8 @@ fn an_octet_stream_body_read_by_a_string_extractor_is_inspected() {
     assert_eq!(r.body, attack.to_vec(), "String read the bytes the guard read");
     assert_eq!(r.header("x-rule"), "ssrf.metadata-host");
     assert_eq!(post_raw(block, "/text", "application/octet-stream", attack).status, 403);
-    let r = post_raw(block, "/len", "application/octet-stream", &[0xff, 0x00, 0x01, 0x02, 0x80]);
-    assert_eq!((r.status, String::from_utf8_lossy(&r.body).to_string()), (200, "5".to_string()));
+    // a real binary body (invalid UTF-8, which a String extractor rejects) is exempt and reaches the handler
+    let png: Vec<u8> = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a].into_iter().chain((0..5000u32).map(|i| (i % 256) as u8)).collect();
+    let r = post_raw(block, "/len", "application/octet-stream", &png);
+    assert_eq!((r.status, String::from_utf8_lossy(&r.body).to_string()), (200, png.len().to_string()));
 }

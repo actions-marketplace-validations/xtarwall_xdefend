@@ -87,8 +87,8 @@ fn with_connect_info_a_decoy_toucher_is_blocked() {
     let a = start(opts(&t, "/.env"), true);
     let r = get_(a, "/ok");
     assert_eq!((r.status, r.header("x-ip-unknown")), (200, "0"));
-    assert_eq!(get_(a, "/.env").status, 403, "the decoy");
-    assert_ne!(get_(a, "/ok").status, 200, "the source that touched the decoy is blocked");
+    assert_eq!(get_(a, "/.env").status, 404, "the decoy answers believably");
+    assert_ne!(get_(a, "/ok").status, 200, "the source that touched the decoy is now blocked");
     assert_eq!(told(&t, "no source IP"), 0);
 }
 
@@ -114,7 +114,7 @@ fn without_an_ip_the_guard_says_so_once_and_in_the_report() {
     let a = start(opts(&t, "/.env"), false);
     let r = get_(a, "/ok");
     assert_eq!((r.status, r.header("x-ip-unknown")), (200, "1"));
-    assert_eq!(get_(a, "/.env").status, 403);
+    assert_eq!(get_(a, "/.env").status, 404);
     assert_eq!(get_(a, "/ok").status, 200, "no IP: nobody can be blocked, which is said, never silent");
     assert_eq!(told(&t, "no source IP"), 1, "{:?}", t.lock().unwrap());
 }
@@ -124,6 +124,6 @@ fn inside_router_nest_the_original_path_is_read_and_it_is_said_once() {
     let t: Told = Default::default();
     let a = start_nested(opts(&t, "/api/secret"));
     assert_eq!(get_(a, "/api/ok").status, 200);
-    assert_eq!(get_(a, "/api/secret").status, 403, "the decoy path as the client sent it, not as nest stripped it");
+    assert_eq!(get_(a, "/api/secret").status, 404, "the decoy path as the client sent it, not as nest stripped it");
     assert_eq!(told(&t, "inside an axum Router"), 1, "{:?}", t.lock().unwrap());
 }
