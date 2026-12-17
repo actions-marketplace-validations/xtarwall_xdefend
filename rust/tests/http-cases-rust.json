@@ -1,0 +1,4 @@
+{
+ "about": "conformance/http-cases.json cases where a Rust stack hands the app different bytes than Node does, so the Rust answer differs from the JS one. Each entry: case id, stack (tower = axum/hyper, actix = actix-web), the JS decision, the Rust decision, why the app cannot see the bytes the JS case assumes (or reads them differently), and the test that proves it. Read by tests/common/mod.rs; an entry whose case now gives the JS answer fails the run.",
+ "cases": []
+}

@@ -1,0 +1,230 @@
+//! A tower Layer: axum, hyper and anything built on tower / http 1.x. Wrap the WHOLE app (the outermost service), so
+//! the guard reads the raw request target and every byte of the body before any extractor:
+//!
+//! ```ignore
+//! let app = axum::Router::new().route("/", axum::routing::post(handler));
+//! let guarded = xdefend::tower::XDefendLayer::new(xdefend::Options { mode: xdefend::Mode::Block, ..Default::default() }).layer(app);
+//! axum::serve(listener, axum::ServiceExt::into_make_service(guarded)).await?;
+//! ```
+//!
+//! The inner service gets `Request<ReplayBody<B>>`: every byte the guard read (the spooled multipart copy, or the
+//! chunks of any other body), then the rest of the stream, so axum's Form, Json, Bytes and Multipart extractors read
+//! exactly the bytes the guard read. A multipart part counts as a file only when multer (axum's Multipart) and the
+//! guard agree. What the guard saw is in the request extensions as `xdefend::Report`. A blocked request's unread body
+//! is drained (at most 4 MiB) before the answer, so the client reads the answer before the connection closes.
+
+use crate::inspect::{Inspection, Replay, Report, RequestHead};
+use crate::multipart::multer_reader;
+use crate::{Options, XDefend};
+use bytes::Bytes;
+use http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
+use http_body::{Body as HttpBody, Frame, SizeHint};
+use http_body_util::BodyExt;
+use std::future::Future;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+/// The error type of the replayed body.
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Your own source-IP function (overrides proxy_hops), e.g. reading axum's ConnectInfo from the extensions.
+pub type IpOf = Arc<dyn Fn(&http::request::Parts) -> Option<String> + Send + Sync>;
+
+const DRAIN_MAX: usize = 4 << 20;
+
+/// The guard as a tower Layer.
+#[derive(Clone)]
+pub struct XDefendLayer {
+    guard: Arc<XDefend>,
+    ip_of: Option<IpOf>,
+}
+
+impl XDefendLayer {
+    pub fn new(o: Options) -> XDefendLayer {
+        XDefendLayer { guard: Arc::new(XDefend::new(o)), ip_of: None }
+    }
+    /// A layer around a guard you already hold (to read `sources()` or `is_blocked()` too).
+    pub fn from_guard(guard: Arc<XDefend>) -> XDefendLayer {
+        XDefendLayer { guard, ip_of: None }
+    }
+    /// Your own source-IP function. By default the peer is a `core::net::SocketAddr` in the request extensions
+    /// (insert it, or use this), and X-Forwarded-For is read only with `proxy_hops`.
+    pub fn ip_of(mut self, f: impl Fn(&http::request::Parts) -> Option<String> + Send + Sync + 'static) -> XDefendLayer {
+        self.ip_of = Some(Arc::new(f));
+        self
+    }
+    pub fn guard(&self) -> &Arc<XDefend> {
+        &self.guard
+    }
+}
+
+impl<S> tower_layer::Layer<S> for XDefendLayer {
+    type Service = XDefendService<S>;
+    fn layer(&self, inner: S) -> XDefendService<S> {
+        XDefendService { inner, guard: self.guard.clone(), ip_of: self.ip_of.clone() }
+    }
+}
+
+/// The guarded service.
+#[derive(Clone)]
+pub struct XDefendService<S> {
+    inner: S,
+    guard: Arc<XDefend>,
+    ip_of: Option<IpOf>,
+}
+
+/// The request body the inner service reads: the bytes the guard read, then the rest of the original body.
+pub struct ReplayBody<B> {
+    replay: Replay,
+    err: Option<BoxError>,
+    rest: Option<Pin<Box<B>>>,
+    trailers: Option<HeaderMap>,
+}
+
+impl<B> HttpBody for ReplayBody<B>
+where
+    B: HttpBody<Data = Bytes>,
+    B::Error: Into<BoxError>,
+{
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let this = self.get_mut();
+        if let Some(c) = this.replay.next_chunk() {
+            return Poll::Ready(Some(c.map(|v| Frame::data(Bytes::from(v))).map_err(|e| Box::new(e) as BoxError)));
+        }
+        if let Some(e) = this.err.take() {
+            this.rest = None;
+            return Poll::Ready(Some(Err(e)));
+        }
+        if let Some(r) = this.rest.as_mut() {
+            match r.as_mut().poll_frame(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(f))) => return Poll::Ready(Some(Ok(f))),
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e.into()))),
+                Poll::Ready(None) => this.rest = None,
+            }
+        }
+        if let Some(t) = this.trailers.take() {
+            return Poll::Ready(Some(Ok(Frame::trailers(t))));
+        }
+        Poll::Ready(None)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.replay.chunks.is_empty() && self.replay.spool.is_none() && self.err.is_none() && self.rest.is_none() && self.trailers.is_none()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::default()
+    }
+}
+
+/// The head of a request as the guard reads it.
+pub(crate) fn head_of(parts: &http::request::Parts, has_body: bool, ip_of: &Option<IpOf>, guard: &XDefend) -> RequestHead {
+    let target = parts.uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
+    let headers = parts.headers.iter().map(|(k, v)| (k.as_str().to_string(), v.as_bytes().to_vec())).collect();
+    let peer = parts.extensions.get::<core::net::SocketAddr>().map(|a| a.ip().to_string()).unwrap_or_default();
+    let ip = ip_of.as_ref().map(|f| {
+        catch_unwind(AssertUnwindSafe(|| f(parts))).unwrap_or_else(|_| {
+            guard.on_error("xdefend: ip_of: panic");
+            None
+        })
+    });
+    // a panicking or empty ip_of: the request is still checked, without an IP (guard.js)
+    let ip = ip.map(|x| x.unwrap_or_default());
+    RequestHead { method: parts.method.as_str().to_string(), target, headers, peer, ip, has_body }
+}
+
+fn answer<R: From<String>>(r: crate::Response) -> Response<R> {
+    let mut res = Response::new(R::from(r.text));
+    *res.status_mut() = StatusCode::from_u16(r.status).unwrap_or(StatusCode::FORBIDDEN);
+    res.headers_mut().insert(http::header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    for (k, v) in r.headers {
+        if let (Ok(k), Ok(v)) = (http::header::HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v)) {
+            res.headers_mut().insert(k, v);
+        }
+    }
+    res
+}
+
+impl<S, B, R> tower_service::Service<Request<B>> for XDefendService<S>
+where
+    S: tower_service::Service<Request<ReplayBody<B>>, Response = Response<R>> + Clone + Send + 'static,
+    S::Future: Send + 'static,
+    S::Error: Send + 'static,
+    B: HttpBody<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+    R: From<String> + Send + 'static,
+{
+    type Response = Response<R>;
+    type Error = S::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Response<R>, S::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: Request<B>) -> Self::Future {
+        let clone = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, clone);
+        let guard = self.guard.clone();
+        let ip_of = self.ip_of.clone();
+        Box::pin(async move {
+            let (parts, body) = req.into_parts();
+            let mut body = Box::pin(body);
+            let has_body = !body.is_end_stream();
+            let head = head_of(&parts, has_body, &ip_of, &guard);
+            let mut ins = Inspection::new(guard.clone(), head, Some(multer_reader));
+            let (mut ended, mut err, mut trailers): (bool, Option<BoxError>, Option<HeaderMap>) = (!has_body, None, None);
+            if ins.wants_body() {
+                loop {
+                    match body.frame().await {
+                        None => {
+                            ended = true;
+                            break;
+                        }
+                        Some(Ok(f)) => match f.into_data() {
+                            Ok(d) => {
+                                if !ins.feed(&d) {
+                                    break;
+                                }
+                            }
+                            Err(f) => {
+                                if let Ok(t) = f.into_trailers() {
+                                    trailers = Some(t);
+                                }
+                            }
+                        },
+                        Some(Err(e)) => {
+                            err = Some(e.into());
+                            break;
+                        }
+                    }
+                }
+            }
+            let (decision, report) = ins.finish(ended, err.is_some());
+            if let Some(r) = decision.respond {
+                drop(ins);
+                if !ended && err.is_none() {
+                    let mut n = 0usize;
+                    while n <= DRAIN_MAX {
+                        match body.frame().await {
+                            Some(Ok(f)) => n += f.data_ref().map(|d| d.len()).unwrap_or(0),
+                            _ => break,
+                        }
+                    }
+                }
+                return Ok(answer::<R>(r));
+            }
+            let replay = ins.into_replay();
+            let rest = if ended || err.is_some() { None } else { Some(body) };
+            let mut req = Request::from_parts(parts, ReplayBody { replay, err, rest, trailers });
+            req.extensions_mut().insert::<Report>(report);
+            inner.call(req).await
+        })
+    }
+}
