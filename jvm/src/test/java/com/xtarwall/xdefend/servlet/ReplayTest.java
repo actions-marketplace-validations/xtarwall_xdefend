@@ -168,6 +168,16 @@ class ReplayTest {
     }
 
     @Test
+    void aFormInACharsetThatIsNotAsciiCompatibleGivesTheQueryOnly() throws Exception {
+        byte[] body = latin1("q=%00%3C%00s%00c%00r%00i%00p%00t%00%3E");
+        for (String ct : List.of("application/x-www-form-urlencoded; charset=utf-16", "application/x-www-form-urlencoded; charset=utf-32")) {
+            List<Object> seen = new ArrayList<>();
+            assertEquals(200, run(observe(), post(ct, body, ct.substring(ct.indexOf('=') + 1)), r -> seen.add(r.getParameter("q"))));
+            assertEquals(Arrays.asList((Object) null), seen, ct);
+        }
+    }
+
+    @Test
     void highBytesInAMultipartFieldUnderTheServletDefaultCharsetAreUninspectable() throws Exception {
         for (String c : List.of(" ", "­")) {
             byte[] body = latin1(mp("Content-Disposition: form-data; name=\"q\"\r\n\r\nunion" + c + "select 1"));

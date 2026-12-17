@@ -413,7 +413,9 @@ public class XDefendFilter implements Filter {
                 try {
                     byte[] form = "POST".equalsIgnoreCase(getMethod()) ? ins.formBody() : null;
                     if (form != null) {
-                        addQuery(m, new String(form, StandardCharsets.ISO_8859_1), cs);
+                        // the guard's form view decodes %XX in UTF-8: a charset that reads ASCII bytes differently
+                        // (UTF-16, UTF-32, EBCDIC) would hand the app text the guard never saw
+                        if (asciiCompatible(cs)) addQuery(m, new String(form, StandardCharsets.ISO_8859_1), cs);
                     } else if ("multipart".equals(ins.bodyKind()) && mpc != null && ins.parts() != null) {
                         for (Part p : getParts()) {
                             if (p.getSubmittedFileName() == null) m.computeIfAbsent(p.getName(), x -> new ArrayList<>()).add(((SlicePart) p).text(cs));
@@ -427,6 +429,16 @@ public class XDefendFilter implements Filter {
             for (Map.Entry<String, List<String>> e : m.entrySet()) out.put(e.getKey(), e.getValue().toArray(new String[0]));
             params = Collections.unmodifiableMap(out);
             return params;
+        }
+
+        /** bytes 0x00-0x7F decode to U+0000-U+007F, one for one */
+        static boolean asciiCompatible(Charset c) {
+            byte[] b = new byte[128];
+            for (int i = 0; i < 128; i++) b[i] = (byte) i;
+            String t = new String(b, c);
+            if (t.length() != 128) return false;
+            for (int i = 0; i < 128; i++) if (t.charAt(i) != i) return false;
+            return true;
         }
 
         @Override public String getParameter(String name) {
