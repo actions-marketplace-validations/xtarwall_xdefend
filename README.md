@@ -520,7 +520,7 @@ guard is safe to share between threads. Tests: `mvn verify` in `jvm/`.
 
 ## PHP
 
-The same guard and the same answers for PHP 8.1+, in `php/` (Composer name `xtarwall/xdefend`): no dependencies, no
+The same guard and the same answers for PHP 8.2+, in `php/` (Composer name `xtarwall/xdefend`): no dependencies, no
 network code. Zero code change for any PHP app, WordPress included, with one php.ini line
 (`auto_prepend_file = …/php/prepend.php`, `XDEFEND_MODE=block` in the environment), or `\XDefend\Globals::guard()` as the first
 line of `index.php`, a PSR-15 middleware, a Laravel middleware and a Symfony `kernel.request` subscriber. It inspects
