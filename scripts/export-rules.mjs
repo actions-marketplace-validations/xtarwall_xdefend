@@ -171,7 +171,7 @@ const out = {
 for (const id of RULES.map((r) => r.id)) if (!PROCEDURE[id]) throw new Error(`no procedure text for ${id}`);
 
 export const RULES_JSON = JSON.stringify(out, null, 2) + "\n";
-const targets = ["rules/rules.json", "python/xdefend/rules.json"];
+const targets = ["rules/rules.json", "python/xdefend/rules.json", "go/rules.json"];
 if (import.meta.url === `file://${process.argv[1]}`) {
   const check = process.argv.includes("--check");
   let drift = false;

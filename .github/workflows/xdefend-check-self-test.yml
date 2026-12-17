@@ -1,5 +1,6 @@
 # Runs this repo's own XDefend check Action (`uses: ./`) against the fixtures in test/fixtures, asserting the exact
-# outputs and whether the job step passed or failed, and runs `npm test` on Node 20, 22 and 24. pull_request only,
+# outputs and whether the job step passed or failed, runs `npm test` on Node 20, 22 and 24, and the Python and Go ports
+# against the shared conformance suite. pull_request only,
 # never pull_request_target; the token is read-only and the action needs no token or secret at all.
 name: XDefend check self-test
 on:
@@ -42,6 +43,30 @@ jobs:
           python3 -m venv .venv
           .venv/bin/pip install --quiet pytest
           cd python && ../.venv/bin/python -m pytest -q
+
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ["1.21.x", "stable"]
+    name: go (${{ matrix.go }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+      - name: Go port against the shared conformance suite
+        working-directory: go
+        run: |
+          go version
+          go vet ./...
+          go test -race -count=1 -v ./...
+          test -z "$(gofmt -l .)" || { gofmt -d .; echo "::error::gofmt: run gofmt -w go/"; exit 1; }
 
   action:
     runs-on: ubuntu-latest
