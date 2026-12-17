@@ -531,14 +531,14 @@ Symfony and Laravel). See `php/README.md`, which also says what is a sketch. Not
 ## .NET (ASP.NET Core)
 
 The same guard and the same answers for ASP.NET Core apps, in `dotnet/` (package id `Xtarwall.XDefend`, .NET 8, 10 and
-11; not on NuGet yet). Middleware first in the pipeline; the app's form (`Request.Form`, `[FromForm]`, `IFormFile`) is the
-guard's own parse of the bytes it inspected, and `Request.Body` is the bytes it read. Tested with minimal APIs and MVC
-controllers through a real Kestrel. Details: [dotnet/README.md](dotnet/README.md).
+11; not on NuGet yet). `AddXDefend` puts the middleware first in the pipeline, before the routing and authentication
+ASP.NET adds; the app's form (`Request.Form`, `[FromForm]`, `IFormFile`) is the guard's own parse of the bytes it
+inspected, and `Request.Body` is the bytes it read (read asynchronously). Tested with minimal APIs, MVC controllers, an
+authentication callback and WebSockets through a real Kestrel. Details: [dotnet/README.md](dotnet/README.md).
 
 ```csharp
 builder.Services.AddXDefend(o => o.Mode(Mode.Block));
 var app = builder.Build();
-app.UseXDefend();
 ```
 
 Other languages: `rules/rules.json` holds the rules as data (patterns in a portable form Python, Go and the JVM read the same
