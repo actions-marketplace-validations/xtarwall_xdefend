@@ -356,7 +356,7 @@ module XDefend
       ib = inspect_body.nil? ? @inspect_body : inspect_body
       r = begin
         match_info(info, ib)
-      rescue Regexp::TimeoutError => e
+      rescue Rules::TIMEOUT_ERROR => e
         on_error(e)
         @uninspectable_on ? UNINSPECTABLE_RULE : nil # a rule that ran too long on this input: never a silent pass
       end

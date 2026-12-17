@@ -26,6 +26,8 @@ module XDefend
     # A per-match timeout (Ruby 3.2+): a pattern that runs this long on request input raises Regexp::TimeoutError,
     # which the guard answers as body.uninspectable (blocked in block mode), never as a pass.
     REGEX_TIMEOUT = 1.0
+    # Regexp::TimeoutError exists from Ruby 3.2; on 3.1 nothing raises it (a stand-in class keeps the rescue valid)
+    TIMEOUT_ERROR = defined?(Regexp::TimeoutError) ? Regexp::TimeoutError : Class.new(StandardError)
     TIMEOUTS = Regexp.respond_to?(:timeout) && begin
       Regexp.new("a", timeout: 1.0)
       true
@@ -337,8 +339,18 @@ module XDefend
     # stack is small). JS reads any depth; the raw-text views still see every byte.
     JSON_DEPTH = 1000
 
-    # duplicate keys: the last one wins, as in JS (json 2.13+ warns, newer versions may refuse, without this option)
-    JSON_OPTS = { max_nesting: JSON_DEPTH, allow_nan: false, allow_duplicate_key: true }.freeze
+    # the options this json gem takes: duplicate keys must read as in JS (the last one wins; json 2.13+ warns and newer
+    # versions may refuse without allow_duplicate_key). Probed once; JSON_OPTS_NOTE says what each refusal was.
+    JSON_OPTS_NOTE = []
+    JSON_OPTS = begin
+      base = { max_nesting: JSON_DEPTH, allow_nan: false }
+      [base.merge(allow_duplicate_key: true), base, { max_nesting: JSON_DEPTH }, {}].find do |o|
+        JSON.parse('{"a":1,"b":[true],"a":[2]}', o) == { "a" => [2], "b" => [true] }
+      rescue StandardError => e
+        JSON_OPTS_NOTE << "#{o.keys.join(',')}: #{e.class}: #{e.message[0, 120]}"
+        false
+      end || {}
+    end.freeze
 
     def self.ruby_json(text)
       v = JSON.parse(text, JSON_OPTS)

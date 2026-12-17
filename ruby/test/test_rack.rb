@@ -59,7 +59,13 @@ class TestRack < Minitest::Test
       false
     end
     status, = Srv.through(block, "POST", "/j", [%w[Content-Type application/json]], text.b)
-    puts "\n[json #{JSON::VERSION}] JSON.parse accepts a comment: #{accepted}"
+    probe = begin
+      XDefend::Rules.ruby_json('{"a":1}').inspect
+    rescue StandardError => e
+      "#{e.class}: #{e.message}"
+    end
+    puts "\n[json #{JSON::VERSION}] JSON.parse accepts a comment: #{accepted}; options #{XDefend::Rules::JSON_OPTS.inspect}; " \
+         "refused: #{XDefend::Rules::JSON_OPTS_NOTE.inspect}; probe #{probe}"
     assert_equal 403, status if accepted
   end
 
@@ -125,7 +131,7 @@ class TestRack < Minitest::Test
   end
 
   def test_regex_timeout_is_never_a_silent_pass
-    slow = XDefend::Rules::Rule.new("test.slow", "test", "times out", ->(_c) { raise Regexp::TimeoutError, "slow" })
+    slow = XDefend::Rules::Rule.new("test.slow", "test", "times out", ->(_c) { raise XDefend::Rules::TIMEOUT_ERROR, "slow" })
     g = XDefend.create(mode: :block, hints: false, rules: [slow])
     status, = Srv.through(g, "GET", "/x", [])
     assert_equal 403, status

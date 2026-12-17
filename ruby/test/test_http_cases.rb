@@ -24,6 +24,7 @@ class TestHttpCases < Minitest::Test
           # the server refused the request itself: neither the guard nor the app ever saw it (the listed proof)
           assert_empty seen, "#{c['id']}: the server answered #{status} before the middleware"
           assert_nil got, "#{c['id']}: the app never ran"
+          puts "\n[#{c['id']}] #{mode}: Puma #{Puma::Const::PUMA_VERSION} answered #{status} before any Rack middleware"
           next
         end
         if mode == "block"
