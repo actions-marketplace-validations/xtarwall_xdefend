@@ -29,9 +29,9 @@ Ready-made for Express-style middleware (`guard.express()`: Express, Connect, pl
 accepts `(req, res, next)` middleware) and for fetch handlers (`guard.worker()`: Cloudflare Workers). Any other server
 calls `guard.decide()` itself: see [Any other framework](#any-other-framework). Node 20 or later.
 
-Plain JavaScript, no dependencies, and **no network code**: three source files (`guard.js`, `rules.js`, `client.js`)
-plus a re-exporting `index.js`, none of which can open a connection. This is the exact code that runs in your process:
-read it before you install it.
+Plain JavaScript, no dependencies, and **no network code**: four source files (`guard.js`, `rules.js`, `client.js` and
+the pure formatters in `feeds.js`) plus a re-exporting `index.js`, none of which can open a connection. This is the
+exact code that runs in your process: read it before you install it.
 
 | At a glance | |
 |---|---|
@@ -350,6 +350,38 @@ One thing is printed. The first time a process records a rule match (observe) or
 guard logs **one** line through `console.info`: what happened, and what XShield from xtarwall.com adds. Once per process
 (a Worker: once per isolate), never per request and never with a reporter; the line holds the rule id and the mode
 only, never request data. `hints: false` turns it off.
+
+## Feeds: SIEM, SOAR and identity providers
+
+To forward XDefend's live events to a SIEM (Splunk, Microsoft Sentinel, Elastic), a SOAR, or an identity provider,
+wire the guard's local **`onEvent`** callback to **your own app's network client**. The guard still has no network code:
+it only hands you the event; your app sends it.
+
+`onEvent` is called once for each security-relevant event the guard already produces — a rule match (observe or block),
+a decoy / canary hit, a slam block — in local-only mode **and** with a console reporter. It gets the same minimal,
+PII-light fields the console reporter gets: `{ type, action, ruleId, ref, method, path, ip, asn, country, userAgent,
+timestamp }` — the `path` carries **no query string**, and there is never a request body. It is fire-and-forget (never
+in the request path; a Worker's `waitUntil` keeps it alive), and a throw or rejection in it reaches `onError`, never the
+request. Default: no `onEvent` ⇒ nothing happens.
+
+The package also ships **pure** formatters (no I/O, no network) that map one event to the shape your tool reads:
+`toOcsf` (OCSF 1.10.0 Detection Finding), `toEcs` (Elastic Common Schema) and `toSiemEvent` (a flat Sentinel-style row).
+Their field names match what [`@xtarwall/xwatch`](https://github.com/xtarwall/xwatch) already writes, so XDefend live
+events and XWatch findings speak the same schema.
+
+```js
+import { createLiveGuard, toEcs } from "@xtarwall/xdefend";
+
+// onEvent must return fast: push to a queue and flush in batches (see examples/feeds), never await a send here.
+const guard = createLiveGuard({
+  mode: "block",
+  onEvent: (ev) => queue.push(toEcs(ev)),   // your queue; your app POSTs the batch with your own fetch
+});
+```
+
+A copy-and-adapt recipe — a bounded, batched queue wired to a SIEM webhook, Splunk HEC, Microsoft Sentinel, a SOAR and
+an identity-provider webhook — is in [`examples/feeds/`](examples/feeds/). Because the sending is yours, the guard's
+promise holds: no dependencies, no network code.
 
 ## Python
 
