@@ -565,7 +565,7 @@ internal static class Rules
         var vs = new List<string>();
         vs.Add(p);
         string twice = Js.lenientDecode(p);
-        if (!string.Equals(twice, p)) vs.Add(twice);
+        if (!string.Equals(twice, p, StringComparison.Ordinal)) vs.Add(twice);
         foreach (string v in vs)
         {
             foreach (string seg in Js.splitAny(v, "/\\"))
