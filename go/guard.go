@@ -345,8 +345,8 @@ type Guard struct {
 	lastNow  float64
 	blocked  map[string]float64 // source key -> until (decoy touchers)
 	bheap    blockHeap
-	holds    *omap[float64]            // key -> until, insertion order = expiry order
-	counts   *omap[*window]            // key -> window, least recently matched first
+	holds    *omap[float64]             // key -> until, insertion order = expiry order
+	counts   *omap[*window]             // key -> window, least recently matched first
 	nets     map[string]*omap[struct{}] // network -> its COUNTING keys, least recently matched first
 	bucketT  float64
 	bucketAt float64
