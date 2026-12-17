@@ -37,7 +37,8 @@ func TestBodyHelpersMatchPython(t *testing.T) {
 		`form-data;name="a";filename*=utf-8''%E2%82%AC.txt`: {"a", true, true}, `form-data; name="a"; filename="&amp;"`: {"a", true, true},
 		`form-data; name="a"; filename="x"; filename*=utf-8''`: {"a", false, true}, `form-data; name="a" x`: {},
 		`form-data; name="a"; filename*=x.txt`: {}, `form-data; name="a"; filename*=iso-8859-15''x.txt`: {},
-		`form-data; name="a"; filename*=utf-8''%ZZ.txt`: {}, `form-data; name="a"; filename*=UTF-8'en'a%20b.txt`: {"a", true, true}} {
+		`form-data; name="a"; filename*=utf-8''%ZZ.txt`: {}, `form-data; name="a"; filename*=UTF-8'en'a%20b.txt`: {"a", true, true},
+		`form-data; name="a"; filename*=utf-8''%FF.txt`: {}, `form-data; name="a"; filename*=us-ascii''%C3%A9`: {}} {
 		n, f, ok := disposition(in)
 		if (disp{n, f, ok}) != want {
 			t.Errorf("disposition(%q) = %v, want %v", in, disp{n, f, ok}, want)

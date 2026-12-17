@@ -10,8 +10,10 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 var (
@@ -48,7 +50,7 @@ func disposition(v string) (name string, isFile, ok bool) {
 	if !ok {
 		return "", false, false
 	}
-	if f, has := params["filename*"]; has && !rfc2231Re.MatchString(f) {
+	if f, has := params["filename*"]; has && !rfc2231Clean(f) {
 		return "", false, false // a filename* the readers may decode differently (or not at all): fail closed
 	}
 	n := 0
@@ -60,6 +62,35 @@ func disposition(v string) (name string, isFile, ok bool) {
 		}
 	}
 	return name, n > 0 && isFile, true
+}
+
+// rfc2231Clean: the filename* shape matches AND its %XX bytes decode strictly in the declared charset (utf-8 or
+// us-ascii): readers that decode with replacement and readers that refuse would otherwise disagree about the name.
+func rfc2231Clean(v string) bool {
+	if !rfc2231Re.MatchString(v) {
+		return false
+	}
+	parts := strings.SplitN(v, "'", 3)
+	val, raw := parts[2], make([]byte, 0, len(parts[2]))
+	for k := 0; k < len(val); {
+		if val[k] == '%' {
+			b, _ := strconv.ParseUint(val[k+1:k+3], 16, 8)
+			raw = append(raw, byte(b))
+			k += 3
+		} else {
+			raw = append(raw, val[k])
+			k++
+		}
+	}
+	if strings.EqualFold(parts[0], "us-ascii") {
+		for _, c := range raw {
+			if c >= 0x80 {
+				return false
+			}
+		}
+		return true
+	}
+	return utf8.Valid(raw)
 }
 
 // rfc2231Re: a filename* every reader decodes the same way (RFC 2231/5987: utf-8 or us-ascii, attr-chars and

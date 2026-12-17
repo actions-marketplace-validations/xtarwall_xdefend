@@ -170,3 +170,11 @@ def test_multipart_views_stay_a_handful_and_share_one_budget():
     assert len(views) <= 4 and {"n": 199} in views[-1]
     big, ct = _multipart([('Content-Disposition: form-data; name="f%d"' % i, b"z" * 3000) for i in range(40)])
     assert post(create_guard(**BLK), big, [("content-type", ct)])[0] == 413
+
+
+def test_filename_star_rfc2231_rule_matches_go():
+    from xdefend.adapters import _disposition
+    for bad in ("x.txt", "iso-8859-15''x.txt", "utf-8''%ZZ.txt", "utf-8''%FF.txt", "us-ascii''%C3%A9"):
+        assert _disposition('form-data; name="a"; filename*=' + bad) is None, bad
+    assert _disposition("form-data; name=\"a\"; filename*=UTF-8'en'a%20b.txt") == ("a", True)
+    assert _disposition("form-data;name=\"a\";filename*=utf-8''%E2%82%AC.txt") == ("a", True)

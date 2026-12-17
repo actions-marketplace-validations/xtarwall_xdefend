@@ -380,6 +380,29 @@ def body_info(kind, enc, data, complete, content_type, cap):
 
 
 # ---- multipart: one strict streaming parser ---------------------------------------------------------------------
+# a filename* every reader decodes the same way (RFC 2231/5987: utf-8 or us-ascii, attr-chars and well-formed %XX
+# escapes only); anything else makes the part uninspectable (same rule as go/multipart.go rfc2231Re).
+_RFC2231 = re.compile(r"(?i:utf-8|us-ascii)'[A-Za-z0-9-]*'(?:[A-Za-z0-9!#$&+.^_`|~-]|%[0-9A-Fa-f]{2})*\Z")
+def _rfc2231_clean(v):
+    """the filename* shape matches AND its %XX bytes decode strictly in the declared charset (utf-8 or us-ascii):
+    readers that decode with replacement and readers that refuse would otherwise disagree about the name."""
+    if not _RFC2231.match(v):
+        return False
+    charset, _, rest = v.partition("'")
+    value = rest.split("'", 1)[1]
+    raw, k = bytearray(), 0
+    while k < len(value):  # %XX -> its byte (the regex already proved every % is followed by two hex digits)
+        if value[k] == "%":
+            raw.append(int(value[k + 1:k + 3], 16)); k += 3
+        else:
+            raw.append(ord(value[k])); k += 1
+    try:
+        bytes(raw).decode("ascii" if charset.lower() == "us-ascii" else "utf-8", "strict")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
 def _disposition(v):
     """(name, is_file) from a part's Content-Disposition, or None when it is not plain form-data every framework reads
     the same way (a backslash or quote inside a quoted value, a repeated parameter, no name, stray text)."""
@@ -398,6 +421,8 @@ def _disposition(v):
         pos = p.end()
     if "name" not in params:
         return None
+    if "filename*" in params and not _rfc2231_clean(params["filename*"]):
+        return None  # a filename* the readers may decode differently (or not at all): fail closed
     names = [params[k] for k in ("filename", "filename*") if k in params]
     return params["name"], bool(names) and all(_file_name(n) for n in names)
 
