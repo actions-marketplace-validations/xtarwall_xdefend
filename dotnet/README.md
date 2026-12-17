@@ -1,0 +1,76 @@
+# Xtarwall.XDefend for .NET
+
+The XDefend guard inside ASP.NET Core apps: the same rules and the same answers as the JavaScript, Python, Go and JVM
+guards (`conformance/cases.json`, 100%), checked on raw HTTP bytes through a real Kestrel (`conformance/http-cases.json`).
+Observe mode by default (a match is reported, the request goes on); block mode answers 403 / 429 / 404 / 401 / 413 / 415
+itself. An error inside the guard never lets a request through silently: it is answered 403 in block mode and reported
+as `body.uninspectable` in observe mode (`OnError` is told). No network code.
+
+Targets .NET 8, .NET 10 (LTS) and .NET 11. Package id `Xtarwall.XDefend` (not on NuGet yet: build from `dotnet/`).
+
+```csharp
+using Xtarwall.XDefend;
+using Xtarwall.XDefend.AspNetCore;
+
+var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddXDefend(o => o.Mode(Mode.Block));   // one guard, put first in the pipeline by itself
+var app = builder.Build();
+app.MapPost("/orders", (Order o) => Results.Ok(o));    // the JSON body the guard inspected
+app.Run();
+```
+
+Tested with minimal APIs (`HttpContext`, `[FromForm]`, a JSON body parameter), MVC controllers (`[FromForm]`,
+`IFormFile`, `[FromBody]`, `[RequestFormLimits]`), an authentication handler reading a form callback, and WebSockets. Razor Pages and anything else on the ASP.NET Core pipeline read the same `Request.Body` and
+`IFormFeature`, but are not covered by a test yet.
+
+`AddXDefend` registers one guard (its block and rate-limit tables are shared by every request) and a startup filter
+that puts it at the very start of the pipeline, before the routing, authentication and authorization `WebApplication`
+adds by itself. Remote-authentication callbacks that read the form (OpenID Connect `form_post`, WS-Federation, SAML),
+401 / 403 answers from authorization, decoys and the rate limit all see the guard first. `app.UseXDefend()` is optional
+after `AddXDefend` (a request is never inspected or decided twice). Without `AddXDefend`, `app.UseXDefend(o => ...)`
+adds the guard where it is called: call it before `UseRouting` and `UseAuthentication`.
+
+## What the app reads
+
+- `Request.Body` is every byte the guard read, then the rest of Kestrel's stream: the app reads the bytes the guard
+  inspected (JSON input formatters, `ReadFromJsonAsync`, `StreamReader`).
+- The form (`Request.Form`, `ReadFormAsync`, `[FromForm]`, `IFormFile`) is the guard's own parse of the bytes it read
+  whole: urlencoded pairs decoded as the guard decoded them (UTF-8, `+` as space, every value of a repeated key), and the
+  multipart parts as the guard's strict scanner read them (the same boundary, the same file-or-field decision, file
+  bytes served from the guard's spooled copy). ASP.NET never parses the form a second time.
+- A form the guard could not read whole and inspect (over `MaxRead` / `MaxUpload`, uninspectable, a Content-Encoding)
+  makes `Request.Form`, `ReadFormAsync` and the form feature's `Form` throw `InvalidDataException` (MVC's
+  `RequestFormLimitsFilter` never mistakes it for "not read yet", so ASP.NET's own parser is never put back).
+- The form is built on its first read with ASP.NET's form limits: `FormOptions`, then the endpoint's
+  `[RequestFormLimits]` / `IFormOptionsMetadata` (value count, key and value length, multipart body length, boundary
+  length, part header count and length). Past one, it throws `InvalidDataException` with ASP.NET's own message. Limits
+  only tighten: the guard never reads past `MaxRead` (102,400 bytes) or `MaxUpload` (25 MiB), whatever an endpoint allows.
+  A form read before routing (by middleware placed ahead of `UseRouting`) gets the global `FormOptions` only.
+- The body is read asynchronously: a slow client holds no thread, and synchronous I/O stays as the app configured it.
+  In block mode `BodyReadSeconds` (default 300; 0 = only Kestrel's minimum data rate) is the longest the guard waits
+  for the next bytes: a body that stalls that long is answered 408, a slow but steady upload is never cut.
+- A body with `Content-Encoding: gzip` or `deflate` is inspected twice: the inflated text and the raw bytes as they
+  arrive (ASP.NET never inflates a request body by itself, so `Request.Body` is the encoded bytes unless you add
+  `UseRequestDecompression`). Its form is refused. Other encodings are 415 in block mode.
+- WebSocket and other upgrade requests carry no body and are passed through without a read.
+- A multipart part that sends both `filename` and `filename*` naming different files is refused (ASP.NET prefers
+  `filename*`, the guard's scanner `filename`). A quoted boundary holding a backslash is uninspectable, so an app that
+  streams multipart itself (`new MultipartReader(boundary, Request.Body)`) cannot split the parts differently; take the
+  boundary from the same `Content-Type` value.
+- Request trailers (chunked HTTP/1.1, HTTP/2, `Request.GetTrailer`) are not inspected: do not trust them as input.
+- `Request.Form["q"].ToString()` joins a repeated key with `,`; the guard inspects every value and the whole body.
+- The form is decoded as UTF-8 (the reading the guard inspected), whatever charset the request declares.
+- `HttpContext.Items["xdefend.reported"]` holds the rule the guard reported (also in observe mode).
+
+## Options
+
+`Mode`, `AllowBlock`, `Disable`, `Decoys` (`DecoyGuard.Builder()`), `BlockSeconds`, `RateLimit` / `RateLimitOff`,
+`InspectBody`, `MaxBody`, `MaxRead`, `MaxUpload`, `BodyReadSeconds`, `ProxyHops` (X-Forwarded-For read from the right, only
+for proxies you run), `IpOf`, `MaxSources`, `Hints`, `OnError`. Behind a reverse proxy, set `ProxyHops` (or `IpOf`):
+otherwise every client has the proxy's address and the block and rate-limit tables treat them as one source. The guard
+runs before `UseForwardedHeaders`, so it reads the peer and `X-Forwarded-For` itself. On a Unix socket there is no peer
+address: without `ProxyHops` / `IpOf` nothing is blocked or rate-limited by source (rules still answer 403). The core without ASP.NET: `XDefend.Create(options).Decide(Info.Of("GET",
+"/.env").Ip("203.0.113.5"))`.
+
+Regexes run on .NET's linear-time `RegexOptions.NonBacktracking` engine; the patterns it cannot read are small code checks,
+as in the Go port. Tests: `dotnet test` in `dotnet/`.

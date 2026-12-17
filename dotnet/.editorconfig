@@ -1,0 +1,7 @@
+root = false
+
+# Culture-sensitive string comparison is a bypass (ICU ignores U+00AD and zero-width characters): fail the build.
+[*.cs]
+dotnet_diagnostic.CA1309.severity = error
+dotnet_diagnostic.CA1310.severity = error
+dotnet_diagnostic.CA1311.severity = error

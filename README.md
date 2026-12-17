@@ -528,6 +528,19 @@ what PHP's own parser hands the app (`$_POST`, `$_FILES`, `php://input`). Tests:
 conformance suite, `conformance/http-cases.json` through `php -S`, the parser tests; `composer update` adds PSR-15,
 Symfony and Laravel). See `php/README.md`, which also says what is a sketch. Not on Packagist yet.
 
+## .NET (ASP.NET Core)
+
+The same guard and the same answers for ASP.NET Core apps, in `dotnet/` (package id `Xtarwall.XDefend`, .NET 8, 10 and
+11; not on NuGet yet). `AddXDefend` puts the middleware first in the pipeline, before the routing and authentication
+ASP.NET adds; the app's form (`Request.Form`, `[FromForm]`, `IFormFile`) is the guard's own parse of the bytes it
+inspected, and `Request.Body` is the bytes it read (read asynchronously). Tested with minimal APIs, MVC controllers, an
+authentication callback and WebSockets through a real Kestrel. Details: [dotnet/README.md](dotnet/README.md).
+
+```csharp
+builder.Services.AddXDefend(o => o.Mode(Mode.Block));
+var app = builder.Build();
+```
+
 Other languages: `rules/rules.json` holds the rules as data (patterns in a portable form Python, Go and the JVM read the same
 way, constants, responses; see `rules/README.md`) and `conformance/cases.json` is the contract every port must pass.
 
@@ -547,6 +560,23 @@ config.middleware.insert_before 0, XDefend::Rack, mode: :block   # Rails
 
 It puts back exactly the bytes it read, so Rails parses what the guard checked, and it also checks what Rack's own
 parsers make of the request (`;` in the query, nested keys, multipart fields, Ruby's JSON).
+
+## Rust
+
+`rust/` holds the crate `xdefend` (MSRV 1.80, core dependency `regex` only): the same rules, decisions and body policy,
+checked against `conformance/cases.json` and `conformance/http-cases.json` in CI on Rust 1.80 and stable. Tested
+adapters: a tower Layer (feature `tower`: axum, hyper, anything on tower / http 1.x) and actix-web 4 middleware
+(feature `actix`), each run against a real server on 127.0.0.1. Not yet on crates.io: depend on it by git path for now.
+
+```rust
+use tower_layer::Layer;
+let guarded = xdefend::tower::XDefendLayer::new(xdefend::Options { mode: xdefend::Mode::Block, ..Default::default() })
+    .layer(app); // wrap the whole axum Router
+// with features = ["axum"]: the peer IP from ConnectInfo, so rate limiting and decoy blocking work
+axum::serve(listener, axum::ServiceExt::<axum::extract::Request>::into_make_service_with_connect_info::<std::net::SocketAddr>(guarded)).await?;
+```
+
+Details, the actix-web wiring and `decide()` for other frameworks: [rust/README.md](rust/README.md).
 
 ## Protect any server (front-door mode)
 
