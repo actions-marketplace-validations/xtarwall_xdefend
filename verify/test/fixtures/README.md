@@ -1,0 +1,44 @@
+# Test fixtures: how they were made
+
+Every signed file here was produced by **Xtarwall's real signers**, not by this verifier. A small generator script
+was run once against the engine's own code, at origin/main on 18 Dec 2026. That code is private and is not in this
+repository; only the JSON it produced is.
+
+| Generator call | Files |
+|---|---|
+| `sealEvents` (ledger records v2, with key ids) | `ledger/*.json` and `trace/ledger-*.json` |
+| `signCheckpoint` (checkpoints and the checkpoint log) | `ledger/checkpoint*.json`, `ledger/checkpoints*.jsonl`, `ledger/rotated-checkpoint.json` |
+| `endorseKey`, `signRingHead` (the root-endorsed key list) | `keys/org-keys*.json` |
+| `buildTracePack`, `sealPackEntries` (evidence trace pack v2), `packSha256` | `trace/pack*.json`, `trace/dir-pack/` |
+
+## What is real and what is made up
+
+- **Keys.** The keys are fresh Ed25519 keys made for this one run and then thrown away. Only their PUBLIC halves are
+  here (`keys/*.pem`), and a test checks that no private key material is present.
+- **Data.** All of it is invented, and none of it is customer data:
+  - org and incident ids are made up;
+  - IP addresses come from RFC 5737 (`203.0.113.0/24`);
+  - the ASN comes from RFC 5398 (`64496`);
+  - domains use `.example`;
+  - no RDAP lookup was made.
+- **v1 records.** `ledger/v1.json` is the one hand-sealed file. The engine no longer writes v1 records, so it was
+  sealed with the documented v1 formula and node:crypto's Ed25519 `sign`.
+
+## How the tampered files were made
+
+- **Edited copies.** Most tampered files are copies of the valid ones with a single change, and they were *not*
+  re-signed: a record reordered, edited or removed, a checkpoint edited, a checkpoint log's link changed, a pack
+  entry edited, removed, reordered or cut, a pack head swapped, or a custody field changed.
+- **Re-signed on purpose.** Some files are re-signed so they test something other than the signature:
+  - `ledger/inserted.json` has a validly signed record spliced in, so only the chain linkage can catch it;
+  - `trace/pack-entry-inserted.json` is re-sealed after an extra entry, so only the close entry's count can catch it;
+  - `ledger/rotated-retired-key-signs.json` is signed by a retired key, so only the key's endorsed seq range can
+    catch it;
+  - `ledger/xwatch-run.json` embeds the WRONG public key on purpose, so it shows that the verifier ignores keys that
+    come inside the file.
+
+## Expected results
+
+`../cases.mjs` lists every case and the result it should give. Before these files were committed, Xtarwall's own
+in-house verifiers were run on each comparable case and gave the same pass or fail in 37 of 38 cases. The exception is
+`xwatch-run.json`, whose `chain` field the engine's export verifier does not read.
