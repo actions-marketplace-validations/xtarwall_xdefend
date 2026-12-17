@@ -1,0 +1,18 @@
+"""XDefend: an in-app request guard. Observe or block (403/429), decoy routes, canary keys and honey records.
+Pure Python, no dependencies, no network code: every request is checked inside your own process.
+
+    from xdefend import create_guard
+    guard = create_guard(mode="observe")   # or "block"
+    app = guard.asgi(app)                   # FastAPI / Starlette / any ASGI app
+    app.wsgi_app = guard.wsgi(app.wsgi_app) # Flask / any WSGI app
+    # Django: MIDDLEWARE = ["xdefend.django.XDefendMiddleware", ...]
+    decision = guard.decide({"method": "GET", "url": "/.env", "headers": {}, "ip": "203.0.113.5"})
+"""
+
+from .decoys import DecoyGuard, canary_sha256, create_decoy_guard
+from .guard import Guard, create_guard, source_key, source_keys
+from .rules import CONSOLE_TOGGLES, RULE_IDS, RULES, SPEC, match_rules, request_context
+
+__version__ = "0.1.3"
+__all__ = ["create_guard", "Guard", "create_decoy_guard", "DecoyGuard", "canary_sha256", "source_key", "source_keys",
+           "RULES", "RULE_IDS", "CONSOLE_TOGGLES", "SPEC", "match_rules", "request_context", "__version__"]
