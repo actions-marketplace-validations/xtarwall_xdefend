@@ -1,0 +1,55 @@
+# frozen_string_literal: true
+
+# Rails: config.middleware.insert_before 0, XDefend::Rack, a real Rails app behind Puma. Rails' own params parsers read
+# the same bytes the guard read (rack.input put back), and an attack never reaches the controller.
+ENV["RAILS_ENV"] = "test"
+require_relative "../server_helper"
+require "action_controller/railtie"
+
+class XDefendRailsApp < Rails::Application
+  config.eager_load = false
+  config.logger = Logger.new(nil)
+  config.secret_key_base = "x" * 64
+  config.hosts.clear
+  config.middleware.insert_before 0, XDefend::Rack, mode: :block, hints: false
+  routes.append { post "/echo" => "echo#create" }
+end
+
+class EchoController < ActionController::API
+  def create
+    render plain: JSON.generate("params" => params.to_unsafe_h.except("controller", "action"), "raw" => request.raw_post)
+  end
+end
+
+XDefendRailsApp.initialize!
+
+class TestRails < Minitest::Test
+  def call(hs, body)
+    out = nil
+    Srv.handler = lambda do |env|
+      r = Rails.application.call(env)
+      out = r
+      r
+    end
+    Srv.request("POST", "/echo", hs, body)
+  end
+
+  def test_rails_reads_the_same_bytes
+    puts "\n[rails #{Rails.version}, rack #{Rack.release}]"
+    body = "note=hello&order[qty]=2".b
+    status, resp = call([%w[Content-Type application/x-www-form-urlencoded]], body)
+    assert_equal 200, status
+    doc = JSON.parse(resp.split("\r\n\r\n", 2)[1].sub(/\A\h+\r\n/, "").sub(/\r\n0\r\n\r\n\z/, ""))
+    assert_equal "note=hello&order[qty]=2", doc["raw"]
+    assert_equal({ "note" => "hello", "order" => { "qty" => "2" } }, doc["params"])
+    status, resp = call([%w[Content-Type application/json]], '{"a":{"b":[1,2]}}'.b)
+    assert_equal 200, status
+    assert_includes resp, '\"a\":{\"b\":[1,2]}'
+  end
+
+  def test_attacks_never_reach_the_controller
+    assert_equal 403, call([%w[Content-Type application/json]], '{"order":{"amount":-5}}'.b)[0]
+    assert_equal 403, call([%w[Content-Type application/x-www-form-urlencoded]], "order[amount]=-5".b)[0]
+    assert_equal 403, call([%w[Content-Type text/plain]], '{"amount":-5}'.b)[0]
+  end
+end

@@ -1,6 +1,6 @@
 # Runs this repo's own XDefend check Action (`uses: ./`) against the fixtures in test/fixtures, asserting the exact
 # outputs and whether the job step passed or failed (JavaScript, Python, Go, Java and Kotlin, and the manifest-only PHP,
-# Ruby, .NET and Rust fixtures), runs `npm test` on Node 20, 22 and 24, and the Python, Go and JVM ports
+# Ruby, .NET and Rust fixtures), runs `npm test` on Node 20, 22 and 24, and the Python, Go, JVM and Ruby ports
 # against the shared conformance suite. pull_request only,
 # never pull_request_target; the token is read-only and the action needs no token or secret at all.
 name: XDefend check self-test
@@ -94,6 +94,35 @@ jobs:
           mvn -B -ntp verify
       - name: The JVM IDNA table is what scripts/gen-jvm-idna.py writes
         run: python3 scripts/gen-jvm-idna.py --check
+
+  ruby:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { ruby: "3.1", rack: "~> 2.2" }
+          - { ruby: "ruby", rack: "~> 3.1" }
+    name: ruby (${{ matrix.ruby }}, rack ${{ matrix.rack }})
+    env:
+      RACK_VERSION: ${{ matrix.rack }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        with:
+          ruby-version: ${{ matrix.ruby }}
+      - name: Ruby port against the shared conformance suite, then Rails and Sinatra
+        working-directory: ruby
+        run: |
+          ruby -v
+          bundle install --jobs 4 --retry 2
+          bundle exec ruby -Ilib -e 'Dir["test/test_*.rb"].sort.each { |f| require File.expand_path(f) }'
+          bundle exec ruby -Ilib test/frameworks/test_rails.rb
+          bundle exec ruby -Ilib test/frameworks/test_sinatra.rb
+          gem build xdefend.gemspec
 
   action:
     runs-on: ubuntu-latest

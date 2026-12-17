@@ -19,7 +19,7 @@ answers and the file differ. A port passes when it gives every answer below. For
   or null when it throws), `parseV4` (the 32-bit value or -1), `parseV6` (8 numbers or null), `sourceKeys` (the source
   key and its two networks, or null).
 
-Ports: Python in `python/` runs the whole file in `python/tests/test_conformance.py`.
+Ports: Python in `python/` runs the whole file in `python/tests/test_conformance.py`; Ruby in `ruby/test/test_conformance.rb`.
 
 # conformance/http-cases.json: whole HTTP requests through each port's ready-made adapter
 
@@ -39,4 +39,4 @@ the app always runs). Every case runs on a fresh guard with hints off, no decoys
   hint; multipart parsed strictly, whole, failing closed on anything the frameworks read differently).
 
 Runners: JS `test/http-cases.test.js` (express cases), Python `python/tests/test_http_cases.py` (every case, ASGI and
-WSGI), Go `go/http_cases_test.go` (every case, Middleware).
+WSGI), Go `go/http_cases_test.go` (every case, Middleware), Ruby `ruby/test/test_http_cases.rb` (every case, Rack middleware behind Puma, raw bytes over a socket).

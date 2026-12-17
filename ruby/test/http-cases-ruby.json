@@ -1,0 +1,4 @@
+{
+  "about": "http-cases.json cases the Rack adapter cannot match because the server hands the app different bytes than Node; each with its proof test",
+  "cases": []
+}
