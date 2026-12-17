@@ -72,6 +72,8 @@ def run_asgi(g, c, body):
 
 def run_wsgi(g, c, body):
     env = {"REQUEST_METHOD": c["method"], "RAW_URI": c["target"], "REMOTE_ADDR": "203.0.113.9", "SCRIPT_NAME": "", "wsgi.input": io.BytesIO(body)}
+    if c.get("chunked"):
+        env["wsgi.input_terminated"] = True  # the server unchunked it (gunicorn, waitress)
     env["PATH_INFO"], env["QUERY_STRING"] = _split(c["target"])
     for k, v in c["headers"]:
         k2 = k.upper().replace("-", "_")

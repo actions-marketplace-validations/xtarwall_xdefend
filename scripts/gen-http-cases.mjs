@@ -79,12 +79,21 @@ const C = [
   ["m-preamble", "a preamble before the first delimiter", "policy", "POST", "/notes", [["Content-Type", MP]], Buffer.concat([B("hello\r\n"), mp([field("a", "1")])]), { block: 403, observe: true }],
   ["m-file-ws-json", "a file part with a binary type whose content is whitespace then JSON", "policy", "POST", "/fetch", [["Content-Type", MP]], mp([['Content-Disposition: form-data; name="f"; filename="a.bin"\r\nContent-Type: application/octet-stream', " ".repeat(300) + ATTACK]]), { block: 403, observe: true }],
   ["m-file-binary-big", "a real binary file past max_read and a benign field", "policy", "POST", "/up", [["Content-Type", MP]], mp([field("a", "1"), ['Content-Disposition: form-data; name="f"; filename="a.png"\r\nContent-Type: image/png', png]]), { block: 200, observe: false }],
+  ["m-fields-total", "40 text fields of 3 KB: past max_read in all (one budget for the whole body)", "policy", "POST", "/notes", [["Content-Type", MP]], mp(Array.from({ length: 40 }, (_, i) => field("f" + i, "z".repeat(3000)))), { block: 413, observe: true }],
+  ["m-text-file-ctl", "a text/plain file part that opens with a control byte (a text type is never sniffed away)", "policy", "POST", "/fetch", [["Content-Type", MP]], mp([['Content-Disposition: form-data; name="f"; filename="a.txt"\r\nContent-Type: text/plain', "\x01 " + SSRF_TEXT]]), { block: 403, observe: true }],
+  ["b-chunked-json", "a chunked JSON attack (no Content-Length)", "policy", "POST", "/fetch", [["Content-Type", "application/json"]], U(ATTACK), { block: 403, observe: true }, { chunked: true }],
+  ["b-chunked-too-large", "a chunked text body past max_read", "policy", "POST", "/x", [["Content-Type", "text/plain"]], U("x".repeat(120000)), { block: 413, observe: true }, { chunked: true }],
   ["m-field-too-large", "a text field past max_read", "policy", "POST", "/notes", [["Content-Type", MP]], mp([field("a", "x".repeat(110000))]), { block: 413, observe: true }],
 ];
 
 /** the raw bytes of a case's request (what the JS runner writes to a socket; the Go runner reads it with http.ReadRequest) */
 export function rawRequest(c) {
-  const body = c.body64 ? Buffer.from(c.body64, "base64") : Buffer.alloc(0);
+  let body = c.body64 ? Buffer.from(c.body64, "base64") : Buffer.alloc(0);
+  if (c.chunked) {
+    const parts = [];
+    for (let i = 0; i < body.length; i += 50000) { const x = body.subarray(i, i + 50000); parts.push(B(x.length.toString(16) + "\r\n"), x, B("\r\n")); }
+    body = Buffer.concat([...parts, B("0\r\n\r\n")]);
+  }
   const head = `${c.method} ${c.target} HTTP/1.1\r\n` + c.headers.map(([k, v]) => `${k}: ${v}\r\n`).join("") + "\r\n";
   return Buffer.concat([B(head), body]);
 }
@@ -114,9 +123,10 @@ export async function expressServer(mode, seen) {
 
 async function generate() {
   const out = [];
-  for (const [id, about, definedBy, method, target, hs, body, expect] of C) {
-    const headers = [["Host", "h.test"], ...hs, ...(body ? [["Content-Length", String(body.length)]] : []), ["Connection", "close"]];
-    const c = { id, about, definedBy, method, target, headers, ...(body ? { body64: body.toString("base64") } : {}) };
+  for (const [id, about, definedBy, method, target, hs, body, expect, opt = {}] of C) {
+    const len = body ? [opt.chunked ? ["Transfer-Encoding", "chunked"] : ["Content-Length", String(body.length)]] : [];
+    const headers = [["Host", "h.test"], ...hs, ...len, ["Connection", "close"]];
+    const c = { id, about, definedBy, method, target, headers, ...(opt.chunked ? { chunked: true } : {}), ...(body ? { body64: body.toString("base64") } : {}) };
     if (definedBy === "express") {
       const res = {};
       for (const mode of ["observe", "block"]) {

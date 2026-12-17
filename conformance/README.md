@@ -26,7 +26,8 @@ Ports: Python in `python/` runs the whole file in `python/tests/test_conformance
 `cases.json` holds the guard's decisions on a request already taken apart; `http-cases.json` holds what an ADAPTER
 reads from the wire, where ports drifted apart: absolute-form request targets, repeated headers and above all bodies.
 Written by `node scripts/gen-http-cases.mjs` (`--check` to compare). Each case: `method`, `target` (the request
-target as sent), `headers` (in order, repeats kept, Content-Length included), `body64` (the body bytes), `block` (the
+target as sent), `headers` (in order, repeats kept, Content-Length included), `body64` (the body bytes, unframed; `chunked: true` = sent with Transfer-Encoding: chunked and no Content-Length),
+`block` (the
 status the client gets in block mode; 200 = the app ran) and `observe` (whether a rule is reported in observe mode;
 the app always runs). Every case runs on a fresh guard with hints off, no decoys and the default `maxBody` / `maxRead`.
 

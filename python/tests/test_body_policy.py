@@ -161,3 +161,12 @@ def test_multipart_parser_tricks_are_not_skipped():
     # an unbalanced quote
     body, ct = _multipart([('Content-Disposition: form-data; name="x', b"1")])
     assert body_for_guard("multipart", body, True, ct) is UNINSPECTABLE
+
+
+def test_multipart_views_stay_a_handful_and_share_one_budget():
+    from xdefend.adapters import body_for_guard as bfg
+    many, ct = _multipart([('Content-Disposition: form-data; name="f%d"; filename="a%d.txt"\r\nContent-Type: text/plain' % (i, i), b'{"n": %d}' % i) for i in range(200)])
+    views = bfg("multipart", many, True, ct)
+    assert len(views) <= 4 and {"n": 199} in views[-1]
+    big, ct = _multipart([('Content-Disposition: form-data; name="f%d"' % i, b"z" * 3000) for i in range(40)])
+    assert post(create_guard(**BLK), big, [("content-type", ct)])[0] == 413

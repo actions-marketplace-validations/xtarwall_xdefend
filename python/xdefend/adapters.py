@@ -54,6 +54,7 @@ _CTL = re.compile(r"[\x00-\x08\x0b\x0e-\x1f\x7f]")
 _TOKEN = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
 _CD_PARAM = re.compile(r";[ \t]*(" + _TOKEN + r")[ \t]*=[ \t]*(?:\"([^\"\\]*)\"|(" + _TOKEN + r"))[ \t]*", re.A)
 _CD_HEAD = re.compile(r"[ \t]*form-data[ \t]*", re.I | re.A)
+_TEXT_CT = re.compile(r"text/|application/(?:[!#$&^_.+0-9a-z-]*\+)?(?:json|xml)\b|application/x-www-form-urlencoded\b", re.I | re.A)
 
 
 class _Uninspectable(object):
@@ -367,8 +368,11 @@ def _disposition(v):
 
 
 class MultipartScan(object):
-    """feed(bytes, final) the whole body in order; result() -> (views or UNINSPECTABLE, unread or None). Memory is
-    bounded: at most 2 * cap bytes of one part are kept."""
+    """feed(bytes, final) the whole body in order; result() -> (views or UNINSPECTABLE, unread or None). Bounded like
+    any body: at most 2 * cap bytes of the current part are kept, and at most cap bytes IN ALL (text fields and
+    text-looking files together) are inspected; past that the body is "too-large" (413 in block mode). The views are
+    a fixed handful (every value by name, the first and the last value of each name, the parsed JSON files), whatever
+    the number of parts."""
 
     def __init__(self, boundary, content_type, cap):
         self.d = b"--" + boundary
@@ -379,7 +383,8 @@ class MultipartScan(object):
         self.bad = False
         self.too_large = False
         self.fields = []
-        self.files = []
+        self.docs = []
+        self.used = 0
         self.nfields = self.nfiles = 0
         self.part = None
         self.seen = 0
@@ -511,22 +516,31 @@ class MultipartScan(object):
                 return
         elif p["cte"] == "quoted-printable":
             variants = [quopri.decodestring(raw), raw]
-        if p["file"] and sniff(variants[0][:SNIFF]) is None:
+        if p["file"] and not _TEXT_CT.match(p["ct"].strip()) and sniff(variants[0][:SNIFF]) is None:
             return  # a real binary upload: never inspected, never size-limited
+        room = self.cap - self.used  # one budget for the whole body (a decoded / raw pair counts once)
+        self.used += len(variants[0])
+        if p["over"] or self.used > self.cap:
+            self.too_large = True
+        if room <= 0:
+            return
         texts = []
         for v in variants:
-            whole = not p["over"] and len(v) <= self.cap
-            if not whole:
-                self.too_large = True
+            whole = not p["over"] and len(v) <= room
+            v = v[:room]
             if p["file"]:
-                views = body_views("any", v[:self.cap], whole, p["ct"])
+                views = body_views("any", v, whole, p["ct"])
                 if views is UNINSPECTABLE:
                     self.bad = True
                     return
                 for x in views:
-                    _add_view(self.files, x)
+                    if isinstance(x, str):
+                        if x not in texts:
+                            texts.append(x)
+                    else:
+                        _add_view(self.docs, x)
                 continue
-            t = _one_text(v[:self.cap], ["utf-8"] + self.declared + _declared_charsets(p["ct"]), whole)
+            t = _one_text(v, ["utf-8"] + self.declared + _declared_charsets(p["ct"]), whole)
             if t is UNINSPECTABLE:
                 self.bad = True
                 return
@@ -552,8 +566,8 @@ class MultipartScan(object):
                     last[name] = t
                 _add_view(views, first)
                 _add_view(views, last)
-        for v in self.files:
-            _add_view(views, v)
+        if self.docs:
+            _add_view(views, self.docs)  # every parsed JSON file in one view
         return views, ("too-large" if self.too_large else None)
 
 
