@@ -59,9 +59,10 @@
 // CONTAIN (optional, OFF by default): contain: true, with the app's OWN mode: "block" (a console answer never arms it)
 // and allowBlock not false, lets the guard CALL hooks the app supplies under `trap`, on a high-confidence signal only
 // (the request that itself hit a decoy route, presented a canary key, or read a honey record via guard.honeyRead):
-// onEvict(identity, ctx) with identity = your identify(req) -> { userId, sessionId }; onRotate(keyRef, ctx) for a canary
-// you mapped in trap.keys (decoyId -> your own key reference; the canary value is never passed); onIsolate(component,
-// ctx) for a decoy you mapped in trap.components. Arguments are frozen, null-prototype, strings capped at 256; hooks are
+// onEvict(identity, ctx) with identity = your identify(req) -> { userId, sessionId } (on a decoy ROUTE only for a
+// same-origin script request: a cross-site link, image, prefetch or form never logs a real user out); onRotate(keyRef,
+// ctx) for a canary you mapped in trap.keys (decoyId -> your own key reference; the canary value is never passed);
+// onIsolate(component, ctx) for a decoy you mapped in trap.components (a route decoy also needs trap.isolateOnRoute). Arguments are frozen, null-prototype, strings capped at 256; hooks are
 // never awaited on the request path, a throw goes to onError, each (hook, key) fires at most once per dedupeSeconds
 // (default 300; evict is keyed by the identity) and each hook at most maxPerMinute times a minute (default 30).
 // trap.tarpit { delayMs (default 5000, at most 30000), maxConcurrent (default 32, at most 1024) } delays the answer to a
@@ -241,6 +242,19 @@ const pathOf = (u) => {
   s = s.split(/[?#]/, 1)[0];
   return (s.startsWith("/") ? s : "/").replace(/[^!-~]/g, "").slice(0, 512) || "/";
 };
+/** a header value from a plain or a Fetch Headers object, lower-cased ("" when absent). */
+const hdr = (h, n) => { const v = typeof h?.get === "function" ? h.get(n) : h?.[n]; return String((Array.isArray(v) ? v[0] : v) ?? "").trim().toLowerCase(); };
+/** a decoy-ROUTE hit may end a session only when the request is your own page's script calling your own origin: a
+ *  link, an <img>, a prefetch or a form from another site can make a real user's browser hit a decoy route, and that
+ *  must never log them out. Sec-Fetch-Site same-origin with mode cors / same-origin and dest empty (fetch / XHR); a
+ *  browser without Sec-Fetch-* must send an Origin whose host is the Host header. Anything else: no evict. */
+function sameOriginScript(h) {
+  const site = hdr(h, "sec-fetch-site");
+  if (site) return site === "same-origin" && (hdr(h, "sec-fetch-mode") === "cors" || hdr(h, "sec-fetch-mode") === "same-origin") && hdr(h, "sec-fetch-dest") === "empty";
+  const origin = hdr(h, "origin"), host = hdr(h, "host");
+  if (!origin || !host || origin === "null") return false;
+  try { return new URL(origin).host === host; } catch { return false; }
+}
 /** one bounded delay per tarpitted answer: at most maxConcurrent waiting at once, each at most delayMs; no free slot =
  *  no delay (fail open). The slot is released in finally, and at once when `signal` aborts (the client hung up). */
 function makeTarpit(cfg) {
@@ -272,6 +286,9 @@ function makeContain(c, onError, now) {
   const identify = c.identify || null;
   const table = (v) => new Map((v && typeof v === "object" ? Object.entries(v) : []).filter(([k, x]) => typeof k === "string" && typeof x === "string" && x.length > 0 && x.length <= 256).slice(0, 1000));
   const keys = table(c.keys), comps = table(c.components);
+  // isolate on a decoy-ROUTE hit is opt-in per decoy (anyone who can send a request, or make a browser send one, can hit
+  // a route); canary keys and honey reads isolate whenever their decoy is mapped in `components`
+  const routeIsolate = new Set((Array.isArray(c.isolateOnRoute) ? c.isolateOnRoute : []).filter((x) => typeof x === "string").slice(0, 1000));
   const perMinute = clamp(c.maxPerMinute, 30, 1, 1000), dedupeMs = clamp(c.dedupeSeconds, 300, 10, 86_400) * 1000;
   const per = Object.create(null);
   for (const kind of Object.keys(hooks)) per[kind] = { seen: new Map(), winAt: -Infinity, winN: 0 };
@@ -300,7 +317,7 @@ function makeContain(c, onError, now) {
     id.sessionId = capStr(r?.sessionId, 256);
     return Object.freeze(id);
   }
-  return { call, identity, hasEvict: !!hooks.evict, keyFor: (d) => keys.get(d) ?? null, componentFor: (d) => comps.get(d) ?? null,
+  return { call, identity, hasEvict: !!hooks.evict, routeIsolates: (d) => routeIsolate.has(d), keyFor: (d) => keys.get(d) ?? null, componentFor: (d) => comps.get(d) ?? null,
     stats: () => ({ called, deduped, dropped, failed }) };
 }
 
@@ -380,6 +397,7 @@ export function createLiveGuard(opts = {}) {
   /** one reporter call: a throw or a rejection never reaches the request (onError is told). */
   const fire = (f) => { try { const p = f(); return p && typeof p.then === "function" ? safe(p) : null; } catch (e) { onError(e); return null; } };
 
+  let onWorker = false;             // set by worker(): only then is a Fetch Request's cf-connecting-ip trusted (infoOf)
   let consoleMode = null;           // the mode from the last VERIFIED console answer
   let consoleOff = new Set();        // the rules the org switched off in its console (CONSOLE_TOGGLES only), last VERIFIED pull
   const blocked = new Map();         // source key -> until (decoy touchers, the console's pull)
@@ -548,8 +566,10 @@ export function createLiveGuard(opts = {}) {
     const ctx = Object.freeze(c);
     if (kind === "canary") { const ref = contain.keyFor(decoyId); if (ref) push(contain.call("rotate", ref, [ref, ctx])); }
     const comp = contain.componentFor(decoyId);
-    if (comp) push(contain.call("isolate", comp, [comp, ctx]));
+    if (comp && (kind !== "route" || contain.routeIsolates(decoyId))) push(contain.call("isolate", comp, [comp, ctx]));
     if (!contain.hasEvict) return;
+    // a route hit evicts only a same-origin script request (never a cross-site link, image, prefetch or form)
+    if (kind === "route" && !sameOriginScript(info.headers)) return;
     const id = contain.identity(raw ?? info);
     // nothing to end without a session or a user; one evict per identity per dedupeSeconds
     if (id.sessionId !== null || id.userId !== null) push(contain.call("evict", `${id.sessionId ?? ""}|${id.userId ?? ""}`, [id, ctx]));
@@ -560,19 +580,26 @@ export function createLiveGuard(opts = {}) {
     try { return await tarpit.hold(signal); } catch (e) { onError(e); return false; }
   }
   /** the RequestInfo of an Express / node:http request or a Worker Request (or an info object you built). */
-  function infoOf(req) {
-    if (!req || typeof req !== "object") return { method: undefined, url: "/", headers: {}, ip: undefined };
-    if (typeof req.headers?.get === "function") return { method: req.method, url: req.url, headers: req.headers, ip: req.headers.get("cf-connecting-ip") || undefined, asn: req.cf?.asn, country: req.cf?.country };
-    return { method: req.method, url: req.originalUrl || req.url, headers: req.headers || {}, ip: ipOf(req) };
+  /** ONE source-IP resolver for every request shape (honeyRead): a trusted ip you pass wins, then your ipOf(req);
+   *  a Fetch Request's cf-connecting-ip is read only once this guard runs as a Worker (worker() was called), since off
+   *  Cloudflare any client can send that header; otherwise the Node rules (req.ip / proxyHops / the socket peer). */
+  function infoOf(req, trustedIp) {
+    const given = typeof trustedIp === "string" && IP_RE.test(trustedIp) ? trustedIp : undefined;
+    if (!req || typeof req !== "object") return { method: undefined, url: "/", headers: {}, ip: given };
+    if (typeof req.headers?.get === "function") {
+      const ip = given ?? (typeof o.ipOf === "function" ? ipOf(req) : onWorker ? req.headers.get("cf-connecting-ip") || undefined : undefined);
+      return { method: req.method, url: req.url, headers: req.headers, ip, asn: req.cf?.asn, country: req.cf?.country };
+    }
+    return { method: req.method, url: req.originalUrl || req.url, headers: req.headers || {}, ip: given ?? ipOf(req) };
   }
   /** your code read a row: when `ref` is one of the decoy guard's honey records, the reader's source is blocked (as a
    *  decoy hit), reported through the decoy guard when a reporter is plugged in, and the contain hooks run (when on).
    *  null = not a honey record. Never throws. In a Worker, pass the returned tasks to ctx.waitUntil. */
-  function honeyRead(ref, req) {
+  function honeyRead(ref, req, opts) {
     try {
       const id = decoys && typeof decoys.recordOf === "function" ? decoys.recordOf(ref) : null;
       if (typeof id !== "string" || !id) return null;
-      const info = infoOf(req), tasks = [];
+      const info = infoOf(req, opts && typeof opts === "object" ? opts.ip : undefined), tasks = [];
       blockIp(info.ip, blockMs);
       if (reporter) { const t = fire(() => decoys.report(id, info)); if (t) tasks.push(t); }  // local-only mode: nothing is reported
       containFor("honey_record", info, id, "record", tasks, req);
@@ -668,6 +695,7 @@ export function createLiveGuard(opts = {}) {
   }
   /** Cloudflare Worker: export default { fetch: guard.worker(yourHandler) }. Body inspection is off unless workerInspectBody. */
   function worker(handler) {
+    onWorker = true;  // this guard runs on Cloudflare: cf-connecting-ip is Cloudflare's own (honeyRead may read it)
     return async (request, env, ctx) => {
       let d;
       try {

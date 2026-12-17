@@ -673,6 +673,7 @@ const guard = createLiveGuard({
     onIsolate: async (component) => { await flags.disable(component); },    // "exports"
     keys: { "d-stripe": "stripe-live" },        // canary decoyId -> your own key reference
     components: { "d-backup": "exports" },      // decoyId -> your component
+    isolateOnRoute: ["d-backup"],               // a ROUTE decoy isolates only if you list it here
     tarpit: { delayMs: 3000, maxConcurrent: 16 },
   },
   onError: (e) => log.warn(e),
@@ -683,7 +684,7 @@ app.use(guard.express());
 
 // a honey record is a row no real user ever reads: tell the guard when your code reads one
 app.get("/api/customers/:id", (req, res) => {
-  guard.honeyRead(req.params.id, req);   // null when it is not a honey record
+  guard.honeyRead(req.params.id, req);   // null when it is not a honey record; use it INSTEAD of decoys.recordRead
   // ...
 });
 ```
@@ -694,6 +695,12 @@ app.get("/api/customers/:id", (req, res) => {
 - **High-confidence signals only.** The request that itself hit a decoy route, presented a canary key, or read a
   honey record (`guard.honeyRead`). Never an ordinary rule match, and never a later request from the now-blocked
   source: behind a shared IP or NAT that may be another user.
+- **A decoy route cannot be used to log your users out.** Another site can make a real user's browser request any
+  URL (a link, an `<img>`, a prefetch, a form), cookies included. So a route hit calls `onEvict` only for a
+  same-origin script request (`Sec-Fetch-Site: same-origin`, mode `cors` / `same-origin`, dest `empty`; a browser
+  without `Sec-Fetch-*` must send an `Origin` whose host is the `Host` header), and `onIsolate` only for a route decoy
+  you list in `trap.isolateOnRoute` (anyone can hit a route; dedupe and the per-minute cap bound it). Canary keys and
+  honey reads are not affected: they need the planted secret or your own code's report.
 - **What each hook gets.** `onEvict(identity, ctx)`: `identity` is `{ userId, sessionId }` from your `identify(req)`,
   read on the hit request (no identity, no evict). `onRotate(keyRef, ctx)`: the key reference you mapped in `keys`
   for the canary that was presented. `onIsolate(component, ctx)`: the component you mapped in `components` for the
@@ -711,6 +718,9 @@ app.get("/api/customers/:id", (req, res) => {
   most 1,024). With every slot taken the answer goes out at once (fail open), and a client that hangs up frees its
   slot. A canary's 401, an ordinary rule match and the rate limit's 429 are never delayed. With `decide()` on another
   framework, a decision with `tarpit: true` means: `await guard.tarpit(signal)` before answering.
+- **The reader's source IP in `honeyRead`.** Pass one you trust as `honeyRead(ref, req, { ip })`; else your `ipOf`;
+  a Fetch `Request`'s `cf-connecting-ip` is read only on a guard whose `worker()` you called (off Cloudflare anyone
+  can send that header); else the Node rules (`req.ip`, `proxyHops`, the socket peer).
 - No network code and no dependency are added: the guard calls the functions you hand it, inside your process.
 
 `guard.contain()` returns `{ on, tarpit, hooks }`: whether contain is on, the tarpit's counters and the hooks'

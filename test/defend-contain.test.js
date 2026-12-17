@@ -29,11 +29,14 @@ function recorder() {
       onIsolate: (component, ctx) => { calls.push(["isolate", component, ctx]); },
       keys: { "d-canary": "stripe-live" },
       components: { "d-route": "backups", "d-record": "customers-api" },
+      isolateOnRoute: ["d-route"],
     },
   };
 }
 const plain = (calls) => calls.map((c) => [c[0], c[1] && typeof c[1] === "object" ? { ...c[1] } : c[1]]);
-const who = { "x-user": "u1", "x-session": "s1" };
+// what your own page's fetch() sends to your own origin (a route hit evicts only such a request)
+const sameSite = { "sec-fetch-site": "same-origin", "sec-fetch-mode": "cors", "sec-fetch-dest": "empty" };
+const who = { "x-user": "u1", "x-session": "s1", ...sameSite };
 
 test("off by default: decoy hits answer as before, no hook is called, no tarpit flag", async () => {
   const rec = recorder();
@@ -135,9 +138,9 @@ test("no identity = no evict; identify that throws = no evict, logged, request u
   const errors = [];
   const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), onError: (e) => errors.push(e),
     trap: { ...rec.trap, identify: (r) => { if (r.headers["x-boom"]) throw new Error("identify broke"); return {}; } } });
-  let d = await g.decide(req("203.0.113.23", "/admin/backup.zip"));
+  let d = await g.decide(req("203.0.113.23", "/admin/backup.zip", sameSite));
   await Promise.all(d.tasks);
-  d = await g.decide(req("203.0.113.24", "/admin/backup.zip", { "x-boom": "1" }));
+  d = await g.decide(req("203.0.113.24", "/admin/backup.zip", { "x-boom": "1", ...sameSite }));
   assert.deepEqual(d.respond, { status: 404, text: "Not Found" });
   await Promise.all(d.tasks);
   assert.ok(!rec.calls.some((c) => c[0] === "evict"));
@@ -177,8 +180,8 @@ test("rate limits: one evict per identity per dedupeSeconds; each hook capped pe
   const evicts = [], isolates = [], errors = [];
   const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), now: () => t, rateLimit: false, blockSeconds: 0, onError: (e) => errors.push(e.message),
     trap: { identify: (r) => ({ sessionId: r.headers["x-session"] }), onEvict: (w) => { evicts.push(w.sessionId); }, onIsolate: (c) => { isolates.push(c); },
-      components: { "d-route": "backups" }, maxPerMinute: 3, dedupeSeconds: 60 } });
-  const hit = async (ip, s) => Promise.all((await g.decide(req(ip, "/admin/backup.zip", { "x-session": s }))).tasks);
+      components: { "d-route": "backups" }, isolateOnRoute: ["d-route"], maxPerMinute: 3, dedupeSeconds: 60 } });
+  const hit = async (ip, s) => Promise.all((await g.decide(req(ip, "/admin/backup.zip", { "x-session": s, ...sameSite }))).tasks);
   await hit("203.0.113.30", "same"); await hit("203.0.113.31", "same"); await hit("203.0.113.32", "same");
   assert.deepEqual(evicts, ["same"], "the same identity from three sources: one evict");
   assert.deepEqual(isolates, ["backups"], "the same component: one isolate");
@@ -247,4 +250,51 @@ test("tarpit through the Express middleware: the 404 goes out after the delay; a
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(res2.body, null, "nothing is written to a client that hung up");
   assert.equal(g.contain().tarpit.active, 0);
+});
+
+test("decoy route from another site (link, image, prefetch, form) never evicts; route isolate needs isolateOnRoute", async () => {
+  const rec = recorder();
+  const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), rateLimit: false, blockSeconds: 0,
+    trap: { ...rec.trap, isolateOnRoute: [] } });
+  const ident = { "x-user": "u1", "x-session": "s1" };
+  for (const h of [
+    { "sec-fetch-site": "cross-site", "sec-fetch-mode": "no-cors", "sec-fetch-dest": "image" },   // <img src> on another site
+    { "sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" }, // a link
+    { "sec-fetch-site": "same-site", "sec-fetch-mode": "cors", "sec-fetch-dest": "empty" },        // a sibling subdomain
+    { "sec-fetch-site": "same-origin", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" }, // a same-origin link
+    { "sec-fetch-site": "none", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" },     // typed / prefetched
+    { origin: "https://evil.example", host: "app.example" },                                       // older browser, other site
+    {},                                                                                             // no browser signal at all
+  ]) {
+    const d = await g.decide(req("203.0.113.80", "/admin/backup.zip", { ...ident, ...h }));
+    assert.equal(d.respond.status, 404);
+    await Promise.all(d.tasks);
+  }
+  assert.equal(rec.calls.length, 0, "no evict, and no isolate without isolateOnRoute");
+  // an older browser's same-origin fetch (Origin host = Host) does evict
+  await Promise.all((await g.decide(req("203.0.113.81", "/admin/backup.zip", { ...ident, origin: "https://app.example", host: "app.example" }))).tasks);
+  assert.deepEqual(plain(rec.calls), [["evict", { userId: "u1", sessionId: "s1" }]]);
+  // canary keys and honey reads are unaffected by the browser shape (they need the secret / your own report)
+  const rec2 = recorder();
+  const g2 = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), trap: rec2.trap });
+  await Promise.all((await g2.decide(req("203.0.113.82", "/", { authorization: `Bearer ${CANARY}`, ...ident }))).tasks);
+  await Promise.all(g2.honeyRead("cust_9999", { ip: "203.0.113.83", headers: { "x-user": "u2", "x-session": "s2" } }).tasks);
+  assert.deepEqual(plain(rec2.calls).map((c) => c[0]), ["rotate", "evict", "isolate", "evict"]);
+});
+
+test("honeyRead source IP: cf-connecting-ip is trusted only on a Worker guard; a trusted ip or ipOf wins", async () => {
+  const fetchReq = (ip) => new Request("https://app.example/api/customers/9999", { headers: { "cf-connecting-ip": ip } });
+  const node = createLiveGuard({ mode: "block", decoys: await decoys() });
+  assert.equal(node.honeyRead("cust_9999", fetchReq("203.0.113.90")).decoyId, "d-record");
+  assert.equal(node.isBlocked("203.0.113.90"), false, "off Cloudflare the header is anyone's to write: not read");
+  node.honeyRead("cust_9999", fetchReq("203.0.113.91"), { ip: "198.51.100.9" });
+  assert.equal(node.isBlocked("198.51.100.9"), true, "the trusted ip you pass is used");
+  assert.equal(node.isBlocked("203.0.113.91"), false);
+  const withIpOf = createLiveGuard({ mode: "block", decoys: await decoys(), ipOf: () => "198.51.100.10" });
+  withIpOf.honeyRead("cust_9999", fetchReq("203.0.113.92"));
+  assert.equal(withIpOf.isBlocked("198.51.100.10"), true, "your ipOf wins over the header");
+  const cf = createLiveGuard({ mode: "block", decoys: await decoys() });
+  cf.worker(() => new Response("ok"));
+  cf.honeyRead("cust_9999", fetchReq("203.0.113.93"));
+  assert.equal(cf.isBlocked("203.0.113.93"), true, "a Worker guard reads Cloudflare's own header");
 });

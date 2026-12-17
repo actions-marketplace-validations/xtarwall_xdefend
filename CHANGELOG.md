@@ -13,7 +13,10 @@
   default 30). `trap.tarpit` delays a decoy route's 404 and an already-blocked source's 403 by one bounded wait
   (`delayMs` default 5,000, max 30,000; `maxConcurrent` default 32, max 1,024; fail open; a client that hangs up frees
   its slot). The guard never ends a session, rotates a key or switches anything off itself; a console answer can never
-  arm contain. Default off, so an app that sets nothing sees no change: every conformance answer is unchanged. No new
+  arm contain. A decoy-ROUTE hit (which another site can make a user's browser send) evicts only on a same-origin script
+  request (Sec-Fetch-Site / Origin) and isolates only for decoys listed in `trap.isolateOnRoute`. `honeyRead` resolves
+  the source IP one way for every request shape: a trusted `{ ip }` you pass, then `ipOf`, and `cf-connecting-ip`
+  only on a guard running as a Worker. Default off, so an app that sets nothing sees no change: every conformance answer is unchanged. No new
   dependency and no network code. JavaScript package only; the language ports follow.
 - **`strictUploads` (opt-in, default off): fail closed on an un-inspectable multipart part.** A multipart body can carry
   a part the guard cannot fully inspect — opaque binary bytes it does not decode, or bytes past the read budget
