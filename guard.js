@@ -56,6 +56,17 @@
 // wildcards and query strings are refused; every answer carrying `slam` replaces the whole list ([] clears it). A reporter with an
 // optional trap() method gets each slam applied (rule_slammed) and each request a slam blocked (slam_blocked) as a
 // minimal event: at most one per (action, source, slam) a minute, with a count.
+// CONTAIN (optional, OFF by default): contain: true, with the app's OWN mode: "block" (a console answer never arms it)
+// and allowBlock not false, lets the guard CALL hooks the app supplies under `trap`, on a high-confidence signal only
+// (the request that itself hit a decoy route, presented a canary key, or read a honey record via guard.honeyRead):
+// onEvict(identity, ctx) with identity = your identify(req) -> { userId, sessionId }; onRotate(keyRef, ctx) for a canary
+// you mapped in trap.keys (decoyId -> your own key reference; the canary value is never passed); onIsolate(component,
+// ctx) for a decoy you mapped in trap.components. Arguments are frozen, null-prototype, strings capped at 256; hooks are
+// never awaited on the request path, a throw goes to onError, each (hook, key) fires at most once per dedupeSeconds
+// (default 300; evict is keyed by the identity) and each hook at most maxPerMinute times a minute (default 30).
+// trap.tarpit { delayMs (default 5000, at most 30000), maxConcurrent (default 32, at most 1024) } delays the answer to a
+// decoy route and to an already-blocked source by one bounded wait; no free slot = no delay (fail open); a client that
+// hangs up frees its slot. The guard itself never ends a session, rotates a key or switches anything off.
 // HINT (local-only mode, on unless hints: false): the first rule match this process records (observe) or the first
 // request it blocks (block mode) logs ONE line through console.info: what happened, and what XShield from xtarwall.com
 // adds. Once per process (a Worker: once per isolate), never per request, never with a reporter. The line carries the
@@ -216,6 +227,83 @@ function parseSlams(list, t, caseSensitive) {
   return out;
 }
 
+// ---- CONTAIN (opt-in, OFF by default): no network code; the guard only CALLS the app's own hooks -------------------
+// Nothing here runs unless the app sets contain: true AND mode: "block" itself (a console answer can never arm it) AND
+// supplies the hook. The guard never ends a session, rotates a key or turns anything off on its own: your hook does.
+const CONTAIN_HOOKS = ["identify", "onEvict", "onRotate", "onIsolate"];
+const CONTAIN_SEEN_MAX = 10_000;   // per hook: the dedupe table never grows past this (oldest key leaves first)
+/** a string (or a finite number, as text) capped at n characters; anything else is null. */
+const capStr = (v, n) => (typeof v === "string" && v.length ? v.slice(0, n) : typeof v === "number" && Number.isFinite(v) ? String(v).slice(0, n) : null);
+/** the path of a request target, no query or fragment, printable ASCII only, at most 512 characters. */
+const pathOf = (u) => {
+  let s = String(u ?? "/");
+  if (/^https?:\/\//i.test(s)) { try { s = new URL(s).pathname; } catch { s = "/"; } }
+  s = s.split(/[?#]/, 1)[0];
+  return (s.startsWith("/") ? s : "/").replace(/[^!-~]/g, "").slice(0, 512) || "/";
+};
+/** one bounded delay per tarpitted answer: at most maxConcurrent waiting at once, each at most delayMs; no free slot =
+ *  no delay (fail open). The slot is released in finally, and at once when `signal` aborts (the client hung up). */
+function makeTarpit(cfg) {
+  const c = Object.assign(Object.create(null), cfg === true ? {} : cfg);
+  const delayMs = clamp(c.delayMs, 5000, 0, 30_000);
+  const maxConcurrent = clamp(c.maxConcurrent, 32, 1, 1024);
+  let active = 0, applied = 0, skipped = 0, peak = 0;
+  async function hold(signal) {
+    if (delayMs <= 0 || active >= maxConcurrent || signal?.aborted) { skipped++; return false; }
+    active++; applied++; if (active > peak) peak = active;
+    try {
+      await new Promise((resolve) => {
+        let done = false, h = null;
+        const finish = () => { if (done) return; done = true; if (h !== null) clearTimeout(h); try { signal?.removeEventListener?.("abort", finish); } catch { /* ignore */ } resolve(); };
+        h = setTimeout(finish, delayMs);
+        if (h && typeof h === "object" && typeof h.unref === "function") h.unref();
+        if (signal && typeof signal.addEventListener === "function") signal.addEventListener("abort", finish, { once: true });
+      });
+    } finally { active--; }
+    return true;
+  }
+  return { hold, stats: () => ({ active, applied, skipped, peak, delayMs, maxConcurrent }) };
+}
+/** the app's contain hooks: each called with frozen, null-prototype arguments of documented fields only (strings capped
+ *  at 256), never awaited on the request path, deduped per (hook, key) for dedupeSeconds and capped per hook per minute
+ *  (one hook's flood never uses up another's room). A throw or a rejection goes to onError; the request is unaffected. */
+function makeContain(c, onError, now) {
+  const hooks = Object.assign(Object.create(null), { evict: c.onEvict || null, rotate: c.onRotate || null, isolate: c.onIsolate || null });
+  const identify = c.identify || null;
+  const table = (v) => new Map((v && typeof v === "object" ? Object.entries(v) : []).filter(([k, x]) => typeof k === "string" && typeof x === "string" && x.length > 0 && x.length <= 256).slice(0, 1000));
+  const keys = table(c.keys), comps = table(c.components);
+  const perMinute = clamp(c.maxPerMinute, 30, 1, 1000), dedupeMs = clamp(c.dedupeSeconds, 300, 10, 86_400) * 1000;
+  const per = Object.create(null);
+  for (const kind of Object.keys(hooks)) per[kind] = { seen: new Map(), winAt: -Infinity, winN: 0 };
+  let called = 0, deduped = 0, dropped = 0, failed = 0;
+  /** call one hook (dedupe + cap first); the returned promise never rejects. null = not called. */
+  function call(kind, key, args) {
+    const f = hooks[kind];
+    if (!f) return null;
+    const st = per[kind], t = now(), k = String(key), last = st.seen.get(k);
+    if (last !== undefined && t - last < dedupeMs) { deduped++; return null; }
+    if (t - st.winAt >= 60_000) { st.winAt = t; st.winN = 0; }
+    if (st.winN >= perMinute) { dropped++; onError(new Error(`live guard: contain ${kind} cap (${perMinute} a minute) reached; hook not called`)); return null; }
+    st.winN++;
+    st.seen.delete(k);
+    if (st.seen.size >= CONTAIN_SEEN_MAX) st.seen.delete(st.seen.keys().next().value);
+    st.seen.set(k, t);
+    called++;
+    return Promise.resolve().then(() => f(...args)).then(() => undefined, (e) => { failed++; onError(e); });
+  }
+  /** the app's identify(req), read on the hit request only; a throw = no identity (logged). */
+  function identity(req) {
+    let r = null;
+    if (identify) { try { r = identify(req); } catch (e) { onError(e); r = null; } }
+    const id = Object.create(null);
+    id.userId = capStr(r?.userId, 256);
+    id.sessionId = capStr(r?.sessionId, 256);
+    return Object.freeze(id);
+  }
+  return { call, identity, hasEvict: !!hooks.evict, keyFor: (d) => keys.get(d) ?? null, componentFor: (d) => comps.get(d) ?? null,
+    stats: () => ({ called, deduped, dropped, failed }) };
+}
+
 /**
  * No reporter = local-only mode (no network call of any kind). reporter = createConsoleReporter(...) from
  * @xtarwall/xdefend-console (or any object with attach, event, tick, pull and drain).
@@ -265,6 +353,14 @@ export function createLiveGuard(opts = {}) {
   const tp = o.trap && typeof o.trap === "object" ? Object.assign(Object.create(null), o.trap) : null;
   const slamOn = !!(tp && tp.slam === true);
   const slamCase = !!(tp && tp.caseSensitivePaths === true);  // default: routes match in any case (Express's default)
+  // CONTAIN: hooks and tarpit live under `trap`; they act only with contain: true AND the app's OWN mode "block" (a
+  // console answer can never arm them) AND blocking allowed. A hook given that is not a function is a config error.
+  for (const h of CONTAIN_HOOKS) if (tp && tp[h] !== undefined && tp[h] !== null && typeof tp[h] !== "function") throw new Error(`live guard: trap.${h} must be a function`);
+  const wantsContain = !!(tp && (CONTAIN_HOOKS.some((h) => typeof tp[h] === "function") || (tp.tarpit !== undefined && tp.tarpit !== null && tp.tarpit !== false)));
+  const containOn = o.contain === true && localMode === "block" && allowBlock;
+  const contain = containOn && tp ? makeContain(tp, onError, () => now()) : null;
+  const tarpit = containOn && tp && tp.tarpit && typeof tp.tarpit === "object" ? makeTarpit(tp.tarpit) : containOn && tp && tp.tarpit === true ? makeTarpit(true) : null;
+  if (wantsContain && !containOn) onError(new Error(`live guard: contain hooks / tarpit are configured but off (they need contain: true, mode: "block" and allowBlock not false); nothing will be called`));
   // the source IP: req.ip (Express with "trust proxy" set), else the socket peer (plain node:http with no proxy). Behind
   // a proxy without "trust proxy", both are the proxy's address: pass ipOf(req) so a block never hits every user.
   // proxyHops = how many proxies YOU run in front of the app: X-Forwarded-For is then read from the right (the entry
@@ -438,17 +534,65 @@ export function createLiveGuard(opts = {}) {
     trapSeen.delete(k); trapSeen.set(k, { at: t, n: 0 });
     return fire(() => reporter.trap(kind, { ip: info.ip, asn: info.asn, country: info.country, userAgent: uaOf(info.headers), method: info.method, path: path ?? null, ref: ref ?? null, count }));
   }
+  /** CONTAIN, on a high-confidence signal only: the request that ITSELF hit a decoy route, presented a canary key, or
+   *  read a honey record (guard.honeyRead). Never on a later request from the now-blocked source (behind a shared IP or
+   *  NAT that may be another user). rotate (canary keys you mapped in trap.keys) and isolate (decoys you mapped in
+   *  trap.components) run before evict; evict needs an identity from your identify(req). Hook promises go into `tasks`
+   *  (a Worker keeps them alive with waitUntil); they never reject and are never awaited on the request path. */
+  function containFor(reason, info, decoyId, kind, tasks, raw) {
+    if (!contain || mode() !== "block" || typeof decoyId !== "string") return;
+    const push = (q) => { if (q) tasks.push(q); };
+    const c = Object.create(null);
+    c.reason = reason; c.decoyId = decoyId.slice(0, 256); c.source = capStr(info.ip, 64);
+    c.method = capStr(info.method, 16); c.path = pathOf(info.url); c.at = now();
+    const ctx = Object.freeze(c);
+    if (kind === "canary") { const ref = contain.keyFor(decoyId); if (ref) push(contain.call("rotate", ref, [ref, ctx])); }
+    const comp = contain.componentFor(decoyId);
+    if (comp) push(contain.call("isolate", comp, [comp, ctx]));
+    if (!contain.hasEvict) return;
+    const id = contain.identity(raw ?? info);
+    // nothing to end without a session or a user; one evict per identity per dedupeSeconds
+    if (id.sessionId !== null || id.userId !== null) push(contain.call("evict", `${id.sessionId ?? ""}|${id.userId ?? ""}`, [id, ctx]));
+  }
+  /** one tarpit delay (block mode, contain on): fails open, an error = no delay. */
+  async function pause(signal) {
+    if (!tarpit) return false;
+    try { return await tarpit.hold(signal); } catch (e) { onError(e); return false; }
+  }
+  /** the RequestInfo of an Express / node:http request or a Worker Request (or an info object you built). */
+  function infoOf(req) {
+    if (!req || typeof req !== "object") return { method: undefined, url: "/", headers: {}, ip: undefined };
+    if (typeof req.headers?.get === "function") return { method: req.method, url: req.url, headers: req.headers, ip: req.headers.get("cf-connecting-ip") || undefined, asn: req.cf?.asn, country: req.cf?.country };
+    return { method: req.method, url: req.originalUrl || req.url, headers: req.headers || {}, ip: ipOf(req) };
+  }
+  /** your code read a row: when `ref` is one of the decoy guard's honey records, the reader's source is blocked (as a
+   *  decoy hit), reported through the decoy guard when a reporter is plugged in, and the contain hooks run (when on).
+   *  null = not a honey record. Never throws. In a Worker, pass the returned tasks to ctx.waitUntil. */
+  function honeyRead(ref, req) {
+    try {
+      const id = decoys && typeof decoys.recordOf === "function" ? decoys.recordOf(ref) : null;
+      if (typeof id !== "string" || !id) return null;
+      const info = infoOf(req), tasks = [];
+      blockIp(info.ip, blockMs);
+      if (reporter) { const t = fire(() => decoys.report(id, info)); if (t) tasks.push(t); }  // local-only mode: nothing is reported
+      containFor("honey_record", info, id, "record", tasks, req);
+      return { decoyId: id, tasks };
+    } catch (e) { onError(e); return null; }
+  }
   // the reporter gets the only way to apply an answer, once, here; it is never exposed on the guard
   if (reporter) reporter.attach(Object.freeze({ apply: (j) => { try { applyConsole(j); } catch (e) { onError(e); } }, onError }));
 
   /** decide one request. info = { method, url, headers, ip, asn?, country?, body? }. Never throws.
    *  @returns {Promise<{ respond: null | { status: number, text: string, headers?: object }, tasks: Promise<unknown>[], rule: string | null }>} */
-  async function decide(info, bodyOpt = bodyOpts) {
+  function decide(info, bodyOpt = bodyOpts) { return decideRaw(info, bodyOpt, undefined); }
+  /** raw = the framework's own request (Express req, Worker Request), handed only to your identify(). */
+  async function decideRaw(info, bodyOpt, raw) {
     const tasks = [];
     try {
       const p = reporter ? fire(() => reporter.tick()) : null; if (p) tasks.push(p);
       const blocking = mode() === "block";
-      if (blocking && isBlocked(info.ip)) return { respond: respond(R.blocked), tasks, rule: null };
+      // TARPIT (contain on): an already-blocked source's 403 goes out after one bounded delay; no hook fires here
+      if (blocking && isBlocked(info.ip)) return tarpit ? { respond: respond(R.blocked), tasks, rule: null, tarpit: true } : { respond: respond(R.blocked), tasks, rule: null };
       const wait = blocking ? limitedFor(info.ip) : 0;
       if (wait > 0) return { respond: respond(R.limited, { [R.limited.retryAfterHeader]: String(Math.ceil(wait / 1000)) }), tasks, rule: null };
       if (decoys) {
@@ -457,7 +601,10 @@ export function createLiveGuard(opts = {}) {
         if (hit) {
           blockIp(info.ip, blockMs);
           if (reporter) { const t = fire(() => decoys.report(hit.decoyId, info)); if (t) tasks.push(t); }  // local-only mode: nothing is reported
-          return { respond: respond(hit.kind === "route" ? R.decoyRoute : R.decoyCanary), tasks, rule: null };
+          if (blocking) containFor(hit.kind === "route" ? "decoy_route" : "canary_key", info, hit.decoyId, hit.kind, tasks, raw);
+          const d = { respond: respond(hit.kind === "route" ? R.decoyRoute : R.decoyCanary), tasks, rule: null };
+          if (blocking && tarpit && hit.kind === "route") d.tarpit = true;  // TARPIT: decoy routes only, never a canary's 401
+          return d;
         }
       }
       const ctx = requestContext(info, bodyOpt);
@@ -501,12 +648,21 @@ export function createLiveGuard(opts = {}) {
   function express() {
     return (req, res, next) => {
       const info = { method: req.method, url: req.originalUrl || req.url, headers: req.headers, ip: ipOf(req), body: req.body };
-      decide(info).then((d) => {
+      decideRaw(info, bodyOpts, req).then(async (d) => {
         if (!d.respond) { next(); return; }
-        res.statusCode = d.respond.status;
-        res.setHeader?.("content-type", R.contentType);
-        for (const [k, v] of Object.entries(d.respond.headers || {})) res.setHeader?.(k, v);
-        res.end(d.respond.text);
+        try {
+          if (d.tarpit) {  // TARPIT: one bounded delay; a client that hangs up frees its slot at once
+            const ac = typeof AbortController === "function" ? new AbortController() : null;
+            const stop = () => { try { ac?.abort(); } catch { /* ignore */ } };
+            res.once?.("close", stop);
+            try { await pause(ac?.signal); } finally { res.off?.("close", stop); }
+            if (res.writableEnded || res.destroyed) return;
+          }
+          res.statusCode = d.respond.status;
+          res.setHeader?.("content-type", R.contentType);
+          for (const [k, v] of Object.entries(d.respond.headers || {})) res.setHeader?.(k, v);
+          res.end(d.respond.text);
+        } catch (e) { onError(e); }
       }, (e) => { onError(e); next(); });
     };
   }
@@ -519,7 +675,8 @@ export function createLiveGuard(opts = {}) {
         if (workerBodyOpts.inspectBody && /^application\/json\b/i.test(request.headers.get("content-type") || "") && Number(request.headers.get("content-length") || "0") <= (workerBodyOpts.maxBody || CONSTANTS.maxBodyDefault)) {
           try { info.body = (await request.clone().text()).slice(0, workerBodyOpts.maxBody || CONSTANTS.maxBodyDefault); } catch (e) { onError(e); }
         }
-        d = await decide(info, workerBodyOpts);
+        d = await decideRaw(info, workerBodyOpts, request);
+        if (d.tarpit) await pause(request.signal);  // TARPIT: one bounded delay; a client that hangs up frees its slot
         if (d.tasks.length && ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(Promise.all(d.tasks));
       } catch (e) { onError(e); d = null; }
       if (!d || !d.respond) return handler(request, env, ctx);
@@ -528,7 +685,10 @@ export function createLiveGuard(opts = {}) {
   }
   /** wait for every report the reporter still has queued or in flight (tests; a graceful shutdown). */
   async function drain() { if (reporter) { try { await reporter.drain(); } catch (e) { onError(e); } } }
-  return { local, strictUploads, decide, express, worker, mode, isBlocked, consoleDisabled: () => [...consoleOff], pull: () => (reporter ? fire(() => reporter.pull()) : null), drain,
+  return { local, strictUploads, decide, express, worker, mode, isBlocked, honeyRead,
+    /** a decision with tarpit: true (decide() callers on other frameworks): await this before answering. */
+    tarpit: (signal) => pause(signal),
+    contain: () => ({ on: !!contain, tarpit: tarpit ? tarpit.stats() : null, hooks: contain ? contain.stats() : null }), consoleDisabled: () => [...consoleOff], pull: () => (reporter ? fire(() => reporter.pull()) : null), drain,
     sources: () => ({ blocked: blocked.size, held: holds.size, counting: counts.size, networks: nets.size, heapNodes: blockHeap.size, overflowTokens: bucket.tokens }),
     isHeld: (ip) => { const k = sourceKey(ip); const h = k ? holds.get(k) : undefined; return h !== undefined && h > now(); },
     trap: () => ({ slam: slamOn, slams: activeSlams().map((s) => ({ ...s })) }),

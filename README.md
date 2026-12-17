@@ -644,6 +644,78 @@ never applied, whatever the console sends; in local-only mode there is no consol
 
 `guard.trap()` returns `{ slam, slams }`: whether slams are switched on, and the slams in force now.
 
+## Contain (opt-in, off by default)
+
+**Contain hooks: opt-in, off by default. The guard only calls your code; it never ends a session, rotates a key or
+switches anything off by itself.**
+
+When someone touches one of your decoys, you usually want more than a 404: end that session, rotate the real key next
+to the canary they used, fence off the part of the app they were probing. Contain lets the guard call your own code
+for that, on a high-confidence signal only.
+
+```js
+import { createLiveGuard, createDecoyGuard, canarySha256 } from "@xtarwall/xdefend";
+
+const decoys = createDecoyGuard({
+  routes: [{ decoyId: "d-backup", path: "/admin/backup.zip" }],
+  canaries: [{ decoyId: "d-stripe", sha256: await canarySha256(process.env.CANARY_STRIPE_KEY) }],
+  records: [{ decoyId: "d-cust", ref: "cust_9999" }],
+});
+
+const guard = createLiveGuard({
+  mode: "block",      // switch 1: your own block mode (a console answer never arms contain)
+  contain: true,      // switch 2: contain on
+  decoys,
+  trap: {             // switch 3: the hooks you supply; leave one out and it is never called
+    identify: (req) => ({ userId: req.user?.id, sessionId: req.sessionID }),
+    onEvict: async ({ sessionId }) => { if (sessionId) await sessionStore.destroy(sessionId); },
+    onRotate: async (keyRef) => { await secrets.rotate(keyRef); },          // "stripe-live", never the canary value
+    onIsolate: async (component) => { await flags.disable(component); },    // "exports"
+    keys: { "d-stripe": "stripe-live" },        // canary decoyId -> your own key reference
+    components: { "d-backup": "exports" },      // decoyId -> your component
+    tarpit: { delayMs: 3000, maxConcurrent: 16 },
+  },
+  onError: (e) => log.warn(e),
+});
+
+app.use(session(...), passport.session());   // mount the guard AFTER the middleware that sets req.user / req.sessionID
+app.use(guard.express());
+
+// a honey record is a row no real user ever reads: tell the guard when your code reads one
+app.get("/api/customers/:id", (req, res) => {
+  guard.honeyRead(req.params.id, req);   // null when it is not a honey record
+  // ...
+});
+```
+
+- **Three switches, all needed.** A hook is called only with `contain: true` (the literal `true`), your own
+  `mode: "block"` (not one a console answer switched on) with `allowBlock` not `false`, and that hook supplied under
+  `trap`. Configuring hooks without the other two switches calls nothing (`onError` is told once, at start).
+- **High-confidence signals only.** The request that itself hit a decoy route, presented a canary key, or read a
+  honey record (`guard.honeyRead`). Never an ordinary rule match, and never a later request from the now-blocked
+  source: behind a shared IP or NAT that may be another user.
+- **What each hook gets.** `onEvict(identity, ctx)`: `identity` is `{ userId, sessionId }` from your `identify(req)`,
+  read on the hit request (no identity, no evict). `onRotate(keyRef, ctx)`: the key reference you mapped in `keys`
+  for the canary that was presented. `onIsolate(component, ctx)`: the component you mapped in `components` for the
+  decoy that was touched. `ctx` is `{ reason, decoyId, source, method, path, at }` (`reason` is `decoy_route`,
+  `canary_key` or `honey_record`; `path` has no query string). Every argument is frozen, strings are capped at 256
+  characters, and nothing from headers or bodies is passed, never the canary value.
+- **Your hook can fail; the request does not.** Hooks are never awaited on the request path; a throw or a rejection
+  goes to `onError` and the request is answered as it would have been. In a Worker the hook promises are kept alive
+  with `waitUntil`.
+- **Rate-limited.** Each (hook, key) fires at most once per `trap.dedupeSeconds` (default 300; evict is keyed by the
+  identity, rotate by the key reference, isolate by the component), and each hook at most `trap.maxPerMinute` times a
+  minute (default 30; one hook's flood never uses up another's room).
+- **Bounded tarpit.** With `trap.tarpit`, the answer to a decoy route and to an already-blocked source goes out after
+  one wait of `delayMs` (default 5,000, at most 30,000), with at most `maxConcurrent` waiting at once (default 32, at
+  most 1,024). With every slot taken the answer goes out at once (fail open), and a client that hangs up frees its
+  slot. A canary's 401, an ordinary rule match and the rate limit's 429 are never delayed. With `decide()` on another
+  framework, a decision with `tarpit: true` means: `await guard.tarpit(signal)` before answering.
+- No network code and no dependency are added: the guard calls the functions you hand it, inside your process.
+
+`guard.contain()` returns `{ on, tarpit, hooks }`: whether contain is on, the tarpit's counters and the hooks'
+counters (called, deduped, dropped, failed). Contain is in the JavaScript package; the language ports follow later.
+
 ## Options
 
 | Option | Default | Meaning |
@@ -661,7 +733,8 @@ never applied, whatever the console sends; in local-only mode there is no consol
 | `maxSources` | `50000` | the size of each in-memory source table |
 | `strictUploads` | `false` | fail closed on a multipart part the guard could not fully inspect (see **Binary upload residual** below); default off = such a part passes un-scanned |
 | `decoys` | none | a decoy guard (below) whose touchers are blocked too |
-| `trap` | none | `{ slam: true }` applies verified slams (see Slam); `caseSensitivePaths: true` if your routes are case-sensitive |
+| `trap` | none | `{ slam: true }` applies verified slams (see Slam); `caseSensitivePaths: true` if your routes are case-sensitive; the contain hooks and `tarpit` (see Contain) |
+| `contain` | `false` | `true` lets the guard call your contain hooks and tarpit, in your own block mode only (see Contain); opt-in, off by default |
 | `hints` | `true` | local-only mode: one `console.info` line per process on the first match or block (rule id and mode only, never request data); `false` = never |
 | `onError` | none | told about anything that went wrong; the request is served regardless |
 

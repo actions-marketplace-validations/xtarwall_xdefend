@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **Contain hooks (opt-in, off by default): end session, rotate key, isolate, bounded tarpit.** With `contain: true`,
+  your own `mode: "block"` and a hook you supply under `trap`, the JS guard calls `onEvict(identity, ctx)`,
+  `onRotate(keyRef, ctx)` and `onIsolate(component, ctx)` on a high-confidence signal only: the request that itself hit
+  a decoy route, presented a canary key, or read a honey record (new `guard.honeyRead(ref, req)`, with the decoy
+  guard's new `recordOf(ref)`). `identify(req)` (yours) supplies `{ userId, sessionId }`; `trap.keys` and
+  `trap.components` map decoy ids to your own key references and component names (the canary value is never passed).
+  Hooks are never awaited on the request path, a hook error goes to `onError` and never changes the answer, and each
+  hook is deduped per key (`dedupeSeconds`, default 300; evict per identity) and capped per minute (`maxPerMinute`,
+  default 30). `trap.tarpit` delays a decoy route's 404 and an already-blocked source's 403 by one bounded wait
+  (`delayMs` default 5,000, max 30,000; `maxConcurrent` default 32, max 1,024; fail open; a client that hangs up frees
+  its slot). The guard never ends a session, rotates a key or switches anything off itself; a console answer can never
+  arm contain. Default off, so an app that sets nothing sees no change: every conformance answer is unchanged. No new
+  dependency and no network code. JavaScript package only; the language ports follow.
 - **`strictUploads` (opt-in, default off): fail closed on an un-inspectable multipart part.** A multipart body can carry
   a part the guard cannot fully inspect — opaque binary bytes it does not decode, or bytes past the read budget
   (`maxRead` / `maxBody`). By default the upload keeps working: the part passes un-scanned (the documented 0.1.4

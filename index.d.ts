@@ -80,6 +80,8 @@ export interface DecoyGuard {
   inspect(req: RequestInfo): Promise<DecoyHit | null>;
   /** one touch: blocks locally (blockSeconds) and hands it to the reporter; resolves to the reporter's HTTP status, or 0 (no reporter: nothing sent) */
   report(decoyId: string, req: RequestInfo): Promise<number>;
+  /** the decoyId of honey record `ref`, or null: a lookup only (no report, no block), used by LiveGuard.honeyRead */
+  recordOf(ref: string | number): string | null;
   /** call when your code reads a row; reports (and resolves true) when `ref` is one of your honey records */
   recordRead(ref: string | number, req?: RequestInfo): Promise<boolean>;
   isBlocked(ip: string | undefined): boolean;
@@ -124,7 +126,7 @@ export interface LiveGuardBaseOptions {
   /** replace the shipped rule list */
   rules?: Rule[];
   /** a decoy guard (createDecoyGuard) whose touchers are blocked too */
-  decoys?: Pick<DecoyGuard, "inspect" | "report">;
+  decoys?: Pick<DecoyGuard, "inspect" | "report"> & Partial<Pick<DecoyGuard, "recordOf">>;
   /** how long a decoy toucher or a pulled source is blocked (default 600, max 86,400) */
   blockSeconds?: number;
   /** block mode: a source past `matches` in `perSeconds` gets 429 for `holdSeconds`; false = off */
@@ -149,7 +151,11 @@ export interface LiveGuardBaseOptions {
   /** slam: true lets a verified console answer deny a path (or switch on a shipped rule) Xtarwall proved for your
    *  organisation, 403 even in observe mode (default off; never with allowBlock: false; at most 100, each for at most a
    *  day per answer; "/", wildcards and query strings refused). caseSensitivePaths: true if your routes are. */
-  trap?: { slam?: boolean; caseSensitivePaths?: boolean };
+  trap?: TrapOptions;
+  /** contain hooks and tarpit (opt-in, off by default): they act only with contain: true AND your own mode: "block"
+   *  (a console answer never arms them) AND allowBlock not false AND the hook supplied in `trap`. The guard only CALLS
+   *  your hooks; it never ends a session, rotates a key or switches anything off itself. */
+  contain?: boolean;
   /** local-only mode (no reporter): the first rule match this process records (observe) or the first request it
    *  blocks (block mode) logs ONE line through console.info: what happened, and what XShield from xtarwall.com adds.
    *  Once per process (a Worker: once per isolate), never per request; the line holds the rule id and the mode only,
@@ -163,6 +169,51 @@ export interface Decision {
   respond: null | { status: number; text: string; headers?: Record<string, string> };
   tasks: Promise<unknown>[];
   rule: string | null;
+  /** contain on with trap.tarpit: await guard.tarpit(signal) before answering (express() and worker() do it for you) */
+  tarpit?: true;
+}
+
+/** who made the request, as your identify(req) reads it (strings, capped at 256; null when unknown) */
+export interface ContainIdentity { readonly userId: string | null; readonly sessionId: string | null }
+/** what triggered a contain hook: frozen, null-prototype, nothing from headers or body, never the canary value */
+export interface ContainContext {
+  readonly reason: "decoy_route" | "canary_key" | "honey_record";
+  readonly decoyId: string;
+  readonly source: string | null;
+  readonly method: string | null;
+  /** the request path, no query string */
+  readonly path: string;
+  /** the guard's clock (ms) */
+  readonly at: number;
+}
+
+export interface TrapOptions {
+  /** slam: true lets a verified console answer deny a path (or switch on a shipped rule) Xtarwall proved for your
+   *  organisation, 403 even in observe mode (default off; never with allowBlock: false; at most 100, each for at most a
+   *  day per answer; "/", wildcards and query strings refused). */
+  slam?: boolean;
+  /** caseSensitivePaths: true if your routes are (slam path matching) */
+  caseSensitivePaths?: boolean;
+  /** contain: your request object (Express req, Worker Request, or the info you passed to decide) -> who it is.
+   *  Read on the hit request only; a throw = no identity (onError is told). */
+  identify?: (req: any) => { userId?: string | number | null; sessionId?: string | number | null } | null | undefined;
+  /** contain: end this identity's session. Called once per identity per dedupeSeconds; never awaited on the request path. */
+  onEvict?: (identity: ContainIdentity, ctx: ContainContext) => unknown;
+  /** contain: rotate your real key `keyRef` (mapped in `keys` from the canary decoyId that was presented) */
+  onRotate?: (keyRef: string, ctx: ContainContext) => unknown;
+  /** contain: switch off / fence `component` (mapped in `components` from the decoyId that was touched) */
+  onIsolate?: (component: string, ctx: ContainContext) => unknown;
+  /** canary decoyId -> your own key reference (the canary value is never passed to a hook); at most 1,000 */
+  keys?: Record<string, string>;
+  /** decoyId -> your component name; at most 1,000 */
+  components?: Record<string, string>;
+  /** each hook at most this many calls a minute (default 30, 1-1,000) */
+  maxPerMinute?: number;
+  /** one (hook, key) at most once in this many seconds (default 300, 10-86,400); evict is keyed by the identity */
+  dedupeSeconds?: number;
+  /** delay a decoy route's 404 and an already-blocked source's 403 by one bounded wait: delayMs default 5,000 (max
+   *  30,000), maxConcurrent default 32 (max 1,024); no free slot = no delay; a client that hangs up frees its slot */
+  tarpit?: boolean | { delayMs?: number; maxConcurrent?: number };
 }
 
 export interface LiveGuard {
@@ -187,6 +238,14 @@ export interface LiveGuard {
   sources(): { blocked: number; held: number; counting: number; networks: number; heapNodes: number; overflowTokens: number };
   /** whether slams are switched on, and the slams in force now */
   trap(): { slam: boolean; slams: Slam[] };
+  /** your code read a row: when `ref` is a honey record of the decoy guard, the reader's source is blocked, reported
+   *  (with a reporter) and, when contain is on, the contain hooks run. null = not a honey record. In a Worker, pass
+   *  the tasks to ctx.waitUntil. Never throws. */
+  honeyRead(ref: string | number, req: any): { decoyId: string; tasks: Promise<unknown>[] } | null;
+  /** one bounded tarpit delay (a Decision with tarpit: true); resolves false at once when off or no slot is free */
+  tarpit(signal?: AbortSignal): Promise<boolean>;
+  /** whether contain is on, the tarpit's counters and the hooks' counters */
+  contain(): { on: boolean; tarpit: null | { active: number; applied: number; skipped: number; peak: number; delayMs: number; maxConcurrent: number }; hooks: null | { called: number; deduped: number; dropped: number; failed: number } };
   /** the ids of the rules this guard checks */
   rules: string[];
 }
