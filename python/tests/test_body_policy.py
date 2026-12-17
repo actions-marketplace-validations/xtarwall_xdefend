@@ -42,8 +42,8 @@ def test_text_plain_and_untyped_json_are_inspected():
 def test_formish_text_is_read_as_a_form_and_prose_is_not():
     enc = b"u=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F"
     assert post(create_guard(**BLK), enc, [("content-type", "text/plain")])[0] == 403
-    assert body_for_guard("any", b"hello there, a = b", True, "text/plain") == "hello there, a = b"
-    assert body_for_guard("any", b"a=1&b=2", True, None) == {"a": "1", "b": "2"}
+    assert body_for_guard("any", b"hello there, a = b", True, "text/plain") == ["hello there, a = b"]
+    assert {"a": "1", "b": "2"} in body_for_guard("any", b"a=1&b=2", True, None)
     status, body = post(create_guard(**BLK), b"just a note", [("content-type", "text/plain")])
     assert status == 200 and body == b"ok:just a note"
 
@@ -59,17 +59,22 @@ def test_multipart_text_fields_are_inspected_uploads_are_not():
     g = create_guard(**BLK)
     body, ct = _multipart([('Content-Disposition: form-data; name="note"', b"hi"),
                            ('Content-Disposition: form-data; name="u"', SSRF["u"].encode())])
-    assert body_for_guard("multipart", body, True, ct) == {"note": "hi", "u": SSRF["u"]}
+    assert {"note": "hi", "u": SSRF["u"]} in body_for_guard("multipart", body, True, ct)
     assert post(g, body, [("content-type", ct)])[0] == 403
     assert wsgi_post(g, body, {"content-type": ct, "content-length": str(len(body))})[0] == "403 Forbidden"
-    up, ct = _multipart([('Content-Disposition: form-data; name="f"; filename="a.txt"\r\nContent-Type: text/plain', RAW)])
+    up, ct = _multipart([('Content-Disposition: form-data; name="f"; filename="a.png"\r\nContent-Type: image/png', b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 600)])
     status, got = post(g, up, [("content-type", ct)])
-    assert status == 200 and got == b"ok:" + up
+    assert status == 200 and got == b"ok:" + up  # a real binary upload (past max_read too) is never inspected
+    up, ct = _multipart([('Content-Disposition: form-data; name="f"; filename="a.txt"\r\nContent-Type: text/plain', RAW)])
+    assert post(g, up, [("content-type", ct)])[0] == 403  # a text-looking upload is inspected
     b64, ct = _multipart([('Content-Disposition: form-data; name="u"\r\nContent-Transfer-Encoding: base64', base64.b64encode(SSRF["u"].encode()))])
     assert post(g, b64, [("content-type", ct)])[0] == 403
     qp, ct = _multipart([('Content-Disposition: form-data; name="u"\r\nContent-Transfer-Encoding: quoted-printable', b"x=3D1")])
-    assert body_for_guard("multipart", qp, True, ct) is UNINSPECTABLE
+    assert {"u": ["x=1", "x=3D1"]} in body_for_guard("multipart", qp, True, ct)  # decoded and raw
+    qp, ct = _multipart([('Content-Disposition: form-data; name="u"\r\nContent-Transfer-Encoding: quoted-printable', SSRF["u"].replace(":", "=3A").encode())])
     assert post(g, qp, [("content-type", ct)])[0] == 403
+    xx, ct = _multipart([('Content-Disposition: form-data; name="u"\r\nContent-Transfer-Encoding: x-uuencode', b"1")])
+    assert body_for_guard("multipart", xx, True, ct) is UNINSPECTABLE
 
 
 def test_wsgi_multipart_is_handed_on_byte_for_byte_to_readline_then_read():
@@ -133,7 +138,7 @@ def test_binary_types_pass_untouched_unless_json_loads_would_read_them():
     assert status == 200 and got == b"ok:" + png
     assert wsgi_post(g, png, {"content-type": "application/octet-stream", "content-length": str(len(png))})[0] == "200 OK"
     assert post(g, RAW, [("content-type", "image/png")])[0] == 403  # a spoofed type: json.loads still reads it
-    assert post(g, png, [("content-type", "image/png"), ("content-encoding", "br")])[0] == 200
+    assert post(g, png, [("content-type", "image/png"), ("content-encoding", "br")])[0] == 415  # unknown coding, any type
 
 
 def test_max_read_option():
@@ -146,7 +151,7 @@ def test_multipart_parser_tricks_are_not_skipped():
     g = create_guard(**BLK)
     # a quoted name holding ";filename=" is a text field for Django, Starlette and Werkzeug
     body, ct = _multipart([('Content-Disposition: form-data; name="x;filename=y"', SSRF["u"].encode())])
-    assert body_for_guard("multipart", body, True, ct) == {"x;filename=y": SSRF["u"]}
+    assert {"x;filename=y": SSRF["u"]} in body_for_guard("multipart", body, True, ct)
     assert post(g, body, [("content-type", ct)])[0] == 403
     # a delimiter in the middle of a line: Starlette reads one text field, Django two parts
     hidden = b"abc--XyZ\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\"\r\n\r\n" + SSRF["u"].encode()

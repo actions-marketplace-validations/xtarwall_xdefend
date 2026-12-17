@@ -47,6 +47,10 @@ const EDGE = [
   // absolute URLs are normalized the WHATWG way first
   { url: "https://h.test/a/../.env" }, { url: "https://h.test/%2e%2e/x" }, { url: "http://h.test/a\\..\\.git/config" }, { url: "https://exa mple.com/.env" },
   { url: "https://h.test/p?x=<script>alert(1)</script>" }, { url: "https://h.test/a b/.env?q=1#frag" }, { url: "/x#/.env" }, { url: "HTTPS://h.test/.env" },
+  // absolute-form targets whose host Node's URL parser rejects (a server may accept them): the text after the
+  // authority is checked, never "/"; any scheme case
+  { url: "http://1.2.3.4.5/.env?id=1'%20OR%201=1--" }, { url: "http://[fe80::1%25en0]/.env" }, { url: "http://a<b/wp-backup/x" },
+  { url: "HTTP://h.test/admin-old" }, { url: "hTtP://1.2.3.4.5?id=1'%20OR%201=1--" }, { url: "http://a<b" },
   // code units, not code points: an emoji pair cut by the body cap, a long astral prefix pushing a literal past it
   { url: "/api/notes", method: "POST", body: "\u{1F600}".repeat(8000) + pad(380) + "169.254.169.254 after the cap" },
   { url: "/api/notes", method: "POST", body: pad(16383) + "\u{1F600}" + "169.254.169.254" },

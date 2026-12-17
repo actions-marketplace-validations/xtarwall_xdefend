@@ -396,9 +396,21 @@ class Guard(object):
                     except Exception as e:  # the decoy answer is decided: a bookkeeping error never undoes it
                         self._on_error(e)
                     return {"respond": dict(R["decoyRoute"] if hit["kind"] == "route" else R["decoyCanary"]), "rule": None}
-            ctx = request_context(info, self._inspect_body if inspect_body is None else inspect_body, self._max_body)
-            r = match_rules(ctx, self._rules)
-            if not r and (self._inspect_body if inspect_body is None else inspect_body):
+            ib = self._inspect_body if inspect_body is None else inspect_body
+            views = info.get("views") if ib else None
+            if isinstance(views, (list, tuple)) and views:
+                # an adapter's body views (adapters.body_views): each runs through the rules whole and on its own,
+                # never joined to another and cut; the first view that matches decides (one block, never counted twice)
+                r = None
+                for v in views:
+                    one = dict(info)
+                    one["body"] = v
+                    r = match_rules(request_context(one, True, self._max_body, whole=True), self._rules)
+                    if r:
+                        break
+            else:
+                r = match_rules(request_context(info, ib, self._max_body), self._rules)
+            if not r and ib:
                 # after every rule, as Express's body parser answers before the JS guard: a body read the wrong way
                 # (403), or not read whole (413 / 415, never counted against the source)
                 unread = info.get("unread")
