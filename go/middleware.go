@@ -341,13 +341,14 @@ func toString(e any) string {
 // http.Handler): the guard checks every request first, and next runs only when the guard lets it through.
 func (g *Guard) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer func() {
-			if sb, ok := r.Body.(*spooledBody); ok {
-				sb.sp.close() // a spooled multipart copy never outlives the request, on every path
-			}
-		}()
-		if g.Check(w, r) {
-			next.ServeHTTP(w, r)
+		pass := g.Check(w, r) // Check closes the spool itself when it blocks
+		if !pass {
+			return
 		}
+		sb, _ := r.Body.(*spooledBody) // saved before next runs: a handler may wrap or replace r.Body
+		if sb != nil {
+			defer sb.sp.close() // a spooled multipart copy never outlives the request, even if next panics
+		}
+		next.ServeHTTP(w, r)
 	})
 }
