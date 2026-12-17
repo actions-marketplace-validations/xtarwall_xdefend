@@ -1,0 +1,354 @@
+package xdefend
+
+// Ready-made net/http middleware. It reads the RAW request target (never a path the server already decoded, which
+// would decode twice), the headers, the source IP and, with body inspection on, the body: what a JavaScript app's
+// body parser hands the JS guard (express.json() and friends), read here because Go has no parser in front.
+//
+// Bodies (the shared policy: python/xdefend/adapters.py, held by conformance/http-cases.json). A Go handler decodes
+// a body whatever its Content-Type says (json.NewDecoder(r.Body) never looks at it), so with body inspection on every
+// body is read, chunked or not, up to MaxRead bytes (default bodyReadCap, 102,400: body-parser's 100 kB), and Decide
+// runs once per VIEW of it, each view whole (never joined to another view and cut at MaxBody):
+//   - the raw text: UTF-8, UTF-8 without NULs, the UTF-16/32 text a BOM or the NUL pattern of JSON text names, and
+//     the text of every declared charset (at most 4 distinct ones; more, or one this port cannot decode, is
+//     uninspectable: this port decodes the UTF-8 family, ASCII, ISO-8859-1, windows-1252, UTF-16 and UTF-32);
+//   - each text parsed as JSON (an object or array, or the first one when bytes follow it, as json.Decoder reads
+//     it) and as a form (a declared form type, or text that is strictly k=v(&k=v)*): the whole form, and the first
+//     and the last value of every repeated key.
+//   - a declared binary type (image/, audio/, video/, font/, model/, application/octet-stream, pdf, zip, gzip,
+//     x-tar, x-7z-compressed, wasm) is a hint only: the bytes read are sniffed (BOM-, UTF-16/32- and
+//     whitespace-aware); a body that looks like JSON or text is read like any other, real binary bytes are never
+//     inspected nor size-limited.
+//   - multipart/*: scanned strictly (never mime/multipart), the WHOLE body, up to MaxUpload bytes (default 25 MiB;
+//     past it "too-large"), spooled (memory up to 1 MiB, then a temporary file) and replayed to the next handler.
+//     Anything the frameworks read differently makes the body uninspectable: a preamble, a delimiter not on its own
+//     CRLF line, a backslash in a quoted Content-Disposition value, bytes after the closing delimiter other than a
+//     CRLF epilogue, more than 1000 text fields or files, cut part headers. Text fields, and file parts (a part
+//     with a non-empty sanitised file name, as Django reads it) whose first 4 KB look like JSON or text, are
+//     inspected, MaxRead bytes in all; base64 / quoted-printable parts both decoded and raw.
+//   - gzip / x-gzip / deflate are inflated first (at most MaxRead bytes; one gzip member, no trailing bytes); any
+//     other Content-Encoding, and any on a multipart body, is not read.
+//   - a body the guard could not read whole is "too-large" (past MaxRead, or a multipart body past MaxUpload) or
+//     "encoding" (a Content-Encoding it cannot undo): block mode answers 413 / 415 after every rule and view,
+//     observe mode only reports it. Disable "body.too-large", "body.encoding" or "body.uninspectable" to turn one off.
+// Headers repeated in the request are joined as Node's http module joins them for the rules; the raw values go in
+// Info.RawHeaders too, so a decoy canary is found in any one of them. The request target is the raw target the server
+// read; for an absolute-form target ("GET http://host/path") it is the path and query net/http hands the handler
+// (r.URL.EscapedPath() and r.URL.RawQuery), whatever the host. The next handler always gets the body unchanged: every
+// byte read is handed on, followed by the rest of the stream.
+
+import (
+	"bytes"
+	"io"
+	"net/http"
+	"strings"
+)
+
+// add sets k, turning a repeated key into an array of its values (express.urlencoded(), r.ParseForm).
+func (o *objBuilder) add(k string, v any) {
+	if i, ok := o.idx[k]; ok {
+		if arr, isArr := o.props[i].v.([]any); isArr {
+			o.props[i].v = append(arr, v)
+		} else {
+			o.props[i].v = []any{o.props[i].v, v}
+		}
+		return
+	}
+	o.set(k, v)
+}
+
+// parseForm is express.urlencoded() (Node querystring): a flat object, a repeated key an array, '+' a space.
+func parseForm(text string) jsObject {
+	var o objBuilder
+	for _, piece := range strings.Split(text, "&") {
+		if piece == "" {
+			continue
+		}
+		k, v := piece, ""
+		if i := strings.IndexByte(piece, '='); i >= 0 {
+			k, v = piece[:i], piece[i+1:]
+		}
+		o.add(decParam(k), decParam(v))
+	}
+	return o.done()
+}
+
+// Node's http module: a repeated header in this list keeps its FIRST value; cookie is joined with "; ", set-cookie
+// stays a list, every other repeated header is joined with ", ".
+var firstOnly = map[string]bool{"age": true, "authorization": true, "content-length": true, "content-type": true, "etag": true,
+	"expires": true, "from": true, "host": true, "if-modified-since": true, "if-unmodified-since": true, "last-modified": true,
+	"location": true, "max-forwards": true, "proxy-authorization": true, "referer": true, "retry-after": true, "server": true,
+	"user-agent": true}
+
+func nodeHeaders(h http.Header) http.Header {
+	out := make(http.Header, len(h))
+	for k, vs := range h {
+		name := strings.ToLower(k)
+		switch {
+		case len(vs) <= 1 || name == "set-cookie":
+			out[name] = append(out[name], vs...)
+		case firstOnly[name]:
+			out[name] = []string{vs[0]}
+		case name == "cookie":
+			out[name] = []string{strings.Join(vs, "; ")}
+		default:
+			out[name] = []string{strings.Join(vs, ", ")}
+		}
+	}
+	return out
+}
+
+type replayBody struct {
+	io.Reader
+	c io.Closer
+}
+
+func (r replayBody) Close() error { return r.c.Close() }
+
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+
+// readBody reads up to max+1 bytes of r.Body and puts the body back for the next handler. It returns what it read (at
+// most max+1 bytes), whether the whole body was read (and is at most max bytes), and a read error other than EOF.
+func readBody(r *http.Request, max int) ([]byte, bool, error) {
+	orig := r.Body
+	buf, err := io.ReadAll(io.LimitReader(orig, int64(max)+1))
+	whole := err == nil && len(buf) <= max
+	var rest io.Reader = orig
+	if err != nil {
+		rest = errReader{err}
+	}
+	r.Body = replayBody{io.MultiReader(bytes.NewReader(buf), rest), orig}
+	return buf, whole, err
+}
+
+// splitHostPort is the host of "host:port" or "[v6]:port" (r.RemoteAddr); s itself when it has no port.
+func splitHostPort(s string) string {
+	if strings.HasPrefix(s, "[") {
+		if e := strings.IndexByte(s, ']'); e > 0 {
+			return s[1:e]
+		}
+		return s
+	}
+	if strings.Count(s, ":") == 1 {
+		return s[:strings.IndexByte(s, ':')]
+	}
+	return s
+}
+
+// ipFrom is the source IP: the ProxyHops-th X-Forwarded-For entry from the RIGHT when ProxyHops is set, else the peer.
+func (g *Guard) ipFrom(peer, xff string) string {
+	if g.proxyHops > 0 {
+		var parts []string
+		for _, x := range strings.Split(xff, ",") {
+			if x = strings.TrimSpace(x); x != "" {
+				parts = append(parts, x)
+			}
+		}
+		if len(parts) >= g.proxyHops {
+			if ip := parts[len(parts)-g.proxyHops]; ipRe.MatchString(ip) {
+				return ip
+			}
+		}
+	}
+	return peer
+}
+
+// InfoFrom is the request info the middleware hands to Decide: the raw target, the headers, the source IP and (with
+// body inspection on) the body's views, which it reads and puts back for the next handler. unread is "" when the body
+// was read whole or not wanted, "too-large" for a body it could not read whole (past MaxRead, or a multipart body past
+// MaxUpload), "encoding" for one in a content encoding it cannot undo.
+func (g *Guard) InfoFrom(r *http.Request) (info Info, unread string) {
+	info = Info{Method: r.Method, URL: requestTarget(r), Headers: nodeHeaders(r.Header), RawHeaders: r.Header}
+	if g.ipOf != nil {
+		info.IP = g.callIPOf(r)
+	} else {
+		info.IP = g.ipFrom(splitHostPort(r.RemoteAddr), strings.Join(r.Header.Values("X-Forwarded-For"), ", "))
+	}
+	if !g.inspectBody || r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0 {
+		return info, ""
+	}
+	ct := r.Header.Get("Content-Type")
+	kind, enc, unread := bodyPlan(ct, strings.Join(r.Header.Values("Content-Encoding"), ", "))
+	var bv bodyViews
+	switch {
+	case unread != "":
+	case kind == "multipart":
+		scan, bad := startMultipart(ct, g.maxRead, g.maxUpload)
+		switch {
+		case bad:
+			bv.uninspectable = true
+		case scan == nil:
+			bv, unread = g.readPlain("any", "", r, ct)
+		case r.ContentLength > int64(g.maxUpload):
+			unread = "too-large" // never read or spooled: the next handler reads the live stream
+		default:
+			bv, unread = g.readMultipart(scan, r)
+		}
+	case kind != "binary" && r.ContentLength > int64(g.maxRead) && g.tooLargeOn && g.Mode() == Block:
+		unread = "too-large" // answered without reading it
+	default:
+		bv, unread = g.readPlain(kind, enc, r, ct)
+	}
+	if bv.views != nil || bv.uninspectable {
+		info.Body = bv
+	}
+	if unread == "too-large" && !g.tooLargeOn || unread == "encoding" && !g.encodingOn {
+		unread = ""
+	}
+	return info, unread
+}
+
+// readPlain reads up to MaxRead+1 bytes of a body that is not multipart (put back for the next handler).
+func (g *Guard) readPlain(kind, enc string, r *http.Request, ct string) (bodyViews, string) {
+	raw, whole, err := readBody(r, g.maxRead)
+	if err != nil {
+		g.onError(err)
+	}
+	views, ok, unread := bodyInfo(kind, enc, raw, whole, ct, g.maxRead)
+	return bodyViews{views: views, uninspectable: !ok}, unread
+}
+
+// readMultipart feeds the whole body (up to MaxUpload) to the scanner and a spooled copy the next handler reads,
+// followed by whatever the guard left unread.
+func (g *Guard) readMultipart(scan *multipartScan, r *http.Request) (bodyViews, string) {
+	orig := r.Body
+	sp := &spool{}
+	buf := make([]byte, 32<<10)
+	var rest io.Reader = orig
+	over := false
+	for {
+		n, err := orig.Read(buf)
+		if n > 0 {
+			sp.write(buf[:n])
+			scan.feed(buf[:n], false)
+			if scan.overLimit() {
+				over = true
+				break
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			g.onError(err)
+			rest = errReader{err}
+			break
+		}
+	}
+	r.Body = &spooledBody{io.MultiReader(sp.reader(), rest), orig, sp}
+	if over {
+		return bodyViews{}, "too-large" // the guard stopped at MaxUpload; the rest goes to the handler uninspected
+	}
+	scan.feed(nil, true)
+	if scan.seen == 0 {
+		return bodyViews{}, ""
+	}
+	views, bad, tooLarge := scan.result()
+	if tooLarge {
+		return bodyViews{views: views, uninspectable: bad}, "too-large"
+	}
+	return bodyViews{views: views, uninspectable: bad}, ""
+}
+
+// requestTarget is the raw target the server read (never a decoded path). An absolute-form target ("GET
+// http://host/p?q") is the path and query net/http hands the handler, whatever its host: Go accepts hosts the WHATWG
+// parser rejects (1.2.3.4.5, an IPv6 zone, '<'), so the URL text itself is never handed on.
+func requestTarget(r *http.Request) string {
+	t := r.RequestURI
+	if t != "" && (strings.HasPrefix(t, "/") || t == "*") || r.URL == nil {
+		if t == "" {
+			return "/"
+		}
+		return t
+	}
+	p := r.URL.EscapedPath()
+	if p == "" {
+		p = r.URL.Opaque
+	}
+	if p == "" {
+		p = "/"
+	}
+	if r.URL.RawQuery != "" || r.URL.ForceQuery {
+		p += "?" + r.URL.RawQuery
+	}
+	return p
+}
+
+// callIPOf runs Options.IPOf; a panicking IPOf is reported and the request is still checked, without an IP (guard.js).
+func (g *Guard) callIPOf(r *http.Request) (ip string) {
+	defer func() {
+		if e := recover(); e != nil {
+			g.onError(errorString("xdefend: IPOf: " + toString(e)))
+			ip = ""
+		}
+	}()
+	return g.ipOf(r)
+}
+
+// parsedJSON carries a body the middleware already parsed, so Decide does not parse it again.
+type parsedJSON struct{ v any }
+
+var payloadTooLarge = &Response{Status: 413, Text: "Payload Too Large"}
+var unsupportedEncoding = &Response{Status: 415, Text: "Unsupported Media Type"}
+
+// Check decides r. When the guard answers the request it writes the answer to w and returns false; otherwise it
+// returns true (with r.Body put back) and your handler runs. Use it to wire the guard into any framework.
+func (g *Guard) Check(w http.ResponseWriter, r *http.Request) (pass bool) {
+	defer func() {
+		if e := recover(); e != nil {
+			g.onError(errorString("xdefend: middleware: " + strings.TrimSpace(strings.Split(toString(e), "\n")[0])))
+			pass = true
+		}
+	}()
+	info, unread := g.InfoFrom(r)
+	d := g.Decide(info)
+	resp := d.Respond
+	if resp == nil && unread != "" && g.Mode() == Block { // after every rule and view (InfoFrom drops a disabled one)
+		if unread == "encoding" {
+			resp = unsupportedEncoding
+		} else {
+			resp = payloadTooLarge
+		}
+	}
+	if resp == nil {
+		return true
+	}
+	if sb, ok := r.Body.(*spooledBody); ok {
+		sb.sp.close() // blocked: the next handler never runs, so the spooled copy goes now
+	}
+	h := w.Header()
+	h.Set("Content-Type", spec.Guard.Responses.ContentType)
+	for k, v := range resp.Headers {
+		h.Set(k, v)
+	}
+	w.WriteHeader(resp.Status)
+	_, _ = io.WriteString(w, resp.Text)
+	return false
+}
+
+func toString(e any) string {
+	switch x := e.(type) {
+	case error:
+		return x.Error()
+	case string:
+		return x
+	}
+	return "panic"
+}
+
+// Middleware wraps a net/http handler (and so Chi, Gorilla mux, and anything that takes func(http.Handler)
+// http.Handler): the guard checks every request first, and next runs only when the guard lets it through.
+func (g *Guard) Middleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pass := g.Check(w, r) // Check closes the spool itself when it blocks
+		if !pass {
+			return
+		}
+		sb, _ := r.Body.(*spooledBody) // saved before next runs: a handler may wrap or replace r.Body
+		if sb != nil {
+			defer sb.sp.close() // a spooled multipart copy never outlives the request, even if next panics
+		}
+		next.ServeHTTP(w, r)
+	})
+}

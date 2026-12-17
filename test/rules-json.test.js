@@ -13,9 +13,10 @@ import { FIXTURES, ORDINARY } from "./defend-fixtures.js";
 
 const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
 
-test("rules/rules.json and python/xdefend/rules.json are exactly what scripts/export-rules.mjs writes", () => {
+test("rules/rules.json and its copies in python/xdefend/ and go/ are exactly what scripts/export-rules.mjs writes", () => {
   assert.equal(read("rules/rules.json"), RULES_JSON, "run: node scripts/export-rules.mjs");
   assert.equal(read("python/xdefend/rules.json"), RULES_JSON, "run: node scripts/export-rules.mjs");
+  assert.equal(read("go/rules.json"), RULES_JSON, "run: node scripts/export-rules.mjs");
   const j = JSON.parse(RULES_JSON);
   assert.deepEqual(j.rules.map((r) => r.id), RULE_IDS, "rule order is the JS order (the first match wins)");
   assert.equal(j.formatVersion, 1);

@@ -1,0 +1,817 @@
+// Package xdefend is the XDefend in-app guard for Go, ported from guard.js: local-only (no reporter, no console, no
+// network code). Every request is checked in your own process against the rules of rules.json. In Observe mode (the
+// default) a match lets the request through and records the rule; in Block mode it is answered 403, a source that keeps
+// matching gets 429 for a while, and a source that touched one of your decoys gets 403 for BlockSeconds. Any error
+// inside the guard lets the request through (fail open; OnError is told). Nothing ever leaves the process.
+//
+//	g := xdefend.New(xdefend.Options{Mode: xdefend.Block})
+//	http.ListenAndServe(":8080", g.Middleware(mux))
+//
+// For anything that is not net/http, call Decide with what you know about the request.
+package xdefend
+
+import (
+	"container/heap"
+	"container/list"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Mode is Observe (the default: record a match, let the request through) or Block (answer it 403).
+type Mode string
+
+const (
+	Observe Mode = "observe"
+	Block   Mode = "block"
+)
+
+// Info is what the guard needs to know about one request.
+type Info struct {
+	Method string
+	// URL is the path and query exactly as the server saw it (still percent-encoded: never a decoded path), or an
+	// absolute http(s) URL.
+	URL string
+	// Headers: http.Header, or any map with lower-case names; a name is looked up as given, in lower case and in
+	// canonical form.
+	Headers http.Header
+	// RawHeaders (optional): the request's own headers with every value of a repeated header kept (r.Header; the
+	// middleware fills it). Headers holds them joined as Node joins them, which is what the rules read; a decoy canary
+	// is looked for in each raw value as well, since a Go app reads r.Header.Get (the first value) or any one of them.
+	RawHeaders http.Header
+	// IP is the source address; "" when unknown (nothing is then counted or blocked for it).
+	IP string
+	// Body, when body inspection is on: a string or []byte (body text), a json.RawMessage (a JSON body: an object
+	// or array is walked whole by the SSRF rule, as a body your app already parsed), or any other Go value (encoded
+	// as encoding/json would, then read the same way). nil = no body.
+	Body any
+}
+
+// Response is the answer the guard gives instead of your handler.
+type Response struct {
+	Status  int
+	Text    string
+	Headers map[string]string // extra headers (retry-after on a 429); the content type is always text/plain
+}
+
+// Decision is the guard's answer for one request: Respond is nil when the request goes on to your handler; Rule is
+// the id of the rule that matched ("" when none).
+type Decision struct {
+	Respond *Response
+	Rule    string
+}
+
+// RateLimit: a source that matches Matches rules within PerSeconds is held (429) for HoldSeconds. nil fields take
+// the defaults (10, 60, 60); Off turns the rate limit off.
+type RateLimit struct {
+	Off                              bool
+	Matches, PerSeconds, HoldSeconds *float64
+}
+
+// Options for New. Every field is optional; the zero Options is observe mode with every default.
+type Options struct {
+	Mode Mode
+	// AllowBlock: Bool(false) = never block, whatever Mode says.
+	AllowBlock *bool
+	// Disable: rule ids that are switched off.
+	Disable []string
+	// Decoys: your decoy routes and canary keys (NewDecoys). A touch answers 404 / 401 and, in block mode, blocks the
+	// source for BlockSeconds.
+	Decoys *DecoyGuard
+	// BlockSeconds: how long a decoy toucher is blocked (default 600, 0..86400).
+	BlockSeconds *float64
+	RateLimit    *RateLimit
+	// InspectBody: Bool(false) = never read bodies.
+	InspectBody *bool
+	// MaxBody: body characters the text rules read (default 16384, at most 65536). 0 = the default.
+	MaxBody int
+	// MaxRead: bytes the middleware reads from a JSON or form body (default rules.json guard.bodyReadCap, 102400 =
+	// body-parser's 100 kB; at most 64 MiB). A body within it is parsed and a JSON object walked whole by the SSRF
+	// rule; in block mode a larger one is answered 413. 0 = the default.
+	MaxRead int
+	// MaxUpload: bytes the middleware reads (and spools for the next handler) from a multipart body; a larger one is
+	// "too-large" (413 in block mode; observe mode hands the rest to the handler uninspected). Default 25 MiB.
+	MaxUpload int
+	// ProxyHops: how many proxies YOU run in front of the app; X-Forwarded-For is then read that many entries from
+	// the RIGHT (never the left-most entry, which any client can write). 0 (default) never reads it.
+	ProxyHops int
+	// IPOf: your own source-IP function for the middleware (overrides ProxyHops).
+	IPOf func(r *http.Request) string
+	// MaxSources: the size of the block and rate-limit tables (default 50000, 100..1000000). 0 = the default.
+	MaxSources int
+	// Hints: Bool(false) = never print the one-time hint line.
+	Hints *bool
+	// Now: the clock in milliseconds (tests). Default: the wall clock.
+	Now func() float64
+	// OnError is told about errors the guard swallowed (it always fails open).
+	OnError func(error)
+}
+
+// Bool returns a pointer to b, for the optional switches of Options (Hints: xdefend.Bool(false)).
+func Bool(b bool) *bool { return &b }
+
+// Num returns a pointer to f, for the optional numbers of Options (BlockSeconds: xdefend.Num(120)).
+func Num(f float64) *float64 { return &f }
+
+// ---- source keys ----------------------------------------------------------------------------------------------------
+
+var (
+	ipRe     = regexp.MustCompile(`^[0-9a-fA-F:.]{2,45}$`)
+	v4Re     = regexp.MustCompile(`^[0-9]{1,3}(?:\.[0-9]{1,3}){3}$`)
+	mappedRe = regexp.MustCompile(`^::ffff:([0-9]{1,3}(?:\.[0-9]{1,3}){3})$`)
+)
+
+func v4Keys(s string) []string {
+	o := strings.Split(s, ".")
+	return []string{s, o[0] + "." + o[1] + "." + o[2] + ".0/24", o[0] + "." + o[1] + ".0.0/16"}
+}
+
+// SourceKeys is the source key of an IP and its two networks: IPv4 /32, /24, /16; IPv6 /64, /48, /32 (IPv4-mapped
+// IPv6 as IPv4). nil when ip is not an address.
+func SourceKeys(ip string) []string {
+	if !ipRe.MatchString(ip) {
+		return nil
+	}
+	s := strings.ToLower(ip)
+	if !strings.Contains(s, ":") {
+		if v4Re.MatchString(s) {
+			return v4Keys(s)
+		}
+		return nil
+	}
+	if m := mappedRe.FindStringSubmatch(s); m != nil {
+		return v4Keys(m[1])
+	}
+	v := s
+	if d := v4TailRe.FindStringSubmatchIndex(v); d != nil {
+		o := strings.Split(v[d[2]:d[3]], ".")
+		a, b, c, e := atoi(o[0]), atoi(o[1]), atoi(o[2]), atoi(o[3])
+		v = v[:d[0]+1] + strconv.FormatInt(int64(a<<8|b), 16) + ":" + strconv.FormatInt(int64(c<<8|e), 16)
+	}
+	halves := strings.Split(v, "::")
+	if len(halves) > 2 {
+		return nil
+	}
+	head := splitNonEmpty(halves[0], ":")
+	groups := head
+	if len(halves) == 2 {
+		rest := splitNonEmpty(halves[1], ":")
+		groups = append([]string{}, head...)
+		for i := 0; i < 8-len(head)-len(rest); i++ {
+			groups = append(groups, "0")
+		}
+		groups = append(groups, rest...)
+	}
+	if len(groups) != 8 {
+		return nil
+	}
+	for _, g := range groups {
+		if len(g) < 1 || len(g) > 4 || !allIn(g, "0123456789abcdef") {
+			return nil
+		}
+	}
+	mapped := true
+	for i, g := range groups[:6] {
+		if i < 5 && strings.Trim(g, "0") != "" {
+			mapped = false
+		}
+		if i == 5 && g != "ffff" {
+			mapped = false
+		}
+	}
+	if mapped {
+		a, _ := strconv.ParseInt(groups[6], 16, 32)
+		b, _ := strconv.ParseInt(groups[7], 16, 32)
+		return v4Keys(fmt.Sprintf("%d.%d.%d.%d", a>>8, a&255, b>>8, b&255))
+	}
+	g := make([]string, 8)
+	for i, x := range groups {
+		n, _ := strconv.ParseInt(x, 16, 32)
+		g[i] = strconv.FormatInt(n, 16)
+	}
+	return []string{strings.Join(g[:4], ":") + "::/64", strings.Join(g[:3], ":") + "::/48", strings.Join(g[:2], ":") + "::/32"}
+}
+
+func sourceKey(ip string) string {
+	if k := SourceKeys(ip); k != nil {
+		return k[0]
+	}
+	return ""
+}
+
+func clampOpt(v *float64, c clampSpec) float64 {
+	if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) {
+		return c.Default
+	}
+	return math.Max(c.Min, math.Min(*v, c.Max))
+}
+
+func clampInt(v int, c clampSpec) float64 {
+	if v == 0 {
+		return c.Default
+	}
+	return math.Max(c.Min, math.Min(float64(v), c.Max))
+}
+
+// ---- the one-time hint ------------------------------------------------------------------------------------------------
+
+var (
+	hinted  atomic.Bool
+	hintOut io.Writer = os.Stderr
+	ruleIDc           = regexp.MustCompile(`[^0-9A-Za-z_.:-]`)
+)
+
+func hintOnce(ruleID, action string) {
+	if !hinted.CompareAndSwap(false, true) {
+		return
+	}
+	defer func() { _ = recover() }() // a broken stderr never touches the request
+	id := ruleIDc.ReplaceAllString(ruleID, "")
+	if len(id) > 64 {
+		id = id[:64]
+	}
+	what := spec.Hint.Observed
+	if action == "blocked" {
+		what = spec.Hint.Blocked
+	}
+	what = strings.ReplaceAll(what, "{id}", id)
+	line := strings.ReplaceAll(strings.ReplaceAll(spec.Hint.Line, "{what}", what), "{off}", "Hints: xdefend.Bool(false)")
+	fmt.Fprintln(hintOut, line)
+}
+
+// ---- insertion-ordered tables -------------------------------------------------------------------------------------------
+
+type oentry[V any] struct {
+	k string
+	v V
+}
+
+// omap is a map that remembers insertion order (as a JS Map or a Python dict): set keeps an existing key's place.
+type omap[V any] struct {
+	l *list.List
+	m map[string]*list.Element
+}
+
+func newOmap[V any]() *omap[V] { return &omap[V]{l: list.New(), m: map[string]*list.Element{}} }
+
+func (o *omap[V]) get(k string) (V, bool) {
+	if e, ok := o.m[k]; ok {
+		return e.Value.(*oentry[V]).v, true
+	}
+	var zero V
+	return zero, false
+}
+
+func (o *omap[V]) set(k string, v V) {
+	if e, ok := o.m[k]; ok {
+		e.Value.(*oentry[V]).v = v
+		return
+	}
+	o.m[k] = o.l.PushBack(&oentry[V]{k, v})
+}
+
+func (o *omap[V]) del(k string) {
+	if e, ok := o.m[k]; ok {
+		o.l.Remove(e)
+		delete(o.m, k)
+	}
+}
+
+func (o *omap[V]) toEnd(k string) {
+	if e, ok := o.m[k]; ok {
+		o.l.MoveToBack(e)
+	}
+}
+
+func (o *omap[V]) first() (string, V, bool) {
+	if e := o.l.Front(); e != nil {
+		x := e.Value.(*oentry[V])
+		return x.k, x.v, true
+	}
+	var zero V
+	return "", zero, false
+}
+
+func (o *omap[V]) size() int { return len(o.m) }
+
+type window struct {
+	ws, prev, cur float64
+	nets          [2]string
+}
+
+type blockItem struct {
+	until float64
+	key   string
+}
+
+type blockHeap []blockItem
+
+func (h blockHeap) Len() int            { return len(h) }
+func (h blockHeap) Less(i, j int) bool  { return h[i].until < h[j].until }
+func (h blockHeap) Swap(i, j int)       { h[i], h[j] = h[j], h[i] }
+func (h *blockHeap) Push(x interface{}) { *h = append(*h, x.(blockItem)) }
+func (h *blockHeap) Pop() interface{} {
+	old := *h
+	x := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return x
+}
+
+// ---- the guard ------------------------------------------------------------------------------------------------------
+
+// Guard is the live guard. Safe for concurrent use.
+type Guard struct {
+	localMode   Mode
+	allowBlock  bool
+	hints       bool
+	rules       []Rule
+	decoys      *DecoyGuard
+	blockMs     float64
+	rlOn        bool
+	rlMatches   float64
+	rlPerMs     float64
+	rlHoldMs    float64
+	inspectBody bool
+	maxBody     int
+	maxRead     int
+	maxUpload   int
+	tooLargeOn  bool // body.too-large, body.encoding, body.uninspectable: on unless disabled
+	encodingOn  bool
+	uninspectOn bool
+	proxyHops   int
+	ipOf        func(*http.Request) string
+	maxSources  float64
+	clock       func() float64
+	onErr       func(error)
+
+	mu       sync.Mutex
+	lastNow  float64
+	blocked  map[string]float64 // source key -> until (decoy touchers)
+	bheap    blockHeap
+	holds    *omap[float64]             // key -> until, insertion order = expiry order
+	counts   *omap[*window]             // key -> window, least recently matched first
+	nets     map[string]*omap[struct{}] // network -> its COUNTING keys, least recently matched first
+	bucketT  float64
+	bucketAt float64
+}
+
+// New returns a guard. It never contacts anything: there is no network code in this package.
+func New(o Options) *Guard {
+	G := spec.Guard
+	g := &Guard{
+		localMode:   Observe,
+		allowBlock:  o.AllowBlock == nil || *o.AllowBlock,
+		hints:       o.Hints == nil || *o.Hints,
+		decoys:      o.Decoys,
+		blockMs:     clampOpt(o.BlockSeconds, G.BlockSeconds) * 1000,
+		inspectBody: o.InspectBody == nil || *o.InspectBody,
+		maxBody:     o.MaxBody,
+		proxyHops:   int(clampInt(o.ProxyHops, G.ProxyHops)),
+		ipOf:        o.IPOf,
+		maxSources:  clampInt(o.MaxSources, G.MaxSources),
+		clock:       o.Now,
+		onErr:       o.OnError,
+		blocked:     map[string]float64{},
+		holds:       newOmap[float64](),
+		counts:      newOmap[*window](),
+		nets:        map[string]*omap[struct{}]{},
+	}
+	if o.Mode == Block {
+		g.localMode = Block
+	}
+	off := map[string]bool{}
+	for _, id := range o.Disable {
+		off[id] = true
+	}
+	g.tooLargeOn, g.encodingOn, g.uninspectOn = !off[tooLargeID], !off[encodingID], !off[uninspectableID]
+	for _, r := range allRules {
+		if !off[r.ID] {
+			g.rules = append(g.rules, r)
+		}
+	}
+	if o.RateLimit == nil || !o.RateLimit.Off {
+		rl := o.RateLimit
+		if rl == nil {
+			rl = &RateLimit{}
+		}
+		g.rlOn = true
+		g.rlMatches = clampOpt(rl.Matches, G.RateLimit.Matches)
+		g.rlPerMs = clampOpt(rl.PerSeconds, G.RateLimit.PerSeconds) * 1000
+		g.rlHoldMs = clampOpt(rl.HoldSeconds, G.RateLimit.HoldSeconds) * 1000
+	}
+	g.maxRead = o.MaxRead
+	if g.maxRead <= 0 {
+		g.maxRead = G.BodyReadCap
+	}
+	if g.maxRead > 64<<20 {
+		g.maxRead = 64 << 20
+	}
+	g.maxUpload = o.MaxUpload
+	if g.maxUpload <= 0 {
+		g.maxUpload = defaultMaxUpload
+	}
+	if g.clock == nil {
+		g.clock = func() float64 { return float64(time.Now().UnixNano()) / 1e6 }
+	}
+	return g
+}
+
+// Mode is the mode in force: Observe when AllowBlock is false, else the Mode option.
+func (g *Guard) Mode() Mode {
+	if !g.allowBlock {
+		return Observe
+	}
+	return g.localMode
+}
+
+// Rules is the ids of the rules in force, in match order.
+func (g *Guard) Rules() []string {
+	out := make([]string, len(g.rules))
+	for i, r := range g.rules {
+		out[i] = r.ID
+	}
+	return out
+}
+
+// RuleIDs is the id of every rule this version knows, in match order.
+func RuleIDs() []string {
+	out := make([]string, len(allRules))
+	for i, r := range allRules {
+		out[i] = r.ID
+	}
+	return out
+}
+
+func (g *Guard) onError(e error) {
+	if g.onErr == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	g.onErr(e)
+}
+
+func (g *Guard) now() float64 {
+	v := g.clock()
+	if !math.IsNaN(v) && !math.IsInf(v, 0) {
+		g.lastNow = v
+	}
+	return g.lastNow
+}
+
+func (g *Guard) blockRoom(k string, until float64) bool {
+	if _, ok := g.blocked[k]; ok || float64(len(g.blocked)) < g.maxSources {
+		return true
+	}
+	t := g.now()
+	for len(g.bheap) > 0 {
+		top := g.bheap[0]
+		if u, ok := g.blocked[top.key]; !ok || u != top.until {
+			heap.Pop(&g.bheap)
+			continue
+		}
+		if top.until <= t || top.until < until {
+			heap.Pop(&g.bheap)
+			delete(g.blocked, top.key)
+			return true
+		}
+		return false
+	}
+	return false
+}
+
+func (g *Guard) blockIP(ip string, ms float64) {
+	k := sourceKey(ip)
+	if k == "" || ms <= 0 {
+		return
+	}
+	until := g.now() + ms
+	if u, ok := g.blocked[k]; ok && u >= until {
+		return
+	}
+	if !g.blockRoom(k, until) {
+		g.onError(fmt.Errorf("live guard: block table full of longer blocks; block not added"))
+		return
+	}
+	g.blocked[k] = until
+	heap.Push(&g.bheap, blockItem{until, k})
+	if len(g.bheap) > 4*len(g.blocked)+1024 {
+		g.bheap = g.bheap[:0]
+		for key, u := range g.blocked {
+			g.bheap = append(g.bheap, blockItem{u, key})
+		}
+		heap.Init(&g.bheap)
+	}
+}
+
+func (g *Guard) isBlocked(ip string) bool {
+	k := sourceKey(ip)
+	if k == "" {
+		return false
+	}
+	u, ok := g.blocked[k]
+	if !ok {
+		return false
+	}
+	if u <= g.now() {
+		delete(g.blocked, k)
+		return false
+	}
+	return true
+}
+
+// IsBlocked reports whether ip's source is blocked (a decoy toucher, in block mode).
+func (g *Guard) IsBlocked(ip string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.isBlocked(ip)
+}
+
+// IsHeld reports whether ip's source is held by the rate limit (answered 429).
+func (g *Guard) IsHeld(ip string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	k := sourceKey(ip)
+	if k == "" {
+		return false
+	}
+	h, ok := g.holds.get(k)
+	return ok && h > g.now()
+}
+
+func (g *Guard) purgeHolds(t float64) {
+	for {
+		k, u, ok := g.holds.first()
+		if !ok || u > t {
+			return
+		}
+		g.holds.del(k)
+	}
+}
+
+func (g *Guard) uncount(k string) {
+	w, ok := g.counts.get(k)
+	if !ok {
+		return
+	}
+	g.counts.del(k)
+	for _, p := range w.nets {
+		s, ok := g.nets[p]
+		if !ok {
+			continue
+		}
+		s.del(k)
+		if s.size() == 0 {
+			delete(g.nets, p)
+		}
+	}
+}
+
+func (g *Guard) refill(t float64) float64 {
+	if g.bucketAt == 0 {
+		g.bucketT, g.bucketAt = g.rlMatches, t
+	}
+	if t > g.bucketAt {
+		g.bucketT = math.Min(g.rlMatches, g.bucketT+((t-g.bucketAt)*g.rlMatches)/g.rlPerMs)
+		g.bucketAt = t
+	}
+	return g.bucketT
+}
+
+func (g *Guard) noteMatch(ip string) {
+	keys := SourceKeys(ip)
+	if !g.rlOn || keys == nil {
+		return
+	}
+	t, k := g.now(), keys[0]
+	g.purgeHolds(t)
+	if h, ok := g.holds.get(k); ok {
+		if h > t {
+			return
+		}
+		g.holds.del(k)
+	}
+	w, ok := g.counts.get(k)
+	if ok {
+		g.counts.toEnd(k)
+		for _, p := range w.nets {
+			if s := g.nets[p]; s != nil {
+				s.toEnd(k)
+			}
+		}
+	} else {
+		for i := 1; i <= 2; i++ {
+			capN := spec.Guard.NetCap
+			if i == 2 {
+				capN = spec.Guard.WideCap
+			}
+			if s := g.nets[keys[i]]; s != nil && s.size() >= capN {
+				if old, _, ok := s.first(); ok {
+					g.uncount(old)
+				}
+			}
+		}
+		if float64(g.counts.size()+g.holds.size()) >= g.maxSources {
+			if g.counts.size() == 0 {
+				g.refill(t)
+				g.bucketT = math.Max(0, g.bucketT-1)
+				return
+			}
+			if old, _, ok := g.counts.first(); ok {
+				g.uncount(old)
+			}
+		}
+		w = &window{ws: t, nets: [2]string{keys[1], keys[2]}}
+		g.counts.set(k, w)
+		for _, p := range w.nets {
+			s := g.nets[p]
+			if s == nil {
+				s = newOmap[struct{}]()
+				g.nets[p] = s
+			}
+			s.set(k, struct{}{})
+		}
+	}
+	d := t - w.ws
+	if d >= 2*g.rlPerMs {
+		w.prev, w.cur, w.ws = 0, 0, t
+	} else if d >= g.rlPerMs {
+		w.prev, w.cur, w.ws = w.cur, 0, w.ws+g.rlPerMs
+	}
+	w.cur++
+	inside := math.Min(1, math.Max(0, 1-(t-w.ws)/g.rlPerMs))
+	if w.prev*inside+w.cur >= g.rlMatches {
+		g.uncount(k)
+		g.holds.del(k)
+		g.holds.set(k, t+g.rlHoldMs)
+	}
+}
+
+func (g *Guard) limitedFor(ip string) float64 {
+	if !g.rlOn {
+		return 0
+	}
+	k := sourceKey(ip)
+	if k == "" {
+		return 0
+	}
+	t := g.now()
+	if h, ok := g.holds.get(k); ok {
+		if h > t {
+			return h - t
+		}
+		g.holds.del(k)
+	}
+	if _, ok := g.counts.get(k); ok {
+		return 0
+	}
+	if float64(g.holds.size()) < g.maxSources {
+		return 0
+	}
+	g.purgeHolds(t)
+	if float64(g.holds.size()) < g.maxSources {
+		return 0
+	}
+	if tokens := g.refill(t); tokens < 1 {
+		return math.Ceil(((1 - tokens) * g.rlPerMs) / g.rlMatches)
+	}
+	return 0
+}
+
+// Sources is the size of the guard's tables.
+type Sources struct {
+	Blocked, Held, Counting, Networks, HeapNodes int
+	OverflowTokens                               float64
+}
+
+// Sources reports the size of the block and rate-limit tables.
+func (g *Guard) Sources() Sources {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return Sources{len(g.blocked), g.holds.size(), g.counts.size(), len(g.nets), len(g.bheap), g.bucketT}
+}
+
+func respond(r responseSpec) *Response { return &Response{Status: r.Status, Text: r.Text} }
+
+// Decide decides one request. It never panics: any error inside the guard lets the request through (OnError is told).
+func (g *Guard) Decide(info Info) (d Decision) {
+	defer func() {
+		if e := recover(); e != nil {
+			g.onError(fmt.Errorf("xdefend: %v", e))
+			d = Decision{}
+		}
+	}()
+	R := spec.Guard.Responses
+	blocking := g.Mode() == Block
+	g.mu.Lock()
+	if blocking && g.isBlocked(info.IP) {
+		g.mu.Unlock()
+		return Decision{Respond: respond(R.Blocked)}
+	}
+	wait := 0.0
+	if blocking {
+		wait = g.limitedFor(info.IP)
+	}
+	g.mu.Unlock()
+	if wait > 0 {
+		return Decision{Respond: &Response{Status: R.Limited.Status, Text: R.Limited.Text,
+			Headers: map[string]string{R.Limited.RetryAfterHeader: strconv.Itoa(int(math.Ceil(wait / 1000)))}}}
+	}
+	if g.decoys != nil {
+		if hit := g.inspectDecoys(info); hit != nil {
+			g.mu.Lock()
+			g.blockIP(info.IP, g.blockMs)
+			g.mu.Unlock()
+			if hit.Kind == "route" {
+				return Decision{Respond: respond(R.DecoyRoute)}
+			}
+			return Decision{Respond: respond(R.DecoyCanary)}
+		}
+	}
+	var r *Rule
+	if bv, ok := info.Body.(bodyViews); ok && g.inspectBody {
+		// the middleware's body views: each runs through the rules whole and on its own, never joined to another and
+		// cut; the first view that matches decides (one block, never counted twice)
+		one := info
+		one.Body = nil
+		c := newRequestContext(&one, false, g.maxBody)
+		if len(bv.views) == 0 {
+			r = matchRules(c, g.rules)
+		}
+		for _, v := range bv.views {
+			c.body, c.bodyObj = wholeView(v)
+			if r = matchRules(c, g.rules); r != nil {
+				break
+			}
+		}
+		if r == nil && bv.uninspectable && g.uninspectOn {
+			r = &uninspectableRule // after every rule: a body read the wrong way
+		}
+	} else {
+		r = matchRules(newRequestContext(&info, g.inspectBody, g.maxBody), g.rules)
+	}
+	if r == nil {
+		return Decision{}
+	}
+	if g.hints && !hinted.Load() {
+		if blocking {
+			hintOnce(r.ID, "blocked")
+		} else {
+			hintOnce(r.ID, "observed")
+		}
+	}
+	if !blocking {
+		return Decision{Rule: r.ID}
+	}
+	g.note(info.IP)
+	return Decision{Respond: respond(R.Blocked), Rule: r.ID}
+}
+
+const (
+	tooLargeID      = "body.too-large"
+	encodingID      = "body.encoding"
+	uninspectableID = "body.uninspectable"
+)
+
+var uninspectableRule = Rule{ID: uninspectableID, Family: "evasion",
+	Title: "a body the guard cannot read the way the app would (a charset that reads two ways or that this port cannot decode, a multipart body the frameworks read differently)"}
+
+// wholeView is a body view as the rules read it, never cut at MaxBody (a view is already bounded by MaxRead).
+func wholeView(v any) (string, any) {
+	switch x := v.(type) {
+	case string:
+		return x, nil
+	case jsObject, []any:
+		return jsonStringify(x), x
+	}
+	return "", nil
+}
+
+// note counts a block-mode match for the rate limit; a failure there never turns the 403 into a pass.
+func (g *Guard) note(ip string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	defer func() {
+		if e := recover(); e != nil {
+			g.onError(fmt.Errorf("xdefend: rate limit: %v", e))
+		}
+	}()
+	g.noteMatch(ip)
+}
+
+func (g *Guard) inspectDecoys(info Info) (hit *DecoyHit) {
+	defer func() {
+		if e := recover(); e != nil {
+			g.onError(fmt.Errorf("xdefend: decoys: %v", e))
+			hit = nil
+		}
+	}()
+	return g.decoys.Inspect(info)
+}
