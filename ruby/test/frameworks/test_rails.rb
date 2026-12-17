@@ -24,14 +24,14 @@ end
 XDefendRailsApp.initialize!
 
 class TestRails < Minitest::Test
-  def call(hs, body)
+  def call(hs, body, path = "/echo")
     out = nil
     Srv.handler = lambda do |env|
       r = Rails.application.call(env)
       out = r
       r
     end
-    Srv.request("POST", "/echo", hs, body)
+    Srv.request("POST", path, hs, body)
   end
 
   def test_rails_reads_the_same_bytes
@@ -51,5 +51,15 @@ class TestRails < Minitest::Test
     assert_equal 403, call([%w[Content-Type application/json]], '{"order":{"amount":-5}}'.b)[0]
     assert_equal 403, call([%w[Content-Type application/x-www-form-urlencoded]], "order[amount]=-5".b)[0]
     assert_equal 403, call([%w[Content-Type text/plain]], '{"amount":-5}'.b)[0]
+  end
+
+  # REVIEW-RUBY #3/#8: Rails (8.x on the latest Ruby lane) reads the query with its own parser; the guard reads every
+  # query as Rack does, percent-encoded brackets included
+  def test_percent_encoded_query_brackets_never_reach_the_controller
+    form = [%w[Content-Type application/x-www-form-urlencoded]]
+    %w[/echo?amount%5B%5D=-5 /echo?x%5Bamount%5D=-5 /echo?amount%5b%5d=-5].each do |path|
+      assert_equal 403, call(form, "a=1".b, path)[0], path
+    end
+    assert_equal 200, call(form, "a=1".b, "/echo?q=%5Bhello%5D")[0]
   end
 end

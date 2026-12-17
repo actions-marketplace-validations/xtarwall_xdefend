@@ -380,7 +380,10 @@ module XDefend
     class MultipartScan
       attr_reader :seen, :limit
 
+      attr_reader :boundary
+
       def initialize(boundary, content_type, cap, limit = nil)
+        @boundary = boundary.b
         @d = "--".b + boundary.b
         @cap = cap
         @limit = limit

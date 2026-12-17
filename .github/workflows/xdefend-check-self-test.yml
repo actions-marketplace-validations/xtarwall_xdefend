@@ -104,6 +104,9 @@ jobs:
         include:
           - { ruby: "3.1", rack: "~> 2.2" }
           - { ruby: "ruby", rack: "~> 3.1" }
+          # the patch levels REVIEW-RUBY proved the boundary differentials on (still in deployed lockfiles)
+          - { ruby: "3.1", rack: "= 2.2.10" }
+          - { ruby: "3.3", rack: "= 3.1.8" }
     name: ruby (${{ matrix.ruby }}, rack ${{ matrix.rack }})
     env:
       RACK_VERSION: ${{ matrix.rack }}

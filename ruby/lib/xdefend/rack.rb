@@ -15,6 +15,14 @@
 # keys flattened (amount[]=-5 is checked as amount=-5); a form body read the same way; a multipart body read by
 # Rack::Multipart (its text fields); a JSON body read by Ruby's JSON (which accepts comments JS JSON.parse refuses).
 # Any error inside the guard lets the request through (fail open; on_error is told); the bytes are put back first.
+# Two exceptions fail closed (body.uninspectable): a regex timeout anywhere in the guard or this adapter (a global
+# Regexp.timeout set by the app included), and a Rack params structure deeper than the guard walks.
+# A body with Content-Encoding gzip/deflate is checked twice: inflated (an app behind an inflating middleware) and as the
+# raw bytes Rack's form parser reads (Rack never inflates a request body). The multipart boundary is the one the
+# installed Rack takes (Rack::Multipart::Parser.parse_boundary); a different or missing one is uninspectable.
+# Reading stops at max_read + 1 bytes (multipart: max_upload + 1): block mode answers 413 without reading the rest,
+# observe mode hands the unread rest to the app through rack.input. The guard's spool file is removed when the guard
+# answers, and after the response body is closed when the request passes.
 
 require "stringio"
 require "tempfile"
@@ -30,19 +38,51 @@ module XDefend
       @guard = guard || XDefend.create(**options)
     end
 
+    SPOOLS = "xdefend.spools"
+
     def call(env)
       d = nil
+      info = nil
       begin
-        d = @guard.decide(Adapter.info(@guard, env))
+        info = Adapter.info(@guard, env)
+        d = @guard.decide(info)
+        d = @guard.uninspectable_answer(info["ip"]) if info[Adapter::QUERY_DEEP] && d && d["rule"].nil? && d["respond"].nil?
+      rescue Rules::TIMEOUT_ERROR => e # a global Regexp.timeout fired inside the guard: never a silent pass
+        @guard.on_error(e)
+        d = @guard.uninspectable_answer(info && info["ip"])
       rescue StandardError => e
         @guard.on_error(e)
         d = nil
       end
-      return @app.call(env) unless d && d["respond"]
+      unless d && d["respond"]
+        files = env[SPOOLS]
+        return @app.call(env) if files.nil? || files.empty?
+        begin
+          res = @app.call(env)
+        rescue Exception # rubocop:disable Lint/RescueException
+          Rack.reap(files)
+          raise
+        end
+        return [res[0], res[1], ::Rack::BodyProxy.new(res[2]) { Rack.reap(files) }] if defined?(::Rack::BodyProxy)
+        Rack.reap(files)
+        return res
+      end
+      Rack.reap(env[SPOOLS])
       r = d["respond"]
       headers = { "content-type" => R["contentType"] }
       (r["headers"] || {}).each { |k, v| headers[k.to_s.downcase] = v.to_s }
       [r["status"], headers, [r["text"]]]
+    end
+
+    # close and unlink the guard's spool files (an outer middleware or a missing Rack::TempfileReaper never would)
+    def self.reap(files)
+      Array(files).each do |f|
+        begin
+          f.close!
+        rescue StandardError
+          nil
+        end
+      end
     end
 
     # the bytes the guard read (memory up to 1 MiB, then a temporary file)
@@ -82,6 +122,11 @@ module XDefend
       def initialize(spool_io, rest = nil)
         @io = spool_io
         @rest = rest
+        @rest_at = begin
+          rest.respond_to?(:pos) ? rest.pos : nil
+        rescue StandardError
+          nil
+        end
       end
 
       def gets
@@ -117,9 +162,17 @@ module XDefend
         end
       end
 
+      # the rest starts where the guard stopped reading: a rewind goes back there, never to the original stream's start
+      # (that would hand the app the spooled bytes twice)
       def rewind
         @io.rewind
-        @rest.rewind if @rest.respond_to?(:rewind)
+        if @rest
+          begin
+            @rest.seek(@rest_at) if @rest_at && @rest.respond_to?(:seek)
+          rescue StandardError
+            nil
+          end
+        end
         0
       end
 
@@ -132,6 +185,20 @@ module XDefend
 
     module Adapter
       CHUNK = 65_536
+      QUERY_DEEP = "xdefend.query_uninspectable"
+
+      # a Rack params structure deeper than the guard walks: never dropped, the request is uninspectable
+      class TooDeep < StandardError; end
+
+      # Rack's param_depth_limit for the installed version (2.2: 100, 3.x: 32), plus slack for array levels
+      def self.depth_limit
+        lim = begin
+          ::Rack::Utils.default_query_parser.param_depth_limit.to_i
+        rescue StandardError
+          100
+        end
+        [lim + 4, 64].max
+      end
 
       def self.headers(env)
         h = {}
@@ -158,38 +225,46 @@ module XDefend
         Rules.latin1(qs.empty? ? path : "#{path}?#{qs}")
       end
 
-      # Rack::QueryParser's readings of a query or form text: [nested Hash, ...] with '&' and with '&;' separators
+      # Rack::QueryParser's readings of a query or form text: [nested Hash, ...] with '&' and with '&;' separators;
+      # UNINSPECTABLE when a reading is deeper than the guard walks
       def self.rack_parses(text)
         return [] unless defined?(::Rack::Utils) && ::Rack::Utils.respond_to?(:default_query_parser)
         qp = ::Rack::Utils.default_query_parser
+        limit = depth_limit
         out = []
         ["&", "&;"].each do |sep|
           h = begin
             qp.parse_nested_query(text, sep)
+          rescue Rules::TIMEOUT_ERROR
+            raise
           rescue StandardError
             nil # Rack refuses it: the app answers 400, it never sees the params
           end
-          h = plain(h)
+          begin
+            h = plain(h, 0, limit)
+          rescue TooDeep
+            return UNINSPECTABLE
+          end
           out << h if h.is_a?(Hash) && !h.empty? && !out.include?(h)
         end
         out
       end
 
-      # a Rack params structure as plain Hash / Array / String (UTF-8); uploaded files dropped
-      def self.plain(v, depth = 0)
-        return nil if depth > 64
+      # a Rack params structure as plain Hash / Array / String (UTF-8); uploaded files dropped; TooDeep past limit
+      def self.plain(v, depth = 0, limit = 64)
+        raise TooDeep, "params deeper than #{limit}" if depth > limit
         case v
         when Hash
           return nil if v.key?(:tempfile) || v.key?("tempfile")
           v.each_with_object({}) do |(k, x), h|
-            y = plain(x, depth + 1)
+            y = plain(x, depth + 1, limit)
             h[Rules.to_u(k.to_s)] = y unless y.nil? && !x.nil?
           end
-        when Array then v.map { |x| plain(x, depth + 1) }.compact
+        when Array then v.map { |x| plain(x, depth + 1, limit) }.compact
         when String then Rules.utf8_text(v)
         when nil then nil
         else
-          v.respond_to?(:to_hash) ? plain(v.to_hash, depth + 1) : v.to_s
+          v.respond_to?(:to_hash) ? plain(v.to_hash, depth + 1, limit) : v.to_s
         end
       end
 
@@ -201,12 +276,16 @@ module XDefend
         end
       end
 
-      # the query as Rack reads it, flattened to k=v pairs the rules read (the top key and the innermost key)
+      # the query as Rack reads it, flattened to k=v pairs the rules read (the top key and the innermost key). Every
+      # non-empty query is parsed (Rack percent-decodes keys before nesting them: amount%5B%5D=-5 is amount[]=-5).
+      # UNINSPECTABLE when Rack's reading is deeper than the guard walks.
       def self.alt_urls(path, qs)
-        return [] unless qs.include?(";") || qs.include?("[")
+        return [] if qs.empty?
         urls = []
         urls << "#{path}?#{qs.tr(';', '&')}" if qs.include?(";")
-        rack_parses(qs).each do |h|
+        parses = rack_parses(qs)
+        return UNINSPECTABLE if parses.equal?(UNINSPECTABLE)
+        parses.each do |h|
           pairs = []
           leaves(h, [], pairs)
           q = pairs.flat_map { |keys, v| [keys.first, keys.last].uniq.map { |k| "#{esc(k)}=#{esc(v)}" } }.uniq.join("&")
@@ -238,6 +317,25 @@ module XDefend
         nil
       end
 
+      # the boundary the installed Rack takes from this Content-Type: a String, nil (Rack reads no multipart body) or
+      # :refused (Rack raises: the app answers 400 and never sees the params)
+      def self.rack_boundary(content_type)
+        return nil unless content_type.is_a?(String)
+        if defined?(::Rack::Multipart::Parser) && ::Rack::Multipart::Parser.respond_to?(:parse_boundary)
+          begin
+            b = ::Rack::Multipart::Parser.parse_boundary(content_type)
+          rescue Rules::TIMEOUT_ERROR
+            raise
+          rescue StandardError, EOFError
+            return :refused
+          end
+        else
+          m = content_type.match(%r{\Amultipart/.*boundary="?([^";,]+)"?}ni)
+          b = m && m[1]
+        end
+        b.nil? || b.to_s.empty? ? nil : b.to_s.b
+      end
+
       def self.rack_multipart_view(spool, content_type)
         return nil unless defined?(::Rack::Multipart) && ::Rack::Multipart.respond_to?(:parse_multipart)
         env2 = { "REQUEST_METHOD" => "POST", "CONTENT_TYPE" => content_type, "CONTENT_LENGTH" => spool.size.to_s,
@@ -250,7 +348,11 @@ module XDefend
           Array(env2["rack.tempfiles"]).each { |f| f.close! rescue nil } # rubocop:disable Style/RescueModifier
           spool.io
         end
-        h = plain(params)
+        h = begin
+          plain(params, 0, depth_limit)
+        rescue TooDeep
+          return UNINSPECTABLE
+        end
         h.is_a?(Hash) && !h.empty? ? h : nil
       end
 
@@ -276,7 +378,11 @@ module XDefend
         qs = Rules.latin1(env["QUERY_STRING"].to_s)
         qs = q ? url[(q + 1)..-1] : "" if qs.empty?
         alt = alt_urls(path, qs.sub(/#.*/m, ""))
-        info["alt_urls"] = alt unless alt.empty?
+        if alt.equal?(UNINSPECTABLE)
+          info[QUERY_DEEP] = true
+        elsif !alt.empty?
+          info["alt_urls"] = alt
+        end
         read_body(guard, env, headers, info)
         info
       end
@@ -290,6 +396,9 @@ module XDefend
         views = nil
         if kind == "multipart" && unread.nil?
           scan = Body.start_multipart(ct, guard.max_read, guard.max_upload)
+          rb = rack_boundary(env["CONTENT_TYPE"])
+          # Rack parses the parts with ITS boundary: the guard must have read the same one (else uninspectable)
+          scan = UNINSPECTABLE if rb.is_a?(String) && !scan.equal?(UNINSPECTABLE) && (scan.nil? || scan.boundary.b != rb)
           if scan.equal?(UNINSPECTABLE)
             views = UNINSPECTABLE
           elsif scan && Body.multipart_too_large?(guard, cl)
@@ -321,11 +430,11 @@ module XDefend
         data = nil
         begin
           data = read_into(input, spool, cap + 1)
-          read_into(input, spool, nil) if data.bytesize > cap # the app still gets every byte
-          rest = nil
+          # past the cap nothing more is read or spooled: block mode answers 413, observe mode hands the app the rest
+          rest = nil if data.bytesize <= cap
         ensure
           env["rack.input"] = Replay.new(spool.io, rest)
-          (env["rack.tempfiles"] ||= []) << spool.file if spool.file
+          keep_spool(env, spool)
         end
         whole = data.bytesize <= cap
         views, unread = Body.info(kind, enc, data, whole, ct, cap)
@@ -334,10 +443,32 @@ module XDefend
           text = Rules.utf8_text(enc ? (Body.inflate(data, enc, cap, true)[0] || "") : data)
           j = ruby_json_view(text)
           extra << j if j
-          extra.concat(rack_parses(text)) if kind == "form" || ct.nil? || ct.strip.empty?
+          formish = kind == "form" || ct.nil? || ct.strip.empty?
+          if formish
+            parsed = rack_parses(text)
+            return [UNINSPECTABLE, nil] if parsed.equal?(UNINSPECTABLE)
+            extra.concat(parsed)
+          end
+          if enc
+            # Rack never inflates a request body: the app's form parser reads the RAW compressed bytes, whose gzip
+            # header (FNAME, FCOMMENT, FEXTRA) can carry fields the inflated text does not hold
+            if formish
+              raw = rack_parses(data.b)
+              return [UNINSPECTABLE, nil] if raw.equal?(UNINSPECTABLE)
+              extra.concat(raw)
+            end
+            rj = ruby_json_view(Rules.utf8_text(data))
+            extra << rj if rj
+          end
           extra.each { |v| Body.add_view(views, v) }
         end
         [views, unread]
+      end
+
+      def self.keep_spool(env, spool)
+        return unless spool.file
+        (env["rack.tempfiles"] ||= []) << spool.file
+        (env[SPOOLS] ||= []) << spool.file
       end
 
       def self.read_multipart(env, input, scan, ct)
@@ -349,19 +480,21 @@ module XDefend
             break if chunk.nil? || chunk.empty?
             chunk = chunk.b
             spool.write(chunk)
-            scan.feed(chunk, false) unless scan.over_limit?
+            scan.feed(chunk, false)
+            break if scan.over_limit? # past max_upload: nothing more is read or spooled
           end
-          rest = nil
+          rest = nil unless scan.over_limit?
         ensure
           env["rack.input"] = Replay.new(spool.io, rest)
-          (env["rack.tempfiles"] ||= []) << spool.file if spool.file
+          keep_spool(env, spool)
         end
-        return [nil, "too-large"] if scan.over_limit? # the rest went to the app uninspected
+        return [nil, "too-large"] if scan.over_limit? # block: 413; observe: the rest goes to the app uninspected
         scan.feed("".b, true)
         return [nil, nil] if scan.seen.zero?
         views, unread = scan.result
         if views.is_a?(Array)
           r = rack_multipart_view(spool, ct)
+          return [UNINSPECTABLE, nil] if r.equal?(UNINSPECTABLE)
           Body.add_view(views, r) if r
         end
         spool.io

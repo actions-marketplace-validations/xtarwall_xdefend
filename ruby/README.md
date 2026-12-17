@@ -62,13 +62,22 @@ whole and anything frameworks read differently is `body.uninspectable` (403 in b
 Rack-specific, so the guard inspects what the app's parser produces:
 
 - `rack.input` is replaced with a rewindable stream over exactly the bytes the guard read (spooled to a temporary file
-  past 1 MiB; in observe mode a body past `max_read` is still handed over whole), so Rails and Rack parse those bytes.
-- The query string and form bodies are also read by `Rack::QueryParser` with `&` and with `&;` as separators (Rack 2
-  splits on `;`, Rack 3 does not) and nested keys are flattened: `?a=1;amount=-5` and `?order[amount][]=-5` are checked
-  as `amount=-5`.
-- A multipart body is also read by `Rack::Multipart` and its text fields are a view.
+  past 1 MiB, removed when the guard answers or once the response body is closed), so Rails and Rack parse those
+  bytes. Reading stops at `max_read` + 1 bytes (a multipart body: `max_upload` + 1): block mode answers 413 without
+  reading the rest; observe mode hands the app the unread rest through the same stream (a rewind never repeats bytes).
+- Every query string and form body is also read by `Rack::QueryParser` with `&` and with `&;` as separators (Rack 2
+  splits on `;`, Rack 3 does not) and nested keys are flattened: `?a=1;amount=-5`, `?order[amount][]=-5` and
+  `?amount%5B%5D=-5` are checked as `amount=-5`. A structure deeper than the guard walks (Rack's `param_depth_limit`
+  + 4) is `body.uninspectable`, never dropped (this answer needs body inspection on, the default).
+- A multipart body is parsed with the boundary the installed Rack takes (`Rack::Multipart::Parser.parse_boundary`):
+  when the guard's own reading differs, is missing or was cut at 200 characters, the body is `body.uninspectable`. It
+  is also read by `Rack::Multipart` and its text fields are a view.
+- `Content-Encoding: gzip` / `deflate`: Rack, Rails and Sinatra never inflate a request body, so besides the inflated
+  text the guard reads the RAW bytes the way Rack's form parser does (a gzip header comment or file name can carry
+  `&amount=-5&`).
 - A JSON body is also read by Ruby's JSON parser (it accepts `/* comments */` that JS `JSON.parse` refuses).
-- Regexes run with a per-match timeout on Ruby 3.2+; a timeout is answered as `body.uninspectable`, never a silent pass.
+- Regexes run with a per-match timeout on Ruby 3.2+; a timeout is answered as `body.uninspectable`, never a silent pass,
+  also when an app-wide `Regexp.timeout` fires inside the adapter or the decoy checks.
   Ruby 3.1 has no regex timeout; the patterns stay linear there (the shared timing cases pass).
 
 Known differences from JavaScript, by design: a JS lone surrogate becomes U+FFFD (as in Go); JSON bodies nested deeper

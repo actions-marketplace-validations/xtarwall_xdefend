@@ -340,6 +340,8 @@ module XDefend
       unless @decoys.nil?
         hit = begin
           @decoys.inspect_request(info)
+        rescue Rules::TIMEOUT_ERROR
+          raise # a regex that ran too long (a global Regexp.timeout): answered as body.uninspectable below
         rescue StandardError => e
           on_error(e)
           nil
@@ -380,9 +382,27 @@ module XDefend
         on_error(e) # the 403 is decided: a bookkeeping error never lets the request through
       end
       { "respond" => R["blocked"].dup, "rule" => r.id }
+    rescue Rules::TIMEOUT_ERROR => e
+      on_error(e)
+      uninspectable_answer(ip)
     rescue StandardError => e
       on_error(e)
       { "respond" => nil, "rule" => nil }
+    end
+
+    # the answer for a request the guard could not inspect (a regex timeout outside the rules, a structure deeper than
+    # the guard walks): body.uninspectable, 403 in block mode, reported in observe mode; nothing when that rule is off
+    def uninspectable_answer(ip = nil)
+      return { "respond" => nil, "rule" => nil } unless @uninspectable_on
+      return { "respond" => nil, "rule" => UNINSPECTABLE_ID } unless mode == "block"
+      begin
+        @lock.synchronize { note_match(ip) }
+      rescue StandardError => e
+        on_error(e)
+      end
+      { "respond" => R["blocked"].dup, "rule" => UNINSPECTABLE_ID }
+    rescue StandardError
+      { "respond" => { "status" => 403, "text" => "Forbidden" }, "rule" => UNINSPECTABLE_ID }
     end
 
     private
