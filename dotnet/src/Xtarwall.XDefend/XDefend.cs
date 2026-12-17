@@ -88,6 +88,7 @@ public sealed class XDefend
     internal readonly double blockMs, rlMatches, rlPerMs, rlHoldMs, maxSources;
     internal readonly int maxBody, maxRead, maxUpload, proxyHops;
     internal readonly double bodyReadMs;
+    internal readonly double minBodyRate, bodyGraceMs;
     internal readonly Func<double> clock;
     internal readonly Action<Exception> onErr;
     internal readonly Func<object, string> ipOf;
@@ -129,6 +130,8 @@ public sealed class XDefend
         foreach (Rules.Rule r in global::Xtarwall.XDefend.Rules.ALL) if (!off.Contains(r.id)) rules.Add(r);
         rlOn = !o.rateLimitOff;
         bodyReadMs = o.bodyReadSeconds < 0 || double.IsNaN(o.bodyReadSeconds) ? 0 : o.bodyReadSeconds * 1000;
+        minBodyRate = o.minBodyRate < 0 || double.IsNaN(o.minBodyRate) ? 0 : o.minBodyRate;
+        bodyGraceMs = (o.bodyRateGraceSeconds < 0 || double.IsNaN(o.bodyRateGraceSeconds) ? 5 : o.bodyRateGraceSeconds) * 1000;
         rlMatches = clamp(o.rlMatches, RL_MATCHES);
         rlPerMs = clamp(o.rlPerSeconds, RL_PER) * 1000;
         rlHoldMs = clamp(o.rlHoldSeconds, RL_HOLD) * 1000;
@@ -929,7 +932,10 @@ public sealed class XDefend
             limit = CancellationTokenSource.CreateLinkedTokenSource(aborted);
             limit.CancelAfter(TimeSpan.FromMilliseconds(Math.Min(bodyReadMs, int.MaxValue)));
         }
-        Reader rd = new Reader(r.body, sync, limit == null ? aborted : limit.Token, aborted, limit, bodyReadMs);
+        // the idle limit above catches a stall; this total minimum rate (never reset) catches a trickle that keeps
+        // restarting the idle window. Block mode only, like the idle limit; a legitimate steady upload stays above it.
+        double rate = !sync && Mode == Mode.Block ? minBodyRate : 0;
+        Reader rd = new Reader(r.body, sync, limit == null ? aborted : limit.Token, aborted, limit, bodyReadMs, rate, bodyGraceMs);
         try
         {
             if (unread.Length != 0)
@@ -1017,9 +1023,12 @@ public sealed class XDefend
         internal readonly CancellationToken token, aborted;
         internal readonly CancellationTokenSource idle;
         internal readonly double idleMs;
+        internal readonly double minRate, graceMs;
+        private readonly System.Diagnostics.Stopwatch clock;
+        private long total;
         internal bool timedOut;
 
-        internal Reader(Stream s, bool sync, CancellationToken token, CancellationToken aborted, CancellationTokenSource idle, double idleMs)
+        internal Reader(Stream s, bool sync, CancellationToken token, CancellationToken aborted, CancellationTokenSource idle, double idleMs, double minRate, double graceMs)
         {
             this.s = s;
             this.sync = sync;
@@ -1027,16 +1036,33 @@ public sealed class XDefend
             this.aborted = aborted;
             this.idle = idle;
             this.idleMs = idleMs;
+            this.minRate = minRate;
+            this.graceMs = graceMs;
+            // the total-rate clock starts when the first read is awaited (set below), so a slow START is not counted
+            this.clock = minRate > 0 && !sync ? new System.Diagnostics.Stopwatch() : null;
         }
 
         internal async ValueTask<int> read(byte[] b, int off, int len)
         {
             if (sync) return s.Read(b, off, len);
+            if (clock != null && !clock.IsRunning) clock.Start();
             try
             {
                 int n = await s.ReadAsync(new Memory<byte>(b, off, len), token).ConfigureAwait(false);
                 // an idle limit, not a deadline: every chunk that arrives restarts it (a slow but steady upload is fine)
                 if (n > 0 && idle != null) idle.CancelAfter(TimeSpan.FromMilliseconds(Math.Min(idleMs, int.MaxValue)));
+                if (n > 0) total += n;
+                // the total minimum data rate: never reset, so a trickle that keeps restarting the idle window is still cut.
+                // Enforced only after a warm-up, so a short slow start (or a tiny body that finishes inside it) is not cut.
+                if (clock != null)
+                {
+                    double ms = clock.Elapsed.TotalMilliseconds;
+                    if (ms > graceMs && total < minRate * (ms / 1000.0))
+                    {
+                        timedOut = true;
+                        throw new IOException("xdefend: the request body arrived below the minimum data rate");
+                    }
+                }
                 return n;
             }
             catch (OperationCanceledException) when (!aborted.IsCancellationRequested && token.IsCancellationRequested)

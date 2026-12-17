@@ -12,6 +12,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
@@ -99,6 +100,54 @@ public class FixRoundTests
             text += Encoding.ASCII.GetString(answer, 0, m);
         }
         Assert.Contains("len=50;", text, StringComparison.Ordinal);
+    }
+
+    // ---- gate-closer: a TOTAL minimum data rate, so a trickle that keeps restarting the idle window is still cut ---------
+
+    [Fact]
+    public async Task TricklingBodyBelowRateIsCut()
+    {
+        // the idle limit is generous (10 s) so it never fires; the TOTAL minimum rate is what cuts the trickle. Kestrel's
+        // own MinRequestBodyDataRate is turned off so the guard, not the server, does the cutting.
+        await using var k = await Kestrel.Start(
+            o => o.Mode(Mode.Block).BodyReadSeconds(10).MinBodyRate(240).BodyRateGraceSeconds(0.3),
+            b => b.WebHost.ConfigureKestrel(x => x.Limits.MinRequestBodyDataRate = null), null, true);
+        using var c = new TcpClient();
+        await c.ConnectAsync(IPAddress.Loopback, k.Port);
+        var s = c.GetStream();
+        // announce a big body, then dribble one byte every 100 ms (10 B/s, far below the 240 floor): the idle window keeps resetting
+        await s.WriteAsync(Kestrel.Raw("POST", "/body", new List<string[]> { new[] { "Content-Type", "text/plain" }, new[] { "Content-Length", "100000" } }, null, false));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var writer = Task.Run(async () =>
+        {
+            try { for (int i = 0; i < 120; i++) { await s.WriteAsync(new byte[] { (byte)'x' }, cts.Token); await Task.Delay(100, cts.Token); } }
+            catch { /* the server cut us off: expected */ }
+        });
+        var answer = new byte[256];
+        int n = await s.ReadAsync(answer, cts.Token);
+        Assert.StartsWith("HTTP/1.1 408", Encoding.ASCII.GetString(answer, 0, n), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task SteadyAboveRateBodyIsNeverCut()
+    {
+        // past the grace window but always above the 240 B/s floor: never cut. The scaled stand-in for a slow-but-steady
+        // large (e.g. 25 MiB) upload; Kestrel's own rate is left on (this upload clears it too).
+        await using var k = await Kestrel.Start(o => o.Mode(Mode.Block).BodyReadSeconds(10).MinBodyRate(240).BodyRateGraceSeconds(0.3));
+        using var c = new TcpClient();
+        await c.ConnectAsync(IPAddress.Loopback, k.Port);
+        var s = c.GetStream();
+        await s.WriteAsync(Kestrel.Raw("POST", "/body", new List<string[]> { new[] { "Content-Type", "text/plain" }, new[] { "Content-Length", "1600" } }, null, false));
+        var chunk = new byte[200];
+        Array.Fill(chunk, (byte)'x');
+        for (int i = 0; i < 8; i++) { await s.WriteAsync(chunk); await Task.Delay(100); } // 1600 B over ~0.8 s = 2000 B/s, well past the 0.3 s grace
+        var answer = new byte[1024];
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        int n = await s.ReadAsync(answer, cts.Token);
+        string text = Encoding.ASCII.GetString(answer, 0, n);
+        Assert.StartsWith("HTTP/1.1 200", text, StringComparison.Ordinal);
+        if (!text.Contains("len=1600;", StringComparison.Ordinal)) { int m = await s.ReadAsync(answer, cts.Token); text += Encoding.ASCII.GetString(answer, 0, m); }
+        Assert.Contains("len=1600;", text, StringComparison.Ordinal);
     }
 
     // ---- #3: one decision per request -----------------------------------------------------------------------------------
@@ -373,6 +422,24 @@ public class FixRoundTests
         await using var k = await Kestrel.Start(o => o.Mode(Mode.Block));
         var r = await k.Send(Req("POST", "/body", "application/json", B("{\"u\":\"" + SSRF + "\"}"), "Connection: Upgrade", "Upgrade: websocket"));
         Assert.True(r.Status == 400 || r.Status == 403, r.ToString());
+    }
+
+    [Fact]
+    public async Task UnframedUpgradeNeverHidesABody()
+    {
+        // Connection: Upgrade + a NON-websocket Upgrade token, NO Content-Length / Transfer-Encoding, SSRF bytes in the
+        // "body", then a client half-close. An unframed HTTP/1.1 request has no message body, so Kestrel gives the app an
+        // empty Request.Body: the guard's upgrade-skip cannot let those bytes reach the app. This proves it, not assumes it.
+        await using var k = await Kestrel.Start(o => o.Mode(Mode.Block));
+        var head = Encoding.Latin1.GetBytes("GET /probe HTTP/1.1\r\nHost: h.test\r\nConnection: Upgrade\r\nUpgrade: foo\r\n\r\n");
+        var attack = B("{\"u\":\"" + SSRF + "\"}");
+        var raw = new byte[head.Length + attack.Length];
+        Buffer.BlockCopy(head, 0, raw, 0, head.Length);
+        Buffer.BlockCopy(attack, 0, raw, head.Length, attack.Length);
+        var r = await k.SendHalfClose(raw);
+        // pass ONLY on 200 with an empty body (the app saw len==0), or a 403 refusal; a 400/404/101 or any body length > 0 fails
+        bool safe = (r.Status == 200 && r.Body.Contains("len=0;", StringComparison.Ordinal)) || r.Status == 403;
+        Assert.True(safe, "an unframed upgrade reached the app or returned an unexpected status: " + r.ToString());
     }
 
     // ---- LOWs ----------------------------------------------------------------------------------------------------------

@@ -25,6 +25,8 @@ public sealed class Options
     internal int proxyHops;
     internal int maxSources;
     internal double bodyReadSeconds = 300;
+    internal double minBodyRate = 240; // bytes/second, matching Kestrel's own MinRequestBodyDataRate default
+    internal double bodyRateGraceSeconds = 5;
     internal bool hints = true;
     internal Func<double> now;
     internal Action<Exception> onError;
@@ -96,6 +98,18 @@ public sealed class Options
     /// thread either way.
     /// </summary>
     public Options BodyReadSeconds(double seconds) { bodyReadSeconds = seconds; return this; }
+
+    /// <summary>
+    /// Block mode, ASP.NET middleware: the minimum average data rate (bytes/second) the body it inspects must keep, over
+    /// the whole read, never reset. This is the total bound that <see cref="BodyReadSeconds"/> (an idle limit, reset by
+    /// every chunk) cannot give: a client that dribbles one byte just inside each idle window forever is cut here. Default
+    /// 240 (Kestrel's own <c>MinRequestBodyDataRate</c> default), so a legitimate slow-but-steady upload is never cut;
+    /// 0 = off. A warm-up of <see cref="BodyRateGraceSeconds"/> passes before the rate is enforced.
+    /// </summary>
+    public Options MinBodyRate(double bytesPerSecond) { minBodyRate = bytesPerSecond; return this; }
+
+    /// <summary>The warm-up before <see cref="MinBodyRate"/> is enforced (default 5 seconds), so a short slow start is not cut.</summary>
+    public Options BodyRateGraceSeconds(double seconds) { bodyRateGraceSeconds = seconds; return this; }
 
     /// <summary>false = never print the one-time hint line.</summary>
     public Options Hints(bool b) { hints = b; return this; }
