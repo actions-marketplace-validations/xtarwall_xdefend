@@ -16,6 +16,7 @@ import threading
 import time
 
 from .rules import SPEC, RULES, match_rules, request_context
+from .adapters import UNINSPECTABLE
 
 G = SPEC["guard"]
 R = G["responses"]
@@ -152,6 +153,7 @@ class Guard(object):
         self._hints = _opt(o, "hints") is not False
         off = set(_opt(o, "disable") or [])
         self._rules = [r for r in (_opt(o, "rules") or RULES) if r.id not in off]
+        self._uninspectable_on = UNINSPECTABLE_ID not in off  # Python only: see python/README.md "Bodies"
         self._decoys = _opt(o, "decoys")
         self._block_ms = _clamp(_opt(o, "block_seconds", "blockSeconds"), G["blockSeconds"]) * 1000
         rl = _opt(o, "rate_limit", "rateLimit")
@@ -392,6 +394,9 @@ class Guard(object):
                     return {"respond": dict(R["decoyRoute"] if hit["kind"] == "route" else R["decoyCanary"]), "rule": None}
             ctx = request_context(info, self._inspect_body if inspect_body is None else inspect_body, self._max_body)
             r = match_rules(ctx, self._rules)
+            if not r and self._uninspectable_on and info.get("body") is UNINSPECTABLE \
+                    and (self._inspect_body if inspect_body is None else inspect_body):
+                r = _UNINSPECTABLE_RULE
             if not r:
                 return {"respond": None, "rule": None}
             if self._hints and not _hinted:
@@ -427,6 +432,18 @@ class Guard(object):
             if ip and _IP_RE.match(ip):
                 return ip
         return peer
+
+
+class _SyntheticRule(object):
+    __slots__ = ("id", "family", "title")
+
+    def __init__(self, rid, family, title):
+        self.id, self.family, self.title = rid, family, title
+
+
+UNINSPECTABLE_ID = "body.uninspectable"
+_UNINSPECTABLE_RULE = _SyntheticRule(UNINSPECTABLE_ID, "evasion",
+                                     "a JSON or form body the guard cannot read the way the app would (a UTF-16 or UTF-32 body, or a charset that reads two ways)")
 
 
 def create_guard(mode="observe", **options):

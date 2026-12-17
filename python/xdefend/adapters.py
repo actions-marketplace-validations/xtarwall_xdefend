@@ -5,13 +5,30 @@ not, up to guard.bodyReadCap bytes (102,400, body-parser's 100 kB default), pars
 as JSON.stringify of express.json()'s object does) and handed on unchanged to your app. A body past that cap, or one
 that does not parse, is inspected as its raw text (the rules read the first max_body characters)."""
 
+import codecs
 import io
+import json
 import re
 from .rules import SPEC, js_json_parse, lenient_decode, utf8_text
 
 READ_CAP = SPEC["guard"]["bodyReadCap"]
 _JSON_CT = re.compile(r"application/(?:[!#$&^_.+0-9a-z-]*\+)?json\b", re.I | re.A)  # never application/jsonp
 _FORM_CT = re.compile(r"application/x-www-form-urlencoded\b", re.I | re.A)
+_CHARSET = re.compile(r';\s*charset\s*=\s*"?([^";\s]*)', re.I | re.A)
+_UTF8_FAMILY = frozenset(["utf-8", "utf-8-sig", "ascii"])  # read as utf8_text (ASCII is a subset; a BOM is dropped)
+_HIGH_ESCAPE = re.compile(r"%[89a-fA-F][0-9a-fA-F]")
+
+
+class _Uninspectable(object):
+    """the body marker for bytes the guard cannot read the way the app would (guard.decide answers it as the rule
+    body.uninspectable: blocked in block mode, reported in observe mode)."""
+    __slots__ = ()
+
+    def __repr__(self):
+        return "UNINSPECTABLE"
+
+
+UNINSPECTABLE = _Uninspectable()
 _SAFE = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+,;=:@/")
 
 # Node's http module (IncomingMessage): for these a repeated header keeps its FIRST value; set-cookie becomes a list;
@@ -60,10 +77,74 @@ def parse_form(text):
     return out
 
 
-def body_for_guard(kind, data, complete):
+def _declared_charset(content_type):
+    m = _CHARSET.search(content_type) if isinstance(content_type, str) else None
+    return m.group(1).strip().lower() if m else None
+
+
+def _decode_as(enc, data, complete):
+    """data decoded with codec enc as the app would: strictly (surrogatepass, as json.loads(bytes)) when whole; a cut
+    body ends on a code-unit boundary. None when enc is unknown or the bytes do not decode."""
+    try:
+        name = codecs.lookup(enc).name
+    except (LookupError, TypeError, ValueError):
+        return None
+    if name in _UTF8_FAMILY:
+        return utf8_text(data)
+    try:
+        if complete:
+            return data.decode(name, "surrogatepass")
+        return codecs.getincrementaldecoder(name)("replace").decode(data, final=False)
+    except Exception:
+        return None
+
+
+def body_text(kind, data, complete, content_type=None):
+    """the body bytes as text, read the way the app reads them, or UNINSPECTABLE.
+    JSON: Python apps call json.loads(bytes) (Django, Starlette and FastAPI's request.json(), Flask's get_json), which
+    picks UTF-8, UTF-16 or UTF-32 from a BOM or the null-byte pattern (json.detect_encoding) and ignores any declared
+    charset; others (Django REST framework) decode with the declared charset. Express's body parser honours the
+    charset too. Every way the app might read the bytes must give the same text, else the body is uninspectable: an
+    attack sent as UTF-16 would otherwise reach the app while the guard reads garbage.
+    Forms: read with the declared charset (Django's request.encoding), UTF-8 when none; a %XX escape of a high byte
+    under any charset but UTF-8 is percent-decoded differently by the app, so that body is uninspectable too."""
+    declared = _declared_charset(content_type)
+    if kind == "json":
+        try:
+            encs = [json.detect_encoding(data)]
+        except Exception:
+            encs = ["utf-8"]
+    else:
+        encs = ["utf-8"] if declared is None else []
+    if declared is not None:
+        encs.append(declared)
+    if all(e in ("utf-8", "utf-8-sig") for e in encs) and declared in (None, "utf-8", "utf8"):
+        return utf8_text(data)  # the common case, unchanged
+    texts = set()
+    for e in encs:
+        t = _decode_as(e, data, complete)
+        if t is None:
+            return UNINSPECTABLE
+        texts.add(t)
+    if len(texts) != 1:
+        return UNINSPECTABLE
+    text = texts.pop()
+    if kind == "form" and declared is not None:
+        try:
+            utf8 = codecs.lookup(declared).name in _UTF8_FAMILY
+        except LookupError:
+            utf8 = False
+        if not utf8 and _HIGH_ESCAPE.search(text):
+            return UNINSPECTABLE
+    return text
+
+
+def body_for_guard(kind, data, complete, content_type=None):
     """what the guard inspects for these body bytes: the parsed body (a dict or list) when it is whole and parses, else
-    the raw text."""
-    text = utf8_text(data)
+    the raw text; UNINSPECTABLE when the guard cannot read the bytes the way the app would (see body_text)."""
+    text = body_text(kind, data, complete, content_type)
+    if text is UNINSPECTABLE:
+        return text
     if complete and kind == "json":
         try:
             doc = js_json_parse(text)
@@ -133,7 +214,7 @@ def asgi_middleware(guard, app):
                     body += msg.get("body", b"")
                     ended = not msg.get("more_body", False)
                     more = not ended and len(body) <= READ_CAP
-                info["body"] = body_for_guard(kind, body, ended and len(body) <= READ_CAP)
+                info["body"] = body_for_guard(kind, body, ended and len(body) <= READ_CAP, headers.get("content-type"))
             d = guard.decide(info)
         except Exception as e:  # fail open
             guard._on_error(e)
@@ -185,7 +266,7 @@ def info_from_environ(guard, env, read_body=None):
         got = read_body(READ_CAP)
         if got:
             data, whole = got
-            info["body"] = body_for_guard(kind, data, whole)
+            info["body"] = body_for_guard(kind, data, whole, headers.get("content-type"))
     return info
 
 
