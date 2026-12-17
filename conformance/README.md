@@ -20,3 +20,23 @@ answers and the file differ. A port passes when it gives every answer below. For
   key and its two networks, or null).
 
 Ports: Python in `python/` runs the whole file in `python/tests/test_conformance.py`.
+
+# conformance/http-cases.json: whole HTTP requests through each port's ready-made adapter
+
+`cases.json` holds the guard's decisions on a request already taken apart; `http-cases.json` holds what an ADAPTER
+reads from the wire, where ports drifted apart: absolute-form request targets, repeated headers and above all bodies.
+Written by `node scripts/gen-http-cases.mjs` (`--check` to compare). Each case: `method`, `target` (the request
+target as sent), `headers` (in order, repeats kept, Content-Length included), `body64` (the body bytes, unframed; `chunked: true` = sent with Transfer-Encoding: chunked and no Content-Length),
+`block` (the
+status the client gets in block mode; 200 = the app ran) and `observe` (whether a rule is reported in observe mode;
+the app always runs). Every case runs on a fresh guard with hints off, no decoys and the default `maxBody` / `maxRead`.
+
+- `definedBy: "express"`: recorded from the JavaScript guard as an Express app runs it (node:http parses the raw
+  bytes; `test/http-cases.test.js` replays them over a socket). These carry no body the rules depend on.
+- `definedBy: "policy"`: body cases. The JS Express adapter only sees what the app's own parser hands it (and cuts it
+  at maxBody), so it is not the oracle here: the answer is the shared body policy every port implements (each view
+  of a body checked whole and on its own; 413 past maxRead; 415 for an unknown Content-Encoding; a binary type is a
+  hint; multipart parsed strictly, whole, failing closed on anything the frameworks read differently).
+
+Runners: JS `test/http-cases.test.js` (express cases), Python `python/tests/test_http_cases.py` (every case, ASGI and
+WSGI), Go `go/http_cases_test.go` (every case, Middleware).

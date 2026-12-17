@@ -10,7 +10,7 @@ import hashlib
 import re
 import threading
 
-from .rules import SPEC, PATTERNS, atob, header_of, js_trim, whatwg_path_search
+from .rules import SPEC, PATTERNS, atob, header_of, js_trim, absolute_path_search, is_absolute_target
 
 _D = SPEC["decoys"]
 _WS = SPEC["patterns"]["wsRun"]["portable"][:-1]  # JS whitespace, one character
@@ -26,21 +26,25 @@ def canary_sha256(value):
 
 def _path_only(url):
     s = url if isinstance(url, str) and url else "/"
-    if s.startswith("http://") or s.startswith("https://"):
-        try:
-            p = whatwg_path_search(s)
-            p = p.split("?", 1)[0]
-        except Exception:
-            p = "/"
+    if is_absolute_target(s):
+        p = re.split(r"[?#]", absolute_path_search(s), maxsplit=1)[0]
     else:
         p = re.split(r"[?#]", s, maxsplit=1)[0]
     return p or "/"
 
 
-def _credentials_of(headers, names):
+def _credentials_of(headers, names, raw=None):
+    """the credentials in each named header: the value the guard was given (Node-style, repeats joined with ", ") AND
+    every raw value of a repeated header (info["raw_headers"], kept by the ASGI adapter): Starlette's headers.get()
+    hands the app the FIRST value, so "x-api-key: <canary>" sent twice is still the canary."""
     out = []
+    values = []
     for n in names:
-        v = header_of(headers, n) if headers else ""
+        values.append(header_of(headers, n) if headers else "")
+        if isinstance(raw, dict):
+            r = raw.get(n.lower())
+            values.extend(r if isinstance(r, (list, tuple)) else [])
+    for v in values:
         if not isinstance(v, str) or len(v) == 0 or len(v) > 4096:
             continue
         m = _BEARER.match(v)
@@ -95,7 +99,7 @@ class DecoyGuard(object):
         if r is not None:
             return {"decoyId": r, "kind": "route"}
         if self._canaries:
-            for c in _credentials_of(info.get("headers"), self._cred_headers):
+            for c in _credentials_of(info.get("headers"), self._cred_headers, info.get("raw_headers")):
                 d = self._canaries.get(canary_sha256(c))
                 if d:
                     return {"decoyId": d, "kind": "canary"}
@@ -119,8 +123,9 @@ class DecoyGuard(object):
         ip = info.get("ip")
         if ip and self._block_ms:
             with self._lock:
-                if len(self._blocked) > _D["blockTableMax"]:
-                    self._blocked.clear()
+                if len(self._blocked) >= _D["blockTableMax"] and ip not in self._blocked:
+                    # a full table drops the block that ends soonest (client.js; never a wipe)
+                    self._blocked.pop(min(self._blocked, key=self._blocked.get), None)
                 self._blocked[ip] = self._t() + self._block_ms
         return 0
 

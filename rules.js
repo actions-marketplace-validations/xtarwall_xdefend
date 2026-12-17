@@ -546,11 +546,26 @@ function headerOf(headers, name) {
   return String((Array.isArray(v) ? v[0] : v) ?? "");
 }
 
+const ABSOLUTE = /^https?:\/\//i;
+/** the path and query an app reads from an absolute-form target ("GET http://host/p?q HTTP/1.1"; any scheme case).
+ *  When Node's URL parser rejects the host (five IPv4 parts, an IPv6 zone, "<" in a host) a server may still accept
+ *  it, and Express's router (url.parse) and Go's net/http route by the text after the authority: that text is used,
+ *  never "/" (which would skip every path rule and decoy route). */
+export function absolutePathSearch(raw) {
+  try { const u = new URL(raw); return u.pathname + u.search; } catch { /* below */ }
+  const rest = String(raw).replace(/^https?:\/\/+/i, "");
+  const i = rest.search(/[/?#\\]/);
+  if (i < 0) return "/";
+  return rest[i] === "?" || rest[i] === "#" ? "/" + rest.slice(i) : rest.slice(i);
+}
+/** whether a request target is in absolute form (http:// or https://, any case) */
+export const isAbsoluteTarget = (raw) => ABSOLUTE.test(String(raw));
+
 /** Build the context the rules read. `info` = { method, url, headers, body? }. Never throws on odd input. */
 export function requestContext(info, opts = {}) {
   const maxBody = Math.max(0, Math.min(Number(opts.maxBody) || CONSTANTS.maxBodyDefault, CONSTANTS.maxBodyCap));
   let raw = String(info.url || "/");
-  if (raw.startsWith("http://") || raw.startsWith("https://")) { try { const u = new URL(raw); raw = u.pathname + u.search; } catch { raw = "/"; } }
+  if (ABSOLUTE.test(raw)) raw = absolutePathSearch(raw);
   const hashAt = raw.indexOf("#");
   if (hashAt >= 0) raw = raw.slice(0, hashAt);
   const q = raw.indexOf("?");

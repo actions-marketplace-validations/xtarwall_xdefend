@@ -680,6 +680,28 @@ _SINGLE_DOT = frozenset([".", "%2e"])
 _DOUBLE_DOT = frozenset(["..", ".%2e", "%2e.", "%2e%2e"])
 
 
+_ABSOLUTE = re.compile(r"https?://", re.I | re.A)
+
+
+def is_absolute_target(raw):
+    return isinstance(raw, str) and _ABSOLUTE.match(raw) is not None
+
+
+def absolute_path_search(raw):
+    """rules.js absolutePathSearch: pathname + search of an absolute-form target; when the WHATWG parser rejects the
+    host, the text after the authority (what the app routes by), never "/"."""
+    try:
+        return whatwg_path_search(raw)
+    except Exception:
+        pass
+    rest = re.sub(r"(?i)\Ahttps?://+", "", raw)
+    m = re.search(r"[/?#\\]", rest)
+    if not m:
+        return "/"
+    i = m.start()
+    return "/" + rest[i:] if rest[i] in "?#" else rest[i:]
+
+
 def whatwg_path_search(raw):
     """pathname + search of an http(s) URL; raises ValueError where new URL(raw) throws."""
     s = raw.strip("".join(chr(c) for c in range(0x21)))
@@ -1076,17 +1098,15 @@ def _num(v):
         return float("nan")
 
 
-def request_context(info, inspect_body=False, max_body=None):
-    """the context the rules read (rules.js requestContext). info: {method, url, headers, body?}. Never raises."""
+def request_context(info, inspect_body=False, max_body=None, whole=False):
+    """the context the rules read (rules.js requestContext). info: {method, url, headers, body?}. whole=True: the body
+    is one of an adapter's views, already bounded by max_read, and is read whole (never cut at max_body). Never raises."""
     mb = _num(max_body)
     max_body = int(max(0, min(mb if (mb == mb and mb != 0) else C["maxBodyDefault"], C["maxBodyCap"])))
     url = info.get("url")
     raw = url if isinstance(url, str) and url != "" else ("/" if not url else str(url))
-    if raw.startswith("http://") or raw.startswith("https://"):
-        try:
-            raw = whatwg_path_search(raw)
-        except Exception:
-            raw = "/"
+    if is_absolute_target(raw):
+        raw = absolute_path_search(raw)
     h = raw.find("#")
     if h >= 0:
         raw = raw[:h]
@@ -1097,11 +1117,11 @@ def request_context(info, inspect_body=False, max_body=None):
     b = info.get("body")
     if inspect_body and b is not None:
         if isinstance(b, str):
-            body = js_slice(b, max_body)
+            body = b if whole else js_slice(b, max_body)
         elif isinstance(b, (dict, list, tuple)):
             body_obj = b
             try:
-                body = js_slice(js_stringify(b), max_body)
+                body = js_stringify(b) if whole else js_slice(js_stringify(b), max_body)
             except Exception:
                 body = ""
 

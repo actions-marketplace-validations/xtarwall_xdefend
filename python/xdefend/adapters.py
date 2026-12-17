@@ -2,26 +2,35 @@
 the server already decoded, which would decode twice), the headers, the source IP and the body, which your app still
 gets unchanged.
 
-Bodies (python/README.md "Bodies"; the same policy as the Go port and the front door). Python apps read a body
-whatever its Content-Type says (FastAPI's request.json() and Django's json.loads(request.body) ignore it), so every
-body is read except a declared binary upload (BINARY_TYPES), chunked or not, up to max_read bytes (default
-guard.bodyReadCap, 102,400: body-parser's 100 kB):
-  - JSON first (decoded as json.loads(bytes) decodes it), else a urlencoded form (a declared form type, or text that
-    is strictly k=v(&k=v)*), else the raw text. A whole body that parses is inspected parsed (whitespace padding
-    cannot push a field past max_body); a longer one, or one that does not parse, as its raw text.
-  - multipart/*: the text fields (parts without a filename), at most MAX_PARTS, base64 fields decoded.
-  - a declared binary type is never refused; it is inspected only when it is whole and parses as a JSON object or
-    array (an app's json.loads would still read it).
+Bodies (python/README.md "Bodies"; the same policy as the Go port, held by conformance/http-cases.json). Python apps
+read a body whatever its Content-Type says (FastAPI's request.json() and Django's json.loads(request.body) ignore
+it), so every body is read, chunked or not, up to max_read bytes (default guard.bodyReadCap, 102,400: body-parser's
+100 kB), and the guard runs once per VIEW of it, each view whole (never joined to another view and cut):
+  - the raw text: UTF-8, UTF-8 without NULs, the UTF-16/32 text json.loads(bytes) would read (BOM or null pattern),
+    and the text of every declared charset;
+  - each text parsed as JSON (an object or array; json.loads is strict) and as a form (a declared form type, or text
+    that is strictly k=v(&k=v)*): the whole form, and the first and the last value of every repeated key (the value
+    Django and Starlette hand the app).
+  - a declared binary type is a hint only: the bytes are sniffed (BOM-, UTF-16/32- and whitespace-aware); a body that
+    looks like JSON or text is read like any other, real binary bytes are never inspected nor size-limited.
+  - multipart/*: parsed strictly, the WHOLE body (uploads are not size-limited; a spooled copy is replayed to the app).
+    Anything the frameworks read differently makes the body uninspectable: a delimiter not on its own CRLF line,
+    a backslash in a quoted Content-Disposition value, bytes after the closing delimiter other than a CRLF epilogue,
+    more than MAX_PARTS text fields, cut part headers. Text fields, and file parts whose first 4 KB look like
+    JSON or text, are inspected (at most max_read bytes each); base64 / quoted-printable parts both decoded and raw.
   - gzip / x-gzip / deflate are inflated first (at most max_read bytes); any other Content-Encoding is not read.
   - a body the guard could not read whole is marked info["unread"] = "too-large" (past max_read) or "encoding" (a
     Content-Encoding it cannot undo): block mode answers 413 / 415 (rules body.too-large / body.encoding, after every
-    other rule), observe mode only reports it. Opt out with disable=[...] or raise max_read."""
+    other rule and every view), observe mode only reports it. Opt out with disable=[...] or raise max_read."""
 
 import base64
 import codecs
+import html
 import io
 import json
+import quopri
 import re
+import tempfile
 import zlib
 from .rules import SPEC, js_json_parse, lenient_decode, utf8_text
 
@@ -29,18 +38,26 @@ READ_CAP = SPEC["guard"]["bodyReadCap"]
 _JSON_CT = re.compile(r"application/(?:[!#$&^_.+0-9a-z-]*\+)?json\b", re.I | re.A)  # never application/jsonp
 _FORM_CT = re.compile(r"application/x-www-form-urlencoded\b", re.I | re.A)
 _MULTIPART_CT = re.compile(r"multipart/", re.I | re.A)
-# declared binary uploads, never read as text: the front door's list (front/shared.js BINARY_TYPE) minus multipart/
+# declared binary uploads (a hint only: the bytes are sniffed): the front door's list minus multipart/
 BINARY_TYPES = r"(?:image|audio|video|font|model)/|application/(?:octet-stream|pdf|zip|gzip|x-tar|x-7z-compressed|wasm)\b"
 _BINARY_CT = re.compile(BINARY_TYPES, re.I | re.A)
 _FORMISH = re.compile(r"\A[^\s&=]+=[^\s&]*(?:&[^\s&=]+=[^\s&]*)*\Z")  # strict k=v(&k=v)*: prose is never a form
 _INFLATE = {"gzip": 31, "x-gzip": 31, "deflate": 15}  # zlib wbits: gzip wrapper / zlib wrapper (body-parser's)
-MAX_PARTS = 1000  # Django's DATA_UPLOAD_MAX_NUMBER_FIELDS and Starlette's max_fields: past it the app refuses the body
+MAX_PARTS = 1000  # Django's DATA_UPLOAD_MAX_NUMBER_FIELDS and Starlette's max_fields / max_files
+SNIFF = 4096  # bytes of a file part (or a declared binary body) sniffed for JSON / text
+_HEADER_MAX = 16384  # one multipart part's header block
+_SPOOL_MEM = 1 << 20  # a multipart body is replayed from memory up to 1 MiB, then from a temporary file
+MAX_CHARSETS = 4  # distinct charset parameters read per body (each one is a view); more = uninspectable
+_TOO_MANY = "x-xdefend-too-many-charsets"  # no codec has this name: the body becomes uninspectable
 _CHARSET = re.compile(r';\s*charset\s*=\s*"?([^";\s]*)', re.I | re.A)
 _BOUNDARY = re.compile(r';\s*boundary\s*=\s*(?:"([^"]{1,200})"|([^";\s]{1,200}))', re.I | re.A)
-_PART_NAME = re.compile(r'(?:^|;)\s*name\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;\s]*))', re.I | re.A)
-_PART_FILENAME = re.compile(r"(?:^|;)\s*filename\*?\s*=", re.I | re.A)
 _UTF8_FAMILY = frozenset(["utf-8", "utf-8-sig", "ascii"])  # read as utf8_text (ASCII is a subset; a BOM is dropped)
 _HIGH_ESCAPE = re.compile(r"%[89a-fA-F][0-9a-fA-F]")
+_CTL = re.compile(r"[\x00-\x08\x0b\x0e-\x1f\x7f]")
+_TOKEN = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+_CD_PARAM = re.compile(r";[ \t]*(" + _TOKEN + r")[ \t]*=[ \t]*(?:\"([^\"\\]*)\"|(" + _TOKEN + r"))[ \t]*", re.A)
+_CD_HEAD = re.compile(r"[ \t]*form-data[ \t]*", re.I | re.A)
+_TEXT_CT = re.compile(r"text/|application/(?:[!#$&^_.+0-9a-z-]*\+)?(?:json|xml)\b|application/x-www-form-urlencoded\b", re.I | re.A)
 
 
 class _Uninspectable(object):
@@ -68,8 +85,7 @@ def encode_path(b):
 
 
 def body_kind(guard, headers):
-    """None (inspection off), "binary" (a declared binary upload), "json", "form", "multipart" or "any" (any other
-    type, or none)."""
+    """None (inspection off), "binary" (a declared binary type: sniffed), "json", "form", "multipart" or "any"."""
     if not guard._inspect_body:
         return None
     ct = headers.get("content-type", "")
@@ -86,7 +102,8 @@ def body_kind(guard, headers):
 
 
 def body_plan(guard, headers):
-    """(kind, encoding to inflate or None, unread or None) for a request's headers, before any byte is read."""
+    """(kind, encoding to inflate or None, unread or None) for a request's headers, before any byte is read. Any
+    Content-Encoding but gzip / x-gzip / deflate (and any on a multipart body) is "encoding": 415 in block mode."""
     kind = body_kind(guard, headers)
     if kind is None:
         return None, None, None
@@ -94,15 +111,22 @@ def body_plan(guard, headers):
     enc = enc.strip().lower() if isinstance(enc, str) else "?"
     if enc in ("", "identity"):
         return kind, None, None
-    if enc in _INFLATE:
+    if enc in _INFLATE and kind != "multipart":
         return kind, enc, None
-    return (None, None, None) if kind == "binary" else (kind, None, "encoding")
+    return kind, None, "encoding"
 
 
 def skip_read(guard, kind, content_length):
-    """block mode answers a body declared past max_read without reading it (413), as Go and Express do."""
-    return (kind != "binary" and content_length is not None and content_length > guard._max_read
+    """block mode answers a body declared past max_read without reading it (413), as Go and Express do. A declared
+    binary body is read (its first bytes decide); multipart is limited by max_upload instead (multipart_too_large)."""
+    return (kind not in ("binary", "multipart") and content_length is not None and content_length > guard._max_read
             and guard._too_large_on and guard.mode() == "block")
+
+
+def multipart_too_large(guard, content_length):
+    """a multipart body declared past max_upload is never read or spooled: "too-large" (413 in block mode; in observe
+    mode the app reads it straight from the stream, uninspected and reported)."""
+    return content_length is not None and content_length > guard._max_upload
 
 
 def _int(v):
@@ -151,11 +175,33 @@ def _add(out, k, v):
         out[k] = v
 
 
+def _add_view(views, v):
+    if v is not None and v != "" and v not in views:
+        views.append(v)
+
+
+def _form_views(d):
+    """a parsed form, then (when a key repeats) the first and the last value of every key: each value is checked on
+    its own, and the money rule sees the one value the framework hands the app."""
+    out = [d]
+    if any(isinstance(v, list) for v in d.values()):
+        out.append({k: (v[0] if isinstance(v, list) else v) for k, v in d.items()})
+        out.append({k: (v[-1] if isinstance(v, list) else v) for k, v in d.items()})
+    return out
+
+
 def _declared_charsets(content_type):
-    """every charset parameter, in order: a repeated one is ambiguous (Django keeps the LAST, others the first)."""
+    """every charset parameter, in order (a repeated one is read every way)."""
     if not isinstance(content_type, str):
         return []
-    return [m.strip().lower() for m in _CHARSET.findall(content_type)]
+    out, seen = [], set()
+    for m in _CHARSET.findall(content_type):
+        e = m.strip().lower()
+        k = _codec_name(e) or e
+        if k not in seen:
+            seen.add(k)
+            out.append(e)
+    return out if len(out) <= MAX_CHARSETS else [_TOO_MANY]  # never silently drop a reading: fail closed
 
 
 def _codec_name(enc):
@@ -168,9 +214,8 @@ def _codec_name(enc):
 def _decode_as(enc, data, complete):
     """data decoded with codec enc as the app would: strictly (surrogatepass, as json.loads(bytes)) when whole; a cut
     body ends on a code-unit boundary. None when enc is unknown or the bytes do not decode."""
-    try:
-        name = codecs.lookup(enc).name
-    except (LookupError, TypeError, ValueError):
+    name = _codec_name(enc)
+    if name is None:
         return None
     if name in _UTF8_FAMILY:
         return utf8_text(data)
@@ -183,9 +228,10 @@ def _decode_as(enc, data, complete):
 
 
 def _one_text(data, encs, complete):
-    """the text every one of encs reads from data, or UNINSPECTABLE when two read differently or one cannot."""
+    """the text every one of encs reads from data, or UNINSPECTABLE when two read differently or one cannot (used for
+    multipart fields, whose values sit in one parsed view)."""
     if all(_codec_name(e) in ("utf-8", "utf-8-sig") for e in encs):
-        return utf8_text(data)  # the common case, unchanged
+        return utf8_text(data)
     texts = set()
     for e in encs:
         t = _decode_as(e, data, complete)
@@ -195,133 +241,401 @@ def _one_text(data, encs, complete):
     return texts.pop() if len(texts) == 1 else UNINSPECTABLE
 
 
-def body_text(kind, data, complete, content_type=None):
-    """the body bytes as text, read the way the app reads them, or UNINSPECTABLE.
-    JSON and any other read type: Python apps call json.loads(bytes) (Django, Starlette and FastAPI's request.json(),
-    Flask's get_json), which picks UTF-8, UTF-16 or UTF-32 from a BOM or the null-byte pattern
-    (json.detect_encoding) and ignores any declared charset; others (Django REST framework, a text read) decode with
-    the declared charset. Every way the app might read the bytes must give the same text, else the body is
-    uninspectable: an attack sent as UTF-16 would otherwise reach the app while the guard reads garbage.
-    Forms: read with the declared charset (Django's request.encoding), UTF-8 when none; a %XX escape of a high byte
-    under any charset but UTF-8 is percent-decoded differently by the app, so that body is uninspectable too."""
-    declared = _declared_charsets(content_type)
-    if kind == "form":
-        encs = [] if declared else ["utf-8"]
-    else:
+def text_views(kind, data, complete, content_type=None):
+    """every text an app may read from these bytes, or UNINSPECTABLE: UTF-8 (and UTF-8 without NULs: the ASCII inside a
+    UTF-16/32 body), the encoding json.loads(bytes) detects (BOM or null pattern), every declared charset. A charset
+    that is unknown or does not decode, or a %XX escape of a high byte in a form under any charset but UTF-8 (the app
+    percent-decodes it differently), is uninspectable."""
+    views = []
+    u = utf8_text(data)
+    _add_view(views, u)
+    if "\x00" in u:
+        _add_view(views, u.replace("\x00", ""))
+    if kind != "form":
         try:
-            encs = [json.detect_encoding(data)]
+            det = json.detect_encoding(data)
         except Exception:
-            encs = ["utf-8"]
-    text = _one_text(data, encs + declared, complete)
-    if text is not UNINSPECTABLE and kind == "form" and any(_codec_name(e) not in _UTF8_FAMILY for e in declared) \
-            and _HIGH_ESCAPE.search(text):
-        return UNINSPECTABLE
-    return text
-
-
-def parse_multipart(data, content_type, complete):
-    """the text fields of a multipart body (parts with a filename are uploads, skipped), as a flat dict (a repeated
-    name becomes a list); a base64 field is decoded (Django does). None when it has no boundary or no part;
-    UNINSPECTABLE when a field cannot be read the way the app would (another transfer encoding, a charset that reads
-    two ways)."""
-    m = _BOUNDARY.search(content_type or "")
-    if not m:
-        return None
-    pieces = data.split(b"--" + (m.group(1) or m.group(2)).encode("latin-1", "replace"))
-    if len(pieces) < 2:
-        return None
-    declared = _declared_charsets(content_type)
-    out, last = {}, len(pieces) - 1
-    for i in range(1, min(last, MAX_PARTS) + 1):
-        piece = pieces[i]
-        if piece.startswith(b"--"):
-            break  # the closing delimiter
-        piece = piece[2:] if piece.startswith(b"\r\n") else piece[1:] if piece.startswith(b"\n") else piece
-        h, sep = piece.find(b"\r\n\r\n"), 4
-        if h < 0:
-            h, sep = piece.find(b"\n\n"), 2
-        if h < 0:
-            break  # headers cut off
-        headers = {}
-        for line in re.split(r"\r?\n", utf8_text(piece[:h])):
-            k, _, v = line.partition(":")
-            headers[k.strip().lower()] = v.strip()
-        value = piece[h + sep:]
-        cut = i == last  # no delimiter after it: the body ended (or was cut) inside this part
-        if not cut:
-            value = value[:-2] if value.endswith(b"\r\n") else value[:-1] if value.endswith(b"\n") else value
-        cd = headers.get("content-disposition", "")
-        if _PART_FILENAME.search(cd):
-            continue
-        nm = _PART_NAME.search(cd)
-        name = (nm.group(1) or nm.group(2) or "") if nm else ""
-        cte = headers.get("content-transfer-encoding", "").lower()
-        if cte == "base64":
-            v = re.sub(rb"\s+", b"", value)
-            try:
-                value = base64.b64decode(v[:len(v) // 4 * 4] if cut else v, validate=True)
-            except Exception:
+            det = "utf-8"
+        if _codec_name(det) not in _UTF8_FAMILY:
+            t = _decode_as(det, data, complete)
+            if t is None:
                 return UNINSPECTABLE
-        elif cte not in ("", "7bit", "8bit", "binary"):
+            _add_view(views, t)
+    for e in _declared_charsets(content_type):
+        if _codec_name(e) in _UTF8_FAMILY:
+            continue
+        t = _decode_as(e, data, complete)
+        if t is None:
             return UNINSPECTABLE
-        text = _one_text(value, ["utf-8"] + declared + _declared_charsets(headers.get("content-type")), complete or not cut)
-        if text is UNINSPECTABLE:
-            return text
-        _add(out, name, text)
-    return out
+        if kind == "form" and _HIGH_ESCAPE.search(t):
+            return UNINSPECTABLE
+        _add_view(views, t)
+    return views
 
 
-def body_for_guard(kind, data, complete, content_type=None):
-    """what the guard inspects for these body bytes: the parsed body (a dict or list) when it is whole and parses, else
-    the raw text; UNINSPECTABLE when the guard cannot read the bytes the way the app would (see body_text)."""
-    if kind == "multipart":
-        fields = parse_multipart(data, content_type, complete)
-        if fields is not None:
-            return fields
-        kind = "any"
-    text = body_text(kind, data, complete, content_type)
-    if text is UNINSPECTABLE or not complete:
-        return text
-    if kind in ("json", "any"):
-        try:
-            doc = js_json_parse(text)
-            if isinstance(doc, (dict, list)):  # body-parser's strict mode: an object or an array
-                return doc
-        except Exception:
-            pass
-    if kind == "form" or (kind == "any" and _FORMISH.match(text)):
-        try:
-            return parse_form(text)
-        except Exception:
-            pass
-    return text
+def body_views(kind, data, complete, content_type=None):
+    """the views the guard checks for these body bytes (each whole, each on its own): every raw text, then (when the
+    body is whole) each text parsed as JSON and as a form; UNINSPECTABLE when the bytes cannot be read as the app
+    would (see text_views)."""
+    texts = text_views(kind, data, complete, content_type)
+    if texts is UNINSPECTABLE:
+        return texts
+    views = list(texts)
+    if complete:
+        for t in texts:
+            try:
+                doc = js_json_parse(t)
+            except Exception:
+                doc = None
+            if isinstance(doc, (dict, list)):  # json.loads is strict: an object or an array the app reads
+                _add_view(views, doc)
+            elif doc is None:
+                _add_view(views, _first_value(t))
+            if kind == "form" or _FORMISH.match(t):
+                try:
+                    for v in _form_views(parse_form(t)):
+                        _add_view(views, v)
+                except Exception:
+                    pass
+    return views
 
 
-def _binary_json(data):
-    """a declared binary body an app's json.loads(bytes) would still read: the parsed object or array, else None."""
-    text = body_text("json", data, True)
-    if text is UNINSPECTABLE or text.lstrip()[:1] not in ("{", "["):
+_JSON_WS = " \t\r\n"
+
+
+def _first_value(t):
+    """the first JSON object or array in t when bytes follow it, as Go's json.Decoder reads it (Python's json.loads,
+    Django, Starlette and Flask refuse such a body; the view is checked so every port gives one answer). None else."""
+    s = t.lstrip(_JSON_WS)
+    if s[:1] not in ("{", "["):
         return None
     try:
-        doc = js_json_parse(text)
+        doc, _ = json.JSONDecoder().raw_decode(s)
     except Exception:
         return None
     return doc if isinstance(doc, (dict, list)) else None
 
 
+def body_for_guard(kind, data, complete, content_type=None):
+    """kept for 0.1.x callers and tests: body_views for any kind (multipart parsed whole from data)."""
+    if kind == "multipart":
+        scan = start_multipart(content_type, READ_CAP)
+        if scan is UNINSPECTABLE:
+            return scan
+        if scan is not None:
+            scan.feed(data, True)
+            views, _ = scan.result()
+            return views
+        kind = "any"
+    return body_views(kind, data, complete, content_type)
+
+
+def sniff(data):
+    """"json", "text" or None (binary) for the first bytes of a declared-binary body or a file part: BOM-, UTF-16/32-
+    and whitespace-aware (whitespace only is "text": what follows may be JSON)."""
+    try:
+        det = _codec_name(json.detect_encoding(data))
+    except Exception:
+        det = "utf-8"
+    if det and det not in _UTF8_FAMILY:
+        try:
+            t = codecs.getincrementaldecoder(det)("strict").decode(data, final=False)
+        except Exception:
+            t = None
+        if t is not None:
+            s = t.lstrip("\ufeff \t\r\n")
+            if s[:1] in ("", "{", "[", '"'):
+                return "json"
+            if not _CTL.search(t):
+                return "text"
+    d = data[3:] if data[:3] == b"\xef\xbb\xbf" else data
+    s = d.lstrip(b" \t\r\n")
+    if s[:1] in (b"", b"{", b"[", b'"'):
+        return "json" if s else "text"
+    try:
+        t = codecs.getincrementaldecoder("utf-8")("strict").decode(d, final=False)
+    except UnicodeDecodeError:
+        return None
+    return None if _CTL.search(t) else "text"
+
+
 def body_info(kind, enc, data, complete, content_type, cap):
-    """(what the guard inspects or None, unread or None) for the first bytes of a body (at most cap + 1)."""
+    """(views or UNINSPECTABLE or None, unread or None) for the first bytes of a non-multipart body (at most cap + 1)."""
     if enc:
         out, ok = _inflate(data, enc, cap, complete)
         if out is None:
-            return None, (None if kind == "binary" else "encoding")
+            return None, "encoding"
         data, complete = out, ok
     complete = complete and len(data) <= cap
-    if kind == "binary":
-        return (_binary_json(data) if complete and data else None), None
+    data = data[:cap]
     if not data:
         return None, (None if complete else "too-large")
-    return body_for_guard(kind, data, complete, content_type), (None if complete else "too-large")
+    if kind == "binary":
+        if sniff(data) is None:
+            return None, None  # real binary bytes: never inspected, never size-limited
+        kind = "any"
+    if kind == "multipart":
+        kind = "any"  # no boundary: read like any body
+    return body_views(kind, data, complete, content_type), (None if complete else "too-large")
+
+
+# ---- multipart: one strict streaming parser ---------------------------------------------------------------------
+def _disposition(v):
+    """(name, is_file) from a part's Content-Disposition, or None when it is not plain form-data every framework reads
+    the same way (a backslash or quote inside a quoted value, a repeated parameter, no name, stray text)."""
+    m = _CD_HEAD.match(v)
+    if not m:
+        return None
+    pos, params = m.end(), {}
+    while pos < len(v):
+        p = _CD_PARAM.match(v, pos)
+        if not p:
+            return None
+        k = p.group(1).lower()
+        if k in params:
+            return None
+        params[k] = p.group(2) if p.group(2) is not None else p.group(3)
+        pos = p.end()
+    if "name" not in params:
+        return None
+    names = [params[k] for k in ("filename", "filename*") if k in params]
+    return params["name"], bool(names) and all(_file_name(n) for n in names)
+
+
+def _file_name(v):
+    """the file name Django keeps (sanitize_file_name: html-unescaped, the last path piece, printable characters only;
+    "", "." and ".." are not names). A part is a file only when every filename parameter gives one: an empty or
+    ambiguous filename is inspected as a text field (Django reads filename="" as a field; Starlette and Werkzeug as an
+    empty file)."""
+    if "''" in v:
+        v = v.split("''", 1)[1]  # RFC 2231 filename*: charset'lang'value
+        v = lenient_decode(v)
+    v = html.unescape(v).replace("\\", "/").rsplit("/", 1)[-1]
+    v = "".join(ch for ch in v if ch.isprintable()).strip()
+    return v not in ("", ".", "..")
+
+
+class MultipartScan(object):
+    """feed(bytes, final) the whole body in order; result() -> (views or UNINSPECTABLE, unread or None). Bounded like
+    any body: at most 2 * cap bytes of the current part are kept, and at most cap bytes IN ALL (text fields and
+    text-looking files together) are inspected; past that the body is "too-large" (413 in block mode). The views are
+    a fixed handful (every value by name, the first and the last value of each name, the parsed JSON files), whatever
+    the number of parts."""
+
+    def __init__(self, boundary, content_type, cap, limit=None):
+        self.d = b"--" + boundary
+        self.cap = cap
+        self.limit = limit  # max_upload: the bytes a reader may spool before it stops (over_limit())
+        self.declared = _declared_charsets(content_type)
+        self.buf = b""
+        self.state = "start"
+        self.bad = False
+        self.too_large = False
+        self.fields = []
+        self.docs = []
+        self.used = 0
+        self.nfields = self.nfiles = 0
+        self.part = None
+        self.seen = 0
+
+    def over_limit(self):
+        return self.limit is not None and self.seen > self.limit
+
+    def feed(self, chunk, final=False):
+        self.seen += len(chunk)
+        if self.bad:
+            return
+        self.buf += chunk
+        self._run(final)
+        if final and not self.bad and self.state not in ("epilogue", "after"):
+            self.bad = True  # the body ended inside a part (cut headers, no closing delimiter)
+
+    def _run(self, final):
+        d, n = self.d, len(self.d)
+        while not self.bad:
+            st = self.state
+            if st == "start":
+                if len(self.buf) < n + 2:
+                    if final or not d.startswith(self.buf[:n]):
+                        self.bad = True
+                    return
+                if not self.buf.startswith(d):
+                    self.bad = True  # a preamble: some frameworks skip it, others refuse
+                    return
+                after, self.buf = self.buf[n:n + 2], self.buf[n + 2:]
+                self._next(after)
+            elif st == "headers":
+                i = self.buf.find(b"\r\n\r\n")
+                if i < 0:
+                    if len(self.buf) > _HEADER_MAX or final:
+                        self.bad = True
+                    return
+                if not self._headers(self.buf[:i]):
+                    self.bad = True
+                    return
+                self.buf = self.buf[i + 4:]
+                self.state = "body"
+            elif st == "body":
+                i = self.buf.find(d)
+                if i < 0:
+                    keep = n + 2
+                    if len(self.buf) > keep:
+                        self._content(self.buf[:-keep])
+                        self.buf = self.buf[-keep:]
+                    return
+                if i < 2 or self.buf[i - 2:i] != b"\r\n":
+                    self.bad = True  # a delimiter after a bare LF / CR or inside a line: frameworks split differently
+                    return
+                if len(self.buf) < i + n + 2:
+                    if final:
+                        self.bad = True
+                    return
+                self._content(self.buf[:i - 2])
+                self._end_part()
+                after, self.buf = self.buf[i + n:i + n + 2], self.buf[i + n + 2:]
+                self._next(after)
+            elif st == "epilogue":
+                if len(self.buf) < 2:
+                    if final and self.buf:
+                        self.bad = True
+                    return
+                if self.buf[:2] != b"\r\n":
+                    self.bad = True  # bytes after the closing delimiter that are not a plain epilogue
+                    return
+                self.buf = self.buf[2:]
+                self.state = "after"
+            else:  # "after": a plain epilogue holds no delimiter (Django keeps parsing after the close)
+                if d in self.buf:
+                    self.bad = True
+                self.buf = self.buf[-n:]
+                return
+
+    def _next(self, after):
+        if after == b"\r\n":
+            self.state = "headers"
+        elif after == b"--":
+            self.state = "epilogue"
+        else:
+            self.bad = True  # transport padding or anything else after a delimiter
+
+    def _headers(self, block):
+        flat = block.replace(b"\r\n", b"")
+        if b"\r" in flat or b"\n" in flat:
+            return False
+        h = {}
+        for line in block.split(b"\r\n"):
+            if not line or line[:1] in (b" ", b"\t"):
+                return False
+            k, sep, v = line.partition(b":")
+            k = k.decode("latin-1").lower()
+            if not sep or k != k.strip() or not k or k in h:
+                return False
+            h[k] = utf8_text(v.strip())
+        cd = _disposition(h.get("content-disposition", ""))
+        cte = h.get("content-transfer-encoding", "").strip().lower()
+        if cd is None or cte not in ("", "7bit", "8bit", "binary", "base64", "quoted-printable"):
+            return False
+        name, is_file = cd
+        if is_file:
+            self.nfiles += 1
+        else:
+            self.nfields += 1
+        if self.nfields > MAX_PARTS or self.nfiles > MAX_PARTS:
+            return False  # the app refuses the body past its limit
+        self.part = {"name": name, "file": is_file, "cte": cte, "ct": h.get("content-type", ""), "raw": bytearray(), "over": False}
+        return True
+
+    def _content(self, b):
+        p = self.part
+        if p is None or not b:
+            return
+        room = 2 * self.cap + 8 - len(p["raw"])
+        if room > 0:
+            p["raw"] += b[:room]
+        if len(b) > room:
+            p["over"] = True
+
+    def _end_part(self):
+        p, self.part = self.part, None
+        raw = bytes(p["raw"])
+        variants = [raw]
+        if p["cte"] == "base64":
+            v = re.sub(rb"[ \t\r\n]", b"", raw)
+            try:
+                variants = [base64.b64decode(v[:len(v) // 4 * 4] if p["over"] else v, validate=True), raw]
+            except Exception:
+                self.bad = True
+                return
+        elif p["cte"] == "quoted-printable":
+            variants = [quopri.decodestring(raw), raw]
+        if p["file"] and not _TEXT_CT.match(p["ct"].strip()) and sniff(variants[0][:SNIFF]) is None:
+            return  # a real binary upload: never inspected, never size-limited
+        if p["over"]:
+            self.too_large = True
+        texts = []
+        for v in variants:
+            # one budget for the whole body: every byte kept for a view (a decoded part AND its raw form) counts
+            room = self.cap - self.used
+            if len(v) > room:
+                self.too_large = True
+            if room <= 0:
+                break
+            whole = not p["over"] and len(v) <= room
+            v = v[:room]
+            self.used += len(v)
+            if p["file"]:
+                views = body_views("any", v, whole, p["ct"])
+                if views is UNINSPECTABLE:
+                    self.bad = True
+                    return
+                for x in views:
+                    if isinstance(x, str):
+                        if x not in texts:
+                            texts.append(x)
+                    else:
+                        _add_view(self.docs, x)
+                continue
+            t = _one_text(v, ["utf-8"] + self.declared + _declared_charsets(p["ct"]), whole)
+            if t is UNINSPECTABLE:
+                self.bad = True
+                return
+            texts.append(t)
+        if texts:
+            self.fields.append((p["name"], texts))
+
+    def result(self):
+        if self.bad:
+            return UNINSPECTABLE, None
+        views = []
+        if self.fields:
+            everything = {}
+            for name, ts in self.fields:
+                for t in ts:
+                    _add(everything, name, t)
+            _add_view(views, everything)
+            for vi in range(max(len(ts) for _, ts in self.fields)):
+                first, last = {}, {}
+                for name, ts in self.fields:
+                    t = ts[vi] if vi < len(ts) else ts[0]
+                    first.setdefault(name, t)
+                    last[name] = t
+                _add_view(views, first)
+                _add_view(views, last)
+        if self.docs:
+            _add_view(views, self.docs)  # every parsed JSON file in one view
+        return views, ("too-large" if self.too_large else None)
+
+
+def start_multipart(content_type, cap, limit=None):
+    """a MultipartScan for this Content-Type, None when it names no boundary (read like any body), UNINSPECTABLE when it
+    names two."""
+    found = _BOUNDARY.findall(content_type or "")
+    if not found:
+        return None
+    if len(found) > 1:
+        return UNINSPECTABLE
+    b = found[0][0] or found[0][1]
+    return MultipartScan(b.encode("latin-1", "replace"), content_type, cap, limit)
 
 
 def source_ip(guard, x, peer, xff):
@@ -334,6 +648,15 @@ def source_ip(guard, x, peer, xff):
             guard._on_error(e)
             return None
     return guard.ip_from(peer, xff)
+
+
+def _set_body(info, views, unread):
+    if views is UNINSPECTABLE:
+        info["body"] = UNINSPECTABLE
+    elif views:
+        info["views"] = views
+    if unread:
+        info["unread"] = unread
 
 
 def _headers_from_asgi(scope):
@@ -352,22 +675,92 @@ def _headers_from_asgi(scope):
     return h
 
 
+def _raw_headers_from_asgi(scope):
+    """every value of every header, in order ({name: [values]}): decoy canaries are checked in each one."""
+    raw = {}
+    for k, v in scope.get("headers") or []:
+        raw.setdefault(k.decode("latin-1").lower(), []).append(v.decode("latin-1"))
+    return raw
+
+
+class _Replay(object):
+    """the ASGI receive the app gets: the messages the guard read (or a spooled multipart body), then the live ones."""
+
+    def __init__(self, receive):
+        self.receive = receive
+        self.pending = []
+        self.spool = None
+        self.left = 0
+        self.ended = True
+
+    async def __call__(self):
+        if self.spool is not None:
+            b = self.spool.read(65536)
+            self.left -= len(b)
+            more = self.left > 0 or not self.ended
+            if self.left <= 0:
+                self.spool.close()
+                self.spool = None
+            return {"type": "http.request", "body": b, "more_body": more}
+        if self.pending:
+            return self.pending.pop(0)
+        return await self.receive()
+
+
+async def _asgi_multipart(scan, replay, receive):
+    """every message into the strict parser and a spool the app is replayed from; past max_upload the guard stops
+    (the spool, then the live messages, go to the app) and the body is "too-large"."""
+    spool = tempfile.SpooledTemporaryFile(_SPOOL_MEM)
+    total, ended, over, live = 0, False, False, False
+    while True:
+        msg = await receive()
+        if msg.get("type") != "http.request":
+            replay.pending.append(msg)
+            break
+        b = msg.get("body", b"")
+        spool.write(b)
+        total += len(b)
+        ended = not msg.get("more_body", False)
+        scan.feed(b, ended)
+        if scan.over_limit():
+            over, live = True, not ended
+            break
+        if ended:
+            break
+    if not ended and not over:
+        scan.feed(b"", True)
+    spool.seek(0)
+    replay.spool, replay.left, replay.ended = spool, total, not live
+    if over:
+        return None, "too-large"
+    return scan.result() if total else (None, None)
+
+
 def asgi_middleware(guard, app):
     async def middleware(scope, receive, send):
         if scope.get("type") != "http":
             await app(scope, receive, send)
             return
-        pending = []
+        replay = _Replay(receive)
         try:
             headers = _headers_from_asgi(scope)
             raw = scope.get("raw_path")
             path = raw.decode("latin-1") if raw else encode_path((scope.get("root_path", "") + scope.get("path", "/")).encode("utf-8", "surrogatepass"))
             qs = (scope.get("query_string") or b"").decode("latin-1")
-            info = {"method": scope.get("method", "GET"), "url": path + ("?" + qs if qs else ""), "headers": headers}
+            info = {"method": scope.get("method", "GET"), "url": path + ("?" + qs if qs else ""), "headers": headers,
+                    "raw_headers": _raw_headers_from_asgi(scope)}
             peer = (scope.get("client") or [None])[0]
             info["ip"] = source_ip(guard, scope, peer, headers.get("x-forwarded-for"))
             kind, enc, unread = body_plan(guard, headers)
-            if kind and not unread:
+            views = None
+            scan = start_multipart(headers.get("content-type"), guard._max_read, guard._max_upload) if kind == "multipart" and not unread else None
+            if scan is UNINSPECTABLE:
+                views = UNINSPECTABLE
+            elif scan is not None and multipart_too_large(guard, _int(headers.get("content-length"))):
+                unread = "too-large"  # never read or spooled: the app reads the live stream
+            elif scan is not None:
+                views, unread = await _asgi_multipart(scan, replay, receive)
+            elif kind and not unread:
                 if skip_read(guard, kind, _int(headers.get("content-length"))):
                     unread = "too-large"
                 else:
@@ -375,30 +768,24 @@ def asgi_middleware(guard, app):
                     cap, body, more, ended = guard._max_read, b"", True, False
                     while more:
                         msg = await receive()
-                        pending.append(msg)
+                        replay.pending.append(msg)
                         if msg.get("type") != "http.request":
                             break
                         body += msg.get("body", b"")
                         ended = not msg.get("more_body", False)
                         more = not ended and len(body) <= cap
-                    got, unread = body_info(kind, enc, body, ended, headers.get("content-type"), cap)
-                    if got is not None:
-                        info["body"] = got
-            if unread:
-                info["unread"] = unread
+                    views, unread = body_info(kind, enc, body, ended, headers.get("content-type"), cap)
+            _set_body(info, views, unread)
             d = guard.decide(info)
         except Exception as e:  # fail open
             guard._on_error(e)
             d = None
 
-        async def replay():
-            if pending:
-                return pending.pop(0)
-            return await receive()
-
         if not d or not d["respond"]:
-            await app(scope, replay if pending else receive, send)
+            await app(scope, replay, send)
             return
+        if replay.spool is not None:
+            replay.spool.close()
         r = d["respond"]
         hs = [(b"content-type", SPEC["guard"]["responses"]["contentType"].encode("latin-1"))] + [(k.encode("latin-1"), str(v).encode("latin-1")) for k, v in (r.get("headers") or {}).items()]
         await send({"type": "http.response.start", "status": r["status"], "headers": hs})
@@ -420,10 +807,12 @@ def _headers_from_environ(env):
     return h
 
 
-def info_from_environ(guard, env, read_body=None):
+def info_from_environ(guard, env, read_body=None, read_all=None):
     """the request info from a WSGI environ (Django's request.META is one too). read_body(cap) -> (bytes, whole) or
-    None: at most cap + 1 bytes of the body and whether that is the whole body. info["unread"] is set for a body the
-    guard could not read whole ("too-large" / "encoding")."""
+    None: at most cap + 1 bytes of the body and whether that is the whole body. read_all(scan) -> bool: hands the body
+    to scan.feed(bytes, final) up to scan.limit bytes (multipart; spool_stream: the app still gets every byte), False
+    when the body cannot be read.
+    info["views"] holds the body views, info["unread"] marks a body not read whole ("too-large" / "encoding")."""
     headers = _headers_from_environ(env)
     raw = env.get("RAW_URI") or env.get("REQUEST_URI")
     if not raw:
@@ -434,18 +823,27 @@ def info_from_environ(guard, env, read_body=None):
     peer = env.get("REMOTE_ADDR")
     info["ip"] = source_ip(guard, env, peer, headers.get("x-forwarded-for"))
     kind, enc, unread = body_plan(guard, headers)
-    if kind and not unread and read_body:
+    views = None
+    scan = start_multipart(headers.get("content-type"), guard._max_read, guard._max_upload) if kind == "multipart" and not unread else None
+    if scan is UNINSPECTABLE:
+        views = UNINSPECTABLE
+    elif scan is not None and multipart_too_large(guard, _int(env.get("CONTENT_LENGTH"))):
+        unread = "too-large"  # never read or spooled: the app reads the live stream
+    elif scan is not None:
+        if read_all and read_all(scan):
+            if scan.over_limit():
+                unread = "too-large"  # the guard stopped at max_upload; the rest goes to the app uninspected
+            elif scan.seen:
+                views, unread = scan.result()
+    elif kind and not unread and read_body:
         if skip_read(guard, kind, _int(env.get("CONTENT_LENGTH"))):
             unread = "too-large"
         else:
             got = read_body(guard._max_read)
             if got:
                 data, whole = got
-                body, unread = body_info(kind, enc, data, whole, headers.get("content-type"), guard._max_read)
-                if body is not None:
-                    info["body"] = body
-    if unread:
-        info["unread"] = unread
+                views, unread = body_info(kind, enc, data, whole, headers.get("content-type"), guard._max_read)
+    _set_body(info, views, unread)
     return info
 
 
@@ -454,7 +852,7 @@ class PrefixedInput(object):
     bytes when the content-length is known, so the app can never block on a socket the body already ended on)."""
 
     def __init__(self, prefix, rest, left):
-        self._buf = io.BytesIO(prefix)
+        self._buf = prefix if hasattr(prefix, "read") else io.BytesIO(prefix)  # bytes, or a spooled file
         self._rest = rest
         self._left = left  # bytes still in the original stream; None = read until it ends (wsgi.input_terminated)
 
@@ -470,7 +868,12 @@ class PrefixedInput(object):
 
     def read(self, size=-1):
         if size is None or size < 0:
-            return self._buf.read() + self._more(-1)
+            out = [self._buf.read()]
+            while True:  # read() means everything: a socket-like stream may hand it over in pieces
+                d = self._more(-1 if self._left is None else 65536)
+                if not d:
+                    return b"".join(out)
+                out.append(d)
         d = self._buf.read(size)
         if len(d) < size:
             d += self._more(size - len(d))
@@ -505,11 +908,9 @@ class PrefixedInput(object):
         return iter(self.readline, b"")
 
 
-def _read_wsgi_body(environ, cap):
-    """at most cap + 1 bytes of the body and whether that is all of it; wsgi.input is replaced so the app still reads
-    every byte. With no content-length the body is read only when the server says the stream ends
-    (wsgi.input_terminated, as gunicorn and waitress do for chunked bodies); without it the app cannot read such a body
-    either (PEP 3333), so there is nothing to inspect."""
+def _wsgi_length(environ):
+    """(stream, content-length or None) when the body can be read (PEP 3333: with no content-length only when the
+    server says the stream ends, wsgi.input_terminated, as gunicorn and waitress do for chunked bodies), else None."""
     stream = environ.get("wsgi.input")
     if stream is None:
         return None
@@ -517,10 +918,18 @@ def _read_wsgi_body(environ, cap):
         cl = int(environ.get("CONTENT_LENGTH") or "")
     except ValueError:
         cl = None
-    if cl is not None and cl < 0:
+    if (cl is not None and cl < 0) or (cl is None and not environ.get("wsgi.input_terminated")):
         return None
-    if cl is None and not environ.get("wsgi.input_terminated"):
+    return stream, cl
+
+
+def _read_wsgi_body(environ, cap):
+    """at most cap + 1 bytes of the body and whether that is all of it; wsgi.input is replaced so the app still reads
+    every byte."""
+    got = _wsgi_length(environ)
+    if got is None:
         return None
+    stream, cl = got
     want = cap + 1 if cl is None else min(cl, cap + 1)
     data = b""
     while len(data) < want:
@@ -534,10 +943,42 @@ def _read_wsgi_body(environ, cap):
     return data, whole
 
 
+def spool_stream(stream, cl, scan):
+    """every body byte (cl bytes, or to the end when cl is None) into scan.feed and a spooled copy, stopping once
+    scan.over_limit() (max_upload); returns the stream the app reads: the copy, then whatever the guard left unread."""
+    spool = tempfile.SpooledTemporaryFile(_SPOOL_MEM)
+    left = cl
+    while left is None or left > 0:
+        chunk = stream.read(65536 if left is None else min(65536, left))
+        if not chunk:
+            break
+        spool.write(chunk)
+        scan.feed(chunk, False)
+        if left is not None:
+            left -= len(chunk)
+        if scan.over_limit():
+            break
+    if not scan.over_limit():
+        scan.feed(b"", True)
+    spool.seek(0)
+    if left == 0 or not scan.over_limit():
+        return spool
+    return PrefixedInput(spool, stream, left)
+
+
+def _read_wsgi_all(environ, scan):
+    got = _wsgi_length(environ)
+    if got is None:
+        return False
+    environ["wsgi.input"] = spool_stream(got[0], got[1], scan)
+    return True
+
+
 def wsgi_middleware(guard, app):
     def middleware(environ, start_response):
         try:
-            d = guard.decide(info_from_environ(guard, environ, lambda cap: _read_wsgi_body(environ, cap)))
+            d = guard.decide(info_from_environ(guard, environ, lambda cap: _read_wsgi_body(environ, cap),
+                                               lambda scan: _read_wsgi_all(environ, scan)))
         except Exception as e:  # fail open
             guard._on_error(e)
             d = None
