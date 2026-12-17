@@ -4,6 +4,9 @@ package xdefend
 // rules.json (generated from the JavaScript rules by scripts/export-rules.mjs); this file implements the named
 // procedures of rules.js and must give the same answers as the JavaScript guard on conformance/cases.json.
 // Regexes are Go's RE2: the "portable" forms of rules.json, and the RE2 routes for the four patterns RE2 cannot read.
+// No pattern is compiled with (?i): Go's case folding also folds the long s (U+017F) into s and the Kelvin sign (U+212A)
+// into k, where JS (no u flag) folds ASCII only, so the portable forms spell every letter as a pair ([sS]) instead
+// (conformance cases r0254 "\u017fqlmap" and r0255 "Ni\u212ato" prove it).
 
 import (
 	_ "embed"
