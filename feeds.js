@@ -97,8 +97,12 @@ export function toOcsf(ev, opts = {}) {
       analytic: { name: ev.ruleId ?? ev.ref ?? ev.type, type_id: 1, type: "Rule", uid: `${ev.type}/${ev.ruleId ?? ev.ref ?? "-"}` },
     },
     // the source and the request ride as a standard OCSF Evidence Artifact (Detection Finding 2004 has no top-level
-    // src_endpoint / http_request, and the class is additionalProperties:false, so they belong here)
+    // src_endpoint / http_request, and the class is additionalProperties:false, so they belong here). `url` is always
+    // present so the evidence satisfies the Evidence Artifact anyOf even for an ip-less event (a request with no
+    // cf-connecting-ip / undefined ipOf): http_request alone is a valid property but NOT one of the anyOf branches,
+    // whereas url and src_endpoint are, so url keeps ip-less OCSF schema-valid for a strict SIEM.
     evidences: [{
+      url: { path: ev.path },
       ...(ev.ip || Number.isFinite(ev.asn) || ev.country ? {
         src_endpoint: {
           ...(ev.ip ? { ip: ev.ip } : {}),

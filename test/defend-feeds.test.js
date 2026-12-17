@@ -120,6 +120,35 @@ test("createLiveGuard refuses a non-function onEvent", () => {
   assert.throws(() => createLiveGuard({ onEvent: 42 }), /onEvent must be a function/);
 });
 
+// ---- the emit site is a lazy builder: unset = nothing built; a throw while building can never fail decide open ------
+test("onEvent unset: the event object is never built on the match path (no now() for a timestamp)", async () => {
+  let n = 0;
+  const g = createLiveGuard({ mode: "block", rateLimit: false, hints: false, now: () => { n++; return 1000; } });
+  const d = await g.decide(req("203.0.113.8", "/.env"));
+  await Promise.allSettled(d.tasks);
+  assert.equal(d.respond?.status, 403, "still blocks");
+  assert.equal(d.tasks.length, 0, "no sink: nothing queued");
+  assert.equal(n, 0, "no onEvent: the event timestamp's now() is never reached, so no event is built");
+});
+
+test("a throwing event builder is caught by fire and never changes decide's response (no fail-open)", async () => {
+  const errs = [];
+  const g = createLiveGuard({ mode: "block", rateLimit: false, hints: false, now: () => { throw new Error("clock boom"); }, onError: (e) => errs.push(e), onEvent: () => {} });
+  const d = await g.decide(req("203.0.113.9", "/.env"));
+  await Promise.allSettled(d.tasks);
+  assert.equal(d.respond?.status, 403, "the 403 stands; building the event cannot flip the request open");
+  assert.equal(errs.some((e) => /clock boom/.test(String(e))), true, "the builder throw reached onError");
+});
+
+test("a throwing clock with onEvent unset still returns the block (the match path builds nothing)", async () => {
+  const errs = [];
+  const g = createLiveGuard({ mode: "block", rateLimit: false, hints: false, now: () => { throw new Error("clock boom"); }, onError: (e) => errs.push(e) });
+  const d = await g.decide(req("203.0.113.10", "/.env"));
+  await Promise.allSettled(d.tasks);
+  assert.equal(d.respond?.status, 403, "no onEvent: the clock is never called on the match path, so 403 stands");
+  assert.equal(errs.length, 0, "nothing threw");
+});
+
 // ---- formatters -----------------------------------------------------------------------------------------------------
 const sample = { type: "rule_match", action: "blocked", ruleId: "sql.union", ref: null, method: "POST", path: "/api/pay", ip: "203.0.113.9", asn: 64500, country: "US", userAgent: "ua/9", timestamp: 1_700_000_000_000 };
 const OCSF_REQUIRED = ["activity_id", "category_uid", "class_uid", "finding_info", "metadata", "severity_id", "time", "type_uid"];
@@ -163,6 +192,23 @@ test("toOcsf: only schema-defined keys (the class is additionalProperties:false)
     const o = toOcsf(ev);
     for (const k of Object.keys(o)) assert.ok(top.has(k), `OCSF top-level key not in schema: ${k}`);
     for (const k of Object.keys(o.evidences[0])) assert.ok(evDef.has(k), `OCSF evidence key not in schema: ${k}`);
+  }
+});
+
+test("toOcsf: evidences[0] satisfies the Evidence Artifact anyOf, including for ip-less events", () => {
+  // the Evidence Artifact ($defs.evidences) is additionalProperties:false AND anyOf-constrained: at least one of its
+  // branch keys must be present. http_request is a valid property but NOT an anyOf branch, so an ip-less event whose
+  // only evidence key is http_request is schema-INVALID (a strict SIEM rejects it). url and src_endpoint ARE branches.
+  const anyOf = OCSF_SCHEMA.$defs.evidences.anyOf;
+  const satisfies = (e) => anyOf.some((b) => b.required.every((k) => k in e));
+  assert.equal(satisfies(toOcsf(sample).evidences[0]), true, "with ip: src_endpoint satisfies the anyOf");
+  // ip-less (no ip / asn / country): a decoy_hit and an observe rule_match — both must still carry an anyOf branch key
+  for (const ev of [
+    { type: "decoy_hit", action: "blocked", ruleId: null, ref: "d1", method: "GET", path: "/admin-old", timestamp: 1 },
+    { type: "rule_match", action: "observed", ruleId: "x.y", ref: null, method: "GET", path: "/a", timestamp: 2 },
+  ]) {
+    const e = toOcsf(ev).evidences[0];
+    assert.equal(satisfies(e), true, `ip-less ${ev.type}: evidence needs an anyOf branch key, not only http_request (keys: ${Object.keys(e).join(",")})`);
   }
 });
 

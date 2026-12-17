@@ -25,6 +25,17 @@ test("the package has no dependencies and imports only its own files", () => {
   }
 });
 
+test("the core files (guard, rules, client) import only each other, never feeds.js", () => {
+  // feeds.js is a leaf the aggregator (index.js) pulls in; the request-path guard must never reach into it, so the
+  // core stays exactly as auditable (zero-dep, zero-network) as before the formatters were added.
+  for (const f of ["guard.js", "rules.js", "client.js"]) {
+    const src = readFileSync(new URL(`../${f}`, import.meta.url), "utf8");
+    for (const m of src.matchAll(/^\s*(?:import|export)\b[^"'\n]*?from\s*["']([^"']+)["']/gm)) {
+      assert.match(m[1], /^\.\/(?:guard|rules|client)\.js$/, `${f} imports ${m[1]} (the core must not depend on feeds.js)`);
+    }
+  }
+});
+
 test("no network code in any shipped file (no network call, no network module, no dynamic import)", () => {
   for (const f of [...SHIPPED, "index.d.ts"]) {
     const hit = NETWORK.exec(readFileSync(new URL(`../${f}`, import.meta.url), "utf8"));

@@ -297,8 +297,11 @@ export function createLiveGuard(opts = {}) {
   /** one reporter call: a throw or a rejection never reaches the request (onError is told). */
   const fire = (f) => { try { const p = f(); return p && typeof p.then === "function" ? safe(p) : null; } catch (e) { onError(e); return null; } };
   /** hand one security event to the local onEvent sink (if set), fire-and-forget like the reporter; never throws into
-   *  the request. The event is frozen so the sink cannot mutate it into another call. */
-  const emitEvent = (ev, tasks) => { if (!onEvent) return; const q = fire(() => onEvent(Object.freeze(ev))); if (q) tasks.push(q); };
+   *  the request. `build` is a thunk: when no sink is set it is never called, so no event object is allocated and no
+   *  request field (e.g. the user-agent header) is read on the match path; when one is, the event is built lazily
+   *  INSIDE fire's try, so a throw while building it is caught (onError told) and can never flip decide's response open.
+   *  The event is frozen so the sink cannot mutate it into another call. */
+  const emitEvent = (build, tasks) => { if (!onEvent) return; const q = fire(() => onEvent(Object.freeze(build()))); if (q) tasks.push(q); };
 
   let consoleMode = null;           // the mode from the last VERIFIED console answer
   let consoleOff = new Set();        // the rules the org switched off in its console (CONSOLE_TOGGLES only), last VERIFIED pull
@@ -472,11 +475,14 @@ export function createLiveGuard(opts = {}) {
         try { hit = await decoys.inspect(info); } catch (e) { onError(e); }
         if (hit) {
           blockIp(info.ip, blockMs);
-          if (onEvent) {  // decoy runs before requestContext, so build the same minimal fields (path without query) here
+          // decoy runs before requestContext, so build the same minimal fields (path without query) lazily in the
+          // thunk — nothing here is touched when onEvent is unset, and a throw while building (e.g. a custom adapter's
+          // header()) is caught by fire, so it can never turn the decoy's 404/401 into a pass.
+          emitEvent(() => {
             let dctx = null; try { dctx = requestContext(info, { inspectBody: false }); } catch { /* fail open */ }
             const dpath = dctx ? ((dctx.path.startsWith("/") ? dctx.path : "/").replace(/[^!-~]/g, "").slice(0, 512) || "/") : "/";
-            emitEvent({ type: "decoy_hit", action: "blocked", ruleId: null, ref: hit.decoyId, method: dctx ? dctx.method : String(info.method || "").toUpperCase(), path: dpath, ip: info.ip, asn: info.asn, country: info.country, userAgent: dctx ? dctx.header("user-agent").slice(0, 512) : uaOf(info.headers), timestamp: now() }, tasks);
-          }
+            return { type: "decoy_hit", action: "blocked", ruleId: null, ref: hit.decoyId, method: dctx ? dctx.method : String(info.method || "").toUpperCase(), path: dpath, ip: info.ip, asn: info.asn, country: info.country, userAgent: dctx ? dctx.header("user-agent").slice(0, 512) : uaOf(info.headers), timestamp: now() };
+          }, tasks);
           if (reporter) { const t = fire(() => decoys.report(hit.decoyId, info)); if (t) tasks.push(t); }  // local-only mode: nothing is reported
           return { respond: respond(hit.kind === "route" ? R.decoyRoute : R.decoyCanary), tasks, rule: null };
         }
@@ -487,7 +493,7 @@ export function createLiveGuard(opts = {}) {
       const sl = activeSlams();
       const sp = sl.length ? slamPathHit(ctx, sl) : null;
       if (sp) {
-        emitEvent({ type: "slam_blocked", action: "blocked", ruleId: sp.ruleId ?? null, ref: sp.id, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }, tasks);
+        emitEvent(() => ({ type: "slam_blocked", action: "blocked", ruleId: sp.ruleId ?? null, ref: sp.id, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
         const q = trapEvent("slam_blocked", info, path, sp.id); if (q) tasks.push(q); return { respond: respond(R.blocked), tasks, rule: null };
       }
       const sr = new Set(sl.filter((s) => s.ruleId).map((s) => s.ruleId));
@@ -501,7 +507,7 @@ export function createLiveGuard(opts = {}) {
         if (strictUploads && info.unscanned) {
           const action = blocking ? "blocked" : "observed";
           if (local && hints && !hinted) hintOnce("body.unscanned", action);
-          emitEvent({ type: "rule_match", action, ruleId: "body.unscanned", ref: null, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }, tasks);
+          emitEvent(() => ({ type: "rule_match", action, ruleId: "body.unscanned", ref: null, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
           if (reporter) {
             const q = fire(() => reporter.event("body.unscanned", action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), method: ctx.method, path }));
             if (q) tasks.push(q);
@@ -512,7 +518,7 @@ export function createLiveGuard(opts = {}) {
       }
       const action = blocking || forced ? "blocked" : "observed";
       if (local && hints && !hinted) hintOnce(r.id, action);
-      emitEvent({ type: "rule_match", action, ruleId: r.id, ref: null, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }, tasks);
+      emitEvent(() => ({ type: "rule_match", action, ruleId: r.id, ref: null, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
       if (reporter) {
         const q = fire(() => reporter.event(r.id, action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), method: ctx.method, path }));
         if (q) tasks.push(q);
