@@ -506,7 +506,10 @@ const P = {
   xssScriptOrJsUrl: /<\s*script\b|(?:^|[=&])\s*javascript:/i,
   bearerPrefix: /^bearer\s+/i,
   jwtAlgNone: /"alg"\s*:\s*"none"/i,
-  moneyNegativeBody: /"(?:amount|price|unit_?price|unitPrice|quantity|qty|total|subtotal)"\s*:\s*"?-\s*\d/i,
+  // the value, or any element of a flat array value (a repeated form key: Django's QueryDict and Starlette's FormData
+  // hand the app the LAST one, so amount=10&amount=-5 is -5 there). Array elements are whole JSON strings or bare
+  // tokens, so a "]" or "," inside a string never ends the scan early, and no element can be read two ways (linear).
+  moneyNegativeBody: /"(?:amount|price|unit_?price|unitPrice|quantity|qty|total|subtotal)"\s*:\s*(?:\[\s*(?:(?:"(?:[^"\\]|\\[\s\S])*"|[^"\[\]{},\s]+)\s*,\s*)*)?"?-\s*\d/i,
   moneyNegativeQuery: /(?:^|&)(?:amount|price|quantity|qty|total)=-\s*\d/i,
   scannerUa: /\b(?:sqlmap|nikto|nuclei|masscan|zgrab|wpscan|gobuster|dirbuster|ffuf)\b|nmap scripting engine/i,
 };

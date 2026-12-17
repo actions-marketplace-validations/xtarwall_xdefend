@@ -153,38 +153,51 @@ def _key(k):
 
 
 def js_stringify(v):
-    """JSON.stringify(v) for dicts, lists, strings, numbers, booleans and None. Raises on a cycle (as JS does)."""
-    stack = set()
-
-    def w(x):
+    """JSON.stringify(v) for dicts, lists, strings, numbers, booleans and None. Raises on a cycle (as JS does).
+    Iterative: a body nested thousands deep is written out (a recursive writer would fail and leave the body unread)."""
+    out, active = [], set()
+    todo = [(0, v)]  # (0, value): write it; (1, text): emit it; (2, id): leave that container
+    while todo:
+        op, x = todo.pop()
+        if op == 1:
+            out.append(x)
+            continue
+        if op == 2:
+            active.discard(x)
+            continue
         if x is None:
-            return "null"
-        if isinstance(x, bool):
-            return "true" if x else "false"
-        if isinstance(x, str):
-            return _js_string(x)
-        if isinstance(x, (int, float)):
-            return js_number(x)
-        if isinstance(x, (list, tuple)):
-            if id(x) in stack:
+            out.append("null")
+        elif isinstance(x, bool):
+            out.append("true" if x else "false")
+        elif isinstance(x, str):
+            out.append(_js_string(x))
+        elif isinstance(x, (int, float)):
+            out.append(js_number(x))
+        elif isinstance(x, (list, tuple, dict)):
+            if id(x) in active:
                 raise ValueError("cycle")
-            stack.add(id(x))
-            s = "[" + ",".join(w(i) for i in x) + "]"
-            stack.discard(id(x))
-            return s
-        if isinstance(x, dict):
-            if id(x) in stack:
-                raise ValueError("cycle")
-            stack.add(id(x))
-            items = [(_key(k), val) for k, val in x.items()]
-            idx = sorted((it for it in items if _ARRAY_INDEX.match(it[0]) and int(it[0]) < 2 ** 32 - 1), key=lambda it: int(it[0]))
-            rest = [it for it in items if not (_ARRAY_INDEX.match(it[0]) and int(it[0]) < 2 ** 32 - 1)]
-            s = "{" + ",".join(_js_string(k) + ":" + w(val) for k, val in idx + rest) + "}"
-            stack.discard(id(x))
-            return s
-        return "null"
-
-    return w(v)
+            active.add(id(x))
+            if isinstance(x, dict):
+                items = [(_key(k), val) for k, val in x.items()]
+                idx = sorted((it for it in items if _ARRAY_INDEX.match(it[0]) and int(it[0]) < 2 ** 32 - 1), key=lambda it: int(it[0]))
+                rest = [it for it in items if not (_ARRAY_INDEX.match(it[0]) and int(it[0]) < 2 ** 32 - 1)]
+                seq = [(1, "{")]
+                for i, (k, val) in enumerate(idx + rest):
+                    seq.append((1, ("," if i else "") + _js_string(k) + ":"))
+                    seq.append((0, val))
+                seq.append((1, "}"))
+            else:
+                seq = [(1, "[")]
+                for i, item in enumerate(x):
+                    if i:
+                        seq.append((1, ","))
+                    seq.append((0, item))
+                seq.append((1, "]"))
+            seq.append((2, id(x)))
+            todo.extend(reversed(seq))
+        else:
+            out.append("null")
+    return "".join(out)
 
 
 def _no_constant(name):

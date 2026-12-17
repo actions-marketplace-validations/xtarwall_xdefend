@@ -180,9 +180,9 @@
       "re2": true
     },
     "moneyNegativeBody": {
-      "js": "\"(?:amount|price|unit_?price|unitPrice|quantity|qty|total|subtotal)\"\\s*:\\s*\"?-\\s*\\d",
+      "js": "\"(?:amount|price|unit_?price|unitPrice|quantity|qty|total|subtotal)\"\\s*:\\s*(?:\\[\\s*(?:(?:\"(?:[^\"\\\\]|\\\\[\\s\\S])*\"|[^\"\\[\\]{},\\s]+)\\s*,\\s*)*)?\"?-\\s*\\d",
       "flags": "i",
-      "portable": "\"(?:[aA][mM][oO][uU][nN][tT]|[pP][rR][iI][cC][eE]|[uU][nN][iI][tT]_?[pP][rR][iI][cC][eE]|[uU][nN][iI][tT][pP][rR][iI][cC][eE]|[qQ][uU][aA][nN][tT][iI][tT][yY]|[qQ][tT][yY]|[tT][oO][tT][aA][lL]|[sS][uU][bB][tT][oO][tT][aA][lL])\"[\\x09-\\x0d    -     　﻿]*:[\\x09-\\x0d    -     　﻿]*\"?-[\\x09-\\x0d    -     　﻿]*[0-9]",
+      "portable": "\"(?:[aA][mM][oO][uU][nN][tT]|[pP][rR][iI][cC][eE]|[uU][nN][iI][tT]_?[pP][rR][iI][cC][eE]|[uU][nN][iI][tT][pP][rR][iI][cC][eE]|[qQ][uU][aA][nN][tT][iI][tT][yY]|[qQ][tT][yY]|[tT][oO][tT][aA][lL]|[sS][uU][bB][tT][oO][tT][aA][lL])\"[\\x09-\\x0d    -     　﻿]*:[\\x09-\\x0d    -     　﻿]*(?:\\[[\\x09-\\x0d    -     　﻿]*(?:(?:\"(?:[^\"\\\\]|\\\\[\\d\\D])*\"|[^\\x09-\\x0d \",\\[\\]{}   -     　﻿]+)[\\x09-\\x0d    -     　﻿]*,[\\x09-\\x0d    -     　﻿]*)*)?\"?-[\\x09-\\x0d    -     　﻿]*[0-9]",
       "re2": true
     },
     "moneyNegativeQuery": {

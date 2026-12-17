@@ -33,6 +33,11 @@ Full guide: https://github.com/xtarwall/xdefend#python
   always gets every byte, unchanged.
   - WSGI: a body without a content-length is read only when the server sets `wsgi.input_terminated` (gunicorn and
     waitress do for chunked bodies). Without it PEP 3333 gives the app no body either, so there is nothing to inspect.
+  - Charsets: a JSON body is read as `json.loads(bytes)` reads it (UTF-8, UTF-16 or UTF-32 from a BOM or the null-byte
+    pattern), and a declared `charset` must give the same text; a form is read with its declared charset. A body the
+    guard cannot read the way your app would (a charset that reads two ways, an unknown charset, bytes that do not
+    decode, a high-byte `%XX` escape under a non-UTF-8 form charset) matches the Python-only rule `body.uninspectable`:
+    403 in block mode, reported in observe mode. Turn it off with `disable=["body.uninspectable"]`.
   - Django: the middleware reads `request.body` (JSON and urlencoded only, never multipart). Over
     `DATA_UPLOAD_MAX_MEMORY_SIZE` Django refuses the body for your view as well, and the guard skips it.
 - **ip_of.** A raising `ip_of` is reported to `on_error` and the request is still checked, without an IP (no

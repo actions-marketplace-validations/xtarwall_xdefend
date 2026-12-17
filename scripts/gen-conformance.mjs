@@ -68,6 +68,12 @@ const EDGE = [
   // bodies as Express's parsers hand them over: JSON sent chunked or padded with whitespace past maxBody (parsed, so compact),
   // and urlencoded forms (express.urlencoded: flat, a repeated key becomes an array)
   { url: "/api/pay", method: "POST", body: { amount: -5 } }, { url: "/api/pay", method: "POST", body: { amount: "-5", note: "x" } }, { url: "/api/pay", method: "POST", body: { amount: ["1", "-5"] } },
+  // a repeated form key (amount=10&amount=-5) parses to an array; Django and Starlette hand the app the last value
+  { url: "/api/pay", method: "POST", body: { amount: ["10", "-5"] } }, { url: "/api/pay", method: "POST", body: { amount: ["]", "-5"] } },
+  { url: "/api/pay", method: "POST", body: { price: [10, -5] } }, { url: "/api/pay", method: "POST", body: { qty: ["a,\"]", "x", "- 3"] } },
+  { url: "/api/pay", method: "POST", body: { amount: ["10", "5"] } }, { url: "/api/pay", method: "POST", body: { amount: ["x-5", "a,-5"] } },
+  { url: "/api/pay", method: "POST", body: { amount: [{ n: -5 }, ["-5"]] } }, { url: "/api/pay", method: "POST", body: '{"amount":["10","-5"]}' },
+  { url: "/api/pay", method: "POST", body: '{"amount":[' + ",".repeat(2000) },
   { url: "/api/hooks", method: "POST", body: { u: "http://169.254.169.254/", pad: "" } },
   { url: `/f?u=${E("http:\\\\169.254.169.254\\x")}` }, { url: `/f?u=${E("ws://2852039166/")}` }, { url: `/f?u=${E("ftp:/2852039166/")}` }, { url: `/f?u=${E("javascript://169.254.169.254")}` },
   { url: "/api/hooks", method: "POST", body: { list: [{ deep: { url: "http://[64:ff9b::a9fe:a9fe]/" } }] } }, { url: "/api/hooks", method: "POST", body: { "http://169.254.169.254/": 1 } },
