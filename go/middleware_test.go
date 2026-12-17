@@ -331,11 +331,15 @@ func TestMiddlewareEveryBody(t *testing.T) {
 	small := New(Options{Mode: Block, Hints: Bool(false), MaxRead: 64 << 10}).Middleware(s.handler())
 	padded := strings.Repeat("x", 70<<10) + " http://169.254.169.254/latest/meta-data/"
 	for _, ct := range []string{"text/plain", "", "multipart/form-data; boundary=XB"} {
-		r := post("/notes", ct, padded)
+		body := padded
+		if strings.HasPrefix(ct, "multipart/") {
+			body = mp("Content-Disposition: form-data; name=\"note\"\r\n\r\n" + padded)
+		}
+		r := post("/notes", ct, body)
 		if w := serve(small, r); w.Code != 413 {
 			t.Errorf("%q over MaxRead: %d, want 413", ct, w.Code)
 		}
-		r = post("/notes", ct, padded)
+		r = post("/notes", ct, body)
 		r.ContentLength = -1
 		if w := serve(small, r); w.Code != 413 {
 			t.Errorf("chunked %q over MaxRead: %d, want 413", ct, w.Code)
@@ -362,34 +366,39 @@ func utf16le(s string, bom bool) string {
 	return string(b)
 }
 
-// Regression: encoding/json reads UTF-8 only, so a UTF-16 / UTF-32 body cannot be read the way the app would: 415 in
-// block mode; observe mode passes it, its ASCII text checked.
+// UTF-16 / UTF-32 bodies (a BOM, or the NUL pattern of JSON text, as Python's json.loads(bytes) reads them) are
+// decoded and inspected like any other text: a clean one passes, an attack in one is answered 403.
 func TestMiddlewareWideBodies(t *testing.T) {
 	var s seen
 	g := New(Options{Mode: Block, Hints: Bool(false)})
 	h := g.Middleware(s.handler())
 	meta := `{"url":"http://169.254.169.254/latest/meta-data/"}`
 	utf32be := "\x00\x00\x00{\x00\x00\x00}"
-	clean := `{"name":"Ada"}` // a clean body: only its encoding is refused (an attack in it is answered 403 first)
+	clean := `{"name":"Ada"}`
 	for name, body := range map[string]string{"utf-16le bom": utf16le(clean, true), "utf-16le": utf16le(clean, false),
 		"utf-16be bom": "\xfe\xff\x00{\x00}", "utf-32be": utf32be} {
-		if w := serve(h, post("/api/x", "application/json", body)); w.Code != 415 {
-			t.Errorf("%s: %d, want 415", name, w.Code)
+		if w := serve(h, post("/api/x", "application/json", body)); w.Code != 200 || string(s.body) != body {
+			t.Errorf("%s: %d, want 200 and the body unchanged", name, w.Code)
 		}
 	}
-	if w := serve(h, post("/api/x", "image/png", utf16le(clean, true))); w.Code != 415 {
-		t.Errorf("utf-16 under a binary type: %d, want 415", w.Code)
+	if w := serve(h, post("/api/x", "image/png", utf16le(clean, true))); w.Code != 200 {
+		t.Errorf("clean utf-16 under a binary type: %d, want 200", w.Code)
 	}
-	if w := serve(h, post("/api/x", "application/json", utf16le(meta, false))); w.Code != 403 || s.calls != 0 {
-		t.Errorf("utf-16 attack: %d, want 403", w.Code)
+	calls := s.calls
+	for name, body := range map[string]string{"utf-16le": utf16le(meta, false), "utf-16le bom": utf16le(meta, true)} {
+		for _, ct := range []string{"application/json", "image/png", "text/plain"} {
+			if w := serve(h, post("/api/x", ct, body)); w.Code != 403 {
+				t.Errorf("%s attack under %s: %d, want 403", name, ct, w.Code)
+			}
+		}
+	}
+	if s.calls != calls {
+		t.Fatalf("the handler ran for an attack")
 	}
 	o := New(Options{Hints: Bool(false)})
 	info, unread := o.InfoFrom(post("/api/x", "application/json", utf16le(meta, false)))
-	if unread != "encoding" || !strings.Contains(fmt.Sprint(info.Body), "169.254.169.254") {
-		t.Fatalf("observe view: %q %v", unread, info.Body)
-	}
-	if w := serve(o.Middleware(s.handler()), post("/api/x", "application/json", utf16le(`{"a":1}`, true))); w.Code != 200 {
-		t.Fatalf("observe passes: %d", w.Code)
+	if d := o.Decide(info); unread != "" || d.Rule == "" || !strings.Contains(fmt.Sprint(info.Body), "169.254.169.254") {
+		t.Fatalf("observe: %q %q %v", unread, d.Rule, info.Body)
 	}
 }
 

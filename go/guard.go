@@ -97,6 +97,9 @@ type Options struct {
 	// body-parser's 100 kB; at most 64 MiB). A body within it is parsed and a JSON object walked whole by the SSRF
 	// rule; in block mode a larger one is answered 413. 0 = the default.
 	MaxRead int
+	// MaxUpload: bytes the middleware reads (and spools for the next handler) from a multipart body; a larger one is
+	// "too-large" (413 in block mode; observe mode hands the rest to the handler uninspected). Default 25 MiB.
+	MaxUpload int
 	// ProxyHops: how many proxies YOU run in front of the app; X-Forwarded-For is then read that many entries from
 	// the RIGHT (never the left-most entry, which any client can write). 0 (default) never reads it.
 	ProxyHops int
@@ -339,6 +342,10 @@ type Guard struct {
 	inspectBody bool
 	maxBody     int
 	maxRead     int
+	maxUpload   int
+	tooLargeOn  bool // body.too-large, body.encoding, body.uninspectable: on unless disabled
+	encodingOn  bool
+	uninspectOn bool
 	proxyHops   int
 	ipOf        func(*http.Request) string
 	maxSources  float64
@@ -384,6 +391,7 @@ func New(o Options) *Guard {
 	for _, id := range o.Disable {
 		off[id] = true
 	}
+	g.tooLargeOn, g.encodingOn, g.uninspectOn = !off[tooLargeID], !off[encodingID], !off[uninspectableID]
 	for _, r := range allRules {
 		if !off[r.ID] {
 			g.rules = append(g.rules, r)
@@ -405,6 +413,10 @@ func New(o Options) *Guard {
 	}
 	if g.maxRead > 64<<20 {
 		g.maxRead = 64 << 20
+	}
+	g.maxUpload = o.MaxUpload
+	if g.maxUpload <= 0 {
+		g.maxUpload = defaultMaxUpload
 	}
 	if g.clock == nil {
 		g.clock = func() float64 { return float64(time.Now().UnixNano()) / 1e6 }
@@ -723,7 +735,28 @@ func (g *Guard) Decide(info Info) (d Decision) {
 			return Decision{Respond: respond(R.DecoyCanary)}
 		}
 	}
-	r := matchRules(newRequestContext(&info, g.inspectBody, g.maxBody), g.rules)
+	var r *Rule
+	if bv, ok := info.Body.(bodyViews); ok && g.inspectBody {
+		// the middleware's body views: each runs through the rules whole and on its own, never joined to another and
+		// cut; the first view that matches decides (one block, never counted twice)
+		one := info
+		one.Body = nil
+		c := newRequestContext(&one, false, g.maxBody)
+		if len(bv.views) == 0 {
+			r = matchRules(c, g.rules)
+		}
+		for _, v := range bv.views {
+			c.body, c.bodyObj = wholeView(v)
+			if r = matchRules(c, g.rules); r != nil {
+				break
+			}
+		}
+		if r == nil && bv.uninspectable && g.uninspectOn {
+			r = &uninspectableRule // after every rule: a body read the wrong way
+		}
+	} else {
+		r = matchRules(newRequestContext(&info, g.inspectBody, g.maxBody), g.rules)
+	}
 	if r == nil {
 		return Decision{}
 	}
@@ -739,6 +772,26 @@ func (g *Guard) Decide(info Info) (d Decision) {
 	}
 	g.note(info.IP)
 	return Decision{Respond: respond(R.Blocked), Rule: r.ID}
+}
+
+const (
+	tooLargeID      = "body.too-large"
+	encodingID      = "body.encoding"
+	uninspectableID = "body.uninspectable"
+)
+
+var uninspectableRule = Rule{ID: uninspectableID, Family: "evasion",
+	Title: "a body the guard cannot read the way the app would (a charset that reads two ways or that this port cannot decode, a multipart body the frameworks read differently)"}
+
+// wholeView is a body view as the rules read it, never cut at MaxBody (a view is already bounded by MaxRead).
+func wholeView(v any) (string, any) {
+	switch x := v.(type) {
+	case string:
+		return x, nil
+	case jsObject, []any:
+		return jsonStringify(x), x
+	}
+	return "", nil
 }
 
 // note counts a block-mode match for the rate limit; a failure there never turns the 403 into a pass.

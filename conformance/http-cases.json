@@ -570,6 +570,34 @@
    "observe": true
   },
   {
+   "id": "b-many-charsets",
+   "about": "five distinct charset parameters: more than 4 readings, so the body is uninspectable (fail closed, never one reading silently dropped)",
+   "definedBy": "policy",
+   "method": "POST",
+   "target": "/notes",
+   "headers": [
+    [
+     "Host",
+     "h.test"
+    ],
+    [
+     "Content-Type",
+     "text/plain; charset=iso-8859-1; charset=windows-1252; charset=utf-16; charset=koi8-r; charset=shift_jis"
+    ],
+    [
+     "Content-Length",
+     "5"
+    ],
+    [
+     "Connection",
+     "close"
+    ]
+   ],
+   "body64": "aGVsbG8=",
+   "block": 403,
+   "observe": true
+  },
+  {
    "id": "b-utf16-json",
    "about": "UTF-16 JSON (json.loads reads it by its BOM)",
    "definedBy": "policy",
