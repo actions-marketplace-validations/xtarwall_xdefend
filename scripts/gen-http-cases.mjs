@@ -14,7 +14,7 @@
 // Expectation: block = the status the client gets (200 = the app ran); observe = whether a rule is reported (the
 // request always reaches the app in observe mode).
 import { readFileSync, writeFileSync } from "node:fs";
-import { gzipSync } from "node:zlib";
+import { gunzipSync } from "node:zlib";
 import http from "node:http";
 import net from "node:net";
 import { pathToFileURL } from "node:url";
@@ -25,6 +25,10 @@ const B = (s) => Buffer.from(s, "latin1");
 const U = (s) => Buffer.from(s, "utf8");
 const ATTACK = '{"u":"http://169.254.169.254/latest/meta-data/"}';
 const SSRF_TEXT = "see http://169.254.169.254/latest/meta-data/"; // body rules: SSRF and negative money
+// the gzip of ATTACK, frozen as bytes: zlib's output (the OS byte, and the deflate stream across versions) varies by
+// platform, so re-gzipping here would make this file irreproducible in CI. The guard below proves it inflates to ATTACK.
+const GZ = Buffer.from("H4sIAAAAAAAAE6tWKlWyUsooKSmw0tc3NLPUMzI10YPS+jmJJanFJfq5qSWJuimJJYn6SrUAMU61qTAAAAA=", "base64");
+if (!gunzipSync(GZ).equals(U(ATTACK))) throw new Error("GZ does not inflate to ATTACK");
 const MP = "multipart/form-data; boundary=XyZ";
 const mp = (parts, tail = "--XyZ--\r\n") => Buffer.concat([...parts.map(([h, v]) => Buffer.concat([B(`--XyZ\r\n${h}\r\n\r\n`), Buffer.isBuffer(v) ? v : U(v), B("\r\n")])), B(tail)]);
 const field = (name, v) => [`Content-Disposition: form-data; name="${name}"`, v];
@@ -51,8 +55,8 @@ const C = [
   ["b-no-type-json", "JSON attack with no Content-Type", "policy", "POST", "/fetch", [], U(ATTACK), { block: 403, observe: true }],
   ["b-unknown-encoding", "a Content-Encoding the guard cannot undo", "policy", "POST", "/fetch", [["Content-Type", "application/json"], ["Content-Encoding", "br"]], U(ATTACK), { block: 415, observe: true }],
   ["b-unknown-encoding-binary", "unknown Content-Encoding under a binary type", "policy", "POST", "/up", [["Content-Type", "image/png"], ["Content-Encoding", "br"]], png.subarray(0, 2000), { block: 415, observe: true }],
-  ["b-gzip-json", "gzip JSON attack (inflated, bounded)", "policy", "POST", "/fetch", [["Content-Type", "application/json"], ["Content-Encoding", "gzip"]], gzipSync(U(ATTACK)), { block: 403, observe: true }],
-  ["b-gzip-binary-type", "gzip JSON attack under a binary type", "policy", "POST", "/fetch", [["Content-Type", "application/octet-stream"], ["Content-Encoding", "gzip"]], gzipSync(U(ATTACK)), { block: 403, observe: true }],
+  ["b-gzip-json", "gzip JSON attack (inflated, bounded)", "policy", "POST", "/fetch", [["Content-Type", "application/json"], ["Content-Encoding", "gzip"]], GZ, { block: 403, observe: true }],
+  ["b-gzip-binary-type", "gzip JSON attack under a binary type", "policy", "POST", "/fetch", [["Content-Type", "application/octet-stream"], ["Content-Encoding", "gzip"]], GZ, { block: 403, observe: true }],
   ["b-too-large", "a text body past max_read (102,400 bytes)", "policy", "POST", "/x", [["Content-Type", "text/plain"]], U("x".repeat(120000)), { block: 413, observe: true }],
   ["b-too-large-json", "a JSON body past max_read", "policy", "POST", "/x", [["Content-Type", "application/json"]], U(`{"a":"${"x".repeat(110000)}"}`), { block: 413, observe: true }],
   ["b-pad-text-70k", "70 KB of text padding then the attack (inside max_read, past maxBody)", "policy", "POST", "/item", [["Content-Type", "text/plain"]], U("a ".repeat(35000) + SSRF_TEXT), { block: 403, observe: true }],
