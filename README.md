@@ -422,8 +422,10 @@ or not, up to `MaxRead` bytes (default 102,400, at most 64 MiB); your handler st
 body it cannot read whole is refused, as Express's body parser refuses it before the JavaScript guard runs: 413 past
 `MaxRead`, 415 for an encoding other than gzip / deflate or a UTF-16 / UTF-32 body (Go's `encoding/json` reads UTF-8
 only). That includes a legitimate upload over `MaxRead`: raise `MaxRead` if your app takes larger bodies. Observe mode
-never refuses; it inspects the first `MaxRead` bytes. `Decide` given an absolute URL directly reads it as the JavaScript
-guard does (a host the WHATWG parser rejects is read as "/"), so pass the path and query your server hands your handler.
+never refuses; it inspects the first `MaxRead` bytes. `Decide` given an absolute URL directly reads it for the rules as the
+JavaScript guard does (a host the WHATWG parser rejects is read as "/"; only a lower-case scheme is absolute), while
+decoy routes match the path after the authority in any scheme case, so pass the path and query your server hands your
+handler.
 Anything else calls `Decide` itself:
 
 ```go

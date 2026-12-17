@@ -297,6 +297,7 @@ func TestMiddlewareEveryBody(t *testing.T) {
 		{"text/json", "text/json", meta},
 		{"xml", "application/xml", "<a>http://169.254.169.254/latest/meta-data/</a>"},
 		{"json under a binary type", "image/png", "  " + meta},
+		{"json after 100 spaces under a binary type", "image/png", strings.Repeat(" ", 100) + meta},
 		{"json under a form type", "application/x-www-form-urlencoded", `{"amount":-5}`},
 		{"multipart field", "multipart/form-data; boundary=XB",
 			mp("Content-Disposition: form-data; name=\"url\"\r\n\r\nhttp://169.254.169.254/latest/meta-data/")},

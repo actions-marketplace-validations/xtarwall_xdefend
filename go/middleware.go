@@ -82,12 +82,12 @@ func textStart(b []byte) bool {
 		switch c {
 		case ' ', '\t', '\n', '\r':
 			continue
-		case '{', '[':
+		case '{', '[', '"':
 			return true
 		}
 		return false
 	}
-	return false
+	return true // all whitespace so far: encoding/json skips any amount of it, so read the body
 }
 
 // wideText: a body in UTF-16 or UTF-32: a BOM, or the NUL pattern JSON text in those encodings starts with (two ASCII
