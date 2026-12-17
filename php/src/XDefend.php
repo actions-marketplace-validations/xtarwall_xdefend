@@ -1,0 +1,617 @@
+<?php
+
+declare(strict_types=1);
+
+namespace XDefend;
+
+/**
+ * The XDefend in-app guard, ported from guard.js: local-only (no reporter, no console, no network code).
+ *
+ * XDefend::create(['mode' => 'block'])->decide($info) checks one request against the rules in your own process. In
+ * "observe" mode (the default) a match lets the request through and records the rule; in "block" mode it is answered
+ * 403, a source that keeps matching gets 429 for a while, and a source that touched one of your decoys gets 403 for
+ * blockSeconds. Any error inside the guard lets the request through (fail open; onError is told), except a regex
+ * engine error on request input, which is answered as body.uninspectable (never a silent pass).
+ *
+ * The 429 / decoy-block tables live in this object: under PHP-FPM or mod_php each request starts a fresh process
+ * state, so they hold only within one long-running process (RoadRunner, Swoole, ReactPHP, a test). See README.md.
+ */
+final class XDefend
+{
+    public const MAX_READ_LIMIT = 64 * 1024 * 1024;
+    public const MAX_UPLOAD = 25 * 1024 * 1024;
+    private const CONSOLE_OPTIONS = ['consoleUrl', 'orgId', 'tripKey', 'fetch', 'reporter', 'trap'];
+    private const KNOWN = ['mode', 'allowBlock', 'disable', 'decoys', 'blockSeconds', 'rateLimit', 'inspectBody', 'maxBody', 'maxRead',
+        'maxUpload', 'ipOf', 'proxyHops', 'maxSources', 'hints', 'now', 'onError'];
+    private static bool $hinted = false;
+
+    private string $localMode;
+    private bool $allowBlock;
+    private bool $hints;
+    /** @var list<string> */
+    private array $rules;
+    private bool $uninspectableOn;
+    private bool $tooLargeOn;
+    private bool $encodingOn;
+    private ?DecoyGuard $decoys;
+    private float $blockMs;
+    private ?array $rl;
+    public bool $inspectBody;
+    private $maxBody;
+    public int $maxRead;
+    public int $maxUpload;
+    /** @var callable */
+    private $clock;
+    private float $lastNow = 0;
+    /** @var callable|null */
+    private $userOnError;
+    public int $proxyHops;
+    private float $maxSources;
+    /** @var callable|null */
+    public $ipOf;
+    private array $blocked = [];
+    private \SplMinHeap $heap;
+    private array $holds = [];
+    private array $counts = [];
+    private array $nets = [];
+    private array $bucket = ['tokens' => 0.0, 'at' => 0.0];
+
+    public static function create(array $options = []): self
+    {
+        return new self($options);
+    }
+
+    public function __construct(array $o = [])
+    {
+        Rules::load();
+        $g = Rules::$SPEC['guard'];
+        $given = array_values(array_intersect(array_keys(array_filter($o, static fn ($v) => $v !== null)), self::CONSOLE_OPTIONS));
+        if ($given) {
+            throw new \InvalidArgumentException('xdefend: ' . implode(', ', $given) . ': the PHP guard is local-only (no console reporter); leave them out');
+        }
+        $unknown = array_diff(array_keys($o), self::KNOWN);
+        if ($unknown) {
+            throw new \InvalidArgumentException('xdefend: unknown option(s): ' . implode(', ', $unknown));
+        }
+        $this->localMode = ($o['mode'] ?? null) === 'block' ? 'block' : 'observe';
+        $this->allowBlock = ($o['allowBlock'] ?? null) !== false;
+        $this->hints = ($o['hints'] ?? null) !== false;
+        $off = array_map('strval', (array) ($o['disable'] ?? []));
+        $this->rules = array_values(array_filter(Rules::$IDS, static fn ($id) => !in_array($id, $off, true)));
+        $this->uninspectableOn = !in_array(Rules::UNINSPECTABLE, $off, true);
+        $this->tooLargeOn = !in_array(Rules::TOO_LARGE, $off, true);
+        $this->encodingOn = !in_array(Rules::ENCODING, $off, true);
+        $d = $o['decoys'] ?? null;
+        $this->decoys = $d instanceof DecoyGuard ? $d : (is_array($d) ? new DecoyGuard($d) : null);
+        $this->blockMs = self::clamp($o['blockSeconds'] ?? null, $g['blockSeconds']) * 1000;
+        $rl = $o['rateLimit'] ?? null;
+        if ($rl === false) {
+            $this->rl = null;
+        } else {
+            $rl = is_array($rl) ? $rl : [];
+            $this->rl = [
+                'matches' => self::clamp($rl['matches'] ?? null, $g['rateLimit']['matches']),
+                'perMs' => self::clamp($rl['perSeconds'] ?? null, $g['rateLimit']['perSeconds']) * 1000,
+                'holdMs' => self::clamp($rl['holdSeconds'] ?? null, $g['rateLimit']['holdSeconds']) * 1000,
+            ];
+        }
+        $this->inspectBody = ($o['inspectBody'] ?? null) !== false;
+        $this->maxBody = $o['maxBody'] ?? null;
+        $mr = self::jsNumber($o['maxRead'] ?? null);
+        $this->maxRead = is_finite($mr) ? (int) max(1, min($mr, self::MAX_READ_LIMIT)) : (int) $g['bodyReadCap'];
+        $mu = self::jsNumber($o['maxUpload'] ?? null);
+        $this->maxUpload = is_finite($mu) ? (int) max(1, min($mu, PHP_INT_MAX / 2)) : self::MAX_UPLOAD;
+        $this->clock = is_callable($o['now'] ?? null) ? $o['now'] : static fn () => microtime(true) * 1000;
+        $this->userOnError = is_callable($o['onError'] ?? null) ? $o['onError'] : null;
+        $this->proxyHops = (int) self::clamp($o['proxyHops'] ?? null, $g['proxyHops']);
+        $this->maxSources = self::clamp($o['maxSources'] ?? null, $g['maxSources']);
+        $this->ipOf = is_callable($o['ipOf'] ?? null) ? $o['ipOf'] : null;
+        $this->heap = new \SplMinHeap();
+    }
+
+    // ---- option numbers (JavaScript Number(v), then guard.js clamp) ----------------------------------------------
+
+    public static function jsNumber($v): float
+    {
+        if ($v === null) {
+            return NAN;
+        }
+        if (is_bool($v)) {
+            return $v ? 1.0 : 0.0;
+        }
+        if (is_int($v) || is_float($v)) {
+            return (float) $v;
+        }
+        if (!is_string($v)) {
+            return NAN;
+        }
+        $t = Js::trim(Js::scrub($v));
+        if ($t === '') {
+            return 0.0;
+        }
+        $radix = ['0x' => 16, '0o' => 8, '0b' => 2][Js::lower(substr($t, 0, 2))] ?? null;
+        if ($radix) {
+            $d = substr($t, 2);
+            $ok = $d !== '' && ($radix === 16 ? (preg_match("/^[0-9A-Fa-f]+$/D", $d) === 1) : ($radix === 8 ? preg_match('/^[0-7]+$/D', $d) : preg_match('/^[01]+$/D', $d)));
+            return $ok ? (float) base_convert($d, $radix, 10) : NAN;
+        }
+        if (in_array($t, ['Infinity', '+Infinity'], true)) {
+            return INF;
+        }
+        if ($t === '-Infinity') {
+            return -INF;
+        }
+        if (!preg_match('/^[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/D', $t)) {
+            return NAN;
+        }
+        return (float) $t;
+    }
+
+    private static function clamp($v, array $spec): float
+    {
+        $n = self::jsNumber($v);
+        if (!is_finite($n)) {
+            return (float) $spec['default'];
+        }
+        return (float) max($spec['min'], min($n, $spec['max']));
+    }
+
+    // ---- source keys ---------------------------------------------------------------------------------------------
+
+    private static function v4Keys(string $s): array
+    {
+        $o = explode('.', $s);
+        return [$s, "{$o[0]}.{$o[1]}.{$o[2]}.0/24", "{$o[0]}.{$o[1]}.0.0/16"];
+    }
+
+    /** the source key and its two networks: IPv4 /32, /24, /16; IPv6 /64, /48, /32 (IPv4-mapped IPv6 as IPv4) */
+    public static function sourceKeys($ip): ?array
+    {
+        if (!is_string($ip) || !preg_match('/^[0-9a-fA-F:.]{2,45}$/D', $ip)) {
+            return null;
+        }
+        $s = Js::lower($ip);
+        if (strpos($s, ':') === false) {
+            return preg_match('/^[0-9]{1,3}(?:\.[0-9]{1,3}){3}$/D', $s) ? self::v4Keys($s) : null;
+        }
+        if (preg_match('/^::ffff:([0-9]{1,3}(?:\.[0-9]{1,3}){3})$/D', $s, $m)) {
+            return self::v4Keys($m[1]);
+        }
+        $v = $s;
+        if (preg_match('/:([0-9]{1,3}(?:\.[0-9]{1,3}){3})$/D', $v, $t, PREG_OFFSET_CAPTURE)) {
+            $o = array_map('intval', explode('.', $t[1][0]));
+            $v = substr($v, 0, $t[0][1] + 1) . dechex(($o[0] << 8) | $o[1]) . ':' . dechex(($o[2] << 8) | $o[3]);
+        }
+        $halves = explode('::', $v);
+        if (count($halves) > 2) {
+            return null;
+        }
+        $head = $halves[0] !== '' ? explode(':', $halves[0]) : [];
+        $rest = count($halves) === 2 ? ($halves[1] !== '' ? explode(':', $halves[1]) : []) : [];
+        $groups = count($halves) === 2 ? array_merge($head, array_fill(0, max(0, 8 - count($head) - count($rest)), '0'), $rest) : $head;
+        if (count($groups) !== 8) {
+            return null;
+        }
+        foreach ($groups as $gr) {
+            if (!preg_match('/^[0-9a-f]{1,4}$/D', $gr)) {
+                return null;
+            }
+        }
+        $mapped = true;
+        for ($i = 0; $i < 6; $i++) {
+            if ($i < 5 ? !preg_match('/^0+$/D', $groups[$i]) : $groups[$i] !== 'ffff') {
+                $mapped = false;
+                break;
+            }
+        }
+        if ($mapped) {
+            $a = (int) hexdec($groups[6]);
+            $b = (int) hexdec($groups[7]);
+            return self::v4Keys(($a >> 8) . '.' . ($a & 255) . '.' . ($b >> 8) . '.' . ($b & 255));
+        }
+        $g = array_map(static fn ($x) => dechex((int) hexdec($x)), $groups);
+        return [implode(':', array_slice($g, 0, 4)) . '::/64', implode(':', array_slice($g, 0, 3)) . '::/48', implode(':', array_slice($g, 0, 2)) . '::/32'];
+    }
+
+    public static function sourceKey($ip): ?string
+    {
+        $k = self::sourceKeys($ip);
+        return $k ? $k[0] : null;
+    }
+
+    // ---- helpers -------------------------------------------------------------------------------------------------
+
+    private function now(): float
+    {
+        try {
+            $v = (float) ($this->clock)();
+        } catch (\Throwable $e) {
+            $v = NAN;
+        }
+        if (is_finite($v)) {
+            $this->lastNow = $v;
+        }
+        return $this->lastNow;
+    }
+
+    public function onError(\Throwable $e): void
+    {
+        if ($this->userOnError) {
+            try {
+                ($this->userOnError)($e);
+            } catch (\Throwable $ignored) {
+            }
+        }
+    }
+
+    public function mode(): string
+    {
+        return !$this->allowBlock ? 'observe' : $this->localMode;
+    }
+
+    /** @return list<string> the rule ids in use, in match order */
+    public function rules(): array
+    {
+        return $this->rules;
+    }
+
+    public function tooLargeOn(): bool
+    {
+        return $this->tooLargeOn;
+    }
+
+    private function blockRoom(string $k, float $until): bool
+    {
+        if (isset($this->blocked[$k]) || count($this->blocked) < $this->maxSources) {
+            return true;
+        }
+        $t = $this->now();
+        while (!$this->heap->isEmpty()) {
+            [$r, $key] = $this->heap->top();
+            if (($this->blocked[$key] ?? null) !== $r) {
+                $this->heap->extract();
+                continue;
+            }
+            if ($r <= $t || $r < $until) {
+                $this->heap->extract();
+                unset($this->blocked[$key]);
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    private function blockIp($ip, float $ms): void
+    {
+        $k = self::sourceKey($ip);
+        if (!$k || $ms <= 0) {
+            return;
+        }
+        $until = $this->now() + $ms;
+        if (($this->blocked[$k] ?? 0) >= $until) {
+            return;
+        }
+        if (!$this->blockRoom($k, $until)) {
+            $this->onError(new \RuntimeException('live guard: block table full of longer blocks; block not added'));
+            return;
+        }
+        $this->blocked[$k] = $until;
+        $this->heap->insert([$until, $k]);
+        if ($this->heap->count() > 4 * count($this->blocked) + 1024) {
+            $this->heap = new \SplMinHeap();
+            foreach ($this->blocked as $key => $u) {
+                $this->heap->insert([$u, (string) $key]);
+            }
+        }
+    }
+
+    public function isBlocked($ip): bool
+    {
+        $k = self::sourceKey($ip);
+        if (!$k || !isset($this->blocked[$k])) {
+            return false;
+        }
+        if ($this->blocked[$k] <= $this->now()) {
+            unset($this->blocked[$k]);
+            return false;
+        }
+        return true;
+    }
+
+    public function isHeld($ip): bool
+    {
+        $k = self::sourceKey($ip);
+        return $k !== null && isset($this->holds[$k]) && $this->holds[$k] > $this->now();
+    }
+
+    private function purgeHolds(float $t): void
+    {
+        foreach ($this->holds as $k => $until) {
+            if ($until > $t) {
+                return;
+            }
+            unset($this->holds[$k]);
+        }
+    }
+
+    private function uncount(string $k): void
+    {
+        $w = $this->counts[$k] ?? null;
+        if (!$w) {
+            return;
+        }
+        unset($this->counts[$k]);
+        foreach ($w[3] as $p) {
+            if (!isset($this->nets[$p])) {
+                continue;
+            }
+            unset($this->nets[$p][$k]);
+            if (!$this->nets[$p]) {
+                unset($this->nets[$p]);
+            }
+        }
+    }
+
+    private function refill(float $t): float
+    {
+        $rl = $this->rl;
+        if (!$this->bucket['at']) {
+            $this->bucket = ['tokens' => $rl['matches'], 'at' => $t];
+        }
+        if ($t > $this->bucket['at']) {
+            $this->bucket['tokens'] = min($rl['matches'], $this->bucket['tokens'] + (($t - $this->bucket['at']) * $rl['matches']) / $rl['perMs']);
+            $this->bucket['at'] = $t;
+        }
+        return $this->bucket['tokens'];
+    }
+
+    private function noteMatch($ip): void
+    {
+        $keys = self::sourceKeys($ip);
+        $rl = $this->rl;
+        if (!$rl || !$keys) {
+            return;
+        }
+        $t = $this->now();
+        $k = $keys[0];
+        $this->purgeHolds($t);
+        if (isset($this->holds[$k])) {
+            if ($this->holds[$k] > $t) {
+                return;
+            }
+            unset($this->holds[$k]);
+        }
+        $w = $this->counts[$k] ?? null;
+        if ($w) {
+            unset($this->counts[$k]);
+            $this->counts[$k] = $w;
+            foreach ($w[3] as $p) {
+                unset($this->nets[$p][$k]);
+                $this->nets[$p][$k] = true;
+            }
+        } else {
+            foreach ([1, 2] as $i) {
+                $s = $this->nets[$keys[$i]] ?? null;
+                if ($s && count($s) >= Rules::$SPEC['guard'][$i === 1 ? 'netCap' : 'wideCap']) {
+                    $this->uncount((string) array_key_first($s));
+                }
+            }
+            if (count($this->counts) + count($this->holds) >= $this->maxSources) {
+                if (!$this->counts) {
+                    $this->refill($t);
+                    $this->bucket['tokens'] = max(0, $this->bucket['tokens'] - 1);
+                    return;
+                }
+                $this->uncount((string) array_key_first($this->counts));
+            }
+            $w = [$t, 0, 0, [$keys[1], $keys[2]]];
+            $this->counts[$k] = $w;
+            foreach ($w[3] as $p) {
+                $this->nets[$p][$k] = true;
+            }
+        }
+        $w = $this->counts[$k];
+        $d = $t - $w[0];
+        if ($d >= 2 * $rl['perMs']) {
+            $w[1] = 0;
+            $w[2] = 0;
+            $w[0] = $t;
+        } elseif ($d >= $rl['perMs']) {
+            $w[1] = $w[2];
+            $w[2] = 0;
+            $w[0] = $w[0] + $rl['perMs'];
+        }
+        $w[2]++;
+        $this->counts[$k] = $w;
+        $inside = min(1, max(0, 1 - ($t - $w[0]) / $rl['perMs']));
+        if ($w[1] * $inside + $w[2] >= $rl['matches']) {
+            $this->uncount($k);
+            unset($this->holds[$k]);
+            $this->holds[$k] = $t + $rl['holdMs'];
+        }
+    }
+
+    private function limitedFor($ip): float
+    {
+        $rl = $this->rl;
+        if (!$rl) {
+            return 0;
+        }
+        $k = self::sourceKey($ip);
+        if (!$k) {
+            return 0;
+        }
+        $t = $this->now();
+        if (isset($this->holds[$k])) {
+            if ($this->holds[$k] > $t) {
+                return $this->holds[$k] - $t;
+            }
+            unset($this->holds[$k]);
+        }
+        if (isset($this->counts[$k]) || count($this->holds) < $this->maxSources) {
+            return 0;
+        }
+        $this->purgeHolds($t);
+        if (count($this->holds) < $this->maxSources) {
+            return 0;
+        }
+        $tokens = $this->refill($t);
+        return $tokens >= 1 ? 0 : ceil(((1 - $tokens) * $rl['perMs']) / $rl['matches']);
+    }
+
+    public function sources(): array
+    {
+        return ['blocked' => count($this->blocked), 'held' => count($this->holds), 'counting' => count($this->counts),
+            'networks' => count($this->nets), 'heapNodes' => $this->heap->count(), 'overflowTokens' => $this->bucket['tokens']];
+    }
+
+    private static function hintOnce(string $id, string $action): void
+    {
+        if (self::$hinted) {
+            return;
+        }
+        self::$hinted = true;
+        try {
+            $h = Rules::$SPEC['hint'];
+            $rid = substr((string) preg_replace('/[^\w.:-]/', '', $id), 0, 64);
+            $what = str_replace('{id}', $rid, $action === 'blocked' ? $h['blocked'] : $h['observed']);
+            $line = str_replace(['{what}', '{off}'], [$what, "'hints' => false"], $h['line']);
+            $f = @fopen('php://stderr', 'wb');
+            if ($f) {
+                @fwrite($f, $line . "\n");
+                @fclose($f);
+            }
+        } catch (\Throwable $e) {
+            // fail open: a broken stderr never touches the request
+        }
+    }
+
+    // ---- the decision ------------------------------------------------------------------------------------------
+
+    /**
+     * decide one request. info = [method, url, headers, ip, body?, views?, unread?, uninspectable?, rawHeaders?].
+     * Returns ['respond' => null | ['status', 'text', 'headers'?], 'rule' => null | id]. Never throws.
+     */
+    public function decide(array $info): array
+    {
+        try {
+            $resp = Rules::$SPEC['guard']['responses'];
+            $ip = $info['ip'] ?? null;
+            $blocking = $this->mode() === 'block';
+            $wait = 0;
+            if ($blocking) {
+                if ($this->isBlocked($ip)) {
+                    return ['respond' => self::resp($resp['blocked']), 'rule' => null];
+                }
+                $wait = $this->limitedFor($ip);
+            }
+            if ($wait > 0) {
+                $lim = $resp['limited'];
+                return ['respond' => ['status' => $lim['status'], 'text' => $lim['text'], 'headers' => [$lim['retryAfterHeader'] => (string) (int) ceil($wait / 1000)]], 'rule' => null];
+            }
+            if ($this->decoys !== null) {
+                $hit = null;
+                try {
+                    $hit = $this->decoys->inspect($info);
+                } catch (\Throwable $e) {
+                    $this->onError($e);
+                }
+                if ($hit) {
+                    try {
+                        $this->blockIp($ip, $this->blockMs);
+                    } catch (\Throwable $e) {
+                        $this->onError($e);
+                    }
+                    return ['respond' => self::resp($hit['kind'] === 'route' ? $resp['decoyRoute'] : $resp['decoyCanary']), 'rule' => null];
+                }
+            }
+            $ib = $this->inspectBody;
+            $r = null;
+            try {
+                $views = $ib ? ($info['views'] ?? null) : null;
+                if (is_array($views) && $views) {
+                    // an adapter's body views: each runs through the rules whole and on its own, never joined to another
+                    // and cut; the first view that matches decides
+                    foreach ($views as $v) {
+                        $one = $info;
+                        $one['body'] = $v;
+                        $r = Rules::match(Rules::requestContext($one, true, $this->maxBody, true), $this->rules);
+                        if ($r) {
+                            break;
+                        }
+                    }
+                    if (!$r) {
+                        // the request line and headers are checked even when no view fires (a view-less pass of them)
+                        $one = $info;
+                        unset($one['body']);
+                        $r = Rules::match(Rules::requestContext($one, false, $this->maxBody), $this->rules);
+                    }
+                } else {
+                    $r = Rules::match(Rules::requestContext($info, $ib, $this->maxBody), $this->rules);
+                }
+            } catch (RegexError $e) {
+                $this->onError($e);
+                $r = $this->uninspectableOn ? Rules::UNINSPECTABLE : null;
+            }
+            if (!$r && $ib) {
+                $unread = $info['unread'] ?? null;
+                if ($this->uninspectableOn && !empty($info['uninspectable'])) {
+                    $r = Rules::UNINSPECTABLE;
+                } elseif ($unread === 'too-large' && $this->tooLargeOn) {
+                    $r = Rules::TOO_LARGE;
+                } elseif ($unread === 'encoding' && $this->encodingOn) {
+                    $r = Rules::ENCODING;
+                }
+            }
+            if (!$r) {
+                return ['respond' => null, 'rule' => null];
+            }
+            if ($this->hints && !self::$hinted) {
+                self::hintOnce($r, $blocking ? 'blocked' : 'observed');
+            }
+            if (!$blocking) {
+                return ['respond' => null, 'rule' => $r];
+            }
+            if ($r === Rules::TOO_LARGE) {
+                return ['respond' => ['status' => 413, 'text' => 'Payload Too Large'], 'rule' => $r];
+            }
+            if ($r === Rules::ENCODING) {
+                return ['respond' => ['status' => 415, 'text' => 'Unsupported Media Type'], 'rule' => $r];
+            }
+            try {
+                $this->noteMatch($ip);
+            } catch (\Throwable $e) {
+                $this->onError($e);
+            }
+            return ['respond' => self::resp($resp['blocked']), 'rule' => $r];
+        } catch (\Throwable $e) {
+            $this->onError($e);
+            return ['respond' => null, 'rule' => null];
+        }
+    }
+
+    private static function resp(array $r): array
+    {
+        return ['status' => $r['status'], 'text' => $r['text']];
+    }
+
+    /** the source IP: ipOf(...) when given, else the proxyHops-th X-Forwarded-For entry from the RIGHT, else the peer */
+    public function ipFrom(?string $peer, ?string $xff): ?string
+    {
+        if ($this->proxyHops > 0) {
+            $parts = array_values(array_filter(array_map('trim', explode(',', (string) $xff)), static fn ($x) => $x !== ''));
+            $ip = count($parts) >= $this->proxyHops ? $parts[count($parts) - $this->proxyHops] : null;
+            if ($ip !== null && preg_match('/^[0-9a-fA-F:.]{2,45}$/D', $ip)) {
+                return $ip;
+            }
+        }
+        return $peer;
+    }
+
+    /** for tests: let the one-time hint line show again */
+    public static function resetHintForTests(): void
+    {
+        self::$hinted = false;
+    }
+}
