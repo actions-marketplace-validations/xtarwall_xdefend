@@ -228,3 +228,25 @@ def test_option_values_are_read_as_js_number():
     spec = {"default": 600, "min": 0, "max": 86400}
     # Number(""), Number(" 12 "), Number("0x10"), Number("1e3"), Number("1_0"), Number("Infinity"), Number(true)
     assert [_clamp(v, spec) for v in ("", " 12 ", "0x10", "1e3", "1_0", "Infinity", True, "abc", None, float("nan"))] == [0, 12, 16, 1000, 600, 600, 1, 600, 600, 600]
+
+
+def test_a_deeply_nested_json_body_is_still_read():
+    d = {"amount": -5}
+    for _ in range(1500):  # 3,000 containers: JSON.stringify writes it and the amount is inside maxBody in JS (16,013
+        d = {"a": [d]}       # characters at 2,000); the old recursive Python writer failed at 500 and read nothing
+    raw = json.dumps(d).encode()
+    blk = create_guard(mode="block", hints=False).asgi(echo_app)
+    assert run_asgi(blk, b"/api/pay", method="POST", headers=[("content-type", "application/json")], body=raw)[0]["status"] == 403
+    g = create_guard(mode="block", hints=False)
+    assert g.decide({"method": "POST", "url": "/api/pay", "headers": {}, "ip": "203.0.113.5", "body": d})["rule"] == "money.negative-amount"
+    # shared (not cyclic) values are fine; a cycle is refused as JSON.stringify refuses it
+    from xdefend.rules import js_stringify
+    shared = [1]
+    assert js_stringify({"x": shared, "y": [shared, {"1": True, "0": None, "b": 1.5}]}) == '{"x":[1],"y":[[1],{"0":null,"1":true,"b":1.5}]}'
+    cyc = {"a": []}
+    cyc["a"].append(cyc)
+    try:
+        js_stringify(cyc)
+        assert False, "a cycle must raise"
+    except ValueError:
+        pass
