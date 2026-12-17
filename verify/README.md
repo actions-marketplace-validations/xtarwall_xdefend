@@ -124,12 +124,13 @@ with object keys sorted at every level (arrays keep their order), and `‖` mean
 - XWatch's `xtarwall.evidence-pack` v1, a different format from the trace pack.
 - OpenTimestamps proofs (see above).
 - Trace pack format 1, which the engine itself no longer accepts.
+- `--export` on a ledger where retention compacted the `defend.trace_packed` record: the seal's payload is gone, so the pack is reported as not sealed.
 
 ## Tests
 
 Run `npm run test:verify`, which is `node --test verify/test/verify.test.mjs`.
 
 The fixtures were made with Xtarwall's real signers, using fresh throwaway keys: see `test/fixtures/README.md`. On
-the same fixtures, this verifier gives the same pass or fail as Xtarwall's own in-house verifiers in 37 of 38
+the same fixtures, this verifier gives the same pass or fail as Xtarwall's own in-house verifiers in 39 of 40
 comparable cases. The one difference is XWatch's local record (`chain` rather than `events`), which the engine's
 export tool does not read.

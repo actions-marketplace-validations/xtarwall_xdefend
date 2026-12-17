@@ -219,7 +219,7 @@ export function verifyLedger(doc, orgKey, checkpoints = []) {
     const why = checkLedgerRecord(r, orgKey, prev);
     if (why) return fail(why);
     if (r.orgId !== org) return fail(`seq ${r.seq}: belongs to org ${r.orgId}, not ${org}`);
-    if (r.compacted === true) res.compacted++; else { res.contentChecked++; sawFull = true; }
+    if (r.compacted === true) res.compacted++; else { res.contentChecked++; if (v === 2) sawFull = true; }   // v1 records precede v2 and are never compacted
     res.events++;
     prev = r.thisHash;
   }

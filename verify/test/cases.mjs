@@ -22,6 +22,8 @@ export const cases = [
   ["compacted, metadata edited", ["ledger/compacted-metadata-edited.json", "--pubkey", K], 1, "seq 2: metadata does not match"],
   ["XWatch local record (embedded key ignored)", ["ledger/xwatch-run.json", "--pubkey", K], 0, "PASS"],
   ["v1 records", ["ledger/v1.json", "--pubkey", K], 0, "3 content-checked"],
+  ["v1 records, then compacted v2 records (an old org after retention)", ["ledger/v1-then-compacted.json", "--pubkey", K], 0, "4 content-checked, 2 compacted"],
+  ["compacted record after a full v2 one", ["ledger/compacted-after-full.json", "--pubkey", K], 1, "seq 4: compacted after a full record"],
   ["rotated keys, endorsed list", ["ledger/rotated.json", "--pubkey", "keys/org-keys.json", "--root", "keys/root.pub.pem", "--checkpoint", "ledger/rotated-checkpoint.json"], 0, "reaches seq 6"],
   ["rotated keys, retired key signs later", ["ledger/rotated-retired-key-signs.json", "--pubkey", "keys/org-keys.json", "--root", "keys/root.pub.pem"], 1, "outside its range"],
   ["rotated keys, successor dropped from list", ["ledger/rotated.json", "--pubkey", "keys/org-keys-successor-dropped.json", "--root", "keys/root.pub.pem"], 2, "ring head"],

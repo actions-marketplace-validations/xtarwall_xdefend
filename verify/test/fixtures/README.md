@@ -40,5 +40,5 @@ repository; only the JSON it produced is.
 ## Expected results
 
 `../cases.mjs` lists every case and the result it should give. Before these files were committed, Xtarwall's own
-in-house verifiers were run on each comparable case and gave the same pass or fail in 37 of 38 cases. The exception is
+in-house verifiers were run on each comparable case and gave the same pass or fail in 39 of 40 cases. The exception is
 `xwatch-run.json`, whose `chain` field the engine's export verifier does not read.
