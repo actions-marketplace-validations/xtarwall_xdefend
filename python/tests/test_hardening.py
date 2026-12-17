@@ -121,11 +121,12 @@ def test_asgi_form_body_is_inspected():
     assert out[0]["status"] == 200 and out[1]["body"] == b"ok:note=x&amount=5"
 
 
-def test_asgi_jsonp_and_other_types_are_not_parsed():
+def test_asgi_jsonp_and_other_types_are_read_too():
+    # since 17 Dec 2026 (the Go review): Python apps json.loads a body whatever its type, so every non-binary body is read
     blk = create_guard(mode="block", hints=False).asgi(echo_app)
     raw = json.dumps(NEG).encode()
-    assert run_asgi(blk, b"/api/pay", method="POST", headers=[("content-type", "application/jsonp")], body=raw)[0]["status"] == 200
-    assert run_asgi(blk, b"/api/pay", method="POST", headers=[("content-type", "text/plain")], body=raw)[0]["status"] == 200
+    assert run_asgi(blk, b"/api/pay", method="POST", headers=[("content-type", "application/jsonp")], body=raw)[0]["status"] == 403
+    assert run_asgi(blk, b"/api/pay", method="POST", headers=[("content-type", "text/plain")], body=raw)[0]["status"] == 403
 
 
 def test_asgi_body_past_the_read_cap_is_read_as_its_raw_prefix_and_handed_on_whole():
@@ -134,8 +135,14 @@ def test_asgi_body_past_the_read_cap_is_read_as_its_raw_prefix_and_handed_on_who
     hs = [("content-type", "application/json")]
     assert run_asgi(blk, b"/api/pay", method="POST", headers=hs, chunks=[big[i:i + 65536] for i in range(0, len(big), 65536)])[0]["status"] == 403
     ok = big.replace(b"-5", b"05")
-    out = run_asgi(blk, b"/api/pay", method="POST", headers=hs, chunks=[ok[i:i + 65536] for i in range(0, len(ok), 65536)])
-    assert out[0]["status"] == 200 and out[1]["body"] == b"ok:" + ok
+    chunks = [ok[i:i + 65536] for i in range(0, len(ok), 65536)]
+    # block mode: a body past max_read is refused (413), as Express's body parser refuses it
+    assert run_asgi(blk, b"/api/pay", method="POST", headers=hs, chunks=chunks)[0]["status"] == 413
+    # observe mode, a raised max_read, or the opt-out: handed on whole
+    for g in (create_guard(hints=False), create_guard(mode="block", hints=False, max_read=300000),
+              create_guard(mode="block", hints=False, disable=["body.too-large"])):
+        out = run_asgi(g.asgi(echo_app), b"/api/pay", method="POST", headers=hs, chunks=chunks)
+        assert out[0]["status"] == 200 and out[1]["body"] == b"ok:" + ok
 
 
 def _wsgi_env(body, headers, terminated=False):
@@ -172,9 +179,13 @@ def test_wsgi_padded_form_and_chunked_bodies():
     # no content-length and no wsgi.input_terminated: the app cannot read the body either (PEP 3333); it is left alone
     s, out = _call(blk, _wsgi_env(chunked, {"content-type": "application/json"}))
     assert s == "200 OK" and out == b"ok:" + chunked
-    # an ordinary body reaches the app whole, past the read cap too
+    # past max_read: 413 in block mode (answered from the content-length, unread); observe mode hands it on whole
     big = b'{"amount": 5, "pad": "' + b"x" * 150000 + b'"}'
-    s, out = _call(blk, _wsgi_env(big, {"content-type": "application/json", "content-length": str(len(big))}))
+    env = {"content-type": "application/json", "content-length": str(len(big))}
+    assert _call(blk, _wsgi_env(big, env))[0] == "413 Payload Too Large"
+    s, out = _call(create_guard(hints=False).wsgi(body_echo), _wsgi_env(big, env))
+    assert s == "200 OK" and out == b"ok:" + big
+    s, out = _call(create_guard(mode="block", hints=False, max_read=200000).wsgi(body_echo), _wsgi_env(big, env))
     assert s == "200 OK" and out == b"ok:" + big
 
 

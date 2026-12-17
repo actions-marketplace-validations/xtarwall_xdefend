@@ -19,13 +19,21 @@ class XDefendMiddleware(object):
         try:
             def read_body(cap):
                 # request.body: Django reads (and keeps) the whole body, chunked under ASGI too, so the app still gets
-                # it. Over DATA_UPLOAD_MAX_MEMORY_SIZE Django refuses it (RequestDataTooBig), for the app as well: the
-                # body is then not inspected. Only JSON and urlencoded bodies get here, never multipart uploads.
+                # it. A body declared past cap is never pulled into memory here (a multipart upload streams to the
+                # app): it is reported "too-large" unread (block mode skips the read and answers 413 before this).
+                # Over DATA_UPLOAD_MAX_MEMORY_SIZE Django refuses request.body: too-large as well. POST already read
+                # by an earlier middleware (RawPostDataException): reported to on_error and not inspected.
+                try:
+                    cl = int(request.META.get("CONTENT_LENGTH") or "")
+                except ValueError:
+                    cl = None
+                if cl is not None and cl > cap:
+                    return b"", False
                 try:
                     b = request.body
                 except Exception as e:
                     self.guard._on_error(e)
-                    return None
+                    return None if type(e).__name__ == "RawPostDataException" else (b"", False)
                 return b[:cap + 1], len(b) <= cap
             d = self.guard.decide(info_from_environ(self.guard, request.META, read_body))
         except Exception as e:  # fail open

@@ -359,8 +359,10 @@ guard = create_guard(mode="block", decoys=decoys)
 ```
 
 The adapters read the raw path and query as the client sent them, the source IP (the socket peer, or with
-`proxy_hops=N` the N-th `X-Forwarded-For` entry from the right) and a JSON body up to `max_body`, which your app still
-receives unchanged. Anything else calls `decide()` itself:
+`proxy_hops=N` the N-th `X-Forwarded-For` entry from the right) and every non-binary body (JSON, forms, text, multipart text fields; gzip and deflate
+inflated) up to `max_read` bytes, which your app still receives unchanged. Block mode answers 413 for a body past
+`max_read` and 415 for a `Content-Encoding` it cannot undo: raise `max_read` or opt out before blocking an upload
+endpoint (`python/README.md`, "Bodies"). Anything else calls `decide()` itself:
 
 ```python
 d = guard.decide({"method": "GET", "url": "/.env?x=1", "headers": {"user-agent": "..."}, "ip": "203.0.113.5"})
@@ -369,7 +371,7 @@ if d["respond"]:   # {"status": 403, "text": "Forbidden"}, or 429 with a "retry-
 ```
 
 Options mirror the JavaScript ones in snake_case: `mode`, `allow_block`, `disable`, `decoys`, `block_seconds`,
-`rate_limit` (`{"matches", "per_seconds", "hold_seconds"}` or `False`), `inspect_body`, `max_body`, `proxy_hops`,
+`rate_limit` (`{"matches", "per_seconds", "hold_seconds"}` or `False`), `inspect_body`, `max_body`, `max_read`, `proxy_hops`,
 `ip_of`, `max_sources`, `hints` (the same one line on first match; `hints=False` turns it off), `now` (milliseconds) and
 `on_error`. Tests: `python -m pytest` in `python/` (the conformance suite, the adapters with in-process apps, and a check
 that the package imports no network module).
