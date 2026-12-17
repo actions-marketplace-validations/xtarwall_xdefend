@@ -47,6 +47,10 @@ read it before you install it.
 whether a guard is wired into your server, the mode it starts in and whether decoys are set. It is static and offline:
 it reads files only, runs nothing from your repo, installs nothing, has no network code and needs no token or secret.
 
+JavaScript and TypeScript only for now: a Python app using the `xdefend` package (requirements.txt, pyproject.toml,
+Pipfile; `guard.asgi(...)`, `guard.wsgi(...)` or `xdefend.django.XDefendMiddleware`) is reported as installed: no,
+wired: no. Python detection is planned.
+
 ```yaml
 name: XDefend check
 on: [push, pull_request]

@@ -7,6 +7,11 @@
 // repeats runs over a whole file. Files, bytes, folder entries, guards and mounts are capped, and the whole scan has a
 // time budget. When a cap or the budget stops it, the scan is "partial", and a partial scan never meets `require`.
 //
+// TODO(python): JS/TS only. A Python app using the xdefend package is not seen: detect xdefend in pyproject.toml,
+// requirements*.txt, Pipfile, poetry.lock and setup.cfg (installed), and create_guard( with .asgi( / .wsgi( or
+// xdefend.django.XDefendMiddleware in MIDDLEWARE (wired), with fixtures under test/fixtures. Until then the README says
+// "JavaScript and TypeScript only".
+//
 // What it reports, and how sure it is:
 //   installed  @xtarwall/xdefend in a package.json (any, outside node_modules), a deno.json import, or a copied-in
 //              guard.js (the README allows copying the files into an app);
