@@ -8,6 +8,8 @@ import { createLiveGuard, createDecoyGuard, canarySha256 } from "../index.js";
 
 const CANARY = "sk_live_canary_0123456789";
 const tick = () => new Promise((r) => setImmediate(r));
+// the tarpit's timer is unref'd (it must never keep a server process alive), so a test that waits on it holds the loop
+const keepAlive = (t) => { const h = setInterval(() => {}, 1000); t.after(() => clearInterval(h)); };
 const req = (ip, url = "/", headers = {}) => ({ method: "GET", url, headers: { "user-agent": "t", ...headers }, ip });
 async function decoys() {
   return createDecoyGuard({
@@ -190,7 +192,8 @@ test("rate limits: one evict per identity per dedupeSeconds; each hook capped pe
   assert.deepEqual(isolates, ["backups", "backups"], "isolate kept its own room");
 });
 
-test("tarpit: off unless contain is on; decoy route and blocked source only; bounded delay and concurrency; fails open", async () => {
+test("tarpit: off unless contain is on; decoy route and blocked source only; bounded delay and concurrency; fails open", async (t) => {
+  keepAlive(t);
   // configured but contain off: no tarpit
   const off = createLiveGuard({ mode: "block", decoys: await decoys(), trap: { tarpit: { delayMs: 50 } }, onError: () => {} });
   assert.equal((await off.decide(req("203.0.113.60", "/admin/backup.zip"))).tarpit, undefined);
@@ -223,7 +226,8 @@ test("tarpit: off unless contain is on; decoy route and blocked source only; bou
   assert.equal(g.contain().tarpit.active, 0);
 });
 
-test("tarpit through the Express middleware: the 404 goes out after the delay; a hung-up client is not answered", async () => {
+test("tarpit through the Express middleware: the 404 goes out after the delay; a hung-up client is not answered", async (t) => {
+  keepAlive(t);
   const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), trap: { tarpit: { delayMs: 120 } } });
   const mw = g.express();
   const fakeRes = () => {
