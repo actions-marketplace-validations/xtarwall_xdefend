@@ -1,0 +1,1294 @@
+#nullable disable
+using System;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Globalization;
+using System.IO;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Xtarwall.XDefend;
+
+/// <summary>
+/// The XDefend in-app guard for .NET, ported from guard.js through the JVM port: local-only (no reporter, no console,
+/// no network code). Every request is checked in your own process against the rules of rules.json. In observe mode (the
+/// default) a match lets the request through and records the rule; in block mode it is answered 403, a source that keeps
+/// matching gets 429 for a while, and a source that touched one of your decoys gets 403 for blockSeconds. Any error
+/// inside the guard lets the request through (fail open; OnError is told). Nothing ever leaves the process. Safe for
+/// concurrent use.
+/// </summary>
+/// <example><code>
+/// XDefend guard = XDefend.Create(new Options().Mode(Mode.Block));
+/// Decision d = guard.Decide(Info.Of("GET", "/.env?x=1").Ip("203.0.113.5"));
+/// if (d.Respond != null) { ... answer d.Respond.Status ... }
+/// </code></example>
+public sealed class XDefend
+{
+    // NOTE: inside this class the public property Rules hides the static class Rules in expressions, so those
+    // references are written global::Xtarwall.XDefend.Rules (type positions such as Rules.Rule are unaffected).
+
+    internal static readonly string CONTENT_TYPE;
+    internal static readonly Response BLOCKED, DECOY_ROUTE, DECOY_CANARY;
+    internal static readonly int LIMITED_STATUS;
+    internal static readonly string LIMITED_TEXT, RETRY_AFTER;
+    internal static readonly int NET_CAP, WIDE_CAP, BODY_READ_CAP;
+    internal static readonly double[] BLOCK_SECONDS, RL_MATCHES, RL_PER, RL_HOLD, PROXY_HOPS, MAX_SOURCES;
+    internal static readonly string HINT_LINE, HINT_OBSERVED, HINT_BLOCKED;
+    internal const int DEFAULT_MAX_UPLOAD = 25 << 20;
+    internal static readonly Response PAYLOAD_TOO_LARGE = new Response(413, "Payload Too Large", null);
+    internal static readonly Response UNSUPPORTED_ENCODING = new Response(415, "Unsupported Media Type", null);
+    internal const string TOO_LARGE = "body.too-large", ENCODING = "body.encoding", UNINSPECTABLE = "body.uninspectable";
+
+    private const RegexOptions RX = RegexOptions.NonBacktracking | RegexOptions.CultureInvariant;
+
+    static XDefend()
+    {
+        Js.JsObject g = Spec.at("guard"), r = Spec.obj(g.get("responses")), rl = Spec.obj(g.get("rateLimit"));
+        CONTENT_TYPE = Spec.str(r.get("contentType"));
+        BLOCKED = resp(r, "blocked");
+        DECOY_ROUTE = resp(r, "decoyRoute");
+        DECOY_CANARY = resp(r, "decoyCanary");
+        Js.JsObject lim = Spec.obj(r.get("limited"));
+        LIMITED_STATUS = Spec.num(lim.get("status"));
+        LIMITED_TEXT = Spec.str(lim.get("text"));
+        RETRY_AFTER = Spec.str(lim.get("retryAfterHeader"));
+        NET_CAP = Spec.num(g.get("netCap"));
+        WIDE_CAP = Spec.num(g.get("wideCap"));
+        BODY_READ_CAP = Spec.num(g.get("bodyReadCap"));
+        BLOCK_SECONDS = Spec.clamp(g, "blockSeconds");
+        RL_MATCHES = Spec.clamp(rl, "matches");
+        RL_PER = Spec.clamp(rl, "perSeconds");
+        RL_HOLD = Spec.clamp(rl, "holdSeconds");
+        PROXY_HOPS = Spec.clamp(g, "proxyHops");
+        MAX_SOURCES = Spec.clamp(g, "maxSources");
+        Js.JsObject h = Spec.at("hint");
+        HINT_LINE = Spec.str(h.get("line"));
+        HINT_OBSERVED = Spec.str(h.get("observed"));
+        HINT_BLOCKED = Spec.str(h.get("blocked"));
+        if (global::Xtarwall.XDefend.Rules.ALL.Count == 0) throw new InvalidOperationException("xdefend: no rules");
+    }
+
+    private static Response resp(Js.JsObject r, string name)
+    {
+        Js.JsObject o = Spec.obj(r.get(name));
+        return new Response(Spec.num(o.get("status")), Spec.str(o.get("text")), null);
+    }
+
+    internal static readonly Rules.Rule UNINSPECTABLE_RULE = new Rules.Rule(UNINSPECTABLE, "evasion",
+            "a body the guard cannot read the way the app would (a charset that reads two ways or that this port cannot decode, a multipart body the frameworks read differently)", c => false);
+
+    // ---- options in force --------------------------------------------------------------------------------------------
+
+    internal readonly Mode localMode;
+    internal readonly bool allowBlock, hints, inspectBody, rlOn, tooLargeOn, encodingOn, uninspectOn;
+    internal readonly List<Rules.Rule> rules = new List<Rules.Rule>();
+    internal readonly DecoyGuard decoys;
+    internal readonly double blockMs, rlMatches, rlPerMs, rlHoldMs, maxSources;
+    internal readonly int maxBody, maxRead, maxUpload, proxyHops;
+    internal readonly Func<double> clock;
+    internal readonly Action<Exception> onErr;
+    internal readonly Func<object, string> ipOf;
+
+    // ---- tables (guarded by sync) ------------------------------------------------------------------------------------
+
+    private readonly object sync = new object();
+    private double lastNow;
+    private readonly Dictionary<string, double> blocked = new Dictionary<string, double>();
+    private readonly JavaHeap bheap = new JavaHeap();
+    private readonly Linked<double> holds = new Linked<double>();
+    private readonly Linked<Window> counts = new Linked<Window>();
+    private readonly Dictionary<string, Linked<bool>> nets = new Dictionary<string, Linked<bool>>();
+    private double bucketT, bucketAt;
+
+    private sealed class Window
+    {
+        internal double ws, prev, cur;
+        internal readonly string[] nets;
+
+        internal Window(double ws, string a, string b) { this.ws = ws; nets = new string[] { a, b }; }
+    }
+
+    private XDefend(Options o)
+    {
+        localMode = o.mode == Mode.Block ? Mode.Block : Mode.Observe;
+        allowBlock = o.allowBlock;
+        hints = o.hints;
+        decoys = o.decoys;
+        blockMs = clamp(o.blockSeconds, BLOCK_SECONDS) * 1000;
+        inspectBody = o.inspectBody;
+        maxBody = o.maxBody;
+        proxyHops = (int)clampInt(o.proxyHops, PROXY_HOPS);
+        maxSources = clampInt(o.maxSources, MAX_SOURCES);
+        HashSet<string> off = new HashSet<string>(o.disable, StringComparer.Ordinal);
+        tooLargeOn = !off.Contains(TOO_LARGE);
+        encodingOn = !off.Contains(ENCODING);
+        uninspectOn = !off.Contains(UNINSPECTABLE);
+        foreach (Rules.Rule r in global::Xtarwall.XDefend.Rules.ALL) if (!off.Contains(r.id)) rules.Add(r);
+        rlOn = !o.rateLimitOff;
+        rlMatches = clamp(o.rlMatches, RL_MATCHES);
+        rlPerMs = clamp(o.rlPerSeconds, RL_PER) * 1000;
+        rlHoldMs = clamp(o.rlHoldSeconds, RL_HOLD) * 1000;
+        maxRead = o.maxRead <= 0 ? BODY_READ_CAP : Math.Min(o.maxRead, 64 << 20);
+        maxUpload = o.maxUpload <= 0 ? DEFAULT_MAX_UPLOAD : o.maxUpload;
+        clock = o.now != null ? o.now : () => (double)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        onErr = o.onError;
+        ipOf = o.ipOf;
+    }
+
+    /// <summary>A guard. It never contacts anything: there is no network code in this library.</summary>
+    public static XDefend Create(Options o) { return new XDefend(o == null ? new Options() : o); }
+
+    /// <summary>An observe-mode guard with every default.</summary>
+    public static XDefend Create() { return Create(new Options()); }
+
+    private static double clamp(double? v, double[] c)
+    {
+        if (v == null || double.IsNaN(v.Value) || double.IsInfinity(v.Value)) return c[0];
+        return Math.Max(c[1], Math.Min(v.Value, c[2]));
+    }
+
+    private static double clampInt(int v, double[] c) { return v == 0 ? c[0] : Math.Max(c[1], Math.Min(v, c[2])); }
+
+    /// <summary>The mode in force: Observe when AllowBlock is false, else the mode option.</summary>
+    public Mode Mode => allowBlock ? localMode : Mode.Observe;
+
+    /// <summary>The ids of the rules in force, in match order.</summary>
+    public IReadOnlyList<string> Rules
+    {
+        get
+        {
+            List<string> @out = new List<string>();
+            foreach (Rules.Rule r in rules) @out.Add(r.id);
+            return @out;
+        }
+    }
+
+    /// <summary>The id of every rule this version knows, in match order.</summary>
+    public static IReadOnlyList<string> RuleIds()
+    {
+        List<string> @out = new List<string>();
+        foreach (Rules.Rule r in global::Xtarwall.XDefend.Rules.ALL) @out.Add(r.id);
+        return @out.AsReadOnly();
+    }
+
+    /// <summary>The version of the JavaScript rules this library carries (rules.json xdefendVersion).</summary>
+    public static string RulesVersion => Spec.str(Spec.ROOT.get("xdefendVersion"));
+
+    /// <summary>hands an error to Options.OnError (an adapter's own failure included); never throws</summary>
+    public void OnError(Exception e)
+    {
+        if (onErr == null) return;
+        try
+        {
+            onErr(e);
+        }
+        catch (Exception)
+        {
+            // a broken OnError never touches the request
+        }
+    }
+
+    private double now()
+    {
+        double v = clock();
+        if (!double.IsNaN(v) && !double.IsInfinity(v)) lastNow = v;
+        return lastNow;
+    }
+
+    // ---- source keys -------------------------------------------------------------------------------------------------
+
+    internal static readonly Regex IP_RE = new Regex(@"^[0-9a-fA-F:.]{2,45}\z", RX);
+    internal static readonly Regex V4_RE = new Regex(@"^[0-9]{1,3}(?:\.[0-9]{1,3}){3}\z", RX);
+    internal static readonly Regex MAPPED_RE = new Regex(@"^::ffff:([0-9]{1,3}(?:\.[0-9]{1,3}){3})\z", RX);
+
+    private static List<string> v4Keys(string s)
+    {
+        string[] o = s.Split('.');
+        List<string> k = new List<string>();
+        k.Add(s);
+        k.Add(o[0] + "." + o[1] + "." + o[2] + ".0/24");
+        k.Add(o[0] + "." + o[1] + ".0.0/16");
+        return k;
+    }
+
+    private static string hex(int v) { return Convert.ToString(v, 16); }
+
+    private static string dec(int v) { return v.ToString(CultureInfo.InvariantCulture); }
+
+    /// <summary>The source key of an IP and its two networks: IPv4 /32, /24, /16; IPv6 /64, /48, /32; null when ip is not an address.</summary>
+    public static List<string> SourceKeys(string ip)
+    {
+        if (ip == null || !IP_RE.IsMatch(ip)) return null;
+        string s = Js.asciiLower(ip);
+        if (s.IndexOf(':') < 0) return V4_RE.IsMatch(s) ? v4Keys(s) : null;
+        Match m = MAPPED_RE.Match(s);
+        if (m.Success) return v4Keys(m.Groups[1].Value);
+        string v = s;
+        Match d = Hosts.V4_TAIL.Match(v);
+        if (d.Success)
+        {
+            string[] o = d.Groups[1].Value.Split('.');
+            int a = Hosts.atoi(o[0]), b = Hosts.atoi(o[1]), c = Hosts.atoi(o[2]), e = Hosts.atoi(o[3]);
+            v = v.Substring(0, d.Index + 1) + hex(a << 8 | b) + ":" + hex(c << 8 | e);
+        }
+        List<string> halves = Js.split(v, "::");
+        if (halves.Count > 2) return null;
+        List<string> head = Hosts.splitNonEmpty(halves[0], ":");
+        List<string> groups = head;
+        if (halves.Count == 2)
+        {
+            List<string> rest = Hosts.splitNonEmpty(halves[1], ":");
+            groups = new List<string>(head);
+            for (int i = 0; i < 8 - head.Count - rest.Count; i++) groups.Add("0");
+            groups.AddRange(rest);
+        }
+        if (groups.Count != 8) return null;
+        foreach (string gr in groups) if (gr.Length < 1 || gr.Length > 4 || !Js.allIn(gr, "0123456789abcdef")) return null;
+        bool mapped = true;
+        for (int i = 0; i < 6; i++)
+        {
+            string gr = groups[i];
+            if (i < 5 && Js.trimSet(gr, "0").Length != 0) mapped = false;
+            if (i == 5 && gr != "ffff") mapped = false;
+        }
+        if (mapped)
+        {
+            int a = Convert.ToInt32(groups[6], 16), b = Convert.ToInt32(groups[7], 16);
+            return v4Keys(dec(a >> 8) + "." + dec(a & 255) + "." + dec(b >> 8) + "." + dec(b & 255));
+        }
+        string[] g = new string[8];
+        for (int i = 0; i < 8; i++) g[i] = hex(Convert.ToInt32(groups[i], 16));
+        List<string> k = new List<string>();
+        k.Add(g[0] + ":" + g[1] + ":" + g[2] + ":" + g[3] + "::/64");
+        k.Add(g[0] + ":" + g[1] + ":" + g[2] + "::/48");
+        k.Add(g[0] + ":" + g[1] + "::/32");
+        return k;
+    }
+
+    internal static string sourceKey(string ip)
+    {
+        List<string> k = SourceKeys(ip);
+        return k == null ? "" : k[0];
+    }
+
+    // ---- the one-time hint -------------------------------------------------------------------------------------------
+
+    /// <summary>0 until the hint line was printed once in this process (Java's AtomicBoolean HINTED)</summary>
+    internal static int HINTED;
+    internal static volatile TextWriter hintOut = Console.Error;
+    internal static readonly Regex RULE_ID_CHARS = new Regex(@"[^0-9A-Za-z_.:\-]", RX);
+
+    internal static void hintOnce(string ruleId, bool blocking)
+    {
+        if (Interlocked.CompareExchange(ref HINTED, 1, 0) != 0) return;
+        try
+        {
+            string id = RULE_ID_CHARS.Replace(ruleId, "");
+            if (id.Length > 64) id = id.Substring(0, 64);
+            string what = (blocking ? HINT_BLOCKED : HINT_OBSERVED).Replace("{id}", id);
+            hintOut.WriteLine(HINT_LINE.Replace("{what}", what).Replace("{off}", "new Options().Hints(false)"));
+        }
+        catch (Exception)
+        {
+            // a broken stderr never touches the request
+        }
+    }
+
+    // ---- block table and rate limit (callers hold the lock) ----------------------------------------------------------
+
+    private bool blockRoom(string k, double until)
+    {
+        if (blocked.ContainsKey(k) || blocked.Count < maxSources) return true;
+        double t = now();
+        while (!bheap.isEmpty())
+        {
+            HeapNode top = bheap.peek();
+            if (!blocked.TryGetValue(top.key, out double u) || u != top.until)
+            {
+                bheap.poll();
+                continue;
+            }
+            if (top.until <= t || top.until < until)
+            {
+                bheap.poll();
+                blocked.Remove(top.key);
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    private void blockIp(string ip, double ms)
+    {
+        string k = sourceKey(ip);
+        if (k.Length == 0 || ms <= 0) return;
+        double until = now() + ms;
+        if (blocked.TryGetValue(k, out double u) && u >= until) return;
+        if (!blockRoom(k, until))
+        {
+            OnError(new InvalidOperationException("live guard: block table full of longer blocks; block not added"));
+            return;
+        }
+        blocked[k] = until;
+        bheap.add(new HeapNode(until, k));
+        if (bheap.size() > 4 * blocked.Count + 1024)
+        {
+            bheap.clear();
+            foreach (var e in blocked) bheap.add(new HeapNode(e.Value, e.Key));
+        }
+    }
+
+    private bool isBlockedLocked(string ip)
+    {
+        string k = sourceKey(ip);
+        if (k.Length == 0) return false;
+        if (!blocked.TryGetValue(k, out double u)) return false;
+        if (u <= now())
+        {
+            blocked.Remove(k);
+            return false;
+        }
+        return true;
+    }
+
+    /// <summary>Whether ip's source is blocked (a decoy toucher, in block mode).</summary>
+    public bool IsBlocked(string ip)
+    {
+        lock (sync) return isBlockedLocked(ip);
+    }
+
+    /// <summary>Whether ip's source is held by the rate limit (answered 429).</summary>
+    public bool IsHeld(string ip)
+    {
+        lock (sync)
+        {
+            string k = sourceKey(ip);
+            if (k.Length == 0) return false;
+            return holds.tryGet(k, out double h) && h > now();
+        }
+    }
+
+    private void purgeHolds(double t)
+    {
+        while (holds.tryFirst(out string k, out double v))
+        {
+            if (v > t) return;
+            holds.remove(k);
+        }
+    }
+
+    private void uncount(string k)
+    {
+        if (!counts.remove(k, out Window w)) return;
+        foreach (string p in w.nets)
+        {
+            if (!nets.TryGetValue(p, out var s)) continue;
+            s.remove(k);
+            if (s.size() == 0) nets.Remove(p);
+        }
+    }
+
+    private double refill(double t)
+    {
+        if (bucketAt == 0)
+        {
+            bucketT = rlMatches;
+            bucketAt = t;
+        }
+        if (t > bucketAt)
+        {
+            bucketT = Math.Min(rlMatches, bucketT + ((t - bucketAt) * rlMatches) / rlPerMs);
+            bucketAt = t;
+        }
+        return bucketT;
+    }
+
+    private void noteMatch(string ip)
+    {
+        List<string> keys = SourceKeys(ip);
+        if (!rlOn || keys == null) return;
+        double t = now();
+        string k = keys[0];
+        purgeHolds(t);
+        if (holds.tryGet(k, out double h))
+        {
+            if (h > t) return;
+            holds.remove(k);
+        }
+        counts.tryGet(k, out Window w);
+        if (w != null)
+        {
+            counts.toEnd(k);
+            foreach (string p in w.nets)
+            {
+                if (nets.TryGetValue(p, out var s)) s.toEnd(k);
+            }
+        }
+        else
+        {
+            for (int i = 1; i <= 2; i++)
+            {
+                int capN = i == 2 ? WIDE_CAP : NET_CAP;
+                if (nets.TryGetValue(keys[i], out var s) && s.size() >= capN)
+                {
+                    string old = s.first();
+                    if (old != null) uncount(old);
+                }
+            }
+            if (counts.size() + holds.size() >= maxSources)
+            {
+                if (counts.size() == 0)
+                {
+                    refill(t);
+                    bucketT = Math.Max(0, bucketT - 1);
+                    return;
+                }
+                uncount(counts.first());
+            }
+            w = new Window(t, keys[1], keys[2]);
+            counts.put(k, w);
+            foreach (string p in w.nets)
+            {
+                if (!nets.TryGetValue(p, out var s))
+                {
+                    s = new Linked<bool>();
+                    nets[p] = s;
+                }
+                s.put(k, true);
+            }
+        }
+        double d = t - w.ws;
+        if (d >= 2 * rlPerMs)
+        {
+            w.prev = 0;
+            w.cur = 0;
+            w.ws = t;
+        }
+        else if (d >= rlPerMs)
+        {
+            w.prev = w.cur;
+            w.cur = 0;
+            w.ws = w.ws + rlPerMs;
+        }
+        w.cur++;
+        double inside = Math.Min(1, Math.Max(0, 1 - (t - w.ws) / rlPerMs));
+        if (w.prev * inside + w.cur >= rlMatches)
+        {
+            uncount(k);
+            holds.remove(k);
+            holds.put(k, t + rlHoldMs);
+        }
+    }
+
+    private double limitedFor(string ip)
+    {
+        if (!rlOn) return 0;
+        string k = sourceKey(ip);
+        if (k.Length == 0) return 0;
+        double t = now();
+        if (holds.tryGet(k, out double h))
+        {
+            if (h > t) return h - t;
+            holds.remove(k);
+        }
+        if (counts.containsKey(k)) return 0;
+        if (holds.size() < maxSources) return 0;
+        purgeHolds(t);
+        if (holds.size() < maxSources) return 0;
+        double tokens = refill(t);
+        if (tokens < 1) return Math.Ceiling(((1 - tokens) * rlPerMs) / rlMatches);
+        return 0;
+    }
+
+    /// <summary>The sizes of the block and rate-limit tables: blocked, held, counting, networks, heap nodes, overflow tokens.</summary>
+    public IReadOnlyDictionary<string, double> Sources
+    {
+        get
+        {
+            lock (sync)
+            {
+                var m = new Dictionary<string, double>();
+                m["blocked"] = blocked.Count;
+                m["held"] = holds.size();
+                m["counting"] = counts.size();
+                m["networks"] = nets.Count;
+                m["heapNodes"] = bheap.size();
+                m["overflowTokens"] = bucketT;
+                return new ReadOnlyDictionary<string, double>(m);
+            }
+        }
+    }
+
+    // ---- decide ------------------------------------------------------------------------------------------------------
+
+    /// <summary>the body views an adapter hands decide: each checked whole and on its own; uninspectable = read the wrong way</summary>
+    internal sealed class BodyViews
+    {
+        internal readonly List<object> views;
+        internal readonly bool uninspectable;
+
+        internal BodyViews(IEnumerable<object> views, bool uninspectable)
+        {
+            this.views = views == null ? new List<object>() : new List<object>(views);
+            this.uninspectable = uninspectable;
+        }
+    }
+
+    /// <summary>Decides one request. It never throws: any error inside the guard lets the request through (OnError is told).</summary>
+    public Decision Decide(Info info)
+    {
+        try
+        {
+            return decideOrThrow(info);
+        }
+        catch (Exception e)
+        {
+            OnError(e);
+            return Decision.PASS;
+        }
+    }
+
+    private Decision decideOrThrow(Info info)
+    {
+        bool blocking = Mode == Mode.Block;
+        double wait = 0;
+        lock (sync)
+        {
+            if (blocking && isBlockedLocked(info.ip)) return new Decision(BLOCKED, null);
+            if (blocking) wait = limitedFor(info.ip);
+        }
+        if (wait > 0)
+        {
+            Dictionary<string, string> h = new Dictionary<string, string>();
+            h[RETRY_AFTER] = ((long)Math.Ceiling(wait / 1000)).ToString(CultureInfo.InvariantCulture);
+            return new Decision(new Response(LIMITED_STATUS, LIMITED_TEXT, h), null);
+        }
+        if (decoys != null)
+        {
+            DecoyGuard.Hit hit = null;
+            try
+            {
+                hit = decoys.Inspect(info);
+            }
+            catch (Exception e)
+            {
+                OnError(e);
+            }
+            if (hit != null)
+            {
+                lock (sync)
+                {
+                    blockIp(info.ip, blockMs);
+                }
+                return new Decision(hit.Kind == "route" ? DECOY_ROUTE : DECOY_CANARY, null);
+            }
+        }
+        Rules.Rule r = null;
+        if (info.body is BodyViews bv && inspectBody)
+        {
+            Rules.Ctx c = global::Xtarwall.XDefend.Rules.context(info, false, maxBody);
+            if (bv.views.Count == 0) r = global::Xtarwall.XDefend.Rules.match(c, rules);
+            foreach (object v in bv.views)
+            {
+                if (v is string sv)
+                {
+                    c.body = sv;
+                    c.bodyObj = null;
+                }
+                else
+                {
+                    c.body = Js.jsonStringify(v);
+                    c.bodyObj = v;
+                }
+                if ((r = global::Xtarwall.XDefend.Rules.match(c, rules)) != null) break;
+            }
+            if (r == null && bv.uninspectable && uninspectOn) r = UNINSPECTABLE_RULE;
+        }
+        else
+        {
+            r = global::Xtarwall.XDefend.Rules.match(global::Xtarwall.XDefend.Rules.context(info, inspectBody && !(info.body is BodyViews), maxBody), rules);
+        }
+        if (r == null) return Decision.PASS;
+        if (hints && Volatile.Read(ref HINTED) == 0) hintOnce(r.id, blocking);
+        if (!blocking) return new Decision(null, r.id);
+        lock (sync)
+        {
+            try
+            {
+                noteMatch(info.ip);
+            }
+            catch (Exception e)
+            {
+                OnError(e); // a failure there never turns the 403 into a pass
+            }
+        }
+        return new Decision(BLOCKED, r.id);
+    }
+
+    // ---- adapters: read a request the way the app will, put the body back --------------------------------------------
+
+    /// <summary>the request an adapter hands <see cref="Inspect"/>: the framework's own values, nothing decoded</summary>
+    public sealed class Request
+    {
+        internal string method = "GET", target = "/", peer = "", contentType = "";
+        internal readonly Dictionary<string, List<string>> headers = new Dictionary<string, List<string>>();
+        internal Stream body;
+        internal long contentLength = -1;
+        internal object native_;
+        internal string charset;
+        internal readonly List<string> pathViews = new List<string>();
+
+        /// <summary>
+        /// The charset the app's framework decodes this body with when the Content-Type names none. The guard then also
+        /// reads the body in it, under the shared policy (a form in a charset other than UTF-8 with %80-%FF escapes is
+        /// uninspectable).
+        /// </summary>
+        public Request BodyCharset(string label)
+        {
+            charset = label == null || javaTrim(label).Length == 0 ? null : javaTrim(label);
+            return this;
+        }
+
+        /// <summary>a DECODED path the framework routes on (see <see cref="Info.PathView"/>)</summary>
+        public Request PathView(string decodedPath)
+        {
+            if (decodedPath != null) pathViews.Add(decodedPath);
+            return this;
+        }
+
+        /// <summary>the method and the RAW request target (path and query as sent; never a decoded path)</summary>
+        public Request(string method, string rawTarget)
+        {
+            this.method = method == null ? "GET" : method;
+            this.target = rawTarget == null || rawTarget.Length == 0 ? "/" : rawTarget;
+        }
+
+        /// <summary>every value of one header, in order (call once per name; the name in any case)</summary>
+        public Request Header(string name, IEnumerable<string> values)
+        {
+            if (name != null && values != null)
+            {
+                var vs = new List<string>(values);
+                if (vs.Count != 0)
+                {
+                    string n = name.ToLowerInvariant();
+                    if (!headers.TryGetValue(n, out var l))
+                    {
+                        l = new List<string>();
+                        headers[n] = l;
+                    }
+                    l.AddRange(vs);
+                }
+            }
+            return this;
+        }
+
+        /// <summary>the socket peer's address</summary>
+        public Request Peer(string ip) { this.peer = ip == null ? "" : ip; return this; }
+
+        /// <summary>the body stream and its declared length (-1 unknown, 0 = no body)</summary>
+        public Request Body(Stream @in, long contentLength) { body = @in; this.contentLength = contentLength; return this; }
+
+        /// <summary>the framework's request object, handed to Options.IpOf</summary>
+        public Request NativeRequest(object r) { native_ = r; return this; }
+
+        internal string first(string lowerName)
+        {
+            return headers.TryGetValue(lowerName, out var v) && v != null && v.Count != 0 ? v[0] : "";
+        }
+    }
+
+    /// <summary>
+    /// One request read by <see cref="Inspect"/>: the Info the guard decides, the unread mark, and the body your app reads
+    /// (every byte the guard read, then the rest of the stream). Dispose it when the request is done (a multipart copy
+    /// may sit in a temporary file).
+    /// </summary>
+    public sealed class Inspection : IDisposable
+    {
+        internal readonly Info info;
+        internal string unread = "";
+        internal Stream replay;
+        internal Multipart.Spool spool;
+        internal byte[] head;
+        internal bool whole;
+        internal string kind = "", enc = "", contentType = "", charset;
+        internal bool read, uninspectable;
+        internal IReadOnlyList<BodyPart> parts;
+
+        internal Inspection(Info info) { this.info = info; }
+
+        /// <summary>the guard's reading of the body's type: "form", "multipart", "json", "binary" or "any" ("" = no body read)</summary>
+        public string BodyKind => kind;
+
+        /// <summary>the first Content-Type value, the one the guard read</summary>
+        public string ContentType => contentType;
+
+        /// <summary>the charset the adapter said the app decodes the body with (null = none given)</summary>
+        public string Charset => charset;
+
+        /// <summary>
+        /// The urlencoded form body the guard read WHOLE and inspected (no Content-Encoding, not over maxRead, readable),
+        /// else null (a fresh copy each time). An adapter that parses form parameters itself parses these bytes and
+        /// nothing else.
+        /// </summary>
+        public byte[] FormBody
+        {
+            get
+            {
+                if (!read || !whole || uninspectable || unread.Length != 0 || kind != "form" || enc.Length != 0 || head == null) return null;
+                return (byte[])head.Clone();
+            }
+        }
+
+        /// <summary>
+        /// The parts of a multipart body exactly as the guard's scanner read them (name, file or field, headers, where each
+        /// sits in the spooled copy), when it read the whole body and it was readable; else null. Hand the app these parts
+        /// and never a second parse of the bytes.
+        /// </summary>
+        public IReadOnlyList<BodyPart> Parts
+        {
+            get
+            {
+                if (!read || uninspectable || unread.Length != 0 || parts == null) return null;
+                return parts;
+            }
+        }
+
+        /// <summary>the size of the spooled multipart copy (0 when none)</summary>
+        public long SpooledSize => spool == null ? 0 : spool.size();
+
+        /// <summary>one part's content as sent (no transfer decoding), from the spooled copy</summary>
+        /// <exception cref="IOException">no spooled copy, or not one of its parts</exception>
+        public Stream Open(BodyPart p)
+        {
+            if (spool == null || p == null || p.start < 0 || p.end < p.start) throw new IOException("xdefend: no such part");
+            return spool.slice(p.start, p.end);
+        }
+
+        /// <summary>the request as the guard decides it</summary>
+        public Info Info => info;
+
+        /// <summary>"" when the body was read whole or not wanted; "too-large" or "encoding" otherwise</summary>
+        public string Unread => unread;
+
+        /// <summary>the body your app reads (null when the guard did not touch it: read the framework's own stream)</summary>
+        public Stream Body => replay;
+
+        /// <summary>removes the spooled multipart copy</summary>
+        public void Dispose()
+        {
+            if (spool != null) spool.close();
+        }
+    }
+
+    /// <summary>one part of a multipart body as the guard's scanner read it</summary>
+    public sealed class BodyPart
+    {
+        internal readonly string name, fileName, cte, contentType;
+        internal readonly IReadOnlyDictionary<string, string> headers;
+        internal long start = -1, end = -1;
+
+        internal BodyPart(string name, string fileName, IEnumerable<KeyValuePair<string, string>> headers, string cte, string contentType)
+        {
+            this.name = name;
+            this.fileName = fileName;
+            var h = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var e in headers) h[e.Key] = e.Value;
+            this.headers = new ReadOnlyDictionary<string, string>(h);
+            this.cte = cte;
+            this.contentType = contentType;
+        }
+
+        /// <summary>the field name</summary>
+        public string Name => name;
+
+        /// <summary>the submitted file name (filename, else filename* decoded); null = a field</summary>
+        public string FileName => fileName;
+
+        /// <summary>true for a file part</summary>
+        public bool IsFile => fileName != null;
+
+        /// <summary>the part's headers, lower-case names (the scanner refuses a repeated one)</summary>
+        public IReadOnlyDictionary<string, string> Headers => headers;
+
+        /// <summary>the Content-Type ("" when none)</summary>
+        public string ContentType => contentType;
+
+        /// <summary>the Content-Transfer-Encoding, lower-case ("" when none)</summary>
+        public string TransferEncoding => cte;
+
+        /// <summary>the content's size in bytes</summary>
+        public long Size => end - start;
+    }
+
+    internal static readonly Regex CHARSET_LABEL = new Regex(@"^[A-Za-z0-9._:+\-]{1,64}\z", RX);
+
+    /// <summary>ipFrom: the proxyHops-th X-Forwarded-For entry from the RIGHT when proxyHops is set, else the peer.</summary>
+    internal string ipFrom(string peer, string xff)
+    {
+        if (proxyHops > 0)
+        {
+            List<string> parts = new List<string>();
+            foreach (string x0 in Js.split(xff, ","))
+            {
+                string x = Js.trimSet(x0, " \t\n\r\u000b\f");
+                if (x.Length != 0) parts.Add(x);
+            }
+            if (parts.Count >= proxyHops)
+            {
+                string ip = parts[parts.Count - proxyHops];
+                if (IP_RE.IsMatch(ip)) return ip;
+            }
+        }
+        return peer;
+    }
+
+    /// <summary>
+    /// Reads one request the way the app will (the shared body policy of conformance/http-cases.json): the raw target,
+    /// the headers (joined as Node joins them for the rules, every raw value kept for decoy canaries), the source IP and,
+    /// with body inspection on, every view of the body. The body is put back: read <see cref="Inspection.Body"/>.
+    /// </summary>
+    public Inspection Inspect(Request r)
+    {
+        Info info = Info.Of(r.method, r.target);
+        foreach (var e in r.headers) info.HeaderValues(e.Key, e.Value);
+        foreach (string v in r.pathViews) info.PathView(v);
+        Inspection ins = new Inspection(info);
+        if (ipOf != null)
+        {
+            try
+            {
+                info.Ip(ipOf(r.native_));
+            }
+            catch (Exception e)
+            {
+                OnError(e);
+                info.Ip("");
+            }
+        }
+        else
+        {
+            r.headers.TryGetValue("x-forwarded-for", out var xff);
+            info.Ip(ipFrom(stripPort(r.peer), xff == null ? "" : string.Join(", ", xff)));
+        }
+        if (!inspectBody || r.body == null || r.contentLength == 0) return ins;
+        string ct = r.first("content-type");
+        r.headers.TryGetValue("content-encoding", out var ce);
+        string[] plan = global::Xtarwall.XDefend.Body.bodyPlan(ct, ce == null ? "" : string.Join(", ", ce));
+        string kind = plan[0], enc = plan[1], unread = plan[2];
+        ins.kind = kind;
+        ins.enc = enc;
+        ins.contentType = ct;
+        ins.charset = r.charset;
+        string bodyCt = ct; // the charset the app decodes with is read too, as if declared
+        if (r.charset != null)
+        {
+            string label = CHARSET_LABEL.IsMatch(r.charset) ? r.charset : "invalid-label";
+            string want = global::Xtarwall.XDefend.Body.codecName(label);
+            bool have = want.Length != 0 && global::Xtarwall.XDefend.Body.utf8Family(want);
+            foreach (string d in global::Xtarwall.XDefend.Body.declaredCharsets(ct)) if (want.Length != 0 && global::Xtarwall.XDefend.Body.codecName(d) == want) have = true;
+            if (!have) bodyCt = ct + "; charset=" + label;
+        }
+        BodyViews bv = null;
+        try
+        {
+            if (unread.Length != 0)
+            {
+                // not read: the app reads the live stream
+            }
+            else if (kind == "multipart")
+            {
+                Multipart.Scan scan = Multipart.start(bodyCt, maxRead, maxUpload);
+                if (scan == Multipart.BAD) bv = new BodyViews(null, true);
+                else if (scan == null)
+                {
+                    (bv, unread) = readPlain(ins, "any", "", r.body, bodyCt);
+                }
+                else if (r.contentLength > maxUpload) unread = "too-large";
+                else
+                {
+                    (bv, unread) = readMultipart(ins, scan, r.body);
+                }
+            }
+            else if (kind != "binary" && r.contentLength > maxRead && tooLargeOn && Mode == Mode.Block)
+            {
+                unread = "too-large"; // answered without reading it
+            }
+            else
+            {
+                (bv, unread) = readPlain(ins, kind, enc, r.body, bodyCt);
+            }
+            ins.read = true;
+        }
+        catch (Exception e)
+        {
+            OnError(e); // fail open: the body is put back whatever happened
+            bv = null;
+            unread = "";
+        }
+        ins.uninspectable = bv != null && bv.uninspectable;
+        if (bv != null && (bv.views.Count != 0 || bv.uninspectable)) info.body = bv;
+        if (unread == "too-large" && !tooLargeOn || unread == "encoding" && !encodingOn) unread = "";
+        ins.unread = unread;
+        return ins;
+    }
+
+    internal static string stripPort(string s)
+    {
+        if (s.StartsWith("[", StringComparison.Ordinal))
+        {
+            int e = s.IndexOf(']');
+            return e > 0 ? s.Substring(1, e - 1) : s;
+        }
+        if (Js.count(s, ':') == 1) return s.Substring(0, s.IndexOf(':'));
+        return s;
+    }
+
+    /// <summary>Java's String.trim(): strips characters up to U+0020 from both ends (not Unicode white space).</summary>
+    internal static string javaTrim(string s)
+    {
+        int a = 0, b = s.Length;
+        while (a < b && s[a] <= ' ') a++;
+        while (b > a && s[b - 1] <= ' ') b--;
+        return a == 0 && b == s.Length ? s : s.Substring(a, b - a);
+    }
+
+    private (BodyViews, string) readPlain(Inspection ins, string kind, string enc, Stream @in, string ct)
+    {
+        byte[] buf = new byte[Math.Min(maxRead + 1, 64 << 10)];
+        int n = 0;
+        Stream rest = @in;
+        IOException err = null;
+        try
+        {
+            while (n < maxRead + 1)
+            {
+                if (n == buf.Length) Array.Resize(ref buf, Math.Min(maxRead + 1, buf.Length * 2));
+                int k = @in.Read(buf, n, buf.Length - n);
+                if (k <= 0) break; // 0 = the end of the stream in .NET
+                n += k;
+            }
+        }
+        catch (IOException e)
+        {
+            err = e;
+            rest = new FailingStream(e);
+            OnError(e);
+        }
+        byte[] data = new byte[n];
+        Array.Copy(buf, data, n);
+        bool whole = err == null && n <= maxRead;
+        ins.head = data;
+        ins.whole = whole;
+        ins.replay = new SequenceStream(new MemoryStream(data, false), rest);
+        var bi = global::Xtarwall.XDefend.Body.bodyInfo(kind, enc, data, whole, ct, maxRead);
+        return (new BodyViews(bi.views, !bi.ok), bi.unread);
+    }
+
+    private (BodyViews, string) readMultipart(Inspection ins, Multipart.Scan scan, Stream @in)
+    {
+        Multipart.Spool sp = new Multipart.Spool();
+        ins.spool = sp;
+        byte[] buf = new byte[32 << 10];
+        Stream rest = @in;
+        bool over = false;
+        try
+        {
+            while (true)
+            {
+                int n = @in.Read(buf, 0, buf.Length);
+                if (n <= 0) break; // 0 = the end of the stream in .NET (Java: -1 ends, 0 loops)
+                sp.write(buf, n);
+                scan.feed(buf, n, false);
+                if (scan.overLimit())
+                {
+                    over = true;
+                    break;
+                }
+            }
+        }
+        catch (IOException e)
+        {
+            OnError(e);
+            rest = new FailingStream(e);
+        }
+        ins.replay = new SequenceStream(sp.reader(), rest);
+        if (over) return (new BodyViews(null, false), "too-large");
+        scan.feed(buf, 0, true);
+        if (scan.seen == 0) return (new BodyViews(null, false), "");
+        Multipart.Result res = scan.result();
+        if (!res.bad && !res.tooLarge && scan.complete()) ins.parts = new List<BodyPart>(scan.slices).AsReadOnly();
+        return (new BodyViews(res.views, res.bad), res.tooLarge ? "too-large" : "");
+    }
+
+    /// <summary>
+    /// The answer for an inspected request: the guard's decision, or in block mode 413 / 415 for a body it could not
+    /// read whole (after every rule and view); null = let it through.
+    /// </summary>
+    public Response Answer(Inspection ins)
+    {
+        try
+        {
+            Decision d = Decide(ins.info);
+            Response resp = d.Respond;
+            if (resp == null && ins.unread.Length != 0 && Mode == Mode.Block)
+            {
+                resp = ins.unread == "encoding" ? UNSUPPORTED_ENCODING : PAYLOAD_TOO_LARGE;
+            }
+            return resp;
+        }
+        catch (Exception e)
+        {
+            OnError(e);
+            return null;
+        }
+    }
+
+    /// <summary>what the guard reports for an inspected request in observe mode: the rule, else the unread mark, else null</summary>
+    public string Reported(Inspection ins)
+    {
+        Decision d = Decide(ins.info);
+        if (d.Rule != null) return d.Rule;
+        return ins.unread.Length == 0 ? null : ins.unread;
+    }
+
+    // ---- helpers: Java's collections and streams, with the same order semantics --------------------------------------
+
+    /// <summary>a LinkedHashMap in insertion order: put on an existing key keeps its place; toEnd moves it last</summary>
+    private sealed class Linked<V>
+    {
+        private readonly Dictionary<string, LinkedListNode<KeyValuePair<string, V>>> map = new Dictionary<string, LinkedListNode<KeyValuePair<string, V>>>(StringComparer.Ordinal);
+        private readonly LinkedList<KeyValuePair<string, V>> list = new LinkedList<KeyValuePair<string, V>>();
+
+        internal int size() { return map.Count; }
+
+        internal bool containsKey(string k) { return map.ContainsKey(k); }
+
+        internal bool tryGet(string k, out V v)
+        {
+            if (map.TryGetValue(k, out var node))
+            {
+                v = node.Value.Value;
+                return true;
+            }
+            v = default;
+            return false;
+        }
+
+        internal void put(string k, V v)
+        {
+            if (map.TryGetValue(k, out var node)) node.Value = new KeyValuePair<string, V>(k, v);
+            else map[k] = list.AddLast(new KeyValuePair<string, V>(k, v));
+        }
+
+        internal bool remove(string k) { return remove(k, out _); }
+
+        internal bool remove(string k, out V v)
+        {
+            if (!map.TryGetValue(k, out var node))
+            {
+                v = default;
+                return false;
+            }
+            map.Remove(k);
+            list.Remove(node);
+            v = node.Value.Value;
+            return true;
+        }
+
+        internal void toEnd(string k)
+        {
+            if (!map.TryGetValue(k, out var node)) return;
+            list.Remove(node);
+            list.AddLast(node);
+        }
+
+        internal string first() { return list.First == null ? null : list.First.Value.Key; }
+
+        internal bool tryFirst(out string k, out V v)
+        {
+            var f = list.First;
+            if (f == null)
+            {
+                k = null;
+                v = default;
+                return false;
+            }
+            k = f.Value.Key;
+            v = f.Value.Value;
+            return true;
+        }
+    }
+
+    private sealed class HeapNode
+    {
+        internal readonly double until;
+        internal readonly string key;
+
+        internal HeapNode(double until, string key) { this.until = until; this.key = key; }
+    }
+
+    /// <summary>java.util.PriorityQueue (a binary heap, ordered by until with Double.compare): the same tie order as Java</summary>
+    private sealed class JavaHeap
+    {
+        private HeapNode[] q = new HeapNode[11];
+        private int n;
+
+        private static int cmp(HeapNode a, HeapNode b) { return javaDoubleCompare(a.until, b.until); }
+
+        internal int size() { return n; }
+
+        internal bool isEmpty() { return n == 0; }
+
+        internal HeapNode peek() { return n == 0 ? null : q[0]; }
+
+        internal void clear()
+        {
+            Array.Clear(q, 0, n);
+            n = 0;
+        }
+
+        internal void add(HeapNode x)
+        {
+            int k = n;
+            if (k >= q.Length) Array.Resize(ref q, q.Length < 64 ? q.Length * 2 + 2 : q.Length + (q.Length >> 1));
+            while (k > 0)
+            {
+                int parent = (k - 1) >> 1;
+                HeapNode e = q[parent];
+                if (cmp(x, e) >= 0) break;
+                q[k] = e;
+                k = parent;
+            }
+            q[k] = x;
+            n++;
+        }
+
+        internal HeapNode poll()
+        {
+            if (n == 0) return null;
+            HeapNode result = q[0];
+            int size = --n;
+            HeapNode x = q[size];
+            q[size] = null;
+            if (size > 0)
+            {
+                int k = 0, half = size >> 1;
+                while (k < half)
+                {
+                    int child = (k << 1) + 1;
+                    HeapNode c = q[child];
+                    int right = child + 1;
+                    if (right < size && cmp(c, q[right]) > 0) c = q[child = right];
+                    if (cmp(x, c) <= 0) break;
+                    q[k] = c;
+                    k = child;
+                }
+                q[k] = x;
+            }
+            return result;
+        }
+    }
+
+    /// <summary>Java's Double.compare: -0.0 below 0.0, NaN above everything</summary>
+    private static int javaDoubleCompare(double a, double b)
+    {
+        if (a < b) return -1;
+        if (a > b) return 1;
+        long x = double.IsNaN(a) ? 0x7ff8000000000000L : BitConverter.DoubleToInt64Bits(a);
+        long y = double.IsNaN(b) ? 0x7ff8000000000000L : BitConverter.DoubleToInt64Bits(b);
+        return x == y ? 0 : (x < y ? -1 : 1);
+    }
+
+    /// <summary>java.io.SequenceInputStream: reads the first stream to its end, then the next; disposing closes both</summary>
+    private sealed class SequenceStream : Stream
+    {
+        private readonly Stream[] parts;
+        private int cur;
+
+        internal SequenceStream(Stream a, Stream b) { parts = new[] { a, b }; }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (cur >= parts.Length) return 0;
+            if (count == 0) return 0;
+            do
+            {
+                int n = parts[cur].Read(buffer, offset, count);
+                if (n > 0) return n;
+                cur++;
+            } while (cur < parts.Length);
+            return 0;
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            return ReadAsync(new Memory<byte>(buffer, offset, count), cancellationToken).AsTask();
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (cur >= parts.Length) return 0;
+            if (buffer.Length == 0) return 0;
+            do
+            {
+                int n = await parts[cur].ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+                if (n > 0) return n;
+                cur++;
+            } while (cur < parts.Length);
+            return 0;
+        }
+
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+        public override void SetLength(long value) { throw new NotSupportedException(); }
+        public override void Write(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                foreach (Stream s in parts) s.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    /// <summary>the rest of a body whose read failed: every read throws that error again</summary>
+    private sealed class FailingStream : Stream
+    {
+        private readonly IOException e;
+
+        internal FailingStream(IOException e) { this.e = e; }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) { throw e; }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+        public override void SetLength(long value) { throw new NotSupportedException(); }
+        public override void Write(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
+    }
+}

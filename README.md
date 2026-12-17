@@ -528,6 +528,19 @@ what PHP's own parser hands the app (`$_POST`, `$_FILES`, `php://input`). Tests:
 conformance suite, `conformance/http-cases.json` through `php -S`, the parser tests; `composer update` adds PSR-15,
 Symfony and Laravel). See `php/README.md`, which also says what is a sketch. Not on Packagist yet.
 
+## .NET (ASP.NET Core)
+
+The same guard and the same answers for ASP.NET Core apps, in `dotnet/` (package id `Xtarwall.XDefend`, .NET 8, 10 and
+11; not on NuGet yet). Middleware first in the pipeline; the app's form (`Request.Form`, `[FromForm]`, `IFormFile`) is the
+guard's own parse of the bytes it inspected, and `Request.Body` is the bytes it read. Tested with minimal APIs and MVC
+controllers through a real Kestrel. Details: [dotnet/README.md](dotnet/README.md).
+
+```csharp
+builder.Services.AddXDefend(o => o.Mode(Mode.Block));
+var app = builder.Build();
+app.UseXDefend();
+```
+
 Other languages: `rules/rules.json` holds the rules as data (patterns in a portable form Python, Go and the JVM read the same
 way, constants, responses; see `rules/README.md`) and `conformance/cases.json` is the contract every port must pass.
 

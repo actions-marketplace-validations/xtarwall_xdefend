@@ -1,6 +1,6 @@
 # Runs this repo's own XDefend check Action (`uses: ./`) against the fixtures in test/fixtures, asserting the exact
 # outputs and whether the job step passed or failed (JavaScript, Python, Go, Java and Kotlin, and the manifest-only PHP,
-# Ruby, .NET and Rust fixtures), runs `npm test` on Node 20, 22 and 24, and the Python, Go, JVM, PHP and Ruby ports
+# Ruby, .NET and Rust fixtures), runs `npm test` on Node 20, 22 and 24, and the Python, Go, JVM, PHP, Ruby and .NET ports
 # against the shared conformance suite. pull_request only,
 # never pull_request_target; the token is read-only and the action needs no token or secret at all.
 name: XDefend check self-test
@@ -157,6 +157,33 @@ jobs:
           bundle exec ruby -Ilib test/frameworks/test_rails.rb
           bundle exec ruby -Ilib test/frameworks/test_sinatra.rb
           gem build xdefend.gemspec
+
+  dotnet:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    name: dotnet (.NET 8, 10, 11)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+            11.0.x
+      - name: .NET port against the shared conformance suite (and real Kestrel for http-cases)
+        working-directory: dotnet
+        env:
+          DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+          DOTNET_NOLOGO: "1"
+        run: |
+          dotnet --list-sdks
+          dotnet restore Xtarwall.XDefend.sln || { sleep 15; dotnet restore Xtarwall.XDefend.sln; }
+          dotnet build Xtarwall.XDefend.sln -c Release --no-restore
+          dotnet test Xtarwall.XDefend.sln -c Release --no-build --logger "console;verbosity=normal"
+          dotnet pack src/Xtarwall.XDefend/Xtarwall.XDefend.csproj -c Release --no-build -o "$RUNNER_TEMP/nupkg"
+          ls -l "$RUNNER_TEMP/nupkg"
 
   action:
     runs-on: ubuntu-latest

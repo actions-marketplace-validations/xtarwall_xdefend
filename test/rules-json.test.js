@@ -20,6 +20,7 @@ test("rules/rules.json and its copies in python/xdefend/, go/, jvm/, php/ and ru
   assert.equal(read("jvm/src/main/resources/com/xtarwall/xdefend/rules.json"), RULES_JSON, "run: node scripts/export-rules.mjs");
   assert.equal(read("ruby/lib/xdefend/rules.json"), RULES_JSON, "run: node scripts/export-rules.mjs");
   assert.equal(read("php/resources/rules.json"), RULES_JSON, "run: node scripts/export-rules.mjs");
+  assert.equal(read("dotnet/src/Xtarwall.XDefend/rules.json"), RULES_JSON, "run: node scripts/export-rules.mjs");
   const j = JSON.parse(RULES_JSON);
   assert.deepEqual(j.rules.map((r) => r.id), RULE_IDS, "rule order is the JS order (the first match wins)");
   assert.equal(j.formatVersion, 1);
