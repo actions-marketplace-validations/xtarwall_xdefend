@@ -24,6 +24,7 @@ public sealed class Options
     internal int maxUpload;
     internal int proxyHops;
     internal int maxSources;
+    internal double bodyReadSeconds = 300;
     internal bool hints = true;
     internal Func<double> now;
     internal Action<Exception> onError;
@@ -87,6 +88,13 @@ public sealed class Options
 
     /// <summary>The size of the block and rate-limit tables (default 50000, 100..1000000).</summary>
     public Options MaxSources(int n) { maxSources = n; return this; }
+
+    /// <summary>
+    /// Block mode, ASP.NET middleware: the most time the guard waits for the body it inspects (default 300 seconds; 0 =
+    /// no limit beyond Kestrel's own minimum data rate). Past it the request is answered 408. The read is asynchronous,
+    /// so a slow client never holds a thread either way.
+    /// </summary>
+    public Options BodyReadSeconds(double seconds) { bodyReadSeconds = seconds; return this; }
 
     /// <summary>false = never print the one-time hint line.</summary>
     public Options Hints(bool b) { hints = b; return this; }

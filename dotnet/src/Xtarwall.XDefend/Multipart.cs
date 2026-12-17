@@ -253,6 +253,9 @@ internal static class Multipart
         if (found.Count == 0) return null;
         if (found.Count > 1) return BAD;
         string b = found[0];
+        // a quoted boundary with a backslash (boundary="a\"b") reads as a\ here but as a\"b in HeaderUtilities
+        // (Microsoft's MultipartReader): RFC 2046 bchars never hold one, so the two parsers can never disagree
+        if (b.IndexOf('\\') >= 0) return BAD;
         byte[] d = new byte[b.Length + 2];
         d[0] = (byte)'-';
         d[1] = (byte)'-';
@@ -628,8 +631,7 @@ internal static class Multipart
             {
                 try
                 {
-                    file = new FileStream(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()), FileMode.CreateNew,
-                        FileAccess.ReadWrite, FileShare.None, 4096, FileOptions.DeleteOnClose);
+                    file = openPrivate();
                     byte[] mb = mem.buf();
                     int mc = mem.count();
                     for (int at = 0; at < mc;)
@@ -670,6 +672,42 @@ internal static class Multipart
                 return;
             }
             mem.Write(p, 0, n);
+        }
+
+        /// <summary>
+        /// A temporary file only this process's user can read (0600 on Linux and macOS, set at creation, never widened by
+        /// the umask). On Unix its name is removed at once, so nothing is left behind even if the process dies; on Windows
+        /// it is a private file (FileShare.None) in the user's own temp folder, deleted when closed.
+        /// </summary>
+        internal static FileStream openPrivate() => openPrivate(Path.Combine(Path.GetTempPath(), "xdefend-" + Path.GetRandomFileName()), true);
+
+        internal static FileStream openPrivate(string path, bool unlink)
+        {
+            var fo = new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.ReadWrite,
+                Share = FileShare.None,
+                BufferSize = 4096,
+            };
+            if (OperatingSystem.IsWindows())
+            {
+                fo.Options = FileOptions.DeleteOnClose;
+                return new FileStream(path, fo);
+            }
+            fo.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            var f = new FileStream(path, fo);
+            if (!unlink) return f;
+            try
+            {
+                File.Delete(path); // the open handle keeps the data; no name left on disk
+            }
+            catch (Exception)
+            {
+                f.Dispose();
+                throw;
+            }
+            return f;
         }
 
         internal long size() => fileN + mem.Length;

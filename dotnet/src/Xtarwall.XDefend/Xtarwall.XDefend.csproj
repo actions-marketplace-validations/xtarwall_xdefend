@@ -6,7 +6,7 @@
     <PackageId>Xtarwall.XDefend</PackageId>
     <Version>0.1.0</Version>
     <Authors>Bhawesh Tibrewal</Authors>
-    <Description>XDefend: an in-process request guard for ASP.NET Core (the same rules and answers as the JavaScript, Python, Go and JVM guards). Observe by default; fails open; no network.</Description>
+    <Description>XDefend: an in-process request guard for ASP.NET Core (the same rules and answers as the JavaScript, Python, Go and JVM guards). Observe by default; an error inside the guard is never a silent pass; no network.</Description>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/xtarwall/xdefend</PackageProjectUrl>
     <RepositoryUrl>https://github.com/xtarwall/xdefend</RepositoryUrl>

@@ -38,6 +38,7 @@ public sealed class XDefend
     internal const int DEFAULT_MAX_UPLOAD = 25 << 20;
     internal static readonly Response PAYLOAD_TOO_LARGE = new Response(413, "Payload Too Large", null);
     internal static readonly Response UNSUPPORTED_ENCODING = new Response(415, "Unsupported Media Type", null);
+    internal static readonly Response REQUEST_TIMEOUT = new Response(408, "Request Timeout", null);
     internal const string TOO_LARGE = "body.too-large", ENCODING = "body.encoding", UNINSPECTABLE = "body.uninspectable";
 
     private const RegexOptions RX = RegexOptions.NonBacktracking | RegexOptions.CultureInvariant;
@@ -86,6 +87,7 @@ public sealed class XDefend
     internal readonly DecoyGuard decoys;
     internal readonly double blockMs, rlMatches, rlPerMs, rlHoldMs, maxSources;
     internal readonly int maxBody, maxRead, maxUpload, proxyHops;
+    internal readonly double bodyReadMs;
     internal readonly Func<double> clock;
     internal readonly Action<Exception> onErr;
     internal readonly Func<object, string> ipOf;
@@ -126,6 +128,7 @@ public sealed class XDefend
         uninspectOn = !off.Contains(UNINSPECTABLE);
         foreach (Rules.Rule r in global::Xtarwall.XDefend.Rules.ALL) if (!off.Contains(r.id)) rules.Add(r);
         rlOn = !o.rateLimitOff;
+        bodyReadMs = o.bodyReadSeconds < 0 || double.IsNaN(o.bodyReadSeconds) ? 0 : o.bodyReadSeconds * 1000;
         rlMatches = clamp(o.rlMatches, RL_MATCHES);
         rlPerMs = clamp(o.rlPerSeconds, RL_PER) * 1000;
         rlHoldMs = clamp(o.rlHoldSeconds, RL_HOLD) * 1000;
@@ -536,7 +539,10 @@ public sealed class XDefend
         }
     }
 
-    /// <summary>Decides one request. It never throws: any error inside the guard lets the request through (OnError is told).</summary>
+    /// <summary>
+    /// Decides one request. It never throws: an error inside the guard makes the request uninspectable (OnError is told):
+    /// 403 in block mode, reported as body.uninspectable in observe mode. It never turns into a silent pass.
+    /// </summary>
     public Decision Decide(Info info)
     {
         try
@@ -546,8 +552,14 @@ public sealed class XDefend
         catch (Exception e)
         {
             OnError(e);
-            return Decision.PASS;
+            return failClosed();
         }
+    }
+
+    /// <summary>the decision when the guard itself failed: never a silent pass</summary>
+    internal Decision failClosed()
+    {
+        return new Decision(Mode == Mode.Block && uninspectOn ? BLOCKED : null, UNINSPECTABLE);
     }
 
     private Decision decideOrThrow(Info info)
@@ -716,6 +728,7 @@ public sealed class XDefend
         internal string kind = "", enc = "", contentType = "", charset;
         internal bool read, uninspectable;
         internal IReadOnlyList<BodyPart> parts;
+        internal Decision decision; // decided once per request: the report and the answer share it
 
         internal Inspection(Info info) { this.info = info; }
 
@@ -779,7 +792,9 @@ public sealed class XDefend
         /// <summary>removes the spooled multipart copy</summary>
         public void Dispose()
         {
-            if (spool != null) spool.close();
+            var sp = spool;
+            spool = null;
+            if (sp != null) sp.close();
         }
     }
 
@@ -852,6 +867,22 @@ public sealed class XDefend
     /// </summary>
     public Inspection Inspect(Request r)
     {
+        // synchronous reads complete every await inline: one code path for both
+        return inspect(r, true, CancellationToken.None).AsTask().GetAwaiter().GetResult();
+    }
+
+    /// <summary>
+    /// <see cref="Inspect"/> with asynchronous body reads: no thread waits on a slow client. In block mode the body read is
+    /// bounded by <see cref="Options.BodyReadSeconds"/> (408 when it runs out); the token is the request's own (aborted =
+    /// <see cref="OperationCanceledException"/>).
+    /// </summary>
+    public Task<Inspection> InspectAsync(Request r, CancellationToken cancellationToken = default)
+    {
+        return inspect(r, false, cancellationToken).AsTask();
+    }
+
+    private async ValueTask<Inspection> inspect(Request r, bool sync, CancellationToken aborted)
+    {
         Info info = Info.Of(r.method, r.target);
         foreach (var e in r.headers) info.HeaderValues(e.Key, e.Value);
         foreach (string v in r.pathViews) info.PathView(v);
@@ -892,6 +923,13 @@ public sealed class XDefend
             if (!have) bodyCt = ct + "; charset=" + label;
         }
         BodyViews bv = null;
+        CancellationTokenSource limit = null;
+        if (!sync && bodyReadMs > 0 && Mode == Mode.Block)
+        {
+            limit = CancellationTokenSource.CreateLinkedTokenSource(aborted);
+            limit.CancelAfter(TimeSpan.FromMilliseconds(Math.Min(bodyReadMs, int.MaxValue)));
+        }
+        Reader rd = new Reader(r.body, sync, limit == null ? aborted : limit.Token, aborted);
         try
         {
             if (unread.Length != 0)
@@ -904,12 +942,12 @@ public sealed class XDefend
                 if (scan == Multipart.BAD) bv = new BodyViews(null, true);
                 else if (scan == null)
                 {
-                    (bv, unread) = readPlain(ins, "any", "", r.body, bodyCt);
+                    (bv, unread) = await readPlain(ins, "any", "", rd, bodyCt).ConfigureAwait(false);
                 }
                 else if (r.contentLength > maxUpload) unread = "too-large";
                 else
                 {
-                    (bv, unread) = readMultipart(ins, scan, r.body);
+                    (bv, unread) = await readMultipart(ins, scan, rd).ConfigureAwait(false);
                 }
             }
             else if (kind != "binary" && r.contentLength > maxRead && tooLargeOn && Mode == Mode.Block)
@@ -918,19 +956,35 @@ public sealed class XDefend
             }
             else
             {
-                (bv, unread) = readPlain(ins, kind, enc, r.body, bodyCt);
+                (bv, unread) = await readPlain(ins, kind, enc, rd, bodyCt).ConfigureAwait(false);
             }
             ins.read = true;
         }
+        catch (OperationCanceledException) when (aborted.IsCancellationRequested)
+        {
+            limit?.Dispose();
+            ins.Dispose(); // the client went away: no spooled copy outlives the request
+            throw;
+        }
         catch (Exception e)
         {
-            OnError(e); // fail open: the body is put back whatever happened
-            bv = null;
+            // never a silent pass: what could not be inspected is uninspectable (403 in block mode, reported in observe)
+            OnError(e);
+            bv = new BodyViews(null, true);
+            ins.head = null;
+            ins.parts = null;
             unread = "";
+            ins.read = true;
         }
+        finally
+        {
+            limit?.Dispose();
+        }
+        if (rd.timedOut) unread = "timeout";
         ins.uninspectable = bv != null && bv.uninspectable;
         if (bv != null && (bv.views.Count != 0 || bv.uninspectable)) info.body = bv;
         if (unread == "too-large" && !tooLargeOn || unread == "encoding" && !encodingOn) unread = "";
+        if (unread == "timeout" && Mode != Mode.Block) unread = "";
         ins.unread = unread;
         return ins;
     }
@@ -955,8 +1009,40 @@ public sealed class XDefend
         return a == 0 && b == s.Length ? s : s.Substring(a, b - a);
     }
 
-    private (BodyViews, string) readPlain(Inspection ins, string kind, string enc, Stream @in, string ct)
+    /// <summary>the body stream read synchronously (the core API) or asynchronously (the middleware), with the read deadline</summary>
+    internal sealed class Reader
     {
+        internal readonly Stream s;
+        internal readonly bool sync;
+        internal readonly CancellationToken token, aborted;
+        internal bool timedOut;
+
+        internal Reader(Stream s, bool sync, CancellationToken token, CancellationToken aborted)
+        {
+            this.s = s;
+            this.sync = sync;
+            this.token = token;
+            this.aborted = aborted;
+        }
+
+        internal async ValueTask<int> read(byte[] b, int off, int len)
+        {
+            if (sync) return s.Read(b, off, len);
+            try
+            {
+                return await s.ReadAsync(new Memory<byte>(b, off, len), token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!aborted.IsCancellationRequested && token.IsCancellationRequested)
+            {
+                timedOut = true;
+                throw new IOException("xdefend: the request body was not received in time");
+            }
+        }
+    }
+
+    private async ValueTask<(BodyViews, string)> readPlain(Inspection ins, string kind, string enc, Reader rd, string ct)
+    {
+        Stream @in = rd.s;
         byte[] buf = new byte[Math.Min(maxRead + 1, 64 << 10)];
         int n = 0;
         Stream rest = @in;
@@ -966,7 +1052,7 @@ public sealed class XDefend
             while (n < maxRead + 1)
             {
                 if (n == buf.Length) Array.Resize(ref buf, Math.Min(maxRead + 1, buf.Length * 2));
-                int k = @in.Read(buf, n, buf.Length - n);
+                int k = await rd.read(buf, n, buf.Length - n).ConfigureAwait(false);
                 if (k <= 0) break; // 0 = the end of the stream in .NET
                 n += k;
             }
@@ -984,11 +1070,30 @@ public sealed class XDefend
         ins.whole = whole;
         ins.replay = new SequenceStream(new MemoryStream(data, false), rest);
         var bi = global::Xtarwall.XDefend.Body.bodyInfo(kind, enc, data, whole, ct, maxRead);
-        return (new BodyViews(bi.views, !bi.ok), bi.unread);
+        if (enc.Length == 0 || data.Length == 0) return (new BodyViews(bi.views, !bi.ok), bi.unread);
+        // ASP.NET never inflates a request body by itself: an app reading Request.Body gets the encoded bytes. Those are
+        // read too, as the app would parse them (raw text, JSON, form), next to the inflated text (CROSS-PORT note).
+        List<object> all = bi.views == null ? new List<object>() : new List<object>(bi.views);
+        string rk = kind == "multipart" ? "any" : kind;
+        bool skip = false;
+        if (rk == "binary")
+        {
+            if (global::Xtarwall.XDefend.Body.sniff(data).Length == 0) skip = true;
+            else rk = "any";
+        }
+        if (!skip)
+        {
+            byte[] raw = data.Length > maxRead ? global::Xtarwall.XDefend.Body.copyOf(data, maxRead) : data;
+            List<object> rawViews = global::Xtarwall.XDefend.Body.bodyViewsOf(rk, raw, whole, ct)
+                ?? global::Xtarwall.XDefend.Body.bodyViewsOf("any", raw, whole, "");
+            if (rawViews != null) all.AddRange(rawViews);
+        }
+        return (new BodyViews(all, !bi.ok), bi.unread);
     }
 
-    private (BodyViews, string) readMultipart(Inspection ins, Multipart.Scan scan, Stream @in)
+    private async ValueTask<(BodyViews, string)> readMultipart(Inspection ins, Multipart.Scan scan, Reader rd)
     {
+        Stream @in = rd.s;
         Multipart.Spool sp = new Multipart.Spool();
         ins.spool = sp;
         byte[] buf = new byte[32 << 10];
@@ -998,7 +1103,7 @@ public sealed class XDefend
         {
             while (true)
             {
-                int n = @in.Read(buf, 0, buf.Length);
+                int n = await rd.read(buf, 0, buf.Length).ConfigureAwait(false);
                 if (n <= 0) break; // 0 = the end of the stream in .NET (Java: -1 ends, 0 loops)
                 sp.write(buf, n);
                 scan.feed(buf, n, false);
@@ -1014,7 +1119,11 @@ public sealed class XDefend
             OnError(e);
             rest = new FailingStream(e);
         }
-        ins.replay = new SequenceStream(sp.reader(), rest);
+        finally
+        {
+            // whatever happened (a scanner error too), the app's body is the copy, then the rest of the stream
+            ins.replay = new SequenceStream(sp.reader(), rest);
+        }
         if (over) return (new BodyViews(null, false), "too-large");
         scan.feed(buf, 0, true);
         if (scan.seen == 0) return (new BodyViews(null, false), "");
@@ -1023,35 +1132,52 @@ public sealed class XDefend
         return (new BodyViews(res.views, res.bad), res.tooLarge ? "too-large" : "");
     }
 
+    /// <summary>the one decision for this inspection (made on first use, then shared by the report and the answer)</summary>
+    internal Decision decisionOf(Inspection ins)
+    {
+        if (ins.decision == null) ins.decision = Decide(ins.info);
+        return ins.decision;
+    }
+
     /// <summary>
-    /// The answer for an inspected request: the guard's decision, or in block mode 413 / 415 for a body it could not
-    /// read whole (after every rule and view); null = let it through.
+    /// The answer for an inspected request: the guard's decision, or in block mode 413 / 415 / 408 for a body it could
+    /// not read whole (after every rule and view); null = let it through. The request is decided once: calling this and
+    /// <see cref="Reported"/> on the same inspection counts one match, not two.
     /// </summary>
     public Response Answer(Inspection ins)
     {
+        return Answer(ins, out _);
+    }
+
+    /// <summary><see cref="Answer(Inspection)"/> and <see cref="Reported"/> from one decision</summary>
+    public Response Answer(Inspection ins, out string reported)
+    {
+        reported = null;
         try
         {
-            Decision d = Decide(ins.info);
+            Decision d = decisionOf(ins);
+            reported = d.Rule ?? (ins.unread.Length == 0 ? null : ins.unread);
             Response resp = d.Respond;
             if (resp == null && ins.unread.Length != 0 && Mode == Mode.Block)
             {
-                resp = ins.unread == "encoding" ? UNSUPPORTED_ENCODING : PAYLOAD_TOO_LARGE;
+                resp = ins.unread == "encoding" ? UNSUPPORTED_ENCODING : ins.unread == "timeout" ? REQUEST_TIMEOUT : PAYLOAD_TOO_LARGE;
             }
             return resp;
         }
         catch (Exception e)
         {
             OnError(e);
-            return null;
+            Decision f = failClosed();
+            reported = f.Rule;
+            return f.Respond;
         }
     }
 
     /// <summary>what the guard reports for an inspected request in observe mode: the rule, else the unread mark, else null</summary>
     public string Reported(Inspection ins)
     {
-        Decision d = Decide(ins.info);
-        if (d.Rule != null) return d.Rule;
-        return ins.unread.Length == 0 ? null : ins.unread;
+        Answer(ins, out string reported);
+        return reported;
     }
 
     // ---- helpers: Java's collections and streams, with the same order semantics --------------------------------------

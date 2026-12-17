@@ -27,15 +27,20 @@ internal sealed class Kestrel : IAsyncDisposable
     internal WebApplication App;
     internal int Port;
 
-    internal static async Task<Kestrel> Start(Action<Options> configure)
+    internal static Task<Kestrel> Start(Action<Options> configure) => Start(configure, null, null, true);
+
+    /// <summary>build: more services; extra: more middleware and endpoints (after the guard); useXDefend false = AddXDefend alone</summary>
+    internal static async Task<Kestrel> Start(Action<Options> configure, Action<WebApplicationBuilder> build, Action<WebApplication> extra, bool useXDefend)
     {
         var b = WebApplication.CreateBuilder(new WebApplicationOptions { ApplicationName = typeof(Kestrel).Assembly.GetName().Name });
         b.Logging.ClearProviders();
         b.WebHost.UseKestrel(k => k.Listen(IPAddress.Loopback, 0));
         b.Services.AddControllers().AddApplicationPart(typeof(Kestrel).Assembly);
         b.Services.AddXDefend(o => { o.Hints(false); configure(o); });
+        build?.Invoke(b);
         var app = b.Build();
-        app.UseXDefend();
+        if (useXDefend) app.UseXDefend();
+        extra?.Invoke(app);
         // every endpoint answers what the app received: the body bytes, the form fields and files, and the guard's report
         app.MapPost("/body", async (HttpContext ctx) =>
         {
@@ -202,6 +207,14 @@ public sealed class EchoController : ControllerBase
 
     [HttpPost("field")]
     public IActionResult Field([FromForm] string q) => Content("q=" + q, "text/plain");
+
+    [HttpPost("limited")]
+    [RequestFormLimits(MultipartBodyLengthLimit = 200_000_000)]
+    public IActionResult Limited([FromForm] string q) => Content("q=" + q, "text/plain");
+
+    [HttpPost("few")]
+    [RequestFormLimits(ValueCountLimit = 2)]
+    public IActionResult Few([FromForm] string a) => Content("a=" + a, "text/plain");
 
     [HttpPost("json")]
     public IActionResult Json([FromBody] Payload p) => Content("name=" + p?.Name, "text/plain");

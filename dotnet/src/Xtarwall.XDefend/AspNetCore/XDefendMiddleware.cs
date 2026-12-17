@@ -5,12 +5,16 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Http.Metadata;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Primitives;
 
 namespace Xtarwall.XDefend.AspNetCore;
@@ -77,22 +81,44 @@ public sealed class XDefendMiddleware
         string routed = (r.PathBase + r.Path).Value;
         if (!string.IsNullOrEmpty(routed)) q.PathView(routed);
         bool canHaveBody = ctx.Features.Get<IHttpRequestBodyDetectionFeature>()?.CanHaveBody ?? (r.ContentLength ?? 0) > 0;
+        // an upgrade (WebSocket over HTTP/1.1, extended CONNECT over HTTP/2) carries no request body: Kestrel refuses an
+        // upgrade request with Content-Length or Transfer-Encoding, and what follows is the upgraded stream, never read here
+        bool framed = (r.ContentLength ?? 0) != 0 || r.Headers.ContainsKey("Transfer-Encoding");
+        if (!framed && ctx.Features.Get<IHttpUpgradeFeature>()?.IsUpgradableRequest == true) canHaveBody = false;
+        if (!framed && ctx.Features.Get<IHttpExtendedConnectFeature>()?.IsExtendedConnect == true) canHaveBody = false;
         if (canHaveBody) q.Body(r.Body, r.ContentLength ?? -1);
         else q.Body(null, 0);
         return q;
     }
 
+    /// <summary>HttpContext.Items key set by the first XDefend middleware on a request: a second one passes straight through.</summary>
+    internal const string SeenKey = "xdefend.seen";
+
+    static async Task Write(HttpContext ctx, Response resp)
+    {
+        byte[] text = Encoding.UTF8.GetBytes(resp.Text);
+        ctx.Response.StatusCode = resp.Status;
+        ctx.Response.ContentType = Response.ContentType;
+        foreach (var h in resp.Headers) ctx.Response.Headers[h.Key] = h.Value;
+        ctx.Response.ContentLength = text.Length;
+        await ctx.Response.Body.WriteAsync(text, 0, text.Length, ctx.RequestAborted).ConfigureAwait(false);
+    }
+
     public async Task InvokeAsync(HttpContext ctx)
     {
+        // AddXDefend puts the guard first (a startup filter); an app.UseXDefend() too never inspects or decides twice
+        if (ctx.Items.ContainsKey(SeenKey))
+        {
+            await next(ctx).ConfigureAwait(false);
+            return;
+        }
+        ctx.Items[SeenKey] = true;
         XDefend.Inspection ins;
         try
         {
-            // The guard reads the body synchronously (bounded by maxRead / maxUpload) on a pool thread, and the body the
-            // app reads afterwards is the guard's copy followed by the rest of Kestrel's stream, read through the same
-            // synchronous replay: synchronous I/O stays allowed for this request.
-            var bodyControl = ctx.Features.Get<IHttpBodyControlFeature>();
-            if (bodyControl != null) bodyControl.AllowSynchronousIO = true;
-            ins = await Task.Run(() => guard.Inspect(ToRequest(ctx)), ctx.RequestAborted).ConfigureAwait(false);
+            // the body is read asynchronously (bounded by maxRead / maxUpload and, in block mode, BodyReadSeconds): no
+            // thread waits on a slow client, and synchronous I/O stays exactly as the app configured it
+            ins = await guard.InspectAsync(ToRequest(ctx), ctx.RequestAborted).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested)
         {
@@ -100,26 +126,27 @@ public sealed class XDefendMiddleware
         }
         catch (Exception e)
         {
-            // fail open: Inspect catches its own errors, so only an adapter bug lands here; never silently
+            // never a silent pass: Inspect catches its own errors, so only an adapter bug lands here
             guard.OnError(e);
-            logger?.LogWarning(e, "xdefend: the request was let through uninspected after an adapter error");
+            logger?.LogWarning(e, "xdefend: the request could not be inspected (adapter error)");
+            Decision f = guard.failClosed();
+            ctx.Items[ReportedKey] = f.Rule;
+            if (f.Respond != null)
+            {
+                await Write(ctx, f.Respond).ConfigureAwait(false);
+                return;
+            }
             await next(ctx).ConfigureAwait(false);
             return;
         }
         try
         {
-            string reported = null;
-            try { reported = guard.Reported(ins); } catch (Exception e) { guard.OnError(e); }
+            // one decision per request: the report and the answer share it (rate-limit strikes counted once, decoys answer)
+            Response resp = guard.Answer(ins, out string reported);
             if (reported != null) ctx.Items[ReportedKey] = reported;
-            Response resp = guard.Answer(ins);
             if (resp != null)
             {
-                byte[] text = Encoding.UTF8.GetBytes(resp.Text);
-                ctx.Response.StatusCode = resp.Status;
-                ctx.Response.ContentType = Response.ContentType;
-                foreach (var h in resp.Headers) ctx.Response.Headers[h.Key] = h.Value;
-                ctx.Response.ContentLength = text.Length;
-                await ctx.Response.Body.WriteAsync(text, 0, text.Length, ctx.RequestAborted).ConfigureAwait(false);
+                await Write(ctx, resp).ConfigureAwait(false);
                 return;
             }
             Stream original = ctx.Request.Body;
@@ -142,15 +169,25 @@ public sealed class XDefendMiddleware
     }
 }
 
-/// <summary>The form the app reads: the guard's own parse (urlencoded pairs, multipart parts from its scanner).</summary>
+/// <summary>
+/// The form the app reads: the guard's own parse (urlencoded pairs, multipart parts from its scanner), built on the
+/// first read with ASP.NET's form limits (FormOptions, then the endpoint's [RequestFormLimits] / IFormOptionsMetadata).
+/// A form the guard refused, or one past those limits, throws <see cref="InvalidDataException"/> from every getter,
+/// <see cref="Form"/> included, so nothing (MVC's RequestFormLimitsFilter among others) ever mistakes it for "not read
+/// yet" and puts ASP.NET's own parser back over bytes the guard did not inspect.
+/// </summary>
 internal sealed class GuardForm : IFormFeature
 {
-    readonly IFormCollection form;
+    readonly HttpContext ctx;
+    readonly XDefend.Inspection ins;
     readonly string refusal;
+    IFormCollection form;
+    string failed;
 
-    GuardForm(IFormCollection form, string refusal)
+    GuardForm(HttpContext ctx, XDefend.Inspection ins, string refusal)
     {
-        this.form = form;
+        this.ctx = ctx;
+        this.ins = ins;
         this.refusal = refusal;
     }
 
@@ -160,75 +197,174 @@ internal sealed class GuardForm : IFormFeature
         if (kind != "form" && kind != "multipart")
         {
             // the guard did not read it as a form; if ASP.NET would (a Content-Type the guard reads otherwise), refuse
-            if (ins.Body != null && ctx.Request.HasFormContentType) return new GuardForm(null, "the guard did not read this body as a form");
+            if (ins.Body != null && ctx.Request.HasFormContentType) return new GuardForm(ctx, ins, "the guard did not read this body as a form");
             return null;
         }
-        if (kind == "form")
+        if (kind == "form" && ins.FormBody == null) return new GuardForm(ctx, ins, "the form was not read whole and inspected");
+        if (kind == "multipart" && ins.Parts == null) return new GuardForm(ctx, ins, "the multipart body was not read whole and inspected");
+        return new GuardForm(ctx, ins, null);
+    }
+
+    /// <summary>ASP.NET's form limits for this request: FormOptions, then the endpoint's metadata over it</summary>
+    internal sealed class Limits
+    {
+        internal int ValueCount, KeyLength, ValueLength, BoundaryLength, HeadersCount, HeadersLength;
+        internal long MultipartBodyLength;
+
+        internal static Limits Of(HttpContext ctx)
+        {
+            FormOptions fo = ctx.RequestServices?.GetService<IOptions<FormOptions>>()?.Value ?? new FormOptions();
+            var ep = ctx.GetEndpoint();
+            IFormOptionsMetadata md = ep?.Metadata.GetMetadata<IFormOptionsMetadata>();
+            var attr = md == null ? ep?.Metadata.GetMetadata<Microsoft.AspNetCore.Mvc.RequestFormLimitsAttribute>() : null;
+            if (attr != null)
+            {
+                return new Limits
+                {
+                    ValueCount = attr.ValueCountLimit,
+                    KeyLength = attr.KeyLengthLimit,
+                    ValueLength = attr.ValueLengthLimit,
+                    BoundaryLength = attr.MultipartBoundaryLengthLimit,
+                    HeadersCount = attr.MultipartHeadersCountLimit,
+                    HeadersLength = attr.MultipartHeadersLengthLimit,
+                    MultipartBodyLength = attr.MultipartBodyLengthLimit,
+                };
+            }
+            var l = new Limits
+            {
+                ValueCount = md?.ValueCountLimit ?? fo.ValueCountLimit,
+                KeyLength = md?.KeyLengthLimit ?? fo.KeyLengthLimit,
+                ValueLength = md?.ValueLengthLimit ?? fo.ValueLengthLimit,
+                BoundaryLength = md?.MultipartBoundaryLengthLimit ?? fo.MultipartBoundaryLengthLimit,
+                HeadersCount = md?.MultipartHeadersCountLimit ?? fo.MultipartHeadersCountLimit,
+                HeadersLength = md?.MultipartHeadersLengthLimit ?? fo.MultipartHeadersLengthLimit,
+                MultipartBodyLength = md?.MultipartBodyLengthLimit ?? fo.MultipartBodyLengthLimit,
+            };
+            return l;
+        }
+    }
+
+    static InvalidDataException Over(string what, long limit) => new InvalidDataException(what + " limit " + limit + " exceeded.");
+
+    IFormCollection Build()
+    {
+        var lim = Limits.Of(ctx);
+        if (ins.BodyKind == "form")
         {
             byte[] b = ins.FormBody;
-            if (b == null) return new GuardForm(null, "the form was not read whole and inspected");
-            var fields = new Dictionary<string, StringValues>(StringComparer.OrdinalIgnoreCase);
+            if (b == null) throw new InvalidDataException("xdefend: the form was not read whole and inspected");
             var order = new List<string>();
             var vals = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             string text = Js.utf8Text(b);
+            int count = 0;
             foreach (string piece in text.Split('&'))
             {
                 if (piece.Length == 0) continue;
                 int i = piece.IndexOf('=');
+                int keyLen = i >= 0 ? i : piece.Length;
+                if (keyLen > lim.KeyLength) throw Over("Form key length", lim.KeyLength);
+                if (i >= 0 && piece.Length - i - 1 > lim.ValueLength) throw Over("Form value length", lim.ValueLength);
+                if (++count > lim.ValueCount) throw Over("Form value count", lim.ValueCount);
                 string k = Rules.decParam(i >= 0 ? piece.Substring(0, i) : piece);
                 string v = Rules.decParam(i >= 0 ? piece.Substring(i + 1) : "");
                 if (!vals.TryGetValue(k, out var l)) { l = new List<string>(); vals[k] = l; order.Add(k); }
                 l.Add(v);
             }
+            var fields = new Dictionary<string, StringValues>(StringComparer.OrdinalIgnoreCase);
             foreach (var k in order) fields[k] = new StringValues(vals[k].ToArray());
-            return new GuardForm(new FormCollection(fields), null);
+            return new FormCollection(fields);
         }
         var parts = ins.Parts;
-        if (parts == null) return new GuardForm(null, "the multipart body was not read whole and inspected");
+        if (parts == null) throw new InvalidDataException("xdefend: the multipart body was not read whole and inspected");
+        if (ins.SpooledSize > lim.MultipartBodyLength) throw Over("Multipart body length", lim.MultipartBodyLength);
+        Match bm = Body.BOUNDARY.Match(ins.ContentType ?? "");
+        if (bm.Success)
+        {
+            string boundary = bm.Groups[1].Success ? bm.Groups[1].Value : bm.Groups[2].Value;
+            if (boundary.Length > lim.BoundaryLength) throw Over("Multipart boundary length", lim.BoundaryLength);
+        }
         var fvals = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
         var forder = new List<string>();
         var files = new FormFileCollection();
+        int fieldCount = 0;
         foreach (var p in parts)
         {
+            if (p.Headers.Count > lim.HeadersCount) throw Over("Multipart headers count", lim.HeadersCount);
+            long hl = 0;
+            foreach (var h in p.Headers) hl += h.Key.Length + 2 + (h.Value?.Length ?? 0) + 2;
+            if (hl > lim.HeadersLength) throw Over("Multipart headers length", lim.HeadersLength);
+            string name = p.Name ?? "";
+            if (name.Length > lim.KeyLength) throw Over("Form key length", lim.KeyLength);
             if (p.IsFile)
             {
+                if (files.Count >= lim.ValueCount) throw Over("Form value count", lim.ValueCount);
                 files.Add(new GuardFile(ins, p));
                 continue;
             }
-            string value;
+            if (++fieldCount > lim.ValueCount) throw Over("Form value count", lim.ValueCount);
+            if (p.Size > lim.ValueLength) throw Over("Form value length", lim.ValueLength);
+            // one copy: the part's bytes straight from the spool into an array of its exact size
+            byte[] raw = new byte[(int)p.Size];
             using (var s = ins.Open(p))
-            using (var m = new MemoryStream())
             {
-                s.CopyTo(m);
-                value = Js.utf8Text(m.ToArray());
+                int at = 0;
+                while (at < raw.Length)
+                {
+                    int n = s.Read(raw, at, raw.Length - at);
+                    if (n <= 0) throw new InvalidDataException("xdefend: the spooled part ended early");
+                    at += n;
+                }
             }
-            string name = p.Name ?? "";
+            string value = Js.utf8Text(raw);
             if (!fvals.TryGetValue(name, out var l)) { l = new List<string>(); fvals[name] = l; forder.Add(name); }
             l.Add(value);
         }
         var f2 = new Dictionary<string, StringValues>(StringComparer.OrdinalIgnoreCase);
         foreach (var k in forder) f2[k] = new StringValues(fvals[k].ToArray());
-        return new GuardForm(new FormCollection(f2, files), null);
+        return new FormCollection(f2, files);
     }
 
     public bool HasFormContentType => true;
 
     public IFormCollection Form
     {
-        get => form;
+        get => ReadForm(); // never null: null reads as "not read yet" and MVC would put ASP.NET's parser back
         set => throw new InvalidOperationException("xdefend: the form is the one the guard inspected");
     }
 
     public IFormCollection ReadForm()
     {
-        if (form == null) throw new InvalidDataException("xdefend: " + refusal);
+        if (refusal != null) throw new InvalidDataException("xdefend: " + refusal);
+        if (failed != null) throw new InvalidDataException(failed);
+        if (form != null) return form;
+        try
+        {
+            form = Build();
+        }
+        catch (InvalidDataException e)
+        {
+            failed = e.Message;
+            throw;
+        }
+        catch (Exception e)
+        {
+            // never fall back to another parse: an error building the guard's form refuses it
+            failed = "xdefend: the form could not be built (" + e.GetType().Name + ")";
+            throw new InvalidDataException(failed, e);
+        }
         return form;
     }
 
     public Task<IFormCollection> ReadFormAsync(CancellationToken cancellationToken)
     {
-        if (form == null) return Task.FromException<IFormCollection>(new InvalidDataException("xdefend: " + refusal));
-        return Task.FromResult(form);
+        try
+        {
+            return Task.FromResult(ReadForm());
+        }
+        catch (InvalidDataException e)
+        {
+            return Task.FromException<IFormCollection>(e);
+        }
     }
 }
 
@@ -244,6 +380,17 @@ internal sealed class GuardFile : IFormFile
         this.ins = ins;
         this.part = part;
         foreach (var h in part.Headers) headers[h.Key] = h.Value;
+        // ASP.NET (and an app re-parsing ContentDisposition) prefers filename*, the guard's scanner filename: when a part
+        // sends both and they name different files, the form is refused rather than handing the app a name nobody checked
+        string cd = null;
+        foreach (var h in part.Headers) if (string.Equals(h.Key, "content-disposition", StringComparison.OrdinalIgnoreCase)) cd = h.Value;
+        var ps = cd == null ? null : Multipart.dispositionParams(cd);
+        if (ps != null && ps.TryGetValue("filename", out string plain) && ps.TryGetValue("filename*", out string star))
+        {
+            string decoded = Multipart.submittedName(new Dictionary<string, string>(StringComparer.Ordinal) { ["filename*"] = star });
+            if (!string.Equals(decoded, plain, StringComparison.Ordinal))
+                throw new InvalidDataException("xdefend: the part's filename and filename* name different files");
+        }
     }
 
     public string ContentType => part.ContentType;
@@ -267,26 +414,47 @@ internal sealed class GuardFile : IFormFile
     }
 }
 
-/// <summary>Registration: <c>builder.Services.AddXDefend(o =&gt; o.Mode(Mode.Block))</c>, then <c>app.UseXDefend()</c> first.</summary>
+/// <summary>Inserts the guard at the very start of the pipeline, before anything WebApplication adds (routing, auth).</summary>
+internal sealed class XDefendStartupFilter : IStartupFilter
+{
+    public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next)
+    {
+        return app =>
+        {
+            app.UseMiddleware<XDefendMiddleware>(app.ApplicationServices.GetRequiredService<XDefend>());
+            next(app);
+        };
+    }
+}
+
+/// <summary>
+/// Registration: <c>builder.Services.AddXDefend(o =&gt; o.Mode(Mode.Block))</c> is enough: it puts the guard first in the
+/// pipeline, before the routing, authentication and authorization WebApplication adds by itself. <c>app.UseXDefend()</c>
+/// is then optional (it never runs the guard twice).
+/// </summary>
 public static class XDefendExtensions
 {
-    /// <summary>Registers one guard (a singleton: its block and rate-limit tables are shared by every request).</summary>
+    /// <summary>
+    /// Registers one guard (a singleton: its block and rate-limit tables are shared by every request) and puts it first
+    /// in the pipeline through a startup filter, so remote-authentication callbacks, 401s and 403s are inspected too.
+    /// </summary>
     public static IServiceCollection AddXDefend(this IServiceCollection services, Action<Options> configure = null)
     {
         var o = new Options();
         configure?.Invoke(o);
         services.AddSingleton(_ => XDefend.Create(o));
+        services.Insert(0, ServiceDescriptor.Transient<IStartupFilter, XDefendStartupFilter>());
         return services;
     }
 
-    /// <summary>Puts the guard first in the pipeline: the registered one (AddXDefend), else an observe-mode guard.</summary>
+    /// <summary>Adds the guard here: the registered one (AddXDefend, which already put it first), else an observe-mode guard.</summary>
     public static IApplicationBuilder UseXDefend(this IApplicationBuilder app)
     {
         var g = app.ApplicationServices.GetService<XDefend>() ?? XDefend.Create(new Options());
         return app.UseMiddleware<XDefendMiddleware>(g);
     }
 
-    /// <summary>Puts a guard with these options first in the pipeline.</summary>
+    /// <summary>Adds a guard with these options here (without AddXDefend, call it before UseRouting and authentication).</summary>
     public static IApplicationBuilder UseXDefend(this IApplicationBuilder app, Action<Options> configure)
     {
         var o = new Options();
@@ -294,6 +462,6 @@ public static class XDefendExtensions
         return app.UseMiddleware<XDefendMiddleware>(XDefend.Create(o));
     }
 
-    /// <summary>Puts this guard first in the pipeline.</summary>
+    /// <summary>Adds this guard here.</summary>
     public static IApplicationBuilder UseXDefend(this IApplicationBuilder app, XDefend guard) => app.UseMiddleware<XDefendMiddleware>(guard);
 }
