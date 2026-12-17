@@ -128,14 +128,14 @@ export function readManifest(name, text, file, ctx) {
     const t = stripComments(text);
     const re = /["']com\.xtarwall:xdefend(?::([^"'\s]{1,60}))?["']|group\s*[:=]\s*["']com\.xtarwall["']\s*,\s*name\s*[:=]\s*["']xdefend["']/g;
     for (let m; (m = re.exec(t)); ) {
-      // the configuration name just before it (testImplementation, androidTestImplementation, ...): a bounded back-scan
+      // the configuration name just before it (testImplementation, androidTestImplementation, debugImplementation, ...): a bounded back-scan
       const stop = Math.max(t.lastIndexOf("\n", m.index) + 1, m.index - 80);
       let j = m.index - 1;
       while (j >= stop && (t[j] === " " || t[j] === "\t" || t[j] === "(")) j--;
       let k = j;
       while (k >= stop && /\w/.test(t[k])) k--;
       const conf = t.slice(k + 1, j + 1);
-      if (add("jvm", m.index, m[1] ?? "(map notation)", /test/i.test(conf) ? "test scope" : "dependencies")) break;
+      if (add("jvm", m.index, m[1] ?? "(map notation)", /test|debug/i.test(conf) ? "test scope" : "dependencies")) break;
     }
   } else if (name === "composer.json") {
     let j; try { j = JSON.parse(text); } catch { return out; }

@@ -637,6 +637,7 @@ test("F14-F16 installs: dev, test, optional, extras, managed and conditional lin
   assert.equal(inst({ "pom.xml": POM(`<build><plugins><plugin><dependencies>${DEP}</dependencies></plugin></plugins></build>`) }), "no", "a plugin's classpath");
   assert.equal(inst({ "pom.xml": POM("<dependencies><dependency><groupId>com.xtarwall</groupId><version>0.1.0</version><artifactId>xdefend</artifactId></dependency></dependencies>") }), "yes", "any child order");
   assert.equal(inst({ "build.gradle": "dependencies {\n  androidTestImplementation 'com.xtarwall:xdefend:0.1.0'\n}\n" }), "dev");
+  assert.equal(inst({ "build.gradle": "dependencies {\n  debugImplementation 'com.xtarwall:xdefend:0.1.0'\n}\n" }), "dev");
   assert.equal(inst({ "A.csproj": '<Project><ItemGroup><PackageReference Include="Xtarwall.XDefend" Version="1" Condition="\'$(Configuration)\'==\'Debug\'" /></ItemGroup></Project>' }), "dev", "Condition on the reference");
   assert.equal(inst({ "A.csproj": '<Project><ItemGroup Condition="false"><PackageReference Include="Xtarwall.XDefend" Version="1" /></ItemGroup></Project>' }), "dev", "Condition on the ItemGroup");
   const cs = read(app({ "A.csproj": '<Project><ItemGroup><PackageReference Include="Xtarwall.XDefend"><Version>1.2.3</Version></PackageReference></ItemGroup></Project>' }));
@@ -661,7 +662,9 @@ test("F17 per language: a wired JavaScript service never hides an unwired or unc
   const both = read(app({ ...JS, "requirements.txt": "xdefend\n", "app.py": `from xdefend import create_guard\napp = create_guard(mode="block").asgi(app)\n` }));
   assert.deepEqual([both.s.wired, evaluate(both.s, "block").ok], ["yes", true], "both wired, both block");
   const pyDev = read(app({ ...JS, "requirements-dev.txt": "xdefend\n" }));
-  assert.equal(pyDev.s.wired, "yes", "a dev-only install with no guard is not a service");
+  assert.equal(pyDev.s.wired, "unclear", "any install line of another language counts, even a dev one");
+  const rel = read(app({ ...JS, "A.csproj": `<Project><ItemGroup Condition="'$(Configuration)'=='Release'"><PackageReference Include="Xtarwall.XDefend" Version="1" /></ItemGroup></Project>` }));
+  assert.deepEqual([rel.s.wired, evaluate(rel.s, "wired").ok], ["unclear", false], "a Release-only .NET reference is not hidden by a wired JS guard");
   const jsOnly = read(fixture("wired-block"));
   assert.doesNotMatch(renderSummary(jsOnly.r, jsOnly.s, evaluate(jsOnly.s, "block"), "block", false), /\| Language \|/, "JavaScript-only output unchanged");
 });

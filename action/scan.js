@@ -750,10 +750,10 @@ export function summarize(r) {
   // languages whose manifest is read but whose wiring is not (yet): never reported as wired, never as "no"
   const unchecked = [...new Set(r.installs.filter((i) => i.lang && !WIRING_READ.has(i.lang)).map((i) => i.lang))];
   // wired, per language: JavaScript as before (any mounted guard), each other language on its own guards, and the
-  // manifest-only languages "not checked". A language counts when it has a guard, a production install or (JavaScript)
-  // a copied-in guard.js; when none does, every language with any install counts. The repo is "yes" only when EVERY
-  // counted language is yes, "no" only when every one is no, else "unclear": a wired JavaScript service never hides
-  // an unwired Python service or a manifest-only Rust crate.
+  // manifest-only languages "not checked". Every language found counts (a guard, any install, even dev, optional or
+  // conditional, or a copied-in guard.js). The repo is "yes" only when EVERY language is yes, "no" only when every one
+  // is no, else "unclear": a wired JavaScript service never hides an unwired Python service, a Release-only .NET
+  // reference or a manifest-only Rust crate.
   const langs = [...new Set([...r.installs.map((i) => i.lang ?? "js"), ...(r.vendored.length ? ["js"] : []), ...r.guards.map((g) => g.lang ?? "js")])].sort((a, b) => (a === "js" ? -1 : b === "js" ? 1 : a < b ? -1 : 1));
   const byLang = langs.map((l) => {
     const ins = r.installs.filter((i) => (i.lang ?? "js") === l), gs = r.guards.filter((g) => (g.lang ?? "js") === l);
@@ -766,8 +766,7 @@ export function summarize(r) {
       mode: !lv.length ? "none" : lm.has("unknown") ? "unknown" : lm.size > 1 ? "mixed" : [...lm][0],
     };
   });
-  let considered = byLang.filter((x) => x.guards || x.installed === "yes" || x.installed === "vendored");
-  if (!considered.length) considered = byLang.filter((x) => x.installs);
+  const considered = byLang;
   const ws = considered.map((x) => (x.wired === "not checked" ? "unclear" : x.wired));
   const wired = !ws.length ? "no" : ws.every((w) => w === "yes") ? "yes" : ws.every((w) => w === "no") ? "no" : "unclear";
   // every live guard counts for the mode, mounted or not: one this check saw no mount for may still be mounted

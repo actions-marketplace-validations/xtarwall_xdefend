@@ -63,7 +63,7 @@ It reads these languages today:
   constructed, or `MIDDLEWARE +=` / `.append` / under `if` is reported as `unclear`, never as `yes`. A `yes` is a
   static match in the source, not proof that the code runs.
 - **Every language counts.** In a repo with more than one language, `wired` is `yes` only when every language found
-  (a guard, a production install, or a copied-in `guard.js`) is wired; a wired JavaScript service never stands in for
+  (a guard, any install line, dev, optional and conditional ones included, or a copied-in `guard.js`) is wired; a wired JavaScript service never stands in for
   an unwired Python service or a manifest-only Rust crate. The summary then adds a per-language table.
 - **PHP, Ruby, .NET and Rust:** the install line only (`xtarwall/xdefend` in `composer.json`, gem `xdefend` in a
   `Gemfile` or `.gemspec`, `Xtarwall.XDefend` in a `.csproj`, crate `xdefend` in `Cargo.toml`). The wiring is **not
