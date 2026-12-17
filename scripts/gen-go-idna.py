@@ -10,8 +10,7 @@ import unicodedata
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "..", "go", "idna_table.go")
 N = lambda s: unicodedata.normalize("NFKC", s)
-# the code points the WHATWG / UTS 46 mapping ignores (as the Python port's _IGNORED)
-IGNORED = set("­​⁠﻿͏᠋᠌᠍") | {chr(c) for c in range(0xFE00, 0xFE10)}
+# (the code points a host drops are constants.hostIgnored in rules.json; the Go code strips them before mapping)
 BAD_CATS = {"Cc", "Cf", "Cs", "Co", "Cn", "Zs", "Zl", "Zp"}
 
 
@@ -47,8 +46,6 @@ for cp in range(0x80, 0x110000):
     if 0xD800 <= cp <= 0xDFFF:
         continue
     c = chr(cp)
-    if c in IGNORED:
-        continue
     m = N(N(c).lower())
     if m != c:
         mapping.append((cp, m))
@@ -63,9 +60,6 @@ lines = [
     "",
     "// idnaUnicodeVersion is the Unicode version the tables below were generated from.",
     'const idnaUnicodeVersion = "%s"' % unicodedata.unidata_version,
-    "",
-    "// idnaIgnored: code points the host mapping drops.",
-    "var idnaIgnored = map[rune]bool{" + ", ".join("0x%04X: true" % ord(c) for c in sorted(IGNORED)) + "}",
     "",
     "// idnaMap: NFKC(lower(NFKC(c))) for every non-ASCII code point where it differs from c.",
     "var idnaMap = map[rune]string{",

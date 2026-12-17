@@ -5,9 +5,6 @@ package xdefend
 // idnaUnicodeVersion is the Unicode version the tables below were generated from.
 const idnaUnicodeVersion = "16.0.0"
 
-// idnaIgnored: code points the host mapping drops.
-var idnaIgnored = map[rune]bool{0x00AD: true, 0x034F: true, 0x180B: true, 0x180C: true, 0x180D: true, 0x200B: true, 0x2060: true, 0xFE00: true, 0xFE01: true, 0xFE02: true, 0xFE03: true, 0xFE04: true, 0xFE05: true, 0xFE06: true, 0xFE07: true, 0xFE08: true, 0xFE09: true, 0xFE0A: true, 0xFE0B: true, 0xFE0C: true, 0xFE0D: true, 0xFE0E: true, 0xFE0F: true, 0xFEFF: true}
-
 // idnaMap: NFKC(lower(NFKC(c))) for every non-ASCII code point where it differs from c.
 var idnaMap = map[rune]string{
 	0x00A0: " ", 0x00A8: " \u0308", 0x00AA: "a", 0x00AF: " \u0304", 0x00B2: "2", 0x00B3: "3",

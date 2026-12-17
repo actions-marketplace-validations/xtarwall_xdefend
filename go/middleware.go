@@ -4,17 +4,20 @@ package xdefend
 // would decode twice), the headers, the source IP and, with body inspection on, the body: what a JavaScript app's
 // body parser hands the JS guard (express.json() and friends), read here because Go has no parser in front.
 //
-// Bodies, as the JS guard sees them behind Express's parsers:
-//   - JSON (application/json, *+json), chunked or not, up to MaxRead bytes: parsed, and walked whole by the SSRF rule
-//     (a URL past MaxBody is still found); the text rules read its first MaxBody characters.
-//   - forms (application/x-www-form-urlencoded), text/*, XML and GraphQL: read as text (MaxBody characters); the SSRF
-//     rule splits a form at '&' and %-decodes each part.
+// Bodies, as the JS guard sees them behind express.json() and express.urlencoded() (the reference Python port does
+// the same, from rules.json guard.bodyReadCap):
+//   - JSON (application/json, application/*+json; never jsonp) and urlencoded forms, chunked or not, up to MaxRead
+//     bytes (default bodyReadCap, 102,400: body-parser's 100 kB): parsed, as the parsers hand them over. A JSON object
+//     or array is walked whole by the SSRF rule (a URL past MaxBody is still found) and JSON.stringify of it is compact,
+//     so whitespace cannot push a field past MaxBody. A form is a flat object; a repeated key, an array.
+//   - a body that does not parse, or one past MaxRead, is checked as its raw text (the first MaxBody characters).
 //   - gzip / deflate bodies are inflated first (as body-parser does), at most MaxRead bytes.
-//   - in block mode, a JSON or form body the guard cannot read whole (over MaxRead, or a content encoding it cannot
-//     undo) is answered 413 / 415 as Express's body parser answers it before the JS guard ever runs; in observe mode
-//     it goes on, and its first MaxRead bytes are checked.
-//   - other types (multipart, binary) are not read, as in JS.
-// The next handler always gets the body unchanged: every byte read is handed on, followed by the rest of the stream.
+//   - block mode only: a JSON or form body the guard cannot read whole (past MaxRead, or a content encoding it cannot
+//     undo) is answered 413 / 415, as Express's body parser answers it before the JS guard (or the app) ever runs.
+//     Observe mode never answers: such a body goes on, its first MaxRead bytes checked.
+//   - other types (text, multipart, binary) are not read, as in JS.
+// Headers repeated in the request are joined as Node's http module joins them. The next handler always gets the body
+// unchanged: every byte read is handed on, followed by the rest of the stream.
 
 import (
 	"bytes"
@@ -26,7 +29,10 @@ import (
 	"strings"
 )
 
-var textTypeRe = regexp.MustCompile(`^(?:application/(?:json|[0-9A-Za-z_.+-]+\+json|x-www-form-urlencoded|graphql|xml|[0-9A-Za-z_.+-]+\+xml)|text/[0-9A-Za-z_.+-]+)$`)
+var (
+	jsonTypeRe = regexp.MustCompile(`^application/(?:[!#$&^_.+0-9a-z-]*\+)?json\b`) // never application/jsonp
+	formTypeRe = regexp.MustCompile(`^application/x-www-form-urlencoded\b`)
+)
 
 type bodyKind int
 
@@ -34,23 +40,68 @@ const (
 	bodyNone bodyKind = iota
 	bodyJSON
 	bodyForm
-	bodyText
 )
 
+// kindOf: the bodies an Express app's express.json() / express.urlencoded() would parse.
 func kindOf(contentType string) bodyKind {
-	ct := strings.ToLower(strings.TrimSpace(contentType))
-	if i := strings.IndexByte(ct, ';'); i >= 0 {
-		ct = strings.TrimSpace(ct[:i])
-	}
+	ct := strings.ToLower(contentType)
 	switch {
-	case !textTypeRe.MatchString(ct):
-		return bodyNone
-	case ct == "application/json" || strings.HasSuffix(ct, "+json"):
+	case jsonTypeRe.MatchString(ct):
 		return bodyJSON
-	case ct == "application/x-www-form-urlencoded":
+	case formTypeRe.MatchString(ct):
 		return bodyForm
 	}
-	return bodyText
+	return bodyNone
+}
+
+// parseForm is express.urlencoded() (Node querystring): a flat object, a repeated key an array, '+' a space.
+func parseForm(text string) jsObject {
+	var o objBuilder
+	for _, piece := range strings.Split(text, "&") {
+		if piece == "" {
+			continue
+		}
+		k, v := piece, ""
+		if i := strings.IndexByte(piece, '='); i >= 0 {
+			k, v = piece[:i], piece[i+1:]
+		}
+		k, v = decParam(k), decParam(v)
+		if i, ok := o.idx[k]; ok {
+			if arr, isArr := o.props[i].v.([]any); isArr {
+				o.props[i].v = append(arr, v)
+			} else {
+				o.props[i].v = []any{o.props[i].v, v}
+			}
+			continue
+		}
+		o.set(k, v)
+	}
+	return o.done()
+}
+
+// Node's http module: a repeated header in this list keeps its FIRST value; cookie is joined with "; ", set-cookie
+// stays a list, every other repeated header is joined with ", ".
+var firstOnly = map[string]bool{"age": true, "authorization": true, "content-length": true, "content-type": true, "etag": true,
+	"expires": true, "from": true, "host": true, "if-modified-since": true, "if-unmodified-since": true, "last-modified": true,
+	"location": true, "max-forwards": true, "proxy-authorization": true, "referer": true, "retry-after": true, "server": true,
+	"user-agent": true}
+
+func nodeHeaders(h http.Header) http.Header {
+	out := make(http.Header, len(h))
+	for k, vs := range h {
+		name := strings.ToLower(k)
+		switch {
+		case len(vs) <= 1 || name == "set-cookie":
+			out[name] = append(out[name], vs...)
+		case firstOnly[name]:
+			out[name] = []string{vs[0]}
+		case name == "cookie":
+			out[name] = []string{strings.Join(vs, "; ")}
+		default:
+			out[name] = []string{strings.Join(vs, ", ")}
+		}
+	}
+	return out
 }
 
 type replayBody struct {
@@ -142,9 +193,9 @@ func (g *Guard) InfoFrom(r *http.Request) (info Info, unread string) {
 	if target == "" && r.URL != nil {
 		target = r.URL.RequestURI()
 	}
-	info = Info{Method: r.Method, URL: target, Headers: r.Header}
+	info = Info{Method: r.Method, URL: target, Headers: nodeHeaders(r.Header)}
 	if g.ipOf != nil {
-		info.IP = g.ipOf(r)
+		info.IP = g.callIPOf(r)
 	} else {
 		info.IP = g.ipFrom(splitHostPort(r.RemoteAddr), strings.Join(r.Header.Values("X-Forwarded-For"), ", "))
 	}
@@ -156,14 +207,10 @@ func (g *Guard) InfoFrom(r *http.Request) (info Info, unread string) {
 		return info, ""
 	}
 	enc := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding")))
-	strict := kind == bodyJSON || kind == bodyForm
 	if enc != "" && enc != "identity" && enc != "gzip" && enc != "x-gzip" && enc != "deflate" {
-		if strict {
-			return info, "encoding"
-		}
-		return info, ""
+		return info, "encoding"
 	}
-	if strict && r.ContentLength > int64(g.maxRead) && g.Mode() == Block {
+	if r.ContentLength > int64(g.maxRead) && g.Mode() == Block {
 		return info, "too-large" // answered without reading it
 	}
 	raw, whole, err := readBody(r, g.maxRead)
@@ -178,13 +225,26 @@ func (g *Guard) InfoFrom(r *http.Request) (info Info, unread string) {
 	switch {
 	case kind == bodyJSON && whole:
 		info.Body = jsonBody(raw)
+	case kind == bodyForm && whole:
+		info.Body = parsedJSON{parseForm(utf8Text(raw))}
 	default:
 		info.Body = utf8Text(raw)
 	}
-	if strict && !whole {
+	if !whole {
 		return info, "too-large"
 	}
 	return info, ""
+}
+
+// callIPOf runs Options.IPOf; a panicking IPOf is reported and the request is still checked, without an IP (guard.js).
+func (g *Guard) callIPOf(r *http.Request) (ip string) {
+	defer func() {
+		if e := recover(); e != nil {
+			g.onError(errorString("xdefend: IPOf: " + toString(e)))
+			ip = ""
+		}
+	}()
+	return g.ipOf(r)
 }
 
 // jsonBody: a JSON body as the app's parser would hand it to the guard (an object or array), else its text.

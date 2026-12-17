@@ -163,8 +163,29 @@ var (
 	metadataV6Bits int
 )
 
+// hostIgnored: the code points a URL host drops (constants.hostIgnored: what Node 24's URL parser maps to nothing).
+var hostIgnored []runeRange
+
+// stripHostIgnored is s without the hostIgnored code points (rules.js HOST_IGNORED_RE).
+func stripHostIgnored(s string) string {
+	if isASCII(s) {
+		return s
+	}
+	return strings.Map(func(r rune) rune {
+		if inRanges(hostIgnored, r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
 func initHosts() {
 	c := spec.Constants
+	hostIgnored = hostIgnored[:0]
+	for _, r := range c.HostIgnored {
+		hostIgnored = append(hostIgnored, runeRange{r[0], r[1]})
+	}
+	sort.Slice(hostIgnored, func(a, b int) bool { return hostIgnored[a].lo < hostIgnored[b].lo })
 	metadataNames = map[string]bool{}
 	for _, n := range c.MetadataNames {
 		metadataNames[n] = true
@@ -348,7 +369,7 @@ func bareHit(u string) bool {
 
 const forbiddenDomain = " #%/:<>?@[\\]^|\x7f"
 
-// mapHost is the UTS 46 mapping as the Python port applies it: ignored code points dropped, NFKC + lower case per code
+// mapHost is the UTS 46 mapping as the Python port applies it: hostIgnored code points dropped, NFKC + lower case per code
 // point (idnaMap), the ideographic and fullwidth full stops as '.'. NFKC composition across code points is not done
 // (a composed result is never ASCII, so it can never make an IP address or a metadata name).
 func mapHost(s string) string {
@@ -362,7 +383,7 @@ func mapHost(s string) string {
 			}
 			b.WriteRune(r)
 			continue
-		case idnaIgnored[r]:
+		case inRanges(hostIgnored, r):
 			continue
 		}
 		m, ok := idnaMap[r]

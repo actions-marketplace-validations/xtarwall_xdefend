@@ -54,7 +54,7 @@ func jsSlice(s string, n int) string {
 		}
 		if units+w > n {
 			if w == 2 && units+1 == n {
-				return s[:i] + "�"
+				return s[:i] + "\uFFFD"
 			}
 			return s[:i]
 		}
@@ -354,7 +354,7 @@ func jsNumber(x float64) string {
 		sign = "-"
 		x = -x
 	}
-	e := strconv.FormatFloat(x, 'e', -1, 64) // d.ddddde±XX, the shortest digits that read back exactly
+	e := strconv.FormatFloat(x, 'e', -1, 64) // d.dddde+XX or e-XX, the shortest digits that read back exactly
 	mant, exp := e, 0
 	if i := strings.IndexByte(e, 'e'); i >= 0 {
 		mant = e[:i]

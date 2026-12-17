@@ -64,10 +64,12 @@ var spec struct {
 		MetadataV6Net  string
 		DotSegmentOk   []string
 		ConsoleToggles []string
+		HostIgnored    [][2]rune
 	}
 	Guard struct {
 		NetCap       int
 		WideCap      int
+		BodyReadCap  int
 		BlockSeconds clampSpec
 		RateLimit    struct{ Matches, PerSeconds, HoldSeconds clampSpec }
 		ProxyHops    clampSpec
@@ -214,7 +216,7 @@ func sqliTautology(s string) bool {
 
 // ---- the SSRF rule (rules.js ssrfUnits, ssrfHit) ----------------------------------------------------------------------
 
-const mark, quote = "￿", "￾"
+const mark, quote = "\uFFFF", "\uFFFE"
 
 func walkStrings(root any, units []string) []string {
 	stack := []any{root}
@@ -396,7 +398,7 @@ func ssrfHit(c *requestContext) bool {
 					return true
 				}
 			}
-			authority := u[from:to]
+			authority := stripHostIgnored(u[from:to])
 			host := authority[strings.LastIndexByte(authority, '@')+1:]
 			if !pat.hostParseHint.MatchString(host) && !pat.nonASCII.MatchString(host) {
 				continue

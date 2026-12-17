@@ -85,9 +85,9 @@ func NewDecoys(o DecoyOptions) *DecoyGuard {
 }
 
 var (
-	jsWS     = "[\\x09-\\x0d    -     　﻿]"
-	bearerRe = regexp.MustCompile("^((?:[bB][eE][aA][rR][eE][rR]|[tT][oO][kK][eE][nN]))" + jsWS + "+([^\n\r  ]+)$")
-	basicRe  = regexp.MustCompile("^[bB][aA][sS][iI][cC]" + jsWS + "+([A-Za-z0-9+/=]+)$")
+	jsWS     = `[\x09-\x0d \x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}]`
+	bearerRe = regexp.MustCompile(`^((?:[bB][eE][aA][rR][eE][rR]|[tT][oO][kK][eE][nN]))` + jsWS + `+([^\n\r\x{2028}\x{2029}]+)$`)
+	basicRe  = regexp.MustCompile(`^[bB][aA][sS][iI][cC]` + jsWS + `+([A-Za-z0-9+/=]+)$`)
 )
 
 func pathOnly(url string) string {

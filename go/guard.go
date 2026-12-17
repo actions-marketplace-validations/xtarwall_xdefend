@@ -89,8 +89,9 @@ type Options struct {
 	InspectBody *bool
 	// MaxBody: body characters the text rules read (default 16384, at most 65536). 0 = the default.
 	MaxBody int
-	// MaxRead: bytes the middleware reads from a body (default 1 MiB, 64 KiB to 64 MiB). A JSON body within it is
-	// parsed and walked whole by the SSRF rule. 0 = the default.
+	// MaxRead: bytes the middleware reads from a JSON or form body (default rules.json guard.bodyReadCap, 102400 =
+	// body-parser's 100 kB; at most 64 MiB). A body within it is parsed and a JSON object walked whole by the SSRF
+	// rule; in block mode a larger one is answered 413. 0 = the default.
 	MaxRead int
 	// ProxyHops: how many proxies YOU run in front of the app; X-Forwarded-For is then read that many entries from
 	// the RIGHT (never the left-most entry, which any client can write). 0 (default) never reads it.
@@ -395,11 +396,8 @@ func New(o Options) *Guard {
 		g.rlHoldMs = clampOpt(rl.HoldSeconds, G.RateLimit.HoldSeconds) * 1000
 	}
 	g.maxRead = o.MaxRead
-	if g.maxRead == 0 {
-		g.maxRead = 1 << 20
-	}
-	if g.maxRead < 64<<10 {
-		g.maxRead = 64 << 10
+	if g.maxRead <= 0 {
+		g.maxRead = G.BodyReadCap
 	}
 	if g.maxRead > 64<<20 {
 		g.maxRead = 64 << 20
@@ -735,10 +733,20 @@ func (g *Guard) Decide(info Info) (d Decision) {
 	if !blocking {
 		return Decision{Rule: r.ID}
 	}
-	g.mu.Lock()
-	g.noteMatch(info.IP)
-	g.mu.Unlock()
+	g.note(info.IP)
 	return Decision{Respond: respond(R.Blocked), Rule: r.ID}
+}
+
+// note counts a block-mode match for the rate limit; a failure there never turns the 403 into a pass.
+func (g *Guard) note(ip string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	defer func() {
+		if e := recover(); e != nil {
+			g.onError(fmt.Errorf("xdefend: rate limit: %v", e))
+		}
+	}()
+	g.noteMatch(ip)
 }
 
 func (g *Guard) inspectDecoys(info Info) (hit *DecoyHit) {

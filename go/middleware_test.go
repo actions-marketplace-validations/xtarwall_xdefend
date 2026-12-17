@@ -83,7 +83,7 @@ func TestMiddlewareBodies(t *testing.T) {
 		{"vendor json", "application/vnd.api+json", meta, false},
 		{"form", "application/x-www-form-urlencoded", form, false},
 		{"chunked form", "application/x-www-form-urlencoded", form, true},
-		{"text", "text/plain", "fetch http://metadata.google.internal/computeMetadata/v1/", false},
+		{"form, repeated key", "application/x-www-form-urlencoded", "u=ok&u=http%3A%2F%2F%5B%3A%3Affff%3Aa9fe%3Aa9fe%5D%2F", false},
 		{"negative amount", "application/json", `{"amount":-5}`, false},
 	}
 	for _, c := range cases {
@@ -113,7 +113,10 @@ func TestMiddlewareBodies(t *testing.T) {
 	if w := serve(h, post("/api/users", "application/json", clean)); w.Code != 200 || string(s.body) != clean {
 		t.Fatalf("clean body: %d, handler got %d bytes, want %d", w.Code, len(s.body), len(clean))
 	}
-	// a binary upload is not read (as in JS) and is handed on unchanged
+	// text and binary bodies are not read (as in JS: no express.json() / urlencoded() for them) and are handed on unchanged
+	if w := serve(h, post("/notes", "text/plain", "see http://metadata.google.internal/")); w.Code != 200 {
+		t.Fatalf("text body: %d", w.Code)
+	}
 	bin := "\x00\x01 169.254.169.254 \xff"
 	if w := serve(h, post("/upload", "application/octet-stream", bin)); w.Code != 200 || string(s.body) != bin {
 		t.Fatalf("binary body: %d", w.Code)
@@ -203,6 +206,23 @@ func TestMiddlewareDecoys(t *testing.T) {
 	}
 	if d.RecordRead("missing", Info{}) {
 		t.Fatal("an unknown record is no touch")
+	}
+}
+
+func TestFormAndHeaders(t *testing.T) {
+	f := parseForm("a=1&b=x+y&a=2&c&&%41=%7e")
+	if got := jsonStringify(f); got != `{"a":["1","2"],"b":"x y","c":"","A":"~"}` {
+		t.Fatalf("parseForm: %s", got)
+	}
+	h := http.Header{"User-Agent": {"first", "sqlmap"}, "X-Api-Key": {"a", "b"}, "Cookie": {"a=1", "b=2"}}
+	n := nodeHeaders(h)
+	if headerOf(n, "user-agent") != "first" || headerOf(n, "x-api-key") != "a, b" || headerOf(n, "cookie") != "a=1; b=2" {
+		t.Fatalf("node headers: %v", n)
+	}
+	var s seen
+	g := New(Options{Mode: Block, Hints: Bool(false), IPOf: func(*http.Request) string { panic("boom") }, OnError: func(error) {}})
+	if w := serve(g.Middleware(s.handler()), httptest.NewRequest("GET", "/.env", nil)); w.Code != 403 {
+		t.Fatalf("a panicking IPOf still checks the request: %d", w.Code)
 	}
 }
 
