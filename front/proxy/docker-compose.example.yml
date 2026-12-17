@@ -1,0 +1,28 @@
+# XDefend in front of any app. Here the app is a plain Python server, to show the language does not matter: swap the
+# "app" service for your own image. Only the front door publishes a port; the app is reachable only through it.
+#   docker compose -f front/proxy/docker-compose.example.yml up --build
+#   curl -i http://localhost:8080/            -> the app
+#   curl -i http://localhost:8080/.env        -> observe: goes through and logs one JSON line; block: 403
+services:
+  xdefend:
+    build:
+      context: ../..
+      dockerfile: front/proxy/Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      XDEFEND_UPSTREAM: http://app:8000
+      XDEFEND_MODE: observe          # block = answer matches 403 here
+      # XDEFEND_TRUST_PROXY: "1"     # only if YOUR load balancer sits in front and appends X-Forwarded-For
+    depends_on:
+      - app
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  app:
+    image: python:3.13-alpine        # your app: any language, any framework
+    command: ["python", "-m", "http.server", "8000"]
+    expose:
+      - "8000"

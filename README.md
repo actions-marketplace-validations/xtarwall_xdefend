@@ -377,6 +377,34 @@ that the package imports no network module).
 Other languages: `rules/rules.json` holds the rules as data (patterns in a portable form Python and Go read the same
 way, constants, responses; see `rules/README.md`) and `conformance/cases.json` is the contract every port must pass.
 
+## Protect any server (front-door mode)
+
+The sections above run the guard **inside** your app. Front-door mode runs the same guard **in front of** it, so it
+protects a server in any language or on any stack today (Python, Go, Java, .NET, PHP, Ruby, Rust, or a binary you
+cannot change), with no change to the app:
+
+- **In-app gives the deepest view**: the parsed body your framework built and the client address your framework trusts.
+- **Front door covers any language or stack today**: a small reverse proxy (container image or `node front/proxy/server.js`),
+  `withXDefend` wrappers for AWS Lambda (API Gateway, ALB), Google Cloud Functions and Azure Functions, a Lambda@Edge
+  handler for CloudFront, the proxy as a sidecar on Cloud Run or Azure Container Apps, and a Cloudflare Worker that
+  guards and forwards to any origin.
+
+```sh
+docker build -f front/proxy/Dockerfile -t xdefend-front .
+docker run -p 8080:8080 -e XDEFEND_UPSTREAM=http://your-app:8000 -e XDEFEND_MODE=observe xdefend-front
+```
+
+Observe is the default here too: a match is written as one JSON line to your own logs (rule, method, path without
+query, client IP; never headers or bodies) and the request goes through. `XDEFEND_MODE=block` answers it `403`, and
+refuses a body it cannot fully read (over 64 KB, compressed, an unknown charset: `413` / `415`) unless you opt out, so
+set `XDEFEND_OVERSIZE_BODY=pass-binary` first if your app takes uploads ([front/README.md](front/README.md#bodies-what-the-rules-read-and-what-block-mode-refuses)).
+
+The guard still has no network code. **The front-door pieces are proxies and do forward traffic**, to the one upstream
+you configure and nothing else; they live in [`front/`](front/), apart from the library files, and are not in the npm
+package yet. They complement a cloud WAF (AWS WAF, Google Cloud Armor, Azure WAF, Cloudflare WAF); they do not replace
+one. Setup for each platform, the client-IP setting to make before block mode, and what is and is not tested:
+[front/README.md](front/README.md). The deploy examples have not been run against real cloud accounts.
+
 ## Slam
 
 **Slam: off unless you set `trap.slam`; only blocks a path Xtarwall proved for your org.**

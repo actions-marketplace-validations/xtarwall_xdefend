@@ -1,0 +1,40 @@
+# Cloud Run: XDefend as the ingress container, your app (any language) as a sidecar on localhost. NOT run against a
+# real Google Cloud project by us: an example to adapt. Deploy with:
+#   gcloud run services replace front/gcp/cloudrun-sidecar.example.yaml --region REGION
+# Build and push the image first (Artifact Registry):
+#   docker build -f front/proxy/Dockerfile -t REGION-docker.pkg.dev/PROJECT/REPO/xdefend-front:0.1 .
+#   docker push REGION-docker.pkg.dev/PROJECT/REPO/xdefend-front:0.1
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: my-app
+spec:
+  template:
+    metadata:
+      annotations:
+        run.googleapis.com/container-dependencies: '{"xdefend":["app"]}'   # start the app before the front door
+    spec:
+      containers:
+        - name: xdefend                     # the only container with a port: all traffic enters here
+          image: REGION-docker.pkg.dev/PROJECT/REPO/xdefend-front:0.1
+          ports:
+            - containerPort: 8080           # Cloud Run also sets PORT=8080; the proxy reads it
+          env:
+            - name: XDEFEND_UPSTREAM
+              value: http://localhost:8081  # containers in one instance share localhost
+            - name: XDEFEND_MODE
+              value: observe                # block = answer matches 403 before the app
+            # Behind Google's front end every request arrives from Google's address, so in block mode set this after
+            # checking what X-Forwarded-For looks like on your service (the client is usually the right-most entry
+            # Google appends); without it, a rate-limit hold would hit every client at once.
+            # - name: XDEFEND_TRUST_PROXY
+            #   value: "1"
+          startupProbe:
+            httpGet:
+              path: /__xdefend/health
+              port: 8080
+        - name: app                         # your app, any language; listens on 8081 (no port is published)
+          image: REGION-docker.pkg.dev/PROJECT/REPO/your-app:latest
+          env:
+            - name: PORT
+              value: "8081"
