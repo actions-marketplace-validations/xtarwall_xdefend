@@ -11,7 +11,8 @@ class XDefendRailsApp < Rails::Application
   config.logger = Logger.new(nil)
   config.secret_key_base = "x" * 64
   config.hosts.clear
-  config.middleware.insert_before 0, XDefend::Rack, mode: :block, hints: false
+  # rate_limit off: this file checks what reaches the controller; many blocked requests from one IP would turn into 429
+  config.middleware.insert_before 0, XDefend::Rack, mode: :block, hints: false, rate_limit: false
   routes.append { post "/echo" => "echo#create" }
 end
 
