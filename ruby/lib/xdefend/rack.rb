@@ -237,8 +237,12 @@ module XDefend
             qp.parse_nested_query(text, sep)
           rescue Rules::TIMEOUT_ERROR
             raise
+          rescue RangeError
+            # Rack's depth / size limits (ParamsTooDeepError, QueryLimitError): an app on another parser (Rails 8's
+            # ParamBuilder) may read deeper than this Rack does, so a structure the guard cannot read is uninspectable
+            return UNINSPECTABLE
           rescue StandardError
-            nil # Rack refuses it: the app answers 400, it never sees the params
+            nil # Rack refuses it (a type clash, bad bytes): the app answers 400, it never sees the params
           end
           begin
             h = plain(h, 0, limit)

@@ -62,4 +62,18 @@ class TestRails < Minitest::Test
     end
     assert_equal 200, call(form, "a=1".b, "/echo?q=%5Bhello%5D")[0]
   end
+
+  # Rails 8 builds params with its own depth limit: a key deeper than the installed Rack reads must never reach the
+  # controller uninspected (403 from the guard, or Rails refusing it)
+  def test_deep_query_keys_never_reach_the_controller
+    lim = defined?(ActionDispatch::ParamBuilder) && ActionDispatch::ParamBuilder.respond_to?(:default) ? (ActionDispatch::ParamBuilder.default.param_depth_limit rescue "?") : "n/a"
+    puts "\n[rails #{Rails.version}] ParamBuilder depth limit: #{lim}; Rack: #{Rack::Utils.default_query_parser.param_depth_limit}"
+    form = [%w[Content-Type application/x-www-form-urlencoded]]
+    [33, 40, 62, 99].each do |n|
+      status, resp = call(form, "a=1".b, "/echo?a#{'[b]' * n}[amount]=-5")
+      refute(status == 200 && resp.to_s.include?("amount"), "#{n} levels reached the controller: #{resp.to_s[-200, 200]}")
+      status, resp = call(form, "a#{'[b]' * n}[amount]=-5".b)
+      refute(status == 200 && resp.to_s.include?("amount"), "#{n} levels (form) reached the controller")
+    end
+  end
 end
