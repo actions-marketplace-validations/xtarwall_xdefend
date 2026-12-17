@@ -1,12 +1,24 @@
 """Ready-made ASGI and WSGI middleware for the XDefend guard. The guard reads the RAW path and query (never a path
-the server already decoded, which would decode twice), the headers, the source IP and, for a JSON body within
-max_body, the body text (buffered and handed on unchanged to your app)."""
+the server already decoded, which would decode twice), the headers, the source IP and the body as an Express app's
+body parsers would hand it over: a JSON body (application/json or a +json type) or a urlencoded form, chunked or
+not, up to guard.bodyReadCap bytes (102,400, body-parser's 100 kB default), parsed (so whitespace padding vanishes,
+as JSON.stringify of express.json()'s object does) and handed on unchanged to your app. A body past that cap, or one
+that does not parse, is inspected as its raw text (the rules read the first max_body characters)."""
 
 import io
+import re
+from .rules import SPEC, js_json_parse, lenient_decode, utf8_text
 
-from .rules import utf8_text
-
+READ_CAP = SPEC["guard"]["bodyReadCap"]
+_JSON_CT = re.compile(r"application/(?:[!#$&^_.+0-9a-z-]*\+)?json\b", re.I | re.A)  # never application/jsonp
+_FORM_CT = re.compile(r"application/x-www-form-urlencoded\b", re.I | re.A)
 _SAFE = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+,;=:@/")
+
+# Node's http module (IncomingMessage): for these a repeated header keeps its FIRST value; set-cookie becomes a list;
+# cookie is joined with "; "; every other repeated header is joined with ", "
+_FIRST_ONLY = frozenset(["age", "authorization", "content-length", "content-type", "etag", "expires", "from", "host", "if-modified-since",
+                         "if-unmodified-since", "last-modified", "location", "max-forwards", "proxy-authorization", "referer",
+                         "retry-after", "server", "user-agent"])
 
 
 def encode_path(b):
@@ -14,18 +26,69 @@ def encode_path(b):
     return "".join(chr(x) if x in _SAFE else "%%%02X" % x for x in b)
 
 
-def _json_body_wanted(guard, headers):
+def body_kind(guard, headers):
+    """"json", "form" or None: the bodies an Express app's express.json() / express.urlencoded() would parse."""
     if not guard._inspect_body:
-        return 0
-    ct = headers.get("content-type", "").lower()
-    if not ct.startswith("application/json"):
-        return 0
-    try:
-        n = int(headers.get("content-length", ""))
-    except ValueError:
-        return 0
-    limit = guard._max_body if isinstance(guard._max_body, int) and guard._max_body > 0 else 16384
-    return n if 0 < n <= min(limit, 65536) else 0
+        return None
+    ct = headers.get("content-type", "")
+    if not isinstance(ct, str):
+        return None
+    if _JSON_CT.match(ct):
+        return "json"
+    if _FORM_CT.match(ct):
+        return "form"
+    return None
+
+
+def parse_form(text):
+    """express.urlencoded() (querystring): a flat dict, a repeated key becomes a list, '+' is a space."""
+    out = {}
+    for piece in text.split("&"):
+        if piece == "":
+            continue
+        i = piece.find("=")
+        k, v = (piece, "") if i < 0 else (piece[:i], piece[i + 1:])
+        k, v = lenient_decode(k.replace("+", " ")), lenient_decode(v.replace("+", " "))
+        if k in out:
+            cur = out[k]
+            if isinstance(cur, list):
+                cur.append(v)
+            else:
+                out[k] = [cur, v]
+        else:
+            out[k] = v
+    return out
+
+
+def body_for_guard(kind, data, complete):
+    """what the guard inspects for these body bytes: the parsed body (a dict or list) when it is whole and parses, else
+    the raw text."""
+    text = utf8_text(data)
+    if complete and kind == "json":
+        try:
+            doc = js_json_parse(text)
+            if isinstance(doc, (dict, list)):  # body-parser's strict mode: an object or an array
+                return doc
+        except Exception:
+            pass
+    elif complete and kind == "form":
+        try:
+            return parse_form(text)
+        except Exception:
+            pass
+    return text
+
+
+def source_ip(guard, x, peer, xff):
+    """ip_of(x) when given (a raising ip_of is reported and the request is still checked, without an IP, as guard.js
+    does), else guard.ip_from(peer, xff)."""
+    if guard._ip_of:
+        try:
+            return guard._ip_of(x) or None
+        except Exception as e:
+            guard._on_error(e)
+            return None
+    return guard.ip_from(peer, xff)
 
 
 def _headers_from_asgi(scope):
@@ -33,11 +96,14 @@ def _headers_from_asgi(scope):
     for k, v in scope.get("headers") or []:
         name = k.decode("latin-1").lower()
         val = v.decode("latin-1")
-        if name in h:
-            if name == "x-forwarded-for":
-                h[name] = h[name] + ", " + val
-            continue
-        h[name] = val
+        if name not in h:
+            h[name] = [val] if name == "set-cookie" else val
+        elif name == "set-cookie":
+            h[name].append(val)
+        elif name == "cookie":
+            h[name] = h[name] + "; " + val
+        elif name not in _FIRST_ONLY:
+            h[name] = h[name] + ", " + val
     return h
 
 
@@ -54,18 +120,20 @@ def asgi_middleware(guard, app):
             qs = (scope.get("query_string") or b"").decode("latin-1")
             info = {"method": scope.get("method", "GET"), "url": path + ("?" + qs if qs else ""), "headers": headers}
             peer = (scope.get("client") or [None])[0]
-            info["ip"] = guard._ip_of(scope) if guard._ip_of else guard.ip_from(peer, headers.get("x-forwarded-for"))
-            want = _json_body_wanted(guard, headers)
-            if want:
-                body, more = b"", True
+            info["ip"] = source_ip(guard, scope, peer, headers.get("x-forwarded-for"))
+            kind = body_kind(guard, headers)
+            if kind:
+                # read up to READ_CAP + 1 bytes, content-length or not (chunked bodies too); every message is replayed
+                body, more, ended = b"", True, False
                 while more:
                     msg = await receive()
                     pending.append(msg)
                     if msg.get("type") != "http.request":
                         break
                     body += msg.get("body", b"")
-                    more = msg.get("more_body", False) and len(body) <= want
-                info["body"] = utf8_text(body)
+                    ended = not msg.get("more_body", False)
+                    more = not ended and len(body) <= READ_CAP
+                info["body"] = body_for_guard(kind, body, ended and len(body) <= READ_CAP)
             d = guard.decide(info)
         except Exception as e:  # fail open
             guard._on_error(e)
@@ -80,7 +148,7 @@ def asgi_middleware(guard, app):
             await app(scope, replay if pending else receive, send)
             return
         r = d["respond"]
-        hs = [(b"content-type", b"text/plain")] + [(k.encode("latin-1"), str(v).encode("latin-1")) for k, v in (r.get("headers") or {}).items()]
+        hs = [(b"content-type", SPEC["guard"]["responses"]["contentType"].encode("latin-1"))] + [(k.encode("latin-1"), str(v).encode("latin-1")) for k, v in (r.get("headers") or {}).items()]
         await send({"type": "http.response.start", "status": r["status"], "headers": hs})
         await send({"type": "http.response.body", "body": r["text"].encode("utf-8")})
 
@@ -88,6 +156,7 @@ def asgi_middleware(guard, app):
 
 
 def _headers_from_environ(env):
+    # the WSGI server already merged repeated headers into one HTTP_* value (most join them with ",")
     h = {}
     for k, v in env.items():
         if k.startswith("HTTP_"):
@@ -100,7 +169,8 @@ def _headers_from_environ(env):
 
 
 def info_from_environ(guard, env, read_body=None):
-    """the request info from a WSGI environ (Django's request.META is one too)."""
+    """the request info from a WSGI environ (Django's request.META is one too). read_body(cap) -> (bytes, whole) or
+    None: at most cap + 1 bytes of the body and whether that is the whole body."""
     headers = _headers_from_environ(env)
     raw = env.get("RAW_URI") or env.get("REQUEST_URI")
     if not raw:
@@ -109,30 +179,113 @@ def info_from_environ(guard, env, read_body=None):
         raw = encode_path(p.encode("latin-1", "replace")) + ("?" + qs if qs else "")
     info = {"method": env.get("REQUEST_METHOD", "GET"), "url": raw, "headers": headers}
     peer = env.get("REMOTE_ADDR")
-    info["ip"] = guard._ip_of(env) if guard._ip_of else guard.ip_from(peer, headers.get("x-forwarded-for"))
-    want = _json_body_wanted(guard, headers)
-    if want:
-        data = read_body(want) if read_body else b""
-        info["body"] = utf8_text(data)
+    info["ip"] = source_ip(guard, env, peer, headers.get("x-forwarded-for"))
+    kind = body_kind(guard, headers)
+    if kind and read_body:
+        got = read_body(READ_CAP)
+        if got:
+            data, whole = got
+            info["body"] = body_for_guard(kind, data, whole)
     return info
+
+
+class PrefixedInput(object):
+    """wsgi.input for the app: the bytes the guard read, then the rest of the original stream (never past `left` more
+    bytes when the content-length is known, so the app can never block on a socket the body already ended on)."""
+
+    def __init__(self, prefix, rest, left):
+        self._buf = io.BytesIO(prefix)
+        self._rest = rest
+        self._left = left  # bytes still in the original stream; None = read until it ends (wsgi.input_terminated)
+
+    def _more(self, n):
+        if self._rest is None or self._left == 0:
+            return b""
+        if self._left is not None:
+            n = self._left if n is None or n < 0 else min(n, self._left)
+        d = self._rest.read(n) if n is not None and n >= 0 else self._rest.read()
+        if self._left is not None:
+            self._left -= len(d)
+        return d
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            return self._buf.read() + self._more(-1)
+        d = self._buf.read(size)
+        if len(d) < size:
+            d += self._more(size - len(d))
+        return d
+
+    def readline(self, size=-1):
+        line = self._buf.readline(size if size is not None and size >= 0 else -1)
+        if line.endswith(b"\n") or (size is not None and 0 <= size <= len(line)):
+            return line
+        if self._rest is None or self._left == 0:
+            return line
+        want = -1 if size is None or size < 0 else size - len(line)
+        if self._left is not None:
+            want = self._left if want < 0 else min(want, self._left)
+        tail = self._rest.readline(want) if want >= 0 else self._rest.readline()
+        if self._left is not None:
+            self._left -= len(tail)
+        return line + tail
+
+    def readlines(self, hint=-1):
+        out, n = [], 0
+        while True:
+            line = self.readline()
+            if not line:
+                return out
+            out.append(line)
+            n += len(line)
+            if hint is not None and 0 < hint <= n:
+                return out
+
+    def __iter__(self):
+        return iter(self.readline, b"")
+
+
+def _read_wsgi_body(environ, cap):
+    """at most cap + 1 bytes of the body and whether that is all of it; wsgi.input is replaced so the app still reads
+    every byte. With no content-length the body is read only when the server says the stream ends
+    (wsgi.input_terminated, as gunicorn and waitress do for chunked bodies); without it the app cannot read such a body
+    either (PEP 3333), so there is nothing to inspect."""
+    stream = environ.get("wsgi.input")
+    if stream is None:
+        return None
+    try:
+        cl = int(environ.get("CONTENT_LENGTH") or "")
+    except ValueError:
+        cl = None
+    if cl is not None and cl < 0:
+        return None
+    if cl is None and not environ.get("wsgi.input_terminated"):
+        return None
+    want = cap + 1 if cl is None else min(cl, cap + 1)
+    data = b""
+    while len(data) < want:
+        chunk = stream.read(want - len(data))
+        if not chunk:
+            break
+        data += chunk
+    left = None if cl is None else max(0, cl - len(data))
+    environ["wsgi.input"] = PrefixedInput(data, stream, left)
+    whole = len(data) <= cap and (left == 0 if cl is not None else len(data) < want)
+    return data, whole
 
 
 def wsgi_middleware(guard, app):
     def middleware(environ, start_response):
         try:
-            def read_body(n):
-                stream = environ.get("wsgi.input")
-                data = stream.read(n) if stream is not None else b""
-                environ["wsgi.input"] = io.BytesIO(data)
-                return data
-            d = guard.decide(info_from_environ(guard, environ, read_body))
+            d = guard.decide(info_from_environ(guard, environ, lambda cap: _read_wsgi_body(environ, cap)))
         except Exception as e:  # fail open
             guard._on_error(e)
             d = None
         if not d or not d["respond"]:
             return app(environ, start_response)
         r = d["respond"]
-        start_response("%d %s" % (r["status"], r["text"]), [("content-type", "text/plain")] + [(k, str(v)) for k, v in (r.get("headers") or {}).items()])
+        ct = SPEC["guard"]["responses"]["contentType"]
+        start_response("%d %s" % (r["status"], r["text"]), [("content-type", ct)] + [(k, str(v)) for k, v in (r.get("headers") or {}).items()])
         return [r["text"].encode("utf-8")]
 
     return middleware

@@ -167,6 +167,15 @@ const JWT_SEGMENT = new RegExp(`[A-Za-z0-9_\\-+/=]{0,${JWT_HEADER_MAX + 1}}`, "y
 const URL_START = /[a-z][a-z0-9+.-]{0,15}:[\/\\]{2}|(?:^|[\s=&"'(,])[\/\\]{2}|\b(?:https?|wss?|ftp):[\/\\]?(?![\/\\])/gi;
 const AUTHORITY_END = /[\/\\?#]/g;
 const SLASHLESS_MAX = 256;
+/** code points a URL host drops (UTS 46 "ignored": soft hyphen, zero-width space, word joiner and the invisible
+ *  operators, variation selectors, Hangul fillers, ...): the set Node 24's URL parser maps to nothing. Node 20 and 22
+ *  drop 270 of these 294 and REJECT the other 24, which made "http://169.254.1.1\u180e/" no metadata host there; so
+ *  ssrfHit strips them from an authority before it parses, and every Node and every port reads one host. A superset
+ *  test runs on each Node (test/rules-json.test.js). Ranges [first, last], inclusive. */
+const HOST_IGNORED = Object.freeze([[0xAD, 0xAD], [0x34F, 0x34F], [0x115F, 0x1160], [0x17B4, 0x17B5], [0x180B, 0x180F], [0x200B, 0x200B],
+  [0x2060, 0x2064], [0x206A, 0x206F], [0x3164, 0x3164], [0xFE00, 0xFE0F], [0xFEFF, 0xFEFF], [0xFFA0, 0xFFA0], [0x1BCA0, 0x1BCA3],
+  [0x1D173, 0x1D17A], [0xE0100, 0xE01EF]].map((r) => Object.freeze(r)));
+const HOST_IGNORED_RE = new RegExp("[" + HOST_IGNORED.map(([a, b]) => `\\u{${a.toString(16)}}-\\u{${b.toString(16)}}`).join("") + "]", "gu");
 const SLASHLESS_END = /[\/\\?#\s"'<>&,]/g;
 /** a host worth parsing (see ssrfHit), any non-ASCII character, a port and what follows it (the parse-failure fallback) */
 const HOST_PARSE_HINT = /[0-9[%]|metadata|instance-data/i;
@@ -255,7 +264,8 @@ function ssrfHit(c) {
         to = SLASHLESS_END.exec(u)?.index ?? u.length;
         if (to - from > SLASHLESS_MAX) return true;
       }
-      const authority = u.slice(from, to);
+      const cut = u.slice(from, to);
+      const authority = NON_ASCII.test(cut) ? cut.replace(HOST_IGNORED_RE, "") : cut;  // HOST_IGNORED: one host on every Node
       const host = authority.slice(authority.lastIndexOf("@") + 1);
       if (!HOST_PARSE_HINT.test(host) && !NON_ASCII.test(host)) continue;
       if (++parses > URL_PARSE_MAX) return true;
@@ -508,6 +518,7 @@ export const PATTERNS = Object.freeze({
 });
 export const CONSTANTS = Object.freeze({
   jwtHeaderMax: JWT_HEADER_MAX, urlParseMax: URL_PARSE_MAX, slashlessMax: SLASHLESS_MAX,
+  hostIgnored: HOST_IGNORED,
   maxBodyDefault: 16_384, maxBodyCap: 65_536, pathMax: 4096, queryMax: 8192,
   metadataNames: Object.freeze([...METADATA_NAMES]), metadataV4: METADATA_V4_ADDRS, linkLocalV4: LINK_LOCAL_V4_NET,
   metadataV6: METADATA_V6_ADDR, metadataV6Net: METADATA_V6_NET, dotSegmentOk: Object.freeze([...DOT_SEGMENT_OK]),
