@@ -1,0 +1,12 @@
+# BuildKit reads this file for front/proxy/Dockerfile: send only what the image copies
+*
+!package.json
+!index.js
+!guard.js
+!rules.js
+!client.js
+!LICENSE
+!NOTICE
+!front/shared.js
+!front/proxy/proxy.js
+!front/proxy/server.js

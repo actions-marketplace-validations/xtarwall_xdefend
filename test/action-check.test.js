@@ -315,7 +315,9 @@ test("wiring: tests, fixtures and examples are not read; guard.decide() is not a
 });
 
 test("wiring on this repo's own root: nothing from test/ or console/test/ is read", () => {
-  const r = scan(repo);
+  // front/ holds the front-door adapters, which do run a guard (proxy, Worker, cloud wrappers): left out here, so this
+  // checks that the library itself mounts none
+  const r = scan(repo, undefined, { ignore: ["front"] });
   assert.ok(r.testsSkipped >= 2);
   for (const g of r.guards) assert.doesNotMatch(g.file, /(?:^|\/)test\//, g.file);
   assert.equal(summarize(r).wired, "no", "the library defines the guard but mounts none");
