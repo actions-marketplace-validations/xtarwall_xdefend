@@ -81,7 +81,7 @@ public sealed class XDefendMiddleware
         string routed = (r.PathBase + r.Path).Value;
         if (!string.IsNullOrEmpty(routed)) q.PathView(routed);
         bool canHaveBody = ctx.Features.Get<IHttpRequestBodyDetectionFeature>()?.CanHaveBody ?? (r.ContentLength ?? 0) > 0;
-        // an upgrade (WebSocket over HTTP/1.1, extended CONNECT over HTTP/2) carries no request body: Kestrel refuses an
+        // an upgrade (Upgrade: websocket over HTTP/1.1, extended CONNECT over HTTP/2) carries no request body: Kestrel refuses an
         // upgrade request with Content-Length or Transfer-Encoding, and what follows is the upgraded stream, never read here
         bool framed = (r.ContentLength ?? 0) != 0 || r.Headers.ContainsKey("Transfer-Encoding");
         if (!framed && ctx.Features.Get<IHttpUpgradeFeature>()?.IsUpgradableRequest == true) canHaveBody = false;

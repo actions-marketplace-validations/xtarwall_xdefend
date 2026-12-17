@@ -165,9 +165,11 @@ public class FixRoundTests
         {
             if (!ctx.Request.Path.Equals("/signin-cb", StringComparison.Ordinal)) return false;
             var f = await ctx.Request.ReadFormAsync();
+            byte[] text = Encoding.UTF8.GetBytes("cb:" + f["state"]);
             ctx.Response.StatusCode = 200;
             ctx.Response.ContentType = "text/plain";
-            await ctx.Response.WriteAsync("cb:" + f["state"]);
+            ctx.Response.ContentLength = text.Length;
+            await ctx.Response.Body.WriteAsync(text);
             return true;
         }
     }
@@ -318,7 +320,7 @@ public class FixRoundTests
         await using var k = await Kestrel.Start(o => o.Mode(Mode.Block).BodyReadSeconds(30), null, app =>
         {
             app.UseWebSockets();
-            app.Map("/ws", async (HttpContext ctx) =>
+            app.MapGet("/ws", (RequestDelegate)(async ctx =>
             {
                 if (!ctx.WebSockets.IsWebSocketRequest) { ctx.Response.StatusCode = 400; return; }
                 using var ws = await ctx.WebSockets.AcceptWebSocketAsync();
@@ -326,7 +328,7 @@ public class FixRoundTests
                 var got = await ws.ReceiveAsync(new ArraySegment<byte>(buf), CancellationToken.None);
                 await ws.SendAsync(new ArraySegment<byte>(buf, 0, got.Count), WebSocketMessageType.Text, true, CancellationToken.None);
                 await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None);
-            });
+            }));
         }, true);
         using var c = new ClientWebSocket();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
