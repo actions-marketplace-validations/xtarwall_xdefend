@@ -1,5 +1,6 @@
 # Runs this repo's own XDefend check Action (`uses: ./`) against the fixtures in test/fixtures, asserting the exact
-# outputs and whether the job step passed or failed, runs `npm test` on Node 20, 22 and 24, and the Python, Go and JVM ports
+# outputs and whether the job step passed or failed (JavaScript, Python, Go, Java and Kotlin, and the manifest-only PHP,
+# Ruby, .NET and Rust fixtures), runs `npm test` on Node 20, 22 and 24, and the Python, Go and JVM ports
 # against the shared conformance suite. pull_request only,
 # never pull_request_target; the token is read-only and the action needs no token or secret at all.
 name: XDefend check self-test
@@ -110,6 +111,30 @@ jobs:
           - { fixture: not-wired, require: wired, outcome: failure, installed: "yes", wired: "no", mode: none, decoys: "no" }
           - { fixture: not-installed, require: none, outcome: success, installed: "no", wired: "no", mode: none, decoys: "no" }
           - { fixture: not-installed, require: installed, outcome: failure, installed: "no", wired: "no", mode: none, decoys: "no" }
+          - { fixture: python-wired-block, require: block, outcome: success, installed: "yes", wired: "yes", mode: block, decoys: "no" }
+          - { fixture: python-wired-observe, require: block, outcome: failure, installed: "yes", wired: "yes", mode: observe, decoys: "no" }
+          - { fixture: python-not-wired, require: wired, outcome: failure, installed: "yes", wired: "no", mode: none, decoys: "no" }
+          - { fixture: python-not-installed, require: installed, outcome: failure, installed: "no", wired: "no", mode: none, decoys: "no" }
+          - { fixture: go-wired-block, require: block, outcome: success, installed: "yes", wired: "yes", mode: block, decoys: "no" }
+          - { fixture: go-wired-observe, require: block, outcome: failure, installed: "yes", wired: "yes", mode: observe, decoys: "no" }
+          - { fixture: go-not-wired, require: wired, outcome: failure, installed: "yes", wired: "no", mode: none, decoys: "no" }
+          - { fixture: go-not-installed, require: installed, outcome: failure, installed: "no", wired: "no", mode: none, decoys: "no" }
+          - { fixture: java-wired-block, require: block, outcome: success, installed: "yes", wired: "yes", mode: block, decoys: "no" }
+          - { fixture: java-wired-observe, require: block, outcome: failure, installed: "yes", wired: "yes", mode: observe, decoys: "no" }
+          - { fixture: java-not-wired, require: wired, outcome: failure, installed: "yes", wired: "no", mode: none, decoys: "no" }
+          - { fixture: java-not-installed, require: installed, outcome: failure, installed: "no", wired: "no", mode: none, decoys: "no" }
+          - { fixture: gradle-wired-block, require: block, outcome: success, installed: "yes", wired: "yes", mode: block, decoys: "no" }
+          - { fixture: gradle-wired-observe, require: block, outcome: failure, installed: "yes", wired: "yes", mode: observe, decoys: "no" }
+          - { fixture: gradle-not-wired, require: wired, outcome: failure, installed: "yes", wired: "no", mode: none, decoys: "no" }
+          - { fixture: gradle-not-installed, require: installed, outcome: failure, installed: "no", wired: "no", mode: none, decoys: "no" }
+          - { fixture: php-manifest-only, require: installed, outcome: success, installed: "yes", wired: "unclear", mode: none, decoys: "unknown" }
+          - { fixture: php-manifest-only, require: wired, outcome: failure, installed: "yes", wired: "unclear", mode: none, decoys: "unknown" }
+          - { fixture: ruby-manifest-only, require: installed, outcome: success, installed: "yes", wired: "unclear", mode: none, decoys: "unknown" }
+          - { fixture: ruby-manifest-only, require: wired, outcome: failure, installed: "yes", wired: "unclear", mode: none, decoys: "unknown" }
+          - { fixture: dotnet-manifest-only, require: installed, outcome: success, installed: "yes", wired: "unclear", mode: none, decoys: "unknown" }
+          - { fixture: dotnet-manifest-only, require: wired, outcome: failure, installed: "yes", wired: "unclear", mode: none, decoys: "unknown" }
+          - { fixture: rust-manifest-only, require: installed, outcome: success, installed: "yes", wired: "unclear", mode: none, decoys: "unknown" }
+          - { fixture: rust-manifest-only, require: wired, outcome: failure, installed: "yes", wired: "unclear", mode: none, decoys: "unknown" }
     name: ${{ matrix.fixture }} (require ${{ matrix.require }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
