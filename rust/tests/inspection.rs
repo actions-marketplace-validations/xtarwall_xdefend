@@ -97,3 +97,26 @@ fn a_binary_body_is_inspected_as_text_but_never_size_limited() {
     assert_eq!(run(&g, "application/octet-stream", &png, true), (None, None));
     assert_eq!(run(&g, "image/png", &[0xff, 0xd8, 0xff, 0x00, 0x80, 0x01], true), (None, None));
 }
+
+#[test]
+fn an_unparsable_multipart_boundary_is_uninspectable() {
+    // A multipart/* body whose boundary the guard cannot read exactly as the app's parser would (Rules.md rule 11):
+    // the guard and the framework could split the body differently, so it is uninspectable (403 in block mode), never
+    // read as a plain body. The decision comes from the Content-Type's boundary alone; the body bytes do not matter.
+    let g = guard(Options::default());
+    let body = b"--XB\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--XB--\r\n";
+    let bad: Vec<String> = vec![
+        format!("multipart/form-data; boundary=\"{}\"", "a".repeat(201)), // quoted, past the 200-char cap
+        format!("multipart/form-data; boundary={}", "a".repeat(250)),     // unquoted, the regex would truncate it
+        "multipart/form-data; boundary=".to_string(),                     // present but empty
+        "multipart/form-data; boundary=\"\"".to_string(),                 // quoted empty
+        "multipart/form-data; boundary=\"XB".to_string(),                 // an unterminated quote
+        "multipart/form-data; boundary=XB x".to_string(),                 // trailing junk a parser would read
+        "multipart/form-data; boundary=; boundary=XB".to_string(),        // two boundary parameters
+    ];
+    for ct in &bad {
+        assert_eq!(run(&g, ct.as_str(), body, true), (Some(403), Some("body.uninspectable".to_string())), "{}", ct);
+    }
+    // a clean single boundary with another parameter after it still parses, and a benign body passes
+    assert_eq!(run(&g, "multipart/form-data; boundary=XB; charset=utf-8", body, true), (None, None));
+}
