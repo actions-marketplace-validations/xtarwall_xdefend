@@ -146,51 +146,6 @@ internal sealed class Kestrel : IAsyncDisposable
         return reply;
     }
 
-    /// <summary>write the raw bytes, then half-close the send side (client FIN) and read the first response.</summary>
-    internal async Task<Reply> SendHalfClose(byte[] raw)
-    {
-        using var c = new TcpClient();
-        await c.ConnectAsync(IPAddress.Loopback, Port);
-        var s = c.GetStream();
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-        try { await s.WriteAsync(raw, cts.Token); } catch (IOException) { }
-        try { c.Client.Shutdown(SocketShutdown.Send); } catch (SocketException) { }
-        var buf = new MemoryStream();
-        var chunk = new byte[16384];
-        int headerEnd = -1;
-        long want = -1;
-        while (true)
-        {
-            int n;
-            try { n = await s.ReadAsync(chunk, cts.Token); } catch (IOException) { break; } catch (OperationCanceledException) { break; }
-            if (n == 0) break;
-            buf.Write(chunk, 0, n);
-            var all = buf.ToArray();
-            if (headerEnd < 0)
-            {
-                headerEnd = IndexOf(all, Encoding.ASCII.GetBytes("\r\n\r\n"));
-                if (headerEnd >= 0)
-                    foreach (var line in Encoding.ASCII.GetString(all, 0, headerEnd).Split("\r\n").Skip(1))
-                        if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase)) want = long.Parse(line.Substring(15).Trim());
-            }
-            if (headerEnd >= 0 && want >= 0 && all.Length >= headerEnd + 4 + want) break;
-        }
-        var bytes = buf.ToArray();
-        var reply = new Reply();
-        int he = IndexOf(bytes, Encoding.ASCII.GetBytes("\r\n\r\n"));
-        if (he < 0) { reply.Status = -1; reply.Body = Encoding.ASCII.GetString(bytes); return reply; }
-        var lines = Encoding.ASCII.GetString(bytes, 0, he).Split("\r\n");
-        reply.Status = int.Parse(lines[0].Split(' ')[1]);
-        foreach (var l in lines.Skip(1))
-        {
-            int i = l.IndexOf(':');
-            if (i > 0) reply.Headers[l.Substring(0, i).Trim()] = l.Substring(i + 1).Trim();
-        }
-        int bodyLen = (int)(want >= 0 ? Math.Min(want, bytes.Length - he - 4) : bytes.Length - he - 4);
-        reply.Body = Encoding.UTF8.GetString(bytes, he + 4, bodyLen);
-        return reply;
-    }
-
     static int IndexOf(byte[] h, byte[] n)
     {
         for (int i = 0; i + n.Length <= h.Length; i++)

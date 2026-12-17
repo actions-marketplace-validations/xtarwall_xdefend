@@ -427,16 +427,18 @@ public class FixRoundTests
     [Fact]
     public async Task UnframedUpgradeNeverHidesABody()
     {
-        // Connection: Upgrade + a NON-websocket Upgrade token, NO Content-Length / Transfer-Encoding, SSRF bytes in the
-        // "body", then a client half-close. An unframed HTTP/1.1 request has no message body, so Kestrel gives the app an
-        // empty Request.Body: the guard's upgrade-skip cannot let those bytes reach the app. This proves it, not assumes it.
+        // Connection: Upgrade + a NON-websocket Upgrade token, NO Content-Length / Transfer-Encoding, SSRF bytes after the
+        // headers. An unframed HTTP/1.1 request has no message body, so Kestrel hands the app an empty Request.Body (an
+        // upgradable request's body is empty until Upgrade() is called): the guard's upgrade-skip cannot let those bytes
+        // reach the app. Proven by reading what the app actually received, not assumed. (A client FIN here would make
+        // Kestrel abort the response rather than answer, so the connection is left open to observe the app's reply.)
         await using var k = await Kestrel.Start(o => o.Mode(Mode.Block));
         var head = Encoding.Latin1.GetBytes("GET /probe HTTP/1.1\r\nHost: h.test\r\nConnection: Upgrade\r\nUpgrade: foo\r\n\r\n");
         var attack = B("{\"u\":\"" + SSRF + "\"}");
         var raw = new byte[head.Length + attack.Length];
         Buffer.BlockCopy(head, 0, raw, 0, head.Length);
         Buffer.BlockCopy(attack, 0, raw, head.Length, attack.Length);
-        var r = await k.SendHalfClose(raw);
+        var r = await k.Send(raw);
         // pass ONLY on 200 with an empty body (the app saw len==0), or a 403 refusal; a 400/404/101 or any body length > 0 fails
         bool safe = (r.Status == 200 && r.Body.Contains("len=0;", StringComparison.Ordinal)) || r.Status == 403;
         Assert.True(safe, "an unframed upgrade reached the app or returned an unexpected status: " + r.ToString());
