@@ -36,7 +36,7 @@ read it before you install it.
 | At a glance | |
 |---|---|
 | **What it is** | An in-app request guard. Each request is checked against a short list of known attack signatures inside that same request: observe mode (the default) records a match, block mode answers it `403` before your handler runs. Decoy routes, canary keys and honey records come with it. |
-| **Where it runs** | Inside your own server, on any framework and any host. Available today for JavaScript and TypeScript servers (tested on Node 20+ and Cloudflare Workers; ready-made examples for Express-style middleware and Workers, `decide()` for everything else). Versions for more languages, and a mode that sits in front of any server, are being built. |
+| **Where it runs** | Inside your own server, on any framework and any host: JavaScript and TypeScript (tested on Node 20+ and Cloudflare Workers), and Python and Go from this repository (registry releases pending). Or in front of any server in any language, with no change to the app: as a small reverse proxy, or as a check the proxy you already run asks before it forwards (tested with nginx, Traefik, Caddy and Envoy). See [Protect any server](#protect-any-server-front-door-mode). |
 | **What leaves your app** | Nothing: this package has no network code. Reporting to a console is a separate, optional plug-in you pass in. Details: [What leaves your app](#what-leaves-your-app). |
 | **Licence** | Apache-2.0 |
 | **Cost** | Free |
@@ -456,6 +456,14 @@ cannot change), with no change to the app:
   `withXDefend` wrappers for AWS Lambda (API Gateway, ALB), Google Cloud Functions and Azure Functions, a Lambda@Edge
   handler for CloudFront, the proxy as a sidecar on Cloud Run or Azure Container Apps, and a Cloudflare Worker that
   guards and forwards to any origin.
+- **Already run a proxy?** Forward-auth mode (`XDEFEND_FRONT_MODE=auth`) answers the check your proxy makes before it
+  forwards: allow, or deny before the request reaches your app. Paths, queries, headers and decoys are checked; bodies
+  are not (proxies send none: use the reverse proxy or an in-app version for body rules). Tested in CI with nginx
+  `auth_request`, Traefik `forwardAuth`, Caddy `forward_auth` and Envoy `ext_authz`; examples in
+  [`examples/front/`](examples/front/), setup in [front/README.md](front/README.md#forward-auth-the-proxy-you-already-run-asks).
+  Unlike the in-app guard, this mode is only as available as XDefend itself: when it is down or slow, each example
+  proxy fails closed (an error for every request); how to fail open instead, and its trade-off, is in
+  [front/README.md](front/README.md#when-xdefend-is-down-or-slow).
 
 ```sh
 docker build -f front/proxy/Dockerfile -t xdefend-front .

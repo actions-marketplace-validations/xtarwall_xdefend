@@ -1,0 +1,25 @@
+# Caddy + XDefend forward-auth. forward_auth sends X-Forwarded-Method and X-Forwarded-Uri (set by Caddy, never the
+# client's) and X-Forwarded-For (Caddy ignores the client's unless you configure trusted_proxies).
+# When XDefend is down or slower than the timeouts below, Caddy answers 502: this config FAILS CLOSED
+# (front/README.md, "When XDefend is down or slow").
+{
+  auto_https off
+}
+:80 {
+  forward_auth xdefend:8080 {
+    uri /__xdefend/check
+    transport http {
+      dial_timeout 1s
+      response_header_timeout 2s
+    }
+  }
+  reverse_proxy app:8000 {
+    # routing-override headers never reach the app (some frameworks route by them, to a path nobody checked).
+    # XDefend still sees them in the check above, and denies them in block mode.
+    header_up -X-Original-URL
+    header_up -X-Rewrite-URL
+    header_up -X-Forwarded-Prefix
+    header_up -X-Original-Host
+    header_up -X-Host
+  }
+}

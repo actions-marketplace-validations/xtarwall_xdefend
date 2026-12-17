@@ -1,0 +1,11 @@
+# Traefik static configuration: one entry point and the file provider (dynamic.yml).
+# The entry point does not trust client X-Forwarded-* headers (Traefik's default), so the ones forwardAuth sends
+# describe the real request.
+entryPoints:
+  web:
+    address: ":80"
+providers:
+  file:
+    filename: /etc/traefik/dynamic.yml
+log:
+  level: INFO

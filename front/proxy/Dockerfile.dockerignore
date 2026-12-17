@@ -8,5 +8,8 @@
 !LICENSE
 !NOTICE
 !front/shared.js
+!front/server.js
+!front/auth/auth.js
+!front/auth/server.js
 !front/proxy/proxy.js
 !front/proxy/server.js
