@@ -451,8 +451,8 @@ Python and Go. Local-only: no console reporter and no slam yet.
 
 Maven Central coordinates (coming: `com.xtarwall:xdefend`); until then build it from `jvm/` with `mvn install`.
 
-A Jakarta Servlet `Filter` puts it in front of any app built on the Servlet API (Spring Boot 3 and Spring MVC are the
-common case). Register it first:
+A Jakarta Servlet 6 `Filter` puts it in front of an app built on the Servlet API (tested through the Servlet API on
+Java 17 and 21). Register it first in the chain; in Spring Boot 3, for example (a sketch, not yet run in a Spring app):
 
 ```java
 @Bean
@@ -467,7 +467,7 @@ The filter reads the raw request target, every header value, the peer address (o
 `X-Forwarded-For` entry from the right; or your own `ipOf`) and the body under the shared body policy (every view an app
 may read, each checked whole; 413 past `maxRead`, 415 for an encoding it cannot undo, strict multipart). Your app still
 gets every byte: `getInputStream`, `getReader`, the form parameters of a urlencoded POST and the parts of a multipart
-body all read the original body. Tested: the shared suites through the Servlet API on Java 17 and 21.
+body all read the original body.
 
 Anything else (Ktor, Vert.x, Micronaut, a gateway) calls `decide` itself; a Ktor sketch (not yet tested in a Ktor app):
 

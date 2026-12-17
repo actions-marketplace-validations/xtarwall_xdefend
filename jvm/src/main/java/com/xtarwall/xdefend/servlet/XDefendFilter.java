@@ -36,8 +36,8 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * XDefend as a Jakarta Servlet {@link Filter}: Spring MVC, Spring Boot, and any servlet container (Tomcat, Jetty,
- * Undertow). Register it first in the chain. It reads the raw request target, the headers, the peer address and the
+ * XDefend as a Jakarta Servlet 6 {@link Filter}, for an app built on the Servlet API (tested through the Servlet API;
+ * the Spring Boot registration below is a sketch). Register it first in the chain. It reads the raw request target, the headers, the peer address and the
  * body (every view an app may read), answers 403 / 429 / 404 / 401 / 413 / 415 itself when the guard stops the
  * request, and otherwise hands your app the request with the body put back: getInputStream, getReader, the form
  * parameters of a urlencoded POST and the parts of a multipart body all read the original bytes.
