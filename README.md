@@ -457,17 +457,26 @@ Java 17 and 21). Register it first in the chain; in Spring Boot 3, for example (
 ```java
 @Bean
 FilterRegistrationBean<XDefendFilter> xdefend() {
-    var r = new FilterRegistrationBean<>(new XDefendFilter(XDefend.create(new Options().mode(Mode.BLOCK))));
+    var f = new XDefendFilter(XDefend.create(new Options().mode(Mode.BLOCK)))
+        .defaultCharset("UTF-8")                                                   // as CharacterEncodingFilter sets it
+        .multipartConfig(new MultipartConfigElement("", 1L << 20, 10L << 20, 0)); // your spring.servlet.multipart limits
+    var r = new FilterRegistrationBean<>(f);
     r.setOrder(Ordered.HIGHEST_PRECEDENCE);
     return r;
 }
 ```
 
-The filter reads the raw request target, every header value, the peer address (or the `proxyHops`-th
-`X-Forwarded-For` entry from the right; or your own `ipOf`) and the body under the shared body policy (every view an app
-may read, each checked whole; 413 past `maxRead`, 415 for an encoding it cannot undo, strict multipart). Your app still
-gets every byte: `getInputStream`, `getReader`, the form parameters of a urlencoded POST and the parts of a multipart
-body all read the original body.
+The filter reads the raw request target (and the path the container routes on: `;params` stripped, decoded, dot
+segments resolved), every header value, the peer address (or the `proxyHops`-th `X-Forwarded-For` entry from the right;
+or your own `ipOf`) and the body under the shared body policy (every view an app may read, each checked whole; 413 past
+`maxRead`, 415 for an encoding it cannot undo, strict multipart). Your app reads exactly what the guard inspected:
+`getInputStream` and `getReader` give the original bytes; the form parameters of a urlencoded POST are parsed from the
+bytes the guard read whole; the parts of a multipart body (and its fields as parameters) are the parts the guard's own
+scanner read, served from its spooled copy. A body it could not read whole and inspect gives the query parameters only,
+and `getParts` throws `IllegalStateException`, as a container does past its limits. The body charset is fixed when the
+request arrives (the Content-Type charset, else `defaultCharset`, else ISO-8859-1 as the Servlet spec says) and the guard
+reads the body in it too; `setCharacterEncoding` later accepts only that charset or UTF-8. A filter cannot read your
+servlet's multipart config, so pass the same limits to `multipartConfig` (`null` = none: `getParts` throws).
 
 Anything else (Ktor, Vert.x, Micronaut, a gateway) calls `decide` itself; a Ktor sketch (not yet tested in a Ktor app):
 
