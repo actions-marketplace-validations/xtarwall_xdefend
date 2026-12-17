@@ -188,6 +188,8 @@ pub(crate) struct Scan {
     state: St,
     bad: bool,
     too_large: bool,
+    // a part the guard could not fully inspect (opaque binary); strict_uploads turns this into body.unscanned
+    unscanned: bool,
     fields: Vec<Field>,
     docs: ViewSet,
     used: usize,
@@ -243,6 +245,7 @@ pub(crate) fn start(content_type: &str, max: usize, limit: usize, reader: Option
         state: St::Start,
         bad: false,
         too_large: false,
+        unscanned: false,
         fields: Vec::new(),
         docs: ViewSet::default(),
         used: 0,
@@ -268,6 +271,11 @@ impl Scan {
     /// Whether the bytes scanned so far are already malformed (uninspectable).
     pub(crate) fn is_bad(&self) -> bool {
         self.bad
+    }
+
+    /// Whether a part the guard could not fully inspect (opaque binary) was seen; strict_uploads refuses it.
+    pub(crate) fn unscanned(&self) -> bool {
+        self.unscanned
     }
 
     pub(crate) fn feed(&mut self, chunk: &[u8], fin: bool) {
@@ -502,7 +510,8 @@ impl Scan {
                 // Binary to the sniff, yet axum's Multipart and actix's MultipartForm read parts by NAME (field.text()
                 // decodes any bytes lossily, so even non-UTF-8 is read as text). A part that fits the remaining body
                 // budget is inspected as a field of its name; a larger one is a real binary upload, left as before
-                // (never inspected, never size-limited).
+                // (never inspected, never size-limited). Either way it is an opaque binary part strict_uploads refuses.
+                self.unscanned = true; // a scanning blind spot (strict uploads can refuse it)
                 let mut texts: Vec<String> = Vec::new();
                 for v in &variants {
                     let room = self.max.saturating_sub(self.used);

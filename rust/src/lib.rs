@@ -162,6 +162,10 @@ pub struct Options {
     pub proxy_hops: usize,
     /// the size of the block and rate-limit tables (default 50000, 100..1000000); 0 = the default
     pub max_sources: usize,
+    /// strict uploads (default false): when a multipart body holds a part the guard cannot fully inspect (opaque binary
+    /// bytes it does not decode), refuse it in block mode (403, rule body.unscanned) instead of letting the upload
+    /// through. Default off: such a part passes un-scanned and uploads keep working. Does nothing when inspect_body is off.
+    pub strict_uploads: bool,
     /// false = never print the one-time hint line
     pub hints: bool,
     /// the clock in milliseconds (tests); default: the wall clock
@@ -187,6 +191,7 @@ impl Default for Options {
             max_upload: 0,
             proxy_hops: 0,
             max_sources: 0,
+            strict_uploads: false,
             hints: true,
             now: None,
             on_error: None,
@@ -199,6 +204,7 @@ pub(crate) const DEFAULT_MAX_UPLOAD: usize = 25 << 20;
 pub(crate) const TOO_LARGE_ID: &str = "body.too-large";
 pub(crate) const ENCODING_ID: &str = "body.encoding";
 pub(crate) const UNINSPECTABLE_ID: &str = "body.uninspectable";
+pub(crate) const UNSCANNED_ID: &str = "body.unscanned";
 
 // ---- source keys ----------------------------------------------------------------------------------------------------
 
@@ -411,6 +417,8 @@ pub struct XDefend {
     pub(crate) too_large_on: bool,
     pub(crate) encoding_on: bool,
     pub(crate) uninspect_on: bool,
+    pub(crate) unscanned_on: bool,
+    pub(crate) strict_uploads: bool,
     pub(crate) proxy_hops: usize,
     max_sources: f64,
     clock: Option<Arc<dyn Fn() -> f64 + Send + Sync>>,
@@ -456,6 +464,8 @@ impl XDefend {
             too_large_on: !off(TOO_LARGE_ID),
             encoding_on: !off(ENCODING_ID),
             uninspect_on: !off(UNINSPECTABLE_ID),
+            unscanned_on: !off(UNSCANNED_ID),
+            strict_uploads: o.strict_uploads,
             proxy_hops: clamp_int(o.proxy_hops, g.proxy_hops) as usize,
             max_sources: clamp_int(o.max_sources, g.max_sources),
             clock: o.now.clone(),
