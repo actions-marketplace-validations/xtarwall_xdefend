@@ -77,9 +77,18 @@ def parse_form(text):
     return out
 
 
-def _declared_charset(content_type):
-    m = _CHARSET.search(content_type) if isinstance(content_type, str) else None
-    return m.group(1).strip().lower() if m else None
+def _declared_charsets(content_type):
+    """every charset parameter, in order: a repeated one is ambiguous (Django keeps the LAST, others the first)."""
+    if not isinstance(content_type, str):
+        return []
+    return [m.strip().lower() for m in _CHARSET.findall(content_type)]
+
+
+def _codec_name(enc):
+    try:
+        return codecs.lookup(enc).name
+    except (LookupError, TypeError, ValueError):
+        return None
 
 
 def _decode_as(enc, data, complete):
@@ -108,17 +117,16 @@ def body_text(kind, data, complete, content_type=None):
     attack sent as UTF-16 would otherwise reach the app while the guard reads garbage.
     Forms: read with the declared charset (Django's request.encoding), UTF-8 when none; a %XX escape of a high byte
     under any charset but UTF-8 is percent-decoded differently by the app, so that body is uninspectable too."""
-    declared = _declared_charset(content_type)
+    declared = _declared_charsets(content_type)
     if kind == "json":
         try:
             encs = [json.detect_encoding(data)]
         except Exception:
             encs = ["utf-8"]
     else:
-        encs = ["utf-8"] if declared is None else []
-    if declared is not None:
-        encs.append(declared)
-    if all(e in ("utf-8", "utf-8-sig") for e in encs) and declared in (None, "utf-8", "utf8"):
+        encs = [] if declared else ["utf-8"]
+    encs += declared
+    if all(_codec_name(e) in ("utf-8", "utf-8-sig") for e in encs):
         return utf8_text(data)  # the common case, unchanged
     texts = set()
     for e in encs:
@@ -129,13 +137,8 @@ def body_text(kind, data, complete, content_type=None):
     if len(texts) != 1:
         return UNINSPECTABLE
     text = texts.pop()
-    if kind == "form" and declared is not None:
-        try:
-            utf8 = codecs.lookup(declared).name in _UTF8_FAMILY
-        except LookupError:
-            utf8 = False
-        if not utf8 and _HIGH_ESCAPE.search(text):
-            return UNINSPECTABLE
+    if kind == "form" and any(_codec_name(e) not in _UTF8_FAMILY for e in declared) and _HIGH_ESCAPE.search(text):
+        return UNINSPECTABLE
     return text
 
 

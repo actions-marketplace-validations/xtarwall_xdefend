@@ -74,6 +74,15 @@ def test_declared_charsets():
     assert body_for_guard("form", b"a=%A0", True, "application/x-www-form-urlencoded; charset=iso-8859-1") is UNINSPECTABLE
     assert body_for_guard("form", "u=http://169.254.169.254/".encode("utf-16-le"), True,
                           "application/x-www-form-urlencoded; charset=utf-16") is not UNINSPECTABLE
+    # a repeated charset parameter (Django keeps the last one): every one must read the same text
+    ebc = ATTACK.encode("cp037")
+    ct2 = "application/json; charset=utf-8; charset=cp037"
+    assert body_for_guard("json", ebc, True, ct2) is UNINSPECTABLE
+    blocked = run_asgi(create_guard(mode="block", hints=False).asgi(echo_app), path=b"/fetch", method="POST",
+                       headers=[("content-type", ct2)], body=ebc)
+    assert _status(blocked) == 403
+    assert body_for_guard("form", b"q=1+ACc-", True, "application/x-www-form-urlencoded; charset=utf-8; charset=utf-7") is UNINSPECTABLE
+    assert body_for_guard("json", ok, True, "application/json; charset=utf-8; charset=UTF-8") == {"a": "hello"}
     # plain UTF-8 bodies are unchanged
     assert body_for_guard("json", b'\xef\xbb\xbf{"a":1}', True, "application/json") == {"a": 1}
     assert body_for_guard("form", b"a=%C3%A9", True, "application/x-www-form-urlencoded") == {"a": "é"}
