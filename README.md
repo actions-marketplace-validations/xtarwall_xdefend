@@ -659,6 +659,7 @@ never applied, whatever the console sends; in local-only mode there is no consol
 | `ipOf` | `req.ip`, else the socket peer | Node: how to read the client IP |
 | `proxyHops` | `0` | Node without `ipOf`: proxies in front of the app; `X-Forwarded-For` is read that many entries from the right |
 | `maxSources` | `50000` | the size of each in-memory source table |
+| `strictUploads` | `false` | fail closed on a multipart part the guard could not fully inspect (see **Binary upload residual** below); default off = such a part passes un-scanned |
 | `decoys` | none | a decoy guard (below) whose touchers are blocked too |
 | `trap` | none | `{ slam: true }` applies verified slams (see Slam); `caseSensitivePaths: true` if your routes are case-sensitive |
 | `hints` | `true` | local-only mode: one `console.info` line per process on the first match or block (rule id and mode only, never request data); `false` = never |
@@ -666,6 +667,37 @@ never applied, whatever the console sends; in local-only mode there is no consol
 
 The console's own settings (`consoleUrl`, `orgId`, `tripKey`, `pullSeconds`, `timeoutMs`, `maxInFlight`,
 `coalesceMs`, `fetch`) are options of `createConsoleReporter`.
+
+## Binary upload residual (strict uploads)
+
+A multipart body can carry a part the guard cannot fully inspect: opaque binary bytes it does not decode (a real file
+upload — an image, a PDF, a zip), or bytes past the read budget (`maxRead` / `maxBody`). Those bytes are a scanning
+blind spot: the rules never see them.
+
+**By default the guard keeps uploads working.** Such an un-inspectable part does **not**, on its own, cause a block — the
+part passes un-scanned, the rest of the body (text fields, text-looking files) is still checked, and your handler reads
+the body unchanged. This is the deliberate default: an ordinary app that accepts file uploads sees no change.
+
+**`strictUploads: true` fails closed instead.** When it is on and the guard is in block mode, a request whose multipart
+body holds a part the guard could not fully inspect is refused — `413 Payload Too Large` in the ready-made Python and Go
+adapters (the same answer those adapters already give a body past `maxRead`), `403 Forbidden` in the JavaScript core,
+which has no 413. In observe mode nothing is ever blocked: the event is recorded (rule `body.unscanned`) and the request
+goes through. The switch is pure local decision logic — no new dependency, no network code.
+
+Notes and limits:
+
+- Default is **off**: an app that sets nothing sees zero behaviour change.
+- It covers **multipart** parts. A non-multipart declared-binary body (for example a raw `image/png` POST) also passes
+  un-scanned, and `strictUploads` does **not** refuse it; only text-looking content under a binary type is ever inspected.
+- A binary `Content-Type` is a hint only — a part that *looks* like JSON or text is inspected like any other, and only a
+  part that sniffs as real binary is the residual.
+- It does nothing when `inspectBody` is off.
+- The JavaScript core takes an already-parsed body from your app's parser, so it never parses raw multipart itself; it
+  honours an `info.unscanned` marker set by a raw-multipart adapter (the Python, Go and front-door ports). A plain
+  Express app never sets that marker — mount the guard where it can see the raw body (the Python/Go middleware), or use a
+  front-door deployment, to get strict uploads end to end.
+
+Disable the resulting event with `disable: ["body.unscanned"]`.
 
 ## What leaves your app
 

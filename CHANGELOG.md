@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- **`strictUploads` (opt-in, default off): fail closed on an un-inspectable multipart part.** A multipart body can carry
+  a part the guard cannot fully inspect — opaque binary bytes it does not decode, or bytes past the read budget
+  (`maxRead` / `maxBody`). By default the upload keeps working: the part passes un-scanned (the documented 0.1.4
+  behaviour, unchanged). With `strictUploads: true` (JS core and Cloudflare Worker), `strict_uploads=True` (Python) or
+  `Options.StrictUploads` (Go), block mode refuses such a request — `413 Payload Too Large` in the Python and Go
+  adapters, `403 Forbidden` in the JavaScript core, which has no 413 — while observe mode only records it (rule
+  `body.unscanned`, never blocked, never rate-limit-counted). Default off, so an app that sets nothing sees no change.
+  It covers multipart parts only (a non-multipart declared-binary body is not refused) and does nothing when body
+  inspection is off. No new dependency and no network code. Implemented in the JS core, Python and Go; the JVM, PHP,
+  Ruby, .NET, Rust and front-door ports follow in a later wave.
+- **Conformance capability gating.** `conformance/http-cases.json` cases may now carry `options` (passed to the guard
+  the runner builds) and `requires` (capabilities the port must advertise); a case requiring a capability a runner does
+  not advertise is skipped, not failed, so a port can turn a behaviour on later without changing the shared cases. New
+  `strictUploads` cases (an opaque binary part, an over-budget part, and a strict-off control) exercise it.
+
 ## 0.1.4 — 2026-12-17
 
 ### @xtarwall/xdefend 0.1.4 (the npm / JSR package)
