@@ -1,10 +1,29 @@
-# XDefend (@xtarwall/xdefend)
+<h1 align="center">XDefend: open-source guard that catches attacks inside your own app, with no network code</h1>
 
-[![npm](https://img.shields.io/npm/v/@xtarwall/xdefend)](https://www.npmjs.com/package/@xtarwall/xdefend) [![JSR](https://jsr.io/badges/@xtarwall/xdefend)](https://jsr.io/@xtarwall/xdefend) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+<p align="center">
+  Observe by default, block when you choose. No dependencies, and on its own nothing leaves your process.
+</p>
 
-An in-app request guard for JavaScript servers. It checks each request against a short list of attack signatures
-**inside that same request**, and either records the match (observe) or answers it `403` before your handler runs
-(block). It also carries the client side of decoys: decoy routes, canary keys and honey records.
+<p align="center">
+  <a href="https://github.com/xtarwall/xdefend/blob/main/LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
+  <a href="https://www.npmjs.com/package/@xtarwall/xdefend"><img alt="npm" src="https://img.shields.io/npm/v/@xtarwall/xdefend"></a>
+  <a href="https://jsr.io/@xtarwall/xdefend"><img alt="JSR" src="https://jsr.io/badges/@xtarwall/xdefend"></a>
+  <a href="https://github.com/marketplace/actions/xdefend-check-by-xtarwall"><img alt="GitHub Marketplace: XDefend check by Xtarwall" src="https://img.shields.io/badge/GitHub%20Marketplace-XDefend%20check%20by%20Xtarwall-blue?logo=github"></a>
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#express--connect">Quick start</a> ·
+  <a href="#what-it-checks">How it works</a> ·
+  <a href="#use-it-in-ci-github-action">GitHub Action</a> ·
+  <a href="https://xtarwall.com/">xtarwall.com</a>
+</p>
+
+**XDefend (`@xtarwall/xdefend`) is a free, open-source guard that checks every request inside your own app, with no network code and no dependencies.**
+It matches each request against a short list of known attack signatures **inside that same request**. In observe mode,
+the default, a match is only recorded and the request goes through untouched; in block mode the match is answered `403`
+before your handler runs. It also carries the client side of decoys: decoy routes, canary keys and honey records. On
+its own, nothing leaves your process ([What leaves your app](#what-leaves-your-app)).
 
 Ready-made for Express-style middleware (`guard.express()`: Express, Connect, plain `node:http`, and any framework that
 accepts `(req, res, next)` middleware) and for fetch handlers (`guard.worker()`: Cloudflare Workers). Any other server
@@ -13,6 +32,14 @@ calls `guard.decide()` itself: see [Any other framework](#any-other-framework). 
 Plain JavaScript, no dependencies, and **no network code**: three source files (`guard.js`, `rules.js`, `client.js`)
 plus a re-exporting `index.js`, none of which can open a connection. This is the exact code that runs in your process:
 read it before you install it.
+
+| At a glance | |
+|---|---|
+| **What it is** | An in-app request guard. Each request is checked against a short list of known attack signatures inside that same request: observe mode (the default) records a match, block mode answers it `403` before your handler runs. Decoy routes, canary keys and honey records come with it. |
+| **Where it runs** | Inside your own server, on any framework and any host. Available today for JavaScript and TypeScript servers (tested on Node 20+ and Cloudflare Workers; ready-made examples for Express-style middleware and Workers, `decide()` for everything else). Versions for more languages, and a mode that sits in front of any server, are being built. |
+| **What leaves your app** | Nothing: this package has no network code. Reporting to a console is a separate, optional plug-in you pass in. Details: [What leaves your app](#what-leaves-your-app). |
+| **Licence** | Apache-2.0 |
+| **Cost** | Free |
 
 ## Use it in CI (GitHub Action)
 
