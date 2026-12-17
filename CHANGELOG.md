@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.1.4 — 2026-12-17
+
+### @xtarwall/xdefend 0.1.4 (the npm / JSR package)
+
+- **One design for request bodies: every reading of a body is checked whole and on its own.** The guard inspects a
+  raw-text view of the entire body (bounded by `maxBody`) as its own view, alongside the parsed views (JSON, including
+  a leading `json.Decoder`-style first value, form and multipart fields), and never concatenates-then-cuts. Delimiter,
+  `filename`/`filename*` and epilogue tricks can no longer hide bytes from the raw view; a `filename*` that is not
+  RFC 2231 and a backslash in a multipart boundary are treated as a disagreement and refused.
+- **Wide-charset JSON is read the way the app reads it**, and a negative amount hidden inside a repeated or array-valued
+  key (`amount`, `price`, `quantity`, …) is caught by the money rule.
+- **Absolute-form request targets** (`GET http://host/path …`) are reduced to the path the app routes by (WHATWG
+  `pathname`, else the text after the authority), in both the guard and the decoy client, so a rule cannot be dodged by
+  sending an absolute URL.
+- **Decoy client:** a full block table now drops the block that ends soonest instead of wiping every block.
+- **Rules as data.** The JavaScript rules are the one source of truth and are exported to `rules/rules.json` (and the
+  copies bundled with each language port) by `scripts/export-rules.mjs`; a shared conformance suite
+  (`conformance/cases.json`) holds the JavaScript guard's answer for every fixture, so every port is held to the same
+  decisions. No behaviour of the shipped JS changed beyond the body-handling fixes above; still no network code and no
+  dependencies.
+
+### Protect any server, in any language (in this repository — not in the npm or JSR package)
+
+- **Front door.** A reverse proxy (`front/`) puts the guard in front of any upstream in any language, with a block-mode
+  proxy image, plus **forward-auth** mode for nginx (`auth_request`), Traefik (`forwardAuth`), Caddy (`forward_auth`)
+  and Envoy (`ext_authz`): exact-match of the proxy's own headers, with underscore twins denied.
+- **Language ports (each a separate package, not yet on its own registry).** The same guard and the same answers as the
+  JavaScript package, checked against the shared conformance suite: **Python** (`python/`, PyPI), **Go**
+  (`go/`, net/http middleware, module tag), **Java + Kotlin** (`jvm/`, Servlet filter + WebFlux, Maven Central),
+  **PHP** (`php/`, PSR-15 / Laravel / Symfony / WordPress, Packagist), **Ruby** (`ruby/`, Rack / Rails / Sinatra,
+  RubyGems), **Rust** (`rust/`, tower Layer for axum/hyper + actix-web middleware, crates.io) and **.NET**
+  (`dotnet/`, ASP.NET Core middleware, NuGet). Each port carries its own version (`0.1.3`) and publishes to its own
+  registry under the maintainer's accounts.
+- **Rust multipart fix:** a multipart boundary that is present but unparsable is now treated as uninspectable (`403`)
+  instead of being read as plain text.
+
+`@xtarwall/xdefend-console` stays at `0.1.2` (unchanged).
+
 ## 0.1.3
 
 ### @xtarwall/xdefend 0.1.3
