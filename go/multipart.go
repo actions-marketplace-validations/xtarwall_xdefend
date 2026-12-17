@@ -48,6 +48,9 @@ func disposition(v string) (name string, isFile, ok bool) {
 	if !ok {
 		return "", false, false
 	}
+	if f, has := params["filename*"]; has && !rfc2231Re.MatchString(f) {
+		return "", false, false // a filename* the readers may decode differently (or not at all): fail closed
+	}
 	n := 0
 	isFile = true
 	for _, k := range []string{"filename", "filename*"} {
@@ -58,6 +61,10 @@ func disposition(v string) (name string, isFile, ok bool) {
 	}
 	return name, n > 0 && isFile, true
 }
+
+// rfc2231Re: a filename* every reader decodes the same way (RFC 2231/5987: utf-8 or us-ascii, attr-chars and
+// well-formed %XX escapes only); anything else makes the part uninspectable.
+var rfc2231Re = regexp.MustCompile(`^(?i:utf-8|us-ascii)'[A-Za-z0-9-]*'(?:[A-Za-z0-9!#$&+.^_` + "`" + `|~-]|%[0-9A-Fa-f]{2})*$`)
 
 // fileName: whether Django keeps a file name (sanitize_file_name: html-unescaped, the last path piece, printable
 // characters only; "", "." and ".." are not names). A part is a file only when every filename parameter gives one.

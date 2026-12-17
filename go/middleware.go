@@ -314,6 +314,9 @@ func (g *Guard) Check(w http.ResponseWriter, r *http.Request) (pass bool) {
 	if resp == nil {
 		return true
 	}
+	if sb, ok := r.Body.(*spooledBody); ok {
+		sb.sp.close() // blocked: the next handler never runs, so the spooled copy goes now
+	}
 	h := w.Header()
 	h.Set("Content-Type", spec.Guard.Responses.ContentType)
 	for k, v := range resp.Headers {
@@ -338,12 +341,13 @@ func toString(e any) string {
 // http.Handler): the guard checks every request first, and next runs only when the guard lets it through.
 func (g *Guard) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if g.Check(w, r) {
-			body := r.Body
-			next.ServeHTTP(w, r)
-			if sb, ok := body.(*spooledBody); ok {
-				sb.sp.close() // a spooled multipart copy never outlives the request
+		defer func() {
+			if sb, ok := r.Body.(*spooledBody); ok {
+				sb.sp.close() // a spooled multipart copy never outlives the request, on every path
 			}
+		}()
+		if g.Check(w, r) {
+			next.ServeHTTP(w, r)
 		}
 	})
 }
