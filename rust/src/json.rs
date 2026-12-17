@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 /// A parsed JSON value. An object keeps JS property order: keys that are array indexes first (ascending), then the
 /// other keys in the order they were first written.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum JsValue {
     Null,
     Bool(bool),
@@ -14,6 +14,82 @@ pub enum JsValue {
     Str(String),
     Arr(Vec<JsValue>),
     Obj(Vec<(String, JsValue)>),
+}
+
+/// Dropped without recursion: a 10,000-deep document from a request body must never overflow the thread's stack (a
+/// stack overflow aborts the whole process, which no catch_unwind can stop).
+impl Drop for JsValue {
+    fn drop(&mut self) {
+        let mut stack: Vec<JsValue> = match self {
+            JsValue::Arr(a) if a.iter().any(JsValue::is_container) => std::mem::take(a),
+            JsValue::Obj(o) if o.iter().any(|(_, v)| v.is_container()) => std::mem::take(o).into_iter().map(|(_, v)| v).collect(),
+            _ => return,
+        };
+        while let Some(mut v) = stack.pop() {
+            match &mut v {
+                JsValue::Arr(a) => stack.append(a),
+                JsValue::Obj(o) => stack.extend(std::mem::take(o).into_iter().map(|(_, v)| v)),
+                _ => {}
+            }
+            // v is a leaf or an emptied container here: its own drop returns at once
+        }
+    }
+}
+
+/// Cloned without recursion (see Drop).
+impl Clone for JsValue {
+    fn clone(&self) -> JsValue {
+        enum Frame<'a> {
+            Arr(std::slice::Iter<'a, JsValue>, Vec<JsValue>),
+            Obj(std::slice::Iter<'a, (String, JsValue)>, Vec<(String, JsValue)>, String),
+        }
+        let mut stack: Vec<Frame> = Vec::new();
+        let mut cur: &JsValue = self;
+        loop {
+            let mut done: Option<JsValue> = match cur {
+                JsValue::Null => Some(JsValue::Null),
+                JsValue::Bool(b) => Some(JsValue::Bool(*b)),
+                JsValue::Num(n) => Some(JsValue::Num(*n)),
+                JsValue::Str(s) => Some(JsValue::Str(s.clone())),
+                JsValue::Arr(a) => {
+                    stack.push(Frame::Arr(a.iter(), Vec::with_capacity(a.len())));
+                    None
+                }
+                JsValue::Obj(o) => {
+                    stack.push(Frame::Obj(o.iter(), Vec::with_capacity(o.len()), String::new()));
+                    None
+                }
+            };
+            loop {
+                let top = match stack.last_mut() {
+                    Some(t) => t,
+                    None => return done.unwrap_or(JsValue::Null),
+                };
+                if let Some(v) = done.take() {
+                    match &mut *top {
+                        Frame::Arr(_, out) => out.push(v),
+                        Frame::Obj(_, out, k) => out.push((std::mem::take(k), v)),
+                    }
+                }
+                let next = match &mut *top {
+                    Frame::Arr(it, _) => it.next(),
+                    Frame::Obj(it, _, k) => it.next().map(|(kk, v)| {
+                        *k = kk.clone();
+                        v
+                    }),
+                };
+                if let Some(n) = next {
+                    cur = n;
+                    break;
+                }
+                done = Some(match stack.pop() {
+                    Some(Frame::Arr(_, out)) => JsValue::Arr(out),
+                    Some(Frame::Obj(_, out, _)) => JsValue::Obj(out),
+                    None => JsValue::Null,
+                });
+            }
+        }
+    }
 }
 
 impl JsValue {
@@ -89,14 +165,13 @@ impl ObjBuilder {
     /// add sets k, turning a repeated key into an array of its values (express.urlencoded()).
     pub(crate) fn add(&mut self, k: String, v: JsValue) {
         if let Some(&i) = self.idx.get(&k) {
-            let old = std::mem::replace(&mut self.props[i].1, JsValue::Null);
-            self.props[i].1 = match old {
-                JsValue::Arr(mut a) => {
-                    a.push(v);
-                    JsValue::Arr(a)
-                }
-                o => JsValue::Arr(vec![o, v]),
-            };
+            let mut old = std::mem::replace(&mut self.props[i].1, JsValue::Null);
+            if let JsValue::Arr(a) = &mut old {
+                a.push(v);
+                self.props[i].1 = old;
+            } else {
+                self.props[i].1 = JsValue::Arr(vec![old, v]);
+            }
             return;
         }
         self.set(k, v);

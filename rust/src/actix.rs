@@ -9,7 +9,9 @@
 //! The app reads every byte the guard read (the spooled multipart copy, or the chunks of any other body), then the
 //! rest of the payload, through `set_payload`. A multipart part counts as a file only when actix-web's
 //! ContentDisposition parser (what actix-multipart uses) and the guard agree. What the guard saw is in the request
-//! extensions as `xdefend::Report`. A blocked request's unread payload is drained (at most 4 MiB) before the answer.
+//! extensions as `xdefend::Report`. A blocked request's unread payload is drained (only what has already arrived, at
+//! most 4 MiB and 1024 chunks) before the answer, which then closes the connection. Whether a request has a body is
+//! read from the payload itself, never from Content-Length / Transfer-Encoding alone (an HTTP/2 body has neither).
 
 use crate::inspect::{Inspection, Replay, Report, RequestHead};
 use actix_web::body::EitherBody;
@@ -18,12 +20,13 @@ use actix_web::error::PayloadError;
 use actix_web::http::header::{ContentDisposition, HeaderValue};
 use actix_web::{HttpMessage, HttpResponse};
 use bytes::Bytes;
-use futures_util::future::{ready, LocalBoxFuture, Ready};
+use futures_util::future::{ready, FutureExt, LocalBoxFuture, Ready};
 use futures_util::stream::{self, StreamExt};
 use std::rc::Rc;
 use std::sync::Arc;
 
 const DRAIN_MAX: usize = 4 << 20;
+const DRAIN_FRAMES: usize = 1024;
 
 /// How actix-multipart reads a part's Content-Disposition (actix-web's own parser).
 fn actix_reader(raw: &[u8]) -> Option<(Option<String>, bool)> {
@@ -92,7 +95,9 @@ where
         let guard = self.guard.clone();
         Box::pin(async move {
             let headers: Vec<(String, Vec<u8>)> = req.headers().iter().map(|(k, v)| (k.as_str().to_string(), v.as_bytes().to_vec())).collect();
-            let has_body = headers.iter().any(|(k, v)| (k == "content-length" && v.as_slice() != b"0") || k == "transfer-encoding");
+            let mut payload = req.take_payload();
+            // from the payload: an HTTP/2 body has no Content-Length and no Transfer-Encoding
+            let has_body = !matches!(payload, Payload::None) && !headers.iter().any(|(k, v)| k == "content-length" && v.as_slice() == b"0");
             let head = RequestHead {
                 method: req.method().as_str().to_string(),
                 target: req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into()),
@@ -102,7 +107,6 @@ where
                 has_body,
             };
             let mut ins = Inspection::new(guard.clone(), head, Some(actix_reader));
-            let mut payload = req.take_payload();
             let (mut ended, mut err): (bool, Option<PayloadError>) = (!has_body, None);
             if ins.wants_body() {
                 loop {
@@ -126,16 +130,28 @@ where
             let (decision, report) = ins.finish(ended, err.is_some());
             if let Some(r) = decision.respond {
                 drop(ins);
-                if !ended && err.is_none() {
-                    let mut n = 0usize;
-                    while n <= DRAIN_MAX {
-                        match payload.next().await {
-                            Some(Ok(b)) => n += b.len(),
+                let mut drained = ended || err.is_some();
+                if !drained {
+                    // only chunks already here (never waiting on a client that trickles or stalls)
+                    let (mut n, mut frames) = (0usize, 0usize);
+                    while n <= DRAIN_MAX && frames < DRAIN_FRAMES {
+                        match payload.next().now_or_never() {
+                            Some(Some(Ok(b))) => {
+                                frames += 1;
+                                n += b.len();
+                            }
+                            Some(None) => {
+                                drained = true;
+                                break;
+                            }
                             _ => break,
                         }
                     }
                 }
                 let mut res = HttpResponse::build(actix_web::http::StatusCode::from_u16(r.status).unwrap_or(actix_web::http::StatusCode::FORBIDDEN));
+                if !drained {
+                    res.force_close();
+                }
                 res.insert_header(("content-type", "text/plain"));
                 for (k, v) in r.headers {
                     res.insert_header((k, v));

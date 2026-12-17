@@ -1,11 +1,17 @@
 //! A tower Layer: axum, hyper and anything built on tower / http 1.x. Wrap the WHOLE app (the outermost service), so
-//! the guard reads the raw request target and every byte of the body before any extractor:
+//! the guard reads the raw request target and every byte of the body before any extractor, and serve it with the
+//! peer address (feature `axum` reads axum's `ConnectInfo<SocketAddr>`; without an IP, rate limiting and decoy
+//! blocking cannot work, which `on_error` is told once and `Report::ip_unknown` says):
 //!
 //! ```ignore
 //! let app = axum::Router::new().route("/", axum::routing::post(handler));
 //! let guarded = xdefend::tower::XDefendLayer::new(xdefend::Options { mode: xdefend::Mode::Block, ..Default::default() }).layer(app);
-//! axum::serve(listener, axum::ServiceExt::into_make_service(guarded)).await?;
+//! axum::serve(listener, axum::ServiceExt::<axum::extract::Request>::into_make_service_with_connect_info::<std::net::SocketAddr>(guarded)).await?;
 //! ```
+//!
+//! Never `Router::route_layer(..)` (the fallback, so every unmatched path and every decoy, is never wrapped) and never a
+//! layer inside `Router::nest` (the prefix is stripped before the guard). With feature `axum`, a guard that finds
+//! itself inside a Router reads the path from `OriginalUri` and tells `on_error` once.
 //!
 //! The inner service gets `Request<ReplayBody<B>>`: every byte the guard read (the spooled multipart copy, or the
 //! chunks of any other body), then the rest of the stream, so axum's Form, Json, Bytes and Multipart extractors read
@@ -33,6 +39,7 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub type IpOf = Arc<dyn Fn(&http::request::Parts) -> Option<String> + Send + Sync>;
 
 const DRAIN_MAX: usize = 4 << 20;
+const DRAIN_FRAMES: usize = 1024;
 
 /// The guard as a tower Layer.
 #[derive(Clone)]
@@ -49,8 +56,9 @@ impl XDefendLayer {
     pub fn from_guard(guard: Arc<XDefend>) -> XDefendLayer {
         XDefendLayer { guard, ip_of: None }
     }
-    /// Your own source-IP function. By default the peer is a `core::net::SocketAddr` in the request extensions
-    /// (insert it, or use this), and X-Forwarded-For is read only with `proxy_hops`.
+    /// Your own source-IP function. By default the peer is a `core::net::SocketAddr` in the request extensions, or
+    /// (feature `axum`) axum's `ConnectInfo<SocketAddr>` from `into_make_service_with_connect_info`; X-Forwarded-For
+    /// is read only with `proxy_hops`.
     pub fn ip_of(mut self, f: impl Fn(&http::request::Parts) -> Option<String> + Send + Sync + 'static) -> XDefendLayer {
         self.ip_of = Some(Arc::new(f));
         self
@@ -123,11 +131,36 @@ where
     }
 }
 
+/// Inside an axum Router (Router::layer, route_layer or nest) axum has put OriginalUri in the extensions: the path as
+/// the client sent it, before nest stripped a prefix.
+#[cfg(feature = "axum")]
+fn router_target(parts: &http::request::Parts, guard: &XDefend) -> Option<String> {
+    let o = parts.extensions.get::<axum::extract::OriginalUri>()?;
+    guard.inside_router();
+    o.0.path_and_query().map(|p| p.as_str().to_string())
+}
+
+#[cfg(not(feature = "axum"))]
+fn router_target(_: &http::request::Parts, _: &XDefend) -> Option<String> {
+    None
+}
+
+/// axum's peer address from `into_make_service_with_connect_info::<SocketAddr>()`.
+#[cfg(feature = "axum")]
+fn connect_info(parts: &http::request::Parts) -> Option<String> {
+    parts.extensions.get::<axum::extract::ConnectInfo<core::net::SocketAddr>>().map(|c| c.0.ip().to_string())
+}
+
+#[cfg(not(feature = "axum"))]
+fn connect_info(_: &http::request::Parts) -> Option<String> {
+    None
+}
+
 /// The head of a request as the guard reads it.
 pub(crate) fn head_of(parts: &http::request::Parts, has_body: bool, ip_of: &Option<IpOf>, guard: &XDefend) -> RequestHead {
-    let target = parts.uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
+    let target = router_target(parts, guard).unwrap_or_else(|| parts.uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into()));
     let headers = parts.headers.iter().map(|(k, v)| (k.as_str().to_string(), v.as_bytes().to_vec())).collect();
-    let peer = parts.extensions.get::<core::net::SocketAddr>().map(|a| a.ip().to_string()).unwrap_or_default();
+    let peer = parts.extensions.get::<core::net::SocketAddr>().map(|a| a.ip().to_string()).or_else(|| connect_info(parts)).unwrap_or_default();
     let ip = ip_of.as_ref().map(|f| {
         catch_unwind(AssertUnwindSafe(|| f(parts))).unwrap_or_else(|_| {
             guard.on_error("xdefend: ip_of: panic");
@@ -209,16 +242,35 @@ where
             let (decision, report) = ins.finish(ended, err.is_some());
             if let Some(r) = decision.respond {
                 drop(ins);
-                if !ended && err.is_none() {
-                    let mut n = 0usize;
-                    while n <= DRAIN_MAX {
-                        match body.frame().await {
-                            Some(Ok(f)) => n += f.data_ref().map(|d| d.len()).unwrap_or(0),
+                let mut drained = ended || err.is_some();
+                if !drained {
+                    // only frames already here (never waiting on a client that trickles or stalls), at most
+                    // DRAIN_MAX bytes and DRAIN_FRAMES frames (empty frames count too)
+                    let (mut n, mut frames) = (0usize, 0usize);
+                    while n <= DRAIN_MAX && frames < DRAIN_FRAMES {
+                        let next = std::future::poll_fn(|cx| match body.as_mut().poll_frame(cx) {
+                            Poll::Pending => Poll::Ready(None),
+                            Poll::Ready(x) => Poll::Ready(Some(x)),
+                        })
+                        .await;
+                        match next {
+                            Some(Some(Ok(f))) => {
+                                frames += 1;
+                                n += f.data_ref().map(|d| d.len()).unwrap_or(0);
+                            }
+                            Some(None) => {
+                                drained = true;
+                                break;
+                            }
                             _ => break,
                         }
                     }
                 }
-                return Ok(answer::<R>(r));
+                let mut res = answer::<R>(r);
+                if !drained && parts.version <= http::Version::HTTP_11 {
+                    res.headers_mut().insert(http::header::CONNECTION, HeaderValue::from_static("close"));
+                }
+                return Ok(res);
             }
             let replay = ins.into_replay();
             let rest = if ended || err.is_some() { None } else { Some(body) };

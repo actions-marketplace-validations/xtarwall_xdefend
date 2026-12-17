@@ -41,19 +41,42 @@ async fn multipart(rep: Option<axum::Extension<Report>>, mut m: Multipart) -> Re
     tag(rep, out.join(",").into_response())
 }
 
+async fn len(body: axum::body::Bytes) -> String {
+    body.len().to_string()
+}
+
+async fn text(rep: Option<axum::Extension<Report>>, body: String) -> Response {
+    tag(rep, body.into_response())
+}
+
+/// An idiomatic handler: the part named "url" read with field.text(), whatever its file name says.
+async fn url_field(rep: Option<axum::Extension<Report>>, mut m: Multipart) -> Response {
+    let mut url = String::new();
+    while let Ok(Some(f)) = m.next_field().await {
+        if f.name() == Some("url") {
+            url = f.text().await.unwrap_or_default();
+        }
+    }
+    tag(rep, url.into_response())
+}
+
 fn start(o: Options) -> SocketAddr {
     let o = Options { rate_limit: RateLimit::Off, ..o };
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
     l.set_nonblocking(true).unwrap();
     std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        // 1 MiB worker stacks (half the default): a recursive drop of a 10,000-deep document would not fit
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(1 << 20).enable_all().build().unwrap();
         rt.block_on(async move {
             let l = tokio::net::TcpListener::from_std(l).unwrap();
             let router = axum::Router::new()
                 .route("/form", post(form))
                 .route("/json", post(json))
                 .route("/mp", post(multipart))
+                .route("/len", post(len))
+                .route("/text", post(text))
+                .route("/url", post(url_field))
                 .layer(axum::extract::DefaultBodyLimit::disable());
             let app = XDefendLayer::new(o).layer(router);
             axum::serve(l, axum::ServiceExt::<Request>::into_make_service(app)).await.unwrap();
@@ -153,4 +176,51 @@ fn fails_open_on_an_internal_error() {
     let r = post_raw(addr, "/json", "application/json", br#"{"a":"http://169.254.169.254/latest/meta-data/"}"#);
     assert_eq!(r.status, 200, "a panic inside the guard lets the request through");
     assert_eq!(String::from_utf8_lossy(&r.body), "http://169.254.169.254/latest/meta-data/", "and the app still gets the body");
+}
+
+#[test]
+fn deep_json_never_takes_the_server_down() {
+    let (block, _) = servers();
+    let n = 10_000;
+    let arr = [vec![b'['; n], vec![b']'; n]].concat();
+    let r = post_raw(block, "/len", "application/json", &arr);
+    assert_eq!((r.status, String::from_utf8_lossy(&r.body).to_string()), (200, (2 * n).to_string()));
+    let obj = [b"{\"a\":".repeat(n), b"1".to_vec(), vec![b'}'; n]].concat();
+    assert_eq!(post_raw(block, "/len", "application/json", &obj).status, 200);
+    let body = mp(&[("form-data; name=\"f\"; filename=\"a.json\"", "application/json", &arr)]);
+    assert_eq!(post_raw(block, "/len", MP, &body).status, 200);
+    let r = post_raw(block, "/json", "application/json", br#"{"a":"still here"}"#);
+    assert_eq!((r.status, String::from_utf8_lossy(&r.body).to_string()), (200, "still here".to_string()), "the server is still up");
+}
+
+#[test]
+fn a_binary_file_part_read_by_name_with_field_text_is_inspected() {
+    let (block, observe) = servers();
+    // REVIEW-RUST #2: a file part the sniff calls binary, read by NAME with field.text()
+    let body = mp(&[("form-data; name=\"url\"; filename=\"a.bin\"", "", b"\x01http://169.254.169.254/latest/meta-data/")]);
+    let r = post_raw(observe, "/url", MP, &body);
+    assert_eq!(r.status, 200);
+    assert_eq!(String::from_utf8_lossy(&r.body), "\u{1}http://169.254.169.254/latest/meta-data/", "field.text() reads the part");
+    assert_eq!(r.header("x-rule"), "ssrf.metadata-host");
+    assert_eq!(post_raw(block, "/url", MP, &body).status, 403);
+    // the same under a binary type, behind a NUL and a space
+    let body = mp(&[("form-data; name=\"url\"; filename=\"a.bin\"", "application/octet-stream", b"\x00\x01 http://169.254.169.254/latest/meta-data/")]);
+    assert_eq!(post_raw(block, "/url", MP, &body).status, 403);
+    // a real binary upload still goes through
+    let png: Vec<u8> = (0..300_000u32).map(|i| (i % 256) as u8).collect();
+    let body = mp(&[("form-data; name=\"f\"; filename=\"a.png\"", "image/png", &png)]);
+    assert_eq!(post_raw(block, "/len", MP, &body).status, 200);
+}
+
+#[test]
+fn an_octet_stream_body_read_by_a_string_extractor_is_inspected() {
+    let (block, observe) = servers();
+    let attack = b"\x01http://169.254.169.254/latest/meta-data/";
+    let r = post_raw(observe, "/text", "application/octet-stream", attack);
+    assert_eq!(r.status, 200);
+    assert_eq!(r.body, attack.to_vec(), "String read the bytes the guard read");
+    assert_eq!(r.header("x-rule"), "ssrf.metadata-host");
+    assert_eq!(post_raw(block, "/text", "application/octet-stream", attack).status, 403);
+    let r = post_raw(block, "/len", "application/octet-stream", &[0xff, 0x00, 0x01, 0x02, 0x80]);
+    assert_eq!((r.status, String::from_utf8_lossy(&r.body).to_string()), (200, "5".to_string()));
 }

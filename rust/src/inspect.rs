@@ -40,6 +40,9 @@ pub struct Report {
     /// "too-large" or "encoding" when the body could not be read whole
     pub unread: Option<String>,
     pub mode: Mode,
+    /// true when the guard had no source IP for this request: nothing is counted or blocked for it (rate limiting
+    /// and decoy blocking are off for this request; see the README for axum's ConnectInfo)
+    pub ip_unknown: bool,
 }
 
 /// Node's http module: a repeated header in this list keeps its FIRST value; cookie is joined with "; ", set-cookie
@@ -164,6 +167,9 @@ impl Inspection {
             },
             body: Body::None,
         };
+        if self.info.ip.is_empty() {
+            g.no_ip();
+        }
         let content_length: Option<u64> = values("content-length").first().and_then(|v| v.trim().parse().ok());
         if !g.inspect_body || !head.has_body || content_length == Some(0) {
             return;
@@ -219,6 +225,11 @@ impl Inspection {
             Reading::Multipart { scan, over } => {
                 if let Some(sp) = self.replay.spool.as_mut() {
                     sp.write(chunk);
+                    if sp.over_budget() {
+                        // every spool in the process together is past its budget: stop here, like max_upload
+                        *over = true;
+                        return false;
+                    }
                 }
                 if !self.failed {
                     let r = catch_unwind(AssertUnwindSafe(|| scan.feed(chunk, false)));
@@ -241,14 +252,15 @@ impl Inspection {
     /// Fails open: a panic inside the guard lets the request through.
     pub fn finish(&mut self, ended: bool, read_error: bool) -> (Decision, Report) {
         let mode = self.guard.mode();
+        let ip_unknown = self.info.ip.is_empty();
         if self.failed {
-            return (Decision::default(), Report { mode, ..Default::default() });
+            return (Decision::default(), Report { mode, ip_unknown, ..Default::default() });
         }
         match catch_unwind(AssertUnwindSafe(|| self.decide(ended, read_error))) {
             Ok(x) => x,
             Err(_) => {
                 self.guard.on_error("xdefend: middleware: panic");
-                (Decision::default(), Report { mode, ..Default::default() })
+                (Decision::default(), Report { mode, ip_unknown, ..Default::default() })
             }
         }
     }
@@ -274,6 +286,9 @@ impl Inspection {
             Reading::Multipart { scan, over } => {
                 if *over {
                     unread = "too-large"; // the guard stopped at max_upload; the rest goes to the handler uninspected
+                    // a body already malformed in the bytes read stays uninspectable (fail closed wins over the size
+                    // mark, which an operator may turn off)
+                    views.uninspectable |= scan.is_bad();
                 } else {
                     scan.feed(&[], true);
                     if scan.seen > 0 {
@@ -302,7 +317,7 @@ impl Inspection {
                 Response { status: 413, text: "Payload Too Large".into(), headers: Vec::new() }
             });
         }
-        let report = Report { rule: d.rule.clone(), unread: if unread.is_empty() { None } else { Some(unread.to_string()) }, mode: g.mode() };
+        let report = Report { rule: d.rule.clone(), unread: if unread.is_empty() { None } else { Some(unread.to_string()) }, mode: g.mode(), ip_unknown: self.info.ip.is_empty() };
         (d, report)
     }
 

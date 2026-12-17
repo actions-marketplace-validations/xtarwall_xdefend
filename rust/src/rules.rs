@@ -564,7 +564,7 @@ pub(crate) fn header_of<'h>(h: &'h [(String, String)], name: &str) -> &'h str {
 fn parsed_body(v: JsValue, max_body: usize) -> (String, Option<JsValue>) {
     match v {
         JsValue::Obj(_) | JsValue::Arr(_) => (js_slice(&json_stringify(&v), max_body), Some(v)),
-        JsValue::Str(s) => (js_slice(&s, max_body), None),
+        JsValue::Str(ref s) => (js_slice(s, max_body), None),
         _ => (String::new(), None),
     }
 }

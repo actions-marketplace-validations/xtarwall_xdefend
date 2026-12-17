@@ -509,7 +509,14 @@ pub(crate) fn body_info(kind: Kind, enc: &str, data: &[u8], complete: bool, cont
     let mut kind = kind;
     if kind == Kind::Binary {
         if sniff(&data).is_empty() {
-            return (Some(Vec::new()), ""); // real binary bytes: never inspected, never size-limited
+            // binary to the sniff, but Content-Type is only a hint: an axum or actix String extractor (or a lossy
+            // decode in the handler) still reads these bytes as text, so every such text is inspected; never
+            // size-limited unless the bytes read are nothing but leading padding
+            let texts = binary_texts(&data, content_type, max);
+            if texts.is_empty() {
+                return (Some(Vec::new()), unread);
+            }
+            return (Some(texts.into_iter().map(View::Text).collect()), "");
         }
         kind = Kind::Any;
     }
@@ -517,6 +524,44 @@ pub(crate) fn body_info(kind: Kind, enc: &str, data: &[u8], complete: bool, cont
         kind = Kind::Any; // no boundary: read like any body
     }
     (body_views_of(kind, &data, complete, content_type), unread)
+}
+
+/// Every text an app could make of bytes the sniff calls binary: lossy UTF-8 (what multer's field.text() and
+/// String::from_utf8_lossy give; also without NULs), the BOM / UTF-16 / UTF-32 reading and each declared charset, all
+/// with replacement characters (multer decodes by the part's charset, never failing). Leading controls and
+/// whitespace are cut first (a URL parser drops them, so padding never pushes a value out of view), then each text is
+/// cut to max bytes. Empty when nothing but such padding is there.
+pub(crate) fn binary_texts(data: &[u8], content_type: &str, max: usize) -> Vec<String> {
+    let mut vs = ViewSet::default();
+    let mut add = |t: &str| {
+        let t = t.trim_start_matches(|c: char| c <= ' ' || c.is_control() || c.is_whitespace());
+        let mut k = t.len().min(max);
+        while !t.is_char_boundary(k) {
+            k -= 1;
+        }
+        vs.add_text(t[..k].to_string());
+    };
+    let u = String::from_utf8_lossy(data);
+    add(&u);
+    if u.contains('\0') {
+        add(&u.replace('\0', ""));
+    }
+    let det = detect_encoding(data);
+    if !utf8_family(det) {
+        if let Some(t) = decode_as(det, data, Dec::Replace, true) {
+            add(&t);
+        }
+    }
+    for e in declared_charsets(content_type) {
+        if let Some(n) = codec_name(&e) {
+            if !utf8_family(n) {
+                if let Some(t) = decode_as(n, data, Dec::Replace, true) {
+                    add(&t);
+                }
+            }
+        }
+    }
+    vs.list.into_iter().filter_map(|v| if let View::Text(s) = v { Some(s) } else { None }).collect()
 }
 
 /// Python's binascii.a2b_qp (quopri.decodestring): lenient, a bad '=' is kept.

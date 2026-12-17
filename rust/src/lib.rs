@@ -417,6 +417,8 @@ pub struct XDefend {
     on_err: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     pub(crate) fault: bool,
     state: Mutex<State>,
+    no_ip_told: AtomicBool,
+    placement_told: AtomicBool,
 }
 
 fn wall_ms() -> f64 {
@@ -469,7 +471,34 @@ impl XDefend {
                 bucket_t: 0.0,
                 bucket_at: 0.0,
             }),
+            no_ip_told: AtomicBool::new(false),
+            placement_told: AtomicBool::new(false),
         }
+    }
+
+    fn tell_once(&self, flag: &AtomicBool, msg: &str) {
+        if flag.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if self.on_err.is_some() {
+            self.on_error(msg);
+        } else if self.hints {
+            eprintln!("{}", msg);
+        }
+    }
+
+    /// Once per guard: a request reached it with no source IP while rate limiting or decoys are on, so neither can
+    /// count or block anyone (never silently off).
+    pub(crate) fn no_ip(&self) {
+        if self.rl_on || self.decoys.is_some() {
+            self.tell_once(&self.no_ip_told, "xdefend: a request came with no source IP, so rate limiting and decoy blocking cannot work: with axum serve into_make_service_with_connect_info::<SocketAddr>() and turn on the feature \"axum\", or pass ip_of (Report.ip_unknown is true on such requests)");
+        }
+    }
+
+    /// Once per guard: the tower layer runs inside a Router (Router::layer, route_layer or nest), not around it.
+    #[cfg_attr(not(feature = "axum"), allow(dead_code))]
+    pub(crate) fn inside_router(&self) {
+        self.tell_once(&self.placement_told, "xdefend: the layer runs inside an axum Router (Router::layer, route_layer or nest): wrap the WHOLE app instead (XDefendLayer::new(..).layer(app)); inside it, unmatched paths and decoys may never reach the guard (route_layer) and nested paths are read from OriginalUri");
     }
 
     /// The mode in force: observe when allow_block is false, else the mode option.
@@ -787,7 +816,8 @@ impl XDefend {
             Body::Views(bv) if self.inspect_body => {
                 // each view runs through the rules whole and on its own, never joined to another and cut; the first
                 // view that matches decides (one block, never counted twice)
-                let one = Info { body: Body::None, ..info.clone() };
+                // the head only: the body views are never copied (a deep document is cloned or dropped once, not per view)
+                let one = Info { method: info.method.clone(), url: info.url.clone(), headers: info.headers.clone(), raw_headers: info.raw_headers.clone(), ip: info.ip.clone(), body: Body::None };
                 let mut c = new_ctx(&one, false, self.max_body);
                 let mut r = None;
                 if bv.views.is_empty() {

@@ -3,7 +3,7 @@
 //! app framework's own reading (multer for axum, actix-multipart for actix-web) agree on its name and on file vs
 //! field; any disagreement makes the body uninspectable (fail closed). The app still gets the original bytes.
 
-use crate::body::{body_views_of, declared_charsets, one_text, qp_decode, res, sniff, Kind, ViewSet, MAX_PARTS, PART_HEADER_MAX, SNIFF_BYTES};
+use crate::body::{binary_texts, body_views_of, declared_charsets, one_text, qp_decode, res, sniff, Kind, ViewSet, MAX_PARTS, PART_HEADER_MAX, SNIFF_BYTES};
 use crate::json::{JsValue, ObjBuilder};
 use crate::jsutil::{lenient_decode, py_space, utf8_text};
 use crate::spec::compile;
@@ -249,6 +249,11 @@ impl Scan {
         self.seen > self.limit
     }
 
+    /// Whether the bytes scanned so far are already malformed (uninspectable).
+    pub(crate) fn is_bad(&self) -> bool {
+        self.bad
+    }
+
     pub(crate) fn feed(&mut self, chunk: &[u8], fin: bool) {
         self.seen += chunk.len();
         if self.bad {
@@ -478,7 +483,26 @@ impl Scan {
         if p.file && !res().text_ct.is_match(p.ct.trim_matches(py_space)) {
             let head = &variants[0][..variants[0].len().min(SNIFF_BYTES)];
             if sniff(head).is_empty() {
-                return; // a real binary upload: never inspected, never size-limited
+                // Binary to the sniff, yet axum's Multipart and actix's MultipartForm read parts by NAME (field.text()
+                // decodes any bytes lossily): every text such a reader could make of it is inspected, as a field of
+                // that name. Never charged to the body budget and never "too-large", unless the part is nothing but
+                // leading padding past what the guard keeps of it.
+                let mut texts: Vec<String> = Vec::new();
+                for v in &variants {
+                    for t in binary_texts(v, &p.ct, self.max) {
+                        if !texts.contains(&t) {
+                            texts.push(t);
+                        }
+                    }
+                }
+                if texts.is_empty() {
+                    if p.over {
+                        self.too_large = true;
+                    }
+                    return;
+                }
+                self.fields.push(Field { name: p.name, texts });
+                return;
             }
         }
         if p.over {
@@ -640,6 +664,10 @@ fn base64_std(v: &[u8]) -> Option<Vec<u8>> {
 // ---- the copy of a multipart body the app is replayed from --------------------------------------------------------
 
 const SPOOL_MEM: usize = 1 << 20; // in memory up to 1 MiB, then in a temporary file (removed once the body is closed)
+/// Every spool in the process together (memory and disk): past it, a multipart body is read no further and is
+/// "too-large", as at max_upload (N concurrent uploads never take N x max_upload of disk without bound).
+const SPOOL_BUDGET: usize = 1 << 30;
+static SPOOLED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The spooled copy of a multipart body.
 pub struct Spool {
@@ -648,11 +676,12 @@ pub struct Spool {
     file_len: u64,
     read_pos: u64,
     no_file: bool,
+    held: usize,
 }
 
 impl Spool {
     pub(crate) fn new() -> Spool {
-        Spool { mem: Vec::new(), file: None, file_len: 0, read_pos: 0, no_file: false }
+        Spool { mem: Vec::new(), file: None, file_len: 0, read_pos: 0, no_file: false, held: 0 }
     }
 
     fn temp() -> Option<(std::fs::File, std::path::PathBuf)> {
@@ -661,7 +690,14 @@ impl Spool {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         for _ in 0..4 {
             let p = std::env::temp_dir().join(format!("xdefend-{}-{}-{}", std::process::id(), nanos, N.fetch_add(1, Ordering::Relaxed)));
-            if let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&p) {
+            let mut oo = std::fs::OpenOptions::new();
+            oo.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                oo.mode(0o600); // never readable by another user, even for the moment before it is unlinked
+            }
+            if let Ok(f) = oo.open(&p) {
                 #[cfg(unix)]
                 let _ = std::fs::remove_file(&p); // gone from the directory now; the open handle keeps the data
                 return Some((f, p));
@@ -670,8 +706,15 @@ impl Spool {
         None
     }
 
+    /// Whether every spool in the process together is past SPOOL_BUDGET.
+    pub(crate) fn over_budget(&self) -> bool {
+        SPOOLED.load(std::sync::atomic::Ordering::Relaxed) > SPOOL_BUDGET
+    }
+
     pub(crate) fn write(&mut self, p: &[u8]) {
         use std::io::Write;
+        self.held += p.len();
+        SPOOLED.fetch_add(p.len(), std::sync::atomic::Ordering::Relaxed);
         if self.file.is_none() && !self.no_file && self.mem.len() + p.len() > SPOOL_MEM {
             match Self::temp() {
                 None => self.no_file = true,
@@ -741,6 +784,8 @@ impl Spool {
 
 impl Drop for Spool {
     fn drop(&mut self) {
+        SPOOLED.fetch_sub(self.held, std::sync::atomic::Ordering::Relaxed);
+        self.held = 0;
         self.close();
     }
 }
@@ -791,4 +836,54 @@ pub(crate) fn multer_reader(header: &[u8]) -> Option<(Option<String>, bool)> {
         None
     }
     Some((extract(header, b"name"), extract(header, b"filename").is_some()))
+}
+
+/// The real multer (axum's Multipart) against the port in multer_reader, so a multer release that reads
+/// Content-Disposition differently fails here instead of drifting silently.
+#[cfg(test)]
+mod multer_drift {
+    use super::multer_reader;
+
+    #[test]
+    fn the_port_reads_content_disposition_as_multer_does() {
+        let corpus: &[&str] = &[
+            "form-data; name=\"a\"",
+            "form-data; name=\"a\"; filename=\"f.bin\"",
+            "form-data; name=a; filename=f.bin",
+            "form-data; filename=\"f\"; name=\"a\"",
+            "form-data; name=\"a\"; filename*=UTF-8''f.bin",
+            "form-data; name=\"a\"; filename*=UTF-8''f.bin; filename=\"g\"",
+            "form-data; name=\"a\"; FILENAME=\"f\"",
+            "form-data; NAME=\"a\"",
+            "form-data;name=\"a\";filename=\"f\"",
+            "form-data; name=\"a\\\"b\"; filename=\"x\\\"y\"",
+            "form-data; xname=\"a\"; name=\"b\"",
+            "form-data; name=\"a\"; xfilename=\"f\"",
+            "form-data; name=\"a\" ; filename = \"f\"",
+            "form-data;\tname=\"a\"",
+            "form-data; name=\"a\"; filename=\"\"",
+            "attachment; name=\"a\"; filename=\"f\"",
+            "form-data; name=\"a\"; filename=f g",
+            "form-data; name=\"\"",
+            "form-data",
+        ];
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut compared = 0;
+        for cd in corpus {
+            let body = format!("--XB\r\nContent-Disposition: {}\r\n\r\nv\r\n--XB--\r\n", cd);
+            let got = rt.block_on(async move {
+                let s = futures_util::stream::once(async move { Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(body)) });
+                let mut m = multer::Multipart::new(s, "XB");
+                match m.next_field().await {
+                    Ok(Some(f)) => Some((f.name().map(String::from), f.file_name().is_some())),
+                    _ => None,
+                }
+            });
+            if let Some(got) = got {
+                compared += 1;
+                assert_eq!(multer_reader(cd.as_bytes()), Some(got), "{}", cd);
+            }
+        }
+        assert!(compared >= corpus.len() - 2, "multer read only {} of {} parts", compared, corpus.len());
+    }
 }
