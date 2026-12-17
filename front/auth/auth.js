@@ -108,14 +108,16 @@ export function parseTrusted(v) {
 /** a header name as the app's stack may see it: lower case, '_' read as '-' (CGI, WSGI and PHP map both to one name) */
 const normName = (n) => String(n).toLowerCase().replace(/_/g, "-");
 
-/** every value a header was sent with, one entry per header line (never comma-joined); X_Original_URL counts as
- *  X-Original-URL, since the app behind the proxy may read the two as one */
-function values(req, name) {
+/** every value a header was sent with, one entry per header line (never comma-joined). The proxy's own description
+ *  headers match exactly; `loose` (client override headers only) also counts X_Original_URL as X-Original-URL, since
+ *  the app behind the proxy may read the two as one */
+function values(req, name, loose = false) {
+  const same = (k) => (loose ? normName(k) : String(k).toLowerCase()) === name;  // loose: client override headers only
   const raw = req.rawHeaders || [], out = [];
-  for (let i = 0; i + 1 < raw.length; i += 2) if (normName(raw[i]) === name) out.push(String(raw[i + 1]));
+  for (let i = 0; i + 1 < raw.length; i += 2) if (same(raw[i])) out.push(String(raw[i + 1]));
   if (!raw.length) {
     for (const [k, v] of Object.entries(req.headers || {})) {
-      if (normName(k) !== name) continue;
+      if (!same(k)) continue;
       if (typeof v === "string") out.push(v); else if (Array.isArray(v)) out.push(...v.map(String));
     }
   }
@@ -185,8 +187,8 @@ export function createAuth(opts = {}) {
   function ruleHeaders(req) {
     const h = Object.create(null);
     for (const [k, v] of Object.entries(req.headers || {})) {
-      const n = k.toLowerCase(), nn = normName(k);
-      if (v === undefined || META.has(n) || META.has(nn) || HOP_BY_HOP.has(n) || n.startsWith("x-envoy-")) continue;
+      const n = k.toLowerCase();
+      if (v === undefined || META.has(n) || HOP_BY_HOP.has(n) || n.startsWith("x-envoy-")) continue;
       h[n] = v;
     }
     return h;
@@ -196,12 +198,12 @@ export function createAuth(opts = {}) {
    *  the rules see: the original one, or an allow-listed override) */
   function overrides(req, o) {
     const bad = (rule) => ({ rule });
-    for (const n of ROUTING_URL) if (values(req, n).length) return bad("front.auth-routing-override");
+    for (const n of ROUTING_URL) if (values(req, n, true).length) return bad("front.auth-routing-override");
     for (const n of ROUTING_HOST) {
-      const v = values(req, n);
+      const v = values(req, n, true);
       if (v.length && (!allow.has(n) || v.length > 1 || !HOST.test(v[0].trim()))) return bad("front.auth-routing-override");
     }
-    const pv = values(req, "x-forwarded-prefix");
+    const pv = values(req, "x-forwarded-prefix", true);
     if (pv.length > 1) return bad("front.auth-routing-override");
     if (pv.length) {
       const p = pv[0].trim();
@@ -211,9 +213,12 @@ export function createAuth(opts = {}) {
         // the app routes prefix + path as ONE path: check the joined form too (each part alone may look clean)
         || matchRules(requestContext({ method: o.method, url: p.replace(/\/+$/, "") + o.uri, headers: {} }), pathRules))) return bad("front.auth-routing-override");
     }
+    // an underscore twin of a header the proxy itself sets (X_Original_URI, X_Forwarded_For, ...): the app may read it as
+    // the real one, so it is a spoofing attempt, never something to drop quietly
+    for (const k of Object.keys(req.headers || {})) if (k.includes("_") && META.has(normName(k))) return bad("front.auth-spoofed-meta");
     let method = o.method;
     for (const n of METHOD_OVERRIDE) {
-      const v = values(req, n);
+      const v = values(req, n, true);
       if (!v.length) continue;
       const m = v.length === 1 ? v[0].trim().toUpperCase() : "";
       if (!METHOD.test(m)) return bad("front.auth-method-override");

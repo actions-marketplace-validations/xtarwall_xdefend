@@ -85,6 +85,13 @@ for (const proxy of PROXIES) {
       assert.equal(r.status, 403, `${proxy} ${JSON.stringify(headers)}`);
       assert.equal(b.logs.at(-1).rule, "front.auth-routing-override", JSON.stringify(headers));
     }
+    // an underscore twin of a header the proxy itself sets is a spoofing attempt (the app may read it as the real one)
+    for (const headers of [{ "X_Original_URI": "/admin" }, { "x_forwarded_for": "10.0.0.1" }, { "X_Real_IP": "127.0.0.1" }]) {
+      const s = shape(proxy, { method: "GET", uri: "/", ip: "203.0.113.52", headers });
+      const r = await b.ask(s.headers, s);
+      assert.equal(r.status, 403, `${proxy} ${JSON.stringify(headers)}`);
+      assert.equal(b.logs.at(-1).rule, "front.auth-spoofed-meta", JSON.stringify(headers));
+    }
     // a doubled X-Forwarded-Prefix is denied, never comma-joined and guessed
     const s0 = shape(proxy, { method: "GET", uri: "/", ip: "203.0.113.51" });
     const flat = Object.entries(s0.headers).flat().concat(["X-Forwarded-Prefix", "/api", "X-Forwarded-Prefix", "/api"]);
