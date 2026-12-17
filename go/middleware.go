@@ -153,26 +153,27 @@ func multipartFields(raw []byte, boundary string, max int) (jsObject, bool) {
 // bodyValue is a body read whole, as every view the app could take of it (see the top of this file).
 func bodyValue(raw []byte, contentType string, max int) any {
 	text := utf8Text(raw)
-	var views []any
-	if v, err := jsonParse(text); err == nil {
-		switch v.(type) {
-		case jsObject, []any:
-			views = append(views, v)
-		}
-	}
+	var views []any // the view the declared type names comes first, so it is the first within MaxBody
 	mt := mediaType(contentType)
 	switch {
 	case mt == "application/x-www-form-urlencoded":
 		views = append(views, parseForm(text))
 	case mt == "multipart/form-data" || mt == "multipart/mixed":
+		var fields jsObject
+		ok := false
 		if _, params, err := mime.ParseMediaType(contentType); err == nil {
-			if f, ok := multipartFields(raw, params["boundary"], max); ok {
-				views = append(views, f)
-			} else {
-				views = append(views, text)
-			}
+			fields, ok = multipartFields(raw, params["boundary"], max)
+		}
+		if ok {
+			views = append(views, fields)
 		} else {
-			views = append(views, text)
+			views = append(views, text) // not well-formed multipart: its raw text
+		}
+	}
+	if v, err := jsonParse(text); err == nil {
+		switch v.(type) {
+		case jsObject, []any:
+			views = append(views, v)
 		}
 	}
 	switch len(views) {
