@@ -811,6 +811,33 @@ func clampMaxBody(mb int) int {
 
 func decParam(x string) string { return lenientDecode(strings.ReplaceAll(x, "+", " ")) }
 
+// isAbsoluteTarget: an absolute-form request target, the scheme in any ASCII case (Go's server lower-cases it).
+func isAbsoluteTarget(s string) bool {
+	return hasPrefixFold(s, "http://") || hasPrefixFold(s, "https://")
+}
+
+// absolutePathSearch is pathname + search of an absolute-form target (rules.js absolutePathSearch). Where the WHATWG
+// parser rejects the host but Go's server accepts it (5 IPv4 parts, an IPv6 zone, '<' in a host), it is the text
+// after the authority, what the handler routes by, never "/".
+func absolutePathSearch(raw string) string {
+	if p, err := whatwgPathSearch(raw); err == nil {
+		return p
+	}
+	rest := raw
+	if i := strings.Index(rest, "://"); i >= 0 {
+		rest = rest[i+3:]
+	}
+	rest = strings.TrimLeft(rest, "/")
+	i := strings.IndexAny(rest, "/?#\\")
+	if i < 0 {
+		return "/"
+	}
+	if rest[i] == '?' || rest[i] == '#' {
+		return "/" + rest[i:]
+	}
+	return rest[i:]
+}
+
 // newRequestContext builds the context the rules read (rules.js requestContext). Never panics on odd input.
 func newRequestContext(info *Info, inspectBody bool, maxBody int) *requestContext {
 	maxBody = clampMaxBody(maxBody)
@@ -818,12 +845,8 @@ func newRequestContext(info *Info, inspectBody bool, maxBody int) *requestContex
 	if raw == "" {
 		raw = "/"
 	}
-	if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
-		if p, err := whatwgPathSearch(raw); err == nil {
-			raw = p
-		} else {
-			raw = "/"
-		}
+	if isAbsoluteTarget(raw) {
+		raw = absolutePathSearch(raw)
 	}
 	if h := strings.IndexByte(raw, '#'); h >= 0 {
 		raw = raw[:h]

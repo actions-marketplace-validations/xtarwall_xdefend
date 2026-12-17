@@ -99,11 +99,10 @@ func pathOnly(url string) string {
 		s = "/"
 	}
 	var p string
-	if hasPrefixFold(s, "http://") || hasPrefixFold(s, "https://") {
-		if ps, err := whatwgPathSearch(s); err == nil {
-			p = strings.SplitN(ps, "?", 2)[0]
-		} else {
-			p = afterAuthority(s)
+	if isAbsoluteTarget(s) {
+		p = absolutePathSearch(s)
+		if i := strings.IndexAny(p, "?#"); i >= 0 {
+			p = p[:i]
 		}
 	} else {
 		p = s
@@ -115,22 +114,6 @@ func pathOnly(url string) string {
 		return "/"
 	}
 	return p
-}
-
-// afterAuthority is the path of "scheme://authority/path?query#frag" as Go's URL parser reads it.
-func afterAuthority(s string) string {
-	if i := strings.Index(s, "://"); i >= 0 {
-		s = s[i+3:]
-	}
-	i := strings.IndexAny(s, "/?#")
-	if i < 0 || s[i] != '/' {
-		return "/"
-	}
-	s = s[i:]
-	if j := strings.IndexAny(s, "?#"); j >= 0 {
-		s = s[:j]
-	}
-	return s
 }
 
 // credential is the key in one credential header value: a bearer / token value, both halves of basic, or the value.
