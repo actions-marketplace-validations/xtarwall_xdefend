@@ -90,13 +90,13 @@ fn form_duplicates_and_replay_to_the_form_extractor() {
 #[test]
 fn json_body_observe_vs_block_and_replay_to_the_json_extractor() {
     let (block, observe) = servers();
-    let attack = br#"{"a":"1' UNION SELECT password FROM users--"}"#;
+    let attack = br#"{"a":"http://169.254.169.254/latest/meta-data/"}"#;
     let r = post_raw(block, "/json", "application/json", attack);
     assert_eq!(r.status, 403, "block mode answers 403");
     let r = post_raw(observe, "/json", "application/json", attack);
     assert_eq!(r.status, 200, "observe mode lets it through");
-    assert_eq!(r.header("x-rule"), "sqli.union-select");
-    assert_eq!(String::from_utf8_lossy(&r.body), "1' UNION SELECT password FROM users--", "Json read the bytes the guard read");
+    assert_eq!(r.header("x-rule"), "ssrf.metadata-host");
+    assert_eq!(String::from_utf8_lossy(&r.body), "http://169.254.169.254/latest/meta-data/", "Json read the bytes the guard read");
     let r = post_raw(block, "/json", "application/json", br#"{"a":"hello"}"#);
     assert_eq!((r.status, String::from_utf8_lossy(&r.body).to_string()), (200, "hello".to_string()));
 }
@@ -124,7 +124,7 @@ const MP: &str = "multipart/form-data; boundary=XB";
 fn multipart_filename_star_alone_is_a_field_to_multer() {
     let (block, observe) = servers();
     // REVIEW-JVM #1 on axum: the guard's RFC 2231 reading says "file" (binary, skipped), multer says "field"
-    let body = mp(&[("form-data; name=\"q\"; filename*=UTF-8''a.bin", "application/octet-stream", b"' UNION SELECT password FROM users--\x01")]);
+    let body = mp(&[("form-data; name=\"q\"; filename*=UTF-8''a.bin", "application/octet-stream", b"http://169.254.169.254/latest/meta-data/\x01")]);
     let r = post_raw(observe, "/mp", MP, &body);
     assert_eq!(r.status, 200);
     assert!(String::from_utf8_lossy(&r.body).starts_with("q:field:"), "multer reads filename* alone as a field: {:?}", String::from_utf8_lossy(&r.body));
@@ -138,19 +138,19 @@ fn multipart_filename_star_alone_is_a_field_to_multer() {
 #[test]
 fn multipart_replay_to_the_multipart_extractor_spooled_to_disk() {
     let (block, _) = servers();
-    let big: Vec<u8> = (0..(1_500_000u32)).map(|i| if i % 97 == 0 { 0 } else { (i % 251) as u8 }).collect();
+    let big: Vec<u8> = (0..1_500_000u32).map(|i| if i % 97 == 0 { 0 } else { (i % 251) as u8 }).collect();
     let body = mp(&[("form-data; name=\"note\"", "", b"hello"), ("form-data; name=\"f\"; filename=\"a.bin\"", "application/octet-stream", &big)]);
     let r = post_raw(block, "/mp", MP, &body);
     assert_eq!(r.status, 200);
     assert_eq!(String::from_utf8_lossy(&r.body), format!("note:field:5,f:file:{}", big.len()), "the app read every byte, from the spool");
-    let attack = mp(&[("form-data; name=\"note\"", "", b"<img src=x onerror=alert(1)>")]);
+    let attack = mp(&[("form-data; name=\"note\"", "", b"http://169.254.169.254/latest/meta-data/")]);
     assert_eq!(post_raw(block, "/mp", MP, &attack).status, 403);
 }
 
 #[test]
 fn fails_open_on_an_internal_error() {
     let addr = start(Options { mode: Mode::Block, hints: false, fault_injection: true, ..Default::default() });
-    let r = post_raw(addr, "/json", "application/json", br#"{"a":"1' UNION SELECT password FROM users--"}"#);
+    let r = post_raw(addr, "/json", "application/json", br#"{"a":"http://169.254.169.254/latest/meta-data/"}"#);
     assert_eq!(r.status, 200, "a panic inside the guard lets the request through");
-    assert_eq!(String::from_utf8_lossy(&r.body), "1' UNION SELECT password FROM users--", "and the app still gets the body");
+    assert_eq!(String::from_utf8_lossy(&r.body), "http://169.254.169.254/latest/meta-data/", "and the app still gets the body");
 }
