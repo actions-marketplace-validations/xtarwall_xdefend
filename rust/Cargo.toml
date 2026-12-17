@@ -1,0 +1,48 @@
+[package]
+name = "xdefend"
+version = "0.1.3"
+edition = "2021"
+rust-version = "1.80"
+license = "Apache-2.0"
+description = "In-app request guard for Rust web servers, no network code: a tower Layer (axum, hyper) and actix-web middleware. Observe or block (403/429), plus decoy routes, canary keys and honey records."
+repository = "https://github.com/xtarwall/xdefend"
+homepage = "https://xtarwall.com/security/"
+readme = "README.md"
+keywords = ["security", "waf", "middleware", "axum", "actix-web"]
+categories = ["web-programming::http-server"]
+include = ["src/**/*.rs", "tests/**", "rules.json", "README.md", "LICENSE", "NOTICE", "Cargo.toml"]
+
+[features]
+default = []
+# a tower Layer: axum, hyper, and anything built on tower / http 1.x
+tower = ["dep:http", "dep:http-body", "dep:http-body-util", "dep:bytes", "dep:tower-service", "dep:tower-layer"]
+# actix-web 4 middleware
+actix = ["dep:actix-web", "dep:futures-util", "dep:bytes"]
+
+[dependencies]
+regex = "1.10"
+http = { version = "1", optional = true }
+http-body = { version = "1", optional = true }
+http-body-util = { version = "0.1", optional = true }
+bytes = { version = "1", optional = true }
+tower-service = { version = "0.3", optional = true }
+tower-layer = { version = "0.3", optional = true }
+actix-web = { version = "4", optional = true, default-features = false }
+futures-util = { version = "0.3", optional = true, default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros"] }
+axum = { version = "0.8", features = ["multipart"] }
+serde = { version = "1", features = ["derive"] }
+
+[[test]]
+name = "http_cases"
+required-features = ["tower"]
+
+[[test]]
+name = "tower_body"
+required-features = ["tower"]
+
+[[test]]
+name = "actix_cases"
+required-features = ["actix"]

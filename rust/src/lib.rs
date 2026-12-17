@@ -1,0 +1,878 @@
+//! XDefend for Rust: the in-app request guard, ported from guard.js through the Go port. Local only: no reporter, no
+//! console, no network code. Every request is checked in your own process against the rules of rules.json. In
+//! observe mode (the default) a match lets the request through and records the rule; in block mode it is answered
+//! 403, a source that keeps matching gets 429 for a while, and a source that touched one of your decoys gets 403 for
+//! `block_seconds`. Any error inside the guard lets the request through (fail open; `on_error` is told).
+//!
+//! ```
+//! let g = xdefend::XDefend::new(xdefend::Options { mode: xdefend::Mode::Block, hints: false, ..Default::default() });
+//! let d = g.decide(&xdefend::Info { method: "GET".into(), url: "/.env".into(), ..Default::default() });
+//! assert_eq!(d.respond.map(|r| r.status), Some(403));
+//! ```
+//!
+//! Ready-made adapters: `tower::XDefendLayer` (feature `tower`: axum, hyper and anything on tower / http 1.x) and
+//! `actix::XDefend` middleware (feature `actix`).
+#![forbid(unsafe_code)]
+#![allow(clippy::needless_range_loop, clippy::too_many_arguments, clippy::type_complexity, clippy::manual_range_contains, clippy::collapsible_else_if, clippy::comparison_chain)]
+
+mod body;
+mod decoys;
+mod host;
+mod idna_table;
+mod inflate;
+mod inspect;
+mod json;
+mod jsutil;
+mod multipart;
+mod rules;
+mod sha256;
+mod spec;
+
+#[cfg(feature = "actix")]
+pub mod actix;
+#[cfg(feature = "tower")]
+pub mod tower;
+
+pub use decoys::{canary_sha256, Canary, DecoyGuard, DecoyHit, DecoyOptions, DecoyRoute, HoneyRecord};
+pub use inspect::{Inspection, Replay, Report, RequestHead};
+pub use multipart::PartReader;
+pub use json::JsValue;
+
+use rules::{match_rules, new_ctx, set_view, Rule};
+use spec::{pat, spec, Clamp};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Observe (the default: record a match, let the request through) or Block (answer it 403).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Mode {
+    #[default]
+    Observe,
+    Block,
+}
+
+impl Mode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Mode::Observe => "observe",
+            Mode::Block => "block",
+        }
+    }
+}
+
+/// A request body, when body inspection is on.
+#[derive(Clone, Debug, Default)]
+pub enum Body {
+    #[default]
+    None,
+    /// body text
+    Text(String),
+    /// body bytes (read as UTF-8, invalid bytes as U+FFFD)
+    Bytes(Vec<u8>),
+    /// a JSON body as text: an object or array is walked whole by the SSRF rule, as a body your app already parsed
+    Json(String),
+    /// a body your app already parsed
+    Value(JsValue),
+    /// every view of a body the ready-made adapters read (each checked whole and on its own)
+    Views(BodyViews),
+}
+
+/// The views of a body an adapter read: each checked whole, never joined to another and cut.
+#[derive(Clone, Debug, Default)]
+pub struct BodyViews {
+    pub(crate) views: Vec<View>,
+    pub(crate) uninspectable: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum View {
+    Text(String),
+    Doc(JsValue),
+}
+
+/// What the guard needs to know about one request.
+#[derive(Clone, Debug, Default)]
+pub struct Info {
+    pub method: String,
+    /// the path and query exactly as the server saw them (still percent-encoded), or an absolute http(s) URL
+    pub url: String,
+    /// headers with lower-case names, a repeated header joined as Node joins it (what the rules read)
+    pub headers: Vec<(String, String)>,
+    /// optional: every raw header value (a decoy canary is looked for in each of them as well)
+    pub raw_headers: Vec<(String, String)>,
+    /// the source address; "" when unknown (nothing is then counted or blocked for it)
+    pub ip: String,
+    pub body: Body,
+}
+
+/// The answer the guard gives instead of your handler (content type text/plain).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Response {
+    pub status: u16,
+    pub text: String,
+    /// extra headers (retry-after on a 429)
+    pub headers: Vec<(String, String)>,
+}
+
+/// The guard's answer for one request: `respond` is None when the request goes on to your handler; `rule` is the id
+/// of the rule that matched.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Decision {
+    pub respond: Option<Response>,
+    pub rule: Option<String>,
+}
+
+/// A source that matches `matches` rules within `per_seconds` is held (429) for `hold_seconds`.
+#[derive(Clone, Debug)]
+pub enum RateLimit {
+    Off,
+    On { matches: Option<f64>, per_seconds: Option<f64>, hold_seconds: Option<f64> },
+}
+
+impl Default for RateLimit {
+    fn default() -> Self {
+        RateLimit::On { matches: None, per_seconds: None, hold_seconds: None }
+    }
+}
+
+/// Options for `XDefend::new`. `Options::default()` is observe mode with every default.
+#[derive(Clone)]
+pub struct Options {
+    pub mode: Mode,
+    /// false = never block, whatever `mode` says
+    pub allow_block: bool,
+    /// rule ids that are switched off
+    pub disable: Vec<String>,
+    /// your decoy routes and canary keys: a touch answers 404 / 401 and, in block mode, blocks the source
+    pub decoys: Option<Arc<DecoyGuard>>,
+    /// how long a decoy toucher is blocked (default 600, 0..86400)
+    pub block_seconds: Option<f64>,
+    pub rate_limit: RateLimit,
+    /// false = never read bodies
+    pub inspect_body: bool,
+    /// body characters the text rules read (default 16384, at most 65536); 0 = the default
+    pub max_body: usize,
+    /// bytes an adapter reads from a body that is not multipart (default 102400; at most 64 MiB); 0 = the default
+    pub max_read: usize,
+    /// bytes an adapter reads (and spools for your handler) from a multipart body (default 25 MiB); 0 = the default
+    pub max_upload: usize,
+    /// how many proxies YOU run in front of the app: X-Forwarded-For is read that many entries from the RIGHT
+    pub proxy_hops: usize,
+    /// the size of the block and rate-limit tables (default 50000, 100..1000000); 0 = the default
+    pub max_sources: usize,
+    /// false = never print the one-time hint line
+    pub hints: bool,
+    /// the clock in milliseconds (tests); default: the wall clock
+    pub now: Option<Arc<dyn Fn() -> f64 + Send + Sync>>,
+    /// told about errors the guard swallowed (it always fails open)
+    pub on_error: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    #[doc(hidden)]
+    pub fault_injection: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            mode: Mode::Observe,
+            allow_block: true,
+            disable: Vec::new(),
+            decoys: None,
+            block_seconds: None,
+            rate_limit: RateLimit::default(),
+            inspect_body: true,
+            max_body: 0,
+            max_read: 0,
+            max_upload: 0,
+            proxy_hops: 0,
+            max_sources: 0,
+            hints: true,
+            now: None,
+            on_error: None,
+            fault_injection: false,
+        }
+    }
+}
+
+pub(crate) const DEFAULT_MAX_UPLOAD: usize = 25 << 20;
+pub(crate) const TOO_LARGE_ID: &str = "body.too-large";
+pub(crate) const ENCODING_ID: &str = "body.encoding";
+pub(crate) const UNINSPECTABLE_ID: &str = "body.uninspectable";
+
+// ---- source keys ----------------------------------------------------------------------------------------------------
+
+fn v4_keys(s: &str) -> Option<Vec<String>> {
+    let o: Vec<&str> = s.split('.').collect();
+    if o.len() != 4 {
+        return None;
+    }
+    Some(vec![s.to_string(), format!("{}.{}.{}.0/24", o[0], o[1], o[2]), format!("{}.{}.0.0/16", o[0], o[1])])
+}
+
+/// The source key of an IP and its two networks: IPv4 /32, /24, /16; IPv6 /64, /48, /32 (IPv4-mapped IPv6 as
+/// IPv4). None when ip is not an address.
+pub fn source_keys(ip: &str) -> Option<Vec<String>> {
+    let p = pat();
+    if !p.ip_re.is_match(ip) {
+        return None;
+    }
+    let s = ip.to_lowercase();
+    if !s.contains(':') {
+        return if p.v4_re.is_match(&s) { v4_keys(&s) } else { None };
+    }
+    if let Some(m) = p.mapped_re.captures(&s) {
+        return v4_keys(m.get(1)?.as_str());
+    }
+    let mut v = s.clone();
+    if let Some(c) = p.v4_tail.captures(&s) {
+        let (m0, g1) = (c.get(0)?, c.get(1)?);
+        let o: Vec<i64> = g1.as_str().split('.').map(|x| x.parse::<i64>().unwrap_or(0)).collect();
+        if o.len() != 4 {
+            return None;
+        }
+        v = format!("{}{:x}:{:x}", &s[..m0.start() + 1], o[0] << 8 | o[1], o[2] << 8 | o[3]);
+    }
+    let halves: Vec<&str> = v.split("::").collect();
+    if halves.len() > 2 {
+        return None;
+    }
+    let head = host::split_non_empty(halves[0], ":");
+    let groups: Vec<&str> = if halves.len() == 2 {
+        let rest = host::split_non_empty(halves[1], ":");
+        let mut g = head.clone();
+        let fill = 8i64 - head.len() as i64 - rest.len() as i64;
+        for _ in 0..fill.max(0) {
+            g.push("0");
+        }
+        g.extend(rest);
+        g
+    } else {
+        head
+    };
+    if groups.len() != 8 {
+        return None;
+    }
+    if groups.iter().any(|g| g.is_empty() || g.len() > 4 || !host::all_in(g, "0123456789abcdef")) {
+        return None;
+    }
+    let num = |g: &str| i64::from_str_radix(g, 16).unwrap_or(0);
+    let mapped = groups[..5].iter().all(|g| g.trim_matches('0').is_empty()) && groups[5] == "ffff";
+    if mapped {
+        let (a, b) = (num(groups[6]), num(groups[7]));
+        return v4_keys(&format!("{}.{}.{}.{}", a >> 8, a & 255, b >> 8, b & 255));
+    }
+    let g: Vec<String> = groups.iter().map(|x| format!("{:x}", num(x))).collect();
+    Some(vec![format!("{}::/64", g[..4].join(":")), format!("{}::/48", g[..3].join(":")), format!("{}::/32", g[..2].join(":"))])
+}
+
+pub(crate) fn source_key(ip: &str) -> String {
+    source_keys(ip).map(|k| k[0].clone()).unwrap_or_default()
+}
+
+fn clamp_opt(v: Option<f64>, c: Clamp) -> f64 {
+    match v {
+        Some(x) if x.is_finite() => c.min.max(x.min(c.max)),
+        _ => c.default,
+    }
+}
+
+fn clamp_int(v: usize, c: Clamp) -> f64 {
+    if v == 0 {
+        c.default
+    } else {
+        c.min.max((v as f64).min(c.max))
+    }
+}
+
+// ---- the one-time hint ------------------------------------------------------------------------------------------------
+
+static HINTED: AtomicBool = AtomicBool::new(false);
+
+fn hint_once(rule_id: &str, blocked: bool) {
+    if HINTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let s = spec();
+    let mut id = pat().rule_id_clean.replace_all(rule_id, "").into_owned();
+    id.truncate(64);
+    let what = if blocked { &s.hint_blocked } else { &s.hint_observed }.replace("{id}", &id);
+    let line = s.hint_line.replace("{what}", &what).replace("{off}", "Options { hints: false, .. }");
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{}", line);
+}
+
+// ---- insertion-ordered tables -------------------------------------------------------------------------------------------
+
+/// A map that remembers insertion order (as a JS Map): set keeps an existing key's place; to_end moves a key last.
+struct OMap<V> {
+    seq: u64,
+    map: HashMap<String, (u64, V)>,
+    order: BTreeMap<u64, String>,
+}
+
+impl<V> OMap<V> {
+    fn new() -> Self {
+        OMap { seq: 0, map: HashMap::new(), order: BTreeMap::new() }
+    }
+    fn get(&self, k: &str) -> Option<&V> {
+        self.map.get(k).map(|e| &e.1)
+    }
+    fn get_mut(&mut self, k: &str) -> Option<&mut V> {
+        self.map.get_mut(k).map(|e| &mut e.1)
+    }
+    fn set(&mut self, k: &str, v: V) {
+        if let Some(e) = self.map.get_mut(k) {
+            e.1 = v;
+            return;
+        }
+        self.seq += 1;
+        self.order.insert(self.seq, k.to_string());
+        self.map.insert(k.to_string(), (self.seq, v));
+    }
+    fn del(&mut self, k: &str) {
+        if let Some((s, _)) = self.map.remove(k) {
+            self.order.remove(&s);
+        }
+    }
+    fn to_end(&mut self, k: &str) {
+        if let Some(e) = self.map.get_mut(k) {
+            self.order.remove(&e.0);
+            self.seq += 1;
+            e.0 = self.seq;
+            self.order.insert(self.seq, k.to_string());
+        }
+    }
+    fn first_key(&self) -> Option<String> {
+        self.order.values().next().cloned()
+    }
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+struct Window {
+    ws: f64,
+    prev: f64,
+    cur: f64,
+    nets: [String; 2],
+}
+
+#[derive(PartialEq)]
+struct HeapItem(f64, String);
+impl Eq for HeapItem {}
+impl PartialOrd for HeapItem {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for HeapItem {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&o.0).then_with(|| self.1.cmp(&o.1))
+    }
+}
+
+struct State {
+    last_now: f64,
+    blocked: HashMap<String, f64>,
+    bheap: BinaryHeap<Reverse<HeapItem>>,
+    holds: OMap<f64>,
+    counts: OMap<Window>,
+    nets: HashMap<String, OMap<()>>,
+    bucket_t: f64,
+    bucket_at: f64,
+}
+
+/// The size of the guard's tables.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sources {
+    pub blocked: usize,
+    pub held: usize,
+    pub counting: usize,
+    pub networks: usize,
+    pub heap_nodes: usize,
+    pub overflow_tokens: f64,
+}
+
+/// The live guard. Safe for concurrent use (share it in an `Arc`).
+pub struct XDefend {
+    local_mode: Mode,
+    allow_block: bool,
+    hints: bool,
+    rules: Vec<&'static Rule>,
+    decoys: Option<Arc<DecoyGuard>>,
+    block_ms: f64,
+    rl_on: bool,
+    rl_matches: f64,
+    rl_per_ms: f64,
+    rl_hold_ms: f64,
+    pub(crate) inspect_body: bool,
+    pub(crate) max_body: usize,
+    pub(crate) max_read: usize,
+    pub(crate) max_upload: usize,
+    pub(crate) too_large_on: bool,
+    pub(crate) encoding_on: bool,
+    pub(crate) uninspect_on: bool,
+    pub(crate) proxy_hops: usize,
+    max_sources: f64,
+    clock: Option<Arc<dyn Fn() -> f64 + Send + Sync>>,
+    on_err: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    pub(crate) fault: bool,
+    state: Mutex<State>,
+}
+
+fn wall_ms() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
+}
+
+impl XDefend {
+    /// A new guard. It never contacts anything: there is no network code in this crate.
+    pub fn new(o: Options) -> XDefend {
+        let g = spec();
+        let all = rules::all_rules();
+        let off = |id: &str| o.disable.iter().any(|x| x == id);
+        let (rl_on, rl_matches, rl_per_ms, rl_hold_ms) = match &o.rate_limit {
+            RateLimit::Off => (false, 0.0, 1.0, 0.0),
+            RateLimit::On { matches, per_seconds, hold_seconds } => {
+                (true, clamp_opt(*matches, g.rl_matches), clamp_opt(*per_seconds, g.rl_per_seconds) * 1000.0, clamp_opt(*hold_seconds, g.rl_hold_seconds) * 1000.0)
+            }
+        };
+        let max_read = if o.max_read == 0 { g.body_read_cap } else { o.max_read }.min(64 << 20);
+        XDefend {
+            local_mode: o.mode,
+            allow_block: o.allow_block,
+            hints: o.hints,
+            rules: all.iter().filter(|r| !off(&r.id)).collect(),
+            decoys: o.decoys.clone(),
+            block_ms: clamp_opt(o.block_seconds, g.block_seconds) * 1000.0,
+            rl_on,
+            rl_matches,
+            rl_per_ms,
+            rl_hold_ms,
+            inspect_body: o.inspect_body,
+            max_body: o.max_body,
+            max_read,
+            max_upload: if o.max_upload == 0 { DEFAULT_MAX_UPLOAD } else { o.max_upload },
+            too_large_on: !off(TOO_LARGE_ID),
+            encoding_on: !off(ENCODING_ID),
+            uninspect_on: !off(UNINSPECTABLE_ID),
+            proxy_hops: clamp_int(o.proxy_hops, g.proxy_hops) as usize,
+            max_sources: clamp_int(o.max_sources, g.max_sources),
+            clock: o.now.clone(),
+            on_err: o.on_error.clone(),
+            fault: o.fault_injection,
+            state: Mutex::new(State {
+                last_now: 0.0,
+                blocked: HashMap::new(),
+                bheap: BinaryHeap::new(),
+                holds: OMap::new(),
+                counts: OMap::new(),
+                nets: HashMap::new(),
+                bucket_t: 0.0,
+                bucket_at: 0.0,
+            }),
+        }
+    }
+
+    /// The mode in force: observe when allow_block is false, else the mode option.
+    pub fn mode(&self) -> Mode {
+        if self.allow_block {
+            self.local_mode
+        } else {
+            Mode::Observe
+        }
+    }
+
+    /// The ids of the rules in force, in match order.
+    pub fn rules(&self) -> Vec<String> {
+        self.rules.iter().map(|r| r.id.clone()).collect()
+    }
+
+    pub(crate) fn on_error(&self, e: &str) {
+        if let Some(f) = &self.on_err {
+            let f = f.clone();
+            let e = e.to_string();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || f(&e)));
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn now(&self, st: &mut State) -> f64 {
+        let v = match &self.clock {
+            Some(f) => f(),
+            None => wall_ms(),
+        };
+        if v.is_finite() {
+            st.last_now = v;
+        }
+        st.last_now
+    }
+
+    fn block_room(&self, st: &mut State, k: &str, until: f64) -> bool {
+        if st.blocked.contains_key(k) || (st.blocked.len() as f64) < self.max_sources {
+            return true;
+        }
+        let t = self.now(st);
+        while let Some(Reverse(top)) = st.bheap.peek() {
+            let (tu, tk) = (top.0, top.1.clone());
+            if st.blocked.get(&tk) != Some(&tu) {
+                st.bheap.pop();
+                continue;
+            }
+            if tu <= t || tu < until {
+                st.bheap.pop();
+                st.blocked.remove(&tk);
+                return true;
+            }
+            return false;
+        }
+        false
+    }
+
+    fn block_ip(&self, st: &mut State, ip: &str, ms: f64) {
+        let k = source_key(ip);
+        if k.is_empty() || ms <= 0.0 {
+            return;
+        }
+        let until = self.now(st) + ms;
+        if st.blocked.get(&k).is_some_and(|&u| u >= until) {
+            return;
+        }
+        if !self.block_room(st, &k, until) {
+            self.on_error("live guard: block table full of longer blocks; block not added");
+            return;
+        }
+        st.blocked.insert(k.clone(), until);
+        st.bheap.push(Reverse(HeapItem(until, k)));
+        if st.bheap.len() > 4 * st.blocked.len() + 1024 {
+            st.bheap = st.blocked.iter().map(|(k, &u)| Reverse(HeapItem(u, k.clone()))).collect();
+        }
+    }
+
+    fn is_blocked_in(&self, st: &mut State, ip: &str) -> bool {
+        let k = source_key(ip);
+        if k.is_empty() {
+            return false;
+        }
+        let u = match st.blocked.get(&k) {
+            Some(&u) => u,
+            None => return false,
+        };
+        if u <= self.now(st) {
+            st.blocked.remove(&k);
+            return false;
+        }
+        true
+    }
+
+    /// Whether ip's source is blocked (a decoy toucher, in block mode).
+    pub fn is_blocked(&self, ip: &str) -> bool {
+        let mut st = self.lock();
+        self.is_blocked_in(&mut st, ip)
+    }
+
+    /// Whether ip's source is held by the rate limit (answered 429).
+    pub fn is_held(&self, ip: &str) -> bool {
+        let mut st = self.lock();
+        let k = source_key(ip);
+        if k.is_empty() {
+            return false;
+        }
+        let t = self.now(&mut st);
+        st.holds.get(&k).is_some_and(|&h| h > t)
+    }
+
+    fn purge_holds(st: &mut State, t: f64) {
+        while let Some(k) = st.holds.first_key() {
+            match st.holds.get(&k) {
+                Some(&u) if u <= t => st.holds.del(&k),
+                _ => return,
+            }
+        }
+    }
+
+    fn uncount(st: &mut State, k: &str) {
+        let nets = match st.counts.get(k) {
+            Some(w) => w.nets.clone(),
+            None => return,
+        };
+        st.counts.del(k);
+        for p in nets.iter() {
+            if let Some(s) = st.nets.get_mut(p) {
+                s.del(k);
+                if s.len() == 0 {
+                    st.nets.remove(p);
+                }
+            }
+        }
+    }
+
+    fn refill(&self, st: &mut State, t: f64) -> f64 {
+        if st.bucket_at == 0.0 {
+            st.bucket_t = self.rl_matches;
+            st.bucket_at = t;
+        }
+        if t > st.bucket_at {
+            st.bucket_t = self.rl_matches.min(st.bucket_t + ((t - st.bucket_at) * self.rl_matches) / self.rl_per_ms);
+            st.bucket_at = t;
+        }
+        st.bucket_t
+    }
+
+    fn note_match(&self, st: &mut State, ip: &str) {
+        let keys = match source_keys(ip) {
+            Some(k) if self.rl_on => k,
+            _ => return,
+        };
+        let t = self.now(st);
+        let k = keys[0].as_str();
+        Self::purge_holds(st, t);
+        if let Some(&h) = st.holds.get(k) {
+            if h > t {
+                return;
+            }
+            st.holds.del(k);
+        }
+        if let Some(w) = st.counts.get(k) {
+            let nets = w.nets.clone();
+            st.counts.to_end(k);
+            for p in nets.iter() {
+                if let Some(s) = st.nets.get_mut(p) {
+                    s.to_end(k);
+                }
+            }
+        } else {
+            let sp = spec();
+            for i in 1..=2 {
+                let cap_n = if i == 2 { sp.wide_cap } else { sp.net_cap };
+                let old = st.nets.get(&keys[i]).filter(|s| s.len() >= cap_n).and_then(|s| s.first_key());
+                if let Some(o) = old {
+                    Self::uncount(st, &o);
+                }
+            }
+            if (st.counts.len() + st.holds.len()) as f64 >= self.max_sources {
+                if st.counts.len() == 0 {
+                    self.refill(st, t);
+                    st.bucket_t = (st.bucket_t - 1.0).max(0.0);
+                    return;
+                }
+                if let Some(o) = st.counts.first_key() {
+                    Self::uncount(st, &o);
+                }
+            }
+            st.counts.set(k, Window { ws: t, prev: 0.0, cur: 0.0, nets: [keys[1].clone(), keys[2].clone()] });
+            for p in [&keys[1], &keys[2]] {
+                st.nets.entry(p.clone()).or_insert_with(OMap::new).set(k, ());
+            }
+        }
+        let (per, matches) = (self.rl_per_ms, self.rl_matches);
+        let hit = match st.counts.get_mut(k) {
+            Some(w) => {
+                let d = t - w.ws;
+                if d >= 2.0 * per {
+                    w.prev = 0.0;
+                    w.cur = 0.0;
+                    w.ws = t;
+                } else if d >= per {
+                    w.prev = w.cur;
+                    w.cur = 0.0;
+                    w.ws += per;
+                }
+                w.cur += 1.0;
+                let inside = (1.0 - (t - w.ws) / per).clamp(0.0, 1.0);
+                w.prev * inside + w.cur >= matches
+            }
+            None => false,
+        };
+        if hit {
+            Self::uncount(st, k);
+            st.holds.del(k);
+            st.holds.set(k, t + self.rl_hold_ms);
+        }
+    }
+
+    fn limited_for(&self, st: &mut State, ip: &str) -> f64 {
+        if !self.rl_on {
+            return 0.0;
+        }
+        let k = source_key(ip);
+        if k.is_empty() {
+            return 0.0;
+        }
+        let t = self.now(st);
+        if let Some(&h) = st.holds.get(&k) {
+            if h > t {
+                return h - t;
+            }
+            st.holds.del(&k);
+        }
+        if st.counts.get(&k).is_some() || (st.holds.len() as f64) < self.max_sources {
+            return 0.0;
+        }
+        Self::purge_holds(st, t);
+        if (st.holds.len() as f64) < self.max_sources {
+            return 0.0;
+        }
+        let tokens = self.refill(st, t);
+        if tokens < 1.0 {
+            return (((1.0 - tokens) * self.rl_per_ms) / self.rl_matches).ceil();
+        }
+        0.0
+    }
+
+    /// The size of the block and rate-limit tables.
+    pub fn sources(&self) -> Sources {
+        let st = self.lock();
+        Sources {
+            blocked: st.blocked.len(),
+            held: st.holds.len(),
+            counting: st.counts.len(),
+            networks: st.nets.len(),
+            heap_nodes: st.bheap.len(),
+            overflow_tokens: st.bucket_t,
+        }
+    }
+
+    /// Decides one request. It never panics: any error inside the guard lets the request through (`on_error` is
+    /// told).
+    pub fn decide(&self, info: &Info) -> Decision {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.decide_inner(info))) {
+            Ok(d) => d,
+            Err(e) => {
+                let msg = e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".into());
+                self.on_error(&format!("xdefend: {}", msg));
+                Decision::default()
+            }
+        }
+    }
+
+    fn decide_inner(&self, info: &Info) -> Decision {
+        let s = spec();
+        let resp = |r: &spec::RespSpec| Response { status: r.status, text: r.text.clone(), headers: Vec::new() };
+        let blocking = self.mode() == Mode::Block;
+        let wait = {
+            let mut st = self.lock();
+            if blocking && self.is_blocked_in(&mut st, &info.ip) {
+                return Decision { respond: Some(resp(&s.blocked)), rule: None };
+            }
+            if blocking {
+                self.limited_for(&mut st, &info.ip)
+            } else {
+                0.0
+            }
+        };
+        if wait > 0.0 {
+            let mut r = resp(&s.limited);
+            r.headers.push((s.limited.retry_after_header.clone(), format!("{}", (wait / 1000.0).ceil() as i64)));
+            return Decision { respond: Some(r), rule: None };
+        }
+        if let Some(d) = &self.decoys {
+            let hit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.inspect(info))).unwrap_or_else(|_| {
+                self.on_error("xdefend: decoys: panic");
+                None
+            });
+            if let Some(hit) = hit {
+                {
+                    let mut st = self.lock();
+                    self.block_ip(&mut st, &info.ip, self.block_ms);
+                }
+                return Decision { respond: Some(resp(if hit.kind == "route" { &s.decoy_route } else { &s.decoy_canary })), rule: None };
+            }
+        }
+        if self.fault {
+            panic!("fault injection");
+        }
+        let r: Option<&'static Rule> = match &info.body {
+            Body::Views(bv) if self.inspect_body => {
+                // each view runs through the rules whole and on its own, never joined to another and cut; the first
+                // view that matches decides (one block, never counted twice)
+                let one = Info { body: Body::None, ..info.clone() };
+                let mut c = new_ctx(&one, false, self.max_body);
+                let mut r = None;
+                if bv.views.is_empty() {
+                    r = match_rules(&c, &self.rules);
+                }
+                for v in &bv.views {
+                    set_view(&mut c, v);
+                    r = match_rules(&c, &self.rules);
+                    if r.is_some() {
+                        break;
+                    }
+                }
+                if r.is_none() && bv.uninspectable && self.uninspect_on {
+                    r = Some(uninspectable_rule());
+                }
+                r
+            }
+            _ => match_rules(&new_ctx(info, self.inspect_body, self.max_body), &self.rules),
+        };
+        let r = match r {
+            Some(r) => r,
+            None => return Decision::default(),
+        };
+        if self.hints && !HINTED.load(Ordering::SeqCst) {
+            hint_once(&r.id, blocking);
+        }
+        if !blocking {
+            return Decision { respond: None, rule: Some(r.id.clone()) };
+        }
+        {
+            let mut st = self.lock();
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.note_match(&mut st, &info.ip)));
+            if res.is_err() {
+                drop(st);
+                self.on_error("xdefend: rate limit: panic");
+            }
+        }
+        Decision { respond: Some(resp(&s.blocked)), rule: Some(r.id.clone()) }
+    }
+}
+
+fn uninspectable_rule() -> &'static Rule {
+    static R: std::sync::OnceLock<Rule> = std::sync::OnceLock::new();
+    R.get_or_init(|| Rule {
+        id: UNINSPECTABLE_ID.into(),
+        family: "evasion".into(),
+        title: "a body the guard cannot read the way the app would (a charset that reads two ways or that this port cannot decode, a multipart body the frameworks read differently)".into(),
+        test: |_| false,
+    })
+}
+
+/// The id of every rule this version knows, in match order.
+pub fn rule_ids() -> Vec<String> {
+    rules::all_rules().iter().map(|r| r.id.clone()).collect()
+}
+
+/// Internals the conformance tests check (not a stable API).
+#[doc(hidden)]
+pub mod __internals {
+    use super::*;
+    pub use crate::json::{json_parse, json_stringify};
+    pub const RULES_JSON: &str = crate::spec::RULES_JSON;
+    pub fn lenient_decode(s: &str) -> String {
+        crate::jsutil::lenient_decode(s)
+    }
+    /// path, query, params (key, value), parts, malformed
+    pub fn request_context(url: &str) -> (String, String, Vec<(String, Option<String>)>, Vec<String>, bool) {
+        let info = Info { url: url.into(), ..Default::default() };
+        let c = new_ctx(&info, false, 0);
+        (c.path.clone(), c.query.clone(), c.params.iter().map(|p| (p.k.clone(), p.v.clone())).collect(), c.parts.clone(), c.malformed)
+    }
+    pub fn whatwg_host(authority: &str) -> Option<String> {
+        crate::host::whatwg_authority_host(authority)
+    }
+    pub fn parse_v4(s: &str) -> i64 {
+        crate::host::parse_v4(s)
+    }
+    pub fn parse_v6(s: &str) -> Option<Vec<i64>> {
+        crate::host::parse_v6(s).map(|a| a.to_vec())
+    }
+    /// every rule that fires on its own, in rule order
+    pub fn matches(info: &Info) -> Vec<String> {
+        let c = new_ctx(info, true, 0);
+        rules::all_rules().iter().filter(|r| (r.test)(&c)).map(|r| r.id.clone()).collect()
+    }
+}
