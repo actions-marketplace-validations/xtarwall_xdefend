@@ -29,6 +29,20 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: npm test
 
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Python port against the shared conformance suite
+        run: |
+          python3 --version
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet pytest
+          cd python && ../.venv/bin/python -m pytest -q
+
   action:
     runs-on: ubuntu-latest
     timeout-minutes: 10

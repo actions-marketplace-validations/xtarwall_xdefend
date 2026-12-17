@@ -32,7 +32,7 @@ function headerOf(headers, name) {
 function pathOnly(url) {
   const s = String(url || "/");
   let p;
-  if (s.startsWith("http://") || s.startsWith("https://")) { try { p = new URL(s).pathname; } catch { p = "/"; } } else p = s.split(/[?#]/, 1)[0];
+  if (/^https?:\/\//i.test(s)) p = absolutePath(s); else p = s.split(/[?#]/, 1)[0];
   return p || "/";
 }
 /** the credential strings a request presents in the configured headers (Bearer value, Basic user and password). */
@@ -58,6 +58,15 @@ function credentialsOf(headers, names) {
  *   reporter?: { trip: (decoyId: string, req: object) => Promise<number> },
  *   now?: () => number, onError?: (e: unknown) => void }} [opts]
  */
+/** the path of an absolute-form target (rules.js absolutePathSearch, kept here so this file stays copyable as-is):
+ *  WHATWG's pathname, else the text after the authority (what the app routes by), never "/" by default. */
+function absolutePath(s) {
+  try { return new URL(s).pathname; } catch { /* below */ }
+  const rest = s.replace(/^https?:\/\/+/i, "");
+  const i = rest.search(/[/?#\\]/);
+  return i < 0 || rest[i] === "?" || rest[i] === "#" ? "/" : rest.slice(i).split(/[?#]/, 1)[0];
+}
+
 export function createDecoyGuard(opts = {}) {
   if (!opts || typeof opts !== "object") throw new Error("decoy guard: options must be an object");
   // the report settings live in the plug-in: given here, they are refused rather than silently dropped
@@ -101,7 +110,11 @@ export function createDecoyGuard(opts = {}) {
    *  HTTP status as the reporter saw it (0 = could not be reached), or 0 when there is no reporter (nothing sent). */
   async function report(decoyId, req) {
     req = req || {};
-    if (req.ip && blockMs) { if (blocked.size > 10_000) blocked.clear(); blocked.set(req.ip, now() + blockMs); }
+    if (req.ip && blockMs) {
+      // a full table drops the block that ends soonest (never a wipe: many addresses must not clear every block)
+      if (blocked.size >= 10_000 && !blocked.has(req.ip)) { let k0, t0 = Infinity; for (const [k, t] of blocked) if (t < t0) { t0 = t; k0 = k; } blocked.delete(k0); }
+      blocked.set(req.ip, now() + blockMs);
+    }
     if (!reporter) return 0;
     // fail open: a reporter that throws or rejects never reaches the caller (onError is told)
     try { return await reporter.trip(decoyId, req); } catch (e) { onError(e); return 0; }
