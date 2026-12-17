@@ -369,14 +369,18 @@ func TestMiddlewareWideBodies(t *testing.T) {
 	h := g.Middleware(s.handler())
 	meta := `{"url":"http://169.254.169.254/latest/meta-data/"}`
 	utf32be := "\x00\x00\x00{\x00\x00\x00}"
-	for name, body := range map[string]string{"utf-16le bom": utf16le(meta, true), "utf-16le": utf16le(meta, false),
+	clean := `{"name":"Ada"}` // a clean body: only its encoding is refused (an attack in it is answered 403 first)
+	for name, body := range map[string]string{"utf-16le bom": utf16le(clean, true), "utf-16le": utf16le(clean, false),
 		"utf-16be bom": "\xfe\xff\x00{\x00}", "utf-32be": utf32be} {
 		if w := serve(h, post("/api/x", "application/json", body)); w.Code != 415 {
 			t.Errorf("%s: %d, want 415", name, w.Code)
 		}
 	}
-	if w := serve(h, post("/api/x", "image/png", utf16le(meta, true))); w.Code != 415 {
+	if w := serve(h, post("/api/x", "image/png", utf16le(clean, true))); w.Code != 415 {
 		t.Errorf("utf-16 under a binary type: %d, want 415", w.Code)
+	}
+	if w := serve(h, post("/api/x", "application/json", utf16le(meta, false))); w.Code != 403 || s.calls != 0 {
+		t.Errorf("utf-16 attack: %d, want 403", w.Code)
 	}
 	o := New(Options{Hints: Bool(false)})
 	info, unread := o.InfoFrom(post("/api/x", "application/json", utf16le(meta, false)))

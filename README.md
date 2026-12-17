@@ -408,12 +408,21 @@ r.Use(func(c *gin.Context) { if !g.Check(c.Writer, c.Request) { c.Abort() } }) /
 app.Use(adaptor.HTTPMiddleware(g.Middleware))                              // Fiber (gofiber/adaptor)
 ```
 
-The middleware reads the raw request target as the client sent it (`r.RequestURI`, never a decoded path), the source IP
-(the socket peer, or with `ProxyHops: N` the N-th `X-Forwarded-For` entry from the right; or your own `IPOf`), and JSON
-and urlencoded bodies, chunked or not, up to `MaxRead` (102,400 bytes), parsed as `express.json()` /
-`express.urlencoded()` would hand them to the JavaScript guard; your handler still receives every byte. In block mode a
-JSON or form body it cannot read whole (larger than `MaxRead`, or an encoding other than gzip / deflate) is answered
-413 / 415, as Express's body parser answers it. Anything else calls `Decide` itself:
+The middleware reads the raw request target as the client sent it (`r.RequestURI`, never a decoded path; for an
+absolute-form target such as `GET http://host/p?q`, the path and query your handler gets, `r.URL.EscapedPath()` and
+`r.URL.RawQuery`, whatever the host), the source IP (the socket peer, or with `ProxyHops: N` the N-th `X-Forwarded-For`
+entry from the right; or your own `IPOf`), the headers (a decoy canary is looked for in every value of a repeated
+credential header), and the body. A Go handler decodes a body whatever its `Content-Type` says, so every body is read
+except a clearly binary one (`image/*` but SVG, `audio/*`, `video/*`, `font/*`, `application/octet-stream`, archives,
+PDF, wasm, protobuf, gRPC, msgpack, CBOR; even these are read when they start like JSON or UTF-16 text): JSON, a
+urlencoded form and multipart fields are all inspected as your handler could parse them, anything else as text, chunked
+or not, up to `MaxRead` bytes (default 102,400, at most 64 MiB); your handler still receives every byte. In block mode a
+body it cannot read whole is refused, as Express's body parser refuses it before the JavaScript guard runs: 413 past
+`MaxRead`, 415 for an encoding other than gzip / deflate or a UTF-16 / UTF-32 body (Go's `encoding/json` reads UTF-8
+only). That includes a legitimate upload over `MaxRead`: raise `MaxRead` if your app takes larger bodies. Observe mode
+never refuses; it inspects the first `MaxRead` bytes. `Decide` given an absolute URL directly reads it as the JavaScript
+guard does (a host the WHATWG parser rejects is read as "/"), so pass the path and query your server hands your handler.
+Anything else calls `Decide` itself:
 
 ```go
 d := g.Decide(xdefend.Info{Method: "GET", URL: "/.env?x=1", Headers: hdr, IP: "203.0.113.5"})
