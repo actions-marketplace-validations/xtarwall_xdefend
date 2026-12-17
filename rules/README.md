@@ -65,4 +65,5 @@ backreferences and lookarounds).
   a host ending in a number is IPv4 (decimal, `0x` hex, leading-zero octal; any bad part fails), `[...]` is IPv6. On a
   failure the rule falls back to `embeddedHit` of the host with its port cut. `conformance/cases.json` has
   `vectors.whatwgHost` for this.
+- An `xn--` label is taken as is (Node 24's URL parser; Node 20 and 22 reject an `xn--` label that is not valid punycode, so the vectors carry no such label).
 - `JSON.stringify` (no spaces), `JSON.parse`, and `atob` (forgiving base64; the result read as Latin-1 text).
