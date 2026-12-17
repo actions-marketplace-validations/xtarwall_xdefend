@@ -1,6 +1,6 @@
 # Runs this repo's own XDefend check Action (`uses: ./`) against the fixtures in test/fixtures, asserting the exact
 # outputs and whether the job step passed or failed (JavaScript, Python, Go, Java and Kotlin, and the manifest-only PHP,
-# Ruby, .NET and Rust fixtures), runs `npm test` on Node 20, 22 and 24, and the Python, Go and JVM ports
+# Ruby, .NET and Rust fixtures), runs `npm test` on Node 20, 22 and 24, and the Python, Go, JVM and PHP ports
 # against the shared conformance suite. pull_request only,
 # never pull_request_target; the token is read-only and the action needs no token or secret at all.
 name: XDefend check self-test
@@ -94,6 +94,36 @@ jobs:
           mvn -B -ntp verify
       - name: The JVM IDNA table is what scripts/gen-jvm-idna.py writes
         run: python3 scripts/gen-jvm-idna.py --check
+
+  php:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ["8.2", "latest"]
+    name: php (${{ matrix.php }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: ${{ matrix.php }}
+          coverage: none
+          tools: composer
+      - name: PHP port against the shared conformance suite, no Composer and no php.ini extensions
+        working-directory: php
+        run: |
+          php -v
+          php -n tests/run.php
+      - name: Everything again with the dev dependencies (PSR-15, Symfony HttpKernel, Laravel's illuminate/http)
+        working-directory: php
+        run: |
+          composer update --no-interaction --no-progress --prefer-dist
+          XDEFEND_REQUIRE_FRAMEWORKS=1 php tests/run.php
+      - name: The PHP IDNA table is the JVM one (generated from go/idna_table.go)
+        run: cmp php/resources/idna.txt jvm/src/main/resources/com/xtarwall/xdefend/idna.txt
 
   action:
     runs-on: ubuntu-latest
