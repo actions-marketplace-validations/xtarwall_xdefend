@@ -248,6 +248,40 @@ public class ConformanceTests
         Assert.Equal("ssrf.metadata-host", g.Decide(Info.Of("POST", "/x").JsonBody(ok)).Rule);
     }
 
+    /// <summary>A stack overflow cannot be caught in .NET (it ends the process): deep JSON on a SMALL stack, every entry point.</summary>
+    [Fact]
+    public void DeepJsonOnASmallStackNeverCrashes()
+    {
+        string doc = new string('[', 9999) + "\"http://169.254.169.254/\"" + new string(']', 9999);
+        string deep = new string('[', 60000) + new string('{', 60000);
+        var results = new List<string>();
+        Exception err = null;
+        var t = new System.Threading.Thread(() =>
+        {
+            try
+            {
+                var g = XDefend.Create(new Options().Hints(false).Mode(Mode.Block).RateLimitOff());
+                results.Add(g.Decide(Info.Of("POST", "/x").Body(doc)).Rule);
+                results.Add(g.Decide(Info.Of("POST", "/x").JsonBody(doc)).Rule);
+                results.Add(g.Decide(Info.Of("POST", "/x").JsonBody(deep)).Rule ?? "pass");
+                foreach (var body in new[] { doc, deep })
+                {
+                    byte[] b = Encoding.UTF8.GetBytes(body);
+                    using var ins = g.Inspect(new XDefend.Request("POST", "/x").Header("content-type", new[] { "application/json" }).Body(new MemoryStream(b), b.Length));
+                    results.Add(g.Reported(ins) ?? "pass");
+                }
+            }
+            catch (Exception e) { err = e; }
+        }, 256 * 1024);
+        t.Start();
+        t.Join();
+        Assert.Null(err);
+        Assert.Equal("ssrf.metadata-host", results[0]);
+        Assert.Equal("ssrf.metadata-host", results[1]);
+        Assert.Equal("ssrf.metadata-host", results[3]);
+        Assert.Equal(5, results.Count);
+    }
+
     /// <summary>JS \b is ASCII: a non-ASCII letter next to the keyword is still a word boundary (.NET's \b is Unicode).</summary>
     [Fact]
     public void AsciiWordBoundaryLikeJs()

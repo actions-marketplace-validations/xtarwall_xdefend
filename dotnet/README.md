@@ -15,7 +15,7 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddXDefend(o => o.Mode(Mode.Block));   // one guard: its block and rate-limit tables are shared
 var app = builder.Build();
 app.UseXDefend();                                        // first in the pipeline
-app.MapPost("/search", ([FromForm] string q) => q).DisableAntiforgery();
+app.MapPost("/orders", (Order o) => Results.Ok(o));    // the JSON body the guard inspected
 app.Run();
 ```
 

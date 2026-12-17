@@ -57,7 +57,7 @@ public class HttpCasesTests
                 else pass++;
                 continue;
             }
-            bool ok = rb.Status == wantBlock && reported == wantObserve && (ro.Status == 200 || ro.Status == 400) && bodyIntact;
+            bool ok = rb.Status == wantBlock && reported == wantObserve && ro.Status == 200 && bodyIntact;
             if (!ok) bad.Add(id + " [" + S(k.get("about")) + "] got " + line + "; want block " + wantBlock + " observe " + wantObserve);
             else pass++;
             _ = path;

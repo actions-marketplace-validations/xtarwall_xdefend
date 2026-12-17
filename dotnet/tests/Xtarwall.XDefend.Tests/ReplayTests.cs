@@ -42,6 +42,9 @@ public class ReplayTests
         // an attack in the SECOND value of a repeated key is inspected (the app gets both values)
         r = await k.Send(Req("POST", "/form", "application/x-www-form-urlencoded", B("a=1&a=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F")));
         Assert.Equal(403, r.Status);
+        // and in a MIDDLE value (the app's string[] / StringValues gets every value)
+        r = await k.Send(Req("POST", "/form", "application/x-www-form-urlencoded", B("a=1&a=http%3A%2F%2F169.254.169.254%2Flatest%2F&a=3")));
+        Assert.Equal(403, r.Status);
     }
 
     [Fact]
