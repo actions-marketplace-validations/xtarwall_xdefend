@@ -1,0 +1,31 @@
+# XDefend forward-auth behind Caddy: Caddy asks XDefend about each request before it forwards it to the app.
+# Run from this folder:   XDEFEND_MODE=block docker compose up --build    then   curl -i http://127.0.0.1:8080/.env
+# (observe is the default: matches are logged by the xdefend container and every request goes through)
+# Fixed addresses on a private network so XDEFEND_TRUSTED_PROXIES can name the proxy's exact address: trust only
+# your proxy, not a whole range your clients may share (front/README.md, "Forward-auth").
+name: xdefend-auth-caddy
+services:
+  proxy:
+    image: caddy:2.11-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro"]
+    ports: ["127.0.0.1:8080:80"]
+    depends_on: [xdefend, app]
+    networks: { net: { ipv4_address: 10.89.3.10 } }
+  xdefend:
+    build: { context: ../../.., dockerfile: front/proxy/Dockerfile }
+    environment:
+      XDEFEND_FRONT_MODE: auth
+      XDEFEND_AUTH_PROXY: caddy
+      XDEFEND_TRUSTED_PROXIES: 10.89.3.10
+      XDEFEND_MODE: ${XDEFEND_MODE:-observe}
+    read_only: true
+    networks: { net: { ipv4_address: 10.89.3.20 } }
+  app:
+    # a stand-in for your app: any server in any language
+    image: python:3.13-alpine@sha256:8451adc2cf05f2fb0c76ef80e3a9f9b6866b1d20137f6d39e9dc955c41cb7f56
+    command: ["python", "/app/app.py"]
+    volumes: ["../app.py:/app/app.py:ro"]
+    networks: { net: { ipv4_address: 10.89.3.30 } }
+networks:
+  net:
+    ipam: { config: [{ subnet: 10.89.3.0/24 }] }

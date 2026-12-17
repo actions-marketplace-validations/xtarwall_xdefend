@@ -1,0 +1,25 @@
+# Forward-auth (front/auth): each example in examples/front (nginx, Traefik, Caddy, Envoy) is started with docker
+# compose in block mode and checked through the real proxy: a known attack gets 403, a normal path 200.
+# pull_request only, never pull_request_target; the token is read-only; nothing is pushed or published.
+name: Forward-auth
+on:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: forward-auth-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        proxy: [nginx, traefik, caddy, envoy]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compose smoke through ${{ matrix.proxy }}
+        run: bash examples/front/smoke.sh ${{ matrix.proxy }}

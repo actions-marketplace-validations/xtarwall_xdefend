@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xdefend"
+version = "0.1.3"
+description = "In-app request guard, no network code: ready-made ASGI, WSGI and Django middleware, decide() for anything else. Observe or block (403/429), plus decoy routes, canary keys and honey records. No dependencies."
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "Apache-2.0"}
+authors = [{name = "Xtarwall"}]
+keywords = ["security", "waf", "middleware", "asgi", "wsgi", "django", "flask", "fastapi", "rate-limit", "ssrf", "sql-injection", "xss", "honeypot", "canary", "decoy", "appsec"]
+classifiers = [
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Framework :: AsyncIO",
+  "Framework :: Django",
+  "Framework :: Flask",
+  "Framework :: FastAPI",
+  "Topic :: Security",
+  "Topic :: Internet :: WWW/HTTP :: WSGI :: Middleware",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://xtarwall.com/security/"
+Source = "https://github.com/xtarwall/xdefend"
+Issues = "https://github.com/xtarwall/xdefend/issues"
+
+[tool.setuptools]
+packages = ["xdefend"]
+
+[tool.setuptools.package-data]
+xdefend = ["rules.json", "py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,32 @@
+# Traefik dynamic configuration: every request on the router passes the xdefend forwardAuth middleware first.
+# forwardAuth sends X-Forwarded-Method / -Uri / -Host / -Proto / -For; keep trustForwardHeader false (the default) so a
+# client cannot write them. forwardAuth has no timeout setting of its own, and when XDefend is unreachable Traefik
+# answers 500: this config FAILS CLOSED (front/README.md, "When XDefend is down or slow").
+http:
+  routers:
+    app:
+      rule: "PathPrefix(`/`)"
+      entryPoints: [web]
+      # xdefend first (it must see the routing-override headers to deny them), then the strip, before the app
+      middlewares: [xdefend, strip-routing]
+      service: app
+  middlewares:
+    xdefend:
+      forwardAuth:
+        address: "http://xdefend:8080/__xdefend/check"
+        trustForwardHeader: false
+    # routing-override headers never reach the app (some frameworks route by them, to a path nobody checked).
+    # An empty value removes the header.
+    strip-routing:
+      headers:
+        customRequestHeaders:
+          X-Original-URL: ""
+          X-Rewrite-URL: ""
+          X-Forwarded-Prefix: ""
+          X-Original-Host: ""
+          X-Host: ""
+  services:
+    app:
+      loadBalancer:
+        servers:
+          - url: "http://app:8000"

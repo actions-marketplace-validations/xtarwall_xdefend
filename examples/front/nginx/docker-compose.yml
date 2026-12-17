@@ -1,0 +1,31 @@
+# XDefend forward-auth behind nginx: nginx asks XDefend about each request before it forwards it to the app.
+# Run from this folder:   XDEFEND_MODE=block docker compose up --build    then   curl -i http://127.0.0.1:8080/.env
+# (observe is the default: matches are logged by the xdefend container and every request goes through)
+# Fixed addresses on a private network so XDEFEND_TRUSTED_PROXIES can name the proxy's exact address: trust only
+# your proxy, not a whole range your clients may share (front/README.md, "Forward-auth").
+name: xdefend-auth-nginx
+services:
+  proxy:
+    image: nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de
+    volumes: ["./nginx.conf:/etc/nginx/nginx.conf:ro"]
+    ports: ["127.0.0.1:8080:80"]
+    depends_on: [xdefend, app]
+    networks: { net: { ipv4_address: 10.89.1.10 } }
+  xdefend:
+    build: { context: ../../.., dockerfile: front/proxy/Dockerfile }
+    environment:
+      XDEFEND_FRONT_MODE: auth
+      XDEFEND_AUTH_PROXY: nginx
+      XDEFEND_TRUSTED_PROXIES: 10.89.1.10
+      XDEFEND_MODE: ${XDEFEND_MODE:-observe}
+    read_only: true
+    networks: { net: { ipv4_address: 10.89.1.20 } }
+  app:
+    # a stand-in for your app: any server in any language
+    image: python:3.13-alpine@sha256:8451adc2cf05f2fb0c76ef80e3a9f9b6866b1d20137f6d39e9dc955c41cb7f56
+    command: ["python", "/app/app.py"]
+    volumes: ["../app.py:/app/app.py:ro"]
+    networks: { net: { ipv4_address: 10.89.1.30 } }
+networks:
+  net:
+    ipam: { config: [{ subnet: 10.89.1.0/24 }] }

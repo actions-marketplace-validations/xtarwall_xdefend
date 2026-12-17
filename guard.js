@@ -61,7 +61,7 @@
 // adds. Once per process (a Worker: once per isolate), never per request, never with a reporter. The line carries the
 // rule id and the mode only, never anything from the request; a console that throws is ignored (fail open).
 
-import { RULES, RULE_IDS, CONSOLE_TOGGLES, requestContext, matchRules } from "./rules.js";
+import { RULES, RULE_IDS, CONSOLE_TOGGLES, CONSTANTS, requestContext, matchRules } from "./rules.js";
 
 const IP_RE = /^[0-9a-fA-F:.]{2,45}$/;
 /** the key a source is blocked and counted by: IPv4 as is; IPv4-mapped IPv6 as its IPv4; other IPv6 as its /64. */
@@ -114,19 +114,49 @@ class MinHeap {
 }
 const NET_CAP = 64;       // at most this many COUNTING entries per /24 (IPv6: /64s per /48) ...
 const WIDE_CAP = 1024;    // ... and per /16 (IPv6 /32); past it, the network's own least-recently-used entry makes room
+/** the numbers and answers a port of this guard must reproduce (scripts/export-rules.mjs writes them to rules/rules.json):
+ *  option defaults and clamp bounds { default, min, max }, the network caps, and the exact responses. */
+export const GUARD = Object.freeze({
+  netCap: NET_CAP, wideCap: WIDE_CAP,
+  blockSeconds: Object.freeze({ default: 600, min: 0, max: 86_400 }),
+  rateLimit: Object.freeze({ matches: Object.freeze({ default: 10, min: 2, max: 10_000 }), perSeconds: Object.freeze({ default: 60, min: 1, max: 3600 }), holdSeconds: Object.freeze({ default: 60, min: 1, max: 3600 }) }),
+  proxyHops: Object.freeze({ default: 0, min: 0, max: 10 }),
+  maxSources: Object.freeze({ default: 50_000, min: 100, max: 1_000_000 }),
+  // the block length a console answer may carry (applyConsole; not a local option, ports without a console ignore it)
+  consoleBlockSeconds: Object.freeze({ default: 600, min: 1, max: 86_400 }),
+  // what a port's own adapter reads as the body (the JS guard gets req.body from the app's parser): JSON (application/json
+  // or a +json type) and urlencoded forms up to bodyReadCap bytes (Express body-parser's 100 kB default), parsed as
+  // express.json() / express.urlencoded() would; any other type, or a body past the cap, is not parsed (see python/README.md).
+  bodyReadCap: 102_400,
+  responses: Object.freeze({
+    blocked: Object.freeze({ status: 403, text: "Forbidden" }),
+    limited: Object.freeze({ status: 429, text: "Too Many Requests", retryAfterHeader: "retry-after" }),
+    decoyRoute: Object.freeze({ status: 404, text: "Not Found" }),
+    decoyCanary: Object.freeze({ status: 401, text: "Unauthorized" }),
+    contentType: "text/plain",
+  }),
+});
+const R = GUARD.responses;
+const respond = (r, headers) => (headers ? { status: r.status, text: r.text, headers } : { status: r.status, text: r.text });
 const clamp = (v, d, lo, hi) => { const n = Number(v); return Number.isFinite(n) ? Math.max(lo, Math.min(n, hi)) : d; };
 
 // ---- HINT: one console.info line per process, local-only mode, never request data ----------------------------------
 let hinted = false;
 const XSHIELD_LINE = "XShield from xtarwall.com is the paid, hosted product that uses XDefend, adding XGuard's proof, decoy alerts at any hour, a console and signed evidence packs (early access).";
+/** the hint's words ({what}: one of the two `what` texts with {id} filled; {off}: how this language turns hints off). */
+export const HINT = Object.freeze({
+  line: `[xdefend] {what}; nothing left this process. ${XSHIELD_LINE} This line shows once per process; set {off} to turn it off.`,
+  observed: "recorded a match and let the request through (rule {id}, observe mode)",
+  blocked: "blocked a request with 403 (rule {id}, block mode)",
+});
 /** the one hint of this process: the rule id (sanitised) and the mode, then what XShield adds. Never throws. */
 function hintOnce(ruleId, action) {
   if (hinted) return;
   hinted = true;
   try {
     const id = String(ruleId).replace(/[^\w.:-]/g, "").slice(0, 64);
-    const what = action === "blocked" ? `blocked a request with 403 (rule ${id}, block mode)` : `recorded a match and let the request through (rule ${id}, observe mode)`;
-    console.info(`[xdefend] ${what}; nothing left this process. ${XSHIELD_LINE} This line shows once per process; set hints: false to turn it off.`);
+    const what = (action === "blocked" ? HINT.blocked : HINT.observed).replace("{id}", id);
+    console.info(HINT.line.replace("{what}", what).replace("{off}", "hints: false"));
   } catch { /* fail open: a broken console never touches the request */ }
 }
 
@@ -213,8 +243,9 @@ export function createLiveGuard(opts = {}) {
   const off = new Set(o.disable || []);
   const rules = (o.rules || RULES).filter((r) => !off.has(r.id));
   const decoys = o.decoys || null;
-  const blockMs = clamp(o.blockSeconds, 600, 0, 86_400) * 1000;
-  const rl = o.rateLimit === false ? null : { matches: clamp(o.rateLimit?.matches, 10, 2, 10_000), perMs: clamp(o.rateLimit?.perSeconds, 60, 1, 3600) * 1000, holdMs: clamp(o.rateLimit?.holdSeconds, 60, 1, 3600) * 1000 };
+  const B = GUARD.blockSeconds, RL = GUARD.rateLimit;
+  const blockMs = clamp(o.blockSeconds, B.default, B.min, B.max) * 1000;
+  const rl = o.rateLimit === false ? null : { matches: clamp(o.rateLimit?.matches, RL.matches.default, RL.matches.min, RL.matches.max), perMs: clamp(o.rateLimit?.perSeconds, RL.perSeconds.default, RL.perSeconds.min, RL.perSeconds.max) * 1000, holdMs: clamp(o.rateLimit?.holdSeconds, RL.holdSeconds.default, RL.holdSeconds.min, RL.holdSeconds.max) * 1000 };
   const bodyOpts = { inspectBody: o.inspectBody !== false, maxBody: o.maxBody };
   const workerBodyOpts = { inspectBody: o.workerInspectBody === true, maxBody: o.maxBody };
   // a non-finite clock reading counts as the last finite one, so NaN can never end a hold
@@ -232,8 +263,8 @@ export function createLiveGuard(opts = {}) {
   // a proxy without "trust proxy", both are the proxy's address: pass ipOf(req) so a block never hits every user.
   // proxyHops = how many proxies YOU run in front of the app: X-Forwarded-For is then read from the right (the entry
   // your outermost proxy appended), never from the left, which any client can write. 0 (default) never reads it.
-  const proxyHops = clamp(o.proxyHops, 0, 0, 10);
-  const maxSources = clamp(o.maxSources, 50_000, 100, 1_000_000);
+  const proxyHops = clamp(o.proxyHops, GUARD.proxyHops.default, GUARD.proxyHops.min, GUARD.proxyHops.max);
+  const maxSources = clamp(o.maxSources, GUARD.maxSources.default, GUARD.maxSources.min, GUARD.maxSources.max);
   const fromXff = (req) => {
     const h = req.headers?.["x-forwarded-for"];
     const parts = (Array.isArray(h) ? h.join(",") : String(h ?? "")).split(",").map((x) => x.trim()).filter(Boolean);
@@ -362,7 +393,7 @@ export function createLiveGuard(opts = {}) {
     if (j.mode === "observe" || j.mode === "block") consoleMode = j.mode;
     if (Array.isArray(j.disable)) consoleOff = new Set(j.disable.filter((id) => CONSOLE_TOGGLES.includes(id)));
     if (Array.isArray(j.block)) {
-      const ms = clamp(j.blockSeconds, 600, 1, 86_400) * 1000;
+      const CB = GUARD.consoleBlockSeconds, ms = clamp(j.blockSeconds, CB.default, CB.min, CB.max) * 1000;
       for (const ip of j.block.slice(0, 1000)) if (typeof ip === "string") blockIp(ip, ms);
     }
     // SLAM: only when the app opted in (trap.slam) and blocking is allowed; the list replaces the old one
@@ -411,16 +442,16 @@ export function createLiveGuard(opts = {}) {
     try {
       const p = reporter ? fire(() => reporter.tick()) : null; if (p) tasks.push(p);
       const blocking = mode() === "block";
-      if (blocking && isBlocked(info.ip)) return { respond: { status: 403, text: "Forbidden" }, tasks, rule: null };
+      if (blocking && isBlocked(info.ip)) return { respond: respond(R.blocked), tasks, rule: null };
       const wait = blocking ? limitedFor(info.ip) : 0;
-      if (wait > 0) return { respond: { status: 429, text: "Too Many Requests", headers: { "retry-after": String(Math.ceil(wait / 1000)) } }, tasks, rule: null };
+      if (wait > 0) return { respond: respond(R.limited, { [R.limited.retryAfterHeader]: String(Math.ceil(wait / 1000)) }), tasks, rule: null };
       if (decoys) {
         let hit = null;
         try { hit = await decoys.inspect(info); } catch (e) { onError(e); }
         if (hit) {
           blockIp(info.ip, blockMs);
           if (reporter) { const t = fire(() => decoys.report(hit.decoyId, info)); if (t) tasks.push(t); }  // local-only mode: nothing is reported
-          return { respond: hit.kind === "route" ? { status: 404, text: "Not Found" } : { status: 401, text: "Unauthorized" }, tasks, rule: null };
+          return { respond: respond(hit.kind === "route" ? R.decoyRoute : R.decoyCanary), tasks, rule: null };
         }
       }
       const ctx = requestContext(info, bodyOpt);
@@ -428,7 +459,7 @@ export function createLiveGuard(opts = {}) {
       // SLAM: a path Xtarwall proved for your org is denied (any mode); a slammed rule blocks even in observe mode
       const sl = activeSlams();
       const sp = sl.length ? slamPathHit(ctx, sl) : null;
-      if (sp) { const q = trapEvent("slam_blocked", info, path, sp.id); if (q) tasks.push(q); return { respond: { status: 403, text: "Forbidden" }, tasks, rule: null }; }
+      if (sp) { const q = trapEvent("slam_blocked", info, path, sp.id); if (q) tasks.push(q); return { respond: respond(R.blocked), tasks, rule: null }; }
       const sr = new Set(sl.filter((s) => s.ruleId).map((s) => s.ruleId));
       let r = null, forced = false;
       if (!blocking && sr.size) { r = matchRules(ctx, rules.filter((x) => sr.has(x.id))); forced = !!r; }
@@ -442,7 +473,7 @@ export function createLiveGuard(opts = {}) {
       }
       if (!blocking && !forced) return { respond: null, tasks, rule: r.id };
       if (blocking) noteMatch(info.ip);
-      return { respond: { status: 403, text: "Forbidden" }, tasks, rule: r.id };
+      return { respond: respond(R.blocked), tasks, rule: r.id };
     } catch (e) { onError(e); return { respond: null, tasks, rule: null }; }
   }
 
@@ -453,7 +484,7 @@ export function createLiveGuard(opts = {}) {
       decide(info).then((d) => {
         if (!d.respond) { next(); return; }
         res.statusCode = d.respond.status;
-        res.setHeader?.("content-type", "text/plain");
+        res.setHeader?.("content-type", R.contentType);
         for (const [k, v] of Object.entries(d.respond.headers || {})) res.setHeader?.(k, v);
         res.end(d.respond.text);
       }, (e) => { onError(e); next(); });
@@ -465,14 +496,14 @@ export function createLiveGuard(opts = {}) {
       let d;
       try {
         const info = { method: request.method, url: request.url, headers: request.headers, ip: request.headers.get("cf-connecting-ip") || undefined, asn: request.cf?.asn, country: request.cf?.country };
-        if (workerBodyOpts.inspectBody && /^application\/json\b/i.test(request.headers.get("content-type") || "") && Number(request.headers.get("content-length") || "0") <= (workerBodyOpts.maxBody || 16_384)) {
-          try { info.body = (await request.clone().text()).slice(0, workerBodyOpts.maxBody || 16_384); } catch (e) { onError(e); }
+        if (workerBodyOpts.inspectBody && /^application\/json\b/i.test(request.headers.get("content-type") || "") && Number(request.headers.get("content-length") || "0") <= (workerBodyOpts.maxBody || CONSTANTS.maxBodyDefault)) {
+          try { info.body = (await request.clone().text()).slice(0, workerBodyOpts.maxBody || CONSTANTS.maxBodyDefault); } catch (e) { onError(e); }
         }
         d = await decide(info, workerBodyOpts);
         if (d.tasks.length && ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(Promise.all(d.tasks));
       } catch (e) { onError(e); d = null; }
       if (!d || !d.respond) return handler(request, env, ctx);
-      return new Response(d.respond.text, { status: d.respond.status, headers: { "content-type": "text/plain", ...(d.respond.headers || {}) } });
+      return new Response(d.respond.text, { status: d.respond.status, headers: { "content-type": R.contentType, ...(d.respond.headers || {}) } });
     };
   }
   /** wait for every report the reporter still has queued or in flight (tests; a graceful shutdown). */

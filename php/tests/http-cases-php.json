@@ -1,0 +1,221 @@
+{
+    "about": "conformance/http-cases.json cases whose PHP answer differs from the JS policy answer because PHP's SAPI hands the app different bytes than Node (it parses multipart/form-data and urlencoded bodies into $_POST/$_FILES before any PHP code runs). For each: the JS answer, the PHP answer, why the app cannot see the bytes, and the test that proves PHP's reading. For the independent reviewer.",
+    "cases": [
+        {
+            "id": "t-abs-zone",
+            "js": {
+                "block": 403,
+                "observe": true
+            },
+            "php": {
+                "block": 0,
+                "observe": false
+            },
+            "why": "php -S refuses this absolute-form request line and closes the connection without a response: no PHP code runs (neither the guard nor the app). Whenever a server does hand PHP such a REQUEST_URI, the guard reads it as the JS guard does: held by conformance/cases.json (requestContext vectors and the absolute-form request cases).",
+            "appReads": null,
+            "proof": "PhpParserTest \"http-cases-php.json: PHP reads each listed case as appReads\""
+        },
+        {
+            "id": "t-abs-query-only",
+            "js": {
+                "block": 403,
+                "observe": true
+            },
+            "php": {
+                "block": 0,
+                "observe": false
+            },
+            "why": "php -S refuses this absolute-form request line (bad host, no path) and closes the connection: no PHP code runs. Same note as t-abs-zone.",
+            "appReads": null,
+            "proof": "PhpParserTest \"http-cases-php.json: PHP reads each listed case as appReads\""
+        },
+        {
+            "id": "m-base64-field",
+            "js": {
+                "block": 403,
+                "observe": true
+            },
+            "php": {
+                "block": 200,
+                "observe": false
+            },
+            "why": "PHP's multipart parser ignores Content-Transfer-Encoding: $_POST['u'] is the base64 text itself; no PHP app is handed the decoded URL. The guard inspects exactly that value.",
+            "appReads": {
+                "post": {
+                    "u": "aHR0cDovLzE2OS4yNTQuMTY5LjI1NC9sYXRlc3QvbWV0YS1kYXRhLw=="
+                },
+                "files": [],
+                "input": ""
+            },
+            "proof": "PhpParserTest \"http-cases-php.json: PHP reads each listed case as appReads\""
+        },
+        {
+            "id": "m-bare-lf",
+            "js": {
+                "block": 403,
+                "observe": true
+            },
+            "php": {
+                "block": 200,
+                "observe": false
+            },
+            "why": "PHP's multipart parser splits at a delimiter after a bare LF (as Werkzeug does). PHP code can only read $_POST as PHP split it, and the guard inspects every one of those fields; there is no second reader in a PHP app to differ from.",
+            "appReads": {
+                "post": {
+                    "a": "hi",
+                    "u": "x"
+                },
+                "files": [],
+                "input": ""
+            },
+            "proof": "PhpParserTest \"http-cases-php.json: PHP reads each listed case as appReads\""
+        },
+        {
+            "id": "m-bare-cr",
+            "js": {
+                "block": 403,
+                "observe": true
+            },
+            "php": {
+                "block": 200,
+                "observe": false
+            },
+            "why": "Same as m-bare-lf for a bare CR: the guard inspects the fields exactly as PHP's parser produced them.",
+            "appReads": {
+                "post": {
+                    "a": "hi\r--XyZ\r\nContent-Disposition: form-data; name=\"u\"\r\n\r\nx"
+                },
+                "files": [],
+                "input": ""
+            },
+            "proof": "PhpParserTest \"http-cases-php.json: PHP reads each listed case as appReads\""
+        },
+        {
+            "id": "m-backslash-quoted",
+            "js": {
+                "block": 403,
+                "observe": true
+            },
+            "php": {
+                "block": 200,
+                "observe": false
+            },
+            "why": "PHP reads the quoted value with a backslash as one text field with the key shown in appReads; the guard inspects that key and value (keys are in every $_POST view).",
+            "appReads": {
+                "post": {
+                    "a\";_filename=\"x": "hi"
+                },
+                "files": [],
+                "input": ""
+            },
+            "proof": "PhpParserTest \"http-cases-php.json: PHP reads each listed case as appReads\""
+        },
+        {
+            "id": "m-junk-after-close",
+            "js": {
+                "block": 403,
+                "observe": true
+            },
+            "php": {
+                "block": 200,
+                "observe": false
+            },
+            "why": "PHP ignores text after the close delimiter that is not another delimiter; any part it does parse there reaches $_POST, which the guard inspects (FixRoundTest: a part after the close delimiter carrying an SSRF is blocked).",
+            "appReads": {
+                "post": {
+                    "a": "1"
+                },
+                "files": [],
+                "input": ""
+            },
+            "proof": "PhpParserTest \"http-cases-php.json: PHP reads each listed case as appReads\""
+        },
+        {
+            "id": "m-too-many-fields",
+            "js": {
+                "block": 403,
+                "observe": true
+            },
+            "php": {
+                "block": 200,
+                "observe": false
+            },
+            "why": "PHP's max_input_vars (1000) keeps the first 1000 inputs and drops the rest before PHP code runs (startup warning); the app cannot read the dropped fields, and the guard inspects all it can read.",
+            "appReads": {
+                "postCount": 1000,
+                "firstKeys": [
+                    "f0",
+                    "f1",
+                    "f2"
+                ],
+                "lastKey": "f999",
+                "files": [],
+                "input": ""
+            },
+            "proof": "PhpParserTest \"http-cases-php.json: PHP reads each listed case as appReads\""
+        },
+        {
+            "id": "m-cut-headers",
+            "js": {
+                "block": 403,
+                "observe": true
+            },
+            "php": {
+                "block": 200,
+                "observe": false
+            },
+            "why": "PHP reads a part whose headers never end as the field shown in appReads; the guard inspects it.",
+            "appReads": {
+                "post": {
+                    "a": "X: y"
+                },
+                "files": [],
+                "input": ""
+            },
+            "proof": "PhpParserTest \"http-cases-php.json: PHP reads each listed case as appReads\""
+        },
+        {
+            "id": "m-preamble",
+            "js": {
+                "block": 403,
+                "observe": true
+            },
+            "php": {
+                "block": 200,
+                "observe": false
+            },
+            "why": "PHP skips the preamble before the first delimiter; the app reads only the fields in appReads, which the guard inspects.",
+            "appReads": {
+                "post": {
+                    "a": "1"
+                },
+                "files": [],
+                "input": ""
+            },
+            "proof": "PhpParserTest \"http-cases-php.json: PHP reads each listed case as appReads\""
+        },
+        {
+            "id": "m-empty-filename-field",
+            "js": {
+                "block": 403,
+                "observe": true
+            },
+            "php": {
+                "block": 200,
+                "observe": false
+            },
+            "why": "PHP drops the content of a filename=\"\" part ($_FILES error 4, UPLOAD_ERR_NO_FILE) before PHP code runs: no app code can read those bytes, so there is nothing to inspect.",
+            "appReads": {
+                "post": [],
+                "files": {
+                    "f": {
+                        "name": "",
+                        "error": 4
+                    }
+                },
+                "input": ""
+            },
+            "proof": "PhpParserTest \"http-cases-php.json: PHP reads each listed case as appReads\""
+        }
+    ]
+}

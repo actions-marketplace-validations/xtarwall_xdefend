@@ -1,0 +1,45 @@
+# The same setup with Traefik's Docker provider (labels on the app) instead of the file provider.
+# Run:   XDEFEND_MODE=block docker compose -f docker-compose.labels.yml up --build
+# The Docker provider reads the Docker socket; it is mounted read-only here, and anything that can read it can see your
+# containers: in production prefer a socket proxy or the file provider (docker-compose.yml). This file is an example
+# only; the CI smoke runs the file-provider version.
+name: xdefend-auth-traefik-labels
+services:
+  proxy:
+    image: traefik:v3.6@sha256:31267173a15b4944e797a76ffd9c419707c8d8b32fe5b610f80cd0cfa05f372d
+    command: ["--entrypoints.web.address=:80", "--providers.docker=true", "--providers.docker.exposedbydefault=false"]
+    volumes: ["/var/run/docker.sock:/var/run/docker.sock:ro"]
+    ports: ["127.0.0.1:8080:80"]
+    networks: { net: { ipv4_address: 10.89.5.10 } }
+  xdefend:
+    build: { context: ../../.., dockerfile: front/proxy/Dockerfile }
+    environment:
+      XDEFEND_FRONT_MODE: auth
+      XDEFEND_AUTH_PROXY: traefik
+      XDEFEND_TRUSTED_PROXIES: 10.89.5.10
+      XDEFEND_MODE: ${XDEFEND_MODE:-observe}
+    read_only: true
+    networks: { net: { ipv4_address: 10.89.5.20 } }
+  app:
+    image: python:3.13-alpine@sha256:8451adc2cf05f2fb0c76ef80e3a9f9b6866b1d20137f6d39e9dc955c41cb7f56
+    command: ["python", "/app/app.py"]
+    volumes: ["../app.py:/app/app.py:ro"]
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.app.rule=PathPrefix(`/`)
+      - traefik.http.routers.app.entrypoints=web
+      # xdefend first (it must see the routing-override headers to deny them), then the strip, before the app
+      - traefik.http.routers.app.middlewares=xdefend,strip-routing
+      - traefik.http.middlewares.xdefend.forwardauth.address=http://xdefend:8080/__xdefend/check
+      - traefik.http.middlewares.xdefend.forwardauth.trustForwardHeader=false
+      # an empty value removes the header: the app never sees a client's routing-override headers
+      - traefik.http.middlewares.strip-routing.headers.customrequestheaders.X-Original-URL=
+      - traefik.http.middlewares.strip-routing.headers.customrequestheaders.X-Rewrite-URL=
+      - traefik.http.middlewares.strip-routing.headers.customrequestheaders.X-Forwarded-Prefix=
+      - traefik.http.middlewares.strip-routing.headers.customrequestheaders.X-Original-Host=
+      - traefik.http.middlewares.strip-routing.headers.customrequestheaders.X-Host=
+      - traefik.http.services.app.loadbalancer.server.port=8000
+    networks: { net: { ipv4_address: 10.89.5.30 } }
+networks:
+  net:
+    ipam: { config: [{ subnet: 10.89.5.0/24 }] }

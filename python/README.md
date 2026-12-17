@@ -1,0 +1,92 @@
+# XDefend for Python
+
+An in-app request guard: every request is checked inside your own process, and nothing ever leaves it. Observe or
+block (403, 429 for a source that keeps matching), plus decoy routes, canary keys and honey records. Pure Python 3.9+,
+no dependencies, no network code. The same rules and answers as the JavaScript package (`@xtarwall/xdefend`), proven
+on a shared conformance suite.
+
+```python
+from xdefend import create_guard
+guard = create_guard(mode="observe")        # "block" answers matches with 403
+
+app = guard.asgi(app)                       # FastAPI, Starlette, any ASGI app
+app.wsgi_app = guard.wsgi(app.wsgi_app)     # Flask, any WSGI app
+# Django: MIDDLEWARE = ["xdefend.django.XDefendMiddleware", ...]; options in settings.XDEFEND = {"mode": "block"}
+
+decision = guard.decide({"method": "GET", "url": "/.env?x=1", "headers": {}, "ip": "203.0.113.5"})
+# {"respond": None or {"status": 403, "text": "Forbidden"}, "rule": "probe.secret-file" or None}
+```
+
+Full guide: https://github.com/xtarwall/xdefend#python
+
+## What the adapters read, and where Python differs from the JS guard
+
+- **Threads.** One guard (and one decoy guard) is safe to share between threads: threaded WSGI servers (gunicorn
+  gthread, waitress, mod_wsgi), Django under ASGI, free-threaded Python. The rate-limit and block tables sit behind one
+  lock, held only for the table work. Once a rule has matched in block mode the answer is 403 even if that bookkeeping
+  fails (`on_error` is told).
+- **Bodies** (the same policy as the Go port and the front door). Python apps read a body whatever its Content-Type
+  says (FastAPI's `request.json()` and Django's `json.loads(request.body)` ignore it), so the guard reads **every
+  body**, with or without a content-length, up to `max_read` bytes (default 102,400:
+  `guard.bodyReadCap` in rules.json, body-parser's 100 kB). Your app always gets every byte, unchanged.
+  - **Views.** The guard checks every reading of the body an app might make, each WHOLE and on its own (never
+    joined to another and cut): the UTF-8 text, the text without NULs, the UTF-16/32 text `json.loads(bytes)`
+    detects (BOM or null pattern), the text of every declared charset; and, for a whole body, each text parsed as
+    JSON (strict, as `json.loads`) and as a form (a declared form type, or text that is strictly `k=v(&k=v)*`): the
+    form with repeated keys as lists, plus the first and the last value of each (Django and Starlette hand the app
+    the last). The first view a rule matches decides.
+  - `multipart/*`: parsed strictly over the WHOLE body, up to `max_upload` bytes (default 25 MB; the body is spooled,
+    in memory up to 1 MiB then in a temporary file, and replayed to your app). Past `max_upload` (from the
+    content-length before any byte is read, or while streaming) the body is `body.too-large`: 413 in block mode;
+    observe mode reports it and hands your app the spooled bytes and then the rest of the stream, uninspected.
+    The bytes kept for inspection are `max_read` IN ALL (every text field and text-looking file, a decoded part and
+    its raw form both counting), checked as a fixed handful of views. A part is a file only when its filename is a
+    real name once sanitised as Django does (`filename=""`, `"a/"`, `".."` are inspected as text fields). Anything the frameworks read differently makes
+    the body uninspectable (403 in block mode, rule `body.uninspectable`): a delimiter not on its own CRLF line, a
+    preamble, a backslash or stray quote in a quoted `Content-Disposition` value, a repeated parameter, bytes after
+    the closing delimiter other than a CRLF epilogue without a delimiter, more than 1,000 text fields or files, part
+    headers that never end, a transfer encoding other than 7bit/8bit/binary/base64/quoted-printable. Text fields,
+    and uploaded files whose first 4 KB look like JSON or text, are inspected (at most `max_read` bytes each, else
+    413); base64 and quoted-printable parts both decoded and raw. Real binary files are never inspected.
+  - A declared binary type (`image/*`, `audio/*`, `video/*`, `font/*`, `model/*`, `application/octet-stream`,
+    `application/pdf`, `application/zip`, `application/gzip`, `application/x-tar`, `application/x-7z-compressed`,
+    `application/wasm`) is a hint only: the bytes are sniffed (BOM-, UTF-16/32- and whitespace-aware, any amount of
+    leading whitespace). JSON- or text-looking bytes are read like any body; real binary bytes are never inspected
+    nor size-limited.
+  - `Content-Encoding`: gzip, x-gzip and deflate are inflated first (at most `max_read` bytes, so a zip bomb stops
+    there); a body that does not inflate, or holds a second gzip member, counts as an encoding the guard cannot undo.
+  - **Block mode answers 413 or 415** for a body it could not read whole: past `max_read` (rule `body.too-large`,
+    413, answered from the content-length without reading when it is declared) or in a `Content-Encoding` it cannot
+    undo (rule `body.encoding`, 415), as Express's body parser does before the JS guard runs. Any other rule that
+    matches wins first (403), and a 413 / 415 never counts toward the rate limit. Observe mode only reports them (the
+    first `max_read` bytes are still inspected). **If your app takes bodies over 100 KB (uploads), raise `max_read`
+    (at most 64 MiB) or opt out with `disable=["body.too-large"]` / `disable=["body.encoding"]` before switching to
+    block mode.**
+  - WSGI: a body without a content-length is read only when the server sets `wsgi.input_terminated` (gunicorn and
+    waitress do for chunked bodies). Without it PEP 3333 gives the app no body either, so there is nothing to inspect.
+  - JSON followed by other bytes (`{"a":1}junk`): Python's `json.loads`, Django, Starlette and Flask refuse it, but
+    Go's `json.Decoder` reads the first value, so the guard checks that first value as a view too (one answer in
+    every port). At most 4 distinct `charset` parameters are read per body; more makes it uninspectable.
+  - Charsets: a body is read as `json.loads(bytes)` reads it (UTF-8, UTF-16 or UTF-32 from a BOM or the null-byte
+    pattern), and a declared `charset` must give the same text; a form is read with its declared charset. A body the
+    guard cannot read the way your app would (a charset that reads two ways, an unknown charset, bytes that do not
+    decode, a high-byte `%XX` escape under a non-UTF-8 form charset, a multipart field in a transfer encoding other
+    than base64) matches the Python-only rule `body.uninspectable`: 403 in block mode, reported in observe mode. Turn
+    it off with `disable=["body.uninspectable"]`. A non-ASCII text body declared in a legacy charset (e.g.
+    ISO-8859-1) reads two ways, so it matches too.
+  - Django: the middleware reads `request.body`, but never for a body declared past `max_read` (an upload streams to
+    your view; it is reported `body.too-large`). Put the middleware first: if an earlier one already read
+    `request.POST`, the body cannot be read again and is not inspected (`on_error` is told).
+- **ip_of.** A raising `ip_of` is reported to `on_error` and the request is still checked, without an IP (no
+  rate-limit for it), as in JS.
+- **proxy_hops.** Set it to the number of proxies in front of the app, and to 0 when the server already rewrites the
+  client address from X-Forwarded-For (uvicorn `--proxy-headers`, on by default for 127.0.0.1; gunicorn
+  `forwarded_allow_ips`; werkzeug `ProxyFix`), or the header is read twice.
+- **Repeated headers.** ASGI: as Node joins them (the first value only for authorization, user-agent, content-type and
+  the other single-value headers; cookie joined with `; `; set-cookie a list; anything else joined with `, `). WSGI:
+  the server has already merged them.
+- **Options** are read as JavaScript's `Number()` reads them (`"0x10"` is 16, `""` is 0, a non-number gives the
+  default). One difference: `None` means "not given" (the default), where JS `null` is 0.
+- **Host names.** The URL host parser (UTS 46) is a close port of Node's: every code point a host drops
+  (`constants.hostIgnored`) is dropped, and every metadata address is caught. It accepts a few non-English labels
+  Node rejects (bidi and joiner checks), which can only block more, never less.

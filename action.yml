@@ -1,6 +1,8 @@
-# XDefend check GitHub Action: reads your checked-out repo and reports whether XDefend (@xtarwall/xdefend) is
-# installed, whether a guard is wired into your server (Express / Connect app.use, a node:http handler, a Cloudflare
-# Worker's fetch), the mode it starts in (observe or block) and whether decoys are set.
+# XDefend check GitHub Action: reads your checked-out repo and reports whether XDefend is installed, whether a guard is
+# wired into your server, the mode it starts in (observe or block) and whether decoys are set. Wiring is read for
+# JavaScript and TypeScript (@xtarwall/xdefend: Express / Connect app.use, a node:http handler, a Cloudflare Worker's
+# fetch), Python (create_guard with asgi / wsgi, or the Django middleware), Go (xdefend.New with Middleware / Check) and
+# Java / Kotlin (XDefendFilter). PHP, Ruby, .NET and Rust are read for the install line only: their wiring is "unclear".
 #
 # Static and offline: it reads files only. Nothing from your repo is run or installed, it has no network code and it
 # needs no token or secret. Anything built at run time (a mode from an environment variable, a spread of options) is
@@ -8,7 +10,7 @@
 # hostile input: linear-time reading, caps on files and bytes, and a time budget (a stopped scan is "partial").
 # The action's code lives in action/ and is not part of the npm or JSR package.
 name: XDefend check by Xtarwall
-description: Checks that the XDefend in-app guard is installed, wired into your server and in the mode you expect. Offline.
+description: Checks that the XDefend in-app guard is installed, wired into your server and in the mode you expect (JavaScript, Python, Go, Java and Kotlin; install only for PHP, Ruby, .NET and Rust). Offline.
 author: Xtarwall
 branding:
   icon: shield
@@ -20,7 +22,7 @@ inputs:
     required: false
     default: "."
   require:
-    description: "When to fail the job. 'none' (default) only reports and warns; 'installed' needs @xtarwall/xdefend; 'wired' also needs a guard mounted in your server; 'block' also needs every live guard found to read as mode block. A mode that cannot be read statically never meets 'block', and a partial scan (stopped by a limit) never meets any level."
+    description: "When to fail the job. 'none' (default) only reports and warns; 'installed' needs XDefend (@xtarwall/xdefend, or its Python, Go, Java/Kotlin, PHP, Ruby, .NET or Rust package); 'wired' also needs a guard mounted in your server (not available for PHP, Ruby, .NET or Rust yet: their wiring is not read); 'block' also needs every live guard found to read as mode block. A mode that cannot be read statically never meets 'block', and a partial scan (stopped by a limit) never meets any level."
     required: false
     default: none
   ignore:
@@ -34,16 +36,16 @@ inputs:
 
 outputs:
   installed:
-    description: "yes, dev (devDependencies only), vendored (a copied-in guard.js) or no."
+    description: "yes, dev (a dev or test dependency only), vendored (a copied-in guard.js) or no."
     value: ${{ steps.check.outputs.installed }}
   wired:
-    description: "yes (a guard is mounted), unclear (a guard is created but no mount was found) or no."
+    description: "yes (a guard is mounted), unclear (a guard is created but no mount was found, or the language's wiring is not read yet) or no."
     value: ${{ steps.check.outputs.wired }}
   mode:
     description: "block, observe, mixed, unknown (could not be read statically) or none (no live guard)."
     value: ${{ steps.check.outputs.mode }}
   decoys:
-    description: "yes, unknown (could not be read) or no."
+    description: "yes, unknown (could not be read, or not read for that language) or no."
     value: ${{ steps.check.outputs.decoys }}
   result:
     description: "pass or fail against the require input."

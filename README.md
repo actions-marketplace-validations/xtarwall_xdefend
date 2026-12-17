@@ -1,10 +1,29 @@
-# XDefend (@xtarwall/xdefend)
+<h1 align="center">XDefend: open-source guard that catches attacks inside your own app, with no network code</h1>
 
-[![npm](https://img.shields.io/npm/v/@xtarwall/xdefend)](https://www.npmjs.com/package/@xtarwall/xdefend) [![JSR](https://jsr.io/badges/@xtarwall/xdefend)](https://jsr.io/@xtarwall/xdefend) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+<p align="center">
+  Observe by default, block when you choose. No dependencies, and on its own nothing leaves your process.
+</p>
 
-An in-app request guard for JavaScript servers. It checks each request against a short list of attack signatures
-**inside that same request**, and either records the match (observe) or answers it `403` before your handler runs
-(block). It also carries the client side of decoys: decoy routes, canary keys and honey records.
+<p align="center">
+  <a href="https://github.com/xtarwall/xdefend/blob/main/LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
+  <a href="https://www.npmjs.com/package/@xtarwall/xdefend"><img alt="npm" src="https://img.shields.io/npm/v/@xtarwall/xdefend"></a>
+  <a href="https://jsr.io/@xtarwall/xdefend"><img alt="JSR" src="https://jsr.io/badges/@xtarwall/xdefend"></a>
+  <a href="https://github.com/marketplace/actions/xdefend-check-by-xtarwall"><img alt="GitHub Marketplace: XDefend check by Xtarwall" src="https://img.shields.io/badge/GitHub%20Marketplace-XDefend%20check%20by%20Xtarwall-blue?logo=github"></a>
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#express--connect">Quick start</a> ·
+  <a href="#what-it-checks">How it works</a> ·
+  <a href="#use-it-in-ci-github-action">GitHub Action</a> ·
+  <a href="https://xtarwall.com/">xtarwall.com</a>
+</p>
+
+**XDefend (`@xtarwall/xdefend`) is a free, open-source guard that checks every request inside your own app, with no network code and no dependencies.**
+It matches each request against a short list of known attack signatures **inside that same request**. In observe mode,
+the default, a match is only recorded and the request goes through untouched; in block mode the match is answered `403`
+before your handler runs. It also carries the client side of decoys: decoy routes, canary keys and honey records. On
+its own, nothing leaves your process ([What leaves your app](#what-leaves-your-app)).
 
 Ready-made for Express-style middleware (`guard.express()`: Express, Connect, plain `node:http`, and any framework that
 accepts `(req, res, next)` middleware) and for fetch handlers (`guard.worker()`: Cloudflare Workers). Any other server
@@ -14,11 +33,46 @@ Plain JavaScript, no dependencies, and **no network code**: three source files (
 plus a re-exporting `index.js`, none of which can open a connection. This is the exact code that runs in your process:
 read it before you install it.
 
+| At a glance | |
+|---|---|
+| **What it is** | An in-app request guard. Each request is checked against a short list of known attack signatures inside that same request: observe mode (the default) records a match, block mode answers it `403` before your handler runs. Decoy routes, canary keys and honey records come with it. |
+| **Where it runs** | Inside your own server, on any framework and any host: JavaScript and TypeScript (tested on Node 20+ and Cloudflare Workers), and Python and Go from this repository (registry releases pending). Or in front of any server in any language, with no change to the app: as a small reverse proxy, or as a check the proxy you already run asks before it forwards (tested with nginx, Traefik, Caddy and Envoy). See [Protect any server](#protect-any-server-front-door-mode). |
+| **What leaves your app** | Nothing: this package has no network code. Reporting to a console is a separate, optional plug-in you pass in. Details: [What leaves your app](#what-leaves-your-app). |
+| **Licence** | Apache-2.0 |
+| **Cost** | Free |
+
 ## Use it in CI (GitHub Action)
 
 **XDefend check by Xtarwall** reads your checked-out repo and says, in the job summary, whether XDefend is installed,
 whether a guard is wired into your server, the mode it starts in and whether decoys are set. It is static and offline:
 it reads files only, runs nothing from your repo, installs nothing, has no network code and needs no token or secret.
+
+It reads these languages today:
+
+- **JavaScript and TypeScript:** installed, wired, mode, decoys, console (as before).
+- **Python, Go, Java and Kotlin:** installed (a manifest names the package: `pyproject.toml`, `requirements*.txt`, `Pipfile`
+  or `setup.cfg` for `xdefend`; `go.mod` for `github.com/xtarwall/xdefend/go`; `pom.xml` or `build.gradle(.kts)` for
+  `com.xtarwall:xdefend`; dev, test, optional and extra lists, Maven `dependencyManagement` and plugin dependencies do
+  not count as a production install), wired (`guard.asgi(...)` / `guard.wsgi(...)` on the same `create_guard(...)`
+  name in the same or an inner scope, or `xdefend.django.XDefendMiddleware` in the file's one top-level
+  `MIDDLEWARE = [...]`; `g.Middleware` or `g.Check` on an `xdefend.New(...)` guard in the same function, or a
+  package-level one; an `XDefendFilter` that the same file registers: `FilterRegistrationBean`, `addFilter`, a Spring
+  `@Bean` that returns it, `@WebFilter` on a subclass, or a `web.xml` `<filter>` with a `<filter-mapping>`) and the
+  mode, read from a literal option only (Django: the top-level keys of one `XDEFEND = {...}`). Wiring is read one file
+  at a time: a guard made in one file and mounted in another, a name assigned twice, a filter that is only
+  constructed, or `MIDDLEWARE +=` / `.append` / under `if` is reported as `unclear`, never as `yes`. A `yes` is a
+  static match in the source, not proof that the code runs.
+- **Every language counts.** In a repo with more than one language, `wired` is `yes` only when every language found
+  (a guard, any install line, dev, optional and conditional ones included, or a copied-in `guard.js`) is wired; a wired JavaScript service never stands in for
+  an unwired Python service or a manifest-only Rust crate. The summary then adds a per-language table.
+- **PHP, Ruby, .NET and Rust:** the install line only (`xtarwall/xdefend` in `composer.json`, gem `xdefend` in a
+  `Gemfile` or `.gemspec`, `Xtarwall.XDefend` in a `.csproj`, crate `xdefend` in `Cargo.toml`). The wiring is **not
+  checked yet** for these: `wired` is `unclear` (never `yes`, never `no`) and `require: wired` or `block` does not pass.
+  Use `require: installed` for them.
+
+For the languages other than JavaScript, decoys are read only as "a decoys option is passed" (or not), and
+`vendor/`, `.venv/`, `venv/`, `target/`, `bin/`, `obj/` and `testdata/` are never read (JavaScript there is read as
+before).
 
 ```yaml
 name: XDefend check
@@ -296,6 +350,239 @@ One thing is printed. The first time a process records a rule match (observe) or
 guard logs **one** line through `console.info`: what happened, and what XShield from xtarwall.com adds. Once per process
 (a Worker: once per isolate), never per request and never with a reporter; the line holds the rule id and the mode
 only, never request data. `hints: false` turns it off.
+
+## Python
+
+The same guard for Python servers, in `python/` (package `xdefend`): pure Python 3.9+, no dependencies, no network
+code, the same rules and the same answers. It reads `rules.json` (bundled) and passes the whole shared conformance
+suite (`conformance/cases.json`, generated by running this JavaScript guard), so a request gets the same decision in
+either language. Local-only: no console reporter and no slam yet. Until it is on PyPI, install it from a clone:
+
+```sh
+pip install ./python
+```
+
+Ready-made for ASGI (FastAPI, Starlette, Django's ASGI, any ASGI app), WSGI (Flask, Django's WSGI, any WSGI app) and
+Django's middleware setting:
+
+```python
+from xdefend import create_guard, create_decoy_guard
+
+guard = create_guard(mode="observe")             # "block" answers a match with 403
+app = guard.asgi(app)                             # FastAPI / Starlette / any ASGI app
+app.wsgi_app = guard.wsgi(app.wsgi_app)           # Flask / any WSGI app
+
+# Django (settings.py): options go in XDEFEND
+MIDDLEWARE = ["xdefend.django.XDefendMiddleware", *MIDDLEWARE]
+XDEFEND = {"mode": "block"}
+
+# decoys, as in JavaScript: a 404 decoy route, a 401 canary key; block mode then blocks the source
+decoys = create_decoy_guard(routes=[{"decoyId": "d1", "path": "/admin-old"}])
+guard = create_guard(mode="block", decoys=decoys)
+```
+
+The adapters read the raw path and query as the client sent them, the source IP (the socket peer, or with
+`proxy_hops=N` the N-th `X-Forwarded-For` entry from the right) and every non-binary body (JSON, forms, text, multipart text fields; gzip and deflate
+inflated) up to `max_read` bytes, which your app still receives unchanged. Block mode answers 413 for a body past
+`max_read` and 415 for a `Content-Encoding` it cannot undo: raise `max_read` or opt out before blocking an upload
+endpoint (`python/README.md`, "Bodies"). Anything else calls `decide()` itself:
+
+```python
+d = guard.decide({"method": "GET", "url": "/.env?x=1", "headers": {"user-agent": "..."}, "ip": "203.0.113.5"})
+if d["respond"]:   # {"status": 403, "text": "Forbidden"}, or 429 with a "retry-after" header
+    ...            # answer it; d["rule"] names the rule that matched (also set in observe mode)
+```
+
+Options mirror the JavaScript ones in snake_case: `mode`, `allow_block`, `disable`, `decoys`, `block_seconds`,
+`rate_limit` (`{"matches", "per_seconds", "hold_seconds"}` or `False`), `inspect_body`, `max_body`, `max_read`, `proxy_hops`,
+`ip_of`, `max_sources`, `hints` (the same one line on first match; `hints=False` turns it off), `now` (milliseconds) and
+`on_error`. Tests: `python -m pytest` in `python/` (the conformance suite, the adapters with in-process apps, and a check
+that the package imports no network module).
+
+## Go
+
+The same guard for Go servers, in `go/` (module `github.com/xtarwall/xdefend/go`, package `xdefend`): Go 1.21+,
+standard library only, no network code, the same rules and the same answers. It embeds `rules.json` and passes the whole
+shared conformance suite, so a request gets the same decision as in JavaScript and Python. Local-only: no console
+reporter and no slam yet.
+
+```sh
+go get github.com/xtarwall/xdefend/go
+```
+
+Ready-made `func(http.Handler) http.Handler` middleware: net/http, Chi and Gorilla mux take it as is.
+
+```go
+import xdefend "github.com/xtarwall/xdefend/go"
+
+g := xdefend.New(xdefend.Options{Mode: xdefend.Block}) // the zero Options is observe mode
+http.ListenAndServe(":8080", g.Middleware(mux))         // net/http
+r.Use(g.Middleware)                                     // Chi, Gorilla mux
+
+// decoys, as in JavaScript: a 404 decoy route, a 401 canary key; block mode then blocks the source
+decoys := xdefend.NewDecoys(xdefend.DecoyOptions{Routes: []xdefend.DecoyRoute{{DecoyID: "d1", Path: "/admin-old"}}})
+g = xdefend.New(xdefend.Options{Mode: xdefend.Block, Decoys: decoys})
+```
+
+Other frameworks, with no new dependency: `g.Check(w, r)` answers the request and returns false when the guard stops
+it, else returns true with the body put back.
+
+```go
+e.Use(echo.WrapMiddleware(g.Middleware))                                   // Echo
+r.Use(func(c *gin.Context) { if !g.Check(c.Writer, c.Request) { c.Abort() } }) // Gin
+app.Use(adaptor.HTTPMiddleware(g.Middleware))                              // Fiber (gofiber/adaptor)
+```
+
+The middleware reads the raw request target as the client sent it (`r.RequestURI`, never a decoded path; for an
+absolute-form target such as `GET http://host/p?q`, the path and query your handler gets, `r.URL.EscapedPath()` and
+`r.URL.RawQuery`, whatever the host), the source IP (the socket peer, or with `ProxyHops: N` the N-th `X-Forwarded-For`
+entry from the right; or your own `IPOf`), the headers (a decoy canary is looked for in every value of a repeated
+credential header), and the body. A Go handler decodes a body whatever its `Content-Type` says, so every body is read
+except a clearly binary one (`image/*` but SVG, `audio/*`, `video/*`, `font/*`, `application/octet-stream`, archives,
+PDF, wasm, protobuf, gRPC, msgpack, CBOR; even these are read when they start like JSON or UTF-16 text): JSON, a
+urlencoded form and multipart fields are all inspected as your handler could parse them, anything else as text, chunked
+or not, up to `MaxRead` bytes (default 102,400, at most 64 MiB); your handler still receives every byte. In block mode a
+body it cannot read whole is refused, as Express's body parser refuses it before the JavaScript guard runs: 413 past
+`MaxRead`, 415 for an encoding other than gzip / deflate or a UTF-16 / UTF-32 body (Go's `encoding/json` reads UTF-8
+only). That includes a legitimate upload over `MaxRead`: raise `MaxRead` if your app takes larger bodies. Observe mode
+never refuses; it inspects the first `MaxRead` bytes. `Decide` given an absolute URL directly reads it for the rules as the
+JavaScript guard does (a host the WHATWG parser rejects is read as "/"; only a lower-case scheme is absolute), while
+decoy routes match the path after the authority in any scheme case, so pass the path and query your server hands your
+handler.
+Anything else calls `Decide` itself:
+
+```go
+d := g.Decide(xdefend.Info{Method: "GET", URL: "/.env?x=1", Headers: hdr, IP: "203.0.113.5"})
+if d.Respond != nil { // {403 Forbidden}, or 429 with a retry-after header
+	// answer it; d.Rule names the rule that matched (also set in observe mode)
+}
+```
+
+Options mirror the JavaScript ones: `Mode`, `AllowBlock`, `Disable`, `Decoys`, `BlockSeconds`, `RateLimit`
+(`&xdefend.RateLimit{Matches, PerSeconds, HoldSeconds}` or `{Off: true}`), `InspectBody`, `MaxBody`, `MaxRead`,
+`ProxyHops`, `IPOf`, `MaxSources`, `Hints` (the same one line on first match; `Hints: xdefend.Bool(false)` turns it
+off), `Now` (milliseconds) and `OnError`. Unset means the JavaScript default (`xdefend.Bool` and `xdefend.Num` set the
+optional ones). A guard is safe to share between goroutines. Tests: `go test ./...` in `go/` (the conformance suite,
+the middleware with `httptest`, and a check that the package holds no network code).
+
+## Java / Kotlin
+
+The same guard and the same answers for JVM servers, in `jvm/`: Java 17+, one small dependency (RE2/J, so every rule
+runs in linear time), no network code. It embeds `rules.json` and passes the whole shared conformance suite
+(`conformance/cases.json` and `conformance/http-cases.json`), so a request gets the same decision as in JavaScript,
+Python and Go. Local-only: no console reporter and no slam yet.
+
+Maven Central coordinates (coming: `com.xtarwall:xdefend`); until then build it from `jvm/` with `mvn install`.
+
+A Jakarta Servlet 6 `Filter` puts it in front of an app built on the Servlet API (tested through the Servlet API on
+Java 17 and 21). Register it first in the chain; in Spring Boot 3, for example (a sketch, not yet run in a Spring app):
+
+```java
+@Bean
+FilterRegistrationBean<XDefendFilter> xdefend() {
+    var f = new XDefendFilter(XDefend.create(new Options().mode(Mode.BLOCK)))
+        .defaultCharset("UTF-8")                                                   // as CharacterEncodingFilter sets it
+        .multipartConfig(new MultipartConfigElement("", 1L << 20, 10L << 20, 0)); // your spring.servlet.multipart limits
+    var r = new FilterRegistrationBean<>(f);
+    r.setOrder(Ordered.HIGHEST_PRECEDENCE);
+    return r;
+}
+```
+
+The filter reads the raw request target (and the path the container routes on: `;params` stripped, decoded, dot
+segments resolved), every header value, the peer address (or the `proxyHops`-th `X-Forwarded-For` entry from the right;
+or your own `ipOf`) and the body under the shared body policy (every view an app may read, each checked whole; 413 past
+`maxRead`, 415 for an encoding it cannot undo, strict multipart). Your app reads exactly what the guard inspected:
+`getInputStream` and `getReader` give the original bytes; the form parameters of a urlencoded POST are parsed from the
+bytes the guard read whole; the parts of a multipart body (and its fields as parameters) are the parts the guard's own
+scanner read, served from its spooled copy. A body it could not read whole and inspect gives the query parameters only,
+and `getParts` throws `IllegalStateException`, as a container does past its limits. The body charset is fixed when the
+request arrives (the Content-Type charset, else `defaultCharset`, else ISO-8859-1 as the Servlet spec says) and the guard
+reads the body in it too; `setCharacterEncoding` later accepts only that charset or UTF-8. A filter cannot read your
+servlet's multipart config, so pass the same limits to `multipartConfig` (`null` = none: `getParts` throws).
+
+Anything else (Ktor, Vert.x, Micronaut, a gateway) calls `decide` itself; a Ktor sketch (not yet tested in a Ktor app):
+
+```kotlin
+val guard = XDefend.create(Options().mode(Mode.BLOCK))
+intercept(ApplicationCallPipeline.Plugins) {
+    val r = call.request
+    val info = Info.of(r.httpMethod.value, r.uri).ip(r.origin.remoteAddress)
+    r.headers.forEach { name, values -> info.headerValues(name, values) }
+    guard.decide(info).respond()?.let { call.respondText(it.text(), status = HttpStatusCode.fromValue(it.status())); finish() }
+}
+```
+
+`decide` with no body checks the target and headers; pass `.jsonBody(text)` or `.body(text)` when you have the body.
+Options mirror the JavaScript ones (`mode`, `allowBlock`, `disable`, `decoys`, `blockSeconds`, `rateLimit`,
+`inspectBody`, `maxBody`, `maxRead`, `maxUpload`, `proxyHops`, `ipOf`, `maxSources`, `hints`, `now`, `onError`). A
+guard is safe to share between threads. Tests: `mvn verify` in `jvm/`.
+
+## PHP
+
+The same guard and the same answers for PHP 8.2+, in `php/` (Composer name `xtarwall/xdefend`): no dependencies, no
+network code. Zero code change for any PHP app, WordPress included, with one php.ini line
+(`auto_prepend_file = …/php/prepend.php`, `XDEFEND_MODE=block` in the environment), or `\XDefend\Globals::guard()` as the first
+line of `index.php`, a PSR-15 middleware, a Laravel middleware and a Symfony `kernel.request` subscriber. It inspects
+what PHP's own parser hands the app (`$_POST`, `$_FILES`, `php://input`). Tests: `php tests/run.php` in `php/` (the
+conformance suite, `conformance/http-cases.json` through `php -S`, the parser tests; `composer update` adds PSR-15,
+Symfony and Laravel). See `php/README.md`, which also says what is a sketch. Not on Packagist yet.
+
+Other languages: `rules/rules.json` holds the rules as data (patterns in a portable form Python, Go and the JVM read the same
+way, constants, responses; see `rules/README.md`) and `conformance/cases.json` is the contract every port must pass.
+
+## Ruby
+
+The same guard and the same answers for Ruby apps, in `ruby/`: Ruby 3.1+, standard library only, no network code. It
+embeds `rules.json` and passes the whole shared conformance suite (`conformance/cases.json`, and
+`conformance/http-cases.json` as raw bytes over a socket to Puma running the middleware). Local-only: no console
+reporter and no slam yet. Not yet on RubyGems; see `ruby/README.md`.
+
+Rack middleware in front of any Rack app (tested with Rack 2.2 and 3.x, and in real Rails and Sinatra apps behind Puma):
+
+```ruby
+use XDefend::Rack, mode: :block                                  # config.ru, Sinatra
+config.middleware.insert_before 0, XDefend::Rack, mode: :block   # Rails
+```
+
+It puts back exactly the bytes it read, so Rails parses what the guard checked, and it also checks what Rack's own
+parsers make of the request (`;` in the query, nested keys, multipart fields, Ruby's JSON).
+
+## Protect any server (front-door mode)
+
+The sections above run the guard **inside** your app. Front-door mode runs the same guard **in front of** it, so it
+protects a server in any language or on any stack today (Python, Go, Java, .NET, PHP, Ruby, Rust, or a binary you
+cannot change), with no change to the app:
+
+- **In-app gives the deepest view**: the parsed body your framework built and the client address your framework trusts.
+- **Front door covers any language or stack today**: a small reverse proxy (container image or `node front/proxy/server.js`),
+  `withXDefend` wrappers for AWS Lambda (API Gateway, ALB), Google Cloud Functions and Azure Functions, a Lambda@Edge
+  handler for CloudFront, the proxy as a sidecar on Cloud Run or Azure Container Apps, and a Cloudflare Worker that
+  guards and forwards to any origin.
+- **Already run a proxy?** Forward-auth mode (`XDEFEND_FRONT_MODE=auth`) answers the check your proxy makes before it
+  forwards: allow, or deny before the request reaches your app. Paths, queries, headers and decoys are checked; bodies
+  are not (proxies send none: use the reverse proxy or an in-app version for body rules). Tested in CI with nginx
+  `auth_request`, Traefik `forwardAuth`, Caddy `forward_auth` and Envoy `ext_authz`; examples in
+  [`examples/front/`](examples/front/), setup in [front/README.md](front/README.md#forward-auth-the-proxy-you-already-run-asks).
+  Unlike the in-app guard, this mode is only as available as XDefend itself: when it is down or slow, each example
+  proxy fails closed (an error for every request); how to fail open instead, and its trade-off, is in
+  [front/README.md](front/README.md#when-xdefend-is-down-or-slow).
+
+```sh
+docker build -f front/proxy/Dockerfile -t xdefend-front .
+docker run -p 8080:8080 -e XDEFEND_UPSTREAM=http://your-app:8000 -e XDEFEND_MODE=observe xdefend-front
+```
+
+Observe is the default here too: a match is written as one JSON line to your own logs (rule, method, path without
+query, client IP; never headers or bodies) and the request goes through. `XDEFEND_MODE=block` answers it `403`, and
+refuses a body it cannot fully read (over 64 KB, compressed, an unknown charset: `413` / `415`) unless you opt out, so
+set `XDEFEND_OVERSIZE_BODY=pass-binary` first if your app takes uploads ([front/README.md](front/README.md#bodies-what-the-rules-read-and-what-block-mode-refuses)).
+
+The guard still has no network code. **The front-door pieces are proxies and do forward traffic**, to the one upstream
+you configure and nothing else; they live in [`front/`](front/), apart from the library files, and are not in the npm
+package yet. They complement a cloud WAF (AWS WAF, Google Cloud Armor, Azure WAF, Cloudflare WAF); they do not replace
+one. Setup for each platform, the client-IP setting to make before block mode, and what is and is not tested:
+[front/README.md](front/README.md). The deploy examples have not been run against real cloud accounts.
 
 ## Slam
 

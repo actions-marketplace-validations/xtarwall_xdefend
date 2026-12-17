@@ -1,0 +1,55 @@
+# Envoy + XDefend forward-auth (ext_authz, HTTP service). Envoy sends the original method, path_prefix + the original
+# path and query, and the headers allowed below; use_remote_address appends the client's address to X-Forwarded-For.
+static_resources:
+  listeners:
+    - name: web
+      address: { socket_address: { address: 0.0.0.0, port_value: 10000 } }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: ingress
+                use_remote_address: true
+                route_config:
+                  virtual_hosts:
+                    - name: app
+                      domains: ["*"]
+                      # routing-override headers never reach the app (some frameworks route by them, to a path nobody
+                      # checked). Removed by the router, AFTER ext_authz: XDefend still sees them and denies them.
+                      request_headers_to_remove: [x-original-url, x-rewrite-url, x-forwarded-prefix, x-original-host, x-host]
+                      routes:
+                        - match: { prefix: "/" }
+                          route: { cluster: app }
+                http_filters:
+                  - name: envoy.filters.http.ext_authz
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+                      transport_api_version: V3
+                      # false = FAIL CLOSED: when XDefend is down or slower than the timeout below, Envoy answers 403.
+                      # true fails open (nothing is checked while XDefend is down): front/README.md, "When XDefend is
+                      # down or slow".
+                      failure_mode_allow: false
+                      # every request header goes to XDefend (by default only Host, Method, Path, Content-Length and
+                      # Authorization do, and the User-Agent / API-key rules would see nothing)
+                      allowed_headers:
+                        patterns: [{ safe_regex: { regex: ".*" } }]
+                      http_service:
+                        server_uri: { uri: "http://xdefend:8080", cluster: xdefend, timeout: 1s }
+                        path_prefix: /__xdefend/check     # = XDEFEND_AUTH_ENVOY_PREFIX (this is its default)
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+    - name: app
+      type: STRICT_DNS
+      connect_timeout: 1s
+      load_assignment:
+        cluster_name: app
+        endpoints: [{ lb_endpoints: [{ endpoint: { address: { socket_address: { address: app, port_value: 8000 } } } }] }]
+    - name: xdefend
+      type: STRICT_DNS
+      connect_timeout: 1s
+      load_assignment:
+        cluster_name: xdefend
+        endpoints: [{ lb_endpoints: [{ endpoint: { address: { socket_address: { address: xdefend, port_value: 8080 } } } }] }]

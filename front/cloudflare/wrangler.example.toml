@@ -1,0 +1,16 @@
+# XDefend front door on Cloudflare Workers, in front of any origin (any language, any host).
+# In your Worker project: npm install @xtarwall/xdefend, copy front/cloudflare/worker.js and front/shared.js keeping
+# the same folders (worker.js imports ../shared.js), then point main at worker.js.
+name = "xdefend-front"
+main = "front/cloudflare/worker.js"
+compatibility_date = "2026-12-01"
+
+# Either a route on your own zone (requests then go on to that zone's origin when XDEFEND_ORIGIN is unset) ...
+# routes = [{ pattern = "app.example.com/*", zone_name = "example.com" }]
+
+[vars]
+# ... or a fixed origin anywhere: https://your-backend.example.com (no query, no trailing slash needed)
+XDEFEND_ORIGIN = "https://origin.example.com"
+XDEFEND_MODE = "observe"          # block = answer matches 403 at the edge
+# XDEFEND_INSPECT_BODY = "1"      # read the first 16 KB of a text body (JSON, form, XML, text)
+# XDEFEND_DISABLE = "rule.id,other.id"

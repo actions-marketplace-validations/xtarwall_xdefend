@@ -1,0 +1,33 @@
+# Azure Container Apps: XDefend in front of your app (any language) in one container app; the containers share
+# localhost and only XDefend takes ingress. NOT run against a real Azure subscription by us: an example to adapt.
+#   az containerapp create --name my-app --resource-group RG --environment ENV --yaml front/azure/containerapp.example.yaml
+# Build and push the image first (Azure Container Registry):
+#   docker build -f front/proxy/Dockerfile -t REGISTRY.azurecr.io/xdefend-front:0.1 . && docker push REGISTRY.azurecr.io/xdefend-front:0.1
+properties:
+  configuration:
+    ingress:
+      external: true
+      targetPort: 8080          # XDefend's port
+  template:
+    containers:
+      - name: xdefend
+        image: REGISTRY.azurecr.io/xdefend-front:0.1
+        env:
+          - name: XDEFEND_UPSTREAM
+            value: http://localhost:8081
+          - name: XDEFEND_MODE
+            value: observe      # block = answer matches 403 before the app
+          # Container Apps' ingress appends the client to X-Forwarded-For; set this after checking it on your app, so
+          # rate limits key on clients and not on the ingress:
+          # - name: XDEFEND_TRUST_PROXY
+          #   value: "1"
+        resources: { cpu: 0.25, memory: 0.5Gi }
+        probes:
+          - type: Liveness
+            httpGet: { path: /__xdefend/health, port: 8080 }
+      - name: app               # your app, any language, listening on 8081
+        image: REGISTRY.azurecr.io/your-app:latest
+        env:
+          - name: PORT
+            value: "8081"
+        resources: { cpu: 0.5, memory: 1Gi }
