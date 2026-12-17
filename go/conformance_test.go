@@ -134,9 +134,14 @@ func (c *confCases) decoyGuard() *DecoyGuard {
 }
 
 func (r confRequest) info() Info {
+	// a JS header object is read by the lower-case names the rules ask for (headers["authorization"]): a key the JS
+	// guard can never find (r0364's "Authorization") is left out, as Node never hands the guard one. Go's own lookup
+	// also reads canonical keys, since http.Header writes them that way.
 	h := http.Header{}
 	for k, v := range r.Headers {
-		h[k] = []string{v}
+		if k == strings.ToLower(k) {
+			h[k] = []string{v}
+		}
 	}
 	in := Info{Method: r.Method, URL: r.URL, Headers: h}
 	if r.IP != nil {

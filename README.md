@@ -374,6 +374,61 @@ Options mirror the JavaScript ones in snake_case: `mode`, `allow_block`, `disabl
 `on_error`. Tests: `python -m pytest` in `python/` (the conformance suite, the adapters with in-process apps, and a check
 that the package imports no network module).
 
+## Go
+
+The same guard for Go servers, in `go/` (module `github.com/xtarwall/xdefend/go`, package `xdefend`): Go 1.21+,
+standard library only, no network code, the same rules and the same answers. It embeds `rules.json` and passes the whole
+shared conformance suite, so a request gets the same decision as in JavaScript and Python. Local-only: no console
+reporter and no slam yet.
+
+```sh
+go get github.com/xtarwall/xdefend/go
+```
+
+Ready-made `func(http.Handler) http.Handler` middleware: net/http, Chi and Gorilla mux take it as is.
+
+```go
+import xdefend "github.com/xtarwall/xdefend/go"
+
+g := xdefend.New(xdefend.Options{Mode: xdefend.Block}) // the zero Options is observe mode
+http.ListenAndServe(":8080", g.Middleware(mux))         // net/http
+r.Use(g.Middleware)                                     // Chi, Gorilla mux
+
+// decoys, as in JavaScript: a 404 decoy route, a 401 canary key; block mode then blocks the source
+decoys := xdefend.NewDecoys(xdefend.DecoyOptions{Routes: []xdefend.DecoyRoute{{DecoyID: "d1", Path: "/admin-old"}}})
+g = xdefend.New(xdefend.Options{Mode: xdefend.Block, Decoys: decoys})
+```
+
+Other frameworks, with no new dependency: `g.Check(w, r)` answers the request and returns false when the guard stops
+it, else returns true with the body put back.
+
+```go
+e.Use(echo.WrapMiddleware(g.Middleware))                                   // Echo
+r.Use(func(c *gin.Context) { if !g.Check(c.Writer, c.Request) { c.Abort() } }) // Gin
+app.Use(adaptor.HTTPMiddleware(g.Middleware))                              // Fiber (gofiber/adaptor)
+```
+
+The middleware reads the raw request target as the client sent it (`r.RequestURI`, never a decoded path), the source IP
+(the socket peer, or with `ProxyHops: N` the N-th `X-Forwarded-For` entry from the right; or your own `IPOf`), and JSON
+and urlencoded bodies, chunked or not, up to `MaxRead` (102,400 bytes), parsed as `express.json()` /
+`express.urlencoded()` would hand them to the JavaScript guard; your handler still receives every byte. In block mode a
+JSON or form body it cannot read whole (larger than `MaxRead`, or an encoding other than gzip / deflate) is answered
+413 / 415, as Express's body parser answers it. Anything else calls `Decide` itself:
+
+```go
+d := g.Decide(xdefend.Info{Method: "GET", URL: "/.env?x=1", Headers: hdr, IP: "203.0.113.5"})
+if d.Respond != nil { // {403 Forbidden}, or 429 with a retry-after header
+	// answer it; d.Rule names the rule that matched (also set in observe mode)
+}
+```
+
+Options mirror the JavaScript ones: `Mode`, `AllowBlock`, `Disable`, `Decoys`, `BlockSeconds`, `RateLimit`
+(`&xdefend.RateLimit{Matches, PerSeconds, HoldSeconds}` or `{Off: true}`), `InspectBody`, `MaxBody`, `MaxRead`,
+`ProxyHops`, `IPOf`, `MaxSources`, `Hints` (the same one line on first match; `Hints: xdefend.Bool(false)` turns it
+off), `Now` (milliseconds) and `OnError`. Unset means the JavaScript default (`xdefend.Bool` and `xdefend.Num` set the
+optional ones). A guard is safe to share between goroutines. Tests: `go test ./...` in `go/` (the conformance suite,
+the middleware with `httptest`, and a check that the package holds no network code).
+
 Other languages: `rules/rules.json` holds the rules as data (patterns in a portable form Python and Go read the same
 way, constants, responses; see `rules/README.md`) and `conformance/cases.json` is the contract every port must pass.
 
