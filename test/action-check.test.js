@@ -503,7 +503,8 @@ test("Java and Kotlin: Maven and Gradle manifests, XDefendFilter, options chain,
   assert.equal(jvm({ "build.gradle": `dependencies {\n  // implementation 'com.xtarwall:xdefend:0.1.0'\n}\n` }).installed, "no");
   assert.equal(jvm({ "build.gradle": `dependencies { implementation group: 'com.xtarwall', name: 'xdefend', version: '0.1.0' }\n` }).installed, "yes");
   const src = (body, imp = "import com.xtarwall.xdefend.*;") => jvm({ "pom.xml": POM(X), "src/main/java/A.java": `${imp}\nclass A {\n${body}\n}\n` });
-  assert.deepEqual([src("Object f = new XDefendFilter(XDefend.create(new Options().mode(Mode.BLOCK)));").wired, src("Object f = new XDefendFilter(XDefend.create(new Options().mode(Mode.BLOCK)));").mode], ["yes", "block"]);
+  assert.deepEqual([src("Object f = new XDefendFilter(XDefend.create(new Options().mode(Mode.BLOCK)));").wired, src("Object f = new XDefendFilter(XDefend.create(new Options().mode(Mode.BLOCK)));").mode], ["unclear", "block"], "constructed, never registered");
+  assert.equal(src("Object x() { var f = new XDefendFilter(XDefend.create(new Options().mode(Mode.BLOCK))); return new FilterRegistrationBean<>(f); }").wired, "yes", "registered");
   assert.equal(src("Object f = new XDefendFilter(XDefend.create());").mode, "observe");
   assert.equal(src("Object f = new XDefendFilter(XDefend.create(new Options().mode(Mode.BLOCK).allowBlock(false)));").mode, "observe");
   assert.equal(src("Object f = new XDefendFilter(XDefend.create(new Options().mode(m)));").mode, "unknown");
@@ -558,4 +559,128 @@ test("ports: the JavaScript slam check ignores other languages' versions; the su
 test("the self-test workflow runs every port fixture", () => {
   const wf = readFileSync(join(repo, ".github/workflows/xdefend-check-self-test.yml"), "utf8");
   for (const f of Object.keys(PORT_FIXTURES)) assert.match(wf, new RegExp(`fixture: ${f},`), f);
+});
+
+// ---- CHECK-ALL fix round (REVIEW-CHECK.md findings 10-20): no false "wired" or "block" -------------------------------
+
+test("F10 Java/Kotlin: an XDefendFilter is wired only when this file registers it (or web.xml maps it)", () => {
+  const POM = `<project><dependencies><dependency><groupId>com.xtarwall</groupId><artifactId>xdefend</artifactId><version>0.1.0</version></dependency></dependencies></project>`;
+  const j = (body, extra = {}) => read(app({ "pom.xml": POM, "src/main/java/A.java": `import com.xtarwall.xdefend.*;\n${body}\n`, ...extra })).s;
+  assert.equal(j("class A { void f(){ XDefendFilter x = new XDefendFilter(XDefend.create(new Options().mode(Mode.BLOCK))); } }").wired, "unclear", "the review's case: constructed only");
+  assert.equal(j("class A { void on(ServletContext c){ c.addFilter(\"x\", new XDefendFilter(XDefend.create())); } }").wired, "yes", "addFilter");
+  assert.equal(j("class A { SecurityFilterChain c(HttpSecurity http){ var f = new XDefendFilter(XDefend.create()); http.addFilterBefore(f, X.class); return null; } }").wired, "yes", "addFilterBefore on the same name");
+  assert.equal(j("class A { @Bean public Filter f() { return new XDefendFilter(XDefend.create(new Options().mode(Mode.BLOCK))); } }").mode, "block");
+  assert.equal(j("class A { @Bean public Filter f() { return new XDefendFilter(XDefend.create()); } }").wired, "yes", "a Spring @Bean that returns it");
+  assert.equal(j("class A { @Bean public Filter f() { XDefendFilter x = new XDefendFilter(XDefend.create()); return x; } }").wired, "yes", "a @Bean that returns the name");
+  assert.equal(j("class A { public Filter f() { return new XDefendFilter(XDefend.create()); } }").wired, "unclear", "returned, but not from a @Bean");
+  assert.equal(j("class A { void f(){ var f = new XDefendFilter(XDefend.create()); var f2 = f; } void g(){ FilterRegistrationBean b = new FilterRegistrationBean<>(other); } }").wired, "unclear", "a registration of another name");
+  const wf = j('@WebFilter("/*")\npublic class F extends XDefendFilter { public F() { super(XDefend.create(new Options().mode(Mode.BLOCK))); } }');
+  assert.deepEqual([wf.wired, wf.mode], ["yes", "block"], "@WebFilter on a subclass");
+  assert.equal(j("public class F extends XDefendFilter { }").wired, "unclear", "a subclass nobody registers");
+  assert.equal(j("class A { Object f = new XDefendFilter(); }").mode, "observe", "the no-argument filter is the default guard");
+  assert.equal(read(app({ "build.gradle.kts": `dependencies { implementation("com.xtarwall:xdefend:0.1.0") }`, "K.kt": `import com.xtarwall.xdefend.*\n@WebFilter("/*")\nclass F : XDefendFilter(XDefend.create(Options().mode(Mode.BLOCK)))\n` })).s.wired, "yes", "Kotlin @WebFilter subclass");
+  const XML = (map) => `<web-app><filter><filter-name>xd</filter-name><filter-class>com.xtarwall.xdefend.servlet.XDefendFilter</filter-class></filter>${map}</web-app>`;
+  const wx = read(app({ "pom.xml": POM, "src/main/webapp/WEB-INF/web.xml": XML("<filter-mapping><filter-name>xd</filter-name><url-pattern>/*</url-pattern></filter-mapping>") })).s;
+  assert.deepEqual([wx.wired, wx.mode], ["yes", "observe"], "web.xml filter with a mapping");
+  assert.equal(read(app({ "pom.xml": POM, "WEB-INF/web.xml": XML("") })).s.wired, "unclear", "web.xml filter, no mapping");
+  assert.equal(read(app({ "pom.xml": POM, "WEB-INF/web.xml": XML("<!-- <filter-mapping><filter-name>xd</filter-name></filter-mapping> -->") })).s.wired, "unclear", "a commented-out mapping");
+});
+
+test("F11 + F13 Django: mode from top-level XDEFEND keys only; MIDDLEWARE wired only from the one top-level list", () => {
+  const PY = "[project]\nname = \"a\"\ndependencies = [\"xdefend\"]\n";
+  const dj = (settings) => read(app({ "pyproject.toml": PY, "settings.py": settings })).s;
+  const MW = `MIDDLEWARE = ["xdefend.django.XDefendMiddleware"]\n`;
+  assert.equal(dj(`${MW}XDEFEND = {'logger': {'mode': 'block'}, 'allow_block': FLAG}\n`).mode, "unknown", "the review's case: non-literal allow_block");
+  assert.equal(dj(`${MW}XDEFEND = {'x': {'mode': 'block'}}\n`).mode, "observe", "a nested mode is not the guard's mode");
+  assert.equal(dj(`${MW}XDEFEND = {**BASE, "mode": "block"}\n`).mode, "unknown", "a spread");
+  assert.equal(dj(`${MW}XDEFEND = {"mode": "block"}\nXDEFEND["mode"] = "observe"\n`).mode, "unknown", "changed later");
+  assert.equal(dj(`${MW}XDEFEND = {"mode": MODE}\n`).mode, "unknown");
+  assert.equal(dj(`${MW}XDEFEND = {"mode": "block", "allow_block": False}\n`).mode, "observe");
+  assert.equal(dj(`MIDDLEWARE = ["a.B"]\nif DEBUG:\n    MIDDLEWARE += ["xdefend.django.XDefendMiddleware"]\nXDEFEND = {"mode": "block"}\n`).wired, "unclear", "the review's case: += under if");
+  assert.equal(dj(`MIDDLEWARE = ["a.B"]\nMIDDLEWARE.append("xdefend.django.XDefendMiddleware")\n`).wired, "unclear", "append");
+  assert.equal(dj(`${MW}MIDDLEWARE = ["a.B"]\n`).wired, "unclear", "set again later");
+  assert.equal(dj(`def f():\n    MIDDLEWARE = ["xdefend.django.XDefendMiddleware"]\n`).wired, "unclear", "inside a function");
+  assert.equal(dj(`MIDDLEWARE = ["xdefend.django.XDefendMiddleware"] if PROD else []\n`).wired, "unclear", "a conditional expression");
+  assert.equal(dj(`${MW}XDEFEND = {"mode": "block"}\n`).wired, "yes");
+  assert.equal(read(app({ "pyproject.toml": PY, "app/tests.py": `${MW}XDEFEND = {"mode": "block"}\n` })).s.wired, "no", "F20: Django tests.py is not live");
+});
+
+test("F12 scope: a mount counts only on the same binding in the same (or an inner) scope", () => {
+  const py = (code) => read(app({ "requirements.txt": "xdefend\n", "app.py": `from xdefend import create_guard\n${code}` })).s;
+  assert.equal(py(`g = create_guard(mode='block')\ndef f():\n    g = other()\n    return g.asgi(app)\n`).wired, "unclear", "the review's case: g re-bound in f");
+  assert.equal(py(`def a():\n    g = create_guard(mode='block')\ndef b():\n    return g.asgi(app)\n`).wired, "unclear", "another function's g");
+  assert.equal(py(`g = create_guard(mode='block')\ndef h(g):\n    return g.asgi(app)\n`).wired, "unclear", "a parameter named g");
+  assert.equal(py(`g = create_guard(mode='block')\ndef create_app():\n    return g.asgi(app)\n`).wired, "yes", "a module guard mounted in a function");
+  assert.equal(py(`def create_app():\n    g = create_guard(mode='block')\n    app = g.asgi(app)\n    return app\n`).wired, "yes", "same function");
+  const MOD = "module x\nrequire github.com/xtarwall/xdefend/go v0.1.0\n";
+  const go = (body) => read(app({ "go.mod": MOD, "main.go": `package main\nimport "github.com/xtarwall/xdefend/go"\n${body}` })).s;
+  assert.equal(go(`func main() { g := xdefend.New(xdefend.Options{Mode: xdefend.Block}); _ = g }\nfunc h() { g := other(); g.Check(w, r) }\n`).wired, "unclear", "the review's Go case");
+  assert.equal(go(`func main() { g := xdefend.New(xdefend.Options{Mode: xdefend.Block}); _ = g }\nfunc h() { g.Check(w, r) }\n`).wired, "unclear", "a local of main used in h");
+  assert.equal(go(`var g = xdefend.New(xdefend.Options{Mode: xdefend.Block})\nfunc h(w http.ResponseWriter, r *http.Request) { if !g.Check(w, r) { return } }\n`).wired, "yes", "a package-level guard");
+});
+
+test("F14-F16 installs: dev, test, optional, extras, managed and conditional lines are not production installs", () => {
+  const inst = (files) => read(app(files)).s.installed;
+  assert.equal(inst({ "pyproject.toml": '[project]\nname = "a"\nkeywords = ["xdefend"]\n' }), "no", "keywords");
+  assert.equal(inst({ "pyproject.toml": '[project.optional-dependencies]\ndev = ["xdefend>=0.1"]\n' }), "dev");
+  assert.equal(inst({ "pyproject.toml": '[tool.poetry.group.dev.dependencies]\nxdefend = "^0.1"\n' }), "dev");
+  assert.equal(inst({ "pyproject.toml": '[tool.poetry.dependencies]\nxdefend = { version = "^0.1", optional = true }\n' }), "dev");
+  assert.equal(inst({ "pyproject.toml": '[dependency-groups]\ntest = ["xdefend"]\n' }), "dev");
+  assert.equal(inst({ "requirements-dev.txt": "xdefend\n" }), "dev");
+  assert.equal(inst({ "requirements_test.txt": "xdefend\n" }), "dev");
+  assert.equal(inst({ "setup.cfg": "[options.extras_require]\nsecurity =\n    xdefend>=0.1\n" }), "dev");
+  assert.equal(inst({ "Pipfile": '[dev-packages]\nxdefend = "*"\n' }), "dev");
+  assert.equal(inst({ "setup.cfg": "[options]\ninstall_requires =\n    xdefend\n" }), "yes");
+  const POM = (inner) => `<project>${inner}</project>`;
+  const DEP = "<dependency><groupId>com.xtarwall</groupId><artifactId>xdefend</artifactId><version>0.1.0</version></dependency>";
+  assert.equal(inst({ "pom.xml": POM(`<dependencyManagement><dependencies>${DEP}</dependencies></dependencyManagement>`) }), "no", "versions only");
+  assert.equal(inst({ "pom.xml": POM(`<build><plugins><plugin><dependencies>${DEP}</dependencies></plugin></plugins></build>`) }), "no", "a plugin's classpath");
+  assert.equal(inst({ "pom.xml": POM("<dependencies><dependency><groupId>com.xtarwall</groupId><version>0.1.0</version><artifactId>xdefend</artifactId></dependency></dependencies>") }), "yes", "any child order");
+  assert.equal(inst({ "build.gradle": "dependencies {\n  androidTestImplementation 'com.xtarwall:xdefend:0.1.0'\n}\n" }), "dev");
+  assert.equal(inst({ "A.csproj": '<Project><ItemGroup><PackageReference Include="Xtarwall.XDefend" Version="1" Condition="\'$(Configuration)\'==\'Debug\'" /></ItemGroup></Project>' }), "dev", "Condition on the reference");
+  assert.equal(inst({ "A.csproj": '<Project><ItemGroup Condition="false"><PackageReference Include="Xtarwall.XDefend" Version="1" /></ItemGroup></Project>' }), "dev", "Condition on the ItemGroup");
+  const cs = read(app({ "A.csproj": '<Project><ItemGroup><PackageReference Include="Xtarwall.XDefend"><Version>1.2.3</Version></PackageReference></ItemGroup></Project>' }));
+  assert.deepEqual([cs.s.installed, cs.r.installs[0].spec], ["yes", "1.2.3"], "a Version child element");
+  const c = read(app({ "A.csproj": '<Project><ItemGroup Condition="x"><PackageReference Include="Xtarwall.XDefend" Version="1" /></ItemGroup></Project>' }));
+  assert.match(renderSummary(c.r, c.s, evaluate(c.s, "none"), "none", false), /Yes, conditional reference only/);
+});
+
+test("F17 per language: a wired JavaScript service never hides an unwired or unchecked other language", () => {
+  const JS = { "package.json": PKG(), "server.js": `import { createLiveGuard } from "@xtarwall/xdefend";\napp.use(createLiveGuard({ mode: "block" }).express());\n` };
+  const rust = read(app({ ...JS, "Cargo.toml": '[dependencies]\nxdefend = "1"\n' }));
+  assert.equal(rust.s.wired, "unclear", "the review's case: mounted JS + Cargo.toml");
+  for (const level of ["wired", "block"]) { const v = evaluate(rust.s, level); assert.equal(v.ok, false, level); assert.match(v.reasons.join(), /Rust: wiring is not checked yet/); }
+  assert.equal(evaluate(rust.s, "installed").ok, true);
+  const sum = renderSummary(rust.r, rust.s, evaluate(rust.s, "wired"), "wired", false);
+  assert.match(sum, /\| Language \| Installed \| Wired in \| Mode \|/);
+  assert.match(sum, /\| Rust \| yes \| not checked yet/);
+  assert.match(sum, /Not for every language/);
+  const py = read(app({ ...JS, "requirements.txt": "xdefend\n" }));
+  assert.equal(py.s.wired, "unclear", "JS mounted + a Python install with no guard");
+  assert.match(evaluate(py.s, "wired").reasons.join(), /Python: XDefend is installed, but no guard is created/);
+  const both = read(app({ ...JS, "requirements.txt": "xdefend\n", "app.py": `from xdefend import create_guard\napp = create_guard(mode="block").asgi(app)\n` }));
+  assert.deepEqual([both.s.wired, evaluate(both.s, "block").ok], ["yes", true], "both wired, both block");
+  const pyDev = read(app({ ...JS, "requirements-dev.txt": "xdefend\n" }));
+  assert.equal(pyDev.s.wired, "yes", "a dev-only install with no guard is not a service");
+  const jsOnly = read(fixture("wired-block"));
+  assert.doesNotMatch(renderSummary(jsOnly.r, jsOnly.s, evaluate(jsOnly.s, "block"), "block", false), /\| Language \|/, "JavaScript-only output unchanged");
+});
+
+test("F18 + F12 wording: import *, 'not found in the files read', and the static-match note", () => {
+  const w = (code, req = "xdefend\n") => read(app({ "requirements.txt": req, "app.py": code }));
+  assert.equal(w(`from xdefend import *\ng = create_guard(mode="block")\napp = g.asgi(app)\n`).s.mode, "block", "import *");
+  assert.equal(w(`from xdefend.django import *\ng = create_guard(mode="block")\n`).s.wired, "no", "a star import of a submodule is not create_guard");
+  const none = w(`import os\n`);
+  const t = renderSummary(none.r, none.s, evaluate(none.s, "wired"), "wired", false);
+  assert.match(t, /Not found in the files read: Python has the install line/);
+  const yes = w(`from xdefend import create_guard\napp = create_guard(mode="block").asgi(app)\n`);
+  assert.match(renderSummary(yes.r, yes.s, evaluate(yes.s, "none"), "none", false), /a static match in the source, not proof that this code runs/);
+  const un = w(`from xdefend import create_guard\ng = create_guard(mode="block")\ndef f():\n    g = 1\n    g.asgi(x)\n`);
+  assert.match(annotations(un.r, un.s, evaluate(un.s, "none"), "none").join("\n"), /assigned more than once/);
+});
+
+test("F19 testdata/: skipped for the other languages only; JavaScript there is read as before", () => {
+  const MOD = "module x\nrequire github.com/xtarwall/xdefend/go v0.1.0\n";
+  assert.equal(read(app({ "go.mod": MOD, "testdata/main.go": `package main\nimport "github.com/xtarwall/xdefend/go"\nfunc main() { xdefend.New(xdefend.Options{}).Middleware(nil) }\n` })).s.wired, "no");
+  assert.equal(read(app({ "package.json": PKG(), "testdata/server.js": `import { createLiveGuard } from "@xtarwall/xdefend";\napp.use(createLiveGuard({ mode: "block" }).express());\n` })).s.wired, "yes");
 });

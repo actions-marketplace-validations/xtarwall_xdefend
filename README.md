@@ -52,17 +52,27 @@ It reads these languages today:
 - **JavaScript and TypeScript:** installed, wired, mode, decoys, console (as before).
 - **Python, Go, Java and Kotlin:** installed (a manifest names the package: `pyproject.toml`, `requirements*.txt`, `Pipfile`
   or `setup.cfg` for `xdefend`; `go.mod` for `github.com/xtarwall/xdefend/go`; `pom.xml` or `build.gradle(.kts)` for
-  `com.xtarwall:xdefend`), wired (`guard.asgi(...)` / `guard.wsgi(...)` on a `create_guard(...)` guard, or
-  `xdefend.django.XDefendMiddleware` in `MIDDLEWARE`; `g.Middleware` or `g.Check` on an `xdefend.New(...)` guard; a
-  `new XDefendFilter(XDefend.create(...))`) and the mode, read from a literal option only. Wiring is read one file at a
-  time: a guard made in one file and mounted in another is reported as `unclear`, never as `yes`.
+  `com.xtarwall:xdefend`; dev, test, optional and extra lists, Maven `dependencyManagement` and plugin dependencies do
+  not count as a production install), wired (`guard.asgi(...)` / `guard.wsgi(...)` on the same `create_guard(...)`
+  name in the same or an inner scope, or `xdefend.django.XDefendMiddleware` in the file's one top-level
+  `MIDDLEWARE = [...]`; `g.Middleware` or `g.Check` on an `xdefend.New(...)` guard in the same function, or a
+  package-level one; an `XDefendFilter` that the same file registers: `FilterRegistrationBean`, `addFilter`, a Spring
+  `@Bean` that returns it, `@WebFilter` on a subclass, or a `web.xml` `<filter>` with a `<filter-mapping>`) and the
+  mode, read from a literal option only (Django: the top-level keys of one `XDEFEND = {...}`). Wiring is read one file
+  at a time: a guard made in one file and mounted in another, a name assigned twice, a filter that is only
+  constructed, or `MIDDLEWARE +=` / `.append` / under `if` is reported as `unclear`, never as `yes`. A `yes` is a
+  static match in the source, not proof that the code runs.
+- **Every language counts.** In a repo with more than one language, `wired` is `yes` only when every language found
+  (a guard, a production install, or a copied-in `guard.js`) is wired; a wired JavaScript service never stands in for
+  an unwired Python service or a manifest-only Rust crate. The summary then adds a per-language table.
 - **PHP, Ruby, .NET and Rust:** the install line only (`xtarwall/xdefend` in `composer.json`, gem `xdefend` in a
   `Gemfile` or `.gemspec`, `Xtarwall.XDefend` in a `.csproj`, crate `xdefend` in `Cargo.toml`). The wiring is **not
   checked yet** for these: `wired` is `unclear` (never `yes`, never `no`) and `require: wired` or `block` does not pass.
   Use `require: installed` for them.
 
 For the languages other than JavaScript, decoys are read only as "a decoys option is passed" (or not), and
-`vendor/`, `.venv/`, `venv/`, `target/`, `bin/` and `obj/` are never read.
+`vendor/`, `.venv/`, `venv/`, `target/`, `bin/`, `obj/` and `testdata/` are never read (JavaScript there is read as
+before).
 
 ```yaml
 name: XDefend check

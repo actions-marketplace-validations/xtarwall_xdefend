@@ -54,7 +54,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test test/defend-core.test.js test/defend-rules.test.js test/defend-slam.test.js test/defend-hints.test.js test/exports.test.js test/action-check.test.js test/rules-json.test.js test/conformance.test.js test/http-cases.test.js",
+    "test": "node --test test/defend-core.test.js test/defend-rules.test.js test/defend-slam.test.js test/defend-hints.test.js test/exports.test.js test/action-check.test.js test/action-check-timing.test.js test/rules-json.test.js test/conformance.test.js test/http-cases.test.js",
     "test:front": "node --test --test-concurrency=1 front/test/proxy.test.js front/test/cloudflare.test.js front/test/aws-lambda.test.js front/test/gcp-azure.test.js front/test/regressions.test.js front/test/parity.test.js front/test/auth.test.js",
     "rules:export": "node scripts/export-rules.mjs",
     "conformance:gen": "node scripts/gen-conformance.mjs && node scripts/gen-http-cases.mjs"

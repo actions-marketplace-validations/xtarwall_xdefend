@@ -13,7 +13,8 @@ never installed or run (their dependencies are not in this repo), and they are n
 
 Other languages (read by `action/langs.js`; same four states, and `python`, `go`, `java` (Maven) and `gradle` (Kotlin)
 prefixes): `<lang>-wired-block` = installed yes, wired yes, mode block; `<lang>-wired-observe` = yes, yes, observe;
-`<lang>-not-wired` = yes, no, none; `<lang>-not-installed` = no, no, none. Decoys are "no" for all of them.
+`<lang>-not-wired` = yes, no, none; `<lang>-not-installed` = no, no, none. Decoys are "no" for all of them. The Java fixtures register the filter with a `FilterRegistrationBean`, the Kotlin ones with a Spring `@Bean` (a filter
+that is only constructed is "unclear").
 
 | Fixture | What it is | installed | wired | mode | decoys |
 |---|---|---|---|---|---|
