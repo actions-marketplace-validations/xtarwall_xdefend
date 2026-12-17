@@ -1,0 +1,66 @@
+<?php
+
+declare(strict_types=1);
+
+namespace XDefend\Symfony;
+
+use Symfony\Component\HttpFoundation\File\UploadedFile;
+use Symfony\Component\HttpFoundation\Request;
+use XDefend\Globals;
+use XDefend\Js;
+use XDefend\XDefend;
+
+/**
+ * The guard's info from a Symfony HttpFoundation Request (also Laravel's Illuminate\Http\Request, which extends it):
+ * REQUEST_URI raw, the headers, the client IP the app reads (getClientIp, which honours your trusted proxies), the
+ * parsed form ($request->request), the uploaded files and the raw content (read through getContent(true), so the app
+ * can still read it).
+ */
+final class RequestInfo
+{
+    public static function build(XDefend $g, Request $r): array
+    {
+        $uri = $r->server->get('REQUEST_URI');
+        if (!is_string($uri) || $uri === '') {
+            $uri = $r->getRequestUri();
+        }
+        $multi = $r->headers->all();
+        $headers = Globals::nodeHeaders($multi);
+        $raw = [];
+        foreach ($multi as $n => $vals) {
+            $raw[Js::lower((string) $n)] = array_map(static fn ($v) => Js::latin1((string) $v), (array) $vals);
+        }
+        if ($g->ipOf || $g->proxyHops > 0) {
+            $ip = Globals::ip($g, $r, $r->server->get('REMOTE_ADDR'), $headers['x-forwarded-for'] ?? null);
+        } else {
+            $ip = $r->getClientIp();
+        }
+        $files = [];
+        self::flatFiles($r->files->all(), '', $files);
+        $open = static function () use ($r) {
+            try {
+                $res = $r->getContent(true);
+            } catch (\LogicException $e) {
+                $s = $r->getContent();
+                $res = fopen('php://temp', 'w+b');
+                fwrite($res, $s);
+                rewind($res);
+            }
+            return $res;
+        };
+        return Globals::build($g, $r->getRealMethod(), Js::latin1($uri), $headers, $ip, $r->request->all(), $files, $open, $raw);
+    }
+
+    private static function flatFiles(array $files, string $prefix, array &$out): void
+    {
+        foreach ($files as $k => $f) {
+            $field = $prefix === '' ? (string) $k : $prefix . '[' . $k . ']';
+            if (is_array($f)) {
+                self::flatFiles($f, $field, $out);
+            } elseif ($f instanceof UploadedFile) {
+                $full = method_exists($f, 'getClientOriginalPath') ? $f->getClientOriginalPath() : null;
+                $out[] = [$field, (string) $f->getClientOriginalName(), (string) $f->getClientMimeType(), $full, $f->getPathname(), $f->getError()];
+            }
+        }
+    }
+}

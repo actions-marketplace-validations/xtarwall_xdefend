@@ -121,7 +121,7 @@ jobs:
         working-directory: php
         run: |
           composer update --no-interaction --no-progress --prefer-dist
-          php tests/run.php
+          XDEFEND_REQUIRE_FRAMEWORKS=1 php tests/run.php
       - name: The PHP IDNA table is the JVM one (generated from go/idna_table.go)
         run: cmp php/resources/idna.txt jvm/src/main/resources/com/xtarwall/xdefend/idna.txt
 

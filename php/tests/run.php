@@ -6,6 +6,9 @@ declare(strict_types=1);
 // dev dependencies (PSR-15 and framework tests), else the package's own autoloader (core tests only).
 error_reporting(E_ALL);
 set_error_handler(static function (int $no, string $msg, string $file, int $line): bool {
+    if (!(error_reporting() & $no)) {
+        return false; // silenced with @
+    }
     throw new \ErrorException($msg, 0, $no, $file, $line); // a warning or notice anywhere is a failure
 });
 $vendor = __DIR__ . '/../vendor/autoload.php';

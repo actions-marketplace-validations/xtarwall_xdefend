@@ -518,6 +518,16 @@ Options mirror the JavaScript ones (`mode`, `allowBlock`, `disable`, `decoys`, `
 `inspectBody`, `maxBody`, `maxRead`, `maxUpload`, `proxyHops`, `ipOf`, `maxSources`, `hints`, `now`, `onError`). A
 guard is safe to share between threads. Tests: `mvn verify` in `jvm/`.
 
+## PHP
+
+The same guard and the same answers for PHP 8.1+, in `php/` (Composer name `xtarwall/xdefend`): no dependencies, no
+network code. Zero code change for any PHP app, WordPress included, with one php.ini line
+(`auto_prepend_file = …/php/prepend.php`, `XDEFEND_MODE=block` in the environment), or `\XDefend\Globals::guard()` as the first
+line of `index.php`, a PSR-15 middleware, a Laravel middleware and a Symfony `kernel.request` subscriber. It inspects
+what PHP's own parser hands the app (`$_POST`, `$_FILES`, `php://input`). Tests: `php tests/run.php` in `php/` (the
+conformance suite, `conformance/http-cases.json` through `php -S`, the parser tests; `composer update` adds PSR-15,
+Symfony and Laravel). See `php/README.md`, which also says what is a sketch. Not on Packagist yet.
+
 Other languages: `rules/rules.json` holds the rules as data (patterns in a portable form Python, Go and the JVM read the same
 way, constants, responses; see `rules/README.md`) and `conformance/cases.json` is the contract every port must pass.
 
