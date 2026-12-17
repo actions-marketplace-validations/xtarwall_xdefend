@@ -8,6 +8,7 @@ touches and (in block mode) blocks the source for block_seconds. Nothing is ever
 
 import hashlib
 import re
+import threading
 
 from .rules import SPEC, PATTERNS, atob, header_of, js_trim, whatwg_path_search
 
@@ -77,6 +78,7 @@ class DecoyGuard(object):
         self._now = now if callable(now) else None
         self._on_error = on_error if callable(on_error) else (lambda e: None)
         self._blocked = {}
+        self._lock = threading.Lock()  # one decoy guard may be shared between threads
 
     def _t(self):
         if self._now:
@@ -102,22 +104,24 @@ class DecoyGuard(object):
     def is_blocked(self, ip):
         if not ip or not self._block_ms:
             return False
-        until = self._blocked.get(ip)
-        if until is None:
-            return False
-        if until <= self._t():
-            del self._blocked[ip]
-            return False
-        return True
+        with self._lock:
+            until = self._blocked.get(ip)
+            if until is None:
+                return False
+            if until <= self._t():
+                self._blocked.pop(ip, None)
+                return False
+            return True
 
     def report(self, decoy_id, info=None):
         """one touch: blocks the source locally (block_seconds). Returns 0: nothing is sent (local-only)."""
         info = info or {}
         ip = info.get("ip")
         if ip and self._block_ms:
-            if len(self._blocked) > _D["blockTableMax"]:
-                self._blocked.clear()
-            self._blocked[ip] = self._t() + self._block_ms
+            with self._lock:
+                if len(self._blocked) > _D["blockTableMax"]:
+                    self._blocked.clear()
+                self._blocked[ip] = self._t() + self._block_ms
         return 0
 
     def record_read(self, ref, info=None):

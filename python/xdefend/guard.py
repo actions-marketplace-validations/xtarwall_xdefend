@@ -1,6 +1,8 @@
 """The XDefend in-app guard, ported from guard.js: local-only (no reporter, no console, no network code).
 
-Every request is checked in your own process against the rules (rules.py). In "observe" mode (the default) a match
+Every request is checked in your own process against the rules (rules.py). One guard is safe to share between threads
+(threaded WSGI servers, Django under ASGI, free-threaded Python): its tables sit behind one lock, held only for the
+table work, never while a rule runs. In "observe" mode (the default) a match
 lets the request through and records the rule; in "block" mode it is answered 403, a source that keeps matching gets
 429 for a while, and a source that touched one of your decoys gets 403 for block_seconds. Any error inside the guard
 lets the request through (fail open; on_error is told). Nothing ever leaves the process.
@@ -10,6 +12,7 @@ import heapq
 import math
 import re
 import sys
+import threading
 import time
 
 from .rules import SPEC, RULES, match_rules, request_context
@@ -65,17 +68,44 @@ def source_key(ip):
     return k[0] if k else None
 
 
-def _clamp(v, spec):
-    d, lo, hi = spec["default"], spec["min"], spec["max"]
+_JS_WS = "".join(chr(c) for c in (9, 10, 11, 12, 13, 32, 0xA0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF)) + "".join(chr(c) for c in range(0x2000, 0x200B))
+_RADIX = {"0x": 16, "0o": 8, "0b": 2}
+
+
+def _js_number(v):
+    """JavaScript Number(v) for the option values a caller can pass (None = an absent option = NaN, as undefined)."""
     if v is None:
-        return d
+        return float("nan")
+    if isinstance(v, str):
+        t = v.strip(_JS_WS)
+        if t == "":
+            return 0.0
+        r = _RADIX.get(t[:2].lower())
+        if r:
+            try:
+                return float(int(t[2:], r)) if t[2:] and "_" not in t and t[2:].isascii() else float("nan")
+            except ValueError:
+                return float("nan")
+        if t in ("Infinity", "+Infinity", "-Infinity"):
+            return float(t.replace("Infinity", "inf"))
+        if not t.isascii() or "_" in t or t.lower().lstrip("+-") in ("inf", "infinity", "nan"):
+            return float("nan")
+        try:
+            return float(t)
+        except ValueError:
+            return float("nan")
     try:
-        n = float(v)
+        return float(v)
     except Exception:
-        return d
+        return float("nan")
+
+
+def _clamp(v, spec):
+    """guard.js clamp(v, default, min, max): Number(v), the default when not finite, else clamped."""
+    n = _js_number(v)
     if not math.isfinite(n):
-        return d
-    return max(lo, min(n, hi))
+        return spec["default"]
+    return max(spec["min"], min(n, spec["max"]))
 
 
 _hinted = False
@@ -151,6 +181,7 @@ class Guard(object):
         self._counts = {}       # key -> [ws, prev, cur, nets], least recently matched first
         self._nets = {}         # network -> {key: None} of its COUNTING keys, least recently matched first
         self._bucket = {"tokens": 0.0, "at": 0}
+        self._lock = threading.RLock()  # the tables above; never held while a rule, a decoy check or ip_of runs
         self.rules = [r.id for r in self._rules]
 
     # ---- helpers -------------------------------------------------------------------------------------------------
@@ -206,6 +237,10 @@ class Guard(object):
             heapq.heapify(self._heap)
 
     def is_blocked(self, ip):
+        with self._lock:
+            return self._is_blocked(ip)
+
+    def _is_blocked(self, ip):
         k = source_key(ip)
         if not k:
             return False
@@ -219,8 +254,9 @@ class Guard(object):
 
     def is_held(self, ip):
         k = source_key(ip)
-        h = self._holds.get(k) if k else None
-        return h is not None and h > self._now()
+        with self._lock:
+            h = self._holds.get(k) if k else None
+            return h is not None and h > self._now()
 
     def _purge_holds(self, t):
         while self._holds:
@@ -321,8 +357,9 @@ class Guard(object):
         return 0 if tokens >= 1 else math.ceil(((1 - tokens) * rl["per_ms"]) / rl["matches"])
 
     def sources(self):
-        return {"blocked": len(self._blocked), "held": len(self._holds), "counting": len(self._counts), "networks": len(self._nets),
-                "heapNodes": len(self._heap), "overflowTokens": self._bucket["tokens"]}
+        with self._lock:
+            return {"blocked": len(self._blocked), "held": len(self._holds), "counting": len(self._counts), "networks": len(self._nets),
+                    "heapNodes": len(self._heap), "overflowTokens": self._bucket["tokens"]}
 
     # ---- the decision ------------------------------------------------------------------------------------------
     def decide(self, info, inspect_body=None):
@@ -330,9 +367,13 @@ class Guard(object):
         try:
             ip = info.get("ip")
             blocking = self.mode() == "block"
-            if blocking and self.is_blocked(ip):
-                return {"respond": dict(R["blocked"]), "rule": None}
-            wait = self._limited_for(ip) if blocking else 0
+            if blocking:
+                with self._lock:
+                    if self._is_blocked(ip):
+                        return {"respond": dict(R["blocked"]), "rule": None}
+                    wait = self._limited_for(ip)
+            else:
+                wait = 0
             if wait > 0:
                 lim = R["limited"]
                 return {"respond": {"status": lim["status"], "text": lim["text"], "headers": {lim["retryAfterHeader"]: str(int(math.ceil(wait / 1000)))}}, "rule": None}
@@ -343,7 +384,11 @@ class Guard(object):
                 except Exception as e:
                     self._on_error(e)
                 if hit:
-                    self._block_ip(ip, self._block_ms)
+                    try:
+                        with self._lock:
+                            self._block_ip(ip, self._block_ms)
+                    except Exception as e:  # the decoy answer is decided: a bookkeeping error never undoes it
+                        self._on_error(e)
                     return {"respond": dict(R["decoyRoute"] if hit["kind"] == "route" else R["decoyCanary"]), "rule": None}
             ctx = request_context(info, self._inspect_body if inspect_body is None else inspect_body, self._max_body)
             r = match_rules(ctx, self._rules)
@@ -353,7 +398,11 @@ class Guard(object):
                 _hint_once(r.id, "blocked" if blocking else "observed")
             if not blocking:
                 return {"respond": None, "rule": r.id}
-            self._note_match(ip)
+            try:
+                with self._lock:
+                    self._note_match(ip)
+            except Exception as e:  # the 403 is decided: a bookkeeping error never lets the request through
+                self._on_error(e)
             return {"respond": dict(R["blocked"]), "rule": r.id}
         except Exception as e:
             self._on_error(e)

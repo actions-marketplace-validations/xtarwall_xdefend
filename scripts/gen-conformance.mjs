@@ -60,6 +60,15 @@ const EDGE = [
   { url: `/f?u=${E("http://metadata/computeMetadata/v1/")}` }, { url: `/f?u=${E("http://METADATA.google.internal./")}` }, { url: `/f?u=${E("http://instance-data./latest")}` },
   { url: `/f?u=${E("http://169.254.1.2:x\u2028y/")}` }, { url: `/f?u=${E("http://exa mple.169.254.1.2/")}` }, { url: `/f?u=${E("http://a..169.254.1.2/")}` },
   { url: `/f?u=${E("http://münchen.169-254-169-254.de/")}` }, { url: `/f?u=${E("http://١٦٩.254.169.254/")}` }, { url: `/f?u=${E("http://169.254.169.254．/")}` },
+  // hosts with code points a URL host drops (HOST_IGNORED): every Node and every port must read the bare host
+  { url: `/f?u=${E("http://169.254.1.1\u2064/latest")}` }, { url: `/f?u=${E("http://169.254.169.253\u180e/")}` }, { url: `/f?u=${E("http://instance-data\u2064/latest")}` },
+  { url: `/f?u=${E("http://metadata\u2064/computeMetadata/v1/")}` }, { url: `/f?u=${E("http://169.254.\u3164169.254/")}` }, { url: `/f?u=${E("http://169.254.169.254\u{1D173}/")}` },
+  { url: `/f?u=${E("http://169.\u{E0100}254.169.254/")}` }, { url: `/f?u=${E("http://169.254.2.\u20611/")}` }, { url: `/f?u=${E("http://1\u00ad69.254.170.2/")}` }, { url: `/f?u=${E("http://exam\u2064ple.com/")}` },
+  { url: "/api/hooks", method: "POST", body: { u: "http://169.254.1.1\ufeff/" } },
+  // bodies as Express's parsers hand them over: JSON sent chunked or padded with whitespace past maxBody (parsed, so compact),
+  // and urlencoded forms (express.urlencoded: flat, a repeated key becomes an array)
+  { url: "/api/pay", method: "POST", body: { amount: -5 } }, { url: "/api/pay", method: "POST", body: { amount: "-5", note: "x" } }, { url: "/api/pay", method: "POST", body: { amount: ["1", "-5"] } },
+  { url: "/api/hooks", method: "POST", body: { u: "http://169.254.169.254/", pad: "" } },
   { url: `/f?u=${E("http:\\\\169.254.169.254\\x")}` }, { url: `/f?u=${E("ws://2852039166/")}` }, { url: `/f?u=${E("ftp:/2852039166/")}` }, { url: `/f?u=${E("javascript://169.254.169.254")}` },
   { url: "/api/hooks", method: "POST", body: { list: [{ deep: { url: "http://[64:ff9b::a9fe:a9fe]/" } }] } }, { url: "/api/hooks", method: "POST", body: { "http://169.254.169.254/": 1 } },
   { url: "/api/hooks", method: "POST", body: '{"u":"http://example.com/ok","n":1}' }, { url: "/api/hooks", method: "POST", body: '{"u":"http:\\/\\/2852039166\\/"}' },
@@ -185,7 +194,7 @@ function vectors(requests) {
     "a@b@169.254.169.254", "169.254.169.254:80", "169.254.169.254:x", "169.254.169.254:99999", ":80", "", "@", "exa mple.com", "a..b", "1..2.3.4", "1.2.3.4.5", "1.2.3.256", "1.2.65536", "0x", "0x.0x.0x.0x",
     "08.1.1.1", "09", "0xg.1.1.1", "1.2.3.4.", "1.2.3.4..", "METADATA.Google.Internal", "metad%61ta.google.internal", "%31%36%39.254.169.254", "%zz.com", "１６９．２５４．１６９．２５４",
     "169。254。169。254", "münchen.de", "١٦٩.254.169.254", "[2001:db8::1]", "[2001:db8::1]:443", "[fd00:ec2::254%25eth0]", "[1::2::3]", "[::1.2.3.4]", "[::01.2.3.4]", "[::256.2.3.4]",
-    "[1:2:3:4:5:6:7:8]", "[1:2:3:4:5:6:7:8:9]", "[::]", "[:1]", "[1:]", "169-254-169-254.nip.io", "a.169.254.1.2", "a_b.example", "x­ample.com", "Kelvin.example", "a‍b.example", "xn--mnchen-3ya.de", "1.0x10.0.1", "0x1.0X2.03.4"];
+    "[1:2:3:4:5:6:7:8]", "[1:2:3:4:5:6:7:8:9]", "[::]", "[:1]", "[1:]", "169-254-169-254.nip.io", "a.169.254.1.2", "a_b.example", "x­ample.com", "Kelvin.example", "a‍b.example", "xn--mnchen-3ya.de", "169.254.1.1\u2064", "instance-data\u2064", "a\u2064b.example", "1.0x10.0.1", "0x1.0X2.03.4"];
   const whatwgHost = hosts.map((a) => { let h = null; try { h = new URL("http://" + a + "/").hostname; } catch { /* failure */ } return { authority: a, hostname: h }; });
   const v4In = ["169.254.169.254", "2852039166", "0xa9fea9fe", "0251.0376.0251.0376", "169.254.43518", "1.2.3", "1.2.3.4.", "1.2.3.4.5", "256.1.1.1", "1.2.3.256", "0x", "08", "00", "4294967295", "4294967296", "", ".", "1..2"];
   const v6In = ["fd00:ec2::254", "[fd00:ec2::254]", "::", "::1", "1::", "::ffff:169.254.169.254", "64:ff9b::a9fe:a9fe", "1:2:3:4:5:6:7:8", "1:2:3:4:5:6:7:8:9", "1::2::3", "fe80::1%eth0", "::1.2.3.256", "g::1", "12345::1", "1:2:3:4:5:6:7::"];

@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { RULES_JSON } from "../scripts/export-rules.mjs";
 import { PATTERNS, RULE_IDS, requestContext } from "../rules.js";
+import * as RULES_MOD from "../rules.js";
 import { FIXTURES, ORDINARY } from "./defend-fixtures.js";
 
 const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
@@ -89,4 +90,24 @@ test("the RE2 equivalents (for the 4 patterns RE2 cannot read) give the JS answe
     assert.deepEqual(allMatches(us, s), allMatches(new RegExp(PATTERNS.urlStart.source, PATTERNS.urlStart.flags), s), `urlStart on ${JSON.stringify(s.slice(0, 80))}`);
   }
   for (const p of [j.patterns.metadataLiteral.re2Portable, j.patterns.urlStart.re2Portable]) assert.doesNotMatch(p, /\(\?[=!<]|\\[1-9]/);
+});
+
+test("constants.hostIgnored covers every code point this Node's URL parser drops from a host (a port strips the same set)", () => {
+  const { CONSTANTS, requestContext: rc, matchRules: mr } = RULES_MOD;
+  const inSet = (cp) => CONSTANTS.hostIgnored.some(([a, b]) => cp >= a && cp <= b);
+  const missing = [];
+  for (let cp = 0x80; cp <= 0x10ffff; cp++) {
+    if (cp >= 0xd800 && cp <= 0xdfff) continue;
+    let h = null; try { h = new URL("http://a" + String.fromCodePoint(cp) + "b/").hostname; } catch { /* rejected */ }
+    if (h === "ab" && !inSet(cp)) missing.push(cp.toString(16));
+  }
+  assert.deepEqual(missing, [], "add these to HOST_IGNORED in rules.js");
+  // and every one of them, inside a metadata host, is read as that host on this Node (blocked)
+  for (const [a, b] of CONSTANTS.hostIgnored) for (let cp = a; cp <= b; cp++) {
+    const c = String.fromCodePoint(cp);
+    for (const u of [`http://169.254.1.1${c}/`, `http://instance-data${c}/`, `http://169.${c}254.169.254/`]) {
+      const ctx = rc({ method: "GET", url: "/f?u=" + encodeURIComponent(u), headers: {} }, { inspectBody: true });
+      assert.equal(mr(ctx)?.id, "ssrf.metadata-host", `U+${cp.toString(16)} in ${JSON.stringify(u)}`);
+    }
+  }
 });

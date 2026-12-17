@@ -405,11 +405,20 @@ def _bare_hit(u):
 # ---- the WHATWG URL host parser (what new URL(...).hostname gives, or None where it throws) ------------------------
 _FORBIDDEN_DOMAIN = frozenset(chr(c) for c in range(0x20)) | frozenset(" #%/:<>?@[\\]^|\x7f")
 _UTS46_DOTS = {"\u3002": ".", "\uff0e": ".", "\uff61": "."}
-_IGNORED = frozenset("\u00ad\u200b\u2060\ufeff\u034f\u180b\u180c\u180d\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f")
+# the code points a URL host drops (constants.hostIgnored, the set Node 24's URL parser maps to nothing): stripped from an
+# authority before it is parsed (as rules.js ssrfHit does) and again after percent-decoding (Node 24 does), so a host
+# such as "169.254.1.1\u2064" is read as the bare address on every runtime
+_IGNORED = frozenset(chr(c) for a, b in C["hostIgnored"] for c in range(a, b + 1))
+_IGNORED_TABLE = dict.fromkeys(ord(c) for c in _IGNORED)
+
+
+def strip_host_ignored(s):
+    """s without the hostIgnored code points (rules.js HOST_IGNORED_RE)."""
+    return s.translate(_IGNORED_TABLE) if not s.isascii() else s
 
 
 def _domain_to_ascii(domain):
-    s = "".join(ch for ch in domain if ch not in _IGNORED)
+    s = strip_host_ignored(domain)
     s = unicodedata.normalize("NFKC", s)
     s = unicodedata.normalize("NFKC", s.lower())
     s = "".join(_UTS46_DOTS.get(ch, ch) for ch in s)
@@ -804,7 +813,7 @@ def _ssrf_hit(c):
                 to = e.start() if e else len(u)
                 if js_len(u[frm:to]) > C["slashlessMax"]:
                     return True
-            authority = u[frm:to]
+            authority = strip_host_ignored(u[frm:to])
             host = authority[authority.rfind("@") + 1:]
             if not P["hostParseHint"].search(host) and not P["nonAscii"].search(host):
                 continue
