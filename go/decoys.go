@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"math"
+	"net/http"
 	"regexp"
 	"strings"
 	"sync"
@@ -90,17 +91,19 @@ var (
 	basicRe  = regexp.MustCompile(`^[bB][aA][sS][iI][cC]` + jsWS + `+([A-Za-z0-9+/=]+)$`)
 )
 
+// pathOnly is the path of a request target; an absolute http(s) target (any case: Go lowercases the scheme) is its
+// WHATWG path, or, for a host WHATWG rejects but Go accepts, the text after the authority (never "/").
 func pathOnly(url string) string {
 	s := url
 	if s == "" {
 		s = "/"
 	}
 	var p string
-	if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") {
+	if hasPrefixFold(s, "http://") || hasPrefixFold(s, "https://") {
 		if ps, err := whatwgPathSearch(s); err == nil {
 			p = strings.SplitN(ps, "?", 2)[0]
 		} else {
-			p = "/"
+			p = afterAuthority(s)
 		}
 	} else {
 		p = s
@@ -114,25 +117,65 @@ func pathOnly(url string) string {
 	return p
 }
 
+// afterAuthority is the path of "scheme://authority/path?query#frag" as Go's URL parser reads it.
+func afterAuthority(s string) string {
+	if i := strings.Index(s, "://"); i >= 0 {
+		s = s[i+3:]
+	}
+	i := strings.IndexAny(s, "/?#")
+	if i < 0 || s[i] != '/' {
+		return "/"
+	}
+	s = s[i:]
+	if j := strings.IndexAny(s, "?#"); j >= 0 {
+		s = s[:j]
+	}
+	return s
+}
+
+// credential is the key in one credential header value: a bearer / token value, both halves of basic, or the value.
+func credential(v string) []string {
+	if v == "" || jsLen(v) > 4096 {
+		return nil
+	}
+	if m := bearerRe.FindStringSubmatch(v); m != nil {
+		return []string{jsTrim(m[2])}
+	}
+	if m := basicRe.FindStringSubmatch(v); m != nil {
+		if t, err := atob(m[1]); err == nil {
+			parts := strings.Split(t, ":")
+			return []string{parts[0], strings.Join(parts[1:], ":")}
+		}
+		return nil
+	}
+	return []string{jsTrim(v)}
+}
+
+// headerValues is every value of name in h (as given, lower case, or canonical).
+func headerValues(h http.Header, name string) []string {
+	if h == nil {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, k := range [3]string{name, strings.ToLower(name), http.CanonicalHeaderKey(name)} {
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, h[k]...)
+		}
+	}
+	return out
+}
+
+// credentials: the keys in every credential header, read from the joined value (Headers) and from each raw value
+// (RawHeaders): "X-Api-Key: <canary>" repeated with a second value is still the canary to r.Header.Get.
 func (d *DecoyGuard) credentials(info Info) []string {
 	var out []string
 	for _, n := range d.cred {
-		v := headerOf(info.Headers, n)
-		if v == "" || jsLen(v) > 4096 {
-			continue
+		out = append(out, credential(headerOf(info.Headers, n))...)
+		for _, v := range headerValues(info.RawHeaders, n) {
+			out = append(out, credential(v)...)
 		}
-		if m := bearerRe.FindStringSubmatch(v); m != nil {
-			out = append(out, jsTrim(m[2]))
-			continue
-		}
-		if m := basicRe.FindStringSubmatch(v); m != nil {
-			if t, err := atob(m[1]); err == nil {
-				parts := strings.Split(t, ":")
-				out = append(out, parts[0], strings.Join(parts[1:], ":"))
-			}
-			continue
-		}
-		out = append(out, jsTrim(v))
 	}
 	kept := out[:0]
 	for _, x := range out {
@@ -165,33 +208,55 @@ func (d *DecoyGuard) Inspect(info Info) *DecoyHit {
 
 // IsBlocked reports whether Report blocked ip in this decoy guard (BlockSeconds).
 func (d *DecoyGuard) IsBlocked(ip string) bool {
-	if ip == "" || d.blockMs == 0 {
+	k := sourceKey(ip)
+	if k == "" || d.blockMs == 0 {
 		return false
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	until, ok := d.blocked[ip]
+	until, ok := d.blocked[k]
 	if !ok {
 		return false
 	}
 	if until <= d.now() {
-		delete(d.blocked, ip)
+		delete(d.blocked, k)
 		return false
 	}
 	return true
 }
 
-// Report records one touch: it blocks the source locally (BlockSeconds). Nothing is sent: it returns 0.
+// Report records one touch: it blocks the source locally (BlockSeconds), keyed as Guard keys a source (an IPv6
+// address by its /64). Nothing is sent: it returns 0. A full table drops expired blocks, then the ones that end
+// soonest; it is never wiped (the JS client wipes it, which let a source with many addresses clear every block).
 func (d *DecoyGuard) Report(decoyID string, info Info) int {
-	if info.IP != "" && d.blockMs > 0 {
+	k := sourceKey(info.IP)
+	if k != "" && d.blockMs > 0 {
 		d.mu.Lock()
-		if len(d.blocked) > spec.Decoys.BlockTableMax {
-			d.blocked = map[string]float64{}
+		now := d.now()
+		if _, ok := d.blocked[k]; !ok && len(d.blocked) >= spec.Decoys.BlockTableMax {
+			d.evict(now)
 		}
-		d.blocked[info.IP] = d.now() + d.blockMs
+		d.blocked[k] = now + d.blockMs
 		d.mu.Unlock()
 	}
 	return 0
+}
+
+// evict makes room in a full block table (d.mu held): expired blocks go first, else the one that ends soonest.
+func (d *DecoyGuard) evict(now float64) {
+	soonest, first := "", 0.0
+	for k, u := range d.blocked {
+		if u <= now {
+			delete(d.blocked, k)
+			continue
+		}
+		if soonest == "" || u < first {
+			soonest, first = k, u
+		}
+	}
+	if len(d.blocked) >= spec.Decoys.BlockTableMax && soonest != "" {
+		delete(d.blocked, soonest)
+	}
 }
 
 // RecordRead: call it when your code reads a row; true (and a touch) when ref is one of your honey records.

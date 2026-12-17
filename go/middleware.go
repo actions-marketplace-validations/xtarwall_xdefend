@@ -4,54 +4,187 @@ package xdefend
 // would decode twice), the headers, the source IP and, with body inspection on, the body: what a JavaScript app's
 // body parser hands the JS guard (express.json() and friends), read here because Go has no parser in front.
 //
-// Bodies, as the JS guard sees them behind express.json() and express.urlencoded() (the reference Python port does
-// the same, from rules.json guard.bodyReadCap):
-//   - JSON (application/json, application/*+json; never jsonp) and urlencoded forms, chunked or not, up to MaxRead
-//     bytes (default bodyReadCap, 102,400: body-parser's 100 kB): parsed, as the parsers hand them over. A JSON object
-//     or array is walked whole by the SSRF rule (a URL past MaxBody is still found) and JSON.stringify of it is compact,
-//     so whitespace cannot push a field past MaxBody. A form is a flat object; a repeated key, an array.
-//   - a body that does not parse, or one past MaxRead, is checked as its raw text (the first MaxBody characters).
-//   - gzip / deflate bodies are inflated first (as body-parser does), at most MaxRead bytes.
-//   - block mode only: a JSON or form body the guard cannot read whole (past MaxRead, or a content encoding it cannot
-//     undo) is answered 413 / 415, as Express's body parser answers it before the JS guard (or the app) ever runs.
-//     Observe mode never answers: such a body goes on, its first MaxRead bytes checked.
-//   - other types (text, multipart, binary) are not read, as in JS.
-// Headers repeated in the request are joined as Node's http module joins them. The next handler always gets the body
-// unchanged: every byte read is handed on, followed by the rest of the stream.
+// Bodies. A Go handler decodes a body whatever its Content-Type says (json.NewDecoder(r.Body) never looks at it), so
+// with body inspection on the middleware reads EVERY body except a clearly binary one:
+//   - skipped (never read): image/* (but image/svg+xml, which is text), audio/*, video/*, font/*, and
+//     application/octet-stream, zip, gzip, x-gzip, x-tar, x-bzip2, zstd, x-7z-compressed, x-rar-compressed, vnd.rar,
+//     pdf, wasm, protobuf, x-protobuf, vnd.google.protobuf, grpc*, msgpack, x-msgpack, vnd.msgpack, cbor. Even then the
+//     first 64 bytes are peeked: a body that starts like JSON ('{' or '[') or like UTF-16/32 text is read as below.
+//   - every other body (JSON, forms, text, XML, multipart, a missing or unknown type), chunked or not, up to MaxRead
+//     bytes (default bodyReadCap, 102,400: body-parser's 100 kB; Options.MaxRead raises it, up to 64 MiB). Every view
+//     the app could take is inspected together: the body as JSON (an object or array, walked whole by the SSRF rule;
+//     JSON.stringify of it is compact, so whitespace cannot push a field past MaxBody), a urlencoded form as
+//     r.ParseForm reads it (a repeated key, an array), and multipart/form-data or multipart/mixed as
+//     r.ParseMultipartForm reads it (each named part's value, quoted-printable undone, at most MaxRead bytes; a file
+//     part's content too unless the part's own type is binary). A body that is none of these is its raw text (the
+//     first MaxBody characters).
+//   - gzip / deflate bodies are inflated first (net/http never inflates a request body, so the guard then sees more
+//     than the app does, which is safe), at most MaxRead bytes.
+//   - block mode only: a body the guard cannot read whole (past MaxRead), one in a content encoding it cannot undo,
+//     or one in UTF-16 / UTF-32 (a BOM or the NUL pattern of JSON text in those encodings: encoding/json reads UTF-8
+//     only, so the guard cannot read it the way the app would) is answered 413 / 415 / 415, as Express's body parser
+//     answers it before the JS guard (or the app) ever runs. A legitimate body over MaxRead (an upload) is refused
+//     too: raise Options.MaxRead for such routes. Observe mode never answers: such a body goes on, its first MaxRead
+//     bytes checked.
+// Headers repeated in the request are joined as Node's http module joins them for the rules; the raw values go in
+// Info.RawHeaders too, so a decoy canary is found in any one of them. The request target is the raw target the server
+// read; for an absolute-form target ("GET http://host/path") it is the path and query net/http hands the handler
+// (r.URL.EscapedPath() and r.URL.RawQuery), whatever the host. The next handler always gets the body unchanged: every
+// byte read is handed on, followed by the rest of the stream.
 
 import (
 	"bytes"
 	"compress/gzip"
 	"compress/zlib"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
-	"regexp"
 	"strings"
 )
 
-var (
-	jsonTypeRe = regexp.MustCompile(`^application/(?:[!#$&^_.+0-9a-z-]*\+)?json\b`) // never application/jsonp
-	formTypeRe = regexp.MustCompile(`^application/x-www-form-urlencoded\b`)
-)
+var binaryTypes = map[string]bool{"application/octet-stream": true, "application/zip": true, "application/gzip": true,
+	"application/x-gzip": true, "application/x-tar": true, "application/x-bzip2": true, "application/zstd": true,
+	"application/x-7z-compressed": true, "application/x-rar-compressed": true, "application/vnd.rar": true,
+	"application/pdf": true, "application/wasm": true, "application/protobuf": true, "application/x-protobuf": true,
+	"application/vnd.google.protobuf": true, "application/msgpack": true, "application/x-msgpack": true,
+	"application/vnd.msgpack": true, "application/cbor": true}
 
-type bodyKind int
+// mediaType is the lower-case type/subtype of a Content-Type value ("" when there is none).
+func mediaType(contentType string) string {
+	return strings.ToLower(strings.TrimSpace(strings.SplitN(contentType, ";", 2)[0]))
+}
 
-const (
-	bodyNone bodyKind = iota
-	bodyJSON
-	bodyForm
-)
-
-// kindOf: the bodies an Express app's express.json() / express.urlencoded() would parse.
-func kindOf(contentType string) bodyKind {
-	ct := strings.ToLower(contentType)
-	switch {
-	case jsonTypeRe.MatchString(ct):
-		return bodyJSON
-	case formTypeRe.MatchString(ct):
-		return bodyForm
+// binaryType: a clearly binary body, never read (see the list above).
+func binaryType(contentType string) bool {
+	mt := mediaType(contentType)
+	if binaryTypes[mt] || strings.HasPrefix(mt, "application/grpc") {
+		return true
 	}
-	return bodyNone
+	if mt == "image/svg+xml" {
+		return false
+	}
+	for _, p := range []string{"image/", "audio/", "video/", "font/"} {
+		if strings.HasPrefix(mt, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// textStart: the first bytes of a body that reads as JSON or as UTF-16 / UTF-32 text, so it is read even under a
+// binary type.
+func textStart(b []byte) bool {
+	if wideText(b) {
+		return true
+	}
+	for _, c := range b {
+		switch c {
+		case ' ', '\t', '\n', '\r':
+			continue
+		case '{', '[':
+			return true
+		}
+		return false
+	}
+	return false
+}
+
+// wideText: a body in UTF-16 or UTF-32: a BOM, or the NUL pattern JSON text in those encodings starts with (two ASCII
+// characters: 00 00 00 xx, xx 00 00 00, 00 xx 00 xx, xx 00 xx 00). encoding/json reads UTF-8 only.
+func wideText(b []byte) bool {
+	if len(b) >= 2 && (b[0] == 0xfe && b[1] == 0xff || b[0] == 0xff && b[1] == 0xfe) {
+		return true
+	}
+	if len(b) < 4 {
+		return false
+	}
+	if b[0] == 0 && b[1] == 0 && b[2] == 0xfe && b[3] == 0xff {
+		return true
+	}
+	a := func(c byte) bool { return c >= 0x09 && c < 0x7f }
+	z := func(c byte) bool { return c == 0 }
+	return z(b[0]) && z(b[1]) && z(b[2]) && a(b[3]) || a(b[0]) && z(b[1]) && z(b[2]) && z(b[3]) ||
+		z(b[0]) && a(b[1]) && z(b[2]) && a(b[3]) || a(b[0]) && z(b[1]) && a(b[2]) && z(b[3])
+}
+
+// add sets k, turning a repeated key into an array of its values (express.urlencoded(), r.ParseForm).
+func (o *objBuilder) add(k string, v any) {
+	if i, ok := o.idx[k]; ok {
+		if arr, isArr := o.props[i].v.([]any); isArr {
+			o.props[i].v = append(arr, v)
+		} else {
+			o.props[i].v = []any{o.props[i].v, v}
+		}
+		return
+	}
+	o.set(k, v)
+}
+
+// multipartFields reads a multipart body as r.ParseMultipartForm does (NextPart undoes quoted-printable): each named
+// part's value, at most max bytes, a file part's content too unless its own type is binary. ok is false for a body
+// that is not well-formed multipart; the caller then inspects the raw text.
+func multipartFields(raw []byte, boundary string, max int) (jsObject, bool) {
+	if boundary == "" {
+		return nil, false
+	}
+	mr := multipart.NewReader(bytes.NewReader(raw), boundary)
+	var o objBuilder
+	for {
+		p, err := mr.NextPart()
+		if err == io.EOF {
+			return o.done(), true
+		}
+		if err != nil {
+			return nil, false
+		}
+		name := p.FormName()
+		if name == "" || p.FileName() != "" && binaryType(p.Header.Get("Content-Type")) {
+			continue
+		}
+		b, err := io.ReadAll(io.LimitReader(p, int64(max)))
+		if err != nil {
+			return nil, false
+		}
+		o.add(name, utf8Text(b))
+	}
+}
+
+// bodyValue is a body read whole, as every view the app could take of it (see the top of this file).
+func bodyValue(raw []byte, contentType string, max int) any {
+	text := utf8Text(raw)
+	var views []any
+	if v, err := jsonParse(text); err == nil {
+		switch v.(type) {
+		case jsObject, []any:
+			views = append(views, v)
+		}
+	}
+	mt := mediaType(contentType)
+	switch {
+	case mt == "application/x-www-form-urlencoded":
+		views = append(views, parseForm(text))
+	case mt == "multipart/form-data" || mt == "multipart/mixed":
+		if _, params, err := mime.ParseMediaType(contentType); err == nil {
+			if f, ok := multipartFields(raw, params["boundary"], max); ok {
+				views = append(views, f)
+			} else {
+				views = append(views, text)
+			}
+		} else {
+			views = append(views, text)
+		}
+	}
+	switch len(views) {
+	case 0:
+		return text
+	case 1:
+		if s, ok := views[0].(string); ok {
+			return s
+		}
+		return parsedJSON{views[0]}
+	}
+	return parsedJSON{views}
 }
 
 // parseForm is express.urlencoded() (Node querystring): a flat object, a repeated key an array, '+' a space.
@@ -65,16 +198,7 @@ func parseForm(text string) jsObject {
 		if i := strings.IndexByte(piece, '='); i >= 0 {
 			k, v = piece[:i], piece[i+1:]
 		}
-		k, v = decParam(k), decParam(v)
-		if i, ok := o.idx[k]; ok {
-			if arr, isArr := o.props[i].v.([]any); isArr {
-				o.props[i].v = append(arr, v)
-			} else {
-				o.props[i].v = []any{o.props[i].v, v}
-			}
-			continue
-		}
-		o.set(k, v)
+		o.add(decParam(k), decParam(v))
 	}
 	return o.done()
 }
@@ -187,13 +311,10 @@ func (g *Guard) ipFrom(peer, xff string) string {
 
 // InfoFrom is the request info the middleware hands to Decide: the raw target, the headers, the source IP and (with
 // body inspection on) the body, which it reads and puts back for the next handler. unread is "" when the body was read
-// whole or not wanted, "too-large" or "encoding" for a JSON or form body it could not read whole.
+// whole or not wanted, "too-large" for a body it could not read whole, "encoding" for one in a content encoding it
+// cannot undo or in UTF-16 / UTF-32.
 func (g *Guard) InfoFrom(r *http.Request) (info Info, unread string) {
-	target := r.RequestURI
-	if target == "" && r.URL != nil {
-		target = r.URL.RequestURI()
-	}
-	info = Info{Method: r.Method, URL: target, Headers: nodeHeaders(r.Header)}
+	info = Info{Method: r.Method, URL: requestTarget(r), Headers: nodeHeaders(r.Header), RawHeaders: r.Header}
 	if g.ipOf != nil {
 		info.IP = g.callIPOf(r)
 	} else {
@@ -202,12 +323,22 @@ func (g *Guard) InfoFrom(r *http.Request) (info Info, unread string) {
 	if !g.inspectBody || r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0 {
 		return info, ""
 	}
-	kind := kindOf(r.Header.Get("Content-Type"))
-	if kind == bodyNone {
-		return info, ""
-	}
+	ct := r.Header.Get("Content-Type")
 	enc := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding")))
-	if enc != "" && enc != "identity" && enc != "gzip" && enc != "x-gzip" && enc != "deflate" {
+	plain := enc == "" || enc == "identity"
+	if binaryType(ct) {
+		if !plain {
+			return info, "" // compressed binary: net/http hands the app the compressed bytes, never text
+		}
+		head, _, err := readBody(r, 64)
+		if err != nil {
+			g.onError(err)
+		}
+		if !textStart(head) {
+			return info, ""
+		}
+	}
+	if !plain && enc != "gzip" && enc != "x-gzip" && enc != "deflate" {
 		return info, "encoding"
 	}
 	if r.ContentLength > int64(g.maxRead) && g.Mode() == Block {
@@ -217,23 +348,45 @@ func (g *Guard) InfoFrom(r *http.Request) (info Info, unread string) {
 	if err != nil {
 		g.onError(err)
 	}
-	if enc != "" && enc != "identity" {
+	if !plain {
 		var ok bool
 		raw, ok = inflate(raw, enc, g.maxRead)
 		whole = whole && ok
 	}
-	switch {
-	case kind == bodyJSON && whole:
-		info.Body = jsonBody(raw)
-	case kind == bodyForm && whole:
-		info.Body = parsedJSON{parseForm(utf8Text(raw))}
-	default:
-		info.Body = utf8Text(raw)
+	if wideText(raw) {
+		info.Body = utf8Text(bytes.ReplaceAll(raw, []byte{0}, nil)) // observe mode: ASCII text in UTF-16 / UTF-32
+		return info, "encoding"
 	}
 	if !whole {
+		info.Body = utf8Text(raw)
 		return info, "too-large"
 	}
+	info.Body = bodyValue(raw, ct, g.maxRead)
 	return info, ""
+}
+
+// requestTarget is the raw target the server read (never a decoded path). An absolute-form target ("GET
+// http://host/p?q") is the path and query net/http hands the handler, whatever its host: Go accepts hosts the WHATWG
+// parser rejects (1.2.3.4.5, an IPv6 zone, '<'), so the URL text itself is never handed on.
+func requestTarget(r *http.Request) string {
+	t := r.RequestURI
+	if t != "" && (strings.HasPrefix(t, "/") || t == "*") || r.URL == nil {
+		if t == "" {
+			return "/"
+		}
+		return t
+	}
+	p := r.URL.EscapedPath()
+	if p == "" {
+		p = r.URL.Opaque
+	}
+	if p == "" {
+		p = "/"
+	}
+	if r.URL.RawQuery != "" || r.URL.ForceQuery {
+		p += "?" + r.URL.RawQuery
+	}
+	return p
 }
 
 // callIPOf runs Options.IPOf; a panicking IPOf is reported and the request is still checked, without an IP (guard.js).
@@ -245,20 +398,6 @@ func (g *Guard) callIPOf(r *http.Request) (ip string) {
 		}
 	}()
 	return g.ipOf(r)
-}
-
-// jsonBody: a JSON body as the app's parser would hand it to the guard (an object or array), else its text.
-func jsonBody(raw []byte) any {
-	text := utf8Text(raw)
-	v, err := jsonParse(text)
-	if err != nil {
-		return text
-	}
-	switch v.(type) {
-	case jsObject, []any:
-		return parsedJSON{v}
-	}
-	return text
 }
 
 // parsedJSON carries a body the middleware already parsed, so Decide does not parse it again.

@@ -43,6 +43,10 @@ type Info struct {
 	// Headers: http.Header, or any map with lower-case names; a name is looked up as given, in lower case and in
 	// canonical form.
 	Headers http.Header
+	// RawHeaders (optional): the request's own headers with every value of a repeated header kept (r.Header; the
+	// middleware fills it). Headers holds them joined as Node joins them, which is what the rules read; a decoy canary
+	// is looked for in each raw value as well, since a Go app reads r.Header.Get (the first value) or any one of them.
+	RawHeaders http.Header
 	// IP is the source address; "" when unknown (nothing is then counted or blocked for it).
 	IP string
 	// Body, when body inspection is on: a string or []byte (body text), a json.RawMessage (a JSON body: an object
