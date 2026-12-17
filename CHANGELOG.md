@@ -6,9 +6,10 @@
   a part the guard cannot fully inspect — opaque binary bytes it does not decode, or bytes past the read budget
   (`maxRead` / `maxBody`). By default the upload keeps working: the part passes un-scanned (the documented 0.1.4
   behaviour, unchanged). With `strictUploads: true` (JS core and Cloudflare Worker), `strict_uploads=True` (Python) or
-  `Options.StrictUploads` (Go), block mode refuses such a request — `413 Payload Too Large` in the Python and Go
-  adapters, `403 Forbidden` in the JavaScript core, which has no 413 — while observe mode only records it (rule
-  `body.unscanned`, never blocked, never rate-limit-counted). Default off, so an app that sets nothing sees no change.
+  `Options.StrictUploads` (Go), block mode refuses such a request with `403 Forbidden` in every adapter — the JavaScript
+  core and the Python and Go middleware, the same answer the guard gives for an un-inspectable body — while observe mode
+  only records it (rule `body.unscanned`, never blocked, never rate-limit-counted). Default off, so an app that sets
+  nothing sees no change.
   It covers multipart parts only (a non-multipart declared-binary body is not refused) and does nothing when body
   inspection is off. No new dependency and no network code. Implemented in the JS core, Python and Go; the JVM, PHP,
   Ruby, .NET, Rust and front-door ports follow in a later wave.

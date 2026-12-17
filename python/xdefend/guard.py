@@ -483,10 +483,10 @@ ENCODING_ID = "body.encoding"
 _ENCODING_RULE = _SyntheticRule(ENCODING_ID, "evasion", "a Content-Encoding the guard cannot undo (only gzip, x-gzip, deflate): 415 in block mode")
 UNSCANNED_ID = "body.unscanned"
 _UNSCANNED_RULE = _SyntheticRule(UNSCANNED_ID, "evasion",
-                                 "a multipart part the guard could not fully inspect (opaque binary): only with strict_uploads on (413 in block mode)")
+                                 "a multipart part the guard could not fully inspect (opaque binary): only with strict_uploads on (403 in block mode)")
 _UNREAD_RESPONSES = {TOO_LARGE_ID: {"status": 413, "text": "Payload Too Large"},
                      ENCODING_ID: {"status": 415, "text": "Unsupported Media Type"},
-                     UNSCANNED_ID: {"status": 413, "text": "Payload Too Large"}}
+                     UNSCANNED_ID: {"status": 403, "text": "Forbidden"}}
 MAX_READ_LIMIT = 64 * 1024 * 1024
 MAX_UPLOAD = 25 * 1024 * 1024  # max_upload's default
 
@@ -498,7 +498,7 @@ def create_guard(mode="observe", **options):
     strict_uploads=False, hints=True, now=None (ms), on_error=None).
 
     strict_uploads (default False): when a multipart body holds a part the guard cannot fully inspect (opaque binary
-    bytes it does not decode), refuse it in block mode (413, rule body.unscanned) instead of letting the upload through.
+    bytes it does not decode), refuse it in block mode (403, rule body.unscanned) instead of letting the upload through.
     Default off: such a part passes un-scanned and uploads keep working. Does nothing when inspect_body is off."""
     return Guard(mode=mode, **options)
 

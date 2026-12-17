@@ -108,7 +108,7 @@ type Options struct {
 	// MaxSources: the size of the block and rate-limit tables (default 50000, 100..1000000). 0 = the default.
 	MaxSources int
 	// StrictUploads (default false): when a multipart body holds a part the guard cannot fully inspect (opaque binary
-	// bytes it does not decode), refuse it in block mode (413, rule body.unscanned) instead of letting the upload
+	// bytes it does not decode), refuse it in block mode (403, rule body.unscanned) instead of letting the upload
 	// through. Default off: such a part passes un-scanned and uploads keep working. Does nothing when InspectBody is off.
 	StrictUploads bool
 	// Hints: Bool(false) = never print the one-time hint line.

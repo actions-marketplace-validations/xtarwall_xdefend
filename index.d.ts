@@ -144,7 +144,7 @@ export interface LiveGuardBaseOptions {
   /** strict uploads (default false): refuse, in block mode, a request whose body held a part the guard could not fully
    *  inspect (opaque binary bytes a raw-multipart adapter could not decode, marked info.unscanned). Default off: such a
    *  part passes un-scanned and uploads keep working. The JS core takes an already-parsed body, so a plain Express app
-   *  never sets info.unscanned; a raw-multipart adapter (the python/, go/ and front/ ports) is what enforces this. */
+   *  never sets info.unscanned; a raw-multipart adapter (the python/ and go/ ports) is what enforces this. */
   strictUploads?: boolean;
   /** slam: true lets a verified console answer deny a path (or switch on a shipped rule) Xtarwall proved for your
    *  organisation, 403 even in observe mode (default off; never with allowBlock: false; at most 100, each for at most a

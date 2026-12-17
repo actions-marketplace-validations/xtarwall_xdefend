@@ -679,10 +679,10 @@ part passes un-scanned, the rest of the body (text fields, text-looking files) i
 the body unchanged. This is the deliberate default: an ordinary app that accepts file uploads sees no change.
 
 **`strictUploads: true` fails closed instead.** When it is on and the guard is in block mode, a request whose multipart
-body holds a part the guard could not fully inspect is refused — `413 Payload Too Large` in the ready-made Python and Go
-adapters (the same answer those adapters already give a body past `maxRead`), `403 Forbidden` in the JavaScript core,
-which has no 413. In observe mode nothing is ever blocked: the event is recorded (rule `body.unscanned`) and the request
-goes through. The switch is pure local decision logic — no new dependency, no network code.
+body holds a part the guard could not fully inspect is refused with `403 Forbidden` in every adapter — the JavaScript
+core and the ready-made Python and Go middleware — the same answer the guard gives for an un-inspectable body
+(`body.uninspectable`). In observe mode nothing is ever blocked: the event is recorded (rule `body.unscanned`) and the
+request goes through. The switch is pure local decision logic — no new dependency, no network code.
 
 Notes and limits:
 
@@ -693,9 +693,9 @@ Notes and limits:
   part that sniffs as real binary is the residual.
 - It does nothing when `inspectBody` is off.
 - The JavaScript core takes an already-parsed body from your app's parser, so it never parses raw multipart itself; it
-  honours an `info.unscanned` marker set by a raw-multipart adapter (the Python, Go and front-door ports). A plain
-  Express app never sets that marker — mount the guard where it can see the raw body (the Python/Go middleware), or use a
-  front-door deployment, to get strict uploads end to end.
+  honours an `info.unscanned` marker set by a raw-multipart adapter (the Python and Go ports). A plain Express app never
+  sets that marker — mount the guard where it can see the raw body (the Python/Go middleware) to get strict uploads end
+  to end.
 
 Disable the resulting event with `disable: ["body.unscanned"]`.
 

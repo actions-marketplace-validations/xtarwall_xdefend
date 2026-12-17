@@ -49,7 +49,7 @@ Full guide: https://github.com/xtarwall/xdefend#python
     and uploaded files whose first 4 KB look like JSON or text, are inspected (at most `max_read` bytes each, else
     413); base64 and quoted-printable parts both decoded and raw. Real binary files are never inspected — a scanning
     blind spot. By default the upload still goes through (the part passes un-scanned); `strict_uploads=True` fails it
-    closed instead (block mode: 413, rule `body.unscanned`; observe mode: reported, never blocked). Default off, so an
+    closed instead (block mode: 403, rule `body.unscanned`; observe mode: reported, never blocked). Default off, so an
     app that accepts file uploads sees no change. It covers multipart parts only (a non-multipart binary body is not
     refused), and does nothing when `inspect_body` is off. Turn the event off with `disable=["body.unscanned"]`.
   - A declared binary type (`image/*`, `audio/*`, `video/*`, `font/*`, `model/*`, `application/octet-stream`,

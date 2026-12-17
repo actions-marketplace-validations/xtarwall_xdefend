@@ -32,7 +32,7 @@ package xdefend
 //     observe mode only reports it. Disable "body.too-large", "body.encoding" or "body.uninspectable" to turn one off.
 //   - a real binary multipart part is never inspected — a scanning blind spot. By default the upload still goes
 //     through (the part passes un-scanned). With Options.StrictUploads the guard fails it closed instead: block mode
-//     answers 413 (rule "body.unscanned"), observe mode reports it and never blocks. Default off, so an app that
+//     answers 403 (rule "body.unscanned"), observe mode reports it and never blocks. Default off, so an app that
 //     accepts file uploads sees no change; it covers multipart parts only. Disable "body.unscanned" to turn it off.
 // Headers repeated in the request are joined as Node's http module joins them for the rules; the raw values go in
 // Info.RawHeaders too, so a decoy canary is found in any one of them. The request target is the raw target the server
@@ -253,7 +253,7 @@ func (g *Guard) readMultipart(scan *multipartScan, r *http.Request) (bodyViews, 
 		return bodyViews{views: views, uninspectable: bad}, "too-large"
 	}
 	if g.strictUploads && scan.unscanned && !bad {
-		// strict uploads: a part the guard could not fully inspect (opaque binary) fails closed (413 in block mode)
+		// strict uploads: a part the guard could not fully inspect (opaque binary) fails closed (403 in block mode)
 		return bodyViews{views: views, uninspectable: bad}, "unscanned"
 	}
 	return bodyViews{views: views, uninspectable: bad}, ""
@@ -313,9 +313,12 @@ func (g *Guard) Check(w http.ResponseWriter, r *http.Request) (pass bool) {
 	d := g.Decide(info)
 	resp := d.Respond
 	if resp == nil && unread != "" && g.Mode() == Block { // after every rule and view (InfoFrom drops a disabled one)
-		if unread == "encoding" {
+		switch unread {
+		case "encoding":
 			resp = unsupportedEncoding
-		} else {
+		case "unscanned":
+			resp = respond(spec.Guard.Responses.Blocked) // 403 Forbidden, matching body.uninspectable (an un-inspectable part)
+		default:
 			resp = payloadTooLarge
 		}
 	}

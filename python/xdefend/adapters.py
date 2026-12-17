@@ -789,7 +789,7 @@ def asgi_middleware(guard, app):
             elif scan is not None:
                 views, unread = await _asgi_multipart(scan, replay, receive)
                 if unread is None and guard._strict_uploads and scan.unscanned:
-                    unread = "unscanned"  # strict uploads: an un-inspectable part fails closed (413 in block mode)
+                    unread = "unscanned"  # strict uploads: an un-inspectable part fails closed (403 in block mode)
             elif kind and not unread:
                 if skip_read(guard, kind, _int(headers.get("content-length"))):
                     unread = "too-large"
@@ -866,7 +866,7 @@ def info_from_environ(guard, env, read_body=None, read_all=None):
             elif scan.seen:
                 views, unread = scan.result()
                 if unread is None and guard._strict_uploads and scan.unscanned:
-                    unread = "unscanned"  # strict uploads: an un-inspectable part fails closed (413 in block mode)
+                    unread = "unscanned"  # strict uploads: an un-inspectable part fails closed (403 in block mode)
     elif kind and not unread and read_body:
         if skip_read(guard, kind, _int(env.get("CONTENT_LENGTH"))):
             unread = "too-large"

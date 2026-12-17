@@ -125,7 +125,7 @@ export const GUARD = Object.freeze({
   // strict uploads: when on, a multipart body with a part the guard could not fully inspect (opaque binary bytes, or
   // bytes past the read budget / maxBody) is refused in block mode instead of letting the upload through. Default off:
   // such a part passes un-scanned (uploads keep working). The JS core takes a parsed body from the app, so a port's
-  // own raw-multipart adapter (python/, go/, front/) enforces this; the JS guard honours an adapter-set info.unscanned.
+  // own raw-multipart adapter (python/, go/) enforces this; the JS guard honours an adapter-set info.unscanned.
   strictUploads: Object.freeze({ default: false }),
   // the block length a console answer may carry (applyConsole; not a local option, ports without a console ignore it)
   consoleBlockSeconds: Object.freeze({ default: 600, min: 1, max: 86_400 }),
@@ -472,7 +472,7 @@ export function createLiveGuard(opts = {}) {
       if (!r) r = matchRules(ctx, consoleOff.size ? rules.filter((x) => !consoleOff.has(x.id) || sr.has(x.id)) : rules);
       if (!r) {
         // strict uploads (after every rule, as the ports answer an unread body): an adapter that parsed a raw
-        // multipart body (python/, go/, front/) marks info.unscanned when a part could not be fully inspected
+        // multipart body (python/, go/) marks info.unscanned when a part could not be fully inspected
         // (opaque binary). The JS core takes an already-parsed body, so a plain Express app never sets this.
         if (strictUploads && info.unscanned) {
           const action = blocking ? "blocked" : "observed";
