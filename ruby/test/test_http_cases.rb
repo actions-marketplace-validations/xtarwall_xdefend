@@ -6,9 +6,9 @@
 require_relative "server_helper"
 
 class TestHttpCases < Minitest::Test
-  # capability-gating (conformance/README.md): this port advertises no extra capability yet, so a case that requires one
-  # (e.g. strictUploads) is skipped. A follow-on wave adds strictUploads to the adapter and drops this reject.
-  CAPS = [].freeze
+  # capability-gating (conformance/README.md): the capabilities this port's adapter advertises; a case requiring one it
+  # does not is skipped (counted, not failed). strictUploads is implemented here.
+  CAPS = ["strictUploads"].freeze
   CASES = load_json(File.join(REPO, "conformance", "http-cases.json"))["cases"].reject { |c| ((c["requires"] || []) - CAPS).any? }
   LISTED = load_json(File.join(__dir__, "http-cases-ruby.json"))["cases"].map { |e| [e["id"], e] }.to_h
 
@@ -21,8 +21,10 @@ class TestHttpCases < Minitest::Test
       body = c["body64"].to_s.unpack1("m")
       e = LISTED[c["id"]]
       hs = c["headers"].reject { |k, _| c["chunked"] && k.casecmp("content-length").zero? }
+      opts = { mode: nil, hints: false }
+      opts[:strict_uploads] = true if (c["options"] || {})["strictUploads"]
       %w[block observe].each do |mode|
-        status, got, seen = Srv.through(XDefend.create(mode: mode, hints: false), c["method"], c["target"], hs, body, chunked: c["chunked"])
+        status, got, seen = Srv.through(XDefend.create(**opts.merge(mode: mode)), c["method"], c["target"], hs, body, chunked: c["chunked"])
         if e && e["serverMayReject"] && status == e["serverStatus"]
           # the server refused the request itself: neither the guard nor the app ever saw it (the listed proof)
           assert_empty seen, "#{c['id']}: the server answered #{status} before the middleware"
