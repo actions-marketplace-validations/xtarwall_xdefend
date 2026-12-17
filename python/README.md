@@ -35,8 +35,13 @@ Full guide: https://github.com/xtarwall/xdefend#python
     JSON (strict, as `json.loads`) and as a form (a declared form type, or text that is strictly `k=v(&k=v)*`): the
     form with repeated keys as lists, plus the first and the last value of each (Django and Starlette hand the app
     the last). The first view a rule matches decides.
-  - `multipart/*`: parsed strictly over the WHOLE body (uploads are not size-limited; the body is spooled, in memory
-    up to 1 MiB then in a temporary file, and replayed to your app). Anything the frameworks read differently makes
+  - `multipart/*`: parsed strictly over the WHOLE body, up to `max_upload` bytes (default 25 MB; the body is spooled,
+    in memory up to 1 MiB then in a temporary file, and replayed to your app). Past `max_upload` (from the
+    content-length before any byte is read, or while streaming) the body is `body.too-large`: 413 in block mode;
+    observe mode reports it and hands your app the spooled bytes and then the rest of the stream, uninspected.
+    The bytes kept for inspection are `max_read` IN ALL (every text field and text-looking file, a decoded part and
+    its raw form both counting), checked as a fixed handful of views. A part is a file only when its filename is a
+    real name once sanitised as Django does (`filename=""`, `"a/"`, `".."` are inspected as text fields). Anything the frameworks read differently makes
     the body uninspectable (403 in block mode, rule `body.uninspectable`): a delimiter not on its own CRLF line, a
     preamble, a backslash or stray quote in a quoted `Content-Disposition` value, a repeated parameter, bytes after
     the closing delimiter other than a CRLF epilogue without a delimiter, more than 1,000 text fields or files, part
@@ -59,6 +64,9 @@ Full guide: https://github.com/xtarwall/xdefend#python
     block mode.**
   - WSGI: a body without a content-length is read only when the server sets `wsgi.input_terminated` (gunicorn and
     waitress do for chunked bodies). Without it PEP 3333 gives the app no body either, so there is nothing to inspect.
+  - JSON followed by other bytes (`{"a":1}junk`): Python's `json.loads`, Django, Starlette and Flask refuse it, but
+    Go's `json.Decoder` reads the first value, so the guard checks that first value as a view too (one answer in
+    every port). At most 4 distinct `charset` parameters are read per body; more makes it uninspectable.
   - Charsets: a body is read as `json.loads(bytes)` reads it (UTF-8, UTF-16 or UTF-32 from a BOM or the null-byte
     pattern), and a declared `charset` must give the same text; a form is read with its declared charset. A body the
     guard cannot read the way your app would (a charset that reads two ways, an unknown charset, bytes that do not

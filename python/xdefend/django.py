@@ -35,7 +35,7 @@ class XDefendMiddleware(object):
                     self.guard._on_error(e)
                     return None if type(e).__name__ == "RawPostDataException" else (b"", False)
                 return b[:cap + 1], len(b) <= cap
-            def read_all(feed):
+            def read_all(scan):
                 # multipart: every byte goes through the strict parser and is spooled; Django then parses the spooled
                 # copy (request._stream, the stream request.read() and its multipart parser read; under ASGI Django
                 # has already spooled the body itself)
@@ -43,7 +43,7 @@ class XDefendMiddleware(object):
                     cl = int(request.META.get("CONTENT_LENGTH") or "")
                 except ValueError:
                     cl = None
-                request._stream = spool_stream(request._stream, cl, feed)
+                request._stream = spool_stream(request._stream, cl, scan)
                 return True
             d = self.guard.decide(info_from_environ(self.guard, request.META, read_body, read_all))
         except Exception as e:  # fail open

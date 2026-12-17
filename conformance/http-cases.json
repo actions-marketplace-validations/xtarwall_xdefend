@@ -599,10 +599,10 @@
   },
   {
    "id": "b-json-decoder-prefix",
-   "about": "a JSON value followed by junk (Go's json.Decoder reads the first value)",
+   "about": "a JSON value followed by junk: only the first-value view (Go's json.Decoder) sees the key \"amount\" (the raw text holds \\u0061mount). Python's json.loads, Django, Starlette and Flask refuse trailing bytes, so this matters for Go; Python checks the view too, so every port gives one answer",
    "definedBy": "policy",
    "method": "POST",
-   "target": "/fetch",
+   "target": "/pay",
    "headers": [
     [
      "Host",
@@ -614,14 +614,14 @@
     ],
     [
      "Content-Length",
-     "53"
+     "24"
     ],
     [
      "Connection",
      "close"
     ]
    ],
-   "body64": "eyJ1IjoiaHR0cDovLzE2OS4yNTQuMTY5LjI1NC9sYXRlc3QvbWV0YS1kYXRhLyJ9fWp1bms=",
+   "body64": "eyJcdTAwNjFtb3VudCI6LTEwMH1qdW5r",
    "block": 403,
    "observe": true
   },
@@ -1126,6 +1126,62 @@
     ]
    ],
    "body64": "LS1YeVoNCkNvbnRlbnQtRGlzcG9zaXRpb246IGZvcm0tZGF0YTsgbmFtZT0iZiI7IGZpbGVuYW1lPSJhLmJpbiINCkNvbnRlbnQtVHlwZTogYXBwbGljYXRpb24vb2N0ZXQtc3RyZWFtDQoNCiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIHsidSI6Imh0dHA6Ly8xNjkuMjU0LjE2OS4yNTQvbGF0ZXN0L21ldGEtZGF0YS8ifQ0KLS1YeVotLQ0K",
+   "block": 403,
+   "observe": true
+  },
+  {
+   "id": "m-empty-filename-field",
+   "about": "filename=\"\" under image/png with a non-text first byte: Django reads it as a text field, so it is inspected as one",
+   "definedBy": "policy",
+   "method": "POST",
+   "target": "/notes",
+   "headers": [
+    [
+     "Host",
+     "h.test"
+    ],
+    [
+     "Content-Type",
+     "multipart/form-data; boundary=XyZ"
+    ],
+    [
+     "Content-Length",
+     "145"
+    ],
+    [
+     "Connection",
+     "close"
+    ]
+   ],
+   "body64": "LS1YeVoNCkNvbnRlbnQtRGlzcG9zaXRpb246IGZvcm0tZGF0YTsgbmFtZT0iZiI7IGZpbGVuYW1lPSIiDQpDb250ZW50LVR5cGU6IGltYWdlL3BuZw0KDQoBc2VlIGh0dHA6Ly8xNjkuMjU0LjE2OS4yNTQvbGF0ZXN0L21ldGEtZGF0YS8NCi0tWHlaLS0NCg==",
+   "block": 403,
+   "observe": true
+  },
+  {
+   "id": "m-dir-filename-field",
+   "about": "filename=\"a/..\" (no file name once sanitised, as Django does): inspected as a text field",
+   "definedBy": "policy",
+   "method": "POST",
+   "target": "/notes",
+   "headers": [
+    [
+     "Host",
+     "h.test"
+    ],
+    [
+     "Content-Type",
+     "multipart/form-data; boundary=XyZ"
+    ],
+    [
+     "Content-Length",
+     "149"
+    ],
+    [
+     "Connection",
+     "close"
+    ]
+   ],
+   "body64": "LS1YeVoNCkNvbnRlbnQtRGlzcG9zaXRpb246IGZvcm0tZGF0YTsgbmFtZT0iZiI7IGZpbGVuYW1lPSJhLy4uIg0KQ29udGVudC1UeXBlOiBpbWFnZS9wbmcNCg0KAXNlZSBodHRwOi8vMTY5LjI1NC4xNjkuMjU0L2xhdGVzdC9tZXRhLWRhdGEvDQotLVh5Wi0tDQo=",
    "block": 403,
    "observe": true
   },

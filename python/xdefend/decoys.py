@@ -33,10 +33,18 @@ def _path_only(url):
     return p or "/"
 
 
-def _credentials_of(headers, names):
+def _credentials_of(headers, names, raw=None):
+    """the credentials in each named header: the value the guard was given (Node-style, repeats joined with ", ") AND
+    every raw value of a repeated header (info["raw_headers"], kept by the ASGI adapter): Starlette's headers.get()
+    hands the app the FIRST value, so "x-api-key: <canary>" sent twice is still the canary."""
     out = []
+    values = []
     for n in names:
-        v = header_of(headers, n) if headers else ""
+        values.append(header_of(headers, n) if headers else "")
+        if isinstance(raw, dict):
+            r = raw.get(n.lower())
+            values.extend(r if isinstance(r, (list, tuple)) else [])
+    for v in values:
         if not isinstance(v, str) or len(v) == 0 or len(v) > 4096:
             continue
         m = _BEARER.match(v)
@@ -91,7 +99,7 @@ class DecoyGuard(object):
         if r is not None:
             return {"decoyId": r, "kind": "route"}
         if self._canaries:
-            for c in _credentials_of(info.get("headers"), self._cred_headers):
+            for c in _credentials_of(info.get("headers"), self._cred_headers, info.get("raw_headers")):
                 d = self._canaries.get(canary_sha256(c))
                 if d:
                     return {"decoyId": d, "kind": "canary"}

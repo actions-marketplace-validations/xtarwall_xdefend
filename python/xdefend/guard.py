@@ -142,7 +142,7 @@ class Guard(object):
         if given:
             raise ValueError("xdefend: %s: the Python guard is local-only (no console reporter yet); leave them out" % ", ".join(given))
         known = {"mode", "allow_block", "allowBlock", "disable", "rules", "decoys", "block_seconds", "blockSeconds", "rate_limit", "rateLimit",
-                 "inspect_body", "inspectBody", "max_body", "maxBody", "max_read", "maxRead", "ip_of", "ipOf", "proxy_hops", "proxyHops", "max_sources", "maxSources",
+                 "inspect_body", "inspectBody", "max_body", "maxBody", "max_read", "maxRead", "max_upload", "maxUpload", "ip_of", "ipOf", "proxy_hops", "proxyHops", "max_sources", "maxSources",
                  "hints", "now", "on_error", "onError"}
         unknown = [k for k in o if k not in known]
         if unknown:
@@ -173,6 +173,10 @@ class Guard(object):
         self._max_body = _opt(o, "max_body", "maxBody")
         mr = _js_number(_opt(o, "max_read", "maxRead"))  # body bytes read (and inflated) per request; 64 MiB at most
         self._max_read = int(max(1, min(mr, MAX_READ_LIMIT))) if math.isfinite(mr) else G["bodyReadCap"]
+        # multipart bytes spooled (to memory, then a temporary file) so the app can still read them; past it the body
+        # is "too-large" (413 in block mode; observe mode hands the rest of the stream to the app uninspected)
+        mu = _js_number(_opt(o, "max_upload", "maxUpload"))
+        self._max_upload = int(max(1, mu)) if math.isfinite(mu) else MAX_UPLOAD
         clock = _opt(o, "now") or (lambda: time.time() * 1000)
         self._clock, self._last_now = clock, 0
         user_on_error = _opt(o, "on_error", "onError")
@@ -476,12 +480,13 @@ _ENCODING_RULE = _SyntheticRule(ENCODING_ID, "evasion", "a Content-Encoding the 
 _UNREAD_RESPONSES = {TOO_LARGE_ID: {"status": 413, "text": "Payload Too Large"},
                      ENCODING_ID: {"status": 415, "text": "Unsupported Media Type"}}
 MAX_READ_LIMIT = 64 * 1024 * 1024
+MAX_UPLOAD = 25 * 1024 * 1024  # max_upload's default
 
 
 def create_guard(mode="observe", **options):
     """create_guard(mode="observe"|"block", allow_block=True, disable=[], decoys=create_decoy_guard(...),
     block_seconds=600, rate_limit={"matches": 10, "per_seconds": 60, "hold_seconds": 60} | False, inspect_body=True,
-    max_body=16384, max_read=102400, proxy_hops=0, ip_of=None, max_sources=50000, hints=True, now=None (ms), on_error=None)."""
+    max_body=16384, max_read=102400, max_upload=26214400, proxy_hops=0, ip_of=None, max_sources=50000, hints=True, now=None (ms), on_error=None)."""
     return Guard(mode=mode, **options)
 
 
