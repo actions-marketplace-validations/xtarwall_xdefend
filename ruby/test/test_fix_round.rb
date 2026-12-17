@@ -297,12 +297,12 @@ class TestFixRound < Minitest::Test
     fake = Object.new
     fake.define_singleton_method(:inspect_request) { |_i| raise XDefend::Rules::TIMEOUT_ERROR, "regexp match timeout" }
     g.instance_variable_set(:@decoys, fake)
-    d = g.decide("method" => "GET", "url" => "/p", "headers" => {}, "ip" => "1.2.3.4")
+    d = g.decide({ "method" => "GET", "url" => "/p", "headers" => {}, "ip" => "1.2.3.4" })
     assert_equal "body.uninspectable", d["rule"]
     assert_equal 403, d["respond"]["status"]
     o = guard(:observe)
     o.instance_variable_set(:@decoys, fake)
-    d = o.decide("method" => "GET", "url" => "/p", "headers" => {}, "ip" => "1.2.3.4")
+    d = o.decide({ "method" => "GET", "url" => "/p", "headers" => {}, "ip" => "1.2.3.4" })
     assert_equal "body.uninspectable", d["rule"]
     assert_nil d["respond"]
   end
