@@ -7,10 +7,9 @@
 // repeats runs over a whole file. Files, bytes, folder entries, guards and mounts are capped, and the whole scan has a
 // time budget. When a cap or the budget stops it, the scan is "partial", and a partial scan never meets `require`.
 //
-// TODO(python): JS/TS only. A Python app using the xdefend package is not seen: detect xdefend in pyproject.toml,
-// requirements*.txt, Pipfile, poetry.lock and setup.cfg (installed), and create_guard( with .asgi( / .wsgi( or
-// xdefend.django.XDefendMiddleware in MIDDLEWARE (wired), with fixtures under test/fixtures. Until then the README says
-// "JavaScript and TypeScript only".
+// Other languages (action/langs.js): Python, Go and Java/Kotlin are read for install AND wiring (a manifest names the
+// package, the source mounts the guard); PHP, Ruby, .NET and Rust only for the manifest line (wiring: "not checked yet").
+// Their guards join the JavaScript ones below (kind "live", with `lang` set), so the same answers and require levels hold.
 //
 // What it reports, and how sure it is:
 //   installed  @xtarwall/xdefend in a package.json (any, outside node_modules), a deno.json import, or a copied-in
@@ -29,13 +28,17 @@
 
 import { opendirSync, readFileSync, lstatSync, openSync, readSync, closeSync } from "node:fs";
 import { join, relative, sep, posix } from "node:path";
+import { kindOf, readManifest, readSourceLang, WIRING_READ, LANG_NAMES } from "./langs.js";
 
 export const PKG = "@xtarwall/xdefend";
 export const CONSOLE_PKG = "@xtarwall/xdefend-console";
 /** folders never read: installed packages, version control, and build output (a bundle would count a guard twice) */
 export const SKIP_DIRS = new Set(["node_modules", ".git", ".hg", ".svn", "dist", "build", "out", "coverage", ".next", ".nuxt", ".svelte-kit", ".turbo", ".wrangler", ".vercel", ".output", ".cache", "bower_components", "jspm_packages"]);
+/** folders the OTHER languages never read (dependencies and build output of Python, Go, Java/Kotlin and the manifests of PHP,
+ *  Ruby, .NET and Rust); JavaScript inside them is still read, as before */
+const OTHER_SKIP = new Set(["vendor", ".venv", "venv", "target", "bin", "obj", "__pycache__", ".gradle", ".tox", "site-packages"]);
 /** folders of tests, fixtures and examples, at any depth below the folder checked: a guard there is not your server's */
-export const TEST_DIRS = new Set(["test", "tests", "__tests__", "__mocks__", "__fixtures__", "fixtures", "spec", "e2e", "examples", "example"]);
+export const TEST_DIRS = new Set(["test", "tests", "__tests__", "__mocks__", "__fixtures__", "fixtures", "spec", "e2e", "examples", "example", "testdata"]);
 const TEST_FILE_RE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
 /** the caps; scan() takes overrides (the tests use tiny ones) */
 export const LIMITS = Object.freeze({
@@ -55,6 +58,8 @@ const SOURCE_RE = /\.(?:[cm]?[jt]s|[jt]sx)$/;
 const DTS_RE = /\.d\.[cm]?ts$/;
 const JSON_NAMES = new Set(["package.json", "package-lock.json", "deno.json", "deno.jsonc"]);
 const DEP_FIELDS = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"];
+const DEV_FIELDS = new Set(["devDependencies", "test scope", "require-dev", "development", "dev-dependencies"]);
+const isJsInstall = (i) => i.via === "npm" || i.via === "deno";
 const SLAM_MIN = [0, 1, 2];  // slam ("Slam the hole" on XDefeat) needs @xtarwall/xdefend 0.1.2 or later
 const MARKERS = ["createLiveGuard", "createDecoyGuard", PKG];
 
@@ -210,6 +215,7 @@ export function walk(root, lim = LIMITS, ignore = [], deadline = Infinity) {
   let stopped = null, entries = 0, testsSkipped = 0;
   const skip = (p) => { if (!ignore.length) return false; const r = relative(root, p).split(sep).join("/"); return ignore.some((x) => r === x || r.startsWith(x + "/")); };
   const stack = [root];
+  const noOther = new Set();   // folders at or below one of OTHER_SKIP
   outer: while (stack.length) {
     const dir = stack.pop();
     let d;
@@ -233,21 +239,24 @@ export function walk(root, lim = LIMITS, ignore = [], deadline = Infinity) {
       if (st.isDirectory()) {
         if (SKIP_DIRS.has(name)) continue;
         if (TEST_DIRS.has(name)) { testsSkipped++; continue; }
+        if (OTHER_SKIP.has(name) || noOther.has(dir)) noOther.add(p);
         stack.push(p); continue;
       }
       if (!st.isFile()) continue;
       const json = JSON_NAMES.has(name);
-      if (!json && !(SOURCE_RE.test(name) && !DTS_RE.test(name))) continue;
-      if (!json && TEST_FILE_RE.test(name)) { testsSkipped++; continue; }
+      const js = !json && SOURCE_RE.test(name) && !DTS_RE.test(name);
+      const other = json || js || noOther.has(dir) ? null : kindOf(name);   // Python, Go, Java/Kotlin and the manifests of the other languages
+      if (!json && !js && !other) continue;
+      if (js && TEST_FILE_RE.test(name)) { testsSkipped++; continue; }
       if (files.length >= lim.files) { stopped = `the file limit (${fmt(lim.files)} files) was reached`; break outer; }
-      files.push({ path: p, name, size: st.size, json });
+      files.push({ path: p, name, size: st.size, json, other });
     }
   }
   return { files, stopped, testsSkipped };
 }
 
 /** a file too big to parse: does it mention the guard? Read in 1 MB chunks; true, false, or null when a cap stopped it */
-function mentionsGuard(path, out, lim, deadline) {
+function mentionsGuard(path, out, lim, deadline, markers = MARKERS) {
   let fd;
   try { fd = openSync(path, "r"); } catch { return null; }
   try {
@@ -259,7 +268,7 @@ function mentionsGuard(path, out, lim, deadline) {
       if (n <= 0) return false;
       pos += n; out.bytesRead += n;
       const chunk = tail + buf.toString("latin1", 0, n);
-      if (MARKERS.some((m) => chunk.includes(m))) return true;
+      if (markers.some((m) => chunk.includes(m))) return true;
       tail = chunk.slice(-64);
     }
   } catch { return null; } finally { try { closeSync(fd); } catch { /* ignore */ } }
@@ -297,7 +306,7 @@ export function scan(root, base = root, options = {}) {
     if (f.size > (f.json ? lim.jsonBytes : lim.fileBytes)) {
       out.skippedLarge.push(file);
       if (f.json) { if (f.name !== "package-lock.json") partial(out, `${file} is over ${mb(lim.jsonBytes)} and was not read`); continue; }
-      if (mentionsGuard(f.path, out, lim, deadline) !== false) out.unreadGuardFiles.push(file);
+      if (mentionsGuard(f.path, out, lim, deadline, f.other ? ["xdefend", "XDefend"] : MARKERS) !== false) out.unreadGuardFiles.push(file);
       continue;
     }
     if (out.bytesRead + f.size > lim.totalBytes) { partial(out, `the read limit (${mb(lim.totalBytes)} in all) was reached`); break; }
@@ -308,6 +317,8 @@ export function scan(root, base = root, options = {}) {
     if (f.name === "package.json") readPackageJson(text, file, out);
     else if (f.name === "package-lock.json") readLock(text, file, out);
     else if (f.json) readDeno(text, file, out);
+    else if (f.other === "manifest") out.installs.push(...readManifest(f.name, text, file));
+    else if (f.other) out.guards.push(...readSourceLang(f.name, text, file));
     else { const rec = readSource(text, file, out, lim, deadline); if (rec) recs.push(rec); }
   }
   link(recs, out, lim);
@@ -724,11 +735,14 @@ export const REQUIRE_LEVELS = ["none", "installed", "wired", "block"];
 /** the four answers, each with its evidence. Values: installed yes|dev|vendored|no, wired yes|unclear|no,
  *  mode block|observe|mixed|unknown|none (over every live guard found, mounted or not), decoys yes|unknown|no. */
 export function summarize(r) {
-  const prod = r.installs.filter((i) => i.field !== "devDependencies");
+  const prod = r.installs.filter((i) => !DEV_FIELDS.has(i.field));
   const installed = prod.length ? "yes" : r.installs.length ? "dev" : r.vendored.length ? "vendored" : "no";
   const live = r.guards.filter((g) => g.kind === "live"), decoy = r.guards.filter((g) => g.kind === "decoy");
   const mountedLive = live.filter((g) => g.mounts.length), mountedDecoy = decoy.filter((g) => g.mounts.length);
-  const wired = mountedLive.length || mountedDecoy.length ? "yes" : r.guards.length ? "unclear" : "no";
+  // languages whose manifest is read but whose wiring is not (yet): never reported as wired, never as "no"
+  const unchecked = [...new Set(r.installs.filter((i) => i.lang && !WIRING_READ.has(i.lang)).map((i) => i.lang))];
+  let wired = mountedLive.length || mountedDecoy.length ? "yes" : r.guards.length ? "unclear" : "no";
+  if (wired === "no" && unchecked.length) wired = "unclear";
   // every live guard counts for the mode, mounted or not: one this check saw no mount for may still be mounted
   // through a helper it cannot follow. A file too big to read that mentions the guard makes the mode unreadable.
   let mode = "none";
@@ -738,19 +752,21 @@ export function summarize(r) {
   }
   const unread = r.unreadGuardFiles ?? [];
   if (unread.length) mode = "unknown";
-  const anyDecoys = decoy.some((g) => g.decoys === "yes"), unknownDecoys = decoy.some((g) => g.decoys === "unknown");
-  const decoys = anyDecoys ? "yes" : unknownDecoys ? "unknown" : "no";
+  const decoyView = [...decoy, ...live.filter((g) => g.lang)];        // a port's guard carries its decoys answer itself
+  const anyDecoys = decoyView.some((g) => g.decoys === "yes"), unknownDecoys = decoyView.some((g) => g.decoys === "unknown");
+  const decoys = anyDecoys ? "yes" : unknownDecoys || unchecked.length ? "unknown" : "no";
   const linked = live.some((g) => g.decoysLinked);
   const consoleOn = live.some((g) => g.console), consoleInstalled = r.consoleInstalls.length > 0;
   // slam needs 0.1.2+: per install, the version in the nearest lockfile above it, else the lowest its spec allows
   let slamCapable = null;
-  const vs = r.installs.map((i) => {
+  const vs = r.installs.filter(isJsInstall).map((i) => {
     const lock = r.lockVersions.filter((l) => l.dir === "." || i.dir === l.dir || (i.dir ?? "").startsWith(l.dir + "/")).sort((a, b) => b.dir.length - a.dir.length)[0];
     return minVersion(lock ? lock.version : i.spec);
   }).filter(Boolean);
   if (installed !== "vendored" && vs.length) slamCapable = vs.every((v) => atLeast(v, SLAM_MIN));
+  const langs = [...new Set([...r.installs.map((i) => i.lang ?? "js"), ...(r.vendored.length ? ["js"] : []), ...r.guards.map((g) => g.lang ?? "js")])].sort((a, b) => (a === "js" ? -1 : b === "js" ? 1 : a < b ? -1 : 1));
   const customOnly = r.guards.filter((g) => !g.mounts.length && g.customs > 0);
-  return { installed, wired, mode, decoys, decoysLinked: linked, console: consoleOn, consoleInstalled, slamCapable, live, decoy, mountedLive, mountedDecoy, customOnly, unread, partial: r.partial ?? [] };
+  return { installed, wired, mode, decoys, decoysLinked: linked, console: consoleOn, consoleInstalled, slamCapable, live, decoy: decoyView, langs, unchecked, guardCount: r.guards.length, mountedLive, mountedDecoy, customOnly, unread, partial: r.partial ?? [] };
 }
 
 /** does the result meet `require`? Each level includes the ones before it. An unreadable mode never meets "block",
@@ -759,10 +775,11 @@ export function evaluate(s, level) {
   const reasons = [];
   if (level === "none") return { ok: true, reasons };
   if (s.partial?.length) reasons.push(`the scan is partial (${s.partial.join("; ")}), and this check never passes a require level on a partial scan`);
-  if (s.installed === "no") reasons.push(`${PKG} is not a dependency of any package.json here, not in a deno.json, and no copied-in guard.js was found`);
+  if (s.installed === "no") reasons.push(`XDefend is not installed here: ${PKG} is not in any package.json or deno.json, no copied-in guard.js was found, and no manifest names it for Python, Go, Java/Kotlin, PHP, Ruby, .NET or Rust`);
   if (level === "wired" || level === "block") {
-    if (s.wired === "no") reasons.push("no guard is created (no createLiveGuard or createDecoyGuard call was found outside tests, fixtures and examples)");
-    else if (s.wired === "unclear") reasons.push(`a guard is created, but no mount was found (guard.express() or guard.worker(handler), in the guard's own file or a file that imports it)${s.customOnly?.length ? "; guard.decide() calls are not counted, since this check cannot tell whether they run on every request" : ""}; if you mount it in a way this check cannot follow, use require: installed`);
+    if (s.wired === "unclear" && s.unchecked?.length && !s.guardCount) reasons.push(`wiring is not checked yet for ${s.unchecked.map((l) => LANG_NAMES[l]).join(", ")}: this check reads only the install line for ${s.unchecked.length > 1 ? "them" : "it"}, so it cannot say a guard is wired; use require: installed`);
+    else if (s.wired === "no") reasons.push("no guard is created (no createLiveGuard or createDecoyGuard call, and no Python create_guard, Go xdefend.New or Java/Kotlin XDefendFilter, was found outside tests, fixtures and examples)");
+    else if (s.wired === "unclear") reasons.push(`a guard is created, but no mount was found (JavaScript: guard.express() or guard.worker(handler), in the guard's own file or a file that imports it; Python: guard.asgi / guard.wsgi in the same file; Go: g.Middleware or g.Check in the same file)${s.customOnly?.length ? "; guard.decide() calls are not counted, since this check cannot tell whether they run on every request" : ""}; if you mount it in a way this check cannot follow, use require: installed`);
   }
   if (level === "block") {
     if (s.mode === "none") reasons.push("no live guard (createLiveGuard) was found, so nothing is in block mode");

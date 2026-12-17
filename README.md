@@ -47,9 +47,22 @@ read it before you install it.
 whether a guard is wired into your server, the mode it starts in and whether decoys are set. It is static and offline:
 it reads files only, runs nothing from your repo, installs nothing, has no network code and needs no token or secret.
 
-JavaScript and TypeScript only for now: a Python app using the `xdefend` package (requirements.txt, pyproject.toml,
-Pipfile; `guard.asgi(...)`, `guard.wsgi(...)` or `xdefend.django.XDefendMiddleware`) is reported as installed: no,
-wired: no. Python detection is planned.
+It reads these languages today:
+
+- **JavaScript and TypeScript:** installed, wired, mode, decoys, console (as before).
+- **Python, Go, Java and Kotlin:** installed (a manifest names the package: `pyproject.toml`, `requirements*.txt`, `Pipfile`
+  or `setup.cfg` for `xdefend`; `go.mod` for `github.com/xtarwall/xdefend/go`; `pom.xml` or `build.gradle(.kts)` for
+  `com.xtarwall:xdefend`), wired (`guard.asgi(...)` / `guard.wsgi(...)` on a `create_guard(...)` guard, or
+  `xdefend.django.XDefendMiddleware` in `MIDDLEWARE`; `g.Middleware` or `g.Check` on an `xdefend.New(...)` guard; a
+  `new XDefendFilter(XDefend.create(...))`) and the mode, read from a literal option only. Wiring is read one file at a
+  time: a guard made in one file and mounted in another is reported as `unclear`, never as `yes`.
+- **PHP, Ruby, .NET and Rust:** the install line only (`xtarwall/xdefend` in `composer.json`, gem `xdefend` in a
+  `Gemfile` or `.gemspec`, `Xtarwall.XDefend` in a `.csproj`, crate `xdefend` in `Cargo.toml`). The wiring is **not
+  checked yet** for these: `wired` is `unclear` (never `yes`, never `no`) and `require: wired` or `block` does not pass.
+  Use `require: installed` for them.
+
+For the languages other than JavaScript, decoys are read only as "a decoys option is passed" (or not), and
+`vendor/`, `.venv/`, `venv/`, `target/`, `bin/` and `obj/` are never read.
 
 ```yaml
 name: XDefend check

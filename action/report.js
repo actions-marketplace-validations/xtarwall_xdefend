@@ -4,6 +4,7 @@
 // the runner's older ##[ form), and table cells lose control characters, pipes, backticks, HTML and link syntax.
 // Long lists are capped (top N, "and M more") so a big or hostile repo cannot flood the log or the summary.
 import { PKG, LIMITS, fmt } from "./scan.js";
+import { LANG_NAMES } from "./langs.js";
 
 /** the workflow-command forms the runner acts on: "::" (and its older "##[" form, found anywhere in a line) */
 const defuse = (s) => s.replace(/::/g, ": :").replace(/##\[/g, "## [");
@@ -16,6 +17,7 @@ export const cell = (s) => String(s).slice(0, 200).replace(CONTROL, " ").replace
 export const code = (s) => "`" + String(s).slice(0, 160).replace(CONTROL, " ").replace(/`/g, "'").replace(/\|/g, "\\|") + "`";
 /** a repo-derived value for a plain log line: one line, no control characters, no workflow command */
 export const plain = (s) => defuse(String(s).slice(0, 200).replace(CONTROL, " "));
+const DEV_FIELDS = new Set(["devDependencies", "test scope", "require-dev", "development", "dev-dependencies"]);
 const at = (x) => `${x.file}:${x.line}`;
 const where = (list) => list.length ? list.slice(0, 3).map((x) => code(at(x))).join(", ") + (list.length > 3 ? ` and ${fmt(list.length - 3)} more` : "") : "";
 export const MAX_ROWS = 50;          // per-guard rows in the summary
@@ -34,12 +36,13 @@ export function annotation(level, message, pos) {
  *  many more), a warning per partial-scan reason, then one error per unmet requirement */
 export function annotations(r, s, v, level) {
   const out = [];
-  if (s.installed === "no") out.push(annotation("warning", `XDefend (${PKG}) is not installed here: no package.json dependency, deno.json import or copied-in guard.js was found.`));
+  if (s.installed === "no") out.push(annotation("warning", `XDefend is not installed here: no package.json dependency (${PKG}), deno.json import, copied-in guard.js, or Python, Go, Java/Kotlin, PHP, Ruby, .NET or Rust manifest line was found.`));
+  for (const l of s.unchecked ?? []) out.push(annotation("notice", `${LANG_NAMES[l]}: XDefend is in the manifest, but this check does not read ${LANG_NAMES[l]} wiring yet, so "wired" is unclear. Not a claim that it is missing.`, r.installs.find((i) => i.lang === l)));
   if (s.installed === "dev") { const i = r.installs[0]; out.push(annotation("notice", `${PKG} is only in devDependencies: fine when a bundler (Wrangler, esbuild) builds it into your app, but a production install that leaves dev dependencies out will not have it.`, i)); }
   const kinds = { unmounted: [], observe: [], unread: [] };
   for (const g of r.guards) {
-    const what = g.kind === "live" ? "createLiveGuard" : "createDecoyGuard";
-    if (!g.mounts.length) kinds.unmounted.push(annotation("warning", `${what}: this guard is created, but no mount was found (guard.express() in app.use or a node:http handler, or guard.worker(handler) in a Worker, in this file or a file that imports the guard from it)${g.customs ? "; guard.decide() is used, but it is not counted, since this check cannot tell whether it runs on every request" : ""}. A guard that is never mounted checks nothing.`, g));
+    const what = g.lang ? g.what : g.kind === "live" ? "createLiveGuard" : "createDecoyGuard";
+    if (!g.mounts.length) kinds.unmounted.push(annotation("warning", `${what}: this guard is created, but no mount was found (${g.lang ? "in this file; a guard made in one file and mounted in another is not followed for this language" : "guard.express() in app.use or a node:http handler, or guard.worker(handler) in a Worker, in this file or a file that imports the guard from it"})${g.customs ? "; guard.decide() is used, but it is not counted, since this check cannot tell whether it runs on every request" : ""}. A guard that is never mounted checks nothing.`, g));
     if (g.kind !== "live") continue;
     if (g.mode === "observe") kinds.observe.push(annotation("notice", `Observe mode (${plain(g.modeHow)}): matching requests are recorded and let through; nothing is blocked. Set mode: "block" when you are ready.`, g));
     if (g.mode === null) kinds.unread.push(annotation("notice", `Mode ${plain(g.modeHow)}. This check reads the source only, so it does not guess a mode built at run time.`, g));
@@ -56,7 +59,8 @@ export function annotations(r, s, v, level) {
 
 function installedCell(r, s) {
   if (s.installed === "yes" || s.installed === "dev") {
-    const i = r.installs.find((x) => s.installed === "dev" || x.field !== "devDependencies");
+    const i = r.installs.find((x) => s.installed === "dev" || !DEV_FIELDS.has(x.field));
+    if (i.lang) return [`${s.installed === "dev" ? "Yes, dev/test dependency only" : "Yes"}: ${LANG_NAMES[i.lang]}, ${code(i.spec)} in ${cell(i.file)}`, where(r.installs)];
     const lockOf = r.lockVersions.filter((l) => l.dir === "." || i.dir === l.dir || (i.dir ?? "").startsWith(l.dir + "/")).sort((a, b) => b.dir.length - a.dir.length)[0];
     const lock = lockOf ? ` (lockfile: ${code(lockOf.version)})` : "";
     const label = s.installed === "dev" ? "Yes, devDependencies only" : "Yes";
@@ -71,8 +75,9 @@ function wiredCell(r, s) {
     const mounts = [...s.mountedLive, ...s.mountedDecoy].flatMap((g) => g.mounts);
     return [`Yes: ${[...new Set(mounts.map((m) => m.how))].slice(0, 5).map(cell).join("; ")}`, where(mounts)];
   }
+  if (s.wired === "unclear" && !r.guards.length && s.unchecked?.length) return [`Not checked yet: the ${s.unchecked.map((l) => LANG_NAMES[l]).join(", ")} wiring is not read, only the install line`, where(r.installs.filter((i) => s.unchecked.includes(i.lang)))];
   if (s.wired === "unclear") return [`Unclear: a guard is created, but no mount was found${s.customOnly.length ? " (guard.decide() calls are not counted)" : ""}`, where(r.guards)];
-  return ["No: no createLiveGuard or createDecoyGuard call found", ""];
+  return ["No: no guard call found (createLiveGuard, createDecoyGuard, Python create_guard, Go xdefend.New or XDefendFilter)", ""];
 }
 
 function modeCell(s) {
@@ -89,7 +94,7 @@ function decoysCell(s) {
   const linked = s.decoysLinked ? "; linked to the live guard (touchers blocked in block mode)" : "";
   const yes = s.decoy.filter((g) => g.decoys === "yes");
   if (s.decoys === "yes") return [`Yes: ${[...new Set(yes.flatMap((g) => g.decoyKinds))].join(", ")}${linked}`, where(yes)];
-  if (s.decoys === "unknown") { const g = s.decoy.find((x) => x.decoys === "unknown"); return [`Could not read: ${cell(g.decoysHow.replace(/^could not read: /, ""))}`, where([g])]; }
+  if (s.decoys === "unknown") { const g = s.decoy.find((x) => x.decoys === "unknown"); if (!g) return [`Not checked yet: decoys are not read for ${s.unchecked.map((l) => LANG_NAMES[l]).join(", ")}`, ""]; return [`Could not read: ${cell(g.decoysHow.replace(/^could not read: /, ""))}`, where([g])]; }
   return ["None set", ""];
 }
 
@@ -137,7 +142,7 @@ export function renderSummary(r, s, v, level, tips) {
     L.push("", "| Guard | Where | Mode | Mounted |", "|---|---|---|---|");
     for (const g of r.guards.slice(0, MAX_ROWS)) {
       const mounted = g.mounts.length ? `${cell(g.mounts[0].how)}${g.mounts.length + g.moreMounts > 1 ? ` (+${fmt(g.mounts.length + g.moreMounts - 1)} more)` : ""}` : g.customs ? "no mount found (guard.decide() not counted)" : "no mount found";
-      L.push(`| ${g.kind === "live" ? "createLiveGuard" : "createDecoyGuard"} | ${code(at(g))} | ${g.kind === "live" ? (g.mode ?? "could not read") : "-"} | ${mounted} |`);
+      L.push(`| ${g.lang ? g.what : g.kind === "live" ? "createLiveGuard" : "createDecoyGuard"} | ${code(at(g))} | ${g.kind === "live" ? (g.mode ?? "could not read") : "-"} | ${mounted} |`);
     }
     if (r.guards.length > MAX_ROWS) L.push(`| and ${fmt(r.guards.length - MAX_ROWS)} more | | | |`);
   }
@@ -148,7 +153,7 @@ export function renderSummary(r, s, v, level, tips) {
   if (r.ignore?.length) notes.push(`ignored: ${r.ignore.slice(0, 5).map(code).join(", ")}${r.ignore.length > 5 ? ` and ${r.ignore.length - 5} more` : ""}`);
   if (r.skippedLarge.length) notes.push(`${fmt(r.skippedLarge.length)} file(s) over ${fmt(lim.fileBytes)} bytes were not parsed (${fmt(s.unread.length)} of them mention the guard)`);
   if (r.parseErrors.length) notes.push(`${fmt(r.parseErrors.length)} package.json file(s) could not be parsed`);
-  L.push("", `<sub>Read statically and offline in ${fmt(r.ms ?? 0)} ms: ${fmt(r.filesRead)} file(s) under ${code(r.root)} (node_modules, .git, build output, tests, fixtures and examples skipped${notes.length ? "; " + notes.join("; ") : ""}). Nothing from this repo was run and nothing left the runner. Options built at run time (an environment variable, a variable, a spread) show as "could not read": they are never guessed.</sub>`);
+  L.push("", `<sub>Read statically and offline in ${fmt(r.ms ?? 0)} ms: ${fmt(r.filesRead)} file(s) under ${code(r.root)} (${s.langs?.length ? `read as: ${s.langs.map((l) => LANG_NAMES[l]).join(", ")}; ` : ""}node_modules, vendor, virtualenvs, target, build, bin, obj, .git, build output, tests, fixtures and examples skipped${notes.length ? "; " + notes.join("; ") : ""}). Nothing from this repo was run and nothing left the runner. Options built at run time (an environment variable, a variable, a spread) show as "could not read": they are never guessed.</sub>`);
   const t = tips ? tipsBlock(s) : "";
   if (t) L.push("", "---", "", t);
   return L.join("\n") + "\n";

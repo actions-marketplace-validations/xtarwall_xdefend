@@ -383,3 +383,179 @@ test("the entry: path must stay inside the workspace; a crash only warns with re
   assert.match(none.stdout, /^::warning title=XDefend check::the check itself failed/m);
   assert.equal(crash("installed").status, 2);
 });
+
+// ---- other languages (action/langs.js) ---------------------------------------------------------------------------
+
+const PORT_FIXTURES = {
+  "python-wired-block": { installed: "yes", wired: "yes", mode: "block", decoys: "no" },
+  "python-wired-observe": { installed: "yes", wired: "yes", mode: "observe", decoys: "no" },
+  "python-not-wired": { installed: "yes", wired: "no", mode: "none", decoys: "no" },
+  "python-not-installed": { installed: "no", wired: "no", mode: "none", decoys: "no" },
+  "go-wired-block": { installed: "yes", wired: "yes", mode: "block", decoys: "no" },
+  "go-wired-observe": { installed: "yes", wired: "yes", mode: "observe", decoys: "no" },
+  "go-not-wired": { installed: "yes", wired: "no", mode: "none", decoys: "no" },
+  "go-not-installed": { installed: "no", wired: "no", mode: "none", decoys: "no" },
+  "java-wired-block": { installed: "yes", wired: "yes", mode: "block", decoys: "no" },
+  "java-wired-observe": { installed: "yes", wired: "yes", mode: "observe", decoys: "no" },
+  "java-not-wired": { installed: "yes", wired: "no", mode: "none", decoys: "no" },
+  "java-not-installed": { installed: "no", wired: "no", mode: "none", decoys: "no" },
+  "gradle-wired-block": { installed: "yes", wired: "yes", mode: "block", decoys: "no" },
+  "gradle-wired-observe": { installed: "yes", wired: "yes", mode: "observe", decoys: "no" },
+  "gradle-not-wired": { installed: "yes", wired: "no", mode: "none", decoys: "no" },
+  "gradle-not-installed": { installed: "no", wired: "no", mode: "none", decoys: "no" },
+  // wiring is not read for these yet: installed yes, wired "unclear" (never yes, never no), decoys not read
+  "php-manifest-only": { installed: "yes", wired: "unclear", mode: "none", decoys: "unknown" },
+  "ruby-manifest-only": { installed: "yes", wired: "unclear", mode: "none", decoys: "unknown" },
+  "dotnet-manifest-only": { installed: "yes", wired: "unclear", mode: "none", decoys: "unknown" },
+  "rust-manifest-only": { installed: "yes", wired: "unclear", mode: "none", decoys: "unknown" },
+};
+
+test("Python, Go, Java (Maven) and Kotlin (Gradle) fixtures: four states each; PHP, Ruby, .NET, Rust manifest only", () => {
+  for (const [f, want] of Object.entries(PORT_FIXTURES)) assert.deepEqual(pick(read(fixture(f)).s), want, f);
+});
+
+test("manifest-only languages never meet wired or block, and say why; installed is met", () => {
+  for (const f of ["php", "ruby", "dotnet", "rust"]) {
+    const { r, s } = read(fixture(`${f}-manifest-only`));
+    assert.equal(evaluate(s, "installed").ok, true, f);
+    for (const level of ["wired", "block"]) {
+      const v = evaluate(s, level);
+      assert.equal(v.ok, false, `${f} ${level}`);
+      assert.match(v.reasons.join(), /wiring is not checked yet/, f);
+    }
+    assert.match(renderSummary(r, s, evaluate(s, "wired"), "wired", false), /Not checked yet/, f);
+  }
+});
+
+test("ports: require levels follow the same rules as JavaScript", () => {
+  const ok = (f, level) => evaluate(read(fixture(f)).s, level).ok;
+  for (const lang of ["python", "go", "java", "gradle"]) {
+    assert.equal(ok(`${lang}-wired-block`, "block"), true, lang);
+    assert.equal(ok(`${lang}-wired-observe`, "wired"), true, lang);
+    assert.equal(ok(`${lang}-wired-observe`, "block"), false, lang);
+    assert.equal(ok(`${lang}-not-wired`, "installed"), true, lang);
+    assert.equal(ok(`${lang}-not-wired`, "wired"), false, lang);
+    assert.equal(ok(`${lang}-not-installed`, "installed"), false, lang);
+  }
+});
+
+test("Python: manifests, ASGI/WSGI/Django wiring, mode reading, masked comments and strings", () => {
+  const py = (files) => read(app(files)).s;
+  const dep = (name, text) => py({ [name]: text }).installed;
+  assert.equal(dep("requirements.txt", "xdefend\n"), "yes");
+  assert.equal(dep("requirements-prod.txt", "flask\nxdefend[django]>=0.1 ; python_version>'3.9'\n"), "yes");
+  assert.equal(dep("requirements.txt", "# xdefend\nxdefend-console==1\nflask\n"), "no", "a comment and another package are not it");
+  assert.equal(dep("Pipfile", "[packages]\nxdefend = \"*\"\n"), "yes");
+  assert.equal(dep("setup.cfg", "[options]\ninstall_requires =\n    flask\n    xdefend>=0.1\n"), "yes");
+  assert.equal(dep("setup.cfg", "[metadata]\nname = xdefend\n"), "no", "the package's own metadata");
+  assert.equal(dep("pyproject.toml", "[project]\nname = \"xdefend\"\ndependencies = []\n"), "no", "the package's own pyproject");
+  assert.equal(dep("pyproject.toml", "[project]\nname = \"a\"\ndependencies = [\"xdefend\"]\n"), "yes");
+  assert.equal(dep("pyproject.toml", "[tool.poetry.dependencies]\npython = \"^3.11\"\nxdefend = \"^0.1\"\n"), "yes");
+  assert.equal(dep("pyproject.toml", "[project.scripts]\nxdefend = \"a:b\"\n"), "no");
+  const w = (code, extra = {}) => py({ "requirements.txt": "xdefend\n", "app.py": code, ...extra });
+  assert.deepEqual([w(`import xdefend\napp = xdefend.create_guard(mode="block").asgi(app)\n`).wired, w(`import xdefend as xd\ng = xd.create_guard(mode="block")\napp = g.asgi(app)\n`).mode], ["yes", "block"]);
+  assert.equal(w(`from xdefend import create_guard as cg\ng = cg()\nwsgi = g.wsgi(wsgi)\n`).wired, "yes");
+  assert.equal(w(`from xdefend import create_guard\nself.guard = create_guard("block")\nx = self.guard.asgi(app)\n`).mode, "block", "positional mode, a dotted name");
+  assert.equal(w(`from xdefend import create_guard\ng = create_guard(mode="block", allow_block=False)\napp = g.asgi(app)\n`).mode, "observe");
+  assert.equal(w(`from xdefend import create_guard\ng = create_guard(mode=MODE)\napp = g.asgi(app)\n`).mode, "unknown");
+  assert.equal(w(`from xdefend import create_guard\ng = create_guard(**opts)\napp = g.asgi(app)\n`).mode, "unknown");
+  assert.equal(w(`from xdefend import create_guard\ng = create_guard(mode="block")\n`).wired, "unclear", "created, never mounted");
+  assert.equal(w(`# g = create_guard()\nx = "xdefend create_guard(mode='block').asgi(app)"\n"""\nfrom xdefend import create_guard\ng = create_guard()\napp = g.asgi(app)\n"""\n`).wired, "no", "comments and strings are masked");
+  assert.equal(w(`from other import create_guard\ng = create_guard(mode="block")\napp = g.asgi(app)\n`).wired, "no", "a create_guard that is not xdefend's");
+  const mw = (settings) => py({ "pyproject.toml": "[project]\nname = \"a\"\ndependencies = [\"xdefend\"]\n", "settings.py": settings });
+  assert.deepEqual([mw(`MIDDLEWARE = [\n    "django.middleware.security.SecurityMiddleware",\n    "xdefend.django.XDefendMiddleware",\n]\nXDEFEND = {"mode": "block"}\n`).wired, mw(`MIDDLEWARE = [\n    "xdefend.django.XDefendMiddleware",\n]\nXDEFEND = {"mode": "block"}\n`).mode], ["yes", "block"]);
+  assert.equal(mw(`MIDDLEWARE = ["xdefend.django.XDefendMiddleware"]\n`).mode, "unknown", "settings may be set elsewhere");
+  assert.equal(mw(`MIDDLEWARE = ["a.B"]\n# "xdefend.django.XDefendMiddleware"\n`).wired, "no");
+  assert.equal(mw(`X = ["xdefend.django.XDefendMiddleware"]\nMIDDLEWARE = ["a.B"]\n`).wired, "no", "only a MIDDLEWARE list counts");
+});
+
+test("Go: go.mod, alias imports, Middleware/Check, mode reading, masked comments", () => {
+  const MOD = "module x\n\ngo 1.21\n\nrequire github.com/xtarwall/xdefend/go v0.1.0\n";
+  const go = (src, mod = MOD) => read(app({ "go.mod": mod, "main.go": src })).s;
+  const head = (imp) => `package main\n\nimport (\n${imp}\n)\n`;
+  assert.equal(go("package main\n", "module github.com/xtarwall/xdefend/go\n\ngo 1.21\n").installed, "no", "the module's own go.mod");
+  assert.equal(go("package main\n", "module x\n\nrequire github.com/xtarwall/xdefend/go v0.1.0 // indirect\n").installed, "yes");
+  assert.equal(go("package main\n", "module x\n\n// require github.com/xtarwall/xdefend/go v0.1.0\n").installed, "no");
+  const imp = head('\txd "github.com/xtarwall/xdefend/go"');
+  const m = (opts, mount = "g.Middleware(mux)") => go(`${imp}func main() {\n\tg := xd.New(${opts})\n\thttp.ListenAndServe(":1", ${mount})\n}\n`);
+  assert.deepEqual([m("xd.Options{Mode: xd.Block}").wired, m("xd.Options{Mode: xd.Block}").mode], ["yes", "block"]);
+  assert.equal(m("xd.Options{Mode: xd.Observe}").mode, "observe");
+  assert.equal(m("xd.Options{Mode: xd.Block, AllowBlock: xd.Bool(false)}").mode, "observe");
+  assert.equal(m("xd.Options{Mode: mode}").mode, "unknown");
+  assert.equal(m("opts").mode, "unknown");
+  assert.equal(m("xd.Options{}", "mux").wired, "unclear", "created, no Middleware or Check");
+  assert.equal(m("xd.Options{Mode: xd.Block}", "mux; if !g.Check(w, r) { return }").wired, "yes");
+  assert.equal(go(`${head('\t"github.com/xtarwall/xdefend/go"')}func main() { r.Use(xdefend.New(xdefend.Options{Mode: xdefend.Block}).Middleware) }\n`).wired, "yes", "chained, default alias");
+  assert.equal(go(`${imp}// g := xd.New(xd.Options{Mode: xd.Block}); g.Middleware(mux)\nvar s = "xd.New(xd.Options{}).Middleware"\n`).wired, "no", "comments and strings are masked");
+  assert.equal(go(`${head('\t_ "github.com/xtarwall/xdefend/go"')}func main() { g := xdefend.New(xdefend.Options{}); g.Middleware(nil) }\n`).wired, "no", "a blank import creates no guard");
+});
+
+test("Java and Kotlin: Maven and Gradle manifests, XDefendFilter, options chain, definitions are not uses", () => {
+  const POM = (inner) => `<project><dependencies>${inner}</dependencies></project>`;
+  const X = "<dependency><groupId>com.xtarwall</groupId><artifactId>xdefend</artifactId><version>0.1.0</version></dependency>";
+  const jvm = (files) => read(app(files)).s;
+  assert.equal(jvm({ "pom.xml": POM(X) }).installed, "yes");
+  assert.equal(jvm({ "pom.xml": POM(`<!-- ${X} -->`) }).installed, "no", "an XML comment");
+  assert.equal(jvm({ "pom.xml": `<project><groupId>com.xtarwall</groupId><artifactId>xdefend</artifactId></project>` }).installed, "no", "the project's own coordinates");
+  assert.equal(jvm({ "pom.xml": POM(X.replace("</version>", "</version><scope>test</scope>")) }).installed, "dev");
+  assert.equal(jvm({ "build.gradle": `dependencies {\n  implementation 'com.xtarwall:xdefend:0.1.0'\n}\n` }).installed, "yes");
+  assert.equal(jvm({ "build.gradle": `dependencies {\n  testImplementation 'com.xtarwall:xdefend:0.1.0'\n}\n` }).installed, "dev");
+  assert.equal(jvm({ "build.gradle": `dependencies {\n  // implementation 'com.xtarwall:xdefend:0.1.0'\n}\n` }).installed, "no");
+  assert.equal(jvm({ "build.gradle": `dependencies { implementation group: 'com.xtarwall', name: 'xdefend', version: '0.1.0' }\n` }).installed, "yes");
+  const src = (body, imp = "import com.xtarwall.xdefend.*;") => jvm({ "pom.xml": POM(X), "src/main/java/A.java": `${imp}\nclass A {\n${body}\n}\n` });
+  assert.deepEqual([src("Object f = new XDefendFilter(XDefend.create(new Options().mode(Mode.BLOCK)));").wired, src("Object f = new XDefendFilter(XDefend.create(new Options().mode(Mode.BLOCK)));").mode], ["yes", "block"]);
+  assert.equal(src("Object f = new XDefendFilter(XDefend.create());").mode, "observe");
+  assert.equal(src("Object f = new XDefendFilter(XDefend.create(new Options().mode(Mode.BLOCK).allowBlock(false)));").mode, "observe");
+  assert.equal(src("Object f = new XDefendFilter(XDefend.create(new Options().mode(m)));").mode, "unknown");
+  assert.equal(src("Object f = new XDefendFilter(guard);").mode, "unknown");
+  assert.equal(src("Object f = new XDefendFilter(XDefend.create(opts));").mode, "unknown");
+  assert.equal(src("// new XDefendFilter(XDefend.create());\nString s = \"new XDefendFilter(x)\";").wired, "no", "comments and strings are masked");
+  assert.equal(src("public XDefendFilter(Guard g) { }").wired, "no", "a constructor definition is not a use");
+  assert.equal(src("Object f = new XDefendFilter(XDefend.create());", "import other.Stuff;").wired, "no", "no xdefend import");
+  assert.equal(jvm({ "build.gradle.kts": `dependencies { implementation("com.xtarwall:xdefend:0.1.0") }`, "src/main/kotlin/K.kt": `import com.xtarwall.xdefend.*\nval f = XDefendFilter(XDefend.create(Options().mode(Mode.BLOCK)))\n` }).mode, "block", "Kotlin: no `new`");
+});
+
+test("ports: dependency and build folders are skipped for the other languages; JavaScript there is still read", () => {
+  const files = {
+    "go.mod": "module x\n", "main.go": "package main\n",
+    ".venv/lib/requirements.txt": "xdefend\n", "target/pom.xml": "<dependency><groupId>com.xtarwall</groupId><artifactId>xdefend</artifactId></dependency>",
+    "vendor/modules/go.mod": "require github.com/xtarwall/xdefend/go v0.1.0\n", "bin/Cargo.toml": "[dependencies]\nxdefend = \"1\"\n", "obj/a.csproj": '<PackageReference Include="Xtarwall.XDefend" />',
+    "build/composer.json": '{"require":{"xtarwall/xdefend":"1"}}',
+  };
+  assert.equal(read(app(files)).s.installed, "no");
+  assert.equal(read(app({ "x_test.go": "package main\n", "go.mod": "module x\nrequire github.com/xtarwall/xdefend/go v0.1.0\n", "tests/test_a.py": "from xdefend import create_guard\ng = create_guard()\napp = g.asgi(app)\n" })).s.wired, "no", "test files are not your server");
+  assert.equal(read(app({ "vendor/guard.js": `import { createLiveGuard } from "@xtarwall/xdefend";\napp.use(createLiveGuard({ mode: "block" }).express());\n`, "package.json": PKG() })).s.wired, "yes", "JavaScript in vendor/ is read as before");
+});
+
+test("ports: manifests for PHP, Ruby, .NET and Rust, with their real names and no look-alikes", () => {
+  const inst = (files) => read(app(files)).s.installed;
+  assert.equal(inst({ "composer.json": '{"require-dev":{"xtarwall/xdefend":"^0.1"}}' }), "dev");
+  assert.equal(inst({ "composer.json": '{"require":{"xtarwall/other":"^0.1"}}' }), "no");
+  assert.equal(inst({ "Gemfile": 'gem "xdefend"\n' }), "yes");
+  assert.equal(inst({ "Gemfile": '# gem "xdefend"\ngem "xdefend-console"\n' }), "no");
+  assert.equal(inst({ "demo.gemspec": 'Gem::Specification.new do |s|\n  s.name = "xdefend"\n  s.add_dependency "rack"\nend\n' }), "no", "the gem's own gemspec");
+  assert.equal(inst({ "demo.gemspec": 'Gem::Specification.new do |s|\n  s.add_dependency "xdefend", "~> 0.1"\nend\n' }), "yes");
+  assert.equal(inst({ "A.csproj": '<Project><ItemGroup><PackageReference Include="Xtarwall.XDefend.Other" Version="1" /></ItemGroup></Project>' }), "no");
+  assert.equal(inst({ "A.csproj": '<Project><ItemGroup><PackageReference Include="Xtarwall.XDefend" Version="1" /></ItemGroup></Project>' }), "yes");
+  assert.equal(inst({ "Cargo.toml": '[package]\nname = "xdefend"\n\n[dependencies]\nserde = "1"\n' }), "no", "the crate's own Cargo.toml");
+  assert.equal(inst({ "Cargo.toml": '[dev-dependencies]\nxdefend = { version = "0.1" }\n' }), "dev");
+  assert.equal(inst({ "Cargo.toml": '[dependencies.xdefend]\nversion = "0.1"\n' }), "yes");
+});
+
+test("ports: the JavaScript slam check ignores other languages' versions; the summary names the languages read", () => {
+  const both = read(app({ "package.json": PKG({ "@xtarwall/xdefend": "^0.1.3" }), "go.mod": "module x\nrequire github.com/xtarwall/xdefend/go v0.0.1\n" }));
+  assert.equal(both.s.slamCapable, true, "the Go version is not a JS version");
+  assert.deepEqual(both.s.langs, ["js", "go"]);
+  const sum = renderSummary(both.r, both.s, evaluate(both.s, "none"), "none", false);
+  assert.match(sum, /read as: JavaScript and TypeScript, Go;/);
+  const py = read(fixture("python-wired-block"));
+  const t = renderSummary(py.r, py.s, evaluate(py.s, "none"), "none", false);
+  assert.match(t, /\| Installed \| Yes: Python/);
+  assert.match(t, /WSGI \\\(guard\.wsgi\\\)/);
+  assert.match(t, /read as: Python;/);
+});
+
+test("the self-test workflow runs every port fixture", () => {
+  const wf = readFileSync(join(repo, ".github/workflows/xdefend-check-self-test.yml"), "utf8");
+  for (const f of Object.keys(PORT_FIXTURES)) assert.match(wf, new RegExp(`fixture: ${f},`), f);
+});

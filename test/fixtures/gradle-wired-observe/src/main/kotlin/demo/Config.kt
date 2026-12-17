@@ -1,0 +1,10 @@
+package demo
+
+import com.xtarwall.xdefend.Mode
+import com.xtarwall.xdefend.Options
+import com.xtarwall.xdefend.XDefend
+import com.xtarwall.xdefend.servlet.XDefendFilter
+
+class Config {
+    fun filter() = XDefendFilter(XDefend.create(Options()))
+}
