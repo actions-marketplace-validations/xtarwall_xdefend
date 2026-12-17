@@ -203,14 +203,30 @@ pub(crate) enum Start {
     Scan(Box<Scan>),
 }
 
-/// A scanner for this Content-Type; None when it names no boundary (read like any body); Bad when it names two.
+/// `;boundary=` without its value: whether a boundary parameter is present at all (and how many of them), so a
+/// boundary that is present but unparsable is told apart from one that is simply absent.
+fn boundary_present() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| compile(r"(?i);[ \t\n\r\f\v]*boundary[ \t\n\r\f\v]*="))
+}
+
+/// A scanner for this Content-Type (reached only for a multipart/* type). None when it names no boundary at all (read
+/// like any body). Bad when a boundary parameter is present but the guard cannot read it exactly as the app's parser
+/// would -- empty, unterminated, longer than the 200-char cap (so the regex would truncate it), trailed by junk a
+/// parser would split on, or two of them -- such a body is uninspectable (Rules.md rule 11), never a plain body.
 pub(crate) fn start(content_type: &str, max: usize, limit: usize, reader: Option<PartReader>) -> Start {
-    let found: Vec<_> = res().boundary.captures_iter(content_type).collect();
-    if found.is_empty() {
-        return Start::None;
+    let present = boundary_present().find_iter(content_type).count();
+    if present == 0 {
+        return Start::None; // no boundary parameter at all: read like any body
     }
-    if found.len() > 1 {
-        return Start::Bad;
+    let found: Vec<_> = res().boundary.captures_iter(content_type).collect();
+    if found.len() != 1 || present != 1 {
+        return Start::Bad; // a boundary present but unparsable, or two boundaries: fail closed
+    }
+    let whole = found[0].get(0).unwrap();
+    let tail = content_type[whole.end()..].trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    if !(tail.is_empty() || tail.starts_with(';')) {
+        return Start::Bad; // the value ran past the cap or into junk the parsers would read differently
     }
     let b = found[0].get(1).or_else(|| found[0].get(2)).map(|x| x.as_str()).unwrap_or("");
     let mut d = b"--".to_vec();
