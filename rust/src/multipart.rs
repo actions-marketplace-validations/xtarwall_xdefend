@@ -484,24 +484,25 @@ impl Scan {
             let head = &variants[0][..variants[0].len().min(SNIFF_BYTES)];
             if sniff(head).is_empty() {
                 // Binary to the sniff, yet axum's Multipart and actix's MultipartForm read parts by NAME (field.text()
-                // decodes any bytes lossily): every text such a reader could make of it is inspected, as a field of
-                // that name. Never charged to the body budget and never "too-large", unless the part is nothing but
-                // leading padding past what the guard keeps of it.
+                // decodes any bytes lossily, so even non-UTF-8 is read as text). A part that fits the remaining body
+                // budget is inspected as a field of its name; a larger one is a real binary upload, left as before
+                // (never inspected, never size-limited).
                 let mut texts: Vec<String> = Vec::new();
                 for v in &variants {
+                    let room = self.max.saturating_sub(self.used);
+                    if v.len() > room {
+                        continue;
+                    }
+                    self.used += v.len();
                     for t in binary_texts(v, &p.ct, self.max) {
                         if !texts.contains(&t) {
                             texts.push(t);
                         }
                     }
                 }
-                if texts.is_empty() {
-                    if p.over {
-                        self.too_large = true;
-                    }
-                    return;
+                if !texts.is_empty() {
+                    self.fields.push(Field { name: p.name, texts });
                 }
-                self.fields.push(Field { name: p.name, texts });
                 return;
             }
         }

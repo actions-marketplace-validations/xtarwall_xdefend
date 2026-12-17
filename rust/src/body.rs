@@ -509,14 +509,19 @@ pub(crate) fn body_info(kind: Kind, enc: &str, data: &[u8], complete: bool, cont
     let mut kind = kind;
     if kind == Kind::Binary {
         if sniff(&data).is_empty() {
-            // binary to the sniff, but Content-Type is only a hint: an axum or actix String extractor (or a lossy
-            // decode in the handler) still reads these bytes as text, so every such text is inspected; never
-            // size-limited unless the bytes read are nothing but leading padding
-            let texts = binary_texts(&data, content_type, max);
-            if texts.is_empty() {
-                return (Some(Vec::new()), unread);
+            // Binary to the sniff, yet Content-Type is only a hint: an axum/actix `String` or `Json` extractor still
+            // reads a body that decodes as UTF-8 (it rejects invalid UTF-8, so only valid UTF-8 is a real exposure).
+            // Inspect that text; real binary (invalid UTF-8) stays exempt and is never size-limited.
+            let text = match std::str::from_utf8(&data) {
+                Ok(t) => t,
+                // an incomplete sequence only at the end (the buffer cut at max): the valid prefix is read
+                Err(e) if e.error_len().is_none() => std::str::from_utf8(&data[..e.valid_up_to()]).unwrap_or(""),
+                Err(_) => return (Some(Vec::new()), ""),
+            };
+            if text.is_empty() {
+                return (Some(Vec::new()), "");
             }
-            return (Some(texts.into_iter().map(View::Text).collect()), "");
+            return (Some(vec![View::Text(text.to_string())]), unread);
         }
         kind = Kind::Any;
     }

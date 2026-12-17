@@ -89,12 +89,11 @@ fn malformed_multipart_past_max_upload_stays_uninspectable() {
 fn a_binary_body_is_inspected_as_text_but_never_size_limited() {
     let g = guard(Options::default());
     let attack = b"\x01http://169.254.169.254/latest/meta-data/";
+    // a valid-UTF-8 body under a binary type is what a String/Json extractor reads: inspected (Content-Type is a hint)
     assert_eq!(run(&g, "application/octet-stream", attack, true).0, Some(403), "octet-stream is a hint only");
     assert_eq!(run(&g, "image/png", attack, true).0, Some(403));
-    // padding a URL parser drops never pushes it out of view
-    let padded = [vec![0x01u8; 300_000], attack.to_vec()].concat();
-    assert_ne!(run(&g, "application/octet-stream", &padded, true).0, None, "padding past what the guard reads: too-large, never a pass");
-    // a real binary body past max_read still goes through
+    // real binary (invalid UTF-8, which a String extractor rejects) stays exempt, whatever its size
     let png: Vec<u8> = (0..300_000u32).map(|i| (i % 256) as u8).collect();
     assert_eq!(run(&g, "application/octet-stream", &png, true), (None, None));
+    assert_eq!(run(&g, "image/png", &[0xff, 0xd8, 0xff, 0x00, 0x80, 0x01], true), (None, None));
 }

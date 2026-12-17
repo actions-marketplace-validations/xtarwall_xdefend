@@ -6,7 +6,7 @@
 //! ```ignore
 //! let app = axum::Router::new().route("/", axum::routing::post(handler));
 //! let guarded = xdefend::tower::XDefendLayer::new(xdefend::Options { mode: xdefend::Mode::Block, ..Default::default() }).layer(app);
-//! axum::serve(listener, axum::ServiceExt::<axum::extract::Request>::into_make_service_with_connect_info::<std::net::SocketAddr>(guarded)).await?;
+//! axum::serve(listener, axum::ServiceExt::<axum::extract::Request>::into_make_service_with_connect_info::<core::net::SocketAddr>(guarded)).await?;
 //! ```
 //!
 //! Never `Router::route_layer(..)` (the fallback, so every unmatched path and every decoy, is never wrapped) and never a
