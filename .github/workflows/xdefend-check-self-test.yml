@@ -30,6 +30,8 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - run: npm test
+      - name: conformance/http-cases.json is what scripts/gen-http-cases.mjs writes
+        run: node scripts/gen-http-cases.mjs --check
 
   python:
     runs-on: ubuntu-latest

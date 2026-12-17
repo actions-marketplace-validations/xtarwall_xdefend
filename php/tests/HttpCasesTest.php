@@ -25,6 +25,11 @@ T::test('http-cases: every case through php -S (block status, observe report)', 
     $bad = [];
     $seen = [];
     foreach ($cases['cases'] as $c) {
+        // capability-gating (conformance/README.md): this port advertises no extra capability yet, so a case that
+        // requires one (e.g. strictUploads) is skipped. A follow-on wave adds strictUploads to the adapter.
+        if (!empty($c['requires'])) {
+            continue;
+        }
         $body = base64_decode($c['body64'] ?? '', true);
         $headers = $c['headers'];
         $raw = Server::raw($c['method'], $c['target'], $headers, (string) $body, !empty($c['chunked']))[0];

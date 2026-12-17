@@ -6,7 +6,10 @@
 require_relative "server_helper"
 
 class TestHttpCases < Minitest::Test
-  CASES = load_json(File.join(REPO, "conformance", "http-cases.json"))["cases"]
+  # capability-gating (conformance/README.md): this port advertises no extra capability yet, so a case that requires one
+  # (e.g. strictUploads) is skipped. A follow-on wave adds strictUploads to the adapter and drops this reject.
+  CAPS = [].freeze
+  CASES = load_json(File.join(REPO, "conformance", "http-cases.json"))["cases"].reject { |c| ((c["requires"] || []) - CAPS).any? }
   LISTED = load_json(File.join(__dir__, "http-cases-ruby.json"))["cases"].map { |e| [e["id"], e] }.to_h
 
   def test_listed_cases_exist

@@ -40,3 +40,21 @@ the app always runs). Every case runs on a fresh guard with hints off, no decoys
 
 Runners: JS `test/http-cases.test.js` (express cases), Python `python/tests/test_http_cases.py` (every case, ASGI and
 WSGI), Go `go/http_cases_test.go` (every case, Middleware), Ruby `ruby/test/test_http_cases.rb` (every case, Rack middleware behind Puma, raw bytes over a socket).
+
+## Capability gating: `options` and `requires`
+
+A case may carry two optional fields so a behaviour only some ports implement can ship one set of cases:
+
+- `options`: an object passed to the guard the runner builds for that case (for example `{ "strictUploads": true }`).
+  Only the keys a port reads take effect; a port that ignores `options` runs the case with its defaults.
+- `requires`: capability names the running port must advertise (for example `["strictUploads"]`). A runner advertises a
+  fixed set (its `CAPS`). A case requiring a capability the runner does not advertise is **skipped** (counted and
+  printed as skipped), never failed. A control case with no `requires` runs on every port, so an opt-in default-off
+  switch is proven off everywhere by the same case.
+
+This is how a follow-on port turns a behaviour on cleanly: it implements the capability, adds its name to that port's
+`CAPS` (JVM, PHP, Ruby, .NET and Rust advertise none today and skip the `strictUploads` cases; the Python and Go
+conformance runners advertise `strictUploads` and run them — the JS core's strict refusal is covered by its unit test,
+since the JS http-cases runner replays only the `express` cases), and the gated cases start running against it with no
+change to the shared file. The
+`capabilities` block at the top of `http-cases.json` lists the known capability names.

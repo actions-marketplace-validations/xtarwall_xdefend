@@ -17,15 +17,30 @@ import (
 )
 
 type httpCase struct {
-	ID      string      `json:"id"`
-	About   string      `json:"about"`
-	Method  string      `json:"method"`
-	Target  string      `json:"target"`
-	Headers [][2]string `json:"headers"`
-	Body64  string      `json:"body64"`
-	Chunked bool        `json:"chunked"`
-	Block   int         `json:"block"`
-	Observe bool        `json:"observe"`
+	ID       string         `json:"id"`
+	About    string         `json:"about"`
+	Method   string         `json:"method"`
+	Target   string         `json:"target"`
+	Headers  [][2]string    `json:"headers"`
+	Body64   string         `json:"body64"`
+	Chunked  bool           `json:"chunked"`
+	Block    int            `json:"block"`
+	Observe  bool           `json:"observe"`
+	Options  map[string]any `json:"options"`
+	Requires []string       `json:"requires"`
+}
+
+// caps are the capabilities this port's adapter advertises; a case requiring one it does not is skipped (see
+// conformance/README.md). strictUploads is implemented here.
+var caps = map[string]bool{"strictUploads": true}
+
+// opts turns a case's options into New's Options (only the keys this port reads).
+func (c httpCase) opts(mode Mode) Options {
+	o := Options{Mode: mode, Hints: Bool(false)}
+	if v, ok := c.Options["strictUploads"].(bool); ok {
+		o.StrictUploads = v
+	}
+	return o
 }
 
 func loadHTTPCases(t *testing.T) []httpCase {
@@ -79,6 +94,11 @@ func TestHTTPCases(t *testing.T) {
 	for _, c := range loadHTTPCases(t) {
 		c := c
 		t.Run(c.ID, func(t *testing.T) {
+			for _, r := range c.Requires {
+				if !caps[r] {
+					t.Skipf("requires capability not advertised: %s", r)
+				}
+			}
 			body, err := base64.StdEncoding.DecodeString(c.Body64)
 			if err != nil {
 				t.Fatalf("body64: %v", err)
@@ -93,7 +113,7 @@ func TestHTTPCases(t *testing.T) {
 				w.WriteHeader(200)
 			})
 			w := httptest.NewRecorder()
-			New(Options{Mode: Block, Hints: Bool(false)}).Middleware(next).ServeHTTP(w, c.request(t, body))
+			New(c.opts(Block)).Middleware(next).ServeHTTP(w, c.request(t, body))
 			if w.Code != c.Block {
 				t.Errorf("block: got %d, want %d (%s)", w.Code, c.Block, c.About)
 			}
@@ -102,7 +122,7 @@ func TestHTTPCases(t *testing.T) {
 			}
 
 			// observe mode: what the guard reports, and the body handed on unchanged
-			g := New(Options{Hints: Bool(false)})
+			g := New(c.opts(Observe))
 			r := c.request(t, body)
 			info, unread := g.InfoFrom(r)
 			d := g.Decide(info)

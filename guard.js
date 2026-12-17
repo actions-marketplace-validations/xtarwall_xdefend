@@ -122,6 +122,11 @@ export const GUARD = Object.freeze({
   rateLimit: Object.freeze({ matches: Object.freeze({ default: 10, min: 2, max: 10_000 }), perSeconds: Object.freeze({ default: 60, min: 1, max: 3600 }), holdSeconds: Object.freeze({ default: 60, min: 1, max: 3600 }) }),
   proxyHops: Object.freeze({ default: 0, min: 0, max: 10 }),
   maxSources: Object.freeze({ default: 50_000, min: 100, max: 1_000_000 }),
+  // strict uploads: when on, a multipart body with a part the guard could not fully inspect (opaque binary bytes, or
+  // bytes past the read budget / maxBody) is refused in block mode instead of letting the upload through. Default off:
+  // such a part passes un-scanned (uploads keep working). The JS core takes a parsed body from the app, so a port's
+  // own raw-multipart adapter (python/, go/) enforces this; the JS guard honours an adapter-set info.unscanned.
+  strictUploads: Object.freeze({ default: false }),
   // the block length a console answer may carry (applyConsole; not a local option, ports without a console ignore it)
   consoleBlockSeconds: Object.freeze({ default: 600, min: 1, max: 86_400 }),
   // what a port's own adapter reads as the body (the JS guard gets req.body from the app's parser): JSON (application/json
@@ -219,7 +224,7 @@ function parseSlams(list, t, caseSensitive) {
  *   disable?: string[], rules?: object[], decoys?: { inspect: Function, report: Function },
  *   blockSeconds?: number, rateLimit?: { matches: number, perSeconds: number, holdSeconds: number } | false,
  *   inspectBody?: boolean, ipOf?: (req: any) => string | undefined, workerInspectBody?: boolean, maxBody?: number,
- *   trap?: { slam?: boolean, caseSensitivePaths?: boolean }, hints?: boolean, now?: () => number, onError?: (e: unknown) => void }} opts
+ *   strictUploads?: boolean, trap?: { slam?: boolean, caseSensitivePaths?: boolean }, hints?: boolean, now?: () => number, onError?: (e: unknown) => void }} opts
  */
 export function createLiveGuard(opts = {}) {
   if (!opts || typeof opts !== "object") throw new Error("live guard: options must be an object");
@@ -240,6 +245,7 @@ export function createLiveGuard(opts = {}) {
   const localMode = o.mode === "block" ? "block" : "observe";
   const allowBlock = o.allowBlock !== false;
   const hints = o.hints !== false;   // local-only mode: one console.info line per process (hintOnce); false = never
+  const strictUploads = o.strictUploads === true;   // opt-in, default off: see GUARD.strictUploads and info.unscanned below
   const off = new Set(o.disable || []);
   const rules = (o.rules || RULES).filter((r) => !off.has(r.id));
   const decoys = o.decoys || null;
@@ -464,7 +470,21 @@ export function createLiveGuard(opts = {}) {
       let r = null, forced = false;
       if (!blocking && sr.size) { r = matchRules(ctx, rules.filter((x) => sr.has(x.id))); forced = !!r; }
       if (!r) r = matchRules(ctx, consoleOff.size ? rules.filter((x) => !consoleOff.has(x.id) || sr.has(x.id)) : rules);
-      if (!r) return { respond: null, tasks, rule: null };
+      if (!r) {
+        // strict uploads (after every rule, as the ports answer an unread body): an adapter that parsed a raw
+        // multipart body (python/, go/) marks info.unscanned when a part could not be fully inspected
+        // (opaque binary). The JS core takes an already-parsed body, so a plain Express app never sets this.
+        if (strictUploads && info.unscanned) {
+          const action = blocking ? "blocked" : "observed";
+          if (local && hints && !hinted) hintOnce("body.unscanned", action);
+          if (reporter) {
+            const q = fire(() => reporter.event("body.unscanned", action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), method: ctx.method, path }));
+            if (q) tasks.push(q);
+          }
+          return { respond: blocking ? respond(R.blocked) : null, tasks, rule: "body.unscanned" };
+        }
+        return { respond: null, tasks, rule: null };
+      }
       const action = blocking || forced ? "blocked" : "observed";
       if (local && hints && !hinted) hintOnce(r.id, action);
       if (reporter) {
@@ -508,7 +528,7 @@ export function createLiveGuard(opts = {}) {
   }
   /** wait for every report the reporter still has queued or in flight (tests; a graceful shutdown). */
   async function drain() { if (reporter) { try { await reporter.drain(); } catch (e) { onError(e); } } }
-  return { local, decide, express, worker, mode, isBlocked, consoleDisabled: () => [...consoleOff], pull: () => (reporter ? fire(() => reporter.pull()) : null), drain,
+  return { local, strictUploads, decide, express, worker, mode, isBlocked, consoleDisabled: () => [...consoleOff], pull: () => (reporter ? fire(() => reporter.pull()) : null), drain,
     sources: () => ({ blocked: blocked.size, held: holds.size, counting: counts.size, networks: nets.size, heapNodes: blockHeap.size, overflowTokens: bucket.tokens }),
     isHeld: (ip) => { const k = sourceKey(ip); const h = k ? holds.get(k) : undefined; return h !== undefined && h > now(); },
     trap: () => ({ slam: slamOn, slams: activeSlams().map((s) => ({ ...s })) }),

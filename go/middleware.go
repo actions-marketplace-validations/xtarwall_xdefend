@@ -30,6 +30,10 @@ package xdefend
 //   - a body the guard could not read whole is "too-large" (past MaxRead, or a multipart body past MaxUpload) or
 //     "encoding" (a Content-Encoding it cannot undo): block mode answers 413 / 415 after every rule and view,
 //     observe mode only reports it. Disable "body.too-large", "body.encoding" or "body.uninspectable" to turn one off.
+//   - a real binary multipart part is never inspected — a scanning blind spot. By default the upload still goes
+//     through (the part passes un-scanned). With Options.StrictUploads the guard fails it closed instead: block mode
+//     answers 403 (rule "body.unscanned"), observe mode reports it and never blocks. Default off, so an app that
+//     accepts file uploads sees no change; it covers multipart parts only. Disable "body.unscanned" to turn it off.
 // Headers repeated in the request are joined as Node's http module joins them for the rules; the raw values go in
 // Info.RawHeaders too, so a decoy canary is found in any one of them. The request target is the raw target the server
 // read; for an absolute-form target ("GET http://host/path") it is the path and query net/http hands the handler
@@ -193,7 +197,7 @@ func (g *Guard) InfoFrom(r *http.Request) (info Info, unread string) {
 	if bv.views != nil || bv.uninspectable {
 		info.Body = bv
 	}
-	if unread == "too-large" && !g.tooLargeOn || unread == "encoding" && !g.encodingOn {
+	if unread == "too-large" && !g.tooLargeOn || unread == "encoding" && !g.encodingOn || unread == "unscanned" && !g.unscannedOn {
 		unread = ""
 	}
 	return info, unread
@@ -247,6 +251,10 @@ func (g *Guard) readMultipart(scan *multipartScan, r *http.Request) (bodyViews, 
 	views, bad, tooLarge := scan.result()
 	if tooLarge {
 		return bodyViews{views: views, uninspectable: bad}, "too-large"
+	}
+	if g.strictUploads && scan.unscanned && !bad {
+		// strict uploads: a part the guard could not fully inspect (opaque binary) fails closed (403 in block mode)
+		return bodyViews{views: views, uninspectable: bad}, "unscanned"
 	}
 	return bodyViews{views: views, uninspectable: bad}, ""
 }
@@ -305,9 +313,12 @@ func (g *Guard) Check(w http.ResponseWriter, r *http.Request) (pass bool) {
 	d := g.Decide(info)
 	resp := d.Respond
 	if resp == nil && unread != "" && g.Mode() == Block { // after every rule and view (InfoFrom drops a disabled one)
-		if unread == "encoding" {
+		switch unread {
+		case "encoding":
 			resp = unsupportedEncoding
-		} else {
+		case "unscanned":
+			resp = respond(spec.Guard.Responses.Blocked) // 403 Forbidden, matching body.uninspectable (an un-inspectable part)
+		default:
 			resp = payloadTooLarge
 		}
 	}

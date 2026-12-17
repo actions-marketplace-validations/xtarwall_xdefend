@@ -34,6 +34,9 @@ public class HttpCasesTests
         {
             var k = O(x);
             string id = S(k.get("id"));
+            // capability-gating (conformance/README.md): this port advertises no extra capability yet, so a case that
+            // requires one (e.g. strictUploads) is skipped. A follow-on wave adds strictUploads to the middleware.
+            if (k.get("requires") is List<object> rq && rq.Count > 0) continue;
             var headers = L(k.get("headers")).Select(h => new[] { S(L(h)[0]), S(L(h)[1]) }).ToList();
             byte[] body = k.get("body64") is string b64 ? Convert.FromBase64String(b64) : Array.Empty<byte>();
             bool chunked = true.Equals(k.get("chunked"));
