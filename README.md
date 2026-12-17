@@ -548,6 +548,23 @@ config.middleware.insert_before 0, XDefend::Rack, mode: :block   # Rails
 It puts back exactly the bytes it read, so Rails parses what the guard checked, and it also checks what Rack's own
 parsers make of the request (`;` in the query, nested keys, multipart fields, Ruby's JSON).
 
+## Rust
+
+`rust/` holds the crate `xdefend` (MSRV 1.80, core dependency `regex` only): the same rules, decisions and body policy,
+checked against `conformance/cases.json` and `conformance/http-cases.json` in CI on Rust 1.80 and stable. Tested
+adapters: a tower Layer (feature `tower`: axum, hyper, anything on tower / http 1.x) and actix-web 4 middleware
+(feature `actix`), each run against a real server on 127.0.0.1. Not yet on crates.io: depend on it by git path for now.
+
+```rust
+use tower_layer::Layer;
+let guarded = xdefend::tower::XDefendLayer::new(xdefend::Options { mode: xdefend::Mode::Block, ..Default::default() })
+    .layer(app); // wrap the whole axum Router
+// with features = ["axum"]: the peer IP from ConnectInfo, so rate limiting and decoy blocking work
+axum::serve(listener, axum::ServiceExt::<axum::extract::Request>::into_make_service_with_connect_info::<std::net::SocketAddr>(guarded)).await?;
+```
+
+Details, the actix-web wiring and `decide()` for other frameworks: [rust/README.md](rust/README.md).
+
 ## Protect any server (front-door mode)
 
 The sections above run the guard **inside** your app. Front-door mode runs the same guard **in front of** it, so it
