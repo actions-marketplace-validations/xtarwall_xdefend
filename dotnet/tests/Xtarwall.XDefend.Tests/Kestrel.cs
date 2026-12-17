@@ -200,6 +200,9 @@ public sealed class EchoController : ControllerBase
         return Content("q=" + q + ";file=" + file?.FileName + ":" + file?.Length + ":" + content, "text/plain");
     }
 
+    [HttpPost("field")]
+    public IActionResult Field([FromForm] string q) => Content("q=" + q, "text/plain");
+
     [HttpPost("json")]
     public IActionResult Json([FromBody] Payload p) => Content("name=" + p?.Name, "text/plain");
 }

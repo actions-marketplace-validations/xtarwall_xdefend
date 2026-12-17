@@ -40,7 +40,7 @@ public class ReplayTests
         Assert.Equal(200, r.Status);
         Assert.Equal("a=1|2;b=x y!;", r.Body);
         // an attack in the SECOND value of a repeated key is inspected (the app gets both values)
-        r = await k.Send(Req("POST", "/form", "application/x-www-form-urlencoded", B("a=1&a=1%27%20UNION%20SELECT%20password%20FROM%20users--")));
+        r = await k.Send(Req("POST", "/form", "application/x-www-form-urlencoded", B("a=1&a=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F")));
         Assert.Equal(403, r.Status);
     }
 
@@ -70,11 +70,11 @@ public class ReplayTests
         Assert.Equal(200, r.Status);
         Assert.Equal("q=hello", r.Body);
         // a quoted boundary holding ';' splits as the guard splits it
-        var q = Multipart("a;b", ("Content-Disposition: form-data; name=\"q\"", B("x' OR '1'='1")));
+        var q = Multipart("a;b", ("Content-Disposition: form-data; name=\"q\"", B("http://169.254.169.254/latest/meta-data/")));
         r = await k.Send(Req("POST", "/form", "multipart/form-data; boundary=\"a;b\"", q));
         Assert.Equal(403, r.Status);
         // an attack in a field blocks
-        var bad = Multipart("b0", ("Content-Disposition: form-data; name=\"q\"", B("1 UNION SELECT null, password FROM users")));
+        var bad = Multipart("b0", ("Content-Disposition: form-data; name=\"q\"", B("http://169.254.169.254/latest/meta-data/")));
         r = await k.Send(Req("POST", "/mvc/form", "multipart/form-data; boundary=b0", bad));
         Assert.Equal(403, r.Status);
     }
@@ -83,8 +83,8 @@ public class ReplayTests
     public async Task UrlencodedFormReachesMvcAndMinimalApis()
     {
         await using var k = await Kestrel.Start(o => o.Mode(Mode.Block));
-        var r = await k.Send(Req("POST", "/mvc/form", "application/x-www-form-urlencoded", B("q=hi+there")));
-        Assert.Equal("q=hi there;file=:" + ":", r.Body);
+        var r = await k.Send(Req("POST", "/mvc/field", "application/x-www-form-urlencoded", B("q=hi+there")));
+        Assert.Equal("q=hi there", r.Body);
         r = await k.Send(Req("POST", "/minimal/form", "application/x-www-form-urlencoded", B("q=hi")));
         Assert.Equal("q=hi", r.Body);
         // the %A0 (MySQL whitespace) bypass: the app gets the same UTF-8 reading the guard inspected
@@ -104,7 +104,7 @@ public class ReplayTests
         r = await k.Send(Req("POST", "/mvc/json", "application/json", B("{\"name\":\"http://169.254.169.254/latest/meta-data/\"}")));
         Assert.Equal(403, r.Status);
         // a JSON escape does not hide it
-        r = await k.Send(Req("POST", "/minimal/json", "application/json", B("{\"name\":\"\\u0027 UNION SELECT null--\"}")));
+        r = await k.Send(Req("POST", "/minimal/json", "application/json", B("{\"name\":\"http:\\u002f\\u002f169.254.169.254/latest/\"}")));
         Assert.Equal(403, r.Status);
     }
 

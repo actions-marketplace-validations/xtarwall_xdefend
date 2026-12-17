@@ -25,8 +25,8 @@ public class HttpCasesTests
         var listed = new Dictionary<string, Js.JsObject>(StringComparer.Ordinal);
         foreach (var x in L(O(Js.jsonParse(File.ReadAllText(Path.Combine(Root(), "dotnet", "tests", "http-cases-dotnet.json")))).get("cases")))
             listed[S(O(x).get("id"))] = O(x);
-        await using var block = await Kestrel.Start(o => o.Mode(Mode.Block));
-        await using var observe = await Kestrel.Start(o => o.Mode(Mode.Observe));
+        await using var block = await Kestrel.Start(o => o.Mode(Mode.Block).RateLimitOff()); // a fresh guard per case: no carried-over holds
+        await using var observe = await Kestrel.Start(o => o.Mode(Mode.Observe).RateLimitOff());
         var bad = new List<string>();
         var got = new List<string>();
         int pass = 0;
@@ -53,7 +53,7 @@ public class HttpCasesTests
                 // a listed deviation: the .NET answer must be exactly the one written down (with its proof)
                 int lb = Spec.num(O(l.get("dotnet")).get("block"));
                 bool lo = true.Equals(O(l.get("dotnet")).get("observe"));
-                if (rb.Status != lb || reported != lo) bad.Add(id + " (listed) got " + line + ", listed block " + lb + " observe " + lo);
+                if (rb.Status != lb || reported != lo || rb.Body.StartsWith("len=", StringComparison.Ordinal) || ro.Body.StartsWith("len=", StringComparison.Ordinal)) bad.Add(id + " (listed) got " + line + ", listed block " + lb + " observe " + lo);
                 else pass++;
                 continue;
             }

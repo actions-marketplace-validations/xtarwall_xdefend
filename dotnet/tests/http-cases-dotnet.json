@@ -1,4 +1,57 @@
 {
   "about": "http-cases.json cases where ASP.NET Core (Kestrel) hands the app different bytes than Node, so the .NET answer differs. Each entry: id, js (block status / observe), dotnet (block status / observe), why the app cannot see the bytes, proof (the test that shows it). Read by HttpCasesTests: a listed case must give exactly the listed .NET answer.",
-  "cases": []
+  "cases": [
+    {
+      "id": "t-abs-bad-host",
+      "js": {
+        "block": 403,
+        "observe": true
+      },
+      "dotnet": {
+        "block": 400,
+        "observe": false
+      },
+      "why": "absolute-form target whose host WHATWG rejects (1.2.3.4.5): Kestrel's HTTP/1.1 parser refuses the request line with 400 Bad Request before any middleware runs, so neither the guard nor the app ever sees it (nothing reaches the app: safe).",
+      "proof": "HttpCasesTests.EveryCaseThroughKestrel (listed check: block and observe both 400 from Kestrel, nothing reported, the app endpoint never ran)"
+    },
+    {
+      "id": "t-abs-zone",
+      "js": {
+        "block": 403,
+        "observe": true
+      },
+      "dotnet": {
+        "block": 400,
+        "observe": false
+      },
+      "why": "absolute-form target with an IPv6 zone (%25en0) in the host: Kestrel's HTTP/1.1 parser refuses the request line with 400 Bad Request before any middleware runs, so neither the guard nor the app ever sees it (nothing reaches the app: safe).",
+      "proof": "HttpCasesTests.EveryCaseThroughKestrel (listed check: block and observe both 400 from Kestrel, nothing reported, the app endpoint never ran)"
+    },
+    {
+      "id": "t-abs-upper-scheme",
+      "js": {
+        "block": 403,
+        "observe": true
+      },
+      "dotnet": {
+        "block": 400,
+        "observe": false
+      },
+      "why": "absolute-form target with an upper-case scheme (HTTP://): Kestrel's HTTP/1.1 parser refuses the request line with 400 Bad Request before any middleware runs, so neither the guard nor the app ever sees it (nothing reaches the app: safe).",
+      "proof": "HttpCasesTests.EveryCaseThroughKestrel (listed check: block and observe both 400 from Kestrel, nothing reported, the app endpoint never ran)"
+    },
+    {
+      "id": "t-abs-query-only",
+      "js": {
+        "block": 403,
+        "observe": true
+      },
+      "dotnet": {
+        "block": 400,
+        "observe": false
+      },
+      "why": "absolute-form target with a bad host, a query and no path: Kestrel's HTTP/1.1 parser refuses the request line with 400 Bad Request before any middleware runs, so neither the guard nor the app ever sees it (nothing reaches the app: safe).",
+      "proof": "HttpCasesTests.EveryCaseThroughKestrel (listed check: block and observe both 400 from Kestrel, nothing reported, the app endpoint never ran)"
+    }
+  ]
 }
