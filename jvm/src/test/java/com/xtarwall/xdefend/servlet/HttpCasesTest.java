@@ -56,6 +56,10 @@ class HttpCasesTest {
         List<Case> out = new ArrayList<>();
         for (Object o : (List<?>) ((Map<?, ?>) root).get("cases")) {
             Map<?, ?> m = (Map<?, ?>) o;
+            // capability-gating (conformance/README.md): this port advertises no extra capability yet, so a case that
+            // requires one (e.g. strictUploads) is skipped. A follow-on wave adds strictUploads to the filter.
+            Object requires = m.get("requires");
+            if (requires instanceof List && !((List<?>) requires).isEmpty()) continue;
             Case c = new Case();
             c.id = (String) m.get("id");
             c.about = (String) m.get("about");

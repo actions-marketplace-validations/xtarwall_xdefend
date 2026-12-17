@@ -137,6 +137,7 @@ type multipartScan struct {
 	buf              []byte
 	state            string
 	bad, tooLarge    bool
+	unscanned        bool // a part the guard could not fully inspect (opaque binary); StrictUploads acts on it
 	fields           []mpField
 	docs             viewSet
 	used             int
@@ -379,7 +380,8 @@ func (s *multipartScan) endPart() {
 			head = head[:sniffBytes]
 		}
 		if sniff(head) == "" {
-			return // a real binary upload: never inspected, never size-limited
+			s.unscanned = true // opaque binary bytes: a scanning blind spot (StrictUploads can refuse it)
+			return             // a real binary upload: never inspected, never size-limited
 		}
 	}
 	if p.over {

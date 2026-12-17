@@ -29,6 +29,8 @@ const MP = "multipart/form-data; boundary=XyZ";
 const mp = (parts, tail = "--XyZ--\r\n") => Buffer.concat([...parts.map(([h, v]) => Buffer.concat([B(`--XyZ\r\n${h}\r\n\r\n`), Buffer.isBuffer(v) ? v : U(v), B("\r\n")])), B(tail)]);
 const field = (name, v) => [`Content-Disposition: form-data; name="${name}"`, v];
 const png = Buffer.concat([B("\x89PNG\r\n\x1a\n"), Buffer.from(Array.from({ length: 256 * 600 }, (_, i) => i % 256))]);
+const bin = Buffer.concat([B("\x89PNG\r\n\x1a\n"), Buffer.from([0, 1, 2, 3, 4, 5, 6, 7, 255, 254, 253, 252, 0, 31, 127])]); // small, sniffs as binary
+const binPart = (name, fn, ct, v) => [`Content-Disposition: form-data; name="${name}"; filename="${fn}"\r\nContent-Type: ${ct}`, v];
 const utf16 = (s) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(s, "utf16le")]);
 
 // [id, about, definedBy, method, target, headers [[k, v]...] (Content-Length added), body Buffer, policy expectation]
@@ -87,6 +89,10 @@ const C = [
   ["b-chunked-json", "a chunked JSON attack (no Content-Length)", "policy", "POST", "/fetch", [["Content-Type", "application/json"]], U(ATTACK), { block: 403, observe: true }, { chunked: true }],
   ["b-chunked-too-large", "a chunked text body past max_read", "policy", "POST", "/x", [["Content-Type", "text/plain"]], U("x".repeat(120000)), { block: 413, observe: true }, { chunked: true }],
   ["m-field-too-large", "a text field past max_read", "policy", "POST", "/notes", [["Content-Type", MP]], mp([field("a", "x".repeat(110000))]), { block: 413, observe: true }],
+  // ---- strict uploads (opt-in, default off): an un-inspectable multipart part fails closed (requires: strictUploads) ----
+  ["m-strict-binary", "strict uploads on: an opaque binary file part the guard cannot inspect is refused (413)", "policy", "POST", "/up", [["Content-Type", MP]], mp([field("note", "hi"), binPart("f", "a.bin", "application/octet-stream", bin)]), { block: 413, observe: true }, { options: { strictUploads: true }, requires: ["strictUploads"] }],
+  ["m-strict-over-budget", "strict uploads on: a real binary file part past the read budget is refused (413)", "policy", "POST", "/up", [["Content-Type", MP]], mp([field("a", "1"), binPart("f", "a.png", "image/png", png)]), { block: 413, observe: true }, { options: { strictUploads: true }, requires: ["strictUploads"] }],
+  ["m-strict-off", "strict uploads off (the default): the same opaque binary part passes un-scanned, the upload keeps working (200)", "policy", "POST", "/up", [["Content-Type", MP]], mp([field("note", "hi"), binPart("f", "a.bin", "application/octet-stream", bin)]), { block: 200, observe: false }, { options: { strictUploads: false } }],
 ];
 
 /** the raw bytes of a case's request (what the JS runner writes to a socket; the Go runner reads it with http.ReadRequest) */
@@ -129,7 +135,7 @@ async function generate() {
   for (const [id, about, definedBy, method, target, hs, body, expect, opt = {}] of C) {
     const len = body ? [opt.chunked ? ["Transfer-Encoding", "chunked"] : ["Content-Length", String(body.length)]] : [];
     const headers = [["Host", "h.test"], ...hs, ...len, ["Connection", "close"]];
-    const c = { id, about, definedBy, method, target, headers, ...(opt.chunked ? { chunked: true } : {}), ...(body ? { body64: body.toString("base64") } : {}) };
+    const c = { id, about, definedBy, method, target, headers, ...(opt.chunked ? { chunked: true } : {}), ...(opt.options ? { options: opt.options } : {}), ...(opt.requires ? { requires: opt.requires } : {}), ...(body ? { body64: body.toString("base64") } : {}) };
     if (definedBy === "express") {
       const res = {};
       for (const mode of ["observe", "block"]) {
@@ -150,6 +156,7 @@ async function generate() {
   }
   return { format: "xdefend-http-conformance", formatVersion: 1,
     defaults: { maxRead: 102400, maxBody: 16384, hints: false, decoys: false, note: "a fresh guard per case and mode; block = the status the client gets (200 = the app ran); observe = whether a rule is reported (the app always runs)" },
+    capabilities: { note: "a case may carry `options` (passed to the guard the runner builds, e.g. {\"strictUploads\": true}) and `requires` (capabilities its runner must advertise). A runner advertises a set of capabilities; a case requiring one it does not advertise is SKIPPED (counted, not failed), so a port can add the behaviour later and the case flips on. JS, Python and Go advertise strictUploads; the other ports advertise none and skip the strictUploads cases.", known: ["strictUploads"] },
     cases: out };
 }
 

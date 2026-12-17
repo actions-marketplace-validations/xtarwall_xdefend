@@ -453,6 +453,9 @@
       "min": 100,
       "max": 1000000
     },
+    "strictUploads": {
+      "default": false
+    },
     "consoleBlockSeconds": {
       "default": 600,
       "min": 1,

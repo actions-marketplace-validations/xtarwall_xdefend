@@ -12,6 +12,9 @@ export interface RequestInfo {
   country?: string;
   /** a parsed body object, or a body text; read only when body inspection is on */
   body?: unknown;
+  /** set by a raw-multipart adapter when the body held a part it could not fully inspect (opaque binary); with
+   *  strictUploads on, the guard refuses the request (block mode) after every rule. The JS core never sets it. */
+  unscanned?: boolean;
 }
 
 /** The request context the rules read (built once per request by requestContext). */
@@ -138,6 +141,11 @@ export interface LiveGuardBaseOptions {
   proxyHops?: number;
   /** size of each in-memory source table (default 50,000) */
   maxSources?: number;
+  /** strict uploads (default false): refuse, in block mode, a request whose body held a part the guard could not fully
+   *  inspect (opaque binary bytes a raw-multipart adapter could not decode, marked info.unscanned). Default off: such a
+   *  part passes un-scanned and uploads keep working. The JS core takes an already-parsed body, so a plain Express app
+   *  never sets info.unscanned; a raw-multipart adapter (the python/, go/ and front/ ports) is what enforces this. */
+  strictUploads?: boolean;
   /** slam: true lets a verified console answer deny a path (or switch on a shipped rule) Xtarwall proved for your
    *  organisation, 403 even in observe mode (default off; never with allowBlock: false; at most 100, each for at most a
    *  day per answer; "/", wildcards and query strings refused). caseSensitivePaths: true if your routes are. */
@@ -160,6 +168,8 @@ export interface Decision {
 export interface LiveGuard {
   /** true in local-only mode (no reporter): nothing leaves the process */
   readonly local: boolean;
+  /** whether strict uploads is on (opt-in, default off) */
+  readonly strictUploads: boolean;
   /** decide one request; never throws */
   decide(info: RequestInfo, bodyOpts?: { inspectBody?: boolean; maxBody?: number }): Promise<Decision>;
   /** Express / Connect / node:http middleware */

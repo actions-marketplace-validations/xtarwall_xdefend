@@ -193,7 +193,7 @@ func (g *Guard) InfoFrom(r *http.Request) (info Info, unread string) {
 	if bv.views != nil || bv.uninspectable {
 		info.Body = bv
 	}
-	if unread == "too-large" && !g.tooLargeOn || unread == "encoding" && !g.encodingOn {
+	if unread == "too-large" && !g.tooLargeOn || unread == "encoding" && !g.encodingOn || unread == "unscanned" && !g.unscannedOn {
 		unread = ""
 	}
 	return info, unread
@@ -247,6 +247,10 @@ func (g *Guard) readMultipart(scan *multipartScan, r *http.Request) (bodyViews, 
 	views, bad, tooLarge := scan.result()
 	if tooLarge {
 		return bodyViews{views: views, uninspectable: bad}, "too-large"
+	}
+	if g.strictUploads && scan.unscanned && !bad {
+		// strict uploads: a part the guard could not fully inspect (opaque binary) fails closed (413 in block mode)
+		return bodyViews{views: views, uninspectable: bad}, "unscanned"
 	}
 	return bodyViews{views: views, uninspectable: bad}, ""
 }

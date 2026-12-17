@@ -49,3 +49,28 @@ test("local guards never touch the network: every fixture, ordinary request, dec
     assert.equal(calls, 0);
   } finally { globalThis.fetch = real; }
 });
+
+test("strictUploads: default off is a no-op; on, an adapter-set info.unscanned is refused in block, reported in observe", async () => {
+  const req = (extra) => ({ method: "POST", url: "/upload", headers: {}, body: { ok: 1 }, ip: "203.0.113.50", ...extra });
+  // default off: the option exposes false and info.unscanned is ignored (uploads keep working)
+  const off = createLiveGuard({ mode: "block" });
+  assert.equal(off.strictUploads, false);
+  assert.equal((await off.decide(req({ unscanned: true }))).respond, null, "strict off: an un-inspectable part passes");
+  // on + block mode: an un-inspectable part is refused (403; the JS core has no 413), rule body.unscanned, no rate-limit note
+  const onBlock = createLiveGuard({ mode: "block", strictUploads: true });
+  assert.equal(onBlock.strictUploads, true);
+  const d = await onBlock.decide(req({ unscanned: true }));
+  assert.equal(d.respond?.status, 403);
+  assert.equal(d.rule, "body.unscanned");
+  assert.equal(onBlock.isBlocked("203.0.113.50"), false, "an unscanned body never blocks the source");
+  // a real rule still wins over the unscanned marker (it is checked after every rule), with its own id
+  const attack = await onBlock.decide(req({ unscanned: true, body: { u: "http://169.254.169.254/latest/meta-data/" } }));
+  assert.equal(attack.rule, "ssrf.metadata-host");
+  // on + observe mode: never blocks, but reports the rule
+  const onObserve = createLiveGuard({ mode: "observe", strictUploads: true });
+  const o = await onObserve.decide(req({ unscanned: true }));
+  assert.equal(o.respond, null, "observe never blocks");
+  assert.equal(o.rule, "body.unscanned", "observe reports it");
+  // on but no marker: nothing happens
+  assert.equal((await onBlock.decide(req({}))).respond, null, "no marker: a normal body passes");
+});

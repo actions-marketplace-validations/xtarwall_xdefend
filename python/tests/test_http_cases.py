@@ -22,8 +22,12 @@ def _cases():
         return json.load(f)["cases"]
 
 
-def _guard(mode):
-    g = create_guard(mode=mode, hints=False)
+# the capabilities this port's adapter advertises; a case requiring one it does not is skipped (see conformance/README.md)
+CAPS = {"strictUploads"}
+
+
+def _guard(mode, opts=None):
+    g = create_guard(mode=mode, hints=False, **(opts or {}))
     seen = []
     real = g.decide
 
@@ -95,10 +99,15 @@ def run_wsgi(g, c, body):
 @pytest.mark.parametrize("server", ["asgi", "wsgi"])
 @pytest.mark.parametrize("c", _cases(), ids=lambda c: c["id"])
 def test_http_case(c, server):
+    req = c.get("requires") or []
+    missing = [r for r in req if r not in CAPS]
+    if missing:
+        pytest.skip("requires capability not advertised: " + ", ".join(missing))
+    opts = c.get("options") or {}
     body = base64.b64decode(c.get("body64", ""))
     run = run_asgi if server == "asgi" else run_wsgi
-    g, _ = _guard("block")
+    g, _ = _guard("block", opts)
     assert run(g, c, body) == c["block"], "%s block (%s)" % (c["id"], c["about"])
-    g, seen = _guard("observe")
+    g, seen = _guard("observe", opts)
     assert run(g, c, body) == 200
     assert bool(seen and seen[0]["rule"]) == c["observe"], "%s observe (%s): %r" % (c["id"], c["about"], seen)

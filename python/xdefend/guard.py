@@ -143,7 +143,7 @@ class Guard(object):
             raise ValueError("xdefend: %s: the Python guard is local-only (no console reporter yet); leave them out" % ", ".join(given))
         known = {"mode", "allow_block", "allowBlock", "disable", "rules", "decoys", "block_seconds", "blockSeconds", "rate_limit", "rateLimit",
                  "inspect_body", "inspectBody", "max_body", "maxBody", "max_read", "maxRead", "max_upload", "maxUpload", "ip_of", "ipOf", "proxy_hops", "proxyHops", "max_sources", "maxSources",
-                 "hints", "now", "on_error", "onError"}
+                 "strict_uploads", "strictUploads", "hints", "now", "on_error", "onError"}
         unknown = [k for k in o if k not in known]
         if unknown:
             raise TypeError("xdefend: unknown option(s): " + ", ".join(sorted(unknown)))
@@ -156,6 +156,8 @@ class Guard(object):
         self._uninspectable_on = UNINSPECTABLE_ID not in off  # Python only: see python/README.md "Bodies"
         self._too_large_on = TOO_LARGE_ID not in off
         self._encoding_on = ENCODING_ID not in off
+        self._unscanned_on = UNSCANNED_ID not in off
+        self._strict_uploads = _opt(o, "strict_uploads", "strictUploads") is True  # opt-in, default off
         self._decoys = _opt(o, "decoys")
         self._block_ms = _clamp(_opt(o, "block_seconds", "blockSeconds"), G["blockSeconds"]) * 1000
         rl = _opt(o, "rate_limit", "rateLimit")
@@ -424,6 +426,8 @@ class Guard(object):
                     r = _TOO_LARGE_RULE
                 elif unread == "encoding" and self._encoding_on:
                     r = _ENCODING_RULE
+                elif unread == "unscanned" and self._strict_uploads and self._unscanned_on:
+                    r = _UNSCANNED_RULE  # strict uploads: a part the guard could not fully inspect (413 in block mode)
             if not r:
                 return {"respond": None, "rule": None}
             if self._hints and not _hinted:
@@ -477,8 +481,12 @@ TOO_LARGE_ID = "body.too-large"
 _TOO_LARGE_RULE = _SyntheticRule(TOO_LARGE_ID, "evasion", "a body past max_read: the rules would never see the rest (413 in block mode)")
 ENCODING_ID = "body.encoding"
 _ENCODING_RULE = _SyntheticRule(ENCODING_ID, "evasion", "a Content-Encoding the guard cannot undo (only gzip, x-gzip, deflate): 415 in block mode")
+UNSCANNED_ID = "body.unscanned"
+_UNSCANNED_RULE = _SyntheticRule(UNSCANNED_ID, "evasion",
+                                 "a multipart part the guard could not fully inspect (opaque binary): only with strict_uploads on (413 in block mode)")
 _UNREAD_RESPONSES = {TOO_LARGE_ID: {"status": 413, "text": "Payload Too Large"},
-                     ENCODING_ID: {"status": 415, "text": "Unsupported Media Type"}}
+                     ENCODING_ID: {"status": 415, "text": "Unsupported Media Type"},
+                     UNSCANNED_ID: {"status": 413, "text": "Payload Too Large"}}
 MAX_READ_LIMIT = 64 * 1024 * 1024
 MAX_UPLOAD = 25 * 1024 * 1024  # max_upload's default
 
@@ -486,7 +494,12 @@ MAX_UPLOAD = 25 * 1024 * 1024  # max_upload's default
 def create_guard(mode="observe", **options):
     """create_guard(mode="observe"|"block", allow_block=True, disable=[], decoys=create_decoy_guard(...),
     block_seconds=600, rate_limit={"matches": 10, "per_seconds": 60, "hold_seconds": 60} | False, inspect_body=True,
-    max_body=16384, max_read=102400, max_upload=26214400, proxy_hops=0, ip_of=None, max_sources=50000, hints=True, now=None (ms), on_error=None)."""
+    max_body=16384, max_read=102400, max_upload=26214400, proxy_hops=0, ip_of=None, max_sources=50000,
+    strict_uploads=False, hints=True, now=None (ms), on_error=None).
+
+    strict_uploads (default False): when a multipart body holds a part the guard cannot fully inspect (opaque binary
+    bytes it does not decode), refuse it in block mode (413, rule body.unscanned) instead of letting the upload through.
+    Default off: such a part passes un-scanned and uploads keep working. Does nothing when inspect_body is off."""
     return Guard(mode=mode, **options)
 
 

@@ -163,6 +163,9 @@ pub fn cases() -> Vec<Case> {
         .and_then(|c| c.as_array())
         .expect("cases")
         .iter()
+        // capability-gating (conformance/README.md): this port advertises no extra capability yet, so a case that
+        // requires one (e.g. strictUploads) is skipped. A follow-on wave adds strictUploads to the adapter.
+        .filter(|c| c.get("requires").and_then(|r| r.as_array()).map_or(true, |a| a.is_empty()))
         .map(|c| {
             let s = |k: &str| c.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
             let headers: Vec<(String, String)> = c
