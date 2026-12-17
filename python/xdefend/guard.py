@@ -142,7 +142,7 @@ class Guard(object):
         if given:
             raise ValueError("xdefend: %s: the Python guard is local-only (no console reporter yet); leave them out" % ", ".join(given))
         known = {"mode", "allow_block", "allowBlock", "disable", "rules", "decoys", "block_seconds", "blockSeconds", "rate_limit", "rateLimit",
-                 "inspect_body", "inspectBody", "max_body", "maxBody", "ip_of", "ipOf", "proxy_hops", "proxyHops", "max_sources", "maxSources",
+                 "inspect_body", "inspectBody", "max_body", "maxBody", "max_read", "maxRead", "ip_of", "ipOf", "proxy_hops", "proxyHops", "max_sources", "maxSources",
                  "hints", "now", "on_error", "onError"}
         unknown = [k for k in o if k not in known]
         if unknown:
@@ -154,6 +154,8 @@ class Guard(object):
         off = set(_opt(o, "disable") or [])
         self._rules = [r for r in (_opt(o, "rules") or RULES) if r.id not in off]
         self._uninspectable_on = UNINSPECTABLE_ID not in off  # Python only: see python/README.md "Bodies"
+        self._too_large_on = TOO_LARGE_ID not in off
+        self._encoding_on = ENCODING_ID not in off
         self._decoys = _opt(o, "decoys")
         self._block_ms = _clamp(_opt(o, "block_seconds", "blockSeconds"), G["blockSeconds"]) * 1000
         rl = _opt(o, "rate_limit", "rateLimit")
@@ -169,6 +171,8 @@ class Guard(object):
             }
         self._inspect_body = _opt(o, "inspect_body", "inspectBody") is not False
         self._max_body = _opt(o, "max_body", "maxBody")
+        mr = _js_number(_opt(o, "max_read", "maxRead"))  # body bytes read (and inflated) per request; 64 MiB at most
+        self._max_read = int(max(1, min(mr, MAX_READ_LIMIT))) if math.isfinite(mr) else G["bodyReadCap"]
         clock = _opt(o, "now") or (lambda: time.time() * 1000)
         self._clock, self._last_now = clock, 0
         user_on_error = _opt(o, "on_error", "onError")
@@ -394,15 +398,24 @@ class Guard(object):
                     return {"respond": dict(R["decoyRoute"] if hit["kind"] == "route" else R["decoyCanary"]), "rule": None}
             ctx = request_context(info, self._inspect_body if inspect_body is None else inspect_body, self._max_body)
             r = match_rules(ctx, self._rules)
-            if not r and self._uninspectable_on and info.get("body") is UNINSPECTABLE \
-                    and (self._inspect_body if inspect_body is None else inspect_body):
-                r = _UNINSPECTABLE_RULE
+            if not r and (self._inspect_body if inspect_body is None else inspect_body):
+                # after every rule, as Express's body parser answers before the JS guard: a body read the wrong way
+                # (403), or not read whole (413 / 415, never counted against the source)
+                unread = info.get("unread")
+                if self._uninspectable_on and info.get("body") is UNINSPECTABLE:
+                    r = _UNINSPECTABLE_RULE
+                elif unread == "too-large" and self._too_large_on:
+                    r = _TOO_LARGE_RULE
+                elif unread == "encoding" and self._encoding_on:
+                    r = _ENCODING_RULE
             if not r:
                 return {"respond": None, "rule": None}
             if self._hints and not _hinted:
                 _hint_once(r.id, "blocked" if blocking else "observed")
             if not blocking:
                 return {"respond": None, "rule": r.id}
+            if r.id in _UNREAD_RESPONSES:
+                return {"respond": dict(_UNREAD_RESPONSES[r.id]), "rule": r.id}
             try:
                 with self._lock:
                     self._note_match(ip)
@@ -443,13 +456,20 @@ class _SyntheticRule(object):
 
 UNINSPECTABLE_ID = "body.uninspectable"
 _UNINSPECTABLE_RULE = _SyntheticRule(UNINSPECTABLE_ID, "evasion",
-                                     "a JSON or form body the guard cannot read the way the app would (a UTF-16 or UTF-32 body, or a charset that reads two ways)")
+                                     "a body the guard cannot read the way the app would (a UTF-16 or UTF-32 body, a charset that reads two ways, a multipart field in another transfer encoding)")
+TOO_LARGE_ID = "body.too-large"
+_TOO_LARGE_RULE = _SyntheticRule(TOO_LARGE_ID, "evasion", "a body past max_read: the rules would never see the rest (413 in block mode)")
+ENCODING_ID = "body.encoding"
+_ENCODING_RULE = _SyntheticRule(ENCODING_ID, "evasion", "a Content-Encoding the guard cannot undo (only gzip, x-gzip, deflate): 415 in block mode")
+_UNREAD_RESPONSES = {TOO_LARGE_ID: {"status": 413, "text": "Payload Too Large"},
+                     ENCODING_ID: {"status": 415, "text": "Unsupported Media Type"}}
+MAX_READ_LIMIT = 64 * 1024 * 1024
 
 
 def create_guard(mode="observe", **options):
     """create_guard(mode="observe"|"block", allow_block=True, disable=[], decoys=create_decoy_guard(...),
     block_seconds=600, rate_limit={"matches": 10, "per_seconds": 60, "hold_seconds": 60} | False, inspect_body=True,
-    max_body=16384, proxy_hops=0, ip_of=None, max_sources=50000, hints=True, now=None (ms), on_error=None)."""
+    max_body=16384, max_read=102400, proxy_hops=0, ip_of=None, max_sources=50000, hints=True, now=None (ms), on_error=None)."""
     return Guard(mode=mode, **options)
 
 
