@@ -112,6 +112,7 @@ var guard = XDefend.Create(new Options()
     .Mode(Mode.Block)
     .DenyList(deny)
     .IdentityOf((info, ct) => info.HeaderValues("x-api-key")       // every value of a repeated header
+        .Where(v => !string.IsNullOrEmpty(v))                        // an empty "X-Api-Key:" line must not throw
         .Select(v => Identity.HashIdentity(secret, v)).ToArray()));
 ```
 
@@ -120,6 +121,8 @@ var guard = XDefend.Create(new Options()
 - Everything stays in the process: the guard compares opaque tokens, does no crypto itself and never records a token.
 - `IdentityOf` runs on a bounded worker thread for at most `IdentityTimeoutMs` (default 50, 1 to 5000). A throw or a
   timeout lets the request through to the ordinary rules and calls `OnError`; on a timeout the `CancellationToken` is
-  cancelled, so honour it. When every worker is busy it runs on the request thread, so the deny-list is never skipped.
+  cancelled, so honour it. When every worker is busy it runs on the request thread with no timeout, so the deny-list is never skipped; keep
+  `IdentityOf` fast and local (an in-memory or cached lookup).
 - Read `Info.HeaderValues(name)` for any header that can repeat: `Info.Headers` holds the joined form (`"A, B"`).
-- At most 1024 returned values are examined per request.
+- At most 1024 returned values are examined per request: return the value your app authenticates with first.
+- Skip empty values before hashing (`HashIdentity("")` throws, and a throw lets the request through).

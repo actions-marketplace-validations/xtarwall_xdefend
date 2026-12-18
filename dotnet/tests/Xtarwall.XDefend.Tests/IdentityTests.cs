@@ -94,6 +94,26 @@ public class IdentityTests
     }
 
     [Fact]
+    public void HeaderValues_EmptyDuplicateDoesNotFailOpen_WithTheReadmeExample()
+    {
+        // REVIEW-DOTNET-FEEDS MEDIUM: "X-Api-Key: <revoked>" plus an empty "X-Api-Key:" line made the README lambda
+        // throw on HashIdentity(""), so the deny-list failed open. The README lambda filters empties first.
+        string bad = "key-revoked";
+        var deny = new[] { Identity.HashIdentity(SECRET, bad) };
+        var (g, evs, errs) = Guard(o => o.Mode(Mode.Block).IdentityTimeoutMs(5000).DenyList(deny)
+            .IdentityOf(i => i.HeaderValues("x-api-key").Where(v => !string.IsNullOrEmpty(v))
+                .Select(v => Identity.HashIdentity(SECRET, v)).ToArray()));
+        foreach (var vals in new[] { new[] { bad, "" }, new[] { "", bad } })
+        {
+            var r = new XDefend.Request("GET", "/api").Header("Host", new[] { "h.test" }).Header("X-Api-Key", vals);
+            using var ins = g.Inspect(r);
+            Assert.Equal(403, g.Answer(ins).Status);
+        }
+        Assert.Equal(2, evs.Count);
+        Assert.Empty(errs);
+    }
+
+    [Fact]
     public void ScanCap_1024_IsASilentShortCircuit_NotFailClosed()
     {
         Assert.Equal(1024, XDefend.IDENTITY_SCAN_CAP);
