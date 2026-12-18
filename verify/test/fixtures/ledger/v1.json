@@ -1,0 +1,47 @@
+{
+  "orgId": "6f1c2a4e-0b1d-4c55-9a0e-2d7c3b9e1a01",
+  "events": [
+    {
+      "seq": 1,
+      "orgId": "6f1c2a4e-0b1d-4c55-9a0e-2d7c3b9e1a01",
+      "runId": null,
+      "action": "scan.started",
+      "payload": {
+        "target": "app.example",
+        "runId": null
+      },
+      "prevHash": "",
+      "thisHash": "509a729d4f147e045294c28ff50e997b650aaf9f8ad62be5a9ce56bc385981c4",
+      "hashVersion": 1,
+      "signature": "e6fb081c82272a0ab3345df2b880339c0825eb37e54ccb5236e271d7898398005a398960e8f47897f6f712fac102d7a2abe9b9f59296e7795391647771a3d103"
+    },
+    {
+      "seq": 2,
+      "orgId": "6f1c2a4e-0b1d-4c55-9a0e-2d7c3b9e1a01",
+      "runId": null,
+      "action": "finding.confirmed",
+      "payload": {
+        "rule": "sqli.union",
+        "digest": "4887ab0778651ae99cd9ee6a36ecfdd4df22adb95cd55ec5b39764afd29403ae"
+      },
+      "prevHash": "509a729d4f147e045294c28ff50e997b650aaf9f8ad62be5a9ce56bc385981c4",
+      "thisHash": "e30735af11d09eabccbc22749984f88269fe7528a9e3587e31cebe4dbf4dda93",
+      "hashVersion": 1,
+      "signature": "6b3ba538d48cbf577b06ee25af0a2a3c684fdd5fc665c2448b818213dd41e79fc5a4e3889e67b43a92e0fb4f26e25461071edf5ce6120eb6b84ff8b020fc8207"
+    },
+    {
+      "seq": 3,
+      "orgId": "6f1c2a4e-0b1d-4c55-9a0e-2d7c3b9e1a01",
+      "runId": null,
+      "action": "fix.verified",
+      "payload": {
+        "rule": "sqli.union",
+        "pr": 42
+      },
+      "prevHash": "e30735af11d09eabccbc22749984f88269fe7528a9e3587e31cebe4dbf4dda93",
+      "thisHash": "b8b306db4198c56f79803833add28b0c10248e0d860058ffd010ea81a44574b5",
+      "hashVersion": 1,
+      "signature": "5cb600e4382862230f38fdba7e142104c6dd55d590fe88e0a33482425aa3f2960ae4ef2bdcb414dfdb8f3a4c3d06e1ff600582f675404de4b7c6afc7bc98a002"
+    }
+  ]
+}

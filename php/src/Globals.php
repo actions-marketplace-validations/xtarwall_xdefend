@@ -187,6 +187,7 @@ final class Globals
         $views = [];
         $bad = false;
         $tooLarge = false;
+        $unscanned = false; // a part the guard could not fully inspect (opaque binary): strict uploads turns it into body.unscanned
         $ct = $headers['content-type'] ?? '';
         $cl = Body::contentLength($headers['content-length'] ?? null);
         if ($unread === null) {
@@ -195,7 +196,9 @@ final class Globals
                 if ($scan === false) {
                     $bad = true;
                 } elseif ($cl !== null && $cl > $g->maxUpload) {
-                    $unread = 'too-large'; // never read: the app reads it uninspected (413 in block mode)
+                    // never read: the app reads it uninspected. Hard size cap; strict + body.too-large off still fails
+                    // closed so an un-scanned over-cap body is not released (F5 sibling).
+                    $unread = $g->strictUploads() && !$g->tooLargeOn() && $g->unscannedOn() ? 'unscanned' : 'too-large';
                 } else {
                     $fh = $openInput ? $openInput() : null;
                     if (is_resource($fh)) {
@@ -219,7 +222,8 @@ final class Globals
                                 }
                             }
                             if ($scan->overLimit()) {
-                                $unread = 'too-large';
+                                // stopped at maxUpload: strict + body.too-large off still fails closed (F5 sibling)
+                                $unread = $g->strictUploads() && !$g->tooLargeOn() && $g->unscannedOn() ? 'unscanned' : 'too-large';
                             } elseif ($scan->seen > 0) {
                                 // raw multipart bytes reached PHP code (PUT / PATCH, enable_post_data_reading=Off, a
                                 // PSR-7 stream): the strict parser reads them; under POST the SAPI already consumed them
@@ -227,7 +231,12 @@ final class Globals
                                 [$v, $u] = $scan->result();
                                 $bad = $v === null;
                                 $views = $v ?? [];
-                                $unread = $u;
+                                // a scanned multipart body past the read budget is a part not fully inspected: carry it
+                                // in $tooLarge (the "past the budget" bucket), NOT $unread, so strict uploads can fail
+                                // it closed as body.unscanned INDEPENDENTLY of body.too-large (F5). The pre-read
+                                // maxUpload/overLimit too-large above stays in $unread, untouched.
+                                $tooLarge = $tooLarge || $u === 'too-large';
+                                $unscanned = $unscanned || $scan->unscanned();
                             }
                         }
                     }
@@ -256,12 +265,16 @@ final class Globals
             $tooLargePost = false;
             $postViews = Body::postViews($post);
         }
-        [$fileViews, $tl] = Body::fileViews($files, $g->maxRead);
+        [$fileViews, $tl, $fileUnscanned] = Body::fileViews($files, $g->maxRead);
         if ($fileViews === null) {
             $bad = true;
             $fileViews = [];
         }
-        $tooLarge = $tl || $tooLargePost;
+        // accumulate: a raw-path over-budget signal ($tooLarge set at the multipart scan above, on PUT/PATCH/PSR-7
+        // streams where $_POST/$_FILES are empty) must NOT be discarded by a plain assignment, or the raw body is
+        // released (F5: PHP raw PUT regressed 413->200). Fold it in, as $unscanned already does on the next line.
+        $tooLarge = $tooLarge || $tl || $tooLargePost;
+        $unscanned = $unscanned || $fileUnscanned;
         $all = Body::merge($views, $postViews, $fileViews);
         if ($all) {
             $info['views'] = $all;
@@ -269,8 +282,16 @@ final class Globals
         if ($bad) {
             $info['uninspectable'] = true;
         }
+        // A pre-read unread ($unread: encoding, or a maxUpload/overLimit mark the guard never read) keeps its own
+        // answer. Otherwise, under strict uploads, a part the guard could not fully inspect — an opaque binary part
+        // ($unscanned) OR a scanned field past the read budget ($tooLarge, within maxUpload) — fails closed as
+        // body.unscanned (403) ENABLED-AWARE: only when that rule is on, so the downstream gate cannot drop the block.
+        // When body.unscanned is off the too-large signal keeps its own answer (413 if that rule is on), so disabling
+        // body.unscanned loses no too-large block (F5). Outside strict, too-large stands.
         if ($unread !== null) {
             $info['unread'] = $unread;
+        } elseif (!$bad && $g->strictUploads() && $g->unscannedOn() && ($unscanned || $tooLarge)) {
+            $info['unread'] = 'unscanned';
         } elseif ($tooLarge) {
             $info['unread'] = 'too-large';
         }

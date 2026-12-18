@@ -639,7 +639,8 @@ final class Body
     // ---- files PHP's parser already took apart ($_FILES, PSR-7 uploaded files, Symfony UploadedFile) ---------------
 
     /**
-     * views of uploaded files: [views, too-large]. $files: list of [field, name, type, fullPath, tmpPath|null, error].
+     * views of uploaded files: [views, too-large, unscanned]. unscanned = a binary file part the guard could not fully
+     * inspect (strict uploads refuses it). $files: list of [field, name, type, fullPath, tmpPath|null, error].
      * Names, types and full paths are always inspected; a file's content when its type is text-like, its name is empty
      * (PHP keeps filename="dir/" as a file named "", Django reads it as a field) or its first bytes look like text or
      * JSON, at most `cap` bytes for all files together. Real binary uploads are never inspected nor size-limited.
@@ -647,12 +648,13 @@ final class Body
     public static function fileViews(array $files, int $cap): array
     {
         if (!$files) {
-            return [[], false];
+            return [[], false, false];
         }
         $meta = new \stdClass();
         $views = [];
         $used = 0;
         $tooLarge = false;
+        $unscanned = false; // a file part the guard could not fully inspect (opaque binary): strict uploads can refuse it
         foreach ($files as [$field, $name, $type, $full, $tmp, $err]) {
             $m = new \stdClass();
             $m->name = Js::scrub((string) $name);
@@ -690,6 +692,7 @@ final class Body
             }
             $nameless = !self::fileName((string) $name); // "", "." or "..": Django reads it as a text field
             if (!$nameless && !preg_match(self::TEXT_CT, trim((string) $type)) && self::sniff($head) === null) {
+                $unscanned = true; // opaque binary bytes: a scanning blind spot (strict uploads can refuse it)
                 continue; // a real binary upload
             }
             $room = $cap - $used;
@@ -706,14 +709,14 @@ final class Body
             $used += strlen($data);
             $v = self::views('any', $data, $whole, (string) $type);
             if ($v === null) {
-                return [null, $tooLarge];
+                return [null, $tooLarge, $unscanned];
             }
             foreach ($v as $x) {
                 self::addView($views, $x);
             }
         }
         array_unshift($views, $meta);
-        return [$views, $tooLarge];
+        return [$views, $tooLarge, $unscanned];
     }
 
     /** $_FILES (the transposed nested shape) as a flat list of [field, name, type, fullPath, tmp, error] */

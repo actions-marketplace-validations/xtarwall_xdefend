@@ -1,0 +1,261 @@
+{
+  "kind": "xtarwall.trace-pack",
+  "version": 2,
+  "packId": "5c4b3a29-1807-4f6e-9d5c-4b3a29180706",
+  "orgId": "6f1c2a4e-0b1d-4c55-9a0e-2d7c3b9e1a01",
+  "incidentId": "2b0d1c9e-5f4a-4e3b-9c8d-7a6b5c4d3e2f",
+  "generatedAt": "2026-12-01T11:00:00.000Z",
+  "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAdH2SSlV/MQ2Tv9bJSS3QF2RgfybEXTxXX+Pymc+MvQs=\n-----END PUBLIC KEY-----\n",
+  "entries": [
+    {
+      "ctx": "xtarwall-evidence-pack-v1",
+      "hashVersion": 3,
+      "seq": 1,
+      "orgId": "6f1c2a4e-0b1d-4c55-9a0e-2d7c3b9e1a01",
+      "runId": null,
+      "action": "xtarwall.pack.v1.header",
+      "payload": {
+        "packId": "5c4b3a29-1807-4f6e-9d5c-4b3a29180706",
+        "incidentId": "2b0d1c9e-5f4a-4e3b-9c8d-7a6b5c4d3e2f",
+        "generatedAt": "2026-12-01T11:00:00.000Z",
+        "by": "owner@app.example",
+        "scope": "Observations the organization's own systems sent to Xtarwall about this incident, and public registration data (RDAP) about its source. No system of the source was accessed, scanned or contacted."
+      },
+      "prevHash": "",
+      "thisHash": "77f8f00823c510f7f22e92d3f7360cf9826c69cbefad29cd39d62ea8c0d23573",
+      "signature": "9a400148139b638b478abfc1b2a87504cc9839d6f05e7f633509a08f4618bd498ca0a00ece5ca8ed7a0cf4b274812218505c826ddb6e05519def58961672ea05",
+      "payloadDigest": "4090fb0efd4a56c4a966342f108831cd1bc335552da172ae4b6f4a2508ca0be3"
+    },
+    {
+      "ctx": "xtarwall-evidence-pack-v1",
+      "hashVersion": 3,
+      "seq": 2,
+      "orgId": "6f1c2a4e-0b1d-4c55-9a0e-2d7c3b9e1a01",
+      "runId": null,
+      "action": "xtarwall.pack.v1.incident",
+      "payload": {
+        "packId": "5c4b3a29-1807-4f6e-9d5c-4b3a29180706",
+        "incident": {
+          "id": "2b0d1c9e-5f4a-4e3b-9c8d-7a6b5c4d3e2f",
+          "ip": "2001:db8::bad",
+          "asn": 64496,
+          "country": "ZZ",
+          "openedAt": "2026-12-01T10:00:00.000Z",
+          "lastSeenAt": "2026-12-01T10:05:00.000Z",
+          "events": 1,
+          "blocked": 1,
+          "rules": [
+            "sqli.union"
+          ],
+          "ledgerSeq": 1
+        },
+        "source": {
+          "ip": "2001:db8::bad",
+          "asn": 64496,
+          "country": "ZZ"
+        },
+        "ledger": {
+          "seq": 1,
+          "orgId": "6f1c2a4e-0b1d-4c55-9a0e-2d7c3b9e1a01",
+          "runId": null,
+          "action": "defend.incident_opened",
+          "payload": {
+            "incidentId": "2b0d1c9e-5f4a-4e3b-9c8d-7a6b5c4d3e2f",
+            "eventId": "3c2b1a09-8f7e-4d6c-9b5a-493827160504",
+            "ruleId": "sqli.union",
+            "action": "block",
+            "observedAt": "2026-12-01T10:00:00.000Z",
+            "receivedAt": "2026-12-01T10:00:01.000Z",
+            "sourceKeySha256": "7f49292f049d488eb742a2bfa493301020abc5a03ad245d6c8a31f553fcc03ab",
+            "sourceKeyV": 1
+          },
+          "prevHash": "",
+          "thisHash": "5f67d3791d93fe66510b34eb118de1c55d718ef40af06ab5ad2a82026caf4880",
+          "signature": "224f7bc81c9860e2100296b5f29fa947ec109393165cac1915ef2c112ee595260c0857b596c3ee35e1f9b83d7f4a3afa255a1d13184cdd734db0acf9cc0ef60e",
+          "hashVersion": 2,
+          "payloadDigest": "0e51a57adb9e0b63a4074f2d73b2e6f928a9535782a97b3fd9f7535fea61859e"
+        }
+      },
+      "prevHash": "77f8f00823c510f7f22e92d3f7360cf9826c69cbefad29cd39d62ea8c0d23573",
+      "thisHash": "c08276cfbd7e6cfec367f1b68112091f5d02ab61a2a27af16fbb095826c2e940",
+      "signature": "8f67c9ff5308b6b95c5c42cb9ceee6c412c4f8e83d9bfdd5637c1355c211177f580ae5da9fcb2063ee4588ccd9d29c5071404fe30cad87fe0db9dec22802a102",
+      "payloadDigest": "749ab6c2f1bc03f459fe6fe7572b2720ce964551ba637326d171a1a76e038012"
+    },
+    {
+      "ctx": "xtarwall-evidence-pack-v1",
+      "hashVersion": 3,
+      "seq": 3,
+      "orgId": "6f1c2a4e-0b1d-4c55-9a0e-2d7c3b9e1a01",
+      "runId": null,
+      "action": "xtarwall.pack.v1.event",
+      "payload": {
+        "packId": "5c4b3a29-1807-4f6e-9d5c-4b3a29180706",
+        "event": {
+          "id": "ev-1",
+          "ruleId": "sqli.union",
+          "action": "block",
+          "method": "GET",
+          "path": "/search",
+          "userAgent": "curl/8.0",
+          "observedAt": "2026-12-01T10:00:00.000Z",
+          "receivedAt": "2026-12-01T10:00:01.000Z",
+          "hits": 3
+        }
+      },
+      "prevHash": "c08276cfbd7e6cfec367f1b68112091f5d02ab61a2a27af16fbb095826c2e940",
+      "thisHash": "0d7cd5b0ee8bb9552749753cd2af58a5dccb33d570c4e039c9de55c90e584534",
+      "signature": "6ef37b052a63534e5df1a9903695363479c1ad989fcd682c74ce7775d5d369458a9eecd34f37e6d848ca59cfc6c0e32b4faf30e810583c9ee6fcaab6d62daf02",
+      "payloadDigest": "92778c6733d8385c334d55023996d08bbff65f8d1c998496da1feb7cf8f27aa3"
+    },
+    {
+      "ctx": "xtarwall-evidence-pack-v1",
+      "hashVersion": 3,
+      "seq": 4,
+      "orgId": "6f1c2a4e-0b1d-4c55-9a0e-2d7c3b9e1a01",
+      "runId": null,
+      "action": "xtarwall.pack.v1.trip",
+      "payload": {
+        "packId": "5c4b3a29-1807-4f6e-9d5c-4b3a29180706",
+        "trip": {
+          "id": "e1d2c3b4-a596-4877-9a6b-5c4d3e2f1a0b",
+          "decoyId": "1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4a5b",
+          "touch": "route_hit",
+          "ip": "2001:db8::bad",
+          "asn": 64496,
+          "country": "ZZ",
+          "userAgent": "curl/8.0",
+          "method": "GET",
+          "path": "/admin-backup.zip",
+          "observedAt": "2026-12-01T10:02:00.000Z",
+          "lastObservedAt": "2026-12-01T10:02:00.000Z",
+          "hits": 1,
+          "ledgerSeq": 2
+        },
+        "ledger": {
+          "seq": 2,
+          "orgId": "6f1c2a4e-0b1d-4c55-9a0e-2d7c3b9e1a01",
+          "runId": null,
+          "action": "decoy.tripped",
+          "payload": {
+            "decoyId": "1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4a5b",
+            "kind": "route",
+            "touch": "route_hit",
+            "tripId": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+            "observedAt": "2026-12-01T10:02:00.000Z",
+            "receivedAt": "2026-12-01T10:02:01.000Z",
+            "fingerprintSha256": "6d288ddc2a6ae811cd73e499fcaa6e3b25a1387dc954d9d2e6e2d35bccf02d99",
+            "fingerprintV": 2
+          },
+          "prevHash": "5f67d3791d93fe66510b34eb118de1c55d718ef40af06ab5ad2a82026caf4880",
+          "thisHash": "fb17b511ca45b55991e2db218ea7ae9551e2502b94b8a9d436672748e6ca8d42",
+          "signature": "69017fa2792228a254cbc6f75d7a89f9a7e6e61c4a8261bf5124dd90438eb841da0ac301228bc1ef50de058be2ebd7173072f333ff25167f8b4461ee16765501",
+          "hashVersion": 2,
+          "payloadDigest": "acfd3f2a8c23c563664a705e42bd4c07449b3c1f4a8c0848229b6066e3d99c6e"
+        }
+      },
+      "prevHash": "0d7cd5b0ee8bb9552749753cd2af58a5dccb33d570c4e039c9de55c90e584534",
+      "thisHash": "ebae253c61d5dc69f0149ca861a383f15a2455e09516a895b78cd07af65b4924",
+      "signature": "07cbea63c04d388e73dd89caaf9859ee5bbf919013bf8079fdd51623a093dafa16a33ed9404863503c3c43e28ae6b4146ce5c56a5d7f3a33f374df3c9326120d",
+      "payloadDigest": "781df45786cb2e83b000025e987b57d086a197e2c62c1d68999bdffd891a8a8e"
+    },
+    {
+      "ctx": "xtarwall-evidence-pack-v1",
+      "hashVersion": 3,
+      "seq": 5,
+      "orgId": "6f1c2a4e-0b1d-4c55-9a0e-2d7c3b9e1a01",
+      "runId": null,
+      "action": "xtarwall.pack.v1.context",
+      "payload": {
+        "packId": "5c4b3a29-1807-4f6e-9d5c-4b3a29180706",
+        "supplied": {
+          "domains": [
+            "attacker.example"
+          ],
+          "systems": "storefront",
+          "actions": null,
+          "incidentType": "sqli",
+          "contact": {
+            "name": null,
+            "email": null,
+            "org": null,
+            "phone": null
+          }
+        },
+        "suppliedBy": "owner@app.example"
+      },
+      "prevHash": "ebae253c61d5dc69f0149ca861a383f15a2455e09516a895b78cd07af65b4924",
+      "thisHash": "ed9e6b05859c6348f594c5a4441bd73fdfe9e8fdb951e68a833d14f93e51c245",
+      "signature": "4cdc5c21539e459dc014b2d319d5238e7afa9806fccbfd61117154a492aaeaf5d32d77a1462271cf55e494b0b1eebad39bcefe30d19713a65c23ff438527320f",
+      "payloadDigest": "d7181aea1487afabf3a43894bb23867d5ff5fa7dd646bc3fae14448162100e4a"
+    },
+    {
+      "ctx": "xtarwall-evidence-pack-v1",
+      "hashVersion": 3,
+      "seq": 6,
+      "orgId": "6f1c2a4e-0b1d-4c55-9a0e-2d7c3b9e1a01",
+      "runId": null,
+      "action": "xtarwall.pack.v1.rdap",
+      "payload": {
+        "packId": "5c4b3a29-1807-4f6e-9d5c-4b3a29180706",
+        "fact": {
+          "query": "2001:db8::bad",
+          "kind": "ip",
+          "source": null,
+          "error": "fixture: no lookup made",
+          "handle": null,
+          "name": null,
+          "country": null,
+          "startAddress": null,
+          "endAddress": null,
+          "abuseEmails": [],
+          "abuseHandle": null,
+          "registrarName": null,
+          "registrarIanaId": null
+        }
+      },
+      "prevHash": "ed9e6b05859c6348f594c5a4441bd73fdfe9e8fdb951e68a833d14f93e51c245",
+      "thisHash": "16b605c3dcda739299e162a36f6c08e81ab31d7e5c84c4fe3e5cbea08102b39c",
+      "signature": "032c48c0b8c3a74b2f8c1f09b2071c4d9425396d23deb0fa661c8a6288f47f6a3bfd62e690814cc3b4ac09bfc7ccd95b37bffaf7603a39a64b28c23821411802",
+      "payloadDigest": "3be12ecdd6218618bfc9cfcb11bc2228969ea17e8e12a7402f5bce32bd0535f5"
+    },
+    {
+      "ctx": "xtarwall-evidence-pack-v1",
+      "hashVersion": 3,
+      "seq": 7,
+      "orgId": "6f1c2a4e-0b1d-4c55-9a0e-2d7c3b9e1a01",
+      "runId": null,
+      "action": "xtarwall.pack.v1.ledger_head",
+      "payload": {
+        "packId": "5c4b3a29-1807-4f6e-9d5c-4b3a29180706",
+        "head": {
+          "seq": 2,
+          "thisHash": "fb17b511ca45b55991e2db218ea7ae9551e2502b94b8a9d436672748e6ca8d42"
+        }
+      },
+      "prevHash": "16b605c3dcda739299e162a36f6c08e81ab31d7e5c84c4fe3e5cbea08102b39c",
+      "thisHash": "6745758fd70183127e71833f9678c85e0f267eddfee565f000382d15643a5f28",
+      "signature": "6be9f674b6e0cd273ff93d20c5ab0bf17090d29632837ca437776ebe9c284ee1444d7564c75a48c4671d144f80cdb50edd2886b510cc1dbefcdd6b4dc3f67f05",
+      "payloadDigest": "e2271d998c3c0d96ad6dcd8994546c4e431958e7f02ab15775231e3f26341c22"
+    },
+    {
+      "ctx": "xtarwall-evidence-pack-v1",
+      "hashVersion": 3,
+      "seq": 8,
+      "orgId": "6f1c2a4e-0b1d-4c55-9a0e-2d7c3b9e1a01",
+      "runId": null,
+      "action": "xtarwall.pack.v1.close",
+      "payload": {
+        "packId": "5c4b3a29-1807-4f6e-9d5c-4b3a29180706",
+        "entries": 8
+      },
+      "prevHash": "6745758fd70183127e71833f9678c85e0f267eddfee565f000382d15643a5f28",
+      "thisHash": "745bd10298640529878fb96388ba4eb6f022b319e956f53ad3c93f33629c6381",
+      "signature": "f5a35fd3363c8f31d8284d26e4d674ec5c17c9f3fc8773af7435d9f1a3d71c5f9987b9cb1bb8975564736338c44d6406cac40c7fa5c3f2663acd44eb15ddfa0b",
+      "payloadDigest": "8e5d6efd88a8985fa3d0da8c2fc2f594e8339bb3fe7980477baa553157642217"
+    }
+  ],
+  "head": {
+    "seq": 8,
+    "thisHash": "745bd10298640529878fb96388ba4eb6f022b319e956f53ad3c93f33629c6381"
+  }
+}

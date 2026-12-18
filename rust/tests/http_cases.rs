@@ -45,5 +45,7 @@ pub fn start(o: Options) -> SocketAddr {
 fn http_cases_through_axum() {
     let block = start(Options { mode: Mode::Block, hints: false, ..Default::default() });
     let observe = start(Options { hints: false, ..Default::default() });
-    common::run_cases("tower", block, observe);
+    let block_strict = start(Options { mode: Mode::Block, hints: false, strict_uploads: true, ..Default::default() });
+    let observe_strict = start(Options { hints: false, strict_uploads: true, ..Default::default() });
+    common::run_cases("tower", block, observe, block_strict, observe_strict);
 }

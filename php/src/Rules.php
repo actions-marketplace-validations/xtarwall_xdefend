@@ -19,6 +19,7 @@ final class Rules
     public const UNINSPECTABLE = 'body.uninspectable';
     public const TOO_LARGE = 'body.too-large';
     public const ENCODING = 'body.encoding';
+    public const UNSCANNED = 'body.unscanned';
 
     /** @var array<string,mixed> */
     public static array $SPEC = [];

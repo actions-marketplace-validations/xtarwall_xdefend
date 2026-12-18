@@ -22,7 +22,7 @@ final class XDefend
     public const MAX_UPLOAD = 25 * 1024 * 1024;
     private const CONSOLE_OPTIONS = ['consoleUrl', 'orgId', 'tripKey', 'fetch', 'reporter', 'trap'];
     private const KNOWN = ['mode', 'allowBlock', 'disable', 'decoys', 'blockSeconds', 'rateLimit', 'inspectBody', 'maxBody', 'maxRead',
-        'maxUpload', 'ipOf', 'proxyHops', 'maxSources', 'hints', 'now', 'onError'];
+        'maxUpload', 'ipOf', 'proxyHops', 'maxSources', 'strictUploads', 'hints', 'now', 'onError'];
     private static bool $hinted = false;
 
     private string $localMode;
@@ -33,6 +33,8 @@ final class XDefend
     private bool $uninspectableOn;
     private bool $tooLargeOn;
     private bool $encodingOn;
+    private bool $unscannedOn;
+    private bool $strictUploads;
     private ?DecoyGuard $decoys;
     private float $blockMs;
     private ?array $rl;
@@ -81,6 +83,8 @@ final class XDefend
         $this->uninspectableOn = !in_array(Rules::UNINSPECTABLE, $off, true);
         $this->tooLargeOn = !in_array(Rules::TOO_LARGE, $off, true);
         $this->encodingOn = !in_array(Rules::ENCODING, $off, true);
+        $this->unscannedOn = !in_array(Rules::UNSCANNED, $off, true);
+        $this->strictUploads = ($o['strictUploads'] ?? null) === true; // opt-in, default off
         $d = $o['decoys'] ?? null;
         $this->decoys = $d instanceof DecoyGuard ? $d : (is_array($d) ? new DecoyGuard($d) : null);
         $this->blockMs = self::clamp($o['blockSeconds'] ?? null, $g['blockSeconds']) * 1000;
@@ -258,6 +262,17 @@ final class XDefend
     public function tooLargeOn(): bool
     {
         return $this->tooLargeOn;
+    }
+
+    public function unscannedOn(): bool
+    {
+        return $this->unscannedOn;
+    }
+
+    /** strict uploads (opt-in, default off): refuse a multipart part the guard could not fully inspect (opaque binary) */
+    public function strictUploads(): bool
+    {
+        return $this->strictUploads;
     }
 
     private function blockRoom(string $k, float $until): bool
@@ -568,6 +583,8 @@ final class XDefend
                     $r = Rules::TOO_LARGE;
                 } elseif ($unread === 'encoding' && $this->encodingOn) {
                     $r = Rules::ENCODING;
+                } elseif ($unread === 'unscanned' && $this->strictUploads && $this->unscannedOn) {
+                    $r = Rules::UNSCANNED; // strict uploads: a part the guard could not fully inspect (403 in block mode)
                 }
             }
             if (!$r) {
@@ -584,6 +601,10 @@ final class XDefend
             }
             if ($r === Rules::ENCODING) {
                 return ['respond' => ['status' => 415, 'text' => 'Unsupported Media Type'], 'rule' => $r];
+            }
+            if ($r === Rules::UNSCANNED) {
+                // 403 Forbidden, matching body.uninspectable (an un-inspectable part); never rate-limit-counted
+                return ['respond' => self::resp($resp['blocked']), 'rule' => $r];
             }
             try {
                 $this->noteMatch($ip);

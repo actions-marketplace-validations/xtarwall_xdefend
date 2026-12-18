@@ -383,3 +383,32 @@ T::test('fix #7 (documented): with the prepend, PHP >= 8.4 request_parse_body() 
     T::eq(['input' => 'u=1&a=2', 'rpb' => []], json_decode($txt, true), 'php://input still has the body; request_parse_body() is empty after the guard read it');
     T::eq(403, fr_send($b, 'PUT', '/rpb.php', 'application/x-www-form-urlencoded', 'u=' . FR_SSRF)[0], 'and the PUT body is inspected');
 });
+
+T::test('F5 raw multipart PUT: an over-budget field on the raw path is NOT released (FIX 2: $tooLarge is accumulated, not overwritten)', static function (): void {
+    // raw path: PUT (or PSR-7 stream / enable_post_data_reading=Off) leaves $_POST and $_FILES empty, so the only
+    // over-budget signal is $tooLarge set from the raw multipart scan. A plain `$tooLarge = $tl || $tooLargePost`
+    // (both false here) discarded it and released the body (413 -> 200). Default config, strict OFF: must be 413.
+    $over = str_repeat('x', 110000); // past maxRead (102400), under maxUpload (25 MiB)
+    $body = "--XyZ\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n$over\r\n--XyZ--\r\n";
+    $open = static function () use ($body) {
+        $f = fopen('php://temp', 'w+b');
+        fwrite($f, $body);
+        rewind($f);
+        return $f;
+    };
+    $headers = ['content-type' => 'multipart/form-data; boundary=XyZ', 'content-length' => (string) strlen($body)];
+    $g = XDefend::create(['mode' => 'block', 'hints' => false]); // default: strictUploads off, no rules disabled
+    $info = Globals::build($g, 'PUT', '/up', $headers, null, [], [], $open, null);
+    T::eq('too-large', $info['unread'] ?? null, 'the raw over-budget field is marked too-large, not released');
+    T::eq(['status' => 413, 'text' => 'Payload Too Large'], $g->decide($info)['respond'], 'and the guard answers 413');
+    // the same under strict uploads: still fails closed (as body.unscanned, 403)
+    $gs = XDefend::create(['mode' => 'block', 'hints' => false, 'strictUploads' => true]);
+    $open2 = static function () use ($body) {
+        $f = fopen('php://temp', 'w+b');
+        fwrite($f, $body);
+        rewind($f);
+        return $f;
+    };
+    $infoS = Globals::build($gs, 'PUT', '/up', $headers, null, [], [], $open2, null);
+    T::eq(403, $gs->decide($infoS)['respond']['status'] ?? null, 'strict: the raw over-budget field fails closed (403)');
+});

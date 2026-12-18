@@ -25,6 +25,7 @@ public final class Options {
     int maxUpload;
     int proxyHops;
     int maxSources;
+    boolean strictUploads;
     boolean hints = true;
     DoubleSupplier now;
     Consumer<Throwable> onError;
@@ -86,6 +87,13 @@ public final class Options {
 
     /** The size of the block and rate-limit tables (default 50000, 100..1000000). */
     public Options maxSources(int n) { maxSources = n; return this; }
+
+    /**
+     * Strict uploads (default false): when a multipart body holds a part the guard cannot fully inspect (opaque binary
+     * bytes it does not decode), refuse it in block mode (403, rule body.unscanned) instead of letting the upload
+     * through. Default off: such a part passes un-scanned and uploads keep working. Does nothing when inspectBody is off.
+     */
+    public Options strictUploads(boolean b) { strictUploads = b; return this; }
 
     /** false = never print the one-time hint line. */
     public Options hints(boolean b) { hints = b; return this; }

@@ -119,6 +119,8 @@ export function createDecoyGuard(opts = {}) {
     // fail open: a reporter that throws or rejects never reaches the caller (onError is told)
     try { return await reporter.trip(decoyId, req); } catch (e) { onError(e); return 0; }
   }
+  /** the decoyId of honey record `ref`, or null (no report, no block: a lookup for createLiveGuard's honeyRead). */
+  function recordOf(ref) { return records.get(String(ref)) ?? null; }
   /** call when your code reads a row; reports when `ref` is one of your honey records. */
   async function recordRead(ref, req) {
     const id = records.get(String(ref));
@@ -153,5 +155,5 @@ export function createDecoyGuard(opts = {}) {
       return hit.kind === "route" ? new Response("Not Found", { status: 404 }) : new Response("Unauthorized", { status: 401 });
     };
   }
-  return { inspect, report, recordRead, isBlocked, express, worker };
+  return { inspect, report, recordRead, recordOf, isBlocked, express, worker };
 }

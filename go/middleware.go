@@ -186,6 +186,9 @@ func (g *Guard) InfoFrom(r *http.Request) (info Info, unread string) {
 			bv, unread = g.readPlain("any", "", r, ct)
 		case r.ContentLength > int64(g.maxUpload):
 			unread = "too-large" // never read or spooled: the next handler reads the live stream
+			if g.strictUploads && !g.tooLargeOn && g.unscannedOn {
+				unread = "unscanned" // strict + body.too-large off: still fail closed, don't release an un-scanned over-cap body (F5 sibling)
+			}
 		default:
 			bv, unread = g.readMultipart(scan, r)
 		}
@@ -242,19 +245,30 @@ func (g *Guard) readMultipart(scan *multipartScan, r *http.Request) (bodyViews, 
 	}
 	r.Body = &spooledBody{io.MultiReader(sp.reader(), rest), orig, sp}
 	if over {
-		return bodyViews{}, "too-large" // the guard stopped at MaxUpload; the rest goes to the handler uninspected
+		// the guard stopped at MaxUpload; the rest goes to the handler uninspected
+		if g.strictUploads && !g.tooLargeOn && g.unscannedOn {
+			return bodyViews{}, "unscanned" // strict + body.too-large off: fail closed, don't release the un-scanned remainder (F5 sibling)
+		}
+		return bodyViews{}, "too-large"
 	}
 	scan.feed(nil, true)
 	if scan.seen == 0 {
 		return bodyViews{}, ""
 	}
 	views, bad, tooLarge := scan.result()
+	// strict uploads: ANY part the guard could not fully inspect — an opaque binary part (scan.unscanned) OR bytes past
+	// the read budget (tooLarge) — fails closed, decided here INDEPENDENTLY of body.too-large. The marker is chosen by
+	// which rule is ENABLED, so the downstream enabled-state gate cannot drop the block: with body.unscanned on it is
+	// "unscanned" (403); with it off the too-large signal (if any) keeps its own "too-large" answer, so disabling
+	// body.unscanned does not lose a too-large block (F5 inverse). Outside strict mode the too-large outcome is unchanged.
+	if g.strictUploads && !bad && (scan.unscanned || tooLarge) {
+		if g.unscannedOn {
+			return bodyViews{views: views, uninspectable: bad}, "unscanned"
+		}
+		// body.unscanned disabled: fall through so a too-large keeps "too-large" (and an opaque-only part releases)
+	}
 	if tooLarge {
 		return bodyViews{views: views, uninspectable: bad}, "too-large"
-	}
-	if g.strictUploads && scan.unscanned && !bad {
-		// strict uploads: a part the guard could not fully inspect (opaque binary) fails closed (403 in block mode)
-		return bodyViews{views: views, uninspectable: bad}, "unscanned"
 	}
 	return bodyViews{views: views, uninspectable: bad}, ""
 }
@@ -312,6 +326,17 @@ func (g *Guard) Check(w http.ResponseWriter, r *http.Request) (pass bool) {
 	info, unread := g.InfoFrom(r)
 	d := g.Decide(info)
 	resp := d.Respond
+	// body.unscanned (strict uploads): a multipart part the guard could not fully inspect is a rule_match the Go port
+	// decides HERE, not in Decide (which takes an already-parsed body). It fires in BOTH modes when no rule matched
+	// (guard.js lines 801-813), only to the local OnEvent sink. unread == "unscanned" already implies StrictUploads and
+	// that body.unscanned is enabled (InfoFrom drops it otherwise).
+	if resp == nil && d.Rule == "" && unread == "unscanned" { // resp==nil: an early decoy/blocked-IP/held response already answered; do not also emit a phantom body.unscanned
+		action := "observed"
+		if g.Mode() == Block {
+			action = "blocked"
+		}
+		g.emit(func() Event { return g.buildEvent("rule_match", action, "body.unscanned", "", info) })
+	}
 	if resp == nil && unread != "" && g.Mode() == Block { // after every rule and view (InfoFrom drops a disabled one)
 		switch unread {
 		case "encoding":
