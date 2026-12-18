@@ -45,6 +45,7 @@
   (the HMAC secret never reaches a stack trace or a dump), and with `body.encoding` disabled an oversized form POST
   is still `body.too-large` instead of passing uninspected.
 
+- **Ruby port of the feeds sink and the identity deny-list (both opt-in, default OFF).** `on_event:`, `XDefend.to_ocsf` / `to_ecs` / `to_siem_event` (byte-for-byte the feeds golden), `XDefend.hash_identity` + `Identity::Hasher` (redacted inspect), `deny_list:` / `identity_of:` (inline, fails open, the 1,024-value scan bound, `on_event` only) and `XDefend.header_values` for repeated headers (at most 1,024 values, so hashing each costs at most 1,024 HMACs; never raises on invalid UTF-8); `Identity::Hasher` precomputes its HMAC pads and refuses `Marshal.dump`; the README `identity_of` hashes the value the app authenticates with first and skips empty values; event strings valid UTF-8; no dependencies added.
 - **Python port of the feeds sink and the identity deny-list (both opt-in, default OFF).** The Python guard now takes
   an `on_event` callback (called inline with the same minimal, PII-light event shape as the JS core — no body, no
   query), plus `xdefend.feeds` (`to_ocsf`, `to_ecs`, `to_siem_event`, `feed_severity`, `describe_feed_event`,

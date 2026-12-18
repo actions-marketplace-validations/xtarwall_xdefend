@@ -198,8 +198,55 @@ module XDefend
     "maxUpload" => :max_upload, "ip_of" => :ip_of, "ipOf" => :ip_of, "proxy_hops" => :proxy_hops, "proxyHops" => :proxy_hops,
     "max_sources" => :max_sources, "maxSources" => :max_sources, "strict_uploads" => :strict_uploads,
     "strictUploads" => :strict_uploads, "hints" => :hints, "now" => :now, "on_error" => :on_error,
-    "onError" => :on_error
+    "onError" => :on_error, "on_event" => :on_event, "onEvent" => :on_event, "deny_list" => :deny_list,
+    "denyList" => :deny_list, "identity_of" => :identity_of, "identityOf" => :identity_of,
+    "identity_timeout_ms" => :identity_timeout_ms, "identityTimeoutMs" => :identity_timeout_ms
   }.freeze
+  # deny-set membership is tested during the scan (XDefend.identity_hit), short-circuiting on the first hit, bounded by
+  # this many EXAMINED values (guard.js IDENTITY_SCAN_CAP): an intentional DoS bound, a silent short-circuit, never
+  # fail-closed, identical in every port.
+  IDENTITY_SCAN_CAP = 1024
+  # guard.js IDENTITY_TIMEOUT_MS. The Ruby guard calls identity_of INLINE (like JS's synchronous path and the PHP port):
+  # no thread, no Timeout (which raises into arbitrary code), so there is no worker slot that could leak and no full
+  # pool that could skip the check. The option is accepted and clamped for PARITY only; identity_of must be local and
+  # fast (a Set or Hash lookup, a hash_identity call), never a network call.
+  IDENTITY_TIMEOUT_MS = { "default" => 50, "min" => 1, "max" => 5000 }.freeze
+  EV_MAX = 512
+  EV_NONPRINT = /[^!-~]/.freeze
+
+  # true when any opaque token identity_of returned (a String, an Array of Strings, or a Hash's String values) is on the
+  # deny-set. Non-Strings and empty Strings are skipped but still count toward IDENTITY_SCAN_CAP. Reads only what
+  # identity_of handed back; never records a token.
+  def self.identity_hit(v, deny_set)
+    return false if v.nil?
+    return !v.empty? && deny_set.include?(v) if v.is_a?(String)
+    arr = if v.is_a?(Array) then v
+          elsif v.is_a?(Hash) then v.values
+          else return false
+          end
+    stop = [arr.length, IDENTITY_SCAN_CAP].min
+    i = 0
+    while i < stop
+      x = arr[i]
+      return true if x.is_a?(String) && !x.empty? && deny_set.include?(x)
+      i += 1
+    end
+    false
+  end
+
+  # an event string as valid UTF-8, cut at a character boundary: a String is read as UTF-8 (an ISO-8859-1 one is
+  # transcoded), every invalid byte becomes "?", then it is cut to max characters. Without it an invalid-UTF-8
+  # User-Agent would make JSON.generate of a feed row fail and keep the request out of the SIEM feed.
+  def self.ev_text(v, max = nil)
+    return v unless v.is_a?(String)
+    s = if v.encoding == Encoding::UTF_8 then v.dup
+        elsif v.encoding == Encoding::ISO_8859_1 then v.encode(Encoding::UTF_8)
+        else v.dup.force_encoding(Encoding::UTF_8)
+        end
+    s = s.scrub("?")
+    s = s[0, max] if max && s.length > max
+    s
+  end
   CONSOLE_OPTIONS = %w[console_url consoleUrl org_id orgId trip_key tripKey fetch reporter trap].freeze
 
   # XDefend.create(...) returns one. decide(info) -> {"respond" => nil | {"status", "text", "headers"?}, "rule" => id | nil}
@@ -259,6 +306,44 @@ module XDefend
       @bucket = { tokens: 0.0, at: 0 }
       @lock = Monitor.new
       @rules = @rule_list.map(&:id)
+      # on_event (opt-in, default OFF): a local sink called once per security event with only the minimal, PII-light
+      # fields (never a body, a query or a header other than the user-agent). No network code. No on_event = nothing
+      # is built, zero overhead. Must be local and fast: it runs inline in the request.
+      raise ArgumentError, "xdefend: on_event must be callable" if !o[:on_event].nil? && !o[:on_event].respond_to?(:call)
+      @on_event = o[:on_event]
+      # IDENTITY DENY-LIST (opt-in, default OFF): identity_of(info) returns already-opaque token(s) (hash them with
+      # XDefend.hash_identity) in the SAME form the deny-list holds. The list is a snapshot taken here. OFF unless BOTH
+      # an identity_of callable and a non-empty deny-list are given.
+      raise ArgumentError, "xdefend: identity_of must be callable" if !o[:identity_of].nil? && !o[:identity_of].respond_to?(:call)
+      @identity_of = o[:identity_of]
+      @deny_set = nil
+      unless o[:deny_list].nil?
+        dl = o[:deny_list]
+        raise ArgumentError, "xdefend: deny_list must be a list of opaque string tokens (not a string)" if dl.is_a?(String) || dl.is_a?(Hash) || !dl.respond_to?(:each)
+        seen = 0
+        set = {}
+        dl.each do |x|
+          seen += 1
+          set[x.dup.freeze] = true if x.is_a?(String) && !x.empty?
+        end
+        raise ArgumentError, "xdefend: deny_list must hold non-empty strings (received a non-empty list with no valid string tokens)" if seen.positive? && set.empty?
+        @deny_set = set.freeze
+      end
+      @identity_deny = !@identity_of.nil? && !@deny_set.nil? && !@deny_set.empty?
+      @identity_timeout_ms = XDefend.clamp(o[:identity_timeout_ms], IDENTITY_TIMEOUT_MS) # parity only (see above)
+    end
+
+    # never shows the callables (identity_of / on_event / on_error may capture the HMAC secret) or the deny tokens
+    def inspect
+      cb = ->(x) { x.nil? ? "nil" : "[callable]" }
+      "#<XDefend::Guard mode=#{mode} rules=#{@rules.size} decoys=#{!@decoys.nil?} on_event=#{cb.call(@on_event)} " \
+        "identity_of=#{cb.call(@identity_of)} deny_list=#{@deny_set.nil? ? 'nil' : "[#{@deny_set.size} tokens]"} " \
+        "on_error=#{cb.call(@user_on_error)}>"
+    end
+    alias to_s inspect
+
+    def pretty_print(q)
+      q.text(inspect)
     end
 
     attr_reader :ip_of
@@ -368,7 +453,28 @@ module XDefend
           rescue StandardError => e
             on_error(e) # the decoy answer is decided: a bookkeeping error never undoes it
           end
+          # on_event (built lazily, outside the lock): a decoy touch, ref = the decoy id, ruleId nil
+          emit { ev("decoy_hit", "blocked", info, nil, hit["decoyId"]) }
           return { "respond" => (hit["kind"] == "route" ? R["decoyRoute"] : R["decoyCanary"]).dup, "rule" => nil }
+        end
+      end
+      # IDENTITY DENY-LIST (opt-in): a request whose identity token is on the operator's local deny-list is blocked
+      # (block mode) or recorded (observe mode), before the body is read. It never records the token, never counts
+      # toward the rate limit, never blocks the source, and fails OPEN: a raise in identity_of reaches on_error and the
+      # request goes on to the ordinary checks. The deny is delivered ONLY to the local on_event sink: the Ruby guard
+      # has no reporter or network path at all, so it stays local by construction.
+      if @identity_deny
+        found = begin
+          XDefend.identity_hit(@identity_of.call(info), @deny_set)
+        rescue StandardError => e
+          on_error(e)
+          false
+        end
+        if found
+          action = blocking ? "blocked" : "observed"
+          emit { ev("identity_denied", action, info, nil, nil) }
+          return { "respond" => R["blocked"].dup, "rule" => "identity.denied" } if blocking
+          # observe mode: not blocked; on to the ordinary rule checks
         end
       end
       ib = inspect_body.nil? ? @inspect_body : inspect_body
@@ -392,6 +498,12 @@ module XDefend
       end
       return { "respond" => nil, "rule" => nil } if r.nil?
       XDefend.hint_once(r.id, blocking ? "blocked" : "observed") if @hints && !XDefend.hinted
+      # on_event (built lazily): a rule match. Among the synthetic body.* rules ONLY body.unscanned reaches on_event
+      # (body.too-large / body.encoding / body.uninspectable do not), as in guard.js and every port.
+      unless [TOO_LARGE_ID, ENCODING_ID, UNINSPECTABLE_ID].include?(r.id)
+        rid = r.id
+        emit { ev("rule_match", blocking ? "blocked" : "observed", info, rid, nil) }
+      end
       return { "respond" => nil, "rule" => r.id } unless blocking
       return { "respond" => UNREAD_RESPONSES[r.id].dup, "rule" => r.id } if UNREAD_RESPONSES.key?(r.id)
       begin
@@ -424,6 +536,45 @@ module XDefend
     end
 
     private
+
+    # hand one event to the local on_event sink (if set); never raises into decide. The block is a thunk: with no sink
+    # it is never called, so nothing is built or read; a raise while building it is caught (on_error told) and never
+    # changes decide's answer.
+    def emit
+      return if @on_event.nil?
+      @on_event.call(yield)
+    rescue StandardError => e
+      on_error(e)
+    end
+
+    # (method, path, user-agent) for an event: the path has no query, printable ASCII, <= 512 characters; every string
+    # is valid UTF-8 after truncation. A raise while parsing (hostile encoding) falls back, never drops the answer.
+    def ev_request(info)
+      c = begin
+        Rules.request_context(info.merge("body" => nil), inspect_body: false)
+      rescue StandardError
+        nil
+      end
+      if c
+        p = c.path.is_a?(String) && c.path.start_with?("/") ? c.path : "/"
+        p = XDefend.ev_text(p).gsub(EV_NONPRINT, "")[0, EV_MAX]
+        p = "/" if p.empty?
+        return [XDefend.ev_text(c.method.to_s, EV_MAX), p, XDefend.ev_text(c.header("user-agent").to_s, EV_MAX)]
+      end
+      m = info["method"]
+      [m.is_a?(String) && !m.empty? ? XDefend.ev_text(m, EV_MAX).upcase : "GET", "/",
+       XDefend.ev_text(Rules.header_of(info["headers"], "user-agent").to_s, EV_MAX)]
+    end
+
+    # one event Hash: exactly the minimal, PII-light fields, the same keys and order as guard.js
+    def ev(type, action, info, rule_id, ref)
+      method, path, ua = ev_request(info)
+      t = now
+      ts = t.is_a?(Float) && t.finite? ? t.to_i : t
+      { "type" => type, "action" => action, "ruleId" => rule_id, "ref" => ref, "method" => method, "path" => path,
+        "ip" => XDefend.ev_text(info["ip"], EV_MAX), "asn" => XDefend.ev_text(info["asn"], EV_MAX),
+        "country" => XDefend.ev_text(info["country"], EV_MAX), "userAgent" => ua, "timestamp" => ts }
+    end
 
     def match_info(info, ib)
       views = ib ? info["views"] : nil
