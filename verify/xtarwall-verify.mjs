@@ -446,7 +446,7 @@ export function verifyLedger(doc, orgKey, checkpoints = []) {
     // a retired key could have forged all of it (a cut to a retired key's seq range, rewritten).
     const act = activeOf(orgKey);
     if (events.length < act.first && !all.some((c) => c.kid === act.kid)) {
-      return fail(`the export ends at seq ${events.length}, before the active key ${act.kid} took over at seq ${act.first}: nothing in it is signed by the active key, so a leaked retired key could have forged it the export predates a key rotation (${act.kid} has signed from seq ${act.first}): download a fresh export, which carries records signed by ${act.kid}`);
+      return fail(`the export ends at seq ${events.length}, before the active key ${act.kid} took over at seq ${act.first}: nothing in it is signed by the active key, so a leaked retired key could have forged it; the export predates a key rotation (${act.kid} has signed from seq ${act.first}): download a fresh export, which carries records signed by ${act.kid}`);
     }
   }
   return { ...res, ok: true };
