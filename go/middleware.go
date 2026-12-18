@@ -330,7 +330,7 @@ func (g *Guard) Check(w http.ResponseWriter, r *http.Request) (pass bool) {
 	// decides HERE, not in Decide (which takes an already-parsed body). It fires in BOTH modes when no rule matched
 	// (guard.js lines 801-813), only to the local OnEvent sink. unread == "unscanned" already implies StrictUploads and
 	// that body.unscanned is enabled (InfoFrom drops it otherwise).
-	if d.Rule == "" && unread == "unscanned" {
+	if resp == nil && d.Rule == "" && unread == "unscanned" { // resp==nil: an early decoy/blocked-IP/held response already answered; do not also emit a phantom body.unscanned
 		action := "observed"
 		if g.Mode() == Block {
 			action = "blocked"

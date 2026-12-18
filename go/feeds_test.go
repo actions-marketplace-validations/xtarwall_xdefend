@@ -448,3 +448,23 @@ func keys(m map[string]any) []string {
 	}
 	return out
 }
+
+// A request that BOTH hits a decoy route AND carries an opaque multipart part under StrictUploads must emit ONLY the
+// decoy_hit event — not also a phantom rule_match{body.unscanned,"blocked"} describing a 403 the client never got
+// (the early decoy response already answered, so resp != nil). Regression for the resp==nil guard in Check.
+func TestOnEventDecoyWithOpaqueUploadNoPhantomUnscanned(t *testing.T) {
+	var s seen
+	var evs sink
+	decoys := NewDecoys(DecoyOptions{Routes: []DecoyRoute{{DecoyID: "d1", Path: "/admin-old"}}})
+	png := "\x89PNG\r\n\x1a\n some-binary-bytes"
+	file := "--XB\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n" + png + "\r\n--XB--\r\n"
+	h := New(Options{Mode: Block, Hints: Bool(false), StrictUploads: true, Decoys: decoys, OnEvent: evs.fn()}).Middleware(s.handler())
+	w := serve(h, post("/admin-old", "multipart/form-data; boundary=XB", file))
+	if w.Code != 404 {
+		t.Fatalf("decoy route answers 404, got %d", w.Code)
+	}
+	ev := oneEvent(t, &evs) // exactly 1 event, or oneEvent fails
+	if ev.Type != "decoy_hit" || ev.RuleID != "" {
+		t.Errorf("want a single decoy_hit (no phantom body.unscanned), got %+v", ev)
+	}
+}
