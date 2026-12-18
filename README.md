@@ -693,7 +693,8 @@ never applied, whatever the console sends; in local-only mode there is no consol
 | `maxSources` | `50000` | the size of each in-memory source table |
 | `strictUploads` | `false` | fail closed on a multipart part the guard could not fully inspect (see **Binary upload residual** below); default off = such a part passes un-scanned |
 | `identityOf` | none | return the request's opaque identity token(s) to match against `denyList` (see **Identity deny-list** below); absent = off |
-| `denyList` | none | an iterable of opaque identity tokens to block; empty = off |
+| `denyList` | none | an iterable of opaque identity tokens to block; empty = off; a non-empty list with no valid string token throws at create time |
+| `identityTimeoutMs` | `50` | ms a promise returned by `identityOf` may take before it is bounded and treated as no identity (fail open); clamped to `[1, 5000]`; a synchronous `identityOf` is never timed |
 | `decoys` | none | a decoy guard (below) whose touchers are blocked too |
 | `trap` | none | `{ slam: true }` applies verified slams (see Slam); `caseSensitivePaths: true` if your routes are case-sensitive |
 | `hints` | `true` | local-only mode: one `console.info` line per process on the first match or block (rule id and mode only, never request data); `false` = never |
@@ -767,8 +768,10 @@ const guard = createLiveGuard({
 
 `identityOf` may return a string, an array of strings, or an object of string values (`{ session, user, key }`); any
 one on the list is a hit. In **block** mode a hit is answered `403 Forbidden`; in **observe** mode it is only recorded
-(the `onEvent` event `identity_denied` and, with a console, a `reporter.event`) and the request goes through. A hit is
-never rate-limit-counted and never locks the source IP out.
+(the local `onEvent` event `identity_denied`) and the request goes through. A hit is never rate-limit-counted and never
+locks the source IP out. An identity deny stays **local**: it emits only to the `onEvent` sink and, unlike a rule match
+or a decoy touch, is **never** sent to the console / `reporter` (so nothing about an identity leaves the process, pending
+the privacy review).
 
 `hashIdentity(secret, value)` is `HMAC-SHA-256(secret, value)` as a hex string, using the Web Crypto global (Node 20+
 and Workers, async). Hashing matters because a short or guessable value (an email, a sequential id) in a plain list
@@ -785,8 +788,17 @@ Notes and limits:
   nor reports identities anywhere, and a token (raw or hashed) never appears in any event or report.
 - A throw or rejection in `identityOf` fails **open**: it is reported to `onError` and the request falls through to the
   ordinary rule checks, never blocked by the error.
-- `denyList` is read once, at `createLiveGuard` time; changing it means building a new guard.
-- At most 32 token(s) are read from one request.
+- `denyList` is read once, at `createLiveGuard` time; changing it means building a new guard. A **non-empty** `denyList`
+  that yields no valid string token (all numbers, Buffers, `Map` entries or empty strings) **throws** at `createLiveGuard`
+  time rather than silently leaving the feature off; an absent or empty list is the legitimate default-off state.
+- `identityOf` runs **in the request path** (it is awaited before the ordinary rule checks), so keep it **fast and ideally
+  synchronous**: extract the one authoritative credential by name and hash that — do **not** bulk-hash every cookie or
+  header on attacker-controlled input. A promise it returns is **bounded** by `identityTimeoutMs` (default 50 ms): a hung
+  or never-settling promise does not stall the request — it is treated as no identity (fail open, `onError` told).
+- Return the **authoritative** token first. The deny-set membership scan is **bounded** (it examines at most ~1024
+  values of what `identityOf` returns, short-circuiting on the first hit), so a real deny-listed token is caught
+  regardless of its position up to that bound — but a token buried far past it in a very long, attacker-padded list is
+  not guaranteed to be examined. Returning the specific credential, not a bulk dump, keeps the check exact.
 
 ## What leaves your app
 

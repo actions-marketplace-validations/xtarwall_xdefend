@@ -41,7 +41,7 @@ test("block mode: a token on the deny-list answers 403; other / absent tokens pa
   assert.equal((await g.decide({ method: "GET", url: "/", headers: {}, ip: "203.0.113.6" })).respond, null);
 });
 
-test("observe mode: a deny-list hit is recorded (onEvent + reporter), never blocked; fields are minimal, no query", async () => {
+test("observe mode: a deny-list hit is recorded via the LOCAL onEvent sink only (NOT the reporter), never blocked; minimal fields, no query", async () => {
   const bad = token("user-42");
   const events = [];
   const f = fakeReporter();
@@ -62,8 +62,28 @@ test("observe mode: a deny-list hit is recorded (onEvent + reporter), never bloc
   assert.equal(ev.userAgent, "ua/9");
   assert.equal(ev.timestamp, 9000);
   assert.equal(Object.isFrozen(ev), true);
-  assert.equal(f.events[0].ruleId, "identity.denied");
-  assert.equal(f.events[0].action, "observed");
+  // FIX 1: the reporter / console is intentionally NOT told of an identity deny (local only, pending the G2 privacy verdict).
+  assert.equal(f.events.length, 0, "reporter.event is never called for an identity deny");
+});
+
+test("FIX 1: an identity deny never reaches the reporter in block mode either, while an ordinary rule match still does", async () => {
+  const bad = token("sess-x");
+  const events = [];
+  const f = fakeReporter();
+  const g = createLiveGuard({ mode: "block", reporter: f.r, onEvent: (e) => events.push(e), denyList: [bad], identityOf: (info) => info.headers["x-sess"] ? token(info.headers["x-sess"]) : null });
+  // a deny hit: 403, onEvent told, reporter NOT told
+  const d1 = await g.decide({ method: "GET", url: "/", headers: { "x-sess": "sess-x" }, ip: "203.0.113.50" });
+  await Promise.allSettled(d1.tasks);
+  assert.equal(d1.respond?.status, 403);
+  assert.equal(d1.rule, "identity.denied", "decide still reports the identity rule id locally (used by the local log line)");
+  assert.equal(events.filter((e) => e.type === "identity_denied").length, 1, "onEvent got the identity deny");
+  assert.ok(f.events.every((e) => e.ruleId !== "identity.denied"), "reporter.event was NOT called with identity.denied");
+  assert.equal(f.events.length, 0, "no reporter call at all for the identity deny");
+  // a plain rule match: the OTHER reporter.event paths are untouched
+  const d2 = await g.decide({ method: "GET", url: "/.env", headers: {}, ip: "203.0.113.51" });
+  await Promise.allSettled(d2.tasks);
+  assert.equal(d2.respond?.status, 403, "the secret-file probe is blocked");
+  assert.ok(f.events.some((e) => e.ruleId && e.ruleId !== "identity.denied"), "a rule match DOES reach the reporter (other paths untouched)");
 });
 
 test("the raw identity, and even the opaque token, never appear in an event or a reporter call", async () => {
@@ -101,6 +121,66 @@ test("a rejecting async identityOf fails OPEN", async () => {
   const g = createLiveGuard({ mode: "block", onError: (e) => errs.push(e), denyList: ["anything"], identityOf: async () => { throw new Error("async boom"); } });
   assert.equal((await g.decide(req("203.0.113.12"))).respond, null);
   assert.ok(errs.length >= 1);
+});
+
+test("FIX 2: a hung (never-settling) identityOf is bounded by the timeout and fails OPEN (request proceeds)", async () => {
+  const errs = [];
+  const g = createLiveGuard({ mode: "block", identityTimeoutMs: 20, onError: (e) => errs.push(e), denyList: ["anything"], identityOf: () => new Promise(() => {}) });
+  const d = await g.decide(req("203.0.113.60", "/"));
+  assert.equal(d.respond, null, "a never-settling identityOf does not stall or block the request");
+  assert.ok(errs.some((e) => /timed out/i.test(String(e && e.message))), "onError was told identityOf timed out");
+  const d2 = await g.decide(req("203.0.113.61", "/.env"));
+  assert.equal(d2.respond?.status, 403, "the ordinary rules still run while identity is bounded out");
+  assert.notEqual(d2.rule, "identity.denied");
+});
+
+test("FIX 2: a slow identityOf that resolves a denied token AFTER the timeout does NOT block by identity (fails open)", async () => {
+  const bad = token("slow-bad");
+  const errs = [];
+  const g = createLiveGuard({ mode: "block", identityTimeoutMs: 10, onError: (e) => errs.push(e), denyList: [bad], identityOf: () => new Promise((res) => { const t = setTimeout(() => res(bad), 200); if (t && t.unref) t.unref(); }) });
+  const d = await g.decide(req("203.0.113.62", "/"));
+  assert.equal(d.respond, null, "the deny arrives too late; identity never flips the response shut");
+  assert.ok(errs.some((e) => /timed out/i.test(String(e && e.message))), "onError told of the timeout");
+  const d2 = await g.decide(req("203.0.113.63", "/.env"));
+  assert.equal(d2.respond?.status, 403, "a request that trips a rule still blocks on the rule's own id");
+  assert.notEqual(d2.rule, "identity.denied");
+});
+
+test("FIX 2: a FAST synchronous identityOf is never routed through the timeout path (identityTimeoutMs clamped, unused)", async () => {
+  const bad = token("fast-bad");
+  const g = createLiveGuard({ mode: "block", identityTimeoutMs: -5, denyList: [bad], identityOf: () => bad });  // clamped to the min, sync
+  assert.equal((await g.decide(req("203.0.113.64"))).respond?.status, 403, "a synchronous hit still blocks at once");
+});
+
+test("FIX 3: a deny-listed token PAST position 32 in a bulk array is STILL caught (no truncate-then-test bypass)", async () => {
+  const bad = token("buried-key");
+  const bulk = [];
+  for (let i = 0; i < 40; i++) bulk.push(token("noise-" + i));   // 40 junk tokens before the real one
+  bulk.push(bad);                                                 // the deny-listed token at index 40 (> 32)
+  for (let i = 0; i < 60; i++) bulk.push(token("more-" + i));     // and more after it (~101 total)
+  const g = createLiveGuard({ mode: "block", denyList: [bad], identityOf: () => bulk });
+  assert.equal((await g.decide(req("203.0.113.70"))).respond?.status, 403, "caught regardless of position up to the scan cap");
+});
+
+test("FIX 3: a deny-listed token as the ~40th value of an object is STILL caught", async () => {
+  const bad = token("buried-user");
+  const obj = {};
+  for (let i = 0; i < 40; i++) obj["k" + i] = token("noise-" + i);
+  obj.real = bad;
+  const g = createLiveGuard({ mode: "block", denyList: [bad], identityOf: () => obj });
+  assert.equal((await g.decide(req("203.0.113.71"))).respond?.status, 403);
+});
+
+test("FIX 4: a non-empty denyList that yields no valid string token THROWS at construction; absent / empty does not", () => {
+  assert.throws(() => createLiveGuard({ denyList: [1, 2] }), /denyList must be/);
+  assert.throws(() => createLiveGuard({ denyList: new Map([["a", "b"]]) }), /denyList must be/);
+  assert.throws(() => createLiveGuard({ denyList: Buffer.from("ab") }), /denyList must be/);   // iterates to bytes (numbers)
+  assert.throws(() => createLiveGuard({ denyList: [""] }), /denyList must be/);                // empty strings are not valid tokens
+  // the legitimate default-OFF states do NOT throw
+  assert.doesNotThrow(() => createLiveGuard({}));
+  assert.doesNotThrow(() => createLiveGuard({ denyList: [] }));
+  assert.doesNotThrow(() => createLiveGuard({ denyList: new Set() }));
+  assert.doesNotThrow(() => createLiveGuard({ denyList: ["ok"], identityOf: () => null }));
 });
 
 test("an identity deny is never rate-limit-counted and never blocks the source IP", async () => {

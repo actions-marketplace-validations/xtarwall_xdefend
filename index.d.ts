@@ -167,10 +167,20 @@ export interface LiveGuardBaseOptions {
    *  the SAME opaque form the deny-list holds (hash both sides with hashIdentity). Absent identityOf or an empty
    *  denyList = off. identityOf gets `info` (its headers is a plain object in Node, a Headers in a Worker), not the raw
    *  req; it may be async. A throw or rejection fails open (onError is told). A match answers 403 in block mode, and is
-   *  recorded (never blocked, never rate-limit-counted) in observe mode. The list is snapshotted at create time. */
+   *  recorded (never blocked, never rate-limit-counted) in observe mode. The list is snapshotted at create time.
+   *
+   *  identityOf runs IN THE REQUEST PATH (it is awaited before the ordinary rule checks), so it must be fast and ideally
+   *  SYNCHRONOUS: extract the one authoritative credential by name and hash it — do not bulk-hash every cookie or header.
+   *  A promise it returns is bounded by identityTimeoutMs (default 50 ms): a hung / never-settling promise does not stall
+   *  the request, it is treated as no identity (fail open, onError told). Return the authoritative token first; the
+   *  deny-set membership scan is bounded, so a token far down a very long list is not guaranteed to be examined. */
   identityOf?: (info: RequestInfo) => string | string[] | Record<string, unknown> | null | undefined | Promise<string | string[] | Record<string, unknown> | null | undefined>;
-  /** the opaque identity tokens to block, read once at create time (an iterable of strings, never a bare string) */
+  /** the opaque identity tokens to block, read once at create time (an iterable of non-empty strings, never a bare
+   *  string). A non-empty list that yields no valid string token throws at createLiveGuard time (fail loud, not silent). */
   denyList?: Iterable<string>;
+  /** how long (ms) a promise returned by identityOf may take before it is bounded and treated as no identity (fail open,
+   *  onError told). Default 50, clamped to [1, 5000]. A synchronous identityOf is never timed. */
+  identityTimeoutMs?: number;
   now?: () => number;
   onError?: (e: unknown) => void;
 }

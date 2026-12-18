@@ -177,22 +177,46 @@ function hintOnce(ruleId, action) {
 const TRAP_COALESCE_MS = 60_000;
 const TRAP_SOURCES = 5000;
 const SLAM_MAX = 100;
-const IDENTITY_MAX_TOKENS = 32;   // most opaque identity tokens read from one request (a session + user + key + a few more)
+const IDENTITY_SCAN_CAP = 1024;   // deny-set membership is tested during iteration (identityHit), short-circuiting on the
+// first hit, bounded by this many EXAMINED values so a hostile, order-dependent identityOf (e.g. one that bulk-hashes
+// attacker-controlled cookies) cannot push a real deny-listed token past a small index and skip the check, while the
+// scan still stays bounded. Set.has is O(1), so the cap can be well above the handful of real tokens an app returns.
+const IDENTITY_TIMEOUT_MS = Object.freeze({ default: 50, min: 1, max: 5000 });  // identityOf is awaited in the request
+// path; a thenable it returns is bounded by this (ms) so a slow/never-settling promise cannot stall the request. A
+// timeout fails OPEN (treated as no identity, onError told). Pure setTimeout: no dependency, no network. Overridable
+// per guard via the identityTimeoutMs option (clamped to [min,max]); deliberately NOT a GUARD key, so rules.json never
+// changes and no port dir is touched.
+const IDENTITY_TIMEOUT = Symbol("identity-timeout");
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-/** the opaque identity token(s) in what identityOf returned: a string, an array of strings, or an object's string
- *  values ({ session, user, key, ... }). Non-strings and empty strings are dropped; at most IDENTITY_MAX_TOKENS are
- *  kept so a hostile value cannot force unbounded deny-list lookups. null = no usable token (feature OFF for this
- *  request). This reads only what identityOf hands back; it never touches the request body or a query string. */
-function identityTokens(v) {
-  if (v === null || v === undefined) return null;
+/** true when any opaque token in what identityOf returned (a string, an array of strings, or an object's string values
+ *  { session, user, key, ... }) is on the deny-set. Membership is tested DURING iteration and short-circuits on the
+ *  first hit, so a deny-listed token is caught regardless of its position up to IDENTITY_SCAN_CAP examined values;
+ *  non-strings and empty strings are skipped but still count toward the cap, so padding with nulls cannot make the scan
+ *  unbounded. This reads only what identityOf hands back; it never touches the request body or a query string, and never
+ *  records a token (raw or hashed). false = no deny-listed token (the request passes to the ordinary checks). */
+function identityHit(v, denySet) {
+  if (v === null || v === undefined) return false;
+  if (typeof v === "string") return v !== "" && denySet.has(v);
   let arr;
-  if (typeof v === "string") arr = [v];
-  else if (Array.isArray(v)) arr = v;
+  if (Array.isArray(v)) arr = v;
   else if (typeof v === "object") arr = Object.values(v);
-  else return null;
-  const out = [];
-  for (const x of arr) if (typeof x === "string" && x) { out.push(x); if (out.length >= IDENTITY_MAX_TOKENS) break; }
-  return out.length ? out : null;
+  else return false;
+  const end = Math.min(arr.length, IDENTITY_SCAN_CAP);
+  for (let i = 0; i < end; i++) { const x = arr[i]; if (typeof x === "string" && x && denySet.has(x)) return true; }
+  return false;
+}
+/** bound an operator-supplied identityOf result awaited in the request path: a thenable is raced against a timer so a
+ *  slow / never-settling promise cannot stall the request; a non-thenable (the documented, ideal sync path) is returned
+ *  as-is with no timer. On timeout the race resolves to the IDENTITY_TIMEOUT sentinel, which the caller treats as no
+ *  identity (fail open) after telling onError. The timer is NOT unref'd — a hung identityOf (new Promise(()=>{}) holds
+ *  no handle), so the ref keeps the loop alive the short time until the timeout fires and decide() can settle; it is
+ *  cleared in .finally the moment the value settles, and is capped at identityTimeoutMs, so it only lives during an
+ *  in-flight decide. Pure setTimeout: no dependency and no network code. */
+function raceIdentity(result, ms) {
+  if (!(result && typeof result.then === "function")) return result;
+  let timer;
+  const timeout = new Promise((resolve) => { timer = setTimeout(resolve, ms, IDENTITY_TIMEOUT); });
+  return Promise.race([result, timeout]).finally(() => clearTimeout(timer));
 }
 const uaOf = (h) => String((typeof h?.get === "function" ? h.get("user-agent") : h?.["user-agent"]) ?? "").slice(0, 512);
 /** the ONE canonical form a slam compares, used on both sides (the console's path and the request's path, each already
@@ -250,7 +274,7 @@ function parseSlams(list, t, caseSensitive) {
  *   inspectBody?: boolean, ipOf?: (req: any) => string | undefined, workerInspectBody?: boolean, maxBody?: number,
  *   strictUploads?: boolean, trap?: { slam?: boolean, caseSensitivePaths?: boolean }, hints?: boolean,
  *   identityOf?: (info: any) => (string | string[] | object | null | Promise<string | string[] | object | null>),
- *   denyList?: Iterable<string>, now?: () => number, onError?: (e: unknown) => void }} opts
+ *   denyList?: Iterable<string>, identityTimeoutMs?: number, now?: () => number, onError?: (e: unknown) => void }} opts
  */
 export function createLiveGuard(opts = {}) {
   if (!opts || typeof opts !== "object") throw new Error("live guard: options must be an object");
@@ -305,9 +329,17 @@ export function createLiveGuard(opts = {}) {
   if (o.denyList !== undefined && o.denyList !== null) {
     if (typeof o.denyList === "string" || typeof o.denyList[Symbol.iterator] !== "function") throw new Error("live guard: denyList must be an iterable of opaque string tokens (not a string)");
     denySet = new Set();
-    for (const x of o.denyList) if (typeof x === "string" && x) denySet.add(x);
+    let seen = 0;
+    for (const x of o.denyList) { seen++; if (typeof x === "string" && x) denySet.add(x); }
+    // fail LOUD on a misconfigured list: a non-empty denyList that yields no usable token (all numbers / Buffers / Map
+    // entries / empty strings) would silently leave this security control OFF — a footgun. A legitimately absent or empty
+    // list does NOT throw (that is the intended default-OFF state). identityOf must return string | string[] | an object
+    // of string values; the deny-list holds opaque strings in the same form.
+    if (seen > 0 && denySet.size === 0) throw new Error("live guard: denyList must be an iterable of non-empty strings (received a non-empty list with no valid string tokens)");
   }
   const identityDeny = !!(identityOf && denySet && denySet.size);
+  // identityOf is awaited in the request path; a thenable it returns is bounded by this many ms (fail open on timeout).
+  const identityTimeoutMs = clamp(o.identityTimeoutMs, IDENTITY_TIMEOUT_MS.default, IDENTITY_TIMEOUT_MS.min, IDENTITY_TIMEOUT_MS.max);
   // SLAM: absent `trap` or trap.slam !== true = no slam ever applies
   const tp = o.trap && typeof o.trap === "object" ? Object.assign(Object.create(null), o.trap) : null;
   const slamOn = !!(tp && tp.slam === true);
@@ -527,20 +559,26 @@ export function createLiveGuard(opts = {}) {
       // counts, never blockIp()s, and fails OPEN: a throw or rejection in identityOf reaches onError and the request
       // falls through to the ordinary rule checks, so decide's response is never flipped shut by an identity error.
       if (identityDeny) {
-        let toks = null;
-        try { toks = identityTokens(await identityOf(info)); } catch (e) { onError(e); toks = null; }
-        if (toks && toks.some((t) => denySet.has(t))) {
+        let hit = false;
+        try {
+          const raw = await raceIdentity(identityOf(info), identityTimeoutMs);
+          if (raw === IDENTITY_TIMEOUT) onError(new Error(`live guard: identityOf timed out after ${identityTimeoutMs}ms`));  // fail open
+          else hit = identityHit(raw, denySet);
+        } catch (e) { onError(e); hit = false; }
+        if (hit) {
           const action = blocking ? "blocked" : "observed";
-          // the request context is parsed at most once here, and only when something consumes the fields (an onEvent
-          // sink or a reporter); a throw while parsing (hostile encoding) is caught and the fields fall back, so it can
-          // never turn the deny into a pass.
+          // the request context is parsed at most once here, and only when the local onEvent sink consumes the fields;
+          // a throw while parsing (hostile encoding) is caught and the fields fall back, so it can never turn the deny
+          // into a pass.
           let ic;
           const ictx = () => { if (ic === undefined) { try { ic = requestContext(info, { inspectBody: false }); } catch { ic = null; } } return ic; };
           const ipath = () => { const c = ictx(); return c ? ((c.path.startsWith("/") ? c.path : "/").replace(/[^!-~]/g, "").slice(0, 512) || "/") : "/"; };
           const imethod = () => { const c = ictx(); return c ? c.method : String(info.method || "").toUpperCase(); };
           const iua = () => { const c = ictx(); return c ? c.header("user-agent").slice(0, 512) : uaOf(info.headers); };
           emitEvent(() => ({ type: "identity_denied", action, ruleId: null, ref: null, method: imethod(), path: ipath(), ip: info.ip, asn: info.asn, country: info.country, userAgent: iua(), timestamp: now() }), tasks);
-          if (reporter) { const q = fire(() => reporter.event("identity.denied", action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: iua(), method: imethod(), path: ipath() })); if (q) tasks.push(q); }
+          // reporter / console path INTENTIONALLY OMITTED pending the G2 privacy verdict: an identity deny stays LOCAL —
+          // it emits only to the local onEvent sink, never over the network (a reporter.event could reach the shared
+          // brain). All other reporter.event calls (rule matches, decoys, slams) are unaffected.
           if (blocking) return { respond: respond(R.blocked), tasks, rule: "identity.denied" };
           // observe mode: do NOT block; fall through to the ordinary rule checks
         }

@@ -8,10 +8,17 @@
   is the iterable of opaque tokens to block (stored as a `Set`, O(1) membership). The feature is **off** unless both are
   given and the list is non-empty. The guard does **no crypto and never sees a raw identity**: the operator supplies
   already-opaque tokens on both sides. A match answers `403 Forbidden` in block mode and is only recorded (a new
-  `identity_denied` event through `onEvent` and, with a console, `reporter.event`; never the raw token) in observe mode;
-  a hit is never rate-limit-counted and never locks the source IP out. `identityOf` may be async and may return a
-  string, an array, or an object of string values; a throw or rejection fails **open** (reported to `onError`, the
-  request falls through to the ordinary rules). `denyList` is read once at create time. A new, separate `identity.js`
+  `identity_denied` event through the local `onEvent` sink; never the raw token) in observe mode; a hit is never
+  rate-limit-counted and never locks the source IP out. An identity deny stays **local** — unlike a rule match or a
+  decoy touch it is **never** sent to the console / `reporter` (nothing about an identity leaves the process, pending the
+  privacy review). `identityOf` runs in the request path and may be async and may return a string, an array, or an object
+  of string values; a throw or rejection fails **open** (reported to `onError`, the request falls through to the ordinary
+  rules). A promise it returns is **bounded** by `identityTimeoutMs` (default 50 ms, clamped `[1, 5000]`) so a hung
+  callback cannot stall the request — a timeout is treated as no identity (fail open). Deny-set membership is tested
+  **during** iteration (short-circuit) over a **bounded** scan, so a deny-listed token is caught regardless of its
+  position up to the bound rather than skipped by a reordered, bulk-hashing `identityOf`. A **non-empty** `denyList` that
+  yields no valid string token **throws** at create time (fail loud, not a silently-off control). `denyList` is read once
+  at create time. A new, separate `identity.js`
   (exported as `hashIdentity`, **not** imported by the guard) turns an identity value into the opaque token with
   `HMAC-SHA-256(secret, value)` over the Web Crypto global (Node 20+ and Workers), so a low-entropy id or email cannot
   be recovered by hashing candidates. **Local only — no new dependency and no network code:** the deny-list is operator
