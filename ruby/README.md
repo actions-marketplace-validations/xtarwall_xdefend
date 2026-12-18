@@ -122,7 +122,7 @@ guard = XDefend.create(
   deny_list: revoked_keys.map { |k| hasher.call(k) },
   identity_of: ->(info) {
     [*auth_key.call(info), *XDefend.header_values(info, "x-api-key")] # the authenticated value FIRST, then the rest
-      .grep(String).map(&:strip).reject(&:empty?).uniq                # skip empty values: hasher.call("") raises
+      .grep(String).map { |k| k.b.strip }.reject(&:empty?).uniq       # bytes: never raises; skip empty (call("") raises)
       .first(XDefend::IDENTITY_SCAN_CAP).map { |k| hasher.call(k) }   # values past the 1,024 cap are not examined
   },
   on_event: ->(ev) { EVENTS << ev }

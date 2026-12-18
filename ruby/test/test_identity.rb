@@ -166,7 +166,7 @@ class TestIdentity < Minitest::Test
   README_IDENTITY_OF = <<~'RUBY'.chomp
     identity_of: ->(info) {
       [*auth_key.call(info), *XDefend.header_values(info, "x-api-key")] # the authenticated value FIRST, then the rest
-        .grep(String).map(&:strip).reject(&:empty?).uniq                # skip empty values: hasher.call("") raises
+        .grep(String).map { |k| k.b.strip }.reject(&:empty?).uniq       # bytes: never raises; skip empty (call("") raises)
         .first(XDefend::IDENTITY_SCAN_CAP).map { |k| hasher.call(k) }   # values past the 1,024 cap are not examined
     },
   RUBY
@@ -189,7 +189,8 @@ class TestIdentity < Minitest::Test
     hasher = XDefend::Identity::Hasher.new(SECRET)
     assert_raises(ArgumentError) { hasher.call("") } # why the example skips empty values
     g = guard(mode: :block, identity_of: readme_identity_of(hasher, readme_auth_key), deny_list: [tok("revoked")])
-    [["revoked", ""], ["", "revoked"], ["revoked", "  "], "revoked", ", revoked", "revoked, "].each do |v|
+    [["revoked", ""], ["", "revoked"], ["revoked", "  "], "revoked", ", revoked", "revoked, ",
+     (+"\xff , revoked").force_encoding(Encoding::UTF_8)].each do |v|
       assert_equal "identity.denied", g.decide(req(v))["rule"], v.inspect
     end
     assert_nil g.decide(req(["", "fine"]))["respond"]

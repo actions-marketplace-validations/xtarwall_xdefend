@@ -51,7 +51,7 @@ module XDefend
     # to XDefend::IDENTITY_SCAN_CAP values (the README "Identity deny-list" example does all three):
     #   hasher = XDefend::Identity::Hasher.new(ENV.fetch("XDEFEND_ID_SECRET"))
     #   identity_of: ->(info) { [*my_auth_value(info), *XDefend.header_values(info, "x-api-key")]
-    #                             .grep(String).map(&:strip).reject(&:empty?).uniq
+    #                             .grep(String).map { |k| k.b.strip }.reject(&:empty?).uniq
     #                             .first(XDefend::IDENTITY_SCAN_CAP).map { |k| hasher.call(k) } }
     # The HMAC pads are computed once here, so each call costs two SHA-256 passes. inspect / to_s / pretty_print never
     # show the secret, and Marshal refuses to dump a Hasher (it would write the pads, which stand in for the secret).
