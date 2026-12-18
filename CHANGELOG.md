@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Go + JVM feeds match the shared golden; Go emits only body.unscanned.** Both formatters now keep an explicit `""` ruleId / ref / ip apart from absent where feeds.js reads `??` (Go: new `Event.HasRuleID` / `HasRef` / `HasIP` flags, zero value unchanged; JVM: package-private `Event.of` with JS null semantics), the JVM keeps an explicit `""` product field, `productVersion("")` and `repoId("")` like JS (Go's FeedProduct / FeedOptions still read `""` as "use the default"), and both test suites read `python/tests/fixtures/feeds_golden.json` directly (every case, incl. `empty-ruleid`; the JVM-only copy is gone). The Go guard no longer sends the synthetic `body.uninspectable` rule to `OnEvent` (decision unchanged), matching every other port.
 - **Rust port of the feeds sink and the identity deny-list (both opt-in, default OFF).** `Options::on_event` (one
   PII-light `Event` per security event, built only when set, outside the lock, a panicking sink never changes the
   answer), `to_ocsf` / `to_ecs` / `to_siem_event` / `SIEM_COLUMNS` byte-for-byte identical to `feeds.js` (tested against

@@ -267,18 +267,52 @@ class FeedsTest {
         assertEquals("high", Feeds.feedSeverity(new Event("slam_blocked", "blocked", "", "", "", "", "", 0, "", "", 0)));
     }
 
+    /** a string field of a golden ev / opts object: the String, or null for a JSON null or a missing key (JS null). */
+    static String str(Js.JsObject o, String k) {
+        Object v = o == null ? null : o.get(k);
+        return v instanceof String ? (String) v : null;
+    }
+
+    /**
+     * The SHARED golden (python/tests/fixtures/feeds_golden.json, produced from feeds.js; the Go, Python, PHP and .NET
+     * ports read the same file): every case, all three formatters, each with the case's own options, byte-for-byte
+     * (key order included) against JSON.stringify of the expected value. ev strings go through {@link Event#of}, so an
+     * explicit "" stays present and null/missing stays absent (the {@code empty-ruleid} case).
+     */
     @Test void formattersAreByteIdenticalToFeedsJs() throws Exception {
         Js.JsObject golden = (Js.JsObject) Js.jsonParse(new String(
-                Files.readAllBytes(Paths.get("src/test/resources/com/xtarwall/xdefend/feeds-golden.json")), StandardCharsets.UTF_8));
-        for (String key : new String[] {"withIp", "ipless", "decoy", "slam"}) {
-            Event ev = sampleOf(key);
-            Js.JsObject exp = (Js.JsObject) golden.get(key);
-            Feeds.FeedOptions ocsfOpts = Feeds.FeedOptions.create().productVersion("0.1.4").repoId("my-app");
-            Feeds.FeedOptions verOpts = Feeds.FeedOptions.create().productVersion("0.1.4");
-            assertEquals((String) exp.get("ocsf"), json(Feeds.toOcsf(ev, ocsfOpts)), key + " OCSF not byte-identical to feeds.js");
-            assertEquals((String) exp.get("ecs"), json(Feeds.toEcs(ev, verOpts)), key + " ECS not byte-identical to feeds.js");
-            assertEquals((String) exp.get("siem"), json(Feeds.toSiemEvent(ev, verOpts)), key + " SIEM not byte-identical to feeds.js");
+                Files.readAllBytes(Paths.get("../python/tests/fixtures/feeds_golden.json")), StandardCharsets.UTF_8));
+        assertEquals(Js.jsonStringify(golden.get("columns")), Js.jsonStringify(Js.fromJava(Feeds.SIEM_COLUMNS, 0)), "SIEM columns");
+        Js.JsObject cases = (Js.JsObject) golden.get("cases");
+        assertTrue(cases.size() >= 8, "golden has every case");
+        for (int i = 0; i < cases.size(); i++) {
+            String key = cases.keys.get(i);
+            Js.JsObject c = (Js.JsObject) cases.vals.get(i);
+            Js.JsObject e = (Js.JsObject) c.get("ev");
+            Object asn = e.get("asn"), ts = e.get("timestamp");
+            Event ev = Event.of(str(e, "type"), str(e, "action"), str(e, "ruleId"), str(e, "ref"), str(e, "method"), str(e, "path"),
+                    str(e, "ip"), asn instanceof Double ? ((Double) asn).intValue() : 0, str(e, "country"), str(e, "userAgent"),
+                    ts instanceof Double ? (Double) ts : 0);
+            Js.JsObject o = (Js.JsObject) c.get("opts");
+            Feeds.FeedOptions opts = Feeds.FeedOptions.create().productVersion(str(o, "productVersion")).repoId(str(o, "repoId"));
+            Object po = o == null ? null : o.get("product");
+            if (po instanceof Js.JsObject) {
+                Js.JsObject p = (Js.JsObject) po;
+                opts.product(new Feeds.FeedProduct(str(p, "name"), str(p, "vendor"), str(p, "url"), str(p, "version")));
+            }
+            assertEquals((String) c.get("severity"), Feeds.feedSeverity(ev), key + " severity");
+            assertEquals((String) c.get("describe"), Feeds.describeFeedEvent(ev), key + " describe");
+            assertEquals(Js.jsonStringify(c.get("ocsf")), json(Feeds.toOcsf(ev, opts)), key + " OCSF not byte-identical to feeds.js");
+            assertEquals(Js.jsonStringify(c.get("ecs")), json(Feeds.toEcs(ev, opts)), key + " ECS not byte-identical to feeds.js");
+            assertEquals(Js.jsonStringify(c.get("siem")), json(Feeds.toSiemEvent(ev, opts)), key + " SIEM not byte-identical to feeds.js");
         }
+    }
+
+    /** feeds.js reads product fields with `??`: an explicit "" product name is kept, only null takes the default. */
+    @Test void emptyProductFieldIsKeptLikeJs() {
+        Feeds.FeedOptions opts = Feeds.FeedOptions.create().product(new Feeds.FeedProduct("", null, null, null));
+        assertEquals("", Feeds.toSiemEvent(SAMPLE, opts).get("Tool"));
+        assertEquals("XDefend", Feeds.toSiemEvent(SAMPLE, Feeds.FeedOptions.create()).get("Tool"));
     }
 
     @Test void toOcsfRequiredAndEnvelope() {

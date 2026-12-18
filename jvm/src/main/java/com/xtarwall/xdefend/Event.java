@@ -27,6 +27,10 @@ public final class Event {
     private final String type, action, ruleId, ref, method, path, ip, country, userAgent;
     private final int asn;
     private final double timestamp;
+    // feeds.js keeps an explicit "" apart from null where it reads `??` (ruleId / ref / ip). The guard builds every event
+    // with "" for absent, so the existing (package-private) constructor path reads "" as absent; {@link #of} (package-private) marks an
+    // explicit "" as present. The accessors still return "" (never null) either way.
+    private final boolean hasRuleId, hasRef, hasIp;
 
     Event(String type, String action, String ruleId, String ref, String method, String path,
           String ip, int asn, String country, String userAgent, double timestamp) {
@@ -41,7 +45,34 @@ public final class Event {
         this.country = country == null ? "" : country;
         this.userAgent = userAgent == null ? "" : userAgent;
         this.timestamp = timestamp;
+        this.hasRuleId = !this.ruleId.isEmpty();
+        this.hasRef = !this.ref.isEmpty();
+        this.hasIp = !this.ip.isEmpty();
     }
+
+    private Event(Event e, boolean hasRuleId, boolean hasRef, boolean hasIp) {
+        this.type = e.type; this.action = e.action; this.ruleId = e.ruleId; this.ref = e.ref; this.method = e.method;
+        this.path = e.path; this.ip = e.ip; this.asn = e.asn; this.country = e.country; this.userAgent = e.userAgent;
+        this.timestamp = e.timestamp;
+        this.hasRuleId = hasRuleId; this.hasRef = hasRef; this.hasIp = hasIp;
+    }
+
+    /**
+     * An event with JS null semantics for ruleId / ref / ip: {@code null} is absent, {@code ""} is an explicit empty
+     * string (present), exactly as feeds.js reads them. Used to replay a JS-shaped event (the shared feeds golden).
+     */
+    static Event of(String type, String action, String ruleId, String ref, String method, String path,
+                    String ip, int asn, String country, String userAgent, double timestamp) {
+        Event e = new Event(type, action, ruleId, ref, method, path, ip, asn, country, userAgent, timestamp);
+        return new Event(e, ruleId != null, ref != null, ip != null);
+    }
+
+    /** whether ruleId is present (JS: not null), an explicit "" included */
+    boolean hasRuleId() { return hasRuleId; }
+    /** whether ref is present (JS: not null), an explicit "" included */
+    boolean hasRef() { return hasRef; }
+    /** whether ip is present (JS: not null), an explicit "" included */
+    boolean hasIp() { return hasIp; }
 
     public String type() { return type; }
 

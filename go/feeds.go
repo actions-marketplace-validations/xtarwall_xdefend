@@ -32,6 +32,9 @@ import (
 //   - IP, ASN, Country, UserAgent: the PII-light source fields; "" / 0 when unknown (ASN 0 is read as absent, as a real
 //     autonomous-system number is never 0).
 //   - Timestamp: milliseconds since the epoch, from the guard's own clock.
+//   - HasRuleID, HasRef, HasIP: mark an EXPLICIT empty string (JS "") as distinct from absent (JS null). A field counts
+//     as present when it is non-empty or its flag is true, so the zero value keeps "" = absent (every event the guard
+//     builds). Set a flag only when replaying an event whose JS value was "" (feeds.js keeps "" where it reads `??`).
 type Event struct {
 	Type      string
 	Action    string
@@ -44,6 +47,25 @@ type Event struct {
 	Country   string
 	UserAgent string
 	Timestamp float64
+
+	HasRuleID bool `json:",omitempty"` // omitempty: json.Marshal of a guard-built event stays as before
+	HasRef    bool `json:",omitempty"`
+	HasIP     bool `json:",omitempty"`
+}
+
+func (ev Event) ruleIDSet() bool { return ev.RuleID != "" || ev.HasRuleID }
+func (ev Event) refSet() bool    { return ev.Ref != "" || ev.HasRef }
+func (ev Event) ipSet() bool     { return ev.IP != "" || ev.HasIP }
+
+// refOr is JS `ev.ruleId ?? ev.ref ?? def`: the first PRESENT one (an explicit "" counts), else def.
+func refOr(ev Event, def string) string {
+	if ev.ruleIDSet() {
+		return ev.RuleID
+	}
+	if ev.refSet() {
+		return ev.Ref
+	}
+	return def
 }
 
 // FeedProduct stamps the tool identity on a formatter's output; override any field. The zero value takes the XDefend
@@ -115,7 +137,7 @@ func DescribeFeedEvent(ev Event) string {
 	switch ev.Type {
 	case "decoy_hit":
 		ref := ev.Ref
-		if ref == "" {
+		if !ev.refSet() {
 			ref = "?"
 		}
 		return "Blocked a request that touched decoy " + ref + " (" + where + ")."
@@ -133,7 +155,7 @@ func DescribeFeedEvent(ev Event) string {
 		mode = "block"
 	}
 	rule := ev.RuleID
-	if rule == "" {
+	if !ev.ruleIDSet() {
 		rule = "?"
 	}
 	return verb + " rule " + rule + " (" + where + ", " + mode + " mode)."
@@ -165,9 +187,9 @@ func first(xs ...string) string {
 // eventUID is a stable id for one event (OCSF finding_info.uid). No crypto (the package forbids it): the kind, the
 // rule/decoy reference, the source and the time tell two events apart and de-duplicate a re-sent one.
 func eventUID(ev Event) string {
-	ref := first(ev.RuleID, ev.Ref, "-")
+	ref := refOr(ev, "-")
 	ip := ev.IP
-	if ip == "" {
+	if !ev.ipSet() {
 		ip = "-"
 	}
 	return ev.Type + ":" + ref + ":" + ip + ":" + strconv.FormatInt(int64(eventMs(ev)), 10)
@@ -261,10 +283,10 @@ func ToOCSF(ev Event, opts FeedOptions) map[string]any {
 			"desc":  desc,
 			"types": types,
 			"analytic": map[string]any{
-				"name":    first(ev.RuleID, ev.Ref, ev.Type),
+				"name":    refOr(ev, ev.Type),
 				"type_id": 1,
 				"type":    "Rule",
-				"uid":     ev.Type + "/" + first(ev.RuleID, ev.Ref, "-"),
+				"uid":     ev.Type + "/" + refOr(ev, "-"),
 			},
 		},
 		"evidences": []any{evidence},
