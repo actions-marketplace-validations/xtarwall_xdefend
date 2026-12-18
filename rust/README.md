@@ -77,8 +77,12 @@ then hand the app `into_replay()` followed by the rest of the body.
 the decision, outside the guard's lock; a panic in it goes to `on_error` and never changes the answer. With no
 `on_event` (the default) no event is built. An event carries the type, action, rule or decoy id, method, path (no query
 string), source IP, the optional `Info::asn` / `Info::country` you fill, the User-Agent (cut to 512) and a timestamp:
-never a body. One request gives one event when the guard answers early (decoy, blocked source); `body.too-large`,
+never a body. One request gives at most one event when the guard answers early: a decoy hit gives one, a blocked source gives
+none; `body.too-large`,
 `body.encoding` and `body.uninspectable` answers are not events.
+
+Header values reach `identity_of` as Latin-1 text (each byte one character), as in the other ports, so hash a
+non-ASCII identity the same way when you build the deny-list.
 
 `to_ocsf` (OCSF 1.10.0 Detection Finding), `to_ecs` (Elastic Common Schema) and `to_siem_event` (a flat row with the
 columns of `SIEM_COLUMNS`) shape an event; `JsValue::to_json` turns the result into JSON text. Their output is the

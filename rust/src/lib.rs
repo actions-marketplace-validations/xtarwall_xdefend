@@ -481,6 +481,11 @@ pub(crate) fn wall_ms() -> f64 {
 
 impl XDefend {
     /// A new guard. It never contacts anything: there is no network code in this crate.
+    ///
+    /// # Panics
+    ///
+    /// When `deny_list` is set but holds no valid token (the JS guard throws in the same case), so a broken list
+    /// fails loudly at start-up instead of silently turning the deny-list off.
     pub fn new(o: Options) -> XDefend {
         let g = spec();
         let all = rules::all_rules();

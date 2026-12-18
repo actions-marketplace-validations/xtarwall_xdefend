@@ -62,7 +62,8 @@ impl fmt::Display for IdentityError {
 impl std::error::Error for IdentityError {}
 
 /// A secret for `hash`. Its Debug output is redacted and it has no Display, so the secret never lands in a log, a
-/// panic message or an error. The bytes are overwritten when it is dropped.
+/// panic message or an error. Its stored key bytes are overwritten when it is dropped (best effort: copies made
+/// while hashing, such as the padded blocks inside SHA-256, are not wiped).
 #[derive(Clone)]
 pub struct IdentityKey {
     secret: Vec<u8>,

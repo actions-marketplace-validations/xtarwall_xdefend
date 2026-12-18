@@ -77,7 +77,7 @@ fn hash_identity_matches_the_js_hmac_vector() {
     // RFC 4231 test case 2 ("Jefe"), and a key longer than the 64-byte block (hashed first, case 6)
     assert_eq!(hash_identity("Jefe", "what do ya want for nothing?").unwrap(), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
     let long = "k".repeat(131);
-    assert_eq!(hash_identity(&long, "x").unwrap().len(), 64);
+    assert_eq!(hash_identity(&long, "x").unwrap(), "5e7df641fef282dee7244c5dd15b5bd8cf84ca3483ca5685fc31cef5dd361622"); // Python hmac
     assert_ne!(hash_identity(&long, "x").unwrap(), hash_identity(&"k".repeat(130), "x").unwrap());
 }
 
