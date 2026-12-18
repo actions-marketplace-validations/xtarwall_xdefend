@@ -63,8 +63,8 @@ class TestIdentity < Minitest::Test
 
   def test_block_mode_denies_and_emits_one_local_event
     got = []
-    g = guard(mode: :block, identity_of: by_key, deny_list: [tok("revoked")], on_event: ->(e) { got << e })
-    d = g.decide(req("revoked", "/.env"))
+    g = guard(mode: :block, strict_uploads: true, identity_of: by_key, deny_list: [tok("revoked")], on_event: ->(e) { got << e })
+    d = g.decide(req("revoked", "/.env").merge("unread" => "unscanned"))
     assert_equal 403, d["respond"]["status"]
     assert_equal "identity.denied", d["rule"]
     assert_equal ["identity_denied"], got.map { |e| e["type"] } # one request = one event (no rule_match on top)
