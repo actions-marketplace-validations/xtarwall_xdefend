@@ -300,7 +300,9 @@ function makeContain(c, onError, now) {
   if (routeIsolate.size && !identify) onError(new Error("live guard: trap.isolateOnRoute needs trap.identify (a route isolates only for a verified identity); no route will isolate"));
   // a key reference is rotated at most ONCE per process: a leaked canary that keeps being presented must not rotate
   // your real key every dedupeSeconds (keyRefs come only from the <= 1,000-entry `keys` table, so this stays bounded)
-  const rotated = new Set();
+  // `rotated` is marked only after the hook resolves; a FAILED rotate may run again (after dedupeSeconds), and
+  // `rotating` stops two concurrent hits from running the same rotate twice
+  const rotated = new Set(), rotating = new Set();
   let asyncWarned = false;
   const perMinute = clamp(c.maxPerMinute, 30, 1, 1000), dedupeMs = clamp(c.dedupeSeconds, 300, 10, 86_400) * 1000;
   const per = Object.create(null);
@@ -311,7 +313,7 @@ function makeContain(c, onError, now) {
     const f = hooks[kind];
     if (!f) return null;
     const st = per[kind], t = now(), k = String(key), last = st.seen.get(k);
-    if (kind === "rotate" && rotated.has(k)) { deduped++; return null; }
+    if (kind === "rotate" && (rotated.has(k) || rotating.has(k))) { deduped++; return null; }
     if (last !== undefined && t - last < dedupeMs) { deduped++; return null; }
     if (t - st.winAt >= 60_000) { st.winAt = t; st.winN = 0; }
     if (st.winN >= perMinute) { dropped++; onError(new Error(`live guard: contain ${kind} cap (${perMinute} a minute) reached; hook not called`)); return null; }
@@ -319,9 +321,11 @@ function makeContain(c, onError, now) {
     st.seen.delete(k);
     if (st.seen.size >= CONTAIN_SEEN_MAX) st.seen.delete(st.seen.keys().next().value);
     st.seen.set(k, t);
-    if (kind === "rotate") rotated.add(k);
+    if (kind === "rotate") rotating.add(k);
     called++;
-    return Promise.resolve().then(() => f(...args)).then(() => undefined, (e) => { failed++; onError(e); });
+    return Promise.resolve().then(() => f(...args)).then(
+      () => { if (kind === "rotate") { rotating.delete(k); rotated.add(k); } },
+      (e) => { if (kind === "rotate") rotating.delete(k); failed++; onError(e); });
   }
   /** the app's identify(req), read on the hit request only; a throw = no identity (logged). It must return a
    *  SERVER-VERIFIED identity (a session your app already checked, a JWT whose signature you verified), never a raw

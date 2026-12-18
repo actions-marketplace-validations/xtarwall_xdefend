@@ -364,6 +364,34 @@ test("a leaked canary rotates its key reference once per process, not every dedu
   assert.equal(g.contain().hooks.deduped, 2);
 });
 
+test("a FAILED rotate is not marked done: it runs again after dedupeSeconds, then once a success lands, never again", async () => {
+  let t = 2_000_000, fail = true;
+  const rotates = [], errors = [];
+  const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), now: () => t, rateLimit: false, blockSeconds: 0, onError: (e) => errors.push(e.message),
+    trap: { onRotate: (k) => { rotates.push(k); if (fail) throw new Error("vault down"); }, keys: { "d-canary": "stripe-live" }, dedupeSeconds: 10 } });
+  const hit = async (i) => Promise.all((await g.decide(req(`203.0.113.${120 + i}`, "/", { authorization: `Bearer ${CANARY}` }))).tasks);
+  await hit(0);                 // fails
+  t += 60_000; fail = false;
+  await hit(1);                 // retried, succeeds
+  t += 3_600_000;
+  await hit(2);                 // done: never again
+  assert.deepEqual(rotates, ["stripe-live", "stripe-live"]);
+  assert.ok(errors.some((m) => /vault down/.test(m)));
+});
+
+test("two concurrent hits run one rotate, not two", async () => {
+  const rotates = [];
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), rateLimit: false, blockSeconds: 0,
+    trap: { onRotate: async (k) => { rotates.push(k); await gate; }, keys: { "d-canary": "stripe-live" }, dedupeSeconds: 10 } });
+  const a = await g.decide(req("203.0.113.130", "/", { authorization: `Bearer ${CANARY}` }));
+  const b = await g.decide(req("203.0.113.131", "/", { authorization: `Bearer ${CANARY}` }));
+  release();
+  await Promise.all([...a.tasks, ...b.tasks]);
+  assert.deepEqual(rotates, ["stripe-live"]);
+});
+
 test("Worker: hook tasks go to waitUntil BEFORE the tarpit delay (a hang-up cannot cancel an evict)", async (t) => {
   keepAlive(t);
   const evicts = [];
