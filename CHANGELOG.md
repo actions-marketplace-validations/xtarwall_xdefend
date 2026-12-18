@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- **JVM port of the feeds sink and the identity deny-list (both opt-in, default OFF).** The Java guard now takes an
+  `onEvent` callback (`Options.onEvent`, a `Consumer<Event>`), called inline with the same minimal, PII-light
+  `Event` shape as the JS core — no body, no query — on a `rule_match`, a `decoy_hit` and an `identity_denied` (and, at
+  the servlet/adapter layer, a strict-uploads `body.unscanned`). Added `com.xtarwall.xdefend.Feeds` (`toOcsf`, `toEcs`,
+  `toSiemEvent`, `feedSeverity`, `describeFeedEvent`, `SIEM_COLUMNS`) producing OCSF 1.10.0 / ECS / flat-SIEM rows
+  byte-for-byte identical to `feeds.js` (proven against a node-generated golden fixture), and
+  `com.xtarwall.xdefend.Identity.hashIdentity` (HMAC-SHA-256 via `javax.crypto`, JDK stdlib only — no new dependency).
+  An opt-in `denyList` / `identityOf` / `identityTimeoutMs` blocks a request whose opaque identity token is on the
+  operator's local deny-list — fails open, the 1,024-value examined-count bound, whole-token compare, fail-loud on a bad
+  list, never rate-limit-counted, and delivered via `onEvent` only (no network path exists in the JVM port). A slow or
+  hung synchronous `identityOf` is bounded on a worker thread capped by a 64-permit set; a timeout or start failure
+  releases its permit so the deny-list can never silently fail open forever. When every permit is busy, `identityOf`
+  runs inline on the request thread (no timer, JS/Python sync parity) instead of being skipped, so load can never
+  switch the deny-list off; a timed-out worker is interrupted so a cooperative hang frees its slot. `Info` gains
+  `headerValues(String)` (every value of a repeated header, kept separate, filled from the servlet `getHeaders`):
+  `identityOf` should read it for a header that can repeat, since a servlet app authenticates with the first value
+  while `headers()` holds the Node-joined form. No Maven dependency added; default-off
+  behaviour is unchanged. `Info` gains optional `asn` / `country` source enrichment carried only on a feed event.
 - **PHP port of the feeds sink and the identity deny-list (both opt-in, default OFF).** The PHP guard now takes an
   `onEvent` callable (called inline with the same minimal, PII-light event shape as the JS core — no body, no query),
   plus `XDefend\Feeds` (`toOcsf`, `toEcs`, `toSiemEvent`, `feedSeverity`, `describeFeedEvent`, `SIEM_COLUMNS`) producing
