@@ -887,8 +887,13 @@ func (g *Guard) Decide(info Info) (d Decision) {
 	if g.hints && !hinted.Load() {
 		hintOnce(r.ID, action)
 	}
-	rid := r.ID
-	g.emit(func() Event { return g.buildEvent("rule_match", action, rid, "", info) })
+	// OnEvent: a rule match (Ref absent, RuleID = the rule id). The synthetic body.uninspectable rule does NOT emit
+	// (matching the JS oracle and the Python/JVM/PHP/.NET/Ruby/Rust ports, where among the body.* rules only
+	// body.unscanned reaches OnEvent, emitted by the middleware). The decision below is unchanged.
+	if r != &uninspectableRule {
+		rid := r.ID
+		g.emit(func() Event { return g.buildEvent("rule_match", action, rid, "", info) })
+	}
 	if !blocking {
 		return Decision{Rule: r.ID}
 	}

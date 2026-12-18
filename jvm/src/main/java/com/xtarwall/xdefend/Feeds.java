@@ -66,10 +66,11 @@ public final class Feeds {
         FeedProduct resolved() {
             FeedProduct p = new FeedProduct();
             FeedProduct src = product == null ? new FeedProduct() : product;
-            p.name = src.name != null && !src.name.isEmpty() ? src.name : "XDefend";
-            p.vendor = src.vendor != null && !src.vendor.isEmpty() ? src.vendor : "Xtarwall";
-            p.url = src.url != null && !src.url.isEmpty() ? src.url : "https://github.com/xtarwall/xdefend";
-            p.version = productVersion != null && !productVersion.isEmpty() ? productVersion : src.version;
+            // JS `p.name ?? PRODUCT.name` (and productVersion ?? p.version): only null takes the default; "" is kept.
+            p.name = src.name != null ? src.name : "XDefend";
+            p.vendor = src.vendor != null ? src.vendor : "Xtarwall";
+            p.url = src.url != null ? src.url : "https://github.com/xtarwall/xdefend";
+            p.version = productVersion != null ? productVersion : src.version;
             return p;
         }
     }
@@ -99,7 +100,7 @@ public final class Feeds {
         String path = ev.path().isEmpty() ? "/" : ev.path();
         String where = method + " " + path;
         if (ev.type().equals("decoy_hit")) {
-            String ref = ev.ref().isEmpty() ? "?" : ev.ref();
+            String ref = ev.hasRef() ? ev.ref() : "?";
             return "Blocked a request that touched decoy " + ref + " (" + where + ").";
         }
         if (ev.type().equals("slam_blocked")) {
@@ -109,7 +110,7 @@ public final class Feeds {
         boolean blocked = ev.action().equals("blocked");
         String verb = blocked ? "Blocked a request matching" : "Recorded a match for";
         String mode = blocked ? "block" : "observe";
-        String rule = ev.ruleId().isEmpty() ? "?" : ev.ruleId();
+        String rule = ev.hasRuleId() ? ev.ruleId() : "?";
         return verb + " rule " + rule + " (" + where + ", " + mode + " mode).";
     }
 
@@ -120,19 +121,18 @@ public final class Feeds {
 
     private static String iso(double ms) { return ISO.format(Instant.ofEpochMilli((long) ms)); }
 
-    /** first non-empty of its arguments ({@code ""} when all empty), matching JS {@code a ?? b ?? "..."}. */
-    private static String first(String... xs) {
-        for (String x : xs) if (x != null && !x.isEmpty()) return x;
-        return "";
-    }
 
     /**
      * A stable id for one event (OCSF {@code finding_info.uid}). No crypto (the package forbids it): the kind, the
      * rule/decoy reference, the source and the time tell two events apart and de-duplicate a re-sent one.
      */
+    private static String refOr(Event ev, String def) {
+        return ev.hasRuleId() ? ev.ruleId() : ev.hasRef() ? ev.ref() : def;
+    }
+
     private static String eventUid(Event ev) {
-        String ref = first(ev.ruleId(), ev.ref(), "-");
-        String ip = ev.ip().isEmpty() ? "-" : ev.ip();
+        String ref = refOr(ev, "-");
+        String ip = ev.hasIp() ? ev.ip() : "-";
         return ev.type() + ":" + ref + ":" + ip + ":" + (long) ms(ev);
     }
 
@@ -186,10 +186,10 @@ public final class Feeds {
         metadata.put("labels", list(ev.type(), ev.action()));
 
         Map<String, Object> analytic = new LinkedHashMap<>();
-        analytic.put("name", first(ev.ruleId(), ev.ref(), ev.type()));
+        analytic.put("name", refOr(ev, ev.type()));
         analytic.put("type_id", 1);
         analytic.put("type", "Rule");
-        analytic.put("uid", ev.type() + "/" + first(ev.ruleId(), ev.ref(), "-"));
+        analytic.put("uid", ev.type() + "/" + refOr(ev, "-"));
 
         Map<String, Object> findingInfo = new LinkedHashMap<>();
         findingInfo.put("uid", uid);
@@ -198,7 +198,7 @@ public final class Feeds {
         findingInfo.put("types", types);
         findingInfo.put("analytic", analytic);
 
-        String resourceUid = first(opts.repoId, pr.name);
+        String resourceUid = opts.repoId != null ? opts.repoId : pr.name;
         String resourceName = ev.path().isEmpty() ? "app" : ev.path();
         Map<String, Object> resource = new LinkedHashMap<>();
         resource.put("name", resourceName);

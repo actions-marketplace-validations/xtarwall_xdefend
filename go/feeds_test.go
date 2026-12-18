@@ -468,3 +468,121 @@ func TestOnEventDecoyWithOpaqueUploadNoPhantomUnscanned(t *testing.T) {
 		t.Errorf("want a single decoy_hit (no phantom body.unscanned), got %+v", ev)
 	}
 }
+
+// The SHARED golden (python/tests/fixtures/feeds_golden.json, produced from feeds.js) — the same file the Python, PHP
+// and .NET ports read. Every case runs through all three formatters with the case's own options. Go maps carry no key
+// order, so both sides are compared as canonical JSON (keys sorted by encoding/json): byte-equal on every key, value,
+// type and nesting. An ev field that is a JSON string — "" included — is PRESENT; null or missing is absent (JS
+// null/undefined), so the `empty-ruleid` case exercises the "" vs null split.
+func TestFeedsMatchSharedGolden(t *testing.T) {
+	raw, err := os.ReadFile("../python/tests/fixtures/feeds_golden.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var g struct {
+		Columns []string `json:"columns"`
+		Cases   map[string]struct {
+			Ev       map[string]any  `json:"ev"`
+			Opts     map[string]any  `json:"opts"`
+			Severity string          `json:"severity"`
+			Describe string          `json:"describe"`
+			OCSF     json.RawMessage `json:"ocsf"`
+			ECS      json.RawMessage `json:"ecs"`
+			SIEM     json.RawMessage `json:"siem"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &g); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(g.Columns, ",") != strings.Join(SIEMColumns, ",") {
+		t.Errorf("SIEMColumns = %v, golden %v", SIEMColumns, g.Columns)
+	}
+	if len(g.Cases) < 8 {
+		t.Fatalf("golden has %d cases, expected at least 8", len(g.Cases))
+	}
+	str := func(m map[string]any, k string) (string, bool) { s, ok := m[k].(string); return s, ok }
+	canon := func(v any) string {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var x any
+		if err := json.Unmarshal(b, &x); err != nil {
+			t.Fatal(err)
+		}
+		out, _ := json.Marshal(x)
+		return string(out)
+	}
+	for name, c := range g.Cases {
+		ev := Event{}
+		ev.Type, _ = str(c.Ev, "type")
+		ev.Action, _ = str(c.Ev, "action")
+		ev.RuleID, ev.HasRuleID = str(c.Ev, "ruleId")
+		ev.Ref, ev.HasRef = str(c.Ev, "ref")
+		ev.IP, ev.HasIP = str(c.Ev, "ip")
+		ev.Method, _ = str(c.Ev, "method")
+		ev.Path, _ = str(c.Ev, "path")
+		ev.Country, _ = str(c.Ev, "country")
+		ev.UserAgent, _ = str(c.Ev, "userAgent")
+		if n, ok := c.Ev["asn"].(float64); ok {
+			ev.ASN = int(n)
+		}
+		if n, ok := c.Ev["timestamp"].(float64); ok {
+			ev.Timestamp = n
+		}
+		var opts FeedOptions
+		opts.ProductVersion, _ = str(c.Opts, "productVersion")
+		opts.RepoID, _ = str(c.Opts, "repoId")
+		if p, ok := c.Opts["product"].(map[string]any); ok {
+			opts.Product.Name, _ = str(p, "name")
+			opts.Product.Vendor, _ = str(p, "vendor")
+			opts.Product.URL, _ = str(p, "url")
+			opts.Product.Version, _ = str(p, "version")
+		}
+		if got := FeedSeverity(ev); got != c.Severity {
+			t.Errorf("%s: severity %q, golden %q", name, got, c.Severity)
+		}
+		if got := DescribeFeedEvent(ev); got != c.Describe {
+			t.Errorf("%s: describe %q, golden %q", name, got, c.Describe)
+		}
+		for _, f := range []struct {
+			kind string
+			got  map[string]any
+			want json.RawMessage
+		}{{"ocsf", ToOCSF(ev, opts), c.OCSF}, {"ecs", ToECS(ev, opts), c.ECS}, {"siem", ToSIEMEvent(ev, opts), c.SIEM}} {
+			var want any
+			if err := json.Unmarshal(f.want, &want); err != nil {
+				t.Fatal(err)
+			}
+			if got, exp := canon(f.got), canon(want); got != exp {
+				t.Errorf("%s %s differs from feeds.js:\n got  %s\n want %s", name, f.kind, got, exp)
+			}
+		}
+	}
+}
+
+// Rules.md #13b parity: the synthetic body.uninspectable rule never reaches OnEvent (JS has no such rule; every other
+// port sends only body.unscanned among the body.* rules). The decision itself is unchanged: 403 in block mode, the
+// request passes in observe mode — identical to a guard with no OnEvent sink.
+func TestOnEventBodyUninspectableEmitsNothing(t *testing.T) {
+	body := "hello"
+	ctype := "text/plain; charset=klingon" // an unknown charset label: uninspectable (fail closed)
+	for _, mode := range []Mode{Block, Observe} {
+		var plain, withSink seen
+		var evs sink
+		want := serve(New(Options{Mode: mode, Hints: Bool(false)}).Middleware(plain.handler()), post("/x", ctype, body))
+		got := serve(New(Options{Mode: mode, Hints: Bool(false), OnEvent: evs.fn()}).Middleware(withSink.handler()), post("/x", ctype, body))
+		if mode == Block && want.Code != 403 {
+			t.Fatalf("block mode: an uninspectable body must be refused 403, got %d", want.Code)
+		}
+		if got.Code != want.Code || got.Body.String() != want.Body.String() {
+			t.Errorf("mode %v: response changed by OnEvent: %d %q vs %d %q", mode, got.Code, got.Body.String(), want.Code, want.Body.String())
+		}
+		if withSink.calls != plain.calls {
+			t.Errorf("mode %v: handler ran %d times with OnEvent, %d without", mode, withSink.calls, plain.calls)
+		}
+		if n := len(evs.all()); n != 0 {
+			t.Errorf("mode %v: body.uninspectable emitted %d OnEvent events, want 0: %+v", mode, n, evs.all())
+		}
+	}
+}
