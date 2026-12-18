@@ -8,7 +8,8 @@ require_relative "server_helper"
 class TestHttpCases < Minitest::Test
   # capability-gating (conformance/README.md): the capabilities this port's adapter advertises; a case requiring one it
   # does not is skipped (counted, not failed). strictUploads is implemented here.
-  CAPS = ["strictUploads"].freeze
+  # disableRules: this runner builds a fresh guard per case, so a case's options (including disable) reach the guard.
+  CAPS = ["strictUploads", "disableRules"].freeze
   CASES = load_json(File.join(REPO, "conformance", "http-cases.json"))["cases"].reject { |c| ((c["requires"] || []) - CAPS).any? }
   LISTED = load_json(File.join(__dir__, "http-cases-ruby.json"))["cases"].map { |e| [e["id"], e] }.to_h
 
@@ -23,6 +24,7 @@ class TestHttpCases < Minitest::Test
       hs = c["headers"].reject { |k, _| c["chunked"] && k.casecmp("content-length").zero? }
       opts = { mode: nil, hints: false }
       opts[:strict_uploads] = true if (c["options"] || {})["strictUploads"]
+      opts[:disable] = (c["options"] || {})["disable"] if (c["options"] || {})["disable"]
       %w[block observe].each do |mode|
         status, got, seen = Srv.through(XDefend.create(**opts.merge(mode: mode)), c["method"], c["target"], hs, body, chunked: c["chunked"])
         if e && e["serverMayReject"] && status == e["serverStatus"]

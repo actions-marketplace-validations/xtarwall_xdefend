@@ -409,8 +409,11 @@ module XDefend
             unread = "too-large" # never read or spooled: the app reads the stream
           elsif scan
             views, unread = read_multipart(env, input, scan, ct)
-            if unread.nil? && !views.equal?(UNINSPECTABLE) && guard.strict_uploads? && scan.unscanned?
-              unread = "unscanned" # strict uploads: a part the guard could not fully inspect (403 in block mode)
+            # strict uploads: ANY part the guard could not fully inspect - an opaque binary part (scan.unscanned?) OR
+            # bytes past the read budget (unread "too-large") - fails closed (403 body.unscanned), decided INDEPENDENTLY
+            # of body.too-large so a disabled too-large can never mask it (F5). UNINSPECTABLE keeps its own answer.
+            if guard.strict_uploads? && !views.equal?(UNINSPECTABLE) && (scan.unscanned? || unread == "too-large")
+              unread = "unscanned"
             end
           else
             views, unread = read_plain(guard, env, input, "any", enc, ct)

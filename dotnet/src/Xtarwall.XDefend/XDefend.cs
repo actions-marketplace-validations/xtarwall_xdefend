@@ -770,8 +770,10 @@ public sealed class XDefend
         {
             get
             {
-                // "unscanned" means the body WAS read whole (a part was just left un-scanned), so the parts still stand;
-                // only too-large / encoding (an unread body) withhold them
+                // "unscanned" from an opaque part means the body WAS read whole (that part was just left un-scanned), so
+                // the parts still stand; too-large / encoding (an unread body) withhold them. Since F5, "unscanned" can
+                // also stand in for a strict-mode too-large scan (bytes past the budget), where parts was never set
+                // (parts == null below withholds them, as it should).
                 if (!read || uninspectable || (unread.Length != 0 && unread != "unscanned") || parts == null) return null;
                 return parts;
             }
@@ -1167,8 +1169,11 @@ public sealed class XDefend
         if (scan.seen == 0) return (new BodyViews(null, false), "");
         Multipart.Result res = scan.result();
         if (!res.bad && !res.tooLarge && scan.complete()) ins.parts = new List<BodyPart>(scan.slices).AsReadOnly();
-        // strict uploads: a part the guard could not fully inspect (opaque binary) fails closed (403 in block mode)
-        string unread = res.tooLarge ? "too-large" : (strictUploads && scan.unscanned && !res.bad ? "unscanned" : "");
+        // strict uploads: ANY part the guard could not fully inspect — an opaque binary part (scan.unscanned) OR bytes
+        // past the read budget (res.tooLarge) — fails closed (403 body.unscanned), decided INDEPENDENTLY of
+        // body.too-large so a disabled too-large can never mask it (F5). Outside strict mode too-large is unchanged.
+        string unread = (strictUploads && !res.bad && (scan.unscanned || res.tooLarge)) ? "unscanned"
+            : (res.tooLarge ? "too-large" : "");
         return (new BodyViews(res.views, res.bad), unread);
     }
 

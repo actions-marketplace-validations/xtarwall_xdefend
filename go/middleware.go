@@ -249,12 +249,15 @@ func (g *Guard) readMultipart(scan *multipartScan, r *http.Request) (bodyViews, 
 		return bodyViews{}, ""
 	}
 	views, bad, tooLarge := scan.result()
+	// strict uploads: ANY part the guard could not fully inspect — an opaque binary part (scan.unscanned) OR bytes past
+	// the read budget (tooLarge) — fails closed (403 body.unscanned), decided here INDEPENDENTLY of body.too-large. The
+	// too-large outcome must never win over (and so mask) this: otherwise disabling body.too-large releases the whole
+	// body un-scanned (F5). Outside strict mode the too-large outcome is unchanged.
+	if g.strictUploads && !bad && (scan.unscanned || tooLarge) {
+		return bodyViews{views: views, uninspectable: bad}, "unscanned"
+	}
 	if tooLarge {
 		return bodyViews{views: views, uninspectable: bad}, "too-large"
-	}
-	if g.strictUploads && scan.unscanned && !bad {
-		// strict uploads: a part the guard could not fully inspect (opaque binary) fails closed (403 in block mode)
-		return bodyViews{views: views, uninspectable: bad}, "unscanned"
 	}
 	return bodyViews{views: views, uninspectable: bad}, ""
 }

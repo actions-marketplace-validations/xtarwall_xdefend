@@ -296,10 +296,14 @@ impl Inspection {
                         let (v, bad, too_large) = scan.result();
                         views.views = v;
                         views.uninspectable |= bad;
-                        if too_large {
+                        // strict uploads: ANY part the guard could not fully inspect — an opaque binary part (unscanned)
+                        // OR bytes past the read budget (too_large) — fails closed (403 body.unscanned), decided
+                        // INDEPENDENTLY of body.too-large so a disabled too-large can never mask it (F5). Outside strict
+                        // mode the too-large outcome is unchanged.
+                        if g.strict_uploads && !views.uninspectable && (unscanned || too_large) {
+                            unread = "unscanned";
+                        } else if too_large {
                             unread = "too-large";
-                        } else if g.strict_uploads && unscanned && !views.uninspectable {
-                            unread = "unscanned"; // strict uploads: a part the guard could not fully inspect (403 in block mode)
                         }
                     }
                 }

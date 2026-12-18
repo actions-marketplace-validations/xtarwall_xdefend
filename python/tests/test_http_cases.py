@@ -22,8 +22,9 @@ def _cases():
         return json.load(f)["cases"]
 
 
-# the capabilities this port's adapter advertises; a case requiring one it does not is skipped (see conformance/README.md)
-CAPS = {"strictUploads"}
+# the capabilities this port's adapter advertises; a case requiring one it does not is skipped (see conformance/README.md).
+# disableRules: this runner builds a fresh guard per case, so a case's options (including `disable`) reach the guard.
+CAPS = {"strictUploads", "disableRules"}
 
 
 def _guard(mode, opts=None):

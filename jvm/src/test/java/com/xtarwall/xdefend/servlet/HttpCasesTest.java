@@ -46,11 +46,13 @@ class HttpCasesTest {
         List<String[]> headers = new ArrayList<>();
         byte[] body = new byte[0];
         boolean chunked, observe, strictUploads;
+        List<String> disable = new ArrayList<>();
         int block;
     }
 
-    // the capabilities this port's adapter advertises; a case requiring one it does not is skipped (conformance/README.md)
-    static final java.util.Set<String> CAPS = java.util.Set.of("strictUploads");
+    // the capabilities this port's adapter advertises; a case requiring one it does not is skipped (conformance/README.md).
+    // disableRules: this runner builds a fresh guard per case, so a case's options (including `disable`) reach the guard.
+    static final java.util.Set<String> CAPS = java.util.Set.of("strictUploads", "disableRules");
 
     /** a tiny reader for http-cases.json (strings, numbers, booleans, arrays of [name, value]) */
     static List<Case> load() throws IOException {
@@ -72,7 +74,11 @@ class HttpCasesTest {
             c.chunked = Boolean.TRUE.equals(m.get("chunked"));
             c.observe = Boolean.TRUE.equals(m.get("observe"));
             Object opts = m.get("options");
-            if (opts instanceof Map) c.strictUploads = Boolean.TRUE.equals(((Map<?, ?>) opts).get("strictUploads"));
+            if (opts instanceof Map) {
+                c.strictUploads = Boolean.TRUE.equals(((Map<?, ?>) opts).get("strictUploads"));
+                Object dis = ((Map<?, ?>) opts).get("disable");
+                if (dis instanceof List) for (Object d : (List<?>) dis) c.disable.add((String) d);
+            }
             c.block = ((Number) m.get("block")).intValue();
             out.add(c);
         }
@@ -192,13 +198,13 @@ class HttpCasesTest {
             Res res = new Res();
             byte[][] got = {null};
             FilterChain chain = (rq, rs) -> got[0] = rq.getInputStream().readAllBytes();
-            XDefendFilter f = new XDefendFilter(XDefend.create(new Options().mode(Mode.BLOCK).hints(false).strictUploads(c.strictUploads)));
+            XDefendFilter f = new XDefendFilter(XDefend.create(new Options().mode(Mode.BLOCK).hints(false).strictUploads(c.strictUploads).disable(c.disable.toArray(new String[0]))));
             f.doFilter(request(c.method, c.target, c.headers, c.body, c.chunked), res.proxy(), chain);
             if (res.status != c.block) bad.add(c.id + " block: got " + res.status + " want " + c.block + " (" + c.about + ")");
             if (got[0] != null && !java.util.Arrays.equals(got[0], c.body)) bad.add(c.id + " block: the app got " + got[0].length + " bytes, want " + c.body.length);
 
             // observe mode: what the guard reports, and the body handed on unchanged
-            XDefend g = XDefend.create(new Options().hints(false).strictUploads(c.strictUploads));
+            XDefend g = XDefend.create(new Options().hints(false).strictUploads(c.strictUploads).disable(c.disable.toArray(new String[0])));
             HttpServletRequest r = request(c.method, c.target, c.headers, c.body, c.chunked);
             try (XDefend.Inspection ins = g.inspect(XDefendFilter.toRequest(r))) {
                 if (g.answer(ins) != null) bad.add(c.id + " observe: answered");

@@ -228,7 +228,11 @@ final class Globals
                                 [$v, $u] = $scan->result();
                                 $bad = $v === null;
                                 $views = $v ?? [];
-                                $unread = $u;
+                                // a scanned multipart body past the read budget is a part not fully inspected: carry it
+                                // in $tooLarge (the "past the budget" bucket), NOT $unread, so strict uploads can fail
+                                // it closed as body.unscanned INDEPENDENTLY of body.too-large (F5). The pre-read
+                                // maxUpload/overLimit too-large above stays in $unread, untouched.
+                                $tooLarge = $tooLarge || $u === 'too-large';
                                 $unscanned = $unscanned || $scan->unscanned();
                             }
                         }
@@ -272,13 +276,16 @@ final class Globals
         if ($bad) {
             $info['uninspectable'] = true;
         }
-        // uninspectable wins over too-large wins over unscanned (an operator may turn off either of the last two)
+        // A pre-read unread ($unread: encoding, or a maxUpload/overLimit too-large the guard never read) keeps its own
+        // answer. Otherwise, under strict uploads, ANY part the guard could not fully inspect — an opaque binary part
+        // ($unscanned) OR bytes past the read budget ($tooLarge) — fails closed (403 body.unscanned), decided
+        // INDEPENDENTLY of body.too-large so a disabled too-large can never mask it (F5). Outside strict, too-large stands.
         if ($unread !== null) {
             $info['unread'] = $unread;
+        } elseif (!$bad && $g->strictUploads() && ($unscanned || $tooLarge)) {
+            $info['unread'] = 'unscanned';
         } elseif ($tooLarge) {
             $info['unread'] = 'too-large';
-        } elseif ($unscanned && !$bad && $g->strictUploads()) {
-            $info['unread'] = 'unscanned'; // strict uploads: a part the guard could not fully inspect (403 in block mode)
         }
         return $info;
     }
