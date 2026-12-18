@@ -84,6 +84,56 @@ Known differences from JavaScript, by design: a JS lone surrogate becomes U+FFFD
 than 1,000 levels are checked as text only (Ruby's JSON parser recurses on the C stack); a declared `utf-8-sig` charset
 (a Python codec name, not a Ruby encoding) is uninspectable.
 
+## Events for a SIEM (opt-in, off by default)
+
+`on_event:` is called inline, once per security event, with a small Hash: `type` (`rule_match`, `decoy_hit`,
+`identity_denied`), `action` (`observed` / `blocked`), `ruleId`, `ref`, `method`, `path` (no query string), `ip`, `asn`,
+`country`, `userAgent` and `timestamp` (ms). Never a body, a query or another header. Every string in it is valid UTF-8,
+cut to 512 characters. Among the `body.*` answers only `body.unscanned` is sent; one request gives at most one event,
+and an early answer (a blocked or rate-limited source) gives none. A sink that raises is reported to `on_error` and
+never changes the answer. Keep it fast: queue the event and ship it from your own code.
+
+```ruby
+guard = XDefend.create(mode: :block, on_event: ->(ev) { EVENTS << ev })   # EVENTS: your own Queue
+
+XDefend.to_ocsf(ev, product_version: "0.1.4", repo_id: "my-app")   # OCSF 1.10.0 Detection Finding
+XDefend.to_ecs(ev)                                                 # Elastic Common Schema
+XDefend.to_siem_event(ev)                                          # a flat row, columns in XDefend::SIEM_COLUMNS
+```
+
+The three formatters only shape a Hash; they have no network code. Their output is tested byte for byte against the
+same fixture the JavaScript and Python versions use (`test/fixtures/feeds_golden.json`).
+
+## Identity deny-list (opt-in, off by default)
+
+Refuse a request whose identity (a revoked API key, a session, a user id) is on a list you keep. The guard never does
+crypto and never sees the raw value: you hash both sides with `XDefend.hash_identity(secret, value)` (HMAC-SHA-256, the
+same token as the JavaScript and Python helpers) and `identity_of` returns the token(s) for a request. It is on only
+when both `identity_of:` and a non-empty `deny_list:` are given.
+
+```ruby
+hasher = XDefend::Identity::Hasher.new(ENV.fetch("XDEFEND_ID_SECRET"))   # inspect / to_s never show the secret
+guard = XDefend.create(
+  mode: :block,
+  deny_list: revoked_keys.map { |k| hasher.call(k) },
+  identity_of: ->(info) { XDefend.header_values(info, "x-api-key").map { |k| hasher.call(k) } },
+  on_event: ->(ev) { EVENTS << ev }
+)
+```
+
+- A denied request is answered 403 in block mode (`"rule" => "identity.denied"`); in observe mode it is recorded and
+  goes on to the ordinary checks. It is never counted against the source's rate limit and never blocks the source.
+- `identity_of` runs inline in the request, so keep it local and fast (a hash, a lookup in memory). If it raises, the
+  request goes on to the ordinary checks and `on_error` is told. `identity_timeout_ms` is accepted for the same
+  option set as the other ports but does not interrupt `identity_of`.
+- `identity_of` may return a String, an Array of Strings or a Hash; at most 1,024 values are examined per request.
+- `XDefend.header_values(info, name)` returns every value of a header. Puma joins a repeated header into one value
+  with `", "` before Rack sees it, so it returns the joined value and each comma-separated piece. A value that itself
+  contains a comma is only seen whole.
+- The deny is sent to `on_event` only. The Ruby guard has no reporter, so nothing is sent over the network. The event
+  never holds the token.
+- `Guard#inspect` shows callables as `[callable]` and the deny-list only as a count.
+
 ## Tests
 
 ```sh

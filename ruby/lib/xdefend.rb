@@ -13,6 +13,8 @@ require_relative "xdefend/rules"
 require_relative "xdefend/guard"
 require_relative "xdefend/decoys"
 require_relative "xdefend/body"
+require_relative "xdefend/feeds"
+require_relative "xdefend/identity"
 
 module XDefend
   autoload :Rack, File.expand_path("xdefend/rack", __dir__)
@@ -22,7 +24,8 @@ module XDefend
   # XDefend.create(mode: :observe | :block, allow_block: true, disable: [], decoys: XDefend.decoys(...),
   # block_seconds: 600, rate_limit: {matches: 10, per_seconds: 60, hold_seconds: 60} | false, inspect_body: true,
   # max_body: 16384, max_read: 102400, max_upload: 26214400, proxy_hops: 0, ip_of: nil, max_sources: 50000,
-  # hints: true, now: nil (a callable giving ms), on_error: nil)
+  # hints: true, now: nil (a callable giving ms), on_error: nil, on_event: nil (a local sink for each event),
+  # deny_list: nil (opaque tokens), identity_of: nil (info -> token(s)), identity_timeout_ms: 50 (parity only))
   def self.create(mode: "observe", **options)
     Guard.new(mode: mode, **options)
   end
