@@ -1,0 +1,79 @@
+package com.xtarwall.xdefend;
+
+/**
+ * One security-relevant event the guard hands an {@link Options#onEvent} sink (and the input to every
+ * {@link Feeds} formatter). It carries exactly the PII-light fields the JavaScript, Go and Python guards expose —
+ * never a request body and never a query string. Ported from the JS event object and the Go {@code Event} struct,
+ * with the empty string / 0 standing in for the JS {@code null}/{@code undefined}:
+ *
+ * <ul>
+ *   <li>{@link #type()}: {@code "rule_match"}, {@code "decoy_hit"}, {@code "slam_blocked"} or {@code "identity_denied"}
+ *       (the JVM guard, like Go, never emits {@code slam_blocked} itself: it has no console/reporter; the formatters
+ *       still shape one, so a shared pipeline reads every kind the same way).</li>
+ *   <li>{@link #action()}: {@code "observed"} (observe mode) or {@code "blocked"} (block mode).</li>
+ *   <li>{@link #ruleId()}: the matched rule id (a {@code rule_match}); {@code ""} otherwise.</li>
+ *   <li>{@link #ref()}: the decoy id (a {@code decoy_hit}) or the slam id (a {@code slam_blocked}); {@code ""} otherwise.</li>
+ *   <li>{@link #method()}, {@link #path()}: the request method and path; the path carries no query string.</li>
+ *   <li>{@link #ip()}, {@link #asn()}, {@link #country()}, {@link #userAgent()}: the PII-light source fields; {@code ""} / 0
+ *       when unknown (ASN 0 is read as absent, as a real autonomous-system number is never 0). ASN and country are
+ *       source enrichment you add to {@link Info} (for example from Cloudflare request headers); they are {@code ""} / 0
+ *       unless you set them.</li>
+ *   <li>{@link #timestamp()}: milliseconds since the epoch, from the guard's own clock.</li>
+ * </ul>
+ *
+ * <p>The event is immutable. An {@code onEvent} sink is called on request threads and may be called concurrently.
+ */
+public final class Event {
+    private final String type, action, ruleId, ref, method, path, ip, country, userAgent;
+    private final int asn;
+    private final double timestamp;
+
+    Event(String type, String action, String ruleId, String ref, String method, String path,
+          String ip, int asn, String country, String userAgent, double timestamp) {
+        this.type = type == null ? "" : type;
+        this.action = action == null ? "" : action;
+        this.ruleId = ruleId == null ? "" : ruleId;
+        this.ref = ref == null ? "" : ref;
+        this.method = method == null ? "" : method;
+        this.path = path == null ? "" : path;
+        this.ip = ip == null ? "" : ip;
+        this.asn = asn;
+        this.country = country == null ? "" : country;
+        this.userAgent = userAgent == null ? "" : userAgent;
+        this.timestamp = timestamp;
+    }
+
+    public String type() { return type; }
+
+    public String action() { return action; }
+
+    /** the matched rule id ({@code rule_match}); {@code ""} otherwise */
+    public String ruleId() { return ruleId; }
+
+    /** the decoy id ({@code decoy_hit}) or the slam id ({@code slam_blocked}); {@code ""} otherwise */
+    public String ref() { return ref; }
+
+    public String method() { return method; }
+
+    /** the request path, no query string */
+    public String path() { return path; }
+
+    /** the source IP ({@code ""} when unknown) */
+    public String ip() { return ip; }
+
+    /** the source autonomous-system number (0 = absent) */
+    public int asn() { return asn; }
+
+    /** the source country code ({@code ""} when unknown) */
+    public String country() { return country; }
+
+    public String userAgent() { return userAgent; }
+
+    /** milliseconds since the epoch, from the guard's own clock */
+    public double timestamp() { return timestamp; }
+
+    @Override public String toString() {
+        return "Event{" + type + "/" + action + (ruleId.isEmpty() ? "" : " rule=" + ruleId)
+                + (ref.isEmpty() ? "" : " ref=" + ref) + " " + method + " " + path + "}";
+    }
+}

@@ -1,6 +1,7 @@
 #nullable disable
 using System;
 using System.Collections.Generic;
+using System.Threading;
 
 namespace Xtarwall.XDefend;
 
@@ -32,6 +33,10 @@ public sealed class Options
     internal Func<double> now;
     internal Action<Exception> onError;
     internal Func<object, string> ipOf;
+    internal Action<Event> onEvent;
+    internal Func<Info, CancellationToken, IReadOnlyList<string>> identityOf;
+    internal IEnumerable<string> denyList;
+    internal double? identityTimeoutMs;
 
     /// <summary>Observe (default) or Block.</summary>
     public Options Mode(global::Xtarwall.XDefend.Mode m) { mode = m; return this; }
@@ -127,4 +132,50 @@ public sealed class Options
 
     /// <summary>Told about errors the guard swallowed (it always fails open).</summary>
     public Options OnError(Action<Exception> f) { onError = f; return this; }
+
+    /// <summary>
+    /// A LOCAL sink called once for each security-relevant event the guard produces (a rule_match, a decoy_hit or an
+    /// identity_denied) with only the minimal, PII-light fields of an <see cref="Event"/> (no request body, no query
+    /// string). It never leaves the process: shape an event for a SIEM / SOAR with the pure <see cref="Feeds"/> formatters
+    /// and ship it with your own client, outside the guard. Keep it fast; a throw is caught and handed to
+    /// <see cref="OnError"/> and can never change the guard's answer. Default off (null): nothing happens, zero overhead.
+    /// It is called on request threads and may be called concurrently.
+    /// </summary>
+    public Options OnEvent(Action<Event> f) { onEvent = f; return this; }
+
+    /// <summary>
+    /// The identity deny-list helper (opt-in, default OFF): given one request's <see cref="Info"/>, return the
+    /// already-opaque identity token(s) for it (a session token, a user token, an API-key token), hashed with
+    /// <see cref="Identity.HashIdentity"/> in the SAME form <see cref="DenyList"/> holds. OFF unless BOTH this and a
+    /// non-empty deny-list are set. Keep it LOCAL and fast (an in-memory or cached lookup). A throw or a timeout fails
+    /// OPEN: the request falls through to the ordinary rules and <see cref="OnError"/> is told. The guard does no crypto
+    /// and never sees a raw identity; the Info it receives is a snapshot without the body.
+    /// <para>
+    /// How it runs: on a bounded worker thread (at most 64 at once), raced against <see cref="IdentityTimeoutMs"/>. On a
+    /// timeout the token is cancelled; honour it so the worker ends and its slot comes back. When every worker is busy it
+    /// runs INLINE on the request thread with no timeout, so a request flood can never skip the deny-list.
+    /// </para>
+    /// <para>
+    /// For a header that can be sent more than once (an X-Api-Key, a cookie), read <see cref="Info.HeaderValues(string)"/>
+    /// and return a token for EVERY value: <see cref="Info.Headers"/> holds the joined form ("A, B").
+    /// </para>
+    /// </summary>
+    public Options IdentityOf(Func<Info, CancellationToken, IReadOnlyList<string>> f) { identityOf = f; return this; }
+
+    /// <summary><see cref="IdentityOf(Func{Info, CancellationToken, IReadOnlyList{string}})"/> without the cancellation token.</summary>
+    public Options IdentityOf(Func<Info, IReadOnlyList<string>> f)
+    {
+        identityOf = f == null ? null : (i, _) => f(i);
+        return this;
+    }
+
+    /// <summary>
+    /// The opaque identity tokens that are denied (a snapshot taken when the guard is built). OFF unless an IdentityOf is
+    /// also set and this yields at least one non-empty token. A non-empty list that yields no usable token throws when the
+    /// guard is built; an absent or empty one is the default-OFF state.
+    /// </summary>
+    public Options DenyList(IEnumerable<string> tokens) { denyList = tokens; return this; }
+
+    /// <summary>How long IdentityOf may run on the request path (default 50 ms, clamped to 1..5000); a timeout fails OPEN.</summary>
+    public Options IdentityTimeoutMs(double ms) { identityTimeoutMs = ms; return this; }
 }
