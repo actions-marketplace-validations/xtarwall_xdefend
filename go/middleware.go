@@ -326,6 +326,17 @@ func (g *Guard) Check(w http.ResponseWriter, r *http.Request) (pass bool) {
 	info, unread := g.InfoFrom(r)
 	d := g.Decide(info)
 	resp := d.Respond
+	// body.unscanned (strict uploads): a multipart part the guard could not fully inspect is a rule_match the Go port
+	// decides HERE, not in Decide (which takes an already-parsed body). It fires in BOTH modes when no rule matched
+	// (guard.js lines 801-813), only to the local OnEvent sink. unread == "unscanned" already implies StrictUploads and
+	// that body.unscanned is enabled (InfoFrom drops it otherwise).
+	if resp == nil && d.Rule == "" && unread == "unscanned" { // resp==nil: an early decoy/blocked-IP/held response already answered; do not also emit a phantom body.unscanned
+		action := "observed"
+		if g.Mode() == Block {
+			action = "blocked"
+		}
+		g.emit(func() Event { return g.buildEvent("rule_match", action, "body.unscanned", "", info) })
+	}
 	if resp == nil && unread != "" && g.Mode() == Block { // after every rule and view (InfoFrom drops a disabled one)
 		switch unread {
 		case "encoding":

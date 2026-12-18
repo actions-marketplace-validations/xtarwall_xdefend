@@ -1,0 +1,470 @@
+package xdefend
+
+// OnEvent (the local event sink) and the pure feed formatters (feeds.go), ported from test/defend-feeds.test.js.
+// Proves: OnEvent is off by default (no sink = no behaviour change); it fires with the same minimal, PII-light fields on
+// a rule match and a decoy hit; a panicking OnEvent never breaks the request (OnError is told); the event is never built
+// when no sink is set; and ToOCSF / ToECS / ToSIEMEvent produce the expected shapes (checked against the shared OCSF
+// 1.10.0 schema fixture).
+
+import (
+	"encoding/json"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// a sink that is safe to read after Decide returns (OnEvent is called synchronously, but -race wants the guard).
+type sink struct {
+	mu     sync.Mutex
+	events []Event
+}
+
+func (s *sink) fn() func(Event) {
+	return func(e Event) { s.mu.Lock(); s.events = append(s.events, e); s.mu.Unlock() }
+}
+func (s *sink) all() []Event {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]Event(nil), s.events...)
+}
+
+func feedReq(ip, url, method string) Info {
+	if url == "" {
+		url = "/"
+	}
+	if method == "" {
+		method = "GET"
+	}
+	return Info{Method: method, URL: url, Headers: hdr("user-agent", "ua/1"), IP: ip}
+}
+
+func hdr(kv ...string) map[string][]string {
+	h := map[string][]string{}
+	for i := 0; i+1 < len(kv); i += 2 {
+		h[kv[i]] = []string{kv[i+1]}
+	}
+	return h
+}
+
+func TestOnEventOffByDefault(t *testing.T) {
+	g := New(Options{Now: fixedNow(1000)})
+	d := g.Decide(feedReq("203.0.113.1", "/.env", ""))
+	if d.Rule == "" {
+		t.Fatal("the request should still match a rule")
+	}
+	if d.Respond != nil {
+		t.Fatal("observe mode still lets it through")
+	}
+}
+
+func TestOnEventRuleMatchMinimalFields(t *testing.T) {
+	var s sink
+	g := New(Options{Now: fixedNow(2000), OnEvent: s.fn()})
+	d := g.Decide(Info{Method: "POST", URL: "/.env?token=SECRETQS", Headers: hdr("user-agent", "ua/2"), IP: "203.0.113.2", Body: map[string]any{"note": "BODYSECRET"}})
+	_ = d
+	ev := oneEvent(t, &s)
+	if ev.Type != "rule_match" {
+		t.Errorf("type = %q", ev.Type)
+	}
+	if ev.Action != "observed" {
+		t.Errorf("action = %q", ev.Action)
+	}
+	if ev.RuleID == "" {
+		t.Error("ruleId should be set")
+	}
+	if ev.Ref != "" {
+		t.Errorf("ref = %q, want empty", ev.Ref)
+	}
+	if ev.Method != "POST" {
+		t.Errorf("method = %q", ev.Method)
+	}
+	if ev.Path != "/.env" {
+		t.Errorf("path = %q, want /.env (no query)", ev.Path)
+	}
+	if ev.IP != "203.0.113.2" {
+		t.Errorf("ip = %q", ev.IP)
+	}
+	if ev.UserAgent != "ua/2" {
+		t.Errorf("userAgent = %q", ev.UserAgent)
+	}
+	if ev.Timestamp != 2000 {
+		t.Errorf("timestamp = %v, want the guard's clock 2000", ev.Timestamp)
+	}
+	blob, _ := json.Marshal(ToSIEMEvent(ev, FeedOptions{}))
+	js := string(blob) + ev.Path + ev.UserAgent
+	if strings.Contains(js, "SECRETQS") {
+		t.Error("the query string leaked into the event")
+	}
+	if strings.Contains(js, "BODYSECRET") {
+		t.Error("the request body leaked into the event")
+	}
+}
+
+func TestOnEventBlockMode(t *testing.T) {
+	var s sink
+	g := New(Options{Mode: Block, Now: fixedNow(3000), OnEvent: s.fn()})
+	d := g.Decide(feedReq("203.0.113.3", "/.env", ""))
+	if d.Respond == nil || d.Respond.Status != 403 {
+		t.Fatalf("want 403, got %+v", d.Respond)
+	}
+	ev := oneEvent(t, &s)
+	if ev.Action != "blocked" || ev.Type != "rule_match" {
+		t.Errorf("event = %+v", ev)
+	}
+}
+
+func TestOnEventDecoyHit(t *testing.T) {
+	var s sink
+	decoys := NewDecoys(DecoyOptions{Routes: []DecoyRoute{{DecoyID: "d1", Path: "/admin-old"}}})
+	g := New(Options{Decoys: decoys, Now: fixedNow(4000), OnEvent: s.fn()})
+	d := g.Decide(feedReq("203.0.113.4", "/admin-old?x=1", ""))
+	if d.Respond == nil || d.Respond.Status != 404 {
+		t.Fatalf("want 404, got %+v", d.Respond)
+	}
+	ev := oneEvent(t, &s)
+	if ev.Type != "decoy_hit" || ev.Action != "blocked" {
+		t.Errorf("event = %+v", ev)
+	}
+	if ev.Ref != "d1" {
+		t.Errorf("ref = %q, want d1", ev.Ref)
+	}
+	if ev.RuleID != "" {
+		t.Errorf("ruleId = %q, want empty", ev.RuleID)
+	}
+	if ev.Path != "/admin-old" {
+		t.Errorf("path = %q (no query)", ev.Path)
+	}
+}
+
+func TestOnEventPanicNeverBreaksRequest(t *testing.T) {
+	var errs []error
+	g := New(Options{Mode: Block, Now: fixedNow(6000), OnError: func(e error) { errs = append(errs, e) }, OnEvent: func(Event) { panic("boom") }})
+	d := g.Decide(feedReq("203.0.113.6", "/.env", ""))
+	if d.Respond == nil || d.Respond.Status != 403 {
+		t.Fatalf("the request is still answered 403, got %+v", d.Respond)
+	}
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "boom") {
+		t.Errorf("a panicking OnEvent should reach OnError, got %v", errs)
+	}
+}
+
+func TestOnEventUnsetBuildsNothing(t *testing.T) {
+	var n int
+	g := New(Options{Mode: Block, RateLimit: &RateLimit{Off: true}, Hints: Bool(false), Now: func() float64 { n++; return 1000 }})
+	d := g.Decide(feedReq("203.0.113.8", "/.env", ""))
+	if d.Respond == nil || d.Respond.Status != 403 {
+		t.Fatalf("still blocks, got %+v", d.Respond)
+	}
+	if n != 0 {
+		t.Errorf("no OnEvent: the event timestamp's clock is never read on the match path, got %d calls", n)
+	}
+}
+
+func TestOnEventPanickingClockBuilderCaught(t *testing.T) {
+	var errs []error
+	g := New(Options{Mode: Block, RateLimit: &RateLimit{Off: true}, Hints: Bool(false),
+		Now: func() float64 { panic("clock boom") }, OnError: func(e error) { errs = append(errs, e) }, OnEvent: func(Event) {}})
+	d := g.Decide(feedReq("203.0.113.9", "/.env", ""))
+	if d.Respond == nil || d.Respond.Status != 403 {
+		t.Fatalf("the 403 stands even though building the event panicked, got %+v", d.Respond)
+	}
+	found := false
+	for _, e := range errs {
+		if strings.Contains(e.Error(), "clock boom") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("the builder panic should reach OnError, got %v", errs)
+	}
+}
+
+func TestPanickingClockUnsetSinkStillBlocks(t *testing.T) {
+	var errs []error
+	g := New(Options{Mode: Block, RateLimit: &RateLimit{Off: true}, Hints: Bool(false),
+		Now: func() float64 { panic("clock boom") }, OnError: func(e error) { errs = append(errs, e) }})
+	d := g.Decide(feedReq("203.0.113.10", "/.env", ""))
+	if d.Respond == nil || d.Respond.Status != 403 {
+		t.Fatalf("no OnEvent: the clock is never read on the match path, so 403 stands, got %+v", d.Respond)
+	}
+}
+
+// ---- formatters -----------------------------------------------------------------------------------------------------
+
+func sampleEvent() Event {
+	return Event{Type: "rule_match", Action: "blocked", RuleID: "sql.union", Method: "POST", Path: "/api/pay",
+		IP: "203.0.113.9", ASN: 64500, Country: "US", UserAgent: "ua/9", Timestamp: 1_700_000_000_000}
+}
+
+func TestFeedSeverity(t *testing.T) {
+	cases := []struct {
+		ev   Event
+		want string
+	}{
+		{Event{Type: "rule_match", Action: "observed"}, "low"},
+		{Event{Type: "rule_match", Action: "blocked"}, "medium"},
+		{Event{Type: "decoy_hit", Action: "blocked"}, "high"},
+		{Event{Type: "slam_blocked", Action: "blocked"}, "high"},
+	}
+	for _, c := range cases {
+		if got := FeedSeverity(c.ev); got != c.want {
+			t.Errorf("FeedSeverity(%+v) = %q, want %q", c.ev, got, c.want)
+		}
+	}
+}
+
+func TestToOCSFRequiredAndEnvelope(t *testing.T) {
+	o := ToOCSF(sampleEvent(), FeedOptions{ProductVersion: "0.1.4", RepoID: "my-app"})
+	for _, k := range []string{"activity_id", "category_uid", "class_uid", "finding_info", "metadata", "severity_id", "time", "type_uid"} {
+		if _, ok := o[k]; !ok {
+			t.Errorf("OCSF missing required %q", k)
+		}
+	}
+	if o["class_uid"] != 2004 || o["category_uid"] != 2 || o["type_uid"] != 200401 {
+		t.Errorf("OCSF class/category/type = %v/%v/%v", o["class_uid"], o["category_uid"], o["type_uid"])
+	}
+	if o["time"].(float64) != 1_700_000_000_000 {
+		t.Errorf("time = %v", o["time"])
+	}
+	if o["severity_id"] != 3 || o["severity"] != "Medium" {
+		t.Errorf("a block should be Medium(3), got %v/%v", o["severity_id"], o["severity"])
+	}
+	if o["is_alert"] != true {
+		t.Error("a block is_alert should be true")
+	}
+	md := o["metadata"].(map[string]any)["product"].(map[string]any)
+	if md["name"] != "XDefend" || md["vendor_name"] != "Xtarwall" || md["version"] != "0.1.4" {
+		t.Errorf("product envelope = %v", md)
+	}
+	fi := o["finding_info"].(map[string]any)["analytic"].(map[string]any)
+	if fi["name"] != "sql.union" {
+		t.Errorf("analytic.name = %v", fi["name"])
+	}
+	req := o["evidences"].([]any)[0].(map[string]any)["http_request"].(map[string]any)
+	if req["http_method"] != "POST" || req["url"].(map[string]any)["path"] != "/api/pay" {
+		t.Errorf("http_request = %v", req)
+	}
+	src := o["evidences"].([]any)[0].(map[string]any)["src_endpoint"].(map[string]any)
+	if src["ip"] != "203.0.113.9" || src["autonomous_system"].(map[string]any)["number"] != 64500 {
+		t.Errorf("src_endpoint = %v", src)
+	}
+	blob, _ := json.Marshal(o)
+	if strings.Contains(string(blob), "proven") {
+		t.Error("XDefend never claims proven")
+	}
+}
+
+func TestToOCSFNoVersionNoField(t *testing.T) {
+	o := ToOCSF(sampleEvent(), FeedOptions{})
+	p := o["metadata"].(map[string]any)["product"].(map[string]any)
+	if _, ok := p["version"]; ok {
+		t.Error("no ProductVersion should leave out the version field")
+	}
+}
+
+// The shared OCSF 1.10.0 schema fixture, loaded the way conformance_test.go reaches ../conformance.
+func loadOCSFSchema(t *testing.T) map[string]any {
+	t.Helper()
+	b, err := os.ReadFile("../test/fixtures/ocsf-1.10.0-detection_finding.json")
+	if err != nil {
+		t.Fatalf("read OCSF fixture: %v", err)
+	}
+	var s map[string]any
+	if err := json.Unmarshal(b, &s); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestToOCSFOnlySchemaKeys(t *testing.T) {
+	schema := loadOCSFSchema(t)
+	top := keySet(schema["properties"].(map[string]any))
+	evDefs := schema["$defs"].(map[string]any)["evidences"].(map[string]any)
+	evProps := keySet(evDefs["properties"].(map[string]any))
+	for _, ev := range []Event{
+		{Type: "rule_match", Action: "observed", RuleID: "x.y", Method: "GET", Path: "/a", IP: "203.0.113.1", ASN: 1, Country: "US", UserAgent: "u", Timestamp: 1},
+		{Type: "decoy_hit", Action: "blocked", Ref: "d1", Method: "GET", Path: "/a", Timestamp: 2},
+		{Type: "slam_blocked", Action: "blocked", RuleID: "x.y", Ref: "id", Method: "POST", Path: "/b", IP: "203.0.113.2", Timestamp: 3},
+	} {
+		o := ToOCSF(ev, FeedOptions{})
+		for k := range o {
+			if !top[k] {
+				t.Errorf("OCSF top-level key not in schema: %q", k)
+			}
+		}
+		for k := range o["evidences"].([]any)[0].(map[string]any) {
+			if !evProps[k] {
+				t.Errorf("OCSF evidence key not in schema: %q", k)
+			}
+		}
+	}
+}
+
+func TestToOCSFEvidenceAnyOf(t *testing.T) {
+	schema := loadOCSFSchema(t)
+	anyOf := schema["$defs"].(map[string]any)["evidences"].(map[string]any)["anyOf"].([]any)
+	satisfies := func(e map[string]any) bool {
+		for _, b := range anyOf {
+			req := b.(map[string]any)["required"].([]any)
+			ok := true
+			for _, k := range req {
+				if _, has := e[k.(string)]; !has {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				return true
+			}
+		}
+		return false
+	}
+	if !satisfies(ToOCSF(sampleEvent(), FeedOptions{})["evidences"].([]any)[0].(map[string]any)) {
+		t.Error("with ip: src_endpoint should satisfy the anyOf")
+	}
+	for _, ev := range []Event{
+		{Type: "decoy_hit", Action: "blocked", Ref: "d1", Method: "GET", Path: "/admin-old", Timestamp: 1},
+		{Type: "rule_match", Action: "observed", RuleID: "x.y", Method: "GET", Path: "/a", Timestamp: 2},
+	} {
+		e := ToOCSF(ev, FeedOptions{})["evidences"].([]any)[0].(map[string]any)
+		if !satisfies(e) {
+			t.Errorf("ip-less %s: evidence needs an anyOf branch key (url), keys=%v", ev.Type, keys(e))
+		}
+	}
+}
+
+func TestToECS(t *testing.T) {
+	e := ToECS(sampleEvent(), FeedOptions{ProductVersion: "0.1.4"})
+	if e["@timestamp"] != "2023-11-14T22:13:20.000Z" {
+		t.Errorf("@timestamp = %v", e["@timestamp"])
+	}
+	ev := e["event"].(map[string]any)
+	if ev["kind"] != "alert" || ev["module"] != "xdefend" {
+		t.Errorf("event = %v", ev)
+	}
+	if ev["type"].([]any)[0] != "denied" {
+		t.Errorf("event.type = %v", ev["type"])
+	}
+	if e["rule"].(map[string]any)["id"] != "sql.union" {
+		t.Errorf("rule.id = %v", e["rule"])
+	}
+	src := e["source"].(map[string]any)
+	if src["ip"] != "203.0.113.9" || src["as"].(map[string]any)["number"] != 64500 || src["geo"].(map[string]any)["country_iso_code"] != "US" {
+		t.Errorf("source = %v", src)
+	}
+	if e["http"].(map[string]any)["request"].(map[string]any)["method"] != "POST" {
+		t.Errorf("http = %v", e["http"])
+	}
+	if e["url"].(map[string]any)["path"] != "/api/pay" {
+		t.Errorf("url = %v", e["url"])
+	}
+	if e["user_agent"].(map[string]any)["original"] != "ua/9" {
+		t.Errorf("user_agent = %v", e["user_agent"])
+	}
+	obs := e["observer"].(map[string]any)
+	if obs["product"] != "XDefend" || obs["type"] != "waf" {
+		t.Errorf("observer = %v", obs)
+	}
+}
+
+func TestToECSObserved(t *testing.T) {
+	s := sampleEvent()
+	s.Action = "observed"
+	e := ToECS(s, FeedOptions{})
+	ev := e["event"].(map[string]any)
+	if ev["kind"] != "event" || ev["outcome"] != "unknown" || ev["type"].([]any)[0] != "allowed" {
+		t.Errorf("observed event = %v", ev)
+	}
+}
+
+func TestToSIEMEvent(t *testing.T) {
+	row := ToSIEMEvent(sampleEvent(), FeedOptions{ProductVersion: "0.1.4"})
+	if len(row) != len(SIEMColumns) {
+		t.Errorf("row has %d keys, want %d", len(row), len(SIEMColumns))
+	}
+	for _, c := range SIEMColumns {
+		if _, ok := row[c]; !ok {
+			t.Errorf("row missing column %q", c)
+		}
+	}
+	if row["Tool"] != "XDefend" || row["ToolVersion"] != "0.1.4" || row["RuleId"] != "sql.union" {
+		t.Errorf("row = %v", row)
+	}
+	if row["Severity"] != "Medium" || row["Method"] != "POST" || row["Path"] != "/api/pay" {
+		t.Errorf("row = %v", row)
+	}
+	if row["SourceIp"] != "203.0.113.9" || row["Asn"] != 64500 || row["Country"] != "US" {
+		t.Errorf("row = %v", row)
+	}
+}
+
+// ---- helpers --------------------------------------------------------------------------------------------------------
+
+func fixedNow(ms float64) func() float64 { return func() float64 { return ms } }
+
+func oneEvent(t *testing.T, s *sink) Event {
+	t.Helper()
+	all := s.all()
+	if len(all) != 1 {
+		t.Fatalf("want exactly 1 event, got %d", len(all))
+	}
+	return all[0]
+}
+
+// body.unscanned is decided in Check (not Decide): a strict-uploads guard emits a rule_match for an opaque binary
+// multipart part that it could not inspect (guard.js lines 801-813 ported to the Go middleware).
+func TestOnEventBodyUnscanned(t *testing.T) {
+	var s seen
+	var evs sink
+	png := "\x89PNG\r\n\x1a\n some-binary-bytes"
+	file := "--XB\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n" + png + "\r\n--XB--\r\n"
+	h := New(Options{Mode: Block, Hints: Bool(false), StrictUploads: true, OnEvent: evs.fn()}).Middleware(s.handler())
+	w := serve(h, post("/upload", "multipart/form-data; boundary=XB", file))
+	if w.Code != 403 {
+		t.Fatalf("strict uploads: an opaque binary part is refused 403, got %d", w.Code)
+	}
+	ev := oneEvent(t, &evs)
+	if ev.Type != "rule_match" || ev.RuleID != "body.unscanned" || ev.Action != "blocked" {
+		t.Errorf("event = %+v, want rule_match/body.unscanned/blocked", ev)
+	}
+	if ev.Method != "POST" || ev.Path != "/upload" {
+		t.Errorf("method/path = %q/%q", ev.Method, ev.Path)
+	}
+}
+
+func keySet(m map[string]any) map[string]bool {
+	out := map[string]bool{}
+	for k := range m {
+		out[k] = true
+	}
+	return out
+}
+
+func keys(m map[string]any) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}
+
+// A request that BOTH hits a decoy route AND carries an opaque multipart part under StrictUploads must emit ONLY the
+// decoy_hit event — not also a phantom rule_match{body.unscanned,"blocked"} describing a 403 the client never got
+// (the early decoy response already answered, so resp != nil). Regression for the resp==nil guard in Check.
+func TestOnEventDecoyWithOpaqueUploadNoPhantomUnscanned(t *testing.T) {
+	var s seen
+	var evs sink
+	decoys := NewDecoys(DecoyOptions{Routes: []DecoyRoute{{DecoyID: "d1", Path: "/admin-old"}}})
+	png := "\x89PNG\r\n\x1a\n some-binary-bytes"
+	file := "--XB\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n" + png + "\r\n--XB--\r\n"
+	h := New(Options{Mode: Block, Hints: Bool(false), StrictUploads: true, Decoys: decoys, OnEvent: evs.fn()}).Middleware(s.handler())
+	w := serve(h, post("/admin-old", "multipart/form-data; boundary=XB", file))
+	if w.Code != 404 {
+		t.Fatalf("decoy route answers 404, got %d", w.Code)
+	}
+	ev := oneEvent(t, &evs) // exactly 1 event, or oneEvent fails
+	if ev.Type != "decoy_hit" || ev.RuleID != "" {
+		t.Errorf("want a single decoy_hit (no phantom body.unscanned), got %+v", ev)
+	}
+}

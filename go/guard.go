@@ -49,6 +49,10 @@ type Info struct {
 	RawHeaders http.Header
 	// IP is the source address; "" when unknown (nothing is then counted or blocked for it).
 	IP string
+	// ASN, Country (optional): source enrichment carried only on an OnEvent feed event (e.g. filled from a Cloudflare
+	// request behind a proxy). The rules never read them. 0 / "" = unknown (an absent ASN, never a stray 0).
+	ASN     int
+	Country string
 	// Body, when body inspection is on: a string or []byte (body text), a json.RawMessage (a JSON body: an object
 	// or array is walked whole by the SSRF rule, as a body your app already parsed), or any other Go value (encoded
 	// as encoding/json would, then read the same way). nil = no body.
@@ -117,6 +121,25 @@ type Options struct {
 	Now func() float64
 	// OnError is told about errors the guard swallowed (it always fails open).
 	OnError func(error)
+	// OnEvent (opt-in, default nil): a LOCAL sink called once for each security-relevant event the guard produces — a
+	// rule match (observe or block), a decoy hit, a body.unscanned refusal and an identity deny. It is local and must be
+	// fast (push to a queue, no network); the guard still has no network code. Called synchronously from Decide/Check
+	// after the decision is made, outside the guard's lock; a panic in it is reported to OnError and never changes the
+	// answer. nil (the default) = nothing happens, zero overhead (no event is even built). Shape the event for a SIEM
+	// with ToOCSF / ToECS / ToSIEMEvent, and ship it with your OWN network client, outside the guard.
+	OnEvent func(Event)
+	// IdentityOf (opt-in): return the request's opaque identity token(s) to match against DenyList — a session token, a
+	// user token, an API-key token, each already hashed with HashIdentity. A JS string maps to a 1-element slice and a
+	// JS object to its values; the guard does no crypto and never sees a raw identity. The deny-list feature is OFF
+	// unless both IdentityOf and a non-empty DenyList are given.
+	IdentityOf func(Info) []string
+	// DenyList: the opaque identity tokens to block (same form as IdentityOf returns). Read once here; changing it means
+	// a new guard. Empty / nil = off. A non-empty list with no valid (non-empty) token PANICS at New (fail loud): a
+	// typo'd deny-list would silently leave this control off, a footgun.
+	DenyList []string
+	// IdentityTimeoutMs bounds how long IdentityOf may run on the request path (default 50, min 1, max 5000). A slow or
+	// hung IdentityOf is raced against this timer and fails OPEN on timeout (OnError told); a request is never stalled.
+	IdentityTimeoutMs *float64
 }
 
 // Bool returns a pointer to b, for the optional switches of Options (Hints: xdefend.Bool(false)).
@@ -333,30 +356,35 @@ func (h *blockHeap) Pop() interface{} {
 
 // Guard is the live guard. Safe for concurrent use.
 type Guard struct {
-	localMode     Mode
-	allowBlock    bool
-	hints         bool
-	rules         []Rule
-	decoys        *DecoyGuard
-	blockMs       float64
-	rlOn          bool
-	rlMatches     float64
-	rlPerMs       float64
-	rlHoldMs      float64
-	inspectBody   bool
-	maxBody       int
-	maxRead       int
-	maxUpload     int
-	tooLargeOn    bool // body.too-large, body.encoding, body.uninspectable, body.unscanned: on unless disabled
-	encodingOn    bool
-	uninspectOn   bool
-	unscannedOn   bool
-	strictUploads bool // opt-in, default off: refuse a multipart part the guard could not fully inspect
-	proxyHops     int
-	ipOf          func(*http.Request) string
-	maxSources    float64
-	clock         func() float64
-	onErr         func(error)
+	localMode         Mode
+	allowBlock        bool
+	hints             bool
+	rules             []Rule
+	decoys            *DecoyGuard
+	blockMs           float64
+	rlOn              bool
+	rlMatches         float64
+	rlPerMs           float64
+	rlHoldMs          float64
+	inspectBody       bool
+	maxBody           int
+	maxRead           int
+	maxUpload         int
+	tooLargeOn        bool // body.too-large, body.encoding, body.uninspectable, body.unscanned: on unless disabled
+	encodingOn        bool
+	uninspectOn       bool
+	unscannedOn       bool
+	strictUploads     bool // opt-in, default off: refuse a multipart part the guard could not fully inspect
+	proxyHops         int
+	ipOf              func(*http.Request) string
+	maxSources        float64
+	clock             func() float64
+	onErr             func(error)
+	onEvent           func(Event)
+	identityOf        func(Info) []string
+	denySet           map[string]struct{}
+	identityDeny      bool
+	identityTimeoutMs float64
 
 	mu       sync.Mutex
 	lastNow  float64
@@ -386,6 +414,7 @@ func New(o Options) *Guard {
 		strictUploads: o.StrictUploads,
 		clock:         o.Now,
 		onErr:         o.OnError,
+		onEvent:       o.OnEvent,
 		blocked:       map[string]float64{},
 		holds:         newOmap[float64](),
 		counts:        newOmap[*window](),
@@ -429,6 +458,26 @@ func New(o Options) *Guard {
 	if g.clock == nil {
 		g.clock = func() float64 { return float64(time.Now().UnixNano()) / 1e6 }
 	}
+	// IDENTITY DENY-LIST (opt-in, default OFF): on only when BOTH an IdentityOf and a non-empty, valid DenyList are
+	// given. The deny-list is snapshotted into a set once here. A non-empty DenyList that yields no valid token FAILS
+	// LOUD — a panic, as guard.js throws at create time — because a typo'd list would silently leave this control off.
+	// (Go's type system already rules out the other JS throw cases: DenyList is []string, never a bare string or a
+	// Buffer, so a string-iterated-per-character or a list of numbers cannot reach here.)
+	if len(o.DenyList) > 0 {
+		set := make(map[string]struct{}, len(o.DenyList))
+		for _, x := range o.DenyList {
+			if x != "" {
+				set[x] = struct{}{}
+			}
+		}
+		if len(set) == 0 {
+			panic("live guard: denyList must contain at least one non-empty string token (received a non-empty list with no valid string tokens)")
+		}
+		g.denySet = set
+	}
+	g.identityOf = o.IdentityOf
+	g.identityDeny = o.IdentityOf != nil && len(g.denySet) > 0
+	g.identityTimeoutMs = clampOpt(o.IdentityTimeoutMs, identityTimeout)
 	return g
 }
 
@@ -464,6 +513,51 @@ func (g *Guard) onError(e error) {
 	}
 	defer func() { _ = recover() }()
 	g.onErr(e)
+}
+
+// emit hands one security event to the local OnEvent sink. When no sink is set, build is NEVER called — no event is
+// allocated, no now() is read and no request field is touched, so the match path has zero overhead. The event is built
+// INSIDE emit's recover, so a panic while building it (e.g. a panicking Now clock) is caught and reported to OnError and
+// can never flip a decision open (the decision is already computed before emit runs). emit holds no lock, so a sink that
+// re-enters the guard (IsBlocked, Sources) cannot deadlock.
+func (g *Guard) emit(build func() Event) {
+	if g.onEvent == nil {
+		return
+	}
+	defer func() {
+		if e := recover(); e != nil {
+			g.onError(fmt.Errorf("xdefend: onEvent: %v", e))
+		}
+	}()
+	g.onEvent(build())
+}
+
+// stamp reads the guard's clock for an event timestamp under the lock (now() writes lastNow, which every other caller
+// mutates under g.mu).
+func (g *Guard) stamp() float64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.now()
+}
+
+// buildEvent is the one builder every guard event goes through: it parses the request once (no body) to recover the
+// method, the path (no query) and the user-agent, applies the same PII-light cleaning guard.js applies, and stamps the
+// guard's own clock. ip/asn/country ride straight from Info.
+func (g *Guard) buildEvent(typ, action, ruleID, ref string, info Info) Event {
+	c := newRequestContext(&info, false, g.maxBody)
+	return Event{
+		Type:      typ,
+		Action:    action,
+		RuleID:    ruleID,
+		Ref:       ref,
+		Method:    c.method,
+		Path:      eventPath(c.path),
+		IP:        info.IP,
+		ASN:       info.ASN,
+		Country:   info.Country,
+		UserAgent: jsSlice(c.header("user-agent"), 512),
+		Timestamp: g.stamp(),
+	}
 }
 
 func (g *Guard) now() float64 {
@@ -737,11 +831,29 @@ func (g *Guard) Decide(info Info) (d Decision) {
 			g.mu.Lock()
 			g.blockIP(info.IP, g.blockMs)
 			g.mu.Unlock()
+			g.emit(func() Event { return g.buildEvent("decoy_hit", "blocked", "", hit.DecoyID, info) })
 			if hit.Kind == "route" {
 				return Decision{Respond: respond(R.DecoyRoute)}
 			}
 			return Decision{Respond: respond(R.DecoyCanary)}
 		}
+	}
+	// IDENTITY DENY-LIST (opt-in): an inbound request whose identity token is on the operator's local deny-list is
+	// blocked (block mode) or recorded (observe mode), after the decoy block, before the body is parsed. It never sees
+	// or records the raw token (only action/method/path + the usual PII-light fields), is never rate-limit-counted,
+	// never blocks the source IP, and fails OPEN: any error / timeout in IdentityOf lets the request fall through to the
+	// ordinary rule checks. An identity deny stays LOCAL — it reaches only the OnEvent sink (privacy gate G2), never a
+	// network path (the Go port has none anyway).
+	if g.identityDeny && g.identityDeniedToken(info) {
+		action := "observed"
+		if blocking {
+			action = "blocked"
+		}
+		g.emit(func() Event { return g.buildEvent("identity_denied", action, "", "", info) })
+		if blocking {
+			return Decision{Respond: respond(R.Blocked), Rule: "identity.denied"}
+		}
+		// observe mode: do NOT block; fall through to the ordinary rule checks
 	}
 	var r *Rule
 	if bv, ok := info.Body.(bodyViews); ok && g.inspectBody {
@@ -768,13 +880,15 @@ func (g *Guard) Decide(info Info) (d Decision) {
 	if r == nil {
 		return Decision{}
 	}
-	if g.hints && !hinted.Load() {
-		if blocking {
-			hintOnce(r.ID, "blocked")
-		} else {
-			hintOnce(r.ID, "observed")
-		}
+	action := "observed"
+	if blocking {
+		action = "blocked"
 	}
+	if g.hints && !hinted.Load() {
+		hintOnce(r.ID, action)
+	}
+	rid := r.ID
+	g.emit(func() Event { return g.buildEvent("rule_match", action, rid, "", info) })
 	if !blocking {
 		return Decision{Rule: r.ID}
 	}
