@@ -158,7 +158,18 @@ IDENTITY_TIMEOUT_MS = {"default": 50, "min": 1, "max": 5000}
 # how many such threads may be in flight at once so a downed identity backend plus an async identity_of cannot leak one
 # blocked OS thread per request and exhaust the process. A sync identity_of (the supported path) uses no thread and no slot.
 IDENTITY_THREAD_SLOTS = 64
-_IDENTITY_TIMEOUT = object()  # the fail-open sentinel a timed-out awaited identity_of resolves to
+_IDENTITY_TIMEOUT = object()  # the fail-open sentinel a timed-out / slot-starved awaited identity_of resolves to
+
+
+def _close_awaitable(x):
+    """Close a coroutine/generator we obtained but will not drive, so Python raises no "coroutine was never awaited"
+    warning and leaks no resource. A non-closable awaitable is left as-is."""
+    close = getattr(x, "close", None)
+    if callable(close):
+        try:
+            close()
+        except BaseException:  # noqa: BLE001 -- best-effort cleanup
+            pass
 
 
 def _identity_hit(v, deny_set):
@@ -388,6 +399,7 @@ class Guard(object):
         if not hasattr(result, "__await__"):
             return result
         if self._identity_slots is None or not self._identity_slots.acquire(False):
+            _close_awaitable(result)  # we won't drive it; close so it raises no "never awaited" warning / leak
             return _IDENTITY_TIMEOUT  # no free slot: fail open rather than add an unbounded thread
         box = {}
 
@@ -400,7 +412,12 @@ class Guard(object):
                 self._identity_slots.release()  # released by the thread that holds it, even if it outlives the timeout
 
         th = threading.Thread(target=runner, daemon=True)
-        th.start()
+        try:
+            th.start()
+        except BaseException:  # noqa: BLE001 -- thread exhaustion: release the slot we took + close the coroutine,
+            self._identity_slots.release()  # then re-raise so the caller fails open (else the slot leaks forever)
+            _close_awaitable(result)
+            raise
         th.join(self._identity_timeout_ms / 1000.0)
         if th.is_alive():
             return _IDENTITY_TIMEOUT  # still running: the coroutine body blocked; leave the daemon thread, fail open
@@ -611,7 +628,7 @@ class Guard(object):
                 try:
                     raw = self._race_identity(self._identity_of(info))
                     if raw is _IDENTITY_TIMEOUT:
-                        self._on_error(RuntimeError("live guard: identityOf timed out after %dms" % self._identity_timeout_ms))  # fail open
+                        self._on_error(RuntimeError("live guard: identityOf unavailable (timed out after %dms, or no free worker slot); failing open" % self._identity_timeout_ms))  # fail open
                     else:
                         found = _identity_hit(raw, self._deny_set)
                 except Exception as e:
@@ -655,7 +672,10 @@ class Guard(object):
                 _hint_once(r.id, "blocked" if blocking else "observed")
             # on_event sink (built lazily): a rule match (synthetic body.* rules included), ref None, ruleId = the rule id
             action = "blocked" if blocking else "observed"
-            self._emit(lambda: self._ev("rule_match", action, info, rule_id=r.id, ref=None))
+            # match the JS oracle + Go port: among the synthetic body.* rules, ONLY body.unscanned reaches on_event
+            # (body.too-large / body.encoding / body.uninspectable do not); every real rule still emits.
+            if r.id not in (TOO_LARGE_ID, ENCODING_ID, UNINSPECTABLE_ID):
+                self._emit(lambda: self._ev("rule_match", action, info, rule_id=r.id, ref=None))
             if not blocking:
                 return {"respond": None, "rule": r.id}
             if r.id in _UNREAD_RESPONSES:

@@ -261,3 +261,35 @@ def test_hash_identity_hmac_sha256():
         hash_identity(SECRET, "")
     with pytest.raises(ValueError, match="secret"):
         hash_identity(123, "x")
+
+
+def test_slot_leak_on_thread_start_failure_does_not_permanently_fail_open(monkeypatch):
+    """A thread-start failure (OS thread exhaustion) on the async identity_of path must fail OPEN for that request
+    AND release the slot it took -- otherwise the BoundedSemaphore drains and the deny-list fails open forever."""
+    import xdefend.guard as gmod
+    monkeypatch.setattr(gmod, "IDENTITY_THREAD_SLOTS", 1)
+    bad = token("alice-sess")
+
+    async def aident(info):
+        return bad
+
+    errs = []
+    g = create_guard(mode="block", deny_list=[bad], identity_of=aident, on_error=errs.append, hints=False)
+    assert g.decide(req("203.0.113.70"))["respond"]["status"] == 403  # baseline async deny works
+
+    real_start = threading.Thread.start
+    calls = {"n": 0}
+
+    def flaky_start(self):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("can't start new thread")
+        return real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", flaky_start)
+    assert g.decide(req("203.0.113.71"))["respond"] is None, "a thread-start failure must fail OPEN, not block"
+    assert errs, "on_error must be told of the start failure"
+
+    monkeypatch.setattr(threading.Thread, "start", real_start)
+    assert g.decide(req("203.0.113.72"))["respond"]["status"] == 403, "deny-list permanently failed open: slot leaked"
+    assert g._identity_slots._value == 1, "the thread slot was not released after the start failure"
