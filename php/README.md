@@ -102,6 +102,53 @@ inspected (written `\0…` in the views).
 the 429 hold and the decoy block of a source do not carry to the next request (the 403 for a matching request does).
 They hold in long-running servers. A shared store (APCu / Redis) is a follow-up.
 
+## SIEM / SOAR feeds and the identity deny-list (both opt-in, default OFF)
+
+Two optional extras, ported from the JS core (and matching the Go and Python ports). Both are OFF unless you ask for
+them, add **no dependency and no network code**, and are **local** — the guard still never calls out.
+
+**`onEvent` — a local event sink.** Pass a callable; the guard hands it one small, PII-light array for each security
+event (a rule match, a decoy touch, an identity deny), **never a body and never a query string**. Shipping it anywhere
+is your app's job, done with your own client, outside the guard. `src/Feeds.php` turns one event into the shape a SIEM /
+SOAR reads — `Feeds::toOcsf()` (OCSF 1.10.0 Detection Finding), `Feeds::toEcs()` (Elastic Common Schema) and
+`Feeds::toSiemEvent()` (a flat Sentinel-style row) — byte-identical to the JS core (proven against a node golden in
+`tests/fixtures/feeds_golden.json`). A throwing `onEvent` never breaks the request (it reaches `onError`).
+
+```php
+$queue = [];
+$guard = XDefend\XDefend::create([
+    'mode'    => 'block',
+    'onEvent' => function (array $ev) use (&$queue): void {
+        // local and fast only: buffer it here, then let YOUR shipper send it later, outside the guard. No network here.
+        $queue[] = XDefend\Feeds::toSiemEvent($ev, ['productVersion' => $myAppVersion]);
+    },
+]);
+```
+
+**`denyList` + `identityOf` — the identity deny-list.** Block a request whose identity token is on your own local list.
+The guard does no crypto and never sees a raw identity: `Identity::hashIdentity($secret, $value)` (HMAC-SHA-256 via PHP's
+`hash_hmac`, no new dependency) turns a session id / user id / revoked key into an opaque token; `identityOf(info)`
+returns the token(s) for the request in the **same** form the list holds. A hit answers 403 (rule `identity.denied`) in
+block mode, or is recorded via `onEvent` and let through in observe mode. It is **never** rate-limit-counted and never
+blocks the source IP. A throwing `identityOf` **fails open** (the request falls through to the ordinary rules; `onError`
+is told). At most `IDENTITY_SCAN_CAP` (1024) returned tokens are examined, and tokens are compared whole.
+
+```php
+$deny = [XDefend\Identity::hashIdentity($secret, 'revoked-session-id')];
+$guard = XDefend\XDefend::create([
+    'mode'       => 'block',
+    'denyList'   => $deny,
+    'identityOf' => fn (array $info) => isset($info['headers']['x-session'])
+        ? XDefend\Identity::hashIdentity($secret, $info['headers']['x-session']) : null,
+]);
+```
+
+Not 1:1 with the async ports (by design): PHP has no async/threads, so **`identityOf` is called synchronously** — keep
+it fast and local. `identityTimeoutMs` is accepted and clamped for parity but is never used (there is no timeout race);
+an `identityOf` that blocks forever would block the request, so do not do that. These options take **callables**, so they
+cannot be configured through `prepend.php` / the `XDEFEND_*` environment variables — build the guard explicitly with
+`XDefend\Globals::guard(XDefend\XDefend::create([... 'onEvent' => ...]))`.
+
 ## How it reads the body
 
 The one rule: the guard inspects exactly what your app will read. Verified under `php -S` (PHP 8.5; the CI runs 8.2 and
