@@ -494,9 +494,55 @@ if d.Respond != nil { // {403 Forbidden}, or 429 with a retry-after header
 Options mirror the JavaScript ones: `Mode`, `AllowBlock`, `Disable`, `Decoys`, `BlockSeconds`, `RateLimit`
 (`&xdefend.RateLimit{Matches, PerSeconds, HoldSeconds}` or `{Off: true}`), `InspectBody`, `MaxBody`, `MaxRead`,
 `ProxyHops`, `IPOf`, `MaxSources`, `Hints` (the same one line on first match; `Hints: xdefend.Bool(false)` turns it
-off), `Now` (milliseconds) and `OnError`. Unset means the JavaScript default (`xdefend.Bool` and `xdefend.Num` set the
-optional ones). A guard is safe to share between goroutines. Tests: `go test ./...` in `go/` (the conformance suite,
-the middleware with `httptest`, and a check that the package holds no network code).
+off), `Now` (milliseconds), `OnError`, and the two opt-in features below: `OnEvent` (the local feed sink) and
+`IdentityOf` / `DenyList` / `IdentityTimeoutMs` (the identity deny-list). Unset means the JavaScript default
+(`xdefend.Bool` and `xdefend.Num` set the optional ones). A guard is safe to share between goroutines. Tests:
+`go test -race ./...` in `go/` (the conformance suite, the feed and identity ports, the middleware with `httptest`, and
+a check that the package holds no network code).
+
+**Feeds (opt-in): one local `OnEvent`, your own ship.** Set `OnEvent func(xdefend.Event)` and the guard calls it once
+for each security-relevant event it already produces — a rule match (observe or block), a decoy hit, a `body.unscanned`
+refusal — with the same minimal, PII-light fields as every other port (no body, no query string). It is **local** and
+must be **fast** (push to a channel, never a network call here); the guard still has no network code. Default (nil) =
+nothing happens, zero overhead. Shape an event for a SIEM with the pure formatters `xdefend.ToOCSF`, `xdefend.ToECS` and
+`xdefend.ToSIEMEvent` (OCSF 1.10.0 / ECS / a flat Sentinel row, identical to `feeds.js`), then ship the batch with your
+own client, outside the guard. The Go guard never emits `slam_blocked` (it has no console/reporter); the formatters
+still shape one, so a shared pipeline reads every kind the same way.
+
+```go
+events := make(chan xdefend.Event, 1024)
+g := xdefend.New(xdefend.Options{Mode: xdefend.Block, OnEvent: func(ev xdefend.Event) {
+    select { case events <- ev: default: } // never block the request path
+}})
+// elsewhere: for ev := range events { post(xdefend.ToECS(ev, xdefend.FeedOptions{})) } // your queue, your client
+```
+
+**Identity deny-list (opt-in, default off): block a request by identity token, in-process.** `IdentityOf func(info)
+[]string` returns the request's opaque identity token(s) and `DenyList []string` is the tokens to block. The guard does
+**no crypto and never sees a raw identity**: hash each identity ahead of time with `xdefend.HashIdentity(secret, value)`
+(HMAC-SHA-256, standard library only, byte-for-byte the JavaScript token) and put the opaque tokens on both sides. The
+feature is **off** unless both are given and the list is non-empty. A match answers `403 Forbidden` (rule
+`identity.denied`) in block mode and is only recorded (an `identity_denied` `OnEvent`; never the raw token) in observe
+mode; a hit is never rate-limit-counted and never locks the source IP out, and an identity deny stays **local** — it
+reaches only `OnEvent`, never a feed path. A hostile `IdentityOf` cannot hang the request: it is run on its own
+goroutine and raced against `IdentityTimeoutMs` (default 50, min 1, max 5000), and a timeout, a panic or any error in it
+**fails open** (the request falls through to the ordinary rules, `OnError` is told). The examined-token scan is bounded
+(the JS core's cap, 1024) and tokens are compared whole, so a buried or truncated token cannot slip past. A non-empty
+`DenyList` with no valid (non-empty) token **panics at `New`** (fail loud), so a typo'd list never silently leaves the
+control off.
+
+```go
+deny := make([]string, 0, len(revoked))
+for _, id := range revoked { // the identities you want blocked, hashed the same way on both sides
+    tok, _ := xdefend.HashIdentity(secret, id)
+    deny = append(deny, tok)
+}
+g := xdefend.New(xdefend.Options{Mode: xdefend.Block, DenyList: deny, IdentityOf: func(info xdefend.Info) []string {
+    tok, err := xdefend.HashIdentity(secret, sessionOf(info)) // your own, server-verified identity
+    if err != nil { return nil }
+    return []string{tok}
+}})
+```
 
 ## Java / Kotlin
 

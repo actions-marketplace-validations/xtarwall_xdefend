@@ -55,6 +55,19 @@
   Sentinel-style row reusing XWatch's column names), plus `feedSeverity` / `describeFeedEvent` / `SIEM_COLUMNS`. They do
   no I/O. **Shipping events to a SIEM / Splunk HEC / Microsoft Sentinel / a SOAR / an identity provider is the host
   app's own job, with the host app's own network client** — see `examples/feeds/` for a bounded, batched recipe.
+- **Go port: feeds (`OnEvent` + OCSF / ECS / SIEM formatters) and the identity deny-list.** The `go/` guard gains the two
+  opt-in, default-off features above, faithful to the JS core and proven by native Go tests (`go/feeds_test.go`,
+  `go/identity_test.go`), standard library only — no new dependency, no network code. `Options.OnEvent func(Event)` is a
+  local sink called once per security-relevant event (rule match, decoy hit, `body.unscanned`) with the same PII-light
+  fields (no body, no query); nil (the default) is zero overhead. `ToOCSF` / `ToECS` / `ToSIEMEvent` (plus `FeedSeverity`
+  / `DescribeFeedEvent` / `SIEMColumns`) are pure, producing shapes identical to `feeds.js`. `IdentityOf func(Info)
+  []string` + `DenyList []string` block a request from a known-bad identity (`403`, rule `identity.denied`) before the
+  handler runs, recorded only via `OnEvent` in observe mode, never over any feed; `HashIdentity(secret, value)` is
+  HMAC-SHA-256 (`crypto/hmac`), byte-for-byte the JS token. A hostile `IdentityOf` is run on its own goroutine and raced
+  against `IdentityTimeoutMs` (default 50 ms), failing OPEN on timeout / panic / error; the examined-token scan keeps the
+  JS core's 1024 bound and compares tokens whole; a bad `DenyList` panics at `New` (fail loud). Go's `IdentityOf` is
+  synchronous (no promises), so unlike JS every call is raced through the timeout. Default off — an app that sets none of
+  these sees no change (the conformance suite is unchanged).
 - **Open-source verifier for the signed record and evidence trace packs (`verify/`).** `node verify/xtarwall-verify.mjs
   <export.json> --pubkey <org.pub.pem>` checks an Xtarwall ledger export offline: seq 1..n, every link and hash (v1,
   v2 and compacted v2 records), every Ed25519 signature, the export's org, and optional checkpoints (`--checkpoint`:
