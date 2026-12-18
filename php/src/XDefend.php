@@ -22,7 +22,11 @@ final class XDefend
     public const MAX_UPLOAD = 25 * 1024 * 1024;
     private const CONSOLE_OPTIONS = ['consoleUrl', 'orgId', 'tripKey', 'fetch', 'reporter', 'trap'];
     private const KNOWN = ['mode', 'allowBlock', 'disable', 'decoys', 'blockSeconds', 'rateLimit', 'inspectBody', 'maxBody', 'maxRead',
-        'maxUpload', 'ipOf', 'proxyHops', 'maxSources', 'strictUploads', 'hints', 'now', 'onError'];
+        'maxUpload', 'ipOf', 'proxyHops', 'maxSources', 'strictUploads', 'hints', 'now', 'onError',
+        'onEvent', 'denyList', 'identityOf', 'identityTimeoutMs'];
+    // identityOf's result is bounded by this many ms in the async ports (guard.js IDENTITY_TIMEOUT_MS). PHP has no
+    // async/threads, so identityOf is called synchronously and this is accepted for PARITY only (clamped, never raced).
+    private const IDENTITY_TIMEOUT_MS = ['default' => 50, 'min' => 1, 'max' => 5000];
     private static bool $hinted = false;
 
     private string $localMode;
@@ -57,13 +61,21 @@ final class XDefend
     private array $counts = [];
     private array $nets = [];
     private array $bucket = ['tokens' => 0.0, 'at' => 0.0];
+    /** @var callable|null the local, fast, PII-light event sink (opt-in, default off); never network, never async */
+    private $onEvent = null;
+    /** @var array<string,true>|null the opaque deny-list as a set (null = feature off) */
+    private ?array $denySet = null;
+    /** @var callable|null returns the request's opaque identity token(s) (null = feature off) */
+    private $identityOf = null;
+    private bool $identityDeny = false;
+    private float $identityTimeoutMs;
 
-    public static function create(array $options = []): self
+    public static function create(#[\SensitiveParameter] array $options = []): self
     {
         return new self($options);
     }
 
-    public function __construct(array $o = [])
+    public function __construct(#[\SensitiveParameter] array $o = [])
     {
         Rules::load();
         $g = Rules::$SPEC['guard'];
@@ -110,6 +122,49 @@ final class XDefend
         $this->proxyHops = (int) self::clamp($o['proxyHops'] ?? null, $g['proxyHops']);
         $this->maxSources = self::clamp($o['maxSources'] ?? null, $g['maxSources']);
         $this->ipOf = is_callable($o['ipOf'] ?? null) ? $o['ipOf'] : null;
+
+        // onEvent (opt-in, default OFF): a local sink called once per security event with only the minimal, PII-light
+        // fields (never a body, never a query). It stays out of the guard's network story (there is none) and adds none.
+        // No onEvent = nothing happens, zero overhead. Unlike ipOf/onError, a non-callable (non-null) onEvent is REFUSED.
+        $onEvent = $o['onEvent'] ?? null;
+        if ($onEvent !== null && !is_callable($onEvent)) {
+            throw new \InvalidArgumentException('xdefend: onEvent must be a function');
+        }
+        $this->onEvent = $onEvent;
+
+        // IDENTITY DENY-LIST (opt-in, default OFF): block an inbound request whose identity token(s) are on the
+        // operator's own local deny-list. The guard does no crypto and never sees a raw identity: identityOf(info)
+        // returns the already-opaque token(s) (hash them with Identity::hashIdentity) in the SAME form the deny-list
+        // holds. The list is a snapshot taken once here; updating it means building a new guard. OFF unless BOTH an
+        // identityOf callable and a non-empty deny-list are given.
+        $identityOf = $o['identityOf'] ?? null;
+        if ($identityOf !== null && !is_callable($identityOf)) {
+            throw new \InvalidArgumentException('xdefend: identityOf must be a function');
+        }
+        $this->identityOf = $identityOf;
+        if (array_key_exists('denyList', $o) && $o['denyList'] !== null) {
+            $deny = $o['denyList'];
+            if (!is_iterable($deny)) { // a string / int is not iterable, so it is refused here (JS: not a non-string iterable)
+                throw new \InvalidArgumentException('xdefend: denyList must be a non-string iterable of opaque string tokens');
+            }
+            $set = [];
+            $seen = 0;
+            foreach ($deny as $x) {
+                $seen++;
+                if (is_string($x) && $x !== '') {
+                    $set[$x] = true;
+                }
+            }
+            // fail LOUD on a misconfigured list: a non-empty deny-list that yields no usable token (all numbers / bytes /
+            // empty strings) is almost certainly a bug the operator wants to hear about, not a silent no-op.
+            if ($seen > 0 && $set === []) {
+                throw new \InvalidArgumentException('xdefend: denyList must be an iterable of non-empty string tokens (received a non-empty list with no valid string tokens)');
+            }
+            $this->denySet = $set;
+        }
+        $this->identityDeny = $this->identityOf !== null && $this->denySet !== null && $this->denySet !== [];
+        $this->identityTimeoutMs = self::clamp($o['identityTimeoutMs'] ?? null, self::IDENTITY_TIMEOUT_MS);
+
         $this->heap = new \SplMinHeap();
     }
 
@@ -262,6 +317,11 @@ final class XDefend
     public function tooLargeOn(): bool
     {
         return $this->tooLargeOn;
+    }
+
+    public function encodingOn(): bool
+    {
+        return $this->encodingOn;
     }
 
     public function unscannedOn(): bool
@@ -502,6 +562,92 @@ final class XDefend
         }
     }
 
+    // ---- onEvent sink + identity deny-list (ported from guard.js) -------------------------------------------------
+
+    /** the event timestamp: the guard's own clock in whole ms (Date.now() is an integer in JS). */
+    private function evNow(): int
+    {
+        return (int) $this->now();
+    }
+
+    /**
+     * hand one security event to the local onEvent sink (if set), fire-and-forget; never raises into decide. `$build`
+     * is a thunk: with no sink set it is NEVER called, so no event is built and no request field (e.g. the user-agent)
+     * is read on the match path; a throw while building it (a hostile encoding, a regex-engine error) is caught
+     * (onError told) and can never flip decide's response open — an uncaught throw here would reach decide's outer
+     * catch and be rewritten to body.uninspectable (failClosed). onEvent must be local and fast (no network, no async).
+     */
+    private function emit(callable $build): void
+    {
+        if ($this->onEvent === null) {
+            return;
+        }
+        try {
+            ($this->onEvent)($build());
+        } catch (\Throwable $e) {
+            $this->onError($e);
+        }
+    }
+
+    /** (method, sanitized path, user-agent) for an event: the path has no query, is printable ASCII and <= 512 chars;
+     *  the user-agent is <= 512 chars. Parses info at most once; a throw (hostile encoding) is handled by the emit()
+     *  try/catch around the thunk, so an event can never turn a deny/match into a pass. */
+    private function evRequest(array $info): array
+    {
+        $c = null;
+        try {
+            $c = Rules::requestContext($info, false);
+        } catch (\Throwable $e) {
+            $c = null; // a hostile url / encoding: fall back rather than drop the event (matches Python _ev_request)
+        }
+        if ($c !== null) {
+            $p = (is_string($c->path) && strncmp($c->path, '/', 1) === 0) ? $c->path : '/';
+            $p = (string) preg_replace('/[^!-~]/', '', $p); // strip anything outside printable ASCII 0x21..0x7E
+            $p = $p === '' ? '/' : Js::slice($p, 512);
+            return [$c->method, $p, self::evText(Js::slice($c->header('user-agent'), 512), 512)];
+        }
+        // fallback: method uppercased (else GET), path "/", user-agent read from the raw headers, each capped at 512
+        $m = $info['method'] ?? null;
+        $method = (is_string($m) && $m !== '') ? Js::upper($m) : 'GET';
+        $headers = $info['headers'] ?? null;
+        $ua = is_array($headers) ? self::evText(Js::slice(Rules::headerOf($headers, 'user-agent'), 512), 512) : '';
+        return [$method, '/', $ua];
+    }
+
+    /** one event array with exactly the minimal, PII-light fields (the same keys as guard.js / the other ports). */
+    private function ev(string $type, string $action, array $info, ?string $ruleId = null, ?string $ref = null): array
+    {
+        [$method, $path, $ua] = $this->evRequest($info);
+        $t = static fn ($v) => is_string($v) ? self::evText($v) : $v;
+        return ['type' => $type, 'action' => $action, 'ruleId' => $ruleId, 'ref' => $ref, 'method' => $t($method),
+            'path' => $t($path), 'ip' => $t($info['ip'] ?? null), 'asn' => $t($info['asn'] ?? null),
+            'country' => $t($info['country'] ?? null), 'userAgent' => $t($ua), 'timestamp' => $this->evNow()];
+    }
+
+    /** an event string as valid UTF-8, applied AFTER truncation: a valid string is returned byte-for-byte unchanged;
+     *  otherwise every byte >= 0x80 becomes "?" (no mbstring needed, so `php -n` behaves the same), then the result is
+     *  re-capped at $max UTF-16 units. Without it a raw invalid-UTF-8 User-Agent (or ip / method) makes json_encode of
+     *  the feed row return false, and an attacker could keep their own requests out of the SIEM feed. */
+    private static function evText(string $s, int $max = 0): string
+    {
+        if ($s === '' || preg_match('//u', $s) === 1) {
+            return $s;
+        }
+        $s = (string) preg_replace('/[\x80-\xFF]/', '?', $s);
+        return $max > 0 ? Js::slice($s, $max) : $s;
+    }
+
+    /** print_r / var_dump never show the callables (identityOf / onEvent may capture the HMAC secret), the deny tokens or
+     *  the per-source state: only the settings and a deny-list count. var_export and an (array) cast bypass this. */
+    public function __debugInfo(): array
+    {
+        return ['mode' => $this->mode(), 'rules' => count($this->rules), 'strictUploads' => $this->strictUploads,
+            'maxRead' => $this->maxRead, 'maxUpload' => $this->maxUpload, 'proxyHops' => $this->proxyHops,
+            'decoys' => $this->decoys !== null, 'onEvent' => $this->onEvent !== null ? '[callable]' : null,
+            'identityOf' => $this->identityOf !== null ? '[callable]' : null,
+            'denyList' => $this->denySet !== null ? count($this->denySet) . ' token(s)' : null];
+    }
+
     // ---- the decision ------------------------------------------------------------------------------------------
 
     /**
@@ -537,10 +683,39 @@ final class XDefend
                 if ($hit) {
                     try {
                         $this->blockIp($ip, $this->blockMs);
-                    } catch (\Throwable $e) {
+                    } catch (\Throwable $e) {  // the decoy answer is decided: a bookkeeping error never undoes it
                         $this->onError($e);
                     }
+                    // onEvent sink (built lazily): a decoy touch, ref = the decoy id, ruleId null. This is the ONLY
+                    // emit on the decoy path, so an early decoy answer never also emits a phantom body.unscanned below.
+                    $decoyId = $hit['decoyId'] ?? null;
+                    $this->emit(fn () => $this->ev('decoy_hit', 'blocked', $info, null, is_string($decoyId) ? $decoyId : null));
                     return ['respond' => self::resp($hit['kind'] === 'route' ? $resp['decoyRoute'] : $resp['decoyCanary']), 'rule' => null];
+                }
+            }
+            // IDENTITY DENY-LIST (opt-in): an inbound request whose identity token is on the operator's local deny-list
+            // is blocked (block mode) or recorded (observe mode), before the body is parsed. It never sees or records
+            // the raw token (only action/method/path/ip + the usual PII-light fields), never rate-limit-counts, never
+            // blockIp()s, and fails OPEN: a throw in identityOf reaches onError and the request falls through to the
+            // ordinary rule checks, so decide's response is never flipped shut by an identity error. The deny is
+            // delivered ONLY via the local onEvent sink — never logged, never over any network (privacy gate G2): the
+            // PHP port has no reporter path at all, so this is local by construction. identityOf is SYNCHRONOUS in PHP
+            // (no async/threads): the operator must keep it fast; identityTimeoutMs is accepted for parity but unused.
+            if ($this->identityDeny) {
+                $found = false;
+                try {
+                    $found = Identity::hit(($this->identityOf)($info), $this->denySet);
+                } catch (\Throwable $e) {
+                    $this->onError($e); // fail OPEN: fall through to the ordinary rule checks
+                    $found = false;
+                }
+                if ($found) {
+                    $action = $blocking ? 'blocked' : 'observed';
+                    $this->emit(fn () => $this->ev('identity_denied', $action, $info, null, null));
+                    if ($blocking) {
+                        return ['respond' => self::resp($resp['blocked']), 'rule' => 'identity.denied'];
+                    }
+                    // observe mode: do NOT block; fall through to the ordinary rule checks
                 }
             }
             $ib = $this->inspectBody;
@@ -592,6 +767,16 @@ final class XDefend
             }
             if ($this->hints && !self::$hinted) {
                 self::hintOnce($r, $blocking ? 'blocked' : 'observed');
+            }
+            // onEvent sink (built lazily): a rule match (synthetic body.* rules included), ref null, ruleId = the rule
+            // id, fired in BOTH modes. Match the JS oracle + Go + Python: among the synthetic body.* rules ONLY
+            // body.unscanned reaches onEvent (body.too-large / body.encoding / body.uninspectable do NOT); every real
+            // rule still emits. This sits after all early returns (blocked IP, rate limit, decoy), so one request =
+            // one event — an early answer never also emits a phantom body.unscanned here.
+            $action = $blocking ? 'blocked' : 'observed';
+            if ($r !== Rules::TOO_LARGE && $r !== Rules::ENCODING && $r !== Rules::UNINSPECTABLE) {
+                $rid = $r;
+                $this->emit(fn () => $this->ev('rule_match', $action, $info, $rid, null));
             }
             if (!$blocking) {
                 return ['respond' => null, 'rule' => $r];

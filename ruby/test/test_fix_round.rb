@@ -118,6 +118,9 @@ class TestFixRound < Minitest::Test
   def gz(data, comment: nil, name: nil)
     io = StringIO.new(+"".b)
     w = Zlib::GzipWriter.new(io)
+    # Fixed MTIME: the 4 header bytes otherwise follow the clock, and when one is "%" (0x25) Rack 3 refuses the raw
+    # bytes as a bad escape (18 Dec 2026 09:42-03:54 UTC), so the "Rack reads amount=-5" premise silently fails.
+    w.mtime = Time.at(1_797_576_180) # bytes f4 d5 24 6b: no "%" or "&"
     w.comment = comment if comment
     w.orig_name = name if name
     w.write(data)
