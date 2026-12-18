@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import * as api from "../index.js";
 
 const dts = readFileSync(new URL("../index.d.ts", import.meta.url), "utf8");
-const SHIPPED = ["index.js", "guard.js", "rules.js", "client.js"];
+const SHIPPED = ["index.js", "guard.js", "rules.js", "client.js", "feeds.js", "identity.js"];
 const NETWORK = /\bfetch\s*\(|\.fetch\s*\(|globalThis\s*\.\s*fetch|\bXMLHttpRequest\b|\bWebSocket\b|\bsendBeacon\b|\bEventSource\b|\bimport\s*\(|\brequire\s*\(|["']node:(?:http|https|http2|net|tls|dgram|dns|child_process)["']|["'](?:http|https|net|tls|dgram|dns)["']/;
 
 test("index.d.ts declares exactly the runtime exports of index.js", () => {
@@ -20,7 +20,18 @@ test("the package has no dependencies and imports only its own files", () => {
   for (const f of SHIPPED) {
     const src = readFileSync(new URL(`../${f}`, import.meta.url), "utf8");
     for (const m of src.matchAll(/^\s*(?:import|export)\b[^"'\n]*?from\s*["']([^"']+)["']/gm)) {
-      assert.match(m[1], /^\.\/(?:guard|rules|client)\.js$/, `${f} imports ${m[1]}`);
+      assert.match(m[1], /^\.\/(?:guard|rules|client|feeds|identity)\.js$/, `${f} imports ${m[1]}`);
+    }
+  }
+});
+
+test("the core files (guard, rules, client) import only each other, never feeds.js", () => {
+  // feeds.js is a leaf the aggregator (index.js) pulls in; the request-path guard must never reach into it, so the
+  // core stays exactly as auditable (zero-dep, zero-network) as before the formatters were added.
+  for (const f of ["guard.js", "rules.js", "client.js"]) {
+    const src = readFileSync(new URL(`../${f}`, import.meta.url), "utf8");
+    for (const m of src.matchAll(/^\s*(?:import|export)\b[^"'\n]*?from\s*["']([^"']+)["']/gm)) {
+      assert.match(m[1], /^\.\/(?:guard|rules|client)\.js$/, `${f} imports ${m[1]} (the core must not depend on feeds.js)`);
     }
   }
 });

@@ -56,10 +56,30 @@
 // wildcards and query strings are refused; every answer carrying `slam` replaces the whole list ([] clears it). A reporter with an
 // optional trap() method gets each slam applied (rule_slammed) and each request a slam blocked (slam_blocked) as a
 // minimal event: at most one per (action, source, slam) a minute, with a count.
+// CONTAIN (optional, OFF by default): contain: true, with the app's OWN mode: "block" (a console answer never arms it)
+// and allowBlock not false, lets the guard CALL hooks the app supplies under `trap`, on a high-confidence signal only
+// (the request that itself hit a decoy route, presented a canary key, or read a honey record via guard.honeyRead):
+// onEvict(identity, ctx) with identity = your identify(req) -> { userId, sessionId } (on a decoy ROUTE only for a
+// same-origin script request: a cross-site link, image, prefetch or form never logs a real user out); onRotate(keyRef,
+// ctx) for a canary you mapped in trap.keys (decoyId -> your own key reference; the canary value is never passed);
+// onIsolate(component, ctx) for a decoy you mapped in trap.components (a route decoy also needs trap.isolateOnRoute). Arguments are frozen, null-prototype, strings capped at 256; hooks are
+// never awaited on the request path, a throw goes to onError, each (hook, key) fires at most once per dedupeSeconds
+// (default 300; evict is keyed by the identity) and each hook at most maxPerMinute times a minute (default 30).
+// trap.tarpit { delayMs (default 5000, at most 30000), maxConcurrent (default 32, at most 1024) } delays the answer to a
+// decoy route and to an already-blocked source by one bounded wait; no free slot = no delay (fail open); a client that
+// hangs up frees its slot. The guard itself never ends a session, rotates a key or switches anything off.
 // HINT (local-only mode, on unless hints: false): the first rule match this process records (observe) or the first
 // request it blocks (block mode) logs ONE line through console.info: what happened, and what XShield from xtarwall.com
 // adds. Once per process (a Worker: once per isolate), never per request, never with a reporter. The line carries the
 // rule id and the mode only, never anything from the request; a console that throws is ignored (fail open).
+// ONEVENT (optional, OFF by default): a local callback, called in BOTH local-only and reporter mode, once for each
+// security-relevant event the guard already produces (a rule match in observe or block, a decoy / canary hit, a slam
+// block). It gets the SAME minimal, PII-light fields the reporter is given — rule id, action, method, path WITHOUT its
+// query, IP / ASN / country, user agent, a timestamp — never a request body and never a query string. It is
+// fire-and-forget (never in the request path, waitUntil in a Worker), a throw or a rejection in it never reaches the
+// request (onError is told), and it adds NO network code to the guard: shipping an event to a SIEM / SOAR / identity
+// provider is the host app's own job, done with the host app's own network client (see feeds.js for pure OCSF / ECS /
+// SIEM formatters and examples/feeds for a shipping recipe). No onEvent (the default) = nothing happens.
 
 import { RULES, RULE_IDS, CONSOLE_TOGGLES, CONSTANTS, requestContext, matchRules } from "./rules.js";
 
@@ -169,7 +189,47 @@ function hintOnce(ruleId, action) {
 const TRAP_COALESCE_MS = 60_000;
 const TRAP_SOURCES = 5000;
 const SLAM_MAX = 100;
+const IDENTITY_SCAN_CAP = 1024;   // deny-set membership is tested during iteration (identityHit), short-circuiting on the
+// first hit, bounded by this many EXAMINED values so a hostile, order-dependent identityOf (e.g. one that bulk-hashes
+// attacker-controlled cookies) cannot push a real deny-listed token past a small index and skip the check, while the
+// scan still stays bounded. Set.has is O(1), so the cap can be well above the handful of real tokens an app returns.
+const IDENTITY_TIMEOUT_MS = Object.freeze({ default: 50, min: 1, max: 5000 });  // identityOf is awaited in the request
+// path; a thenable it returns is bounded by this (ms) so a slow/never-settling promise cannot stall the request. A
+// timeout fails OPEN (treated as no identity, onError told). Pure setTimeout: no dependency, no network. Overridable
+// per guard via the identityTimeoutMs option (clamped to [min,max]); deliberately NOT a GUARD key, so rules.json never
+// changes and no port dir is touched.
+const IDENTITY_TIMEOUT = Symbol("identity-timeout");
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** true when any opaque token in what identityOf returned (a string, an array of strings, or an object's string values
+ *  { session, user, key, ... }) is on the deny-set. Membership is tested DURING iteration and short-circuits on the
+ *  first hit, so a deny-listed token is caught regardless of its position up to IDENTITY_SCAN_CAP examined values;
+ *  non-strings and empty strings are skipped but still count toward the cap, so padding with nulls cannot make the scan
+ *  unbounded. This reads only what identityOf hands back; it never touches the request body or a query string, and never
+ *  records a token (raw or hashed). false = no deny-listed token (the request passes to the ordinary checks). */
+function identityHit(v, denySet) {
+  if (v === null || v === undefined) return false;
+  if (typeof v === "string") return v !== "" && denySet.has(v);
+  let arr;
+  if (Array.isArray(v)) arr = v;
+  else if (typeof v === "object") arr = Object.values(v);
+  else return false;
+  const end = Math.min(arr.length, IDENTITY_SCAN_CAP);
+  for (let i = 0; i < end; i++) { const x = arr[i]; if (typeof x === "string" && x && denySet.has(x)) return true; }
+  return false;
+}
+/** bound an operator-supplied identityOf result awaited in the request path: a thenable is raced against a timer so a
+ *  slow / never-settling promise cannot stall the request; a non-thenable (the documented, ideal sync path) is returned
+ *  as-is with no timer. On timeout the race resolves to the IDENTITY_TIMEOUT sentinel, which the caller treats as no
+ *  identity (fail open) after telling onError. The timer is NOT unref'd — a hung identityOf (new Promise(()=>{}) holds
+ *  no handle), so the ref keeps the loop alive the short time until the timeout fires and decide() can settle; it is
+ *  cleared in .finally the moment the value settles, and is capped at identityTimeoutMs, so it only lives during an
+ *  in-flight decide. Pure setTimeout: no dependency and no network code. */
+function raceIdentity(result, ms) {
+  if (!(result && typeof result.then === "function")) return result;
+  let timer;
+  const timeout = new Promise((resolve) => { timer = setTimeout(resolve, ms, IDENTITY_TIMEOUT); });
+  return Promise.race([result, timeout]).finally(() => clearTimeout(timer));
+}
 const uaOf = (h) => String((typeof h?.get === "function" ? h.get("user-agent") : h?.["user-agent"]) ?? "").slice(0, 512);
 /** the ONE canonical form a slam compares, used on both sides (the console's path and the request's path, each already
  *  percent-decoded once by rules.js requestContext; never decoded again here): '\' read as '/', repeated slashes
@@ -216,6 +276,118 @@ function parseSlams(list, t, caseSensitive) {
   return out;
 }
 
+// ---- CONTAIN (opt-in, OFF by default): no network code; the guard only CALLS the app's own hooks -------------------
+// Nothing here runs unless the app sets contain: true AND mode: "block" itself (a console answer can never arm it) AND
+// supplies the hook. The guard never ends a session, rotates a key or turns anything off on its own: your hook does.
+const CONTAIN_HOOKS = ["identify", "onEvict", "onRotate", "onIsolate"];
+const CONTAIN_SEEN_MAX = 10_000;   // per hook: the dedupe table never grows past this (oldest key leaves first)
+/** a string (or a finite number, as text) capped at n characters; anything else is null. */
+const capStr = (v, n) => (typeof v === "string" && v.length ? v.slice(0, n) : typeof v === "number" && Number.isFinite(v) ? String(v).slice(0, n) : null);
+/** the path of a request target, no query or fragment, printable ASCII only, at most 512 characters. */
+const pathOf = (u) => {
+  let s = String(u ?? "/");
+  if (/^https?:\/\//i.test(s)) { try { s = new URL(s).pathname; } catch { s = "/"; } }
+  s = s.split(/[?#]/, 1)[0];
+  return (s.startsWith("/") ? s : "/").replace(/[^!-~]/g, "").slice(0, 512) || "/";
+};
+/** a header value from a plain or a Fetch Headers object, lower-cased ("" when absent). */
+const hdr = (h, n) => { const v = typeof h?.get === "function" ? h.get(n) : h?.[n]; return String((Array.isArray(v) ? v[0] : v) ?? "").trim().toLowerCase(); };
+/** a decoy-ROUTE hit or a honey-record read may end a session or isolate only when the request is your own page's
+ *  script calling your own origin: a link, an <img>, a prefetch or a form from another site can make a real user's
+ *  browser send it (cookies included), and that must never log them out or switch anything off. Sec-Fetch-Site same-origin with mode cors / same-origin and dest empty (fetch / XHR); a
+ *  browser without Sec-Fetch-* must send an Origin whose host is the Host header. Anything else: no evict. */
+function sameOriginScript(h) {
+  const site = hdr(h, "sec-fetch-site");
+  if (site) return site === "same-origin" && (hdr(h, "sec-fetch-mode") === "cors" || hdr(h, "sec-fetch-mode") === "same-origin") && hdr(h, "sec-fetch-dest") === "empty";
+  const origin = hdr(h, "origin"), host = hdr(h, "host");
+  if (!origin || !host || origin === "null") return false;
+  try { return new URL(origin).host === host; } catch { return false; }
+}
+/** one bounded delay per tarpitted answer: at most maxConcurrent waiting at once, each at most delayMs; no free slot =
+ *  no delay (fail open). The slot is released in finally, and at once when `signal` aborts (the client hung up). */
+function makeTarpit(cfg) {
+  const c = Object.assign(Object.create(null), cfg === true ? {} : cfg);
+  const delayMs = clamp(c.delayMs, 5000, 0, 30_000);
+  const maxConcurrent = clamp(c.maxConcurrent, 32, 1, 1024);
+  let active = 0, applied = 0, skipped = 0, peak = 0;
+  async function hold(signal) {
+    if (delayMs <= 0 || active >= maxConcurrent || signal?.aborted) { skipped++; return false; }
+    active++; applied++; if (active > peak) peak = active;
+    try {
+      await new Promise((resolve) => {
+        let done = false, h = null;
+        const finish = () => { if (done) return; done = true; if (h !== null) clearTimeout(h); try { signal?.removeEventListener?.("abort", finish); } catch { /* ignore */ } resolve(); };
+        h = setTimeout(finish, delayMs);
+        if (h && typeof h === "object" && typeof h.unref === "function") h.unref();
+        if (signal && typeof signal.addEventListener === "function") signal.addEventListener("abort", finish, { once: true });
+      });
+    } finally { active--; }
+    return true;
+  }
+  return { hold, stats: () => ({ active, applied, skipped, peak, delayMs, maxConcurrent }) };
+}
+/** the app's contain hooks: each called with frozen, null-prototype arguments of documented fields only (strings capped
+ *  at 256), never awaited on the request path, deduped per (hook, key) for dedupeSeconds and capped per hook per minute
+ *  (one hook's flood never uses up another's room). A throw or a rejection goes to onError; the request is unaffected. */
+function makeContain(c, onError, now) {
+  const hooks = Object.assign(Object.create(null), { evict: c.onEvict || null, rotate: c.onRotate || null, isolate: c.onIsolate || null });
+  const identify = c.identify || null;
+  const table = (v) => new Map((v && typeof v === "object" ? Object.entries(v) : []).filter(([k, x]) => typeof k === "string" && typeof x === "string" && x.length > 0 && x.length <= 256).slice(0, 1000));
+  const keys = table(c.keys), comps = table(c.components);
+  // isolate on a decoy-ROUTE hit is opt-in per decoy, and (like a honey read) needs a verified identity on a same-origin
+  // script request; a canary key isolates whenever its decoy is mapped in `components`
+  const routeIsolate = new Set((Array.isArray(c.isolateOnRoute) ? c.isolateOnRoute : []).filter((x) => typeof x === "string").slice(0, 1000));
+  if (routeIsolate.size && !identify) onError(new Error("live guard: trap.isolateOnRoute needs trap.identify (a route isolates only for a verified identity); no route will isolate"));
+  // a key reference is rotated at most ONCE per process: a leaked canary that keeps being presented must not rotate
+  // your real key every dedupeSeconds (keyRefs come only from the <= 1,000-entry `keys` table, so this stays bounded)
+  // `rotated` is marked only after the hook resolves; a FAILED rotate may run again (after dedupeSeconds), and
+  // `rotating` stops two concurrent hits from running the same rotate twice
+  const rotated = new Set(), rotating = new Set();
+  let asyncWarned = false;
+  const perMinute = clamp(c.maxPerMinute, 30, 1, 1000), dedupeMs = clamp(c.dedupeSeconds, 300, 10, 86_400) * 1000;
+  const per = Object.create(null);
+  for (const kind of Object.keys(hooks)) per[kind] = { seen: new Map(), winAt: -Infinity, winN: 0 };
+  let called = 0, deduped = 0, dropped = 0, failed = 0;
+  /** call one hook (dedupe + cap first); the returned promise never rejects. null = not called. */
+  function call(kind, key, args) {
+    const f = hooks[kind];
+    if (!f) return null;
+    const st = per[kind], t = now(), k = String(key), last = st.seen.get(k);
+    if (kind === "rotate" && (rotated.has(k) || rotating.has(k))) { deduped++; return null; }
+    if (last !== undefined && t - last < dedupeMs) { deduped++; return null; }
+    if (t - st.winAt >= 60_000) { st.winAt = t; st.winN = 0; }
+    if (st.winN >= perMinute) { dropped++; onError(new Error(`live guard: contain ${kind} cap (${perMinute} a minute) reached; hook not called`)); return null; }
+    st.winN++;
+    st.seen.delete(k);
+    if (st.seen.size >= CONTAIN_SEEN_MAX) st.seen.delete(st.seen.keys().next().value);
+    st.seen.set(k, t);
+    if (kind === "rotate") rotating.add(k);
+    called++;
+    return Promise.resolve().then(() => f(...args)).then(
+      () => { if (kind === "rotate") { rotating.delete(k); rotated.add(k); } },
+      (e) => { if (kind === "rotate") rotating.delete(k); failed++; onError(e); });
+  }
+  /** the app's identify(req), read on the hit request only; a throw = no identity (logged). It must return a
+   *  SERVER-VERIFIED identity (a session your app already checked, a JWT whose signature you verified), never a raw
+   *  header or an unverified token: evict ends that session. It must be synchronous: a promise = no identity, and
+   *  onError is told once (a rejection is caught, never left unhandled). */
+  function identity(req) {
+    let r = null;
+    if (identify) { try { r = identify(req); } catch (e) { onError(e); r = null; } }
+    if (r && typeof r.then === "function") {
+      try { r.then(undefined, () => {}); } catch { /* a broken thenable: ignore */ }
+      if (!asyncWarned) { asyncWarned = true; onError(new Error("live guard: trap.identify returned a promise; it must return { userId, sessionId } synchronously (no identity used, nothing evicted or isolated)")); }
+      r = null;
+    }
+    const id = Object.create(null);
+    id.userId = capStr(r?.userId, 256);
+    id.sessionId = capStr(r?.sessionId, 256);
+    return Object.freeze(id);
+  }
+  return { call, identity, hasEvict: !!hooks.evict, hasIdentify: !!identify, routeIsolates: (d) => routeIsolate.has(d), keyFor: (d) => keys.get(d) ?? null, componentFor: (d) => comps.get(d) ?? null,
+    stats: () => ({ called, deduped, dropped, failed }) };
+}
+
 /**
  * No reporter = local-only mode (no network call of any kind). reporter = createConsoleReporter(...) from
  * @xtarwall/xdefend-console (or any object with attach, event, tick, pull and drain).
@@ -224,7 +396,9 @@ function parseSlams(list, t, caseSensitive) {
  *   disable?: string[], rules?: object[], decoys?: { inspect: Function, report: Function },
  *   blockSeconds?: number, rateLimit?: { matches: number, perSeconds: number, holdSeconds: number } | false,
  *   inspectBody?: boolean, ipOf?: (req: any) => string | undefined, workerInspectBody?: boolean, maxBody?: number,
- *   strictUploads?: boolean, trap?: { slam?: boolean, caseSensitivePaths?: boolean }, hints?: boolean, now?: () => number, onError?: (e: unknown) => void }} opts
+ *   strictUploads?: boolean, trap?: { slam?: boolean, caseSensitivePaths?: boolean }, hints?: boolean,
+ *   identityOf?: (info: any) => (string | string[] | object | null | Promise<string | string[] | object | null>),
+ *   denyList?: Iterable<string>, identityTimeoutMs?: number, now?: () => number, onError?: (e: unknown) => void }} opts
  */
 export function createLiveGuard(opts = {}) {
   if (!opts || typeof opts !== "object") throw new Error("live guard: options must be an object");
@@ -261,10 +435,47 @@ export function createLiveGuard(opts = {}) {
   // onError can never break fail-open: a non-function is ignored and a throwing one is swallowed
   const userOnError = typeof o.onError === "function" ? o.onError : null;
   const onError = (e) => { if (userOnError) try { userOnError(e); } catch { /* fail open */ } };
+  // onEvent: a local sink called for each security-relevant event, in local-only mode AND with a reporter. It never
+  // sits in the request path (fire and forget, like the reporter), gets only the minimal PII-light fields (no body, no
+  // query), and adds no network code: a bad value is refused up front, a throw or rejection inside it is caught below.
+  if (o.onEvent !== undefined && o.onEvent !== null && typeof o.onEvent !== "function") throw new Error("live guard: onEvent must be a function");
+  const onEvent = typeof o.onEvent === "function" ? o.onEvent : null;
+  // IDENTITY DENY-LIST (opt-in, default OFF): block an inbound request whose identity token(s) are on the operator's
+  // own local deny-list. The guard does no crypto and never sees a raw identity: identityOf(info) returns the already
+  // opaque token(s) (hash them with hashIdentity from identity.js) in the SAME form the deny-list holds. The list is a
+  // snapshot taken once here (an iterable of opaque strings, never a bare string — a string iterates per character);
+  // updating it means building a new guard. The feature is OFF unless BOTH an identityOf function and a non-empty
+  // deny-list are given. identityOf gets `info` (headers is a plain object in Node, a Headers in a Worker), not the raw
+  // req, so decide / express / worker behave alike.
+  if (o.identityOf !== undefined && o.identityOf !== null && typeof o.identityOf !== "function") throw new Error("live guard: identityOf must be a function");
+  const identityOf = typeof o.identityOf === "function" ? o.identityOf : null;
+  let denySet = null;
+  if (o.denyList !== undefined && o.denyList !== null) {
+    if (typeof o.denyList === "string" || typeof o.denyList[Symbol.iterator] !== "function") throw new Error("live guard: denyList must be an iterable of opaque string tokens (not a string)");
+    denySet = new Set();
+    let seen = 0;
+    for (const x of o.denyList) { seen++; if (typeof x === "string" && x) denySet.add(x); }
+    // fail LOUD on a misconfigured list: a non-empty denyList that yields no usable token (all numbers / Buffers / Map
+    // entries / empty strings) would silently leave this security control OFF — a footgun. A legitimately absent or empty
+    // list does NOT throw (that is the intended default-OFF state). identityOf must return string | string[] | an object
+    // of string values; the deny-list holds opaque strings in the same form.
+    if (seen > 0 && denySet.size === 0) throw new Error("live guard: denyList must be an iterable of non-empty strings (received a non-empty list with no valid string tokens)");
+  }
+  const identityDeny = !!(identityOf && denySet && denySet.size);
+  // identityOf is awaited in the request path; a thenable it returns is bounded by this many ms (fail open on timeout).
+  const identityTimeoutMs = clamp(o.identityTimeoutMs, IDENTITY_TIMEOUT_MS.default, IDENTITY_TIMEOUT_MS.min, IDENTITY_TIMEOUT_MS.max);
   // SLAM: absent `trap` or trap.slam !== true = no slam ever applies
   const tp = o.trap && typeof o.trap === "object" ? Object.assign(Object.create(null), o.trap) : null;
   const slamOn = !!(tp && tp.slam === true);
   const slamCase = !!(tp && tp.caseSensitivePaths === true);  // default: routes match in any case (Express's default)
+  // CONTAIN: hooks and tarpit live under `trap`; they act only with contain: true AND the app's OWN mode "block" (a
+  // console answer can never arm them) AND blocking allowed. A hook given that is not a function is a config error.
+  for (const h of CONTAIN_HOOKS) if (tp && tp[h] !== undefined && tp[h] !== null && typeof tp[h] !== "function") throw new Error(`live guard: trap.${h} must be a function`);
+  const wantsContain = !!(tp && (CONTAIN_HOOKS.some((h) => typeof tp[h] === "function") || (tp.tarpit !== undefined && tp.tarpit !== null && tp.tarpit !== false)));
+  const containOn = o.contain === true && localMode === "block" && allowBlock;
+  const contain = containOn && tp ? makeContain(tp, onError, () => now()) : null;
+  const tarpit = containOn && tp && tp.tarpit && typeof tp.tarpit === "object" ? makeTarpit(tp.tarpit) : containOn && tp && tp.tarpit === true ? makeTarpit(true) : null;
+  if (wantsContain && !containOn) onError(new Error(`live guard: contain hooks / tarpit are configured but off (they need contain: true, mode: "block" and allowBlock not false); nothing will be called`));
   // the source IP: req.ip (Express with "trust proxy" set), else the socket peer (plain node:http with no proxy). Behind
   // a proxy without "trust proxy", both are the proxy's address: pass ipOf(req) so a block never hits every user.
   // proxyHops = how many proxies YOU run in front of the app: X-Forwarded-For is then read from the right (the entry
@@ -283,7 +494,14 @@ export function createLiveGuard(opts = {}) {
   const safe = (p) => Promise.resolve(p).catch((e) => { onError(e); });
   /** one reporter call: a throw or a rejection never reaches the request (onError is told). */
   const fire = (f) => { try { const p = f(); return p && typeof p.then === "function" ? safe(p) : null; } catch (e) { onError(e); return null; } };
+  /** hand one security event to the local onEvent sink (if set), fire-and-forget like the reporter; never throws into
+   *  the request. `build` is a thunk: when no sink is set it is never called, so no event object is allocated and no
+   *  request field (e.g. the user-agent header) is read on the match path; when one is, the event is built lazily
+   *  INSIDE fire's try, so a throw while building it is caught (onError told) and can never flip decide's response open.
+   *  The event is frozen so the sink cannot mutate it into another call. */
+  const emitEvent = (build, tasks) => { if (!onEvent) return; const q = fire(() => onEvent(Object.freeze(build()))); if (q) tasks.push(q); };
 
+  let onWorker = false;             // set by worker(): only then is a Fetch Request's cf-connecting-ip trusted (infoOf)
   let consoleMode = null;           // the mode from the last VERIFIED console answer
   let consoleOff = new Set();        // the rules the org switched off in its console (CONSOLE_TOGGLES only), last VERIFIED pull
   const blocked = new Map();         // source key -> until (decoy touchers, the console's pull)
@@ -438,17 +656,83 @@ export function createLiveGuard(opts = {}) {
     trapSeen.delete(k); trapSeen.set(k, { at: t, n: 0 });
     return fire(() => reporter.trap(kind, { ip: info.ip, asn: info.asn, country: info.country, userAgent: uaOf(info.headers), method: info.method, path: path ?? null, ref: ref ?? null, count }));
   }
+  /** CONTAIN, on a high-confidence signal only: the request that ITSELF hit a decoy route, presented a canary key, or
+   *  read a honey record (guard.honeyRead). Never on a later request from the now-blocked source (behind a shared IP or
+   *  NAT that may be another user). rotate (canary keys you mapped in trap.keys) and isolate (decoys you mapped in
+   *  trap.components) run before evict; evict needs an identity from your identify(req). A decoy route or a honey read
+   *  evicts or isolates only on a same-origin script request carrying a verified identity (another site can make a
+   *  real user's browser send either; any client can send a route hit). Hook promises go into `tasks` (a Worker keeps
+   *  them alive with waitUntil); they never reject and are never awaited on the request path. */
+  function containFor(reason, info, decoyId, kind, tasks, raw) {
+    if (!contain || mode() !== "block" || typeof decoyId !== "string") return;
+    const push = (q) => { if (q) tasks.push(q); };
+    const c = Object.create(null);
+    c.reason = reason; c.decoyId = decoyId.slice(0, 256); c.source = capStr(info.ip, 64);
+    c.method = capStr(info.method, 16); c.path = pathOf(info.url); c.at = now();
+    const ctx = Object.freeze(c);
+    const canary = kind === "canary";
+    if (canary) { const ref = contain.keyFor(decoyId); if (ref) push(contain.call("rotate", ref, [ref, ctx])); }
+    // a route hit or a honey read acts only for a same-origin script request (never a cross-site link, image,
+    // prefetch or form, which carries a real user's cookies); a canary needs the planted secret, so it is not gated
+    if (!canary && !sameOriginScript(info.headers)) return;
+    const comp = contain.componentFor(decoyId);
+    const wantIsolate = !!comp && (kind !== "route" || contain.routeIsolates(decoyId));
+    if (!wantIsolate && !contain.hasEvict) return;
+    if (!contain.hasIdentify) { if (canary && wantIsolate) push(contain.call("isolate", comp, [comp, ctx])); return; }
+    const id = contain.identity(raw ?? info);
+    const known = id.sessionId !== null || id.userId !== null;
+    // a route or honey isolate also needs a verified identity: Sec-Fetch-* is anyone's to send from curl, so the
+    // same-origin check alone would let an anonymous client switch a component off
+    if (wantIsolate && (canary || known)) push(contain.call("isolate", comp, [comp, ctx]));
+    // nothing to end without a session or a user; one evict per identity per dedupeSeconds
+    if (contain.hasEvict && known) push(contain.call("evict", `${id.sessionId ?? ""}|${id.userId ?? ""}`, [id, ctx]));
+  }
+  /** one tarpit delay (block mode, contain on): fails open, an error = no delay. */
+  async function pause(signal) {
+    if (!tarpit) return false;
+    try { return await tarpit.hold(signal); } catch (e) { onError(e); return false; }
+  }
+  /** the RequestInfo of an Express / node:http request or a Worker Request (or an info object you built). */
+  /** ONE source-IP resolver for every request shape (honeyRead): a trusted ip you pass wins, then your ipOf(req);
+   *  a Fetch Request's cf-connecting-ip is read only once this guard runs as a Worker (worker() was called), since off
+   *  Cloudflare any client can send that header; otherwise the Node rules (req.ip / proxyHops / the socket peer). */
+  function infoOf(req, trustedIp) {
+    const given = typeof trustedIp === "string" && IP_RE.test(trustedIp) ? trustedIp : undefined;
+    if (!req || typeof req !== "object") return { method: undefined, url: "/", headers: {}, ip: given };
+    if (typeof req.headers?.get === "function") {
+      const ip = given ?? (typeof o.ipOf === "function" ? ipOf(req) : onWorker ? req.headers.get("cf-connecting-ip") || undefined : undefined);
+      return { method: req.method, url: req.url, headers: req.headers, ip, asn: req.cf?.asn, country: req.cf?.country };
+    }
+    return { method: req.method, url: req.originalUrl || req.url, headers: req.headers || {}, ip: given ?? ipOf(req) };
+  }
+  /** your code read a row: when `ref` is one of the decoy guard's honey records, the reader's source is blocked (as a
+   *  decoy hit), reported through the decoy guard when a reporter is plugged in, and the contain hooks run (when on).
+   *  null = not a honey record. Never throws. In a Worker, pass the returned tasks to ctx.waitUntil. */
+  function honeyRead(ref, req, opts) {
+    try {
+      const id = decoys && typeof decoys.recordOf === "function" ? decoys.recordOf(ref) : null;
+      if (typeof id !== "string" || !id) return null;
+      const info = infoOf(req, opts && typeof opts === "object" ? opts.ip : undefined), tasks = [];
+      blockIp(info.ip, blockMs);
+      if (reporter) { const t = fire(() => decoys.report(id, info)); if (t) tasks.push(t); }  // local-only mode: nothing is reported
+      containFor("honey_record", info, id, "record", tasks, req);
+      return { decoyId: id, tasks };
+    } catch (e) { onError(e); return null; }
+  }
   // the reporter gets the only way to apply an answer, once, here; it is never exposed on the guard
   if (reporter) reporter.attach(Object.freeze({ apply: (j) => { try { applyConsole(j); } catch (e) { onError(e); } }, onError }));
 
   /** decide one request. info = { method, url, headers, ip, asn?, country?, body? }. Never throws.
    *  @returns {Promise<{ respond: null | { status: number, text: string, headers?: object }, tasks: Promise<unknown>[], rule: string | null }>} */
-  async function decide(info, bodyOpt = bodyOpts) {
+  function decide(info, bodyOpt = bodyOpts) { return decideRaw(info, bodyOpt, undefined); }
+  /** raw = the framework's own request (Express req, Worker Request), handed only to your identify(). */
+  async function decideRaw(info, bodyOpt, raw) {
     const tasks = [];
     try {
       const p = reporter ? fire(() => reporter.tick()) : null; if (p) tasks.push(p);
       const blocking = mode() === "block";
-      if (blocking && isBlocked(info.ip)) return { respond: respond(R.blocked), tasks, rule: null };
+      // TARPIT (contain on): an already-blocked source's 403 goes out after one bounded delay; no hook fires here
+      if (blocking && isBlocked(info.ip)) return tarpit ? { respond: respond(R.blocked), tasks, rule: null, tarpit: true } : { respond: respond(R.blocked), tasks, rule: null };
       const wait = blocking ? limitedFor(info.ip) : 0;
       if (wait > 0) return { respond: respond(R.limited, { [R.limited.retryAfterHeader]: String(Math.ceil(wait / 1000)) }), tasks, rule: null };
       if (decoys) {
@@ -456,8 +740,49 @@ export function createLiveGuard(opts = {}) {
         try { hit = await decoys.inspect(info); } catch (e) { onError(e); }
         if (hit) {
           blockIp(info.ip, blockMs);
+          // decoy runs before requestContext, so build the same minimal fields (path without query) lazily in the
+          // thunk — nothing here is touched when onEvent is unset, and a throw while building (e.g. a custom adapter's
+          // header()) is caught by fire, so it can never turn the decoy's 404/401 into a pass.
+          emitEvent(() => {
+            let dctx = null; try { dctx = requestContext(info, { inspectBody: false }); } catch { /* fail open */ }
+            const dpath = dctx ? ((dctx.path.startsWith("/") ? dctx.path : "/").replace(/[^!-~]/g, "").slice(0, 512) || "/") : "/";
+            return { type: "decoy_hit", action: "blocked", ruleId: null, ref: hit.decoyId, method: dctx ? dctx.method : String(info.method || "").toUpperCase(), path: dpath, ip: info.ip, asn: info.asn, country: info.country, userAgent: dctx ? dctx.header("user-agent").slice(0, 512) : uaOf(info.headers), timestamp: now() };
+          }, tasks);
           if (reporter) { const t = fire(() => decoys.report(hit.decoyId, info)); if (t) tasks.push(t); }  // local-only mode: nothing is reported
-          return { respond: respond(hit.kind === "route" ? R.decoyRoute : R.decoyCanary), tasks, rule: null };
+          if (blocking) containFor(hit.kind === "route" ? "decoy_route" : "canary_key", info, hit.decoyId, hit.kind, tasks, raw);
+          const d = { respond: respond(hit.kind === "route" ? R.decoyRoute : R.decoyCanary), tasks, rule: null };
+          if (blocking && tarpit && hit.kind === "route") d.tarpit = true;  // TARPIT: decoy routes only, never a canary's 401
+          return d;
+        }
+      }
+      // IDENTITY DENY-LIST (opt-in): an inbound request whose identity token is on the operator's local deny-list is
+      // blocked (block mode) or recorded (observe mode), with the decoy block, before the body is parsed. It never
+      // sees or records the raw token (only action/method/path/ip + the usual PII-light fields), never rate-limit-
+      // counts, never blockIp()s, and fails OPEN: a throw or rejection in identityOf reaches onError and the request
+      // falls through to the ordinary rule checks, so decide's response is never flipped shut by an identity error.
+      if (identityDeny) {
+        let hit = false;
+        try {
+          const raw = await raceIdentity(identityOf(info), identityTimeoutMs);
+          if (raw === IDENTITY_TIMEOUT) onError(new Error(`live guard: identityOf timed out after ${identityTimeoutMs}ms`));  // fail open
+          else hit = identityHit(raw, denySet);
+        } catch (e) { onError(e); hit = false; }
+        if (hit) {
+          const action = blocking ? "blocked" : "observed";
+          // the request context is parsed at most once here, and only when the local onEvent sink consumes the fields;
+          // a throw while parsing (hostile encoding) is caught and the fields fall back, so it can never turn the deny
+          // into a pass.
+          let ic;
+          const ictx = () => { if (ic === undefined) { try { ic = requestContext(info, { inspectBody: false }); } catch { ic = null; } } return ic; };
+          const ipath = () => { const c = ictx(); return c ? ((c.path.startsWith("/") ? c.path : "/").replace(/[^!-~]/g, "").slice(0, 512) || "/") : "/"; };
+          const imethod = () => { const c = ictx(); return c ? c.method : String(info.method || "").toUpperCase(); };
+          const iua = () => { const c = ictx(); return c ? c.header("user-agent").slice(0, 512) : uaOf(info.headers); };
+          emitEvent(() => ({ type: "identity_denied", action, ruleId: null, ref: null, method: imethod(), path: ipath(), ip: info.ip, asn: info.asn, country: info.country, userAgent: iua(), timestamp: now() }), tasks);
+          // reporter / console path INTENTIONALLY OMITTED pending the G2 privacy verdict: an identity deny stays LOCAL —
+          // it emits only to the local onEvent sink, never over the network (a reporter.event could reach the shared
+          // brain). All other reporter.event calls (rule matches, decoys, slams) are unaffected.
+          if (blocking) return { respond: respond(R.blocked), tasks, rule: "identity.denied" };
+          // observe mode: do NOT block; fall through to the ordinary rule checks
         }
       }
       const ctx = requestContext(info, bodyOpt);
@@ -465,7 +790,10 @@ export function createLiveGuard(opts = {}) {
       // SLAM: a path Xtarwall proved for your org is denied (any mode); a slammed rule blocks even in observe mode
       const sl = activeSlams();
       const sp = sl.length ? slamPathHit(ctx, sl) : null;
-      if (sp) { const q = trapEvent("slam_blocked", info, path, sp.id); if (q) tasks.push(q); return { respond: respond(R.blocked), tasks, rule: null }; }
+      if (sp) {
+        emitEvent(() => ({ type: "slam_blocked", action: "blocked", ruleId: sp.ruleId ?? null, ref: sp.id, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
+        const q = trapEvent("slam_blocked", info, path, sp.id); if (q) tasks.push(q); return { respond: respond(R.blocked), tasks, rule: null };
+      }
       const sr = new Set(sl.filter((s) => s.ruleId).map((s) => s.ruleId));
       let r = null, forced = false;
       if (!blocking && sr.size) { r = matchRules(ctx, rules.filter((x) => sr.has(x.id))); forced = !!r; }
@@ -477,6 +805,7 @@ export function createLiveGuard(opts = {}) {
         if (strictUploads && info.unscanned) {
           const action = blocking ? "blocked" : "observed";
           if (local && hints && !hinted) hintOnce("body.unscanned", action);
+          emitEvent(() => ({ type: "rule_match", action, ruleId: "body.unscanned", ref: null, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
           if (reporter) {
             const q = fire(() => reporter.event("body.unscanned", action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), method: ctx.method, path }));
             if (q) tasks.push(q);
@@ -487,6 +816,7 @@ export function createLiveGuard(opts = {}) {
       }
       const action = blocking || forced ? "blocked" : "observed";
       if (local && hints && !hinted) hintOnce(r.id, action);
+      emitEvent(() => ({ type: "rule_match", action, ruleId: r.id, ref: null, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
       if (reporter) {
         const q = fire(() => reporter.event(r.id, action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), method: ctx.method, path }));
         if (q) tasks.push(q);
@@ -501,17 +831,27 @@ export function createLiveGuard(opts = {}) {
   function express() {
     return (req, res, next) => {
       const info = { method: req.method, url: req.originalUrl || req.url, headers: req.headers, ip: ipOf(req), body: req.body };
-      decide(info).then((d) => {
+      decideRaw(info, bodyOpts, req).then(async (d) => {
         if (!d.respond) { next(); return; }
-        res.statusCode = d.respond.status;
-        res.setHeader?.("content-type", R.contentType);
-        for (const [k, v] of Object.entries(d.respond.headers || {})) res.setHeader?.(k, v);
-        res.end(d.respond.text);
+        try {
+          if (d.tarpit) {  // TARPIT: one bounded delay; a client that hangs up frees its slot at once
+            const ac = typeof AbortController === "function" ? new AbortController() : null;
+            const stop = () => { try { ac?.abort(); } catch { /* ignore */ } };
+            res.once?.("close", stop);
+            try { await pause(ac?.signal); } finally { res.off?.("close", stop); }
+            if (res.writableEnded || res.destroyed) return;
+          }
+          res.statusCode = d.respond.status;
+          res.setHeader?.("content-type", R.contentType);
+          for (const [k, v] of Object.entries(d.respond.headers || {})) res.setHeader?.(k, v);
+          res.end(d.respond.text);
+        } catch (e) { onError(e); }
       }, (e) => { onError(e); next(); });
     };
   }
   /** Cloudflare Worker: export default { fetch: guard.worker(yourHandler) }. Body inspection is off unless workerInspectBody. */
   function worker(handler) {
+    onWorker = true;  // this guard runs on Cloudflare: cf-connecting-ip is Cloudflare's own (honeyRead may read it)
     return async (request, env, ctx) => {
       let d;
       try {
@@ -519,8 +859,11 @@ export function createLiveGuard(opts = {}) {
         if (workerBodyOpts.inspectBody && /^application\/json\b/i.test(request.headers.get("content-type") || "") && Number(request.headers.get("content-length") || "0") <= (workerBodyOpts.maxBody || CONSTANTS.maxBodyDefault)) {
           try { info.body = (await request.clone().text()).slice(0, workerBodyOpts.maxBody || CONSTANTS.maxBodyDefault); } catch (e) { onError(e); }
         }
-        d = await decide(info, workerBodyOpts);
+        d = await decideRaw(info, workerBodyOpts, request);
+        // hook and report tasks are handed to waitUntil BEFORE the tarpit: a client that hangs up during the delay
+        // must not let the runtime cancel an evict or a rotate
         if (d.tasks.length && ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(Promise.all(d.tasks));
+        if (d.tarpit) await pause(request.signal);  // TARPIT: one bounded delay; a client that hangs up frees its slot
       } catch (e) { onError(e); d = null; }
       if (!d || !d.respond) return handler(request, env, ctx);
       return new Response(d.respond.text, { status: d.respond.status, headers: { "content-type": R.contentType, ...(d.respond.headers || {}) } });
@@ -528,7 +871,10 @@ export function createLiveGuard(opts = {}) {
   }
   /** wait for every report the reporter still has queued or in flight (tests; a graceful shutdown). */
   async function drain() { if (reporter) { try { await reporter.drain(); } catch (e) { onError(e); } } }
-  return { local, strictUploads, decide, express, worker, mode, isBlocked, consoleDisabled: () => [...consoleOff], pull: () => (reporter ? fire(() => reporter.pull()) : null), drain,
+  return { local, strictUploads, decide, express, worker, mode, isBlocked, honeyRead,
+    /** a decision with tarpit: true (decide() callers on other frameworks): await this before answering. */
+    tarpit: (signal) => pause(signal),
+    contain: () => ({ on: !!contain, tarpit: tarpit ? tarpit.stats() : null, hooks: contain ? contain.stats() : null }), consoleDisabled: () => [...consoleOff], pull: () => (reporter ? fire(() => reporter.pull()) : null), drain,
     sources: () => ({ blocked: blocked.size, held: holds.size, counting: counts.size, networks: nets.size, heapNodes: blockHeap.size, overflowTokens: bucket.tokens }),
     isHeld: (ip) => { const k = sourceKey(ip); const h = k ? holds.get(k) : undefined; return h !== undefined && h > now(); },
     trap: () => ({ slam: slamOn, slams: activeSlams().map((s) => ({ ...s })) }),

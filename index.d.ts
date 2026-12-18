@@ -80,6 +80,8 @@ export interface DecoyGuard {
   inspect(req: RequestInfo): Promise<DecoyHit | null>;
   /** one touch: blocks locally (blockSeconds) and hands it to the reporter; resolves to the reporter's HTTP status, or 0 (no reporter: nothing sent) */
   report(decoyId: string, req: RequestInfo): Promise<number>;
+  /** the decoyId of honey record `ref`, or null: a lookup only (no report, no block), used by LiveGuard.honeyRead */
+  recordOf(ref: string | number): string | null;
   /** call when your code reads a row; reports (and resolves true) when `ref` is one of your honey records */
   recordRead(ref: string | number, req?: RequestInfo): Promise<boolean>;
   isBlocked(ip: string | undefined): boolean;
@@ -124,7 +126,7 @@ export interface LiveGuardBaseOptions {
   /** replace the shipped rule list */
   rules?: Rule[];
   /** a decoy guard (createDecoyGuard) whose touchers are blocked too */
-  decoys?: Pick<DecoyGuard, "inspect" | "report">;
+  decoys?: Pick<DecoyGuard, "inspect" | "report"> & Partial<Pick<DecoyGuard, "recordOf">>;
   /** how long a decoy toucher or a pulled source is blocked (default 600, max 86,400) */
   blockSeconds?: number;
   /** block mode: a source past `matches` in `perSeconds` gets 429 for `holdSeconds`; false = off */
@@ -149,20 +151,130 @@ export interface LiveGuardBaseOptions {
   /** slam: true lets a verified console answer deny a path (or switch on a shipped rule) Xtarwall proved for your
    *  organisation, 403 even in observe mode (default off; never with allowBlock: false; at most 100, each for at most a
    *  day per answer; "/", wildcards and query strings refused). caseSensitivePaths: true if your routes are. */
-  trap?: { slam?: boolean; caseSensitivePaths?: boolean };
+  trap?: TrapOptions;
+  /** contain hooks and tarpit (opt-in, off by default): they act only with contain: true AND your own mode: "block"
+   *  (a console answer never arms them) AND allowBlock not false AND the hook supplied in `trap`. The guard only CALLS
+   *  your hooks; it never ends a session, rotates a key or switches anything off itself. */
+  contain?: boolean;
   /** local-only mode (no reporter): the first rule match this process records (observe) or the first request it
    *  blocks (block mode) logs ONE line through console.info: what happened, and what XShield from xtarwall.com adds.
    *  Once per process (a Worker: once per isolate), never per request; the line holds the rule id and the mode only,
    *  never request data. false = never (default true). A guard with false does not use up the process's one line. */
   hints?: boolean;
+  /** a local sink called once for each security-relevant event (a rule match in observe or block, a decoy / canary
+   *  hit, a slam block), in local-only mode and with a reporter alike. It gets the same minimal, PII-light fields the
+   *  reporter is given (rule id, action, method, path without its query, IP / ASN / country, user agent, a timestamp) —
+   *  never a body and never a query string. Fire-and-forget (never in the request path; a Worker's waitUntil keeps it
+   *  alive), a throw or a rejection in it reaches onError, never the request. It adds no network code: shipping an
+   *  event is the host app's own job (feeds.js has pure OCSF / ECS / SIEM formatters). Default: unset = nothing happens. */
+  onEvent?: (event: GuardEvent) => void | Promise<unknown>;
+  /** Identity deny-list (opt-in, default off): block an inbound request whose identity token is on the operator's own
+   *  local list. The guard does no crypto and never sees a raw identity — identityOf returns the request's token(s) in
+   *  the SAME opaque form the deny-list holds (hash both sides with hashIdentity). Absent identityOf or an empty
+   *  denyList = off. identityOf gets `info` (its headers is a plain object in Node, a Headers in a Worker), not the raw
+   *  req; it may be async. A throw or rejection fails open (onError is told). A match answers 403 in block mode, and is
+   *  recorded (never blocked, never rate-limit-counted) in observe mode. The list is snapshotted at create time.
+   *
+   *  identityOf runs IN THE REQUEST PATH (it is awaited before the ordinary rule checks), so it must be fast and ideally
+   *  SYNCHRONOUS: extract the one authoritative credential by name and hash it — do not bulk-hash every cookie or header.
+   *  A promise it returns is bounded by identityTimeoutMs (default 50 ms): a hung / never-settling promise does not stall
+   *  the request, it is treated as no identity (fail open, onError told). Return the authoritative token first; the
+   *  deny-set membership scan is bounded, so a token far down a very long list is not guaranteed to be examined. */
+  identityOf?: (info: RequestInfo) => string | string[] | Record<string, unknown> | null | undefined | Promise<string | string[] | Record<string, unknown> | null | undefined>;
+  /** the opaque identity tokens to block, read once at create time (an iterable of non-empty strings, never a bare
+   *  string). A non-empty list that yields no valid string token throws at createLiveGuard time (fail loud, not silent). */
+  denyList?: Iterable<string>;
+  /** how long (ms) a promise returned by identityOf may take before it is bounded and treated as no identity (fail open,
+   *  onError told). Default 50, clamped to [1, 5000]. A synchronous identityOf is never timed. */
+  identityTimeoutMs?: number;
   now?: () => number;
   onError?: (e: unknown) => void;
+}
+
+/** One security event handed to onEvent: the same minimal, PII-light fields the reporter gets, never a body or query. */
+export interface GuardEvent {
+  /** a rule match (observe or block, including body.unscanned), a decoy / canary touch, a slam block, or an identity
+   *  deny-list hit */
+  type: "rule_match" | "decoy_hit" | "slam_blocked" | "identity_denied";
+  /** "observed" = recorded, the request went through; "blocked" = answered 403 (a decoy and a slam are always blocked;
+   *  an identity hit is blocked in block mode, observed in observe mode) */
+  action: "observed" | "blocked";
+  /** the matched rule id (rule_match, or a slammed rule); null for a decoy hit, a path-only slam or an identity hit */
+  ruleId: string | null;
+  /** the decoy id (decoy_hit) or the slam id (slam_blocked); null for a rule match or an identity hit (the raw
+   *  identity token is never carried) */
+  ref: string | null;
+  method: string;
+  /** the path, without its query string */
+  path: string;
+  ip?: string;
+  asn?: number;
+  country?: string;
+  userAgent?: string;
+  /** ms since the epoch, from the guard's own clock (now) */
+  timestamp: number;
 }
 
 export interface Decision {
   respond: null | { status: number; text: string; headers?: Record<string, string> };
   tasks: Promise<unknown>[];
   rule: string | null;
+  /** contain on with trap.tarpit: await guard.tarpit(signal) before answering (express() and worker() do it for you) */
+  tarpit?: true;
+}
+
+/** who made the request, as your identify(req) reads it (strings, capped at 256; null when unknown) */
+export interface ContainIdentity { readonly userId: string | null; readonly sessionId: string | null }
+/** what triggered a contain hook: frozen, null-prototype, nothing from headers or body, never the canary value */
+export interface ContainContext {
+  readonly reason: "decoy_route" | "canary_key" | "honey_record";
+  readonly decoyId: string;
+  readonly source: string | null;
+  readonly method: string | null;
+  /** the request path, no query string */
+  readonly path: string;
+  /** the guard's clock (ms) */
+  readonly at: number;
+}
+
+export interface TrapOptions {
+  /** slam: true lets a verified console answer deny a path (or switch on a shipped rule) Xtarwall proved for your
+   *  organisation, 403 even in observe mode (default off; never with allowBlock: false; at most 100, each for at most a
+   *  day per answer; "/", wildcards and query strings refused). */
+  slam?: boolean;
+  /** caseSensitivePaths: true if your routes are (slam path matching) */
+  caseSensitivePaths?: boolean;
+  /** contain: your request object (Express req, Worker Request, or the info you passed to decide) -> who it is.
+   *  Return a SERVER-VERIFIED identity only (a session your app checked, a JWT whose signature you verified), never a
+   *  raw header or an unverified token; return the session id so evict ends that one session. Synchronous only: a
+   *  promise = no identity (onError told once). Read on the hit request only; a throw = no identity (onError is told). */
+  identify?: (req: any) => { userId?: string | number | null; sessionId?: string | number | null } | null | undefined;
+  /** contain: end this identity's session. Called once per identity per dedupeSeconds; never awaited on the request path.
+   *  On a decoy ROUTE hit or a honey read only for a same-origin script request (Sec-Fetch-Site same-origin, mode cors /
+   *  same-origin, dest empty; else an Origin whose host is the Host header): a cross-site link, image, prefetch or form
+   *  never evicts. */
+  onEvict?: (identity: ContainIdentity, ctx: ContainContext) => unknown;
+  /** contain: rotate your real key `keyRef` (mapped in `keys` from the canary decoyId that was presented); at most once
+   *  per key reference per process */
+  onRotate?: (keyRef: string, ctx: ContainContext) => unknown;
+  /** contain: switch off / fence `component` (mapped in `components` from the decoyId that was touched). A route hit or
+   *  a honey read isolates only on a same-origin script request carrying an identity from identify(); a canary always. */
+  onIsolate?: (component: string, ctx: ContainContext) => unknown;
+  /** canary decoyId -> your own key reference (the canary value is never passed to a hook); at most 1,000 */
+  keys?: Record<string, string>;
+  /** decoyId -> your component name; at most 1,000 */
+  components?: Record<string, string>;
+  /** route decoyIds whose hit may call onIsolate (opt-in per decoy), and only on a same-origin script request with a
+   *  verified identity (needs identify). Warning: any signed-in user calling a listed route from your pages switches
+   *  the component off until you switch it back on. */
+  isolateOnRoute?: string[];
+  /** each hook at most this many calls a minute (default 30, 1-1,000) */
+  maxPerMinute?: number;
+  /** one (hook, key) at most once in this many seconds (default 300, 10-86,400); evict is keyed by the identity */
+  dedupeSeconds?: number;
+  /** delay a decoy route's 404 and an already-blocked source's 403 by one bounded wait: delayMs default 5,000 (max
+   *  30,000), maxConcurrent default 32 (max 1,024); no free slot = no delay; a client that hangs up frees its slot */
+  tarpit?: boolean | { delayMs?: number; maxConcurrent?: number };
 }
 
 export interface LiveGuard {
@@ -187,6 +299,16 @@ export interface LiveGuard {
   sources(): { blocked: number; held: number; counting: number; networks: number; heapNodes: number; overflowTokens: number };
   /** whether slams are switched on, and the slams in force now */
   trap(): { slam: boolean; slams: Slam[] };
+  /** your code read a row: when `ref` is a honey record of the decoy guard, the reader's source is blocked, reported
+   *  (with a reporter) and, when contain is on, the contain hooks run. null = not a honey record. In a Worker, pass
+   *  the tasks to ctx.waitUntil. Never throws. The source IP: opts.ip (one you trust) wins, then your ipOf(req); a
+   *  Fetch Request's cf-connecting-ip is read only on a guard whose worker() was called (off Cloudflare anyone can
+   *  send that header); otherwise the Node rules (req.ip / proxyHops / socket peer). */
+  honeyRead(ref: string | number, req: any, opts?: { ip?: string }): { decoyId: string; tasks: Promise<unknown>[] } | null;
+  /** one bounded tarpit delay (a Decision with tarpit: true); resolves false at once when off or no slot is free */
+  tarpit(signal?: AbortSignal): Promise<boolean>;
+  /** whether contain is on, the tarpit's counters and the hooks' counters */
+  contain(): { on: boolean; tarpit: null | { active: number; applied: number; skipped: number; peak: number; delayMs: number; maxConcurrent: number }; hooks: null | { called: number; deduped: number; dropped: number; failed: number } };
   /** the ids of the rules this guard checks */
   rules: string[];
 }
@@ -194,3 +316,34 @@ export interface LiveGuard {
 export declare function createLiveGuard(opts?: LiveGuardOptions): LiveGuard;
 /** the key a source is blocked and counted by: IPv4 as is, IPv4-mapped IPv6 as its IPv4, other IPv6 as its /64 */
 export declare function sourceKey(ip: string): string | undefined;
+
+/** HMAC-SHA-256(secret, value) as a lower-case hex string — the opaque token the guard's denyList / identityOf compare.
+ *  Hash both sides with the same secret (node:crypto's createHmac gives the same token synchronously in Node). Uses the
+ *  global Web Crypto (Node 20+ and Workers); secret and value must both be non-empty strings. */
+export declare function hashIdentity(secret: string, value: string): Promise<string>;
+
+// ---- Feeds: pure formatters (no network code) that map one GuardEvent into a SIEM / SOAR / IdP shape ----------------
+
+/** Options every formatter takes: the product it stamps on its output, and (OCSF) an optional repo / app id. */
+export interface FeedOptions {
+  /** override the product name, vendor and url (default XDefend / Xtarwall) */
+  product?: { name?: string; vendor?: string; url?: string; version?: string };
+  /** the product version to stamp; omitted from the output when absent (nothing is hard-coded) */
+  productVersion?: string;
+  /** OCSF only: an id for the app / repo the event came from, used in resource ids */
+  repoId?: string;
+}
+
+/** the severity level a formatter gives an event: "high" for a decoy or slam hit, "medium" for a block, "low" for an
+ *  observed match (never "proven"; XDefend does not claim a match is real). */
+export declare function feedSeverity(event: GuardEvent): "low" | "medium" | "high";
+/** a short, body-free sentence describing the event (the OCSF / ECS message and the SIEM row's Message) */
+export declare function describeFeedEvent(event: GuardEvent): string;
+/** map one GuardEvent to an OCSF 1.10.0 Detection Finding (class_uid 2004), matched to @xtarwall/xwatch's envelope */
+export declare function toOcsf(event: GuardEvent, opts?: FeedOptions): Record<string, unknown>;
+/** map one GuardEvent to an Elastic Common Schema (ECS) document (observer=waf) */
+export declare function toEcs(event: GuardEvent, opts?: FeedOptions): Record<string, unknown>;
+/** map one GuardEvent to a flat Sentinel-style SIEM / webhook row (reusing XWatch's column names) */
+export declare function toSiemEvent(event: GuardEvent, opts?: FeedOptions): Record<string, string | number>;
+/** the columns a toSiemEvent row carries, in a stable order */
+export declare const SIEM_COLUMNS: readonly string[];

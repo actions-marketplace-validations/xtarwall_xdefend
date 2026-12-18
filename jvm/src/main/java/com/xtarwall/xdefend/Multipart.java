@@ -229,6 +229,8 @@ final class Multipart {
         long seen;
         String state = "start";
         boolean bad, tooLarge;
+        // a part the guard could not fully inspect (opaque binary); XDefend.strictUploads turns this into body.unscanned
+        boolean unscanned;
         final List<String> fieldNames = new ArrayList<>();
         final List<List<String>> fieldTexts = new ArrayList<>();
         final Body.ViewSet docs = new Body.ViewSet();
@@ -427,7 +429,10 @@ final class Multipart {
             if (p.file && !Body.TEXT_CT.matcher(Js.pyTrim(p.ct)).find()) {
                 byte[] head = variants.get(0);
                 if (head.length > Body.SNIFF_BYTES) head = Arrays.copyOf(head, Body.SNIFF_BYTES);
-                if (Body.sniff(head).isEmpty()) return; // a real binary upload: never inspected nor size-limited
+                if (Body.sniff(head).isEmpty()) {
+                    unscanned = true; // opaque binary bytes: a scanning blind spot (strictUploads can refuse it)
+                    return; // a real binary upload: never inspected nor size-limited
+                }
             }
             if (p.over) tooLarge = true;
             Body.ViewSet texts = new Body.ViewSet();

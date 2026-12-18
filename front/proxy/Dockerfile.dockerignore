@@ -5,6 +5,8 @@
 !guard.js
 !rules.js
 !client.js
+!feeds.js
+!identity.js
 !LICENSE
 !NOTICE
 !front/shared.js

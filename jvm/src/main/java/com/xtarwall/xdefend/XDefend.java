@@ -46,6 +46,7 @@ public final class XDefend {
     static final Response PAYLOAD_TOO_LARGE = new Response(413, "Payload Too Large", null);
     static final Response UNSUPPORTED_ENCODING = new Response(415, "Unsupported Media Type", null);
     static final String TOO_LARGE = "body.too-large", ENCODING = "body.encoding", UNINSPECTABLE = "body.uninspectable";
+    static final String UNSCANNED = "body.unscanned";
 
     static {
         Js.JsObject g = Spec.at("guard"), r = Spec.obj(g.get("responses")), rl = Spec.obj(g.get("rateLimit"));
@@ -84,7 +85,7 @@ public final class XDefend {
     // ---- options in force --------------------------------------------------------------------------------------------
 
     final Mode localMode;
-    final boolean allowBlock, hints, inspectBody, rlOn, tooLargeOn, encodingOn, uninspectOn;
+    final boolean allowBlock, hints, inspectBody, rlOn, tooLargeOn, encodingOn, uninspectOn, unscannedOn, strictUploads;
     final List<Rules.Rule> rules = new ArrayList<>();
     final DecoyGuard decoys;
     final double blockMs, rlMatches, rlPerMs, rlHoldMs, maxSources;
@@ -124,6 +125,8 @@ public final class XDefend {
         tooLargeOn = !off.contains(TOO_LARGE);
         encodingOn = !off.contains(ENCODING);
         uninspectOn = !off.contains(UNINSPECTABLE);
+        unscannedOn = !off.contains(UNSCANNED);
+        strictUploads = o.strictUploads;
         for (Rules.Rule r : Rules.ALL) if (!off.contains(r.id)) rules.add(r);
         rlOn = !o.rateLimitOff;
         rlMatches = clamp(o.rlMatches, RL_MATCHES);
@@ -641,7 +644,9 @@ public final class XDefend {
          * and never a second parse of the bytes.
          */
         public List<BodyPart> parts() {
-            if (!read || uninspectable || !unread.isEmpty() || parts == null) return null;
+            // "unscanned" means the body WAS read whole (a part was just left un-scanned), so the parts still stand;
+            // only too-large / encoding (an unread body) withhold them
+            if (!read || uninspectable || (!unread.isEmpty() && !unread.equals("unscanned")) || parts == null) return null;
             return parts;
         }
 
@@ -788,7 +793,8 @@ public final class XDefend {
         }
         ins.uninspectable = bv != null && bv.uninspectable;
         if (bv != null && (!bv.views.isEmpty() || bv.uninspectable)) info.body = bv;
-        if (unread.equals("too-large") && !tooLargeOn || unread.equals("encoding") && !encodingOn) unread = "";
+        if (unread.equals("too-large") && !tooLargeOn || unread.equals("encoding") && !encodingOn
+                || unread.equals("unscanned") && !unscannedOn) unread = "";
         ins.unread = unread;
         return ins;
     }
@@ -862,7 +868,9 @@ public final class XDefend {
         if (scan.seen == 0) return new Object[] {new BodyViews(null, false), ""};
         Multipart.Result res = scan.result();
         if (!res.bad && !res.tooLarge && scan.complete()) ins.parts = Collections.unmodifiableList(new ArrayList<>(scan.slices));
-        return new Object[] {new BodyViews(res.views, res.bad), res.tooLarge ? "too-large" : ""};
+        // strict uploads: a part the guard could not fully inspect (opaque binary) fails closed (403 in block mode)
+        String unread = res.tooLarge ? "too-large" : (strictUploads && scan.unscanned && !res.bad ? "unscanned" : "");
+        return new Object[] {new BodyViews(res.views, res.bad), unread};
     }
 
     /**
@@ -874,7 +882,9 @@ public final class XDefend {
             Decision d = decide(ins.info);
             Response resp = d.respond();
             if (resp == null && !ins.unread.isEmpty() && mode() == Mode.BLOCK) {
-                resp = ins.unread.equals("encoding") ? UNSUPPORTED_ENCODING : PAYLOAD_TOO_LARGE;
+                // body.unscanned -> 403 Forbidden (matching body.uninspectable), encoding -> 415, else 413
+                resp = ins.unread.equals("encoding") ? UNSUPPORTED_ENCODING
+                        : ins.unread.equals("unscanned") ? BLOCKED : PAYLOAD_TOO_LARGE;
             }
             return resp;
         } catch (RuntimeException e) {

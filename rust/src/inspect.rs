@@ -292,11 +292,14 @@ impl Inspection {
                 } else {
                     scan.feed(&[], true);
                     if scan.seen > 0 {
+                        let unscanned = scan.unscanned();
                         let (v, bad, too_large) = scan.result();
                         views.views = v;
                         views.uninspectable |= bad;
                         if too_large {
                             unread = "too-large";
+                        } else if g.strict_uploads && unscanned && !views.uninspectable {
+                            unread = "unscanned"; // strict uploads: a part the guard could not fully inspect (403 in block mode)
                         }
                     }
                 }
@@ -305,7 +308,7 @@ impl Inspection {
         if !views.views.is_empty() || views.uninspectable {
             self.info.body = Body::Views(views);
         }
-        if unread == "too-large" && !g.too_large_on || unread == "encoding" && !g.encoding_on {
+        if unread == "too-large" && !g.too_large_on || unread == "encoding" && !g.encoding_on || unread == "unscanned" && !g.unscanned_on {
             unread = "";
         }
         let mut d = g.decide(&self.info);
@@ -313,6 +316,9 @@ impl Inspection {
             // after every rule and view
             d.respond = Some(if unread == "encoding" {
                 Response { status: 415, text: "Unsupported Media Type".into(), headers: Vec::new() }
+            } else if unread == "unscanned" {
+                // 403 Forbidden, matching body.uninspectable (an un-inspectable part)
+                Response { status: 403, text: "Forbidden".into(), headers: Vec::new() }
             } else {
                 Response { status: 413, text: "Payload Too Large".into(), headers: Vec::new() }
             });

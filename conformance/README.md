@@ -53,8 +53,16 @@ A case may carry two optional fields so a behaviour only some ports implement ca
   switch is proven off everywhere by the same case.
 
 This is how a follow-on port turns a behaviour on cleanly: it implements the capability, adds its name to that port's
-`CAPS` (JVM, PHP, Ruby, .NET and Rust advertise none today and skip the `strictUploads` cases; the Python and Go
-conformance runners advertise `strictUploads` and run them — the JS core's strict refusal is covered by its unit test,
-since the JS http-cases runner replays only the `express` cases), and the gated cases start running against it with no
+`CAPS` (all language conformance runners — Python, Go, JVM, PHP, Ruby, .NET and Rust — advertise `strictUploads` and
+run the gated cases; the JS core's strict refusal is covered by its unit test, since the JS http-cases runner replays
+only the `express` cases), and the gated cases start running against it with no
 change to the shared file. The
 `capabilities` block at the top of `http-cases.json` lists the known capability names.
+
+## Contain hooks (not in these files)
+
+The contain hooks and tarpit (`contain: true`, JavaScript package, opt-in and off by default) never change an answer:
+a decoy route is still `404`, a canary key still `401`, a blocked source still `403`. They only call the app's own
+functions and may delay an answer, so no case here covers them and every answer above holds with contain on or off.
+The JavaScript behaviour a port must match (three switches, signals, arguments, dedupe and caps, tarpit bounds) is
+tested in `test/defend-contain.test.js`.

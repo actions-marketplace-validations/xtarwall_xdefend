@@ -10,6 +10,8 @@
       "guard.js",
       "rules.js",
       "client.js",
+      "feeds.js",
+      "identity.js",
       "README.md",
       "LICENSE",
       "NOTICE",
