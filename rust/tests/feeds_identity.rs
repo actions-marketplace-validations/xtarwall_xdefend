@@ -50,8 +50,10 @@ fn formatters_match_the_js_golden_byte_for_byte() {
     let cols: Vec<String> = doc.get("columns").unwrap().as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_string()).collect();
     assert_eq!(cols, xdefend::SIEM_COLUMNS.to_vec());
     let cases = doc.get("cases").unwrap().as_object().unwrap();
-    assert_eq!(cases.len(), 8, "every golden case is checked");
-    assert!(cases.iter().any(|(k, _)| k == "empty-ruleid"));
+    assert_eq!(cases.len(), 11, "every golden case is checked");
+    for edge in ["empty-ruleid", "empty-ref", "empty-ip", "asn-zero"] {
+        assert!(cases.iter().any(|(k, _)| k == edge), "golden carries the {} edge case", edge);
+    }
     for (name, c) in cases {
         let ev = event_of(c.get("ev").unwrap());
         let o = opts_of(c.get("opts"));

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Feeds golden: explicit `""` ref / ip and asn 0 are pinned; Go, JVM and .NET keep asn 0 like JS.** Three new cases (`empty-ref`, `empty-ip`, `asn-zero`) in the shared feeds golden, now WRITTEN by `scripts/gen-feeds-golden.mjs` from feeds.js / identity.js (`--check` exits 1 on drift; test/defend-feeds.test.js fails when the Python master or the PHP / Ruby copy drifts; the PHP copy, which had lagged, now carries every case). feeds.js reads `Number.isFinite(asn)`, so an explicit 0 now reaches `autonomous_system` / `source.as` / `Asn` in Go (new `Event.HasASN`, `json:",omitempty"`, zero value unchanged), the JVM (package-private `Event.of` takes an `Integer` asn) and .NET (internal `int?` constructor); a guard-built event still reads 0 as absent, so no decision or live event changes. Python, PHP, Ruby and Rust already matched.
+
 ## 0.1.5 — 2026-12-19
 
 The JavaScript package `xdefend` (npm, JSR) moves to 0.1.5; the per-language ports keep their own package versions until each is published to its registry (the Rust crate should go out as 0.2.0: `Info` and `Options` gained public fields).

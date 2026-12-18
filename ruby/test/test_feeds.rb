@@ -18,7 +18,8 @@ class TestFeeds < Minitest::Test
   def test_formatters_match_node_golden_byte_for_byte
     g = load_json(FIX)
     assert_equal g["columns"], XDefend::SIEM_COLUMNS
-    assert_equal 8, g["cases"].size
+    assert_equal 11, g["cases"].size
+    %w[empty-ruleid empty-ref empty-ip asn-zero].each { |k| assert g["cases"].key?(k), "golden carries the #{k} edge case" }
     g["cases"].each do |name, c|
       ev = c["ev"]
       assert_equal c["severity"], XDefend.feed_severity(ev), name

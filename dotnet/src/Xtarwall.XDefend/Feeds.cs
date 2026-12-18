@@ -141,11 +141,11 @@ public static class Feeds
         if (ev.RuleId.Length != 0) types.Add(ev.RuleId);
 
         var evidence = new Dictionary<string, object> { ["url"] = one("path", ev.Path) };
-        if (ev.Ip.Length != 0 || ev.Asn != 0 || ev.Country.Length != 0)
+        if (ev.Ip.Length != 0 || ev.hasAsn || ev.Country.Length != 0)
         {
             var src = new Dictionary<string, object>();
             if (ev.Ip.Length != 0) src["ip"] = ev.Ip;
-            if (ev.Asn != 0) src["autonomous_system"] = one("number", ev.Asn);
+            if (ev.hasAsn) src["autonomous_system"] = one("number", ev.Asn);
             if (ev.Country.Length != 0) src["location"] = one("country", ev.Country);
             evidence["src_endpoint"] = src;
         }
@@ -232,7 +232,7 @@ public static class Feeds
         }
         var source = new Dictionary<string, object>();
         if (ev.Ip.Length != 0) source["ip"] = ev.Ip;
-        if (ev.Asn != 0) source["as"] = one("number", ev.Asn);
+        if (ev.hasAsn) source["as"] = one("number", ev.Asn);
         if (ev.Country.Length != 0) source["geo"] = one("country_iso_code", ev.Country);
         @out["source"] = source;
         @out["http"] = one("request", one("method", ev.Method));
@@ -273,7 +273,7 @@ public static class Feeds
             ["Method"] = ev.Method,
             ["Path"] = ev.Path,
             ["SourceIp"] = ev.Ip,
-            ["Asn"] = ev.Asn != 0 ? (object)ev.Asn : "",
+            ["Asn"] = ev.hasAsn ? (object)ev.Asn : "",
             ["Country"] = ev.Country,
             ["UserAgent"] = ev.UserAgent,
             ["Message"] = DescribeFeedEvent(ev),

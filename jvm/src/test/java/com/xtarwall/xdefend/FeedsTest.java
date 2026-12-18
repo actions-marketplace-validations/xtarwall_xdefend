@@ -291,7 +291,7 @@ class FeedsTest {
             Js.JsObject e = (Js.JsObject) c.get("ev");
             Object asn = e.get("asn"), ts = e.get("timestamp");
             Event ev = Event.of(str(e, "type"), str(e, "action"), str(e, "ruleId"), str(e, "ref"), str(e, "method"), str(e, "path"),
-                    str(e, "ip"), asn instanceof Double ? ((Double) asn).intValue() : 0, str(e, "country"), str(e, "userAgent"),
+                    str(e, "ip"), asn instanceof Double ? (Integer) ((Double) asn).intValue() : null, str(e, "country"), str(e, "userAgent"),
                     ts instanceof Double ? (Double) ts : 0);
             Js.JsObject o = (Js.JsObject) c.get("opts");
             Feeds.FeedOptions opts = Feeds.FeedOptions.create().productVersion(str(o, "productVersion")).repoId(str(o, "repoId"));

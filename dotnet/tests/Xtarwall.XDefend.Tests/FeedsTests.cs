@@ -54,7 +54,7 @@ public class FeedsTests
     static Event FromGolden(JsonElement ev)
     {
         string S(string k) => ev.TryGetProperty(k, out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
-        int asn = ev.TryGetProperty("asn", out var a) && a.ValueKind == JsonValueKind.Number ? a.GetInt32() : 0;
+        int? asn = ev.TryGetProperty("asn", out var a) && a.ValueKind == JsonValueKind.Number ? a.GetInt32() : null;
         return new Event(S("type"), S("action"), S("ruleId"), S("ref"), S("method"), S("path"), S("ip"), asn, S("country"), S("userAgent"),
             ev.GetProperty("timestamp").GetDouble());
     }
@@ -88,7 +88,7 @@ public class FeedsTests
             Assert.DoesNotContain("proven", Js(Feeds.ToOcsf(ev, opts)));
             n++;
         }
-        Assert.Equal(8, n);
+        Assert.Equal(11, n); // incl. the empty-ruleid, empty-ref, empty-ip and asn-zero edge cases
         var h = root.GetProperty("hmac");
         Assert.Equal(h.GetProperty("token").GetString(), Identity.HashIdentity(h.GetProperty("secret").GetString(), h.GetProperty("value").GetString()));
     }

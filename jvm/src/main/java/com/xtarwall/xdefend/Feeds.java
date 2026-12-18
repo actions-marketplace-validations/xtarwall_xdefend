@@ -166,10 +166,10 @@ public final class Feeds {
         // http_request last — the same insertion order as feeds.js.
         Map<String, Object> evidence = new LinkedHashMap<>();
         evidence.put("url", one("path", ev.path()));
-        if (!ev.ip().isEmpty() || ev.asn() != 0 || !ev.country().isEmpty()) {
+        if (!ev.ip().isEmpty() || ev.hasAsn() || !ev.country().isEmpty()) {
             Map<String, Object> src = new LinkedHashMap<>();
             if (!ev.ip().isEmpty()) src.put("ip", ev.ip());
-            if (ev.asn() != 0) src.put("autonomous_system", one("number", ev.asn()));
+            if (ev.hasAsn()) src.put("autonomous_system", one("number", ev.asn()));
             if (!ev.country().isEmpty()) src.put("location", one("country", ev.country()));
             evidence.put("src_endpoint", src);
         }
@@ -275,7 +275,7 @@ public final class Feeds {
         }
         Map<String, Object> source = new LinkedHashMap<>();
         if (!ev.ip().isEmpty()) source.put("ip", ev.ip());
-        if (ev.asn() != 0) source.put("as", one("number", ev.asn()));
+        if (ev.hasAsn()) source.put("as", one("number", ev.asn()));
         if (!ev.country().isEmpty()) source.put("geo", one("country_iso_code", ev.country()));
         out.put("source", source);
         out.put("http", one("request", one("method", ev.method())));
@@ -309,7 +309,7 @@ public final class Feeds {
     public static Map<String, Object> toSiemEvent(Event ev, FeedOptions opts) {
         if (opts == null) opts = DEFAULT_OPTS;
         FeedProduct pr = opts.resolved();
-        Object asn = ev.asn() != 0 ? (Object) ev.asn() : "";
+        Object asn = ev.hasAsn() ? (Object) ev.asn() : "";
         Map<String, Object> row = new LinkedHashMap<>();
         row.put("TimeGenerated", iso(ms(ev)));
         row.put("Tool", pr.name);
