@@ -406,11 +406,23 @@ module XDefend
           if scan.equal?(UNINSPECTABLE)
             views = UNINSPECTABLE
           elsif scan && Body.multipart_too_large?(guard, cl)
-            unread = "too-large" # never read or spooled: the app reads the stream
+            # never read or spooled: the app reads the stream. Hard size cap; strict + body.too-large off still fails
+            # closed so an un-scanned over-cap body is not released (F5 sibling).
+            unread = guard.strict_uploads? && !guard.too_large_on? && guard.unscanned_on? ? "unscanned" : "too-large"
           elsif scan
             views, unread = read_multipart(env, input, scan, ct)
-            if unread.nil? && !views.equal?(UNINSPECTABLE) && guard.strict_uploads? && scan.unscanned?
-              unread = "unscanned" # strict uploads: a part the guard could not fully inspect (403 in block mode)
+            # strict uploads, enabled-aware so the downstream gate cannot drop the block (F5). A part the guard could
+            # not fully inspect - an opaque binary part (scan.unscanned?) OR a scanned field past the read budget
+            # (unread "too-large", within max_upload) - fails closed as body.unscanned (403) when that rule is on; when
+            # it is off the too-large signal keeps its own answer, so disabling body.unscanned loses no too-large block.
+            # The stop-at-max_upload case (over_limit?) is a hard size cap: too-large (413) unless body.too-large was
+            # disabled under strict, when it still fails closed. UNINSPECTABLE keeps its own answer.
+            if guard.strict_uploads? && !views.equal?(UNINSPECTABLE)
+              if scan.over_limit?
+                unread = "unscanned" if !guard.too_large_on? && guard.unscanned_on?
+              elsif (scan.unscanned? || unread == "too-large") && guard.unscanned_on?
+                unread = "unscanned"
+              end
             end
           else
             views, unread = read_plain(guard, env, input, "any", enc, ct)

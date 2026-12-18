@@ -32,13 +32,20 @@ type httpCase struct {
 
 // caps are the capabilities this port's adapter advertises; a case requiring one it does not is skipped (see
 // conformance/README.md). strictUploads is implemented here.
-var caps = map[string]bool{"strictUploads": true}
+var caps = map[string]bool{"strictUploads": true, "disableRules": true}
 
 // opts turns a case's options into New's Options (only the keys this port reads).
 func (c httpCase) opts(mode Mode) Options {
 	o := Options{Mode: mode, Hints: Bool(false)}
 	if v, ok := c.Options["strictUploads"].(bool); ok {
 		o.StrictUploads = v
+	}
+	if d, ok := c.Options["disable"].([]any); ok {
+		for _, x := range d {
+			if s, ok := x.(string); ok {
+				o.Disable = append(o.Disable, s)
+			}
+		}
 	}
 	return o
 }

@@ -770,8 +770,10 @@ public sealed class XDefend
         {
             get
             {
-                // "unscanned" means the body WAS read whole (a part was just left un-scanned), so the parts still stand;
-                // only too-large / encoding (an unread body) withhold them
+                // "unscanned" from an opaque part means the body WAS read whole (that part was just left un-scanned), so
+                // the parts still stand; too-large / encoding (an unread body) withhold them. Since F5, "unscanned" can
+                // also stand in for a strict-mode too-large scan (bytes past the budget), where parts was never set
+                // (parts == null below withholds them, as it should).
                 if (!read || uninspectable || (unread.Length != 0 && unread != "unscanned") || parts == null) return null;
                 return parts;
             }
@@ -955,7 +957,7 @@ public sealed class XDefend
                 {
                     (bv, unread) = await readPlain(ins, "any", "", rd, bodyCt).ConfigureAwait(false);
                 }
-                else if (r.contentLength > maxUpload) unread = "too-large";
+                else if (r.contentLength > maxUpload) unread = (strictUploads && !tooLargeOn && unscannedOn) ? "unscanned" : "too-large"; // hard cap, never read: strict + body.too-large off still fails closed (F5 sibling)
                 else
                 {
                     (bv, unread) = await readMultipart(ins, scan, rd).ConfigureAwait(false);
@@ -1162,13 +1164,18 @@ public sealed class XDefend
             // whatever happened (a scanner error too), the app's body is the copy, then the rest of the stream
             ins.replay = new SequenceStream(sp.reader(), rest);
         }
-        if (over) return (new BodyViews(null, false), "too-large");
+        if (over) return (new BodyViews(null, false), (strictUploads && !tooLargeOn && unscannedOn) ? "unscanned" : "too-large"); // stopped at maxUpload: strict + body.too-large off still fails closed (F5 sibling)
         scan.feed(buf, 0, true);
         if (scan.seen == 0) return (new BodyViews(null, false), "");
         Multipart.Result res = scan.result();
         if (!res.bad && !res.tooLarge && scan.complete()) ins.parts = new List<BodyPart>(scan.slices).AsReadOnly();
-        // strict uploads: a part the guard could not fully inspect (opaque binary) fails closed (403 in block mode)
-        string unread = res.tooLarge ? "too-large" : (strictUploads && scan.unscanned && !res.bad ? "unscanned" : "");
+        // strict uploads, enabled-aware so the downstream gate cannot drop the block (F5). A part the guard could not
+        // fully inspect — an opaque binary part (scan.unscanned) OR a scanned field past the read budget (res.tooLarge,
+        // within maxUpload) — fails closed as body.unscanned (403) when that rule is on; when it is off the too-large
+        // signal keeps its own answer, so disabling body.unscanned loses no too-large block. Outside strict unchanged.
+        string unread = (strictUploads && !res.bad && (scan.unscanned || res.tooLarge))
+            ? (unscannedOn ? "unscanned" : (res.tooLarge ? "too-large" : ""))
+            : (res.tooLarge ? "too-large" : "");
         return (new BodyViews(res.views, res.bad), unread);
     }
 

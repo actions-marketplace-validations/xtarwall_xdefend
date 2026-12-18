@@ -786,10 +786,24 @@ def asgi_middleware(guard, app):
                 views = UNINSPECTABLE
             elif scan is not None and multipart_too_large(guard, _int(headers.get("content-length"))):
                 unread = "too-large"  # never read or spooled: the app reads the live stream
+                # hard size cap; strict + body.too-large off still fails closed so an un-scanned over-cap body is not released (F5 sibling)
+                if guard._strict_uploads and not guard._too_large_on and guard._unscanned_on:
+                    unread = "unscanned"
             elif scan is not None:
                 views, unread = await _asgi_multipart(scan, replay, receive)
-                if unread is None and guard._strict_uploads and scan.unscanned:
-                    unread = "unscanned"  # strict uploads: an un-inspectable part fails closed (403 in block mode)
+                # strict uploads, enabled-aware so the downstream gate cannot drop the block (F5). A part the guard could
+                # not fully inspect — an opaque binary part (scan.unscanned) OR a scanned field past the read budget
+                # (unread "too-large", within max_upload) — fails closed as body.unscanned (403) when that rule is on;
+                # when it is off the too-large signal keeps its own answer, so disabling body.unscanned loses no too-large
+                # block. The stop-at-max_upload case (over_limit) is a hard size cap: it keeps too-large (413) unless the
+                # operator disabled body.too-large under strict, when it still fails closed. views is UNINSPECTABLE only
+                # for a malformed part (bad), which keeps its own answer.
+                if guard._strict_uploads and views is not UNINSPECTABLE:
+                    if scan.over_limit():
+                        if not guard._too_large_on and guard._unscanned_on:
+                            unread = "unscanned"
+                    elif (scan.unscanned or unread == "too-large") and guard._unscanned_on:
+                        unread = "unscanned"
             elif kind and not unread:
                 if skip_read(guard, kind, _int(headers.get("content-length"))):
                     unread = "too-large"
@@ -859,14 +873,24 @@ def info_from_environ(guard, env, read_body=None, read_all=None):
         views = UNINSPECTABLE
     elif scan is not None and multipart_too_large(guard, _int(env.get("CONTENT_LENGTH"))):
         unread = "too-large"  # never read or spooled: the app reads the live stream
+        # hard size cap; strict + body.too-large off still fails closed so an un-scanned over-cap body is not released (F5 sibling)
+        if guard._strict_uploads and not guard._too_large_on and guard._unscanned_on:
+            unread = "unscanned"
     elif scan is not None:
         if read_all and read_all(scan):
             if scan.over_limit():
                 unread = "too-large"  # the guard stopped at max_upload; the rest goes to the app uninspected
+                # hard size cap: keep too-large unless the operator disabled body.too-large under strict, when the
+                # un-scanned remainder still fails closed as body.unscanned (F5 sibling)
+                if guard._strict_uploads and not guard._too_large_on and guard._unscanned_on:
+                    unread = "unscanned"
             elif scan.seen:
                 views, unread = scan.result()
-                if unread is None and guard._strict_uploads and scan.unscanned:
-                    unread = "unscanned"  # strict uploads: an un-inspectable part fails closed (403 in block mode)
+                # strict uploads, enabled-aware (F5): a scanned part the guard could not fully inspect fails closed as
+                # body.unscanned (403) when that rule is on; when off, the too-large signal keeps its own answer so a
+                # disabled body.unscanned loses no too-large block.
+                if guard._strict_uploads and views is not UNINSPECTABLE and (scan.unscanned or unread == "too-large") and guard._unscanned_on:
+                    unread = "unscanned"
     elif kind and not unread and read_body:
         if skip_read(guard, kind, _int(env.get("CONTENT_LENGTH"))):
             unread = "too-large"

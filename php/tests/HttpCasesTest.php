@@ -8,17 +8,23 @@ declare(strict_types=1);
 // holds the guard to that answer, and PhpParserTest proves each listed reading.
 require_once __DIR__ . '/Server.php';
 
-// the capabilities this port's adapter advertises; a case requiring one it does not is skipped (see conformance/README.md)
-const HTTP_CASES_CAPS = ['strictUploads'];
+// the capabilities this port's adapter advertises; a case requiring one it does not is skipped (see conformance/README.md).
+// disableRules: the php -S router reads XDEFEND_TEST_DISABLE, so the runner starts a strict server variant per disable-set
+// (the body is consumed by the SAPI before any PHP runs, so the guard's options are server-level, not request bytes).
+const HTTP_CASES_CAPS = ['strictUploads', 'disableRules'];
 
-function http_router_port(string $mode, bool $strict = false): int
+function http_router_port(string $mode, bool $strict = false, array $disable = []): int
 {
     $dir = __DIR__ . '/http';
     $env = ['XDEFEND_TEST_MODE' => $mode];
     if ($strict) {
         $env['XDEFEND_TEST_STRICT'] = '1';
     }
-    return Server::start('router-' . $mode . ($strict ? '-strict' : ''), $env, [[], [$dir . '/router.php']]);
+    if ($disable) {
+        $env['XDEFEND_TEST_DISABLE'] = implode(',', $disable);
+    }
+    $key = 'router-' . $mode . ($strict ? '-strict' : '') . ($disable ? '-dis-' . str_replace(['.', ','], '_', implode(',', $disable)) : '');
+    return Server::start($key, $env, [[], [$dir . '/router.php']]);
 }
 
 T::test('http-cases: every case through php -S (block status, observe report)', static function (): void {
@@ -41,11 +47,20 @@ T::test('http-cases: every case through php -S (block status, observe report)', 
             continue;
         }
         $strict = !empty(($c['options'] ?? [])['strictUploads']);
+        $disable = ($c['options'] ?? [])['disable'] ?? [];
         $body = base64_decode($c['body64'] ?? '', true);
         $headers = $c['headers'];
         $raw = Server::raw($c['method'], $c['target'], $headers, (string) $body, !empty($c['chunked']))[0];
-        [$st] = Server::send($strict ? $blockStrict : $block, $raw);
-        [, $h] = Server::send($strict ? $observeStrict : $observe, $raw);
+        if ($disable) {
+            // a per-case disable set: its own strict server variants (started lazily, cached by Server::start)
+            $blockPort = http_router_port('block', $strict, $disable);
+            $observePort = http_router_port('observe', $strict, $disable);
+        } else {
+            $blockPort = $strict ? $blockStrict : $block;
+            $observePort = $strict ? $observeStrict : $observe;
+        }
+        [$st] = Server::send($blockPort, $raw);
+        [, $h] = Server::send($observePort, $raw);
         $reported = ($h['x-xdefend-rule'] ?? '-') !== '-';
         $want = isset($dev[$c['id']]) ? ['block' => $dev[$c['id']]['php']['block'], 'observe' => $dev[$c['id']]['php']['observe']] : ['block' => $c['block'], 'observe' => $c['observe']];
         if (isset($dev[$c['id']])) {
