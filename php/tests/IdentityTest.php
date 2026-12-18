@@ -191,6 +191,7 @@ T::test('identity: identityOf receives info (method, url, headers), not a raw re
     $seen = null;
     $g = XDefend::create(['mode' => 'block', 'hints' => false, 'denyList' => ['z'], 'identityOf' => static function ($info) use (&$seen) { $seen = $info; return null; }]);
     $g->decide(['method' => 'DELETE', 'url' => '/a/b?q=1', 'headers' => ['user-agent' => 'ua/x'], 'ip' => '203.0.113.30']);
+    T::ok(is_array($seen), 'identityOf was called with an info array');
     T::eq('DELETE', $seen['method']);
     T::eq('/a/b?q=1', $seen['url']);
     T::eq('ua/x', $seen['headers']['user-agent']);
@@ -250,6 +251,7 @@ T::test('wave1: among the synthetic body.* rules ONLY body.unscanned emits (too-
     T::eq(403, $d['respond']['status']);
     T::eq('body.unscanned', $d['rule']);
     T::eq(1, count($events), 'body.unscanned emits one rule_match');
+    T::ok(isset($events[0]), 'event 0 present');
     T::eq('rule_match', $events[0]['type']);
     T::eq('body.unscanned', $events[0]['ruleId']);
     // body.too-large / body.encoding / body.uninspectable: answered, but NEVER emitted.
@@ -280,6 +282,7 @@ T::test('wave1: phantom double-emit — an early blocked-IP answer never also em
     $d1 = $g->decide(['method' => 'GET', 'url' => '/trap', 'headers' => [], 'ip' => '203.0.113.95']);
     T::eq(404, $d1['respond']['status'], 'the decoy answered');
     T::eq(1, count($events), 'one decoy_hit event');
+    T::ok(isset($events[0]), 'event 0 present');
     T::eq('decoy_hit', $events[0]['type']);
     T::ok($g->isBlocked('203.0.113.95'), 'the decoy blocked the IP');
     $events = []; // clear; now a blocked-IP request that would otherwise be body.unscanned
@@ -341,6 +344,7 @@ T::test('wave1: phantom double-emit — an early DECOY answer never also emits a
     $d = $g->decide(['method' => 'POST', 'url' => '/trap', 'headers' => [], 'ip' => '203.0.113.96', 'unread' => 'unscanned']);
     T::eq(404, $d['respond']['status'], 'the decoy answered');
     T::eq(1, count($events), 'exactly one event');
+    T::ok(isset($events[0]), 'event 0 present');
     T::eq('decoy_hit', $events[0]['type'], 'the single event is the decoy hit, not a phantom body.unscanned');
 });
 
@@ -410,6 +414,7 @@ T::test('wave1: Globals::guard called twice in one request (prepend.php + index.
         T::eq('probe.secret-file', $d1['rule']);
         T::eq('probe.secret-file', $d2['rule'], 'the second call returns the cached decision');
         T::eq(1, count($events), 'one request = one event, even across two guard() calls');
+        T::ok(isset($events[0]), 'event 0 present');
         T::eq('rule_match', $events[0]['type']);
         T::eq('/.env', $events[0]['path']);
     } finally {

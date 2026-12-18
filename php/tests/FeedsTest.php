@@ -261,6 +261,7 @@ T::test('feeds/onEvent: a throwing onEvent never breaks the request and reaches 
     $d = $g->decide(feeds_req('203.0.113.6', '/.env'));
     T::eq(403, $d['respond']['status'], 'the request is still answered');
     T::eq(1, count($errs));
+    T::ok(isset($errs[0]) && $errs[0] instanceof \Throwable, 'onError got a Throwable');
     T::ok(strpos((string) $errs[0]->getMessage(), 'sync boom') !== false, 'onError was told');
 });
 

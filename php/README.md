@@ -138,7 +138,7 @@ $deny = [XDefend\Identity::hashIdentity($secret, 'revoked-session-id')];
 $guard = XDefend\XDefend::create([
     'mode'       => 'block',
     'denyList'   => $deny,
-    'identityOf' => fn (array $info) => isset($info['headers']['x-session'])
+    'identityOf' => fn (array $info) => ($info['headers']['x-session'] ?? '') !== ''
         ? XDefend\Identity::hashIdentity($secret, $info['headers']['x-session']) : null,
 ]);
 ```

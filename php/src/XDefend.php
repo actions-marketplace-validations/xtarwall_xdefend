@@ -70,12 +70,12 @@ final class XDefend
     private bool $identityDeny = false;
     private float $identityTimeoutMs;
 
-    public static function create(array $options = []): self
+    public static function create(#[\SensitiveParameter] array $options = []): self
     {
         return new self($options);
     }
 
-    public function __construct(array $o = [])
+    public function __construct(#[\SensitiveParameter] array $o = [])
     {
         Rules::load();
         $g = Rules::$SPEC['guard'];
@@ -317,6 +317,11 @@ final class XDefend
     public function tooLargeOn(): bool
     {
         return $this->tooLargeOn;
+    }
+
+    public function encodingOn(): bool
+    {
+        return $this->encodingOn;
     }
 
     public function unscannedOn(): bool
@@ -599,13 +604,13 @@ final class XDefend
             $p = (is_string($c->path) && strncmp($c->path, '/', 1) === 0) ? $c->path : '/';
             $p = (string) preg_replace('/[^!-~]/', '', $p); // strip anything outside printable ASCII 0x21..0x7E
             $p = $p === '' ? '/' : Js::slice($p, 512);
-            return [$c->method, $p, Js::slice($c->header('user-agent'), 512)];
+            return [$c->method, $p, self::evText(Js::slice($c->header('user-agent'), 512), 512)];
         }
         // fallback: method uppercased (else GET), path "/", user-agent read from the raw headers, each capped at 512
         $m = $info['method'] ?? null;
         $method = (is_string($m) && $m !== '') ? Js::upper($m) : 'GET';
         $headers = $info['headers'] ?? null;
-        $ua = is_array($headers) ? Js::slice(Rules::headerOf($headers, 'user-agent'), 512) : '';
+        $ua = is_array($headers) ? self::evText(Js::slice(Rules::headerOf($headers, 'user-agent'), 512), 512) : '';
         return [$method, '/', $ua];
     }
 
@@ -613,9 +618,34 @@ final class XDefend
     private function ev(string $type, string $action, array $info, ?string $ruleId = null, ?string $ref = null): array
     {
         [$method, $path, $ua] = $this->evRequest($info);
-        return ['type' => $type, 'action' => $action, 'ruleId' => $ruleId, 'ref' => $ref, 'method' => $method,
-            'path' => $path, 'ip' => $info['ip'] ?? null, 'asn' => $info['asn'] ?? null, 'country' => $info['country'] ?? null,
-            'userAgent' => $ua, 'timestamp' => $this->evNow()];
+        $t = static fn ($v) => is_string($v) ? self::evText($v) : $v;
+        return ['type' => $type, 'action' => $action, 'ruleId' => $ruleId, 'ref' => $ref, 'method' => $t($method),
+            'path' => $t($path), 'ip' => $t($info['ip'] ?? null), 'asn' => $t($info['asn'] ?? null),
+            'country' => $t($info['country'] ?? null), 'userAgent' => $t($ua), 'timestamp' => $this->evNow()];
+    }
+
+    /** an event string as valid UTF-8, applied AFTER truncation: a valid string is returned byte-for-byte unchanged;
+     *  otherwise every byte >= 0x80 becomes "?" (no mbstring needed, so `php -n` behaves the same), then the result is
+     *  re-capped at $max UTF-16 units. Without it a raw invalid-UTF-8 User-Agent (or ip / method) makes json_encode of
+     *  the feed row return false, and an attacker could keep their own requests out of the SIEM feed. */
+    private static function evText(string $s, int $max = 0): string
+    {
+        if ($s === '' || preg_match('//u', $s) === 1) {
+            return $s;
+        }
+        $s = (string) preg_replace('/[\x80-\xFF]/', '?', $s);
+        return $max > 0 ? Js::slice($s, $max) : $s;
+    }
+
+    /** print_r / var_dump never show the callables (identityOf / onEvent may capture the HMAC secret), the deny tokens or
+     *  the per-source state: only the settings and a deny-list count. var_export and an (array) cast bypass this. */
+    public function __debugInfo(): array
+    {
+        return ['mode' => $this->mode(), 'rules' => count($this->rules), 'strictUploads' => $this->strictUploads,
+            'maxRead' => $this->maxRead, 'maxUpload' => $this->maxUpload, 'proxyHops' => $this->proxyHops,
+            'decoys' => $this->decoys !== null, 'onEvent' => $this->onEvent !== null ? '[callable]' : null,
+            'identityOf' => $this->identityOf !== null ? '[callable]' : null,
+            'denyList' => $this->denySet !== null ? count($this->denySet) . ' token(s)' : null];
     }
 
     // ---- the decision ------------------------------------------------------------------------------------------

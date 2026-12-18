@@ -32,7 +32,7 @@ final class Identity
 
     /** HMAC-SHA-256(secret, value) as a lower-case hex string. `secret` and `value` must both be non-empty strings
      *  (hashed as UTF-8). The result is stable for the same (secret, value) pair and changes when the secret changes. */
-    public static function hashIdentity($secret, $value): string
+    public static function hashIdentity(#[\SensitiveParameter] $secret, #[\SensitiveParameter] $value): string
     {
         if (!is_string($secret) || $secret === '') {
             throw new \InvalidArgumentException('hashIdentity: secret must be a non-empty string');

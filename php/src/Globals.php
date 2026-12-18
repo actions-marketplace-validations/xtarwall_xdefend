@@ -27,7 +27,7 @@ final class Globals
      * An error while reading the request is body.uninspectable (403 in block mode), never a pass; only an XDefend that
      * cannot be created at all (bad options) lets the request through.
      */
-    public static function guard($guard = null, bool $exit = true): array
+    public static function guard(#[\SensitiveParameter] $guard = null, bool $exit = true): array
     {
         $prev = $_SERVER[self::DECISION_KEY] ?? null;
         if (is_array($prev) && array_key_exists('respond', $prev) && array_key_exists('rule', $prev)) {
@@ -288,6 +288,11 @@ final class Globals
         // body.unscanned (403) ENABLED-AWARE: only when that rule is on, so the downstream gate cannot drop the block.
         // When body.unscanned is off the too-large signal keeps its own answer (413 if that rule is on), so disabling
         // body.unscanned loses no too-large block (F5). Outside strict, too-large stands.
+        // body.encoding disabled: an unknown Content-Encoding is no answer of its own, so fall through to the
+        // too-large / unscanned checks below (an oversized $_POST stays 413, never an uninspected pass)
+        if ($unread === 'encoding' && !$g->encodingOn()) {
+            $unread = null;
+        }
         if ($unread !== null) {
             $info['unread'] = $unread;
         } elseif (!$bad && $g->strictUploads() && $g->unscannedOn() && ($unscanned || $tooLarge)) {
