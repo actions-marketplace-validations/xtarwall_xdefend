@@ -327,15 +327,24 @@ public final class XDefend {
      * deny-set. identityOf is synchronous in Java, so a hostile implementation could hang the request; it is driven on
      * a daemon worker thread and raced against a timer. Any timeout, throw or Error inside identityOf fails OPEN
      * (returns false, onError told), so an identity error can never flip a request shut. The number of in-flight
-     * workers is bounded by identitySlots: a full set fails OPEN without starting a thread, so a hung identity backend
-     * cannot leak OS threads without limit. The slot a started worker takes is released EXACTLY once, in the worker's
+     * workers is bounded by identitySlots: when the set is full, identityOf runs INLINE on the
+     * calling thread (no timer, JS/Python sync parity) instead of starting a thread, so a hung identity backend cannot
+     * leak OS threads without limit AND load can never switch the deny-list off. A timed-out worker is interrupted. The slot a started worker takes is released EXACTLY once, in the worker's
      * own finally, so neither a timeout nor a start failure can leak the capacity (fail-open-forever).
      */
     private boolean identityDeniedToken(Info info) {
         final Info ci = info.copyWithoutBody(); // a snapshot: a leaked worker still reading after the timeout sees its own copy
         if (!identitySlots.tryAcquire()) {
-            onError(new IllegalStateException("live guard: identity check workers exhausted; identityOf not run (failing open)"));
-            return false; // no permit taken: no leak
+            // Every worker slot is busy (a flood of concurrent requests, or hung identityOf calls holding slots). The
+            // deny-list is NEVER skipped for load: identityOf runs INLINE on the calling thread with no timer, exactly
+            // like JS's synchronous identityOf path (guard.js raceIdentity returns a non-thenable as-is) and Python's
+            // sync path. An inline throw still fails OPEN with onError told. No permit was taken, so none can leak.
+            try {
+                return identityHit(identityOf.apply(ci), denySet);
+            } catch (Throwable e) {
+                onError(e instanceof RuntimeException ? (RuntimeException) e : new RuntimeException("live guard: identityOf failed: " + e, e));
+                return false;
+            }
         }
         final AtomicBoolean released = new AtomicBoolean(false);
         final Runnable release = () -> { if (released.compareAndSet(false, true)) identitySlots.release(); };
@@ -365,6 +374,9 @@ public final class XDefend {
         try {
             Object[] res = q.poll((long) identityTimeoutMs, TimeUnit.MILLISECONDS);
             if (res == null) {
+                // interrupt the worker so a cooperative hung identityOf (sleep / wait / interruptible I/O) ends now and
+                // frees its slot; the single-release CAS in its finally still guards the permit
+                worker.interrupt();
                 onError(new IllegalStateException("live guard: identityOf timed out after " + (long) identityTimeoutMs + "ms"));
                 return false; // fail open; the still-running worker releases its own slot when (if) it ends
             }

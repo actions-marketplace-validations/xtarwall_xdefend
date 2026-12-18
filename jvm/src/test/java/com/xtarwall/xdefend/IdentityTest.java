@@ -13,6 +13,8 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -209,13 +211,148 @@ class IdentityTest {
         assertEquals(403, fast.respond().status(), "a fast deny still blocks: timeouts released their worker slots");
     }
 
-    @Test void asyncResolvedDenyBlocks() {
+    @Test void syncComputedDenyBlocks() {
         // the JS "async identityOf" case maps to a synchronous identityOf in the JVM (like Go): a token the operator
         // computes and returns blocks when it is on the list.
         String bad = tok("async-user");
         XDefend g = XDefend.create(new Options().mode(Mode.BLOCK).denyList(Arrays.asList(bad))
                 .identityOf(info -> Arrays.asList(Identity.hashIdentity(SECRET, "async-user"))));
         assertEquals(403, g.decide(req("203.0.113.9")).respond().status());
+    }
+
+    // ---- PR #31 fix round: slot exhaustion never skips the deny-list, timeouts interrupt, duplicate headers -----------
+
+    @Test @Timeout(30) void slotsExhaustedDenyListStillRunsInline() {
+        // HIGH: with every worker slot taken, identityOf used to be SKIPPED (fail open). It now runs inline.
+        String bad = tok("flood-bad");
+        XDefend g = XDefend.create(new Options().mode(Mode.BLOCK).denyList(Arrays.asList(bad)).identityOf(info -> Arrays.asList(bad)));
+        int held = g.identitySlots.drainPermits();
+        try {
+            assertEquals(XDefend.IDENTITY_THREAD_SLOTS, held);
+            Decision d = g.decide(req("203.0.113.100"));
+            assertNotNull(d.respond(), "slots exhausted: the deny-listed token is still blocked (inline run)");
+            assertEquals(403, d.respond().status());
+            assertEquals(0, g.identitySlots.availablePermits(), "the inline run takes no permit");
+        } finally {
+            g.identitySlots.release(held);
+        }
+    }
+
+    @Test @Timeout(30) void inlineThrowFailsOpenWithOnError() {
+        List<Throwable> errs = Collections.synchronizedList(new ArrayList<>());
+        XDefend g = XDefend.create(new Options().mode(Mode.BLOCK).onError(errs::add).denyList(Arrays.asList("z"))
+                .identityOf(info -> { throw new IllegalStateException("inline boom"); }));
+        int held = g.identitySlots.drainPermits();
+        try {
+            assertNull(g.decide(req("203.0.113.101")).respond(), "an inline throw fails open");
+            assertTrue(errs.stream().anyMatch(e -> e.toString().contains("inline boom")));
+        } finally {
+            g.identitySlots.release(held);
+        }
+    }
+
+    @Test @Timeout(60) void concurrentHungIdentityOfStillCatchesDeniedToken() throws Exception {
+        // 64 concurrent requests whose identityOf hangs UNINTERRUPTIBLY hold every slot; a deny-listed token must
+        // still be caught (inline), not skipped.
+        String bad = tok("hung-flood-bad");
+        CountDownLatch gate = new CountDownLatch(1);
+        XDefend g = XDefend.create(new Options().mode(Mode.BLOCK).identityTimeoutMs(5).onError(e -> {}).denyList(Arrays.asList(bad))
+                .identityOf(info -> {
+                    if ("hang".equals(info.headers().get("x-kind"))) {
+                        while (gate.getCount() > 0) {
+                            try { gate.await(); } catch (InterruptedException ignored) { /* deliberately uninterruptible */ }
+                        }
+                        return null;
+                    }
+                    return Arrays.asList(bad);
+                }));
+        try {
+            List<Thread> ts = new ArrayList<>();
+            for (int i = 0; i < XDefend.IDENTITY_THREAD_SLOTS; i++) {
+                Thread t = new Thread(() -> g.decide(Info.of("GET", "/").header("x-kind", "hang").ip("203.0.113.102")));
+                ts.add(t);
+                t.start();
+            }
+            for (Thread t : ts) t.join();
+            assertEquals(0, g.identitySlots.availablePermits(), "every slot is held by a hung worker");
+            Decision d = g.decide(Info.of("GET", "/").header("x-kind", "fast").ip("203.0.113.103"));
+            assertNotNull(d.respond(), "a deny-listed token is caught even with every slot hung");
+            assertEquals(403, d.respond().status());
+        } finally {
+            gate.countDown();
+        }
+    }
+
+    @Test @Timeout(30) void timeoutInterruptsCooperativeWorkerAndFreesSlot() throws Exception {
+        // MEDIUM: a timed-out worker is interrupted, so an interruptible hang ends and its slot comes back.
+        CountDownLatch never = new CountDownLatch(1);
+        XDefend g = XDefend.create(new Options().mode(Mode.BLOCK).identityTimeoutMs(5).onError(e -> {}).denyList(Arrays.asList("z"))
+                .identityOf(info -> {
+                    try { never.await(); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                    return null;
+                }));
+        try {
+            int start = g.identitySlots.availablePermits();
+            assertNull(g.decide(req("203.0.113.104")).respond());
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (g.identitySlots.availablePermits() != start && System.nanoTime() < deadline) Thread.sleep(5);
+            assertEquals(start, g.identitySlots.availablePermits(), "the interrupted worker released its slot");
+        } finally {
+            never.countDown();
+        }
+    }
+
+    @Test void duplicateHeaderHeaderValuesSeesEveryValue() {
+        // MEDIUM: headers() joins a repeated header ("junk, revoked"); headerValues keeps each value separate.
+        String bad = tok("revoked-key");
+        java.util.function.Function<Info, List<String>> perValue = info -> {
+            List<String> out = new ArrayList<>();
+            for (String v : info.headerValues("X-Api-Key")) if (!v.isEmpty()) out.add(tok(v));
+            return out;
+        };
+        XDefend g = XDefend.create(new Options().mode(Mode.BLOCK).denyList(Arrays.asList(bad)).identityOf(perValue));
+        Info dup = Info.of("GET", "/").headerValues("X-Api-Key", Arrays.asList("junk", "revoked-key")).ip("203.0.113.105");
+        assertEquals(Arrays.asList("junk", "revoked-key"), dup.headerValues("x-api-key"));
+        assertEquals("junk, revoked-key", dup.headers().get("x-api-key"), "the rules still read the Node-joined form");
+        assertEquals(403, g.decide(dup).respond().status(), "the deny-listed second value is caught");
+        // the joined form alone misses it (the hole headerValues closes)
+        XDefend joined = XDefend.create(new Options().mode(Mode.BLOCK).denyList(Arrays.asList(bad))
+                .identityOf(info -> Arrays.asList(tok(info.headers().get("x-api-key")))));
+        assertNull(joined.decide(Info.of("GET", "/").headerValues("X-Api-Key", Arrays.asList("junk", "revoked-key")).ip("203.0.113.106")).respond());
+        // the adapter path (XDefend.Request, as the servlet filter fills it from getHeaders) carries every value too
+        XDefend.Request r = new XDefend.Request("GET", "/").peer("203.0.113.107")
+                .header("X-Api-Key", Arrays.asList("revoked-key", "junk")).body(null, 0);
+        try (XDefend.Inspection ins = g.inspect(r)) {
+            assertEquals(403, g.answer(ins).status());
+        }
+        // a single header() value and an absent header
+        assertEquals(Collections.singletonList("v"), Info.of("GET", "/").header("X-Api-Key", "v").headerValues("x-api-key"));
+        assertTrue(Info.of("GET", "/").headerValues("x-api-key").isEmpty());
+    }
+
+    @Test void scanCapBoundary1023Caught1024Not() {
+        String bad = tok("cap-edge");
+        List<String> at1023 = new ArrayList<>();
+        for (int i = 0; i < XDefend.IDENTITY_SCAN_CAP - 1; i++) at1023.add("");
+        at1023.add(bad); // index 1023: the last examined slot
+        List<String> at1024 = new ArrayList<>(at1023.subList(0, XDefend.IDENTITY_SCAN_CAP - 1));
+        at1024.add("");
+        at1024.add(bad); // index 1024: past the cap (intentional silent bound, Rules #12)
+        XDefend g1 = XDefend.create(new Options().mode(Mode.BLOCK).denyList(Arrays.asList(bad)).identityOf(info -> at1023));
+        XDefend g2 = XDefend.create(new Options().mode(Mode.BLOCK).denyList(Arrays.asList(bad)).identityOf(info -> at1024));
+        assertEquals(403, g1.decide(req("203.0.113.108")).respond().status(), "index 1023 is examined");
+        assertNull(g2.decide(req("203.0.113.109")).respond(), "index 1024 is past IDENTITY_SCAN_CAP");
+    }
+
+    @Test void observeIdentityDeniedThenRuleMatchTwoEvents() {
+        String bad = tok("observe-both");
+        List<Event> events = Collections.synchronizedList(new ArrayList<>());
+        XDefend g = XDefend.create(new Options().now(() -> 1).onEvent(events::add).denyList(Arrays.asList(bad)).identityOf(info -> Arrays.asList(bad)));
+        assertNull(g.decide(req("203.0.113.110", "/.env")).respond(), "observe mode never blocks");
+        assertEquals(2, events.size(), "identity_denied then rule_match (JS parity), got " + events);
+        assertEquals("identity_denied", events.get(0).type());
+        assertEquals("rule_match", events.get(1).type());
+        assertEquals("observed", events.get(1).action());
     }
 
     @Test void hashIdentityVectorStableDiffersBySecretRejectsEmpties() {

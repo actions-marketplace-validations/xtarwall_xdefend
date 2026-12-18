@@ -125,6 +125,11 @@ public final class Options {
      * non-empty {@code denyList} are set. It is run bounded by {@link #identityTimeoutMs} and ALWAYS fails OPEN (a throw
      * or a timeout lets the request fall through to the ordinary rules; {@link #onError} is told). The guard does no
      * crypto and never sees a raw identity. The {@link Info} it receives carries a snapshot of the headers.
+     *
+     * <p>For a header that can be sent more than once (an {@code X-Api-Key}, a cookie), read
+     * {@link Info#headerValues(String)} and return a token for EVERY value: {@link Info#headers()} holds the Node-joined
+     * form ({@code "A, B"}), while a servlet app's {@code getHeader} authenticates with the first value only, so hashing
+     * the joined form lets a duplicated header hide a deny-listed value.
      */
     public Options identityOf(Function<Info, List<String>> f) { identityOf = f; return this; }
 

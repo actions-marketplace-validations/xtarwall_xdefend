@@ -13,7 +13,12 @@
   operator's local deny-list — fails open, the 1,024-value examined-count bound, whole-token compare, fail-loud on a bad
   list, never rate-limit-counted, and delivered via `onEvent` only (no network path exists in the JVM port). A slow or
   hung synchronous `identityOf` is bounded on a worker thread capped by a 64-permit set; a timeout or start failure
-  releases its permit so the deny-list can never silently fail open forever. No Maven dependency added; default-off
+  releases its permit so the deny-list can never silently fail open forever. When every permit is busy, `identityOf`
+  runs inline on the request thread (no timer, JS/Python sync parity) instead of being skipped, so load can never
+  switch the deny-list off; a timed-out worker is interrupted so a cooperative hang frees its slot. `Info` gains
+  `headerValues(String)` (every value of a repeated header, kept separate, filled from the servlet `getHeaders`):
+  `identityOf` should read it for a header that can repeat, since a servlet app authenticates with the first value
+  while `headers()` holds the Node-joined form. No Maven dependency added; default-off
   behaviour is unchanged. `Info` gains optional `asn` / `country` source enrichment carried only on a feed event.
 
 - **Python port of the feeds sink and the identity deny-list (both opt-in, default OFF).** The Python guard now takes

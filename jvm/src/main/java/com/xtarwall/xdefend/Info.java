@@ -41,7 +41,11 @@ public final class Info {
 
     /** Sets a header (the name in any case); a header set twice keeps the last value. */
     public Info header(String name, String value) {
-        if (name != null && value != null) headers.put(name.toLowerCase(Locale.ROOT), value);
+        if (name != null && value != null) {
+            String n = name.toLowerCase(Locale.ROOT);
+            headers.put(n, value);
+            if (rawHeaders.containsKey(n)) rawHeaders.put(n, new ArrayList<>(Collections.singletonList(value)));
+        }
         return this;
     }
 
@@ -117,6 +121,23 @@ public final class Info {
     public String ip() { return ip; }
 
     public Map<String, String> headers() { return Collections.unmodifiableMap(headers); }
+
+    /**
+     * Every value of one header as sent, in order, each kept SEPARATE (the name in any case; an empty list when absent).
+     * {@link #headers()} joins a repeated header as Node does ({@code "A, B"}), but a servlet app's
+     * {@code getHeader(name)} returns only the FIRST value, so an identity read from the joined form can differ from the
+     * identity the app authenticates. An {@link Options#identityOf} should read this for any header that can repeat
+     * (an API-key header, a cookie) and return a token for every value. Filled from the servlet request's
+     * {@code getHeaders(name)} by the filter, from {@link #headerValues(String, List)}, or from {@link #header} (one value).
+     */
+    public List<String> headerValues(String name) {
+        if (name == null) return Collections.emptyList();
+        String n = name.toLowerCase(Locale.ROOT);
+        List<String> raw = rawHeaders.get(n);
+        if (raw != null && !raw.isEmpty()) return Collections.unmodifiableList(new ArrayList<>(raw));
+        String v = headers.get(n);
+        return v == null ? Collections.<String>emptyList() : Collections.singletonList(v);
+    }
 
     static final class JsonText {
         final String text;

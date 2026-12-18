@@ -110,6 +110,15 @@ class FeedsTest {
         assertTrue(errs.get(0).toString().contains("sync boom"));
     }
 
+    @Test void onEventThrowingErrorNeverBreaksRequest() {
+        List<Throwable> errs = Collections.synchronizedList(new ArrayList<>());
+        Options o = new Options().mode(Mode.BLOCK).now(() -> 6000).onError(errs::add).onEvent(e -> { throw new Error("error boom"); });
+        XDefend g = XDefend.create(o);
+        Decision d = g.decide(req("203.0.113.16", "/.env", "GET"));
+        assertEquals(403, d.respond().status(), "an Error (not a RuntimeException) from onEvent never flips the answer");
+        assertTrue(errs.stream().anyMatch(e -> e.toString().contains("error boom")), "onError told: " + errs);
+    }
+
     @Test void onEventUnsetBuildsNothingClockNeverRead() {
         AtomicInteger n = new AtomicInteger();
         XDefend g = XDefend.create(new Options().mode(Mode.BLOCK).rateLimitOff().hints(false).now(() -> { n.incrementAndGet(); return 1000; }));
@@ -180,6 +189,17 @@ class FeedsTest {
         assertEquals("rule_match", ev.type());
         assertEquals("body.unscanned", ev.ruleId());
         assertEquals("observed", ev.action());
+    }
+
+    @Test void bodyUnscannedDisabledEmitsNothing() {
+        List<Event> events = new ArrayList<>();
+        Options o = new Options().mode(Mode.BLOCK).hints(false).strictUploads(true).disable("body.unscanned");
+        sink(o, events);
+        XDefend g = XDefend.create(o);
+        try (XDefend.Inspection ins = g.inspect(multipart("/upload", opaqueUpload()))) {
+            assertNull(g.answer(ins), "body.unscanned disabled: the opaque part is not refused");
+        }
+        assertTrue(events.isEmpty(), "a disabled body.unscanned emits no event, got " + events);
     }
 
     @Test void decoyWithOpaqueUploadNoPhantomUnscanned() {
