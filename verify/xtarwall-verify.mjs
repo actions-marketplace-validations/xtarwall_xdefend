@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Xtarwall record verifier. Apache-2.0. One file, Node 18+, node:crypto only, no network.
+// Xtarwall record verifier. Apache-2.0. One file, Node 18+, Node built-ins only (no packages), no network.
 //
 // Checks, without trusting Xtarwall or the org that runs it:
 //   1. a signed ledger export (the hash chain, every Ed25519 signature, and optional checkpoints), and
@@ -10,10 +10,13 @@
 //   node verify/xtarwall-verify.mjs trace <pack.json | dir> [--pubkey <...> [--root <...>]] [--export <ledger.json>] [--json]
 //
 // Exit codes: 0 = PASS, 1 = FAIL (or a pack that is only INTACT: no org key given; or input refused as evidence:
-// duplicate keys, non-canonical numbers, over the size or nesting cap), 2 = usage or unreadable input.
+// duplicate keys, non-canonical numbers, invalid UTF-8, over the size or nesting cap), 2 = usage or unreadable input,
+// 3 = PASS (SOURCE NOT PROVEN): every signature holds, but the pack's source address cannot be re-hashed (an old-format
+// record and an IPv6 claim). Treat 3 as NOT a plain pass in scripts.
 // Written from the published formats (verify/README.md), not from Xtarwall's engine code.
 import { createHash, createPublicKey, verify as edVerify } from "node:crypto";
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readSync, readdirSync, statSync } from "node:fs";
+import { isIP } from "node:net";
 import { join, basename } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -52,8 +55,71 @@ const spkiHex = (key) => key.export({ type: "spki", format: "der" }).toString("h
 /** a key id: the first 16 hex of sha256 over the public key's SPKI DER. */
 export const keyIdOf = (key) => sha256(key.export({ type: "spki", format: "der" })).slice(0, 16);
 const isPlainEmpty = (p) => p == null || (typeof p === "object" && !Array.isArray(p) && Object.keys(p).length === 0);
-/** an IPv6 address: the engine hashes the sender's spelling of it, while packs carry Postgres's normalised spelling. */
+/** an IPv6 address (old-format records hashed the sender's spelling of it; packs carry Postgres's normalised spelling). */
 const isV6 = (ip) => typeof ip === "string" && ip.includes(":");
+
+// ---- source-key version 2: addresses normalised the way Postgres host(inet) prints them ----------------------------
+
+/** The source-key / fingerprint version that marks a normalised address (`sourceKeyV: 2`, `fingerprintV: 2`). */
+export const SOURCE_KEY_VERSION = 2;
+/**
+ * An address as Postgres host(inet) prints it (what records carrying version 2 hash, and what packs carry):
+ *  - IPv4: dotted decimal;
+ *  - IPv6: lowercase hex, no leading zeros, the LONGEST run of two or more zero words (the first on a tie) as "::", and
+ *    an IPv4-mapped (::ffff:a.b.c.d) or IPv4-compatible (::a.b.c.d) address with its last 32 bits in dotted form.
+ * Anything that is not an address (or has a zone id, fe80::1%eth0) is returned as given.
+ */
+export function normaliseIp(ip) {
+  const v = isIP(ip);
+  if (v === 4) return ip.split(".").map((x) => String(Number(x))).join(".");
+  if (v !== 6 || ip.includes("%")) return ip;
+  let s = ip.toLowerCase();
+  let tail = [];
+  const dot = s.lastIndexOf(":");
+  if (s.slice(dot + 1).includes(".")) {
+    const q = s.slice(dot + 1).split(".").map(Number);
+    tail = [(q[0] << 8) | q[1], (q[2] << 8) | q[3]];
+    s = s.slice(0, dot + 1);
+    if (!s.endsWith("::")) s = s.slice(0, -1);
+  }
+  const parse = (part) => (part === "" ? [] : part.split(":").map((h) => parseInt(h, 16)));
+  let words;
+  if (s.includes("::")) {
+    const [a, b] = s.split("::");
+    const head = parse(a), rest = [...parse(b), ...tail];
+    words = [...head, ...new Array(8 - head.length - rest.length).fill(0), ...rest];
+  } else words = [...parse(s), ...tail];
+  if (words.length !== 8 || words.some((w) => !Number.isInteger(w) || w < 0 || w > 0xffff)) return ip;
+  let best = { base: -1, len: 0 }, cur = { base: -1, len: 0 };
+  for (let i = 0; i < 8; i++) {
+    if (words[i] === 0) { if (cur.base === -1) cur = { base: i, len: 1 }; else cur.len++; }
+    else if (cur.base !== -1) { if (best.base === -1 || cur.len > best.len) best = cur; cur = { base: -1, len: 0 }; }
+  }
+  if (cur.base !== -1 && (best.base === -1 || cur.len > best.len)) best = cur;
+  if (best.base !== -1 && best.len < 2) best = { base: -1, len: 0 };
+  let out = "";
+  for (let i = 0; i < 8; i++) {
+    if (best.base !== -1 && i >= best.base && i < best.base + best.len) { if (i === best.base) out += ":"; continue; }
+    if (i !== 0) out += ":";
+    if (i === 6 && best.base === 0 && (best.len === 6 || (best.len === 5 && words[5] === 0xffff))) {
+      out += `${words[6] >> 8}.${words[6] & 255}.${words[7] >> 8}.${words[7] & 255}`;
+      return out;
+    }
+    out += words[i].toString(16);
+  }
+  if (best.base !== -1 && best.base + best.len === 8) out += ":";
+  return out;
+}
+/** the address as it was hashed: normalised for version-2 records, the pack's text as is for older ones. */
+const hashedIp = (ip, v2) => (typeof ip === "string" ? (v2 ? normaliseIp(ip) : ip) : null);
+/** a version marker: absent = the old format (false), exactly 2 = version 2 (true), anything else (1, "2", null, 3) =
+ *  a format this verifier does not know (null: the caller FAILS). The marker is inside the signed payload. */
+const markerV2 = (payload, field) => {
+  if (!payload || typeof payload !== "object" || !Object.prototype.hasOwnProperty.call(payload, field)) return false;
+  return payload[field] === SOURCE_KEY_VERSION ? true : null;
+};
+/** the source key the engine seals, recomputed from a claimed source at one key version. */
+const sourceKeyAt = (src, v2) => sha256(canonical({ ip: hashedIp(src.ip, v2), asn: src.asn ?? null, country: src.country ?? null }));
 
 // ---- strict input ---------------------------------------------------------------------------------------------------
 
@@ -142,12 +208,29 @@ export function parseStrictJson(text, maxDepth = MAX_DEPTH) {
   return v;
 }
 
-/** Read a file for checking: over `maxBytes` is refused (VerifyFail) before it is read. */
+/** Read a file for checking. The cap holds for any input: a regular file over `maxBytes` is refused before it is read,
+ *  and anything else (a pipe, /dev/stdin, a FIFO, which report size 0) is read up to maxBytes+1 bytes and refused past
+ *  the cap. Bytes that are not valid UTF-8 are refused (VerifyFail), never replaced with U+FFFD; a BOM is kept (and then
+ *  fails as a syntax error). */
 export function readInput(path, limits = {}) {
   const max = limits.maxBytes ?? MAX_INPUT_BYTES;
-  const size = statSync(path).size;
-  if (size > max) throw new VerifyFail(`${basename(String(path))} is ${size} bytes, over the ${max}-byte cap`);
-  return readFileSync(path, "utf8");
+  const name = basename(String(path));
+  const fd = openSync(path, "r");
+  try {
+    const st = fstatSync(fd);
+    if (st.isFile() && st.size > max) throw new VerifyFail(`${name} is ${st.size} bytes, over the ${max}-byte cap`);
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const buf = Buffer.allocUnsafe(Math.min(1 << 20, max + 1 - total));
+      const got = readSync(fd, buf, 0, buf.length, null);
+      if (got === 0) break;
+      chunks.push(buf.subarray(0, got)); total += got;
+      if (total > max) throw new VerifyFail(`${name} is over the ${max}-byte cap`);
+    }
+    try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.concat(chunks, total)); }
+    catch { throw new VerifyFail(`${name} is not valid UTF-8 (readers would decode the bad bytes differently)`); }
+  } finally { closeSync(fd); }
 }
 export function readJson(path, limits = {}) {
   const text = readInput(path, limits);
@@ -309,11 +392,10 @@ export function ledgerOf(doc) {
  */
 export function verifyLedger(doc, orgKey, checkpoints = []) {
   const { org, events, checkpoint } = ledgerOf(doc);
-  const res = { ok: false, error: null, org, orgEndorsed: isRing(orgKey), events: 0, contentChecked: 0, compacted: 0, checkpoints: 0, anchoredSeq: null };
+  const res = { ok: false, error: null, org, orgEndorsed: isRing(orgKey), events: 0, contentChecked: 0, compacted: 0, checkpoints: 0, anchoredSeq: null, emptyAt: null };
   const fail = (error) => ({ ...res, error });
   if (!org) return fail("the file names no org (orgId)");
   if (!events) return fail("the file holds no ledger events");
-  if (events.length === 0) return fail("the export holds no records: nothing in it is signed, so nothing (not even its org) is proven");
   let prev = "", sawV2 = false, sawFull = false, sawKid = false;
   for (let i = 0; i < events.length; i++) {
     const r = events[i];
@@ -353,13 +435,17 @@ export function verifyLedger(doc, orgKey, checkpoints = []) {
     if ((c.seq === 0 ? "" : events[c.seq - 1].thisHash) !== c.headHash) return fail(`rewritten: the record at seq ${c.seq} is not the one checkpoint #${c.n} signed`);
     res.checkpoints++;
     res.anchoredSeq = Math.max(res.anchoredSeq ?? 0, c.seq);
+    if (c.seq === 0 && (res.emptyAt == null || String(c.at) > res.emptyAt)) res.emptyAt = String(c.at);
   }
+  // an empty export with no signed checkpoint carries no signature at all, so nothing in it (not even its org) is
+  // proven. A checkpoint signed over seq 0 is a signed "this ledger is empty" and still verifies (PASS (EMPTY)).
+  if (events.length === 0 && res.checkpoints === 0) return fail("the export holds no records: nothing in it is signed, so nothing (not even its org) is proven");
   if (isRing(orgKey)) {
     // a retired key may have leaked: unless the active key signed a record or a checkpoint in this export, a holder of
     // a retired key could have forged all of it (a cut to a retired key's seq range, rewritten).
     const act = activeOf(orgKey);
     if (events.length < act.first && !all.some((c) => c.kid === act.kid)) {
-      return fail(`the export ends at seq ${events.length}, before the active key ${act.kid} took over at seq ${act.first}: nothing in it is signed by the active key, so a leaked retired key could have forged it (give a checkpoint signed by ${act.kid})`);
+      return fail(`the export ends at seq ${events.length}, before the active key ${act.kid} took over at seq ${act.first}: nothing in it is signed by the active key, so a leaked retired key could have forged it the export predates a key rotation (${act.kid} has signed from seq ${act.first}): download a fresh export, which carries records signed by ${act.kid}`);
     }
   }
   return { ...res, ok: true };
@@ -368,6 +454,8 @@ export function verifyLedger(doc, orgKey, checkpoints = []) {
 export function ledgerLine(v) {
   const counts = `${v.events} records (${v.contentChecked} content-checked, ${v.compacted} compacted: payload removed by retention, digest checked)`;
   if (!v.ok) return `FAIL: ${v.error}\n  ${counts}`;
+  // an empty export anchored only by a seq-0 checkpoint proves the ledger was empty WHEN that checkpoint was signed
+  if (v.events === 0) return `PASS (EMPTY): the ledger holds no records\n  a checkpoint signed ${v.emptyAt ?? "?"} says it was empty then; records sealed since cannot be ruled out\n  org ${v.org}${v.orgEndorsed ? ": the key list for it is endorsed by the root key you gave" : ": as written in the signed checkpoint; only where you got the key from ties it to a real org"}`;
   const anchor = v.anchoredSeq === null
     ? "NOT anchored: no checkpoint given, so removal of the newest records cannot be ruled out"
     : `anchored: ${v.checkpoints} checkpoint(s) verified, the chain reaches seq ${v.anchoredSeq}`;
@@ -469,12 +557,15 @@ export function verifyTracePack(p, orgKey = null, opts = {}) {
   const opening = incident.payload.ledger;
   if (!opening) return fail("the incident entry carries no sealed ledger record: its source is not tied to the ledger");
   const src = incident.payload.source ?? {};
-  // a hash mismatch on an IPv6 source is not proof of tampering: the engine hashes the address as the sender wrote it,
-  // the pack carries the database's normalised form. It is reported as SOURCE NOT PROVEN instead of FAIL.
-  const sourceMismatch = (ip, what) => {
-    if (!isV6(ip)) return what;
+  // records carrying sourceKeyV / fingerprintV 2 hash the address normalised the way the pack carries it (host(inet));
+  // older records hashed the sender's spelling, so an old-format IPv6 mismatch is SOURCE NOT PROVEN, not proof of
+  // tampering. Any other mismatch (a version-2 record, or IPv4) FAILS.
+  const openV2 = markerV2(opening.payload, "sourceKeyV");
+  if (openV2 === null) return fail("the incident's ledger record carries an unknown source-key version (sourceKeyV is neither absent nor 2)");
+  const sourceMismatch = (ip, v2, what) => {
+    if (v2 || !isV6(ip)) return what;
     res.sourceProven = false;
-    res.warnings.push(`SOURCE NOT PROVEN: ${what} (an IPv6 address written differently by the sender could explain it)`);
+    res.warnings.push(`SOURCE NOT PROVEN: ${what} (a record sealed before addresses were normalised: an IPv6 address written differently by the sender could explain it)`);
     return null;
   };
   const embeddedRecords = [];
@@ -496,16 +587,27 @@ export function verifyTracePack(p, orgKey = null, opts = {}) {
         return fail(`seq ${e.seq}: its ledger record is not this trip's decoy.tripped record`);
       }
       if ((t.ip ?? null) !== (src.ip ?? null)) return fail(`seq ${e.seq}: the trip is not from this incident's source address`);
-      const fp = sha256(canonical({ ip: t.ip ?? null, asn: t.asn ?? null, country: t.country ?? null, userAgent: t.userAgent ?? null, method: t.method ?? null, path: t.path ?? null }));
-      if (fp !== l.payload.fingerprintSha256) { const why = sourceMismatch(t.ip, `seq ${e.seq}: the trip's source does not hash to the fingerprint sealed when the decoy was touched`); if (why) return fail(why); }
+      const v2 = markerV2(l.payload, "fingerprintV");
+      if (v2 === null) return fail(`seq ${e.seq}: the trip's ledger record carries an unknown fingerprint version (fingerprintV is neither absent nor 2)`);
+      const fp = sha256(canonical({ ip: hashedIp(t.ip, v2), asn: t.asn ?? null, country: t.country ?? null, userAgent: t.userAgent ?? null, method: t.method ?? null, path: t.path ?? null }));
+      if (fp !== l.payload.fingerprintSha256) { const why = sourceMismatch(t.ip, v2, `seq ${e.seq}: the trip's source does not hash to the fingerprint sealed when the decoy was touched`); if (why) return fail(why); }
     }
     if (k === "trap_action") {
       if (typeof l.action !== "string" || !l.action.startsWith("defend.trap.") || typeof l.payload?.eventId !== "string") return fail(`seq ${e.seq}: its ledger record is not a trap action`);
-      if (opening.payload?.sourceKeySha256 !== l.payload?.sourceKeySha256) return fail(`seq ${e.seq}: the trap action is not this incident's source`);
+      const trapV2 = markerV2(l.payload, "sourceKeyV");
+      if (trapV2 === null) return fail(`seq ${e.seq}: the trap action carries an unknown source-key version (sourceKeyV is neither absent nor 2)`);
+      if (trapV2 === openV2) {
+        if (opening.payload?.sourceKeySha256 !== l.payload?.sourceKeySha256) return fail(`seq ${e.seq}: the trap action is not this incident's source`);
+      } else if (sourceKeyAt(src, trapV2) !== l.payload?.sourceKeySha256) {
+        // switchover: the incident opened under one source-key version, the trap was sealed under the other. Compare the
+        // trap with the claimed source re-hashed at the TRAP's version (the claimed source is held to the opening below).
+        const why = sourceMismatch(src.ip, trapV2, `seq ${e.seq}: the trap action is not this incident's source (sealed under source-key version ${trapV2 ? 2 : 1}, the incident under ${openV2 ? 2 : 1})`);
+        if (why) return fail(why);
+      }
     }
   }
-  if (sha256(canonical({ ip: src.ip ?? null, asn: src.asn ?? null, country: src.country ?? null })) !== opening.payload?.sourceKeySha256) {
-    const why = sourceMismatch(src.ip, "the incident's source address does not hash to the source key sealed when the attack arrived");
+  if (sourceKeyAt(src, openV2) !== opening.payload?.sourceKeySha256) {
+    const why = sourceMismatch(src.ip, openV2, "the incident's source address does not hash to the source key sealed when the attack arrived");
     if (why) return fail(why);
   }
   res.packSha256 = sha256(canonical(p));
@@ -517,8 +619,17 @@ export function verifyTracePack(p, orgKey = null, opts = {}) {
     res.ledgerAnchoredSeq = lv.anchoredSeq;
     const { events, org } = ledgerOf(opts.ledgerDoc);
     if (org !== p.orgId) return fail(`the ledger is for org ${org}, the pack for ${p.orgId}`);
-    const seal = events.find((r) => r.action === "defend.trace_packed" && r.payload?.packSha256 === res.packSha256 && r.payload?.packHead === p.head.thisHash);
-    if (!seal) return fail("the pack is not sealed in this ledger (no defend.trace_packed record with its sha256 and head)");
+    let seal = events.find((r) => r.action === "defend.trace_packed" && r.compacted !== true && r.payload?.packSha256 === res.packSha256 && r.payload?.packHead === p.head.thisHash);
+    if (!seal) {
+      // retention may have compacted the seal (payload removed, its digest kept and signed): every field of the seal's
+      // payload is in the pack, so rebuild it and match the kept digest.
+      const compactedSeals = events.filter((r) => r.action === "defend.trace_packed" && r.compacted === true);
+      if (!compactedSeals.length) return fail("the pack is not sealed in this ledger (no defend.trace_packed record with its sha256 and head)");
+      const want = digestOf(sealPayloadOf(p, res.packSha256));
+      seal = compactedSeals.find((r) => r.payloadDigest === want);
+      if (!seal) return fail(`seal compacted: no full defend.trace_packed record carries this pack's sha256 and head, and none of the ${compactedSeals.length} compacted by retention matches the seal rebuilt from the pack (verify against an export made before the seal was compacted)`);
+      res.warnings.push(`the seal at seq ${seal.seq} was compacted by retention: matched by its kept payload digest, rebuilt from the pack`);
+    }
     res.sealedAtSeq = seal.seq;
     if (retired && (seal.seq < retired.first || seal.seq > retired.last)) return fail(`the pack is signed by the retired key ${retired.kid} but sealed at seq ${seal.seq}, outside that key's range ${retired.first}..${retired.last}`);
     const lh = E.find((e) => kindOf(e) === "ledger_head").payload.head;
@@ -537,6 +648,15 @@ export function verifyTracePack(p, orgKey = null, opts = {}) {
   res.intact = true;
   res.ok = !!orgKey;
   return res;
+}
+
+/** The defend.trace_packed payload the engine seals for a pack: every field is in the pack, so a seal compacted by
+ *  retention can still be matched by its kept payload digest. */
+export function sealPayloadOf(p, digest = sha256(canonical(p))) {
+  const header = p.entries[0]?.payload;
+  const facts = p.entries.filter((e) => e.action === PACK_ACTION + "rdap").map((e) => e.payload?.fact);
+  return { incidentId: p.incidentId, traceId: p.packId, packSha256: digest, packHead: p.head.thisHash, entries: p.entries.length,
+    rdapBodies: facts.map((f) => f?.source?.bodySha256 ?? null), at: p.generatedAt, by: header?.by };
 }
 
 export function traceLine(v) {
@@ -586,7 +706,7 @@ export function main(argv, out = console.log, err = console.error, limits = {}) 
     const cps = a.checkpoint ? parseCheckpoints(readInput(a.checkpoint, limits), depth) : [];
     const v = verifyTracePack(pack, key, { extraFiles, ledgerDoc, checkpoints: cps });
     out(a.json ? JSON.stringify(v) : traceLine(v));
-    return v.ok ? 0 : 1;
+    return v.ok ? (v.sourceProven ? 0 : 3) : 1;
   } catch (e) {
     if (e instanceof VerifyFail) {
       out(a.json ? JSON.stringify({ ok: false, error: e.message }) : `FAIL: input refused: ${e.message}`);

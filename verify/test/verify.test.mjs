@@ -1,11 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { cases } from "./cases.mjs";
-import { main, canonical, verifyLedger, verifyTracePack, publicKeyFromPem, parseStrictJson, parseCheckpoints, VerifyFail } from "../xtarwall-verify.mjs";
+import { main, canonical, verifyLedger, verifyTracePack, publicKeyFromPem, parseStrictJson, parseCheckpoints, VerifyFail, normaliseIp, readInput } from "../xtarwall-verify.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fx = join(here, "fixtures");
@@ -85,4 +86,41 @@ test("R8 caps: input over the size cap or the nesting cap is a FAIL (exit 1), no
 test("R7 the forged files would pass a plain JSON.parse reader (the fixture really tests the bug)", () => {
   const key = publicKeyFromPem(read("keys/org.pub.pem"));
   for (const f of ["ledger/duplicate-payload-key.json", "ledger/noncanonical-number.json"]) assert.equal(verifyLedger(JSON.parse(read(f)), key).ok, true, f);
+});
+
+test("normaliseIp reproduces Postgres host(inet) on a recorded corpus (PostgreSQL 17: mapped, compatible, zero runs)", () => {
+  const rows = read("pg-host-inet-17.txt").trim().split("\n");
+  assert.ok(rows.length >= 25);
+  for (const r of rows) { const [input, pg] = r.split("|"); assert.equal(normaliseIp(input), pg, input); }
+  assert.equal(normaliseIp("fe80::1%eth0"), "fe80::1%eth0", "a zone id is not an inet value: left as given");
+  assert.equal(normaliseIp("not an address"), "not an address");
+});
+
+test("readInput: the size cap holds on a pipe (/dev/stdin reports size 0) and invalid UTF-8 is refused, never replaced", () => {
+  const dir = mkdtempSync(join(tmpdir(), "xv-"));
+  writeFileSync(join(dir, "bad.json"), Buffer.from([0x7b, 0x22, 0x61, 0x22, 0x3a, 0x22, 0xff, 0x22, 0x7d]));
+  assert.throws(() => readInput(join(dir, "bad.json")), (e) => e instanceof VerifyFail && /not valid UTF-8/.test(e.message));
+  const bad = run([join(dir, "bad.json"), "--pubkey", join(fx, "keys/org.pub.pem")]);
+  assert.equal(bad.code, 1, bad.out); assert.match(bad.out, /FAIL: input refused: .*not valid UTF-8/);
+  const probe = (input) => spawnSync(process.execPath, ["--input-type=module", "-e",
+    `const m = await import(${JSON.stringify(cli)}); try { console.log("read", m.readInput("/dev/stdin", { maxBytes: 1000 }).length); } catch (e) { console.log(e instanceof m.VerifyFail ? "refused" : "error", e.message); }`], { encoding: "utf8", input });
+  assert.match(probe("x".repeat(5000)).stdout, /^refused .*over the 1000-byte cap/);
+  assert.match(probe("[1,2]").stdout, /^read 5/);
+});
+
+test("PASS (SOURCE NOT PROVEN) exits 3 from the script, also with --json", () => {
+  for (const extra of [[], ["--json"]]) {
+    const r = spawnSync(process.execPath, [cli, "trace", join(fx, "trace/pack-ipv6-respelled.json"), "--pubkey", join(fx, "keys/org.pub.pem"), ...extra], { encoding: "utf8" });
+    assert.equal(r.status, 3, r.stdout + r.stderr);
+    if (extra.length) { const v = JSON.parse(r.stdout); assert.equal(v.ok, true); assert.equal(v.sourceProven, false); }
+    else assert.match(r.stdout, /^PASS \(SOURCE NOT PROVEN\)/);
+  }
+});
+
+test("library: a version-2 record that does not match is a FAIL, never SOURCE NOT PROVEN (the leniency is for old records only)", () => {
+  const key = publicKeyFromPem(read("keys/org.pub.pem"));
+  const v = verifyTracePack(parseStrictJson(read("trace/pack-v2-other-address.json")), key);
+  assert.equal(v.ok, false); assert.equal(v.sourceProven, true);
+  const ok = verifyTracePack(parseStrictJson(read("trace/pack-v2-ipv6.json")), key);
+  assert.equal(ok.ok, true, ok.error ?? ""); assert.equal(ok.sourceProven, true);
 });

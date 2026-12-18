@@ -1,5 +1,5 @@
 // Every CLI case the tests run: [name, args (paths relative to verify/test/fixtures), expected exit code, text the
-// output must contain]. Exit 0 = PASS, 1 = FAIL or INTACT ONLY, 2 = usage / unreadable input.
+// output must contain]. Exit 0 = PASS, 1 = FAIL or INTACT ONLY, 2 = usage / unreadable input, 3 = PASS (SOURCE NOT PROVEN).
 const K = "keys/org.pub.pem";
 export const cases = [
   // ledger
@@ -62,7 +62,7 @@ export const cases = [
   ["R3 pack with no ledger head, sealed", ["trace", "trace/pack-no-ledger-head.json", "--pubkey", K, "--export", "trace/ledger-with-pack-no-head.json"], 1, "no usable head"],
   ["R4 incident with no sealed opening", ["trace", "trace/pack-incident-unsealed.json", "--pubkey", K], 1, "carries no sealed ledger record"],
   ["R4 incident source does not hash to the sealed key", ["trace", "trace/pack-source-mismatch.json", "--pubkey", K], 1, "does not hash to the source key sealed"],
-  ["R4 IPv6 source spelled differently by the sender", ["trace", "trace/pack-ipv6-respelled.json", "--pubkey", K], 0, "PASS (SOURCE NOT PROVEN)"],
+  ["R4 IPv6 source spelled differently by the sender", ["trace", "trace/pack-ipv6-respelled.json", "--pubkey", K], 3, "PASS (SOURCE NOT PROVEN)"],
   ["R5 trip entry holding a non-trip record", ["trace", "trace/pack-trip-not-a-trip.json", "--pubkey", K], 1, "not this trip's decoy.tripped record"],
   ["R5 trip from another address", ["trace", "trace/pack-trip-other-source.json", "--pubkey", K], 1, "not from this incident's source address"],
   ["R6 export with no records", ["ledger/empty.json", "--pubkey", K], 1, "holds no records"],
@@ -70,6 +70,23 @@ export const cases = [
   ["R6 the org is not presented as verified by a bare key", ["ledger/valid.json", "--pubkey", K], 0, "only where you got the key from ties it to a real org"],
   ["R7 duplicate payload key (forged copy first)", ["ledger/duplicate-payload-key.json", "--pubkey", K], 1, "duplicate key \"payload\""],
   ["R7 non-canonical number (42.0)", ["ledger/noncanonical-number.json", "--pubkey", K], 1, "number 42.0 is not written"],
+  ["R2 export saved before a rotation: download a fresh export", ["ledger/rotated-cut.json", "--pubkey", "keys/org-keys.json", "--root", "keys/root.pub.pem"], 1, "the export predates a key rotation"],
+  // engine parity round (verify-holes-1218): source-key version 2, version markers, compacted seal, empty ledger
+  ["V2 IPv6 source normalised (host(inet)): proven", ["trace", "trace/pack-v2-ipv6.json", "--pubkey", K], 0, "PASS\n"],
+  ["V2 IPv6 source, the pack claims another address", ["trace", "trace/pack-v2-other-address.json", "--pubkey", K], 1, "does not hash to the fingerprint"],
+  ["V2 trap action sealed under version 2 with a version-2 opening", ["trace", "trace/pack-v2-trap.json", "--pubkey", K], 0, "PASS\n"],
+  ["V2 switchover: old opening, version-2 trap, same sender", ["trace", "trace/pack-mix-v1-open-v2-trap.json", "--pubkey", K], 3, "PASS (SOURCE NOT PROVEN)"],
+  ["V2 switchover: old opening, version-2 trap for another address", ["trace", "trace/pack-mix-v1-open-v2-trap-other.json", "--pubkey", K], 1, "sealed under source-key version 2, the incident under 1"],
+  ["V2 switchover: version-2 opening, old-format IPv6 trap", ["trace", "trace/pack-v2-open-legacy-trap.json", "--pubkey", K], 3, "PASS (SOURCE NOT PROVEN)"],
+  ["V2 switchover on IPv4 (same hash in both versions): plain PASS", ["trace", "trace/pack-mix-ipv4.json", "--pubkey", K], 0, "PASS\n"],
+  ["V2 signed sourceKeyV 1 is an unknown version", ["trace", "trace/pack-source-key-v1.json", "--pubkey", K], 1, "unknown source-key version"],
+  ["V2 signed sourceKeyV null is an unknown version", ["trace", "trace/pack-source-key-null.json", "--pubkey", K], 1, "unknown source-key version"],
+  ["V2 signed sourceKeyV \"2\" (a string) is an unknown version", ["trace", "trace/pack-source-key-string.json", "--pubkey", K], 1, "unknown source-key version"],
+  ["V2 signed fingerprintV 3 is an unknown version", ["trace", "trace/pack-fingerprint-v3.json", "--pubkey", K], 1, "unknown fingerprint version"],
+  ["seal in the ledger (version-2 pack)", ["trace", "trace/pack-v2-ipv6.json", "--pubkey", K, "--export", "trace/ledger-v2-sealed.json"], 0, "sealed in the org's ledger at seq 3"],
+  ["seal compacted by retention, matched by its kept digest", ["trace", "trace/pack-v2-ipv6.json", "--pubkey", K, "--export", "trace/ledger-v2-compacted-seal.json"], 0, "compacted by retention: matched by its kept payload digest"],
+  ["seal compacted, no compacted seal matches the pack", ["trace", "trace/pack-v2-ipv6.json", "--pubkey", K, "--export", "trace/ledger-v2-compacted-other-seal.json"], 1, "FAIL: seal compacted"],
+  ["empty ledger anchored by a seq-0 checkpoint", ["ledger/empty-anchored.json", "--pubkey", K], 0, "PASS (EMPTY): the ledger holds no records\n  a checkpoint signed 2026-12-01T05:00:00"],
   // usage
   ["no arguments", [], 2, "usage"],
   ["ledger without --pubkey", ["ledger/valid.json"], 2, "usage"],

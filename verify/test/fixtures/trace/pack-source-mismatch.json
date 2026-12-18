@@ -5,7 +5,7 @@
   "orgId": "6f1c2a4e-0b1d-4c55-9a0e-2d7c3b9e1a01",
   "incidentId": "2b0d1c9e-5f4a-4e3b-9c8d-7a6b5c4d3e2f",
   "generatedAt": "2026-12-01T11:00:00.000Z",
-  "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEANKoc3PGyft2r6mQIxLGTo0md93sgv8Ir0RiGnE5Jq3g=\n-----END PUBLIC KEY-----\n",
+  "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAdH2SSlV/MQ2Tv9bJSS3QF2RgfybEXTxXX+Pymc+MvQs=\n-----END PUBLIC KEY-----\n",
   "entries": [
     {
       "ctx": "xtarwall-evidence-pack-v1",
@@ -23,7 +23,7 @@
       },
       "prevHash": "",
       "thisHash": "77f8f00823c510f7f22e92d3f7360cf9826c69cbefad29cd39d62ea8c0d23573",
-      "signature": "5fa733811bc23c587acb1103c6898f0b8558cf70f623e48a19f7b442deb20348e6fca07f0311dbc0540d9a21f4020dff3bbc2a485bbf3fc84c9416e08caf380f",
+      "signature": "9a400148139b638b478abfc1b2a87504cc9839d6f05e7f633509a08f4618bd498ca0a00ece5ca8ed7a0cf4b274812218505c826ddb6e05519def58961672ea05",
       "payloadDigest": "4090fb0efd4a56c4a966342f108831cd1bc335552da172ae4b6f4a2508ca0be3"
     },
     {
@@ -66,19 +66,20 @@
             "action": "block",
             "observedAt": "2026-12-01T10:00:00.000Z",
             "receivedAt": "2026-12-01T10:00:01.000Z",
-            "sourceKeySha256": "a049e1c33719352629c04c52bfd3cf82ce2feef001239bab940d5522c01c657f"
+            "sourceKeySha256": "a049e1c33719352629c04c52bfd3cf82ce2feef001239bab940d5522c01c657f",
+            "sourceKeyV": 2
           },
           "prevHash": "",
-          "thisHash": "ccc7516a81a5a01fd23ac6420dcf035655806000ef2c47e61eaa5fba10844085",
-          "signature": "0aa388581a39ec56ac4b017c2657821fdd3e50952c3a06938c1a0ab1cc7e0c2abf48c3679c9e1c9e879b20ab1086a9c0a497823fd4a11b2a74b7078308fd8007",
+          "thisHash": "7157e26c9f1e448f6724060ac8b732011fbf2238841b474b9bdb97b170fdcae9",
+          "signature": "b5616bc5e8b34acc6177a9c1925eedfdae83686e045da52ff8de682dfbbc5dee48afdb5d59b00e6f72fdaad5c1a837ccaf095a89253f04ec171e17135d87d003",
           "hashVersion": 2,
-          "payloadDigest": "4119c86ecf2ace929a1307cc82ce08292ddde799fdb17728d62ef2914c62fb57"
+          "payloadDigest": "303cdca28c759896c0e68309f39bd24f752f0513ec015dae135c22ae5a5ec160"
         }
       },
       "prevHash": "77f8f00823c510f7f22e92d3f7360cf9826c69cbefad29cd39d62ea8c0d23573",
-      "thisHash": "42118eff7d824bd1a47970e841821a4e230af8f90119eced3615d89c5ab26c54",
-      "signature": "cdd6c85fc95dd1b035f35dd08c8d8b9c2dde3ed05ff90fd1703a0084b6e183ae5b49b39281ed627701e92d47f85f6e98ddc409cd6bf91ff5cc08f84d3ed91a06",
-      "payloadDigest": "814c61535e86e9a8f74bfd35099c3ead39904fc595d3c036b9de6e0353cc05ba"
+      "thisHash": "7f59ed135066cfb5c0f45400eb453a90233c1a0af17c1bc885e05515cf1f13e2",
+      "signature": "cf4c91bc399df8cbf6772d776ed014b7cc240878a420e96287af917b3317fc2cc0aefbd78f18e0c48d80da4b3ffd6bf906a0d91ec21af993a9b763d7987c2305",
+      "payloadDigest": "9a58e1ba99932609648b414cc92530fa17790ff66f40d301b20d12f72a24ca3a"
     },
     {
       "ctx": "xtarwall-evidence-pack-v1",
@@ -101,9 +102,9 @@
           "hits": 3
         }
       },
-      "prevHash": "42118eff7d824bd1a47970e841821a4e230af8f90119eced3615d89c5ab26c54",
-      "thisHash": "1487c9ed9d00aaf8cdf4fcbc4397eaa9cad3cd5a16239d9c16520bbdaffa78fe",
-      "signature": "0c2899a2baf549982cf73bc2dd1bc9458b56c8552fce1ccb9513643993e031ad078b6970768387cbac27e32718416af8ef1f7990459c2e8cdf9193e10dd76301",
+      "prevHash": "7f59ed135066cfb5c0f45400eb453a90233c1a0af17c1bc885e05515cf1f13e2",
+      "thisHash": "c488c18e5338c57b4ddc36c1789eea8bb040da21e0b7565d7bffa9a80df274d0",
+      "signature": "8c41c77b37eb42b1571e2bfd48e7fae90b7cbf3dd1e10496c533a1fa60ea5dc9c71a9d640cd0e21c9c392f66db2387071c3ba8da31f4eb99f0eefaf9b7a19d0e",
       "payloadDigest": "92778c6733d8385c334d55023996d08bbff65f8d1c998496da1feb7cf8f27aa3"
     },
     {
@@ -142,19 +143,20 @@
             "tripId": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
             "observedAt": "2026-12-01T10:02:00.000Z",
             "receivedAt": "2026-12-01T10:02:01.000Z",
-            "fingerprintSha256": "d6281082ad94374161facedacaa353605edf4fb04b2757c78355e991abfe5492"
+            "fingerprintSha256": "d6281082ad94374161facedacaa353605edf4fb04b2757c78355e991abfe5492",
+            "fingerprintV": 2
           },
-          "prevHash": "ccc7516a81a5a01fd23ac6420dcf035655806000ef2c47e61eaa5fba10844085",
-          "thisHash": "576126e94ca6cd82a5cc805bafa86bf3ff77ebd4fe112a093633641d3295e2ef",
-          "signature": "6f4b6f3018c3ffa630cf4c0c17d93fb244737fb828755bdfdc75ac2c0d8a310188084369e4af47722606e4ce07124afeb03d4f8524ff16eb7b7b57e91627da07",
+          "prevHash": "7157e26c9f1e448f6724060ac8b732011fbf2238841b474b9bdb97b170fdcae9",
+          "thisHash": "93af6c2a5fae4fead729762262cc836f457423525179276280d447d7ac1911ec",
+          "signature": "80da87a7a8296cba37f289294fda7a5bb589de3731430db3fd84b7e30d62fcecbf80298dc2823b7d692ecceded8d537cb9eea721e779461c78162235a598f405",
           "hashVersion": 2,
-          "payloadDigest": "1f0469da8b4881fb9a9697a93cbb5516fe214f3222b8ceccb8f7e9cbb1a65dc0"
+          "payloadDigest": "0658359a2dba2c9c60f08e3fd52574e9e3ea53dc715b8bcfb93347415d7f3c40"
         }
       },
-      "prevHash": "1487c9ed9d00aaf8cdf4fcbc4397eaa9cad3cd5a16239d9c16520bbdaffa78fe",
-      "thisHash": "a636011b9b31807bc4f0676810688418382597c863d544733292765fdaadece7",
-      "signature": "1c648ef2e3cae8faea05023cfc87b70bdce7c390c418d0afea120032c3034ddde32d005e225f538610f39f30e4f8a65ab11e4a1f8ef5e810918a26a2b0cb4c08",
-      "payloadDigest": "caf662b5bfdbb2fa05e93f5c02852cea85b16c0c46252b90b639d98b9f8e41bb"
+      "prevHash": "c488c18e5338c57b4ddc36c1789eea8bb040da21e0b7565d7bffa9a80df274d0",
+      "thisHash": "5af388ac18b29d7e924fa18d31a210e62c6d6c7668d9f2a2e477c4f6a25e0636",
+      "signature": "f0749e5e01e3645b820610833845e4ae21f2e45357d90fc05c0fc2e705a48e94e498325f07ee6d273b67609f26f2144e94ec014addc96381171787548e6d9106",
+      "payloadDigest": "bf9b97e8ae2c43405ab0946f17bf5f46ac925d7abc0e7a494afbae3b791a8452"
     },
     {
       "ctx": "xtarwall-evidence-pack-v1",
@@ -181,9 +183,9 @@
         },
         "suppliedBy": "owner@app.example"
       },
-      "prevHash": "a636011b9b31807bc4f0676810688418382597c863d544733292765fdaadece7",
-      "thisHash": "f6cd057b6df7b8a38084e34a3e0aca1ce184dc8940d866fd63047bd632a17cd6",
-      "signature": "415163727298f75173e74f28be04a90dd87649e43d212f0116e64760e5d25bcb0c32923602bd4b8af1d77e2c89cecdb62ebe7d5250337c46b0ba87369516bd0e",
+      "prevHash": "5af388ac18b29d7e924fa18d31a210e62c6d6c7668d9f2a2e477c4f6a25e0636",
+      "thisHash": "c6dc9ba0a78b894d44f0d85e0033687fbd45bdd96f9eef88668c982cac02d083",
+      "signature": "b7e98f2228cc968eb6cd3c08376d1cfe7b67dc2bc72f3c8f4509e69c2dd4b9272d3ad4b783a7828751cd13452b88c8e28a700e3561a770233bea92b4d14ac80e",
       "payloadDigest": "d7181aea1487afabf3a43894bb23867d5ff5fa7dd646bc3fae14448162100e4a"
     },
     {
@@ -211,9 +213,9 @@
           "registrarIanaId": null
         }
       },
-      "prevHash": "f6cd057b6df7b8a38084e34a3e0aca1ce184dc8940d866fd63047bd632a17cd6",
-      "thisHash": "d647ce739cb4abbbb10e5111b68c39472298f7761c23fe00b9bf776706464b33",
-      "signature": "26f0c39070436c6213263360be6d2b5f1e380dd6381cfff9d65dc269e112914be573cf8ae03b107c64e04587a9fdbeaafdbd6b11cd622f9dd0431d9c230c4c04",
+      "prevHash": "c6dc9ba0a78b894d44f0d85e0033687fbd45bdd96f9eef88668c982cac02d083",
+      "thisHash": "b6f8cf3522bf7936d03c342c9206b58634852e33acb828d854297c63f4131cac",
+      "signature": "490603222b63e37b015488d14417ea483fe32d98f4397c4f26ecb126bbc7e473bf6cb08129e9fe69be92bc2a496823b7fb76238cad3e672bd5c62dce5009e505",
       "payloadDigest": "fc2ed47996f36496ee5dfcbec4e5a5e3167ca20658a904beaa4d4d4e68f3f620"
     },
     {
@@ -227,13 +229,13 @@
         "packId": "5c4b3a29-1807-4f6e-9d5c-4b3a29180706",
         "head": {
           "seq": 2,
-          "thisHash": "576126e94ca6cd82a5cc805bafa86bf3ff77ebd4fe112a093633641d3295e2ef"
+          "thisHash": "93af6c2a5fae4fead729762262cc836f457423525179276280d447d7ac1911ec"
         }
       },
-      "prevHash": "d647ce739cb4abbbb10e5111b68c39472298f7761c23fe00b9bf776706464b33",
-      "thisHash": "b8e425c73cc5cbb50907c3b158b48479b53683a8449b335655c4d3fe12be6ca7",
-      "signature": "f920a960cfc6d8449e340e19ed602ce54ad96d1747a302f4ed70dacd85bdaca9f05c323c3ae0b1fc387207555c498c5aef25f4ebe77f207c6cdcf5cfa280a50e",
-      "payloadDigest": "99154e2ce55b46c95de2b7047f9150a5aae0c9c3e496d5f61bdd413b8fff91ea"
+      "prevHash": "b6f8cf3522bf7936d03c342c9206b58634852e33acb828d854297c63f4131cac",
+      "thisHash": "58ab19b3611aaf21a05d915640bf21d4bab62ccc3fdca2ba48d169f4531b745b",
+      "signature": "e6f88feb29eceb0cb02ecc0e21d72fa1eb65329ac46132051cc42346190c79c49b4e8648ee786fc287fdd44a35e35e852b065a68e97e51e7dc7773dc2f82e907",
+      "payloadDigest": "3bd98c2bda626e6ac7f63518ad9f3fdf10f4bcefb76b321bda85fc13218e5188"
     },
     {
       "ctx": "xtarwall-evidence-pack-v1",
@@ -246,14 +248,14 @@
         "packId": "5c4b3a29-1807-4f6e-9d5c-4b3a29180706",
         "entries": 8
       },
-      "prevHash": "b8e425c73cc5cbb50907c3b158b48479b53683a8449b335655c4d3fe12be6ca7",
-      "thisHash": "692daf3bfd4abf01f4bc9ac359036b9aae1830dffef5e6b9e51e40127c9a65fa",
-      "signature": "404d53809136b0c2424f779e9966aac367f486b01639e9d8a38df7eab585c99d34d14f95ca49ddc20c8137169d15c72d6fe6f2f3c65d6dcd1d054e6ef416e70a",
+      "prevHash": "58ab19b3611aaf21a05d915640bf21d4bab62ccc3fdca2ba48d169f4531b745b",
+      "thisHash": "fa0c0c71e44d3b0be4bed8a2f52b19e4412328225f922e0d41a433fb680d21fd",
+      "signature": "5dc6a60dd1912c9bfa01bb583409bea2d67aff96e6edae682999d13bbc45b5b6e51740113b6f0b2af732e1762637ce495dfd5b9d1f2fa3c2230db18baabe9006",
       "payloadDigest": "8e5d6efd88a8985fa3d0da8c2fc2f594e8339bb3fe7980477baa553157642217"
     }
   ],
   "head": {
     "seq": 8,
-    "thisHash": "692daf3bfd4abf01f4bc9ac359036b9aae1830dffef5e6b9e51e40127c9a65fa"
+    "thisHash": "fa0c0c71e44d3b0be4bed8a2f52b19e4412328225f922e0d41a433fb680d21fd"
   }
 }

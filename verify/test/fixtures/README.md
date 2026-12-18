@@ -1,7 +1,8 @@
 # Test fixtures: how they were made
 
 Every signed file here was produced by **Xtarwall's real signers**, not by this verifier. A small generator script
-was run once against the engine's own code, at origin/main on 18 Dec 2026 (regenerated the same day for the review fix round, with fresh keys). That code is private and is not in this
+was run against the engine's own code on 18 Dec 2026 (origin/main, then again the same day for the review fix round, and
+once more for the engine parity round at the engine's verify-holes-1218 head b45765b, each time with fresh keys). That code is private and is not in this
 repository; only the JSON it produced is.
 
 | Generator call | Files |
@@ -18,7 +19,7 @@ repository; only the JSON it produced is.
   here (`keys/*.pem`), and a test checks that no private key material is present.
 - **Data.** All of it is invented, and none of it is customer data:
   - org and incident ids are made up;
-  - IP addresses come from RFC 5737 (`203.0.113.0/24`);
+  - IP addresses come from RFC 5737 (`203.0.113.0/24`) and RFC 3849 (`2001:db8::/32`);
   - the ASN comes from RFC 5398 (`64496`);
   - domains use `.example`;
   - no RDAP lookup was made.
@@ -62,3 +63,17 @@ in-house verifiers were run on each comparable case and gave the same pass or fa
 are `xwatch-run.json`, whose `chain` field the engine's export verifier does not read, and 10 of the review-round
 cases above, where this verifier is deliberately stricter than the engine's checkers (R2 cut/forged/window, R4
 unsealed/mismatch, R5 both, R6 empty, R7 both).
+
+## Engine parity round (source-key version 2, compacted seal, empty ledger)
+
+- `trace/pack-v2-*.json`, `trace/pack-mix-*.json`: records in the engine's version-2 shapes (`sourceKeyV: 2`,
+  `fingerprintV: 2`, the address normalised by the engine's `normaliseIp`); `pack-mix-*` combine an old-format opening
+  (marker removed, the sender's spelling hashed, as the engine did before version 2) with a version-2 trap action,
+  and `pack-v2-open-legacy-trap.json` the reverse. `pack-ipv6-respelled.json` is now built from old-format records.
+- `trace/pack-source-key-*.json`, `trace/pack-fingerprint-v3.json`: a marker set to an unknown value BEFORE signing
+  (so the signature holds and only the version check can catch it).
+- `trace/ledger-v2-sealed.json` holds the pack's seal (payload from the engine's `sealPayloadOf`);
+  `ledger-v2-compacted-seal.json` is the same ledger with every record through the seal compacted (payload removed,
+  digest kept), and `ledger-v2-compacted-other-seal.json` a compacted seal whose payload names another author.
+- `ledger/empty-anchored.json`: no records and a checkpoint signed over seq 0.
+- `pg-host-inet-17.txt`: `input|host(input::inet)` rows recorded from PostgreSQL 17 (copied from the engine's tests).

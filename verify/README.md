@@ -25,8 +25,9 @@ Add `--json` for machine output. Exit codes:
 | Code | Meaning |
 |---|---|
 | `0` | PASS |
-| `1` | FAIL. The first broken record or entry is named, with the reason. A pack checked without `--pubkey` also exits 1 and is marked INTACT ONLY. Input refused as evidence also exits 1 with `FAIL: input refused`: a duplicate JSON key, a number not written the way it is re-written before hashing (`1.0`, `1e0`, `-0`, an integer past 2^53), a lone surrogate, a file over 64 MiB or JSON nested over 64 levels. |
+| `1` | FAIL. The first broken record or entry is named, with the reason. A pack checked without `--pubkey` also exits 1 and is marked INTACT ONLY. Input refused as evidence also exits 1 with `FAIL: input refused`: a duplicate JSON key, a number not written the way it is re-written before hashing (`1.0`, `1e0`, `-0`, an integer past 2^53), a lone surrogate, bytes that are not valid UTF-8, a file over 64 MiB (also through a pipe or `/dev/stdin`: read up to the cap, then refused) or JSON nested over 64 levels. |
 | `2` | Usage error or unreadable input. This includes a private key passed as `--pubkey`, and a key list whose root endorsements or ring head do not verify. |
+| `3` | `PASS (SOURCE NOT PROVEN)` (trace packs): every hash and signature holds, but the pack's source address cannot be re-hashed from the pack (an old-format record and an IPv6 address; see the IPv6 exception below). Treat it as NOT a plain pass in scripts. Xtarwall's own pack checker exits 3 for the same case. |
 
 `--export <file>` (as in `xtarwall-verify.mjs --export org-export.json --pubkey …`) is the same as giving the export file as the first argument.
 
@@ -38,7 +39,9 @@ You can also use it as a library: `import { verifyLedger, verifyTracePack, loadO
 - Every record links to the one before it, from seq 1 with no gaps, and every hash recomputes. Removing, inserting,
   reordering or editing any record fails the check.
 - Every signature verifies under the key you supplied, so the holder of that key wrote this chain.
-- The export holds at least one record (an empty export FAILs: nothing in it is signed).
+- The export holds at least one record, or a checkpoint signed over seq 0. An empty export with no such checkpoint
+  FAILs (nothing in it is signed). With one, the verdict reads `PASS (EMPTY)` with that checkpoint's time: the ledger
+  was empty then, and records sealed since cannot be ruled out.
 - Every record belongs to the org named in the export. The org id is inside each signed record; with a single key,
   only where you got the key from ties that id to a real org (the output says so). With a key list, the root key
   endorsed the list for that org.
@@ -54,13 +57,14 @@ You can also use it as a library: `import { verifyLedger, verifyTracePack, loadO
   only within its key's window (from the seq before the key took over, to the key's last seq).
 - Rotated keys, a leaked retired key: the export must reach into the active key's range (at least one record the
   active key signed), or carry a checkpoint signed by the active key. An export cut to a retired key's range, which
-  anyone holding that retired key could rewrite, FAILs.
+  anyone holding that retired key could rewrite, FAILs. An export saved BEFORE the org rotated its key fails the
+  same way, and the verdict says so: download a fresh export (its newer records are signed by the active key).
 
 **Trace pack**
 - The entry chain holds: every entry links, every hash recomputes, and every signature verifies under the org's key.
   With a key list, the pack must be signed by the ACTIVE key. A pack signed by a retired key PASSes only with
   `--export`, when its `defend.trace_packed` seal sits inside that retired key's seq range in a ledger that reaches the
-  active key (otherwise a leaked retired key could make one). This is stricter than the engine's own checker.
+  active key (otherwise a leaked retired key could make one). Xtarwall's own checker applies the same rule.
   Pack signatures are domain-separated from ledger signatures, so a pack entry is never accepted as a ledger record,
   and a ledger record is never accepted as a pack entry.
 - Nothing is missing or extra:
@@ -76,14 +80,23 @@ You can also use it as a library: `import { verifyLedger, verifyTracePack, loadO
     address must hash to the source key sealed when the attack arrived (mismatch = FAIL);
   - a trip entry's record must be the `decoy.tripped` record at the trip's `ledgerSeq`, for the same decoy and touch, the trip must come from the
     incident's source address, and the trip's source must hash to the fingerprint sealed when the decoy was touched;
-  - a trap-action entry's record must be a `defend.trap.*` record for the incident's source key.
-  - **IPv6 exception:** the engine hashes an address as the sender wrote it, while a pack carries the database's
-    normalised spelling (`2001:DB8::7` becomes `2001:db8::7`). A hash mismatch on an IPv6 address is therefore not
-    proof of tampering: the verdict reads `PASS (SOURCE NOT PROVEN)` with a note, never a plain PASS.
+  - a trap-action entry's record must be a `defend.trap.*` record for the incident's source key. If the trap was
+    sealed under a different source-key version than the incident (an incident opened before the switch to version
+    2, traps sealed after it), the claimed source is re-hashed at the trap's version and must match it.
+  - **Source-key versions.** Records carrying `sourceKeyV: 2` (incident openings, trap actions) or `fingerprintV: 2`
+    (decoy trips) hash the address normalised to exactly the text Postgres `host(inet)` prints, which is what a pack
+    carries (`2001:0DB8::0BAD` becomes `2001:db8::bad`), so the pack proves its source; any mismatch FAILs. Records
+    without the marker are the old format and hashed the address as the sender wrote it. A marker that is present but
+    not exactly the number 2 (`1`, `"2"`, `null`, `3`) FAILs as an unknown version.
+  - **IPv6 exception (old-format records only):** a hash mismatch on an IPv6 address in an old-format record is not
+    proof of tampering (the sender may have spelled it differently): the verdict reads `PASS (SOURCE NOT PROVEN)`
+    with a note and exits 3, never a plain PASS. IPv4 addresses hash the same in both versions.
 - With `--export`, the org's ledger verifies; it contains a `defend.trace_packed` record holding this pack's sha256
   and head; the pack's `ledger_head` entry holds a usable head (missing = FAIL) that is in that ledger, before the
   seal; and every embedded ledger record is the very record at its seq in that ledger (a forked copy FAILs). If the
-  ledger has no checkpoint the verdict says `ledger UNANCHORED`.
+  ledger has no checkpoint the verdict says `ledger UNANCHORED`. If retention compacted the seal (its payload removed,
+  its digest kept and signed), the seal's payload is rebuilt from the pack and matched by that digest, with a note; if
+  no compacted seal matches, the error starts `seal compacted`.
 - **A note on file formats:** a pack is one signed JSON file, not a zip and not a file manifest. Each entry's digest
   and signature play the role a manifest would. Unsigned files next to the pack in a folder are listed, and so are
   unsigned top-level fields. They are never trusted.
@@ -142,19 +155,25 @@ with object keys sorted at every level (arrays keep their order), and `‖` mean
   - `thisHash = sha256(prevHash bytes ‖ canonical({ctx, v:3, seq, orgId, runId:null, action, payloadDigest}))`.
   - The signature is over `utf8(ctx) ‖ 0x00 ‖ thisHash bytes`.
   - The pack's sha256, which the ledger seals, is `sha256(canonical(pack))`.
+  - The seal (`defend.trace_packed`) payload is `{incidentId, traceId: packId, packSha256, packHead: head.thisHash,
+    entries: entry count, rdapBodies: [each rdap entry's fact.source.bodySha256 or null], at: generatedAt, by: header.by}`.
+- **Source key / fingerprint.** `sourceKeySha256 = sha256(canonical({ip, asn, country}))`;
+  `fingerprintSha256 = sha256(canonical({ip, asn, country, userAgent, method, path}))`. With `sourceKeyV: 2` /
+  `fingerprintV: 2` the `ip` is normalised as Postgres `host(inet)` prints it (IPv6: lowercase, no leading zeros, the
+  longest run of two or more zero words as `::`, IPv4-mapped and IPv4-compatible addresses with a dotted tail).
 
 ## Not covered yet
 
 - XWatch's `xtarwall.evidence-pack` v1, a different format from the trace pack.
 - OpenTimestamps proofs (see above).
 - Trace pack format 1, which the engine itself no longer accepts.
-- `--export` on a ledger where retention compacted the `defend.trace_packed` record: the seal's payload is gone, so the pack is reported as not sealed.
 
 ## Tests
 
 Run `npm run test:verify`, which is `node --test verify/test/verify.test.mjs`.
 
 The fixtures were made with Xtarwall's real signers, using fresh throwaway keys: see `test/fixtures/README.md`. On
-the same fixtures, this verifier gives the same pass or fail as Xtarwall's own in-house verifiers in 39 of 40
+the same fixtures, this verifier gives the same exit code as Xtarwall's own in-house verifiers in 80 of 81
 comparable cases. The one difference is XWatch's local record (`chain` rather than `events`), which the engine's
-export tool does not read.
+export tool does not read. `test/fixtures/pg-host-inet-17.txt` is a recorded `SELECT host($1::inet)` corpus from
+PostgreSQL 17 that the address normaliser is tested against.
