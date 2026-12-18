@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **.NET port of the feeds sink and the identity deny-list (both opt-in, default OFF).** `Options.OnEvent` + `Event` + `Feeds` (`ToOcsf`, `ToEcs`, `ToSiemEvent`, byte-for-byte with the shared golden), and `Options.IdentityOf` / `DenyList` / `IdentityTimeoutMs` + `Identity.HashIdentity` + `Info.HeaderValues(name)`, bounded workers with an inline fallback, cancellation on timeout and exactly-once slot release; local only.
 - **Python port of the feeds sink and the identity deny-list (both opt-in, default OFF).** The Python guard now takes
   an `on_event` callback (called inline with the same minimal, PII-light event shape as the JS core — no body, no
   query), plus `xdefend.feeds` (`to_ocsf`, `to_ecs`, `to_siem_event`, `feed_severity`, `describe_feed_event`,
