@@ -1,0 +1,102 @@
+{
+  "orgId": "6f1c2a4e-0b1d-4c55-9a0e-2d7c3b9e1a01",
+  "events": [
+    {
+      "orgId": "6f1c2a4e-0b1d-4c55-9a0e-2d7c3b9e1a01",
+      "runId": null,
+      "action": "defend.incident_opened",
+      "payload": {
+        "incidentId": "2b0d1c9e-5f4a-4e3b-9c8d-7a6b5c4d3e2f",
+        "eventId": "3c2b1a09-8f7e-4d6c-9b5a-493827160504",
+        "ruleId": "sqli.union",
+        "action": "block",
+        "observedAt": "2026-12-01T10:00:00.000Z",
+        "receivedAt": "2026-12-01T10:00:01.000Z",
+        "sourceKeySha256": "a049e1c33719352629c04c52bfd3cf82ce2feef001239bab940d5522c01c657f"
+      },
+      "seq": 1,
+      "prevHash": "",
+      "thisHash": "ccc7516a81a5a01fd23ac6420dcf035655806000ef2c47e61eaa5fba10844085",
+      "signature": "acf8d555e9469208e61c424c4b850279e2677eeceb726a783660cae9368b041d484188bbfb5ed9f3b6bde96308f5fd80a430432583a1cadadb45a1b1fbebc500",
+      "hashVersion": 2,
+      "payloadDigest": "4119c86ecf2ace929a1307cc82ce08292ddde799fdb17728d62ef2914c62fb57",
+      "kid": "90ac90cbaf6266d1"
+    },
+    {
+      "orgId": "6f1c2a4e-0b1d-4c55-9a0e-2d7c3b9e1a01",
+      "runId": null,
+      "action": "decoy.tripped",
+      "payload": {
+        "decoyId": "1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4a5b",
+        "kind": "route",
+        "touch": "route_hit",
+        "tripId": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+        "observedAt": "2026-12-01T10:02:00.000Z",
+        "receivedAt": "2026-12-01T10:02:01.000Z",
+        "fingerprintSha256": "d6281082ad94374161facedacaa353605edf4fb04b2757c78355e991abfe5492"
+      },
+      "seq": 2,
+      "prevHash": "ccc7516a81a5a01fd23ac6420dcf035655806000ef2c47e61eaa5fba10844085",
+      "thisHash": "576126e94ca6cd82a5cc805bafa86bf3ff77ebd4fe112a093633641d3295e2ef",
+      "signature": "a616c12c03a2851c368fab87d55c75743c5ec4c8c583f11da7fee0f60a7e6d95ce2492e505802c5bd2fe9dd95339ea88c91c595f9adef1951af7507f6675e007",
+      "hashVersion": 2,
+      "payloadDigest": "1f0469da8b4881fb9a9697a93cbb5516fe214f3222b8ceccb8f7e9cbb1a65dc0",
+      "kid": "90ac90cbaf6266d1"
+    },
+    {
+      "orgId": "6f1c2a4e-0b1d-4c55-9a0e-2d7c3b9e1a01",
+      "runId": null,
+      "action": "defend.trace_packed",
+      "payload": {
+        "incidentId": "2b0d1c9e-5f4a-4e3b-9c8d-7a6b5c4d3e2f",
+        "traceId": "5c4b3a29-1807-4f6e-9d5c-4b3a29180706",
+        "packSha256": "1b8e9616d05084745bee0d41c96035945d70884e9d7c35747b4be5a52574a7f4",
+        "packHead": "fed21568e9b5da358ffebdde70dd908183d14faa2e77d0c937376c1e980ae0fd",
+        "entries": 8,
+        "rdapBodies": [
+          null
+        ],
+        "at": "2026-12-01T11:00:00.000Z",
+        "by": "owner@app.example"
+      },
+      "seq": 3,
+      "prevHash": "576126e94ca6cd82a5cc805bafa86bf3ff77ebd4fe112a093633641d3295e2ef",
+      "thisHash": "74c57883bf6e295e3fd6facc23d441ccf50a7b333eb4016a6d2384fcdccf6cc1",
+      "signature": "092c975f7875cd05ef2c3a83297a7c0080b3a79ecf76b33a62e095f341e4f842b529632f45da6decb5ff11016ac1facc13991dea509bb1e7bdcd843b9139ca03",
+      "hashVersion": 2,
+      "payloadDigest": "7613f5f4145aef48d473f3d265d3922fb683046a1e5228774a09d9d448bcf589",
+      "kid": "90ac90cbaf6266d1"
+    },
+    {
+      "orgId": "6f1c2a4e-0b1d-4c55-9a0e-2d7c3b9e1a01",
+      "runId": null,
+      "action": "scan.started",
+      "payload": {
+        "target": "app.example",
+        "runId": null
+      },
+      "seq": 4,
+      "prevHash": "74c57883bf6e295e3fd6facc23d441ccf50a7b333eb4016a6d2384fcdccf6cc1",
+      "thisHash": "ee30a706eaf4fe6459d0d6a3d8222171f013e15c8f1e1191f2ff77ec6b05e91b",
+      "signature": "e16613cab8cfab3f6cd4259409d72385cd1b9001f4a52fd63c7128fb9aad7b04a0292b02cbb365b10b2be68ffb71845d09337ae0d2504765530cb127b4b0920d",
+      "hashVersion": 2,
+      "payloadDigest": "50ea408e93c77d361b8722baf5051c8112e5690df17a838e41090a6c380d7fe4",
+      "kid": "5b6f1c006ad76cf5"
+    },
+    {
+      "orgId": "6f1c2a4e-0b1d-4c55-9a0e-2d7c3b9e1a01",
+      "runId": null,
+      "action": "scan.finished",
+      "payload": {
+        "findings": 2
+      },
+      "seq": 5,
+      "prevHash": "ee30a706eaf4fe6459d0d6a3d8222171f013e15c8f1e1191f2ff77ec6b05e91b",
+      "thisHash": "5c93c2efc4233ed76fc324ebdc54aca468f2d1978f7f45674cfcb903c97b7e81",
+      "signature": "54b3a67e068d1631e00f2a5a4a1e29572162943c9ebd211942f320d2374c9c972c410771739f77335440406476784ec2c4c550501e2ea0886c437c5d13db8303",
+      "hashVersion": 2,
+      "payloadDigest": "1fb582c3ebe675e3f9f72ca08cb6e171b179d9ca801bbec9f9d1619a6fd3ad3e",
+      "kid": "5b6f1c006ad76cf5"
+    }
+  ]
+}

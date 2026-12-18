@@ -25,7 +25,7 @@ Add `--json` for machine output. Exit codes:
 | Code | Meaning |
 |---|---|
 | `0` | PASS |
-| `1` | FAIL. The first broken record or entry is named, with the reason. A pack checked without `--pubkey` also exits 1 and is marked INTACT ONLY. |
+| `1` | FAIL. The first broken record or entry is named, with the reason. A pack checked without `--pubkey` also exits 1 and is marked INTACT ONLY. Input refused as evidence also exits 1 with `FAIL: input refused`: a duplicate JSON key, a number not written the way it is re-written before hashing (`1.0`, `1e0`, `-0`, an integer past 2^53), a lone surrogate, a file over 64 MiB or JSON nested over 64 levels. |
 | `2` | Usage error or unreadable input. This includes a private key passed as `--pubkey`, and a key list whose root endorsements or ring head do not verify. |
 
 `--export <file>` (as in `xtarwall-verify.mjs --export org-export.json --pubkey …`) is the same as giving the export file as the first argument.
@@ -38,18 +38,29 @@ You can also use it as a library: `import { verifyLedger, verifyTracePack, loadO
 - Every record links to the one before it, from seq 1 with no gaps, and every hash recomputes. Removing, inserting,
   reordering or editing any record fails the check.
 - Every signature verifies under the key you supplied, so the holder of that key wrote this chain.
-- Every record belongs to the org named in the export.
+- The export holds at least one record (an empty export FAILs: nothing in it is signed).
+- Every record belongs to the org named in the export. The org id is inside each signed record; with a single key,
+  only where you got the key from ties that id to a real org (the output says so). With a key list, the root key
+  endorsed the list for that org.
 - Some old records may have had their payload removed by retention ("compacted"). Their metadata and the digest of
   the removed payload are still checked, and the result counts them separately.
 - Checkpoints, when given:
   - each one is signed, and the checkpoint log is numbered and linked in order;
   - the chain reaches every checkpoint's head.
   A chain that has lost its newest records, or was rewritten after a checkpoint, therefore fails.
+  Without a checkpoint the verdict reads `PASS (UNANCHORED)`.
 - Rotated keys: every key in the list is endorsed by the root key, and the list is exactly the ring the root signed
-  (no key dropped, added or reordered). Each key verifies only the range of seqs it was endorsed for.
+  (no key dropped, added or reordered). Each key verifies only the range of seqs it was endorsed for, and a checkpoint
+  only within its key's window (from the seq before the key took over, to the key's last seq).
+- Rotated keys, a leaked retired key: the export must reach into the active key's range (at least one record the
+  active key signed), or carry a checkpoint signed by the active key. An export cut to a retired key's range, which
+  anyone holding that retired key could rewrite, FAILs.
 
 **Trace pack**
 - The entry chain holds: every entry links, every hash recomputes, and every signature verifies under the org's key.
+  With a key list, the pack must be signed by the ACTIVE key. A pack signed by a retired key PASSes only with
+  `--export`, when its `defend.trace_packed` seal sits inside that retired key's seq range in a ledger that reaches the
+  active key (otherwise a leaked retired key could make one). This is stricter than the engine's own checker.
   Pack signatures are domain-separated from ledger signatures, so a pack entry is never accepted as a ledger record,
   and a ledger record is never accepted as a pack entry.
 - Nothing is missing or extra:
@@ -60,10 +71,19 @@ You can also use it as a library: `import { verifyLedger, verifyTracePack, loadO
   - the header names who made the pack (`by`), when (`generatedAt`) and its scope;
   - the context entry names who supplied it (`suppliedBy`);
   - there is exactly one incident entry and exactly one ledger-head entry.
-- The ledger records embedded in the pack verify one by one. The incident's record is its `defend.incident_opened`
-  event, and the incident's source address hashes to the source key that was sealed when the attack arrived.
-- With `--export`, the org's ledger verifies, contains a `defend.trace_packed` record holding this pack's sha256 and
-  head, and contains the ledger head the pack names.
+- The ledger records embedded in the pack verify one by one, and each is tied to its entry:
+  - the incident entry must carry its `defend.incident_opened` record (missing = FAIL), and the incident's source
+    address must hash to the source key sealed when the attack arrived (mismatch = FAIL);
+  - a trip entry's record must be the `decoy.tripped` record with that trip's id, the trip must come from the
+    incident's source address, and the trip's source must hash to the fingerprint sealed when the decoy was touched;
+  - a trap-action entry's record must be a `defend.trap.*` record for the incident's source key.
+  - **IPv6 exception:** the engine hashes an address as the sender wrote it, while a pack carries the database's
+    normalised spelling (`2001:DB8::7` becomes `2001:db8::7`). A hash mismatch on an IPv6 address is therefore not
+    proof of tampering: the verdict reads `PASS (SOURCE NOT PROVEN)` with a note, never a plain PASS.
+- With `--export`, the org's ledger verifies; it contains a `defend.trace_packed` record holding this pack's sha256
+  and head; the pack's `ledger_head` entry holds a usable head (missing = FAIL) that is in that ledger, before the
+  seal; and every embedded ledger record is the very record at its seq in that ledger (a forked copy FAILs). If the
+  ledger has no checkpoint the verdict says `ledger UNANCHORED`.
 - **A note on file formats:** a pack is one signed JSON file, not a zip and not a file manifest. Each entry's digest
   and signature play the role a manifest would. Unsigned files next to the pack in a folder are listed, and so are
   unsigned top-level fields. They are never trusted.
@@ -74,7 +94,7 @@ You can also use it as a library: `import { verifyLedger, verifyTracePack, loadO
   never from the file you are checking. An export or pack can carry a key, and this tool ignores it, except that a
   pack checked without `--pubkey` uses its own key and reports INTACT ONLY, never PASS.
 - **That nothing was cut from the end, unless you give a checkpoint.** A chain with its newest records removed still
-  links, so without a checkpoint the result says "NOT anchored".
+  links, so without a checkpoint the verdict says `PASS (UNANCHORED)` and the detail line "NOT anchored".
 - **That the content is true.** A PASS shows the record was signed by the key holder and not changed afterwards. It
   does not show that what the record says happened.
 - **What compacted records said.** Their payloads are gone for good. Only their digests remain.
@@ -90,7 +110,11 @@ You can also use it as a library: `import { verifyLedger, verifyTracePack, loadO
 4. A key list from the org's database is not trusted on its own. The pinned root key must endorse every key in it
    and sign the current ring.
 5. Pack and ledger signatures are domain-separated, so one kind can never be replayed as the other.
-6. The tool runs offline, reads only the files you name, and has no dependencies to compromise.
+6. A retired key may have leaked. Nothing signed only by a retired key PASSes unless the active key's signature (a
+   record in its range, or a checkpoint) or a seal in a ledger that reaches the active key stands behind it.
+7. The files are parsed strictly: a duplicate key or a non-canonical number, which different JSON readers read
+   differently while the hash stays the same, is refused, so the bytes you hand to someone else mean what was checked.
+8. The tool runs offline, reads only the files you name, and has no dependencies to compromise.
 
 ## Formats
 

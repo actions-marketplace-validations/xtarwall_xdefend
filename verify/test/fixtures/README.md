@@ -1,7 +1,7 @@
 # Test fixtures: how they were made
 
 Every signed file here was produced by **Xtarwall's real signers**, not by this verifier. A small generator script
-was run once against the engine's own code, at origin/main on 18 Dec 2026. That code is private and is not in this
+was run once against the engine's own code, at origin/main on 18 Dec 2026 (regenerated the same day for the review fix round, with fresh keys). That code is private and is not in this
 repository; only the JSON it produced is.
 
 | Generator call | Files |
@@ -10,6 +10,7 @@ repository; only the JSON it produced is.
 | `signCheckpoint` (checkpoints and the checkpoint log) | `ledger/checkpoint*.json`, `ledger/checkpoints*.jsonl`, `ledger/rotated-checkpoint.json` |
 | `endorseKey`, `signRingHead` (the root-endorsed key list) | `keys/org-keys*.json` |
 | `buildTracePack`, `sealPackEntries` (evidence trace pack v2), `packSha256` | `trace/pack*.json`, `trace/dir-pack/` |
+| `tripLedgerEvent`, `cleanSource`, `fingerprintOf`, `sourceKeyOf` (the engine's own `decoy.tripped` and source-key shapes) | the trip and incident records inside `trace/` |
 
 ## What is real and what is made up
 
@@ -36,9 +37,27 @@ repository; only the JSON it produced is.
     catch it;
   - `ledger/xwatch-run.json` embeds the WRONG public key on purpose, so it shows that the verifier ignores keys that
     come inside the file.
+- **Review fix round (PR #25).** Each of these passed the previous version of the verifier and fails this one (the
+  `R1`..`R7` cases in `../cases.mjs`):
+  - `trace/pack-ring-retired*.json`, `trace/ledger-ring*.json`: a pack signed by a retired ring key, with and without
+    a seal in its own range; `ledger/rotated-cut.json`, `ledger/rotated-forged-by-retired.json`: exports cut to, or
+    forged inside, the retired key's range; `ledger/rotated-checkpoint-too-early.json`: a checkpoint outside its
+    key's window;
+  - `trace/pack-forked.json` + `trace/ledger-fork.json`: a pack whose embedded record is not the ledger's record at
+    that seq; `trace/pack-no-ledger-head.json`: a sealed pack with no ledger head;
+  - `trace/pack-incident-unsealed.json`, `trace/pack-source-mismatch.json`: no sealed opening, a source that does not
+    hash to the sealed key; `trace/pack-ipv6-respelled.json`: an IPv6 source the sender spelled in upper case (PASS,
+    SOURCE NOT PROVEN);
+  - `trace/pack-trip-not-a-trip.json`, `trace/pack-trip-other-source.json`: a trip holding a non-trip record, a trip
+    from another address;
+  - `ledger/empty.json`: no records;
+  - `ledger/duplicate-payload-key.json`, `ledger/noncanonical-number.json`: hand-edited bytes (a forged `payload` key
+    before the real one; `42.0` for `42`) that JSON.parse reads to the same signed value.
 
 ## Expected results
 
 `../cases.mjs` lists every case and the result it should give. Before these files were committed, Xtarwall's own
-in-house verifiers were run on each comparable case and gave the same pass or fail in 39 of 40 cases. The exception is
-`xwatch-run.json`, whose `chain` field the engine's export verifier does not read.
+in-house verifiers were run on each comparable case and gave the same pass or fail in 43 of 54 cases. The exceptions
+are `xwatch-run.json`, whose `chain` field the engine's export verifier does not read, and 10 of the review-round
+cases above, where this verifier is deliberately stricter than the engine's checkers (R2 cut/forged/window, R4
+unsealed/mismatch, R5 both, R6 empty, R7 both).

@@ -9,7 +9,8 @@
 //        [--checkpoint <file>] [--json]
 //   node verify/xtarwall-verify.mjs trace <pack.json | dir> [--pubkey <...> [--root <...>]] [--export <ledger.json>] [--json]
 //
-// Exit codes: 0 = PASS, 1 = FAIL (or a pack that is only INTACT: no org key given), 2 = usage or unreadable input.
+// Exit codes: 0 = PASS, 1 = FAIL (or a pack that is only INTACT: no org key given; or input refused as evidence:
+// duplicate keys, non-canonical numbers, over the size or nesting cap), 2 = usage or unreadable input.
 // Written from the published formats (verify/README.md), not from Xtarwall's engine code.
 import { createHash, createPublicKey, verify as edVerify } from "node:crypto";
 import { readFileSync, readdirSync, statSync } from "node:fs";
@@ -51,6 +52,108 @@ const spkiHex = (key) => key.export({ type: "spki", format: "der" }).toString("h
 /** a key id: the first 16 hex of sha256 over the public key's SPKI DER. */
 export const keyIdOf = (key) => sha256(key.export({ type: "spki", format: "der" })).slice(0, 16);
 const isPlainEmpty = (p) => p == null || (typeof p === "object" && !Array.isArray(p) && Object.keys(p).length === 0);
+/** an IPv6 address: the engine hashes the sender's spelling of it, while packs carry Postgres's normalised spelling. */
+const isV6 = (ip) => typeof ip === "string" && ip.includes(":");
+
+// ---- strict input ---------------------------------------------------------------------------------------------------
+
+export const MAX_INPUT_BYTES = 64 * 1024 * 1024;
+export const MAX_DEPTH = 64;
+/** Input refused as evidence (not merely unreadable): the CLI prints FAIL and exits 1. */
+export class VerifyFail extends Error {}
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+const STR_TOKEN = /"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/y;
+const NUM_TOKEN = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+
+/**
+ * JSON.parse, but strict where readers disagree, because every hash here is over canonical(parsed value): a duplicate
+ * key (JSON.parse keeps the last one, other readers the first), a number not written the way canonical() re-writes it
+ * (1.0, 1e0, -0, an integer past 2^53), a lone surrogate, or nesting past `maxDepth` throws VerifyFail. Plain syntax
+ * errors throw SyntaxError (unreadable input).
+ */
+export function parseStrictJson(text, maxDepth = MAX_DEPTH) {
+  let i = 0;
+  const n = text.length;
+  const ws = () => { while (i < n && (text[i] === " " || text[i] === "\t" || text[i] === "\n" || text[i] === "\r")) i++; };
+  const bad = (m) => { throw new SyntaxError(`${m} at offset ${i}`); };
+  const refuse = (m) => { throw new VerifyFail(`${m} (at offset ${i})`); };
+  const str = () => {
+    STR_TOKEN.lastIndex = i;
+    const m = STR_TOKEN.exec(text);
+    if (!m) bad("bad string");
+    i = STR_TOKEN.lastIndex;
+    const s = JSON.parse(m[0]);
+    if (LONE_SURROGATE.test(s)) refuse("a string holds a lone surrogate, which readers decode differently");
+    return s;
+  };
+  const value = (d) => {
+    if (d > maxDepth) refuse(`nested deeper than ${maxDepth} levels`);
+    ws();
+    const c = text[i];
+    if (c === "{") {
+      i++;
+      const o = {}, seen = new Set();
+      ws();
+      if (text[i] === "}") { i++; return o; }
+      for (;;) {
+        ws();
+        if (text[i] !== '"') bad("expected a key");
+        const k = str();
+        if (seen.has(k)) refuse(`duplicate key "${k}": readers disagree on which copy counts`);
+        seen.add(k);
+        ws();
+        if (text[i] !== ":") bad("expected ':'");
+        i++;
+        Object.defineProperty(o, k, { value: value(d + 1), enumerable: true, writable: true, configurable: true });
+        ws();
+        if (text[i] === ",") { i++; continue; }
+        if (text[i] === "}") { i++; return o; }
+        bad("expected ',' or '}'");
+      }
+    }
+    if (c === "[") {
+      i++;
+      const a = [];
+      ws();
+      if (text[i] === "]") { i++; return a; }
+      for (;;) {
+        a.push(value(d + 1));
+        ws();
+        if (text[i] === ",") { i++; continue; }
+        if (text[i] === "]") { i++; return a; }
+        bad("expected ',' or ']'");
+      }
+    }
+    if (c === '"') return str();
+    for (const [w, v] of [["true", true], ["false", false], ["null", null]]) if (text.startsWith(w, i)) { i += w.length; return v; }
+    NUM_TOKEN.lastIndex = i;
+    const m = NUM_TOKEN.exec(text);
+    if (!m) bad("unexpected character");
+    i = NUM_TOKEN.lastIndex;
+    const v = Number(m[0]);
+    if (!Number.isFinite(v) || JSON.stringify(v) !== m[0] || (Number.isInteger(v) && !Number.isSafeInteger(v))) {
+      refuse(`number ${m[0]} is not written the way it is re-written before hashing (non-canonical or past 2^53)`);
+    }
+    return v;
+  };
+  const v = value(1);
+  ws();
+  if (i !== n) bad("unexpected data after the JSON value");
+  return v;
+}
+
+/** Read a file for checking: over `maxBytes` is refused (VerifyFail) before it is read. */
+export function readInput(path, limits = {}) {
+  const max = limits.maxBytes ?? MAX_INPUT_BYTES;
+  const size = statSync(path).size;
+  if (size > max) throw new VerifyFail(`${basename(String(path))} is ${size} bytes, over the ${max}-byte cap`);
+  return readFileSync(path, "utf8");
+}
+export function readJson(path, limits = {}) {
+  const text = readInput(path, limits);
+  try { return parseStrictJson(text, limits.maxDepth ?? MAX_DEPTH); }
+  catch (e) { if (e instanceof VerifyFail || e instanceof SyntaxError) e.message = `${basename(String(path))}: ${e.message}`; throw e; }
+}
 
 // ---- keys -----------------------------------------------------------------------------------------------------------
 
@@ -101,11 +204,13 @@ export function keyRingFromList(doc, rootKey, expectOrg = null) {
 }
 
 /** Load --pubkey (a PEM, or a key list JSON that needs --root). */
-export function loadOrgKey(text, rootText = null, expectOrg = null) {
-  if (text.trim().startsWith("{")) return keyRingFromList(JSON.parse(text), rootText ? publicKeyFromPem(rootText) : null, expectOrg);
+export function loadOrgKey(text, rootText = null, expectOrg = null, maxDepth = MAX_DEPTH) {
+  if (text.trim().startsWith("{")) return keyRingFromList(parseStrictJson(text, maxDepth), rootText ? publicKeyFromPem(rootText) : null, expectOrg);
   return publicKeyFromPem(text);
 }
 const isRing = (k) => k && typeof k === "object" && k.keys instanceof Map;
+/** the active (newest) key of a ring: { kid, first }. */
+const activeOf = (ring) => { const kid = [...ring.keys.keys()].at(-1); return { kid, ...ring.keys.get(kid) }; };
 /** the keys allowed to have signed `seq`, given the record's kid hint (null = none). Returns a key list or an error. */
 function keysFor(orgKey, seq, kid) {
   if (!isRing(orgKey)) return { keys: [orgKey] };
@@ -170,6 +275,7 @@ function checkpointProblem(c, orgKey) {
     const k = orgKey.keys.get(c.kid);
     if (!k) return `${name}: key ${c.kid} is not one of this org's keys`;
     if (k.last !== null && c.seq > k.last) return `${name}: key ${c.kid} was retired at seq ${k.last} and cannot vouch for seq ${c.seq}`;
+    if (c.seq < k.first - 1) return `${name}: key ${c.kid} only became active at seq ${k.first} and cannot vouch for seq ${c.seq}`;
     key = k.key;
   } else {
     if (c.kid !== keyIdOf(orgKey)) return `${name}: signed by key ${c.kid}, not the given key ${keyIdOf(orgKey)}`;
@@ -179,11 +285,14 @@ function checkpointProblem(c, orgKey) {
 }
 
 /** One checkpoint object, a JSON array of them, or JSON lines. */
-export function parseCheckpoints(text) {
+export function parseCheckpoints(text, maxDepth = MAX_DEPTH) {
   const t = text.trim();
   if (!t) return [];
-  if (t.startsWith("[")) return JSON.parse(t);
-  try { return [JSON.parse(t)]; } catch { return t.split(/\r?\n/).filter((l) => l.trim()).map((l) => JSON.parse(l)); }
+  if (t.startsWith("[")) return parseStrictJson(t, maxDepth);
+  try { return [parseStrictJson(t, maxDepth)]; } catch (e) {
+    if (e instanceof VerifyFail) throw e;
+    return t.split(/\r?\n/).filter((l) => l.trim()).map((l) => parseStrictJson(l.trim(), maxDepth));
+  }
 }
 
 /** Pull { org, events, checkpoint } out of any of the export shapes. */
@@ -200,10 +309,11 @@ export function ledgerOf(doc) {
  */
 export function verifyLedger(doc, orgKey, checkpoints = []) {
   const { org, events, checkpoint } = ledgerOf(doc);
-  const res = { ok: false, error: null, org, events: 0, contentChecked: 0, compacted: 0, checkpoints: 0, anchoredSeq: null };
+  const res = { ok: false, error: null, org, orgEndorsed: isRing(orgKey), events: 0, contentChecked: 0, compacted: 0, checkpoints: 0, anchoredSeq: null };
   const fail = (error) => ({ ...res, error });
   if (!org) return fail("the file names no org (orgId)");
   if (!events) return fail("the file holds no ledger events");
+  if (events.length === 0) return fail("the export holds no records: nothing in it is signed, so nothing (not even its org) is proven");
   let prev = "", sawV2 = false, sawFull = false, sawKid = false;
   for (let i = 0; i < events.length; i++) {
     const r = events[i];
@@ -244,6 +354,14 @@ export function verifyLedger(doc, orgKey, checkpoints = []) {
     res.checkpoints++;
     res.anchoredSeq = Math.max(res.anchoredSeq ?? 0, c.seq);
   }
+  if (isRing(orgKey)) {
+    // a retired key may have leaked: unless the active key signed a record or a checkpoint in this export, a holder of
+    // a retired key could have forged all of it (a cut to a retired key's seq range, rewritten).
+    const act = activeOf(orgKey);
+    if (events.length < act.first && !all.some((c) => c.kid === act.kid)) {
+      return fail(`the export ends at seq ${events.length}, before the active key ${act.kid} took over at seq ${act.first}: nothing in it is signed by the active key, so a leaked retired key could have forged it (give a checkpoint signed by ${act.kid})`);
+    }
+  }
   return { ...res, ok: true };
 }
 
@@ -253,7 +371,10 @@ export function ledgerLine(v) {
   const anchor = v.anchoredSeq === null
     ? "NOT anchored: no checkpoint given, so removal of the newest records cannot be ruled out"
     : `anchored: ${v.checkpoints} checkpoint(s) verified, the chain reaches seq ${v.anchoredSeq}`;
-  return `PASS: every link, hash and signature holds\n  ${counts}\n  ${anchor}`;
+  const org = v.orgEndorsed
+    ? `org ${v.org}: the key list for it is endorsed by the root key you gave`
+    : `org ${v.org}: as written in the signed records; only where you got the key from ties it to a real org`;
+  return `PASS${v.anchoredSeq === null ? " (UNANCHORED)" : ""}: every link, hash and signature holds\n  ${counts}\n  ${anchor}\n  ${org}`;
 }
 
 // ---- trace packs ----------------------------------------------------------------------------------------------------
@@ -262,13 +383,13 @@ const packHash = (prev, e, digest) => chainHash(prev, canonical({ ctx: PACK_CONT
 const packSigned = (thisHash) => Buffer.concat([Buffer.from(PACK_CONTEXT, "utf8"), Buffer.from([0]), Buffer.from(thisHash, "hex")]);
 
 /** Read a pack from a .json file or a directory holding one. Unsigned extra files are reported, never trusted. */
-export function readPack(path) {
-  if (!statSync(path).isDirectory()) return { pack: JSON.parse(readFileSync(path, "utf8")), file: path, extraFiles: [] };
+export function readPack(path, limits = {}) {
+  if (!statSync(path).isDirectory()) return { pack: readJson(path, limits), file: path, extraFiles: [] };
   const names = readdirSync(path).filter((n) => !n.startsWith("."));
   const jsons = names.filter((n) => n.endsWith(".json"));
   const pick = jsons.includes("pack.json") ? "pack.json" : jsons.length === 1 ? jsons[0] : null;
   if (!pick) throw new Error(`${path}: expected pack.json (or exactly one .json file), found ${jsons.length ? jsons.join(", ") : "none"}`);
-  return { pack: JSON.parse(readFileSync(join(path, pick), "utf8")), file: join(path, pick), extraFiles: names.filter((n) => n !== pick).sort() };
+  return { pack: readJson(join(path, pick), limits), file: join(path, pick), extraFiles: names.filter((n) => n !== pick).sort() };
 }
 
 /**
@@ -278,7 +399,7 @@ export function readPack(path) {
  * Result: { ok, intact, error, entries, ledgerRecords, keySource, packSha256, sealedAtSeq, warnings }.
  */
 export function verifyTracePack(p, orgKey = null, opts = {}) {
-  const res = { ok: false, intact: false, error: null, entries: 0, ledgerRecords: 0, keySource: orgKey ? "supplied" : "embedded", packSha256: null, sealedAtSeq: null, warnings: [...(opts.extraFiles ?? []).map((f) => `unsigned extra file next to the pack (not covered by any signature): ${f}`)] };
+  const res = { ok: false, intact: false, error: null, entries: 0, ledgerRecords: 0, keySource: orgKey ? "supplied" : "embedded", packSha256: null, sealedAtSeq: null, sourceProven: true, ledgerAnchoredSeq: null, warnings: [...(opts.extraFiles ?? []).map((f) => `unsigned extra file next to the pack (not covered by any signature): ${f}`)] };
   const fail = (error) => ({ ...res, error });
   if (!p || typeof p !== "object" || p.kind !== PACK_KIND) return fail("not an Xtarwall trace pack (kind)");
   if (p.version !== 2) return fail(`pack format ${p.version} is not supported (only 2)`);
@@ -286,10 +407,18 @@ export function verifyTracePack(p, orgKey = null, opts = {}) {
   if (extraKeys.length) res.warnings.push(`unsigned top-level fields (not covered by any signature): ${extraKeys.join(", ")}`);
   let embedded = null;
   try { embedded = publicKeyFromPem(String(p.publicKeyPem)); } catch { /* reported below */ }
-  let key;
+  let key, retired = null;
   if (isRing(orgKey)) {
-    if (!embedded || !orgKey.keys.has(keyIdOf(embedded))) return fail("the pack's key is not one of this org's keys");
-    key = orgKey.keys.get(keyIdOf(embedded)).key;
+    const kid = embedded ? keyIdOf(embedded) : null;
+    if (!kid || !orgKey.keys.has(kid)) return fail("the pack's key is not one of this org's keys");
+    const k = orgKey.keys.get(kid);
+    key = k.key;
+    if (kid !== activeOf(orgKey).kid) {
+      // a retired key may have leaked, so a pack it signed proves nothing alone: it must be sealed in the org's ledger
+      // (checked below) by a defend.trace_packed record inside that key's own seq range.
+      if (!opts.ledgerDoc) return fail(`the pack is signed by the retired key ${kid} (valid for seq ${k.first}..${k.last}): a leaked retired key could have made it, so give --export with the org's ledger to check its seal`);
+      retired = { kid, ...k };
+    }
   } else if (orgKey) {
     key = orgKey;
     if (!embedded || spkiHex(embedded) !== spkiHex(orgKey)) res.warnings.push("the pack's embedded key is not the key you supplied (checked with yours)");
@@ -338,6 +467,17 @@ export function verifyTracePack(p, orgKey = null, opts = {}) {
   // 3. the org-ledger records inside the pack, each checked on its own
   const incident = E.find((e) => kindOf(e) === "incident");
   const opening = incident.payload.ledger;
+  if (!opening) return fail("the incident entry carries no sealed ledger record: its source is not tied to the ledger");
+  const src = incident.payload.source ?? {};
+  // a hash mismatch on an IPv6 source is not proof of tampering: the engine hashes the address as the sender wrote it,
+  // the pack carries the database's normalised form. It is reported as SOURCE NOT PROVEN instead of FAIL.
+  const sourceMismatch = (ip, what) => {
+    if (!isV6(ip)) return what;
+    res.sourceProven = false;
+    res.warnings.push(`SOURCE NOT PROVEN: ${what} (an IPv6 address written differently by the sender could explain it)`);
+    return null;
+  };
+  const embeddedRecords = [];
   for (const e of E) {
     const l = e.payload.ledger;
     if (!l) continue;
@@ -345,34 +485,50 @@ export function verifyTracePack(p, orgKey = null, opts = {}) {
     const why = checkLedgerRecord(l, isRing(orgKey) ? orgKey : key, l.prevHash ?? "", { v2only: true });
     if (why) return fail(`ledger record in entry ${e.seq}: ${why}`);
     res.ledgerRecords++;
+    embeddedRecords.push({ entry: e.seq, l });
     const k = kindOf(e);
     if (k === "incident" && (l.action !== "defend.incident_opened" || l.payload?.incidentId !== p.incidentId)) return fail(`seq ${e.seq}: its ledger record is not this incident's opening`);
-    if (k === "trip" && l.payload?.tripId === undefined) return fail(`seq ${e.seq}: its ledger record is not a decoy trip`);
+    if (k === "trip") {
+      // the engine seals a trip as decoy.tripped {tripId, fingerprintSha256 = sha256(canonical(cleaned source))}
+      const t = e.payload.trip ?? {};
+      if (l.action !== "decoy.tripped" || typeof l.payload?.tripId !== "string" || l.payload.tripId !== t.id) return fail(`seq ${e.seq}: its ledger record is not this trip's decoy.tripped record`);
+      if ((t.ip ?? null) !== (src.ip ?? null)) return fail(`seq ${e.seq}: the trip is not from this incident's source address`);
+      const fp = sha256(canonical({ ip: t.ip ?? null, asn: t.asn ?? null, country: t.country ?? null, userAgent: t.userAgent ?? null, method: t.method ?? null, path: t.path ?? null }));
+      if (fp !== l.payload.fingerprintSha256) { const why = sourceMismatch(t.ip, `seq ${e.seq}: the trip's source does not hash to the fingerprint sealed when the decoy was touched`); if (why) return fail(why); }
+    }
     if (k === "trap_action") {
       if (typeof l.action !== "string" || !l.action.startsWith("defend.trap.") || typeof l.payload?.eventId !== "string") return fail(`seq ${e.seq}: its ledger record is not a trap action`);
-      if (opening && opening.payload?.sourceKeySha256 !== l.payload?.sourceKeySha256) return fail(`seq ${e.seq}: the trap action is not this incident's source`);
+      if (opening.payload?.sourceKeySha256 !== l.payload?.sourceKeySha256) return fail(`seq ${e.seq}: the trap action is not this incident's source`);
     }
   }
-  if (opening) {
-    const s = incident.payload.source ?? {};
-    if (sha256(canonical({ ip: s.ip ?? null, asn: s.asn ?? null, country: s.country ?? null })) !== opening.payload?.sourceKeySha256) {
-      res.warnings.push("the incident's source address does not hash to the source key sealed when the attack arrived (written differently?)");
-    }
-  } else res.warnings.push("the incident entry carries no sealed ledger record: its source is not tied to the ledger");
+  if (sha256(canonical({ ip: src.ip ?? null, asn: src.asn ?? null, country: src.country ?? null })) !== opening.payload?.sourceKeySha256) {
+    const why = sourceMismatch(src.ip, "the incident's source address does not hash to the source key sealed when the attack arrived");
+    if (why) return fail(why);
+  }
   res.packSha256 = sha256(canonical(p));
   // 4. optional: the pack is sealed in the org's ledger
   if (opts.ledgerDoc) {
     if (!orgKey) return fail("checking against a ledger needs the org's key (--pubkey)");
     const lv = verifyLedger(opts.ledgerDoc, orgKey, opts.checkpoints ?? []);
     if (!lv.ok) return fail(`the ledger given with --export does not verify: ${lv.error}`);
+    res.ledgerAnchoredSeq = lv.anchoredSeq;
     const { events, org } = ledgerOf(opts.ledgerDoc);
     if (org !== p.orgId) return fail(`the ledger is for org ${org}, the pack for ${p.orgId}`);
     const seal = events.find((r) => r.action === "defend.trace_packed" && r.payload?.packSha256 === res.packSha256 && r.payload?.packHead === p.head.thisHash);
     if (!seal) return fail("the pack is not sealed in this ledger (no defend.trace_packed record with its sha256 and head)");
     res.sealedAtSeq = seal.seq;
+    if (retired && (seal.seq < retired.first || seal.seq > retired.last)) return fail(`the pack is signed by the retired key ${retired.kid} but sealed at seq ${seal.seq}, outside that key's range ${retired.first}..${retired.last}`);
     const lh = E.find((e) => kindOf(e) === "ledger_head").payload.head;
-    if (lh && Number.isInteger(lh.seq) && lh.seq >= 1) {
-      if (lh.seq > events.length || events[lh.seq - 1].thisHash !== lh.thisHash) return fail(`the pack's ledger head (seq ${lh.seq}) is not in this ledger`);
+    const headOk = lh && typeof lh === "object" && Number.isInteger(lh.seq) && lh.seq >= 0
+      && (lh.seq === 0 ? lh.thisHash === "" || lh.thisHash == null : typeof lh.thisHash === "string" && HEX64.test(lh.thisHash));
+    if (!headOk) return fail("the pack's ledger_head entry holds no usable head (seq and thisHash), so it cannot be placed in this ledger");
+    if (lh.seq >= 1 && (lh.seq > events.length || events[lh.seq - 1].thisHash !== lh.thisHash)) return fail(`the pack's ledger head (seq ${lh.seq}) is not in this ledger`);
+    if (seal.seq <= lh.seq) return fail(`the pack is sealed at seq ${seal.seq}, not after its own ledger head (seq ${lh.seq})`);
+    for (const { entry, l } of embeddedRecords) {
+      if (!Number.isInteger(l.seq) || l.seq < 1 || l.seq > events.length || events[l.seq - 1].thisHash !== l.thisHash) {
+        return fail(`ledger record seq ${l.seq} in entry ${entry} is not the record at that seq in this ledger (a fork, or another ledger)`);
+      }
+      if (l.seq > lh.seq) return fail(`ledger record seq ${l.seq} in entry ${entry} is newer than the pack's own ledger head (seq ${lh.seq})`);
     }
   }
   res.intact = true;
@@ -381,7 +537,8 @@ export function verifyTracePack(p, orgKey = null, opts = {}) {
 }
 
 export function traceLine(v) {
-  const verdict = v.ok ? "PASS" : v.intact ? "INTACT ONLY (who made it is not proven: give --pubkey with the org's key)" : `FAIL: ${v.error}`;
+  const tags = [!v.sourceProven && "SOURCE NOT PROVEN", v.sealedAtSeq !== null && v.ledgerAnchoredSeq === null && "ledger UNANCHORED"].filter(Boolean);
+  const verdict = v.ok ? `PASS${tags.length ? ` (${tags.join(", ")})` : ""}` : v.intact ? "INTACT ONLY (who made it is not proven: give --pubkey with the org's key)" : `FAIL: ${v.error}`;
   const lines = [verdict, `  ${v.entries} signed entries, ${v.ledgerRecords} embedded ledger records, key: ${v.keySource}${v.packSha256 ? `, pack sha256 ${v.packSha256}` : ""}`];
   if (v.sealedAtSeq !== null) lines.push(`  sealed in the org's ledger at seq ${v.sealedAtSeq}`);
   for (const w of v.warnings) lines.push(`  note: ${w}`);
@@ -394,7 +551,7 @@ const USAGE = `usage:
   node xtarwall-verify.mjs <export.json> --pubkey <org.pub.pem | org-keys.json --root <root.pub.pem>> [--checkpoint <file>] [--json]
   node xtarwall-verify.mjs trace <pack.json | dir> [--pubkey <...> [--root <...>]] [--export <ledger.json>] [--checkpoint <file>] [--json]`;
 
-export function main(argv, out = console.log, err = console.error) {
+export function main(argv, out = console.log, err = console.error, limits = {}) {
   const a = { json: false, pos: [] };
   for (let i = 0; i < argv.length; i++) {
     const f = argv[i];
@@ -410,23 +567,28 @@ export function main(argv, out = console.log, err = console.error) {
   if (mode === "trace") a.pos.shift(); else if (a.pos[0] === "ledger") a.pos.shift();
   const target = a.pos[0] ?? (mode === "ledger" ? a.export : undefined);
   if (!target || a.pos.length > 1 || (mode === "ledger" && !a.pubkey) || (mode === "ledger" && a.pos[0] && a.export)) { err(USAGE); return 2; }
+  const depth = limits.maxDepth ?? MAX_DEPTH;
   try {
     if (mode === "ledger") {
-      const doc = JSON.parse(readFileSync(target, "utf8"));
-      const key = loadOrgKey(readFileSync(a.pubkey, "utf8"), a.root ? readFileSync(a.root, "utf8") : null, ledgerOf(doc).org);
-      const cps = a.checkpoint ? parseCheckpoints(readFileSync(a.checkpoint, "utf8")) : [];
+      const doc = readJson(target, limits);
+      const key = loadOrgKey(readInput(a.pubkey, limits), a.root ? readInput(a.root, limits) : null, ledgerOf(doc).org, depth);
+      const cps = a.checkpoint ? parseCheckpoints(readInput(a.checkpoint, limits), depth) : [];
       const v = verifyLedger(doc, key, cps);
       out(a.json ? JSON.stringify(v) : ledgerLine(v));
       return v.ok ? 0 : 1;
     }
-    const { pack, extraFiles } = readPack(target);
-    const key = a.pubkey ? loadOrgKey(readFileSync(a.pubkey, "utf8"), a.root ? readFileSync(a.root, "utf8") : null, pack?.orgId ?? null) : null;
-    const ledgerDoc = a.export ? JSON.parse(readFileSync(a.export, "utf8")) : null;
-    const cps = a.checkpoint ? parseCheckpoints(readFileSync(a.checkpoint, "utf8")) : [];
+    const { pack, extraFiles } = readPack(target, limits);
+    const key = a.pubkey ? loadOrgKey(readInput(a.pubkey, limits), a.root ? readInput(a.root, limits) : null, pack?.orgId ?? null, depth) : null;
+    const ledgerDoc = a.export ? readJson(a.export, limits) : null;
+    const cps = a.checkpoint ? parseCheckpoints(readInput(a.checkpoint, limits), depth) : [];
     const v = verifyTracePack(pack, key, { extraFiles, ledgerDoc, checkpoints: cps });
     out(a.json ? JSON.stringify(v) : traceLine(v));
     return v.ok ? 0 : 1;
   } catch (e) {
+    if (e instanceof VerifyFail) {
+      out(a.json ? JSON.stringify({ ok: false, error: e.message }) : `FAIL: input refused: ${e.message}`);
+      return 1;
+    }
     err(`xtarwall-verify: ${basename(String(target))}: ${e instanceof Error ? e.message : String(e)}`);
     return 2;
   }

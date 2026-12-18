@@ -5,14 +5,14 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { cases } from "./cases.mjs";
-import { main, canonical, verifyLedger, verifyTracePack, publicKeyFromPem } from "../xtarwall-verify.mjs";
+import { main, canonical, verifyLedger, verifyTracePack, publicKeyFromPem, parseStrictJson, parseCheckpoints, VerifyFail } from "../xtarwall-verify.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fx = join(here, "fixtures");
 const cli = join(here, "..", "xtarwall-verify.mjs");
-const run = (args) => {
+const run = (args, limits = {}) => {
   let out = "";
-  const code = main(args, (s) => { out += s + "\n"; }, (s) => { out += s + "\n"; });
+  const code = main(args, (s) => { out += s + "\n"; }, (s) => { out += s + "\n"; }, limits);
   return { code, out };
 };
 const read = (p) => readFileSync(join(fx, p), "utf8");
@@ -59,4 +59,30 @@ test("library API: the first broken record is named", () => {
 test("fixtures hold no private key material", () => {
   const files = spawnSync("grep", ["-rl", "PRIVATE", fx], { encoding: "utf8" });
   assert.equal(files.stdout.trim(), "");
+});
+
+test("R7 strict JSON: duplicate keys, non-canonical numbers and lone surrogates are refused; plain JSON reads as JSON.parse", () => {
+  for (const bad of ['{"a":1,"a":2}', '{"a":{"b":1,"b":1}}', '[1.0]', '[1e0]', '[-0]', '[9007199254740993]', '[1e+21]', '["\\ud800"]', '{"\\u0061":1,"a":2}']) {
+    assert.throws(() => parseStrictJson(bad), VerifyFail, bad);
+  }
+  for (const syntax of ['{"a":1,}', '[1] x', "{'a':1}", '[01]']) assert.throws(() => parseStrictJson(syntax), SyntaxError, syntax);
+  const ok = '{"b":[1,-2,0.5,"x\\n\\u00e9",true,false,null,{}],"a":{"__proto__":{"p":1}}}';
+  assert.deepEqual(parseStrictJson(ok), JSON.parse(ok));
+  assert.equal(Object.getPrototypeOf(parseStrictJson(ok).a), Object.prototype, "__proto__ is an own key, not the prototype");
+  assert.throws(() => parseCheckpoints('{"n":1}\n{"n":2,"n":3}'), VerifyFail, "JSON lines are strict too");
+});
+
+test("R8 caps: input over the size cap or the nesting cap is a FAIL (exit 1), not a usage error", () => {
+  const big = run([join(fx, "ledger/valid.json"), "--pubkey", join(fx, "keys/org.pub.pem")], { maxBytes: 1000 });
+  assert.equal(big.code, 1, big.out);
+  assert.match(big.out, /FAIL: input refused: valid\.json is \d+ bytes, over the 1000-byte cap/);
+  const deep = run([join(fx, "ledger/valid.json"), "--pubkey", join(fx, "keys/org.pub.pem")], { maxDepth: 3 });
+  assert.equal(deep.code, 1, deep.out);
+  assert.match(deep.out, /nested deeper than 3 levels/);
+  assert.throws(() => parseStrictJson("[".repeat(100000) + "]".repeat(100000)), VerifyFail, "no stack overflow on deep input");
+});
+
+test("R7 the forged files would pass a plain JSON.parse reader (the fixture really tests the bug)", () => {
+  const key = publicKeyFromPem(read("keys/org.pub.pem"));
+  for (const f of ["ledger/duplicate-payload-key.json", "ledger/noncanonical-number.json"]) assert.equal(verifyLedger(JSON.parse(read(f)), key).ok, true, f);
 });
