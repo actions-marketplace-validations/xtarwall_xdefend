@@ -7,6 +7,9 @@ $opts = ['mode' => getenv('XDEFEND_TEST_MODE') ?: 'observe', 'hints' => false];
 if (getenv('XDEFEND_TEST_STRICT')) {
     $opts['strictUploads'] = true; // the strictUploads conformance cases run against a strict guard (server-level, not request bytes)
 }
+if ($dis = getenv('XDEFEND_TEST_DISABLE')) {
+    $opts['disable'] = explode(',', $dis); // a disableRules case runs against a server variant with these rules off
+}
 $d = \XDefend\Globals::guard($opts);
 header('X-XDefend-Rule: ' . ($d['rule'] ?? '-'));
 if (getenv('XDEFEND_TEST_DUMP')) {

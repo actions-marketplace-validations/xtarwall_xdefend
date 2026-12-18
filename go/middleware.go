@@ -186,6 +186,9 @@ func (g *Guard) InfoFrom(r *http.Request) (info Info, unread string) {
 			bv, unread = g.readPlain("any", "", r, ct)
 		case r.ContentLength > int64(g.maxUpload):
 			unread = "too-large" // never read or spooled: the next handler reads the live stream
+			if g.strictUploads && !g.tooLargeOn && g.unscannedOn {
+				unread = "unscanned" // strict + body.too-large off: still fail closed, don't release an un-scanned over-cap body (F5 sibling)
+			}
 		default:
 			bv, unread = g.readMultipart(scan, r)
 		}
@@ -242,7 +245,11 @@ func (g *Guard) readMultipart(scan *multipartScan, r *http.Request) (bodyViews, 
 	}
 	r.Body = &spooledBody{io.MultiReader(sp.reader(), rest), orig, sp}
 	if over {
-		return bodyViews{}, "too-large" // the guard stopped at MaxUpload; the rest goes to the handler uninspected
+		// the guard stopped at MaxUpload; the rest goes to the handler uninspected
+		if g.strictUploads && !g.tooLargeOn && g.unscannedOn {
+			return bodyViews{}, "unscanned" // strict + body.too-large off: fail closed, don't release the un-scanned remainder (F5 sibling)
+		}
+		return bodyViews{}, "too-large"
 	}
 	scan.feed(nil, true)
 	if scan.seen == 0 {
@@ -250,11 +257,15 @@ func (g *Guard) readMultipart(scan *multipartScan, r *http.Request) (bodyViews, 
 	}
 	views, bad, tooLarge := scan.result()
 	// strict uploads: ANY part the guard could not fully inspect — an opaque binary part (scan.unscanned) OR bytes past
-	// the read budget (tooLarge) — fails closed (403 body.unscanned), decided here INDEPENDENTLY of body.too-large. The
-	// too-large outcome must never win over (and so mask) this: otherwise disabling body.too-large releases the whole
-	// body un-scanned (F5). Outside strict mode the too-large outcome is unchanged.
+	// the read budget (tooLarge) — fails closed, decided here INDEPENDENTLY of body.too-large. The marker is chosen by
+	// which rule is ENABLED, so the downstream enabled-state gate cannot drop the block: with body.unscanned on it is
+	// "unscanned" (403); with it off the too-large signal (if any) keeps its own "too-large" answer, so disabling
+	// body.unscanned does not lose a too-large block (F5 inverse). Outside strict mode the too-large outcome is unchanged.
 	if g.strictUploads && !bad && (scan.unscanned || tooLarge) {
-		return bodyViews{views: views, uninspectable: bad}, "unscanned"
+		if g.unscannedOn {
+			return bodyViews{views: views, uninspectable: bad}, "unscanned"
+		}
+		// body.unscanned disabled: fall through so a too-large keeps "too-large" (and an opaque-only part releases)
 	}
 	if tooLarge {
 		return bodyViews{views: views, uninspectable: bad}, "too-large"

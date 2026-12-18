@@ -264,6 +264,11 @@ final class XDefend
         return $this->tooLargeOn;
     }
 
+    public function unscannedOn(): bool
+    {
+        return $this->unscannedOn;
+    }
+
     /** strict uploads (opt-in, default off): refuse a multipart part the guard could not fully inspect (opaque binary) */
     public function strictUploads(): bool
     {

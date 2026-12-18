@@ -52,14 +52,15 @@ A case may carry two optional fields so a behaviour only some ports implement ca
   fixed set (its `CAPS`). A case requiring a capability the runner does not advertise is **skipped** (counted and
   printed as skipped), never failed. A control case with no `requires` runs on every port, so an opt-in default-off
   switch is proven off everywhere by the same case.
-- `disableRules`: a capability advertised only by the runners that build a fresh guard per case (Python, Go, JVM, Ruby),
-  which can therefore honour a case's `options.disable`. The server-level runners (.NET, PHP, Rust) set `strictUploads`
-  when their server process is built and so **skip** a case that needs a per-case `disable`; such a case still proves its
-  point on those ports through a sibling case that needs no `disable`.
+- `disableRules`: a capability advertised by the runners that build a fresh guard per case (Python, Go, JVM, Ruby), and
+  by PHP — its `php -S` router reads `XDEFEND_TEST_DISABLE`, so the runner starts a strict server **variant per
+  disable-set** and routes the case to it. These runners can therefore honour a case's `options.disable`. The remaining
+  server-level runners (.NET, Rust) set `strictUploads` when their server process is built and so **skip** a case that
+  needs a per-case `disable`; such a case still proves its point on those ports through a sibling case that needs no `disable`.
 
 This is how a follow-on port turns a behaviour on cleanly: it implements the capability, adds its name to that port's
 `CAPS` (all language conformance runners — Python, Go, JVM, PHP, Ruby, .NET and Rust — advertise `strictUploads` and
-run the gated cases; the per-case-guard runners — Python, Go, JVM, Ruby — also advertise `disableRules`; the JS core's
+run the gated cases; the per-case-guard runners — Python, Go, JVM, Ruby — and PHP (via a server variant per disable-set) also advertise `disableRules`; the JS core's
 strict refusal is covered by its unit test, since the JS http-cases runner replays only the `express` cases), and the
 gated cases start running against it with no change to the shared file. The
 `capabilities` block at the top of `http-cases.json` lists the known capability names.

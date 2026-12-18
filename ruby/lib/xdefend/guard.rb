@@ -271,6 +271,10 @@ module XDefend
       @too_large_on
     end
 
+    def unscanned_on?
+      @unscanned_on
+    end
+
     # strict uploads (opt-in, default off): refuse a multipart part the guard could not fully inspect (opaque binary)
     def strict_uploads?
       @strict_uploads

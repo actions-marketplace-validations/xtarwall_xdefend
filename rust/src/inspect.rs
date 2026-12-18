@@ -188,7 +188,11 @@ impl Inspection {
             match start(&ct, g.max_read, g.max_upload, reader) {
                 Start::Bad => self.uninspectable = true,
                 Start::None => self.reading = Reading::Plain { kind: Kind::Any, enc: String::new(), ct, buf: Vec::new() },
-                Start::Scan(_) if content_length.is_some_and(|n| n > g.max_upload as u64) => self.unread = "too-large",
+                Start::Scan(_) if content_length.is_some_and(|n| n > g.max_upload as u64) => {
+                    // never read or spooled; hard size cap. Strict + body.too-large off still fails closed so an
+                    // un-scanned over-cap body is not released (F5 sibling).
+                    self.unread = if g.strict_uploads && !g.too_large_on && g.unscanned_on { "unscanned" } else { "too-large" };
+                }
                 Start::Scan(scan) => {
                     self.replay.spool = Some(Spool::new());
                     self.reading = Reading::Multipart { scan, over: false };
@@ -289,6 +293,10 @@ impl Inspection {
                     // a body already malformed in the bytes read stays uninspectable (fail closed wins over the size
                     // mark, which an operator may turn off)
                     views.uninspectable |= scan.is_bad();
+                    // strict + body.too-large off: the un-scanned remainder still fails closed as body.unscanned (F5 sibling)
+                    if g.strict_uploads && !views.uninspectable && !g.too_large_on && g.unscanned_on {
+                        unread = "unscanned";
+                    }
                 } else {
                     scan.feed(&[], true);
                     if scan.seen > 0 {
@@ -296,12 +304,17 @@ impl Inspection {
                         let (v, bad, too_large) = scan.result();
                         views.views = v;
                         views.uninspectable |= bad;
-                        // strict uploads: ANY part the guard could not fully inspect — an opaque binary part (unscanned)
-                        // OR bytes past the read budget (too_large) — fails closed (403 body.unscanned), decided
-                        // INDEPENDENTLY of body.too-large so a disabled too-large can never mask it (F5). Outside strict
-                        // mode the too-large outcome is unchanged.
+                        // strict uploads, enabled-aware so the downstream gate cannot drop the block (F5). A part the
+                        // guard could not fully inspect — an opaque binary part (unscanned) OR a scanned field past the
+                        // read budget (too_large, within max_upload) — fails closed as body.unscanned (403) when that
+                        // rule is on; when it is off the too-large signal keeps its own answer, so disabling
+                        // body.unscanned loses no too-large block. Outside strict mode the too-large outcome is unchanged.
                         if g.strict_uploads && !views.uninspectable && (unscanned || too_large) {
-                            unread = "unscanned";
+                            if g.unscanned_on {
+                                unread = "unscanned";
+                            } else if too_large {
+                                unread = "too-large";
+                            }
                         } else if too_large {
                             unread = "too-large";
                         }
