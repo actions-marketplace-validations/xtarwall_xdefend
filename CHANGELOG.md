@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Python port of the feeds sink and the identity deny-list (both opt-in, default OFF).** The Python guard now takes
+  an `on_event` callback (called inline with the same minimal, PII-light event shape as the JS core — no body, no
+  query), plus `xdefend.feeds` (`to_ocsf`, `to_ecs`, `to_siem_event`, `feed_severity`, `describe_feed_event`,
+  `SIEM_COLUMNS`) producing OCSF 1.10.0 / ECS / flat-SIEM rows byte-for-byte identical to `feeds.js`, and
+  `xdefend.identity.hash_identity` (HMAC-SHA-256, stdlib only). An opt-in `deny_list` / `identity_of` /
+  `identity_timeout_ms` blocks a request whose opaque identity token is on the operator's local deny-list — fails open,
+  the 1,024-value examined-count bound, whole-token compare, fail-loud on a bad list, never rate-limit-counted, and
+  delivered via `on_event` only (no network path exists in the Python port). A synchronous `identity_of` is the
+  supported path; a coroutine is driven on a bounded worker thread (asyncio is not importable in this no-network
+  package). No dependencies added; default-off behaviour is unchanged.
+
 - **Contain hooks (opt-in, off by default): end session, rotate key, isolate, bounded tarpit.** With `contain: true`,
   your own `mode: "block"` and a hook you supply under `trap`, the JS guard calls `onEvict(identity, ctx)`,
   `onRotate(keyRef, ctx)` and `onIsolate(component, ctx)` on a high-confidence signal only: the request that itself hit
