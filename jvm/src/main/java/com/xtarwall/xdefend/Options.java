@@ -122,9 +122,16 @@ public final class Options {
      * The identity deny-list helper (opt-in, default OFF): given one request's {@link Info}, return the already-opaque
      * identity token(s) for it — a session token, a user token, an API-key token — as a list (hash the raw values with
      * {@link Identity#hashIdentity} in the SAME form {@link #denyList} holds). The feature is OFF unless BOTH this and a
-     * non-empty {@code denyList} are set. It is run bounded by {@link #identityTimeoutMs} and ALWAYS fails OPEN (a throw
-     * or a timeout lets the request fall through to the ordinary rules; {@link #onError} is told). The guard does no
-     * crypto and never sees a raw identity. The {@link Info} it receives carries a snapshot of the headers.
+     * non-empty {@code denyList} are set. It must be LOCAL and fast (an in-memory or cached lookup, never a slow network
+     * call). A throw or a timeout fails OPEN (the request falls through to the ordinary rules; {@link #onError} is told).
+     * The guard does no crypto and never sees a raw identity. The {@link Info} it receives carries a snapshot of the
+     * headers.
+     *
+     * <p>How it is run: normally on a bounded worker thread, raced against {@link #identityTimeoutMs}. When every worker
+     * is busy it runs INLINE on the request thread with NO timeout (as the JS guard runs a synchronous identityOf), so a
+     * request flood can never skip the deny-list; a slow identityOf then slows those requests. On a timeout the worker is
+     * interrupted: that frees its slot only if your code honours interrupts; code that ignores them keeps its slot until
+     * it returns.
      *
      * <p>For a header that can be sent more than once (an {@code X-Api-Key}, a cookie), read
      * {@link Info#headerValues(String)} and return a token for EVERY value: {@link Info#headers()} holds the Node-joined
