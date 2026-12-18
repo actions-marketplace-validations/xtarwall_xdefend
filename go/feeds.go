@@ -48,9 +48,9 @@ type Event struct {
 	UserAgent string
 	Timestamp float64
 
-	HasRuleID bool
-	HasRef    bool
-	HasIP     bool
+	HasRuleID bool `json:",omitempty"` // omitempty: json.Marshal of a guard-built event stays as before
+	HasRef    bool `json:",omitempty"`
+	HasIP     bool `json:",omitempty"`
 }
 
 func (ev Event) ruleIDSet() bool { return ev.RuleID != "" || ev.HasRuleID }

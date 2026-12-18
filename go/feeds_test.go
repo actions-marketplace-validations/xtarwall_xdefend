@@ -471,7 +471,7 @@ func TestOnEventDecoyWithOpaqueUploadNoPhantomUnscanned(t *testing.T) {
 
 // The SHARED golden (python/tests/fixtures/feeds_golden.json, produced from feeds.js) — the same file the Python, PHP
 // and .NET ports read. Every case runs through all three formatters with the case's own options. Go maps carry no key
-// order, so both sides are compared as canonical JSON (keys sorted by encoding/json): byte-equal on every key, value,
+// order, so both sides are compared as canonical JSON (keys sorted by encoding/json): equal on every key, value,
 // type and nesting. An ev field that is a JSON string — "" included — is PRESENT; null or missing is absent (JS
 // null/undefined), so the `empty-ruleid` case exercises the "" vs null split.
 func TestFeedsMatchSharedGolden(t *testing.T) {

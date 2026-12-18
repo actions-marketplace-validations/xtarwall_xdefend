@@ -28,7 +28,7 @@ public final class Event {
     private final int asn;
     private final double timestamp;
     // feeds.js keeps an explicit "" apart from null where it reads `??` (ruleId / ref / ip). The guard builds every event
-    // with "" for absent, so the public constructor path reads "" as absent; {@link #of} (package-private) marks an
+    // with "" for absent, so the existing (package-private) constructor path reads "" as absent; {@link #of} (package-private) marks an
     // explicit "" as present. The accessors still return "" (never null) either way.
     private final boolean hasRuleId, hasRef, hasIp;
 
