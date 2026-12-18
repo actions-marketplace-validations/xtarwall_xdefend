@@ -276,7 +276,9 @@ class Guard(object):
         deny = _opt(o, "deny_list", "denyList")
         self._deny_set = None
         if deny is not None:
-            if isinstance(deny, str):  # a str iterates per character; refuse it, as guard.js does
+            # a str iterates per character, and a dict is JS's plain object (no Symbol.iterator -> guard.js rejects it,
+            # empty or not); refuse both, as guard.js does. A set / list / tuple / generator is fine.
+            if isinstance(deny, (str, dict)):
                 raise ValueError("live guard: deny_list must be an iterable of opaque string tokens (not a string)")
             try:
                 iterator = iter(deny)

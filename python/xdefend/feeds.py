@@ -35,9 +35,14 @@ def _finite(x):
 
 
 def _ms(ev):
-    """feeds.js ms(ev): the event timestamp when finite, else the current time in ms (an integer, like Date.now())."""
+    """feeds.js ms(ev): the event timestamp when finite, else the current time in ms (an integer, like Date.now()).
+    An integer-valued float is normalised to int so the output is identical to JS, which cannot tell 2000.0 from 2000."""
     t = ev.get("timestamp") if isinstance(ev, dict) else None
-    return t if _finite(t) else int(time.time() * 1000)
+    if not _finite(t):
+        return int(time.time() * 1000)
+    if isinstance(t, float) and t.is_integer():
+        return int(t)
+    return t
 
 
 def _iso(ms):
