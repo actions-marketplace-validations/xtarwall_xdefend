@@ -1,0 +1,1 @@
+An unsigned file next to the pack: the checker lists it, no signature covers it.

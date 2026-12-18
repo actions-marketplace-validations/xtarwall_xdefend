@@ -40,6 +40,7 @@ exact code that runs in your process: read it before you install it.
 | **What leaves your app** | Nothing: this package has no network code. Reporting to a console is a separate, optional plug-in you pass in. Details: [What leaves your app](#what-leaves-your-app). |
 | **Licence** | Apache-2.0 |
 | **Cost** | Free |
+| **Check a signed record** | [`verify/`](verify/README.md): a zero-dependency Node verifier for Xtarwall ledger exports (hash chain, Ed25519 signatures, checkpoints) and evidence trace packs, so the record can be checked without trusting us. Not part of the npm package. |
 
 ## Use it in CI (GitHub Action)
 

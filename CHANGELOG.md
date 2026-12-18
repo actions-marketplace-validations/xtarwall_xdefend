@@ -55,6 +55,17 @@
   Sentinel-style row reusing XWatch's column names), plus `feedSeverity` / `describeFeedEvent` / `SIEM_COLUMNS`. They do
   no I/O. **Shipping events to a SIEM / Splunk HEC / Microsoft Sentinel / a SOAR / an identity provider is the host
   app's own job, with the host app's own network client** — see `examples/feeds/` for a bounded, batched recipe.
+- **Open-source verifier for the signed record and evidence trace packs (`verify/`).** `node verify/xtarwall-verify.mjs
+  <export.json> --pubkey <org.pub.pem>` checks an Xtarwall ledger export offline: seq 1..n, every link and hash (v1,
+  v2 and compacted v2 records), every Ed25519 signature, the export's org, and optional checkpoints (`--checkpoint`:
+  signed, linked in order, and the chain must reach each head, so a shortened chain fails). Orgs with rotated keys pass
+  their key list with `--root <ledger-root.pub.pem>`: every key must be root-endorsed and the ring head must match.
+  `... trace <pack.json | dir>` checks an evidence trace pack: its domain-separated entry chain, completeness (header,
+  close count, head), custody fields, and the ledger records inside it; `--export` also proves the pack is sealed in
+  the org's ledger. Without `--pubkey` a pack is reported INTACT ONLY, never PASS. Exit 0 = PASS, 1 = FAIL, 2 = usage;
+  `--json` for machine output. One file, `node:crypto` only, no network; not shipped in the npm package. Fixtures were
+  made with Xtarwall's real signers and throwaway keys (`verify/test/fixtures/README.md`); `npm run test:verify`.
+
 - **`strictUploads` (opt-in, default off): fail closed on an un-inspectable multipart part.** A multipart body can carry
   a part the guard cannot fully inspect — opaque binary bytes it does not decode, or bytes past the read budget
   (`maxRead` / `maxBody`). By default the upload keeps working: the part passes un-scanned (the documented 0.1.4
