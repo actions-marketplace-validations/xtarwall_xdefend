@@ -241,3 +241,40 @@ fn the_crate_has_no_network_code_so_an_identity_deny_stays_local() {
         }
     }
 }
+
+#[test]
+fn header_values_keeps_every_value_capped_at_1024() {
+    let pairs: Vec<(String, String)> = (0..1500).map(|n| ("x-api-key".to_string(), n.to_string())).collect();
+    let raw = Info { raw_headers: pairs.clone(), ..Default::default() };
+    let v = raw.header_values("X-Api-Key");
+    assert_eq!((v.len(), v[0], v[1023]), (xdefend::HEADER_VALUES_CAP, "0", "1023"));
+    assert_eq!(xdefend::HEADER_VALUES_CAP, 1024);
+    let joined_only = Info { headers: pairs, ..Default::default() };
+    assert_eq!(joined_only.header_values("x-api-key").len(), 1024, "falls back to headers when raw_headers is empty");
+}
+
+#[test]
+fn an_identity_deny_never_counts_for_rate_limiting_or_blocks_the_ip() {
+    let (g, _, _) = guard(Mode::Block, vec!["t".into()], Some(Arc::new(|i: &Info| Ok(if i.url == "/home" { Vec::new() } else { vec!["t".to_string()] }))));
+    for _ in 0..50 {
+        let d = g.decide(&Info { method: "GET".into(), url: "/acct".into(), ip: "203.0.113.7".into(), ..Default::default() });
+        assert_eq!(d.rule.as_deref(), Some("identity.denied"));
+    }
+    assert!(!g.is_blocked("203.0.113.7") && !g.is_held("203.0.113.7"));
+    let d = g.decide(&Info { method: "GET".into(), url: "/home".into(), ip: "203.0.113.7".into(), ..Default::default() });
+    assert_eq!(d.respond, None, "no 403 and no 429 for the same source afterwards");
+}
+
+#[test]
+fn a_panicking_sink_is_reported_to_on_error() {
+    let er: Errors = Arc::default();
+    let r2 = er.clone();
+    let g = XDefend::new(Options {
+        hints: false,
+        on_event: Some(Arc::new(|_: &Event| panic!("sink down"))),
+        on_error: Some(Arc::new(move |m: &str| r2.lock().unwrap().push(m.to_string()))),
+        ..Default::default()
+    });
+    assert!(g.decide(&get("/.env")).rule.is_some());
+    assert_eq!(er.lock().unwrap().clone(), vec!["xdefend: on_event: panic".to_string()]);
+}
