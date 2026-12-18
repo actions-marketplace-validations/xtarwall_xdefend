@@ -177,7 +177,23 @@ function hintOnce(ruleId, action) {
 const TRAP_COALESCE_MS = 60_000;
 const TRAP_SOURCES = 5000;
 const SLAM_MAX = 100;
+const IDENTITY_MAX_TOKENS = 32;   // most opaque identity tokens read from one request (a session + user + key + a few more)
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** the opaque identity token(s) in what identityOf returned: a string, an array of strings, or an object's string
+ *  values ({ session, user, key, ... }). Non-strings and empty strings are dropped; at most IDENTITY_MAX_TOKENS are
+ *  kept so a hostile value cannot force unbounded deny-list lookups. null = no usable token (feature OFF for this
+ *  request). This reads only what identityOf hands back; it never touches the request body or a query string. */
+function identityTokens(v) {
+  if (v === null || v === undefined) return null;
+  let arr;
+  if (typeof v === "string") arr = [v];
+  else if (Array.isArray(v)) arr = v;
+  else if (typeof v === "object") arr = Object.values(v);
+  else return null;
+  const out = [];
+  for (const x of arr) if (typeof x === "string" && x) { out.push(x); if (out.length >= IDENTITY_MAX_TOKENS) break; }
+  return out.length ? out : null;
+}
 const uaOf = (h) => String((typeof h?.get === "function" ? h.get("user-agent") : h?.["user-agent"]) ?? "").slice(0, 512);
 /** the ONE canonical form a slam compares, used on both sides (the console's path and the request's path, each already
  *  percent-decoded once by rules.js requestContext; never decoded again here): '\' read as '/', repeated slashes
@@ -232,7 +248,9 @@ function parseSlams(list, t, caseSensitive) {
  *   disable?: string[], rules?: object[], decoys?: { inspect: Function, report: Function },
  *   blockSeconds?: number, rateLimit?: { matches: number, perSeconds: number, holdSeconds: number } | false,
  *   inspectBody?: boolean, ipOf?: (req: any) => string | undefined, workerInspectBody?: boolean, maxBody?: number,
- *   strictUploads?: boolean, trap?: { slam?: boolean, caseSensitivePaths?: boolean }, hints?: boolean, now?: () => number, onError?: (e: unknown) => void }} opts
+ *   strictUploads?: boolean, trap?: { slam?: boolean, caseSensitivePaths?: boolean }, hints?: boolean,
+ *   identityOf?: (info: any) => (string | string[] | object | null | Promise<string | string[] | object | null>),
+ *   denyList?: Iterable<string>, now?: () => number, onError?: (e: unknown) => void }} opts
  */
 export function createLiveGuard(opts = {}) {
   if (!opts || typeof opts !== "object") throw new Error("live guard: options must be an object");
@@ -274,6 +292,22 @@ export function createLiveGuard(opts = {}) {
   // query), and adds no network code: a bad value is refused up front, a throw or rejection inside it is caught below.
   if (o.onEvent !== undefined && o.onEvent !== null && typeof o.onEvent !== "function") throw new Error("live guard: onEvent must be a function");
   const onEvent = typeof o.onEvent === "function" ? o.onEvent : null;
+  // IDENTITY DENY-LIST (opt-in, default OFF): block an inbound request whose identity token(s) are on the operator's
+  // own local deny-list. The guard does no crypto and never sees a raw identity: identityOf(info) returns the already
+  // opaque token(s) (hash them with hashIdentity from identity.js) in the SAME form the deny-list holds. The list is a
+  // snapshot taken once here (an iterable of opaque strings, never a bare string — a string iterates per character);
+  // updating it means building a new guard. The feature is OFF unless BOTH an identityOf function and a non-empty
+  // deny-list are given. identityOf gets `info` (headers is a plain object in Node, a Headers in a Worker), not the raw
+  // req, so decide / express / worker behave alike.
+  if (o.identityOf !== undefined && o.identityOf !== null && typeof o.identityOf !== "function") throw new Error("live guard: identityOf must be a function");
+  const identityOf = typeof o.identityOf === "function" ? o.identityOf : null;
+  let denySet = null;
+  if (o.denyList !== undefined && o.denyList !== null) {
+    if (typeof o.denyList === "string" || typeof o.denyList[Symbol.iterator] !== "function") throw new Error("live guard: denyList must be an iterable of opaque string tokens (not a string)");
+    denySet = new Set();
+    for (const x of o.denyList) if (typeof x === "string" && x) denySet.add(x);
+  }
+  const identityDeny = !!(identityOf && denySet && denySet.size);
   // SLAM: absent `trap` or trap.slam !== true = no slam ever applies
   const tp = o.trap && typeof o.trap === "object" ? Object.assign(Object.create(null), o.trap) : null;
   const slamOn = !!(tp && tp.slam === true);
@@ -485,6 +519,30 @@ export function createLiveGuard(opts = {}) {
           }, tasks);
           if (reporter) { const t = fire(() => decoys.report(hit.decoyId, info)); if (t) tasks.push(t); }  // local-only mode: nothing is reported
           return { respond: respond(hit.kind === "route" ? R.decoyRoute : R.decoyCanary), tasks, rule: null };
+        }
+      }
+      // IDENTITY DENY-LIST (opt-in): an inbound request whose identity token is on the operator's local deny-list is
+      // blocked (block mode) or recorded (observe mode), with the decoy block, before the body is parsed. It never
+      // sees or records the raw token (only action/method/path/ip + the usual PII-light fields), never rate-limit-
+      // counts, never blockIp()s, and fails OPEN: a throw or rejection in identityOf reaches onError and the request
+      // falls through to the ordinary rule checks, so decide's response is never flipped shut by an identity error.
+      if (identityDeny) {
+        let toks = null;
+        try { toks = identityTokens(await identityOf(info)); } catch (e) { onError(e); toks = null; }
+        if (toks && toks.some((t) => denySet.has(t))) {
+          const action = blocking ? "blocked" : "observed";
+          // the request context is parsed at most once here, and only when something consumes the fields (an onEvent
+          // sink or a reporter); a throw while parsing (hostile encoding) is caught and the fields fall back, so it can
+          // never turn the deny into a pass.
+          let ic;
+          const ictx = () => { if (ic === undefined) { try { ic = requestContext(info, { inspectBody: false }); } catch { ic = null; } } return ic; };
+          const ipath = () => { const c = ictx(); return c ? ((c.path.startsWith("/") ? c.path : "/").replace(/[^!-~]/g, "").slice(0, 512) || "/") : "/"; };
+          const imethod = () => { const c = ictx(); return c ? c.method : String(info.method || "").toUpperCase(); };
+          const iua = () => { const c = ictx(); return c ? c.header("user-agent").slice(0, 512) : uaOf(info.headers); };
+          emitEvent(() => ({ type: "identity_denied", action, ruleId: null, ref: null, method: imethod(), path: ipath(), ip: info.ip, asn: info.asn, country: info.country, userAgent: iua(), timestamp: now() }), tasks);
+          if (reporter) { const q = fire(() => reporter.event("identity.denied", action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: iua(), method: imethod(), path: ipath() })); if (q) tasks.push(q); }
+          if (blocking) return { respond: respond(R.blocked), tasks, rule: "identity.denied" };
+          // observe mode: do NOT block; fall through to the ordinary rule checks
         }
       }
       const ctx = requestContext(info, bodyOpt);

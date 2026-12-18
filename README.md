@@ -692,6 +692,8 @@ never applied, whatever the console sends; in local-only mode there is no consol
 | `proxyHops` | `0` | Node without `ipOf`: proxies in front of the app; `X-Forwarded-For` is read that many entries from the right |
 | `maxSources` | `50000` | the size of each in-memory source table |
 | `strictUploads` | `false` | fail closed on a multipart part the guard could not fully inspect (see **Binary upload residual** below); default off = such a part passes un-scanned |
+| `identityOf` | none | return the request's opaque identity token(s) to match against `denyList` (see **Identity deny-list** below); absent = off |
+| `denyList` | none | an iterable of opaque identity tokens to block; empty = off |
 | `decoys` | none | a decoy guard (below) whose touchers are blocked too |
 | `trap` | none | `{ slam: true }` applies verified slams (see Slam); `caseSensitivePaths: true` if your routes are case-sensitive |
 | `hints` | `true` | local-only mode: one `console.info` line per process on the first match or block (rule id and mode only, never request data); `false` = never |
@@ -730,6 +732,61 @@ Notes and limits:
   to end.
 
 Disable the resulting event with `disable: ["body.unscanned"]`.
+
+## Identity deny-list (opt-in, default off)
+
+Block an inbound request whose identity — a leaked session, a banned user id, a revoked API key — is one you already
+know is bad, in-process, before your handler runs. This is request blocking by identity token; it is not session-ending
+or key rotation (containment is a separate concern the guard does not do).
+
+The guard does no crypto and never sees a raw identity. You supply **already-opaque tokens on both sides**: the tokens
+in `denyList`, and the token(s) `identityOf(info)` returns for a request, in the **same** opaque form. The feature is
+**off** unless both are given and `denyList` is non-empty.
+
+```js
+import { createLiveGuard, hashIdentity } from "@xtarwall/xdefend";
+
+const SECRET = process.env.XDEFEND_IDENTITY_SECRET;   // your secret, not the guard's
+
+// build the deny-list once, from the identities you want blocked (hash each the same way)
+const denyList = new Set(await Promise.all(
+  ["sess_leaked_abc", "user_42", "key_revoked_9"].map((v) => hashIdentity(SECRET, v)),
+));
+
+const guard = createLiveGuard({
+  mode: "block",
+  denyList,
+  // return the request's identity token(s) in the SAME opaque form; absent (null) ⇒ skip. `info` is what decide() sees:
+  // `info.headers` is a plain object in Node, a `Headers` in a Worker. Hash the same value the same way you built the list.
+  identityOf: async (info) => {
+    const sid = readSessionId(info);          // your own extraction
+    return sid ? await hashIdentity(SECRET, sid) : null;
+  },
+});
+```
+
+`identityOf` may return a string, an array of strings, or an object of string values (`{ session, user, key }`); any
+one on the list is a hit. In **block** mode a hit is answered `403 Forbidden`; in **observe** mode it is only recorded
+(the `onEvent` event `identity_denied` and, with a console, a `reporter.event`) and the request goes through. A hit is
+never rate-limit-counted and never locks the source IP out.
+
+`hashIdentity(secret, value)` is `HMAC-SHA-256(secret, value)` as a hex string, using the Web Crypto global (Node 20+
+and Workers, async). Hashing matters because a short or guessable value (an email, a sequential id) in a plain list
+could be recovered by hashing candidate values until one matches; an HMAC under a secret only you hold cannot be
+reproduced without the secret. Normalise a value the same way on both sides first (for example lower-case an email) so
+the two tokens line up. In a Node-only app, `node:crypto`'s `createHmac("sha256", secret).update(value).digest("hex")`
+produces the identical token synchronously.
+
+Notes and limits:
+
+- Default is **off**: an app that sets neither option sees zero behaviour change, and `identityOf` is never called.
+- The guard adds **no crypto and no network code** for this. `hashIdentity` lives in `identity.js`, is **not** imported
+  by the guard, and ships a raw identity nowhere. The deny-list is your own local config; the guard neither fetches it
+  nor reports identities anywhere, and a token (raw or hashed) never appears in any event or report.
+- A throw or rejection in `identityOf` fails **open**: it is reported to `onError` and the request falls through to the
+  ordinary rule checks, never blocked by the error.
+- `denyList` is read once, at `createLiveGuard` time; changing it means building a new guard.
+- At most 32 token(s) are read from one request.
 
 ## What leaves your app
 

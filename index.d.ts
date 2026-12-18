@@ -162,19 +162,31 @@ export interface LiveGuardBaseOptions {
    *  alive), a throw or a rejection in it reaches onError, never the request. It adds no network code: shipping an
    *  event is the host app's own job (feeds.js has pure OCSF / ECS / SIEM formatters). Default: unset = nothing happens. */
   onEvent?: (event: GuardEvent) => void | Promise<unknown>;
+  /** Identity deny-list (opt-in, default off): block an inbound request whose identity token is on the operator's own
+   *  local list. The guard does no crypto and never sees a raw identity — identityOf returns the request's token(s) in
+   *  the SAME opaque form the deny-list holds (hash both sides with hashIdentity). Absent identityOf or an empty
+   *  denyList = off. identityOf gets `info` (its headers is a plain object in Node, a Headers in a Worker), not the raw
+   *  req; it may be async. A throw or rejection fails open (onError is told). A match answers 403 in block mode, and is
+   *  recorded (never blocked, never rate-limit-counted) in observe mode. The list is snapshotted at create time. */
+  identityOf?: (info: RequestInfo) => string | string[] | Record<string, unknown> | null | undefined | Promise<string | string[] | Record<string, unknown> | null | undefined>;
+  /** the opaque identity tokens to block, read once at create time (an iterable of strings, never a bare string) */
+  denyList?: Iterable<string>;
   now?: () => number;
   onError?: (e: unknown) => void;
 }
 
 /** One security event handed to onEvent: the same minimal, PII-light fields the reporter gets, never a body or query. */
 export interface GuardEvent {
-  /** a rule match (observe or block, including body.unscanned), a decoy / canary touch, or a slam block */
-  type: "rule_match" | "decoy_hit" | "slam_blocked";
-  /** "observed" = recorded, the request went through; "blocked" = answered 403 (a decoy and a slam are always blocked) */
+  /** a rule match (observe or block, including body.unscanned), a decoy / canary touch, a slam block, or an identity
+   *  deny-list hit */
+  type: "rule_match" | "decoy_hit" | "slam_blocked" | "identity_denied";
+  /** "observed" = recorded, the request went through; "blocked" = answered 403 (a decoy and a slam are always blocked;
+   *  an identity hit is blocked in block mode, observed in observe mode) */
   action: "observed" | "blocked";
-  /** the matched rule id (rule_match, or a slammed rule); null for a decoy hit or a path-only slam */
+  /** the matched rule id (rule_match, or a slammed rule); null for a decoy hit, a path-only slam or an identity hit */
   ruleId: string | null;
-  /** the decoy id (decoy_hit) or the slam id (slam_blocked); null for a rule match */
+  /** the decoy id (decoy_hit) or the slam id (slam_blocked); null for a rule match or an identity hit (the raw
+   *  identity token is never carried) */
   ref: string | null;
   method: string;
   /** the path, without its query string */
@@ -222,6 +234,11 @@ export interface LiveGuard {
 export declare function createLiveGuard(opts?: LiveGuardOptions): LiveGuard;
 /** the key a source is blocked and counted by: IPv4 as is, IPv4-mapped IPv6 as its IPv4, other IPv6 as its /64 */
 export declare function sourceKey(ip: string): string | undefined;
+
+/** HMAC-SHA-256(secret, value) as a lower-case hex string — the opaque token the guard's denyList / identityOf compare.
+ *  Hash both sides with the same secret (node:crypto's createHmac gives the same token synchronously in Node). Uses the
+ *  global Web Crypto (Node 20+ and Workers); secret and value must both be non-empty strings. */
+export declare function hashIdentity(secret: string, value: string): Promise<string>;
 
 // ---- Feeds: pure formatters (no network code) that map one GuardEvent into a SIEM / SOAR / IdP shape ----------------
 
