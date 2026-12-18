@@ -8,3 +8,6 @@ export { RULES, RULE_IDS, CONSOLE_TOGGLES, requestContext, matchRules } from "./
 export { createDecoyGuard, canarySha256 } from "./client.js";
 // Pure formatters (no network code): map one onEvent event into OCSF / ECS / a flat SIEM row. See feeds.js.
 export { toOcsf, toEcs, toSiemEvent, feedSeverity, describeFeedEvent, SIEM_COLUMNS } from "./feeds.js";
+// Optional identity helper (no network code; not imported by guard.js): HMAC-SHA-256 an identity value into the opaque
+// token the guard's denyList / identityOf compare. See identity.js.
+export { hashIdentity } from "./identity.js";
