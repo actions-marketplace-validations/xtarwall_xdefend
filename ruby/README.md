@@ -42,7 +42,7 @@ are run in CI.
 
 ```ruby
 guard = XDefend.create(mode: :block, hints: false)
-guard.decide("method" => "GET", "url" => "/item?id=1' OR 1=1--", "headers" => {}, "ip" => "203.0.113.9")
+guard.decide({ "method" => "GET", "url" => "/item?id=1' OR 1=1--", "headers" => {}, "ip" => "203.0.113.9" })
 # => {"respond"=>{"status"=>403, "text"=>"Forbidden"}, "rule"=>"sqli.tautology"}
 ```
 
@@ -89,8 +89,9 @@ than 1,000 levels are checked as text only (Ruby's JSON parser recurses on the C
 `on_event:` is called inline, once per security event, with a small Hash: `type` (`rule_match`, `decoy_hit`,
 `identity_denied`), `action` (`observed` / `blocked`), `ruleId`, `ref`, `method`, `path` (no query string), `ip`, `asn`,
 `country`, `userAgent` and `timestamp` (ms). Never a body, a query or another header. Every string in it is valid UTF-8,
-cut to 512 characters. Among the `body.*` answers only `body.unscanned` is sent; one request gives at most one event,
-and an early answer (a blocked or rate-limited source) gives none. A sink that raises is reported to `on_error` and
+cut to 512 characters. Among the `body.*` answers only `body.unscanned` is sent. In block mode one request gives at
+most one event; in observe mode an `identity_denied` event can be followed by a `rule_match` for the same request
+(the same as the JavaScript version). An early answer (a blocked or rate-limited source) gives none. A sink that raises is reported to `on_error` and
 never changes the answer. Keep it fast: queue the event and ship it from your own code.
 
 ```ruby
@@ -113,10 +114,17 @@ when both `identity_of:` and a non-empty `deny_list:` are given.
 
 ```ruby
 hasher = XDefend::Identity::Hasher.new(ENV.fetch("XDEFEND_ID_SECRET"))   # inspect / to_s never show the secret
+# the value your app authenticates with, read exactly the way your app reads it (here the whole header, which is what
+# Rack's env["HTTP_X_API_KEY"] gives; an app that takes the last comma piece must return that piece here instead)
+auth_key = ->(info) { (info["headers"] || {})["x-api-key"] }
 guard = XDefend.create(
   mode: :block,
   deny_list: revoked_keys.map { |k| hasher.call(k) },
-  identity_of: ->(info) { XDefend.header_values(info, "x-api-key").map { |k| hasher.call(k) } },
+  identity_of: ->(info) {
+    [*auth_key.call(info), *XDefend.header_values(info, "x-api-key")] # the authenticated value FIRST, then the rest
+      .grep(String).map(&:strip).reject(&:empty?).uniq                # skip empty values: hasher.call("") raises
+      .first(XDefend::IDENTITY_SCAN_CAP).map { |k| hasher.call(k) }   # values past the 1,024 cap are not examined
+  },
   on_event: ->(ev) { EVENTS << ev }
 )
 ```
@@ -126,10 +134,19 @@ guard = XDefend.create(
 - `identity_of` runs inline in the request, so keep it local and fast (a hash, a lookup in memory). If it raises, the
   request goes on to the ordinary checks and `on_error` is told. `identity_timeout_ms` is accepted for the same
   option set as the other ports but does not interrupt `identity_of`.
-- `identity_of` may return a String, an Array of Strings or a Hash; at most 1,024 values are examined per request.
-- `XDefend.header_values(info, name)` returns every value of a header. Puma joins a repeated header into one value
-  with `", "` before Rack sees it, so it returns the joined value and each comma-separated piece. A value that itself
-  contains a comma is only seen whole.
+- `identity_of` may return a String, an Array of Strings or a Hash; at most 1,024 values
+  (`XDefend::IDENTITY_SCAN_CAP`) are examined per request and the rest are silently not examined. That is why the
+  example puts the value your app authenticates with first: an attacker who pads a header with 1,100 junk pieces
+  cannot push it past the cap. Skip empty values before hashing: `hasher.call("")` raises, and a raise in
+  `identity_of` skips the deny check for that request.
+- `XDefend.header_values(info, name)` returns every value of a header, at most 1,024 of them (so hashing each one costs
+  at most 1,024 HMACs per request). Puma joins a repeated header into one value with `", "` before Rack sees it, so it
+  returns the joined value and then each comma-separated piece. A value that itself contains a comma is only seen
+  whole. It never raises on invalid UTF-8. Do not use it for a cookie (it splits on `,`, not `;`): parse the cookie
+  with your app's own parser and hash the value your app authenticates with.
+- Through the Rack adapter, header values reach `identity_of` Latin-1 decoded (as in the JavaScript and Python
+  versions): a non-ASCII `jörg` arrives as `jÃ¶rg`, so its hash never equals `hash_identity(secret, "jörg")`. Keep
+  identities ASCII, or re-encode first: `k.encode("ISO-8859-1").force_encoding("UTF-8")`.
 - The deny is sent to `on_event` only. The Ruby guard has no reporter, so nothing is sent over the network. The event
   never holds the token.
 - `Guard#inspect` shows callables as `[callable]` and the deny-list only as a count.

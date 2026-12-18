@@ -30,26 +30,48 @@ module XDefend
     end
 
     def hmac_hex(key, msg)
+      ipad, opad = pads(key)
+      hmac_with(ipad, opad, msg)
+    end
+
+    # the RFC 2104 inner and outer pads for a key (a key over 64 bytes is pre-hashed first)
+    def pads(key)
       key = Digest::SHA256.digest(key) if key.bytesize > BLOCK
       key = key.ljust(BLOCK, "\0".b)
-      ipad = key.bytes.map { |b| b ^ 0x36 }.pack("C*")
-      opad = key.bytes.map { |b| b ^ 0x5c }.pack("C*")
+      [key.bytes.map { |b| b ^ 0x36 }.pack("C*").freeze, key.bytes.map { |b| b ^ 0x5c }.pack("C*").freeze]
+    end
+
+    def hmac_with(ipad, opad, msg)
       Digest::SHA256.hexdigest(opad + Digest::SHA256.digest(ipad + msg))
     end
-    private_class_method :hmac_hex
+    private_class_method :hmac_hex, :pads, :hmac_with
 
-    # A hasher that holds the secret for you, so an identity_of lambda need not capture the raw String:
+    # A hasher that holds the secret for you, so an identity_of lambda need not capture the raw String. Hash the value
+    # your app authenticates with FIRST, skip empty values (call("") raises, and a raise skips the deny check), and keep
+    # to XDefend::IDENTITY_SCAN_CAP values (the README "Identity deny-list" example does all three):
     #   hasher = XDefend::Identity::Hasher.new(ENV.fetch("XDEFEND_ID_SECRET"))
-    #   identity_of: ->(info) { XDefend.header_values(info, "x-api-key").map { |k| hasher.call(k) } }
-    # inspect / to_s / pretty_print never show the secret.
+    #   identity_of: ->(info) { [*my_auth_value(info), *XDefend.header_values(info, "x-api-key")]
+    #                             .grep(String).map(&:strip).reject(&:empty?).uniq
+    #                             .first(XDefend::IDENTITY_SCAN_CAP).map { |k| hasher.call(k) } }
+    # The HMAC pads are computed once here, so each call costs two SHA-256 passes. inspect / to_s / pretty_print never
+    # show the secret, and Marshal refuses to dump a Hasher (it would write the pads, which stand in for the secret).
     class Hasher
       def initialize(secret)
         raise ArgumentError, "Hasher: secret must be a non-empty string" unless secret.is_a?(String) && !secret.empty?
-        @secret = secret.b.freeze
+        @ipad, @opad = Identity.send(:pads, secret.b)
       end
 
       def call(value)
-        Identity.hash_identity(@secret, value)
+        raise ArgumentError, "hash_identity: value must be a non-empty string" unless value.is_a?(String) && !value.empty?
+        Identity.send(:hmac_with, @ipad, @opad, value.b)
+      end
+
+      def marshal_dump
+        raise TypeError, "XDefend::Identity::Hasher cannot be marshalled (it holds the HMAC secret)"
+      end
+
+      def _dump(_level)
+        raise TypeError, "XDefend::Identity::Hasher cannot be marshalled (it holds the HMAC secret)"
       end
 
       def inspect
@@ -71,27 +93,49 @@ module XDefend
     Identity.hash_identity(secret, value)
   end
 
-  # every value of a request header, for an identity_of that must see a repeated header (a duplicated X-Api-Key or
-  # Cookie) instead of only one value. info is the Hash identity_of receives; name is case-insensitive.
+  # every value of a request header, for an identity_of that must see a repeated header (a duplicated X-Api-Key)
+  # instead of only one value. info is the Hash identity_of receives; name is case-insensitive. For a cookie, do not use
+  # this (its pieces split on "," only, never on ";"): parse with your app's own parser (Rack::Utils.parse_cookies_header)
+  # and hash the cookie value your app authenticates with.
   # - an Array value (a direct decide caller may pass one) gives each element;
   # - a String value gives the whole value, then each comma-separated piece (trimmed, non-empty). A Rack server (Puma,
   #   for one) folds a repeated header into ONE env value joined with ", " before any middleware runs, so the pieces are
   #   the only way back to the separate values; the whole value is kept too, so a token that itself holds a comma is
-  #   still seen. The result is a superset: a denied token cannot hide in either form.
+  #   still seen.
+  # At most IDENTITY_SCAN_CAP (1,024) values are returned, the same bound the guard puts on the values it examines, so
+  # an identity_of that hashes each one never runs more than 1,024 HMACs however many pieces a request sends. Pieces
+  # past the cap are not returned: put the value your app authenticates with FIRST yourself (see the README). A value
+  # tagged UTF-8 that holds invalid bytes is split as raw bytes (never raises, so the deny check is never skipped, and
+  # the bytes stay exact, so their HMAC still equals the deny-list token).
   def self.header_values(info, name)
     return [] unless info.respond_to?(:[])
     h = info["headers"] || info[:headers]
     return [] unless h.respond_to?(:each)
     want = name.to_s.downcase
+    cap = IDENTITY_SCAN_CAP
     out = []
+    seen = {}
+    add = lambda do |s|
+      return if s.empty? || seen.key?(s)
+      seen[s] = true
+      out << s
+    end
     h.each do |k, v|
       next unless k.to_s.downcase == want
       Array(v).each do |x|
+        break if out.length >= cap
         next unless x.is_a?(String)
-        out << x unless x.empty?
-        x.split(",").each { |piece| piece = piece.strip; out << piece unless piece.empty? } if x.include?(",")
+        x = x.b unless x.valid_encoding?
+        add.call(x)
+        next unless x.include?(",")
+        # split at most cap pieces off the front; the remainder (element cap + 1) is never needed
+        x.split(",", cap + 1).first(cap).each do |piece|
+          break if out.length >= cap
+          add.call(piece.strip)
+        end
       end
+      break if out.length >= cap
     end
-    out.uniq
+    out
   end
 end

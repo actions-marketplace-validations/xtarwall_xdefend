@@ -160,4 +160,111 @@ class TestIdentity < Minitest::Test
     refute_match(/Net::HTTP|TCPSocket|require "net|require "socket/, File.read(File.expand_path("../lib/xdefend/feeds.rb", __dir__)))
     assert_raises(ArgumentError) { guard(reporter: Object.new) } # the Ruby guard refuses any reporter
   end
+
+  README = File.expand_path("../README.md", __dir__)
+  # the README "Identity deny-list" identity_of, VERBATIM (test_readme_identity_of_is_the_tested_one pins it)
+  README_IDENTITY_OF = <<~'RUBY'.chomp
+    identity_of: ->(info) {
+      [*auth_key.call(info), *XDefend.header_values(info, "x-api-key")] # the authenticated value FIRST, then the rest
+        .grep(String).map(&:strip).reject(&:empty?).uniq                # skip empty values: hasher.call("") raises
+        .first(XDefend::IDENTITY_SCAN_CAP).map { |k| hasher.call(k) }   # values past the 1,024 cap are not examined
+    },
+  RUBY
+
+  # builds the README lambda with the given hasher and auth_key in scope
+  def readme_identity_of(hasher, auth_key)
+    eval("{ #{README_IDENTITY_OF} }", binding, README)[:identity_of] # rubocop:disable Security/Eval
+  end
+
+  def readme_auth_key
+    ->(info) { (info["headers"] || {})["x-api-key"] }
+  end
+
+  def test_readme_identity_of_is_the_tested_one
+    assert_includes File.read(README), README_IDENTITY_OF.gsub(/^/, "  ")
+    assert_includes File.read(README), 'auth_key = ->(info) { (info["headers"] || {})["x-api-key"] }'
+  end
+
+  def test_readme_example_denies_a_revoked_key_next_to_an_empty_duplicate
+    hasher = XDefend::Identity::Hasher.new(SECRET)
+    assert_raises(ArgumentError) { hasher.call("") } # why the example skips empty values
+    g = guard(mode: :block, identity_of: readme_identity_of(hasher, readme_auth_key), deny_list: [tok("revoked")])
+    [["revoked", ""], ["", "revoked"], ["revoked", "  "], "revoked", ", revoked", "revoked, "].each do |v|
+      assert_equal "identity.denied", g.decide(req(v))["rule"], v.inspect
+    end
+    assert_nil g.decide(req(["", "fine"]))["respond"]
+    assert_nil g.decide(req(""))["respond"]
+  end
+
+  def test_readme_pattern_puts_the_authenticated_piece_first_past_the_cap
+    hasher = XDefend::Identity::Hasher.new(SECRET)
+    padded = ((0..1100).map(&:to_s) + ["revoked"]).join(", ") # the revoked key is piece 1102, past the 1,024 cap
+    plain = guard(mode: :block, identity_of: ->(i) { XDefend.header_values(i, "x-api-key").map { |k| hasher.call(k) } },
+                  deny_list: [tok("revoked")])
+    assert_nil plain.decide(req(padded))["respond"] # header position alone cannot see it (the cap is intentional)
+    last_piece = ->(info) { info["headers"]["x-api-key"].split(",").last } # an app where the last value wins
+    g = guard(mode: :block, identity_of: readme_identity_of(hasher, last_piece), deny_list: [tok("revoked")])
+    assert_equal "identity.denied", g.decide(req(padded))["rule"]
+  end
+
+  def test_header_values_is_capped_so_hashing_each_piece_stays_bounded
+    huge = (0...20_000).map { |n| n.to_s(36) }.join(", ")
+    vals = XDefend.header_values({ "headers" => { "x-api-key" => huge } }, "x-api-key")
+    assert_operator vals.length, :<=, XDefend::IDENTITY_SCAN_CAP
+    assert_equal huge, vals.first # the whole value first, then the first pieces
+    arr = XDefend.header_values({ "headers" => { "x-api-key" => (0...5000).map(&:to_s) } }, "x-api-key")
+    assert_equal XDefend::IDENTITY_SCAN_CAP, arr.length
+    hasher = XDefend::Identity::Hasher.new(SECRET)
+    calls = 0
+    counting = Object.new
+    counting.define_singleton_method(:call) { |k| calls += 1; hasher.call(k) }
+    t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    toks = readme_identity_of(counting, readme_auth_key).call(req(huge))
+    took = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+    assert_operator calls, :<=, XDefend::IDENTITY_SCAN_CAP
+    assert_equal calls, toks.length
+    assert_operator took, :<, 1.0, "identity_of over a 20,000-piece header took #{took}s"
+  end
+
+  def test_hasher_precomputed_pads_match_hash_identity_and_long_keys
+    long = "k" * 100
+    assert_equal tok("revoked"), XDefend::Identity::Hasher.new(SECRET).call("revoked")
+    assert_equal XDefend.hash_identity(long, "j\u00f6rg"), XDefend::Identity::Hasher.new(long).call("j\u00f6rg")
+    require "openssl"
+    assert_equal OpenSSL::HMAC.hexdigest("SHA256", long, "v"), XDefend::Identity::Hasher.new(long).call("v")
+  end
+
+  def test_header_values_never_raises_on_invalid_utf8
+    bad = (+"\xff , revoked").force_encoding(Encoding::UTF_8)
+    refute bad.valid_encoding?
+    vals = XDefend.header_values({ "headers" => { "x-api-key" => bad } }, "x-api-key")
+    assert_includes vals, "revoked"
+    g = guard(mode: :block, identity_of: by_key, deny_list: [tok("revoked"), tok(bad)])
+    assert_equal "identity.denied", g.decide(req(bad))["rule"]
+  end
+
+  def test_marshal_refuses_to_dump_a_hasher
+    h = XDefend::Identity::Hasher.new(SECRET)
+    e = assert_raises(TypeError) { Marshal.dump(h) }
+    refute_includes e.message, SECRET
+    assert_raises(TypeError) { Marshal.dump([h]) }
+    assert_empty h.instance_variables
+  end
+
+  def test_mutating_the_callers_deny_list_after_create_has_no_effect
+    list = [tok("revoked")]
+    g = guard(mode: :block, identity_of: by_key, deny_list: list)
+    list.clear << tok("other")
+    assert_equal "identity.denied", g.decide(req("revoked"))["rule"]
+    assert_nil g.decide(req("other"))["respond"]
+  end
+
+  def test_identity_of_raising_regexp_timeout_fails_open
+    skip "Regexp::TimeoutError needs Ruby 3.2+" unless defined?(Regexp::TimeoutError)
+    errs = []
+    g = guard(mode: :block, identity_of: ->(_) { raise Regexp::TimeoutError, "slow" }, deny_list: [tok("revoked")],
+              on_error: ->(e) { errs << e.class })
+    assert_nil g.decide(req("revoked"))["respond"]
+    assert_equal [Regexp::TimeoutError], errs
+  end
 end

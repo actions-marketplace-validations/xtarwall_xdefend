@@ -3,7 +3,7 @@
 # XDefend for Ruby: the in-app request guard, local-only, the same decisions as the JavaScript reference.
 #
 #   guard = XDefend.create(mode: :block)
-#   guard.decide("method" => "GET", "url" => "/item?id=1' OR 1=1--", "headers" => {}, "ip" => "203.0.113.9")
+#   guard.decide({ "method" => "GET", "url" => "/item?id=1' OR 1=1--", "headers" => {}, "ip" => "203.0.113.9" })
 #   # => {"respond"=>{"status"=>403, "text"=>"Forbidden"}, "rule"=>"sqli.tautology"}
 #
 #   use XDefend::Rack, mode: :block      # any Rack app: Rails, Sinatra, Hanami, Roda
