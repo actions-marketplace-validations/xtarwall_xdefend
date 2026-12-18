@@ -27,6 +27,17 @@ _MAPPED = re.compile(r"::ffff:([0-9]{1,3}(?:\.[0-9]{1,3}){3})\Z")
 _TAIL = re.compile(r":([0-9]{1,3}(?:\.[0-9]{1,3}){3})\Z")
 _HEXG = re.compile(r"[0-9a-f]{1,4}\Z")
 _ZEROS = re.compile(r"0+\Z")
+_NONPRINT = re.compile(r"[^!-~]")  # anything outside printable ASCII 0x21..0x7E, stripped from an event's path
+
+
+def _ua_of(headers):
+    """the user-agent for an event when request_context could not be built (fallback only); <= 512 chars."""
+    ua = None
+    try:
+        ua = headers.get("user-agent") if hasattr(headers, "get") else None
+    except Exception:
+        ua = None
+    return (str(ua) if ua is not None else "")[:512]
 
 
 def _v4_keys(s):
@@ -134,6 +145,67 @@ def _opt(o, snake, camel=None):
     return o.get(camel) if camel else None
 
 
+# ---- identity deny-list: constants ported from guard.js ---------------------------------------------------------
+# deny-set membership is tested during the scan (identity_hit), short-circuiting on the first hit, bounded by this many
+# EXAMINED values so a hostile, order-dependent identity_of (e.g. one that bulk-hashes attacker-controlled cookies)
+# cannot push a real deny-listed token past a small index and skip the check, while the scan still stays bounded. Set
+# membership is O(1), so the cap sits well above the handful of real tokens an app returns. guard.js:192 (IDENTITY_SCAN_CAP).
+IDENTITY_SCAN_CAP = 1024
+# identity_of's awaited (coroutine) result is bounded by this many ms so a slow / never-settling coroutine cannot stall
+# the request; the timeout fails OPEN. Overridable per guard via identity_timeout_ms, clamped to [min, max]. guard.js:196.
+IDENTITY_TIMEOUT_MS = {"default": 50, "min": 1, "max": 5000}
+# Python-only bound (no JS twin): an async identity_of is driven in a worker thread (see Guard._race_identity). This caps
+# how many such threads may be in flight at once so a downed identity backend plus an async identity_of cannot leak one
+# blocked OS thread per request and exhaust the process. A sync identity_of (the supported path) uses no thread and no slot.
+IDENTITY_THREAD_SLOTS = 64
+_IDENTITY_TIMEOUT = object()  # the fail-open sentinel a timed-out awaited identity_of resolves to
+
+
+def _identity_hit(v, deny_set):
+    """True when any opaque token in what identity_of returned (a str, a list/tuple of str, or a dict's str values) is
+    on the deny-set. Membership is tested DURING iteration and short-circuits on the first hit, so a deny-listed token
+    is caught regardless of its position up to IDENTITY_SCAN_CAP examined values; non-strings and empty strings are
+    skipped but still count toward the cap, so padding with Nones cannot make the scan unbounded. Tokens are compared
+    WHOLE (set membership on the full string), never truncated -- the F3 truncation-bypass fix. Reads only what
+    identity_of hands back; never touches the body or a query string and never records a token (raw or hashed)."""
+    if v is None:
+        return False
+    if isinstance(v, str):
+        return v != "" and v in deny_set
+    if isinstance(v, (list, tuple)):
+        arr = v
+    elif isinstance(v, dict):
+        arr = list(v.values())
+    else:
+        return False
+    end = min(len(arr), IDENTITY_SCAN_CAP)
+    for i in range(end):
+        x = arr[i]
+        if isinstance(x, str) and x and x in deny_set:
+            return True
+    return False
+
+
+def _drive_awaitable(aw):
+    """drive a coroutine / awaitable to completion with no event loop (asyncio is not importable in this package: it is
+    on test_package.py's no-network blocklist). One __await__().send(None): StopIteration means the coroutine finished
+    without suspending -- the common identity_of case (`async def f(): return hash_identity(...)`) -- so its value is
+    returned. If send() returns instead, the coroutine tried to suspend on a real event loop, which this driver has no
+    way to run, so it is closed and a RuntimeError is raised (the caller catches it and fails OPEN). A coroutine body
+    that BLOCKS (time.sleep, Event.wait) runs synchronously inside this send() and is bounded by the worker-thread join
+    in Guard._race_identity. Sync identity_of is the supported path."""
+    it = aw.__await__()
+    try:
+        it.send(None)
+    except StopIteration as e:
+        return e.value
+    try:
+        aw.close()
+    except Exception:
+        pass
+    raise RuntimeError("live guard: identity_of returned a coroutine that suspended on an external event loop; use a synchronous identity_of")
+
+
 class Guard(object):
     """create_guard(...) returns one. decide(info) -> {"respond": None | {status, text, headers?}, "rule": id | None}."""
 
@@ -143,7 +215,8 @@ class Guard(object):
             raise ValueError("xdefend: %s: the Python guard is local-only (no console reporter yet); leave them out" % ", ".join(given))
         known = {"mode", "allow_block", "allowBlock", "disable", "rules", "decoys", "block_seconds", "blockSeconds", "rate_limit", "rateLimit",
                  "inspect_body", "inspectBody", "max_body", "maxBody", "max_read", "maxRead", "max_upload", "maxUpload", "ip_of", "ipOf", "proxy_hops", "proxyHops", "max_sources", "maxSources",
-                 "strict_uploads", "strictUploads", "hints", "now", "on_error", "onError"}
+                 "strict_uploads", "strictUploads", "hints", "now", "on_error", "onError",
+                 "on_event", "onEvent", "deny_list", "denyList", "identity_of", "identityOf", "identity_timeout_ms", "identityTimeoutMs"}
         unknown = [k for k in o if k not in known]
         if unknown:
             raise TypeError("xdefend: unknown option(s): " + ", ".join(sorted(unknown)))
@@ -183,6 +256,48 @@ class Guard(object):
         self._clock, self._last_now = clock, 0
         user_on_error = _opt(o, "on_error", "onError")
         self._user_on_error = user_on_error if callable(user_on_error) else None
+        # on_event (optional, OFF by default): a local sink called once for each security-relevant event, with only the
+        # minimal PII-light fields (no body, no query). It never sits in the request-decision path (fire and forget) and
+        # adds no network code. No on_event (the default) = nothing happens, zero overhead. Must be local and fast (no
+        # awaiting network) -- see feeds.py for turning an event into an OCSF / ECS / SIEM row to ship OUTSIDE the guard.
+        on_event = _opt(o, "on_event", "onEvent")
+        if on_event is not None and not callable(on_event):
+            raise ValueError("live guard: on_event must be callable")
+        self._on_event = on_event if callable(on_event) else None
+        # IDENTITY DENY-LIST (opt-in, default OFF): block an inbound request whose identity token(s) are on the
+        # operator's own local deny-list. The guard does no crypto and never sees a raw identity: identity_of(info)
+        # returns the already-opaque token(s) (hash them with hash_identity from identity.py) in the SAME form the
+        # deny-list holds. The list is a snapshot taken once here; updating it means building a new guard. OFF unless
+        # BOTH an identity_of callable and a non-empty deny-list are given.
+        identity_of = _opt(o, "identity_of", "identityOf")
+        if identity_of is not None and not callable(identity_of):
+            raise ValueError("live guard: identity_of must be callable")
+        self._identity_of = identity_of if callable(identity_of) else None
+        deny = _opt(o, "deny_list", "denyList")
+        self._deny_set = None
+        if deny is not None:
+            if isinstance(deny, str):  # a str iterates per character; refuse it, as guard.js does
+                raise ValueError("live guard: deny_list must be an iterable of opaque string tokens (not a string)")
+            try:
+                iterator = iter(deny)
+            except TypeError:
+                raise ValueError("live guard: deny_list must be an iterable of opaque string tokens (not a string)")
+            deny_set = set()
+            seen = 0
+            for x in iterator:
+                seen += 1
+                if isinstance(x, str) and x:
+                    deny_set.add(x)
+            # fail LOUD on a misconfigured list: a non-empty deny-list that yields no usable token (all numbers / bytes /
+            # empty strings) would silently leave this security control OFF -- a footgun. An absent or empty list does NOT
+            # raise (the intended default-OFF state).
+            if seen > 0 and len(deny_set) == 0:
+                raise ValueError("live guard: deny_list must be an iterable of non-empty strings (received a non-empty list with no valid string tokens)")
+            self._deny_set = deny_set
+        self._identity_deny = bool(self._identity_of and self._deny_set)
+        # the awaited (coroutine) identity_of is bounded by this many ms (fail open on timeout); clamped to [min, max].
+        self._identity_timeout_ms = _clamp(_opt(o, "identity_timeout_ms", "identityTimeoutMs"), IDENTITY_TIMEOUT_MS)
+        self._identity_slots = threading.BoundedSemaphore(IDENTITY_THREAD_SLOTS) if self._identity_deny else None
         self.proxy_hops = int(_clamp(_opt(o, "proxy_hops", "proxyHops"), G["proxyHops"]))
         self._max_sources = _clamp(_opt(o, "max_sources", "maxSources"), G["maxSources"])
         ip_of = _opt(o, "ip_of", "ipOf")
@@ -212,6 +327,84 @@ class Guard(object):
                 self._user_on_error(e)
             except Exception:
                 pass
+
+    # ---- on_event sink + identity deny-list (ported from guard.js) -----------------------------------------------
+    def _ev_now(self):
+        """the event timestamp: the guard's own clock in whole ms (Date.now() is an integer in JS)."""
+        t = self._now()
+        return int(t) if (isinstance(t, (int, float)) and math.isfinite(t)) else t
+
+    def _emit(self, build):
+        """hand one security event to the local on_event sink (if set), fire-and-forget; never raises into decide.
+        `build` is a thunk: with no sink set it is NEVER called, so no event is built and no request field (e.g. the
+        user-agent) is read on the match path; a throw while building it (a hostile encoding) is caught (on_error told)
+        and can never flip decide's response open. There is no `tasks` return (the Python guard's decide is synchronous,
+        unlike the async JS core): on_event is called inline and must be local and fast, not a coroutine."""
+        if self._on_event is None:
+            return
+        try:
+            ret = self._on_event(build())
+            if hasattr(ret, "__await__"):
+                try:
+                    ret.close()
+                except Exception:
+                    pass
+                self._on_error(RuntimeError("live guard: on_event returned a coroutine; it must be local and fast (synchronous), not async"))
+        except Exception as e:
+            self._on_error(e)
+
+    def _ev_request(self, info):
+        """(method, sanitized path, user-agent) for an event: the path has no query, is printable ASCII and <= 512
+        chars; the user-agent is <= 512 chars. Parses info at most once; a throw (hostile encoding) falls back so an
+        event can never turn a deny/match into a pass."""
+        c = None
+        try:
+            c = request_context(info, False)
+        except Exception:
+            c = None
+        if c is not None:
+            p = c.path if (isinstance(c.path, str) and c.path.startswith("/")) else "/"
+            p = _NONPRINT.sub("", p)[:512] or "/"
+            return c.method, p, (c.header("user-agent") or "")[:512]
+        m = info.get("method")
+        return (m if isinstance(m, str) and m else "GET").upper(), "/", _ua_of(info.get("headers"))
+
+    def _ev(self, ev_type, action, info, rule_id=None, ref=None):
+        """one event dict with exactly the minimal, PII-light fields (the same shape, keys and order as guard.js)."""
+        method, path, ua = self._ev_request(info)
+        return {"type": ev_type, "action": action, "ruleId": rule_id, "ref": ref, "method": method, "path": path,
+                "ip": info.get("ip"), "asn": info.get("asn"), "country": info.get("country"), "userAgent": ua,
+                "timestamp": self._ev_now()}
+
+    def _race_identity(self, result):
+        """bound an operator-supplied identity_of result. A plain (synchronous) value -- the documented, ideal path --
+        is returned as-is with no thread and no timeout (matches guard.js raceIdentity for a non-thenable). A coroutine
+        / awaitable is driven to completion in a daemon worker thread bounded by identity_timeout_ms: on timeout, or
+        when no thread slot is free, it returns the _IDENTITY_TIMEOUT sentinel (fail open). guard.js races the promise
+        against a setTimeout on one event loop; Python's decide is synchronous and asyncio is not importable here, so
+        the awaited case runs on a worker thread instead and the CALLING thread blocks up to identity_timeout_ms."""
+        if not hasattr(result, "__await__"):
+            return result
+        if self._identity_slots is None or not self._identity_slots.acquire(False):
+            return _IDENTITY_TIMEOUT  # no free slot: fail open rather than add an unbounded thread
+        box = {}
+
+        def runner():
+            try:
+                box["v"] = _drive_awaitable(result)
+            except BaseException as e:  # noqa: BLE001 -- carried back to the caller, which fails open
+                box["e"] = e
+            finally:
+                self._identity_slots.release()  # released by the thread that holds it, even if it outlives the timeout
+
+        th = threading.Thread(target=runner, daemon=True)
+        th.start()
+        th.join(self._identity_timeout_ms / 1000.0)
+        if th.is_alive():
+            return _IDENTITY_TIMEOUT  # still running: the coroutine body blocked; leave the daemon thread, fail open
+        if "e" in box:
+            raise box["e"]
+        return box.get("v")
 
     def mode(self):
         return "observe" if not self._allow_block else self._local_mode
@@ -401,7 +594,33 @@ class Guard(object):
                             self._block_ip(ip, self._block_ms)
                     except Exception as e:  # the decoy answer is decided: a bookkeeping error never undoes it
                         self._on_error(e)
+                    # on_event sink (built lazily, outside the lock): a decoy touch, ref = the decoy id, ruleId None
+                    self._emit(lambda: self._ev("decoy_hit", "blocked", info, rule_id=None, ref=hit.get("decoyId")))
                     return {"respond": dict(R["decoyRoute"] if hit["kind"] == "route" else R["decoyCanary"]), "rule": None}
+            # IDENTITY DENY-LIST (opt-in): an inbound request whose identity token is on the operator's local deny-list
+            # is blocked (block mode) or recorded (observe mode), before the body is parsed. It never sees or records the
+            # raw token (only action/method/path/ip + the usual PII-light fields), never rate-limit-counts, never
+            # _block_ip()s, and fails OPEN: a throw / timeout in identity_of reaches on_error and the request falls
+            # through to the ordinary rule checks, so decide's response is never flipped shut by an identity error. The
+            # deny is delivered ONLY via the local on_event sink -- never logged, never over any network (privacy gate
+            # G2): there is no reporter path in the Python port at all, so this is local by construction.
+            if self._identity_deny:
+                found = False
+                try:
+                    raw = self._race_identity(self._identity_of(info))
+                    if raw is _IDENTITY_TIMEOUT:
+                        self._on_error(RuntimeError("live guard: identityOf timed out after %dms" % self._identity_timeout_ms))  # fail open
+                    else:
+                        found = _identity_hit(raw, self._deny_set)
+                except Exception as e:
+                    self._on_error(e)
+                    found = False
+                if found:
+                    action = "blocked" if blocking else "observed"
+                    self._emit(lambda: self._ev("identity_denied", action, info, rule_id=None, ref=None))
+                    if blocking:
+                        return {"respond": dict(R["blocked"]), "rule": "identity.denied"}
+                    # observe mode: do NOT block; fall through to the ordinary rule checks
             ib = self._inspect_body if inspect_body is None else inspect_body
             views = info.get("views") if ib else None
             if isinstance(views, (list, tuple)) and views:
@@ -432,6 +651,9 @@ class Guard(object):
                 return {"respond": None, "rule": None}
             if self._hints and not _hinted:
                 _hint_once(r.id, "blocked" if blocking else "observed")
+            # on_event sink (built lazily): a rule match (synthetic body.* rules included), ref None, ruleId = the rule id
+            action = "blocked" if blocking else "observed"
+            self._emit(lambda: self._ev("rule_match", action, info, rule_id=r.id, ref=None))
             if not blocking:
                 return {"respond": None, "rule": r.id}
             if r.id in _UNREAD_RESPONSES:

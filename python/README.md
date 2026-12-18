@@ -94,3 +94,74 @@ Full guide: https://github.com/xtarwall/xdefend#python
 - **Host names.** The URL host parser (UTS 46) is a close port of Node's: every code point a host drops
   (`constants.hostIgnored`) is dropped, and every metadata address is caught. It accepts a few non-English labels
   Node rejects (bidi and joiner checks), which can only block more, never less.
+
+## Feeds: an `on_event` sink and SIEM / identity formatters
+
+Both features below are **opt-in and OFF by default**: a guard with no `on_event`, `deny_list` or `identity_of` behaves
+exactly as before, with zero overhead.
+
+`on_event` is a local callback the guard calls once for each security-relevant event (a rule match, a decoy hit, an
+identity deny), with only the minimal, PII-light fields — **never a body and never a query string**:
+
+```python
+events = []
+guard = create_guard(mode="block", on_event=events.append)
+# each event: {"type": "rule_match"|"decoy_hit"|"identity_denied", "action": "observed"|"blocked",
+#              "ruleId": str|None, "ref": str|None, "method": str, "path": str,  # path has no query
+#              "ip": str|None, "asn": int|None, "country": str|None, "userAgent": str|None, "timestamp": int}
+```
+
+`on_event` must be **local and fast** (no awaiting network): it is called inline on the request path, so shipping an
+event anywhere is your app's own job, done OUTSIDE the guard. A throwing `on_event` never breaks the request
+(`on_error` is told). (JS note: the JS core returns a `tasks` array for a Worker's `waitUntil`; the Python guard's
+`decide` is synchronous and calls `on_event` inline, so there is no `tasks`. An `on_event` that returns a coroutine is
+refused — `on_error` told — and closed.)
+
+The `xdefend.feeds` formatters turn one event into the shape a SIEM / SOAR / identity provider reads — **no network
+code**, just a dict reshaped, shipped by your own client:
+
+```python
+from xdefend import to_ocsf, to_ecs, to_siem_event, feed_severity, SIEM_COLUMNS
+row = to_siem_event(events[0], product_version="0.1.4")   # flat Sentinel/Splunk row
+doc = to_ocsf(events[0], repo_id="my-app")                # OCSF 1.10.0 Detection Finding (schema-valid even ip-less)
+ecs = to_ecs(events[0])                                    # Elastic Common Schema document
+```
+
+The output keys and severity mapping are **identical to the JavaScript package's `feeds.js`** (proven byte-for-byte
+against a node-generated golden), so XDefend's JS and Python live events speak one schema. An observed match is Low, a
+block is Medium, a decoy or slam hit is High; XDefend never calls a finding "proven".
+
+## Identity deny-list (opt-in, default OFF)
+
+Block a request whose opaque identity token is on your own local deny-list — a revoked session, a leaked API key.
+The guard does **no crypto and never sees a raw identity**: `hash_identity(secret, value)` (in `xdefend.identity`,
+HMAC-SHA-256, stdlib only, not imported by the guard) turns an identity into an opaque token on both sides.
+
+```python
+from xdefend import create_guard, hash_identity
+bad = hash_identity(SECRET, "revoked-session-id")   # hash the SAME value, the same way, on both sides
+guard = create_guard(
+    mode="block",
+    deny_list=[bad],                                 # a snapshot taken once; a new list means a new guard
+    identity_of=lambda info: hash_identity(SECRET, session_id_from(info["headers"])),
+)
+```
+
+The feature is ON only when **both** a non-empty `deny_list` and an `identity_of` are given. A hit answers 403 in block
+mode (`rule == "identity.denied"`) or records via `on_event` in observe mode. It is delivered through `on_event`
+**only** — never logged and never over any network (the Python port has no network path at all). Hardened behaviours,
+ported faithfully from the JS core:
+
+- **Fails OPEN.** A throwing, rejecting or timed-out `identity_of` reaches `on_error` and the request falls through to
+  the ordinary rules; identity never flips a response shut. There is no fail-closed knob (the JS core exposes none).
+- **Examined-count bound.** The token scan is capped at **1,024 examined values** (`IDENTITY_SCAN_CAP`, matching the JS
+  core) so a hostile, order-dependent `identity_of` cannot bury a real token past a small index.
+- **Whole-token compare** (no truncation bypass); **fails LOUD** on a misconfigured `deny_list` (a non-empty list with
+  no valid string token raises at construction); **never rate-limit-counted** and never blocks the source IP.
+- **Sync or async `identity_of`.** A synchronous `identity_of` (the **supported, recommended** path) runs inline with no
+  thread and no timeout. A coroutine is driven to completion on a bounded worker thread, bounded by `identity_timeout_ms`
+  (default 50 ms, 1–5,000). JS-async-specific differences, by necessity (`asyncio` is not importable in this no-network
+  package): the calling thread **blocks** up to `identity_timeout_ms` (JS does not), the coroutine runs on a private
+  driver with **no event loop**, so an `identity_of` that awaits a loop-bound client (`asyncpg`, `aiohttp`,
+  `redis.asyncio`) raises and fails open — use a synchronous `identity_of`. In-flight async checks are capped
+  (64 worker threads) so a downed identity backend cannot exhaust the process.
