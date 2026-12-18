@@ -13,7 +13,8 @@
 // duplicate keys, non-canonical numbers, invalid UTF-8, over the size or nesting cap), 2 = usage or unreadable input,
 // 3 = PASS (SOURCE NOT PROVEN): every signature holds, but the pack's source address cannot be re-hashed (an old-format
 // record and an IPv6 claim). Treat 3 as NOT a plain pass in scripts.
-// Written from the published formats (verify/README.md), not from Xtarwall's engine code.
+// Written from the published formats (verify/README.md); the address normaliser and the compacted-seal payload mirror
+// the engine's (the normaliser is tested against a recorded PostgreSQL host(inet) corpus).
 import { createHash, createPublicKey, verify as edVerify } from "node:crypto";
 import { closeSync, fstatSync, openSync, readSync, readdirSync, statSync } from "node:fs";
 import { isIP } from "node:net";
