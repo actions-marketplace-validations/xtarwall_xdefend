@@ -15,7 +15,7 @@ package com.xtarwall.xdefend;
  *   <li>{@link #ref()}: the decoy id (a {@code decoy_hit}) or the slam id (a {@code slam_blocked}); {@code ""} otherwise.</li>
  *   <li>{@link #method()}, {@link #path()}: the request method and path; the path carries no query string.</li>
  *   <li>{@link #ip()}, {@link #asn()}, {@link #country()}, {@link #userAgent()}: the PII-light source fields; {@code ""} / 0
- *       when unknown (ASN 0 is read as absent, as a real autonomous-system number is never 0). ASN and country are
+ *       when unknown (ASN 0 is read as absent, as a real autonomous-system number is never 0; only the package-private replay path keeps an explicit 0). ASN and country are
  *       source enrichment you add to {@link Info} (for example from Cloudflare request headers); they are {@code ""} / 0
  *       unless you set them.</li>
  *   <li>{@link #timestamp()}: milliseconds since the epoch, from the guard's own clock.</li>
@@ -29,8 +29,9 @@ public final class Event {
     private final double timestamp;
     // feeds.js keeps an explicit "" apart from null where it reads `??` (ruleId / ref / ip). The guard builds every event
     // with "" for absent, so the existing (package-private) constructor path reads "" as absent; {@link #of} (package-private) marks an
-    // explicit "" as present. The accessors still return "" (never null) either way.
-    private final boolean hasRuleId, hasRef, hasIp;
+    // explicit "" as present. The accessors still return "" (never null) either way. Likewise asn: feeds.js reads
+    // Number.isFinite(asn), so an explicit 0 is present; the constructor reads 0 as absent, {@link #of} keeps a non-null 0.
+    private final boolean hasRuleId, hasRef, hasIp, hasAsn;
 
     Event(String type, String action, String ruleId, String ref, String method, String path,
           String ip, int asn, String country, String userAgent, double timestamp) {
@@ -48,23 +49,24 @@ public final class Event {
         this.hasRuleId = !this.ruleId.isEmpty();
         this.hasRef = !this.ref.isEmpty();
         this.hasIp = !this.ip.isEmpty();
+        this.hasAsn = asn != 0;
     }
 
-    private Event(Event e, boolean hasRuleId, boolean hasRef, boolean hasIp) {
+    private Event(Event e, boolean hasRuleId, boolean hasRef, boolean hasIp, boolean hasAsn) {
         this.type = e.type; this.action = e.action; this.ruleId = e.ruleId; this.ref = e.ref; this.method = e.method;
         this.path = e.path; this.ip = e.ip; this.asn = e.asn; this.country = e.country; this.userAgent = e.userAgent;
         this.timestamp = e.timestamp;
-        this.hasRuleId = hasRuleId; this.hasRef = hasRef; this.hasIp = hasIp;
+        this.hasRuleId = hasRuleId; this.hasRef = hasRef; this.hasIp = hasIp; this.hasAsn = hasAsn;
     }
 
     /**
-     * An event with JS null semantics for ruleId / ref / ip: {@code null} is absent, {@code ""} is an explicit empty
-     * string (present), exactly as feeds.js reads them. Used to replay a JS-shaped event (the shared feeds golden).
+     * An event with JS null semantics for ruleId / ref / ip / asn: {@code null} is absent, {@code ""} (or an asn of 0)
+     * is present, exactly as feeds.js reads them. Used to replay a JS-shaped event (the shared feeds golden).
      */
     static Event of(String type, String action, String ruleId, String ref, String method, String path,
-                    String ip, int asn, String country, String userAgent, double timestamp) {
-        Event e = new Event(type, action, ruleId, ref, method, path, ip, asn, country, userAgent, timestamp);
-        return new Event(e, ruleId != null, ref != null, ip != null);
+                    String ip, Integer asn, String country, String userAgent, double timestamp) {
+        Event e = new Event(type, action, ruleId, ref, method, path, ip, asn == null ? 0 : asn, country, userAgent, timestamp);
+        return new Event(e, ruleId != null, ref != null, ip != null, asn != null);
     }
 
     /** whether ruleId is present (JS: not null), an explicit "" included */
@@ -73,6 +75,8 @@ public final class Event {
     boolean hasRef() { return hasRef; }
     /** whether ip is present (JS: not null), an explicit "" included */
     boolean hasIp() { return hasIp; }
+    /** whether asn is present (JS: Number.isFinite), an explicit 0 included */
+    boolean hasAsn() { return hasAsn; }
 
     public String type() { return type; }
 

@@ -33,6 +33,9 @@ public sealed class Event
 {
     // null = absent (JS null/undefined); kept apart from "" for the formatters' ?? semantics
     internal readonly string rid, rf, ipRaw;
+    // whether asn is present: feeds.js reads Number.isFinite(asn), so an explicit 0 counts. The public constructor reads
+    // 0 as absent (every guard-built event); the internal int? constructor keeps a non-null 0 (replaying a JS event).
+    internal readonly bool hasAsn;
 
     /// <summary>An event (null strings read as ""). Build one yourself to feed the <see cref="Feeds"/> formatters.</summary>
     public Event(string type, string action, string ruleId, string @ref, string method, string path,
@@ -52,6 +55,15 @@ public sealed class Event
         Country = WellFormed(country);
         UserAgent = WellFormed(userAgent);
         Timestamp = timestamp;
+        hasAsn = asn != 0;
+    }
+
+    /// <summary>An event with JS null semantics for asn too: null is absent, 0 is present (as feeds.js reads it).</summary>
+    internal Event(string type, string action, string ruleId, string @ref, string method, string path,
+                   string ip, int? asn, string country, string userAgent, double timestamp)
+        : this(type, action, ruleId, @ref, method, path, ip, asn ?? 0, country, userAgent, timestamp)
+    {
+        hasAsn = asn != null;
     }
 
     /// <summary>"rule_match", "decoy_hit", "slam_blocked" or "identity_denied"</summary>

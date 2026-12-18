@@ -254,3 +254,11 @@ test("toSiemEvent: a flat row with the stable columns and the Sentinel severity"
   assert.equal(row.Asn, 64500);
   assert.equal(row.Country, "US");
 });
+
+test("feeds golden: every committed copy equals what scripts/gen-feeds-golden.mjs builds from feeds.js", async () => {
+  const { buildGolden, GOLDEN_PATHS } = await import("../scripts/gen-feeds-golden.mjs");
+  const want = await buildGolden();
+  for (const p of GOLDEN_PATHS) {
+    assert.equal(readFileSync(new URL(`../${p}`, import.meta.url), "utf8"), want, `${p} drifted: run node scripts/gen-feeds-golden.mjs`);
+  }
+});

@@ -473,7 +473,8 @@ func TestOnEventDecoyWithOpaqueUploadNoPhantomUnscanned(t *testing.T) {
 // and .NET ports read. Every case runs through all three formatters with the case's own options. Go maps carry no key
 // order, so both sides are compared as canonical JSON (keys sorted by encoding/json): equal on every key, value,
 // type and nesting. An ev field that is a JSON string — "" included — is PRESENT; null or missing is absent (JS
-// null/undefined), so the `empty-ruleid` case exercises the "" vs null split.
+// null/undefined), so the `empty-ruleid` / `empty-ref` / `empty-ip` cases exercise the "" vs null split; a JSON
+// number asn — 0 included — is PRESENT (HasASN), so `asn-zero` exercises JS Number.isFinite(0).
 func TestFeedsMatchSharedGolden(t *testing.T) {
 	raw, err := os.ReadFile("../python/tests/fixtures/feeds_golden.json")
 	if err != nil {
@@ -525,7 +526,7 @@ func TestFeedsMatchSharedGolden(t *testing.T) {
 		ev.Country, _ = str(c.Ev, "country")
 		ev.UserAgent, _ = str(c.Ev, "userAgent")
 		if n, ok := c.Ev["asn"].(float64); ok {
-			ev.ASN = int(n)
+			ev.ASN, ev.HasASN = int(n), true
 		}
 		if n, ok := c.Ev["timestamp"].(float64); ok {
 			ev.Timestamp = n
