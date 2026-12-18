@@ -94,6 +94,25 @@ public sealed class XDefend
     internal readonly Action<Exception> onErr;
     internal readonly Func<object, string> ipOf;
 
+    // ---- the local event sink and the identity deny-list (opt-in, default OFF) ---------------------------------------
+
+    /// <summary>deny-set membership is tested during iteration, short-circuiting on the first hit, bounded by this many
+    /// EXAMINED values (an intentional DoS bound, a silent short-circuit, never fail-closed). guard.js IDENTITY_SCAN_CAP.</summary>
+    internal const int IDENTITY_SCAN_CAP = 1024;
+    /// <summary>identityOf runs bounded by this many ms (default 50, min 1, max 5000). guard.js IDENTITY_TIMEOUT_MS.</summary>
+    internal static readonly double[] IDENTITY_TIMEOUT = { 50, 1, 5000 };
+    /// <summary>.NET-only bound (as the JVM and Python ports): how many identity workers may be in flight at once.</summary>
+    internal const int IDENTITY_THREAD_SLOTS = 64;
+
+    internal readonly Action<Event> onEvent;
+    internal readonly Func<Info, CancellationToken, IReadOnlyList<string>> identityOf;
+    internal readonly HashSet<string> denySet;
+    internal readonly bool identityDeny;
+    internal readonly double identityTimeoutMs;
+    internal readonly SemaphoreSlim identitySlots;
+    /// <summary>tests only: runs just before an identity worker thread starts (a throw here is a start failure)</summary>
+    internal Action identityBeforeStart;
+
     // ---- tables (guarded by sync) ------------------------------------------------------------------------------------
 
     private readonly object sync = new object();
@@ -143,6 +162,205 @@ public sealed class XDefend
         clock = o.now != null ? o.now : () => (double)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         onErr = o.onError;
         ipOf = o.ipOf;
+        onEvent = o.onEvent;
+        // IDENTITY DENY-LIST (opt-in, default OFF): OFF unless BOTH an identityOf and a non-empty denyList are given.
+        identityOf = o.identityOf;
+        HashSet<string> deny = null;
+        if (o.denyList != null)
+        {
+            int seen = 0;
+            deny = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string x in o.denyList)
+            {
+                seen++;
+                if (!string.IsNullOrEmpty(x)) deny.Add(x);
+            }
+            // fail LOUD on a misconfigured list; an absent or empty one is the default-OFF state
+            if (seen > 0 && deny.Count == 0)
+                throw new ArgumentException("live guard: denyList must be a list of non-empty strings (received a non-empty list with no valid string tokens)");
+        }
+        denySet = deny;
+        identityDeny = identityOf != null && denySet != null && denySet.Count != 0;
+        identityTimeoutMs = clamp(o.identityTimeoutMs, IDENTITY_TIMEOUT);
+        identitySlots = identityDeny ? new SemaphoreSlim(IDENTITY_THREAD_SLOTS, IDENTITY_THREAD_SLOTS) : null;
+    }
+
+    // ---- the local event sink (opt-in) -------------------------------------------------------------------------------
+
+    /// <summary>the guard's clock for an event timestamp (now() mutates lastNow, guarded by sync)</summary>
+    private double stamp()
+    {
+        lock (sync) return now();
+    }
+
+    /// <summary>the one path shape every event carries: leading slash, every byte outside ! .. ~ dropped, cut to 512, "/" when empty</summary>
+    internal static string eventPath(string p)
+    {
+        if (p == null || !p.StartsWith("/", StringComparison.Ordinal)) p = "/";
+        var b = new System.Text.StringBuilder(Math.Min(p.Length, 512));
+        foreach (char ch in p)
+        {
+            if (ch < '!' || ch > '~') continue;
+            b.Append(ch);
+            if (b.Length == 512) break;
+        }
+        return b.Length == 0 ? "/" : b.ToString();
+    }
+
+    /// <summary>
+    /// Hands one event to the local OnEvent sink (if set). With no sink, build is never called (zero overhead). Building
+    /// the event and calling the sink are both inside this catch: a throw goes to OnError and can never flip a decision.
+    /// </summary>
+    internal void emit(Func<Event> build)
+    {
+        if (onEvent == null) return;
+        try
+        {
+            onEvent(build());
+        }
+        catch (Exception e)
+        {
+            OnError(e);
+        }
+    }
+
+    /// <summary>the one event builder: method, path (no query) and user-agent from one body-free parse; ip/asn/country from Info</summary>
+    internal Event buildEvent(string type, string action, string ruleId, string @ref, Info info)
+    {
+        string method, path, ua;
+        Rules.Ctx c;
+        try
+        {
+            c = global::Xtarwall.XDefend.Rules.context(info, false, maxBody);
+        }
+        catch (Exception)
+        {
+            c = null;
+        }
+        if (c != null)
+        {
+            method = c.method;
+            path = eventPath(c.path);
+            ua = Event.Cut(c.header("user-agent"), 512);
+        }
+        else
+        {
+            method = string.IsNullOrEmpty(info.method) ? "GET" : info.method.ToUpperInvariant();
+            path = "/";
+            ua = info.headers.TryGetValue("user-agent", out string h) && h != null ? Event.Cut(h, 512) : "";
+        }
+        // Event's constructor replaces any lone surrogate with U+FFFD, so every string is valid for a JSON encoder. An
+        // unknown ip is null (JS undefined), so the OCSF uid reads "-" as feeds.js does.
+        return new Event(type, action, ruleId, @ref, method, path, string.IsNullOrEmpty(info.ip) ? null : info.ip, info.asn, info.country, ua, stamp());
+    }
+
+    // ---- the identity deny-list (opt-in) -----------------------------------------------------------------------------
+
+    /// <summary>
+    /// Whether any token is on the deny-set: tested during iteration, first hit wins, at most IDENTITY_SCAN_CAP values
+    /// examined (null / empty ones count toward the cap). Tokens are compared whole.
+    /// </summary>
+    internal static bool identityHit(IReadOnlyList<string> tokens, HashSet<string> deny)
+    {
+        if (tokens == null) return false;
+        int end = Math.Min(tokens.Count, IDENTITY_SCAN_CAP);
+        for (int i = 0; i < end; i++)
+        {
+            string t = tokens[i];
+            if (!string.IsNullOrEmpty(t) && deny.Contains(t)) return true;
+        }
+        return false;
+    }
+
+    private sealed class IdentityRun
+    {
+        internal readonly ManualResetEventSlim done = new ManualResetEventSlim(false);
+        internal bool hit;
+        internal Exception error;
+        private int released;
+        private readonly SemaphoreSlim slots;
+
+        internal IdentityRun(SemaphoreSlim s) { slots = s; }
+
+        /// <summary>gives the slot back exactly once, whoever calls it first</summary>
+        internal void release()
+        {
+            if (Interlocked.Exchange(ref released, 1) == 0) slots.Release();
+        }
+    }
+
+    /// <summary>
+    /// Runs identityOf bounded by identityTimeoutMs on a bounded worker thread and reports whether a returned token is
+    /// denied. A throw, a timeout or a start failure fails OPEN (false, OnError told). When every slot is busy identityOf
+    /// runs INLINE (no timer) so load never switches the deny-list off. A started worker releases its slot in its own
+    /// finally; a start failure releases it here; a timeout cancels the worker's token. Each release happens exactly once.
+    /// </summary>
+    internal bool identityDeniedToken(Info info)
+    {
+        Info ci = info.copyWithoutBody(); // a snapshot: a worker still running after the timeout reads its own copy
+        if (!identitySlots.Wait(0))
+        {
+            try
+            {
+                return identityHit(identityOf(ci, CancellationToken.None), denySet);
+            }
+            catch (Exception e)
+            {
+                OnError(e);
+                return false;
+            }
+        }
+        var run = new IdentityRun(identitySlots);
+        var cts = new CancellationTokenSource();
+        CancellationToken token = cts.Token;
+        try
+        {
+            var worker = new Thread(() =>
+            {
+                try
+                {
+                    if (!token.IsCancellationRequested) run.hit = identityHit(identityOf(ci, token), denySet);
+                }
+                catch (Exception e)
+                {
+                    run.error = e;
+                }
+                finally
+                {
+                    run.release();
+                    run.done.Set();
+                }
+            });
+            worker.IsBackground = true;
+            worker.Name = "xdefend-identity";
+            identityBeforeStart?.Invoke();
+            worker.Start();
+        }
+        catch (Exception e)
+        {
+            run.release(); // a start failure must give the slot back, or the deny-list fails open forever
+            OnError(e);
+            return false;
+        }
+        if (!run.done.Wait(TimeSpan.FromMilliseconds(identityTimeoutMs)))
+        {
+            try
+            {
+                _ = cts.CancelAsync(); // callbacks run off the request thread; the worker frees its slot when it ends
+            }
+            catch (Exception)
+            {
+                // cancelling never touches the request
+            }
+            OnError(new TimeoutException("live guard: identityOf timed out after " + ((long)identityTimeoutMs).ToString(CultureInfo.InvariantCulture) + "ms"));
+            return false;
+        }
+        if (run.error != null)
+        {
+            OnError(run.error);
+            return false;
+        }
+        return run.hit;
     }
 
     /// <summary>A guard. It never contacts anything: there is no network code in this library.</summary>
@@ -600,8 +818,19 @@ public sealed class XDefend
                 {
                     blockIp(info.ip, blockMs);
                 }
+                string decoyId = hit.DecoyId;
+                emit(() => buildEvent("decoy_hit", "blocked", null, decoyId, info));
                 return new Decision(hit.Kind == "route" ? DECOY_ROUTE : DECOY_CANARY, null);
             }
+        }
+        // IDENTITY DENY-LIST (opt-in): after the decoy block, before the body. Never records the token, never rate-limit
+        // counted, never blocks the source IP, fails OPEN. It stays LOCAL: it reaches only the OnEvent sink.
+        if (identityDeny && identityDeniedToken(info))
+        {
+            string action = blocking ? "blocked" : "observed";
+            emit(() => buildEvent("identity_denied", action, null, null, info));
+            if (blocking) return new Decision(BLOCKED, "identity.denied");
+            // observe mode: fall through to the ordinary rule checks
         }
         Rules.Rule r = null;
         if (info.body is BodyViews bv && inspectBody)
@@ -630,6 +859,14 @@ public sealed class XDefend
         }
         if (r == null) return Decision.PASS;
         if (hints && Volatile.Read(ref HINTED) == 0) hintOnce(r.id, blocking);
+        // OnEvent: a rule match, in both modes. body.uninspectable does NOT emit (as JS/Go/Python/JVM: among the body.*
+        // rules only body.unscanned reaches OnEvent, emitted in Answer).
+        if (!ReferenceEquals(r, UNINSPECTABLE_RULE))
+        {
+            string action = blocking ? "blocked" : "observed";
+            string rid = r.id;
+            emit(() => buildEvent("rule_match", action, rid, null, info));
+        }
         if (!blocking) return new Decision(null, r.id);
         lock (sync)
         {
@@ -735,6 +972,7 @@ public sealed class XDefend
         internal bool read, uninspectable;
         internal IReadOnlyList<BodyPart> parts;
         internal Decision decision; // decided once per request: the report and the answer share it
+        internal int unscannedEmitted; // body.unscanned reaches OnEvent once per request, however often Answer runs
 
         internal Inspection(Info info) { this.info = info; }
 
@@ -1205,6 +1443,15 @@ public sealed class XDefend
             Decision d = decisionOf(ins);
             reported = d.Rule ?? (ins.unread.Length == 0 ? null : ins.unread);
             Response resp = d.Respond;
+            // body.unscanned (strict uploads) is decided here, not in Decide: it reaches OnEvent in both modes only when
+            // nothing else answered and no rule matched (an early decoy / blocked-IP / held answer or a real rule already
+            // produced its own event: one request, one event). Only body.unscanned among the body.* marks emits.
+            if (resp == null && d.Rule == null && ins.unread == "unscanned" && onEvent != null
+                && Interlocked.Exchange(ref ins.unscannedEmitted, 1) == 0)
+            {
+                string action = Mode == Mode.Block ? "blocked" : "observed";
+                emit(() => buildEvent("rule_match", action, UNSCANNED, null, ins.info));
+            }
             if (resp == null && ins.unread.Length != 0 && Mode == Mode.Block)
             {
                 // body.unscanned -> 403 Forbidden (matching body.uninspectable), encoding -> 415, timeout -> 408, else 413

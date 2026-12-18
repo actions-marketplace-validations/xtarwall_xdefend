@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **.NET port of the feeds sink and the identity deny-list (both opt-in, default OFF).** `Options.OnEvent` + `Event` + `Feeds` (`ToOcsf`, `ToEcs`, `ToSiemEvent`, byte-for-byte with the shared golden), and `Options.IdentityOf` / `DenyList` / `IdentityTimeoutMs` + `Identity.HashIdentity` + `Info.HeaderValues(name)`, bounded workers with an inline fallback, cancellation on timeout and exactly-once slot release; local only.
 - **JVM port of the feeds sink and the identity deny-list (both opt-in, default OFF).** The Java guard now takes an
   `onEvent` callback (`Options.onEvent`, a `Consumer<Event>`), called inline with the same minimal, PII-light
   `Event` shape as the JS core — no body, no query — on a `rule_match`, a `decoy_hit` and an `identity_denied` (and, at

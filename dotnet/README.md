@@ -74,3 +74,55 @@ address: without `ProxyHops` / `IpOf` nothing is blocked or rate-limited by sour
 
 Regexes run on .NET's linear-time `RegexOptions.NonBacktracking` engine; the patterns it cannot read are small code checks,
 as in the Go port. Tests: `dotnet test` in `dotnet/`.
+
+## Events and the identity deny-list (both opt-in, default off)
+
+### OnEvent: one event per security decision
+
+`OnEvent` is a local callback the guard calls once for each `rule_match`, `decoy_hit` or `identity_denied`, with a small
+`Event` (type, action, rule id or decoy id, method, path without the query string, source IP, optional ASN and country,
+User-Agent cut to 512 characters, timestamp). It never carries a request body. The guard never sends it anywhere: shape
+it with the pure `Feeds` formatters and ship it with your own client.
+
+```csharp
+var guard = XDefend.Create(new Options()
+    .Mode(Mode.Block)
+    .OnEvent(ev =>
+    {
+        // OCSF 1.10.0 Detection Finding, ECS, or a flat SIEM row; each is a plain dictionary for System.Text.Json
+        string json = JsonSerializer.Serialize(Feeds.ToOcsf(ev, new Feeds.FeedOptions { RepoId = "my-app" }));
+        myQueue.Enqueue(json); // your own shipping code, outside the guard
+    }));
+```
+
+`Feeds.ToOcsf`, `Feeds.ToEcs` and `Feeds.ToSiemEvent` give the same keys, key order and values as the JavaScript,
+Python, Go and JVM formatters (tested against one shared golden file). Set the optional ASN and country with
+`Info.Asn(...)` / `Info.Country(...)`. A sink that throws is reported to `OnError` and never changes the answer. Without
+`OnEvent` nothing is built.
+
+### IdentityOf + DenyList: block known-bad identities
+
+Hash each identity value you want to deny (a revoked API key, a banned user id) with `Identity.HashIdentity(secret, value)`
+and pass the tokens as `DenyList`. `IdentityOf` returns the tokens for one request, hashed the same way:
+
+```csharp
+string secret = LoadSecretFromYourStore();
+var deny = revokedKeys.Select(k => Identity.HashIdentity(secret, k));
+var guard = XDefend.Create(new Options()
+    .Mode(Mode.Block)
+    .DenyList(deny)
+    .IdentityOf((info, ct) => info.HeaderValues("x-api-key")       // every value of a repeated header
+        .Where(v => !string.IsNullOrEmpty(v))                        // an empty "X-Api-Key:" line must not throw
+        .Select(v => Identity.HashIdentity(secret, v)).ToArray()));
+```
+
+- Off unless both `IdentityOf` and a non-empty `DenyList` are set. A denied request gets 403 (rule `identity.denied`)
+  in block mode and an `identity_denied` event in both modes; observe mode then runs the ordinary rules.
+- Everything stays in the process: the guard compares opaque tokens, does no crypto itself and never records a token.
+- `IdentityOf` runs on a bounded worker thread for at most `IdentityTimeoutMs` (default 50, 1 to 5000). A throw or a
+  timeout lets the request through to the ordinary rules and calls `OnError`; on a timeout the `CancellationToken` is
+  cancelled, so honour it. When every worker is busy it runs on the request thread with no timeout, so the deny-list is never skipped; keep
+  `IdentityOf` fast and local (an in-memory or cached lookup).
+- Read `Info.HeaderValues(name)` for any header that can repeat: `Info.Headers` holds the joined form (`"A, B"`).
+- At most 1024 returned values are examined per request: return the value your app authenticates with first.
+- Skip empty values before hashing (`HashIdentity("")` throws, and a throw lets the request through).
