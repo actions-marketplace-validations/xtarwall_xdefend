@@ -18,6 +18,19 @@
   the source IP one way for every request shape: a trusted `{ ip }` you pass, then `ipOf`, and `cf-connecting-ip`
   only on a guard running as a Worker. Default off, so an app that sets nothing sees no change: every conformance answer is unchanged. No new
   dependency and no network code. JavaScript package only; the language ports follow.
+- **Feeds: `onEvent` sink + pure OCSF / ECS / SIEM formatters, for a SIEM / SOAR / identity provider.** A new `onEvent`
+  option on `createLiveGuard` is a local callback the guard calls once for each security-relevant event it already
+  produces — a rule match (observe or block), a decoy / canary hit, a slam block — in local-only mode and with a
+  console reporter alike. It gets the SAME minimal, PII-light fields the console reporter is given (rule id, action,
+  method, path **without** its query, IP / ASN / country, user agent, a timestamp) — never a request body and never a
+  query string. It is fire-and-forget (never in the request path; a Worker's `waitUntil` keeps it alive), a throw or a
+  rejection in it reaches `onError` and never the request, and it adds **no network code** to the guard: the package is
+  still zero-dependency and zero-network. Default off — an app that sets no `onEvent` sees no change and queues nothing.
+  A new `feeds.js` (exported from the package) adds the **pure** formatters `toOcsf` (OCSF 1.10.0 Detection Finding,
+  matched to the envelope `@xtarwall/xwatch` ships), `toEcs` (Elastic Common Schema) and `toSiemEvent` (a flat
+  Sentinel-style row reusing XWatch's column names), plus `feedSeverity` / `describeFeedEvent` / `SIEM_COLUMNS`. They do
+  no I/O. **Shipping events to a SIEM / Splunk HEC / Microsoft Sentinel / a SOAR / an identity provider is the host
+  app's own job, with the host app's own network client** — see `examples/feeds/` for a bounded, batched recipe.
 - **`strictUploads` (opt-in, default off): fail closed on an un-inspectable multipart part.** A multipart body can carry
   a part the guard cannot fully inspect — opaque binary bytes it does not decode, or bytes past the read budget
   (`maxRead` / `maxBody`). By default the upload keeps working: the part passes un-scanned (the documented 0.1.4

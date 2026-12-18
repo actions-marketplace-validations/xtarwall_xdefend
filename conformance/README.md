@@ -53,9 +53,9 @@ A case may carry two optional fields so a behaviour only some ports implement ca
   switch is proven off everywhere by the same case.
 
 This is how a follow-on port turns a behaviour on cleanly: it implements the capability, adds its name to that port's
-`CAPS` (JVM, PHP, Ruby, .NET and Rust advertise none today and skip the `strictUploads` cases; the Python and Go
-conformance runners advertise `strictUploads` and run them — the JS core's strict refusal is covered by its unit test,
-since the JS http-cases runner replays only the `express` cases), and the gated cases start running against it with no
+`CAPS` (all language conformance runners — Python, Go, JVM, PHP, Ruby, .NET and Rust — advertise `strictUploads` and
+run the gated cases; the JS core's strict refusal is covered by its unit test, since the JS http-cases runner replays
+only the `express` cases), and the gated cases start running against it with no
 change to the shared file. The
 `capabilities` block at the top of `http-cases.json` lists the known capability names.
 

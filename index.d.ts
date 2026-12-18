@@ -161,8 +161,36 @@ export interface LiveGuardBaseOptions {
    *  Once per process (a Worker: once per isolate), never per request; the line holds the rule id and the mode only,
    *  never request data. false = never (default true). A guard with false does not use up the process's one line. */
   hints?: boolean;
+  /** a local sink called once for each security-relevant event (a rule match in observe or block, a decoy / canary
+   *  hit, a slam block), in local-only mode and with a reporter alike. It gets the same minimal, PII-light fields the
+   *  reporter is given (rule id, action, method, path without its query, IP / ASN / country, user agent, a timestamp) —
+   *  never a body and never a query string. Fire-and-forget (never in the request path; a Worker's waitUntil keeps it
+   *  alive), a throw or a rejection in it reaches onError, never the request. It adds no network code: shipping an
+   *  event is the host app's own job (feeds.js has pure OCSF / ECS / SIEM formatters). Default: unset = nothing happens. */
+  onEvent?: (event: GuardEvent) => void | Promise<unknown>;
   now?: () => number;
   onError?: (e: unknown) => void;
+}
+
+/** One security event handed to onEvent: the same minimal, PII-light fields the reporter gets, never a body or query. */
+export interface GuardEvent {
+  /** a rule match (observe or block, including body.unscanned), a decoy / canary touch, or a slam block */
+  type: "rule_match" | "decoy_hit" | "slam_blocked";
+  /** "observed" = recorded, the request went through; "blocked" = answered 403 (a decoy and a slam are always blocked) */
+  action: "observed" | "blocked";
+  /** the matched rule id (rule_match, or a slammed rule); null for a decoy hit or a path-only slam */
+  ruleId: string | null;
+  /** the decoy id (decoy_hit) or the slam id (slam_blocked); null for a rule match */
+  ref: string | null;
+  method: string;
+  /** the path, without its query string */
+  path: string;
+  ip?: string;
+  asn?: number;
+  country?: string;
+  userAgent?: string;
+  /** ms since the epoch, from the guard's own clock (now) */
+  timestamp: number;
 }
 
 export interface Decision {
@@ -260,3 +288,29 @@ export interface LiveGuard {
 export declare function createLiveGuard(opts?: LiveGuardOptions): LiveGuard;
 /** the key a source is blocked and counted by: IPv4 as is, IPv4-mapped IPv6 as its IPv4, other IPv6 as its /64 */
 export declare function sourceKey(ip: string): string | undefined;
+
+// ---- Feeds: pure formatters (no network code) that map one GuardEvent into a SIEM / SOAR / IdP shape ----------------
+
+/** Options every formatter takes: the product it stamps on its output, and (OCSF) an optional repo / app id. */
+export interface FeedOptions {
+  /** override the product name, vendor and url (default XDefend / Xtarwall) */
+  product?: { name?: string; vendor?: string; url?: string; version?: string };
+  /** the product version to stamp; omitted from the output when absent (nothing is hard-coded) */
+  productVersion?: string;
+  /** OCSF only: an id for the app / repo the event came from, used in resource ids */
+  repoId?: string;
+}
+
+/** the severity level a formatter gives an event: "high" for a decoy or slam hit, "medium" for a block, "low" for an
+ *  observed match (never "proven"; XDefend does not claim a match is real). */
+export declare function feedSeverity(event: GuardEvent): "low" | "medium" | "high";
+/** a short, body-free sentence describing the event (the OCSF / ECS message and the SIEM row's Message) */
+export declare function describeFeedEvent(event: GuardEvent): string;
+/** map one GuardEvent to an OCSF 1.10.0 Detection Finding (class_uid 2004), matched to @xtarwall/xwatch's envelope */
+export declare function toOcsf(event: GuardEvent, opts?: FeedOptions): Record<string, unknown>;
+/** map one GuardEvent to an Elastic Common Schema (ECS) document (observer=waf) */
+export declare function toEcs(event: GuardEvent, opts?: FeedOptions): Record<string, unknown>;
+/** map one GuardEvent to a flat Sentinel-style SIEM / webhook row (reusing XWatch's column names) */
+export declare function toSiemEvent(event: GuardEvent, opts?: FeedOptions): Record<string, string | number>;
+/** the columns a toSiemEvent row carries, in a stable order */
+export declare const SIEM_COLUMNS: readonly string[];

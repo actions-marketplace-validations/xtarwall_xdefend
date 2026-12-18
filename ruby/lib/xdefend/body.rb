@@ -392,6 +392,9 @@ module XDefend
         @state = :start
         @bad = false
         @too_large = false
+        # a part the guard could not fully inspect (opaque binary): strict uploads turns this into body.unscanned;
+        # by default it is only recorded, never acted on (the upload keeps working)
+        @unscanned = false
         @fields = []
         @docs = []
         @used = 0
@@ -407,6 +410,11 @@ module XDefend
 
       def bad?
         @bad
+      end
+
+      # a part the guard could not fully inspect (opaque binary); strict uploads turns this into body.unscanned
+      def unscanned?
+        @unscanned
       end
 
       def feed(chunk, final = false)
@@ -570,6 +578,7 @@ module XDefend
           variants = [raw.unpack1("M"), raw]
         end
         if p[:file] && !TEXT_CT.match?(Body.bstrip(Body.lower(p[:ct]))) && Body.sniff(variants[0].byteslice(0, SNIFF)).nil?
+          @unscanned = true # opaque binary bytes: a scanning blind spot (strict uploads can refuse it)
           return # a real binary upload: never inspected, never size-limited
         end
         @too_large = true if p[:over]

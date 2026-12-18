@@ -25,12 +25,16 @@ module XDefend
   UNINSPECTABLE_ID = "body.uninspectable"
   TOO_LARGE_ID = "body.too-large"
   ENCODING_ID = "body.encoding"
+  UNSCANNED_ID = "body.unscanned"
   UNINSPECTABLE_RULE = SyntheticRule.new(UNINSPECTABLE_ID, "evasion",
                                          "a body (or a request part) the guard cannot read the way the app would").freeze
   TOO_LARGE_RULE = SyntheticRule.new(TOO_LARGE_ID, "evasion", "a body past max_read: the rules would never see the rest (413 in block mode)").freeze
   ENCODING_RULE = SyntheticRule.new(ENCODING_ID, "evasion", "a Content-Encoding the guard cannot undo (only gzip, x-gzip, deflate): 415 in block mode").freeze
+  UNSCANNED_RULE = SyntheticRule.new(UNSCANNED_ID, "evasion",
+                                     "a multipart part the guard could not fully inspect (opaque binary): only with strict_uploads on (403 in block mode)").freeze
   UNREAD_RESPONSES = { TOO_LARGE_ID => { "status" => 413, "text" => "Payload Too Large" },
-                       ENCODING_ID => { "status" => 415, "text" => "Unsupported Media Type" } }.freeze
+                       ENCODING_ID => { "status" => 415, "text" => "Unsupported Media Type" },
+                       UNSCANNED_ID => { "status" => 403, "text" => "Forbidden" } }.freeze
   MAX_READ_LIMIT = 64 * 1024 * 1024
   MAX_UPLOAD = 25 * 1024 * 1024
 
@@ -192,7 +196,8 @@ module XDefend
     "rateLimit" => :rate_limit, "inspect_body" => :inspect_body, "inspectBody" => :inspect_body, "max_body" => :max_body,
     "maxBody" => :max_body, "max_read" => :max_read, "maxRead" => :max_read, "max_upload" => :max_upload,
     "maxUpload" => :max_upload, "ip_of" => :ip_of, "ipOf" => :ip_of, "proxy_hops" => :proxy_hops, "proxyHops" => :proxy_hops,
-    "max_sources" => :max_sources, "maxSources" => :max_sources, "hints" => :hints, "now" => :now, "on_error" => :on_error,
+    "max_sources" => :max_sources, "maxSources" => :max_sources, "strict_uploads" => :strict_uploads,
+    "strictUploads" => :strict_uploads, "hints" => :hints, "now" => :now, "on_error" => :on_error,
     "onError" => :on_error
   }.freeze
   CONSOLE_OPTIONS = %w[console_url consoleUrl org_id orgId trip_key tripKey fetch reporter trap].freeze
@@ -218,6 +223,8 @@ module XDefend
       @uninspectable_on = !off.include?(UNINSPECTABLE_ID)
       @too_large_on = !off.include?(TOO_LARGE_ID)
       @encoding_on = !off.include?(ENCODING_ID)
+      @unscanned_on = !off.include?(UNSCANNED_ID)
+      @strict_uploads = o[:strict_uploads] == true # opt-in, default off
       @decoys = o[:decoys]
       @block_ms = XDefend.clamp(o[:block_seconds], G["blockSeconds"]) * 1000
       rl = o[:rate_limit]
@@ -262,6 +269,11 @@ module XDefend
 
     def too_large_on?
       @too_large_on
+    end
+
+    # strict uploads (opt-in, default off): refuse a multipart part the guard could not fully inspect (opaque binary)
+    def strict_uploads?
+      @strict_uploads
     end
 
     def local
@@ -370,6 +382,8 @@ module XDefend
           r = TOO_LARGE_RULE
         elsif unread == "encoding" && @encoding_on
           r = ENCODING_RULE
+        elsif unread == "unscanned" && @strict_uploads && @unscanned_on
+          r = UNSCANNED_RULE # strict uploads: a part the guard could not fully inspect (403 in block mode)
         end
       end
       return { "respond" => nil, "rule" => nil } if r.nil?

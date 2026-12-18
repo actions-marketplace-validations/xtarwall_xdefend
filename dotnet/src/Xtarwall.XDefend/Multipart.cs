@@ -297,6 +297,8 @@ internal static class Multipart
         internal long seen;
         internal string state = "start";
         internal bool bad, tooLarge;
+        // a part the guard could not fully inspect (opaque binary); XDefend.strictUploads turns this into body.unscanned
+        internal bool unscanned;
         internal readonly List<string> fieldNames = new List<string>();
         internal readonly List<List<string>> fieldTexts = new List<List<string>>();
         internal readonly Body.ViewSet docs = new Body.ViewSet();
@@ -530,7 +532,11 @@ internal static class Multipart
             {
                 byte[] head = variants[0];
                 if (head.Length > Body.SNIFF_BYTES) head = Body.copyOf(head, Body.SNIFF_BYTES);
-                if (Body.sniff(head).Length == 0) return; // a real binary upload: never inspected nor size-limited
+                if (Body.sniff(head).Length == 0)
+                {
+                    unscanned = true; // opaque binary bytes: a scanning blind spot (StrictUploads can refuse it)
+                    return; // a real binary upload: never inspected nor size-limited
+                }
             }
             if (p.over) tooLarge = true;
             Body.ViewSet texts = new Body.ViewSet();

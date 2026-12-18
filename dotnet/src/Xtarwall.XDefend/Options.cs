@@ -24,6 +24,7 @@ public sealed class Options
     internal int maxUpload;
     internal int proxyHops;
     internal int maxSources;
+    internal bool strictUploads;
     internal double bodyReadSeconds = 300;
     internal double minBodyRate = 240; // bytes/second, matching Kestrel's own MinRequestBodyDataRate default
     internal double bodyRateGraceSeconds = 5;
@@ -90,6 +91,13 @@ public sealed class Options
 
     /// <summary>The size of the block and rate-limit tables (default 50000, 100..1000000).</summary>
     public Options MaxSources(int n) { maxSources = n; return this; }
+
+    /// <summary>
+    /// Strict uploads (default false): when a multipart body holds a part the guard cannot fully inspect (opaque binary
+    /// bytes it does not decode), refuse it in block mode (403, rule body.unscanned) instead of letting the upload
+    /// through. Default off: such a part passes un-scanned and uploads keep working. Does nothing when InspectBody is off.
+    /// </summary>
+    public Options StrictUploads(bool b) { strictUploads = b; return this; }
 
     /// <summary>
     /// Block mode, ASP.NET middleware: the longest the guard waits for the next bytes of the body it inspects (default

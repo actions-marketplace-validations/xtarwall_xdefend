@@ -27,6 +27,12 @@ public class HttpCasesTests
             listed[S(O(x).get("id"))] = O(x);
         await using var block = await Kestrel.Start(o => o.Mode(Mode.Block).RateLimitOff()); // a fresh guard per case: no carried-over holds
         await using var observe = await Kestrel.Start(o => o.Mode(Mode.Observe).RateLimitOff());
+        // strictUploads is server-level under Kestrel (the option is set when the guard is built), so the strict cases run
+        // against a strict guard; the control case (m-strict-off) uses the plain pair
+        await using var blockStrict = await Kestrel.Start(o => o.Mode(Mode.Block).RateLimitOff().StrictUploads(true));
+        await using var observeStrict = await Kestrel.Start(o => o.Mode(Mode.Observe).RateLimitOff().StrictUploads(true));
+        // the capabilities this port's adapter advertises; a case requiring one it does not is skipped (conformance/README.md)
+        var caps = new HashSet<string>(StringComparer.Ordinal) { "strictUploads" };
         var bad = new List<string>();
         var got = new List<string>();
         int pass = 0;
@@ -34,17 +40,17 @@ public class HttpCasesTests
         {
             var k = O(x);
             string id = S(k.get("id"));
-            // capability-gating (conformance/README.md): this port advertises no extra capability yet, so a case that
-            // requires one (e.g. strictUploads) is skipped. A follow-on wave adds strictUploads to the middleware.
-            if (k.get("requires") is List<object> rq && rq.Count > 0) continue;
+            // capability-gating (conformance/README.md): a case requiring a capability this port does not advertise is skipped
+            if (k.get("requires") is List<object> rq && rq.Any(r => !caps.Contains(S(r)))) continue;
+            bool strict = k.get("options") is Js.JsObject op && true.Equals(op.get("strictUploads"));
             var headers = L(k.get("headers")).Select(h => new[] { S(L(h)[0]), S(L(h)[1]) }).ToList();
             byte[] body = k.get("body64") is string b64 ? Convert.FromBase64String(b64) : Array.Empty<byte>();
             bool chunked = true.Equals(k.get("chunked"));
             string target = S(k.get("target"));
             string path = "/body";
             var raw = Kestrel.Raw(S(k.get("method")), target, headers, body, chunked);
-            var rb = await block.Send(raw);
-            var ro = await observe.Send(raw);
+            var rb = await (strict ? blockStrict : block).Send(raw);
+            var ro = await (strict ? observeStrict : observe).Send(raw);
             int wantBlock = Spec.num(k.get("block"));
             bool wantObserve = true.Equals(k.get("observe"));
             bool reported = ro.Headers.TryGetValue("x-reported", out var rep) && rep.Length > 0;
