@@ -37,8 +37,9 @@ repository; only the JSON it produced is.
     catch it;
   - `ledger/xwatch-run.json` embeds the WRONG public key on purpose, so it shows that the verifier ignores keys that
     come inside the file.
-- **Review fix round (PR #25).** Each of these passed the previous version of the verifier and fails this one (the
-  `R1`..`R7` cases in `../cases.mjs`):
+- **Review fix round (PR #25).** Tamper files that passed the previous version of the verifier and fail this one,
+  plus their positive controls (`pack-ring-retired.json` sealed in range, the active-key checkpoint, `pack-ring-active.json`,
+  `pack-ipv6-respelled.json`), which pass in both (the `R1`..`R7` cases in `../cases.mjs`):
   - `trace/pack-ring-retired*.json`, `trace/ledger-ring*.json`: a pack signed by a retired ring key, with and without
     a seal in its own range; `ledger/rotated-cut.json`, `ledger/rotated-forged-by-retired.json`: exports cut to, or
     forged inside, the retired key's range; `ledger/rotated-checkpoint-too-early.json`: a checkpoint outside its

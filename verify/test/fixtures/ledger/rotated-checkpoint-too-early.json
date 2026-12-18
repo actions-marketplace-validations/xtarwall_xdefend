@@ -7,8 +7,8 @@
   "headHash": "820923567de43d4031114a5b1e0eec160bad54bfd8a3bc2c6bc24c2ce8fa4f4d",
   "count": 2,
   "at": "2026-12-01T03:00:00.000Z",
-  "kid": "5b6f1c006ad76cf5",
+  "kid": "9831cf1432d0fa27",
   "prev": "",
   "reason": "manual",
-  "sig": "a843e1174919f575af9e80379f3d67e2f656be88139ef67e391f4394ab7ef0ccf00656ee6bf13bdc8fcff99e1980cdf438fc0e50423e6821c0421bdc0bb83b07"
+  "sig": "abb43e3cf322c9e0fdd4d98d2bcb77099cf45e6125c32f94d4493a4dc8b5b769765eb934796081157f1db728173fdad302d1976f0bd20182ca24e0d2c044910f"
 }

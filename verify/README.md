@@ -74,7 +74,7 @@ You can also use it as a library: `import { verifyLedger, verifyTracePack, loadO
 - The ledger records embedded in the pack verify one by one, and each is tied to its entry:
   - the incident entry must carry its `defend.incident_opened` record (missing = FAIL), and the incident's source
     address must hash to the source key sealed when the attack arrived (mismatch = FAIL);
-  - a trip entry's record must be the `decoy.tripped` record with that trip's id, the trip must come from the
+  - a trip entry's record must be the `decoy.tripped` record at the trip's `ledgerSeq`, for the same decoy and touch, the trip must come from the
     incident's source address, and the trip's source must hash to the fingerprint sealed when the decoy was touched;
   - a trap-action entry's record must be a `defend.trap.*` record for the incident's source key.
   - **IPv6 exception:** the engine hashes an address as the sender wrote it, while a pack carries the database's

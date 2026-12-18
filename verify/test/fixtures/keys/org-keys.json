@@ -2,22 +2,22 @@
   "org": "6f1c2a4e-0b1d-4c55-9a0e-2d7c3b9e1a01",
   "keys": [
     {
-      "kid": "90ac90cbaf6266d1",
-      "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA1K1byLYUMEMM7ntmd4hG122MWnnm6/3UaakLd/Vq2tQ=\n-----END PUBLIC KEY-----\n",
+      "kid": "72659b64c64ec85f",
+      "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAaJdhAefQA4GcSXKwMTx3absp3lUSpurL0b5SWdYJSFk=\n-----END PUBLIC KEY-----\n",
       "prevKid": null,
       "firstSeq": 1,
       "retiredAt": "2026-12-01T03:00:00.000Z",
-      "endorsement": "470ddaa582c88333588c03f130e1205c4a59b945e5fdccfc593f1b9162ae757b85e4502b76a2d939550f8e87beb797e3b2b82100857e1d6401910d44da406805"
+      "endorsement": "02153c4a64d7f68a15be59b2dbc149901902812fe42524991fd4d29bf75d29c6d276171f69b9069acc9c9b822dd6dcf11f7844e4c8f05fbfaccce5587e673007"
     },
     {
-      "kid": "5b6f1c006ad76cf5",
-      "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA1P5KOmGKcC3IQyYufb6PE2QzTBKQQ1n1/8xpibdfiY8=\n-----END PUBLIC KEY-----\n",
-      "prevKid": "90ac90cbaf6266d1",
+      "kid": "9831cf1432d0fa27",
+      "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA6y7cNCbgT/GR9mzm580ZqLtQEJCGByFvmNAxiMlWAU8=\n-----END PUBLIC KEY-----\n",
+      "prevKid": "72659b64c64ec85f",
       "firstSeq": 4,
       "retiredAt": null,
-      "endorsement": "b5b0e2b5fc478c1a88ba03533508d06e80d8d5948616c922143337858cf6776c33266669bcf4a62f95e692787b7d1635c3b72e0a89d64d339adf3fd55f8f2f07",
+      "endorsement": "db121c6031a2d20f4191c0cb7de41474ed066bb8024d8670a217b4f6f993fcf460fd22aa591463b22fc708c0a15a3b86aa9c10f28b1700cca92e8c67fe0e9d03",
       "ringSize": 2,
-      "ringHead": "ee117d1384f68b1ff38ee7f8864ad48d334cb9defdc6d3abe37555a928b6f8413df8e88f35f6d335c845e12bf8be6a91f0ce15f301367c06b9a53dcee728ec02"
+      "ringHead": "99886f4c61db27157780bd7352c2dcfaf1a78935850c90794aedb5d15f5801cff94467e57ac46844b08bd737c6e65ecdb9b8a3cb9343e9cb0e65ee11abec7c0a"
     }
   ]
 }

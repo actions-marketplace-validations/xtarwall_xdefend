@@ -489,9 +489,12 @@ export function verifyTracePack(p, orgKey = null, opts = {}) {
     const k = kindOf(e);
     if (k === "incident" && (l.action !== "defend.incident_opened" || l.payload?.incidentId !== p.incidentId)) return fail(`seq ${e.seq}: its ledger record is not this incident's opening`);
     if (k === "trip") {
-      // the engine seals a trip as decoy.tripped {tripId, fingerprintSha256 = sha256(canonical(cleaned source))}
+      // the engine seals a trip as decoy.tripped {decoyId, touch, tripId, fingerprintSha256 = sha256(canonical(cleaned
+      // source))}; the pack's trip is the stored row (its `id` is the row's, not the client's tripId), linked by ledgerSeq
       const t = e.payload.trip ?? {};
-      if (l.action !== "decoy.tripped" || typeof l.payload?.tripId !== "string" || l.payload.tripId !== t.id) return fail(`seq ${e.seq}: its ledger record is not this trip's decoy.tripped record`);
+      if (l.action !== "decoy.tripped" || typeof l.payload?.tripId !== "string" || l.seq !== t.ledgerSeq || l.payload.decoyId !== t.decoyId || l.payload.touch !== t.touch) {
+        return fail(`seq ${e.seq}: its ledger record is not this trip's decoy.tripped record`);
+      }
       if ((t.ip ?? null) !== (src.ip ?? null)) return fail(`seq ${e.seq}: the trip is not from this incident's source address`);
       const fp = sha256(canonical({ ip: t.ip ?? null, asn: t.asn ?? null, country: t.country ?? null, userAgent: t.userAgent ?? null, method: t.method ?? null, path: t.path ?? null }));
       if (fp !== l.payload.fingerprintSha256) { const why = sourceMismatch(t.ip, `seq ${e.seq}: the trip's source does not hash to the fingerprint sealed when the decoy was touched`); if (why) return fail(why); }

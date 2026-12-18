@@ -4,11 +4,11 @@
   "org": "6f1c2a4e-0b1d-4c55-9a0e-2d7c3b9e1a01",
   "n": 1,
   "seq": 3,
-  "headHash": "74c57883bf6e295e3fd6facc23d441ccf50a7b333eb4016a6d2384fcdccf6cc1",
+  "headHash": "8eb80b49219d945b6c8e7db1caa4540be063a650e6404f59479b6e7c2a552d40",
   "count": 3,
   "at": "2026-12-01T04:00:00.000Z",
-  "kid": "5b6f1c006ad76cf5",
+  "kid": "9831cf1432d0fa27",
   "prev": "",
   "reason": "rotation",
-  "sig": "538320b1a2248b7a6f3a42f021cf79b344cc30f0a714c626ead141c27e3cb320241a79e992a274860f4b31585094777a86b93ea55cf51099448165186cdb2904"
+  "sig": "1fa7abcfceb6aeeb6c4ca59dde0fb8e6fec122f2e46dc5a1c911ef12ec5f829a21fb34a71cc03de4d576a63e8ec20ebe23c552b347e1de7be7ae75d3daf2bc08"
 }
