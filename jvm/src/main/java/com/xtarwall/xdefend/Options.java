@@ -30,6 +30,10 @@ public final class Options {
     DoubleSupplier now;
     Consumer<Throwable> onError;
     Function<Object, String> ipOf;
+    Consumer<Event> onEvent;
+    Function<Info, List<String>> identityOf;
+    Iterable<String> denyList;
+    Double identityTimeoutMs;
 
     /** OBSERVE (default) or BLOCK. */
     public Options mode(Mode m) { mode = m == null ? Mode.OBSERVE : m; return this; }
@@ -103,4 +107,35 @@ public final class Options {
 
     /** Told about errors the guard swallowed (it always fails open). */
     public Options onError(Consumer<Throwable> f) { onError = f; return this; }
+
+    /**
+     * A LOCAL sink called once for each security-relevant event the guard produces — a {@code rule_match}, a
+     * {@code decoy_hit} or an {@code identity_denied} — with only the minimal, PII-light fields (no request body, no
+     * query string). It never leaves the process: shipping an event to a SIEM / SOAR / identity provider is your app's
+     * own job, done OUTSIDE the guard with the pure {@link Feeds} formatters and your own network client. It must be
+     * LOCAL and fast (a throw is caught and sent to {@link #onError}; it can never change the guard's answer). Default
+     * off (null) = nothing happens, zero overhead. It is called on request threads and may be called concurrently.
+     */
+    public Options onEvent(Consumer<Event> f) { onEvent = f; return this; }
+
+    /**
+     * The identity deny-list helper (opt-in, default OFF): given one request's {@link Info}, return the already-opaque
+     * identity token(s) for it — a session token, a user token, an API-key token — as a list (hash the raw values with
+     * {@link Identity#hashIdentity} in the SAME form {@link #denyList} holds). The feature is OFF unless BOTH this and a
+     * non-empty {@code denyList} are set. It is run bounded by {@link #identityTimeoutMs} and ALWAYS fails OPEN (a throw
+     * or a timeout lets the request fall through to the ordinary rules; {@link #onError} is told). The guard does no
+     * crypto and never sees a raw identity. The {@link Info} it receives carries a snapshot of the headers.
+     */
+    public Options identityOf(Function<Info, List<String>> f) { identityOf = f; return this; }
+
+    /**
+     * The opaque identity tokens that are denied (a snapshot taken once at construction; updating it means building a
+     * new guard). The feature is OFF unless an {@link #identityOf} is also set and this yields at least one non-empty
+     * token. A non-empty deny-list that yields no usable token fails LOUD (throws); an absent or empty one is the
+     * intended default-OFF state and does not throw.
+     */
+    public Options denyList(Iterable<String> tokens) { denyList = tokens; return this; }
+
+    /** How long {@link #identityOf} may run on the request path (default 50 ms, clamped to 1..5000); a timeout fails OPEN. */
+    public Options identityTimeoutMs(double ms) { identityTimeoutMs = ms; return this; }
 }

@@ -17,9 +17,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.DoubleSupplier;
+import java.util.function.Supplier;
 
 /**
  * The XDefend in-app guard for the JVM, ported from guard.js: local-only (no reporter, no console, no network code).
@@ -27,6 +31,11 @@ import java.util.function.DoubleSupplier;
  * lets the request through and records the rule; in block mode it is answered 403, a source that keeps matching gets
  * 429 for a while, and a source that touched one of your decoys gets 403 for blockSeconds. Any error inside the guard
  * lets the request through (fail open; onError is told). Nothing ever leaves the process. Safe for concurrent use.
+ *
+ * <p>Two opt-in, default-OFF extras (both local, no network): {@link Options#onEvent} is a sink called once per
+ * security event with a minimal, PII-light {@link Event} (shape it for a SIEM/SOAR with the pure {@link Feeds}
+ * formatters, OUTSIDE the guard); {@link Options#identityOf} + {@link Options#denyList} block a request whose opaque
+ * identity token (see {@link Identity#hashIdentity}) is on your local deny-list, failing OPEN on any error or timeout.
  *
  * <pre>{@code
  * XDefend guard = XDefend.create(new Options().mode(Mode.BLOCK));
@@ -94,6 +103,28 @@ public final class XDefend {
     final Consumer<Throwable> onErr;
     final java.util.function.Function<Object, String> ipOf;
 
+    // ---- the local event sink and the identity deny-list (opt-in, default OFF) ---------------------------------------
+
+    /** deny-set membership is tested during iteration (identityHit), short-circuiting on the first hit, bounded by this
+     *  many EXAMINED values so a hostile, order-dependent identityOf cannot push a real deny-listed token past a small
+     *  index and skip the check, while the scan still stays bounded. Set membership is O(1). guard.js:192. */
+    static final int IDENTITY_SCAN_CAP = 1024;
+    /** identityOf is run bounded by this many ms on the request path (default 50, min 1, max 5000); a timeout fails OPEN
+     *  (treated as no identity, onError told). Overridable per guard via identityTimeoutMs; deliberately NOT a rules.json
+     *  key, so no port's rules change. guard.js:196 (IDENTITY_TIMEOUT_MS). */
+    static final double[] IDENTITY_TIMEOUT = {50, 1, 5000};
+    /** Java-only bound (like Python's IDENTITY_THREAD_SLOTS): identityOf is driven on a worker thread so a hung one
+     *  cannot stall the request. This caps how many such workers may be in flight at once, so a downed identity backend
+     *  plus a hung identityOf cannot leak one blocked OS thread per request without limit. A full set fails OPEN. */
+    static final int IDENTITY_THREAD_SLOTS = 64;
+
+    final Consumer<Event> onEvent;
+    final java.util.function.Function<Info, List<String>> identityOf;
+    final Set<String> denySet;
+    final boolean identityDeny;
+    final double identityTimeoutMs;
+    final Semaphore identitySlots;
+
     // ---- tables (guarded by this) ------------------------------------------------------------------------------------
 
     private double lastNow;
@@ -137,6 +168,30 @@ public final class XDefend {
         clock = o.now != null ? o.now : () -> System.currentTimeMillis();
         onErr = o.onError;
         ipOf = o.ipOf;
+        onEvent = o.onEvent;
+        // IDENTITY DENY-LIST (opt-in, default OFF): a request whose opaque identity token is on the operator's own local
+        // deny-list is blocked (block mode) / recorded (observe mode). The guard does no crypto and never sees a raw
+        // identity: identityOf returns the already-opaque token(s) (hash them with Identity.hashIdentity). OFF unless
+        // BOTH an identityOf and a non-empty denyList are given.
+        identityOf = o.identityOf;
+        Set<String> deny = null;
+        if (o.denyList != null) {
+            int seen = 0;
+            deny = new HashSet<>();
+            for (String x : o.denyList) {
+                seen++;
+                if (x != null && !x.isEmpty()) deny.add(x);
+            }
+            // fail LOUD on a misconfigured list: a non-empty denyList that yields no usable token (all null / empty
+            // strings) is almost certainly a bug. An absent or empty denyList does NOT throw (the default-OFF state).
+            if (seen > 0 && deny.isEmpty()) {
+                throw new IllegalArgumentException("live guard: denyList must be an iterable of non-empty strings (received a non-empty list with no valid string tokens)");
+            }
+        }
+        denySet = deny;
+        identityDeny = identityOf != null && denySet != null && !denySet.isEmpty();
+        identityTimeoutMs = clamp(o.identityTimeoutMs, IDENTITY_TIMEOUT);
+        identitySlots = identityDeny ? new Semaphore(IDENTITY_THREAD_SLOTS) : null;
     }
 
     /** A guard. It never contacts anything: there is no network code in this library. */
@@ -186,6 +241,143 @@ public final class XDefend {
         double v = clock.getAsDouble();
         if (!Double.isNaN(v) && !Double.isInfinite(v)) lastNow = v;
         return lastNow;
+    }
+
+    /** reads the guard's clock for an event timestamp under the lock (now() writes lastNow, mutated under the lock) */
+    private double stamp() {
+        synchronized (this) {
+            return now();
+        }
+    }
+
+    // ---- the local event sink (opt-in) -------------------------------------------------------------------------------
+
+    static final Pattern EVENT_NONPRINT = Pattern.compile("[^!-~]");
+
+    /** the one path shape every event carries: leading-slash, every non-printable byte dropped, cut to 512, "/" when empty */
+    static String eventPath(String p) {
+        if (p == null || !p.startsWith("/")) p = "/";
+        p = EVENT_NONPRINT.matcher(p).replaceAll("");
+        if (p.length() > 512) p = p.substring(0, 512);
+        return p.isEmpty() ? "/" : p;
+    }
+
+    /**
+     * Hands one security event to the local onEvent sink (if set). When no sink is set, {@code build} is NEVER called —
+     * no event is allocated, no clock is read and no request field is touched, so the match path has zero overhead.
+     * BOTH building the event and calling the sink are inside this method's own broad catch: a throw while building it
+     * (a hostile clock) or inside the sink is reported to onError and can NEVER flip a decision open (the decision is
+     * already computed before emit runs). The sink is called outside any lock.
+     */
+    void emit(Supplier<Event> build) {
+        if (onEvent == null) return;
+        try {
+            onEvent.accept(build.get());
+        } catch (Throwable e) {
+            onError(e); // both build() and the sink are covered; a throw here can never flip the decision (already computed)
+        }
+    }
+
+    /**
+     * The one builder every guard event goes through: it parses the request once (no body) to recover the method, the
+     * path (no query) and the user-agent, applies the same PII-light cleaning the JS/Go/Python guards apply, and stamps
+     * the guard's own clock. ip / asn / country ride straight from Info.
+     */
+    Event buildEvent(String type, String action, String ruleId, String ref, Info info) {
+        String method, path, ua;
+        Rules.Ctx c = null;
+        try {
+            c = Rules.context(info, false, maxBody);
+        } catch (RuntimeException e) {
+            c = null;
+        }
+        if (c != null) {
+            method = c.method;
+            path = eventPath(c.path);
+            ua = Rules.slice(c.header("user-agent"), 512);
+        } else {
+            method = info.method == null || info.method.isEmpty() ? "GET" : info.method.toUpperCase(java.util.Locale.ROOT);
+            path = "/";
+            String h = info.headers.get("user-agent");
+            ua = h == null ? "" : Rules.slice(h, 512);
+        }
+        return new Event(type, action, ruleId, ref, method, path, info.ip, info.asn, info.country, ua, stamp());
+    }
+
+    // ---- the identity deny-list (opt-in) -----------------------------------------------------------------------------
+
+    /**
+     * Whether any token identityOf returned is on the deny-set. Membership is tested DURING iteration and
+     * short-circuits on the first hit, so a deny-listed token is caught regardless of its position up to
+     * IDENTITY_SCAN_CAP examined values; null / empty strings are skipped but still count toward the cap, so padding
+     * cannot make the scan unbounded. Tokens are compared WHOLE (no truncation), so a prefix never matches.
+     */
+    static boolean identityHit(List<String> tokens, Set<String> deny) {
+        if (tokens == null) return false;
+        int end = Math.min(tokens.size(), IDENTITY_SCAN_CAP);
+        for (int i = 0; i < end; i++) {
+            String t = tokens.get(i);
+            if (t != null && !t.isEmpty() && deny.contains(t)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Runs the operator's identityOf bounded by identityTimeoutMs and reports whether a returned token is on the
+     * deny-set. identityOf is synchronous in Java, so a hostile implementation could hang the request; it is driven on
+     * a daemon worker thread and raced against a timer. Any timeout, throw or Error inside identityOf fails OPEN
+     * (returns false, onError told), so an identity error can never flip a request shut. The number of in-flight
+     * workers is bounded by identitySlots: a full set fails OPEN without starting a thread, so a hung identity backend
+     * cannot leak OS threads without limit. The slot a started worker takes is released EXACTLY once, in the worker's
+     * own finally, so neither a timeout nor a start failure can leak the capacity (fail-open-forever).
+     */
+    private boolean identityDeniedToken(Info info) {
+        final Info ci = info.copyWithoutBody(); // a snapshot: a leaked worker still reading after the timeout sees its own copy
+        if (!identitySlots.tryAcquire()) {
+            onError(new IllegalStateException("live guard: identity check workers exhausted; identityOf not run (failing open)"));
+            return false; // no permit taken: no leak
+        }
+        final AtomicBoolean released = new AtomicBoolean(false);
+        final Runnable release = () -> { if (released.compareAndSet(false, true)) identitySlots.release(); };
+        final ArrayBlockingQueue<Object[]> q = new ArrayBlockingQueue<>(1); // buffered: the worker never blocks on hand-back
+        Thread worker;
+        try {
+            worker = new Thread(() -> {
+                Object[] res;
+                try {
+                    List<String> tokens = identityOf.apply(ci);
+                    res = new Object[] {identityHit(tokens, denySet), null};
+                } catch (Throwable e) {
+                    res = new Object[] {null, e};
+                } finally {
+                    release.run(); // the started worker ALWAYS releases its own slot, even after the main thread timed out
+                }
+                q.offer(res); // buffered (capacity 1), so this never blocks even after the main thread abandoned the result
+            }, "xdefend-identity");
+            worker.setDaemon(true);
+            worker.start();
+        } catch (Throwable startFail) {
+            release.run(); // a start failure (e.g. OutOfMemoryError creating the thread) must release the slot we took
+            onError(startFail instanceof RuntimeException ? (RuntimeException) startFail
+                    : new RuntimeException("live guard: could not start the identity worker: " + startFail, startFail));
+            return false;
+        }
+        try {
+            Object[] res = q.poll((long) identityTimeoutMs, TimeUnit.MILLISECONDS);
+            if (res == null) {
+                onError(new IllegalStateException("live guard: identityOf timed out after " + (long) identityTimeoutMs + "ms"));
+                return false; // fail open; the still-running worker releases its own slot when (if) it ends
+            }
+            if (res[1] != null) {
+                Throwable e = (Throwable) res[1];
+                onError(e instanceof RuntimeException ? (RuntimeException) e : new RuntimeException("live guard: identityOf failed: " + e, e));
+                return false;
+            }
+            return (Boolean) res[0];
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return false; // the worker releases its own slot
+        }
     }
 
     // ---- source keys -------------------------------------------------------------------------------------------------
@@ -510,8 +702,22 @@ public final class XDefend {
                 synchronized (this) {
                     blockIp(info.ip, blockMs);
                 }
+                final String decoyId = hit.decoyId;
+                emit(() -> buildEvent("decoy_hit", "blocked", "", decoyId, info));
                 return new Decision(hit.kind.equals("route") ? DECOY_ROUTE : DECOY_CANARY, null);
             }
+        }
+        // IDENTITY DENY-LIST (opt-in): an inbound request whose identity token is on the operator's local deny-list is
+        // blocked (block mode) or recorded (observe mode), after the decoy block, before the body is parsed. It never
+        // sees or records the raw token (only action/method/path + the usual PII-light fields), is never rate-limit-
+        // counted, never blocks the source IP, and fails OPEN: any error / timeout in identityOf lets the request fall
+        // through to the ordinary rules. An identity deny stays LOCAL — it reaches only the onEvent sink (privacy gate
+        // G2), never a network path (the JVM port has none anyway).
+        if (identityDeny && identityDeniedToken(info)) {
+            final String action = blocking ? "blocked" : "observed";
+            emit(() -> buildEvent("identity_denied", action, "", "", info));
+            if (blocking) return new Decision(BLOCKED, "identity.denied");
+            // observe mode: do NOT block; fall through to the ordinary rule checks
         }
         Rules.Rule r = null;
         if (info.body instanceof BodyViews && inspectBody) {
@@ -534,6 +740,14 @@ public final class XDefend {
         }
         if (r == null) return Decision.PASS;
         if (hints && !HINTED.get()) hintOnce(r.id, blocking);
+        // onEvent sink: a rule match (ref null, ruleId = the rule id). The synthetic body.uninspectable rule does NOT
+        // emit (matching the JS oracle + Go/Python, where among the body.* rules only body.unscanned reaches onEvent;
+        // body.unscanned is emitted at the adapter level in answer()). Every real rule emits, in BOTH modes.
+        if (r != UNINSPECTABLE_RULE) {
+            final String action = blocking ? "blocked" : "observed";
+            final String rid = r.id;
+            emit(() -> buildEvent("rule_match", action, rid, "", info));
+        }
         if (!blocking) return new Decision(null, r.id);
         synchronized (this) {
             try {
@@ -888,6 +1102,16 @@ public final class XDefend {
         try {
             Decision d = decide(ins.info);
             Response resp = d.respond();
+            // body.unscanned (strict uploads): a multipart part the guard could not fully inspect is a rule_match the
+            // JVM port decides HERE, not in decide (which takes already-parsed body views). It fires in BOTH modes when
+            // nothing else answered and no rule matched. The resp==null && rule==null guard is the phantom-double-emit
+            // fix (an early decoy / blocked-IP / held response, or a real rule, already answered — one request, one
+            // event). unread=="unscanned" already implies strictUploads + body.unscanned enabled (inspect drops it
+            // otherwise). Only body.unscanned reaches onEvent — never body.too-large / body.encoding / body.uninspectable.
+            if (resp == null && d.rule() == null && ins.unread.equals("unscanned")) {
+                final String action = mode() == Mode.BLOCK ? "blocked" : "observed";
+                emit(() -> buildEvent("rule_match", action, UNSCANNED, null, ins.info));
+            }
             if (resp == null && !ins.unread.isEmpty() && mode() == Mode.BLOCK) {
                 // body.unscanned -> 403 Forbidden (matching body.uninspectable), encoding -> 415, else 413
                 resp = ins.unread.equals("encoding") ? UNSUPPORTED_ENCODING

@@ -23,6 +23,8 @@ public final class Info {
     /** lower-case name -> every value as sent (a decoy canary is looked for in each one) */
     final Map<String, List<String>> rawHeaders = new LinkedHashMap<>();
     String ip = "";
+    int asn;
+    String country = "";
     Object body;
     /** decoded paths the app's framework routes on, when they differ from the raw path (path rules and decoys check them) */
     final List<String> pathViews = new ArrayList<>();
@@ -55,6 +57,22 @@ public final class Info {
     /** The source IP ("" or null when unknown: nothing is then counted or blocked for it). */
     public Info ip(String ip) {
         this.ip = ip == null ? "" : ip;
+        return this;
+    }
+
+    /**
+     * Optional source enrichment carried only on an {@link Options#onEvent} feed event (e.g. filled from a Cloudflare
+     * request header): the autonomous-system number (0 = absent) and the country code ("" = absent). They never affect
+     * a decision; they only ride along on the event the formatters shape.
+     */
+    public Info asn(int asn) {
+        this.asn = asn;
+        return this;
+    }
+
+    /** The source country code carried only on an {@link Options#onEvent} feed event ("" = absent). */
+    public Info country(String country) {
+        this.country = country == null ? "" : country;
         return this;
     }
 
@@ -113,6 +131,8 @@ public final class Info {
         i.headers.putAll(headers);
         i.rawHeaders.putAll(rawHeaders);
         i.ip = ip;
+        i.asn = asn;
+        i.country = country;
         i.pathViews.addAll(pathViews);
         return i;
     }
