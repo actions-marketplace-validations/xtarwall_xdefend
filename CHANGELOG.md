@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.5 — 2026-12-19
+
+The JavaScript package `xdefend` (npm, JSR) moves to 0.1.5; the per-language ports keep their own package versions until each is published to its registry (the Rust crate should go out as 0.2.0: `Info` and `Options` gained public fields).
+
 - **Go + JVM feeds match the shared golden; Go emits only body.unscanned.** Both formatters now keep an explicit `""` ruleId / ref / ip apart from absent where feeds.js reads `??` (Go: new `Event.HasRuleID` / `HasRef` / `HasIP` flags, zero value unchanged; JVM: package-private `Event.of` with JS null semantics), the JVM keeps an explicit `""` product field, `productVersion("")` and `repoId("")` like JS (Go's FeedProduct / FeedOptions still read `""` as "use the default"), and both test suites read `python/tests/fixtures/feeds_golden.json` directly (every case, incl. `empty-ruleid`; the JVM-only copy is gone). The Go guard no longer sends the synthetic `body.uninspectable` rule to `OnEvent` (decision unchanged), matching every other port.
 - **Rust port of the feeds sink and the identity deny-list (both opt-in, default OFF).** `Options::on_event` (one
   PII-light `Event` per security event, built only when set, outside the lock, a panicking sink never changes the
