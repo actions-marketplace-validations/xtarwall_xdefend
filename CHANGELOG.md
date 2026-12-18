@@ -20,6 +20,22 @@
   `identityOf` should read it for a header that can repeat, since a servlet app authenticates with the first value
   while `headers()` holds the Node-joined form. No Maven dependency added; default-off
   behaviour is unchanged. `Info` gains optional `asn` / `country` source enrichment carried only on a feed event.
+- **PHP port of the feeds sink and the identity deny-list (both opt-in, default OFF).** The PHP guard now takes an
+  `onEvent` callable (called inline with the same minimal, PII-light event shape as the JS core — no body, no query),
+  plus `XDefend\Feeds` (`toOcsf`, `toEcs`, `toSiemEvent`, `feedSeverity`, `describeFeedEvent`, `SIEM_COLUMNS`) producing
+  OCSF 1.10.0 / ECS / flat-SIEM rows byte-for-byte identical to `feeds.js` (proven against a node golden in
+  `php/tests/fixtures/feeds_golden.json`, ip-less cases included), and `XDefend\Identity::hashIdentity` (HMAC-SHA-256 via
+  PHP's `hash_hmac`, no new dependency). An opt-in `denyList` / `identityOf` / `identityTimeoutMs` blocks a request whose
+  opaque identity token is on the operator's local deny-list — fails open, the 1,024-value examined-count bound,
+  whole-token compare, fail-loud on a bad list, never rate-limit-counted, never blocks the IP, and delivered via
+  `onEvent` only (no network path exists in the PHP port). PHP has no async/threads, so `identityOf` is called
+  synchronously (`identityTimeoutMs` accepted for parity, unused). Among the synthetic body rules only `body.unscanned`
+  reaches `onEvent`; an early decoy / blocked-IP answer never emits a phantom event (one request = one event). No
+  dependencies added, no network code; default-off behaviour is unchanged. Hardened in review: every event string is
+  valid UTF-8 after truncation (an invalid-UTF-8 User-Agent can no longer make the SIEM row's `json_encode` fail),
+  `hashIdentity` and the guard's options carry `#[\SensitiveParameter]` and the guard has a redacting `__debugInfo`
+  (the HMAC secret never reaches a stack trace or a dump), and with `body.encoding` disabled an oversized form POST
+  is still `body.too-large` instead of passing uninspected.
 
 - **Python port of the feeds sink and the identity deny-list (both opt-in, default OFF).** The Python guard now takes
   an `on_event` callback (called inline with the same minimal, PII-light event shape as the JS core — no body, no
