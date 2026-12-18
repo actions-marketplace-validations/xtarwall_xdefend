@@ -252,9 +252,9 @@ const pathOf = (u) => {
 };
 /** a header value from a plain or a Fetch Headers object, lower-cased ("" when absent). */
 const hdr = (h, n) => { const v = typeof h?.get === "function" ? h.get(n) : h?.[n]; return String((Array.isArray(v) ? v[0] : v) ?? "").trim().toLowerCase(); };
-/** a decoy-ROUTE hit may end a session only when the request is your own page's script calling your own origin: a
- *  link, an <img>, a prefetch or a form from another site can make a real user's browser hit a decoy route, and that
- *  must never log them out. Sec-Fetch-Site same-origin with mode cors / same-origin and dest empty (fetch / XHR); a
+/** a decoy-ROUTE hit or a honey-record read may end a session or isolate only when the request is your own page's
+ *  script calling your own origin: a link, an <img>, a prefetch or a form from another site can make a real user's
+ *  browser send it (cookies included), and that must never log them out or switch anything off. Sec-Fetch-Site same-origin with mode cors / same-origin and dest empty (fetch / XHR); a
  *  browser without Sec-Fetch-* must send an Origin whose host is the Host header. Anything else: no evict. */
 function sameOriginScript(h) {
   const site = hdr(h, "sec-fetch-site");
@@ -294,9 +294,14 @@ function makeContain(c, onError, now) {
   const identify = c.identify || null;
   const table = (v) => new Map((v && typeof v === "object" ? Object.entries(v) : []).filter(([k, x]) => typeof k === "string" && typeof x === "string" && x.length > 0 && x.length <= 256).slice(0, 1000));
   const keys = table(c.keys), comps = table(c.components);
-  // isolate on a decoy-ROUTE hit is opt-in per decoy (anyone who can send a request, or make a browser send one, can hit
-  // a route); canary keys and honey reads isolate whenever their decoy is mapped in `components`
+  // isolate on a decoy-ROUTE hit is opt-in per decoy, and (like a honey read) needs a verified identity on a same-origin
+  // script request; a canary key isolates whenever its decoy is mapped in `components`
   const routeIsolate = new Set((Array.isArray(c.isolateOnRoute) ? c.isolateOnRoute : []).filter((x) => typeof x === "string").slice(0, 1000));
+  if (routeIsolate.size && !identify) onError(new Error("live guard: trap.isolateOnRoute needs trap.identify (a route isolates only for a verified identity); no route will isolate"));
+  // a key reference is rotated at most ONCE per process: a leaked canary that keeps being presented must not rotate
+  // your real key every dedupeSeconds (keyRefs come only from the <= 1,000-entry `keys` table, so this stays bounded)
+  const rotated = new Set();
+  let asyncWarned = false;
   const perMinute = clamp(c.maxPerMinute, 30, 1, 1000), dedupeMs = clamp(c.dedupeSeconds, 300, 10, 86_400) * 1000;
   const per = Object.create(null);
   for (const kind of Object.keys(hooks)) per[kind] = { seen: new Map(), winAt: -Infinity, winN: 0 };
@@ -306,6 +311,7 @@ function makeContain(c, onError, now) {
     const f = hooks[kind];
     if (!f) return null;
     const st = per[kind], t = now(), k = String(key), last = st.seen.get(k);
+    if (kind === "rotate" && rotated.has(k)) { deduped++; return null; }
     if (last !== undefined && t - last < dedupeMs) { deduped++; return null; }
     if (t - st.winAt >= 60_000) { st.winAt = t; st.winN = 0; }
     if (st.winN >= perMinute) { dropped++; onError(new Error(`live guard: contain ${kind} cap (${perMinute} a minute) reached; hook not called`)); return null; }
@@ -313,19 +319,28 @@ function makeContain(c, onError, now) {
     st.seen.delete(k);
     if (st.seen.size >= CONTAIN_SEEN_MAX) st.seen.delete(st.seen.keys().next().value);
     st.seen.set(k, t);
+    if (kind === "rotate") rotated.add(k);
     called++;
     return Promise.resolve().then(() => f(...args)).then(() => undefined, (e) => { failed++; onError(e); });
   }
-  /** the app's identify(req), read on the hit request only; a throw = no identity (logged). */
+  /** the app's identify(req), read on the hit request only; a throw = no identity (logged). It must return a
+   *  SERVER-VERIFIED identity (a session your app already checked, a JWT whose signature you verified), never a raw
+   *  header or an unverified token: evict ends that session. It must be synchronous: a promise = no identity, and
+   *  onError is told once (a rejection is caught, never left unhandled). */
   function identity(req) {
     let r = null;
     if (identify) { try { r = identify(req); } catch (e) { onError(e); r = null; } }
+    if (r && typeof r.then === "function") {
+      try { r.then(undefined, () => {}); } catch { /* a broken thenable: ignore */ }
+      if (!asyncWarned) { asyncWarned = true; onError(new Error("live guard: trap.identify returned a promise; it must return { userId, sessionId } synchronously (no identity used, nothing evicted or isolated)")); }
+      r = null;
+    }
     const id = Object.create(null);
     id.userId = capStr(r?.userId, 256);
     id.sessionId = capStr(r?.sessionId, 256);
     return Object.freeze(id);
   }
-  return { call, identity, hasEvict: !!hooks.evict, routeIsolates: (d) => routeIsolate.has(d), keyFor: (d) => keys.get(d) ?? null, componentFor: (d) => comps.get(d) ?? null,
+  return { call, identity, hasEvict: !!hooks.evict, hasIdentify: !!identify, routeIsolates: (d) => routeIsolate.has(d), keyFor: (d) => keys.get(d) ?? null, componentFor: (d) => comps.get(d) ?? null,
     stats: () => ({ called, deduped, dropped, failed }) };
 }
 
@@ -574,8 +589,10 @@ export function createLiveGuard(opts = {}) {
   /** CONTAIN, on a high-confidence signal only: the request that ITSELF hit a decoy route, presented a canary key, or
    *  read a honey record (guard.honeyRead). Never on a later request from the now-blocked source (behind a shared IP or
    *  NAT that may be another user). rotate (canary keys you mapped in trap.keys) and isolate (decoys you mapped in
-   *  trap.components) run before evict; evict needs an identity from your identify(req). Hook promises go into `tasks`
-   *  (a Worker keeps them alive with waitUntil); they never reject and are never awaited on the request path. */
+   *  trap.components) run before evict; evict needs an identity from your identify(req). A decoy route or a honey read
+   *  evicts or isolates only on a same-origin script request carrying a verified identity (another site can make a
+   *  real user's browser send either; any client can send a route hit). Hook promises go into `tasks` (a Worker keeps
+   *  them alive with waitUntil); they never reject and are never awaited on the request path. */
   function containFor(reason, info, decoyId, kind, tasks, raw) {
     if (!contain || mode() !== "block" || typeof decoyId !== "string") return;
     const push = (q) => { if (q) tasks.push(q); };
@@ -583,15 +600,22 @@ export function createLiveGuard(opts = {}) {
     c.reason = reason; c.decoyId = decoyId.slice(0, 256); c.source = capStr(info.ip, 64);
     c.method = capStr(info.method, 16); c.path = pathOf(info.url); c.at = now();
     const ctx = Object.freeze(c);
-    if (kind === "canary") { const ref = contain.keyFor(decoyId); if (ref) push(contain.call("rotate", ref, [ref, ctx])); }
+    const canary = kind === "canary";
+    if (canary) { const ref = contain.keyFor(decoyId); if (ref) push(contain.call("rotate", ref, [ref, ctx])); }
+    // a route hit or a honey read acts only for a same-origin script request (never a cross-site link, image,
+    // prefetch or form, which carries a real user's cookies); a canary needs the planted secret, so it is not gated
+    if (!canary && !sameOriginScript(info.headers)) return;
     const comp = contain.componentFor(decoyId);
-    if (comp && (kind !== "route" || contain.routeIsolates(decoyId))) push(contain.call("isolate", comp, [comp, ctx]));
-    if (!contain.hasEvict) return;
-    // a route hit evicts only a same-origin script request (never a cross-site link, image, prefetch or form)
-    if (kind === "route" && !sameOriginScript(info.headers)) return;
+    const wantIsolate = !!comp && (kind !== "route" || contain.routeIsolates(decoyId));
+    if (!wantIsolate && !contain.hasEvict) return;
+    if (!contain.hasIdentify) { if (canary && wantIsolate) push(contain.call("isolate", comp, [comp, ctx])); return; }
     const id = contain.identity(raw ?? info);
+    const known = id.sessionId !== null || id.userId !== null;
+    // a route or honey isolate also needs a verified identity: Sec-Fetch-* is anyone's to send from curl, so the
+    // same-origin check alone would let an anonymous client switch a component off
+    if (wantIsolate && (canary || known)) push(contain.call("isolate", comp, [comp, ctx]));
     // nothing to end without a session or a user; one evict per identity per dedupeSeconds
-    if (id.sessionId !== null || id.userId !== null) push(contain.call("evict", `${id.sessionId ?? ""}|${id.userId ?? ""}`, [id, ctx]));
+    if (contain.hasEvict && known) push(contain.call("evict", `${id.sessionId ?? ""}|${id.userId ?? ""}`, [id, ctx]));
   }
   /** one tarpit delay (block mode, contain on): fails open, an error = no delay. */
   async function pause(signal) {
@@ -736,8 +760,10 @@ export function createLiveGuard(opts = {}) {
           try { info.body = (await request.clone().text()).slice(0, workerBodyOpts.maxBody || CONSTANTS.maxBodyDefault); } catch (e) { onError(e); }
         }
         d = await decideRaw(info, workerBodyOpts, request);
-        if (d.tarpit) await pause(request.signal);  // TARPIT: one bounded delay; a client that hangs up frees its slot
+        // hook and report tasks are handed to waitUntil BEFORE the tarpit: a client that hangs up during the delay
+        // must not let the runtime cancel an evict or a rotate
         if (d.tasks.length && ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(Promise.all(d.tasks));
+        if (d.tarpit) await pause(request.signal);  // TARPIT: one bounded delay; a client that hangs up frees its slot
       } catch (e) { onError(e); d = null; }
       if (!d || !d.respond) return handler(request, env, ctx);
       return new Response(d.respond.text, { status: d.respond.status, headers: { "content-type": R.contentType, ...(d.respond.headers || {}) } });

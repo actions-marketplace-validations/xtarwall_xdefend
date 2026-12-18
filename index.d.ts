@@ -223,22 +223,28 @@ export interface TrapOptions {
   /** caseSensitivePaths: true if your routes are (slam path matching) */
   caseSensitivePaths?: boolean;
   /** contain: your request object (Express req, Worker Request, or the info you passed to decide) -> who it is.
-   *  Read on the hit request only; a throw = no identity (onError is told). */
+   *  Return a SERVER-VERIFIED identity only (a session your app checked, a JWT whose signature you verified), never a
+   *  raw header or an unverified token; return the session id so evict ends that one session. Synchronous only: a
+   *  promise = no identity (onError told once). Read on the hit request only; a throw = no identity (onError is told). */
   identify?: (req: any) => { userId?: string | number | null; sessionId?: string | number | null } | null | undefined;
   /** contain: end this identity's session. Called once per identity per dedupeSeconds; never awaited on the request path.
-   *  On a decoy ROUTE hit only for a same-origin script request (Sec-Fetch-Site same-origin, mode cors / same-origin,
-   *  dest empty; else an Origin whose host is the Host header): a cross-site link, image, prefetch or form never evicts. */
+   *  On a decoy ROUTE hit or a honey read only for a same-origin script request (Sec-Fetch-Site same-origin, mode cors /
+   *  same-origin, dest empty; else an Origin whose host is the Host header): a cross-site link, image, prefetch or form
+   *  never evicts. */
   onEvict?: (identity: ContainIdentity, ctx: ContainContext) => unknown;
-  /** contain: rotate your real key `keyRef` (mapped in `keys` from the canary decoyId that was presented) */
+  /** contain: rotate your real key `keyRef` (mapped in `keys` from the canary decoyId that was presented); at most once
+   *  per key reference per process */
   onRotate?: (keyRef: string, ctx: ContainContext) => unknown;
-  /** contain: switch off / fence `component` (mapped in `components` from the decoyId that was touched) */
+  /** contain: switch off / fence `component` (mapped in `components` from the decoyId that was touched). A route hit or
+   *  a honey read isolates only on a same-origin script request carrying an identity from identify(); a canary always. */
   onIsolate?: (component: string, ctx: ContainContext) => unknown;
   /** canary decoyId -> your own key reference (the canary value is never passed to a hook); at most 1,000 */
   keys?: Record<string, string>;
   /** decoyId -> your component name; at most 1,000 */
   components?: Record<string, string>;
-  /** route decoyIds whose hit may call onIsolate (opt-in per decoy: anyone, or any page that makes a browser send a
-   *  request, can hit a route). Canary keys and honey reads isolate whenever mapped in `components`. */
+  /** route decoyIds whose hit may call onIsolate (opt-in per decoy), and only on a same-origin script request with a
+   *  verified identity (needs identify). Warning: any signed-in user calling a listed route from your pages switches
+   *  the component off until you switch it back on. */
   isolateOnRoute?: string[];
   /** each hook at most this many calls a minute (default 30, 1-1,000) */
   maxPerMinute?: number;

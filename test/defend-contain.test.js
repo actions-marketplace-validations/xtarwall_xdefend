@@ -122,7 +122,7 @@ test("honey record read reported by the app: isolate + evict; not a honey record
   const trap = { ...rec.trap, identify: (r) => { seen.push(r); return { userId: r.user?.id, sessionId: r.sessionID }; } };
   const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), trap });
   assert.equal(g.honeyRead("cust_1", { ip: "203.0.113.22", headers: {} }), null);
-  const expressReq = { method: "GET", originalUrl: "/api/customers/9999", url: "/x", headers: {}, ip: "203.0.113.22", user: { id: 42 }, sessionID: "sess-a" };
+  const expressReq = { method: "GET", originalUrl: "/api/customers/9999", url: "/x", headers: { ...sameSite }, ip: "203.0.113.22", user: { id: 42 }, sessionID: "sess-a" };
   const r = g.honeyRead("cust_9999", expressReq);
   assert.equal(r.decoyId, "d-record");
   await Promise.all(r.tasks);
@@ -274,12 +274,113 @@ test("decoy route from another site (link, image, prefetch, form) never evicts; 
   // an older browser's same-origin fetch (Origin host = Host) does evict
   await Promise.all((await g.decide(req("203.0.113.81", "/admin/backup.zip", { ...ident, origin: "https://app.example", host: "app.example" }))).tasks);
   assert.deepEqual(plain(rec.calls), [["evict", { userId: "u1", sessionId: "s1" }]]);
-  // canary keys and honey reads are unaffected by the browser shape (they need the secret / your own report)
+  // a canary key is unaffected by the browser shape (it needs the planted secret); a honey read with no browser
+  // same-origin signal (curl, or an old browser's cross-site link) is blocked and recorded but never evicts / isolates
   const rec2 = recorder();
   const g2 = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), trap: rec2.trap });
   await Promise.all((await g2.decide(req("203.0.113.82", "/", { authorization: `Bearer ${CANARY}`, ...ident }))).tasks);
-  await Promise.all(g2.honeyRead("cust_9999", { ip: "203.0.113.83", headers: { "x-user": "u2", "x-session": "s2" } }).tasks);
-  assert.deepEqual(plain(rec2.calls).map((c) => c[0]), ["rotate", "evict", "isolate", "evict"]);
+  const hr = g2.honeyRead("cust_9999", { ip: "203.0.113.83", headers: { "x-user": "u2", "x-session": "s2" } });
+  assert.equal(hr.decoyId, "d-record");
+  await Promise.all(hr.tasks);
+  assert.equal(g2.isBlocked("203.0.113.83"), true);
+  assert.deepEqual(plain(rec2.calls).map((c) => c[0]), ["rotate", "evict"]);
+});
+
+test("honey read from another site (Lax cookie on a link) is recorded and blocked, but never evicts or isolates", async () => {
+  const rec = recorder();
+  const reported = [];
+  const base = await decoys();
+  const d = { ...base, report: async (id, info) => { reported.push([id, info.ip]); return 1; } };
+  const rep = { attach: () => {}, event: () => undefined, tick: () => undefined, pull: () => null, drain: async () => {} };
+  const g = createLiveGuard({ mode: "block", contain: true, reporter: rep, decoys: d, rateLimit: false, trap: rec.trap });
+  const ident = { "x-user": "victim", "x-session": "victim-s" };
+  for (const h of [
+    { "sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" },  // a link on another site
+    { "sec-fetch-site": "cross-site", "sec-fetch-mode": "no-cors", "sec-fetch-dest": "image" },      // an <img>
+    { "sec-fetch-site": "same-site", "sec-fetch-mode": "cors", "sec-fetch-dest": "empty" },          // a sibling subdomain
+    { "sec-fetch-site": "same-origin", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" }, // a same-origin link
+  ]) {
+    const r = g.honeyRead("cust_9999", { method: "GET", originalUrl: "/api/customers/cust_9999", headers: { ...ident, ...h }, ip: "203.0.113.84" });
+    assert.equal(r.decoyId, "d-record", "still recorded");
+    await Promise.all(r.tasks);
+  }
+  assert.equal(rec.calls.length, 0, "no evict, no isolate");
+  assert.equal(reported.length, 4, "every read reported");
+  assert.equal(g.isBlocked("203.0.113.84"), true);
+  // your own page's script reading the row: the verified identity is evicted and the component isolated
+  const r = g.honeyRead("cust_9999", { method: "GET", originalUrl: "/api/customers/cust_9999", headers: { "x-user": "u7", "x-session": "s7", ...sameSite }, ip: "203.0.113.85" });
+  await Promise.all(r.tasks);
+  assert.deepEqual(plain(rec.calls), [["isolate", "customers-api"], ["evict", { userId: "u7", sessionId: "s7" }]]);
+});
+
+test("route isolate needs a verified identity AND a same-origin script request: an anonymous curl cannot switch it off", async () => {
+  const errors = [];
+  const isolates = [];
+  const trap = { identify: (r) => ({ userId: r.headers["x-user"] ?? null }), onIsolate: (c) => { isolates.push(c); }, components: { "d-route": "backups" }, isolateOnRoute: ["d-route"] };
+  const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), rateLimit: false, blockSeconds: 0, trap, onError: (e) => errors.push(e.message) });
+  // curl with no identity, spoofing every browser header: no isolate
+  await Promise.all((await g.decide(req("203.0.113.86", "/admin/backup.zip", sameSite))).tasks);
+  // a logged-in user's browser following a cross-site link (identity from the cookie): no isolate
+  await Promise.all((await g.decide(req("203.0.113.87", "/admin/backup.zip", { "x-user": "victim", "sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" }))).tasks);
+  assert.deepEqual(isolates, []);
+  // a verified identity on a same-origin script request: isolates (a spoofing client can only spend its own identity)
+  await Promise.all((await g.decide(req("203.0.113.88", "/admin/backup.zip", { "x-user": "u9", ...sameSite }))).tasks);
+  assert.deepEqual(isolates, ["backups"]);
+  assert.equal(errors.length, 0);
+  // isolateOnRoute without identify: told once at start; no route ever isolates
+  const errs2 = [];
+  const g2 = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), trap: { onIsolate: (c) => { isolates.push(c); }, components: { "d-route": "x" }, isolateOnRoute: ["d-route"] }, onError: (e) => errs2.push(e.message) });
+  await Promise.all((await g2.decide(req("203.0.113.89", "/admin/backup.zip", sameSite))).tasks);
+  assert.deepEqual(isolates, ["backups"]);
+  assert.match(String(errs2[0]), /isolateOnRoute needs trap\.identify/);
+});
+
+test("async identify: no identity, onError told once, a rejection is caught (never unhandled)", async () => {
+  const unhandled = [];
+  const spy = (e) => unhandled.push(e);
+  process.on("unhandledRejection", spy);
+  try {
+    const errors = [], evicts = [];
+    const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), rateLimit: false, blockSeconds: 0, onError: (e) => errors.push(e.message),
+      trap: { identify: (r) => (r.headers["x-bad"] ? Promise.reject(new Error("async boom")) : Promise.resolve({ userId: "u" })), onEvict: (w) => { evicts.push(w); } } });
+    for (const h of [{}, { "x-bad": "1" }, {}]) await Promise.all((await g.decide(req("203.0.113.95", "/admin/backup.zip", { ...sameSite, ...h }))).tasks);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(evicts, []);
+    assert.equal(errors.filter((m) => /identify returned a promise/.test(m)).length, 1, "told once");
+    assert.equal(unhandled.length, 0, "the rejection never goes unhandled");
+  } finally { process.off("unhandledRejection", spy); }
+});
+
+test("a leaked canary rotates its key reference once per process, not every dedupeSeconds", async () => {
+  let t = 1_000_000;
+  const rotates = [];
+  const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), now: () => t, rateLimit: false, blockSeconds: 0,
+    trap: { onRotate: (k) => { rotates.push(k); }, keys: { "d-canary": "stripe-live" }, dedupeSeconds: 10 } });
+  for (let i = 0; i < 3; i++) {
+    await Promise.all((await g.decide(req(`203.0.113.${100 + i}`, "/", { authorization: `Bearer ${CANARY}` }))).tasks);
+    t += 3_600_000;  // an hour later, far past dedupeSeconds
+  }
+  assert.deepEqual(rotates, ["stripe-live"]);
+  assert.equal(g.contain().hooks.deduped, 2);
+});
+
+test("Worker: hook tasks go to waitUntil BEFORE the tarpit delay (a hang-up cannot cancel an evict)", async (t) => {
+  keepAlive(t);
+  const evicts = [];
+  const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(),
+    trap: { identify: (r) => ({ sessionId: r.headers.get("x-session") }), onEvict: (w) => { evicts.push(w.sessionId); }, tarpit: { delayMs: 150 } } });
+  const fetchHandler = g.worker(() => new Response("ok"));
+  const headers = new Headers({ "x-session": "w1", "cf-connecting-ip": "203.0.113.110", ...sameSite });
+  const request = { method: "GET", url: "https://app.example/admin/backup.zip", headers, signal: undefined, clone() { return this; } };
+  let waitedAt = null, waited = null;
+  const t0 = Date.now();
+  const res = await fetchHandler(request, {}, { waitUntil: (p) => { waitedAt = Date.now() - t0; waited = p; } });
+  const answeredAt = Date.now() - t0;
+  assert.equal(res.status, 404);
+  assert.ok(answeredAt >= 140, `tarpitted (${answeredAt} ms)`);
+  assert.ok(waitedAt !== null && waitedAt < 100, `waitUntil before the delay (${waitedAt} ms)`);
+  await waited;
+  assert.deepEqual(evicts, ["w1"]);
 });
 
 test("honeyRead source IP: cf-connecting-ip is trusted only on a Worker guard; a trusted ip or ipOf wins", async () => {
