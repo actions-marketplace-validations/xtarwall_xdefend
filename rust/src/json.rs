@@ -503,6 +503,14 @@ fn js_quote(out: &mut String, s: &str) {
     out.push('"');
 }
 
+impl JsValue {
+    /// The value as JSON text, exactly as JavaScript's JSON.stringify writes it (no spaces, JS number output). Use it to
+    /// serialise what `to_ocsf`, `to_ecs` and `to_siem_event` return before your own code ships it.
+    pub fn to_json(&self) -> String {
+        json_stringify(self)
+    }
+}
+
 /// JSON.stringify(v) (no spaces). Iterative.
 pub fn json_stringify(v: &JsValue) -> String {
     enum Step<'a> {

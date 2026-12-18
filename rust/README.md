@@ -70,6 +70,67 @@ Call `XDefend::decide(&Info)` with what you know about the request, or drive `In
 middleware both adapters use): `Inspection::new(guard, head, reader)`, `feed(chunk)`, `finish(ended, read_error)`,
 then hand the app `into_replay()` followed by the rest of the body.
 
+## Events for your log pipeline (opt-in)
+
+`Options::on_event` is a local callback, called once for each security event the guard produces: a rule match
+(observe or block), a decoy hit, a `body.unscanned` refusal under `strict_uploads`, and an identity deny. It runs after
+the decision, outside the guard's lock; a panic in it goes to `on_error` and never changes the answer. With no
+`on_event` (the default) no event is built. An event carries the type, action, rule or decoy id, method, path (no query
+string), source IP, the optional `Info::asn` / `Info::country` you fill, the User-Agent (cut to 512) and a timestamp:
+never a body. One request gives one event when the guard answers early (decoy, blocked source); `body.too-large`,
+`body.encoding` and `body.uninspectable` answers are not events.
+
+`to_ocsf` (OCSF 1.10.0 Detection Finding), `to_ecs` (Elastic Common Schema) and `to_siem_event` (a flat row with the
+columns of `SIEM_COLUMNS`) shape an event; `JsValue::to_json` turns the result into JSON text. Their output is the
+same, byte for byte, as the JavaScript core's `feeds.js` (tested against its golden file). Sending it anywhere is your
+code's job, with your own client: this crate has no network code.
+
+```rust
+use std::sync::Arc;
+let (tx, rx) = std::sync::mpsc::channel::<String>();
+let tx = std::sync::Mutex::new(tx);
+let guard = xdefend::XDefend::new(xdefend::Options {
+    on_event: Some(Arc::new(move |e: &xdefend::Event| {
+        let _ = tx.lock().unwrap().send(xdefend::to_ocsf(e, &xdefend::FeedOptions::default()).to_json());
+    })),
+    ..Default::default()
+});
+// a worker of yours reads rx and ships each line
+```
+
+## Identity deny-list (opt-in)
+
+Block a request whose identity (an API key, a session, a user id) is on a deny-list you hold locally. The guard never
+sees a raw identity and does no crypto on the request path: `identity_of` returns opaque tokens made with
+`IdentityKey::hash` (HMAC-SHA-256 under your secret; the same token as `hashIdentity` in the JavaScript core), and
+`deny_list` holds tokens made the same way. Both must be set, or the feature stays off. A deny answers 403 with rule
+`identity.denied` in block mode and is recorded (then the ordinary checks run) in observe mode; it is never counted for
+rate limiting, never blocks the source IP, and reaches only `on_event`.
+
+```rust
+use std::sync::Arc;
+let key = Arc::new(xdefend::IdentityKey::new("a-secret-only-you-hold").unwrap());
+let deny_list = vec![key.hash("revoked-api-key").unwrap()];
+let k = key.clone();
+let guard = xdefend::XDefend::new(xdefend::Options {
+    mode: xdefend::Mode::Block,
+    deny_list,
+    identity_of: Some(Arc::new(move |info: &xdefend::Info| {
+        // header_values: every value of a repeated header separately. Skip empty values (hashing "" is an error, and
+        // an error lets the request through), and put the value your app authenticates with first.
+        Ok(info.header_values("x-api-key").into_iter().filter(|v| !v.is_empty()).filter_map(|v| k.hash(v).ok()).collect())
+    })),
+    ..Default::default()
+});
+```
+
+- `identity_of` runs inline on the request's thread for every request (never skipped under load); keep it fast and
+  local. An `Err` or a panic lets the request go on to the ordinary checks, and `on_error` is told (without the value).
+- At most 1,024 returned values are examined (`IDENTITY_SCAN_CAP`), stopping at the first denied token; empty values
+  are skipped and still count. `Info::header_values` returns at most 1,024 values.
+- `IdentityKey`'s Debug output is redacted. A non-empty `deny_list` with no non-empty token panics in `XDefend::new`.
+- The list is read once; to change it, build a new guard.
+
 ## Tests
 
 `cargo test --all-features` runs `conformance/cases.json` (every request, sequence and vector), the http cases of

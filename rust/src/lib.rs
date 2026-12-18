@@ -17,8 +17,10 @@
 
 mod body;
 mod decoys;
+mod feeds;
 mod host;
 mod idna_table;
+mod identity;
 mod inflate;
 mod inspect;
 mod json;
@@ -37,11 +39,13 @@ pub use decoys::{canary_sha256, Canary, DecoyGuard, DecoyHit, DecoyOptions, Deco
 pub use inspect::{Inspection, Replay, Report, RequestHead};
 pub use multipart::PartReader;
 pub use json::JsValue;
+pub use feeds::{describe_feed_event, feed_severity, to_ecs, to_ocsf, to_siem_event, Event, FeedOptions, Product, SIEM_COLUMNS};
+pub use identity::{hash_identity, IdentityError, IdentityKey, IDENTITY_SCAN_CAP};
 
 use rules::{match_rules, new_ctx, set_view, Rule};
 use spec::{pat, spec, Clamp};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -105,6 +109,26 @@ pub struct Info {
     /// the source address; "" when unknown (nothing is then counted or blocked for it)
     pub ip: String,
     pub body: Body,
+    /// optional source enrichment carried only on an `on_event` event (for example from your CDN's headers); the rules
+    /// never read it. None = unknown.
+    pub asn: Option<u32>,
+    /// optional source country, carried only on an `on_event` event; the rules never read it
+    pub country: Option<String>,
+}
+
+/// How many values `Info::header_values` returns, at most.
+pub const HEADER_VALUES_CAP: usize = 1024;
+
+impl Info {
+    /// Every value of a header, each one separately (a repeated header is NOT joined), in the order the request sent
+    /// them, at most HEADER_VALUES_CAP. The name is matched in lower case. Reads `raw_headers` (the ready-made adapters
+    /// fill it from every value of the request's header map, each byte read as one Latin-1 character, so ASCII values
+    /// are unchanged), else `headers`. For `identity_of`: a duplicated X-Api-Key or Cookie line cannot hide a value.
+    pub fn header_values(&self, name: &str) -> Vec<&str> {
+        let n = name.to_ascii_lowercase();
+        let src = if self.raw_headers.is_empty() { &self.headers } else { &self.raw_headers };
+        src.iter().filter(|(k, _)| k.eq_ignore_ascii_case(&n)).map(|(_, v)| v.as_str()).take(HEADER_VALUES_CAP).collect()
+    }
 }
 
 /// The answer the guard gives instead of your handler (content type text/plain).
@@ -172,6 +196,22 @@ pub struct Options {
     pub now: Option<Arc<dyn Fn() -> f64 + Send + Sync>>,
     /// told about errors the guard swallowed (it always fails open)
     pub on_error: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    /// opt-in, default None: a LOCAL sink called once for each security event the guard produces (a rule match in
+    /// observe or block mode, a decoy hit, a body.unscanned refusal under strict uploads, an identity deny), after the
+    /// decision is made and outside the guard's lock. Keep it fast (push to a queue); a panic in it is reported to
+    /// `on_error` and never changes the answer. None = no event is even built. Shape an event with `to_ocsf`, `to_ecs`
+    /// or `to_siem_event` and ship it with your own client, outside the guard (the crate has no network code).
+    pub on_event: Option<Arc<dyn Fn(&Event) + Send + Sync>>,
+    /// opt-in: the request's opaque identity token(s), each already hashed with `IdentityKey::hash` /
+    /// `hash_identity`, matched against `deny_list`. The deny-list is OFF unless both `identity_of` and a non-empty
+    /// `deny_list` are given. It runs INLINE on the request's thread, every time (as the JavaScript core runs a
+    /// synchronous identityOf), so it is never skipped under load and has no timeout: keep it fast and local. An `Err`
+    /// or a panic lets the request go on to the ordinary checks (fail open; `on_error` is told, without the value). At
+    /// most IDENTITY_SCAN_CAP (1024) returned values are examined.
+    pub identity_of: Option<Arc<dyn Fn(&Info) -> Result<Vec<String>, String> + Send + Sync>>,
+    /// the opaque identity tokens to deny (the same form `identity_of` returns). Read once by `XDefend::new`. A
+    /// non-empty list with no non-empty token panics there (a typo'd list would silently leave the control off).
+    pub deny_list: Vec<String>,
     #[doc(hidden)]
     pub fault_injection: bool,
 }
@@ -195,6 +235,9 @@ impl Default for Options {
             hints: true,
             now: None,
             on_error: None,
+            on_event: None,
+            identity_of: None,
+            deny_list: Vec::new(),
             fault_injection: false,
         }
     }
@@ -423,13 +466,16 @@ pub struct XDefend {
     max_sources: f64,
     clock: Option<Arc<dyn Fn() -> f64 + Send + Sync>>,
     on_err: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    on_event: Option<Arc<dyn Fn(&Event) + Send + Sync>>,
+    identity_of: Option<Arc<dyn Fn(&Info) -> Result<Vec<String>, String> + Send + Sync>>,
+    deny: HashSet<String>,
     pub(crate) fault: bool,
     state: Mutex<State>,
     no_ip_told: AtomicBool,
     placement_told: AtomicBool,
 }
 
-fn wall_ms() -> f64 {
+pub(crate) fn wall_ms() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
 }
 
@@ -445,6 +491,10 @@ impl XDefend {
                 (true, clamp_opt(*matches, g.rl_matches), clamp_opt(*per_seconds, g.rl_per_seconds) * 1000.0, clamp_opt(*hold_seconds, g.rl_hold_seconds) * 1000.0)
             }
         };
+        let deny: HashSet<String> = o.deny_list.iter().filter(|t| !t.is_empty()).cloned().collect();
+        if !o.deny_list.is_empty() && deny.is_empty() {
+            panic!("live guard: deny_list must hold non-empty strings (received a non-empty list with no valid token)");
+        }
         let max_read = if o.max_read == 0 { g.body_read_cap } else { o.max_read }.min(64 << 20);
         XDefend {
             local_mode: o.mode,
@@ -470,6 +520,9 @@ impl XDefend {
             max_sources: clamp_int(o.max_sources, g.max_sources),
             clock: o.now.clone(),
             on_err: o.on_error.clone(),
+            on_event: o.on_event.clone(),
+            identity_of: if deny.is_empty() { None } else { o.identity_of.clone() },
+            deny,
             fault: o.fault_injection,
             state: Mutex::new(State {
                 last_now: 0.0,
@@ -530,6 +583,65 @@ impl XDefend {
             let f = f.clone();
             let e = e.to_string();
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || f(&e)));
+        }
+    }
+
+    /// Hands one event to the local on_event sink. With no sink, build is never called. The build and the call run
+    /// inside their own catch_unwind (a panic is reported, never turns a deny into a pass) and outside the lock.
+    pub(crate) fn emit(&self, build: impl FnOnce() -> Event) {
+        let f = match &self.on_event {
+            Some(f) => f.clone(),
+            None => return,
+        };
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || f(&build()))).is_err() {
+            self.on_error("xdefend: on_event: panic");
+        }
+    }
+
+    /// The one builder of every event: the request is read once (no body) for the method, the path (no query,
+    /// printable ASCII, 512) and the user-agent (512 UTF-16 units, cut at a character), as guard.js does.
+    pub(crate) fn build_event(&self, kind: &str, action: &str, rule_id: Option<&str>, ref_id: Option<&str>, info: &Info) -> Event {
+        let head = Info { method: String::new(), url: info.url.clone(), headers: info.headers.clone(), ..Default::default() };
+        let c = new_ctx(&head, false, self.max_body);
+        let p = if c.path.starts_with('/') { c.path.as_str() } else { "/" };
+        let path: String = p.chars().filter(|ch| ('!'..='~').contains(ch)).take(512).collect();
+        let method = info.method.to_uppercase();
+        let ts = {
+            let mut st = self.lock();
+            self.now(&mut st)
+        };
+        Event {
+            kind: kind.into(),
+            action: action.into(),
+            rule_id: rule_id.map(String::from),
+            ref_id: ref_id.map(String::from),
+            method: if method.is_empty() { "GET".into() } else { method },
+            path: if path.is_empty() { "/".into() } else { path },
+            ip: if info.ip.is_empty() { None } else { Some(info.ip.clone()) },
+            asn: info.asn,
+            country: info.country.clone(),
+            user_agent: Some(jsutil::js_slice(c.header("user-agent"), 512)),
+            timestamp: ts.trunc(),
+        }
+    }
+
+    /// true when identity_of returned a deny-listed token. Fails open: an Err or a panic is reported (never the value)
+    /// and the request goes on to the ordinary checks.
+    fn identity_denied(&self, info: &Info) -> bool {
+        let f = match &self.identity_of {
+            Some(f) => f,
+            None => return false,
+        };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(info))) {
+            Ok(Ok(tokens)) => identity::identity_hit(&tokens, &self.deny),
+            Ok(Err(_)) => {
+                self.on_error("xdefend: identity_of returned an error; the request goes on to the ordinary checks");
+                false
+            }
+            Err(_) => {
+                self.on_error("xdefend: identity_of panicked; the request goes on to the ordinary checks");
+                false
+            }
         }
     }
 
@@ -816,8 +928,18 @@ impl XDefend {
                     let mut st = self.lock();
                     self.block_ip(&mut st, &info.ip, self.block_ms);
                 }
+                self.emit(|| self.build_event("decoy_hit", "blocked", None, Some(&hit.decoy_id), info));
                 return Decision { respond: Some(resp(if hit.kind == "route" { &s.decoy_route } else { &s.decoy_canary })), rule: None };
             }
+        }
+        // IDENTITY DENY-LIST (opt-in): after the decoys, before the body rules. Never rate-limit-counted, never blocks
+        // the source IP, LOCAL only (on_event; this crate has no reporter and no network code).
+        if self.identity_of.is_some() && self.identity_denied(info) {
+            self.emit(|| self.build_event("identity_denied", if blocking { "blocked" } else { "observed" }, None, None, info));
+            if blocking {
+                return Decision { respond: Some(resp(&s.blocked)), rule: Some("identity.denied".into()) };
+            }
+            // observe mode: fall through to the ordinary rule checks
         }
         if self.fault {
             panic!("fault injection");
@@ -827,7 +949,7 @@ impl XDefend {
                 // each view runs through the rules whole and on its own, never joined to another and cut; the first
                 // view that matches decides (one block, never counted twice)
                 // the head only: the body views are never copied (a deep document is cloned or dropped once, not per view)
-                let one = Info { method: info.method.clone(), url: info.url.clone(), headers: info.headers.clone(), raw_headers: info.raw_headers.clone(), ip: info.ip.clone(), body: Body::None };
+                let one = Info { method: info.method.clone(), url: info.url.clone(), headers: info.headers.clone(), raw_headers: info.raw_headers.clone(), ip: info.ip.clone(), body: Body::None, asn: None, country: None };
                 let mut c = new_ctx(&one, false, self.max_body);
                 let mut r = None;
                 if bv.views.is_empty() {
@@ -853,6 +975,10 @@ impl XDefend {
         };
         if self.hints && !HINTED.load(Ordering::SeqCst) {
             hint_once(&r.id, blocking);
+        }
+        // among the synthetic body.* answers only body.unscanned reaches on_event (emitted by the adapters)
+        if r.id != UNINSPECTABLE_ID && r.id != TOO_LARGE_ID && r.id != ENCODING_ID {
+            self.emit(|| self.build_event("rule_match", if blocking { "blocked" } else { "observed" }, Some(&r.id), None, info));
         }
         if !blocking {
             return Decision { respond: None, rule: Some(r.id.clone()) };

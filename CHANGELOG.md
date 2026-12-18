@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Rust port of the feeds sink and the identity deny-list (both opt-in, default OFF).** `Options::on_event` (one
+  PII-light `Event` per security event, built only when set, outside the lock, a panicking sink never changes the
+  answer), `to_ocsf` / `to_ecs` / `to_siem_event` / `SIEM_COLUMNS` byte-for-byte identical to `feeds.js` (tested against
+  `python/tests/fixtures/feeds_golden.json`, empty-ruleid and ip-less cases included), `IdentityKey` / `hash_identity`
+  (HMAC-SHA-256 on the crate's own SHA-256, no new dependency, redacted Debug), and `identity_of` + `deny_list` with
+  `Info::header_values` (every value of a repeated header, capped at 1,024). `identity_of` runs inline (never skipped,
+  fails open on `Err` or panic); the 1,024-value examined-count bound as in the JS core; an identity deny stays local.
 - **.NET port of the feeds sink and the identity deny-list (both opt-in, default OFF).** `Options.OnEvent` + `Event` + `Feeds` (`ToOcsf`, `ToEcs`, `ToSiemEvent`, byte-for-byte with the shared golden), and `Options.IdentityOf` / `DenyList` / `IdentityTimeoutMs` + `Identity.HashIdentity` + `Info.HeaderValues(name)`, bounded workers with an inline fallback, cancellation on timeout and exactly-once slot release; local only.
 - **JVM port of the feeds sink and the identity deny-list (both opt-in, default OFF).** The Java guard now takes an
   `onEvent` callback (`Options.onEvent`, a `Consumer<Event>`), called inline with the same minimal, PII-light

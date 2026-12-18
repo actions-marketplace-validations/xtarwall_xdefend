@@ -226,3 +226,102 @@ fn an_octet_stream_body_read_by_a_string_extractor_is_inspected() {
     let r = post_raw(block, "/len", "application/octet-stream", &png);
     assert_eq!((r.status, String::from_utf8_lossy(&r.body).to_string()), (200, png.len().to_string()));
 }
+
+// ---- the feeds sink and the identity deny-list through the tower layer (called directly, no socket) -----------------
+
+type Seen = std::sync::Arc<std::sync::Mutex<Vec<xdefend::Event>>>;
+
+fn feed_layer(mode: Mode, strict: bool, deny: Vec<String>) -> (XDefendLayer, Seen) {
+    use std::sync::Arc;
+    let seen: Seen = Arc::default();
+    let s2 = seen.clone();
+    let decoys = xdefend::DecoyGuard::new(xdefend::DecoyOptions { routes: vec![xdefend::DecoyRoute { decoy_id: "d1".into(), path: "/admin-old".into() }], ..Default::default() });
+    let l = XDefendLayer::new(Options {
+        mode,
+        hints: false,
+        strict_uploads: strict,
+        decoys: Some(Arc::new(decoys)),
+        deny_list: deny,
+        identity_of: Some(Arc::new(|i: &xdefend::Info| {
+            // every value of the repeated header, empty values skipped, each hashed
+            Ok(i.header_values("x-api-key").into_iter().filter(|v| !v.is_empty()).filter_map(|v| xdefend::hash_identity("k", v).ok()).collect())
+        })),
+        on_event: Some(Arc::new(move |e: &xdefend::Event| s2.lock().unwrap().push(e.clone()))),
+        ..Default::default()
+    })
+    .ip_of(|_| Some("203.0.113.9".into()));
+    (l, seen)
+}
+
+async fn call(l: &XDefendLayer, req: http::Request<axum::body::Body>) -> u16 {
+    let app = axum::Router::new().fallback(|| async { "ok" });
+    let mut svc = l.layer(app);
+    std::future::poll_fn(|cx| <_ as tower_service::Service<http::Request<axum::body::Body>>>::poll_ready(&mut svc, cx)).await.unwrap();
+    tower_service::Service::call(&mut svc, req).await.unwrap().status().as_u16()
+}
+
+fn opaque_upload(path: &str) -> http::Request<axum::body::Body> {
+    let mut body = b"--XB\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n".to_vec();
+    body.extend_from_slice(&[0u8, 1, 2, 0xff, 0xfe, 0x80, 0x81, 0, 0, 7]);
+    body.extend_from_slice(b"\r\n--XB--\r\n");
+    http::Request::post(path).header("content-type", MP).body(axum::body::Body::from(body)).unwrap()
+}
+
+#[tokio::test]
+async fn a_duplicated_api_key_header_cannot_hide_a_denied_token() {
+    let (l, seen) = feed_layer(Mode::Block, false, vec![xdefend::hash_identity("k", "revoked").unwrap()]);
+    let mut req = http::Request::get("/home").body(axum::body::Body::empty()).unwrap();
+    req.headers_mut().append("x-api-key", http::HeaderValue::from_static("good"));
+    req.headers_mut().append("x-api-key", http::HeaderValue::from_static(""));
+    req.headers_mut().append("x-api-key", http::HeaderValue::from_static("revoked"));
+    assert_eq!(call(&l, req).await, 403, "the third value is denied");
+    let mut ok = http::Request::get("/home").body(axum::body::Body::empty()).unwrap();
+    ok.headers_mut().append("x-api-key", http::HeaderValue::from_static("good"));
+    assert_eq!(call(&l, ok).await, 200);
+    let kinds: Vec<String> = seen.lock().unwrap().iter().map(|e| e.kind.clone()).collect();
+    assert_eq!(kinds, vec!["identity_denied".to_string()]);
+}
+
+#[tokio::test]
+async fn one_request_one_event_and_only_body_unscanned_among_body_rules() {
+    // strict unscanned alone: exactly one body.unscanned event
+    let (l, seen) = feed_layer(Mode::Block, true, Vec::new());
+    assert_eq!(call(&l, opaque_upload("/up")).await, 403);
+    let got: Vec<(String, Option<String>)> = seen.lock().unwrap().iter().map(|e| (e.kind.clone(), e.rule_id.clone())).collect();
+    assert_eq!(got, vec![("rule_match".to_string(), Some("body.unscanned".to_string()))]);
+    // a decoy touched with an unscanned upload: exactly one decoy_hit, no phantom body.unscanned
+    seen.lock().unwrap().clear();
+    assert_eq!(call(&l, opaque_upload("/admin-old")).await, 404);
+    let got: Vec<(String, Option<String>)> = seen.lock().unwrap().iter().map(|e| (e.kind.clone(), e.ref_id.clone())).collect();
+    assert_eq!(got, vec![("decoy_hit".to_string(), Some("d1".to_string()))]);
+    // the source is now blocked: the early 403 emits nothing, even with an unscanned upload
+    seen.lock().unwrap().clear();
+    assert_eq!(call(&l, opaque_upload("/up")).await, 403);
+    assert!(seen.lock().unwrap().is_empty(), "blocked source: no event");
+    // an uninspectable body (two Content-Type values): body.uninspectable answers, never reaches on_event
+    let (l, seen) = feed_layer(Mode::Block, false, Vec::new());
+    let mut req = http::Request::post("/form").body(axum::body::Body::from("a=1")).unwrap();
+    req.headers_mut().append("content-type", http::HeaderValue::from_static(FORM));
+    req.headers_mut().append("content-type", http::HeaderValue::from_static("application/json"));
+    assert_eq!(call(&l, req).await, 403);
+    assert!(seen.lock().unwrap().is_empty(), "body.uninspectable is not an event");
+    // observe mode: the unscanned upload passes and is recorded once
+    let (l, seen) = feed_layer(Mode::Observe, true, Vec::new());
+    assert_eq!(call(&l, opaque_upload("/up")).await, 200);
+    let got: Vec<(String, String)> = seen.lock().unwrap().iter().map(|e| (e.rule_id.clone().unwrap_or_default(), e.action.clone())).collect();
+    assert_eq!(got, vec![("body.unscanned".to_string(), "observed".to_string())]);
+}
+
+#[tokio::test]
+async fn raw_header_bytes_reach_the_event_as_valid_utf8() {
+    let (l, seen) = feed_layer(Mode::Observe, false, Vec::new());
+    let mut req = http::Request::get("/.env").body(axum::body::Body::empty()).unwrap();
+    req.headers_mut().insert("user-agent", http::HeaderValue::from_bytes(b"ua\xff\xfe").unwrap());
+    assert_eq!(call(&l, req).await, 200);
+    let evs = seen.lock().unwrap().clone();
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].user_agent.as_deref(), Some("ua\u{ff}\u{fe}"));
+    for out in [xdefend::to_ocsf(&evs[0], &Default::default()), xdefend::to_ecs(&evs[0], &Default::default()), xdefend::to_siem_event(&evs[0], &Default::default())] {
+        assert!(xdefend::__internals::json_parse(&out.to_json()).is_some());
+    }
+}

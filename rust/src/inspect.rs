@@ -11,7 +11,7 @@ use crate::body::{body_info, body_plan, Kind};
 use crate::jsutil::latin1;
 use crate::multipart::{start, PartReader, Scan, Spool, Start};
 use crate::spec::{pat, spec};
-use crate::{Body, BodyViews, Decision, Info, Mode, Response, XDefend};
+use crate::{Body, BodyViews, Decision, Info, Mode, Response, XDefend, UNSCANNED_ID};
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
@@ -166,6 +166,8 @@ impl Inspection {
                 None => ip_from(&g, &head.peer, &xff),
             },
             body: Body::None,
+            asn: None,
+            country: None,
         };
         if self.info.ip.is_empty() {
             g.no_ip();
@@ -329,6 +331,12 @@ impl Inspection {
             unread = "";
         }
         let mut d = g.decide(&self.info);
+        // body.unscanned reaches on_event only when the guard itself answered nothing earlier (no decoy, blocked or held
+        // source, identity deny or rule): one request = one event
+        if d.respond.is_none() && d.rule.is_none() && unread == "unscanned" {
+            let action = if g.mode() == Mode::Block { "blocked" } else { "observed" };
+            g.emit(|| g.build_event("rule_match", action, Some(UNSCANNED_ID), None, &self.info));
+        }
         if d.respond.is_none() && !unread.is_empty() && g.mode() == Mode::Block {
             // after every rule and view
             d.respond = Some(if unread == "encoding" {
