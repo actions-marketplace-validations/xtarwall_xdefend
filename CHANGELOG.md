@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- **Contain hooks (opt-in, off by default): end session, rotate key, isolate, bounded tarpit.** With `contain: true`,
+  your own `mode: "block"` and a hook you supply under `trap`, the JS guard calls `onEvict(identity, ctx)`,
+  `onRotate(keyRef, ctx)` and `onIsolate(component, ctx)` on a high-confidence signal only: the request that itself hit
+  a decoy route, presented a canary key, or read a honey record (new `guard.honeyRead(ref, req)`, with the decoy
+  guard's new `recordOf(ref)`). `identify(req)` (yours) supplies `{ userId, sessionId }`; `trap.keys` and
+  `trap.components` map decoy ids to your own key references and component names (the canary value is never passed).
+  Hooks are never awaited on the request path, a hook error goes to `onError` and never changes the answer, and each
+  hook is deduped per key (`dedupeSeconds`, default 300; evict per identity; rotate once per key reference per
+  process) and capped per minute (`maxPerMinute`, default 30). `trap.tarpit` delays a decoy route's 404 and an already-blocked source's 403 by one bounded wait
+  (`delayMs` default 5,000, max 30,000; `maxConcurrent` default 32, max 1,024; fail open; a client that hangs up frees
+  its slot). The guard never ends a session, rotates a key or switches anything off itself; a console answer can never
+  arm contain. A decoy-ROUTE hit or a honey read (either of which another site can make a user's browser send, cookies
+  included) evicts or isolates only on a same-origin script request (Sec-Fetch-Site / Origin) carrying an identity
+  from `identify` (which must return a server-verified identity, synchronously); a route isolates only if listed in
+  `trap.isolateOnRoute`. In a Worker, hook tasks go to `waitUntil` before the tarpit delay. `honeyRead` resolves
+  the source IP one way for every request shape: a trusted `{ ip }` you pass, then `ipOf`, and `cf-connecting-ip`
+  only on a guard running as a Worker. Default off, so an app that sets nothing sees no change: every conformance answer is unchanged. No new
+  dependency and no network code. JavaScript package only; the language ports follow.
 - **Identity deny-list (opt-in, default off): block an inbound request by identity token, in-process.** Two new
   `createLiveGuard` options block a request from a known-bad identity — a leaked session, a banned user id, a revoked
   API key — before your handler runs: `identityOf(info)` returns the request's opaque identity token(s), and `denyList`

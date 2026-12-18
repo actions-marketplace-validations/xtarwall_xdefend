@@ -50,6 +50,36 @@ test("local guards never touch the network: every fixture, ordinary request, dec
   } finally { globalThis.fetch = real; }
 });
 
+test("contain + tarpit on never touch the network: every hook fires, the tarpit waits, honeyRead runs", async (t) => {
+  const real = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async () => { calls++; throw new Error("the core must not call fetch"); })                ;
+  const keep = setInterval(() => {}, 1000);  // the tarpit timer is unref'd
+  t.after(() => clearInterval(keep));
+  try {
+    const canary = "ck_live_canary_value_2";
+    const decoys = createDecoyGuard({ routes: [{ decoyId: "d1", path: "/admin-old" }], canaries: [{ decoyId: "d2", sha256: await canarySha256(canary) }], records: [{ decoyId: "d3", ref: "row-9" }] });
+    const fired = [];
+    const g = createLiveGuard({ mode: "block", contain: true, decoys, rateLimit: false,
+      trap: { identify: (r) => ({ sessionId: r.headers["x-session"] }), onEvict: (w) => { fired.push(["evict", w.sessionId]); }, onRotate: (k) => { fired.push(["rotate", k]); },
+        onIsolate: (c) => { fired.push(["isolate", c]); }, keys: { d2: "real-key" }, components: { d1: "admin", d3: "rows" }, isolateOnRoute: ["d1"], tarpit: { delayMs: 20, maxConcurrent: 4 } } });
+    const same = { "sec-fetch-site": "same-origin", "sec-fetch-mode": "cors", "sec-fetch-dest": "empty" };
+    const r1 = await g.decide({ method: "GET", url: "/admin-old", headers: { "x-session": "a", ...same }, ip: "203.0.113.11" });
+    assert.equal(r1.respond?.status, 404);
+    assert.equal(r1.tarpit, true);
+    assert.equal(await g.tarpit(), true, "the tarpit waits");
+    const r2 = await g.decide({ method: "GET", url: "/", headers: { authorization: `Bearer ${canary}`, "x-session": "b" }, ip: "203.0.113.12" });
+    assert.equal(r2.respond?.status, 401);
+    const r3 = g.honeyRead("row-9", { method: "GET", url: "/rows/row-9", headers: { "x-session": "c", ...same }, ip: "203.0.113.13" });
+    await Promise.all([...r1.tasks, ...r2.tasks, ...r3.tasks]);
+    assert.deepEqual(fired.map((f) => f[0]).sort(), ["evict", "evict", "evict", "isolate", "isolate", "rotate"]);
+    assert.equal((await g.decide({ method: "GET", url: "/", headers: {}, ip: "203.0.113.11" })).tarpit, true, "blocked source tarpitted");
+    await g.tarpit();
+    await g.drain();
+    assert.equal(calls, 0);
+  } finally { globalThis.fetch = real; }
+});
+
 test("strictUploads: default off is a no-op; on, an adapter-set info.unscanned is refused in block, reported in observe", async () => {
   const req = (extra) => ({ method: "POST", url: "/upload", headers: {}, body: { ok: 1 }, ip: "203.0.113.50", ...extra });
   // default off: the option exposes false and info.unscanned is ignored (uploads keep working)

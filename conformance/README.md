@@ -58,3 +58,11 @@ run the gated cases; the JS core's strict refusal is covered by its unit test, s
 only the `express` cases), and the gated cases start running against it with no
 change to the shared file. The
 `capabilities` block at the top of `http-cases.json` lists the known capability names.
+
+## Contain hooks (not in these files)
+
+The contain hooks and tarpit (`contain: true`, JavaScript package, opt-in and off by default) never change an answer:
+a decoy route is still `404`, a canary key still `401`, a blocked source still `403`. They only call the app's own
+functions and may delay an answer, so no case here covers them and every answer above holds with contain on or off.
+The JavaScript behaviour a port must match (three switches, signals, arguments, dedupe and caps, tarpit bounds) is
+tested in `test/defend-contain.test.js`.
