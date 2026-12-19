@@ -4,7 +4,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>com.xtarwall</groupId>
   <artifactId>xdefend</artifactId>
-  <version>0.1.0-SNAPSHOT</version>
+  <version>0.1.5</version>
   <packaging>jar</packaging>
   <name>XDefend for the JVM</name>
   <description>The XDefend in-app guard for Java and Kotlin servers: local-only, the same rules and answers as the JavaScript, Python and Go guards.</description>
@@ -15,9 +15,24 @@
       <url>https://www.apache.org/licenses/LICENSE-2.0</url>
     </license>
   </licenses>
+  <developers>
+    <developer>
+      <id>xtarwall</id>
+      <name>Bhawesh Tibrewal</name>
+      <organization>Xtarwall</organization>
+      <organizationUrl>https://xtarwall.com</organizationUrl>
+    </developer>
+  </developers>
   <scm>
     <url>https://github.com/xtarwall/xdefend</url>
+    <connection>scm:git:https://github.com/xtarwall/xdefend.git</connection>
+    <developerConnection>scm:git:ssh://git@github.com/xtarwall/xdefend.git</developerConnection>
+    <tag>HEAD</tag>
   </scm>
+  <issueManagement>
+    <system>GitHub</system>
+    <url>https://github.com/xtarwall/xdefend/issues</url>
+  </issueManagement>
 
   <properties>
     <maven.compiler.release>17</maven.compiler.release>
@@ -90,4 +105,72 @@
       </plugin>
     </plugins>
   </build>
+
+  <!-- Maven Central (Sonatype Central Portal). Off by default; used only for a release:
+         MAVEN_GPG_KEY="$(security find-generic-password -s xdefend-gpg-key -w)" \
+         MAVEN_GPG_PASSPHRASE="$(security find-generic-password -s xdefend-gpg-passphrase -w)" \
+         mvn -B -P release -DskipTests deploy
+       It adds the sources and javadoc jars Central requires, signs every file with the bc signer (reads the key from
+       the environment, no gpg agent or TTY), and uploads to the Portal as a deployment you publish by hand
+       (autoPublish=false). Credentials: server id "central" in ~/.m2/settings.xml. -->
+  <profiles>
+    <profile>
+      <id>release</id>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-source-plugin</artifactId>
+            <version>3.3.1</version>
+            <executions>
+              <execution>
+                <id>attach-sources</id>
+                <goals><goal>jar-no-fork</goal></goals>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-javadoc-plugin</artifactId>
+            <version>3.11.2</version>
+            <configuration>
+              <doclint>none</doclint>
+              <quiet>true</quiet>
+            </configuration>
+            <executions>
+              <execution>
+                <id>attach-javadocs</id>
+                <goals><goal>jar</goal></goals>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-gpg-plugin</artifactId>
+            <version>3.2.7</version>
+            <configuration>
+              <signer>bc</signer>
+            </configuration>
+            <executions>
+              <execution>
+                <id>sign-artifacts</id>
+                <phase>verify</phase>
+                <goals><goal>sign</goal></goals>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.sonatype.central</groupId>
+            <artifactId>central-publishing-maven-plugin</artifactId>
+            <version>0.7.0</version>
+            <extensions>true</extensions>
+            <configuration>
+              <publishingServerId>central</publishingServerId>
+              <autoPublish>false</autoPublish>
+            </configuration>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+  </profiles>
 </project>
