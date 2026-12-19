@@ -29,9 +29,14 @@ import (
 //   - RuleID: the matched rule id (a rule_match / a slammed rule); "" otherwise.
 //   - Ref: the decoy id (decoy_hit) or the slam id (slam_blocked); "" otherwise.
 //   - Method, Path: the request method and path; Path carries no query string.
-//   - IP, ASN, Country, UserAgent: the PII-light source fields; "" / 0 when unknown (ASN 0 is read as absent, as a real
-//     autonomous-system number is never 0).
+//   - IP, ASN, Country, UserAgent: the PII-light source fields; "" / 0 when unknown (ASN 0 is read as absent unless
+//     HasASN is set, as a real autonomous-system number is never 0).
 //   - Timestamp: milliseconds since the epoch, from the guard's own clock.
+//   - HasRuleID, HasRef, HasIP: mark an EXPLICIT empty string (JS "") as distinct from absent (JS null). A field counts
+//     as present when it is non-empty or its flag is true, so the zero value keeps "" = absent (every event the guard
+//     builds). Set a flag only when replaying an event whose JS value was "" (feeds.js keeps "" where it reads `??`).
+//   - HasASN: marks an EXPLICIT asn 0 as present (feeds.js reads Number.isFinite(asn), so JS 0 is kept); the zero value
+//     keeps ASN 0 = absent.
 type Event struct {
 	Type      string
 	Action    string
@@ -44,6 +49,27 @@ type Event struct {
 	Country   string
 	UserAgent string
 	Timestamp float64
+
+	HasRuleID bool `json:",omitempty"` // omitempty: json.Marshal of a guard-built event stays as before
+	HasRef    bool `json:",omitempty"`
+	HasIP     bool `json:",omitempty"`
+	HasASN    bool `json:",omitempty"`
+}
+
+func (ev Event) ruleIDSet() bool { return ev.RuleID != "" || ev.HasRuleID }
+func (ev Event) refSet() bool    { return ev.Ref != "" || ev.HasRef }
+func (ev Event) ipSet() bool     { return ev.IP != "" || ev.HasIP }
+func (ev Event) asnSet() bool    { return ev.ASN != 0 || ev.HasASN }
+
+// refOr is JS `ev.ruleId ?? ev.ref ?? def`: the first PRESENT one (an explicit "" counts), else def.
+func refOr(ev Event, def string) string {
+	if ev.ruleIDSet() {
+		return ev.RuleID
+	}
+	if ev.refSet() {
+		return ev.Ref
+	}
+	return def
 }
 
 // FeedProduct stamps the tool identity on a formatter's output; override any field. The zero value takes the XDefend
@@ -115,7 +141,7 @@ func DescribeFeedEvent(ev Event) string {
 	switch ev.Type {
 	case "decoy_hit":
 		ref := ev.Ref
-		if ref == "" {
+		if !ev.refSet() {
 			ref = "?"
 		}
 		return "Blocked a request that touched decoy " + ref + " (" + where + ")."
@@ -133,7 +159,7 @@ func DescribeFeedEvent(ev Event) string {
 		mode = "block"
 	}
 	rule := ev.RuleID
-	if rule == "" {
+	if !ev.ruleIDSet() {
 		rule = "?"
 	}
 	return verb + " rule " + rule + " (" + where + ", " + mode + " mode)."
@@ -165,9 +191,9 @@ func first(xs ...string) string {
 // eventUID is a stable id for one event (OCSF finding_info.uid). No crypto (the package forbids it): the kind, the
 // rule/decoy reference, the source and the time tell two events apart and de-duplicate a re-sent one.
 func eventUID(ev Event) string {
-	ref := first(ev.RuleID, ev.Ref, "-")
+	ref := refOr(ev, "-")
 	ip := ev.IP
-	if ip == "" {
+	if !ev.ipSet() {
 		ip = "-"
 	}
 	return ev.Type + ":" + ref + ":" + ip + ":" + strconv.FormatInt(int64(eventMs(ev)), 10)
@@ -205,12 +231,12 @@ func ToOCSF(ev Event, opts FeedOptions) map[string]any {
 	if ev.UserAgent != "" {
 		evidence["http_request"].(map[string]any)["user_agent"] = ev.UserAgent
 	}
-	if ev.IP != "" || ev.ASN != 0 || ev.Country != "" {
+	if ev.IP != "" || ev.asnSet() || ev.Country != "" {
 		src := map[string]any{}
 		if ev.IP != "" {
 			src["ip"] = ev.IP
 		}
-		if ev.ASN != 0 {
+		if ev.asnSet() {
 			src["autonomous_system"] = map[string]any{"number": ev.ASN}
 		}
 		if ev.Country != "" {
@@ -261,10 +287,10 @@ func ToOCSF(ev Event, opts FeedOptions) map[string]any {
 			"desc":  desc,
 			"types": types,
 			"analytic": map[string]any{
-				"name":    first(ev.RuleID, ev.Ref, ev.Type),
+				"name":    refOr(ev, ev.Type),
 				"type_id": 1,
 				"type":    "Rule",
-				"uid":     ev.Type + "/" + first(ev.RuleID, ev.Ref, "-"),
+				"uid":     ev.Type + "/" + refOr(ev, "-"),
 			},
 		},
 		"evidences": []any{evidence},
@@ -328,7 +354,7 @@ func ToECS(ev Event, opts FeedOptions) map[string]any {
 	if ev.IP != "" {
 		source["ip"] = ev.IP
 	}
-	if ev.ASN != 0 {
+	if ev.asnSet() {
 		source["as"] = map[string]any{"number": ev.ASN}
 	}
 	if ev.Country != "" {
@@ -352,11 +378,11 @@ var SIEMColumns = []string{
 
 // ToSIEMEvent is a flat, generic SIEM / webhook row (one map), good for Microsoft Sentinel's Logs Ingestion API,
 // Splunk HEC's `event` field, a SOAR webhook or any log pipeline. The keys are SIEMColumns; an absent field is "" (an
-// absent ASN too, so the column is never a stray 0). Reuses XWatch's Sentinel column names.
+// absent ASN too, so the column is never a stray 0; HasASN keeps an explicit 0). Reuses XWatch's Sentinel column names.
 func ToSIEMEvent(ev Event, opts FeedOptions) map[string]any {
 	pr := opts.product()
 	asn := any("")
-	if ev.ASN != 0 {
+	if ev.asnSet() {
 		asn = ev.ASN
 	}
 	return map[string]any{

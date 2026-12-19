@@ -92,7 +92,8 @@ jobs:
         run: |
           java -version
           # Maven Central sometimes refuses a download for a moment: fetch the plugins first, with one retry
-          mvn -B -ntp -q dependency:go-offline || { sleep 15; mvn -B -ntp -q dependency:go-offline; }
+          G=org.apache.maven.plugins:maven-dependency-plugin:3.8.1:go-offline  # full coordinates: the "dependency:" prefix lookup failed on Central metadata (19 Dec)
+          mvn -B -ntp -q $G || { sleep 15; mvn -B -ntp -q -U $G; } || { sleep 30; mvn -B -ntp -q -U $G; }  # -U: Maven caches a failed download as "absent"; without it a retry never re-asks Central
           mvn -B -ntp verify
       - name: The JVM IDNA table is what scripts/gen-jvm-idna.py writes
         run: python3 scripts/gen-jvm-idna.py --check

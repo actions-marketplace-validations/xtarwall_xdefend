@@ -20,6 +20,8 @@ public sealed class Info
     /// <summary>lower-case name -> every value as sent (a decoy canary is looked for in each one)</summary>
     internal readonly Dictionary<string, List<string>> rawHeaders = new Dictionary<string, List<string>>();
     internal string ip = "";
+    internal int asn;
+    internal string country = "";
     internal object body;
     /// <summary>decoded paths the app's framework routes on, when they differ from the raw path (path rules and decoys check them)</summary>
     internal readonly List<string> pathViews = new List<string>();
@@ -38,7 +40,12 @@ public sealed class Info
     /// <summary>Sets a header (the name in any case); a header set twice keeps the last value.</summary>
     public Info Header(string name, string value)
     {
-        if (name != null && value != null) headers[name.ToLowerInvariant()] = value;
+        if (name != null && value != null)
+        {
+            string n = name.ToLowerInvariant();
+            headers[n] = value;
+            if (rawHeaders.ContainsKey(n)) rawHeaders[n] = new List<string> { value };
+        }
         return this;
     }
 
@@ -64,6 +71,37 @@ public sealed class Info
     {
         this.ip = ip == null ? "" : ip;
         return this;
+    }
+
+    /// <summary>
+    /// Optional source enrichment carried only on an <see cref="Options.OnEvent"/> event (for example from a CDN's
+    /// request header): the autonomous-system number (0 = absent). It never affects a decision.
+    /// </summary>
+    public Info Asn(int asn)
+    {
+        this.asn = asn;
+        return this;
+    }
+
+    /// <summary>The source country code carried only on an <see cref="Options.OnEvent"/> event ("" = absent).</summary>
+    public Info Country(string country)
+    {
+        this.country = country == null ? "" : country;
+        return this;
+    }
+
+    /// <summary>
+    /// Every value of one header as sent, in order, each kept SEPARATE (the name in any case; empty when absent).
+    /// <see cref="Headers"/> joins a repeated header as Node does ("A, B"), so an identity read from the joined form can
+    /// differ from the one your app authenticates. An <see cref="Options.IdentityOf(System.Func{Info, System.Threading.CancellationToken, IReadOnlyList{string}})"/>
+    /// should read this for any header that can repeat (an API-key header, a cookie) and return a token for every value.
+    /// </summary>
+    public IReadOnlyList<string> HeaderValues(string name)
+    {
+        if (name == null) return new string[0];
+        string n = name.ToLowerInvariant();
+        if (rawHeaders.TryGetValue(n, out var raw) && raw.Count != 0) return raw.ToArray();
+        return headers.TryGetValue(n, out var v) && v != null ? new[] { v } : new string[0];
     }
 
     /// <summary>
@@ -130,8 +168,10 @@ public sealed class Info
         i.method = method;
         i.url = url;
         foreach (var e in headers) i.headers[e.Key] = e.Value;
-        foreach (var e in rawHeaders) i.rawHeaders[e.Key] = e.Value;
+        foreach (var e in rawHeaders) i.rawHeaders[e.Key] = new List<string>(e.Value);
         i.ip = ip;
+        i.asn = asn;
+        i.country = country;
         i.pathViews.AddRange(pathViews);
         return i;
     }

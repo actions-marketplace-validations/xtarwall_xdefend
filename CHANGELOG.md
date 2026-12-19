@@ -2,6 +2,57 @@
 
 ## Unreleased
 
+- **Feeds golden: explicit `""` ref / ip and asn 0 are pinned; Go, JVM and .NET keep asn 0 like JS.** Three new cases (`empty-ref`, `empty-ip`, `asn-zero`) in the shared feeds golden, now WRITTEN by `scripts/gen-feeds-golden.mjs` from feeds.js / identity.js (`--check` exits 1 on drift; test/defend-feeds.test.js fails when the Python master or the PHP / Ruby copy drifts; the PHP copy, which had lagged, now carries every case). feeds.js reads `Number.isFinite(asn)`, so an explicit 0 now reaches `autonomous_system` / `source.as` / `Asn` in Go (new `Event.HasASN`, `json:",omitempty"`, zero value unchanged), the JVM (package-private `Event.of` takes an `Integer` asn) and .NET (internal `int?` constructor); a guard-built event still reads 0 as absent, so no decision or live event changes. Python, PHP, Ruby and Rust already matched.
+
+## 0.1.5 — 2026-12-19
+
+The JavaScript package `xdefend` (npm, JSR) moves to 0.1.5; the per-language ports keep their own package versions until each is published to its registry (the Rust crate should go out as 0.2.0: `Info` and `Options` gained public fields).
+
+- **Go + JVM feeds match the shared golden; Go emits only body.unscanned.** Both formatters now keep an explicit `""` ruleId / ref / ip apart from absent where feeds.js reads `??` (Go: new `Event.HasRuleID` / `HasRef` / `HasIP` flags, zero value unchanged; JVM: package-private `Event.of` with JS null semantics), the JVM keeps an explicit `""` product field, `productVersion("")` and `repoId("")` like JS (Go's FeedProduct / FeedOptions still read `""` as "use the default"), and both test suites read `python/tests/fixtures/feeds_golden.json` directly (every case, incl. `empty-ruleid`; the JVM-only copy is gone). The Go guard no longer sends the synthetic `body.uninspectable` rule to `OnEvent` (decision unchanged), matching every other port.
+- **Rust port of the feeds sink and the identity deny-list (both opt-in, default OFF).** `Options::on_event` (one
+  PII-light `Event` per security event, built only when set, outside the lock, a panicking sink never changes the
+  answer), `to_ocsf` / `to_ecs` / `to_siem_event` / `SIEM_COLUMNS` byte-for-byte identical to `feeds.js` (tested against
+  `python/tests/fixtures/feeds_golden.json`, empty-ruleid and ip-less cases included), `IdentityKey` / `hash_identity`
+  (HMAC-SHA-256 on the crate's own SHA-256, no new dependency, redacted Debug), and `identity_of` + `deny_list` with
+  `Info::header_values` (every value of a repeated header, capped at 1,024). `identity_of` runs inline (never skipped,
+  fails open on `Err` or panic); the 1,024-value examined-count bound as in the JS core; an identity deny stays local.
+- **.NET port of the feeds sink and the identity deny-list (both opt-in, default OFF).** `Options.OnEvent` + `Event` + `Feeds` (`ToOcsf`, `ToEcs`, `ToSiemEvent`, byte-for-byte with the shared golden), and `Options.IdentityOf` / `DenyList` / `IdentityTimeoutMs` + `Identity.HashIdentity` + `Info.HeaderValues(name)`, bounded workers with an inline fallback, cancellation on timeout and exactly-once slot release; local only.
+- **JVM port of the feeds sink and the identity deny-list (both opt-in, default OFF).** The Java guard now takes an
+  `onEvent` callback (`Options.onEvent`, a `Consumer<Event>`), called inline with the same minimal, PII-light
+  `Event` shape as the JS core — no body, no query — on a `rule_match`, a `decoy_hit` and an `identity_denied` (and, at
+  the servlet/adapter layer, a strict-uploads `body.unscanned`). Added `com.xtarwall.xdefend.Feeds` (`toOcsf`, `toEcs`,
+  `toSiemEvent`, `feedSeverity`, `describeFeedEvent`, `SIEM_COLUMNS`) producing OCSF 1.10.0 / ECS / flat-SIEM rows
+  byte-for-byte identical to `feeds.js` (proven against a node-generated golden fixture), and
+  `com.xtarwall.xdefend.Identity.hashIdentity` (HMAC-SHA-256 via `javax.crypto`, JDK stdlib only — no new dependency).
+  An opt-in `denyList` / `identityOf` / `identityTimeoutMs` blocks a request whose opaque identity token is on the
+  operator's local deny-list — fails open, the 1,024-value examined-count bound, whole-token compare, fail-loud on a bad
+  list, never rate-limit-counted, and delivered via `onEvent` only (no network path exists in the JVM port). A slow or
+  hung synchronous `identityOf` is bounded on a worker thread capped by a 64-permit set; a timeout or start failure
+  releases its permit so the deny-list can never silently fail open forever. When every permit is busy, `identityOf`
+  runs inline on the request thread (no timer, JS/Python sync parity) instead of being skipped, so load can never
+  switch the deny-list off; a timed-out worker is interrupted so a cooperative hang frees its slot. `Info` gains
+  `headerValues(String)` (every value of a repeated header, kept separate, filled from the servlet `getHeaders`):
+  `identityOf` should read it for a header that can repeat, since a servlet app authenticates with the first value
+  while `headers()` holds the Node-joined form. No Maven dependency added; default-off
+  behaviour is unchanged. `Info` gains optional `asn` / `country` source enrichment carried only on a feed event.
+- **PHP port of the feeds sink and the identity deny-list (both opt-in, default OFF).** The PHP guard now takes an
+  `onEvent` callable (called inline with the same minimal, PII-light event shape as the JS core — no body, no query),
+  plus `XDefend\Feeds` (`toOcsf`, `toEcs`, `toSiemEvent`, `feedSeverity`, `describeFeedEvent`, `SIEM_COLUMNS`) producing
+  OCSF 1.10.0 / ECS / flat-SIEM rows byte-for-byte identical to `feeds.js` (proven against a node golden in
+  `php/tests/fixtures/feeds_golden.json`, ip-less cases included), and `XDefend\Identity::hashIdentity` (HMAC-SHA-256 via
+  PHP's `hash_hmac`, no new dependency). An opt-in `denyList` / `identityOf` / `identityTimeoutMs` blocks a request whose
+  opaque identity token is on the operator's local deny-list — fails open, the 1,024-value examined-count bound,
+  whole-token compare, fail-loud on a bad list, never rate-limit-counted, never blocks the IP, and delivered via
+  `onEvent` only (no network path exists in the PHP port). PHP has no async/threads, so `identityOf` is called
+  synchronously (`identityTimeoutMs` accepted for parity, unused). Among the synthetic body rules only `body.unscanned`
+  reaches `onEvent`; an early decoy / blocked-IP answer never emits a phantom event (one request = one event). No
+  dependencies added, no network code; default-off behaviour is unchanged. Hardened in review: every event string is
+  valid UTF-8 after truncation (an invalid-UTF-8 User-Agent can no longer make the SIEM row's `json_encode` fail),
+  `hashIdentity` and the guard's options carry `#[\SensitiveParameter]` and the guard has a redacting `__debugInfo`
+  (the HMAC secret never reaches a stack trace or a dump), and with `body.encoding` disabled an oversized form POST
+  is still `body.too-large` instead of passing uninspected.
+
+- **Ruby port of the feeds sink and the identity deny-list (both opt-in, default OFF).** `on_event:`, `XDefend.to_ocsf` / `to_ecs` / `to_siem_event` (byte-for-byte the feeds golden), `XDefend.hash_identity` + `Identity::Hasher` (redacted inspect), `deny_list:` / `identity_of:` (inline, fails open, the 1,024-value scan bound, `on_event` only) and `XDefend.header_values` for repeated headers (at most 1,024 values, so hashing each costs at most 1,024 HMACs; never raises on invalid UTF-8); `Identity::Hasher` precomputes its HMAC pads and refuses `Marshal.dump`; the README `identity_of` hashes the value the app authenticates with first and skips empty values; event strings valid UTF-8; no dependencies added.
 - **Python port of the feeds sink and the identity deny-list (both opt-in, default OFF).** The Python guard now takes
   an `on_event` callback (called inline with the same minimal, PII-light event shape as the JS core — no body, no
   query), plus `xdefend.feeds` (`to_ocsf`, `to_ecs`, `to_siem_event`, `feed_severity`, `describe_feed_event`,

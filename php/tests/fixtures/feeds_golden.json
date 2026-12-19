@@ -1,0 +1,1691 @@
+{
+  "columns": [
+    "TimeGenerated",
+    "Tool",
+    "ToolVersion",
+    "Type",
+    "Action",
+    "RuleId",
+    "Ref",
+    "Severity",
+    "Method",
+    "Path",
+    "SourceIp",
+    "Asn",
+    "Country",
+    "UserAgent",
+    "Message"
+  ],
+  "cases": {
+    "block-full": {
+      "ev": {
+        "type": "rule_match",
+        "action": "blocked",
+        "ruleId": "sql.union",
+        "ref": null,
+        "method": "POST",
+        "path": "/api/pay",
+        "ip": "203.0.113.9",
+        "asn": 64500,
+        "country": "US",
+        "userAgent": "ua/9",
+        "timestamp": 1700000000000
+      },
+      "opts": {
+        "productVersion": "0.1.4",
+        "repoId": "my-app"
+      },
+      "severity": "medium",
+      "describe": "Blocked a request matching rule sql.union (POST /api/pay, block mode).",
+      "ocsf": {
+        "activity_id": 1,
+        "activity_name": "Create",
+        "category_uid": 2,
+        "category_name": "Findings",
+        "class_uid": 2004,
+        "class_name": "Detection Finding",
+        "type_uid": 200401,
+        "type_name": "Detection Finding: Create",
+        "time": 1700000000000,
+        "severity_id": 3,
+        "severity": "Medium",
+        "status_id": 1,
+        "status": "New",
+        "is_alert": true,
+        "message": "Blocked a request matching rule sql.union (POST /api/pay, block mode).",
+        "metadata": {
+          "version": "1.10.0",
+          "product": {
+            "name": "XDefend",
+            "vendor_name": "Xtarwall",
+            "url_string": "https://github.com/xtarwall/xdefend",
+            "version": "0.1.4"
+          },
+          "uid": "rule_match:sql.union:203.0.113.9:1700000000000",
+          "labels": [
+            "rule_match",
+            "blocked"
+          ]
+        },
+        "finding_info": {
+          "uid": "rule_match:sql.union:203.0.113.9:1700000000000",
+          "title": "Blocked a request matching rule sql.union (POST /api/pay, block mode).",
+          "desc": "Blocked a request matching rule sql.union (POST /api/pay, block mode).",
+          "types": [
+            "rule_match",
+            "sql.union"
+          ],
+          "analytic": {
+            "name": "sql.union",
+            "type_id": 1,
+            "type": "Rule",
+            "uid": "rule_match/sql.union"
+          }
+        },
+        "evidences": [
+          {
+            "url": {
+              "path": "/api/pay"
+            },
+            "src_endpoint": {
+              "ip": "203.0.113.9",
+              "autonomous_system": {
+                "number": 64500
+              },
+              "location": {
+                "country": "US"
+              }
+            },
+            "http_request": {
+              "http_method": "POST",
+              "url": {
+                "path": "/api/pay"
+              },
+              "user_agent": "ua/9"
+            }
+          }
+        ],
+        "resources": [
+          {
+            "name": "/api/pay",
+            "uid": "my-app:/api/pay",
+            "type": "application"
+          }
+        ],
+        "unmapped": {
+          "type": "rule_match",
+          "action": "blocked",
+          "repo": "my-app"
+        }
+      },
+      "ecs": {
+        "@timestamp": "2023-11-14T22:13:20.000Z",
+        "message": "Blocked a request matching rule sql.union (POST /api/pay, block mode).",
+        "event": {
+          "kind": "alert",
+          "category": [
+            "intrusion_detection"
+          ],
+          "type": [
+            "denied"
+          ],
+          "action": "rule_match",
+          "outcome": "success",
+          "provider": "xdefend",
+          "module": "xdefend",
+          "dataset": "xdefend.guard",
+          "severity": 3
+        },
+        "rule": {
+          "id": "sql.union",
+          "name": "sql.union",
+          "ruleset": "xdefend"
+        },
+        "source": {
+          "ip": "203.0.113.9",
+          "as": {
+            "number": 64500
+          },
+          "geo": {
+            "country_iso_code": "US"
+          }
+        },
+        "http": {
+          "request": {
+            "method": "POST"
+          }
+        },
+        "url": {
+          "path": "/api/pay"
+        },
+        "user_agent": {
+          "original": "ua/9"
+        },
+        "observer": {
+          "vendor": "Xtarwall",
+          "product": "XDefend",
+          "type": "waf",
+          "version": "0.1.4"
+        },
+        "tags": [
+          "rule_match",
+          "blocked"
+        ]
+      },
+      "siem": {
+        "TimeGenerated": "2023-11-14T22:13:20.000Z",
+        "Tool": "XDefend",
+        "ToolVersion": "0.1.4",
+        "Type": "rule_match",
+        "Action": "blocked",
+        "RuleId": "sql.union",
+        "Ref": "",
+        "Severity": "Medium",
+        "Method": "POST",
+        "Path": "/api/pay",
+        "SourceIp": "203.0.113.9",
+        "Asn": 64500,
+        "Country": "US",
+        "UserAgent": "ua/9",
+        "Message": "Blocked a request matching rule sql.union (POST /api/pay, block mode)."
+      }
+    },
+    "observe-ipless": {
+      "ev": {
+        "type": "rule_match",
+        "action": "observed",
+        "ruleId": "x.y",
+        "ref": null,
+        "method": "GET",
+        "path": "/a",
+        "timestamp": 2
+      },
+      "opts": {},
+      "severity": "low",
+      "describe": "Recorded a match for rule x.y (GET /a, observe mode).",
+      "ocsf": {
+        "activity_id": 1,
+        "activity_name": "Create",
+        "category_uid": 2,
+        "category_name": "Findings",
+        "class_uid": 2004,
+        "class_name": "Detection Finding",
+        "type_uid": 200401,
+        "type_name": "Detection Finding: Create",
+        "time": 2,
+        "severity_id": 2,
+        "severity": "Low",
+        "status_id": 1,
+        "status": "New",
+        "is_alert": false,
+        "message": "Recorded a match for rule x.y (GET /a, observe mode).",
+        "metadata": {
+          "version": "1.10.0",
+          "product": {
+            "name": "XDefend",
+            "vendor_name": "Xtarwall",
+            "url_string": "https://github.com/xtarwall/xdefend"
+          },
+          "uid": "rule_match:x.y:-:2",
+          "labels": [
+            "rule_match",
+            "observed"
+          ]
+        },
+        "finding_info": {
+          "uid": "rule_match:x.y:-:2",
+          "title": "Recorded a match for rule x.y (GET /a, observe mode).",
+          "desc": "Recorded a match for rule x.y (GET /a, observe mode).",
+          "types": [
+            "rule_match",
+            "x.y"
+          ],
+          "analytic": {
+            "name": "x.y",
+            "type_id": 1,
+            "type": "Rule",
+            "uid": "rule_match/x.y"
+          }
+        },
+        "evidences": [
+          {
+            "url": {
+              "path": "/a"
+            },
+            "http_request": {
+              "http_method": "GET",
+              "url": {
+                "path": "/a"
+              }
+            }
+          }
+        ],
+        "resources": [
+          {
+            "name": "/a",
+            "uid": "XDefend:/a",
+            "type": "application"
+          }
+        ],
+        "unmapped": {
+          "type": "rule_match",
+          "action": "observed"
+        }
+      },
+      "ecs": {
+        "@timestamp": "1970-01-01T00:00:00.002Z",
+        "message": "Recorded a match for rule x.y (GET /a, observe mode).",
+        "event": {
+          "kind": "event",
+          "category": [
+            "intrusion_detection"
+          ],
+          "type": [
+            "allowed"
+          ],
+          "action": "rule_match",
+          "outcome": "unknown",
+          "provider": "xdefend",
+          "module": "xdefend",
+          "dataset": "xdefend.guard",
+          "severity": 2
+        },
+        "rule": {
+          "id": "x.y",
+          "name": "x.y",
+          "ruleset": "xdefend"
+        },
+        "source": {},
+        "http": {
+          "request": {
+            "method": "GET"
+          }
+        },
+        "url": {
+          "path": "/a"
+        },
+        "observer": {
+          "vendor": "Xtarwall",
+          "product": "XDefend",
+          "type": "waf"
+        },
+        "tags": [
+          "rule_match",
+          "observed"
+        ]
+      },
+      "siem": {
+        "TimeGenerated": "1970-01-01T00:00:00.002Z",
+        "Tool": "XDefend",
+        "ToolVersion": "",
+        "Type": "rule_match",
+        "Action": "observed",
+        "RuleId": "x.y",
+        "Ref": "",
+        "Severity": "Low",
+        "Method": "GET",
+        "Path": "/a",
+        "SourceIp": "",
+        "Asn": "",
+        "Country": "",
+        "UserAgent": "",
+        "Message": "Recorded a match for rule x.y (GET /a, observe mode)."
+      }
+    },
+    "decoy-ipless": {
+      "ev": {
+        "type": "decoy_hit",
+        "action": "blocked",
+        "ruleId": null,
+        "ref": "d1",
+        "method": "GET",
+        "path": "/admin-old",
+        "timestamp": 4000
+      },
+      "opts": {},
+      "severity": "high",
+      "describe": "Blocked a request that touched decoy d1 (GET /admin-old).",
+      "ocsf": {
+        "activity_id": 1,
+        "activity_name": "Create",
+        "category_uid": 2,
+        "category_name": "Findings",
+        "class_uid": 2004,
+        "class_name": "Detection Finding",
+        "type_uid": 200401,
+        "type_name": "Detection Finding: Create",
+        "time": 4000,
+        "severity_id": 4,
+        "severity": "High",
+        "status_id": 1,
+        "status": "New",
+        "is_alert": true,
+        "message": "Blocked a request that touched decoy d1 (GET /admin-old).",
+        "metadata": {
+          "version": "1.10.0",
+          "product": {
+            "name": "XDefend",
+            "vendor_name": "Xtarwall",
+            "url_string": "https://github.com/xtarwall/xdefend"
+          },
+          "uid": "decoy_hit:d1:-:4000",
+          "labels": [
+            "decoy_hit",
+            "blocked"
+          ]
+        },
+        "finding_info": {
+          "uid": "decoy_hit:d1:-:4000",
+          "title": "Blocked a request that touched decoy d1 (GET /admin-old).",
+          "desc": "Blocked a request that touched decoy d1 (GET /admin-old).",
+          "types": [
+            "decoy_hit"
+          ],
+          "analytic": {
+            "name": "d1",
+            "type_id": 1,
+            "type": "Rule",
+            "uid": "decoy_hit/d1"
+          }
+        },
+        "evidences": [
+          {
+            "url": {
+              "path": "/admin-old"
+            },
+            "http_request": {
+              "http_method": "GET",
+              "url": {
+                "path": "/admin-old"
+              }
+            }
+          }
+        ],
+        "resources": [
+          {
+            "name": "/admin-old",
+            "uid": "XDefend:/admin-old",
+            "type": "application"
+          }
+        ],
+        "unmapped": {
+          "type": "decoy_hit",
+          "action": "blocked",
+          "ref": "d1"
+        }
+      },
+      "ecs": {
+        "@timestamp": "1970-01-01T00:00:04.000Z",
+        "message": "Blocked a request that touched decoy d1 (GET /admin-old).",
+        "event": {
+          "kind": "alert",
+          "category": [
+            "intrusion_detection"
+          ],
+          "type": [
+            "denied"
+          ],
+          "action": "decoy_hit",
+          "outcome": "success",
+          "provider": "xdefend",
+          "module": "xdefend",
+          "dataset": "xdefend.guard",
+          "severity": 4
+        },
+        "rule": {
+          "uuid": "d1",
+          "ruleset": "xdefend"
+        },
+        "source": {},
+        "http": {
+          "request": {
+            "method": "GET"
+          }
+        },
+        "url": {
+          "path": "/admin-old"
+        },
+        "observer": {
+          "vendor": "Xtarwall",
+          "product": "XDefend",
+          "type": "waf"
+        },
+        "tags": [
+          "decoy_hit",
+          "blocked"
+        ]
+      },
+      "siem": {
+        "TimeGenerated": "1970-01-01T00:00:04.000Z",
+        "Tool": "XDefend",
+        "ToolVersion": "",
+        "Type": "decoy_hit",
+        "Action": "blocked",
+        "RuleId": "",
+        "Ref": "d1",
+        "Severity": "High",
+        "Method": "GET",
+        "Path": "/admin-old",
+        "SourceIp": "",
+        "Asn": "",
+        "Country": "",
+        "UserAgent": "",
+        "Message": "Blocked a request that touched decoy d1 (GET /admin-old)."
+      }
+    },
+    "slam-ip-noasn": {
+      "ev": {
+        "type": "slam_blocked",
+        "action": "blocked",
+        "ruleId": "api.rule",
+        "ref": "slam-id-1",
+        "method": "GET",
+        "path": "/api/export",
+        "ip": "203.0.113.2",
+        "timestamp": 5000
+      },
+      "opts": {
+        "productVersion": "9.9.9"
+      },
+      "severity": "high",
+      "describe": "Blocked a request to a path Xtarwall proved for your organisation (rule api.rule) (GET /api/export).",
+      "ocsf": {
+        "activity_id": 1,
+        "activity_name": "Create",
+        "category_uid": 2,
+        "category_name": "Findings",
+        "class_uid": 2004,
+        "class_name": "Detection Finding",
+        "type_uid": 200401,
+        "type_name": "Detection Finding: Create",
+        "time": 5000,
+        "severity_id": 4,
+        "severity": "High",
+        "status_id": 1,
+        "status": "New",
+        "is_alert": true,
+        "message": "Blocked a request to a path Xtarwall proved for your organisation (rule api.rule) (GET /api/export).",
+        "metadata": {
+          "version": "1.10.0",
+          "product": {
+            "name": "XDefend",
+            "vendor_name": "Xtarwall",
+            "url_string": "https://github.com/xtarwall/xdefend",
+            "version": "9.9.9"
+          },
+          "uid": "slam_blocked:api.rule:203.0.113.2:5000",
+          "labels": [
+            "slam_blocked",
+            "blocked"
+          ]
+        },
+        "finding_info": {
+          "uid": "slam_blocked:api.rule:203.0.113.2:5000",
+          "title": "Blocked a request to a path Xtarwall proved for your organisation (rule api.rule) (GET /api/export).",
+          "desc": "Blocked a request to a path Xtarwall proved for your organisation (rule api.rule) (GET /api/export).",
+          "types": [
+            "slam_blocked",
+            "api.rule"
+          ],
+          "analytic": {
+            "name": "api.rule",
+            "type_id": 1,
+            "type": "Rule",
+            "uid": "slam_blocked/api.rule"
+          }
+        },
+        "evidences": [
+          {
+            "url": {
+              "path": "/api/export"
+            },
+            "src_endpoint": {
+              "ip": "203.0.113.2"
+            },
+            "http_request": {
+              "http_method": "GET",
+              "url": {
+                "path": "/api/export"
+              }
+            }
+          }
+        ],
+        "resources": [
+          {
+            "name": "/api/export",
+            "uid": "XDefend:/api/export",
+            "type": "application"
+          }
+        ],
+        "unmapped": {
+          "type": "slam_blocked",
+          "action": "blocked",
+          "ref": "slam-id-1"
+        }
+      },
+      "ecs": {
+        "@timestamp": "1970-01-01T00:00:05.000Z",
+        "message": "Blocked a request to a path Xtarwall proved for your organisation (rule api.rule) (GET /api/export).",
+        "event": {
+          "kind": "alert",
+          "category": [
+            "intrusion_detection"
+          ],
+          "type": [
+            "denied"
+          ],
+          "action": "slam_blocked",
+          "outcome": "success",
+          "provider": "xdefend",
+          "module": "xdefend",
+          "dataset": "xdefend.guard",
+          "severity": 4
+        },
+        "rule": {
+          "id": "api.rule",
+          "name": "api.rule",
+          "uuid": "slam-id-1",
+          "ruleset": "xdefend"
+        },
+        "source": {
+          "ip": "203.0.113.2"
+        },
+        "http": {
+          "request": {
+            "method": "GET"
+          }
+        },
+        "url": {
+          "path": "/api/export"
+        },
+        "observer": {
+          "vendor": "Xtarwall",
+          "product": "XDefend",
+          "type": "waf",
+          "version": "9.9.9"
+        },
+        "tags": [
+          "slam_blocked",
+          "blocked"
+        ]
+      },
+      "siem": {
+        "TimeGenerated": "1970-01-01T00:00:05.000Z",
+        "Tool": "XDefend",
+        "ToolVersion": "9.9.9",
+        "Type": "slam_blocked",
+        "Action": "blocked",
+        "RuleId": "api.rule",
+        "Ref": "slam-id-1",
+        "Severity": "High",
+        "Method": "GET",
+        "Path": "/api/export",
+        "SourceIp": "203.0.113.2",
+        "Asn": "",
+        "Country": "",
+        "UserAgent": "",
+        "Message": "Blocked a request to a path Xtarwall proved for your organisation (rule api.rule) (GET /api/export)."
+      }
+    },
+    "empty-ruleid": {
+      "ev": {
+        "type": "rule_match",
+        "action": "blocked",
+        "ruleId": "",
+        "ref": null,
+        "method": "PUT",
+        "path": "/x",
+        "ip": "198.51.100.7",
+        "asn": 7,
+        "country": "DE",
+        "userAgent": "",
+        "timestamp": 6000
+      },
+      "opts": {},
+      "severity": "medium",
+      "describe": "Blocked a request matching rule  (PUT /x, block mode).",
+      "ocsf": {
+        "activity_id": 1,
+        "activity_name": "Create",
+        "category_uid": 2,
+        "category_name": "Findings",
+        "class_uid": 2004,
+        "class_name": "Detection Finding",
+        "type_uid": 200401,
+        "type_name": "Detection Finding: Create",
+        "time": 6000,
+        "severity_id": 3,
+        "severity": "Medium",
+        "status_id": 1,
+        "status": "New",
+        "is_alert": true,
+        "message": "Blocked a request matching rule  (PUT /x, block mode).",
+        "metadata": {
+          "version": "1.10.0",
+          "product": {
+            "name": "XDefend",
+            "vendor_name": "Xtarwall",
+            "url_string": "https://github.com/xtarwall/xdefend"
+          },
+          "uid": "rule_match::198.51.100.7:6000",
+          "labels": [
+            "rule_match",
+            "blocked"
+          ]
+        },
+        "finding_info": {
+          "uid": "rule_match::198.51.100.7:6000",
+          "title": "Blocked a request matching rule  (PUT /x, block mode).",
+          "desc": "Blocked a request matching rule  (PUT /x, block mode).",
+          "types": [
+            "rule_match"
+          ],
+          "analytic": {
+            "name": "",
+            "type_id": 1,
+            "type": "Rule",
+            "uid": "rule_match/"
+          }
+        },
+        "evidences": [
+          {
+            "url": {
+              "path": "/x"
+            },
+            "src_endpoint": {
+              "ip": "198.51.100.7",
+              "autonomous_system": {
+                "number": 7
+              },
+              "location": {
+                "country": "DE"
+              }
+            },
+            "http_request": {
+              "http_method": "PUT",
+              "url": {
+                "path": "/x"
+              }
+            }
+          }
+        ],
+        "resources": [
+          {
+            "name": "/x",
+            "uid": "XDefend:/x",
+            "type": "application"
+          }
+        ],
+        "unmapped": {
+          "type": "rule_match",
+          "action": "blocked"
+        }
+      },
+      "ecs": {
+        "@timestamp": "1970-01-01T00:00:06.000Z",
+        "message": "Blocked a request matching rule  (PUT /x, block mode).",
+        "event": {
+          "kind": "alert",
+          "category": [
+            "intrusion_detection"
+          ],
+          "type": [
+            "denied"
+          ],
+          "action": "rule_match",
+          "outcome": "success",
+          "provider": "xdefend",
+          "module": "xdefend",
+          "dataset": "xdefend.guard",
+          "severity": 3
+        },
+        "source": {
+          "ip": "198.51.100.7",
+          "as": {
+            "number": 7
+          },
+          "geo": {
+            "country_iso_code": "DE"
+          }
+        },
+        "http": {
+          "request": {
+            "method": "PUT"
+          }
+        },
+        "url": {
+          "path": "/x"
+        },
+        "observer": {
+          "vendor": "Xtarwall",
+          "product": "XDefend",
+          "type": "waf"
+        },
+        "tags": [
+          "rule_match",
+          "blocked"
+        ]
+      },
+      "siem": {
+        "TimeGenerated": "1970-01-01T00:00:06.000Z",
+        "Tool": "XDefend",
+        "ToolVersion": "",
+        "Type": "rule_match",
+        "Action": "blocked",
+        "RuleId": "",
+        "Ref": "",
+        "Severity": "Medium",
+        "Method": "PUT",
+        "Path": "/x",
+        "SourceIp": "198.51.100.7",
+        "Asn": 7,
+        "Country": "DE",
+        "UserAgent": "",
+        "Message": "Blocked a request matching rule  (PUT /x, block mode)."
+      }
+    },
+    "product-override": {
+      "ev": {
+        "type": "rule_match",
+        "action": "observed",
+        "ruleId": "r1",
+        "ref": "ignored",
+        "method": "GET",
+        "path": "/p",
+        "ip": "203.0.113.5",
+        "timestamp": 7000
+      },
+      "opts": {
+        "product": {
+          "name": "MyWAF",
+          "vendor": "Acme",
+          "url": "https://acme.test",
+          "version": "2.0"
+        }
+      },
+      "severity": "low",
+      "describe": "Recorded a match for rule r1 (GET /p, observe mode).",
+      "ocsf": {
+        "activity_id": 1,
+        "activity_name": "Create",
+        "category_uid": 2,
+        "category_name": "Findings",
+        "class_uid": 2004,
+        "class_name": "Detection Finding",
+        "type_uid": 200401,
+        "type_name": "Detection Finding: Create",
+        "time": 7000,
+        "severity_id": 2,
+        "severity": "Low",
+        "status_id": 1,
+        "status": "New",
+        "is_alert": false,
+        "message": "Recorded a match for rule r1 (GET /p, observe mode).",
+        "metadata": {
+          "version": "1.10.0",
+          "product": {
+            "name": "MyWAF",
+            "vendor_name": "Acme",
+            "url_string": "https://acme.test",
+            "version": "2.0"
+          },
+          "uid": "rule_match:r1:203.0.113.5:7000",
+          "labels": [
+            "rule_match",
+            "observed"
+          ]
+        },
+        "finding_info": {
+          "uid": "rule_match:r1:203.0.113.5:7000",
+          "title": "Recorded a match for rule r1 (GET /p, observe mode).",
+          "desc": "Recorded a match for rule r1 (GET /p, observe mode).",
+          "types": [
+            "rule_match",
+            "r1"
+          ],
+          "analytic": {
+            "name": "r1",
+            "type_id": 1,
+            "type": "Rule",
+            "uid": "rule_match/r1"
+          }
+        },
+        "evidences": [
+          {
+            "url": {
+              "path": "/p"
+            },
+            "src_endpoint": {
+              "ip": "203.0.113.5"
+            },
+            "http_request": {
+              "http_method": "GET",
+              "url": {
+                "path": "/p"
+              }
+            }
+          }
+        ],
+        "resources": [
+          {
+            "name": "/p",
+            "uid": "MyWAF:/p",
+            "type": "application"
+          }
+        ],
+        "unmapped": {
+          "type": "rule_match",
+          "action": "observed",
+          "ref": "ignored"
+        }
+      },
+      "ecs": {
+        "@timestamp": "1970-01-01T00:00:07.000Z",
+        "message": "Recorded a match for rule r1 (GET /p, observe mode).",
+        "event": {
+          "kind": "event",
+          "category": [
+            "intrusion_detection"
+          ],
+          "type": [
+            "allowed"
+          ],
+          "action": "rule_match",
+          "outcome": "unknown",
+          "provider": "xdefend",
+          "module": "xdefend",
+          "dataset": "xdefend.guard",
+          "severity": 2
+        },
+        "rule": {
+          "id": "r1",
+          "name": "r1",
+          "uuid": "ignored",
+          "ruleset": "xdefend"
+        },
+        "source": {
+          "ip": "203.0.113.5"
+        },
+        "http": {
+          "request": {
+            "method": "GET"
+          }
+        },
+        "url": {
+          "path": "/p"
+        },
+        "observer": {
+          "vendor": "Acme",
+          "product": "MyWAF",
+          "type": "waf",
+          "version": "2.0"
+        },
+        "tags": [
+          "rule_match",
+          "observed"
+        ]
+      },
+      "siem": {
+        "TimeGenerated": "1970-01-01T00:00:07.000Z",
+        "Tool": "MyWAF",
+        "ToolVersion": "2.0",
+        "Type": "rule_match",
+        "Action": "observed",
+        "RuleId": "r1",
+        "Ref": "ignored",
+        "Severity": "Low",
+        "Method": "GET",
+        "Path": "/p",
+        "SourceIp": "203.0.113.5",
+        "Asn": "",
+        "Country": "",
+        "UserAgent": "",
+        "Message": "Recorded a match for rule r1 (GET /p, observe mode)."
+      }
+    },
+    "slam-noruleid": {
+      "ev": {
+        "type": "slam_blocked",
+        "action": "blocked",
+        "ruleId": null,
+        "ref": "slam-2",
+        "method": "GET",
+        "path": "/secret",
+        "timestamp": 8000
+      },
+      "opts": {},
+      "severity": "high",
+      "describe": "Blocked a request to a path Xtarwall proved for your organisation (GET /secret).",
+      "ocsf": {
+        "activity_id": 1,
+        "activity_name": "Create",
+        "category_uid": 2,
+        "category_name": "Findings",
+        "class_uid": 2004,
+        "class_name": "Detection Finding",
+        "type_uid": 200401,
+        "type_name": "Detection Finding: Create",
+        "time": 8000,
+        "severity_id": 4,
+        "severity": "High",
+        "status_id": 1,
+        "status": "New",
+        "is_alert": true,
+        "message": "Blocked a request to a path Xtarwall proved for your organisation (GET /secret).",
+        "metadata": {
+          "version": "1.10.0",
+          "product": {
+            "name": "XDefend",
+            "vendor_name": "Xtarwall",
+            "url_string": "https://github.com/xtarwall/xdefend"
+          },
+          "uid": "slam_blocked:slam-2:-:8000",
+          "labels": [
+            "slam_blocked",
+            "blocked"
+          ]
+        },
+        "finding_info": {
+          "uid": "slam_blocked:slam-2:-:8000",
+          "title": "Blocked a request to a path Xtarwall proved for your organisation (GET /secret).",
+          "desc": "Blocked a request to a path Xtarwall proved for your organisation (GET /secret).",
+          "types": [
+            "slam_blocked"
+          ],
+          "analytic": {
+            "name": "slam-2",
+            "type_id": 1,
+            "type": "Rule",
+            "uid": "slam_blocked/slam-2"
+          }
+        },
+        "evidences": [
+          {
+            "url": {
+              "path": "/secret"
+            },
+            "http_request": {
+              "http_method": "GET",
+              "url": {
+                "path": "/secret"
+              }
+            }
+          }
+        ],
+        "resources": [
+          {
+            "name": "/secret",
+            "uid": "XDefend:/secret",
+            "type": "application"
+          }
+        ],
+        "unmapped": {
+          "type": "slam_blocked",
+          "action": "blocked",
+          "ref": "slam-2"
+        }
+      },
+      "ecs": {
+        "@timestamp": "1970-01-01T00:00:08.000Z",
+        "message": "Blocked a request to a path Xtarwall proved for your organisation (GET /secret).",
+        "event": {
+          "kind": "alert",
+          "category": [
+            "intrusion_detection"
+          ],
+          "type": [
+            "denied"
+          ],
+          "action": "slam_blocked",
+          "outcome": "success",
+          "provider": "xdefend",
+          "module": "xdefend",
+          "dataset": "xdefend.guard",
+          "severity": 4
+        },
+        "rule": {
+          "uuid": "slam-2",
+          "ruleset": "xdefend"
+        },
+        "source": {},
+        "http": {
+          "request": {
+            "method": "GET"
+          }
+        },
+        "url": {
+          "path": "/secret"
+        },
+        "observer": {
+          "vendor": "Xtarwall",
+          "product": "XDefend",
+          "type": "waf"
+        },
+        "tags": [
+          "slam_blocked",
+          "blocked"
+        ]
+      },
+      "siem": {
+        "TimeGenerated": "1970-01-01T00:00:08.000Z",
+        "Tool": "XDefend",
+        "ToolVersion": "",
+        "Type": "slam_blocked",
+        "Action": "blocked",
+        "RuleId": "",
+        "Ref": "slam-2",
+        "Severity": "High",
+        "Method": "GET",
+        "Path": "/secret",
+        "SourceIp": "",
+        "Asn": "",
+        "Country": "",
+        "UserAgent": "",
+        "Message": "Blocked a request to a path Xtarwall proved for your organisation (GET /secret)."
+      }
+    },
+    "identity-observed": {
+      "ev": {
+        "type": "identity_denied",
+        "action": "observed",
+        "ruleId": null,
+        "ref": null,
+        "method": "POST",
+        "path": "/account",
+        "ip": "203.0.113.7",
+        "asn": 64500,
+        "country": "US",
+        "userAgent": "ua/x",
+        "timestamp": 9000
+      },
+      "opts": {},
+      "severity": "low",
+      "describe": "Recorded a match for rule ? (POST /account, observe mode).",
+      "ocsf": {
+        "activity_id": 1,
+        "activity_name": "Create",
+        "category_uid": 2,
+        "category_name": "Findings",
+        "class_uid": 2004,
+        "class_name": "Detection Finding",
+        "type_uid": 200401,
+        "type_name": "Detection Finding: Create",
+        "time": 9000,
+        "severity_id": 2,
+        "severity": "Low",
+        "status_id": 1,
+        "status": "New",
+        "is_alert": false,
+        "message": "Recorded a match for rule ? (POST /account, observe mode).",
+        "metadata": {
+          "version": "1.10.0",
+          "product": {
+            "name": "XDefend",
+            "vendor_name": "Xtarwall",
+            "url_string": "https://github.com/xtarwall/xdefend"
+          },
+          "uid": "identity_denied:-:203.0.113.7:9000",
+          "labels": [
+            "identity_denied",
+            "observed"
+          ]
+        },
+        "finding_info": {
+          "uid": "identity_denied:-:203.0.113.7:9000",
+          "title": "Recorded a match for rule ? (POST /account, observe mode).",
+          "desc": "Recorded a match for rule ? (POST /account, observe mode).",
+          "types": [
+            "identity_denied"
+          ],
+          "analytic": {
+            "name": "identity_denied",
+            "type_id": 1,
+            "type": "Rule",
+            "uid": "identity_denied/-"
+          }
+        },
+        "evidences": [
+          {
+            "url": {
+              "path": "/account"
+            },
+            "src_endpoint": {
+              "ip": "203.0.113.7",
+              "autonomous_system": {
+                "number": 64500
+              },
+              "location": {
+                "country": "US"
+              }
+            },
+            "http_request": {
+              "http_method": "POST",
+              "url": {
+                "path": "/account"
+              },
+              "user_agent": "ua/x"
+            }
+          }
+        ],
+        "resources": [
+          {
+            "name": "/account",
+            "uid": "XDefend:/account",
+            "type": "application"
+          }
+        ],
+        "unmapped": {
+          "type": "identity_denied",
+          "action": "observed"
+        }
+      },
+      "ecs": {
+        "@timestamp": "1970-01-01T00:00:09.000Z",
+        "message": "Recorded a match for rule ? (POST /account, observe mode).",
+        "event": {
+          "kind": "event",
+          "category": [
+            "intrusion_detection"
+          ],
+          "type": [
+            "allowed"
+          ],
+          "action": "identity_denied",
+          "outcome": "unknown",
+          "provider": "xdefend",
+          "module": "xdefend",
+          "dataset": "xdefend.guard",
+          "severity": 2
+        },
+        "source": {
+          "ip": "203.0.113.7",
+          "as": {
+            "number": 64500
+          },
+          "geo": {
+            "country_iso_code": "US"
+          }
+        },
+        "http": {
+          "request": {
+            "method": "POST"
+          }
+        },
+        "url": {
+          "path": "/account"
+        },
+        "user_agent": {
+          "original": "ua/x"
+        },
+        "observer": {
+          "vendor": "Xtarwall",
+          "product": "XDefend",
+          "type": "waf"
+        },
+        "tags": [
+          "identity_denied",
+          "observed"
+        ]
+      },
+      "siem": {
+        "TimeGenerated": "1970-01-01T00:00:09.000Z",
+        "Tool": "XDefend",
+        "ToolVersion": "",
+        "Type": "identity_denied",
+        "Action": "observed",
+        "RuleId": "",
+        "Ref": "",
+        "Severity": "Low",
+        "Method": "POST",
+        "Path": "/account",
+        "SourceIp": "203.0.113.7",
+        "Asn": 64500,
+        "Country": "US",
+        "UserAgent": "ua/x",
+        "Message": "Recorded a match for rule ? (POST /account, observe mode)."
+      }
+    },
+    "empty-ref": {
+      "ev": {
+        "type": "decoy_hit",
+        "action": "blocked",
+        "ruleId": null,
+        "ref": "",
+        "method": "GET",
+        "path": "/decoy",
+        "ip": "203.0.113.11",
+        "timestamp": 10000
+      },
+      "opts": {},
+      "severity": "high",
+      "describe": "Blocked a request that touched decoy  (GET /decoy).",
+      "ocsf": {
+        "activity_id": 1,
+        "activity_name": "Create",
+        "category_uid": 2,
+        "category_name": "Findings",
+        "class_uid": 2004,
+        "class_name": "Detection Finding",
+        "type_uid": 200401,
+        "type_name": "Detection Finding: Create",
+        "time": 10000,
+        "severity_id": 4,
+        "severity": "High",
+        "status_id": 1,
+        "status": "New",
+        "is_alert": true,
+        "message": "Blocked a request that touched decoy  (GET /decoy).",
+        "metadata": {
+          "version": "1.10.0",
+          "product": {
+            "name": "XDefend",
+            "vendor_name": "Xtarwall",
+            "url_string": "https://github.com/xtarwall/xdefend"
+          },
+          "uid": "decoy_hit::203.0.113.11:10000",
+          "labels": [
+            "decoy_hit",
+            "blocked"
+          ]
+        },
+        "finding_info": {
+          "uid": "decoy_hit::203.0.113.11:10000",
+          "title": "Blocked a request that touched decoy  (GET /decoy).",
+          "desc": "Blocked a request that touched decoy  (GET /decoy).",
+          "types": [
+            "decoy_hit"
+          ],
+          "analytic": {
+            "name": "",
+            "type_id": 1,
+            "type": "Rule",
+            "uid": "decoy_hit/"
+          }
+        },
+        "evidences": [
+          {
+            "url": {
+              "path": "/decoy"
+            },
+            "src_endpoint": {
+              "ip": "203.0.113.11"
+            },
+            "http_request": {
+              "http_method": "GET",
+              "url": {
+                "path": "/decoy"
+              }
+            }
+          }
+        ],
+        "resources": [
+          {
+            "name": "/decoy",
+            "uid": "XDefend:/decoy",
+            "type": "application"
+          }
+        ],
+        "unmapped": {
+          "type": "decoy_hit",
+          "action": "blocked"
+        }
+      },
+      "ecs": {
+        "@timestamp": "1970-01-01T00:00:10.000Z",
+        "message": "Blocked a request that touched decoy  (GET /decoy).",
+        "event": {
+          "kind": "alert",
+          "category": [
+            "intrusion_detection"
+          ],
+          "type": [
+            "denied"
+          ],
+          "action": "decoy_hit",
+          "outcome": "success",
+          "provider": "xdefend",
+          "module": "xdefend",
+          "dataset": "xdefend.guard",
+          "severity": 4
+        },
+        "source": {
+          "ip": "203.0.113.11"
+        },
+        "http": {
+          "request": {
+            "method": "GET"
+          }
+        },
+        "url": {
+          "path": "/decoy"
+        },
+        "observer": {
+          "vendor": "Xtarwall",
+          "product": "XDefend",
+          "type": "waf"
+        },
+        "tags": [
+          "decoy_hit",
+          "blocked"
+        ]
+      },
+      "siem": {
+        "TimeGenerated": "1970-01-01T00:00:10.000Z",
+        "Tool": "XDefend",
+        "ToolVersion": "",
+        "Type": "decoy_hit",
+        "Action": "blocked",
+        "RuleId": "",
+        "Ref": "",
+        "Severity": "High",
+        "Method": "GET",
+        "Path": "/decoy",
+        "SourceIp": "203.0.113.11",
+        "Asn": "",
+        "Country": "",
+        "UserAgent": "",
+        "Message": "Blocked a request that touched decoy  (GET /decoy)."
+      }
+    },
+    "empty-ip": {
+      "ev": {
+        "type": "rule_match",
+        "action": "observed",
+        "ruleId": "x.ip",
+        "ref": null,
+        "method": "GET",
+        "path": "/e",
+        "ip": "",
+        "timestamp": 11000
+      },
+      "opts": {},
+      "severity": "low",
+      "describe": "Recorded a match for rule x.ip (GET /e, observe mode).",
+      "ocsf": {
+        "activity_id": 1,
+        "activity_name": "Create",
+        "category_uid": 2,
+        "category_name": "Findings",
+        "class_uid": 2004,
+        "class_name": "Detection Finding",
+        "type_uid": 200401,
+        "type_name": "Detection Finding: Create",
+        "time": 11000,
+        "severity_id": 2,
+        "severity": "Low",
+        "status_id": 1,
+        "status": "New",
+        "is_alert": false,
+        "message": "Recorded a match for rule x.ip (GET /e, observe mode).",
+        "metadata": {
+          "version": "1.10.0",
+          "product": {
+            "name": "XDefend",
+            "vendor_name": "Xtarwall",
+            "url_string": "https://github.com/xtarwall/xdefend"
+          },
+          "uid": "rule_match:x.ip::11000",
+          "labels": [
+            "rule_match",
+            "observed"
+          ]
+        },
+        "finding_info": {
+          "uid": "rule_match:x.ip::11000",
+          "title": "Recorded a match for rule x.ip (GET /e, observe mode).",
+          "desc": "Recorded a match for rule x.ip (GET /e, observe mode).",
+          "types": [
+            "rule_match",
+            "x.ip"
+          ],
+          "analytic": {
+            "name": "x.ip",
+            "type_id": 1,
+            "type": "Rule",
+            "uid": "rule_match/x.ip"
+          }
+        },
+        "evidences": [
+          {
+            "url": {
+              "path": "/e"
+            },
+            "http_request": {
+              "http_method": "GET",
+              "url": {
+                "path": "/e"
+              }
+            }
+          }
+        ],
+        "resources": [
+          {
+            "name": "/e",
+            "uid": "XDefend:/e",
+            "type": "application"
+          }
+        ],
+        "unmapped": {
+          "type": "rule_match",
+          "action": "observed"
+        }
+      },
+      "ecs": {
+        "@timestamp": "1970-01-01T00:00:11.000Z",
+        "message": "Recorded a match for rule x.ip (GET /e, observe mode).",
+        "event": {
+          "kind": "event",
+          "category": [
+            "intrusion_detection"
+          ],
+          "type": [
+            "allowed"
+          ],
+          "action": "rule_match",
+          "outcome": "unknown",
+          "provider": "xdefend",
+          "module": "xdefend",
+          "dataset": "xdefend.guard",
+          "severity": 2
+        },
+        "rule": {
+          "id": "x.ip",
+          "name": "x.ip",
+          "ruleset": "xdefend"
+        },
+        "source": {},
+        "http": {
+          "request": {
+            "method": "GET"
+          }
+        },
+        "url": {
+          "path": "/e"
+        },
+        "observer": {
+          "vendor": "Xtarwall",
+          "product": "XDefend",
+          "type": "waf"
+        },
+        "tags": [
+          "rule_match",
+          "observed"
+        ]
+      },
+      "siem": {
+        "TimeGenerated": "1970-01-01T00:00:11.000Z",
+        "Tool": "XDefend",
+        "ToolVersion": "",
+        "Type": "rule_match",
+        "Action": "observed",
+        "RuleId": "x.ip",
+        "Ref": "",
+        "Severity": "Low",
+        "Method": "GET",
+        "Path": "/e",
+        "SourceIp": "",
+        "Asn": "",
+        "Country": "",
+        "UserAgent": "",
+        "Message": "Recorded a match for rule x.ip (GET /e, observe mode)."
+      }
+    },
+    "asn-zero": {
+      "ev": {
+        "type": "rule_match",
+        "action": "blocked",
+        "ruleId": "sql.union",
+        "ref": null,
+        "method": "POST",
+        "path": "/z",
+        "asn": 0,
+        "timestamp": 12000
+      },
+      "opts": {},
+      "severity": "medium",
+      "describe": "Blocked a request matching rule sql.union (POST /z, block mode).",
+      "ocsf": {
+        "activity_id": 1,
+        "activity_name": "Create",
+        "category_uid": 2,
+        "category_name": "Findings",
+        "class_uid": 2004,
+        "class_name": "Detection Finding",
+        "type_uid": 200401,
+        "type_name": "Detection Finding: Create",
+        "time": 12000,
+        "severity_id": 3,
+        "severity": "Medium",
+        "status_id": 1,
+        "status": "New",
+        "is_alert": true,
+        "message": "Blocked a request matching rule sql.union (POST /z, block mode).",
+        "metadata": {
+          "version": "1.10.0",
+          "product": {
+            "name": "XDefend",
+            "vendor_name": "Xtarwall",
+            "url_string": "https://github.com/xtarwall/xdefend"
+          },
+          "uid": "rule_match:sql.union:-:12000",
+          "labels": [
+            "rule_match",
+            "blocked"
+          ]
+        },
+        "finding_info": {
+          "uid": "rule_match:sql.union:-:12000",
+          "title": "Blocked a request matching rule sql.union (POST /z, block mode).",
+          "desc": "Blocked a request matching rule sql.union (POST /z, block mode).",
+          "types": [
+            "rule_match",
+            "sql.union"
+          ],
+          "analytic": {
+            "name": "sql.union",
+            "type_id": 1,
+            "type": "Rule",
+            "uid": "rule_match/sql.union"
+          }
+        },
+        "evidences": [
+          {
+            "url": {
+              "path": "/z"
+            },
+            "src_endpoint": {
+              "autonomous_system": {
+                "number": 0
+              }
+            },
+            "http_request": {
+              "http_method": "POST",
+              "url": {
+                "path": "/z"
+              }
+            }
+          }
+        ],
+        "resources": [
+          {
+            "name": "/z",
+            "uid": "XDefend:/z",
+            "type": "application"
+          }
+        ],
+        "unmapped": {
+          "type": "rule_match",
+          "action": "blocked"
+        }
+      },
+      "ecs": {
+        "@timestamp": "1970-01-01T00:00:12.000Z",
+        "message": "Blocked a request matching rule sql.union (POST /z, block mode).",
+        "event": {
+          "kind": "alert",
+          "category": [
+            "intrusion_detection"
+          ],
+          "type": [
+            "denied"
+          ],
+          "action": "rule_match",
+          "outcome": "success",
+          "provider": "xdefend",
+          "module": "xdefend",
+          "dataset": "xdefend.guard",
+          "severity": 3
+        },
+        "rule": {
+          "id": "sql.union",
+          "name": "sql.union",
+          "ruleset": "xdefend"
+        },
+        "source": {
+          "as": {
+            "number": 0
+          }
+        },
+        "http": {
+          "request": {
+            "method": "POST"
+          }
+        },
+        "url": {
+          "path": "/z"
+        },
+        "observer": {
+          "vendor": "Xtarwall",
+          "product": "XDefend",
+          "type": "waf"
+        },
+        "tags": [
+          "rule_match",
+          "blocked"
+        ]
+      },
+      "siem": {
+        "TimeGenerated": "1970-01-01T00:00:12.000Z",
+        "Tool": "XDefend",
+        "ToolVersion": "",
+        "Type": "rule_match",
+        "Action": "blocked",
+        "RuleId": "sql.union",
+        "Ref": "",
+        "Severity": "Medium",
+        "Method": "POST",
+        "Path": "/z",
+        "SourceIp": "",
+        "Asn": 0,
+        "Country": "",
+        "UserAgent": "",
+        "Message": "Blocked a request matching rule sql.union (POST /z, block mode)."
+      }
+    }
+  },
+  "hmac": {
+    "secret": "s3cr3t-key",
+    "value": "alice@example.com",
+    "token": "9886476f7e4e106c09fa5d339a94efdd3af6542fcb076e9162aea69549cf771e"
+  }
+}

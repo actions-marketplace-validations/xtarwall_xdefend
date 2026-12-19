@@ -12,6 +12,11 @@ const K: [u32; 64] = [
 
 /// The sha256 of data, as lower-case hex.
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    sha256(data).iter().map(|x| format!("{:02x}", x)).collect()
+}
+
+/// The sha256 of data, as 32 raw bytes (the HMAC in identity.rs is built on it).
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
     let mut msg = data.to_vec();
     let bit_len = (data.len() as u64).wrapping_mul(8);
@@ -44,5 +49,9 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
             h[i] = h[i].wrapping_add(v[i]);
         }
     }
-    h.iter().map(|x| format!("{:08x}", x)).collect()
+    let mut out = [0u8; 32];
+    for (i, x) in h.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&x.to_be_bytes());
+    }
+    out
 }

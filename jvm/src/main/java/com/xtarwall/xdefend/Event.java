@@ -1,0 +1,114 @@
+package com.xtarwall.xdefend;
+
+/**
+ * One security-relevant event the guard hands an {@link Options#onEvent} sink (and the input to every
+ * {@link Feeds} formatter). It carries exactly the PII-light fields the JavaScript, Go and Python guards expose —
+ * never a request body and never a query string. Ported from the JS event object and the Go {@code Event} struct,
+ * with the empty string / 0 standing in for the JS {@code null}/{@code undefined}:
+ *
+ * <ul>
+ *   <li>{@link #type()}: {@code "rule_match"}, {@code "decoy_hit"}, {@code "slam_blocked"} or {@code "identity_denied"}
+ *       (the JVM guard, like Go, never emits {@code slam_blocked} itself: it has no console/reporter; the formatters
+ *       still shape one, so a shared pipeline reads every kind the same way).</li>
+ *   <li>{@link #action()}: {@code "observed"} (observe mode) or {@code "blocked"} (block mode).</li>
+ *   <li>{@link #ruleId()}: the matched rule id (a {@code rule_match}); {@code ""} otherwise.</li>
+ *   <li>{@link #ref()}: the decoy id (a {@code decoy_hit}) or the slam id (a {@code slam_blocked}); {@code ""} otherwise.</li>
+ *   <li>{@link #method()}, {@link #path()}: the request method and path; the path carries no query string.</li>
+ *   <li>{@link #ip()}, {@link #asn()}, {@link #country()}, {@link #userAgent()}: the PII-light source fields; {@code ""} / 0
+ *       when unknown (ASN 0 is read as absent, as a real autonomous-system number is never 0; only the package-private replay path keeps an explicit 0). ASN and country are
+ *       source enrichment you add to {@link Info} (for example from Cloudflare request headers); they are {@code ""} / 0
+ *       unless you set them.</li>
+ *   <li>{@link #timestamp()}: milliseconds since the epoch, from the guard's own clock.</li>
+ * </ul>
+ *
+ * <p>The event is immutable. An {@code onEvent} sink is called on request threads and may be called concurrently.
+ */
+public final class Event {
+    private final String type, action, ruleId, ref, method, path, ip, country, userAgent;
+    private final int asn;
+    private final double timestamp;
+    // feeds.js keeps an explicit "" apart from null where it reads `??` (ruleId / ref / ip). The guard builds every event
+    // with "" for absent, so the existing (package-private) constructor path reads "" as absent; {@link #of} (package-private) marks an
+    // explicit "" as present. The accessors still return "" (never null) either way. Likewise asn: feeds.js reads
+    // Number.isFinite(asn), so an explicit 0 is present; the constructor reads 0 as absent, {@link #of} keeps a non-null 0.
+    private final boolean hasRuleId, hasRef, hasIp, hasAsn;
+
+    Event(String type, String action, String ruleId, String ref, String method, String path,
+          String ip, int asn, String country, String userAgent, double timestamp) {
+        this.type = type == null ? "" : type;
+        this.action = action == null ? "" : action;
+        this.ruleId = ruleId == null ? "" : ruleId;
+        this.ref = ref == null ? "" : ref;
+        this.method = method == null ? "" : method;
+        this.path = path == null ? "" : path;
+        this.ip = ip == null ? "" : ip;
+        this.asn = asn;
+        this.country = country == null ? "" : country;
+        this.userAgent = userAgent == null ? "" : userAgent;
+        this.timestamp = timestamp;
+        this.hasRuleId = !this.ruleId.isEmpty();
+        this.hasRef = !this.ref.isEmpty();
+        this.hasIp = !this.ip.isEmpty();
+        this.hasAsn = asn != 0;
+    }
+
+    private Event(Event e, boolean hasRuleId, boolean hasRef, boolean hasIp, boolean hasAsn) {
+        this.type = e.type; this.action = e.action; this.ruleId = e.ruleId; this.ref = e.ref; this.method = e.method;
+        this.path = e.path; this.ip = e.ip; this.asn = e.asn; this.country = e.country; this.userAgent = e.userAgent;
+        this.timestamp = e.timestamp;
+        this.hasRuleId = hasRuleId; this.hasRef = hasRef; this.hasIp = hasIp; this.hasAsn = hasAsn;
+    }
+
+    /**
+     * An event with JS null semantics for ruleId / ref / ip / asn: {@code null} is absent, {@code ""} (or an asn of 0)
+     * is present, exactly as feeds.js reads them. Used to replay a JS-shaped event (the shared feeds golden).
+     */
+    static Event of(String type, String action, String ruleId, String ref, String method, String path,
+                    String ip, Integer asn, String country, String userAgent, double timestamp) {
+        Event e = new Event(type, action, ruleId, ref, method, path, ip, asn == null ? 0 : asn, country, userAgent, timestamp);
+        return new Event(e, ruleId != null, ref != null, ip != null, asn != null);
+    }
+
+    /** whether ruleId is present (JS: not null), an explicit "" included */
+    boolean hasRuleId() { return hasRuleId; }
+    /** whether ref is present (JS: not null), an explicit "" included */
+    boolean hasRef() { return hasRef; }
+    /** whether ip is present (JS: not null), an explicit "" included */
+    boolean hasIp() { return hasIp; }
+    /** whether asn is present (JS: Number.isFinite), an explicit 0 included */
+    boolean hasAsn() { return hasAsn; }
+
+    public String type() { return type; }
+
+    public String action() { return action; }
+
+    /** the matched rule id ({@code rule_match}); {@code ""} otherwise */
+    public String ruleId() { return ruleId; }
+
+    /** the decoy id ({@code decoy_hit}) or the slam id ({@code slam_blocked}); {@code ""} otherwise */
+    public String ref() { return ref; }
+
+    public String method() { return method; }
+
+    /** the request path, no query string */
+    public String path() { return path; }
+
+    /** the source IP ({@code ""} when unknown) */
+    public String ip() { return ip; }
+
+    /** the source autonomous-system number (0 = absent) */
+    public int asn() { return asn; }
+
+    /** the source country code ({@code ""} when unknown) */
+    public String country() { return country; }
+
+    public String userAgent() { return userAgent; }
+
+    /** milliseconds since the epoch, from the guard's own clock */
+    public double timestamp() { return timestamp; }
+
+    @Override public String toString() {
+        return "Event{" + type + "/" + action + (ruleId.isEmpty() ? "" : " rule=" + ruleId)
+                + (ref.isEmpty() ? "" : " ref=" + ref) + " " + method + " " + path + "}";
+    }
+}

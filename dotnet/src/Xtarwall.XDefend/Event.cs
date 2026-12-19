@@ -1,0 +1,144 @@
+#nullable disable
+using System.Text;
+
+namespace Xtarwall.XDefend;
+
+/// <summary>
+/// One security-relevant event the guard hands an <see cref="Options.OnEvent"/> sink (and the input to every
+/// <see cref="Feeds"/> formatter). It carries exactly the PII-light fields the JavaScript, Go, Python and JVM guards
+/// expose: never a request body and never a query string. The empty string / 0 stand in for the JavaScript
+/// <c>null</c>/<c>undefined</c>.
+/// <list type="bullet">
+/// <item><see cref="Type"/>: "rule_match", "decoy_hit", "slam_blocked" or "identity_denied" (this guard, like the Go and
+/// JVM ones, never emits "slam_blocked" itself; the formatters still shape one, so a shared pipeline reads every kind the
+/// same way).</item>
+/// <item><see cref="Action"/>: "observed" (observe mode) or "blocked" (block mode).</item>
+/// <item><see cref="RuleId"/>: the matched rule id (a rule_match); "" otherwise.</item>
+/// <item><see cref="Ref"/>: the decoy id (a decoy_hit) or the slam id (a slam_blocked); "" otherwise.</item>
+/// <item><see cref="Method"/>, <see cref="Path"/>: the request method and path; the path carries no query string.</item>
+/// <item><see cref="Ip"/>, <see cref="Asn"/>, <see cref="Country"/>, <see cref="UserAgent"/>: the PII-light source
+/// fields; "" / 0 when unknown (ASN 0 is read as absent). ASN and country are source enrichment you add to
+/// <see cref="Info"/> (<see cref="Info.Asn"/>, <see cref="Info.Country"/>).</item>
+/// <item><see cref="Timestamp"/>: milliseconds since the epoch, from the guard's own clock.</item>
+/// </list>
+/// Every string is well-formed UTF-16 (a lone surrogate becomes U+FFFD), so any JSON encoder can serialise every
+/// formatter's output. The event is immutable; an OnEvent sink is called on request threads and may be called
+/// concurrently.
+/// <para>
+/// A null rule id, ref or ip reads as "" here, but the formatters keep the JavaScript <c>null</c> / <c>""</c> distinction
+/// (as feeds.js's <c>??</c> does), so a hand-built event formats byte-for-byte like the JS oracle.
+/// </para>
+/// </summary>
+public sealed class Event
+{
+    // null = absent (JS null/undefined); kept apart from "" for the formatters' ?? semantics
+    internal readonly string rid, rf, ipRaw;
+    // whether asn is present: feeds.js reads Number.isFinite(asn), so an explicit 0 counts. The public constructor reads
+    // 0 as absent (every guard-built event); the internal int? constructor keeps a non-null 0 (replaying a JS event).
+    internal readonly bool hasAsn;
+
+    /// <summary>An event (null strings read as ""). Build one yourself to feed the <see cref="Feeds"/> formatters.</summary>
+    public Event(string type, string action, string ruleId, string @ref, string method, string path,
+                 string ip, int asn, string country, string userAgent, double timestamp)
+    {
+        Type = WellFormed(type);
+        Action = WellFormed(action);
+        rid = ruleId == null ? null : WellFormed(ruleId);
+        rf = @ref == null ? null : WellFormed(@ref);
+        ipRaw = ip == null ? null : WellFormed(ip);
+        RuleId = rid ?? "";
+        Ref = rf ?? "";
+        Method = WellFormed(method);
+        Path = WellFormed(path);
+        Ip = WellFormed(ip);
+        Asn = asn;
+        Country = WellFormed(country);
+        UserAgent = WellFormed(userAgent);
+        Timestamp = timestamp;
+        hasAsn = asn != 0;
+    }
+
+    /// <summary>An event with JS null semantics for asn too: null is absent, 0 is present (as feeds.js reads it).</summary>
+    internal Event(string type, string action, string ruleId, string @ref, string method, string path,
+                   string ip, int? asn, string country, string userAgent, double timestamp)
+        : this(type, action, ruleId, @ref, method, path, ip, asn ?? 0, country, userAgent, timestamp)
+    {
+        hasAsn = asn != null;
+    }
+
+    /// <summary>"rule_match", "decoy_hit", "slam_blocked" or "identity_denied"</summary>
+    public string Type { get; }
+
+    /// <summary>"observed" or "blocked"</summary>
+    public string Action { get; }
+
+    /// <summary>the matched rule id (rule_match); "" otherwise</summary>
+    public string RuleId { get; }
+
+    /// <summary>the decoy id (decoy_hit) or the slam id (slam_blocked); "" otherwise</summary>
+    public string Ref { get; }
+
+    /// <summary>the request method</summary>
+    public string Method { get; }
+
+    /// <summary>the request path, no query string</summary>
+    public string Path { get; }
+
+    /// <summary>the source IP ("" when unknown)</summary>
+    public string Ip { get; }
+
+    /// <summary>the source autonomous-system number (0 = absent)</summary>
+    public int Asn { get; }
+
+    /// <summary>the source country code ("" when unknown)</summary>
+    public string Country { get; }
+
+    /// <summary>the User-Agent, at most 512 characters ("" when absent)</summary>
+    public string UserAgent { get; }
+
+    /// <summary>milliseconds since the epoch, from the guard's own clock</summary>
+    public double Timestamp { get; }
+
+    /// <inheritdoc/>
+    public override string ToString()
+    {
+        return "Event{" + Type + "/" + Action + (RuleId.Length == 0 ? "" : " rule=" + RuleId)
+            + (Ref.Length == 0 ? "" : " ref=" + Ref) + " " + Method + " " + Path + "}";
+    }
+
+    /// <summary>s with every lone surrogate replaced by U+FFFD (null = ""), so a JSON encoder never meets invalid UTF-16</summary>
+    internal static string WellFormed(string s)
+    {
+        if (s == null) return "";
+        StringBuilder b = null;
+        int n = s.Length;
+        for (int i = 0; i < n; i++)
+        {
+            char c = s[i];
+            if (char.IsHighSurrogate(c) && i + 1 < n && char.IsLowSurrogate(s[i + 1]))
+            {
+                b?.Append(c).Append(s[i + 1]);
+                i++;
+                continue;
+            }
+            if (char.IsSurrogate(c))
+            {
+                b ??= new StringBuilder(n).Append(s, 0, i);
+                b.Append('�');
+                continue;
+            }
+            b?.Append(c);
+        }
+        return b == null ? s : b.ToString();
+    }
+
+    /// <summary>the first n UTF-16 units of s, never ending on the high half of a surrogate pair</summary>
+    internal static string Cut(string s, int n)
+    {
+        if (s == null) return "";
+        if (s.Length <= n) return s;
+        int k = n;
+        if (k > 0 && char.IsHighSurrogate(s[k - 1])) k--;
+        return s.Substring(0, k);
+    }
+}
