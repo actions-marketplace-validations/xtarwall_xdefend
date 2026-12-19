@@ -838,6 +838,7 @@ counters (called, deduped, dropped, failed). Contain is in the JavaScript packag
 | `identityOf` | none | return the request's opaque identity token(s) to match against `denyList` (see **Identity deny-list** below); absent = off |
 | `denyList` | none | an iterable of opaque identity tokens to block; empty = off; a non-empty list with no valid string token throws at create time |
 | `identityTimeoutMs` | `50` | ms a promise returned by `identityOf` may take before it is bounded and treated as no identity (fail open); clamped to `[1, 5000]`; a synchronous `identityOf` is never timed |
+| `responseTripwire` | none | `{ markers, maxScan? }`: refuse/record an OUTGOING response carrying a planted marker (see **Response tripwire** below); absent or no usable marker = off |
 | `decoys` | none | a decoy guard (below) whose touchers are blocked too |
 | `trap` | none | `{ slam: true }` applies verified slams (see Slam); `caseSensitivePaths: true` if your routes are case-sensitive; the contain hooks and `tarpit` (see Contain) |
 | `contain` | `false` | `true` lets the guard call your contain hooks and tarpit, in your own block mode only (see Contain); opt-in, off by default |
@@ -943,6 +944,59 @@ Notes and limits:
   values of what `identityOf` returns, short-circuiting on the first hit), so a real deny-listed token is caught
   regardless of its position up to that bound — but a token buried far past it in a very long, attacker-padded list is
   not guaranteed to be examined. Returning the specific credential, not a bulk dump, keeps the check exact.
+
+## Response tripwire (opt-in, default off)
+
+Plant a honey-marker — a canary API key, a secret-file sentinel, a fake customer record — where only an intruder or a
+broken query would surface it, and the tripwire **refuses the response in flight** when it sees that marker leaving your
+app, so a data dump never reaches the client:
+
+```js
+const guard = createLiveGuard({
+  mode: "block",
+  responseTripwire: {
+    markers: ["AKIA_CANARY_7f3a9b2c4d", "BEGIN-XTARWALL-HONEY-ROW"],   // the exact strings you planted
+    maxScan: 64 * 1024,                                                  // how far into the body to look (default 64 KB)
+  },
+});
+app.use(guard.express());   // Node: mount AFTER any compression() so the tripwire scans plaintext, not gzip (a compressed body is otherwise passed through unscanned with a warning)
+```
+
+- **Off by default.** Absent `responseTripwire`, `false`, or no usable marker = the response path is **not wrapped** and
+  nothing is added. `markers` is a snapshot iterable of opaque strings (**not** a bare string), each **8–512 characters**
+  — a shorter marker is a footgun (in block mode a 1-character marker would 403 almost every response), so a non-empty
+  `markers` with no usable entry **throws** at `createLiveGuard` time. Changing the markers means building a new guard.
+- **Block mode** refuses a response carrying a marker with `403 Forbidden` (the original body is discarded, every staged
+  header stripped). **Observe mode** sends the body unchanged and only records a `response_tripwire` event.
+- **Bounded, never buffered unbounded.** Only the first `maxScan` bytes (default 65536, clamped `[256, 262144]`) are
+  scanned; a long or streaming response is never held past `maxScan`. A marker **beyond** `maxScan`, in a response
+  **header**, or inside a **JSON-escaped** body is **not** seen. On a Worker the scan is additionally bounded in **time**
+  (1 s): any response that has not produced its first `maxScan` bytes within that window is delivered unscanned.
+- **Fail-open everywhere.** Any error in the wrapper delivers the original response untouched (`onError` told); a response
+  whose headers were already flushed cannot be blocked and is delivered; Server-Sent Events (`text/event-stream`) and a
+  `flushHeaders()` response switch to a live pass-through so streaming never stalls. A refused (403) response also swallows
+  any further `write()` / `end()` your handler makes, so a handler that keeps writing after the block never crashes the
+  process with a write-after-end.
+- **Compressed responses are passed through unscanned, with a warning.** The tripwire scans plaintext, so a
+  **content-encoded** body (`gzip` / `br` / `deflate`) would hide a marker in its compressed bytes. Rather than block every
+  compressed response (which would break normal apps), such a body is **delivered unchanged** and a one-time warning is
+  raised — on `onError`, and as a `response_tripwire` event with action `not_scannable` on your local `onEvent` sink (never
+  to the console reporter). **Mount the guard _after_ your `compression()` middleware** (as above) so it sees the plaintext
+  body; if it sees a `Content-Encoding` header it emits this warning so you can fix the order.
+- **Cloudflare Worker:** `worker()` scans the handler's `Response` through a **clone** (the original is never read, so
+  fail-open returns it intact); a block-mode hit cancels the body and answers 403, observe mode returns the response at
+  once and scans in `waitUntil`. The block-mode scan is **time-bounded** (a short internal timer, **1 s**): a Worker
+  response that does not produce its first `maxScan` bytes within that window — a long-poll or endless NDJSON stream — is
+  delivered unscanned rather than held, with a `not_scannable` warning. The body is **always scanned as read**, whatever
+  its first bytes or its `Content-Encoding` header: nothing in the body can switch the scan off (on the runtime, reading a
+  response body is expected to decode it, so an ordinary content-encoded upstream response reads as plaintext and is
+  scanned). A body that is still compressed when read simply does not match — fail-open, an inherent limit.
+- **The event** (`response_tripwire`, action `observed` / `blocked`) carries only the minimal PII-light fields — method,
+  path (no query), IP / ASN / country, user agent, a timestamp, and the **count** of distinct markers found as `ref` —
+  **never the response body and never a marker value** — and goes to both the local `onEvent` sink and the console
+  `reporter`.
+- Markers are **not** auto-derived from `client.js` canaries: a decoy guard stores only the sha256 **hash** of a canary,
+  never the raw value a response body would contain, so you supply the raw marker strings here.
 
 ## What leaves your app
 

@@ -7,7 +7,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { createLiveGuard, createDecoyGuard, toOcsf, toEcs, toSiemEvent, feedSeverity, SIEM_COLUMNS } from "../index.js";
+import { createLiveGuard, createDecoyGuard, toOcsf, toEcs, toSiemEvent, feedSeverity, describeFeedEvent, SIEM_COLUMNS } from "../index.js";
 
 const OCSF_SCHEMA = JSON.parse(readFileSync(new URL("./fixtures/ocsf-1.10.0-detection_finding.json", import.meta.url), "utf8"));
 
@@ -158,6 +158,20 @@ test("feedSeverity: observe low, block medium, decoy/slam high", () => {
   assert.equal(feedSeverity({ type: "rule_match", action: "blocked" }), "medium");
   assert.equal(feedSeverity({ type: "decoy_hit", action: "blocked" }), "high");
   assert.equal(feedSeverity({ type: "slam_blocked", action: "blocked" }), "high");
+});
+
+test("feeds: a not_scannable response tripwire is Informational and never renders as a recorded leak", () => {
+  const ns = { type: "response_tripwire", action: "not_scannable", ruleId: null, ref: null, method: "GET", path: "/export", ip: "203.0.113.1", timestamp: 1 };
+  assert.equal(feedSeverity(ns), "info", "a could-not-scan warning is not a detection");
+  assert.equal(feedSeverity({ type: "response_tripwire", action: "blocked", ref: "2" }), "high");
+  assert.equal(feedSeverity({ type: "response_tripwire", action: "observed", ref: "1" }), "medium");
+  const msg = describeFeedEvent(ns);
+  assert.doesNotMatch(msg, /carrying|planted marker/i, "it must NOT read as an outgoing marker leak");
+  assert.match(msg, /could not scan|unscanned/i);
+  // it is not an alert and produces schema-valid OCSF / ECS / Sentinel output
+  assert.equal(toEcs(ns).event.kind, "event");
+  assert.equal(toOcsf(ns).is_alert, false);
+  assert.ok("Message" in toSiemEvent(ns));
 });
 
 test("toOcsf: a Detection Finding with the required fields, the XWatch product envelope and the request details", () => {
