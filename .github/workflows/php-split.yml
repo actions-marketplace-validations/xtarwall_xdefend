@@ -1,0 +1,98 @@
+# php-split: copies php/ into the read-only split repo github.com/xtarwall/xdefend-php, which Packagist reads
+# (Packagist needs composer.json at a repository's root). `git subtree split --prefix=php` is deterministic, so the
+# split of 9e530ab is 8043fa5 = xdefend-php v0.1.5, and every later split fast-forwards its main.
+#
+# Runs on a release tag vX.Y.Z (not on v1 or go/vX.Y.Z: a moving v1 tag would become a "1.0.0" on Packagist), and by
+# hand (Actions -> php-split -> Run workflow; give a tag to split that tag, or leave it empty to split main into main).
+# It never force-pushes: a diverged main or an existing tag on a different commit fails the run.
+#
+# ONE-TIME SETUP (Bhawesh): the repo secret PHP_SPLIT_TOKEN, a fine-grained token that can write only xdefend-php.
+#   1. github.com -> your avatar -> Settings -> Developer settings -> Personal access tokens -> Fine-grained tokens
+#      -> Generate new token. Name: xdefend-php-split. Resource owner: xtarwall. Expiration: 1 year.
+#      Repository access: Only select repositories -> xtarwall/xdefend-php.
+#      Permissions -> Repository permissions -> Contents: Read and write (Metadata: Read-only is added by itself).
+#      Generate token, copy it. (If xtarwall is not offered as owner: github.com/organizations/xtarwall/settings ->
+#      Personal access tokens -> Settings -> allow fine-grained tokens, then try again.)
+#   2. github.com/xtarwall/xdefend -> Settings -> Secrets and variables -> Actions -> New repository secret.
+#      Name: PHP_SPLIT_TOKEN. Secret: paste. Add secret.
+#      (Or in a terminal: gh secret set PHP_SPLIT_TOKEN -R xtarwall/xdefend, then paste.)
+# Packagist picks up each push to xdefend-php by itself once its GitHub hook is connected (packagist.org -> profile).
+name: php-split
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to split (vX.Y.Z). Empty = split main into xdefend-php main only.'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: php-split
+  cancel-in-progress: false
+
+jobs:
+  split:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Split php/ and push to xtarwall/xdefend-php
+        env:
+          PHP_SPLIT_TOKEN: ${{ secrets.PHP_SPLIT_TOKEN }}
+          EVENT: ${{ github.event_name }}
+          PUSHED_TAG: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PHP_SPLIT_TOKEN:-}" ]; then
+            echo "::error::Repo secret PHP_SPLIT_TOKEN is missing; see the setup steps at the top of .github/workflows/php-split.yml"
+            exit 1
+          fi
+          if [ "$EVENT" = "push" ]; then tag="$PUSHED_TAG"; else tag="$INPUT_TAG"; fi
+          if [ -n "$tag" ]; then
+            if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+              echo "::error::'$tag' is not a vX.Y.Z tag"; exit 1
+            fi
+            src="refs/tags/$tag"
+          else
+            src="refs/remotes/origin/main"
+          fi
+          git cat-file -e "$src:php/composer.json"
+          sha="$(git subtree split --prefix=php "$src^{commit}")"
+          echo "split of $src = $sha"
+
+          auth="$(printf 'x-access-token:%s' "$PHP_SPLIT_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          gitw() { git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" "$@"; }
+          url="https://github.com/xtarwall/xdefend-php.git"
+
+          gitw fetch --no-tags "$url" +refs/heads/main:refs/split/main
+          remote_main="$(git rev-parse refs/split/main)"
+          if [ "$remote_main" = "$sha" ]; then
+            echo "xdefend-php main is already $sha"
+          elif git merge-base --is-ancestor "$remote_main" "$sha"; then
+            gitw push "$url" "$sha:refs/heads/main"
+          elif git merge-base --is-ancestor "$sha" "$remote_main"; then
+            echo "xdefend-php main ($remote_main) is ahead of this split (an older tag); main left as it is"
+          else
+            echo "::error::xdefend-php main ($remote_main) and this split ($sha) have diverged; not force-pushing"; exit 1
+          fi
+
+          if [ -n "$tag" ]; then
+            existing="$(gitw ls-remote "$url" "refs/tags/$tag" | cut -f1)"
+            if [ -z "$existing" ]; then
+              gitw push "$url" "$sha:refs/tags/$tag"
+            elif [ "$existing" = "$sha" ]; then
+              echo "tag $tag already on $sha"
+            else
+              echo "::error::xdefend-php tag $tag is $existing, not $sha; not moving it"; exit 1
+            fi
+          fi

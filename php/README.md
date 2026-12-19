@@ -10,10 +10,14 @@ The XDefend in-app request guard for PHP 8.2+, with the same decisions as the Ja
 
 ## Turn it on
 
+```sh
+composer require xtarwall/xdefend
+```
+
 **Any PHP app, zero code change (WordPress, legacy apps, any front controller).** One php.ini, `.user.ini` or FPM pool line:
 
 ```ini
-auto_prepend_file = /path/to/vendor/xtarwall/xdefend/php/prepend.php
+auto_prepend_file = /path/to/vendor/xtarwall/xdefend/prepend.php
 ```
 
 Options come from the environment (`XDEFEND_MODE=block`, `XDEFEND_DISABLE=rule.a,rule.b`, `XDEFEND_HINTS=0`,
@@ -188,8 +192,14 @@ request is answered as `body.uninspectable`.
 Symfony and Laravel tests. `resources/rules.json` is written by `node scripts/export-rules.mjs`; `resources/idna.txt` is
 the JVM port's table (from `go/idna_table.go`), checked byte for byte in CI.
 
-## Publishing (not done)
+## Install and releases
 
-Packagist reads a `composer.json` at the **root** of a repository, and this package lives in `php/`. Publishing needs
-either a split read-only repository (for example `xtarwall/xdefend-php`, filled by a subtree-split workflow) registered on
-Packagist, or a root `composer.json` (which would also make the npm/Python/Go files part of the Composer download).
+```sh
+composer require xtarwall/xdefend
+```
+
+Packagist reads `composer.json` at a repository's root, so the package is published from the read-only split repository
+[`xtarwall/xdefend-php`](https://github.com/xtarwall/xdefend-php) (this `php/` folder as its root; Composer installs it to
+`vendor/xtarwall/xdefend/`). `.github/workflows/php-split.yml` fills it with `git subtree split --prefix=php` on every
+`vX.Y.Z` tag of this repository and pushes the same tag; Packagist takes versions from those tags. Changes go to this
+repository, never to the split one.
