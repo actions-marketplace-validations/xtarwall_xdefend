@@ -232,7 +232,7 @@ export interface GuardEvent {
   /** ms since the epoch, from the guard's own clock (now) */
   timestamp: number;
   /** ONLY on a response_tripwire whose Worker scan hit its time bound: "scan_timeout" (action "not_scannable" = delivered
-   *  unscanned, "blocked" = refused because onTimeout is "closed"; ref is null — no marker was seen) */
+   *  with only the buffered part checked, "blocked" = refused because onTimeout is "closed"; ref is null — only the first bytesScanned bytes were checked; a marker in them is a normal hit, not a timeout) */
   reason?: "scan_timeout";
   /** scan_timeout only: bytes read before the time bound */
   bytesScanned?: number;

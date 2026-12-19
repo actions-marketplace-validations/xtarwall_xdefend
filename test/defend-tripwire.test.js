@@ -451,6 +451,41 @@ test("feeds: a scan_timeout event is never rendered as a marker leak (info when 
   const base = { type: "response_tripwire", ruleId: null, ref: null, reason: "scan_timeout", bytesScanned: 40, limit: 65536, timeoutMs: 1000, method: "GET", path: "/poll", timestamp: 1 };
   assert.equal(feedSeverity({ ...base, action: "not_scannable" }), "info");
   assert.equal(feedSeverity({ ...base, action: "blocked" }), "low");
-  assert.match(describeFeedEvent({ ...base, action: "blocked" }), /timed out after 40 of 65536 bytes \(onTimeout: closed\)/);
-  assert.doesNotMatch(describeFeedEvent({ ...base, action: "blocked" }), /planted marker/);
+  assert.match(describeFeedEvent({ ...base, action: "blocked" }), /timed out \(onTimeout: closed\): only the first 40 of 65536 bytes were checked/);
+  assert.match(describeFeedEvent({ ...base, action: "not_scannable" }), /only the first 40 of 65536 bytes were checked/);
+  for (const action of ["blocked", "not_scannable"]) {
+    assert.doesNotMatch(describeFeedEvent({ ...base, action }), /planted marker/);
+    assert.doesNotMatch(describeFeedEvent({ ...base, action }), /no marker was seen/);
+  }
+});
+
+// ---- scan TIMEOUT with a marker ALREADY in the buffered bytes: a normal hit, never a scan_timeout ------------------
+test("worker block: timeout with a marker in the buffered part -> normal hit (403, blocked, no scan_timeout), even onTimeout open", { timeout: 15000 }, async () => {
+  for (const onTimeout of ["open", "closed"]) {
+    const events = [];
+    const g = createLiveGuard({ mode: "block", responseTripwire: { markers: [MARK], onTimeout }, onEvent: (e) => events.push(e), onError: () => {} });
+    const tasks = [];
+    const res = await g.worker(async () => hungStream(`{"dump":"${MARK}",`))(wreq("/dump"), {}, { waitUntil: (p) => tasks.push(p) });
+    assert.equal(res.status, 403, `onTimeout ${onTimeout}: refused as a hit`);
+    assert.equal(await res.text(), "Forbidden");
+    await Promise.allSettled(tasks);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].type, "response_tripwire");
+    assert.equal(events[0].action, "blocked");
+    assert.equal(events[0].reason, undefined, "a hit is never reported as scan_timeout");
+    assert.equal(events[0].ref, "1");
+  }
+});
+
+test("worker observe: timeout with a marker in the buffered part -> observed hit (delivered, no scan_timeout)", { timeout: 15000 }, async () => {
+  const events = [];
+  const g = createLiveGuard({ mode: "observe", responseTripwire: { markers: [MARK] }, onEvent: (e) => events.push(e), onError: () => {} });
+  const tasks = [];
+  const res = await g.worker(async () => hungStream(`{"dump":"${MARK}",`))(wreq("/dump"), {}, { waitUntil: (p) => tasks.push(p) });
+  assert.equal(res.status, 200, "observe never blocks");
+  await Promise.allSettled(tasks);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].action, "observed");
+  assert.equal(events[0].reason, undefined);
+  await res.body.cancel();
 });

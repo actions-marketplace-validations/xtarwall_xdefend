@@ -987,7 +987,10 @@ app.use(guard.express());   // Node: mount AFTER any compression() so the tripwi
   fail-open returns it intact); a block-mode hit cancels the body and answers 403, observe mode returns the response at
   once and scans in `waitUntil`. The block-mode scan is **time-bounded** (a short internal timer, **1 s**): a Worker
   response that does not produce its first `maxScan` bytes within that window — a long-poll or endless NDJSON stream — is
-  delivered unscanned rather than held (**fail-open is the default**: a slow scan must never take your site down). That is
+  not held: the bytes **already buffered** are scanned first, and a marker found there is a normal hit (403 in block
+  mode, `observed` in observe mode, the usual hit event — never a timeout). Only when those buffered bytes are clean is
+  the response delivered with just that part checked (**fail-open is the default**: a slow scan must never take your
+  site down). A timeout means only the first `bytesScanned` bytes were checked, never that the body had no marker. That is
   never silent: **every** timeout emits a `response_tripwire` event on your local `onEvent` sink with
   `reason: "scan_timeout"`, `bytesScanned` (bytes read before the bound), `limit` (your `maxScan`) and `timeoutMs`, and
   `onError` is warned once per guard. To refuse instead, set **`onTimeout: "closed"`** (`responseTripwire: { markers,

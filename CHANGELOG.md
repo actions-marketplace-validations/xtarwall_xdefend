@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Response tripwire: a Worker scan timeout now scans the bytes already buffered first.** Previously a slow dump that
+  timed out was reported as `scan_timeout` even when its buffered part already carried a honey-marker (security-review
+  finding, MEDIUM). Now a marker in the buffered bytes is a normal hit (block mode 403, observe mode `observed`, the usual
+  hit event); only a clean partial falls through to `scan_timeout` (open/closed per `onTimeout`, unchanged). `feeds.js`
+  now says a timeout checked "only the first N of M bytes", never "no marker was seen".
 - **Response tripwire: a Worker scan timeout is no longer silent, and can fail closed.** The Worker block-mode scan is
   time-bounded (1 s) and still **fails open by default** (a slow scan never takes a site down), but **every** timeout now
   emits a `response_tripwire` event to the local `onEvent` sink with `reason: "scan_timeout"`, `bytesScanned`, `limit`

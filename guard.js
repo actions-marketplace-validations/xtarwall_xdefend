@@ -208,8 +208,9 @@ const TRIP_MAXSCAN = Object.freeze({ default: 65_536, min: 256, max: 262_144 });
 const TRIP_MARKER = Object.freeze({ minLen: 8, maxLen: 512, maxCount: 256 });
 const TRIP_TEXT_ENC = new TextEncoder();
 // a Worker block-mode scan holds the response until maxScan bytes OR the stream ends; this bounds that wait so a
-// never-closing non-SSE stream (a long-poll / infinite NDJSON) cannot hang the response. On timeout the scan gives up
-// and the original response is delivered unscanned (fail-OPEN, the default: a slow scan must never take a site down) —
+// never-closing non-SSE stream (a long-poll / infinite NDJSON) cannot hang the response. On timeout the bytes already
+// buffered are scanned first (a marker there is a normal hit); if they are clean the scan gives up and the original
+// response is delivered with only those bytes checked (fail-OPEN, the default: a slow scan must never take a site down) —
 // or, with responseTripwire.onTimeout: "closed", refused like a hit. EVERY timeout emits a response_tripwire event
 // (reason "scan_timeout"). A healthy response delivers maxScan bytes in well under this; it is a liveness bound, not a
 // per-request budget. (Node's own block-mode buffering is synchronous and never waits, so express() has no timeout path.)
@@ -1163,8 +1164,11 @@ export function createLiveGuard(opts = {}) {
         } catch (e) { onError(e); }
         if (timer) clearTimeout(timer);
         try { reader.cancel(); } catch { /* ignore: fire-and-forget, never awaited (a tee'd branch's cancel can hang) */ }
-        if (timedOut) return { timedOut: true, bytes: plen };
-        return tripScan(pieces, tripMaxScan, tripMarkers);
+        // on timeout, the bytes ALREADY buffered are still scanned first: a slow dump whose buffered part carries a marker
+        // is a normal hit (block -> 403, observe -> "observed"), never a scan_timeout. Only a clean partial falls through.
+        const res = tripScan(pieces, tripMaxScan, tripMarkers);
+        if (timedOut && !res.hit) return { timedOut: true, bytes: plen };
+        return res;
       };
       if (mode() === "block") {
         const result = await scanBounded(resp.clone().body.getReader());
