@@ -209,9 +209,12 @@ const TRIP_MARKER = Object.freeze({ minLen: 8, maxLen: 512, maxCount: 256 });
 const TRIP_TEXT_ENC = new TextEncoder();
 // a Worker block-mode scan holds the response until maxScan bytes OR the stream ends; this bounds that wait so a
 // never-closing non-SSE stream (a long-poll / infinite NDJSON) cannot hang the response. On timeout the scan gives up
-// and the original response is delivered unscanned (fail-OPEN). A healthy response delivers maxScan bytes in well under
-// this; it is a liveness bound, not a per-request budget. (Node's own block-mode buffering is synchronous and never waits.)
+// and the original response is delivered unscanned (fail-OPEN, the default: a slow scan must never take a site down) —
+// or, with responseTripwire.onTimeout: "closed", refused like a hit. EVERY timeout emits a response_tripwire event
+// (reason "scan_timeout"). A healthy response delivers maxScan bytes in well under this; it is a liveness bound, not a
+// per-request budget. (Node's own block-mode buffering is synchronous and never waits, so express() has no timeout path.)
 const TRIP_SCAN_TIMEOUT_MS = 1000;
+const TRIP_ON_TIMEOUT = Object.freeze(["open", "closed"]);
 /** one write / response chunk as bytes for the tripwire scan: a Uint8Array (Buffer included) as-is, another typed-array
  *  view or ArrayBuffer over its bytes, a string encoded by `enc` (UTF-8 by default; a non-UTF-8 node:http string write —
  *  "latin1" / "base64" / "hex" — is decoded with Buffer when it is available, else UTF-8); anything else, or empty, is
@@ -451,7 +454,7 @@ function makeContain(c, onError, now) {
  *   strictUploads?: boolean, trap?: { slam?: boolean, caseSensitivePaths?: boolean }, hints?: boolean,
  *   identityOf?: (info: any) => (string | string[] | object | null | Promise<string | string[] | object | null>),
  *   denyList?: Iterable<string>, identityTimeoutMs?: number,
- *   responseTripwire?: { markers: Iterable<string>, maxScan?: number } | false,
+ *   responseTripwire?: { markers: Iterable<string>, maxScan?: number, onTimeout?: "open" | "closed" } | false,
  *   now?: () => number, onError?: (e: unknown) => void }} opts
  */
 export function createLiveGuard(opts = {}) {
@@ -524,11 +527,17 @@ export function createLiveGuard(opts = {}) {
   // marker, = OFF (zero change to the response path, no wrapping). Markers are a SNAPSHOT (an iterable of opaque strings,
   // never a bare string — a string iterates per character), each minLen..maxLen chars (short markers are a footgun); the
   // scan is bounded by maxScan bytes. Updating the markers means building a new guard.
-  let tripMarkers = null, tripMaxScan = 0;
+  let tripMarkers = null, tripMaxScan = 0, tripOnTimeout = "open";
   {
     const rt = o.responseTripwire;
     if (rt !== undefined && rt !== null && rt !== false) {
-      if (typeof rt !== "object") throw new Error("live guard: responseTripwire must be { markers, maxScan? } or false");
+      if (typeof rt !== "object") throw new Error("live guard: responseTripwire must be { markers, maxScan?, onTimeout? } or false");
+      // onTimeout (Worker block mode): "open" (default) delivers a response whose scan timed out unscanned; "closed"
+      // refuses it with the same 403 as a hit. A typo must not silently pick a policy, so any other value throws.
+      if (rt.onTimeout !== undefined && rt.onTimeout !== null) {
+        if (!TRIP_ON_TIMEOUT.includes(rt.onTimeout)) throw new Error(`live guard: responseTripwire.onTimeout must be "open" or "closed" (got ${JSON.stringify(String(rt.onTimeout)).slice(0, 40)})`);
+        tripOnTimeout = rt.onTimeout;
+      }
       const mk = rt.markers;
       if (mk !== undefined && mk !== null) {
         if (typeof mk === "string" || typeof mk[Symbol.iterator] !== "function") throw new Error("live guard: responseTripwire.markers must be an iterable of opaque string markers (not a string)");
@@ -938,12 +947,25 @@ export function createLiveGuard(opts = {}) {
    *  render it as a false "recorded an outgoing marker" leak. `ref` is null (no marker count: nothing was scanned).
    *  Returns the queued onEvent promise(s) so a Worker can waitUntil them. */
   const tripWarned = new Set();
+  /** onError once per guard per reason (a warning, not a flood); true if it warned now. */
+  const warnOnce = (reason, message) => { if (tripWarned.has(reason)) return false; tripWarned.add(reason); onError(new Error(message)); return true; };
   function warnNotScannable(info, reason, message) {
     const out = [];
-    if (tripWarned.has(reason)) return out;
-    tripWarned.add(reason);
-    onError(new Error(message));
+    if (!warnOnce(reason, message)) return out;
     if (onEvent) { const f = tripFields(info); const q = fire(() => onEvent(Object.freeze({ type: "response_tripwire", action: "not_scannable", ruleId: null, ref: null, method: f.method, path: f.path, ip: info.ip, asn: info.asn, country: info.country, userAgent: f.userAgent, timestamp: now() }))); if (q) out.push(q); }
+    return out;
+  }
+  /** a Worker scan that hit the time bound: EVERY timeout emits one response_tripwire event to the local onEvent sink
+   *  (same channel and minimal fields as a hit, plus reason "scan_timeout", the bytes read before the bound, the maxScan
+   *  limit and the time bound) — action "not_scannable" when delivered unscanned (fail-open) or "blocked" when refused
+   *  (onTimeout: "closed"). `ref` is null (nothing matched). Never sent to the console reporter, whose feed would render
+   *  it as a marker leak. onError is warned once per guard (not per request). Returns the queued promise(s). */
+  function emitTripTimeout(info, action, bytesScanned) {
+    warnOnce("scan_timeout", action === "blocked"
+      ? "response tripwire: a response stream did not produce maxScan bytes within the scan window and was refused (onTimeout: \"closed\")"
+      : "response tripwire: the response stream did not close within the scan window and was delivered unscanned (a long-poll or endless stream)");
+    const out = [];
+    if (onEvent) { const f = tripFields(info); const q = fire(() => onEvent(Object.freeze({ type: "response_tripwire", action, ruleId: null, ref: null, reason: "scan_timeout", bytesScanned, limit: tripMaxScan, timeoutMs: TRIP_SCAN_TIMEOUT_MS, method: f.method, path: f.path, ip: info.ip, asn: info.asn, country: info.country, userAgent: f.userAgent, timestamp: now() }))); if (q) out.push(q); }
     return out;
   }
   /** a header value (case-insensitive) from a writeHead(status[, statusMessage][, headers]) argument list — headers as an
@@ -1141,15 +1163,18 @@ export function createLiveGuard(opts = {}) {
         } catch (e) { onError(e); }
         if (timer) clearTimeout(timer);
         try { reader.cancel(); } catch { /* ignore: fire-and-forget, never awaited (a tee'd branch's cancel can hang) */ }
-        if (timedOut) return { timedOut: true };
+        if (timedOut) return { timedOut: true, bytes: plen };
         return tripScan(pieces, tripMaxScan, tripMarkers);
       };
       if (mode() === "block") {
         const result = await scanBounded(resp.clone().body.getReader());
         if (result.timedOut) {
-          const tasks = warnNotScannable(info, "scan_timeout", "response tripwire: the response stream did not close within the scan window and was delivered unscanned (a long-poll or endless stream)");
+          const closed = tripOnTimeout === "closed";
+          const tasks = emitTripTimeout(info, closed ? "blocked" : "not_scannable", result.bytes);
           if (tasks.length && ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(Promise.all(tasks));
-          return resp;   // fail-open: the client still gets the original response unchanged
+          if (!closed) return resp;   // fail-open (default): the client still gets the original response unchanged
+          try { if (resp.body && !resp.bodyUsed) resp.body.cancel().catch(() => {}); } catch { /* ignore: never awaited (a tee'd branch's cancel can hang) */ }
+          return new Response(R.blocked.text, { status: R.blocked.status, headers: { "content-type": R.contentType } });
         }
         if (!result.hit) return resp;
         try { if (resp.body && !resp.bodyUsed) await resp.body.cancel(); } catch { /* ignore */ }
@@ -1159,7 +1184,7 @@ export function createLiveGuard(opts = {}) {
       }
       // observe: never block, never delay — return the original, scan the clone in the background
       const task = scanBounded(resp.clone().body.getReader()).then((result) => {
-        if (result.timedOut) return undefined;
+        if (result.timedOut) { const t = emitTripTimeout(info, "not_scannable", result.bytes); return t.length ? Promise.all(t) : undefined; }
         if (result.hit) { const t = emitTripTasks(info, "observed", result.count); return t.length ? Promise.all(t) : undefined; }
       }).catch(onError);
       if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(task);

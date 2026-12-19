@@ -195,8 +195,12 @@ export interface LiveGuardBaseOptions {
    *  footgun; a non-empty list with no usable marker throws at create time). The scan is bounded by `maxScan` bytes
    *  (default 65536, clamped [256, 262144]); a marker beyond it, in headers, or in a JSON-escaped body is not seen, and
    *  the response is never buffered past `maxScan`. Fail-OPEN: any wrapper error delivers the original response untouched.
-   *  Mount AFTER any compression middleware (it scans the bytes it is given, i.e. plaintext). */
-  responseTripwire?: { markers: Iterable<string>; maxScan?: number } | false;
+   *  Mount AFTER any compression middleware (it scans the bytes it is given, i.e. plaintext).
+   *  `onTimeout` (Worker block mode only): the Worker scan is time-bounded (1 s); "open" (default) delivers a response
+   *  that did not produce `maxScan` bytes in time UNSCANNED, "closed" refuses it with the same 403 as a hit. Either way
+   *  EVERY timeout emits a `response_tripwire` event with `reason: "scan_timeout"`. Any other value throws at create
+   *  time. Observe mode never blocks (a timeout is only recorded); express() has no time bound, so it never applies. */
+  responseTripwire?: { markers: Iterable<string>; maxScan?: number; onTimeout?: "open" | "closed" } | false;
   now?: () => number;
   onError?: (e: unknown) => void;
 }
@@ -227,6 +231,15 @@ export interface GuardEvent {
   userAgent?: string;
   /** ms since the epoch, from the guard's own clock (now) */
   timestamp: number;
+  /** ONLY on a response_tripwire whose Worker scan hit its time bound: "scan_timeout" (action "not_scannable" = delivered
+   *  unscanned, "blocked" = refused because onTimeout is "closed"; ref is null — no marker was seen) */
+  reason?: "scan_timeout";
+  /** scan_timeout only: bytes read before the time bound */
+  bytesScanned?: number;
+  /** scan_timeout only: the maxScan byte limit the scan was reading towards */
+  limit?: number;
+  /** scan_timeout only: the time bound in ms */
+  timeoutMs?: number;
 }
 
 export interface Decision {

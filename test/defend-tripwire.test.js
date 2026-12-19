@@ -371,3 +371,86 @@ test("worker block: a slow/never-ending non-SSE stream still returns promptly (d
   assert.ok(value && value.byteLength > 0, "the original stream is still readable after the scan gives up");
   await reader.cancel();
 });
+
+// ---- scan TIMEOUT: fail-open by default, but never silent; onTimeout: "closed" refuses ------------------------------
+const TIMEOUT_KEYS = [...EVENT_KEYS, "bytesScanned", "limit", "reason", "timeoutMs"].sort();
+const hungStream = (first = "data chunk (small, stream never closes) ") => new Response(new ReadableStream({
+  start(c) { c.enqueue(new TextEncoder().encode(first)); },   // one small chunk, then open forever
+}), { status: 200, headers: { "content-type": "application/json" } });
+
+test("worker block, onTimeout default (open): EVERY timeout emits a scan_timeout event and the response passes through", { timeout: 15000 }, async () => {
+  const events = [], errors = [];
+  const g = createLiveGuard({ mode: "block", responseTripwire: { markers: [MARK] }, onEvent: (e) => events.push(e), onError: (e) => errors.push(e) });
+  const fetchFn = g.worker(async () => hungStream());
+  for (let i = 0; i < 2; i++) {
+    const tasks = [];
+    const res = await fetchFn(wreq("/poll?secret=1"), {}, { waitUntil: (p) => tasks.push(p) });
+    await Promise.allSettled(tasks);
+    assert.equal(res.status, 200, "fail-open: delivered");
+    const r = res.body.getReader(); const { value } = await r.read(); assert.ok(value && value.byteLength > 0); await r.cancel();
+  }
+  assert.equal(events.length, 2, "one event per timeout, not once per guard");
+  const ev = events[0];
+  assert.deepEqual(Object.keys(ev).sort(), TIMEOUT_KEYS);
+  assert.equal(ev.type, "response_tripwire");
+  assert.equal(ev.action, "not_scannable");
+  assert.equal(ev.reason, "scan_timeout");
+  assert.equal(ev.ref, null);
+  assert.equal(ev.bytesScanned, 40);
+  assert.equal(ev.limit, 65536);
+  assert.equal(ev.timeoutMs, 1000);
+  assert.equal(ev.path, "/poll");
+  assert.equal(errors.length, 1, "onError warned once per guard, not per request");
+});
+
+test("worker observe: a scan timeout is recorded (not_scannable, scan_timeout) and never blocks, even with onTimeout closed", { timeout: 15000 }, async () => {
+  const events = [];
+  const g = createLiveGuard({ mode: "observe", responseTripwire: { markers: [MARK], onTimeout: "closed" }, onEvent: (e) => events.push(e), onError: () => {} });
+  const tasks = [];
+  const res = await g.worker(async () => hungStream())(wreq(), {}, { waitUntil: (p) => tasks.push(p) });
+  assert.equal(res.status, 200);
+  await Promise.allSettled(tasks);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].action, "not_scannable");
+  assert.equal(events[0].reason, "scan_timeout");
+  await res.body.cancel();
+});
+
+test("worker block, onTimeout closed: a timeout refuses the response (403) and emits a blocked scan_timeout event", { timeout: 15000 }, async () => {
+  const events = [];
+  const g = createLiveGuard({ mode: "block", responseTripwire: { markers: [MARK], onTimeout: "closed" }, onEvent: (e) => events.push(e), onError: () => {} });
+  const tasks = [];
+  const t0 = Date.now();
+  const res = await g.worker(async () => hungStream())(wreq(), {}, { waitUntil: (p) => tasks.push(p) });
+  assert.ok(Date.now() - t0 < 6000, "still returns promptly");
+  assert.equal(res.status, 403);
+  assert.equal(await res.text(), "Forbidden");
+  await Promise.allSettled(tasks);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].action, "blocked");
+  assert.equal(events[0].reason, "scan_timeout");
+  assert.equal(events[0].ref, null);
+});
+
+test("worker block, onTimeout closed: a response that completes in time is unaffected (no marker -> delivered, no event)", async () => {
+  const events = [];
+  const g = createLiveGuard({ mode: "block", responseTripwire: { markers: [MARK], onTimeout: "closed" }, onEvent: (e) => events.push(e) });
+  const res = await g.worker(async () => jsonResp({ ok: true }))(wreq(), {}, { waitUntil: () => {} });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { ok: true });
+  assert.equal(events.length, 0);
+});
+
+test("onTimeout: 'open' / 'closed' / absent accepted; any other value throws at create time", () => {
+  for (const v of ["open", "closed", undefined, null]) assert.doesNotThrow(() => createLiveGuard({ responseTripwire: { markers: [MARK], onTimeout: v } }));
+  for (const v of ["Closed", "fail-closed", true, 1, {}]) assert.throws(() => createLiveGuard({ responseTripwire: { markers: [MARK], onTimeout: v } }), /onTimeout must be "open" or "closed"/);
+});
+
+test("feeds: a scan_timeout event is never rendered as a marker leak (info when delivered, low when refused)", async () => {
+  const { feedSeverity, describeFeedEvent } = await import("../feeds.js");
+  const base = { type: "response_tripwire", ruleId: null, ref: null, reason: "scan_timeout", bytesScanned: 40, limit: 65536, timeoutMs: 1000, method: "GET", path: "/poll", timestamp: 1 };
+  assert.equal(feedSeverity({ ...base, action: "not_scannable" }), "info");
+  assert.equal(feedSeverity({ ...base, action: "blocked" }), "low");
+  assert.match(describeFeedEvent({ ...base, action: "blocked" }), /timed out after 40 of 65536 bytes \(onTimeout: closed\)/);
+  assert.doesNotMatch(describeFeedEvent({ ...base, action: "blocked" }), /planted marker/);
+});

@@ -12,6 +12,8 @@
 //                                                          //   did not close in time); delivered unscanned, a warning
 //     ruleId: string | null,   // the matched rule id (rule_match / a slammed rule); null otherwise
 //     ref: string | null,      // the decoy id (decoy_hit), slam id (slam_blocked) or marker count (response_tripwire); null for a not_scannable tripwire
+//     reason?: "scan_timeout", bytesScanned?: number, limit?: number, timeoutMs?: number,   // ONLY a Worker tripwire scan
+//                              //   that hit its time bound (action not_scannable = delivered, blocked = onTimeout "closed")
 //     method: string, path: string,              // path has no query string
 //     ip?: string, asn?: number, country?: string, userAgent?: string,
 //     timestamp: number }      // ms since the epoch, from the guard's own clock
@@ -31,6 +33,9 @@ export function feedSeverity(ev) {
   // a response tripwire fired on an outgoing data dump carrying a planted marker: a refused leak is highest, a recorded
   // one (observe) weightier than an ordinary observe match. A not_scannable tripwire found NO marker (the body could not
   // be scanned) — it is a configuration warning, not a detection, so it is Informational.
+  // A scan TIMEOUT found no marker either: delivered = Informational, refused (onTimeout "closed") = Low (an availability
+  // event the operator chose, never a detected leak).
+  if (ev.type === "response_tripwire" && ev.reason === "scan_timeout") return ev.action === "blocked" ? "low" : "info";
   if (ev.type === "response_tripwire") return ev.action === "not_scannable" ? "info" : ev.action === "blocked" ? "high" : "medium";
   if (ev.action === "blocked") return "medium";
   return "low";
@@ -47,6 +52,7 @@ export function describeFeedEvent(ev) {
   if (ev.type === "decoy_hit") return `Blocked a request that touched decoy ${ev.ref ?? "?"} (${where}).`;
   if (ev.type === "slam_blocked") return `Blocked a request to a path Xtarwall proved for your organisation${ev.ruleId ? ` (rule ${ev.ruleId})` : ""} (${where}).`;
   if (ev.type === "response_tripwire") {
+    if (ev.reason === "scan_timeout") return `${ev.action === "blocked" ? "Refused" : "Delivered unscanned"} an outgoing response whose tripwire scan timed out after ${Number(ev.bytesScanned) || 0} of ${Number(ev.limit) || 0} bytes${ev.action === "blocked" ? " (onTimeout: closed)" : ""}; no marker was seen (${where}).`;
     if (ev.action === "not_scannable") return `Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned — check the guard's mounting (${where}).`;
     return `${ev.action === "blocked" ? "Refused an outgoing response carrying" : "Recorded an outgoing response carrying"} ${ev.ref ?? "?"} planted marker(s) (${where}).`;
   }

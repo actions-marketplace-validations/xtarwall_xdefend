@@ -838,7 +838,7 @@ counters (called, deduped, dropped, failed). Contain is in the JavaScript packag
 | `identityOf` | none | return the request's opaque identity token(s) to match against `denyList` (see **Identity deny-list** below); absent = off |
 | `denyList` | none | an iterable of opaque identity tokens to block; empty = off; a non-empty list with no valid string token throws at create time |
 | `identityTimeoutMs` | `50` | ms a promise returned by `identityOf` may take before it is bounded and treated as no identity (fail open); clamped to `[1, 5000]`; a synchronous `identityOf` is never timed |
-| `responseTripwire` | none | `{ markers, maxScan? }`: refuse/record an OUTGOING response carrying a planted marker (see **Response tripwire** below); absent or no usable marker = off |
+| `responseTripwire` | none | `{ markers, maxScan?, onTimeout? }`: refuse/record an OUTGOING response carrying a planted marker (see **Response tripwire** below); absent or no usable marker = off |
 | `decoys` | none | a decoy guard (below) whose touchers are blocked too |
 | `trap` | none | `{ slam: true }` applies verified slams (see Slam); `caseSensitivePaths: true` if your routes are case-sensitive; the contain hooks and `tarpit` (see Contain) |
 | `contain` | `false` | `true` lets the guard call your contain hooks and tarpit, in your own block mode only (see Contain); opt-in, off by default |
@@ -987,7 +987,16 @@ app.use(guard.express());   // Node: mount AFTER any compression() so the tripwi
   fail-open returns it intact); a block-mode hit cancels the body and answers 403, observe mode returns the response at
   once and scans in `waitUntil`. The block-mode scan is **time-bounded** (a short internal timer, **1 s**): a Worker
   response that does not produce its first `maxScan` bytes within that window — a long-poll or endless NDJSON stream — is
-  delivered unscanned rather than held, with a `not_scannable` warning. The body is **always scanned as read**, whatever
+  delivered unscanned rather than held (**fail-open is the default**: a slow scan must never take your site down). That is
+  never silent: **every** timeout emits a `response_tripwire` event on your local `onEvent` sink with
+  `reason: "scan_timeout"`, `bytesScanned` (bytes read before the bound), `limit` (your `maxScan`) and `timeoutMs`, and
+  `onError` is warned once per guard. To refuse instead, set **`onTimeout: "closed"`** (`responseTripwire: { markers,
+  onTimeout: "closed" }`): a timed-out response is answered with the same 403 as a hit and the event's action is
+  `blocked` (still `ref: null`, still `reason: "scan_timeout"`, still onEvent-only — the console reporter never shows a
+  timeout as a leak). `onTimeout` accepts only `"open"` (default) or `"closed"`; any other value throws at
+  `createLiveGuard` time. Observe mode never blocks (a timeout is only recorded), and `express()` has no time bound (its
+  block-mode buffering is synchronous: it passes through at `maxScan` bytes or on end), so `onTimeout` applies to the
+  Worker block-mode scan only. The body is **always scanned as read**, whatever
   its first bytes or its `Content-Encoding` header: nothing in the body can switch the scan off (on the runtime, reading a
   response body is expected to decode it, so an ordinary content-encoded upstream response reads as plaintext and is
   scanned). A body that is still compressed when read simply does not match — fail-open, an inherent limit.

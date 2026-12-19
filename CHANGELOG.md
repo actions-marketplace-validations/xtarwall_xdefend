@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Response tripwire: a Worker scan timeout is no longer silent, and can fail closed.** The Worker block-mode scan is
+  time-bounded (1 s) and still **fails open by default** (a slow scan never takes a site down), but **every** timeout now
+  emits a `response_tripwire` event to the local `onEvent` sink with `reason: "scan_timeout"`, `bytesScanned`, `limit`
+  (the `maxScan`) and `timeoutMs` (previously only the first timeout per guard was reported, and an observe-mode timeout
+  not at all). New option **`responseTripwire.onTimeout: "open" | "closed"`** (default `"open"`): `"closed"` refuses a
+  timed-out response with the same 403 as a hit (event action `blocked`, `ref: null`). Any other value throws at create
+  time. Timeout events go to `onEvent` only, never the console reporter; `feeds.js` renders them as Informational
+  (delivered) / Low (refused), never as a marker leak. Observe mode never blocks; `express()` has no time-bounded scan,
+  so `onTimeout` does not apply there.
 - **Response tripwire (opt-in, default off): refuse an outgoing response that carries a planted honey-marker.** A new
   `createLiveGuard` option `responseTripwire: { markers, maxScan? }` inspects the OUTGOING response for operator-planted
   markers — a canary API key, a secret-file sentinel — and, in **block** mode, refuses the response in flight (`403
