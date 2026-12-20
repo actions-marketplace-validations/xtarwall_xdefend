@@ -187,22 +187,40 @@ export interface LiveGuardBaseOptions {
   /** how long (ms) a promise returned by identityOf may take before it is bounded and treated as no identity (fail open,
    *  onError told). Default 50, clamped to [1, 5000]. A synchronous identityOf is never timed. */
   identityTimeoutMs?: number;
+  /** RESPONSE TRIPWIRE (opt-in, default OFF). Inspect the OUTGOING response for operator-planted honey-markers (a canary
+   *  API key, a secret-file sentinel) and, in block mode, refuse the response in flight (403 Forbidden) so a data dump
+   *  carrying a marker never leaves the app; observe mode records it (a new `response_tripwire` event) and sends the body
+   *  unchanged. Absent, `false`, or no usable marker = OFF — the response path is not wrapped and nothing is added.
+   *  `markers` is a snapshot iterable of opaque strings (NOT a bare string), each 8-512 chars (short markers are a
+   *  footgun; a non-empty list with no usable marker throws at create time). The scan is bounded by `maxScan` bytes
+   *  (default 65536, clamped [256, 262144]); a marker beyond it, in headers, or in a JSON-escaped body is not seen, and
+   *  the response is never buffered past `maxScan`. Fail-OPEN: any wrapper error delivers the original response untouched.
+   *  Mount AFTER any compression middleware (it scans the bytes it is given, i.e. plaintext).
+   *  `onTimeout` (Worker block mode only): the Worker scan is time-bounded (1 s); "open" (default) delivers a response
+   *  that did not produce `maxScan` bytes in time UNSCANNED, "closed" refuses it with the same 403 as a hit. Either way
+   *  EVERY timeout emits a `response_tripwire` event with `reason: "scan_timeout"`. Any other value throws at create
+   *  time. Observe mode never blocks (a timeout is only recorded); express() has no time bound, so it never applies. */
+  responseTripwire?: { markers: Iterable<string>; maxScan?: number; onTimeout?: "open" | "closed" } | false;
   now?: () => number;
   onError?: (e: unknown) => void;
 }
 
 /** One security event handed to onEvent: the same minimal, PII-light fields the reporter gets, never a body or query. */
 export interface GuardEvent {
-  /** a rule match (observe or block, including body.unscanned), a decoy / canary touch, a slam block, or an identity
-   *  deny-list hit */
-  type: "rule_match" | "decoy_hit" | "slam_blocked" | "identity_denied";
-  /** "observed" = recorded, the request went through; "blocked" = answered 403 (a decoy and a slam are always blocked;
-   *  an identity hit is blocked in block mode, observed in observe mode) */
-  action: "observed" | "blocked";
-  /** the matched rule id (rule_match, or a slammed rule); null for a decoy hit, a path-only slam or an identity hit */
+  /** a rule match (observe or block, including body.unscanned), a decoy / canary touch, a slam block, an identity
+   *  deny-list hit, or a response tripwire (a planted marker in an outgoing response) */
+  type: "rule_match" | "decoy_hit" | "slam_blocked" | "identity_denied" | "response_tripwire";
+  /** "observed" = recorded, the request / response went through; "blocked" = answered 403 (a decoy and a slam are always
+   *  blocked; an identity hit and a response tripwire are blocked in block mode, observed in observe mode). "not_scannable"
+   *  occurs ONLY for a response tripwire: the outgoing body could not be scanned (it was content-encoded / compressed, or a
+   *  Worker stream did not close within the scan window), so it was delivered unchanged (fail-open) and the operator warned
+   *  (also via onError). It is sent to the local onEvent sink only, never to the console reporter. */
+  action: "observed" | "blocked" | "not_scannable";
+  /** the matched rule id (rule_match, or a slammed rule); null for a decoy hit, a path-only slam, an identity hit or a
+   *  response tripwire */
   ruleId: string | null;
-  /** the decoy id (decoy_hit) or the slam id (slam_blocked); null for a rule match or an identity hit (the raw
-   *  identity token is never carried) */
+  /** the decoy id (decoy_hit), the slam id (slam_blocked), or the count of distinct markers found (response_tripwire, as
+   *  a string); null for a rule match, an identity hit, or a not_scannable tripwire (nothing was scanned) */
   ref: string | null;
   method: string;
   /** the path, without its query string */
@@ -213,6 +231,15 @@ export interface GuardEvent {
   userAgent?: string;
   /** ms since the epoch, from the guard's own clock (now) */
   timestamp: number;
+  /** ONLY on a response_tripwire whose Worker scan hit its time bound: "scan_timeout" (action "not_scannable" = delivered
+   *  with only the buffered part checked, "blocked" = refused because onTimeout is "closed"; ref is null — only the first bytesScanned bytes were checked; a marker in them is a normal hit, not a timeout) */
+  reason?: "scan_timeout";
+  /** scan_timeout only: bytes read before the time bound */
+  bytesScanned?: number;
+  /** scan_timeout only: the maxScan byte limit the scan was reading towards */
+  limit?: number;
+  /** scan_timeout only: the time bound in ms */
+  timeoutMs?: number;
 }
 
 export interface Decision {
