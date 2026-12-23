@@ -8,6 +8,10 @@ mode answers 403, a source that keeps matching gets 429 for a while, and a sourc
 
 MSRV: Rust 1.80. The core depends on `regex` only; the adapters are optional features.
 
+```sh
+cargo add xdefend --features axum   # or: tower, actix
+```
+
 ## axum, hyper, anything on tower (feature `tower`; with axum, feature `axum`)
 
 Wrap the whole app, so the guard sees the raw request target and every byte of the body before any extractor, and

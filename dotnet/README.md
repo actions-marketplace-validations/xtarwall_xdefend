@@ -6,7 +6,11 @@ Observe mode by default (a match is reported, the request goes on); block mode a
 itself. An error inside the guard never lets a request through silently: it is answered 403 in block mode and reported
 as `body.uninspectable` in observe mode (`OnError` is told). No network code.
 
-Targets .NET 8, .NET 10 (LTS) and .NET 11. Package id `Xtarwall.XDefend` (not on NuGet yet: build from `dotnet/`).
+Targets .NET 8, .NET 10 (LTS) and .NET 11. Package id `Xtarwall.XDefend`, on NuGet (or build from `dotnet/`):
+
+```sh
+dotnet add package Xtarwall.XDefend
+```
 
 ```csharp
 using Xtarwall.XDefend;

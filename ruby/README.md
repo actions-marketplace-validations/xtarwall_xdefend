@@ -6,7 +6,10 @@ process, with no network code. Ruby 3.1 or newer, standard library only (Rack is
 (`conformance/cases.json`, and `conformance/http-cases.json` as raw bytes over a socket to Puma running the middleware).
 
 ```ruby
-# Gemfile (not yet on RubyGems; until then)
+# Gemfile (or: gem install xdefend)
+gem "xdefend"
+
+# or from this repository
 gem "xdefend", git: "https://github.com/xtarwall/xdefend", glob: "ruby/*.gemspec"
 ```
 
