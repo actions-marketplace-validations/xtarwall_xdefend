@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Docs:** install lines point at the registries; all eight runtimes are released.
 - **Response tripwire: a Worker scan timeout now scans the bytes already buffered first.** Previously a slow dump that
   timed out was reported as `scan_timeout` even when its buffered part already carried a honey-marker (security-review
   finding, MEDIUM). Now a marker in the buffered bytes is a normal hit (block mode 403, observe mode `observed`, the usual

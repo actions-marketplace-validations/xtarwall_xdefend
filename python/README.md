@@ -5,6 +5,10 @@ block (403, 429 for a source that keeps matching), plus decoy routes, canary key
 no dependencies, no network code. The same rules and answers as the JavaScript package (`@xtarwall/xdefend`), proven
 on a shared conformance suite.
 
+```sh
+pip install xdefend
+```
+
 ```python
 from xdefend import create_guard
 guard = create_guard(mode="observe")        # "block" answers matches with 403
