@@ -24,6 +24,15 @@ namespace XDefend;
  * runs shutdown functions before it flushes the remaining buffers); an ob_end_flush() inside a shutdown function
  * (WordPress's wp_ob_end_flush_all) and fastcgi_finish_request() / litespeed_finish_request() ending the buffers early
  * are not removals.
+ *
+ * A second, outer buffer (the sink) sits below it: once a response is refused it passes the refusal and discards
+ * everything after it, so an app that removes the guard's buffer after a refusal (ob_end_flush, ob_end_clean) cannot
+ * append to the 403 body: it stays exactly "Forbidden" (an app that removes EVERY buffer after a refusal, sink
+ * included, writes the rest straight out: the residual). A response carrying an offload header (X-Accel-Redirect,
+ * X-Sendfile, X-LiteSpeed-Location, X-Lighttpd-Send-File) gets a not_scannable event (reason "offload"), and what the
+ * app wrote is still scanned (a block-mode hit is refused, which also drops the offload header); a clean 206 /
+ * Content-Range body gets one with reason "partial". The Laravel / Symfony StreamedResponse path runs its callback
+ * inside the same two buffers (open() / end(), the response's headers and status given, since PHP only stages them).
  */
 final class TripBuffer
 {
@@ -48,19 +57,54 @@ final class TripBuffer
     /** set by the first shutdown function: an ob_end_flush() during shutdown (WordPress's wp_ob_end_flush_all) ends the
      *  response with what is held scanned, so it is not a removal; an ob_end_clean() there still is */
     private bool $shutdown = false;
+    /** an offload header was seen (the response gets one not_scannable "offload" event unless it is refused) */
+    private bool $offload = false;
+    /** the sink already passed the refusal text: everything after it is discarded */
+    private bool $refusalOut = false;
+    /** @var ?array<string, string> the response's headers when a framework holds them (null = PHP's staged headers) */
+    private ?array $headers;
+    private ?int $status;
 
-    public function __construct(Tripwire $trip, array $info, bool $block)
+    public function __construct(Tripwire $trip, array $info, bool $block, ?array $headers = null, ?int $status = null)
     {
         $this->trip = $trip;
         $this->info = $info;
         $this->block = $block;
+        $this->headers = $headers;
+        $this->status = $status;
+    }
+
+    /** start the sink and the scanning buffer (two ob_start); false when output buffering could not be started */
+    public function open(): bool
+    {
+        if (!ob_start([$this, 'sink'], 1)) {
+            return false;
+        }
+        if (!ob_start([$this, 'handle'], 1)) {
+            @ob_end_flush();
+            return false;
+        }
+        return true;
+    }
+
+    /** the outer buffer: passes everything until a refusal, then only the refusal text */
+    public function sink(string $out, int $phase): string
+    {
+        if ($this->state !== self::BLOCKED) {
+            return $out;
+        }
+        if ($this->refusalOut) {
+            return '';
+        }
+        $this->refusalOut = true;
+        return $out;
     }
 
     /** start it (ob_start); false when output buffering could not be started (the response is then unscanned) */
     public static function start(Tripwire $trip, array $info, bool $block): bool
     {
         $b = new self($trip, $info, $block);
-        if (!ob_start([$b, 'handle'], 1)) {
+        if (!$b->open()) {
             return false;
         }
         // the first marks the shutdown phase; the nested one runs after every shutdown function the app registers later
@@ -109,7 +153,7 @@ final class TripBuffer
         $r = $this->run($out, $phase, $appended);
         if ($removed) {
             // the app removed the buffer before the request ended: what it writes next goes out unscanned
-            $this->trip->notScannable($this->info, 'the output buffer was removed by the app');
+            $this->trip->notScannable($this->info, 'buffer', 'the output buffer was removed by the app');
         }
         return $r;
     }
@@ -177,13 +221,14 @@ final class TripBuffer
     private function first(): bool
     {
         $this->checked = true;
-        $h = self::stagedHeaders();
+        $h = $this->stagedHeaders();
         $enc = Tripwire::encoding($h['content-encoding'] ?? null);
         if ($enc !== null) {
             $this->unscan = $this->reported = true;
-            $this->trip->notScannable($this->info, $enc . '-encoded');
+            $this->trip->notScannable($this->info, 'encoding', $enc . '-encoded');
             return true;
         }
+        $this->offload = Tripwire::offloaded($h);
         $ct = $h['content-type'] ?? null;
         [$this->charset, $this->bad] = Tripwire::scanCharset(Tripwire::charset($ct));
         return $this->block && Tripwire::eventStream($ct);
@@ -218,9 +263,29 @@ final class TripBuffer
         $n = $this->trip->count($this->buf, $this->charset);
         if ($n > 0) {
             $this->trip->event($this->info, 'observed', $n);
-        } else {
-            $this->trip->cleanScan($this->info, $this->buf, $this->bad);
         }
+        $this->flag($n);
+    }
+
+    /** the one not_scannable event a scanned (not refused) response may need: offload, else charset / partial when clean */
+    private function flag(int $n): void
+    {
+        if ($this->offload) {
+            $this->trip->notScannable($this->info, 'offload', 'an offloaded file');
+        } elseif ($n === 0) {
+            $h = $this->stagedHeaders();
+            $this->trip->cleanScan($this->info, $this->buf, $this->bad, Tripwire::partial($this->status(), $h['content-range'] ?? null));
+        }
+    }
+
+    /** the response status as staged (or as the framework holds it) */
+    private function status(): int
+    {
+        if ($this->status !== null) {
+            return $this->status;
+        }
+        $s = http_response_code();
+        return is_int($s) ? $s : 200;
     }
 
     /** a held head with a marker is refused; a clean one is released (still counted when the window is not full) */
@@ -239,9 +304,11 @@ final class TripBuffer
             $this->trip->event($this->info, 'blocked', $n);
             return Tripwire::refusalText();
         }
+        // the held head is released with the headers staged now: an offload header added after the first write counts
+        $this->offload = $this->offload || Tripwire::offloaded($this->stagedHeaders());
         if (strlen($this->buf) >= $this->trip->maxScan() || $final) {
             $this->reported = true;
-            $this->trip->cleanScan($this->info, $this->buf, $this->bad);
+            $this->flag(0);
         }
         $this->state = self::LIVE;
         $s = $this->held;
@@ -249,9 +316,12 @@ final class TripBuffer
         return $s;
     }
 
-    /** the headers staged so far, lower-case name => last value */
-    private static function stagedHeaders(): array
+    /** the headers staged so far (or the framework response's), lower-case name => last value */
+    private function stagedHeaders(): array
     {
+        if ($this->headers !== null) {
+            return $this->headers;
+        }
         $h = [];
         foreach (headers_list() as $line) {
             $i = strpos($line, ':');

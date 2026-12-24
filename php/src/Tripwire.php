@@ -30,8 +30,17 @@ final class Tripwire
     public const MARKER_MAX = 512;
     public const MARKER_COUNT = 256;
     public const MAX_SCAN = ['default' => 65536, 'min' => 256, 'max' => 262144];
-    /** request headers a block-mode app never sees (a partial or re-charset response could hide or split a marker) */
+    /** request headers a block-mode app never sees (a partial or re-charset response could hide or split a marker);
+     *  a charset parameter in Accept is dropped too (stripAcceptCharset) */
     public const STRIP = ['Range', 'If-Range', 'Accept-Charset'];
+    /** response headers that hand the body to the front server (nginx, Apache, LiteSpeed, lighttpd): the file it sends is
+     *  never seen here, so a non-empty one makes the response not_scannable ("offload"); a body the guard holds is still
+     *  scanned and refused on a hit */
+    public const OFFLOAD = ['x-accel-redirect', 'x-sendfile', 'x-litespeed-location', 'x-lighttpd-send-file'];
+    /** a leading byte-order mark and the encoding it names: browsers let a BOM win over the declared charset, so the
+     *  body is read in it too (UTF-32 first: FF FE 00 00 also starts like UTF-16LE) */
+    private const BOMS = ["\xFF\xFE\x00\x00" => 'UTF-32LE', "\x00\x00\xFE\xFF" => 'UTF-32BE', "\xEF\xBB\xBF" => 'UTF-8',
+        "\xFF\xFE" => 'UTF-16LE', "\xFE\xFF" => 'UTF-16BE'];
     private const UTF8_LIKE = ['utf-8', 'utf8', 'us-ascii', 'ascii'];
     /** labels WHATWG reads as UTF-16 without naming the byte order: read both little- and big-endian (guard.js) */
     private const UTF16_EITHER = ['utf-16', 'utf16', 'ucs-2', 'unicode', 'csunicode', 'iso-10646-ucs-2', 'unicodefeff'];
@@ -40,7 +49,8 @@ final class Tripwire
     /** @var list<string> */
     private array $markers;
     private int $maxScan;
-    private bool $warned = false;
+    /** @var array<string, true> the not_scannable reasons onError was already warned about (once per guard per reason) */
+    private array $warned = [];
 
     /** @param list<string> $markers */
     private function __construct(XDefend $guard, array $markers, int $maxScan)
@@ -128,12 +138,15 @@ final class Tripwire
     {
         $head = strlen($body) > $this->maxScan ? substr($body, 0, $this->maxScan) : $body;
         $texts = [$head];
-        if ($charset !== null && !in_array($charset, self::UTF8_LIKE, true)) {
-            foreach (self::labels($charset) as $l) {
-                $alt = self::decode($head, $l);
-                if ($alt !== null) {
-                    $texts[] = $alt;
-                }
+        $labels = $charset !== null && !in_array($charset, self::UTF8_LIKE, true) ? self::labels($charset) : [];
+        $bom = self::bom($head);
+        if ($bom !== null && $bom !== 'UTF-8' && !in_array($bom, $labels, true)) {
+            $labels[] = $bom; // whatever the declared charset (or none): the BOM's reading is searched too
+        }
+        foreach ($labels as $l) {
+            $alt = self::decode($head, $l);
+            if ($alt !== null) {
+                $texts[] = $alt;
             }
         }
         $n = 0;
@@ -158,12 +171,109 @@ final class Tripwire
         return self::decodable($charset) ? [$charset, null] : [null, $charset];
     }
 
-    /** after a CLEAN scan: a non-empty body in a charset PHP cannot decode gets its not_scannable event */
-    public function cleanScan(array $info, string $scanned, ?string $bad): void
+    /** the encoding a leading byte-order mark names (UTF-8 / UTF-16LE / UTF-16BE / UTF-32LE / UTF-32BE), null for none */
+    public static function bom(string $head): ?string
     {
-        if ($bad !== null && $scanned !== '') {
-            $this->notScannable($info, 'charset ' . $bad);
+        foreach (self::BOMS as $b => $enc) {
+            if (strncmp($head, $b, strlen($b)) === 0) {
+                return $enc;
+            }
         }
+        return null;
+    }
+
+    /**
+     * after a CLEAN scan of a non-empty body, as guard.js: a charset PHP cannot decode gets a not_scannable event (reason
+     * "charset"), else a 206 / Content-Range partial body does (reason "partial": a marker may be split across ranges)
+     */
+    public function cleanScan(array $info, string $scanned, ?string $bad, bool $partial = false): void
+    {
+        if ($scanned === '') {
+            return;
+        }
+        if ($bad !== null) {
+            $this->notScannable($info, 'charset', 'charset ' . $bad);
+        } elseif ($partial) {
+            $this->notScannable($info, 'partial', 'a 206 / Content-Range partial body');
+        }
+    }
+
+    /** a 206 status or a Content-Range header: only part of the resource is sent */
+    public static function partial(int $status, ?string $contentRange): bool
+    {
+        return $status === 206 || ($contentRange !== null && $contentRange !== '');
+    }
+
+    /** true when a response header hands the body to the front server (lower-case name => value; empty values ignored) */
+    public static function offloaded(array $headers): bool
+    {
+        foreach (self::OFFLOAD as $n) {
+            if (isset($headers[$n]) && trim((string) $headers[$n]) !== '') {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * an Accept header without any charset parameter (guard.js tripStripAcceptCharset): parsed into media ranges and
+     * their parameters (quoted-string aware), every parameter NAMED charset dropped, the rest kept and re-serialised; if
+     * "charset" still appears anywhere the app gets `*` + `/*`. Never throws.
+     */
+    public static function stripAcceptCharset(string $acc): string
+    {
+        try {
+            $ranges = [];
+            foreach (self::splitUnquoted($acc, ',') as $r) {
+                $parts = array_map('trim', self::splitUnquoted($r, ';'));
+                $media = array_shift($parts);
+                if ($media === null || $media === '') {
+                    continue;
+                }
+                $params = array_filter($parts, static fn ($p) => $p !== '' && strtolower(trim(explode('=', $p, 2)[0])) !== 'charset');
+                $ranges[] = implode(';', array_merge([$media], $params));
+            }
+            $out = implode(', ', $ranges);
+            return $out === '' || stripos($out, 'charset') !== false ? '*/*' : $out;
+        } catch (\Throwable $e) {
+            return '*/*';
+        }
+    }
+
+    /** split on a one-byte separator outside RFC 9110 quoted-strings (a backslash escapes inside quotes) */
+    private static function splitUnquoted(string $s, string $sep): array
+    {
+        $out = [];
+        $cur = '';
+        $q = false;
+        $esc = false;
+        for ($i = 0, $n = strlen($s); $i < $n; $i++) {
+            $ch = $s[$i];
+            if ($q) {
+                $cur .= $ch;
+                if ($esc) {
+                    $esc = false;
+                } elseif ($ch === '\\') {
+                    $esc = true;
+                } elseif ($ch === '"') {
+                    $q = false;
+                }
+                continue;
+            }
+            if ($ch === '"') {
+                $q = true;
+                $cur .= $ch;
+                continue;
+            }
+            if ($ch === $sep) {
+                $out[] = $cur;
+                $cur = '';
+                continue;
+            }
+            $cur .= $ch;
+        }
+        $out[] = $cur;
+        return $out;
     }
 
     /** the decoders a declared charset needs: an unordered UTF-16 label is read both little- and big-endian */
@@ -184,15 +294,21 @@ final class Tripwire
         $this->guard->tripEvent($action, $info, (string) $count);
     }
 
-    /** a body that cannot be scanned: one not_scannable event EVERY time (no ref); onError warned once per guard */
-    public function notScannable(array $info, string $why): void
+    /**
+     * a body that cannot be (fully) scanned: one not_scannable event EVERY time (no ref, with its `reason`: "encoding",
+     * "charset", "partial", "offload", "stream" (a body produced or held where the guard cannot read it) or "buffer"
+     * (the output buffer was removed or could not start)); onError warned once per guard per reason
+     */
+    public function notScannable(array $info, string $reason, string $why): void
     {
-        if (!$this->warned) {
-            $this->warned = true;
+        if (!isset($this->warned[$reason])) {
+            $this->warned[$reason] = true;
+            $hint = $reason === 'encoding' ? 'mount compression OUTSIDE the guard so it scans the plaintext body'
+                : ($reason === 'offload' ? 'the front server sends a file the guard never sees' : 'delivered unscanned');
             $this->guard->onError(new \RuntimeException('response tripwire: a response was not scanned (' . substr($why, 0, 60)
-                . '); mount compression OUTSIDE the guard so it scans the plaintext body (more such responses each get a not_scannable event)'));
+                . '); ' . $hint . ' (more such responses each get a not_scannable event)'));
         }
-        $this->guard->tripEvent('not_scannable', $info, null);
+        $this->guard->tripEvent('not_scannable', $info, null, $reason);
     }
 
     /** a Content-Encoding value that makes the body unscannable, null for none / identity */
@@ -272,7 +388,8 @@ final class Tripwire
 
     // ---- Symfony HttpFoundation (the Laravel middleware and the Symfony subscriber) -------------------------------
 
-    /** a block-mode request as the app sees it: no Range / If-Range / Accept-Charset, Accept-Encoding: identity */
+    /** a block-mode request as the app sees it: no Range / If-Range / Accept-Charset, no charset parameter in Accept,
+     *  Accept-Encoding: identity */
     public static function stripHttpFoundation($request): void
     {
         foreach (self::STRIP as $h) {
@@ -281,32 +398,58 @@ final class Tripwire
         }
         $request->headers->set('Accept-Encoding', 'identity');
         $request->server->set('HTTP_ACCEPT_ENCODING', 'identity');
+        $acc = $request->headers->get('Accept');
+        if (is_string($acc) && stripos($acc, 'charset') !== false) {
+            $acc = self::stripAcceptCharset($acc);
+            $request->headers->set('Accept', $acc);
+            $request->server->set('HTTP_ACCEPT', $acc);
+        }
+    }
+
+    /** a HttpFoundation response's headers, lower-case name => last value */
+    private static function bagHeaders($bag): array
+    {
+        $out = [];
+        foreach ($bag->all() as $k => $v) {
+            $v = is_array($v) ? $v : [$v];
+            $out[strtolower((string) $k)] = (string) end($v);
+        }
+        return $out;
     }
 
     /**
      * check a Symfony / Laravel Response before it is sent: true = refuse it (block mode, a marker found; the caller
-     * answers 403), false = deliver it. A StreamedResponse (its body is produced while sending) is not_scannable; a
-     * BinaryFileResponse has its file's first maxScan bytes scanned. Fails open.
+     * answers 403), false = deliver it. A BinaryFileResponse has its file's first maxScan bytes scanned. A StreamedResponse
+     * (StreamedJsonResponse, streamDownload: the body is produced while sending) gets its callback wrapped so the output
+     * runs through a TripBuffer, as plain PHP does: block mode holds the first maxScan bytes and refuses before anything
+     * is sent on a hit; observe mode counts. A response with an offload header (X-Accel-Redirect, X-Sendfile, ...) gets a
+     * not_scannable "offload" event (what it holds is still scanned; a block-mode hit is refused). Fails open.
      */
     public function refuseHttpFoundation(array $info, $response, bool $block): bool
     {
         try {
-            $h = $response->headers;
-            $enc = self::encoding($h->get('Content-Encoding'));
+            $hdrs = self::bagHeaders($response->headers);
+            $enc = self::encoding($hdrs['content-encoding'] ?? null);
             if ($enc !== null) {
-                $this->notScannable($info, $enc . '-encoded');
+                $this->notScannable($info, 'encoding', $enc . '-encoded');
                 return false;
             }
-            [$cs, $bad] = self::scanCharset(self::charset($h->get('Content-Type')));
+            $offload = self::offloaded($hdrs);
+            $partial = self::partial((int) $response->getStatusCode(), $hdrs['content-range'] ?? null);
+            [$cs, $bad] = self::scanCharset(self::charset($hdrs['content-type'] ?? null));
             $body = $response->getContent();
             if ($body === false) {
+                if ($response instanceof \Symfony\Component\HttpFoundation\StreamedResponse) {
+                    $this->wrapStreamed($info, $response, $block, $hdrs); // the buffer flags offload / charset / partial
+                    return false;
+                }
                 if (!$response instanceof \Symfony\Component\HttpFoundation\BinaryFileResponse) {
-                    $this->notScannable($info, 'a streamed response');
+                    $this->notScannable($info, 'stream', 'a streamed response');
                     return false;
                 }
                 $fh = @fopen($response->getFile()->getPathname(), 'rb');
                 if ($fh === false) {
-                    $this->notScannable($info, 'an unreadable file response');
+                    $this->notScannable($info, 'stream', 'an unreadable file response');
                     return false;
                 }
                 $body = '';
@@ -320,19 +463,56 @@ final class Tripwire
                 fclose($fh);
             }
             $n = $this->count((string) $body, $cs);
-            if ($n === 0) {
-                $this->cleanScan($info, (string) $body, $bad);
-                return false;
-            }
-            if ($block) {
+            if ($n > 0 && $block) {
                 $this->event($info, 'blocked', $n);
                 return true;
             }
-            $this->event($info, 'observed', $n);
+            if ($n > 0) {
+                $this->event($info, 'observed', $n);
+            }
+            if ($offload) {
+                $this->notScannable($info, 'offload', 'an offloaded file');
+            } elseif ($n === 0) {
+                $this->cleanScan($info, (string) $body, $bad, $partial);
+            }
             return false;
         } catch (\Throwable $e) {
             $this->guard->onError($e);
             return false;
         }
+    }
+
+    /** run a StreamedResponse's callback inside a TripBuffer (see refuseHttpFoundation); a callback it cannot read is flagged */
+    private function wrapStreamed(array $info, $response, bool $block, array $hdrs): void
+    {
+        $cb = null;
+        if (method_exists($response, 'getCallback')) {
+            $cb = $response->getCallback();
+        } else {
+            $p = new \ReflectionProperty(\Symfony\Component\HttpFoundation\StreamedResponse::class, 'callback');
+            $cb = $p->isInitialized($response) ? $p->getValue($response) : null;
+        }
+        if (!is_callable($cb)) {
+            $this->notScannable($info, 'stream', 'a streamed response without a callback');
+            return;
+        }
+        $trip = $this;
+        $status = (int) $response->getStatusCode();
+        $response->setCallback(static function () use ($trip, $info, $block, $hdrs, $status, $cb) {
+            $b = new TripBuffer($trip, $info, $block, $hdrs, $status);
+            $base = ob_get_level();
+            if (!$b->open()) {
+                $trip->notScannable($info, 'buffer', 'output buffering unavailable');
+                return $cb();
+            }
+            try {
+                return $cb();
+            } finally {
+                $b->end();
+                while (ob_get_level() > $base && @ob_end_flush()) {
+                    // our two buffers (and any the callback left open) end here: what is held is decided first
+                }
+            }
+        });
     }
 }

@@ -624,9 +624,16 @@ final class XDefend
     }
 
     /** a response_tripwire event to the onEvent sink: ref = the marker count ("blocked" / "observed"), null for not_scannable */
-    public function tripEvent(string $action, array $info, ?string $ref): void
+    public function tripEvent(string $action, array $info, ?string $ref, ?string $reason = null): void
     {
-        $this->emit(fn () => $this->ev('response_tripwire', $action, $info, null, $ref));
+        $this->emit(function () use ($action, $info, $ref, $reason): array {
+            $e = $this->ev('response_tripwire', $action, $info, null, $ref);
+            if ($reason !== null) {
+                // guard.js key order: ... ref, reason, method ...
+                $e = array_slice($e, 0, 4, true) + ['reason' => $reason] + $e;
+            }
+            return $e;
+        });
     }
 
     /** one event array with exactly the minimal, PII-light fields (the same keys as guard.js / the other ports). */

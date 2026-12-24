@@ -27,7 +27,23 @@ $extra = [
     'x-fatal' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
     'x-exit' => ['mode' => 'observe', 'tripwire' => ['markers' => [$mark]]],
     'x-range' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
+    'x-bom16le-utf8' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
+    'x-bom16be-none' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
+    'x-bom32le-utf8' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
+    'x-bom32be-none' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
+    'x-bom16le-observe' => ['mode' => 'observe', 'tripwire' => ['markers' => [$mark]]],
+    'x-bom16le-clean' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
+    'x-offload-clean' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
+    'x-offload-late' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
+    'x-offload-hit' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
+    'x-offload-observe-hit' => ['mode' => 'observe', 'tripwire' => ['markers' => [$mark]]],
+    'x-offload-observe-empty' => ['mode' => 'observe', 'tripwire' => ['markers' => [$mark]]],
+    'x-offload-blank' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
+    'x-blocked-idiom' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
 ];
+$offloadHeaders = ['x-offload-clean' => 'X-Accel-Redirect: /protected/report.csv', 'x-offload-late' => 'X-LiteSpeed-Location: /f',
+    'x-offload-hit' => 'X-Sendfile: /srv/secret.txt', 'x-offload-observe-hit' => 'X-Lighttpd-Send-File: /srv/a',
+    'x-offload-observe-empty' => 'X-Accel-Redirect: /protected/a', 'x-offload-blank' => 'X-Sendfile:   '];
 $case = $extra[$id] ?? null;
 if ($case === null) {
     foreach (json_decode((string) file_get_contents(getenv('XDEFEND_TRIP_CASES')), true)['responses'] as $c) {
@@ -120,7 +136,53 @@ switch ($id) {
         exit;
     case 'x-range':
         echo json_encode(['range' => $_SERVER['HTTP_RANGE'] ?? null, 'ifRange' => $_SERVER['HTTP_IF_RANGE'] ?? null,
-            'ae' => $_SERVER['HTTP_ACCEPT_ENCODING'] ?? null, 'ac' => $_SERVER['HTTP_ACCEPT_CHARSET'] ?? null]);
+            'ae' => $_SERVER['HTTP_ACCEPT_ENCODING'] ?? null, 'ac' => $_SERVER['HTTP_ACCEPT_CHARSET'] ?? null,
+            'accept' => $_SERVER['HTTP_ACCEPT'] ?? null]);
+        return;
+    // a body that starts with a byte-order mark is read in the BOM's encoding whatever the declared charset (browsers do)
+    case 'x-bom16le-utf8':
+    case 'x-bom16le-observe':
+        header('Content-Type: text/html; charset=utf-8');
+        echo "\xFF\xFE" . mb_convert_encoding("<p>a $mark b</p>", 'UTF-16LE', 'UTF-8');
+        return;
+    case 'x-bom16le-clean':
+        header('Content-Type: text/html; charset=utf-8');
+        echo "\xFF\xFE" . mb_convert_encoding('<p>nothing here</p>', 'UTF-16LE', 'UTF-8');
+        return;
+    case 'x-bom16be-none':
+        header('Content-Type: application/json'); // PHP adds no default charset to a non-text type
+        echo "\xFE\xFF" . mb_convert_encoding("{\"k\":\"$mark\"}", 'UTF-16BE', 'UTF-8');
+        return;
+    case 'x-bom32le-utf8':
+        header('Content-Type: text/plain; charset=utf-8');
+        echo "\xFF\xFE\x00\x00" . mb_convert_encoding("a $mark b", 'UTF-32LE', 'UTF-8');
+        return;
+    case 'x-bom32be-none':
+        header('Content-Type: application/octet-stream');
+        echo "\x00\x00\xFE\xFF" . mb_convert_encoding("a $mark b", 'UTF-32BE', 'UTF-8');
+        return;
+    // an offload header: the front server would send a file the guard never sees (what the app writes is still scanned)
+    case 'x-offload-clean':
+    case 'x-offload-blank':
+    case 'x-offload-observe-empty':
+        header($offloadHeaders[$id]);
+        return;
+    case 'x-offload-late':
+        echo 'held ';
+        header($offloadHeaders[$id]); // staged after the first write (block mode still holds the head)
+        return;
+    case 'x-offload-hit':
+    case 'x-offload-observe-hit':
+        header($offloadHeaders[$id]);
+        echo "debug $mark";
+        return;
+    // refused at maxScan, then the download idiom removes every buffer: the sink keeps the body "Forbidden" until it goes
+    case 'x-blocked-idiom':
+        echo "row $mark";
+        ob_flush();
+        echo ' more';
+        ob_end_flush();
+        echo ' tail';
         return;
 }
 $r = $case['response'];

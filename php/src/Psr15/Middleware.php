@@ -71,6 +71,10 @@ final class Middleware implements MiddlewareInterface
                     $request = $request->withoutHeader($h);
                 }
                 $request = $request->withHeader('Accept-Encoding', 'identity');
+                $acc = $request->getHeaderLine('Accept');
+                if (stripos($acc, 'charset') !== false) {
+                    $request = $request->withHeader('Accept', Tripwire::stripAcceptCharset($acc));
+                }
             }
             return $this->tripwire($trip, $info, $handler->handle($request), $block);
         }
@@ -97,7 +101,7 @@ final class Middleware implements MiddlewareInterface
         try {
             $enc = Tripwire::encoding($res->getHeaderLine('Content-Encoding') ?: null);
             if ($enc !== null) {
-                $trip->notScannable($info, $enc . '-encoded');
+                $trip->notScannable($info, 'encoding', $enc . '-encoded');
                 return $res;
             }
             $ct = $res->getHeaderLine('Content-Type') ?: null;
@@ -106,7 +110,7 @@ final class Middleware implements MiddlewareInterface
             $body = $res->getBody();
             $seekable = $body->isSeekable();
             if (!$seekable && ($sse || $this->streams === null)) {
-                $trip->notScannable($info, $sse ? 'a non-seekable event stream' : 'a non-seekable body (no StreamFactory)');
+                $trip->notScannable($info, 'stream', $sse ? 'a non-seekable event stream' : 'a non-seekable body (no StreamFactory)');
                 return $res;
             }
             if ($seekable) {
@@ -129,8 +133,17 @@ final class Middleware implements MiddlewareInterface
                 $res = $res->withBody(new JoinedStream($tmp, $body));
             }
             $n = $trip->count($head, $cs);
+            $hdrs = [];
+            foreach (Tripwire::OFFLOAD as $o) {
+                $hdrs[$o] = $res->getHeaderLine($o);
+            }
+            $offload = Tripwire::offloaded($hdrs);
             if ($n === 0) {
-                $trip->cleanScan($info, $head, $bad);
+                if ($offload) {
+                    $trip->notScannable($info, 'offload', 'an offloaded file');
+                } else {
+                    $trip->cleanScan($info, $head, $bad, Tripwire::partial($res->getStatusCode(), $res->getHeaderLine('Content-Range') ?: null));
+                }
                 return $res;
             }
             if ($block && !$sse) {
@@ -140,6 +153,9 @@ final class Middleware implements MiddlewareInterface
                 return $out;
             }
             $trip->event($info, 'observed', $n);
+            if ($offload) {
+                $trip->notScannable($info, 'offload', 'an offloaded file');
+            }
             return $res;
         } catch (\Throwable $e) {
             $this->guard->onError($e);
