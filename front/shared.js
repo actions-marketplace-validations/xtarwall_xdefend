@@ -97,21 +97,24 @@ export function bodyText(b, maxBody) {
   let problem = null;
   const p = (status, reason) => { problem ??= { status, reason }; };
   const binary = BINARY_TYPE.test(t.value);
-  if (t.dup || (e.dup && !b.decoded)) p(400, "duplicate-header");
+  // flags, one per kind of problem, whichever was recorded first (problem keeps only the first: unscannedBody must
+  // not be misled by an earlier one, e.g. two Content-Types masking a gzip body)
+  const flags = { dupHeader: !!(t.dup || (e.dup && !b.decoded)), encoded: false, badCharset: false };
+  if (flags.dupHeader) p(400, "duplicate-header");
   const codings = b.decoded ? [] : e.value.toLowerCase().split(",").map((x) => x.trim()).filter((x) => x && x !== "identity");
-  if (codings.length) { p(415, "content-encoding"); return { problem, binary, contentType: t.value }; }
+  if (codings.length) { flags.encoded = true; p(415, "content-encoding"); return { problem, binary, contentType: t.value, ...flags }; }
   const bytes = b.bytes;
-  if (!bytes || !bytes.length) return { problem, binary, contentType: t.value };
+  if (!bytes || !bytes.length) return { problem, binary, contentType: t.value, ...flags };
   const head = bytes.length > max ? bytes.subarray(0, max) : bytes;
   // the UTF-8 view, NULs removed: what an app that ignores the charset reads, and (NULs gone) the ASCII inside a
   // UTF-16 / UTF-32 body that a parser sniffing the BOM would read
   const utf8 = new TextDecoder().decode(head).replace(/\0/g, "");
   const views = [utf8];
   const cs = charsetOf(t.value);
-  if (cs === null) p(415, "charset");
+  if (cs === null) { flags.badCharset = true; p(415, "charset"); }
   else if (!UTF8.has(cs)) {
     let other;
-    try { other = new TextDecoder(cs).decode(head); } catch { p(415, "charset"); }
+    try { other = new TextDecoder(cs).decode(head); } catch { flags.badCharset = true; p(415, "charset"); }
     if (other !== undefined && other !== utf8) views.unshift(other);   // both views: the declared one, then UTF-8
   }
   // The views are kept apart and each is checked whole (decideViews), never joined and cut: a long declared view
@@ -120,30 +123,46 @@ export function bodyText(b, maxBody) {
   // (single-byte charsets 1:1, UTF-8 at most 2 units per 4 bytes, UTF-16/32 fewer, one U+FFFD per bad byte), and
   // the adapters hand the guard maxBody MAX_BODY, so requestContext's own cut never bites.
   if (b.more || bytes.length > max) p(413, "body-too-large");
-  return { text: views[0], views, problem, binary, contentType: t.value };
+  return { text: views[0], views, problem, binary, contentType: t.value, ...flags };
 }
+
+/** media types whose declared charset strict uploads honours (anything else is judged as UTF-8, whatever charset the
+ *  client names: a charset on multipart, a binary type or an unknown type is the client's word, not the body's) */
+const CHARSET_TEXT = /^(?:application\/(?:json|[\w.+-]+\+json|x-www-form-urlencoded|graphql|xml|[\w.+-]+\+xml|javascript|ecmascript)|text\/[\w.+-]+)\s*(?:;|$)/i;
+/** what a text body never holds: NUL, C0 controls but tab / LF / FF / CR, DEL, C1 controls, U+FFFE / U+FFFF */
+const NOT_TEXT = /[\u0000-\u0008\u000b\u000e-\u001f\u007f-\u009f\ufffe\uffff]/;
+/** the first bytes of common binary formats (a file that starts so is not text, whatever it decodes to). "MZ" is left
+ *  out: two letters a text body may start with (a PE file holds NULs anyway). */
+const SIGNATURES = [[0x25, 0x50, 0x44, 0x46, 0x2d], [0x50, 0x4b, 0x03, 0x04], [0x50, 0x4b, 0x05, 0x06], [0x89, 0x50, 0x4e, 0x47], [0x47, 0x49, 0x46, 0x38],
+  [0xff, 0xd8, 0xff], [0x1f, 0x8b], [0x37, 0x7a, 0xbc, 0xaf], [0x52, 0x61, 0x72, 0x21], [0x7f, 0x45, 0x4c, 0x46], [0xd0, 0xcf, 0x11, 0xe0], [0x00, 0x61, 0x73, 0x6d], [0x28, 0xb5, 0x2f, 0xfd], [0x42, 0x5a, 0x68]];
+const signed = (bytes) => SIGNATURES.some((sig) => bytes.length >= sig.length && sig.every((x, i) => bytes[i] === x));
 
 /** strict uploads (any adapter that reads raw body bytes): whether a body is "unscanned", WHATEVER its Content-Type
  *  says. The client's label never decides it: a zip sent as application/x-zip-compressed, an Office file, a body with no
  *  Content-Type at all are judged by their bytes. Unscanned = longer than maxBody (the rules never saw the rest), still
- *  content-encoded, a charset this runtime cannot decode (or two), or bytes that do not decode cleanly in the declared
- *  charset (UTF-8 when none is declared) or that decode to a NUL. Only a body that decodes cleanly as text in its
- *  declared, supported charset is exempt (a UTF-16 body is judged as UTF-16, so its zero bytes are not counted).
- *  @param {{ problem?: null | { reason: string }, contentType?: string } | null} r  bodyText's result
+ *  content-encoded, two Content-Type / Content-Encoding values, a charset this runtime cannot decode (or two), bytes that
+ *  start like a known binary format, or bytes that do not decode cleanly as text. "Cleanly" = the decoder throws on
+ *  nothing and the text holds no NUL, no control character but tab / LF / FF / CR, no C1 control. The declared charset
+ *  is honoured only on a text media type (JSON, forms, GraphQL, XML, JavaScript, text/*): a client must not make binary
+ *  "decode" by naming windows-1252 (where every byte decodes) or UTF-16 on a multipart or binary body; there, and with
+ *  no charset, the bytes are judged as UTF-8.
+ *  @param {{ problem?: null | { reason: string }, contentType?: string, text?: string, encoded?: boolean, badCharset?: boolean, dupHeader?: boolean } | null} r  bodyText's result
  *  @param {Uint8Array | undefined} bytes  the bytes read (may be longer than maxBody)
  *  @param {boolean} more  there were more bytes than were read */
 export function unscannedBody(r, bytes, more, maxBody) {
   const max = clampBody(maxBody);
   if (more || (bytes && bytes.length > max)) return true;
   const reason = r?.problem?.reason;
-  if (reason === "content-encoding" || reason === "charset") return true;
+  if (r?.encoded || r?.badCharset || reason === "content-encoding" || reason === "charset") return true;
   if (!bytes || !bytes.length) return false;
-  const cs = charsetOf(steeringValue(r?.contentType ?? "", true).value);
+  if (r?.dupHeader || reason === "duplicate-header") return true;   // the app may read the body by the other label
+  if (r && r.text === undefined) return true;                         // bodyText could not read it
+  if (signed(bytes)) return true;
+  const type = steeringValue(r?.contentType ?? "", true).value;
+  const cs = charsetOf(type);
   if (cs === null) return true;
-  try {
-    const text = new TextDecoder(UTF8.has(cs) ? "utf-8" : cs, { fatal: true }).decode(bytes);
-    return text.includes("\0");
-  } catch { return true; }
+  const label = !UTF8.has(cs) && CHARSET_TEXT.test(type) ? cs : "utf-8";
+  try { return NOT_TEXT.test(new TextDecoder(label, { fatal: true }).decode(bytes)); } catch { return true; }
 }
 
 /** guard.decide once per body view (bodyText's `views`), the declared-charset view first: a request is answered as
@@ -151,6 +170,11 @@ export function unscannedBody(r, bytes, more, maxBody) {
  *  twice. One view or none (a parsed body, no body) is a single plain guard.decide. */
 export async function decideViews(guard, info, views, bodyOpt) {
   if (!Array.isArray(views) || views.length < 2) return guard.decide(info, bodyOpt);
+  // strict uploads: info.unscanned is answered only after EVERY view passed the real rules. Left on, the first view's
+  // "body.unscanned" would end the loop before a later view's rule hit (hidden in observe mode, never counted by the
+  // repeat-source limit in block mode). guard.decide checks it after the rules, so one more decide adds only that.
+  const unscanned = info.unscanned === true;
+  info.unscanned = false;
   const tasks = [];
   let d = null;
   for (const v of views) {
@@ -158,6 +182,14 @@ export async function decideViews(guard, info, views, bodyOpt) {
     d = await guard.decide(info, bodyOpt);
     if (d?.tasks?.length) tasks.push(...d.tasks);
     if (d?.respond || d?.rule) break;
+  }
+  if (unscanned) {
+    info.unscanned = true;
+    if (!d?.respond && !d?.rule) {
+      info.body = views[0];
+      d = await guard.decide(info, bodyOpt);
+      if (d?.tasks?.length) tasks.push(...d.tasks);
+    }
   }
   return { ...d, tasks };
 }

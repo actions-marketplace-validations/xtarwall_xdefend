@@ -8,7 +8,11 @@
   (`XDEFEND_STRICT_UPLOADS`: a body the rules could not fully read is refused whatever its `Content-Type` says), the source block length and repeat-source limits (`XDEFEND_BLOCK_SECONDS`,
   `XDEFEND_REPEAT_LIMIT`) and the response tripwire (`XDEFEND_TRIPWIRE_MARKERS` or `_FILE`, `XDEFEND_TRIPWIRE_MAX_SCAN`,
   `XDEFEND_TRIPWIRE_ON_TIMEOUT=open|closed`; the library's own scan, upstream asked for `identity` encoding and the whole
-  response, a block-mode scan bound of 1 s after which the held bytes are scanned and the rest delivered or refused). Forward-auth takes decoys, canary keys, block
+  response, a block-mode scan bound of 1 s after which the held bytes are scanned and the rest refused (`closed`) or
+  delivered and still scanned live up to `maxScan` (`open`, the default: a marker found then cuts the response and drops
+  the upstream); a refused response drops the upstream instead of reading it to the end). Strict uploads judge the bytes:
+  a client charset counts only on a text type, and controls or a binary signature make a body unscanned; a real rule hit
+  in any body view wins over `body.unscanned`. Forward-auth takes decoys, canary keys, block
   seconds and repeat limits, and refuses the body / response settings. Every value is checked at start; a bad one stops
   the server with a message that never carries a key or a marker. All off unless set. Lambda, Cloud Functions, Azure
   Functions and Worker adapters do not read these variables yet.

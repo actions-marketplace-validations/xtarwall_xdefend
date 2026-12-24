@@ -88,7 +88,9 @@ export function createProxy(opts = {}) {
     // response is refused 403 (onTimeout "closed"). Either way one log line, reason "scan_timeout".
     const onTimeout = opts.tripwire.onTimeout === "closed" ? "closed" : "open";
     if (opts.tripwire.onTimeout !== undefined && opts.tripwire.onTimeout !== null && opts.tripwire.onTimeout !== "open" && opts.tripwire.onTimeout !== "closed") throw new Error("xdefend: tripwire.onTimeout must be \"open\" or \"closed\"");
-    tripHold = { markers: [...new Set(opts.tripwire.markers.map(String))], maxScan: Number(opts.tripwire.maxScan) > 0 ? Number(opts.tripwire.maxScan) : TRIP_MAX_SCAN,
+    const markers = [...new Set(opts.tripwire.markers.map(String))];
+    const markerBytes = markers.map((m) => Buffer.from(m, "utf8"));
+    tripHold = { markers, markerBytes, longest: Math.max(...markerBytes.map((b) => b.length)), maxScan: Number(opts.tripwire.maxScan) > 0 ? Number(opts.tripwire.maxScan) : TRIP_MAX_SCAN,
       onTimeout, ms: Number(opts.tripwire.scanTimeoutMs) > 0 ? Number(opts.tripwire.scanTimeoutMs) : TRIP_SCAN_TIMEOUT_MS };
     const tripGuard = createLiveGuard({ mode: isBlocking(guard) ? "block" : "observe", rules: [], rateLimit: false, inspectBody: false, hints: false, onError,
       responseTripwire: { markers: opts.tripwire.markers, ...(opts.tripwire.maxScan ? { maxScan: opts.tripwire.maxScan } : {}) },
@@ -193,6 +195,9 @@ export function createProxy(opts = {}) {
         tripLog(blocking ? "blocked" : "observed", "partial_content", blocking ? 502 : null, req, ip);
         if (blocking) { done = true; ur.on("error", () => {}); upReq.destroy(); answer(res, { status: 502, text: "Bad Gateway" }); return; }
       }
+      // the response finished before the upstream's did (the tripwire refused it 403 at maxScan and swallows the rest):
+      // drop the upstream connection rather than read an endless or huge body to its end
+      res.once("finish", () => { if (!ur.readableEnded) { done = true; ur.on("error", () => {}); ur.unpipe(res); upReq.destroy(); } });
       ur.on("error", (e) => { if (done) return; onError(e); res.destroy(); });   // done: answered here (hold() refused it), the destroy is ours
       ur.on("end", () => { done = true; });
       const ctype = String(outHeaders["content-type"] ?? "");
@@ -251,13 +256,56 @@ export function createProxy(opts = {}) {
       tripLog("not_scannable", "scan_timeout", null, req, ip, { bytesScanned, timeoutMs: tripHold.ms });
       head();
       if (typeof res.flushHeaders === "function") res.flushHeaders();   // the wrapper goes live: these bytes are not buffered again
-      for (const x of chunks) res.write(x);
-      ur.pipe(res); ur.resume();
+      liveScan(req, res, ip, ur, upReq, markDone, Buffer.concat(chunks), n);
     }, tripHold.ms);
     timer.unref?.();
     res.on("close", () => { if (!settled) stop(); });
     ur.on("close", () => { if (!settled) stop(); });   // aborted before its end: nothing is delivered from here
     ur.on("data", onData); ur.on("end", onEnd);
+  }
+
+  /** onTimeout "open", after the scan bound: the response goes out live, still scanned up to maxScan bytes in all. The
+   *  last (longest marker bytes - 1) bytes are held back until the next chunk (or the end) has been checked with them,
+   *  so no marker, even one split across chunks or across the bound, leaves whole or in part before it is seen. On a
+   *  marker the response (headers already sent: no 403 is possible) and the upstream are destroyed and one line is
+   *  logged (action "blocked", reason "live_scan", status null). Past maxScan the rest is piped unscanned, as the
+   *  library's own scan stops at maxScan. A held-back tail that sees no new bytes for the scan bound is released (a
+   *  stream of small messages is not stalled; the residual is a marker split across such a pause). */
+  function liveScan(req, res, ip, ur, upReq, markDone, held, scanned) {
+    const keepN = Math.max(0, tripHold.longest - 1);
+    let tail = held, idle = null, over = false;
+    const hit = (buf) => tripHold.markerBytes.some((m) => buf.indexOf(m) >= 0);
+    const send = (buf) => { if (buf.length && !res.write(buf)) { ur.pause(); res.once("drain", () => { if (!over) ur.resume(); }); } };
+    const release = () => { idle = null; if (over || !tail.length) return; const t = tail; tail = Buffer.alloc(0); send(t); };
+    const arm = () => { clearTimeout(idle); idle = tail.length ? setTimeout(release, tripHold.ms) : null; idle?.unref?.(); };
+    const finish = () => { over = true; clearTimeout(idle); ur.off("data", onData); ur.off("end", onEnd); };
+    const keep = () => { const k = Math.min(tail.length, keepN); send(tail.subarray(0, tail.length - k)); tail = Buffer.from(tail.subarray(tail.length - k)); arm(); };
+    const onData = (c) => {
+      if (over) return;
+      const room = tripHold.maxScan - scanned;
+      const part = c.length <= room ? c : c.subarray(0, room), rest = c.length <= room ? null : c.subarray(room);
+      scanned += part.length;
+      const buf = tail.length ? Buffer.concat([tail, part]) : part;
+      if (hit(buf)) {
+        finish(); markDone();
+        tripLog("blocked", "live_scan", null, req, ip, { bytesScanned: scanned });
+        ur.on("error", () => {}); upReq.destroy(); res.destroy();
+        return;
+      }
+      if (scanned >= tripHold.maxScan) {   // the scan limit: the rest goes out as it comes
+        finish(); tail = Buffer.alloc(0);
+        send(buf); if (rest?.length) send(rest);
+        ur.pipe(res);
+        return;
+      }
+      tail = buf; keep();
+    };
+    const onEnd = () => { if (over) return; finish(); if (tail.length) res.write(tail); res.end(); };
+    res.on("close", () => { if (!over) { finish(); } });
+    // what was held is clean (scanned at the bound): send it, keeping its tail back for the next chunk
+    keep();
+    ur.on("data", onData); ur.on("end", onEnd);
+    ur.resume();
   }
 
   /** the upstream served honey record(s) named in the honey header: each known ref blocks the reader's source (block

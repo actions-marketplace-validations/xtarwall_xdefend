@@ -756,3 +756,130 @@ test("server.js: trap settings from env; a bad one exits 2 without echoing it", 
   const code = await new Promise((r) => { child.on("exit", r); child.kill("SIGTERM"); });
   assert.equal(code, 0);
 });
+
+test("shared: strict uploads ignores a client charset on binary and multipart, and catches controls and binary signatures (XDA item 8)", async () => {
+  const { unscannedBody, bodyText } = await import("../shared.js");
+  const j = (ct, bytes, more = false) => unscannedBody(bodyText({ contentType: ct, bytes, more }, 1024), bytes, more, 1024);
+  // a binary type naming utf-16le: the charset is the client's word, the bytes are judged as UTF-8 (raw NULs)
+  assert.equal(j("application/octet-stream; charset=utf-16le", Buffer.from([0x41, 0x00, 0x42, 0x00, 0x9c, 0x33])), true);
+  // NUL-free binary on a binary type naming windows-1252 (where every byte decodes): judged as UTF-8, invalid
+  assert.equal(j("application/octet-stream; charset=windows-1252", Buffer.from([0xe9, 0x81, 0x9d, 0xff, 0x41])), true);
+  // a text type naming windows-1252, but the bytes start like a PDF (high bytes, no control): the signature decides
+  assert.equal(j("text/plain; charset=windows-1252", Buffer.concat([Buffer.from("%PDF-1.7 "), Buffer.from([0xe2, 0xe3, 0xcf, 0xd3])])), true);
+  // windows-1252 text with C0 control bytes
+  assert.equal(j("text/plain; charset=windows-1252", Buffer.from([0x61, 0x01, 0x02, 0x62, 0xe9])), true);
+  // a declared UTF-16 text body whose code units are controls (binary with isolated NULs)
+  assert.equal(j("text/plain; charset=utf-16le", Buffer.from([0x01, 0x00, 0x7f, 0x00, 0x41, 0x00])), true);
+  // multipart naming windows-1252 with a binary part: judged as UTF-8
+  const mp = Buffer.concat([Buffer.from("--XX\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\n\r\n"), Buffer.from([0xe9, 0xff, 0xfe, 0x80, 0x41]), Buffer.from("\r\n--XX--\r\n")]);
+  assert.equal(j("multipart/form-data; boundary=XX; charset=windows-1252", mp), true);
+  // still clean: tab / CR / LF / FF in windows-1252 text, latin-1 accents, UTF-16 text, a UTF-8 BOM
+  assert.equal(j("text/plain; charset=windows-1252", Buffer.from([0x61, 0x09, 0x62, 0x0d, 0x0a, 0x63, 0x0c, 0xe9])), false);
+  assert.equal(j("text/plain; charset=utf-16le", Buffer.from("hello world", "utf16le")), false);
+  assert.equal(j("application/json", Buffer.from("﻿{\"a\":\"café\"}")), false);
+  // XDA item 9: an earlier problem never masks a later one
+  const dupGz = bodyText({ contentType: ["text/plain", "application/json"], contentEncoding: "gzip", bytes: Buffer.from("hello") }, 1024);
+  assert.equal(dupGz.problem.reason, "duplicate-header");
+  assert.equal(dupGz.encoded, true);
+  assert.equal(unscannedBody(dupGz, Buffer.from("hello"), false, 1024), true);
+  const dupCs = bodyText({ contentType: ["text/plain", "text/plain; charset=utf-7"], bytes: Buffer.from("hello") }, 1024);
+  assert.equal(unscannedBody(dupCs, Buffer.from("hello"), false, 1024), true);   // two Content-Types: the app may read the other
+});
+
+test("traps e2e: strict uploads never hides a real rule hit in a later body view (XDA item 10)", async () => {
+  // odd length: not valid UTF-16LE (unscanned), but its UTF-8 view carries the probe
+  const body = JSON.stringify({ url: "http://169.254.169.254/latest/meta-data/" }) + (JSON.stringify({ url: "http://169.254.169.254/latest/meta-data/" }).length % 2 ? "" : " ");
+  assert.equal(Buffer.byteLength(body) % 2, 1);
+  const headers = { "content-type": "application/json; charset=utf-16le" };
+  const o = await trapFront({ XDEFEND_STRICT_UPLOADS: "1" }, "observe");
+  assert.equal((await send(o.port, { method: "POST", path: "/x", headers, body })).status, 200);
+  const rec = o.logs.find((l) => l.path === "/x");
+  assert.ok(rec && rec.rule !== "body.unscanned" && !rec.rule.startsWith("front."), `real rule reported, got ${rec?.rule}`);
+  // block mode: the real rule is the answer, so the repeat-source limit counts it (2/60/60: the third request is 429)
+  const b = await trapFront({ XDEFEND_STRICT_UPLOADS: "1", XDEFEND_REPEAT_LIMIT: "2/60/60" });
+  assert.equal((await send(b.port, { method: "POST", path: "/x", headers, body })).status, 403);
+  assert.equal((await send(b.port, { method: "POST", path: "/x", headers, body })).status, 403);
+  assert.equal((await send(b.port, { path: "/" })).status, 429);
+  // an unscanned body with no rule hit in any view is still body.unscanned
+  const c = await trapFront({ XDEFEND_STRICT_UPLOADS: "1" });
+  assert.equal((await send(c.port, { method: "POST", path: "/y", headers, body: "hello" })).status, 403);
+  assert.equal(c.logs.find((l) => l.path === "/y")?.rule, "body.unscanned");
+});
+
+/** an upstream that answers `first`, then sends chunks for ever (or as `script` says); counts closed sockets */
+async function dripUpstream(script) {
+  const st = { closed: 0 };
+  const srv = http.createServer((req, res) => {
+    req.resume();
+    req.socket.on("close", () => { st.closed++; });
+    res.writeHead(200, { "content-type": "text/plain" });
+    script(req, res);
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  servers.push(() => new Promise((r) => { srv.closeAllConnections(); srv.close(() => r()); }));
+  return { url: `http://127.0.0.1:${srv.address().port}`, st };
+}
+/** GET, the whole body until it ends or the connection breaks: { status, text, broken } */
+const collect = (port, path) => new Promise((resolve, reject) => {
+  const req = http.get({ host: "127.0.0.1", port, path, agent: false }, (res) => {
+    let b = "", fin = false;
+    const done = (broken) => { if (fin) return; fin = true; resolve({ status: res.statusCode, text: b, broken }); };
+    res.on("data", (c) => { b += c; });
+    res.on("end", () => done(false)); res.on("error", () => done(true)); res.on("close", () => done(!res.complete));
+  });
+  req.on("error", reject);
+});
+
+test("traps e2e: a response the tripwire refused at maxScan drops the upstream, never reads it to the end (XDA2 residual 6)", async () => {
+  const u = await dripUpstream((_q, res) => {
+    res.write(`{"k":"${SECRET_MARKER}"`);
+    const iv = setInterval(() => { if (res.writable) res.write("z".repeat(16_384)); }, 5);
+    res.on("close", () => clearInterval(iv));
+  });
+  const t = await trapOptions({ XDEFEND_TRIPWIRE_MARKERS: SECRET_MARKER });
+  const f = await front({ upstream: u.url, mode: "block", tripwire: t.tripwire });
+  const t0 = Date.now();
+  const r = await send(f.port, { path: "/endless" });
+  assert.equal(r.status, 403);
+  assert.ok(Date.now() - t0 < 1000);
+  await new Promise((r2) => setTimeout(r2, 200));
+  assert.equal(u.st.closed, 1, "upstream connection dropped");
+});
+
+test("traps e2e: onTimeout open keeps scanning the live stream up to maxScan; a marker split across the bound is never delivered (XDA item 11)", async () => {
+  const half = SECRET_MARKER.length / 2;
+  const u = await dripUpstream((req, res) => {
+    if (req.url === "/split") {   // a marker cut in two by a pause past the scan bound
+      res.write("hello-world-clean-" + SECRET_MARKER.slice(0, half));
+      setTimeout(() => { if (res.writable) res.write(SECRET_MARKER.slice(half) + "-rest"); }, 350);
+      return;
+    }
+    if (req.url === "/late") {   // a marker well after the bound, in a later chunk
+      res.write("start-");
+      setTimeout(() => { if (res.writable) res.write("x".repeat(100)); }, 300);
+      setTimeout(() => { if (res.writable) res.write(`{"k":"${SECRET_MARKER}"}`); }, 450);
+      return;
+    }
+    // a clean slow stream: arrives whole
+    res.write("part1-");
+    setTimeout(() => res.write("part2-" + "y".repeat(40)), 300);
+    setTimeout(() => res.end("-end"), 450);
+  });
+  const t = await trapOptions({ XDEFEND_TRIPWIRE_MARKERS: SECRET_MARKER });
+  const errs = [];
+  const f = await front({ upstream: u.url, mode: "block", tripwire: { ...t.tripwire, scanTimeoutMs: 200 }, onError: (e) => errs.push(e) });
+  const a = await collect(f.port, "/split");
+  assert.equal(a.status, 200);
+  assert.ok(a.broken, "the response is cut, not ended");
+  assert.ok(!a.text.includes(SECRET_MARKER.slice(0, half)), `no marker bytes delivered: ${a.text}`);
+  assert.ok(a.text.startsWith("hello"), "the clean bytes before it were delivered");
+  const b = await collect(f.port, "/late");
+  assert.ok(b.broken && !b.text.includes(SECRET_MARKER));
+  assert.equal(f.logs.filter((l) => l.reason === "live_scan" && l.xdefend === "blocked").length, 2);
+  await new Promise((r2) => setTimeout(r2, 100));
+  assert.equal(u.st.closed, 2, "both upstream connections dropped");
+  const c = await collect(f.port, "/clean");
+  assert.deepEqual(c, { status: 200, text: "part1-part2-" + "y".repeat(40) + "-end", broken: false });
+  assert.ok(!JSON.stringify(f.logs).includes(SECRET_MARKER));
+  assert.equal(errs.length, 0, errs.map((e) => e.message).join("; "));
+});
