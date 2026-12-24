@@ -15,7 +15,7 @@ from xdefend import create_guard
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CASES = json.load(open(os.path.join(HERE, "..", "..", "conformance", "tripwire-cases.json"), encoding="utf-8"))
-CAPS = {"untypedOptions"}   # Python takes any value; it has no explicit response flush (ASGI / WSGI / Django)
+CAPS = {"untypedOptions", "charset", "partial"}   # Python takes any value; it has no explicit response flush (ASGI / WSGI / Django)
 # Python runs the STRICT (never silent) answers where a case has them: a block-mode event stream is still counted
 MARK = "CANARY_7f3a9b2c4d"
 THROWS = {"not a string": "not a string", "not an object": r"markers, maxScan", "no usable marker": "no usable marker",
@@ -25,7 +25,8 @@ UA = REQ["headers"]["user-agent"]
 
 
 def chunks_of(case):
-    return [c.encode("utf-8") if isinstance(c, str) else b"x" * c["pad"] for c in case["response"]["chunks"]]
+    return [c.encode("utf-8") if isinstance(c, str) else bytes.fromhex(c["hex"]) if "hex" in c else b"x" * c["pad"]
+            for c in case["response"]["chunks"]]
 
 
 def make_guard(mode, tripwire, events, errors=None, **extra):
@@ -193,7 +194,9 @@ def check(case, status, hs, body, events):
     tev = [e for e in events if e["type"] == "response_tripwire"]
     assert [{"action": e["action"], "ref": e["ref"]} for e in tev] == exp["events"], (case["id"], tev)
     for e in tev:
-        assert list(e) == ["type", "action", "ruleId", "ref", "method", "path", "ip", "asn", "country", "userAgent", "timestamp"]
+        reason = ["reason"] if e["action"] == "not_scannable" else []   # as guard.js: only a not_scannable event has it
+        assert list(e) == ["type", "action", "ruleId", "ref"] + reason + ["method", "path", "ip", "asn", "country", "userAgent", "timestamp"]
+        assert e.get("reason") in ((None,) if not reason else ("encoding", "charset", "partial")), (case["id"], e)
         assert (e["ruleId"], e["method"], e["path"], e["userAgent"]) == (None, "GET", "/export", UA)
         assert not re.search(r"SECRET|CANARY|HONEY|MARKER-", json.dumps(e))
     if status == 403:
@@ -657,3 +660,66 @@ def test_on_timeout_is_validated_but_has_no_effect():
         create_guard(response_tripwire={"markers": [MARK], "onTimeout": "later"})
     with pytest.raises(ValueError, match="not a string"):
         create_guard(response_tripwire={"markers": {"a": MARK}})
+
+
+# ---- FIN-D (FIX-LIST-XDB 17): a 206 / Content-Range body is a partial reading ---------------------------------------
+def _trip(events):
+    return [(e["action"], e["ref"], e.get("reason")) for e in events if e["type"] == "response_tripwire"]
+
+
+@pytest.mark.parametrize("mode", ["block", "observe"])
+def test_partial_206_or_content_range_is_flagged_once_in_every_adapter(mode):
+    cases = [(206, {}), (200, {"content-range": "bytes 0-9/100"}), (206, {"content-range": "bytes 0-9/100"})]
+    for status, headers in cases:
+        for adapter in ("asgi", "wsgi", "django-content", "django-streaming"):
+            events, errors = [], []
+            chunks = [b"01234", b"56789"]
+            if adapter.startswith("django"):
+                settings = {"mode": mode, "hints": False, "on_event": events.append, "on_error": errors.append,
+                            "response_tripwire": {"markers": [MARK]}}
+                got = run_django(settings, status, headers, chunks, adapter.endswith("streaming"))
+            else:
+                g = make_guard(mode, {"markers": [MARK]}, events, errors)
+                got = (run_asgi if adapter == "asgi" else run_wsgi)(g, status, headers, chunks)
+            assert got[0] == status and got[2] == b"0123456789", (adapter, status, headers)
+            assert _trip(events) == [("not_scannable", None, "partial")], (adapter, status, headers, events)
+            assert len(errors) == 1 and "partial" in str(errors[0]) and MARK not in str(errors[0])
+
+
+@pytest.mark.parametrize("mode", ["block", "observe"])
+def test_partial_hit_still_decides_and_charset_wins_and_empty_says_nothing(mode):
+    events = []
+    g = make_guard(mode, {"markers": [MARK]}, events)
+    # a marker in the range: a normal hit (refused / observed), never a partial event
+    status, hs, body = run_wsgi(g, 206, {"content-range": "bytes 0-16/100"}, [MARK.encode()])
+    assert _trip(events) == [("blocked" if mode == "block" else "observed", "1", None)]
+    assert status == (403 if mode == "block" else 206)
+    # an undecodable charset on a 206 wins over partial (as guard.js): one event, reason charset
+    events.clear()
+    run_asgi(g, 206, {"content-type": "text/plain; charset=x-no-such-charset"}, [b"plain bytes"])
+    assert _trip(events) == [("not_scannable", None, "charset")]
+    # an empty 206 body: nothing was read, nothing to say
+    events.clear()
+    run_asgi(g, 206, {"content-range": "bytes */100"}, [])
+    assert events == []
+    # every such response gets its own event; on_error stays once per guard per reason
+    events.clear()
+    for _ in range(3):
+        run_asgi(g, 206, {}, [b"abc"])
+    assert _trip(events) == [("not_scannable", None, "partial")] * 3
+
+
+def test_python_only_not_scannable_reasons_are_named():
+    events = []
+    g = make_guard("block", {"markers": [MARK]}, events)
+    run_wsgi(g, 200, {"content-encoding": "br"}, [b"x"])
+    assert _trip(events) == [("not_scannable", None, "encoding")]
+    events.clear()
+
+    def view(req):
+        r = _Resp(streaming=[b"x"])
+        r.is_async = True
+        return r
+    with fake_django({"mode": "observe", "hints": False, "on_event": events.append, "response_tripwire": {"markers": [MARK]}}) as M:
+        M(view)(django_request())
+    assert _trip(events) == [("not_scannable", None, "async")]
