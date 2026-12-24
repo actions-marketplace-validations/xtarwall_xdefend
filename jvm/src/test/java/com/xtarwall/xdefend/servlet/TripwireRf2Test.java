@@ -11,6 +11,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.xtarwall.xdefend.Event;
 import com.xtarwall.xdefend.Feeds;
 import com.xtarwall.xdefend.Mode;
+import jakarta.servlet.AsyncContext;
+import jakarta.servlet.AsyncEvent;
+import jakarta.servlet.AsyncListener;
 import jakarta.servlet.DispatcherType;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.http.HttpServletRequest;
@@ -191,5 +194,63 @@ class TripwireRf2Test {
         f3.doFilter(dispatch(DispatcherType.REQUEST), new TripwireTest.Res().proxy(), (rq, rs) -> ((HttpServletResponse) rs).sendError(500));
         f3.doFilter(dispatch(DispatcherType.REQUEST), new TripwireTest.Res().proxy(), (rq, rs) -> {});
         assertFalse(errs3.stream().anyMatch(e -> String.valueOf(e.getMessage()).contains("DispatcherType.ERROR")), errs3.toString());
+    }
+
+    // ---- FIX-LIST-XDB #25: block mode reports an offload header on sendError / sendRedirect / async ----------------
+
+    @Test
+    void blockModeReportsAnOffloadOnSendErrorAndSendRedirect() throws Exception {
+        List<FilterChain> apps = List.of(
+            (rq, rs) -> { ((HttpServletResponse) rs).setHeader("X-Sendfile", "/f"); ((HttpServletResponse) rs).sendError(404); },
+            (rq, rs) -> { ((HttpServletResponse) rs).setHeader("X-Sendfile", "/f"); ((HttpServletResponse) rs).sendError(404, "gone"); },
+            (rq, rs) -> { ((HttpServletResponse) rs).setHeader("X-Accel-Redirect", "/f"); ((HttpServletResponse) rs).sendRedirect("/next"); },
+            (rq, rs) -> {
+                ((HttpServletResponse) rs).setHeader("X-Sendfile", "/f");
+                rs.getOutputStream().write("held".getBytes(StandardCharsets.UTF_8));
+                ((HttpServletResponse) rs).sendError(500);
+            });
+        int i = 0;
+        for (FilterChain app : apps) {
+            for (Mode mode : List.of(Mode.BLOCK, Mode.OBSERVE)) {
+                List<Event> evs = new ArrayList<>();
+                TripwireTest.Res res = new TripwireTest.Res();
+                new XDefendFilter(guard(mode, evs, new ArrayList<>(), null)).doFilter(get(List.of(), null), res.proxy(), app);
+                assertEquals(List.of("not_scannable:offload"), shape(evs), "app " + i + " " + mode);
+            }
+            i++;
+        }
+    }
+
+    static Map<String, Function<Object[], Object>> asyncRequest(List<AsyncListener> listeners, AsyncContext[] ctx) {
+        AsyncContext ac = (AsyncContext) java.lang.reflect.Proxy.newProxyInstance(TripwireRf2Test.class.getClassLoader(), new Class<?>[] {AsyncContext.class}, (p, m, a) -> {
+            if (m.getName().equals("addListener")) listeners.add((AsyncListener) a[0]);
+            return null;
+        });
+        ctx[0] = ac;
+        Map<String, Function<Object[], Object>> extra = new LinkedHashMap<>();
+        extra.put("isAsyncStarted", a -> true);
+        extra.put("getAsyncContext", a -> ac);
+        return extra;
+    }
+
+    @Test
+    void blockModeReportsAnOffloadOnAsyncBeforeAndAfterDoFilter() throws Exception {
+        for (boolean before : List.of(true, false)) {
+            for (Mode mode : List.of(Mode.BLOCK, Mode.OBSERVE)) {
+                List<Event> evs = new ArrayList<>();
+                List<AsyncListener> listeners = new ArrayList<>();
+                AsyncContext[] ac = {null};
+                HttpServletResponse[] later = {null};
+                new XDefendFilter(guard(mode, evs, new ArrayList<>(), null)).doFilter(get(List.of(), asyncRequest(listeners, ac)), new TripwireTest.Res().proxy(), (rq, rs) -> {
+                    if (before) ((HttpServletResponse) rs).setHeader("X-Sendfile", "/f");
+                    later[0] = (HttpServletResponse) rs;
+                });
+                if (!before) later[0].setHeader("X-Sendfile", "/f");
+                for (AsyncListener l : new ArrayList<>(listeners)) l.onComplete(new AsyncEvent(ac[0]));
+                List<String> got = shape(evs);
+                assertEquals(1, got.stream().filter("not_scannable:offload"::equals).count(), (before ? "before " : "after ") + mode + " " + got);
+                assertFalse(got.stream().anyMatch(x -> x.startsWith("blocked") || x.startsWith("observed")), got.toString());
+            }
+        }
     }
 }

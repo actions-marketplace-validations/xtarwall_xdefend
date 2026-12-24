@@ -127,7 +127,8 @@ final class TripResponse extends HttpServletResponseWrapper {
     private void check() throws IOException {
         if (checked) return;
         checked = true;
-        if (!block) offloadCheck(); // observe: the head leaves as written (block mode reports it in live())
+        // observe: the head leaves as written; block mode reports it in live(), or here when the response is already live
+        if (!block || state == LIVE) offloadCheck();
         String enc = Tripwire.encoding(w.getHeader("Content-Encoding"));
         if (enc != null) {
             unscannable = true;
@@ -282,7 +283,8 @@ final class TripResponse extends HttpServletResponseWrapper {
         done = true;
         if (chars != null) chars.drain(true); // a dangling half of a surrogate pair is encoded (as the charset's '?')
         try {
-            if (!block) offloadCheck(); // a response that only set the header (an empty body) is seen here
+            // a response that only set the header (an empty body) is seen here; block mode too once it went live
+            if (!block || state == LIVE) offloadCheck();
             if (state == BUFFERING) {
                 if (held.size() == 0) {
                     offloadCheck();
@@ -322,7 +324,7 @@ final class TripResponse extends HttpServletResponseWrapper {
             if (state == BUFFERING) {
                 if (held.size() > 0) decide();
                 if (state == BLOCKED) return;
-                state = LIVE;
+                live(); // the head can leave from now on: an offload header is reported
                 if (!reported && !unscannable) tw.notScannable(info, "async", "async response, cannot be held");
             }
             r.getAsyncContext().addListener(new AsyncListener() {
@@ -343,6 +345,7 @@ final class TripResponse extends HttpServletResponseWrapper {
 
     private void finishQuietly() {
         try {
+            if (state == LIVE) offloadCheck(); // an offload header set after doFilter returned (async)
             if (state == LIVE && n > 0) report();
             done = true;
         } catch (RuntimeException e) {
@@ -446,7 +449,14 @@ final class TripResponse extends HttpServletResponseWrapper {
         boolean sent = state == LIVE && w.isCommitted();
         held.reset();
         if (chars != null) chars.discard(false);
-        if (state == BUFFERING) state = LIVE;
+        if (state == BUFFERING) {
+            try {
+                offloadCheck(); // the error page / redirect is delivered: an offload header on it is reported
+            } catch (RuntimeException e) {
+                guard.onError(new IllegalStateException("xdefend: response tripwire: " + e, e)); // fail open
+            }
+            state = LIVE;
+        }
         if (sent && n > 0) {
             try {
                 report();

@@ -115,6 +115,13 @@ class TripwireTest {
                         body.reset();
                         committed = true;
                         return null;
+                    case "sendRedirect":
+                        if (committed) throw new IllegalStateException("committed");
+                        status = 302;
+                        headers.put("location", (String) a[0]);
+                        body.reset();
+                        committed = true;
+                        return null;
                     case "hashCode": return System.identityHashCode(p);
                     case "equals": return p == a[0];
                     case "toString": return "response";
