@@ -175,3 +175,43 @@ test("Worker tripwire: its mode follows the main guard per request (a console sw
   mode = "observe";
   assert.equal((await w.fetch(req("https://app.example.com/a"), env(), ctx)).status, 200);   // and back
 });
+
+/* ---------- XDA5: any non-identity content-encoding is unscannable; SSE logged / refused (FIX-LIST XDA 17-18) ---------- */
+test("Worker tripwire (FIX-LIST XDA 17): identity was asked for, so ANY other content-encoding (gzip, x-gzip, deflate, br) is logged, and refused 502 with closed", async () => {
+  const MARK = "xd-marker-7f3a9c";
+  for (const enc of ["gzip", "x-gzip", "deflate", "br", "gzip, br"]) {
+    const f = async () => new Response("opaque", { status: 200, headers: { "content-encoding": enc } });
+    const logs = [];
+    const open = await createOriginWorker({ fetch: f, log: (x) => logs.push(x) }).fetch(req("https://app.example.com/a"), env({ XDEFEND_MODE: "block", XDEFEND_TRIPWIRE_MARKERS: MARK }), {});
+    assert.equal(open.status, 200, enc);
+    assert.equal(logs.find((l) => l.reason === "content_encoding")?.xdefend, "not_scannable", enc);
+    const clogs = [];
+    const closed = await createOriginWorker({ fetch: f, log: (x) => clogs.push(x) }).fetch(req("https://app.example.com/a"), env({ XDEFEND_MODE: "block", XDEFEND_TRIPWIRE_MARKERS: MARK, XDEFEND_TRIPWIRE_ON_TIMEOUT: "closed" }), {});
+    assert.equal(closed.status, 502, enc);
+    assert.equal(clogs.find((l) => l.reason === "content_encoding")?.xdefend, "blocked", enc);
+  }
+  // identity (or no header) is scanned as before: no content_encoding line, a marker still refused 403
+  for (const h of [{ "content-encoding": "identity" }, {}]) {
+    const logs = [];
+    const r = await createOriginWorker({ fetch: async () => new Response(`{"k":"${MARK}"}`, { status: 200, headers: h }), log: (x) => logs.push(x) }).fetch(req("https://app.example.com/a"), env({ XDEFEND_MODE: "block", XDEFEND_TRIPWIRE_MARKERS: MARK, XDEFEND_TRIPWIRE_ON_TIMEOUT: "closed" }), {});
+    assert.equal(r.status, 403);
+    assert.equal(logs.find((l) => l.reason === "content_encoding"), undefined);
+  }
+});
+
+test("Worker tripwire (FIX-LIST XDA 18): a text/event-stream response is never silent: refused 502 in block with closed, else delivered and logged not_scannable", async () => {
+  const MARK = "xd-marker-7f3a9c";
+  const f = async () => new Response(`data: ${MARK}\n\n`, { status: 200, headers: { "content-type": "text/event-stream; charset=utf-8" } });
+  const clogs = [];
+  const closed = await createOriginWorker({ fetch: f, log: (x) => clogs.push(x) }).fetch(req("https://app.example.com/events"), env({ XDEFEND_MODE: "block", XDEFEND_TRIPWIRE_MARKERS: MARK, XDEFEND_TRIPWIRE_ON_TIMEOUT: "closed" }), {});
+  assert.equal(closed.status, 502);
+  assert.ok(!(await closed.text()).includes(MARK));
+  assert.deepEqual((({ xdefend, reason, status }) => ({ xdefend, reason, status }))(clogs.find((l) => l.reason === "sse")), { xdefend: "blocked", reason: "sse", status: 502 });
+  for (const e of [{ XDEFEND_MODE: "block" }, {}]) {   // block with open, and observe
+    const logs = [];
+    const r = await createOriginWorker({ fetch: f, log: (x) => logs.push(x) }).fetch(req("https://app.example.com/events"), env({ ...e, XDEFEND_TRIPWIRE_MARKERS: MARK }), {});
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("content-type"), "text/event-stream; charset=utf-8");
+    assert.equal(logs.find((l) => l.reason === "sse")?.xdefend, "not_scannable");
+  }
+});
