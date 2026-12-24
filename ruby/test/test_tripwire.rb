@@ -372,5 +372,9 @@ class TestTripwire < Minitest::Test
                  XDefend::Feeds.describe_feed_event(ev.merge("action" => "observed", "ref" => "1"))
     assert_equal "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned — check the guard's mounting (GET /export).",
                  XDefend::Feeds.describe_feed_event(ev.merge("action" => "not_scannable", "ref" => nil))
+    assert_equal "Delivered an outgoing response in a charset the guard cannot decode; only its UTF-8 reading was checked (GET /export).",
+                 XDefend::Feeds.describe_feed_event(ev.merge("action" => "not_scannable", "ref" => nil, "reason" => "charset"))
+    assert_equal "Delivered a partial (206) outgoing response; only the part sent was checked, a marker split across ranges is not seen (GET /export).",
+                 XDefend::Feeds.describe_feed_event(ev.merge("action" => "not_scannable", "ref" => nil, "reason" => "partial"))
   end
 end

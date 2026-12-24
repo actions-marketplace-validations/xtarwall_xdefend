@@ -130,6 +130,13 @@ final class Feeds
         }
         if ($t === 'response_tripwire') {
             if (($ev['action'] ?? null) === 'not_scannable') {
+                $reason = $ev['reason'] ?? null;
+                if ($reason === 'charset') {
+                    return 'Delivered an outgoing response in a charset the guard cannot decode; only its UTF-8 reading was checked (' . $where . ').';
+                }
+                if ($reason === 'partial') {
+                    return 'Delivered a partial (206) outgoing response; only the part sent was checked, a marker split across ranges is not seen (' . $where . ').';
+                }
                 return "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned \u{2014} check the guard's mounting (" . $where . ').';
             }
             $ref = $ev['ref'] ?? null;

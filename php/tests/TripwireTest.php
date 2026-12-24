@@ -418,6 +418,8 @@ T::test('tripwire: feeds severity and description (feeds.js word for word)', sta
     T::eq('Recorded an outgoing response carrying 1 planted marker(s) (GET /export).', Feeds::describeFeedEvent($ev + ['action' => 'observed', 'ref' => '1']));
     T::eq("Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned \u{2014} check the guard's mounting (GET /export).",
         Feeds::describeFeedEvent($ev + ['action' => 'not_scannable', 'ref' => null]));
+    T::eq('Delivered an outgoing response in a charset the guard cannot decode; only its UTF-8 reading was checked (GET /export).', Feeds::describeFeedEvent($ev + ['action' => 'not_scannable', 'ref' => null, 'reason' => 'charset']));
+    T::eq('Delivered a partial (206) outgoing response; only the part sent was checked, a marker split across ranges is not seen (GET /export).', Feeds::describeFeedEvent($ev + ['action' => 'not_scannable', 'ref' => null, 'reason' => 'partial']));
 });
 
 if (class_exists(\Nyholm\Psr7\Factory\Psr17Factory::class) && interface_exists(\Psr\Http\Server\RequestHandlerInterface::class)) {
