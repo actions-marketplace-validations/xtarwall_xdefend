@@ -24,7 +24,7 @@ auto_prepend_file = /path/to/vendor/xtarwall/xdefend/prepend.php
 Options come from the environment (`XDEFEND_MODE=block`, `XDEFEND_DISABLE=rule.a,rule.b`, `XDEFEND_HINTS=0`,
 `XDEFEND_PROXY_HOPS=1`, `XDEFEND_MAX_READ`, `XDEFEND_MAX_UPLOAD`, decoy routes `XDEFEND_DECOYS=/admin-old,/wp-login.php`
 (exact paths, comma-separated, not `/` alone; a touch answers 404 and, with the shared store, that source's next request 403; a bad
-entry is written to the error log and leaves only the decoy routes off), and the response tripwire below:
+entry is skipped on its own and named in the error log, once, while the valid entries stay on; at most 256, the first 256 kept), and the response tripwire below:
 `XDEFEND_TRIPWIRE_MARKERS` or `XDEFEND_TRIPWIRE_MARKERS_FILE`, `XDEFEND_TRIPWIRE_MAX_SCAN`; under FPM set them with
 `env[XDEFEND_MODE] = block` in the pool).
 Tested: `tests/PhpParserTest.php` starts `php -d auto_prepend_file=php/prepend.php -S …` with an app that holds no XDefend code.

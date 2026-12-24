@@ -369,7 +369,8 @@ final class Globals
      *  for decoy blocks and rate limits: XDEFEND_SHARED_STATE (0 / false / off = per-process state only; 1 / true / on
      *  = on even under plain CLI; file = the file store; apcu = APCu, opt-in only) and XDEFEND_SHARED_STATE_DIR (the
      *  folder of the file store and of the HMAC key), and decoy routes: XDEFEND_DECOYS (comma list of exact paths, see
-     *  decoysFromEnv; a bad entry is logged and leaves only the decoy routes off). A bad tripwire or decoy setting is
+     *  decoysFromEnv; a bad entry is skipped on its own and named in the log, the valid ones stay on; past 256 the
+     *  first 256 stay on). A bad tripwire or decoy setting is
      *  logged once per process, and once per 24 h across requests with the shared store (logOnce), not per request */
     public static function optionsFromEnv(): array
     {
@@ -408,14 +409,14 @@ final class Globals
         } elseif ($ssv !== null && in_array($ssv, ['1', 'true', 'on', 'yes'], true)) {
             $o['sharedState'] = true;
         }
-        try {
-            $dr = self::decoysFromEnv($env);
-            if ($dr !== null) {
-                $o['decoys'] = $dr;
-            }
-        } catch (\InvalidArgumentException $e) {
-            // as the tripwire below: logged (once, see logOnce), and only the decoy routes off (never the whole guard for a typo)
-            self::logOnce($e->getMessage() . '; the decoy routes are OFF (the request guard still runs)', $o['sharedState'] ?? null);
+        $dr = self::decoysFromEnv($env, $problem);
+        if ($dr !== null) {
+            $o['decoys'] = $dr;
+        }
+        if ($problem !== null) {
+            // 0.1.9 item 18: a bad entry is skipped on its own (the valid ones stay on, never the whole guard off for a
+            // typo); the message names the skipped entries and is logged once (see logOnce)
+            self::logOnce($problem, $o['sharedState'] ?? null);
         }
         try {
             $t = self::tripwireFromEnv($env);
@@ -461,29 +462,50 @@ final class Globals
      * whitespace, control character, '?' or '#', not be '/' alone (every home-page visitor would be blocked), and be at
      * most ENV_DECOY_MAX_BYTES; at most ENV_DECOYS_MAX entries.
      * A touch answers 404 and, with the shared store, the source's next request 403 (the decoyId is 'env:' + the path).
-     * Null when unset or blank; throws InvalidArgumentException naming the variable and entry number on a bad entry.
+     * 0.1.9 item 18: a bad entry is SKIPPED on its own (the valid entries stay on), and past ENV_DECOYS_MAX the first
+     * ENV_DECOYS_MAX stay on; $problem is then set to one message naming the variable and the skipped entry numbers (never
+     * the entry text: it may hold control characters), else null. Null when unset, blank, or no entry is valid.
      * @param callable(string): ?string $env
      */
-    public static function decoysFromEnv(callable $env): ?array
+    public static function decoysFromEnv(callable $env, ?string &$problem = null): ?array
     {
+        $problem = null;
         $v = $env('XDEFEND_DECOYS');
         if ($v === null) {
             return null;
         }
         $routes = [];
+        $bad = [];
+        $over = 0;
         foreach (explode(',', $v) as $i => $p) {
             $p = trim($p);
             if ($p === '' || isset($routes[$p])) {
                 continue;
             }
             if ($p[0] !== '/' || $p === '/' || strlen($p) > self::ENV_DECOY_MAX_BYTES || preg_match('/[\x00-\x20\x7f?#]/', $p)) {
-                throw new \InvalidArgumentException('XDEFEND_DECOYS entry ' . ($i + 1) . ': a decoy route is a path starting with /,'
-                    . ' not / alone (the home page; no spaces, control characters, ? or #), at most ' . self::ENV_DECOY_MAX_BYTES . ' bytes');
+                $bad[] = $i + 1;
+                continue;
             }
             if (count($routes) >= self::ENV_DECOYS_MAX) {
-                throw new \InvalidArgumentException('XDEFEND_DECOYS: at most ' . self::ENV_DECOYS_MAX . ' decoy routes');
+                $over++;
+                continue;
             }
             $routes[$p] = ['path' => $p, 'decoyId' => 'env:' . $p];
+        }
+        $parts = [];
+        if ($bad) {
+            $n = count($bad);
+            $list = implode(', ', array_slice($bad, 0, 10)) . ($n > 10 ? ' and ' . ($n - 10) . ' more' : '');
+            $parts[] = 'XDEFEND_DECOYS ' . ($n === 1 ? 'entry ' : 'entries ') . $list . ' skipped: a decoy route is a path starting'
+                . ' with /, not / alone (the home page; no spaces, control characters, ? or #), at most ' . self::ENV_DECOY_MAX_BYTES . ' bytes';
+        }
+        if ($over > 0) {
+            $parts[] = 'XDEFEND_DECOYS: at most ' . self::ENV_DECOYS_MAX . ' decoy routes, the first ' . self::ENV_DECOYS_MAX
+                . ' are on and ' . $over . ' more skipped';
+        }
+        if ($parts) {
+            $problem = implode('; ', $parts) . ($routes ? '; the other decoy routes stay on' : '; the decoy routes are OFF')
+                . ' (the request guard still runs)';
         }
         return $routes ? ['routes' => array_values($routes)] : null;
     }

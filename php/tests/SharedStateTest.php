@@ -1352,26 +1352,41 @@ T::test('XD018 12: a greedy flood needs >= 8 distinct /32s (IPv6) or /16s (IPv4)
     }
 });
 
-T::test('XD018 9: prepend.php env XDEFEND_DECOYS="/admin-old,/wp-login.php" turns on decoy routes (exact paths); a bad entry is logged and leaves only the decoys off', function (): void {
+T::test('XD018 9 + 0.1.9 item 18: prepend.php env XDEFEND_DECOYS="/admin-old,/wp-login.php" turns on decoy routes (exact paths); a bad entry is skipped on its own and named in the message', function (): void {
     $env = static fn (array $m): callable => static fn (string $k): ?string => $m[$k] ?? null;
     T::eq(['routes' => [['path' => '/admin-old', 'decoyId' => 'env:/admin-old'], ['path' => '/wp-login.php', 'decoyId' => 'env:/wp-login.php']]],
-        XDefend\Globals::decoysFromEnv($env(['XDEFEND_DECOYS' => ' /admin-old , /wp-login.php,,/admin-old '])), 'trimmed, blanks and repeats dropped');
-    T::eq(null, XDefend\Globals::decoysFromEnv($env([])), 'unset: no decoys');
-    T::eq(null, XDefend\Globals::decoysFromEnv($env(['XDEFEND_DECOYS' => ' , '])), 'only blanks: no decoys');
-    foreach (['admin-old' => 1, '/' => 1, '/ok, / ' => 2, '/ok,/a b' => 2, "/x\x01" => 1, '/a?b=1' => 1, '/a#b' => 1, '/' . str_repeat('a', 2048) => 1] as $bad => $n) {
-        try {
-            XDefend\Globals::decoysFromEnv($env(['XDEFEND_DECOYS' => $bad]));
-            T::ok(false, 'refused: ' . json_encode($bad));
-        } catch (\InvalidArgumentException $e) {
-            T::ok(strpos($e->getMessage(), 'XDEFEND_DECOYS') !== false && strpos($e->getMessage(), "entry $n") !== false, 'names the variable and entry: ' . $e->getMessage());
-        }
+        XDefend\Globals::decoysFromEnv($env(['XDEFEND_DECOYS' => ' /admin-old , /wp-login.php,,/admin-old ']), $msg), 'trimmed, blanks and repeats dropped');
+    T::eq(null, $msg, 'all good: no message');
+    T::eq(null, XDefend\Globals::decoysFromEnv($env([]), $msg), 'unset: no decoys');
+    T::eq(null, $msg, 'unset: no message');
+    T::eq(null, XDefend\Globals::decoysFromEnv($env(['XDEFEND_DECOYS' => ' , ']), $msg), 'only blanks: no decoys');
+    T::eq(null, $msg, 'only blanks: no message');
+    // a bad entry alone: no decoys, and the message names it
+    foreach (['admin-old', '/', ' / ', "/x\x01", '/a?b=1', '/a#b', '/' . str_repeat('a', 2048)] as $bad) {
+        $msg = null;
+        T::eq(null, XDefend\Globals::decoysFromEnv($env(['XDEFEND_DECOYS' => $bad]), $msg), 'refused alone: ' . json_encode($bad));
+        T::ok(is_string($msg) && strpos($msg, 'XDEFEND_DECOYS entry 1 skipped') !== false, 'names the variable and entry: ' . json_encode($msg));
+        T::ok(strpos((string) $msg, 'decoy routes are OFF') !== false, 'none left: says the decoy routes are off');
+        T::ok(strpos((string) $msg, "\x01") === false && strpos((string) $msg, 'aaaaaaaa') === false, 'never echoes the entry itself');
     }
-    try {
-        XDefend\Globals::decoysFromEnv($env(['XDEFEND_DECOYS' => implode(',', array_map(static fn ($i) => "/d$i", range(1, 257)))]));
-        T::ok(false, 'more than 256 refused');
-    } catch (\InvalidArgumentException $e) {
-        T::ok(strpos($e->getMessage(), 'XDEFEND_DECOYS') !== false, 'too many: names the variable');
+    // a bad entry among good ones: skipped on its own, the good ones stay on
+    foreach (['/ok, / ' => [2], '/ok,/a b' => [2], "/ok,/x\x01,/a?b=1" => [2, 3], '/a#b,/ok' => [1], '/' . str_repeat('a', 2048) . ',/ok' => [1]] as $mixed => $nums) {
+        $msg = null;
+        T::eq(['routes' => [['path' => '/ok', 'decoyId' => 'env:/ok']]], XDefend\Globals::decoysFromEnv($env(['XDEFEND_DECOYS' => $mixed]), $msg), 'the good entry stays: ' . json_encode($mixed));
+        $want = count($nums) === 1 ? 'XDEFEND_DECOYS entry ' . $nums[0] . ' skipped' : 'XDEFEND_DECOYS entries ' . implode(', ', $nums) . ' skipped';
+        T::ok(strpos((string) $msg, $want) !== false, 'names the skipped entries (' . $want . '): ' . json_encode($msg));
+        T::ok(strpos((string) $msg, 'the other decoy routes stay on') !== false, 'says the others stay on');
     }
+    // many bad entries: the message lists the first 10 numbers, then how many more
+    $msg = null;
+    XDefend\Globals::decoysFromEnv($env(['XDEFEND_DECOYS' => '/ok,' . implode(',', array_fill(0, 30, 'bad'))]), $msg);
+    T::ok(strpos((string) $msg, 'entries 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 and 20 more skipped') !== false, 'bounded list: ' . json_encode($msg));
+    // over 256: the first 256 stay on, the rest skipped, said once
+    $msg = null;
+    $many = XDefend\Globals::decoysFromEnv($env(['XDEFEND_DECOYS' => implode(',', array_map(static fn ($i) => "/d$i", range(1, 260)))]), $msg);
+    T::eq(256, count($many['routes'] ?? []), 'more than 256: the first 256 kept');
+    T::eq('/d256', $many['routes'][255]['path'] ?? null, 'in order');
+    T::ok(strpos((string) $msg, 'XDEFEND_DECOYS') !== false && strpos((string) $msg, 'at most 256') !== false && strpos((string) $msg, '4 more skipped') !== false, 'too many: named: ' . json_encode($msg));
     putenv('XDEFEND_DECOYS=/admin-old,/wp-login.php');
     try {
         $o = XDefend\Globals::optionsFromEnv();
@@ -1388,8 +1403,10 @@ T::test('XD018 9: prepend.php env XDEFEND_DECOYS="/admin-old,/wp-login.php" turn
     register_shutdown_function(static function () use ($log): void {
         @unlink($log);
     });
+    XDefend\SharedState::resetToldForTests();
     putenv('XDEFEND_DECOYS=admin-old');
     putenv('XDEFEND_MODE=block');
+    putenv('XDEFEND_SHARED_STATE=off');
     $old = ini_set('error_log', $log);
     try {
         $o = XDefend\Globals::optionsFromEnv();
@@ -1397,11 +1414,57 @@ T::test('XD018 9: prepend.php env XDEFEND_DECOYS="/admin-old,/wp-login.php" turn
         ini_set('error_log', (string) $old);
         putenv('XDEFEND_DECOYS');
         putenv('XDEFEND_MODE');
+        putenv('XDEFEND_SHARED_STATE');
     }
-    T::ok(!isset($o['decoys']), 'a bad entry: decoys off');
+    T::ok(!isset($o['decoys']), 'the only entry bad: decoys off');
     T::eq('block', $o['mode'] ?? null, 'the rest of the options stay');
     $logged = (string) @file_get_contents($log);
-    T::ok(strpos($logged, 'XDEFEND_DECOYS') !== false && strpos($logged, 'decoy routes are OFF') !== false, 'logged: ' . $logged);
+    T::ok(strpos($logged, 'XDEFEND_DECOYS entry 1 skipped') !== false && strpos($logged, 'decoy routes are OFF') !== false, 'logged: ' . $logged);
+    XDefend\SharedState::resetToldForTests();
+});
+
+T::test('0.1.9 item 18: XDEFEND_DECOYS="/admin-old,/,bad entry" keeps /admin-old on (404 then 403) and logs the two skipped entries once; "/" alone means no decoys and the guard still runs', function (): void {
+    $log = xdTmpDir() . '.log';
+    register_shutdown_function(static function () use ($log): void {
+        @unlink($log);
+    });
+    $run = static function (array $vars) use ($log): array {
+        foreach ($vars as $k => $v) {
+            putenv("$k=$v");
+        }
+        $old = ini_set('error_log', $log);
+        try {
+            return XDefend\Globals::optionsFromEnv();
+        } finally {
+            ini_set('error_log', (string) $old);
+            foreach ($vars as $k => $v) {
+                putenv($k);
+            }
+        }
+    };
+    $dir = xdTmpDir();
+    XDefend\SharedState::resetToldForTests();
+    $vars = ['XDEFEND_DECOYS' => '/admin-old,/,bad entry', 'XDEFEND_MODE' => 'block', 'XDEFEND_HINTS' => '0', 'XDEFEND_SHARED_STATE_DIR' => $dir];
+    $o = $run($vars);
+    $o2 = $run($vars);
+    T::eq([['path' => '/admin-old', 'decoyId' => 'env:/admin-old']], $o['decoys']['routes'] ?? null, 'the valid entry stays on');
+    T::eq($o, $o2, 'same options on the next request');
+    $logged = (string) @file_get_contents($log);
+    T::eq(1, substr_count($logged, 'XDEFEND_DECOYS entries 2, 3 skipped'), 'the skipped entries named, once: ' . $logged);
+    T::ok(strpos($logged, 'the other decoy routes stay on') !== false, 'and the rest stay on');
+    T::ok(strpos($logged, 'bad entry') === false, 'the entry text is not echoed');
+    $g = static fn () => XDefend\XDefend::create($o);
+    T::eq(404, $g()->decide(xdReq('/admin-old', '203.0.113.140'))['respond']['status'] ?? null, '/admin-old answers 404');
+    T::eq(403, $g()->decide(xdReq('/', '203.0.113.140'))['respond']['status'] ?? null, 'that source is 403 on its next request');
+    T::eq(null, $g()->decide(xdReq('/', '203.0.113.141'))['respond'], 'the home page is no decoy: another source passes');
+    // "/" alone: no decoys, the request guard still runs
+    $o = $run(['XDEFEND_DECOYS' => '/', 'XDEFEND_MODE' => 'block', 'XDEFEND_HINTS' => '0', 'XDEFEND_SHARED_STATE_DIR' => $dir]);
+    T::ok(!isset($o['decoys']), '"/" alone: no decoys');
+    T::eq('block', $o['mode'] ?? null, 'the guard options stay');
+    $g = XDefend\XDefend::create($o);
+    T::eq(null, $g->decide(xdReq('/', '203.0.113.142'))['respond'], 'the home page passes');
+    T::eq(403, $g->decide(xdReq('/?file=../../../../etc/passwd', '203.0.113.143'))['respond']['status'] ?? null, 'the request guard still blocks an attack');
+    XDefend\SharedState::resetToldForTests();
 });
 
 T::test('0.1.9 item 17: a bad XDEFEND_DECOYS entry (or tripwire setting) is logged once per process and, with the shared store, once per 24 h across requests, never once per request', function (): void {
@@ -1439,9 +1502,11 @@ T::test('0.1.9 item 17: a bad XDEFEND_DECOYS entry (or tripwire setting) is logg
     T::eq(1, $count('decoy routes are OFF'), 'a later request (fresh process state, same store): not logged again');
     T::ok(count(glob($dir . '/xdefend-*-told-*') ?: []) >= 2, 'the markers live in the store folder');
     // another bad entry is a different message: told on its own
+    $o = $run(['XDEFEND_DECOYS' => '/ok,/a b', 'XDEFEND_SHARED_STATE_DIR' => $dir]);
     $run(['XDEFEND_DECOYS' => '/ok,/a b', 'XDEFEND_SHARED_STATE_DIR' => $dir]);
-    T::eq(2, $count('decoy routes are OFF'), 'a different bad entry is logged once');
-    T::ok($count('XDEFEND_DECOYS entry 2') === 1, 'naming its entry');
+    T::eq('/ok', $o['decoys']['routes'][0]['path'] ?? null, 'the good entry stays on (0.1.9 item 18)');
+    T::eq(1, $count('the other decoy routes stay on'), 'a different bad entry is logged once');
+    T::ok($count('XDEFEND_DECOYS entry 2 skipped') === 1, 'naming its entry');
     // no usable store (shared state off): once per process all the same
     XDefend\SharedState::resetToldForTests();
     $run(['XDEFEND_DECOYS' => 'admin-old', 'XDEFEND_SHARED_STATE' => 'off']);
