@@ -308,3 +308,37 @@ test("parity: every conformance request case, mapped to each proxy's headers, ge
   assert.ok(table.na.every((x) => / envoy: | (nginx|traefik|caddy): an empty target/.test(x)), table.na.join("\n"));
   console.log(`# forward-auth parity: ${table.same} checks, ${table.stricter} stricter (dot segments), ${table.bodyDropped} with the body dropped, ${table.na.length} n/a (absolute-form via Envoy, empty target via header proxies)`);
 });
+
+/* ---------- trap settings in forward-auth (front/traps.js) ---------- */
+import { trapOptions } from "../traps.js";
+
+test("auth traps: a decoy route is denied (nginx: 403, caddy: 404) and the source is then denied (block mode)", async () => {
+  for (const [proxy, want] of [["nginx", 403], ["caddy", 404]]) {
+    const t = await trapOptions({ XDEFEND_DECOY_ROUTES: "/old-admin" }, "auth");
+    const { ask } = await start({ proxy, mode: "block", guardOptions: t.guardOptions });
+    const q = (uri, ip) => { const s = shape(proxy, { method: "GET", uri, ip }); return ask(s.headers, { method: s.method, path: s.path }); };
+    assert.equal((await q("/old-admin", "203.0.113.9")).status, want, proxy);
+    assert.equal((await q("/", "203.0.113.9")).status, 403, proxy);
+    assert.equal((await q("/", "203.0.113.10")).status, 200, proxy);
+  }
+});
+
+test("auth traps: a canary key is denied 401 (caddy) and repeat matches get 429", async () => {
+  const t = await trapOptions({ XDEFEND_CANARY_KEYS: "billing=sk_live_canary_0123456789", XDEFEND_REPEAT_LIMIT: "2/60/60" }, "auth");
+  const { ask, logs } = await start({ proxy: "caddy", mode: "block", guardOptions: t.guardOptions });
+  const q = (uri, ip, headers) => { const s = shape("caddy", { method: "GET", uri, ip, headers }); return ask(s.headers, { method: s.method, path: s.path }); };
+  assert.equal((await q("/", "203.0.113.20", { authorization: "Bearer sk_live_canary_0123456789" })).status, 401);
+  assert.ok(!JSON.stringify(logs).includes("sk_live_canary_0123456789"));
+  assert.equal((await q("/.env", "203.0.113.21")).status, 403);
+  assert.equal((await q("/.env", "203.0.113.21")).status, 403);
+  assert.equal((await q("/", "203.0.113.21")).status, 429);
+});
+
+test("auth server.js: a proxy-only trap setting stops the start (exit 2)", async () => {
+  const { spawn } = await import("node:child_process");
+  const child = spawn(process.execPath, [new URL("../auth/server.js", import.meta.url).pathname], { env: { PATH: process.env.PATH, XDEFEND_AUTH_PROXY: "nginx", XDEFEND_TRUSTED_PROXIES: "loopback", XDEFEND_TRIPWIRE_MARKERS: "xd-marker-7f3a9c" }, stdio: ["ignore", "ignore", "pipe"] });
+  let err = ""; child.stderr.on("data", (c) => { err += c; });
+  assert.equal(await new Promise((r) => child.on("exit", r)), 2);
+  assert.match(err, /reverse proxy only/);
+  assert.ok(!err.includes("xd-marker-7f3a9c"));
+});

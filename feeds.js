@@ -12,7 +12,7 @@
 //                                                          //   unscanned, a warning
 //     ruleId: string | null,   // the matched rule id (rule_match / a slammed rule); null otherwise
 //     ref: string | null,      // the decoy id (decoy_hit), slam id (slam_blocked) or marker count (response_tripwire); null for a not_scannable tripwire
-//     reason?: "encoding" | "charset" | "partial" | "scan_timeout",   // ONLY a not_scannable tripwire (or a refused timeout)
+//     reason?: "encoding" | "charset" | "partial" | "offload" | "scan_timeout",   // ONLY a not_scannable tripwire (or a refused timeout)
 //     bytesScanned?: number, limit?: number, timeoutMs?: number,   // ONLY a Worker tripwire scan that hit its time bound
 //                              //   (action not_scannable = delivered, blocked = onTimeout "closed")
 //     method: string, path: string,              // path has no query string
@@ -58,6 +58,8 @@ export function describeFeedEvent(ev) {
     if (ev.action === "not_scannable") {
       if (ev.reason === "charset") return `Delivered an outgoing response in a charset the guard cannot decode; only its UTF-8 reading was checked (${where}).`;
       if (ev.reason === "partial") return `Delivered a partial (206) outgoing response; only the part sent was checked, a marker split across ranges is not seen (${where}).`;
+      if (ev.reason === "offload") return `Delivered an outgoing response that hands a file to the front server (X-Accel-Redirect / X-Sendfile); that file was not scanned, only the body the app wrote (${where}).`;
+      if (ev.reason === "upgrade") return `Delivered an upgraded or hijacked connection; what it carries goes straight to the socket and is not scanned (${where}).`;
       return `Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned — check the guard's mounting (${where}).`;
     }
     return `${ev.action === "blocked" ? "Refused an outgoing response carrying" : "Recorded an outgoing response carrying"} ${ev.ref ?? "?"} planted marker(s) (${where}).`;

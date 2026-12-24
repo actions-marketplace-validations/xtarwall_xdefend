@@ -758,3 +758,108 @@ test("express block: a non-ASCII marker is found in a Latin-1 and a Shift_JIS bo
   assert.equal(r2.status, 403, "Shift_JIS marker refused");
   assert.deepEqual(trips(events).map((e) => e.action), ["blocked", "blocked"]);
 });
+
+// ---- review fix round (RF-1): BOM sniff, offloaded responses, writeHead after the head left ------------------------
+const bom16le = (s) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(s, "utf16le")]);
+const bom32be = (s) => Buffer.concat([Buffer.from([0x00, 0x00, 0xfe, 0xff]), ...[...s].map((ch) => { const b = Buffer.alloc(4); b.writeUInt32BE(ch.codePointAt(0)); return b; })]);
+/** a real server whose app sets `headers` and ends with `body`; returns the response and the tripwire events */
+async function tripRun(mode, headers, body) {
+  const events = [];
+  const g = createLiveGuard({ mode, hints: false, onEvent: (e) => events.push(e), responseTripwire: { markers: [MARK] } });
+  const r = await hit(serve(g, (req, res) => { for (const [k, v] of Object.entries(headers)) res.setHeader(k, v); res.end(body); }));
+  await new Promise((s) => setTimeout(s, 5));
+  return { r, events: events.filter((e) => e.type === "response_tripwire") };
+}
+
+test("express block: a UTF-16 BOM body labelled charset=utf-8, or with no charset, is read in UTF-16 -> 403", async () => {
+  for (const ct of ["text/html; charset=utf-8", "text/html", undefined]) {
+    const { r, events } = await tripRun("block", ct ? { "content-type": ct } : {}, bom16le(`<p>${MARK}</p>`));
+    assert.equal(r.status, 403, String(ct));
+    assert.deepEqual(events.map((e) => e.action), ["blocked"]);
+  }
+  const u32 = await tripRun("block", { "content-type": "text/plain; charset=utf-8" }, bom32be(`k=${MARK}`));
+  assert.equal(u32.r.status, 403, "UTF-32BE BOM");
+});
+
+test("express block: a clean UTF-16 BOM body labelled utf-8 is delivered with no event (the sniff never flags)", async () => {
+  const { r, events } = await tripRun("block", { "content-type": "text/html; charset=utf-8" }, bom16le("nothing to see here"));
+  assert.equal(r.status, 200);
+  assert.deepEqual(events, []);
+});
+
+test("worker block: a UTF-16 BOM body labelled charset=utf-8 -> 403", async () => {
+  const g = createLiveGuard({ mode: "block", responseTripwire: { markers: [MARK] } });
+  const fetchFn = g.worker(async () => new Response(bom16le(`<p>${MARK}</p>`), { status: 200, headers: { "content-type": "text/html; charset=utf-8" } }));
+  const tasks = [];
+  const res = await fetchFn(wreq(), {}, { waitUntil: (p) => tasks.push(p) });
+  assert.equal(res.status, 403);
+  await Promise.allSettled(tasks);
+});
+
+test("express: an offloaded response (X-Accel-Redirect / X-Sendfile / ...) gets ONE not_scannable event, reason offload", async () => {
+  for (const [mode, h] of [["block", "x-accel-redirect"], ["block", "x-sendfile"], ["observe", "x-litespeed-location"], ["observe", "x-lighttpd-send-file"]]) {
+    const { r, events } = await tripRun(mode, { [h]: "/protected/report.csv" }, "");
+    assert.equal(r.status, 200, `${mode} ${h}`);
+    assert.deepEqual(events.map((e) => [e.action, e.reason, e.ref]), [["not_scannable", "offload", null]], `${mode} ${h}`);
+    assert.doesNotMatch(JSON.stringify(events), /protected|report/, "the event never carries the header value");
+  }
+  // an empty header value is not an offload
+  const none = await tripRun("block", { "x-accel-redirect": "" }, "plain body");
+  assert.deepEqual(none.events, []);
+});
+
+test("express block: an offloaded response whose own body carries a marker is refused (no offload event)", async () => {
+  const { r, events } = await tripRun("block", { "x-accel-redirect": "/files/a" }, `x ${MARK}`);
+  assert.equal(r.status, 403);
+  assert.deepEqual(events.map((e) => e.action), ["blocked"]);
+});
+
+test("express block: an offload header declared only through writeHead(...) is seen", async () => {
+  const events = [];
+  const g = createLiveGuard({ mode: "block", hints: false, onEvent: (e) => events.push(e), responseTripwire: { markers: [MARK] } });
+  const r = await hit(serve(g, (req, res) => { res.writeHead(200, { "X-Sendfile": "/srv/a" }); res.end(); }));
+  await new Promise((s) => setTimeout(s, 5));
+  assert.equal(r.status, 200);
+  assert.deepEqual(events.map((e) => e.reason), ["offload"]);
+});
+
+test("worker: an offloaded response gets a not_scannable offload event, body-less or not; a marker in its body is refused", async () => {
+  for (const [mode, body] of [["block", null], ["block", "see file"], ["observe", null]]) {
+    const events = [];
+    const g = createLiveGuard({ mode, onEvent: (e) => events.push(e), responseTripwire: { markers: [MARK] } });
+    const fetchFn = g.worker(async () => new Response(body, { status: 200, headers: { "x-accel-redirect": "/protected/a" } }));
+    const tasks = [];
+    const res = await fetchFn(wreq(), {}, { waitUntil: (p) => tasks.push(p) });
+    await Promise.allSettled(tasks);
+    assert.equal(res.status, 200, `${mode} ${body}`);
+    assert.deepEqual(events.filter((e) => e.type === "response_tripwire").map((e) => [e.action, e.reason]), [["not_scannable", "offload"]], `${mode} ${body}`);
+  }
+  const g = createLiveGuard({ mode: "block", responseTripwire: { markers: [MARK] } });
+  const fetchFn = g.worker(async () => new Response(`x ${MARK}`, { status: 200, headers: { "x-sendfile": "/srv/a" } }));
+  const res = await fetchFn(wreq(), {}, { waitUntil: () => {} });
+  assert.equal(res.status, 403);
+});
+
+test("express block: a writeHead after the head left throws ERR_HTTP_HEADERS_SENT like plain Node (while buffering the last one wins)", async () => {
+  const seen = [];
+  const g = createLiveGuard({ mode: "block", responseTripwire: { markers: [MARK] } });
+  const appFor = (kind) => (req, res) => {
+    res.writeHead(200, { "content-type": "text/plain" });
+    if (kind === "flush") res.flushHeaders();
+    if (kind === "full") res.write("a".repeat(70_000));
+    try { res.writeHead(500); seen.push([kind, "no throw", res.headersSent]); } catch (e) { seen.push([kind, e.code, res.headersSent]); }
+    res.end("ok");
+  };
+  for (const kind of ["flush", "full"]) await hit(serve(g, appFor(kind)));
+  assert.deepEqual(seen, [["flush", "ERR_HTTP_HEADERS_SENT", true], ["full", "ERR_HTTP_HEADERS_SENT", true]]);
+  seen.length = 0;
+  const r = await hit(serve(g, appFor("buffering")));
+  assert.deepEqual(seen, [["buffering", "no throw", false]], "while block mode buffers, the head has not left: the last writeHead wins");
+  assert.equal(r.status, 500);
+});
+
+test("conformance/tripwire-cases.json matches what the guard answers (gen-tripwire-cases.mjs --check)", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const out = execFileSync(process.execPath, [new URL("../conformance/test/gen-tripwire-cases.mjs", import.meta.url).pathname, "--check"], { encoding: "utf8" });
+  assert.match(out, /matches the guard/);
+});

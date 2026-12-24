@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+- **Front door: trap settings.** The reverse proxy (`front/proxy`) now takes decoy routes (`XDEFEND_DECOY_ROUTES`),
+  canary keys (`XDEFEND_CANARY_KEYS` or `_FILE`, hashed at start, never logged), honey records (`XDEFEND_HONEY_RECORDS`:
+  the app names a served honey record in a response header the proxy strips), strict uploads
+  (`XDEFEND_STRICT_UPLOADS`: a body the rules could not fully read is refused whatever its `Content-Type` says), the source block length and repeat-source limits (`XDEFEND_BLOCK_SECONDS`,
+  `XDEFEND_REPEAT_LIMIT`) and the response tripwire (`XDEFEND_TRIPWIRE_MARKERS` or `_FILE`, `XDEFEND_TRIPWIRE_MAX_SCAN`,
+  `XDEFEND_TRIPWIRE_ON_TIMEOUT=open|closed`; the library's own scan, upstream asked for `identity` encoding and the whole
+  response, a block-mode scan bound of 1 s after which the held bytes are scanned and the rest refused (`closed`) or
+  delivered and still scanned live up to `maxScan` (`open`, the default: a marker found then cuts the response and drops
+  the upstream); a refused response drops the upstream instead of reading it to the end). Strict uploads judge the bytes:
+  a client charset counts only on a text type, and controls or a binary signature make a body unscanned; a real rule hit
+  in any body view wins over `body.unscanned`. Forward-auth takes decoys, canary keys, block
+  seconds and repeat limits, and refuses the body / response settings. Every value is checked at start; a bad one stops
+  the server with a message that never carries a key or a marker. All off unless set. The Lambda, Cloud Functions and
+  Azure Functions wrappers (and Lambda@Edge, through `opts.env`) read decoy routes, canary keys, block seconds and repeat
+  limits and refuse the tripwire, honey records and strict uploads by name; the Cloudflare Worker reads the same plus the
+  response tripwire (the library's Worker scan) and refuses honey records, strict uploads and `*_FILE`. One pure parser
+  (`front/traps-core.js`) checks them for every adapter.
+- **Front door: review fixes (PR #48).** Decoy routes match any spelling an upstream may route to the same handler
+  (percent-decoded unreserved characters and `%2F`, `//`, `;params`, `.` / `..`, `\`, case, a trailing `/`; the library's
+  `createDecoyGuard` gains this canonical match, with case folded only under the new `ignoreCase` option, which the front
+  door turns on). A mistyped `id=sha256:` canary, a marker longer than `XDEFEND_TRIPWIRE_MAX_SCAN` (counted in UTF-8 bytes),
+  a misspelt trap setting name and a honey header the traffic needs (`authorization`, `cookie`, `content-length`, ...)
+  stop the server. `XDEFEND_DECOY_ROUTES_FILE` and `XDEFEND_HONEY_RECORDS_FILE` are read. The tripwire's mode follows
+  the guard per request in the proxy and the Worker; the proxy finds markers in UTF-16 / UTF-32 and declared non-UTF-8
+  bodies, scans SSE live, never releases a held-back tail while the client is not reading, logs observe-mode hits at a
+  full window or an abort, and with `closed` refuses (`502`) SSE, an unknown charset or a content-encoding it cannot
+  read. The Worker drops `Range` / `If-Range`, asks for `identity`, refuses a `206` in block mode and takes
+  `opts.tripwire` beside `opts.guard`; Lambda@Edge reads `XDEFEND_MODE`, `XDEFEND_DISABLE` and the body settings from
+  `opts.env`.
 - **Docs:** install lines point at the registries; all eight runtimes are released.
 - **Response tripwire in every runtime (opt-in, default off).** Python (ASGI, WSGI, Django), Go (`Middleware`), the JVM
   (`XDefendFilter`), PHP (plain PHP, PSR-15, Laravel, Symfony), Ruby (`XDefend::Rack`), Rust (tower layer) and .NET
@@ -27,7 +56,25 @@
 - **JVM:** one decision event per response, as guard.js: an observe-mode `sendError(sc, msg)` after a committed body
   that carried a marker no longer adds a second `observed` event (after the commit the container never sends `msg`, so
   it is not counted).
-<!-- FIN-B: Rust tower layer API line (final shape) + version note goes here. -->
+- **Rust:** the response tripwire is `XDefendLayer::new(o).tripwire()` / `XDefendTripLayer` (its service's body must be
+  a `xdefend::tower::ResponseBody`: axum's `Body` with feature `axum`, or http-body-util's `BoxBody` / `UnsyncBoxBody`).
+  `XDefendLayer` keeps its `R: From<String>` response-body bound, so `String` and `Full<Bytes>` tower services compile
+  again; a plain layer with the option set gives each response a `not_scannable` event and one `on_error` warning
+  naming `.tripwire()`. axum's `Body` implements `ResponseBody` only with feature `axum`; the `axum-core` dependency is
+  removed. An undecodable charset is scanned as UTF-8 (`not_scannable` when clean and non-empty); UTF-16 labels other
+  than `utf-16le` are read both ways; a clean 206 / `Content-Range` response is `not_scannable` (guard.js parity).
+  Version note: crates.io already has 0.2.0 (checked 24 Dec 2026) and `rust/Cargo.toml` still says 0.2.0; `Options`
+  gained the public field `response_tripwire`, so the crate needs 0.3.0 at its release (not bumped here).
+- **Response tripwire (JavaScript): PR #47 review fixes.** (1) A body that starts with a byte-order mark is also read in
+  the encoding the mark names (UTF-16LE / UTF-16BE / UTF-32LE / UTF-32BE), whatever the declared charset or with none:
+  a UTF-16 body labelled `charset=utf-8` used to leave in block mode with no event (a browser lets the BOM win). (2) A
+  delivered response with a non-empty `X-Accel-Redirect`, `X-Sendfile`, `X-LiteSpeed-Location` or
+  `X-Lighttpd-Send-File` header gets a `not_scannable` event with `reason: "offload"` in `express()` and `worker()`
+  (the front server sends a file the guard never saw); any body the app wrote is still scanned and a marker in it is
+  refused. (3) Pinned: in block mode a `writeHead()` after the head left throws `ERR_HTTP_HEADERS_SENT` as in plain
+  Node; while the response is held the last `writeHead()` wins. Shared vectors: `conformance/tripwire-cases.json` gains
+  BOM cases (`requires: ["bom"]`) and offload cases (`requires: ["offload"]`); a port runs them once it advertises the
+  capability. `feeds.js` describes the `offload` and `upgrade` reasons; `npm test` now runs the generator's `--check`.
 - **Response tripwire (JavaScript): review fixes.** (1) With `compression()` mounted OUTSIDE the guard (the README's own
   setup), `express()` no longer mistakes the outer layer's `Content-Encoding: gzip` for the app's: the app's
   content-encoding is snapshotted once, just before the head or the first byte leaves the guard, and only that snapshot

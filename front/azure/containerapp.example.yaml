@@ -21,6 +21,10 @@ properties:
           # rate limits key on clients and not on the ingress:
           # - name: XDEFEND_TRUST_PROXY
           #   value: "1"
+          # Traps (decoy routes, canary keys, honey records, strict uploads, repeat limits, response tripwire):
+          # the XDEFEND_* settings in front/README.md "Trap settings"; keep canary keys and markers in a secret, e.g.
+          # - name: XDEFEND_DECOY_ROUTES
+          #   value: "/wp-admin-old"
         resources: { cpu: 0.25, memory: 0.5Gi }
         probes:
           - type: Liveness
