@@ -42,8 +42,9 @@ namespace XDefend;
  * match windows are counts, not blocks (FIX-LIST item 24): a family's full window half drops the oldest window of that
  * family's most crowded network (a network at its share drops its own oldest), so a new source is counted, except that a
  * window at the threshold whose hold was refused is never dropped (0.1.8 item 6): when nothing else can go, the NEW
- * source's window still goes in, past the network's share or into its family's WINDOW_EXTRA (0.1.8 item 13); only a
- * family holding FAMILY_CAP + WINDOW_EXTRA threshold windows refuses it (told once, CAP). A source whose hold
+ * source's window still goes in (0.1.8 item 13): one past its network's share, then in place of its own network's
+ * threshold window closest to expiry, and into its family's WINDOW_EXTRA; past that, the family's threshold window
+ * closest to expiry goes. A source whose hold
  * is refused at a cap keeps its own repeat-match window and gets 429 while that window is at the threshold (FIX-LIST
  * item 27): no record- or network-wide bucket, so a full table never limits an unrelated source. An 'o' field in an
  * older record is ignored and dropped on the next write. A record over MAX_BYTES, unreadable,
@@ -78,7 +79,8 @@ final class SharedState
     /**
      * repeat-match windows a family may keep past FAMILY_CAP, used only when every window it could drop is at the
      * threshold (a refused hold's 429; 0.1.8 item 13): a new source is still counted, and an IPv6 count flood still
-     * never takes IPv4's half (the windows table holds at most RECORD_CAP + 2 x WINDOW_EXTRA)
+     * never takes IPv4's half (the windows table holds at most RECORD_CAP + 2 x WINDOW_EXTRA; past a family's extra,
+     * its threshold window closest to expiry goes)
      */
     public const WINDOW_EXTRA = 8;
     /** one record's size limit (a full record is about 24 KB) */

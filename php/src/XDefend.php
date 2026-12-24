@@ -1239,10 +1239,23 @@ final class XDefend
                 }
             }
             // a window at the threshold (its hold was refused at a cap, FIX-LIST item 27) is never dropped to make room
-            // (0.1.8 item 6): it is that source's 429. When a network's share holds only such windows, the NEW window
-            // still goes in past the share (0.1.8 item 13; the family caps below still bound it).
+            // for ANOTHER network's source (0.1.8 item 6): it is that source's 429. A new source is still always counted
+            // (0.1.8 item 13): when its network's share holds only such windows, it goes in one past the share, and
+            // after that the network gives up its OWN threshold window closest to expiry (a network churns only itself)
             $limited = function ($x) use ($t, $rl): bool {
                 return self::windowWait($this->counts[$x], $t, $rl) > 0;
+            };
+            $soonest = function (array $xs) use ($t, $rl): string {
+                $v = null;
+                $best = INF;
+                foreach ($xs as $x => $_) {
+                    $wt = self::windowWait($this->counts[$x], $t, $rl);
+                    if ($wt < $best) {
+                        $best = $wt;
+                        $v = (string) $x;
+                    }
+                }
+                return (string) $v;
             };
             foreach ([1, 2] as $i) {
                 while (($s = $this->nets[$keys[$i]] ?? null) && count($s) >= self::netShare($i)) {
@@ -1254,7 +1267,10 @@ final class XDefend
                         }
                     }
                     if ($v === null) {
-                        break;
+                        if (count($s) <= self::netShare($i)) {
+                            break; // one past the share
+                        }
+                        $v = $soonest($s);
                     }
                     $this->uncount($v);
                 }
@@ -1276,11 +1292,23 @@ final class XDefend
                 }
                 if ($cm) {
                     $this->uncount(self::crowdedVictim($cm));
-                } elseif ($f === '' || $same >= SharedState::FAMILY_CAP + SharedState::WINDOW_EXTRA
-                    || count($this->counts) >= $recCap) {
-                    // only threshold windows left and the family's WINDOW_EXTRA used up too (0.1.8 item 13)
-                    $this->capReached();
+                } elseif ($f === '') {
+                    $this->capReached(); // untagged older windows only
                     return false;
+                } elseif ($same >= SharedState::FAMILY_CAP + SharedState::WINDOW_EXTRA || count($this->counts) >= $recCap) {
+                    // only threshold windows left and the family's WINDOW_EXTRA used up too (0.1.8 item 13): the
+                    // family's threshold window closest to expiry goes, so the new source is still counted
+                    $fw = [];
+                    foreach ($this->counts as $x => $cw) {
+                        if (self::fam($cw[3][1]) === $f) {
+                            $fw[$x] = true;
+                        }
+                    }
+                    if (!$fw) {
+                        $this->capReached();
+                        return false;
+                    }
+                    $this->uncount($soonest($fw));
                 }
             }
             $w = [$t, 0, 0, [$keys[1], $keys[2]]];

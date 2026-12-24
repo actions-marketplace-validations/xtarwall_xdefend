@@ -14,8 +14,9 @@
   with a greedy flood of blocks and of holds). Still never evicts a live block or hold and never blocks a network as a
   whole; the two-network flood test of XD-REVIEW2 finding 1 still passes (fresh IPv4 and third-/32 decoy touchers are
   403 on their next request). A repeat-match window already at the threshold (a source whose hold was refused, which
-  gets 429 from it) is never dropped to make room for another source's window, and a new source is still counted
-  beside such windows (past its network's share, or in 8 extra window slots per family).
+  gets 429 from it) is never dropped to make room for another network's source, and a new source is always counted
+  beside such windows: one past its network's share, then in place of its own network's threshold window closest to
+  expiry, and in 8 extra window slots per family (past those, the family's threshold window closest to expiry goes).
 - **PHP `prepend.php`: decoy routes from the environment.** `XDEFEND_DECOYS=/admin-old,/wp-login.php` (exact paths,
   comma-separated); a bad entry is written to the error log and leaves only the decoy routes off. Tested under
   `php -d auto_prepend_file=prepend.php -S` (404 on the decoy, 403 on that source's next request).

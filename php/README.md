@@ -217,9 +217,10 @@ guard object lives across requests there and already keeps the tables.
   their next request). Repeat-match windows are only counts, so a family's full window half makes room: a network at
   its share drops its own oldest window, else that family's most crowded network's oldest goes, and a new source is
   counted. The one exception: a window already at the threshold (a source whose hold was refused, below) is never
-  dropped; when nothing else can go, the NEW window still goes in, past its network's share or into 8 extra window
-  slots per family, so a new source is counted even in a record flooded with such windows. Only a family already
-  holding 40 of them refuses the NEW window (`onError`: the cap message, once).
+  dropped for another network's source; when nothing else can go, the NEW window still goes in, so a new source is
+  always counted: one past its network's share, after that in place of its OWN network's threshold window closest to
+  expiry (a network churns only itself), and beside a family full of them in 8 extra window slots per family; past
+  those 40, the family's threshold window closest to expiry goes.
   A source whose 429 hold is refused at a cap keeps its own repeat-match window, so that source (and only it) still
   gets 429 while its window is at the `matches` threshold, with `Retry-After` set to when it drops below. There is no
   shared bucket for a record or a network: a full hold table never turns away an unrelated clean visitor.
