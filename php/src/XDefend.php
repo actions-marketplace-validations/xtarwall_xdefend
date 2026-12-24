@@ -572,6 +572,11 @@ final class XDefend
     /**
      * true when $ip may stand for many visitors: not an IP, private, loopback, link-local, unique-local, reserved,
      * CGNAT 100.64.0.0/10, or a published CDN edge range (EDGE_V4 / EDGE_V6). IPv4-mapped IPv6 is judged as its IPv4.
+     * The IPv6 documentation prefix 2001:db8::/32 and ORCHID 2001:10::/28 are pinned as shared: PHP 8.1 and 8.2's
+     * FILTER_FLAG_NO_RES_RANGE call them reserved and 8.3+ do not, so without the pin the answer depended on the PHP
+     * build. So is ::/96 (deprecated IPv4-compatible): 8.3+ call the dotted "::a.b.c.d" reserved but not the same
+     * address in hex, 8.1/8.2 neither (0.1.9 item 20; probed on 8.1 to 8.5, every other IANA special-purpose range
+     * answers the same on all).
      */
     public static function sharedAddress($ip): bool
     {
@@ -593,6 +598,13 @@ final class XDefend
         }
         if (strlen($bin) === 4 && (ord($bin[0]) === 100 && (ord($bin[1]) & 0xC0) === 64)) {
             return true; // CGNAT 100.64.0.0/10 (not in PHP's ranges)
+        }
+        if (strlen($bin) === 16 && strncmp($bin, "\x20\x01", 2) === 0
+            && (($bin[2] === "\x0d" && $bin[3] === "\xb8") || ($bin[2] === "\x00" && (ord($bin[3]) & 0xF0) === 0x10))) {
+            return true; // 2001:db8::/32 (documentation) and 2001:10::/28 (ORCHID): reserved on PHP 8.1/8.2 only, pinned
+        }
+        if (strlen($bin) === 16 && strncmp($bin, str_repeat("\0", 12), 12) === 0) {
+            return true; // ::/96, deprecated IPv4-compatible: PHP 8.3+ call "::a.b.c.d" reserved but not its hex spelling
         }
         $idx = self::$edgeIndex ??= self::buildEdgeIndex();
         $fam = strlen($bin) === 4 ? 4 : 6;

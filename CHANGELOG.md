@@ -20,8 +20,18 @@
   goes while a more crowded one exists, no table grows past its cap, and a new source is always counted. The shared
   store's safety-net trim ranks the same way. So a flood inside a /24 or /16 (or /48, /32) no longer resets a source's
   429 there while a below-threshold window can go, and a lone visitor's count and 429 survive an attacker with 1 to 20
-  /16s or /32s (tested, with the REVIEW-XD-PR72 repro tests still passing). Trade-off: a crowding network's own windows
-  at the threshold can go to make room for another network's new source.
+  /16s or /32s (tested, with the REVIEW-XD-PR72 repro tests still passing). The guarantee holds below `FAMILY_CAP`
+  (32) distinct networks: when a half holds one window in each of 32 /16s or /32s (31 attacker networks plus the
+  visitor's), every network ties and windows go oldest first, as in 0.1.7, so the visitor's count or 429 outlasts 24
+  more attacker requests and is reset within 32 (a regression test at 30, 31 and 32 networks, IPv4 and IPv6;
+  REVIEW-XD-019C's tie case). Trade-off: a crowding network's own windows at the threshold can go to make room for
+  another network's new source.
+- **PHP: `XDefend::sharedAddress()` answers the same on every PHP 8.1+.** PHP 8.1 and 8.2's `FILTER_FLAG_NO_RES_RANGE`
+  call the IPv6 documentation prefix `2001:db8::/32` and ORCHID `2001:10::/28` reserved and PHP 8.3+ do not; PHP 8.3+
+  call the IPv4-compatible `::a.b.c.d` (`::/96`) reserved when written dotted but not in hex. All three are now pinned
+  as shared addresses (never routed on the internet, so no real visitor is affected), so whether a peer is carried
+  over no longer depends on the PHP build. Probed against every IANA special-purpose range on PHP 8.1 to 8.5: no other
+  range differs.
 - **Go README:** `go get github.com/xtarwall/xdefend/go@latest` (no pinned version), and the sample program's output
   re-run against the published `v0.1.8`.
 

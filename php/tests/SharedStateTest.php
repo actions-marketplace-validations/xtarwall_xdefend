@@ -1621,8 +1621,8 @@ T::test('XD019 15: a window at the threshold whose hold was refused is never dro
         }
         T::eq(429, $mk()->decide(xdReq('/', $r))['respond']['status'] ?? null, 'still limited after a /16 count flood');
         // the same in IPv6: its /48 (share 2) and its /32 (share 4)
-        // never 2001:db8::/32 here: PHP 8.2's FILTER_FLAG_NO_RES_RANGE calls the documentation prefix reserved (8.5 does
-        // not), so sharedAddress() skips it on 8.2 and the victim is never counted (XD019D, CI php (8.2))
+        // never 2001:db8::/32 here: sharedAddress() calls the documentation prefix shared on every PHP since 0.1.9 item 20
+        // (before, only PHP 8.1/8.2 did, which skipped the victim on CI php (8.2): XD019D)
         $v = '2001:db9:4:1::7';
         T::ok(!XDefend\XDefend::sharedAddress($v) && !XDefend\XDefend::sharedAddress('2001:db9:4:100::1')
             && !XDefend\XDefend::sharedAddress('2001:db9:100::1'), 'IPv6: the victim and its flood are public peers on this PHP');
@@ -1798,4 +1798,72 @@ T::test('XD019: export()\'s safety-net trim ranks by the same rule: a record pas
     } finally {
         XDefend\SharedState::$forceRecordForTests = null;
     }
+});
+
+// ---- XD020 (25 Dec): 0.1.9 items 19 + 20 ----
+
+T::test('XD020 19: the 31/32-network tie (REVIEW-XD-019C probe76c): the hold half full, one attacker window in each of 31 or 32 /16s (IPv4) or /32s (IPv6), attacker reuse of its own networks never resets a lone victim in 1 request: a below-threshold victim\'s 2nd match and a live 429 still limit it after 1 and 24 requests; at 30 networks never', function (): void {
+    XDefend\SharedState::$forceRecordForTests = '00';
+    try {
+        $hit = '/?file=../../../../etc/passwd';
+        foreach (['4', '6'] as $fam) {
+            $ip = static fn (int $n, int $i): string => $fam === '6' ? sprintf('2a01:%x:%x::1', 0x600 + $n, $i) : '46.' . (10 + $n) . ".$i.1";
+            $fill = static fn (int $n, int $i): string => $fam === '6' ? sprintf('2a02:%x:%x::1', 0x700 + $n, $i) : '47.' . (10 + $n) . ".$i.1";
+            $victim = $fam === '6' ? '2001:db9:1::7' : '198.51.100.7';
+            T::ok(!XDefend\XDefend::sharedAddress($victim) && !XDefend\XDefend::sharedAddress($ip(31, 40))
+                && !XDefend\XDefend::sharedAddress($fill(7, 3)), "IPv$fam: the victim, attacker and fill are public peers");
+            foreach (['below', 'live429'] as $state) {
+                foreach ([[31, 1], [31, 24], [32, 1], [32, 24], [30, 40]] as [$nets, $reuse]) {
+                    $errs = [];
+                    $mk = xdCapGuard($errs, ['rateLimit' => ['matches' => 2, 'perSeconds' => 60, 'holdSeconds' => 600]], $dir);
+                    $two = static function (string $a) use ($mk, $hit): void {
+                        $mk()->decide(xdReq($hit, $a));
+                        $mk()->decide(xdReq($hit, $a));
+                    };
+                    for ($n = 0; $n < 8; $n++) { // the family's hold half full
+                        for ($i = 0; $i < 4; $i++) {
+                            $two($fill($n, $i));
+                        }
+                    }
+                    for ($n = 0; $n < $nets; $n++) { // one threshold window per network (live429: pumped to 4 matches)
+                        $two($ip($n, 0));
+                        if ($state === 'live429') {
+                            $two($ip($n, 0));
+                        }
+                    }
+                    if ($state === 'live429') {
+                        $two($victim); // hold refused: 429 from its own window
+                    } else {
+                        $mk()->decide(xdReq($hit, $victim)); // 1 match: below the threshold
+                    }
+                    for ($j = 0; $j < $reuse; $j++) { // reuse only: fresh sources in the attacker's own networks
+                        $mk()->decide(xdReq($hit, $ip($j % $nets, 10 + $j)));
+                    }
+                    if ($state === 'below') {
+                        $mk()->decide(xdReq($hit, $victim)); // its 2nd match
+                    }
+                    T::eq(429, $mk()->decide(xdReq('/', $victim))['respond']['status'] ?? null, "IPv$fam $state M=$nets after $reuse requests: the victim is limited");
+                    $w = xdFamWindows($dir, $fam);
+                    T::ok($w <= XDefend\SharedState::FAMILY_CAP, "IPv$fam $state M=$nets: the half holds $w windows, within FAMILY_CAP");
+                }
+            }
+        }
+    } finally {
+        XDefend\SharedState::$forceRecordForTests = null;
+    }
+});
+
+T::test('XD020 20: sharedAddress() answers the same on every supported PHP: 2001:db8::/32 (documentation), 2001:10::/28 (ORCHID) and ::/96 (IPv4-compatible, either spelling) are pinned shared (PHP 8.1/8.2 or 8.3+ alone called them reserved); their neighbours stay public', function (): void {
+    foreach (['2001:db8::', '2001:db8::1', '2001:db8:ffff:ffff:ffff:ffff:ffff:ffff', '2001:DB8::1', '2001:0db8:0000::7',
+        '2001:10::', '2001:1a::1', '2001:1f:ffff:ffff:ffff:ffff:ffff:ffff', '2001:1F::1',
+        '::90.90.90.90', '::5a5a:5a5a', '::0.0.0.2', '::2'] as $a) {
+        T::ok(XDefend\XDefend::sharedAddress($a), "$a is shared");
+    }
+    foreach (['2001:db7:ffff:ffff:ffff:ffff:ffff:ffff', '2001:db9::', '2001:db9:1::7', '2001:f:ffff:ffff:ffff:ffff:ffff:ffff',
+        '2001:20::', '2001:20::1', '2001:2::1', '3fff::1', '2002:5a5a:5a5a::1', '::1:0:0:0', '::ffff:0:5a5a:5a5a',
+        '::ffff:198.51.100.7', '2a01:600::1'] as $a) {
+        T::ok(!XDefend\XDefend::sharedAddress($a), "$a is public");
+    }
+    T::ok(XDefend\XDefend::sharedAddress('::ffff:10.0.0.1') && XDefend\XDefend::sharedAddress('::ffff:a00:1'),
+        'IPv4-mapped private stays shared in both spellings');
 });
