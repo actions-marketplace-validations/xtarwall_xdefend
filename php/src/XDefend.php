@@ -675,7 +675,8 @@ final class XDefend
      * the record's tables to store: expired entries dropped. Live blocks and holds are written as they are, never
      * trimmed: the caps are kept when an entry is added (blockIp(), noteMatch(): a new block or hold at a cap is not
      * added), so nothing live is ever evicted here. Repeat-match windows are counts (FIX-LIST item 24): noteMatch()
-     * makes room by dropping the most crowded network's oldest window, and this keeps the same trim as a safety net.
+     * makes room by crowdedVictim() (the most crowded network, threshold windows counted; inside it the oldest window
+     * below the threshold, else the threshold window closest to expiry), and this trim ranks by the same rule.
      * No record- or network-wide overflow bucket is written (FIX-LIST item 27): an old 'o' field goes on the next write.
      */
     private function export(): array
@@ -699,19 +700,25 @@ final class XDefend
             $span = 2 * $this->rl['perMs'];
             $c = array_filter($c, static fn ($w) => $t - $w[0] < $span);
         }
-        $cm = [];
-        foreach ($c as $k => $w) {
-            $cm[$k] = [$w[0], $w[3][0], $w[3][1]];
-        }
         $byFam = [];
-        foreach ($cm as $k => $w) {
-            $byFam[self::fam($w[2])][$k] = $w;
+        foreach ($c as $k => $w) {
+            $byFam[self::fam($w[3][1])][$k] = $w;
         }
-        $keep = [];
+        $over = count($c) > $max;
         foreach ($byFam as $f => $ws) {
-            $keep += $f === '' ? $ws : self::trimCrowded($ws, SharedState::FAMILY_CAP); // each family to its half
+            $over = $over || ($f !== '' && count($ws) > SharedState::FAMILY_CAP);
         }
-        $c = array_intersect_key($c, self::trimCrowded($keep, $max));
+        if ($over) { // only past a cap: rank every window (noteMatch() normally keeps the caps, so this is rare)
+            $keep = [];
+            foreach ($byFam as $f => $ws) {
+                $cm = [];
+                foreach ($ws as $k => $w) {
+                    $cm[$k] = $this->rl ? self::windowEntry($w, $t, $this->rl) : [(float) $w[0], $w[3][0], $w[3][1], 0.0];
+                }
+                $keep += $f === '' ? $cm : self::trimCrowded($cm, SharedState::FAMILY_CAP); // each family to its half
+            }
+            $c = array_intersect_key($c, self::trimCrowded($keep, $max));
+        }
         // 'x': seconds the stored tables must live (APCu TTL): the latest block / hold end and repeat-match window end
         $end = $t;
         foreach ($b as $e) {
@@ -728,7 +735,7 @@ final class XDefend
         return ['b' => $b, 'h' => $h, 'c' => $c, 'x' => (int) ceil(($end - $t) / 1000)];
     }
 
-    /** $e: key => [end, net1, net2]; drop from the most crowded net1, then net2, then the earliest end, to $cap */
+    /** $e: key => windowEntry(); drop by crowdedVictim() (the same rule as noteMatch()) down to $cap */
     private static function trimCrowded(array $e, int $cap): array
     {
         while (count($e) > $cap) {
@@ -737,19 +744,39 @@ final class XDefend
         return $e;
     }
 
-    /** $e: key => [time, net1, net2]; the key in the most crowded net1, then net2, then with the earliest time */
-    private static function crowdedVictim(array $e): string
+    /**
+     * a repeat-match window as crowdedVictim() ranks it: [start, net1, net2, wait], wait > 0 while the window is at the
+     * threshold (it answers 429: windowWait(), as limitedFor()) and the ms until it falls below it
+     */
+    private static function windowEntry(array $w, float $t, array $rl): array
+    {
+        return [(float) $w[0], $w[3][0], $w[3][1], self::windowWait($w, $t, $rl)];
+    }
+
+    /**
+     * $e: key => windowEntry(); the window to drop (0.1.9 items 13 + 15, the REVIEW-XD-PR72 design note): with $crowd,
+     * from the most crowded net1, then net2, over ALL the windows (threshold ones counted); inside that network (or, without
+     * $crowd, inside $e: one network's own windows) its oldest window below the threshold, else its threshold window
+     * closest to expiry
+     */
+    private static function crowdedVictim(array $e, bool $crowd = true): string
     {
         $n1 = [];
         $n2 = [];
+        $old2 = [];
         foreach ($e as $x) {
             $n1[$x[1]] = ($n1[$x[1]] ?? 0) + 1;
             $n2[$x[2]] = ($n2[$x[2]] ?? 0) + 1;
+            $old2[$x[2]] = min($old2[$x[2]] ?? INF, $x[0]);
         }
         $worst = null;
         $wk = null;
         foreach ($e as $k => $x) {
-            $score = [$n1[$x[1]], $n2[$x[2]], -$x[0]];
+            $below = $x[3] > 0 ? 0 : 1;
+            // the NETWORK is chosen first (most crowded, ties broken by that network's oldest window, as 0.1.7 drops the
+            // oldest); below-threshold first and closest-to-expiry apply only inside it (XDREVIEW4 MEDIUM: with every
+            // network at one window, the below flag must not pick across networks)
+            $score = [$crowd ? $n1[$x[1]] : 0, $crowd ? $n2[$x[2]] : 0, $crowd ? -$old2[$x[2]] : 0, $below, $below ? -$x[0] : -$x[3]];
             if ($worst === null || $score > $worst) {
                 $worst = $score;
                 $wk = $k;
@@ -1209,31 +1236,41 @@ final class XDefend
                 $this->nets[$p][$k] = true;
             }
         } elseif ($this->store !== null) {
-            // the shared store (FIX-LIST item 24): repeat-match windows are counts, not blocks, so a full table makes
-            // room and the NEW source is always counted: a network at its share drops its own oldest window, then a
-            // full record drops the oldest window of the most crowded network (never a block or a hold)
+            // the shared store (FIX-LIST item 24; 0.1.9 items 13 + 15, the REVIEW-XD-PR72 design note): repeat-match
+            // windows are counts, not blocks, so a full table makes room and the NEW source is always counted, inside
+            // its networks' shares (never one past). A network at its share churns its OWN window: its oldest below the
+            // threshold, else its threshold window closest to expiry. A full family half then drops from that family's
+            // MOST CROWDED network, threshold windows counted, the same way inside it: a less crowded network's window
+            // never goes while a more crowded one exists (never a block or a hold)
             foreach ($this->counts as $x => $cw) {
                 if ($t - $cw[0] >= 2 * $rl['perMs']) {
                     $this->uncount((string) $x);
                 }
             }
+            $e = [];
+            foreach ($this->counts as $x => $cw) {
+                $e[$x] = self::windowEntry($cw, $t, $rl);
+            }
             foreach ([1, 2] as $i) {
-                while (($s = $this->nets[$keys[$i]] ?? null) && count($s) >= self::netShare($i)) {
-                    $this->uncount((string) array_key_first($s));
+                $own = array_intersect_key($e, $this->nets[$keys[$i]] ?? []);
+                while (count($own) >= self::netShare($i)) {
+                    $x = self::crowdedVictim($own, false);
+                    unset($own[$x], $e[$x]);
+                    $this->uncount($x);
                 }
             }
             // a full family half drops from that family only (an IPv6 count flood never evicts an IPv4 window)
             $f = self::fam($keys[2]);
             $cm = [];
-            foreach ($this->counts as $x => $cw) {
-                if ($f === '' || self::fam($cw[3][1]) === $f) {
-                    $cm[$x] = [$cw[0], $cw[3][0], $cw[3][1]];
+            foreach ($e as $x => $w) {
+                if ($f === '' || self::fam($w[2]) === $f) {
+                    $cm[$x] = $w;
                 }
             }
             if ($f !== '' && count($cm) >= SharedState::FAMILY_CAP) {
                 $this->uncount(self::crowdedVictim($cm));
             } elseif (count($this->counts) >= SharedState::RECORD_CAP) { // only with untagged older windows
-                $this->uncount(self::crowdedVictim(array_map(static fn ($cw) => [$cw[0], $cw[3][0], $cw[3][1]], $this->counts)));
+                $this->uncount(self::crowdedVictim($e));
             }
             $w = [$t, 0, 0, [$keys[1], $keys[2]]];
             $this->counts[$k] = $w;
