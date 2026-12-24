@@ -41,7 +41,8 @@ pub struct Event {
     /// milliseconds since the epoch, from the guard's clock
     pub timestamp: f64,
     /// a not_scannable response_tripwire event only: why the body was not (fully) scanned ("encoding", "charset",
-    /// "partial", "offload", "upgrade", "unscanned"); None otherwise
+    /// "partial", "offload", "upgrade", "unscanned"); None otherwise. describe_feed_event also knows the other ports'
+    /// reasons ("async", "file", "stream", "buffer") so one feed reads the same for every runtime
     pub reason: Option<String>,
 }
 
@@ -134,6 +135,30 @@ pub fn describe_feed_event(ev: &Event) -> String {
         }
         if ev.action == "not_scannable" && ev.reason.as_deref() == Some("partial") {
             return format!("Delivered a partial (206) outgoing response; only the part sent was checked, a marker split across ranges is not seen ({}).", wh);
+        }
+        if ev.action == "not_scannable" && ev.reason.as_deref() == Some("offload") {
+            return format!("Delivered an outgoing response that hands a file to the front server (X-Accel-Redirect / X-Sendfile); that file was not scanned, only the body the app wrote ({}).", wh);
+        }
+        if ev.action == "not_scannable" && ev.reason.as_deref() == Some("upgrade") {
+            return format!("Delivered an upgraded or hijacked connection; what it carries goes straight to the socket and is not scanned ({}).", wh);
+        }
+        if ev.action == "not_scannable" && ev.reason.as_deref() == Some("encoding") {
+            return format!("Delivered a compressed (Content-Encoding) outgoing response unscanned; mount the compression outside the guard so it compresses after the scan ({}).", wh);
+        }
+        if ev.action == "not_scannable" && ev.reason.as_deref() == Some("unscanned") {
+            return format!("Delivered an outgoing response the tripwire never saw (the guard was called without the response, or the body left before its head); it was not scanned ({}).", wh);
+        }
+        if ev.action == "not_scannable" && ev.reason.as_deref() == Some("async") {
+            return format!("Delivered an asynchronous outgoing response that could not be held to the end, so it could not be refused; it was not fully scanned before it left ({}).", wh);
+        }
+        if ev.action == "not_scannable" && ev.reason.as_deref() == Some("file") {
+            return format!("Delivered an outgoing response the server sent as a file (pathsend / zero-copy send); that file was not scanned ({}).", wh);
+        }
+        if ev.action == "not_scannable" && ev.reason.as_deref() == Some("stream") {
+            return format!("Delivered a streamed outgoing response the guard could not hold or read (a streaming or non-seekable body, or an unreadable file); it was not scanned ({}).", wh);
+        }
+        if ev.action == "not_scannable" && ev.reason.as_deref() == Some("buffer") {
+            return format!("Delivered an outgoing response whose output buffer the app removed, or that ran without output buffering; what it wrote past that point was not scanned ({}).", wh);
         }
         if ev.action == "not_scannable" {
             return format!("Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned \u{2014} check the guard's mounting ({}).", wh);

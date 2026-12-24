@@ -69,6 +69,31 @@ fn formatters_match_the_js_golden_byte_for_byte() {
     }
 }
 
+/// the response_tripwire golden (scripts/gen-feeds-golden.mjs writes it from feeds.js): every row but the JS Worker's
+/// scan_timeout gets feeds.js's own sentence and severity, every not_scannable reason included
+#[test]
+fn tripwire_rows_match_the_feeds_js_golden() {
+    let text = common::repo_file("python/tests/fixtures/tripwire_feed_golden.json").expect("the tripwire golden must be present");
+    let rows = json_parse(&text).expect("golden parses");
+    let mut seen: Vec<String> = Vec::new();
+    for (i, r) in rows.as_array().unwrap().iter().enumerate() {
+        let ev = event_of(r.get("ev").unwrap());
+        if ev.reason.as_deref() == Some("scan_timeout") {
+            continue;
+        }
+        assert_eq!(describe_feed_event(&ev), r.get("message").unwrap().as_str().unwrap(), "row {}", i);
+        assert_eq!(feed_severity(&ev), r.get("severity").unwrap().as_str().unwrap(), "row {}", i);
+        if ev.action == "not_scannable" {
+            if let Some(x) = &ev.reason {
+                seen.push(x.clone());
+            }
+        }
+    }
+    for want in ["charset", "partial", "encoding", "offload", "upgrade", "unscanned", "async", "file", "stream", "buffer"] {
+        assert!(seen.iter().any(|x| x == want), "the golden has a not_scannable {} row", want);
+    }
+}
+
 #[test]
 fn hash_identity_matches_the_js_hmac_vector() {
     let text = common::repo_file("python/tests/fixtures/feeds_golden.json").expect("the golden fixture must be present");

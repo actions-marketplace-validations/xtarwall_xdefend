@@ -31,6 +31,22 @@ class TestFeeds < Minitest::Test
     end
   end
 
+  # the response_tripwire golden (scripts/gen-feeds-golden.mjs writes it from feeds.js): every row but the JS Worker's
+  # scan_timeout gets feeds.js's own sentence and severity, every not_scannable reason included
+  TRIP_GOLDEN = File.expand_path("../../python/tests/fixtures/tripwire_feed_golden.json", __dir__)
+
+  def test_tripwire_rows_match_the_feeds_js_golden
+    seen = {}
+    load_json(TRIP_GOLDEN).each_with_index do |r, i|
+      ev = r["ev"]
+      next if ev["reason"] == "scan_timeout"
+      assert_equal r["message"], XDefend.describe_feed_event(ev), "row #{i}"
+      assert_equal r["severity"], XDefend.feed_severity(ev), "row #{i}"
+      seen[ev["reason"]] = true if ev["action"] == "not_scannable" && ev["reason"]
+    end
+    %w[charset partial encoding offload upgrade unscanned async file stream buffer].each { |w| assert seen[w], "the golden has a not_scannable #{w} row" }
+  end
+
   def test_symbol_keyed_event_and_float_timestamp_match
     ev = { type: "rule_match", action: "blocked", ruleId: "sql.union", ref: nil, method: "POST", path: "/api/pay",
            ip: "203.0.113.9", asn: 64_500, country: "US", userAgent: "ua/9", timestamp: 1_700_000_000_000.0 }
