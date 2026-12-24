@@ -1163,7 +1163,9 @@ final class XDefend
             $this->uncount($k);
             unset($this->holds[$k]);
             $this->holds[$k] = $t + $rl['holdMs'];
-            $this->hnet[$k] = [$keys[1], $keys[2]];
+            if ($this->store !== null) {
+                $this->hnet[$k] = [$keys[1], $keys[2]]; // store only: rebuilt from the record on every import
+            }
         }
     }
 
