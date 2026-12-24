@@ -154,6 +154,32 @@ guard = XDefend.create(
   never holds the token.
 - `Guard#inspect` shows callables as `[callable]` and the deny-list only as a count.
 
+## Response tripwire (opt-in, default OFF)
+
+Plant markers that must never leave the app (a canary API key, a honey row); `XDefend::Rack` looks for them in the
+OUTGOING response:
+
+```ruby
+use XDefend::Rack, mode: :block, response_tripwire: { markers: ["CANARY_7f3a9b2c4d", "HONEY_ROW_51e0aa"] }
+```
+
+Same option and limits as the JavaScript guard (conformance/tripwire-cases.json; `responseTripwire` / `maxScan` /
+`onTimeout` spellings work too): each marker 8-512 characters, at most 256 distinct, `max_scan` bytes scanned (default
+65536, clamped to 256-262144), `on_timeout` "open"/"closed" accepted for parity (no timer here). Block mode holds the
+body's parts until `max_scan` bytes or its end, then answers a marker with 403 `Forbidden` (text/plain, none of the
+app's headers, the app's body closed) or releases them and streams the rest; a `to_path` (file) body has its file's
+head read instead. Observe mode delivers the body unchanged and records a `response_tripwire` event (`on_event`) as
+soon as `max_scan` bytes went out, else when the body is closed or its iteration raises (a client that disconnects).
+The event has method, path without query, ip, user-agent and the count of markers found; never a marker or body byte.
+
+Never silent: a Content-Encoding other than identity (mount `Rack::Deflater` OUTSIDE the guard), a charset Ruby cannot
+decode, a Rack 3 streaming body (`call(stream)`) or a hijacked response is delivered with a `not_scannable` event every
+time; a block-mode text/event-stream is delivered live and still counted (a marker = "observed"). A body in another
+charset (Content-Type `charset=`) is searched in it as well as UTF-8. In block mode the app sees no `HTTP_RANGE`,
+`HTTP_IF_RANGE` or `HTTP_ACCEPT_CHARSET` and `HTTP_ACCEPT_ENCODING=identity`. Fails open. Residuals: Rack has no flush,
+so nothing goes out early in block mode except an event stream; an exception the app raises is not a response (mount
+error pages, e.g. `ActionDispatch::ShowExceptions`, INSIDE the guard so they are scanned).
+
 ## Tests
 
 ```sh
