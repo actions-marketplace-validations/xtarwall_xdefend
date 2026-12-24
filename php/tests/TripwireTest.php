@@ -284,6 +284,7 @@ T::test('tripwire: UTF-16/32 and Latin-1 are decoded in PHP itself (no mbstring 
         T::eq($text, $native->invoke(null, trip_enc($text, $enc) . "\x00", $enc), $enc . ' with a trailing odd byte');
     }
     T::eq("MARK-é-0001", $native->invoke(null, trip_enc('MARK-é-0001', 'ISO-8859-1'), 'iso-8859-1'), 'latin-1');
+    T::eq("€ MARK-é-0001 “x”", $native->invoke(null, "\x80 MARK-\xE9-0001 \x93x\x94", 'windows-1252'), 'windows-1252');
     T::eq("\u{FFFD}a", $native->invoke(null, "\x00\xD8a\x00", 'UTF-16LE'), 'a lone surrogate becomes U+FFFD');
     T::eq(null, $native->invoke(null, 'xx', 'shift_jis'), 'other charsets are not guessed');
 });

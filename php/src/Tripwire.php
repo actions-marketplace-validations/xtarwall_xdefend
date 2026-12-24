@@ -42,6 +42,11 @@ final class Tripwire
     private const BOMS = ["\xFF\xFE\x00\x00" => 'UTF-32LE', "\x00\x00\xFE\xFF" => 'UTF-32BE', "\xEF\xBB\xBF" => 'UTF-8',
         "\xFF\xFE" => 'UTF-16LE', "\xFE\xFF" => 'UTF-16BE'];
     private const UTF8_LIKE = ['utf-8', 'utf8', 'us-ascii', 'ascii'];
+    /** windows-1252 bytes 0x80-0x9F as code points (WHATWG index; the five unassigned bytes map to the C1 control itself) */
+    private const CP1252 = [0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039,
+        0x0152, 0x8D, 0x017D, 0x8F, 0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161,
+        0x203A, 0x0153, 0x9D, 0x017E, 0x0178];
+
     /** labels WHATWG reads as UTF-16 without naming the byte order: read both little- and big-endian (guard.js) */
     private const UTF16_EITHER = ['utf-16', 'utf16', 'ucs-2', 'unicode', 'csunicode', 'iso-10646-ucs-2', 'unicodefeff'];
 
@@ -388,11 +393,13 @@ final class Tripwire
     private static function native(string $b, string $charset): ?string
     {
         $u = strtoupper(str_replace('_', '-', trim($charset)));
-        if (in_array($u, ['ISO-8859-1', 'ISO8859-1', 'LATIN1', 'LATIN-1', 'L1', 'US-ASCII', 'ASCII'], true)) {
+        $latin = in_array($u, ['ISO-8859-1', 'ISO8859-1', 'LATIN1', 'LATIN-1', 'L1', 'US-ASCII', 'ASCII'], true);
+        if ($latin || in_array($u, ['WINDOWS-1252', 'CP1252', 'X-CP1252'], true)) {
             $out = '';
             $len = strlen($b);
             for ($i = 0; $i < $len; $i++) {
-                $out .= self::utf8(ord($b[$i]));
+                $c = ord($b[$i]);
+                $out .= self::utf8(!$latin && $c >= 0x80 && $c <= 0x9F ? self::CP1252[$c - 0x80] : $c);
             }
             return $out;
         }
