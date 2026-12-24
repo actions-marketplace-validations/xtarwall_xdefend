@@ -257,7 +257,7 @@ T::test('symfony / laravel: CATCH-ALL trusted proxies + a forged X-Forwarded-For
     }
 });
 
-T::test('symfony / laravel: CATCH-ALL trust + ANY forwarding header (XFF "<peer>, <attacker>", Forwarded, X-Real-IP, X-Forwarded-Host): never persisted; reported once on the first request', static function (): void {
+T::test('symfony / laravel: CATCH-ALL trust + ANY client-address header (XFF "<peer>, <attacker>", Forwarded for=, X-Real-IP): never persisted; reported once on the first request; X-Forwarded-Host / -Proto alone persist on the peer', static function (): void {
     if (!fw_need('Symfony\\Component\\HttpFoundation\\Request') || !fw_need('Illuminate\\Http\\Request')) {
         return;
     }
@@ -265,7 +265,6 @@ T::test('symfony / laravel: CATCH-ALL trust + ANY forwarding header (XFF "<peer>
         'xff peer, attacker' => static fn (string $c) => ['HTTP_X_FORWARDED_FOR' => '198.51.100.95, ' . $c],
         'forwarded' => static fn (string $c) => ['HTTP_FORWARDED' => 'for=' . $c],
         'x-real-ip' => static fn (string $c) => ['HTTP_X_REAL_IP' => $c],
-        'x-forwarded-host' => static fn (string $c) => ['HTTP_X_FORWARDED_HOST' => 'shop.example'],
     ];
     foreach ($cases as $name => $hdr) {
         fw_trust(['0.0.0.0/0', '::/0'], static function (callable $mk, array &$errs) use ($name, $hdr): void {
@@ -282,6 +281,21 @@ T::test('symfony / laravel: CATCH-ALL trust + ANY forwarding header (XFF "<peer>
             T::eq(200, $sym('s', '/', $hdr('192.0.2.2')), 'B behind the same peer is not blocked' . $at);
             T::eq(200, $sym('s', '/', []), 'the peer itself is not blocked' . $at);
             T::eq(1, count(array_keys($errs, XDefend::MSG_CATCH_ALL, true)), 'still reported once' . $at);
+        });
+    }
+    // FIX-LIST 18: X-Forwarded-Host / -Proto / -Port and Forwarded without for= carry no client address, so
+    // getClientIp() is the peer itself (the direct caller): persisted on it, nothing reported
+    foreach (['x-forwarded-host' => ['HTTP_X_FORWARDED_HOST' => 'shop.example'], 'x-forwarded-proto' => ['HTTP_X_FORWARDED_PROTO' => 'https'],
+        'forwarded proto=' => ['HTTP_FORWARDED' => 'proto=https;host=shop.example']] as $name => $h) {
+        fw_trust(['0.0.0.0/0', '::/0'], static function (callable $mk, array &$errs) use ($name, $h): void {
+            $Sym = \Symfony\Component\HttpFoundation\Request::class;
+            $Sym::setTrustedProxies(['0.0.0.0/0', '::/0'], $Sym::HEADER_X_FORWARDED_FOR | $Sym::HEADER_FORWARDED | $Sym::HEADER_X_FORWARDED_HOST | $Sym::HEADER_X_FORWARDED_PROTO);
+            $at = ' (' . $name . ')';
+            $sym = static fn (string $url, array $hh) => ($g = $mk('h'))->decide(\XDefend\Symfony\RequestInfo::build($g, $Sym::create($url, 'GET', [], [], [], ['REMOTE_ADDR' => '198.51.100.95'] + $hh)))['respond']['status'] ?? 200;
+            T::eq(404, $sym('/admin-old', $h), 'the direct caller touches the decoy' . $at);
+            T::eq(403, $sym('/', $h), 'blocked on its next request' . $at);
+            T::eq(403, $sym('/', []), 'and without the header' . $at);
+            T::ok(!in_array(XDefend::MSG_CATCH_ALL, $errs, true), 'no catch-all report' . $at);
         });
     }
     T::ok(strpos(XDefend::MSG_CATCH_ALL, 'cross-request blocking off') !== false, 'the message says cross-request blocking is off');

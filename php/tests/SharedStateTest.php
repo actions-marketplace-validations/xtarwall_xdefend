@@ -302,9 +302,13 @@ T::test('shared state: proxyHops > 0 with too few X-Forwarded-For entries falls 
     $errs = [];
     xdSharedGuard($dir, $errs, $h2)->decide(xdReq('/admin-old', '198.51.100.72') + ['ipSource' => 'peer']);
     T::eq(403, xdSharedGuard($dir, $errs, $h2)->decide(xdReq('/', '198.51.100.72') + ['ipSource' => 'peer'])['respond']['status'] ?? null, 'public fallback peer shared');
+    T::eq([], $errs, 'nothing to report for a public peer');
+    // review finding 4 (24 Dec): a SHARED address taken from X-Forwarded-For (a private hop, CGNAT or a CDN edge in
+    // front of the proxy you counted) is never persisted: one visitor would block everyone behind it. An intranet /
+    // VPN client behind proxyHops now needs ipOf for cross-request blocking.
     xdSharedGuard($dir, $errs, $h2)->decide(xdReq('/admin-old', '10.0.0.73') + ['ipSource' => 'xff']);
-    T::eq(403, xdSharedGuard($dir, $errs, $h2)->decide(xdReq('/', '10.0.0.73') + ['ipSource' => 'xff'])['respond']['status'] ?? null, 'private client from xff shared');
-    T::eq([], $errs, 'nothing to report for xff / public peer');
+    T::eq(null, xdSharedGuard($dir, $errs, $h2)->decide(xdReq('/', '10.0.0.73') + ['ipSource' => 'xff'])['respond'], 'private client from xff: not persisted');
+    T::eq([XDefend\XDefend::MSG_XFF_SHARED], $errs, 'xff shared client reported once');
     // the adapters record the source
     $g = XDefend\XDefend::create(['hints' => false, 'proxyHops' => 2]);
     $_SERVER = ['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/', 'REMOTE_ADDR' => '10.0.0.1', 'HTTP_X_FORWARDED_FOR' => '203.0.113.74'];
@@ -459,4 +463,65 @@ T::test('shared state: APCu only by opt-in; MACed blob, key never in APCu, owned
     }
     T::eq(3600 + 60, XDefend\SharedState::ttl(['x' => 3600]), 'ttl = life + 60 s');
     T::eq(60, XDefend\SharedState::ttl([]), 'ttl floor 60 s');
+});
+
+// ---- review fix round of PR #68 (24 Dec): findings 3 and 4, FIX-LIST item 18 ----
+
+T::test('shared state: CloudFront and Fastly edges (published lists) are shared peers with proxyHops 0; near misses are persisted', function (): void {
+    XDefend\SharedState::resetToldForTests();
+    $errs = [];
+    foreach (['3.10.17.130', '13.32.0.1', '151.101.1.1', '146.75.0.9', '199.27.72.1', '2a04:4e42::1', '2a04:4e40:1::1',
+        '2001:3fc6:4::1', '2400:7fc0:500::9', '::ffff:151.101.1.1'] as $ip) {
+        $dir = xdTmpDir();
+        T::eq(404, xdSharedGuard($dir, $errs)->decide(xdReq('/admin-old', $ip, ['x-forwarded-for' => '203.0.113.81']))['respond']['status'] ?? null, "decoy 404 for $ip");
+        T::eq(null, xdSharedGuard($dir, $errs)->decide(xdReq('/', $ip))['respond'], "edge $ip not shared");
+    }
+    T::eq([XDefend\XDefend::MSG_SKIPPED], $errs, 'edge skip reported once');
+    foreach (['151.102.0.1', '2a04:4e46::1', '3.10.17.1'] as $ip) {
+        $dir = xdTmpDir();
+        $errs = [];
+        xdSharedGuard($dir, $errs)->decide(xdReq('/admin-old', $ip));
+        T::eq(403, xdSharedGuard($dir, $errs)->decide(xdReq('/', $ip))['respond']['status'] ?? null, "near miss $ip shared");
+    }
+});
+
+T::test('shared state: proxyHops 1 + X-Forwarded-For "<attacker>, 162.158.1.1" (a CDN edge in front of your proxy): never persisted', function (): void {
+    XDefend\SharedState::resetToldForTests();
+    $dir = xdTmpDir();
+    $errs = [];
+    $h1 = ['proxyHops' => 1];
+    $g = xdSharedGuard($dir, $errs, $h1);
+    $_SERVER = ['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/admin-old', 'REMOTE_ADDR' => '10.0.0.1', 'HTTP_X_FORWARDED_FOR' => '198.51.100.30, 162.158.1.1'];
+    try {
+        $info = XDefend\Globals::info($g);
+        T::eq(['162.158.1.1', 'xff'], [$info['ip'], $info['ipSource'] ?? null], 'the resolved client is the edge, from xff');
+        T::eq(404, $g->decide($info)['respond']['status'] ?? null, 'attacker touches the decoy: 404');
+        $_SERVER['REQUEST_URI'] = '/';
+        $_SERVER['HTTP_X_FORWARDED_FOR'] = '198.51.100.31, 162.158.1.1';
+        $g2 = xdSharedGuard($dir, $errs, $h1);
+        T::eq(null, $g2->decide(XDefend\Globals::info($g2))['respond'], 'another visitor on the same edge is not blocked');
+    } finally {
+        $_SERVER = [];
+    }
+    T::eq([XDefend\XDefend::MSG_XFF_SHARED], $errs, 'reported once');
+    // control: a public client from X-Forwarded-For is still persisted
+    $errs = [];
+    xdSharedGuard($dir, $errs, $h1)->decide(xdReq('/admin-old', '198.51.100.32') + ['ipSource' => 'xff']);
+    T::eq(403, xdSharedGuard($dir, $errs, $h1)->decide(xdReq('/', '198.51.100.32') + ['ipSource' => 'xff'])['respond']['status'] ?? null, 'public xff client persisted');
+});
+
+T::test('forwarding(): client-address headers only (FIX-LIST 18): X-Forwarded-Proto / -Host / -Port and Forwarded without for= are not', function (): void {
+    $f = static fn (array $h) => XDefend\XDefend::forwarding(['headers' => $h]);
+    foreach (['X-Forwarded-For' => '1.2.3.4', 'x-real-ip' => '1.2.3.4', 'X-Original-Forwarded-For' => '1.2.3.4',
+        'CF-Connecting-IP' => '1.2.3.4', 'True-Client-IP' => '1.2.3.4', 'X-Client-IP' => '1.2.3.4',
+        'X-Cluster-Client-IP' => '1.2.3.4', 'Fastly-Client-IP' => '1.2.3.4', 'Forwarded' => 'for=1.2.3.4',
+        'forwarded' => 'proto=https;For="[2001:db8::1]"'] as $h => $v) {
+        T::ok($f([$h => $v]), "$h counts");
+        T::ok($f([$h => [$v]]), "$h counts as a list value");
+    }
+    foreach (['X-Forwarded-Proto' => 'https', 'X-Forwarded-Host' => 'shop.example', 'X-Forwarded-Port' => '443',
+        'X-Forwarded-Prefix' => '/app', 'Forwarded' => 'proto=https;host=shop.example', 'forwarded' => ['by=10.0.0.1']] as $h => $v) {
+        T::ok(!$f([$h => $v]), "$h does not count");
+    }
+    T::ok($f(['Forwarded' => ['proto=https', 'for=1.2.3.4']]), 'for= in a later list value counts');
 });

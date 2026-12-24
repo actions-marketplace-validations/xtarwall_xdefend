@@ -36,20 +36,98 @@ final class XDefend
     public const MSG_CATCH_ALL = 'xdefend: catch-all trusted proxies: cross-request blocking off; set proxyHops or ipOf';
     public const MSG_TRUSTED_SHARED = 'xdefend: shared block skipped: the client behind your trusted proxy is a shared address (private, CGNAT or a CDN edge): trust that hop too or set proxyHops or ipOf';
     public const MSG_AFTER_TRUST_PROXIES = 'xdefend: forwarding headers from a private or CDN edge peer and no trusted proxies yet: register XDefend after TrustProxies or set proxyHops/ipOf';
-    /** request headers that mean a proxy (or a caller posing as one) chose the client address or the request's origin */
-    private const FORWARDING = ['forwarded', 'x-real-ip', 'x-original-forwarded-for', 'cf-connecting-ip', 'true-client-ip',
+    /**
+     * request headers that carry a CLIENT ADDRESS chosen by a proxy (or a caller posing as one): X-Forwarded-For, the
+     * ones below, and Forwarded when it has a for= parameter (FORWARDED_FOR). X-Forwarded-Proto / -Host / -Port carry
+     * no client address and do not count (FIX-LIST item 18).
+     */
+    private const FORWARDING = ['x-forwarded-for', 'x-real-ip', 'x-original-forwarded-for', 'cf-connecting-ip', 'true-client-ip',
         'x-client-ip', 'x-cluster-client-ip', 'fastly-client-ip'];
     public const MSG_TRUSTED_NO_FWD = 'xdefend: shared block skipped: a trusted proxy sent no client address';
+    public const MSG_XFF_SHARED = 'xdefend: shared block skipped: the X-Forwarded-For client is a shared address (private, CGNAT or a CDN edge): raise proxyHops or set ipOf';
     /**
-     * Cloudflare's published edge ranges, as served at https://www.cloudflare.com/ips-v4 and /ips-v6 on 2026-12-24.
-     * A static list on purpose (the guard makes no network calls). A peer in these ranges is a CDN edge, shared by
-     * every visitor on it, so with proxyHops 0 and no ipOf a block is never shared for it. Update with the source.
+     * Published CDN edge ranges. A static list on purpose (the guard makes no network calls). A peer in these ranges
+     * is a CDN edge, shared by every visitor on it, so with proxyHops 0 and no ipOf a block is never shared for it.
+     * Behind any other CDN or hosted load balancer, set proxyHops or ipOf (README). Update each with its source:
+     * - Cloudflare: https://www.cloudflare.com/ips-v4 and https://www.cloudflare.com/ips-v6, fetched 2026-12-24.
+     * - Amazon CloudFront: https://ip-ranges.amazonaws.com/ip-ranges.json, services CLOUDFRONT and
+     *   CLOUDFRONT_ORIGIN_FACING (createDate 2026-12-24-09-57-05), ranges inside another one dropped.
+     * - Fastly: https://api.fastly.com/public-ip-list (addresses, ipv6_addresses), fetched 2026-12-24.
      */
-    public const EDGE_V4 = ['173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22', '141.101.64.0/18',
+    private const CLOUDFLARE_V4 = ['173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22', '141.101.64.0/18',
         '108.162.192.0/18', '190.93.240.0/20', '188.114.96.0/20', '197.234.240.0/22', '198.41.128.0/17', '162.158.0.0/15',
         '104.16.0.0/13', '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22'];
-    public const EDGE_V6 = ['2400:cb00::/32', '2606:4700::/32', '2803:f800::/32', '2405:b500::/32', '2405:8100::/32',
+    private const CLOUDFLARE_V6 = ['2400:cb00::/32', '2606:4700::/32', '2803:f800::/32', '2405:b500::/32', '2405:8100::/32',
         '2a06:98c0::/29', '2c0f:f248::/32'];
+    private const CLOUDFRONT_V4 = ['3.10.17.128/25', '3.11.53.0/24', '3.29.40.64/26', '3.29.40.128/26',
+        '3.29.40.192/26', '3.29.57.0/26', '3.35.130.128/25', '3.101.158.0/23', '3.107.43.128/25', '3.107.44.0/25',
+        '3.107.44.128/25', '3.128.93.0/24', '3.134.215.0/24', '3.146.232.0/22', '3.147.164.0/22', '3.147.244.0/22',
+        '3.160.0.0/14', '3.164.0.0/18', '3.164.64.0/18', '3.164.128.0/17', '3.165.0.0/16', '3.166.0.0/15',
+        '3.168.0.0/14', '3.172.0.0/18', '3.172.64.0/18', '3.173.0.0/17', '3.173.128.0/18', '3.173.192.0/18',
+        '3.174.0.0/15', '3.231.2.0/25', '3.234.232.224/27', '3.236.48.0/23', '3.236.169.192/26', '13.32.0.0/15',
+        '13.35.0.0/16', '13.54.63.128/26', '13.59.250.0/26', '13.113.196.64/26', '13.113.203.0/24',
+        '13.124.199.0/24', '13.134.24.0/23', '13.134.94.0/23', '13.203.133.0/26', '13.210.67.128/26',
+        '13.224.0.0/14', '13.228.69.0/24', '13.233.177.192/26', '13.249.0.0/16', '15.158.0.0/16', '15.188.184.0/24',
+        '15.207.13.128/25', '15.207.213.128/25', '18.64.0.0/14', '18.68.0.0/16', '18.154.0.0/15', '18.160.0.0/15',
+        '18.164.0.0/15', '18.172.0.0/15', '18.175.65.0/24', '18.175.66.0/24', '18.175.67.0/24', '18.192.142.0/23',
+        '18.199.68.0/22', '18.199.72.0/22', '18.199.76.0/22', '18.200.212.0/23', '18.216.170.128/25',
+        '18.229.220.192/26', '18.230.229.0/24', '18.230.230.0/25', '18.238.0.0/15', '18.244.0.0/15', '23.91.0.0/19',
+        '23.228.212.0/24', '23.228.213.0/24', '23.228.214.0/24', '23.228.220.0/24', '23.228.221.0/24',
+        '23.228.222.0/24', '23.228.223.0/24', '23.228.244.0/24', '23.228.246.0/24', '23.228.247.0/24',
+        '23.228.248.0/24', '23.228.249.0/24', '23.228.250.0/24', '23.228.251.0/24', '23.234.192.0/18',
+        '24.110.32.0/19', '24.110.128.0/17', '34.195.252.0/24', '34.216.51.0/25', '34.223.12.224/27',
+        '34.223.80.192/26', '34.226.14.0/24', '35.93.168.0/23', '35.93.170.0/23', '35.93.172.0/23',
+        '35.158.136.0/24', '35.162.63.192/26', '35.167.191.128/26', '36.103.232.0/25', '36.103.232.128/26',
+        '43.218.56.64/26', '43.218.56.128/26', '43.218.56.192/26', '43.218.71.0/26', '44.220.194.0/23',
+        '44.220.196.0/23', '44.220.198.0/23', '44.220.200.0/23', '44.220.202.0/23', '44.222.66.0/24',
+        '44.227.178.0/24', '44.234.90.252/30', '44.234.108.128/25', '47.129.82.0/24', '47.129.83.0/24',
+        '47.129.84.0/24', '51.44.234.0/23', '51.44.236.0/23', '51.44.238.0/23', '51.72.40.128/28', '51.72.40.144/28',
+        '51.72.96.0/23', '51.74.20.0/24', '51.74.21.0/24', '51.74.22.0/24', '51.74.192.0/18', '52.15.127.128/26',
+        '52.46.0.0/18', '52.47.139.0/24', '52.52.191.128/26', '52.56.127.0/25', '52.57.254.0/24', '52.66.194.128/26',
+        '52.78.247.128/26', '52.82.128.0/19', '52.84.0.0/15', '52.124.128.0/17', '52.199.127.192/26',
+        '52.212.248.0/26', '52.220.191.0/26', '52.222.128.0/17', '54.182.0.0/16', '54.192.0.0/16', '54.230.0.0/17',
+        '54.230.128.0/18', '54.230.200.0/21', '54.230.208.0/20', '54.230.224.0/19', '54.233.255.128/26',
+        '54.239.128.0/18', '54.239.192.0/19', '54.240.128.0/18', '56.125.46.0/24', '56.125.47.0/32',
+        '56.125.48.0/24', '57.182.253.0/24', '57.183.42.0/25', '58.254.138.0/25', '58.254.138.128/26',
+        '64.252.64.0/18', '64.252.128.0/18', '65.8.0.0/16', '65.9.0.0/17', '65.9.128.0/18', '70.132.0.0/18',
+        '71.152.0.0/17', '99.79.169.0/24', '99.84.0.0/16', '99.86.0.0/16', '108.138.0.0/15', '108.156.0.0/14',
+        '111.13.171.128/26', '111.13.171.192/26', '111.13.185.32/27', '111.13.185.64/27', '116.129.226.0/25',
+        '116.129.226.128/26', '118.193.97.64/26', '118.193.97.128/25', '119.147.182.0/25', '119.147.182.128/26',
+        '120.52.12.64/26', '120.52.22.96/27', '120.52.39.128/27', '120.52.153.192/26', '120.232.236.0/25',
+        '120.232.236.128/26', '120.253.240.192/26', '120.253.241.160/27', '120.253.245.128/26', '120.253.245.192/27',
+        '130.176.0.0/17', '130.176.128.0/18', '130.176.192.0/19', '130.176.224.0/20', '143.204.0.0/16',
+        '144.220.0.0/16', '180.163.57.0/25', '180.163.57.128/26', '204.246.164.0/22', '204.246.168.0/22',
+        '204.246.172.0/24', '204.246.173.0/24', '204.246.174.0/23', '204.246.176.0/20', '205.251.202.0/23',
+        '205.251.204.0/23', '205.251.206.0/23', '205.251.208.0/20', '205.251.249.0/24', '205.251.250.0/23',
+        '205.251.252.0/23', '205.251.254.0/24', '216.137.32.0/19'];
+    private const CLOUDFRONT_V6 = ['2001:3fc6:4::/48', '2001:3fc6:5::/48', '2001:3fc6:20::/43', '2400:7fc0:500::/40',
+        '2404:c2c0:500::/40', '2406:da10:847f:a100::/56', '2406:da11:438:2300::/56', '2406:da12:4b:c200::/56',
+        '2406:da12:8b2e:9c00::/56', '2406:da14:17bd:2f00::/56', '2406:da14:80bb:ea00::/56',
+        '2406:da16:c01:c200::/56', '2406:da18:9fa:1b00::/56', '2406:da19:e19:4a00::/56', '2406:da1a:6df:6c00::/56',
+        '2406:da1b:e7c:ad00::/56', '2406:da1c:787:2b00::/56', '2406:da1c:8d8c:4600::/56', '2406:da1e:705:1600::/56',
+        '2406:da1f:396:9100::/56', '2409:8c00:2421:300::/56', '2409:8c00:2421:400::/56', '2600:1f11:e79:a800::/56',
+        '2600:1f13:417:4d00::/56', '2600:1f16:1923:3000::/56', '2600:1f17:4356:f100::/56',
+        '2600:1f18:7530:7200::/56', '2600:1f1a:4568:b500::/56', '2600:1f1c:da:600::/56', '2600:1f1e:a7:2300::/56',
+        '2600:9000:ddd::/48', '2600:9000:eee::/48', '2600:9000:fff::/48', '2600:9000:1000::/36',
+        '2600:9000:2000::/36', '2600:9000:3000::/36', '2600:9000:4000::/36', '2600:9000:5200::/40',
+        '2600:9000:5308::/45', '2600:9000:5310::/44', '2600:9000:5320::/43', '2600:9000:5340::/42',
+        '2600:9000:5380::/41', '2600:9000:6000::/36', '2600:9000:f000::/38', '2600:9000:f400::/40',
+        '2600:9000:f500::/43', '2600:9000:f520::/44', '2600:9000:f534::/46', '2600:9000:f538::/45',
+        '2600:9000:f540::/42', '2600:9000:f580::/41', '2600:9000:f600::/39', '2600:9000:f800::/37',
+        '2600:f0f0:9::/48', '2600:f0f0:601::/48', '2600:f0f0:602::/47', '2600:f0f0:5504::/46',
+        '2a05:d011:531:1800::/56', '2a05:d012:581:b400::/56', '2a05:d014:1362:b000::/56', '2a05:d016:9ed:de00::/56',
+        '2a05:d018:1a3a:2d00::/56', '2a05:d019:80b:e300::/56', '2a05:d01a:8a9:be00::/56', '2a05:d01c:343:c300::/56',
+        '2a05:d025:e59:fb00::/56'];
+    private const FASTLY_V4 = ['23.235.32.0/20', '43.249.72.0/22', '90.98.0.0/17', '90.98.128.0/18',
+        '103.244.50.0/24', '103.245.222.0/23', '103.245.224.0/24', '104.156.80.0/20', '140.248.64.0/18',
+        '140.248.128.0/17', '146.75.0.0/17', '151.101.0.0/16', '157.52.64.0/18', '167.82.0.0/17', '167.82.128.0/20',
+        '167.82.160.0/20', '167.82.224.0/20', '172.111.64.0/18', '185.31.16.0/22', '199.27.72.0/21',
+        '199.232.0.0/16'];
+    private const FASTLY_V6 = ['2a04:4e40::/32', '2a04:4e42::/31', '2a04:4e44::/32'];
+    public const EDGE_V4 = [...self::CLOUDFLARE_V4, ...self::CLOUDFRONT_V4, ...self::FASTLY_V4];
+    public const EDGE_V6 = [...self::CLOUDFLARE_V6, ...self::CLOUDFRONT_V6, ...self::FASTLY_V6];
+    /** EDGE_V4 / EDGE_V6 parsed once per process: [family][first byte(s)] => list of [packed prefix, bits] */
+    private static ?array $edgeIndex = null;
     private static bool $hinted = false;
 
     private string $localMode;
@@ -329,14 +407,22 @@ final class XDefend
         return $t === 'explicit' || $t === 'catchAll' ? $t : null;
     }
 
-    /** true when the request carries any forwarding header: X-Forwarded-* (every header the frameworks trust is one
-     * of them or Forwarded), Forwarded, X-Real-IP or another client-address header (self::FORWARDING) */
+    /** true when the request carries a client-address header: X-Forwarded-For, X-Real-IP or another one in
+     * self::FORWARDING, or Forwarded with a for= parameter (never X-Forwarded-Proto / -Host / -Port alone) */
     public static function forwarding(array $info): bool
     {
-        foreach (array_keys((array) ($info['headers'] ?? [])) as $h) {
+        foreach ((array) ($info['headers'] ?? []) as $h => $v) {
             $h = Js::lower((string) $h);
-            if (strncmp($h, 'x-forwarded-', 12) === 0 || in_array($h, self::FORWARDING, true)) {
+            if (in_array($h, self::FORWARDING, true)) {
                 return true;
+            }
+            if ($h === 'forwarded') {
+                foreach ((array) $v as $one) {
+                    // a for= parameter anywhere in the list (RFC 7239: case-insensitive names, ; and , separators)
+                    if (is_string($one) && preg_match('/(?:^|[;,])\s*for\s*=/i', $one)) {
+                        return true;
+                    }
+                }
             }
         }
         return false;
@@ -386,7 +472,13 @@ final class XDefend
             return null; // the operator told us how to find the client address
         }
         if ($this->proxyHops > 0) {
-            return ($info['ipSource'] ?? null) === 'peer' && self::sharedAddress($info['ip'] ?? null) ? self::MSG_FEW_HOPS : null;
+            $src = $info['ipSource'] ?? null;
+            if ($src === 'xff' && self::sharedAddress($info['ip'] ?? null)) {
+                // the proxyHops-th X-Forwarded-For entry is itself a shared hop (a CDN edge, CGNAT or private proxy in
+                // front of the one you counted): every visitor on it would share the block
+                return self::MSG_XFF_SHARED;
+            }
+            return $src === 'peer' && self::sharedAddress($info['ip'] ?? null) ? self::MSG_FEW_HOPS : null;
         }
         return self::sharedAddress(array_key_exists('peer', $info) ? $info['peer'] : ($info['ip'] ?? null)) ? self::MSG_SKIPPED : null;
     }
@@ -432,17 +524,42 @@ final class XDefend
         if (strlen($bin) === 4 && (ord($bin[0]) === 100 && (ord($bin[1]) & 0xC0) === 64)) {
             return true; // CGNAT 100.64.0.0/10 (not in PHP's ranges)
         }
-        foreach (strlen($bin) === 4 ? self::EDGE_V4 : self::EDGE_V6 as $cidr) {
-            [$net, $bits] = explode('/', $cidr);
-            $n = inet_pton($net);
-            $full = intdiv((int) $bits, 8);
-            $rem = (int) $bits % 8;
+        $idx = self::$edgeIndex ??= self::buildEdgeIndex();
+        $fam = strlen($bin) === 4 ? 4 : 6;
+        foreach ($idx[$fam][$fam === 4 ? $bin[0] : substr($bin, 0, 2)] ?? [] as [$n, $bits]) {
+            $full = intdiv($bits, 8);
+            $rem = $bits % 8;
             if (substr($bin, 0, $full) === substr($n, 0, $full)
                 && ($rem === 0 || ((ord($bin[$full]) ^ ord($n[$full])) & (0xFF << (8 - $rem)) & 0xFF) === 0)) {
                 return true; // a CDN edge: every visitor on that edge arrives from it
             }
         }
         return false;
+    }
+
+    /** EDGE_V4 / EDGE_V6 indexed by the first byte (IPv4) or two bytes (IPv6) every address in the range shares */
+    private static function buildEdgeIndex(): array
+    {
+        $idx = [4 => [], 6 => []];
+        foreach ([4 => self::EDGE_V4, 6 => self::EDGE_V6] as $fam => $list) {
+            $kb = $fam === 4 ? 1 : 2;
+            foreach ($list as $cidr) {
+                [$net, $bits] = explode('/', $cidr);
+                $n = (string) inet_pton($net);
+                $bits = (int) $bits;
+                // every value of the index bytes the range covers (a /13 covers one first byte; a /29 IPv6 covers 8)
+                $fixed = min($bits, $kb * 8);
+                $first = substr($n, 0, $kb);
+                $span = 1 << ($kb * 8 - $fixed);
+                $base = $kb === 1 ? ord($first) : (ord($first[0]) << 8 | ord($first[1]));
+                $base &= ~($span - 1);
+                for ($i = 0; $i < $span; $i++) {
+                    $v = $base + $i;
+                    $idx[$fam][$kb === 1 ? chr($v) : chr($v >> 8) . chr($v & 255)][] = [$n, $bits];
+                }
+            }
+        }
+        return $idx;
     }
 
     private function import(?array $t): void
