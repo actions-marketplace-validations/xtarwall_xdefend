@@ -1017,19 +1017,43 @@ app.use(guard.express());   // Node: mount AFTER any compression() so the tripwi
   **header**, or inside a **JSON-escaped** body is **not** seen. On a Worker the scan is additionally bounded in **time**
   (1 s): any response that has not produced its first `maxScan` bytes within that window is delivered unscanned.
 - **Fail-open everywhere.** Any error in the wrapper delivers the original response untouched (`onError` told); a response
-  whose headers were already flushed cannot be blocked and is delivered; Server-Sent Events (`text/event-stream`) and a
-  `flushHeaders()` response switch to a live pass-through so streaming never stalls. A refused (403) response also swallows
-  any further `write()` / `end()` your handler makes, so a handler that keeps writing after the block never crashes the
-  process with a write-after-end.
-- **Compressed responses are passed through unscanned, with a warning.** The tripwire scans plaintext, so a
+  whose headers were already flushed cannot be blocked and is delivered (a marker in it is recorded as `observed`). A
+  refused (403) response also swallows any further `write()` / `end()` your handler makes, so a handler that keeps
+  writing after the block never crashes the process with a write-after-end.
+- **Never silent.** No response leaves unscanned without an event:
+  - **`flushHeaders()`** in block mode scans what is held first: a marker written before the flush is refused (403);
+    only a clean head goes live.
+  - A block-mode response that goes **live early** — Server-Sent Events (`text/event-stream`, so streaming never stalls)
+    or after a clean flush — keeps being **counted up to `maxScan`**, and a marker it delivered is recorded as an
+    `observed` event.
+  - **Observe mode** records as soon as `maxScan` bytes were seen, else at the end, else when the response closes (a
+    client that disconnects early, or a handler that never ends, cannot skip the event).
+  - A response that cannot be scanned gets a `not_scannable` event **every time** (with a `reason`; the `onError` warning
+    is once per guard per reason).
+- **The body is read in its charset.** The scan decodes the first `maxScan` bytes as UTF-8 **and** in the charset the
+  response's `Content-Type` declares (UTF-16, Latin-1, Shift_JIS, ...; a BOM-less `utf-16` is read both little- and
+  big-endian), so a marker counts in either reading. A declared charset the runtime cannot decode is read as UTF-8 only,
+  and a clean body gets a `not_scannable` event with `reason: "charset"`.
+- **Block mode controls what the app is asked for.** With the tripwire on in block mode the app sees the request
+  **without `Range` / `If-Range`** (a partial response could split a marker across requests), **without
+  `Accept-Charset`** and charset parameters in `Accept`, and with **`Accept-Encoding: identity`** (a body the app
+  compresses itself could not be scanned). In `express()` the shared `req.headers` is changed in place and **restored
+  before anything leaves the guard** (the head, a write, a flush, the end), so a `compression()` mounted outside the guard
+  still sees the client's real `Accept-Encoding`; `req.rawHeaders` is not changed. In `worker()` the handler gets a new
+  `Request` with those headers. Observe mode never changes the request. A **206 / `Content-Range`** response is still
+  scanned (a marker in it is refused or recorded); a clean one gets a `not_scannable` event with `reason: "partial"`.
+- **Compressed responses are passed through unscanned, with an event.** The tripwire scans plaintext, so a
   **content-encoded** body (`gzip` / `br` / `deflate`) would hide a marker in its compressed bytes. Rather than block every
-  compressed response (which would break normal apps), such a body is **delivered unchanged** and a one-time warning is
-  raised — on `onError`, and as a `response_tripwire` event with action `not_scannable` on your local `onEvent` sink (never
-  to the console reporter). **Mount the guard _after_ your `compression()` middleware** (as above) so it sees the plaintext
-  body; if it sees a `Content-Encoding` header it emits this warning so you can fix the order.
+  compressed response (which would break normal apps), such a body is **delivered unchanged** with a `response_tripwire`
+  event, action `not_scannable` and `reason: "encoding"`, on your local `onEvent` sink for **every** such response (never
+  to the console reporter), and a one-time `onError` warning. **Mount the guard _after_ your `compression()` middleware**
+  (as above) so it sees the plaintext body; if it sees a `Content-Encoding` header it emits this event so you can fix the
+  order.
 - **Cloudflare Worker:** `worker()` scans the handler's `Response` through a **clone** (the original is never read, so
   fail-open returns it intact); a block-mode hit cancels the body and answers 403, observe mode returns the response at
-  once and scans in `waitUntil`. The block-mode scan is **time-bounded** (a short internal timer, **1 s**): a Worker
+  once and scans in `waitUntil`. An SSE response is never held in either mode: it is returned at once, its clone scanned
+  in `waitUntil` and a delivered marker recorded as `observed` (an SSE that stays open past the 1 s bound without reaching
+  `maxScan` bytes gets the `scan_timeout` `not_scannable` event described next). The block-mode scan is **time-bounded** (a short internal timer, **1 s**): a Worker
   response that does not produce its first `maxScan` bytes within that window — a long-poll or endless NDJSON stream — is
   not held: the bytes **already buffered** are scanned first, and a marker found there is a normal hit (403 in block
   mode, `observed` in observe mode, the usual hit event — never a timeout). Only when those buffered bytes are clean is

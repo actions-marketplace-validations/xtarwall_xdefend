@@ -19,12 +19,16 @@ const EMOJI = "\u{1F600}".repeat(4);        // 8 UTF-16 units (4 code points, 16
 const EURO = "€".repeat(3);            // 3 UTF-16 units (9 bytes): too short in JS
 const MANY = Array.from({ length: 257 }, (_, i) => `MARKER-${String(i).padStart(3, "0")}-abcdef`);
 // expectStrict (hand-written, NOT recorded from the oracle): what a port that never lets a response pass unscanned
-// silently does instead (scan what is held on a flush; keep counting up to maxScan after going live and record a marker
-// that was delivered). The JS guard keeps its recorded `expect`; a port advertising "silentLive" runs `expect`.
+// silently does (scan what is held on a flush; keep counting up to maxScan after going live and record a marker that
+// was delivered). The JS guard now gives exactly these answers: this script FAILS when a recorded `expect` differs from
+// a case's expectStrict, so the two can never drift apart again.
 const REFUSED1 = { status: 403, body: "Forbidden", events: [{ action: "blocked", ref: "1" }], contentType: "text/plain", absentHeaders: [] };
 const REQUEST = { method: "GET", url: "/export?token=SECRET", headers: { "user-agent": "tripwire-conformance/1" } };
 
-const bodyOf = (chunks) => chunks.map((c) => (typeof c === "string" ? c : "x".repeat(c.pad))).join("");
+// a chunk: a UTF-8 string, { pad: N } (N bytes of 'x') or { hex: "..." } (those raw bytes: a body in another charset)
+const chunkBytes = (c) => (typeof c === "string" ? Buffer.from(c, "utf8") : c.hex !== undefined ? Buffer.from(c.hex, "hex") : Buffer.alloc(c.pad, "x"));
+const bodyOf = (chunks) => Buffer.concat(chunks.map(chunkBytes));
+const u16 = (s, be) => { const b = Buffer.from(s, "utf16le"); if (be) b.swap16(); return b.toString("hex"); };
 
 // ---- options: what createLiveGuard accepts, refuses, and how many distinct markers it keeps -----------------------
 const optionCases = [
@@ -101,6 +105,19 @@ const responseCases = [
   { id: "block-flush-then-marker", mode: "block", tripwire: tw(), flushAfter: 0, response: { status: 200, headers: {}, chunks: [MARK] }, requires: ["flush"], expectStrict: REFUSED1 },
   { id: "block-marker-then-flush", mode: "block", tripwire: tw(), flushAfter: 1, response: { status: 200, headers: {}, chunks: [MARK, " more"] }, requires: ["flush"], expectStrict: REFUSED1 },
   { id: "block-clean-flush-then-marker", mode: "block", tripwire: tw(), flushAfter: 0, response: { status: 200, headers: {}, chunks: ["clean head ", MARK] }, requires: ["flush"], expectStrict: { status: 200, body: "original", events: [{ action: "observed", ref: "1" }], keptHeaders: [] } },
+  // a body in its declared charset is scanned in that charset as well as UTF-8; an undecodable charset is not_scannable
+  // when nothing matched (requires "charset": a port that scans UTF-8 only skips these)
+  { id: "block-charset-utf16le-hit", mode: "block", tripwire: tw(), response: { status: 200, headers: { "content-type": "text/plain; charset=utf-16le" }, chunks: [{ hex: u16(`key=${MARK}`) }] }, requires: ["charset"] },
+  { id: "block-charset-utf16-bomless-be-hit", mode: "block", tripwire: tw(), response: { status: 200, headers: { "content-type": "text/plain; charset=utf-16" }, chunks: [{ hex: u16(`key=${MARK}`, true) }] }, requires: ["charset"] },
+  { id: "block-charset-utf16le-clean", mode: "block", tripwire: tw(), response: { status: 200, headers: { "content-type": "text/plain; charset=UTF-16LE" }, chunks: [{ hex: u16("nothing to see") }] }, requires: ["charset"] },
+  { id: "observe-charset-utf16le-hit", mode: "observe", tripwire: tw(), response: { status: 200, headers: { "content-type": "application/json; charset=\"utf-16le\"" }, chunks: [{ hex: u16(`{"k":"${MARK}"}`) }] }, requires: ["charset"] },
+  { id: "block-charset-undecodable-clean", mode: "block", tripwire: tw(), response: { status: 200, headers: { "content-type": "text/plain; charset=x-no-such-charset" }, chunks: ["plain bytes"] }, requires: ["charset"] },
+  { id: "block-charset-undecodable-utf8-hit", mode: "block", tripwire: tw(), response: { status: 200, headers: { "content-type": "text/plain; charset=x-no-such-charset" }, chunks: [MARK] }, requires: ["charset"] },
+  // a 206 / Content-Range partial body: scanned (a marker in it is refused), a clean one is not_scannable (a marker may
+  // be split across ranges). requires "partial".
+  { id: "block-206-partial-clean", mode: "block", tripwire: tw(), response: { status: 206, headers: { "content-range": "bytes 0-9/100" }, chunks: ["0123456789"] }, requires: ["partial"] },
+  { id: "block-206-partial-hit", mode: "block", tripwire: tw(), response: { status: 206, headers: { "content-range": "bytes 0-16/100" }, chunks: [MARK] }, requires: ["partial"] },
+  { id: "observe-206-partial-clean", mode: "observe", tripwire: tw(), response: { status: 206, headers: { "content-range": "bytes 0-9/100" }, chunks: ["0123456789"] }, requires: ["partial"] },
 ];
 // maxScan values: the cap each one clamps to, proven by a marker ending at the cap (hit) and one byte later (miss)
 const MAXSCAN_INPUTS = [
@@ -122,7 +139,7 @@ function serve(guard, c) {
       if (err) { res.statusCode = 599; res.end("mw-err"); return; }
       res.statusCode = c.response.status;
       for (const [k, v] of Object.entries(c.response.headers)) res.setHeader(k, v);
-      c.response.chunks.forEach((ch, i) => { res.write(typeof ch === "string" ? ch : "x".repeat(ch.pad)); if (c.flushAfter === i) res.flushHeaders(); });
+      c.response.chunks.forEach((ch, i) => { res.write(chunkBytes(ch)); if (c.flushAfter === i) res.flushHeaders(); });
       if (c.flushAfter === -1) res.flushHeaders();
       res.end();
     });
@@ -133,7 +150,7 @@ async function hit(server) {
   try {
     return await new Promise((resolve, reject) => {
       const rq = http.request({ host: "127.0.0.1", port: server.address().port, method: REQUEST.method, path: REQUEST.url, headers: { ...REQUEST.headers, connection: "close" } }, (res) => {
-        const parts = []; res.on("data", (d) => parts.push(d)); res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(parts).toString("utf8") }));
+        const parts = []; res.on("data", (d) => parts.push(d)); res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(parts) }));
       });
       rq.on("error", reject); rq.end();
     });
@@ -162,7 +179,8 @@ async function runResponse(c) {
     if (e.method !== "GET" || e.path !== "/export" || e.ruleId !== null || e.userAgent !== REQUEST.headers["user-agent"]) throw new Error(`${c.id}: unexpected event fields ${JSON.stringify(e)}`);
     if (/SECRET|CANARY|HONEY|MARKER-/.test(JSON.stringify(e))) throw new Error(`${c.id}: event leaks a marker or the query`);
   }
-  const out = { status: r.status, body: r.body === original ? "original" : r.body === "Forbidden" ? "Forbidden" : `OTHER:${r.body.slice(0, 60)}`, events: tev.map((e) => ({ action: e.action, ref: e.ref })) };
+  const text = r.body.toString("utf8");
+  const out = { status: r.status, body: r.body.equals(original) ? "original" : text === "Forbidden" ? "Forbidden" : `OTHER:${text.slice(0, 60)}`, events: tev.map((e) => ({ action: e.action, ref: e.ref })) };
   if (r.status === 403) {
     out.contentType = r.headers["content-type"];
     out.absentHeaders = Object.keys(c.response.headers).filter((k) => r.headers[k] === undefined);
@@ -179,11 +197,11 @@ const doc = {
     "The opt-in RESPONSE TRIPWIRE (createLiveGuard option responseTripwire: { markers, maxScan?, onTimeout? }), recorded from guard.express() over a real socket.",
     "limits: the bounds every port enforces. Marker length is counted in UTF-16 code units (JS String.length), not code points or bytes. At most markerMaxCount DISTINCT usable markers are kept, in list order; iteration stops at the cap.",
     "options[]: `tripwire` is the option value (null = the option is absent). expect is { throws: 'not a string' | 'not an object' | 'no usable marker' | 'onTimeout' } (create time) or { on, count }: count = distinct markers found in a body holding every string marker of the list joined by ' ' (observe mode, the event's ref).",
-    "responses[]: each runs on a FRESH guard (hints off, no other option) with `request` below. The app sets response.status and response.headers, then writes each chunk in order (a chunk is a UTF-8 string, or { pad: N } = N bytes of 'x'), flushing after chunk index `flushAfter` when present, then ends.",
+    "responses[]: each runs on a FRESH guard (hints off, no other option) with `request` below. The app sets response.status and response.headers, then writes each chunk in order (a chunk is a UTF-8 string, { pad: N } = N bytes of 'x', or { hex: '...' } = those raw bytes, used for a body in another charset), flushing after chunk index `flushAfter` when present, then ends.",
     "expect: status the client gets; body 'original' (every byte the app wrote, unchanged) or 'Forbidden' (the 403 refusal, content-type text/plain, every header the app staged removed: absentHeaders); keptHeaders = app headers delivered unchanged on a non-403; events = the response_tripwire events in order as { action, ref } (ref = the count of distinct markers as a string, null for not_scannable). Every event also has type 'response_tripwire', ruleId null, method 'GET', path '/export' (no query), userAgent from the request, and never a marker or body byte.",
-    "Scanning: the first maxScan bytes of the body as sent are decoded as UTF-8 (invalid or cut sequences become U+FFFD) and searched for each marker. Response headers are never scanned. A content-encoding other than identity is never scanned (one not_scannable event per guard). Block mode streams an SSE (text/event-stream) response or a flushed one live, unscanned; observe mode never buffers and records at the end.",
-    "effectiveMaxScan: the cap a maxScan input clamps to (default 65536, clamped to [256, 262144]; a fractional value scans floor(value) bytes). requires: capabilities a port must advertise to run the case (untypedOptions = option values a typed API cannot express; flush = the framework has an explicit flush); a case a port cannot run is SKIPPED, never failed.",
-    "expectStrict (hand-written, not recorded from the JS guard): the answer a port gives when it never lets a response pass unscanned silently. A flush scans what is held first (refuse on a hit, go live only when clean); a response that went live in block mode (SSE, after a clean flush) keeps being counted up to maxScan and a delivered marker is recorded as an 'observed' event; a not_scannable event is emitted for EVERY content-encoded response (only the operator warning is once per guard). Ports run expectStrict when present; the JS guard (capability silentLive) is what `expect` records.",
+    "Scanning: the first maxScan bytes of the body as sent are decoded as UTF-8 (invalid or cut sequences become U+FFFD) and, when the response's content-type declares another charset, in that charset too (a BOM-less 'utf-16' both little- and big-endian); a marker found in either reading counts once. Response headers are never scanned. NEVER SILENT: a response that cannot be scanned is delivered with a not_scannable event EVERY time (a content-encoding other than identity; an undecodable charset, or a 206 / Content-Range partial body, when nothing matched); the operator warning (onError) is once per guard per reason. Block mode: a flush scans what is held first (a hit is refused, a clean head goes live); an SSE (text/event-stream) response streams live; a response that went live before maxScan bytes were scanned keeps being counted up to maxScan and a delivered marker is recorded as 'observed'. Observe mode never buffers and records at a full maxScan window, at the end, or when the response closes.",
+    "effectiveMaxScan: the cap a maxScan input clamps to (default 65536, clamped to [256, 262144]; a fractional value scans floor(value) bytes). requires: capabilities a port must advertise to run the case (untypedOptions = option values a typed API cannot express; flush = the framework has an explicit flush; charset = the port scans in the response's declared charset; partial = the port flags a clean 206 / Content-Range body not_scannable); a case a port cannot run is SKIPPED, never failed.",
+    "expectStrict (hand-written, not recorded from the JS guard): the never-silent answer, kept on the cases where older JS releases answered differently. The JS guard now records exactly this answer as `expect` (the generator fails if the two differ), so a port may read either; ports read expectStrict when present.",
   ],
   limits: { markerMinLength: 8, markerMaxLength: 512, markerMaxCount: 256, maxScan: { default: 65536, min: 256, max: 262144 }, refusal: { status: 403, text: "Forbidden", contentType: "text/plain" } },
   request: REQUEST,
@@ -191,7 +209,11 @@ const doc = {
   responses: [],
 };
 for (const c of optionCases) doc.options.push({ ...c, expect: await runOption(c) });
-for (const c of responseCases) doc.responses.push({ ...c, expect: await runResponse(c) });
+for (const c of responseCases) {
+  const expect = await runResponse(c);
+  if (c.expectStrict && JSON.stringify(expect) !== JSON.stringify(c.expectStrict)) { console.error(`${c.id}: the guard answers ${JSON.stringify(expect)}, expectStrict says ${JSON.stringify(c.expectStrict)}`); process.exit(1); }
+  doc.responses.push({ ...c, expect });
+}
 
 const text = JSON.stringify(doc, null, 1) + "\n";
 if (process.argv.includes("--check")) {
