@@ -22,13 +22,13 @@ namespace Xtarwall.XDefend.Tests;
 /// <summary>
 /// The response tripwire on the shared vectors (conformance/tripwire-cases.json) through a real Kestrel and the
 /// middleware, raw HTTP/1.0 over a socket, using expectStrict where a case has it (this port advertises "flush", "charset",
-/// "partial" and "bom"; it skips "untypedOptions", which a typed API cannot express, and any case with a chunk type it does not
+/// "partial", "bom" and "offload"; it skips "untypedOptions", which a typed API cannot express, and any case with a chunk type it does not
 /// know). Then the edges the vectors do not reach: BodyWriter,
 /// WriteAsJsonAsync, SendFileAsync, StartAsync, Response.Clear(), an exception, charsets, the request a block-mode app sees.
 /// </summary>
 public class TripwireTests
 {
-    static readonly HashSet<string> Caps = new(StringComparer.Ordinal) { "flush", "charset", "partial", "bom" };
+    static readonly HashSet<string> Caps = new(StringComparer.Ordinal) { "flush", "charset", "partial", "bom", "offload" };
     const string Marker = "CANARY_7f3a9b2c4d";
 
     static Js.JsObject Cases() => O(Load("conformance/tripwire-cases.json"));

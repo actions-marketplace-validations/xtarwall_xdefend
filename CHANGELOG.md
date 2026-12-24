@@ -31,6 +31,18 @@
   read. The Worker drops `Range` / `If-Range`, asks for `identity`, refuses a `206` in block mode and takes
   `opts.tripwire` beside `opts.guard`; Lambda@Edge reads `XDEFEND_MODE`, `XDEFEND_DISABLE` and the body settings from
   `opts.env`.
+- **Response tripwire: last parity fixes.** Python: a request body that fails to read (a reset client) no longer skips
+  the tripwire in ASGI, WSGI or Django (the request info is kept; the body is left uninspected, or refused as
+  `body.unscanned` under strict uploads), and an info that fails to build falls back to method, path and IP; a declared
+  charset whose codec raises on the body keeps the UTF-8 reading (a marker there still counts) and flags `charset`.
+  JVM: block mode reports an `offload` header on `sendError`, `sendRedirect` and async responses (header set before or
+  after `doFilter` returns). .NET runs the shared `offload` vectors.
+- **Feeds: a sentence for every not_scannable reason.** `describeFeedEvent` now names `encoding`, `unscanned`, `async`
+  and `file` (beside `charset`, `partial`, `offload`, `upgrade`); Python, Go, JVM and .NET match it, checked against
+  `python/tests/fixtures/tripwire_feed_golden.json`, which `scripts/gen-feeds-golden.mjs` now writes from feeds.js.
+- **Docs:** the README lists every not_scannable reason and which runtime emits it, the BOM sniff per runtime, Go
+  `Check`'s `unscanned` event, the JVM `Event.reason()`, and the JVM quick start registers the filter for
+  `DispatcherType.ERROR` (with the ERROR-dispatch warning's limits).
 - **Docs:** install lines point at the registries; all eight runtimes are released.
 - **Response tripwire in every runtime (opt-in, default off).** Python (ASGI, WSGI, Django), Go (`Middleware`), the JVM
   (`XDefendFilter`), PHP (plain PHP, PSR-15, Laravel, Symfony), Ruby (`XDefend::Rack`), Rust (tower layer) and .NET

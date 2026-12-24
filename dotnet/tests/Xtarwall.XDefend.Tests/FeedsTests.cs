@@ -245,4 +245,28 @@ public class FeedsTests
         }
         Assert.Equal(511, Event.Cut(pairAtCut, 512).Length);
     }
+
+    /// <summary>the response_tripwire golden (written by scripts/gen-feeds-golden.mjs from feeds.js): every not_scannable
+    /// reason gets feeds.js's own sentence and severity (FIX-LIST-XDB #20)</summary>
+    [Fact]
+    public void TripwireNotScannableSentencesMatchFeedsJs()
+    {
+        var path = Path.Combine(ConformanceTests.Root(), "python", "tests", "fixtures", "tripwire_feed_golden.json");
+        using var doc = JsonDocument.Parse(File.ReadAllText(path));
+        var seen = new List<string>();
+        foreach (var r in doc.RootElement.EnumerateArray())
+        {
+            var e = r.GetProperty("ev");
+            string S(string k) => e.TryGetProperty(k, out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
+            var reason = S("reason");
+            if (S("action") != "not_scannable" || reason == "scan_timeout") continue;
+            var ev = new Event(S("type"), S("action"), null, null, S("method"), S("path"), S("ip"), 0, null, S("userAgent"), 0).Because(reason);
+            Assert.Equal(r.GetProperty("message").GetString(), Feeds.DescribeFeedEvent(ev));
+            Assert.Equal(r.GetProperty("severity").GetString(), Feeds.FeedSeverity(ev));
+            seen.Add(reason ?? "");
+        }
+        foreach (var want in new[] { "charset", "partial", "encoding", "offload", "upgrade", "unscanned", "async" })
+            Assert.Contains(want, seen);
+    }
 }
+

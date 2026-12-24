@@ -115,6 +115,13 @@ class TripwireTest {
                         body.reset();
                         committed = true;
                         return null;
+                    case "sendRedirect":
+                        if (committed) throw new IllegalStateException("committed");
+                        status = 302;
+                        headers.put("location", (String) a[0]);
+                        body.reset();
+                        committed = true;
+                        return null;
                     case "hashCode": return System.identityHashCode(p);
                     case "equals": return p == a[0];
                     case "toString": return "response";
@@ -439,7 +446,7 @@ class TripwireTest {
         for (Event e : evs) assertEquals("not_scannable", e.action());
         assertEquals(1, errs.size());
         assertEquals("info", Feeds.feedSeverity(evs.get(0)));
-        assertTrue(Feeds.describeFeedEvent(evs.get(0)).startsWith("Could not scan an outgoing response"));
+        assertTrue(Feeds.describeFeedEvent(evs.get(0)).startsWith("Delivered a compressed (Content-Encoding) outgoing response unscanned"));
     }
 
     @Test

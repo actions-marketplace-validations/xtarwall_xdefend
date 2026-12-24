@@ -432,7 +432,7 @@ func TestTripwireNotScannableEveryTimeWarningOnce(t *testing.T) {
 	if actions(evs) != "not_scannable/,not_scannable/,not_scannable/" || len(errs) != 1 {
 		t.Fatalf("events %q, %d warnings", actions(evs), len(errs))
 	}
-	if FeedSeverity(evs[0]) != "info" || !strings.HasPrefix(DescribeFeedEvent(evs[0]), "Could not scan an outgoing response") {
+	if FeedSeverity(evs[0]) != "info" || !strings.HasPrefix(DescribeFeedEvent(evs[0]), "Delivered a compressed (Content-Encoding) outgoing response unscanned") {
 		t.Fatal(FeedSeverity(evs[0]), DescribeFeedEvent(evs[0]))
 	}
 }

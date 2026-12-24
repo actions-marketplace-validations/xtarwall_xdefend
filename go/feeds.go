@@ -173,6 +173,18 @@ func DescribeFeedEvent(ev Event) string {
 				return "Delivered an outgoing response in a charset the guard cannot decode; only its UTF-8 reading was checked (" + where + ")."
 			case "partial":
 				return "Delivered a partial (206) outgoing response; only the part sent was checked, a marker split across ranges is not seen (" + where + ")."
+			case "offload":
+				return "Delivered an outgoing response that hands a file to the front server (X-Accel-Redirect / X-Sendfile); that file was not scanned, only the body the app wrote (" + where + ")."
+			case "upgrade":
+				return "Delivered an upgraded or hijacked connection; what it carries goes straight to the socket and is not scanned (" + where + ")."
+			case "encoding":
+				return "Delivered a compressed (Content-Encoding) outgoing response unscanned; mount the compression outside the guard so it compresses after the scan (" + where + ")."
+			case "unscanned":
+				return "Delivered an outgoing response the tripwire never saw (the guard was called without the response, or the body left before its head); it was not scanned (" + where + ")."
+			case "async":
+				return "Delivered an asynchronous outgoing response that could not be held to the end, so it could not be refused; it was not fully scanned before it left (" + where + ")."
+			case "file":
+				return "Delivered an outgoing response the server sent as a file (pathsend / zero-copy send); that file was not scanned (" + where + ")."
 			}
 			return "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned \u2014 check the guard's mounting (" + where + ")."
 		}
