@@ -1,0 +1,46 @@
+// Decoy routes cannot be dodged by spelling (client.js canonicalPath): many upstreams merge "//", percent-decode,
+// drop Tomcat/Spring ";params", resolve "..", read '\' as '/' and (IIS, case-insensitive routers) fold case, so the
+// decoy guard matches those spellings too. The exact-path behaviour the shared conformance vectors pin is unchanged:
+// case is folded only with ignoreCase (the front door turns it on), and a route configured as "/a/" still does not
+// match "/a" in the library (the front door stores "/a/" as "/a" instead).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createDecoyGuard } from "../client.js";
+
+const guard = (opts = {}) => createDecoyGuard({ routes: [{ decoyId: "d1", path: "/wp-admin-old" }, { decoyId: "d2", path: "/wp-backup/" }], ...opts });
+const hit = async (g, url) => (await g.inspect({ url, headers: {} }))?.decoyId ?? null;
+
+test("decoy path: spellings an upstream routes to the same handler all hit the decoy", async () => {
+  const g = guard();
+  for (const url of ["/wp-admin-old", "/wp-admin-old/", "//wp-admin-old", "///wp-admin-old//", "/%77p-admin-old", "/%77%70%2Dadmin%2dold",
+    "/wp-admin-old;x=1", "/wp-admin-old;jsessionid=AB12/", "/wp-admin-old%2f", "/wp-admin-old%2F", "/x/../wp-admin-old", "/./wp-admin-old",
+    "/x/%2e%2e/wp-admin-old", "/x/..;/wp-admin-old", "\\wp-admin-old", "/wp-admin-old%5c", "/wp-admin-old?q=1", "http://h.test//wp-admin-old;a=b"]) {
+    assert.equal(await hit(g, url), "d1", url);
+  }
+});
+
+test("decoy path: reserved escapes keep their meaning, and other paths never match", async () => {
+  const g = guard();
+  for (const url of ["/wp-admin-old%3Fx", "/wp-admin-old%23", "/wp-admin-old%3bx", "/wp-admin-old%2577", "/wp-admin-older", "/wp-admin-old/x", "/wp-admin", "/", "/x/wp-admin-old", "/wp-admin-old..", "/%2577p-admin-old"]) {
+    assert.equal(await hit(g, url), null, url);
+  }
+});
+
+test("decoy path: case is folded only with ignoreCase (the library default stays case-sensitive, as conformance pins)", async () => {
+  assert.equal(await hit(guard(), "/WP-ADMIN-OLD"), null);
+  assert.equal(await hit(guard(), "/Wp-Admin-Old"), null);
+  const ci = guard({ ignoreCase: true });
+  for (const url of ["/WP-ADMIN-OLD", "/Wp-Admin-Old/", "//WP-admin-OLD;x=1", "/%57P-ADMIN-OLD"]) assert.equal(await hit(ci, url), "d1", url);
+  // a route configured with capitals matches its lower-case spelling under ignoreCase
+  const upper = createDecoyGuard({ routes: [{ decoyId: "u", path: "/Old-Admin" }], ignoreCase: true });
+  assert.equal(await hit(upper, "/old-admin"), "u");
+  assert.equal(await hit(createDecoyGuard({ routes: [{ decoyId: "u", path: "/Old-Admin" }] }), "/old-admin"), null);
+});
+
+test("decoy path: a route configured with a trailing '/' keeps the library's exact meaning, matched in any spelling", async () => {
+  const g = guard();
+  assert.equal(await hit(g, "/wp-backup/"), "d2");
+  assert.equal(await hit(g, "//wp-backup//"), "d2");
+  assert.equal(await hit(g, "/wp-backup%2f"), "d2");
+  assert.equal(await hit(g, "/wp-backup"), null);   // conformance r0395: unchanged
+});

@@ -22,15 +22,33 @@
 //   XDEFEND_UPSTREAM_TIMEOUT    seconds to wait for the upstream (default 60)
 //   XDEFEND_SHUTDOWN_SECONDS    grace for requests in flight on SIGTERM / SIGINT (default 10)
 //   XDEFEND_LOG                 matches (default: one JSON line per rule match) | off
+// Trap settings (all off unless set; checked at start, a bad value stops the server; see front/README.md "Trap settings"):
+//   XDEFEND_DECOY_ROUTES        paths your pages never link to: "/path" or "id=/path", comma-separated (404, source blocked)
+//   XDEFEND_CANARY_KEYS[_FILE]  planted keys: "id=key" or "id=sha256:<hex>" (env: comma-separated; file: one per line).
+//                               Hashed at start, never logged; a request presenting one gets 401, source blocked
+//   XDEFEND_CANARY_HEADERS      headers read for canary keys (default authorization, x-api-key)
+//   XDEFEND_HONEY_RECORDS       "id=record-ref", comma-separated; your app names a served honey record in the
+//   XDEFEND_HONEY_HEADER        response header (default x-xdefend-honey), which is stripped; the reader's source is blocked
+//   XDEFEND_BLOCK_SECONDS       how long a decoy / canary / honey toucher gets 403 in block mode (0-86400, default 600)
+//   XDEFEND_REPEAT_LIMIT        off | matches/perSeconds/holdSeconds (default 10/60/60): repeat matches get 429
+//   XDEFEND_STRICT_UPLOADS      1 = block mode refuses a body the rules could not fully read, whatever its Content-Type (body.unscanned)
+//   XDEFEND_TRIPWIRE_MARKERS[_FILE] markers (8-512 characters, at most 256) that must never leave in a response: block
+//                               mode answers 403 instead, observe mode logs; never logged themselves
+//   XDEFEND_TRIPWIRE_MAX_SCAN   response bytes scanned (256-262144, default 65536)
+//   XDEFEND_TRIPWIRE_ON_TIMEOUT open (default) | closed: block mode, a response neither at maxScan nor ended 1 s after its
+//                               headers: the held bytes are scanned, then delivered with the rest live and still scanned
+//                               up to MAX_SCAN (open: a marker then cuts the response) or refused 403 (closed)
 import { createProxy } from "./proxy.js";
+import { trapOptions } from "../traps.js";
 import { parseMode, parseTrust, parseList } from "../shared.js";
 
 const env = process.env;
 const num = (v, d) => (v !== undefined && v !== "" && Number.isFinite(Number(v)) ? Number(v) : d);
 const on = (v, d) => (v === undefined || v === "" ? d : /^(?:1|true|yes|on)$/i.test(v));
 
-let proxy;
+let proxy, traps;
 try {
+  traps = await trapOptions(env, "proxy");
   proxy = createProxy({
     upstream: env.XDEFEND_UPSTREAM,
     mode: parseMode(env.XDEFEND_MODE, (m) => console.warn(m)),
@@ -46,7 +64,9 @@ try {
     healthPath: env.XDEFEND_HEALTH_PATH || undefined,
     timeoutMs: num(env.XDEFEND_UPSTREAM_TIMEOUT, 60) * 1000,
     log: /^(?:off|0|false|no)$/i.test(env.XDEFEND_LOG || "") ? false : undefined,
-    guardOptions: { disable: parseList(env.XDEFEND_DISABLE) },
+    guardOptions: { disable: parseList(env.XDEFEND_DISABLE), ...traps.guardOptions },
+    tripwire: traps.tripwire,
+    honey: traps.honey,
     onError: (e) => console.error(`xdefend: ${e && e.message ? e.message : e}`),
   });
 } catch (e) {
@@ -57,7 +77,7 @@ try {
 const port = num(env.XDEFEND_PORT, num(env.PORT, 8080));
 const host = env.XDEFEND_HOST || "0.0.0.0";
 proxy.server.listen(port, host, () => {
-  console.log(JSON.stringify({ t: new Date().toISOString(), xdefend: "listening", port: proxy.server.address().port, upstream: proxy.upstream, mode: proxy.guard.mode() }));
+  console.log(JSON.stringify({ t: new Date().toISOString(), xdefend: "listening", port: proxy.server.address().port, upstream: proxy.upstream, mode: proxy.guard.mode(), traps: traps.summary }));
 });
 
 let stopping = false;

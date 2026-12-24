@@ -67,3 +67,29 @@ test("Azure Functions v3 (context, req): the answer goes in context.res; ordinar
   await h({ log: () => {} }, { some: "queue message" });
   assert.equal(ran, 2);
 });
+
+test("trap settings from env (XDA item 5): GCP and Azure read decoys, canary keys, block seconds and repeat limits; refuse what they cannot do", async () => {
+  const env = { XDEFEND_MODE: "block", XDEFEND_DECOY_ROUTES: "/old-admin", XDEFEND_CANARY_KEYS: "ci=sk_live_canary_0123456789", XDEFEND_REPEAT_LIMIT: "2/60/60", XDEFEND_BLOCK_SECONDS: "60" };
+  let ran = 0;
+  const g = gcp((_q, res) => { ran++; res.end("fn ran"); }, { env, log: false });
+  const r1 = fakeRes(); await g({ method: "GET", url: "/old-admin", headers: { "x-forwarded-for": "203.0.113.70" } }, r1);
+  assert.equal(r1.statusCode, 404);
+  const r2 = fakeRes(); await g({ method: "GET", url: "/", headers: { "x-forwarded-for": "203.0.113.70" } }, r2);
+  assert.equal(r2.statusCode, 403, "the decoy toucher's source is blocked");
+  const r3 = fakeRes(); await g({ method: "GET", url: "/", headers: { "x-forwarded-for": "203.0.113.71", authorization: "Bearer sk_live_canary_0123456789" } }, r3);
+  assert.equal(r3.statusCode, 401);
+  for (let i = 0; i < 2; i++) await g({ method: "GET", url: "/.env", headers: { "x-forwarded-for": "203.0.113.72" } }, fakeRes());
+  const r4 = fakeRes(); await g({ method: "GET", url: "/", headers: { "x-forwarded-for": "203.0.113.72" } }, r4);
+  assert.equal(r4.statusCode, 429);
+  assert.equal(ran, 0);
+  const a = azure(async () => ({ status: 200, body: "fn ran" }), { env, log: false });
+  const v4 = await a(new Request("https://f.example/old-admin", { headers: { "x-forwarded-for": "203.0.113.73" } }), {});
+  assert.equal(v4.status, 404);
+  for (const [wrap, fn] of [[gcp, (_q, res) => res.end()], [azure, async () => ({})]]) {
+    for (const bad of [{ XDEFEND_TRIPWIRE_MARKERS: "xd-marker-7f3a9c" }, { XDEFEND_HONEY_RECORDS: "vip=user-1" }, { XDEFEND_STRICT_UPLOADS: "1" }]) {
+      assert.throws(() => wrap(fn, { env: bad }), /not supported by this wrapper/);
+    }
+    assert.throws(() => wrap(fn, { env: { XDEFEND_REPEAT_LIMIT: "lots" } }), /XDEFEND_REPEAT_LIMIT/);
+    assert.throws(() => wrap(fn, { env: { XDEFEND_CANARY_KEYS: "ci=short" } }), (e) => /XDEFEND_CANARY_KEYS: entry 1/.test(e.message) && !e.message.includes("short"));
+  }
+});
