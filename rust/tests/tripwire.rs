@@ -16,7 +16,14 @@ use xdefend::__internals::json_parse;
 use xdefend::tower::XDefendLayer;
 use xdefend::{Event, JsValue, Mode, Options, RateLimit, ResponseTripwire};
 
-const CAPS: &[&str] = &[];
+/// the shared-file features this port runs: a body scanned in its declared charset (and an undecodable one read as UTF-8
+/// with a not_scannable event when clean), a clean 206 / Content-Range partial body flagged not_scannable
+const CAPS: &[&str] = &["charset", "partial"];
+
+/// a `{ hex }` chunk's raw bytes
+fn hex(h: &str) -> Vec<u8> {
+    (0..h.len() / 2).map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).expect("hex chunk")).collect()
+}
 
 fn cases() -> JsValue {
     let p = concat!(env!("CARGO_MANIFEST_DIR"), "/../conformance/tripwire-cases.json");
@@ -93,7 +100,7 @@ fn serve(rt: &tokio::runtime::Runtime, o: Options, sp: Spec) -> SocketAddr {
     let sp = Arc::new(sp);
     rt.spawn(async move {
         let l = tokio::net::TcpListener::from_std(l).unwrap();
-        let app = XDefendLayer::new(o).layer(axum::Router::new().fallback(move || {
+        let app = XDefendLayer::new(o).tripwire().layer(axum::Router::new().fallback(move || {
             let sp = sp.clone();
             async move { app_response(&sp) }
         }));
@@ -210,21 +217,31 @@ fn response_cases() {
                 continue;
             }
         };
-        ran += 1;
-        let ex = c.get("expectStrict").or_else(|| c.get("expect")).unwrap();
         let res = c.get("response").unwrap();
-        let headers: Vec<(String, String)> = res.get("headers").and_then(|h| h.as_object()).map(|h| h.iter().map(|(k, v)| (k.clone(), s(v).to_string())).collect()).unwrap_or_default();
-        let chunks: Vec<Vec<u8>> = res
+        // a chunk type this runner does not know skips the case (a newer shared file must never turn the suite red)
+        let chunks: Option<Vec<Vec<u8>>> = res
             .get("chunks")
             .unwrap()
             .as_array()
             .unwrap()
             .iter()
-            .map(|ch| match ch.get("pad").and_then(|p| p.as_f64()) {
-                Some(n) => vec![b'x'; n as usize],
-                None => s(ch).as_bytes().to_vec(),
+            .map(|ch| match (ch.get("pad").and_then(|p| p.as_f64()), ch.get("hex"), ch.as_str()) {
+                (Some(n), _, _) => Some(vec![b'x'; n as usize]),
+                (None, Some(h), _) => Some(hex(s(h))),
+                (None, None, Some(t)) => Some(t.as_bytes().to_vec()),
+                _ => None,
             })
             .collect();
+        let chunks = match chunks {
+            Some(c) => c,
+            None => {
+                skip += 1;
+                continue;
+            }
+        };
+        ran += 1;
+        let ex = c.get("expectStrict").or_else(|| c.get("expect")).unwrap();
+        let headers: Vec<(String, String)> = res.get("headers").and_then(|h| h.as_object()).map(|h| h.iter().map(|(k, v)| (k.clone(), s(v).to_string())).collect()).unwrap_or_default();
         let original: Vec<u8> = chunks.concat();
         let mode = if s(c.get("mode").unwrap()) == "block" { Mode::Block } else { Mode::Observe };
         let seen: Seen = Arc::new(Mutex::new(Vec::new()));
@@ -280,7 +297,7 @@ async fn call(mode: Mode, seen: &Seen, headers: &[(&str, &str)], frames: Frames,
             b.body(Body::new(http_body_util::StreamBody::new(futures_util::stream::iter(frames)))).unwrap()
         }
     });
-    let mut svc = XDefendLayer::new(opts(mode, Some(rt), seen)).layer(app);
+    let mut svc = XDefendLayer::new(opts(mode, Some(rt), seen)).tripwire().layer(app);
     let mut req = http::Request::builder().uri("/export?token=SECRET").header("user-agent", "tripwire-conformance/1");
     for (k, v) in req_headers {
         req = req.header(*k, *v);
@@ -327,7 +344,7 @@ async fn observe_a_dropped_body_still_records_what_was_delivered() {
         let s = futures_util::stream::iter(vec![Ok::<Bytes, Infallible>(Bytes::from_static(b"CANARY_7f3a9b2c4d"))]).chain(futures_util::stream::pending());
         Body::from_stream(s)
     });
-    let mut svc = XDefendLayer::new(opts(Mode::Observe, Some(rt), &seen)).layer(app);
+    let mut svc = XDefendLayer::new(opts(Mode::Observe, Some(rt), &seen)).tripwire().layer(app);
     let req = http::Request::builder().uri("/export").body(Body::empty()).unwrap();
     let r = tower_service::Service::call(&mut svc, req).await.unwrap();
     let mut b = r.into_body();
@@ -368,18 +385,37 @@ async fn an_upgrade_is_not_scannable() {
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
     let rt = ResponseTripwire { markers: vec!["CANARY_7f3a9b2c4d".into()], ..Default::default() };
     let app = axum::Router::new().fallback(|| async { axum::response::Response::builder().status(101).header("upgrade", "websocket").body(Body::empty()).unwrap() });
-    let mut svc = XDefendLayer::new(opts(Mode::Block, Some(rt), &seen)).layer(app);
+    let mut svc = XDefendLayer::new(opts(Mode::Block, Some(rt), &seen)).tripwire().layer(app);
     let r = tower_service::Service::call(&mut svc, http::Request::builder().uri("/export").body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(r.status(), 101);
     assert_eq!(actions(&seen), vec!["not_scannable:"]);
 }
 
 #[tokio::test]
-async fn an_undecodable_charset_is_delivered_with_a_not_scannable_event() {
+async fn an_undecodable_charset_is_scanned_as_utf8_and_flagged_when_clean() {
+    let ct = [("content-type", "text/plain; charset=shift_jis")];
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
-    let r = call(Mode::Block, &seen, &[("content-type", "text/plain; charset=shift_jis")], vec![data(b"CANARY_7f3a9b2c4d")], &[]).await;
+    let r = call(Mode::Block, &seen, &ct, vec![data(b"CANARY_7f3a9b2c4d")], &[]).await;
+    assert_eq!(r.status(), 403);
+    assert_eq!(actions(&seen), vec!["blocked:1"]);
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let r = call(Mode::Block, &seen, &ct, vec![data(b"clean")], &[]).await;
     assert_eq!(r.status(), 200);
     assert_eq!(actions(&seen), vec!["not_scannable:"]);
+    // observe: a delivered hit is observed (never also not_scannable); a clean body is flagged once, at the end
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let r = call(Mode::Observe, &seen, &ct, vec![data(b"CANARY_7f3a9b2c4d")], &[]).await;
+    let _ = r.into_body().collect().await;
+    assert_eq!(actions(&seen), vec!["observed:1"]);
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let r = call(Mode::Observe, &seen, &ct, vec![data(b"clean")], &[]).await;
+    let _ = r.into_body().collect().await;
+    assert_eq!(actions(&seen), vec!["not_scannable:"]);
+    // an empty body in an undecodable charset hides nothing: no event
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let r = call(Mode::Block, &seen, &ct, vec![], &[]).await;
+    assert_eq!(r.status(), 200);
+    assert!(actions(&seen).is_empty());
 }
 
 #[tokio::test]
@@ -404,7 +440,7 @@ fn a_clean_full_body_keeps_its_content_length() {
     let o = opts(Mode::Block, Some(ResponseTripwire { markers: vec!["CANARY_7f3a9b2c4d".into()], ..Default::default() }), &seen);
     rt.spawn(async move {
         let l = tokio::net::TcpListener::from_std(l).unwrap();
-        let app = XDefendLayer::new(o).layer(axum::Router::new().fallback(|| async { "hello world" }));
+        let app = XDefendLayer::new(o).tripwire().layer(axum::Router::new().fallback(|| async { "hello world" }));
         let _ = axum::serve(l, axum::ServiceExt::<axum::extract::Request>::into_make_service(app)).await;
     });
     let r = get(addr, "");
