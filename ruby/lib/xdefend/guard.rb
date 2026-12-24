@@ -546,8 +546,13 @@ module XDefend
     end
 
     # a response_tripwire event to the on_event sink: ref = the marker count ("blocked" / "observed"), nil for not_scannable
-    def trip_event(action, info, ref)
-      emit { ev("response_tripwire", action, info, nil, ref) }
+    def trip_event(action, info, ref, reason = nil)
+      emit do
+        e = ev("response_tripwire", action, info, nil, ref)
+        # guard.js key order: ... ref, reason, method ...
+        e = e.to_a.insert(4, ["reason", reason]).to_h unless reason.nil?
+        e
+      end
     end
     public :tripwire, :trip_event
 

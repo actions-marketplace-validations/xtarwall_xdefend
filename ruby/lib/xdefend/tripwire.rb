@@ -10,10 +10,14 @@ module XDefend
   # to [256, 262144]) searched as UTF-8 AND, when the response names another charset, decoded from it too. Never held
   # past max_scan. FAIL OPEN: an error in the tripwire delivers the original response (on_error told).
   #
-  # Never silent: a response that cannot be scanned (a Content-Encoding other than identity, a Rack 3 streaming body, a
-  # hijacked response, a sendfile-offloaded body, a CLEAN non-empty body in a charset Ruby cannot decode: such a body is
-  # still searched as UTF-8, so a marker written in UTF-8 is refused / recorded) gets a not_scannable event EVERY time
-  # (only the on_error warning is once per guard). When the app's body raises in block mode, what it gave before is
+  # Never silent: a response that cannot be scanned gets a not_scannable event EVERY time, with a `reason` (the on_error
+  # warning is once per guard per reason): "encoding" (a Content-Encoding other than identity), "stream" (a Rack 3
+  # streaming body), "upgrade" (a hijacked connection, or a 101), "offload" (X-Sendfile / X-Accel-Redirect /
+  # X-LiteSpeed-Location / X-Lighttpd-Send-File: the front server sends a file the guard never sees; any body the guard
+  # holds is still scanned and a block-mode hit refused), "charset" (a CLEAN non-empty body in a charset Ruby cannot
+  # decode: such a body is still searched as UTF-8, so a marker written in UTF-8 is refused / recorded) and "partial" (a
+  # clean 206 / Content-Range body). A body that starts with a byte-order mark is also read in the encoding it names,
+  # whatever charset is declared (browsers let the BOM win). When the app's body raises in block mode, what it gave before is
   # scanned first: a hit is refused, a clean head is delivered and the error raised after it; a block-mode text/event-stream is delivered live and still counted up to max_scan (a
   # delivered marker is recorded as "observed"); observe mode records once max_scan bytes are seen, else when the body
   # is closed (the server closes it on a client disconnect too). The event carries method, path without query, ip and
@@ -23,14 +27,22 @@ module XDefend
     MARKER_MAX = 512
     MARKER_COUNT = 256
     MAX_SCAN = { "default" => 65_536, "min" => 256, "max" => 262_144 }.freeze
-    # request headers a block-mode app never sees (a partial or re-charset response could hide or split a marker)
+    # request headers a block-mode app never sees (a partial or re-charset response could hide or split a marker); a
+    # charset parameter in Accept is dropped too (strip_accept_charset)
     STRIP = %w[HTTP_RANGE HTTP_IF_RANGE HTTP_ACCEPT_CHARSET].freeze
+    # every env key strip_env may change: saved before the inner app runs and put back after it (an outer middleware,
+    # e.g. Rack::Deflater, reads env after the call and must see the client's own Accept-Encoding)
+    STRIP_SAVED = (STRIP + %w[HTTP_ACCEPT_ENCODING HTTP_ACCEPT]).freeze
+    # a leading byte-order mark and the encoding it names (UTF-32 first: FF FE 00 00 also starts like UTF-16LE)
+    BOMS = [["\xFF\xFE\x00\x00".b, Encoding::UTF_32LE], ["\x00\x00\xFE\xFF".b, Encoding::UTF_32BE], ["\xEF\xBB\xBF".b, Encoding::UTF_8],
+            ["\xFF\xFE".b, Encoding::UTF_16LE], ["\xFE\xFF".b, Encoding::UTF_16BE]].freeze
     UTF8_LIKE = %w[utf-8 utf8 us-ascii ascii].freeze
     # labels WHATWG reads as UTF-16 without naming the byte order: read both little- and big-endian (guard.js)
     UTF16_EITHER = %w[utf-16 utf16 ucs-2 unicode csunicode iso-10646-ucs-2 unicodefeff].freeze
     UTF32_EITHER = %w[utf-32 utf32 ucs-4].freeze
-    # response headers that hand the body to the front server (Rack::Sendfile): the guard never sees those bytes
-    SENDFILE = %w[x-sendfile x-accel-redirect x-lighttpd-send-file].freeze
+    # response headers that hand the body to the front server (Rack::Sendfile, nginx, LiteSpeed): the guard never sees
+    # those bytes (an empty value is ignored)
+    SENDFILE = %w[x-sendfile x-accel-redirect x-litespeed-location x-lighttpd-send-file].freeze
     SSE = /\A\s*text\/event-stream\b/i.freeze
 
     attr_reader :max_scan
@@ -76,7 +88,7 @@ module XDefend
       @guard = guard
       @markers = markers
       @max_scan = max_scan
-      @warned = false
+      @warned = {}
       @lock = Mutex.new
     end
 
@@ -91,16 +103,41 @@ module XDefend
       head = body.b
       head = head.byteslice(0, @max_scan) if head.bytesize > @max_scan
       texts = [head]
-      (Tripwire.decoders(charset) || []).each do |enc|
+      encs = (Tripwire.decoders(charset) || []).dup
+      bom = Tripwire.bom(head)
+      encs << bom if bom && bom != Encoding::UTF_8 && !encs.include?(bom) # the BOM's reading, whatever is declared
+      encs.each do |enc|
         alt = Tripwire.decode(head, enc)
         texts << alt if alt
       end
       @markers.count { |m| texts.any? { |t| t.include?(m) } }
     end
 
-    # after a CLEAN scan: a non-empty body in a charset Ruby cannot decode gets its not_scannable event
-    def clean_scan(info, scanned, bad)
-      not_scannable(info, "charset #{bad}") if bad && !scanned.empty?
+    # the encoding a leading byte-order mark names, nil for none
+    def self.bom(head)
+      BOMS.each { |b, enc| return enc if head.start_with?(b) }
+      nil
+    end
+
+    # after a CLEAN scan of a non-empty body, as guard.js: a charset Ruby cannot decode gets a not_scannable event
+    # ("charset"), else a 206 / Content-Range partial body does ("partial")
+    def clean_scan(info, scanned, bad, partial = false)
+      return if scanned.empty?
+      if bad
+        not_scannable(info, "charset", "charset #{bad}")
+      elsif partial
+        not_scannable(info, "partial", "a 206 / Content-Range partial body")
+      end
+    end
+
+    # the one not_scannable event a scanned (not refused) response may need: "offload", else charset / partial if clean
+    def flag(info, n, scanned, fl)
+      return if fl[:flagged]
+      if fl[:offload]
+        not_scannable(info, "offload", "an offloaded file")
+      elsif n.zero?
+        clean_scan(info, scanned, fl[:bad], fl[:partial])
+      end
     end
 
     # a response_tripwire event: action "blocked" or "observed", ref = the count as a string
@@ -108,14 +145,20 @@ module XDefend
       @guard.trip_event(action, info, n.to_s)
     end
 
-    # a body that cannot be scanned: one not_scannable event EVERY time (no ref); on_error warned once per guard
-    def not_scannable(info, why)
-      first = @lock.synchronize { !@warned && (@warned = true) }
+    # a body that cannot be (fully) scanned: one not_scannable event EVERY time (no ref, with its reason); on_error
+    # warned once per guard per reason
+    def not_scannable(info, reason, why)
+      first = @lock.synchronize { !@warned[reason] && (@warned[reason] = true) }
       if first
-        @guard.on_error(RuntimeError.new("response tripwire: a response was not scanned (#{why.to_s[0, 60]}); mount compression OUTSIDE " \
-                                         "the guard so it scans the plaintext body (more such responses each get a not_scannable event)"))
+        hint = case reason
+               when "encoding" then "mount compression OUTSIDE the guard so it scans the plaintext body"
+               when "offload" then "the front server sends a file the guard never sees"
+               else "delivered unscanned"
+               end
+        @guard.on_error(RuntimeError.new("response tripwire: a response was not scanned (#{why.to_s[0, 60]}); #{hint} " \
+                                         "(more such responses each get a not_scannable event)"))
       end
-      @guard.trip_event("not_scannable", info, nil)
+      @guard.trip_event("not_scannable", info, nil, reason)
     end
 
     # a Content-Encoding value that makes the body unscannable, nil for none / identity
@@ -170,10 +213,87 @@ module XDefend
       v
     end
 
-    # the request a block-mode app sees: no Range / If-Range / Accept-Charset, Accept-Encoding: identity
+    # the request a block-mode app sees: no Range / If-Range / Accept-Charset, no charset parameter in Accept,
+    # Accept-Encoding: identity. Use with_stripped_env to put the client's values back after the app ran.
     def self.strip_env(env)
       STRIP.each { |k| env.delete(k) }
       env["HTTP_ACCEPT_ENCODING"] = "identity"
+      acc = env["HTTP_ACCEPT"]
+      env["HTTP_ACCEPT"] = strip_accept_charset(acc) if acc.is_a?(String) && acc.match?(/charset/i)
+    end
+
+    # block mode: run the inner app with strip_env applied, then restore every key it changed in an ensure (as
+    # without_sendfile does): the SHARED env is never left changed, so a Rack::Deflater mounted outside the guard still
+    # sees the client's Accept-Encoding and compresses. env.dup is not used: apps write into env on purpose.
+    def self.with_stripped_env(env)
+      saved = STRIP_SAVED.map { |k| [k, env.key?(k), env[k]] }
+      strip_env(env)
+      begin
+        yield
+      ensure
+        saved.each { |k, had, v| had ? env[k] = v : env.delete(k) }
+      end
+    end
+
+    # an Accept header without any charset parameter (guard.js tripStripAcceptCharset): media ranges and their
+    # parameters parsed quoted-string aware, every parameter NAMED charset dropped, the rest re-serialised; if "charset"
+    # still appears anywhere the app gets "*/*". Never raises.
+    def self.strip_accept_charset(acc)
+      ranges = []
+      split_unquoted(acc.to_s, ",").each do |r|
+        parts = split_unquoted(r, ";").map(&:strip)
+        media = parts.shift
+        next if media.nil? || media.empty?
+        params = parts.reject { |p| p.empty? || p.split("=", 2)[0].to_s.strip.downcase == "charset" }
+        ranges << [media, *params].join(";")
+      end
+      out = ranges.join(", ")
+      out.empty? || out.match?(/charset/i) ? "*/*" : out
+    rescue StandardError
+      "*/*"
+    end
+
+    def self.split_unquoted(s, sep)
+      out = []
+      cur = +""
+      q = false
+      esc = false
+      s.each_char do |ch|
+        if q
+          cur << ch
+          if esc
+            esc = false
+          elsif ch == "\\"
+            esc = true
+          elsif ch == '"'
+            q = false
+          end
+          next
+        end
+        if ch == '"'
+          q = true
+          cur << ch
+        elsif ch == sep
+          out << cur
+          cur = +""
+        else
+          cur << ch
+        end
+      end
+      out << cur
+    end
+
+    # run the inner app noting a full hijack (env["rack.hijack"] called, or rack.hijack_io set): [response, hijacked?]
+    def self.watch_hijack(env)
+      orig = env["rack.hijack"]
+      hijacked = false
+      env["rack.hijack"] = ->(*a) { hijacked = true; orig.call(*a) } if orig.respond_to?(:call)
+      res = begin
+        yield
+      ensure
+        env["rack.hijack"] = orig if orig.respond_to?(:call)
+      end
+      [res, hijacked || !env["rack.hijack_io"].nil?]
     end
 
     # block mode: call the inner app with an env-driven sendfile offload turned off (sendfile.type "", no
@@ -193,13 +313,17 @@ module XDefend
       end
     end
 
-    # check a Rack response [status, headers, body]: the triple to send. Fails open.
-    def rack(info, res, block)
+    # check a Rack response [status, headers, body]: the triple to send (hijacked = the app took the socket). Fails open.
+    def rack(info, res, block, hijacked = false)
       status, headers, body = res
       begin
+        if hijacked || status.to_i == 101 || Tripwire.header(headers, "rack.hijack")
+          not_scannable(info, "upgrade", "a hijacked or upgraded connection")
+          return res
+        end
         enc = Tripwire.encoding(Tripwire.header(headers, "content-encoding"))
         if enc
-          not_scannable(info, "#{enc}-encoded")
+          not_scannable(info, "encoding", "#{enc}-encoded")
           return res
         end
         ct = Tripwire.header(headers, "content-type")
@@ -209,27 +333,33 @@ module XDefend
           bad = cs # still searched as UTF-8; a clean non-empty body gets a not_scannable event
           cs = nil
         end
-        if Tripwire.header(headers, "rack.hijack") || (!body.respond_to?(:each) && body.respond_to?(:call))
-          not_scannable(info, "a streaming or hijacked body")
+        if !body.respond_to?(:each) && body.respond_to?(:call)
+          not_scannable(info, "stream", "a streaming body")
           return res
         end
-        if SENDFILE.any? { |h| Tripwire.header(headers, h) }
-          # a Rack::Sendfile inside the guard handed the file to the front server: block mode turns an env-driven
-          # offload off for the inner app (XDefend::Rack), so this is a constructor-set variation (or observe mode)
-          not_scannable(info, "a sendfile-offloaded body")
-          return res
-        end
+        # an offload header (a Rack::Sendfile inside the guard with a constructor-set variation, or an app setting
+        # X-Accel-Redirect itself): the file is not seen, so one not_scannable "offload" event unless refused; whatever
+        # body the guard holds is still scanned (block mode turns an env-driven Rack::Sendfile off for the inner app)
+        fl = { bad: bad, offload: SENDFILE.any? { |h| !Tripwire.header(headers, h).to_s.strip.empty? },
+               partial: status.to_i == 206 || !Tripwire.header(headers, "content-range").to_s.empty? }
         if block && !Tripwire.event_stream?(ct)
           path = body.respond_to?(:to_path) ? body.to_path : nil
           if path.is_a?(String) && File.file?(path)
             head = File.open(path, "rb") { |f| f.read(@max_scan) || "".b }
             n = count(head, cs)
-            clean_scan(info, head, bad) if n.zero?
-            return refuse(info, body, n) || res
+            r = refuse(info, body, n)
+            return r if r
+            flag(info, n, head, fl)
+            return res
           end
-          return hold(info, status, headers, body, cs, bad)
+          return hold(info, status, headers, body, cs, fl)
         end
-        [status, headers, Counted.new(self, info, body, cs, bad)]
+        if fl[:offload]
+          # delivered as written (observe, an event stream): flagged now, whether or not the server iterates the body
+          not_scannable(info, "offload", "an offloaded file")
+          fl[:flagged] = true
+        end
+        [status, headers, Counted.new(self, info, body, cs, fl)]
       rescue StandardError => e
         @guard.on_error(e)
         res
@@ -242,7 +372,7 @@ module XDefend
     # streams on, unscanned past max_scan). An error the APP's body raises while held is not a tripwire error: what it
     # gave before is scanned first (a hit is refused and the error dropped with the body; a clean head is delivered and
     # the error raised after it, so the server and the app's error reporting still see it).
-    def hold(info, status, headers, body, cs, bad = nil)
+    def hold(info, status, headers, body, cs, fl)
       parts = body.is_a?(Array) ? body.each : body.enum_for(:each)
       held = []
       buf = "".b
@@ -267,7 +397,7 @@ module XDefend
         n = count(buf, cs)
         r = refuse(info, body, n)
         return r if r
-        clean_scan(info, buf, bad)
+        flag(info, n, buf, fl)
       rescue StandardError => e
         @guard.on_error(e) # fail open: what was held is delivered, the rest streams on
       end
@@ -329,12 +459,12 @@ module XDefend
     # a delivered body (observe mode, a block-mode event stream): its first max_scan bytes are counted and a marker is
     # recorded once, as soon as the window is full, else when the body is closed or its iteration ends or raises
     class Counted
-      def initialize(trip, info, body, cs, bad = nil)
+      def initialize(trip, info, body, cs, fl)
         @trip = trip
         @info = info
         @body = body
         @cs = cs
-        @bad = bad
+        @fl = fl
         @buf = "".b
         @reported = false
       end
@@ -368,11 +498,8 @@ module XDefend
         return if @reported
         @reported = true
         n = @trip.count(@buf, @cs)
-        if n.positive?
-          @trip.event(@info, "observed", n)
-        else
-          @trip.clean_scan(@info, @buf, @bad)
-        end
+        @trip.event(@info, "observed", n) if n.positive?
+        @trip.flag(@info, n, @buf, @fl)
       rescue StandardError
         nil
       end

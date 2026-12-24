@@ -59,15 +59,22 @@ module XDefend
         trip = info && @guard.tripwire
         if trip
           # RESPONSE TRIPWIRE (opt-in): the app's response is checked before the server sends it (Tripwire#rack). In
-          # block mode the app sees no Range / If-Range / Accept-Charset and Accept-Encoding: identity, and an env-driven
-          # sendfile offload is off while it runs (the file body reaches the scan).
+          # block mode the app sees no Range / If-Range / Accept-Charset, no charset in Accept and Accept-Encoding:
+          # identity, and an env-driven sendfile offload is off while it runs (the file body reaches the scan); every
+          # env key changed is put back after the call (an outer Rack::Deflater still compresses). A full hijack is
+          # flagged not_scannable ("upgrade").
           blk = @guard.mode == "block"
-          Tripwire.strip_env(env) if blk
           app = @app
           call_app = if blk
-                       ->(e) { trip.rack(info, Tripwire.without_sendfile(e) { app.call(e) }, blk) }
+                       lambda do |e|
+                         res, hj = Tripwire.watch_hijack(e) { Tripwire.with_stripped_env(e) { Tripwire.without_sendfile(e) { app.call(e) } } }
+                         trip.rack(info, res, blk, hj)
+                       end
                      else
-                       ->(e) { trip.rack(info, app.call(e), blk) }
+                       lambda do |e|
+                         res, hj = Tripwire.watch_hijack(e) { app.call(e) }
+                         trip.rack(info, res, blk, hj)
+                       end
                      end
         else
           call_app = @app
