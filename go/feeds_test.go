@@ -626,4 +626,3 @@ func TestTripwireNotScannableSentencesMatchFeedsJs(t *testing.T) {
 		}
 	}
 }
-

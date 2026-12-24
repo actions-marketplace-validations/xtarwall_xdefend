@@ -15,6 +15,31 @@ use XDefend\Feeds;
 use XDefend\Tripwire;
 use XDefend\XDefend;
 
+/** UTF-8 text as UTF-16LE/BE, UTF-32LE/BE or ISO-8859-1 without mbstring / iconv (CI runs PHP with no extensions) */
+function trip_enc(string $utf8, string $to, string $from = 'UTF-8'): string
+{
+    $out = '';
+    foreach (preg_split('//u', $utf8, -1, PREG_SPLIT_NO_EMPTY) ?: [] as $ch) {
+        $b = array_values(unpack('C*', $ch));
+        $c = match (count($b)) {
+            1 => $b[0],
+            2 => (($b[0] & 0x1F) << 6) | ($b[1] & 0x3F),
+            3 => (($b[0] & 0x0F) << 12) | (($b[1] & 0x3F) << 6) | ($b[2] & 0x3F),
+            default => (($b[0] & 0x07) << 18) | (($b[1] & 0x3F) << 12) | (($b[2] & 0x3F) << 6) | ($b[3] & 0x3F),
+        };
+        $T = strtoupper($to);
+        $out .= match ($T) {
+            'UTF-16LE', 'UTF-16BE' => $c >= 0x10000
+                ? pack($T === 'UTF-16LE' ? 'vv' : 'nn', 0xD800 + (($c - 0x10000) >> 10), 0xDC00 + (($c - 0x10000) & 0x3FF))
+                : pack($T === 'UTF-16LE' ? 'v' : 'n', $c),
+            'UTF-32LE' => pack('V', $c),
+            'UTF-32BE' => pack('N', $c),
+            'ISO-8859-1' => chr($c < 256 ? $c : 0x3F),
+        };
+    }
+    return $out;
+}
+
 function trip_cases(): array
 {
     static $c = null;
@@ -251,6 +276,18 @@ T::test('tripwire: plain PHP never lets a response pass unscanned silently (clea
     @unlink(trip_events_file());
 });
 
+T::test('tripwire: UTF-16/32 and Latin-1 are decoded in PHP itself (no mbstring / iconv needed)', static function (): void {
+    $native = new \ReflectionMethod(Tripwire::class, 'native');
+    $text = "x CANARY_7f3a9b2c4d \u{1F600} é y";
+    foreach (['UTF-16LE', 'UTF-16BE', 'UTF-32LE', 'UTF-32BE'] as $enc) {
+        T::eq($text, $native->invoke(null, trip_enc($text, $enc), $enc), $enc);
+        T::eq($text, $native->invoke(null, trip_enc($text, $enc) . "\x00", $enc), $enc . ' with a trailing odd byte');
+    }
+    T::eq("MARK-é-0001", $native->invoke(null, trip_enc('MARK-é-0001', 'ISO-8859-1'), 'iso-8859-1'), 'latin-1');
+    T::eq("\u{FFFD}a", $native->invoke(null, "\x00\xD8a\x00", 'UTF-16LE'), 'a lone surrogate becomes U+FFFD');
+    T::eq(null, $native->invoke(null, 'xx', 'shift_jis'), 'other charsets are not guessed');
+});
+
 T::test('tripwire: a byte-order mark wins over the declared charset (UTF-16/32, labelled utf-8 or no charset)', static function (): void {
     foreach (['x-bom16le-utf8', 'x-bom16be-none', 'x-bom32le-utf8', 'x-bom32be-none'] as $id) {
         [$s, $h, $b, $e] = trip_get($id);
@@ -262,15 +299,15 @@ T::test('tripwire: a byte-order mark wins over the declared charset (UTF-16/32, 
     [$s, , , $e] = trip_get('x-bom16le-clean');
     T::eq([200, []], [$s, $e]);
     $t = XDefend::create(['hints' => false, 'responseTripwire' => ['markers' => ['CANARY_7f3a9b2c4d']]])->tripwire();
-    T::eq(1, $t->count("\xFF\xFE" . mb_convert_encoding('CANARY_7f3a9b2c4d', 'UTF-16LE', 'UTF-8'), 'iso-8859-1'));
+    T::eq(1, $t->count("\xFF\xFE" . trip_enc('CANARY_7f3a9b2c4d', 'UTF-16LE', 'UTF-8'), 'iso-8859-1'));
     T::eq(1, $t->count("\xEF\xBB\xBFCANARY_7f3a9b2c4d", 'utf-16le'));
-    T::eq(0, $t->count(mb_convert_encoding('CANARY_7f3a9b2c4d', 'UTF-16LE', 'UTF-8'), null), 'no BOM, no charset: UTF-8 only');
+    T::eq(0, $t->count(trip_enc('CANARY_7f3a9b2c4d', 'UTF-16LE', 'UTF-8'), null), 'no BOM, no charset: UTF-8 only');
     T::eq(['UTF-32LE', 'UTF-16LE', 'UTF-16BE', 'UTF-32BE', 'UTF-8', null], array_map([Tripwire::class, 'bom'],
         ["\xFF\xFE\x00\x00a", "\xFF\xFEa\x00", "\xFE\xFF", "\x00\x00\xFE\xFF", "\xEF\xBB\xBF", 'abc']));
     // FF FE 00 00 is read as UTF-32LE AND as UTF-16LE (a UTF-16LE mark, then a NUL character): FIX-LIST-XDC 13
     T::eq(['UTF-32LE', 'UTF-16LE'], Tripwire::boms("\xFF\xFE\x00\x00a"));
-    T::eq(1, $t->count("\xFF\xFE\x00\x00" . mb_convert_encoding('CANARY_7f3a9b2c4d', 'UTF-16LE', 'UTF-8'), null), 'FF FE 00 00 + a UTF-16LE marker');
-    T::eq(1, $t->count("\xFF\xFE\x00\x00" . mb_convert_encoding('CANARY_7f3a9b2c4d', 'UTF-32LE', 'UTF-8'), null), 'FF FE 00 00 + a UTF-32LE marker');
+    T::eq(1, $t->count("\xFF\xFE\x00\x00" . trip_enc('CANARY_7f3a9b2c4d', 'UTF-16LE', 'UTF-8'), null), 'FF FE 00 00 + a UTF-16LE marker');
+    T::eq(1, $t->count("\xFF\xFE\x00\x00" . trip_enc('CANARY_7f3a9b2c4d', 'UTF-32LE', 'UTF-8'), null), 'FF FE 00 00 + a UTF-32LE marker');
     Server::stopAll();
     @unlink(trip_events_file());
 });
@@ -411,9 +448,9 @@ T::test('tripwire: prepend.php turns the tripwire on from the environment (env l
 
 T::test('tripwire: count scans UTF-8 and the response charset, never past maxScan', static function (): void {
     $t = XDefend::create(['hints' => false, 'responseTripwire' => ['markers' => ['CANARY_7f3a9b2c4d', 'MARK-é-0001']]])->tripwire();
-    T::eq(1, $t->count(mb_convert_encoding('x CANARY_7f3a9b2c4d y', 'UTF-16BE', 'UTF-8'), 'utf-16be'));
-    T::eq(1, $t->count(mb_convert_encoding('MARK-é-0001', 'ISO-8859-1', 'UTF-8'), 'iso-8859-1'));
-    T::eq(0, $t->count(mb_convert_encoding('MARK-é-0001', 'ISO-8859-1', 'UTF-8'), null));
+    T::eq(1, $t->count(trip_enc('x CANARY_7f3a9b2c4d y', 'UTF-16BE', 'UTF-8'), 'utf-16be'));
+    T::eq(1, $t->count(trip_enc('MARK-é-0001', 'ISO-8859-1', 'UTF-8'), 'iso-8859-1'));
+    T::eq(0, $t->count(trip_enc('MARK-é-0001', 'ISO-8859-1', 'UTF-8'), null));
     T::eq(0, $t->count(str_repeat('x', 65536) . 'CANARY_7f3a9b2c4d'));
     T::eq('utf-16le', Tripwire::charset('text/plain; Charset="UTF-16LE"'));
     T::ok(!Tripwire::decodable('x-no-such-charset'));
@@ -583,7 +620,7 @@ if (class_exists(\Symfony\Component\HttpKernel\HttpKernel::class) && class_exist
             }));
             T::eq(["1,$mark\n", ['observed']], [$b, $e], $fw . ' streamed observe');
             [, $b, $e] = trip_fw($fw, 'block', fn () => new $SR(static function () use ($mark): void {
-                echo mb_convert_encoding("1,$mark", 'UTF-16LE', 'UTF-8');
+                echo trip_enc("1,$mark", 'UTF-16LE', 'UTF-8');
             }, 200, ['Content-Type' => 'text/csv; charset=utf-16le']));
             T::eq(['Forbidden', ['blocked']], [$b, $e], $fw . ' streamed utf-16');
             if (class_exists(\Symfony\Component\HttpFoundation\StreamedJsonResponse::class)) {
@@ -602,11 +639,11 @@ if (class_exists(\Symfony\Component\HttpKernel\HttpKernel::class) && class_exist
             T::eq([403, ['blocked']], [$s, $e], $fw . ' offload with a marker in the body');
             [$s, , $e] = trip_fw($fw, 'block', fn () => new $R('0123456789', 206, ['Content-Range' => 'bytes 0-9/100']));
             T::eq([206, ['not_scannable']], [$s, $e], $fw . ' partial');
-            [$s, , $e] = trip_fw($fw, 'block', fn () => new $R("\xFF\xFE" . mb_convert_encoding("x $mark", 'UTF-16LE', 'UTF-8'), 200, ['Content-Type' => 'text/html; charset=utf-8']));
+            [$s, , $e] = trip_fw($fw, 'block', fn () => new $R("\xFF\xFE" . trip_enc("x $mark", 'UTF-16LE', 'UTF-8'), 200, ['Content-Type' => 'text/html; charset=utf-8']));
             T::eq([403, ['blocked']], [$s, $e], $fw . ' BOM over utf-8');
             [$s, , $e] = trip_fw($fw, 'block', fn () => new $R("x $mark", 200, ['Content-Encoding' => 'gzip']));
             T::eq([200, ['not_scannable']], [$s, $e], $fw . ' encoded');
-            [$s, , $e] = trip_fw($fw, 'block', fn () => new $R(mb_convert_encoding("x $mark", 'UTF-16LE', 'UTF-8'), 200, ['Content-Type' => 'text/plain; charset=utf-16le']));
+            [$s, , $e] = trip_fw($fw, 'block', fn () => new $R(trip_enc("x $mark", 'UTF-16LE', 'UTF-8'), 200, ['Content-Type' => 'text/plain; charset=utf-16le']));
             T::eq([403, ['blocked']], [$s, $e], $fw . ' utf-16');
             [$s, , $e] = trip_fw($fw, 'block', fn () => new $R("x $mark", 200, ['Content-Type' => 'text/plain; charset=x-no-such-charset']));
             T::eq([403, ['blocked']], [$s, $e], $fw . ' undecodable charset, UTF-8 marker');
@@ -648,7 +685,7 @@ if (class_exists(\Symfony\Component\HttpFoundation\StreamedResponse::class)) {
             }
             return [$body, $events];
         };
-        $utf16 = mb_convert_encoding("a $mark", 'UTF-16LE', 'UTF-8');
+        $utf16 = trip_enc("a $mark", 'UTF-16LE', 'UTF-8');
         T::eq(['Forbidden', ['blocked:']], $run('block', ['Content-Type' => 'text/plain; charset=utf-16le'], $utf16), 'a charset set after the guard');
         T::eq(['', ['not_scannable:offload']], $run('block', ['X-Accel-Redirect' => '/protected/a'], ''), 'an offload header set after the guard');
         T::eq(['0123', ['not_scannable:partial']], $run('observe', ['Content-Range' => 'bytes 0-3/10'], '0123'), 'a Content-Range set after the guard');

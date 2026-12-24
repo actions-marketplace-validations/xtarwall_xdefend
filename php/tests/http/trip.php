@@ -6,6 +6,33 @@
 // Extra x-* cases cover what the shared vectors cannot: ob_clean, a UTF-16 body, an uncaught error's message, an app
 // that removes the guard's buffer (ob_end_clean / ob_end_flush / the download idiom), a shutdown function's output.
 require __DIR__ . '/../../src/autoload.php';
+
+if (!function_exists('trip_enc')) {
+    /** UTF-8 text as UTF-16LE/BE, UTF-32LE/BE or ISO-8859-1 without mbstring / iconv (CI runs PHP with no extensions) */
+    function trip_enc(string $utf8, string $to, string $from = 'UTF-8'): string
+    {
+        $out = '';
+        foreach (preg_split('//u', $utf8, -1, PREG_SPLIT_NO_EMPTY) ?: [] as $ch) {
+            $b = array_values(unpack('C*', $ch));
+            $c = match (count($b)) {
+                1 => $b[0],
+                2 => (($b[0] & 0x1F) << 6) | ($b[1] & 0x3F),
+                3 => (($b[0] & 0x0F) << 12) | (($b[1] & 0x3F) << 6) | ($b[2] & 0x3F),
+                default => (($b[0] & 0x07) << 18) | (($b[1] & 0x3F) << 12) | (($b[2] & 0x3F) << 6) | ($b[3] & 0x3F),
+            };
+            $T = strtoupper($to);
+            $out .= match ($T) {
+                'UTF-16LE', 'UTF-16BE' => $c >= 0x10000
+                    ? pack($T === 'UTF-16LE' ? 'vv' : 'nn', 0xD800 + (($c - 0x10000) >> 10), 0xDC00 + (($c - 0x10000) & 0x3FF))
+                    : pack($T === 'UTF-16LE' ? 'v' : 'n', $c),
+                'UTF-32LE' => pack('V', $c),
+                'UTF-32BE' => pack('N', $c),
+                'ISO-8859-1' => chr($c < 256 ? $c : 0x3F),
+            };
+        }
+        return $out;
+    }
+}
 $file = getenv('XDEFEND_TRIP_EVENTS');
 file_put_contents($file, '');
 $id = (string) ($_SERVER['HTTP_X_CASE'] ?? '');
@@ -70,7 +97,7 @@ switch ($id) {
     case 'x-utf16':
     case 'x-utf16-observe':
         header('Content-Type: text/plain; charset=utf-16le');
-        echo mb_convert_encoding("a $mark b", 'UTF-16LE', 'UTF-8');
+        echo trip_enc("a $mark b", 'UTF-16LE', 'UTF-8');
         return;
     case 'x-charset-unknown':
         header('Content-Type: text/plain; charset=x-no-such-charset');
@@ -145,23 +172,23 @@ switch ($id) {
     case 'x-bom16le-utf8':
     case 'x-bom16le-observe':
         header('Content-Type: text/html; charset=utf-8');
-        echo "\xFF\xFE" . mb_convert_encoding("<p>a $mark b</p>", 'UTF-16LE', 'UTF-8');
+        echo "\xFF\xFE" . trip_enc("<p>a $mark b</p>", 'UTF-16LE', 'UTF-8');
         return;
     case 'x-bom16le-clean':
         header('Content-Type: text/html; charset=utf-8');
-        echo "\xFF\xFE" . mb_convert_encoding('<p>nothing here</p>', 'UTF-16LE', 'UTF-8');
+        echo "\xFF\xFE" . trip_enc('<p>nothing here</p>', 'UTF-16LE', 'UTF-8');
         return;
     case 'x-bom16be-none':
         header('Content-Type: application/json'); // PHP adds no default charset to a non-text type
-        echo "\xFE\xFF" . mb_convert_encoding("{\"k\":\"$mark\"}", 'UTF-16BE', 'UTF-8');
+        echo "\xFE\xFF" . trip_enc("{\"k\":\"$mark\"}", 'UTF-16BE', 'UTF-8');
         return;
     case 'x-bom32le-utf8':
         header('Content-Type: text/plain; charset=utf-8');
-        echo "\xFF\xFE\x00\x00" . mb_convert_encoding("a $mark b", 'UTF-32LE', 'UTF-8');
+        echo "\xFF\xFE\x00\x00" . trip_enc("a $mark b", 'UTF-32LE', 'UTF-8');
         return;
     case 'x-bom32be-none':
         header('Content-Type: application/octet-stream');
-        echo "\x00\x00\xFE\xFF" . mb_convert_encoding("a $mark b", 'UTF-32BE', 'UTF-8');
+        echo "\x00\x00\xFE\xFF" . trip_enc("a $mark b", 'UTF-32BE', 'UTF-8');
         return;
     // an offload header: the front server would send a file the guard never sees (what the app writes is still scanned)
     case 'x-offload-clean':
@@ -180,7 +207,7 @@ switch ($id) {
         return;
     // headers staged after the first write, while block mode still holds the head (FIX-LIST-XDC 15): decide() reads them
     case 'x-late-charset':
-        echo mb_convert_encoding("a $mark", 'UTF-16BE', 'UTF-8');
+        echo trip_enc("a $mark", 'UTF-16BE', 'UTF-8');
         header('Content-Type: text/plain; charset=utf-16be');
         return;
     case 'x-late-encoding':
