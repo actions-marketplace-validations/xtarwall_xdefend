@@ -51,6 +51,15 @@ class TripwireTest {
         final ByteArrayOutputStream body = new ByteArrayOutputStream();
         boolean committed;
         int failAfterWrites = -1, writes;
+        final List<Integer> writeSizes = new ArrayList<>();
+        String errorMsg;
+
+        /** the Content-Type's charset, else UTF-8 (what the other tests assume) */
+        String charset() {
+            String ct = headers.get("content-type");
+            int i = ct == null ? -1 : ct.toLowerCase(Locale.ROOT).indexOf("charset=");
+            return i < 0 ? "UTF-8" : ct.substring(i + 8).trim();
+        }
 
         HttpServletResponse proxy() {
             ServletOutputStream sout = new ServletOutputStream() {
@@ -58,6 +67,7 @@ class TripwireTest {
 
                 @Override public void write(byte[] b, int off, int len) throws IOException {
                     if (failAfterWrites >= 0 && writes++ >= failAfterWrites) throw new IOException("broken pipe");
+                    writeSizes.add(len);
                     body.write(b, off, len);
                 }
 
@@ -74,7 +84,7 @@ class TripwireTest {
                     case "setHeader": case "addHeader": if (!committed) headers.put(((String) a[0]).toLowerCase(Locale.ROOT), (String) a[1]); return null;
                     case "getHeader": return headers.get(((String) a[0]).toLowerCase(Locale.ROOT));
                     case "setContentLength": case "setContentLengthLong": if (!committed) headers.put("content-length", String.valueOf(a[0])); return null;
-                    case "getCharacterEncoding": return "UTF-8";
+                    case "getCharacterEncoding": return charset();
                     case "getOutputStream": return sout;
                     case "isCommitted": return committed;
                     case "flushBuffer": committed = true; return null;
@@ -83,6 +93,17 @@ class TripwireTest {
                         status = 200;
                         headers.clear();
                         body.reset();
+                        return null;
+                    case "resetBuffer":
+                        if (committed) throw new IllegalStateException("committed");
+                        body.reset();
+                        return null;
+                    case "sendError":
+                        if (committed) throw new IllegalStateException("committed");
+                        status = (Integer) a[0];
+                        errorMsg = a.length > 1 ? (String) a[1] : null;
+                        body.reset();
+                        committed = true;
                         return null;
                     case "hashCode": return System.identityHashCode(p);
                     case "equals": return p == a[0];
@@ -233,13 +254,16 @@ class TripwireTest {
 
     @Test
     void blockModeHidesRangeAndAsksForIdentity() throws Exception {
-        List<String[]> h = List.of(new String[] {"Range", "bytes=0-5"}, new String[] {"If-Range", "\"e1\""}, new String[] {"Accept-Encoding", "gzip, br"});
+        List<String[]> h = List.of(new String[] {"Range", "bytes=0-5"}, new String[] {"If-Range", "\"e1\""}, new String[] {"Accept-Encoding", "gzip, br"},
+                new String[] {"Accept-Charset", "utf-16"}, new String[] {"Accept", "text/html;charset=UTF-16;q=0.9, */*"});
         Map<String, String> seen = new LinkedHashMap<>();
         FilterChain app = (rq, rs) -> {
             HttpServletRequest r = (HttpServletRequest) rq;
             seen.put("range", r.getHeader("Range"));
             seen.put("if-range", r.getHeader("if-range"));
             seen.put("ae", r.getHeader("Accept-Encoding"));
+            seen.put("accept-charset", r.getHeader("Accept-Charset"));
+            seen.put("accept", r.getHeader("Accept"));
             seen.put("names", String.join(",", Collections.list(r.getHeaderNames())).toLowerCase(Locale.ROOT));
             rs.getOutputStream().write("ok".getBytes(StandardCharsets.UTF_8));
         };
@@ -248,10 +272,14 @@ class TripwireTest {
         assertNull(seen.get("if-range"));
         assertEquals("identity", seen.get("ae"));
         assertFalse(seen.get("names").contains("range"));
+        assertNull(seen.get("accept-charset"));
+        assertEquals("text/html;q=0.9, */*", seen.get("accept"));
+        assertFalse(seen.get("names").contains("accept-charset"));
         // observe mode changes nothing the app sees
         new XDefendFilter(guard(Mode.OBSERVE, new ArrayList<>(), new ArrayList<>(), null)).doFilter(get(h, null), new Res().proxy(), app);
         assertEquals("bytes=0-5", seen.get("range"));
         assertEquals("gzip, br", seen.get("ae"));
+        assertEquals("utf-16", seen.get("accept-charset"));
     }
 
     @Test
@@ -357,5 +385,188 @@ class TripwireTest {
         later[0].getOutputStream().write(MARK.getBytes(StandardCharsets.UTF_8));
         for (AsyncListener l : new ArrayList<>(listeners)) l.onComplete(new AsyncEvent(ac));
         assertEquals(List.of("not_scannable", "observed"), evs.stream().map(Event::action).toList());
+    }
+
+    // ---- FIX-LIST-XDB items 10-14 and the large-write residual ------------------------------------------------------
+
+    static List<String> actions(List<Event> evs) { return evs.stream().map(Event::action).toList(); }
+
+    @Test
+    void printResetPrintSendsOnlyWhatFollowsTheReset() throws Exception {
+        for (Mode mode : new Mode[] {Mode.BLOCK, Mode.OBSERVE}) {
+            for (boolean full : new boolean[] {true, false}) {
+                List<Event> evs = new ArrayList<>();
+                Res res = new Res();
+                new XDefendFilter(guard(mode, evs, new ArrayList<>(), null)).doFilter(get(List.of(), null), res.proxy(), (rq, rs) -> {
+                    HttpServletResponse hr = (HttpServletResponse) rs;
+                    hr.getWriter().print("secret " + MARK);
+                    if (full) hr.reset();
+                    else hr.resetBuffer();
+                    hr.getWriter().print("ok");
+                });
+                assertEquals(200, res.status, mode + " full=" + full);
+                assertEquals("ok", res.body.toString(StandardCharsets.UTF_8), mode + " full=" + full);
+                assertEquals(List.of(), actions(evs), mode + " full=" + full);
+            }
+        }
+    }
+
+    @Test
+    void writerThenFlushBufferIsScannedFirst() throws Exception {
+        List<Event> evs = new ArrayList<>();
+        Res res = new Res();
+        new XDefendFilter(guard(Mode.BLOCK, evs, new ArrayList<>(), null)).doFilter(get(List.of(), null), res.proxy(), (rq, rs) -> {
+            rs.getWriter().print("row," + MARK);
+            rs.flushBuffer();
+            rs.getWriter().print("after");
+        });
+        assertEquals(403, res.status);
+        assertEquals("Forbidden", res.body.toString(StandardCharsets.UTF_8));
+        assertEquals(List.of("blocked"), actions(evs));
+        // the writer's own flush too
+        evs.clear();
+        Res res2 = new Res();
+        new XDefendFilter(guard(Mode.BLOCK, evs, new ArrayList<>(), null)).doFilter(get(List.of(), null), res2.proxy(), (rq, rs) -> {
+            rs.getWriter().print(MARK);
+            rs.getWriter().flush();
+        });
+        assertEquals(403, res2.status);
+    }
+
+    @Test
+    void aResponseInAnotherCharsetIsScannedInIt() throws Exception {
+        for (String cs : new String[] {"UTF-16", "UTF-16LE", "UTF-16BE", "UTF-32"}) {
+            for (boolean viaWriter : new boolean[] {true, false}) {
+                List<Event> evs = new ArrayList<>();
+                Res res = new Res();
+                new XDefendFilter(guard(Mode.BLOCK, evs, new ArrayList<>(), null)).doFilter(get(List.of(), null), res.proxy(), (rq, rs) -> {
+                    rs.setContentType("text/plain; charset=" + cs);
+                    if (viaWriter) rs.getWriter().print("{\"k\":\"" + MARK + "\"}");
+                    else rs.getOutputStream().write(("{\"k\":\"" + MARK + "\"}").getBytes(cs));
+                });
+                assertEquals(403, res.status, cs + " writer=" + viaWriter);
+                assertEquals(List.of("blocked"), actions(evs), cs + " writer=" + viaWriter);
+            }
+        }
+        // a UTF-16 byte-order mark is honoured whatever the charset says
+        List<Event> evs = new ArrayList<>();
+        Res res = new Res();
+        new XDefendFilter(guard(Mode.OBSERVE, evs, new ArrayList<>(), null)).doFilter(get(List.of(), null), res.proxy(),
+                (rq, rs) -> rs.getOutputStream().write(MARK.getBytes(StandardCharsets.UTF_16)));
+        assertEquals(List.of("observed"), actions(evs));
+    }
+
+    @Test
+    void aCharsetTheJvmCannotDecodeIsNotSilent() throws Exception {
+        List<Event> evs = new ArrayList<>();
+        Res res = new Res();
+        new XDefendFilter(guard(Mode.BLOCK, evs, new ArrayList<>(), null)).doFilter(get(List.of(), null), res.proxy(), (rq, rs) -> {
+            rs.setContentType("text/plain; charset=x-no-such-charset");
+            rs.getOutputStream().write("hello".getBytes(StandardCharsets.UTF_8));
+        });
+        assertEquals(200, res.status);
+        assertEquals("hello", res.body.toString(StandardCharsets.UTF_8));
+        assertEquals(List.of("not_scannable"), actions(evs));
+        // its UTF-8 scan still refuses an ASCII marker
+        evs.clear();
+        Res res2 = new Res();
+        new XDefendFilter(guard(Mode.BLOCK, evs, new ArrayList<>(), null)).doFilter(get(List.of(), null), res2.proxy(), (rq, rs) -> {
+            rs.setContentType("text/plain; charset=x-no-such-charset");
+            rs.getOutputStream().write(MARK.getBytes(StandardCharsets.UTF_8));
+        });
+        assertEquals(403, res2.status);
+        assertEquals(List.of("blocked"), actions(evs));
+    }
+
+    @Test
+    void sendErrorMessageIsScanned() throws Exception {
+        List<Event> evs = new ArrayList<>();
+        Res res = new Res();
+        new XDefendFilter(guard(Mode.BLOCK, evs, new ArrayList<>(), null)).doFilter(get(List.of(), null), res.proxy(), (rq, rs) -> {
+            rs.getOutputStream().write("partial".getBytes(StandardCharsets.UTF_8));
+            ((HttpServletResponse) rs).sendError(500, "lookup failed for " + MARK);
+        });
+        assertEquals(403, res.status);
+        assertNull(res.errorMsg);
+        assertEquals("Forbidden", res.body.toString(StandardCharsets.UTF_8));
+        assertEquals(List.of("blocked"), actions(evs));
+        // observe: delivered, recorded
+        evs.clear();
+        Res res2 = new Res();
+        new XDefendFilter(guard(Mode.OBSERVE, evs, new ArrayList<>(), null)).doFilter(get(List.of(), null), res2.proxy(),
+                (rq, rs) -> ((HttpServletResponse) rs).sendError(500, "lookup failed for " + MARK));
+        assertEquals(500, res2.status);
+        assertEquals("lookup failed for " + MARK, res2.errorMsg);
+        assertEquals(List.of("observed"), actions(evs));
+        // a clean message passes as before
+        evs.clear();
+        Res res3 = new Res();
+        new XDefendFilter(guard(Mode.BLOCK, evs, new ArrayList<>(), null)).doFilter(get(List.of(), null), res3.proxy(),
+                (rq, rs) -> ((HttpServletResponse) rs).sendError(404, "not here"));
+        assertEquals(404, res3.status);
+        assertEquals("not here", res3.errorMsg);
+        assertEquals(List.of(), actions(evs));
+    }
+
+    @Test
+    void startAsyncHandsTheWrappedResponseInBothModes() throws Exception {
+        for (Mode mode : new Mode[] {Mode.OBSERVE, Mode.BLOCK}) {
+            List<Event> evs = new ArrayList<>();
+            List<AsyncListener> listeners = new ArrayList<>();
+            boolean[] started = {false};
+            Object[] pair = new Object[2];
+            AsyncContext ac = (AsyncContext) Proxy.newProxyInstance(TripwireTest.class.getClassLoader(), new Class<?>[] {AsyncContext.class}, (p, m, a) -> {
+                switch (m.getName()) {
+                    case "addListener": listeners.add((AsyncListener) a[0]); return null;
+                    case "getResponse": return pair[1];
+                    case "getRequest": return pair[0];
+                    default: return null;
+                }
+            });
+            Map<String, Function<Object[], Object>> extra = new LinkedHashMap<>();
+            extra.put("startAsync", a -> {
+                started[0] = true;
+                if (a != null && a.length == 2) {
+                    pair[0] = a[0];
+                    pair[1] = a[1];
+                }
+                return ac;
+            });
+            extra.put("isAsyncStarted", a -> started[0]);
+            extra.put("getAsyncContext", a -> ac);
+            Res res = new Res();
+            AsyncContext[] got = {null};
+            new XDefendFilter(guard(mode, evs, new ArrayList<>(), null)).doFilter(get(List.of(), extra), res.proxy(), (rq, rs) -> got[0] = rq.startAsync());
+            assertTrue(pair[1] instanceof TripResponse, mode + ": the async context holds the wrapped response");
+            got[0].getResponse().getOutputStream().write(("late " + MARK).getBytes(StandardCharsets.UTF_8));
+            for (AsyncListener l : new ArrayList<>(listeners)) l.onComplete(new AsyncEvent(ac));
+            assertEquals("late " + MARK, res.body.toString(StandardCharsets.UTF_8));
+            List<String> want = mode == Mode.BLOCK ? List.of("not_scannable", "observed") : List.of("observed");
+            assertEquals(want, actions(evs), mode.toString());
+        }
+    }
+
+    @Test
+    void oneLargeWriteIsNeverHeldPastMaxScan() throws Exception {
+        List<Event> evs = new ArrayList<>();
+        Res res = new Res();
+        byte[] big = new byte[10_000];
+        java.util.Arrays.fill(big, (byte) 'x');
+        new XDefendFilter(guard(Mode.BLOCK, evs, new ArrayList<>(), 256.0)).doFilter(get(List.of(), null), res.proxy(), (rq, rs) -> {
+            rs.getOutputStream().write(new byte[200]);
+            rs.getOutputStream().write(big);
+        });
+        assertEquals(200, res.status);
+        assertEquals(10_200, res.body.size());
+        assertEquals(List.of(256, 10_200 - 256), res.writeSizes, "the held window is replayed, the rest of the write streams");
+        assertEquals(List.of(), actions(evs));
+        // a marker inside the window of that one write is still refused
+        Res res2 = new Res();
+        byte[] marked = big.clone();
+        System.arraycopy(MARK.getBytes(StandardCharsets.UTF_8), 0, marked, 100, MARK.length());
+        new XDefendFilter(guard(Mode.BLOCK, evs, new ArrayList<>(), 256.0)).doFilter(get(List.of(), null), res2.proxy(),
+                (rq, rs) -> rs.getOutputStream().write(marked));
+        assertEquals(403, res2.status);
+        assertEquals("Forbidden", res2.body.toString(StandardCharsets.UTF_8));
     }
 }

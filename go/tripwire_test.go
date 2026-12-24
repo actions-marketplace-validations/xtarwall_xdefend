@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"unicode/utf16"
 )
 
 var tripCaps = map[string]bool{"flush": true} // Go's typed Options cannot express the untypedOptions cases
@@ -365,6 +366,7 @@ func TestTripwireBlockModeHidesRangeAndAsksForIdentity(t *testing.T) {
 	seen := map[string]string{}
 	h := func(w http.ResponseWriter, r *http.Request) {
 		seen["range"], seen["if-range"], seen["ae"] = r.Header.Get("Range"), r.Header.Get("If-Range"), r.Header.Get("Accept-Encoding")
+		seen["accept-charset"], seen["accept"] = r.Header.Get("Accept-Charset"), r.Header.Get("Accept")
 		_, _ = io.WriteString(w, "ok")
 	}
 	req := func() *http.Request {
@@ -372,18 +374,20 @@ func TestTripwireBlockModeHidesRangeAndAsksForIdentity(t *testing.T) {
 		q.Header.Set("Range", "bytes=0-5")
 		q.Header.Set("If-Range", `"e1"`)
 		q.Header.Set("Accept-Encoding", "gzip, br")
+		q.Header.Set("Accept-Charset", "utf-16")
+		q.Header.Set("Accept", "text/html;charset=UTF-16;q=0.9, */*")
 		return q
 	}
 	outer := req()
 	tripGuard(Block, &evs, &errs, nil).Middleware(http.HandlerFunc(h)).ServeHTTP(httptest.NewRecorder(), outer)
-	if seen["range"] != "" || seen["if-range"] != "" || seen["ae"] != "identity" {
+	if seen["range"] != "" || seen["if-range"] != "" || seen["ae"] != "identity" || seen["accept-charset"] != "" || seen["accept"] != "text/html;q=0.9, */*" {
 		t.Fatalf("block mode: the handler saw %v", seen)
 	}
 	if outer.Header.Get("Range") != "bytes=0-5" || outer.Header.Get("Accept-Encoding") != "gzip, br" {
 		t.Fatal("the caller's request (what an outer compression middleware reads) must stay untouched")
 	}
 	tripGuard(Observe, &evs, &errs, nil).Middleware(http.HandlerFunc(h)).ServeHTTP(httptest.NewRecorder(), req())
-	if seen["range"] != "bytes=0-5" || seen["ae"] != "gzip, br" {
+	if seen["range"] != "bytes=0-5" || seen["ae"] != "gzip, br" || seen["accept-charset"] != "utf-16" {
 		t.Fatalf("observe mode changes nothing the handler sees: %v", seen)
 	}
 }
@@ -458,6 +462,187 @@ func TestTripwireFeedsRows(t *testing.T) {
 		ev := Event{Type: "response_tripwire", Action: c.action, Ref: c.ref, Method: "GET", Path: "/export"}
 		if FeedSeverity(ev) != c.sev || DescribeFeedEvent(ev) != c.text {
 			t.Errorf("%s: %q %q", c.action, FeedSeverity(ev), DescribeFeedEvent(ev))
+		}
+	}
+}
+
+// ---- the large-write residual, item 12 (charsets) and item 15 (multipart temp files) ----------------------------------
+
+// sizes records each Write the server's writer receives
+type sizes struct {
+	*httptest.ResponseRecorder
+	writes []int
+}
+
+func (s *sizes) Write(p []byte) (int, error) {
+	s.writes = append(s.writes, len(p))
+	return s.ResponseRecorder.Write(p)
+}
+
+func TestTripwireOneLargeWriteIsNeverHeldPastMaxScan(t *testing.T) {
+	var evs []Event
+	var errs []error
+	rec := &sizes{ResponseRecorder: httptest.NewRecorder()}
+	big := []byte(strings.Repeat("x", 10000))
+	tripGuard(Block, &evs, &errs, Num(256)).Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(make([]byte, 200))
+		if n, err := w.Write(big); n != len(big) || err != nil {
+			t.Errorf("the big write reports %d %v", n, err)
+		}
+	})).ServeHTTP(rec, httptest.NewRequest("GET", "/export", nil))
+	if rec.Code != 200 || rec.Body.Len() != 10200 || fmt.Sprint(rec.writes) != "[200 56 9944]" || len(evs) != 0 {
+		t.Fatalf("%d len=%d writes=%v events=%s", rec.Code, rec.Body.Len(), rec.writes, actions(evs))
+	}
+	// a marker inside the window of one large write is still refused
+	marked := []byte(strings.Repeat("x", 10000))
+	copy(marked[100:], gMark)
+	rec2 := httptest.NewRecorder()
+	tripGuard(Block, &evs, &errs, Num(256)).Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(marked)
+	})).ServeHTTP(rec2, httptest.NewRequest("GET", "/export", nil))
+	if rec2.Code != 403 || rec2.Body.String() != "Forbidden" || actions(evs) != "blocked/1" {
+		t.Fatalf("%d %q %s", rec2.Code, rec2.Body.String(), actions(evs))
+	}
+}
+
+func encodeUTF16(s string, bigEndian, bom bool) []byte {
+	var out []byte
+	u := utf16.Encode([]rune(s))
+	if bom {
+		u = append([]uint16{0xFEFF}, u...)
+	}
+	for _, c := range u {
+		if bigEndian {
+			out = append(out, byte(c>>8), byte(c))
+		} else {
+			out = append(out, byte(c), byte(c>>8))
+		}
+	}
+	return out
+}
+
+func encodeUTF32LE(s string) []byte {
+	var out []byte
+	for _, r := range s {
+		out = append(out, byte(r), byte(r>>8), byte(r>>16), byte(r>>24))
+	}
+	return out
+}
+
+func TestTripwireScansTheResponseCharset(t *testing.T) {
+	body := `{"k":"` + gMark + `"}`
+	cases := []struct {
+		ct   string
+		body []byte
+	}{
+		{"text/plain; charset=utf-16le", encodeUTF16(body, false, false)},
+		{"text/plain; charset=UTF-16BE", encodeUTF16(body, true, false)},
+		{"text/plain; charset=utf-16", encodeUTF16(body, true, false)},
+		{"text/plain; charset=utf-16", encodeUTF16(body, false, true)},
+		{"application/json; charset=\"utf-32le\"", encodeUTF32LE(body)},
+		{"text/plain", encodeUTF16(body, false, true)}, // a byte-order mark alone
+	}
+	for _, c := range cases {
+		var evs []Event
+		var errs []error
+		rec := httptest.NewRecorder()
+		tripGuard(Block, &evs, &errs, nil).Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", c.ct)
+			_, _ = w.Write(c.body)
+		})).ServeHTTP(rec, httptest.NewRequest("GET", "/export", nil))
+		if rec.Code != 403 || actions(evs) != "blocked/1" {
+			t.Errorf("%s: %d %s", c.ct, rec.Code, actions(evs))
+		}
+	}
+	// single-byte charsets: a non-ASCII marker in ISO-8859-1 and windows-1252 bytes
+	for _, c := range []struct {
+		ct, marker string
+		body       []byte
+	}{
+		{"text/html; charset=ISO-8859-1", "CANARY_\u00e9t\u00e9_42", []byte("x CANARY_\xe9t\xe9_42 x")},
+		{"text/html; charset=windows-1252", "CANARY_\u20ac_4242", []byte("x CANARY_\x80_4242 x")},
+	} {
+		var evs []Event
+		g := New(Options{Mode: Observe, Hints: Bool(false), OnEvent: func(e Event) { evs = append(evs, e) }, ResponseTripwire: &ResponseTripwire{Markers: []string{c.marker}}})
+		g.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", c.ct)
+			_, _ = w.Write(c.body)
+		})).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/export", nil))
+		if actions(evs) != "observed/1" {
+			t.Errorf("%s: %s", c.ct, actions(evs))
+		}
+	}
+	// a charset this package cannot decode: delivered with a not_scannable event; the UTF-8 scan still refuses
+	var evs []Event
+	var errs []error
+	rec := httptest.NewRecorder()
+	h := func(text string) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain; charset=x-no-such-charset")
+			_, _ = io.WriteString(w, text)
+		})
+	}
+	tripGuard(Block, &evs, &errs, nil).Middleware(h("hello")).ServeHTTP(rec, httptest.NewRequest("GET", "/export", nil))
+	if rec.Code != 200 || rec.Body.String() != "hello" || actions(evs) != "not_scannable/" {
+		t.Fatalf("unknown charset: %d %q %s", rec.Code, rec.Body.String(), actions(evs))
+	}
+	evs = nil
+	rec = httptest.NewRecorder()
+	tripGuard(Block, &evs, &errs, nil).Middleware(h(gMark)).ServeHTTP(rec, httptest.NewRequest("GET", "/export", nil))
+	if rec.Code != 403 || actions(evs) != "blocked/1" {
+		t.Fatalf("unknown charset, ASCII marker: %d %s", rec.Code, actions(evs))
+	}
+}
+
+// item 15: a multipart form the block-mode handler parses on its (cloned) request leaves no temp file behind
+func TestTripwireBlockModeRemovesMultipartTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	for _, panics := range []bool{false, true} {
+		g := New(Options{Mode: Block, Hints: Bool(false), ResponseTripwire: &ResponseTripwire{Markers: []string{gMark}}})
+		parsed := make(chan bool, 1)
+		srv := httptest.NewServer(g.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			err := r.ParseMultipartForm(1024) // the file part is over maxMemory: it goes to a multipart-* temp file
+			onDisk := false
+			if err == nil && r.MultipartForm != nil {
+				for _, fhs := range r.MultipartForm.File {
+					for _, fh := range fhs {
+						if f, e := fh.Open(); e == nil {
+							_, onDisk = f.(*os.File)
+							f.Close()
+						}
+					}
+				}
+			}
+			parsed <- onDisk
+			if panics {
+				panic(http.ErrAbortHandler)
+			}
+			_, _ = io.WriteString(w, "stored")
+		})))
+		var body strings.Builder
+		body.WriteString("--BOUNDARY\r\nContent-Disposition: form-data; name=\"f\"; filename=\"notes.txt\"\r\nContent-Type: text/plain\r\n\r\n")
+		body.WriteString(strings.Repeat("plain words ", 6000))
+		body.WriteString("\r\n--BOUNDARY--\r\n")
+		req, _ := http.NewRequest("POST", srv.URL+"/upload", strings.NewReader(body.String()))
+		req.Header.Set("Content-Type", "multipart/form-data; boundary=BOUNDARY")
+		res, err := http.DefaultClient.Do(req)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, res.Body)
+			res.Body.Close()
+		}
+		srv.Close() // the server's own cleanup has run once Close returns
+		select {
+		case onDisk := <-parsed:
+			if !onDisk {
+				t.Fatalf("panics=%v: the upload was not spooled to disk, the test proves nothing", panics)
+			}
+		default:
+			t.Fatalf("panics=%v: the handler did not run (%v)", panics, err)
+		}
+		left, _ := filepath.Glob(filepath.Join(dir, "multipart-*"))
+		if len(left) != 0 {
+			t.Fatalf("panics=%v: multipart temp files left behind: %v", panics, left)
 		}
 	}
 }

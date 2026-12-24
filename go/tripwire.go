@@ -5,18 +5,23 @@ package xdefend
 // one (403 Forbidden text/plain, the original body and every staged header discarded) so a data dump never leaves the
 // app; observe mode delivers the body unchanged and records a response_tripwire event. Same limits as the JS guard
 // (conformance/tripwire-cases.json): each marker 8-512 characters counted as JS counts them (UTF-16 code units), at
-// most 256 distinct markers, the first MaxScan bytes (default 65536, clamped to [256, 262144]) decoded as UTF-8 and
-// never buffered past that. FAIL OPEN: a panic in the wrapper delivers the original response (OnError told).
+// most 256 distinct markers, the first MaxScan bytes (default 65536, clamped to [256, 262144]) decoded as UTF-8, in the
+// Content-Type charset (ISO-8859-1 / US-ASCII, windows-1252, UTF-16 and UTF-32; any other named charset is scanned as
+// UTF-8 only and gets a not_scannable event when clean) and as UTF-16 after a byte-order mark, never buffered past
+// that. FAIL OPEN: a panic in the wrapper delivers the original response (OnError told).
 //
 // Block mode defers WriteHeader and holds the body until MaxScan bytes or the handler returns, then replays the calls
-// verbatim (so Content-Length and content sniffing are as before). Never silent (stricter than the JS adapter, see
+// verbatim (so Content-Length and content sniffing are as before). A single write that fills the window is decided at
+// once: only its head is held, and its tail streams live (nothing is ever held past MaxScan). Never silent (stricter than the JS adapter, see
 // conformance expectStrict): a Flush() scans what is held first (a hit is refused, only a clean head goes live); a
 // response that goes live in block mode (text/event-stream, after a clean flush) keeps being counted up to MaxScan and
 // a delivered marker is recorded as "observed"; observe mode records as soon as MaxScan bytes are seen, else when the
 // handler returns or panics (a client that disconnects early cannot skip it). A response with a Content-Encoding other
 // than identity is passed through unscanned with a not_scannable event EVERY time (OnError warned once per guard):
 // mount compression OUTSIDE (before, wrapping) the guard. In block mode the handler sees the request without Range /
-// If-Range and with Accept-Encoding: identity, so the body it writes is whole and scannable. The tripwire runs in
+// If-Range / Accept-Charset (and no charset parameter in Accept) and with Accept-Encoding: identity, so the body it
+// writes is whole, plain and in the server's default charset; a multipart form it parses on that request is removed
+// when it returns (net/http only cleans up the original request's form). The tripwire runs in
 // Middleware only; Check cannot see the response.
 
 import (
@@ -27,6 +32,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -132,6 +138,119 @@ func tripCount(buf []byte, cap int, markers []string) (n int) {
 	return n
 }
 
+// tripCountIn is tripCount over every decoding a browser could apply to the window: UTF-8, the Content-Type charset,
+// and UTF-16 after a byte-order mark; a marker found in more than one counts once. unknown = the Content-Type names a
+// charset this package cannot decode (the window was scanned as UTF-8 only).
+func tripCountIn(buf []byte, cap int, markers []string, contentType string) (n int, unknown bool) {
+	defer func() {
+		if recover() != nil {
+			n, unknown = 0, false
+		}
+	}()
+	if len(buf) > cap {
+		buf = buf[:cap]
+	}
+	texts := []string{tripUTF8(buf)}
+	cs := ""
+	if m := charsetRe.FindStringSubmatch(contentType); m != nil { // body.go's Content-Type charset pattern
+		cs = strings.ToLower(strings.TrimSpace(m[1]))
+	}
+	switch cs {
+	case "", "utf-8", "utf8":
+	case "us-ascii", "ascii", "iso-8859-1", "iso8859-1", "iso_8859-1", "latin1", "l1", "cp819", "ibm819":
+		texts = append(texts, singleByteText(buf, nil))
+	case "windows-1252", "cp1252", "x-cp1252":
+		texts = append(texts, singleByteText(buf, &cp1252))
+	case "utf-16", "utf16":
+		texts = append(texts, utf16Text(buf, !(len(buf) >= 2 && buf[0] == 0xFF && buf[1] == 0xFE)))
+	case "utf-16be":
+		texts = append(texts, utf16Text(buf, true))
+	case "utf-16le":
+		texts = append(texts, utf16Text(buf, false))
+	case "utf-32", "utf32":
+		texts = append(texts, utf32Text(buf, !(len(buf) >= 4 && buf[0] == 0xFF && buf[1] == 0xFE && buf[2] == 0 && buf[3] == 0)))
+	case "utf-32be":
+		texts = append(texts, utf32Text(buf, true))
+	case "utf-32le":
+		texts = append(texts, utf32Text(buf, false))
+	default:
+		unknown = true
+	}
+	if len(buf) >= 2 && buf[0] == 0xFE && buf[1] == 0xFF {
+		texts = append(texts, utf16Text(buf, true))
+	} else if len(buf) >= 2 && buf[0] == 0xFF && buf[1] == 0xFE {
+		texts = append(texts, utf16Text(buf, false))
+	}
+	for _, m := range markers {
+		for _, t := range texts {
+			if strings.Contains(t, m) {
+				n++
+				break
+			}
+		}
+	}
+	return n, unknown
+}
+
+// tripUTF8: bytes as UTF-8, an invalid byte as U+FFFD (as tripCount decodes them)
+func tripUTF8(buf []byte) string {
+	var sb strings.Builder
+	sb.Grow(len(buf))
+	for len(buf) > 0 {
+		r, size := utf8.DecodeRune(buf)
+		sb.WriteRune(r)
+		buf = buf[size:]
+	}
+	return sb.String()
+}
+
+// cp1252 maps windows-1252's 0x80-0x9F (0 = undefined, kept as the Latin-1 control character)
+var cp1252 = [32]rune{0x20AC, 0, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017D, 0,
+	0, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0, 0x017E, 0x0178}
+
+func singleByteText(buf []byte, high *[32]rune) string {
+	var sb strings.Builder
+	sb.Grow(len(buf))
+	for _, b := range buf {
+		r := rune(b)
+		if high != nil && b >= 0x80 && b < 0xA0 && high[b-0x80] != 0 {
+			r = high[b-0x80]
+		}
+		sb.WriteRune(r)
+	}
+	return sb.String()
+}
+
+func utf16Text(buf []byte, bigEndian bool) string {
+	u := make([]uint16, 0, len(buf)/2)
+	for i := 0; i+1 < len(buf); i += 2 {
+		if bigEndian {
+			u = append(u, uint16(buf[i])<<8|uint16(buf[i+1]))
+		} else {
+			u = append(u, uint16(buf[i+1])<<8|uint16(buf[i]))
+		}
+	}
+	return string(utf16.Decode(u))
+}
+
+func utf32Text(buf []byte, bigEndian bool) string {
+	var sb strings.Builder
+	for i := 0; i+3 < len(buf); i += 4 {
+		var v uint32
+		if bigEndian {
+			v = uint32(buf[i])<<24 | uint32(buf[i+1])<<16 | uint32(buf[i+2])<<8 | uint32(buf[i+3])
+		} else {
+			v = uint32(buf[i+3])<<24 | uint32(buf[i+2])<<16 | uint32(buf[i+1])<<8 | uint32(buf[i])
+		}
+		r := rune(v)
+		if v > utf8.MaxRune || !utf8.ValidRune(r) {
+			r = utf8.RuneError
+		}
+		sb.WriteRune(r)
+	}
+	return sb.String()
+}
+
 func encodedAs(v string) string {
 	v = strings.ToLower(strings.TrimSpace(v))
 	if v == "identity" {
@@ -164,8 +283,39 @@ func tripRequest(r *http.Request) *http.Request {
 	r2 := r.Clone(r.Context())
 	r2.Header.Del("Range")
 	r2.Header.Del("If-Range")
+	r2.Header.Del("Accept-Charset")
+	if vs := r2.Header.Values("Accept"); len(vs) > 0 {
+		out := make([]string, len(vs))
+		for i, v := range vs {
+			out[i] = acceptWithoutCharset(v)
+		}
+		r2.Header["Accept"] = out
+	}
 	r2.Header.Set("Accept-Encoding", "identity")
 	return r2
+}
+
+// acceptWithoutCharset drops every charset parameter from an Accept value (text/html;charset=utf-16 -> text/html).
+func acceptWithoutCharset(v string) string {
+	if !strings.Contains(v, ";") {
+		return v
+	}
+	ranges := strings.Split(v, ",")
+	for i, rg := range ranges {
+		parts := strings.Split(rg, ";")
+		keep := parts[:1]
+		for _, p := range parts[1:] {
+			name := p
+			if eq := strings.IndexByte(p, '='); eq >= 0 {
+				name = p[:eq]
+			}
+			if !strings.EqualFold(strings.TrimSpace(name), "charset") {
+				keep = append(keep, p)
+			}
+		}
+		ranges[i] = strings.Join(keep, ";")
+	}
+	return strings.Join(ranges, ",")
 }
 
 const (
@@ -187,6 +337,7 @@ type tripWriter struct {
 	checked  bool
 	reported bool // the first MaxScan bytes were decided or recorded (once)
 	unscan   bool // a Content-Encoding body: never scanned
+	csNoted  bool // a not_scannable event for an undecodable charset was emitted
 	held     [][]byte
 	buf      []byte
 }
@@ -225,9 +376,26 @@ func (t *tripWriter) report() {
 		return
 	}
 	t.reported = true
-	if c := tripCount(t.buf, t.g.trip.maxScan, t.g.trip.markers); c > 0 {
+	c, unknown := t.scan()
+	if c > 0 {
 		t.g.tripEvent(t.info, "observed", c)
+	} else if unknown {
+		t.undecodable()
 	}
+}
+
+// scan counts the window in UTF-8 and in the response's charset (the Content-Type set so far)
+func (t *tripWriter) scan() (int, bool) {
+	return tripCountIn(t.buf, t.g.trip.maxScan, t.g.trip.markers, t.w.Header().Get("Content-Type"))
+}
+
+// undecodable: a charset this package cannot decode was scanned as UTF-8 only: say so, once per response
+func (t *tripWriter) undecodable() {
+	if t.csNoted || t.unscan {
+		return
+	}
+	t.csNoted = true
+	t.g.tripNotScannable(t.info, "charset "+jsSlice(t.w.Header().Get("Content-Type"), 60))
 }
 
 // firstCheck runs once, at the first write or flush: an encoded body is never scanned (a not_scannable event);
@@ -248,13 +416,17 @@ func (t *tripWriter) firstCheck() bool {
 
 // decide: a held head with a marker is refused; a clean one goes live (still counted when the window is not full).
 func (t *tripWriter) decide() {
-	if c := tripCount(t.buf, t.g.trip.maxScan, t.g.trip.markers); c > 0 {
+	c, unknown := t.scan()
+	if c > 0 {
 		t.reported = true
 		t.refuse(c)
 		return
 	}
 	if len(t.buf) >= t.g.trip.maxScan {
 		t.reported = true
+	}
+	if unknown {
+		t.undecodable()
 	}
 	t.live()
 }
@@ -329,7 +501,7 @@ func (t *tripWriter) Write(p []byte) (n int, err error) {
 		t.recoverTo(func() { t.count(p) })
 		return t.w.Write(p)
 	}
-	goLive, done, appended := false, false, false
+	heldN, goLive := 0, false
 	func() {
 		defer func() {
 			if e := recover(); e != nil {
@@ -343,26 +515,36 @@ func (t *tripWriter) Write(p []byte) (n int, err error) {
 			return
 		}
 		if len(p) == 0 {
-			done = true
 			return
 		}
-		t.held = append(t.held, append([]byte(nil), p...))
-		appended = true
-		t.collect(p)
+		// hold only what fits the window: a write that fills it is decided now, and the rest of it goes live below
+		head := p
+		if room := t.g.trip.maxScan - len(t.buf); len(head) > room {
+			if room < 0 {
+				room = 0
+			}
+			head = p[:room]
+		}
+		t.held = append(t.held, append([]byte(nil), head...))
+		heldN = len(head)
+		t.collect(head)
 		if len(t.buf) >= t.g.trip.maxScan {
 			t.decide()
 		}
-		done = true
 	}()
-	if done && !goLive {
+	if goLive {
+		t.live() // a panic, an encoded body or a block-mode event stream: what is held goes out first
+	}
+	if t.state != twPassthrough {
+		return len(p), nil // held whole (it fit the window), or refused
+	}
+	tail := p[heldN:] // the held head was replayed by live(); the tail streams (a full window: already counted)
+	if len(tail) == 0 {
 		return len(p), nil
 	}
-	t.live()
-	if appended {
-		return len(p), nil // this write was already held and has just been replayed
-	}
-	t.recoverTo(func() { t.count(p) })
-	return t.w.Write(p)
+	t.recoverTo(func() { t.count(tail) })
+	n, err = t.w.Write(tail)
+	return heldN + n, err
 }
 
 // Flush scans what is held first: a marker is refused (403), only a clean head goes live (and is still counted up to

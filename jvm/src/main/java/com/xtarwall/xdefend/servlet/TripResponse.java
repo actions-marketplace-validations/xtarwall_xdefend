@@ -3,6 +3,7 @@ package com.xtarwall.xdefend.servlet;
 import com.xtarwall.xdefend.Info;
 import com.xtarwall.xdefend.Tripwire;
 import com.xtarwall.xdefend.XDefend;
+import jakarta.servlet.AsyncContext;
 import jakarta.servlet.AsyncEvent;
 import jakarta.servlet.AsyncListener;
 import jakarta.servlet.ServletOutputStream;
@@ -13,9 +14,15 @@ import jakarta.servlet.http.HttpServletResponse;
 import jakarta.servlet.http.HttpServletResponseWrapper;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
 import java.io.UnsupportedEncodingException;
+import java.io.Writer;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.Charset;
+import java.nio.charset.CharsetEncoder;
+import java.nio.charset.CoderResult;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -23,16 +30,22 @@ import java.util.Enumeration;
 import java.util.List;
 
 /**
- * The response tripwire's servlet side (see {@link Tripwire}). Block mode holds the body (never more than what the app
- * wrote until maxScan bytes) and keeps the response uncommitted, so a refusal can still reset it to a clean 403; observe
- * mode passes every byte through and counts the first maxScan. Never silent:
+ * The response tripwire's servlet side (see {@link Tripwire}). Block mode holds the body (never more than maxScan
+ * bytes: a write that fills the window is decided at once and the rest of it streams live, still counted) and keeps
+ * the response uncommitted, so a refusal can still reset it to a clean 403; observe mode passes every byte through and
+ * counts the first maxScan. Never silent:
  * <ul>
+ *   <li>the writer encodes every print straight into the byte path (nothing waits in an encoder), so a flush, a reset or
+ *       the end of the response always sees exactly what was printed;</li>
  *   <li>a flush (flushBuffer, the stream's or the writer's flush) scans what is held first: a hit is refused, only a
  *       clean head goes live;</li>
+ *   <li>the body is scanned as UTF-8 and in the response's charset (a charset this JVM cannot decode gets a
+ *       not_scannable event when the UTF-8 scan is clean);</li>
  *   <li>a response that went live in block mode (text/event-stream, after a clean flush, an async servlet) keeps being
  *       counted up to maxScan, and a delivered marker is recorded as "observed";</li>
  *   <li>observe mode records as soon as maxScan bytes are seen, else when the app returns or throws (a client that
  *       disconnects early cannot skip the event);</li>
+ *   <li>sendError(sc, msg) scans msg: refused in block mode, recorded in observe mode;</li>
  *   <li>a Content-Encoding other than identity gets a not_scannable event every time.</li>
  * </ul>
  * Any error in the tripwire itself fails OPEN: what is held is delivered and onError is told.
@@ -49,8 +62,9 @@ final class TripResponse extends HttpServletResponseWrapper {
     private final byte[] buf;
     private int n;
     private int state;
-    private boolean checked, reported, unscannable, finishing, done;
+    private boolean checked, reported, unscannable, charsetNoted, done;
     private Out out;
+    private Chars chars;
     private PrintWriter writer;
 
     TripResponse(HttpServletResponse w, XDefend guard, Tripwire tw, Info info, boolean block) {
@@ -89,6 +103,20 @@ final class TripResponse extends HttpServletResponseWrapper {
         if (block && Tripwire.eventStream(w.getContentType())) live();
     }
 
+    /** the window counted in UTF-8 and in the response's own charset */
+    private int scan() {
+        return tw.count(buf, n, Tripwire.charset(w.getCharacterEncoding()));
+    }
+
+    /** a charset this JVM cannot decode: the body was scanned as UTF-8 only, so say so (once per response) */
+    private void undecodable() {
+        if (charsetNoted || unscannable) return;
+        String cs = w.getCharacterEncoding();
+        if (Tripwire.decodable(cs)) return;
+        charsetNoted = true;
+        tw.notScannable(info, "charset " + cs);
+    }
+
     /** replays what is held and streams the rest (still counted up to maxScan) */
     private void live() throws IOException {
         if (state != BUFFERING) return;
@@ -101,6 +129,7 @@ final class TripResponse extends HttpServletResponseWrapper {
     private void refuse(int c) throws IOException {
         state = BLOCKED;
         held.reset();
+        if (chars != null) chars.discard(false);
         w.reset(); // never committed: the app's status, headers and Content-Length are discarded
         w.setStatus(Tripwire.refusalStatus());
         w.setContentType(com.xtarwall.xdefend.Response.contentType());
@@ -111,22 +140,24 @@ final class TripResponse extends HttpServletResponseWrapper {
 
     /** a held head is decided: a hit is refused, a clean one goes live */
     private void decide() throws IOException {
-        int c = tw.count(buf, n);
+        int c = scan();
         if (c > 0) {
             reported = true;
             refuse(c);
-        } else {
-            if (n >= buf.length) reported = true; // the whole window was scanned clean
-            live();
+            return;
         }
+        if (n >= buf.length) reported = true; // the whole window was scanned clean
+        undecodable();
+        live();
     }
 
     /** a live response's first maxScan bytes are counted once; a delivered marker is "observed" */
     private void report() {
         if (reported || unscannable) return;
         reported = true;
-        int c = tw.count(buf, n);
+        int c = scan();
         if (c > 0) tw.event(info, "observed", c);
+        else undecodable();
     }
 
     private void failOpen(RuntimeException e) throws IOException {
@@ -136,28 +167,40 @@ final class TripResponse extends HttpServletResponseWrapper {
 
     void write(byte[] b, int off, int len) throws IOException {
         if (len <= 0 || state == BLOCKED) return;
-        boolean appended = false;
+        int heldNow = 0;
         try {
             check();
             if (state == BUFFERING) {
-                held.write(b, off, len);
-                appended = true;
-                collect(b, off, len);
+                // hold only what fits the window: a write that fills it is decided now, and the rest of it goes live
+                int k = Math.min(len, buf.length - n);
+                if (k > 0) {
+                    held.write(b, off, k);
+                    heldNow = k;
+                    collect(b, off, k);
+                }
                 if (n >= buf.length) decide();
-                return;
+                if (k == len || state != LIVE) return; // all held (or replayed just now), or refused
+                off += k;
+                len -= k;
+                heldNow = 0; // the held part is out; the tail below is live (the window is full: already counted)
+            } else {
+                collect(b, off, len);
+                if (n >= buf.length) report();
             }
-            collect(b, off, len);
-            if (n >= buf.length) report();
         } catch (RuntimeException e) {
             failOpen(e);
-            if (appended) return; // this write was held and has just been replayed
+            off += heldNow; // the held part was just replayed
+            len -= heldNow;
+            if (len <= 0) return;
         }
         if (state == LIVE) w.getOutputStream().write(b, off, len);
     }
 
-    /** a flush scans what is held first: refuse on a hit, go live only when clean */
+    /** a flush scans what is held first (the writer's characters included): refuse on a hit, go live only when clean */
     void flushed() throws IOException {
-        if (finishing || state == BLOCKED) return;
+        if (state == BLOCKED) return;
+        if (chars != null) chars.drain(false);
+        if (state == BLOCKED) return;
         if (state == BUFFERING) {
             try {
                 check();
@@ -174,14 +217,7 @@ final class TripResponse extends HttpServletResponseWrapper {
     void finish() throws IOException {
         if (done) return;
         done = true;
-        if (writer != null) {
-            finishing = true;
-            try {
-                writer.flush(); // characters still in the writer's encoder reach write()
-            } finally {
-                finishing = false;
-            }
-        }
+        if (chars != null) chars.drain(true); // a dangling half of a surrogate pair is encoded (as the charset's '?')
         try {
             if (state == BUFFERING) {
                 if (held.size() == 0) {
@@ -217,14 +253,7 @@ final class TripResponse extends HttpServletResponseWrapper {
      */
     void async(HttpServletRequest r) throws IOException {
         try {
-            if (writer != null) {
-                finishing = true;
-                try {
-                    writer.flush();
-                } finally {
-                    finishing = false;
-                }
-            }
+            if (chars != null) chars.drain(false);
             if (state == BUFFERING) {
                 if (held.size() > 0) decide();
                 if (state == BLOCKED) return;
@@ -266,7 +295,10 @@ final class TripResponse extends HttpServletResponseWrapper {
     @Override public PrintWriter getWriter() throws UnsupportedEncodingException {
         if (writer == null) {
             String cs = w.getCharacterEncoding();
-            writer = new PrintWriter(new OutputStreamWriter(getOutputStream(), cs == null ? "ISO-8859-1" : cs));
+            cs = cs == null ? "ISO-8859-1" : cs;
+            if (!Tripwire.decodable(cs)) throw new UnsupportedEncodingException(cs); // as OutputStreamWriter would
+            chars = new Chars(cs);
+            writer = new PrintWriter(chars);
         }
         return writer;
     }
@@ -277,27 +309,48 @@ final class TripResponse extends HttpServletResponseWrapper {
 
     @Override public void resetBuffer() {
         if (state == BLOCKED) return;
+        if (chars != null) chars.discard(false); // nothing printed before the reset survives it
         if (state == BUFFERING) {
             held.reset();
             n = 0;
             return;
         }
         w.resetBuffer();
+        if (!reported) n = 0; // the uncommitted bytes were discarded, not delivered: they are not counted
     }
 
     @Override public void reset() {
         if (state == BLOCKED) return;
+        if (chars != null) chars.discard(true); // the charset may change with the reset Content-Type
         if (state == BUFFERING) {
             held.reset();
             n = 0;
             checked = false;
+            w.reset();
+            return;
         }
         w.reset();
+        if (!reported) n = 0; // the uncommitted bytes were discarded, not delivered: they are not counted
     }
 
-    /** the container's error page replaces the body: nothing the app wrote is sent */
+    /**
+     * The container's error page replaces the body: nothing the app wrote is sent. The message itself is scanned: a
+     * marker in it is refused in block mode (while the response is uncommitted) and recorded in observe mode.
+     */
     @Override public void sendError(int sc, String msg) throws IOException {
         if (state == BLOCKED) return;
+        int c = 0;
+        try {
+            c = tw.countText(msg);
+        } catch (RuntimeException e) {
+            guard.onError(new IllegalStateException("xdefend: response tripwire: " + e, e)); // fail open
+        }
+        if (c > 0 && block && !w.isCommitted()) {
+            reported = true;
+            refuse(c);
+            return;
+        }
+        if (c > 0 && !block) tw.event(info, "observed", c);
         dropHeld();
         w.sendError(sc, msg);
     }
@@ -316,6 +369,7 @@ final class TripResponse extends HttpServletResponseWrapper {
 
     private void dropHeld() {
         held.reset();
+        if (chars != null) chars.discard(false);
         if (state == BUFFERING) state = LIVE;
         reported = true;
     }
@@ -361,30 +415,164 @@ final class TripResponse extends HttpServletResponseWrapper {
     }
 
     /**
-     * The request the app sees in block mode: no Range / If-Range (a partial response could split a marker across two
-     * requests) and Accept-Encoding: identity (an app that compresses would hand the guard bytes it cannot scan). The
-     * filter's caller, and any compression the container does below the filter, still see the original request.
+     * The writer's characters: every print is encoded at once (one encoder for the response, so a UTF-16 byte-order
+     * mark is written once) straight into {@link #write}. Only the first half of a surrogate pair split across two
+     * prints waits, so a flush, a reset or the end of the response never misses (or replays) printed text.
+     */
+    final class Chars extends Writer {
+        private final StringBuilder pending = new StringBuilder();
+        private final ByteBuffer bytes = ByteBuffer.allocate(8192);
+        private String cs;
+        private CharsetEncoder enc;
+        private int gen; // bumped by every discard
+
+        Chars(String cs) { this.cs = cs; }
+
+        @Override public void write(char[] c, int off, int len) throws IOException {
+            if (len <= 0) return;
+            pending.append(c, off, len);
+            drain(false);
+        }
+
+        @Override public void write(String s, int off, int len) throws IOException {
+            if (len <= 0) return;
+            pending.append(s, off, off + len);
+            drain(false);
+        }
+
+        @Override public void write(int c) throws IOException {
+            pending.append((char) c);
+            drain(false);
+        }
+
+        void drain(boolean end) throws IOException {
+            if (pending.length() == 0 && (!end || enc == null)) return;
+            if (enc == null) {
+                enc = Charset.forName(cs).newEncoder().onMalformedInput(CodingErrorAction.REPLACE).onUnmappableCharacter(CodingErrorAction.REPLACE);
+            }
+            CharsetEncoder e = enc;
+            int g = gen;
+            CharBuffer cb = CharBuffer.wrap(pending.toString());
+            pending.setLength(0);
+            CoderResult r;
+            while ((r = e.encode(cb, bytes, end)).isOverflow()) {
+                emit();
+                if (g != gen) return; // a refusal or a reset while encoding: the rest is dropped
+            }
+            emit();
+            if (g != gen) return;
+            if (end) {
+                while (e.flush(bytes).isOverflow()) {
+                    emit();
+                    if (g != gen) return;
+                }
+                emit();
+                enc = null;
+            } else if (r.isUnderflow() && cb.hasRemaining()) {
+                pending.append(cb); // the first half of a surrogate pair waits for its second half
+            }
+        }
+
+        private void emit() throws IOException {
+            bytes.flip();
+            int len = bytes.remaining();
+            byte[] b = new byte[len];
+            bytes.get(b);
+            bytes.clear();
+            if (len > 0) TripResponse.this.write(b, 0, len);
+        }
+
+        /** a reset: what is pending is dropped; a full reset re-reads the charset at the next print */
+        void discard(boolean charsetToo) {
+            gen++;
+            pending.setLength(0);
+            bytes.clear();
+            if (enc != null) enc.reset();
+            if (charsetToo) {
+                String now = w.getCharacterEncoding();
+                now = now == null ? "ISO-8859-1" : now;
+                if (Tripwire.decodable(now)) {
+                    cs = now;
+                    enc = null;
+                }
+            }
+        }
+
+        @Override public void flush() throws IOException { flushed(); }
+
+        @Override public void close() throws IOException { finish(); }
+    }
+
+    /**
+     * The request the app sees. Both modes: startAsync() keeps the wrapped response (an async servlet writing through
+     * AsyncContext.getResponse() is still scanned). Block mode also hides Range / If-Range (a partial response could
+     * split a marker across two requests), Accept-Charset and the charset parameter of Accept (the body should come in
+     * the server's default charset), and asks for Accept-Encoding: identity (an app that compresses would hand the guard
+     * bytes it cannot scan). The filter's caller, and any compression the container does below the filter, still see
+     * the original request.
      */
     static final class TripRequest extends HttpServletRequestWrapper {
-        TripRequest(HttpServletRequest r) { super(r); }
+        private final TripResponse t;
+        private final boolean strip;
 
-        static boolean hidden(String n) { return n != null && (n.equalsIgnoreCase("range") || n.equalsIgnoreCase("if-range")); }
+        TripRequest(HttpServletRequest r, TripResponse t, boolean strip) {
+            super(r);
+            this.t = t;
+            this.strip = strip;
+        }
+
+        /** the default context hands the async servlet the container's raw response: hand it the wrapped one */
+        @Override public AsyncContext startAsync() { return super.startAsync(this, t); }
+
+        static boolean hidden(String n) {
+            return n != null && (n.equalsIgnoreCase("range") || n.equalsIgnoreCase("if-range") || n.equalsIgnoreCase("accept-charset"));
+        }
 
         static boolean acceptEncoding(String n) { return n != null && n.equalsIgnoreCase("accept-encoding"); }
 
+        static boolean accept(String n) { return n != null && n.equalsIgnoreCase("accept"); }
+
+        /** an Accept value without any charset parameter (text/html;charset=utf-16 becomes text/html) */
+        static String noCharset(String v) {
+            if (v == null || v.indexOf(';') < 0) return v;
+            List<String> ranges = new ArrayList<>();
+            for (String range : v.split(",", -1)) {
+                StringBuilder sb = new StringBuilder();
+                String[] parts = range.split(";", -1);
+                sb.append(parts[0]);
+                for (int i = 1; i < parts.length; i++) {
+                    int eq = parts[i].indexOf('=');
+                    String name = (eq < 0 ? parts[i] : parts[i].substring(0, eq)).trim();
+                    if (!name.equalsIgnoreCase("charset")) sb.append(';').append(parts[i]);
+                }
+                ranges.add(sb.toString());
+            }
+            return String.join(",", ranges);
+        }
+
         @Override public String getHeader(String n) {
+            if (!strip) return super.getHeader(n);
             if (hidden(n)) return null;
             if (acceptEncoding(n)) return "identity";
+            if (accept(n)) return noCharset(super.getHeader(n));
             return super.getHeader(n);
         }
 
         @Override public Enumeration<String> getHeaders(String n) {
+            if (!strip) return super.getHeaders(n);
             if (hidden(n)) return Collections.emptyEnumeration();
             if (acceptEncoding(n)) return Collections.enumeration(Collections.singletonList("identity"));
+            if (accept(n)) {
+                List<String> vs = new ArrayList<>();
+                Enumeration<String> e = super.getHeaders(n);
+                while (e != null && e.hasMoreElements()) vs.add(noCharset(e.nextElement()));
+                return Collections.enumeration(vs);
+            }
             return super.getHeaders(n);
         }
 
         @Override public Enumeration<String> getHeaderNames() {
+            if (!strip) return super.getHeaderNames();
             List<String> names = new ArrayList<>();
             boolean ae = false;
             Enumeration<String> e = super.getHeaderNames();
@@ -398,8 +586,8 @@ final class TripResponse extends HttpServletResponseWrapper {
             return Collections.enumeration(names);
         }
 
-        @Override public long getDateHeader(String n) { return hidden(n) ? -1 : super.getDateHeader(n); }
+        @Override public long getDateHeader(String n) { return strip && hidden(n) ? -1 : super.getDateHeader(n); }
 
-        @Override public int getIntHeader(String n) { return hidden(n) ? -1 : super.getIntHeader(n); }
+        @Override public int getIntHeader(String n) { return strip && hidden(n) ? -1 : super.getIntHeader(n); }
     }
 }

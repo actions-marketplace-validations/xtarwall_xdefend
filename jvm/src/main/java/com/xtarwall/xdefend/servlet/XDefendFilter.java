@@ -60,6 +60,11 @@ import java.util.Objects;
  * charset, or what an earlier filter set), else {@link #defaultCharset}, else ISO-8859-1 as the Servlet spec says. The
  * guard reads the body in it as well; setCharacterEncoding later accepts only that charset or UTF-8.
  *
+ * <p>With the response tripwire on ({@link com.xtarwall.xdefend.Options#responseTripwire}), the message of
+ * {@code sendError(sc, msg)} is scanned like a body, but the error page the container renders is not part of the
+ * response this filter wraps: register the filter for {@code DispatcherType.ERROR} as well as REQUEST (and ASYNC) so a
+ * custom error page is scanned too.
+ *
  * <pre>{@code
  * @Bean FilterRegistrationBean<XDefendFilter> xdefend() {
  *   var f = new XDefendFilter(XDefend.create(new Options().mode(Mode.BLOCK)))
@@ -241,8 +246,9 @@ public class XDefendFilter implements Filter {
 
     /**
      * The response tripwire (opt-in, Options.responseTripwire; see {@link Tripwire}): the app writes into a
-     * {@link TripResponse}; in block mode it also sees the request without Range / If-Range and with
-     * Accept-Encoding: identity, so the body it answers with is whole and scannable. Register any compressing filter
+     * {@link TripResponse}; in block mode it also sees the request without Range / If-Range / Accept-Charset (and no
+     * charset parameter in Accept) and with Accept-Encoding: identity, so the body it answers with is whole and
+     * scannable. In both modes startAsync() hands the async context the wrapped response. Register any compressing filter
      * BEFORE (outside) this one, so it compresses after the scan.
      */
     void tripwire(Tripwire tw, HttpServletRequest r, HttpServletRequest inner, HttpServletResponse w,
@@ -252,7 +258,7 @@ public class XDefendFilter implements Filter {
         HttpServletRequest seen;
         try {
             t = new TripResponse(w, guard, tw, ins.info(), block);
-            seen = block ? new TripResponse.TripRequest(inner) : inner;
+            seen = new TripResponse.TripRequest(inner, t, block); // both modes: startAsync() keeps the wrapper
         } catch (RuntimeException e) {
             guard.onError(e); // fail open: the app answers without the tripwire
             chain.doFilter(inner, w);
