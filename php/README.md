@@ -126,14 +126,15 @@ inspected (written `\0…` in the views).
 Under PHP-FPM, mod_php, CGI, LiteSpeed and `php -S` every request starts with fresh PHP state, so the guard keeps its
 decoy-block and repeat-match tables in a store shared by every worker of the app: by default **256 small JSON record
 files** in a per-user folder under `sys_get_temp_dir()` (`xdefend-<uid>`, made `0700`, every file `0600`). A source's
-record is picked by the HMAC of its widest network (its IPv4 /16 or IPv6 /32), so a request reads one small record and a
-change rewrites one. A writer takes that record's own lock file with a non-blocking `flock` retried for about 1 ms (a
-record still busy then: the change is kept for this request only and `onError` is told once; a busy store never holds a
-request), writes a temp file in the same folder, checks every byte landed and `rename()`s it over the record, so a
+record is picked by the HMAC of its own address (its IPv4 /32 or IPv6 /64, never a network), so one network's sources
+spread over every record, a request reads one small record and a change rewrites one. A writer takes that record's own
+lock file with a non-blocking `flock` retried with backoff for about 1 ms after a rule match and about 25 ms after a decoy
+touch (a record still busy then: the change is kept for this request only and `onError` is told once; a busy store
+never holds a request longer than that), writes a temp file in the same folder, checks every byte landed and `rename()`s it over the record, so a
 reader sees the old record or the new one, never half of one. A request that cannot change anything (a match with
 `rateLimit => false`, a source already blocked) writes nothing. With every record full, a clean request and a decoy hit
-each take well under 2 ms (median of 21 fresh guards in `tests/SharedStateTest.php`; 0.14 ms and 0.44 ms on the test
-Mac). So a decoy route's first touch is
+each take well under 2 ms (median of 21 fresh guards in `tests/SharedStateTest.php`; 0.22 ms and 0.63 ms on the test
+Mac with 64 entries per table in every record). So a decoy route's first touch is
 answered `404` and the NEXT request from that source gets `403` for `blockSeconds`, and a source that keeps matching gets
 `429` with `Retry-After`, exactly as in the JS guard (tested under `php -S`, separate requests, in
 `tests/SharedStateTest.php`). Under plain CLI (RoadRunner, Swoole, ReactPHP workers, tests) it is off by default: the
@@ -151,8 +152,8 @@ guard object lives across requests there and already keeps the tables.
   public peer: set proxyHops or ipOf`. With `proxyHops` > 0, a request with fewer `X-Forwarded-For` entries than
   `proxyHops` falls back to the peer, and that is persisted only for a public peer (`onError`: `fewer X-Forwarded-For
   entries than proxyHops and the peer is not public`), and the address `proxyHops` picks from `X-Forwarded-For` is
-  never persisted when it is itself a shared address (a CDN edge, CGNAT or private hop in front of the proxy you
-  counted; `onError`: `the X-Forwarded-For client is a shared address`): raise `proxyHops` to count that hop too, or,
+  never kept, not even in memory by a long-lived guard, when it is itself a shared address (a CDN edge, CGNAT or private
+  hop in front of the proxy you counted; `onError`: `the X-Forwarded-For client is a shared address`): raise `proxyHops` to count that hop too, or,
   for an intranet / VPN app whose real clients have private addresses, set `ipOf`. The request info says where the address came from in
   `ipSource` (`xff`, `peer` or `ipOf`). The answer to a skipped request is unchanged (decoy
   `404`, probe `403`); only the carry-over to the next request is skipped, and `onError` is told `shared block
@@ -174,15 +175,15 @@ guard object lives across requests there and already keeps the tables.
   caller (`0.0.0.0/0`, `::/0`, Laravel `'*'` / `'**'`, or a `REMOTE_ADDR` entry: the last two put the caller's own
   address in the list at request time, so a single proxy named as a bare address reads the same; name it as a range
   such as `203.0.113.10/32`), `getClientIp()` is whatever `X-Forwarded-For` says. **So with catch-all trust and any
-  client-address header, cross-request blocking and rate limiting are OFF, by design:** a request that carries one
-  (`X-Forwarded-For`, `Forwarded` with `for=`, `X-Real-IP`, `X-Original-Forwarded-For`, `CF-Connecting-IP`,
-  `True-Client-IP`, `X-Client-IP`, `X-Cluster-Client-IP`, `Fastly-Client-IP`; `X-Forwarded-Proto` / `-Host` / `-Port`
-  carry no client address and do not count) or whose `getClientIp()` differs
+  forwarding header, cross-request blocking and rate limiting are OFF, by design:** a request that carries one (any
+  `X-Forwarded-*`, including `X-Forwarded-Proto` / `-Host` / `-Port` alone, which mean a load balancer is in front, any
+  `Forwarded`, `X-Real-IP`, `X-Original-Forwarded-For`, `CF-Connecting-IP`, `True-Client-IP`, `X-Client-IP`,
+  `X-Cluster-Client-IP`, `Fastly-Client-IP`) or whose `getClientIp()` differs
   from the peer is never kept, not even in memory, and `onError` is told once, on the first such request:
   `catch-all trusted proxies: cross-request blocking off; set proxyHops or ipOf`. Each request is still answered on its
   own (decoy `404`, probe `403`). A forged header can then neither dodge a block nor put one on another visitor, and
   there is no peer-keyed counter instead (it would rate-limit every user behind a public load balancer). A request
-  with no client-address header is judged and keyed on the peer as above. When the list NAMES your proxies and the
+  with no forwarding header is judged and keyed on the peer as above. When the list NAMES your proxies and the
   client it resolves is itself a shared address (a CDN edge, CGNAT or private hop you did not trust), the block is
   kept nowhere either (`onError`: `the client behind your trusted proxy is a shared address`): trust that hop too.
   Peers that are not trusted proxies are judged as above. So with catch-all trust, set `proxyHops` (or `ipOf`) to get
@@ -190,9 +191,13 @@ guard object lives across requests there and already keeps the tables.
 - **What is in it:** per source, when its decoy block ends, when its 429 hold ends, and its repeat-match window. Never a
   body, path, header, token or marker. Source keys (the IP and its /24 and /16, or /64 /48 /32) are stored as
   HMAC-SHA-256 under a random key made on first use (`random_bytes`) and kept in a `0600` file beside the store, so the
-  store does not list visitor addresses. Every write drops expired entries and keeps at most 20 per table in that record
-  (5000 / 256), dropping from the most crowded network first, so a flood from one network evicts its own entries, not a
-  lone visitor's block; an IPv6 /48 with 10 blocked /64s in a record becomes one block on the whole /48.
+  store does not list visitor addresses. Every write drops expired entries. **Caps never evict:** a record holds at
+  most 64 live blocks, 64 live 429 holds and 64 repeat-match windows (16384 / 256), and one network (an IPv4 /24 or /16,
+  an IPv6 /48 or /32) at most half of each. A live block or hold is never pushed out to make room and a network is never
+  blocked as a whole: at a cap the NEW block or hold is not carried over (the request is still answered; `onError` is
+  told once: `store cap reached for a network`). So a flood can neither unblock itself or anyone else nor lock out a
+  shared network (tested: 5000 /64s of one /48, then 5000 addresses of one IPv4 /16, all forced into one record, leave
+  the first blocks in place and block no other /56 or /48).
 - **Never turns the guard off:** a record file over 256 KiB, unreadable or corrupt is treated as empty (`onError` told
   once a day) and the next write replaces it. A temp file left by a worker killed mid-write is swept after 5 minutes. If
   the default folder is refused (on a shared host another local user can pre-create `/tmp/xdefend-<your uid>`), a
@@ -203,10 +208,10 @@ guard object lives across requests there and already keeps the tables.
   that request. The store never turns a pass into a block by failing.
 - **APCu, by opt-in only:** `'sharedState' => ['backend' => 'apcu']` (or `XDEFEND_SHARED_STATE=apcu` with
   `prepend.php`). APCu is one memory area for every app in an FPM pool, so use it **only with a single-tenant FPM pool**
-  (one app per pool). One APCu key per network record (its /16 or /32), each with its own TTL and its own lock. Each
+  (one app per pool). One APCu key per record (256 at most, picked as for the files), each with its own TTL and its own lock. Each
   blob is MACed (HMAC-SHA-256, bound to its record) with the key from the `0600` file (the key is never put in APCu),
   so a tampered entry is treated as empty; it is written only while this request holds the lock (a random owner token,
-  released only by its owner, tried for about 1 ms; if it stays busy the change is kept for this request only and
+  released only by its owner, tried for about 1 ms after a match and about 25 ms after a decoy touch; if it stays busy the change is kept for this request only and
   `onError` is told once);
   its TTL covers every block and hold end and every repeat-match window (window start + 2 x `perSeconds`). APCu is not
   loaded in the test PHP: this path is run against an in-process stand-in for APCu in `tests/SharedStateTest.php`.

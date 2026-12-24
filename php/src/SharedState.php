@@ -9,38 +9,44 @@ namespace XDefend;
  * mod_php, CGI, LiteSpeed, `php -S`). Without it a decoy toucher is never blocked on its next request and the 429 hold
  * never builds, because the guard's tables die with the request.
  *
- * The state is split into small RECORDS, so a request reads one record and a change rewrites one: the record of a
- * source is picked by the HMAC of its widest network key (the IPv4 /16, the IPv6 /32), so a source, its networks and
- * a /48 escalation block always share one record and the per-network caps are exact inside it.
+ * The state is split into 256 small RECORDS, so a request reads one record and a change rewrites one: the record of a
+ * source is picked by the first byte of the HMAC of its ADDRESS key (the IPv4 /32, the IPv6 /64), never by a network,
+ * so one network's sources spread over every record and cannot fill one record to crowd out a neighbour.
  * - FILE backend (default): 256 record files (`xdefend-<ns>-r-<xx>.json`, xx = the first HMAC byte), each with its own
  *   lock file, in a per-user 0700 folder under sys_get_temp_dir() (or the folder you name), every file 0600. A writer
- *   takes its record's lock with LOCK_NB and a bounded retry (about 1 ms in all; a busy record = the change is kept in
- *   this request only, fail open), writes a temp file in the same folder, checks every byte landed, then rename()s it
- *   over the record, so a reader (no lock needed) sees the old record or the new one, never half of one.
- * - APCu ONLY when you opt in (`['backend' => 'apcu']` or XDEFEND_SHARED_STATE=apcu): one APCu key per network record,
- *   with its own TTL. APCu is shared by every app in one FPM pool, so it is safe only with a single-tenant pool; each
+ *   takes its record's lock with LOCK_NB and a bounded retry with backoff (about 1 ms in all for a rule match, about
+ *   25 ms for a decoy block; a busy record = the change is kept in this request only, fail open), writes a temp file in
+ *   the same folder, checks every byte landed, then rename()s it over the record, so a reader (no lock needed) sees
+ *   the old record or the new one, never half of one.
+ * - APCu ONLY when you opt in (`['backend' => 'apcu']` or XDEFEND_SHARED_STATE=apcu): one APCu key per record (256 at
+ *   most), with its own TTL. APCu is shared by every app in one FPM pool, so it is safe only with a single-tenant pool; each
  *   blob is MACed with the key from the 0600 file (the key itself is never put in APCu) and written only under an
  *   owned lock (same bounded retry).
  *
  * What a record holds: per source key, the time a decoy block ends, the time a 429 hold ends and the repeat-match window,
  * with the source's two network keys. Never a body, a path, a header or a secret: source keys (the IP, its /24 and
  * /16, or /64 /48 /32) are stored as HMAC-SHA-256 under a random key kept in a 0600 file beside it, so the store does not
- * list your visitors' addresses. Every write drops expired entries and keeps at most RECORD_CAP entries per table in
- * that record (MAX_ENTRIES / 256), dropping from the most crowded network first. A record over MAX_BYTES, unreadable,
+ * list your visitors' addresses. Every write drops expired entries. Caps (FIX-LIST item 22): at most RECORD_CAP live
+ * blocks, holds and repeat-match windows per table in a record (MAX_ENTRIES / 256), and one network (/24 or /16, /48 or
+ * /32) at most half of that. A live block or hold is NEVER evicted to make room and a network is never blocked as a
+ * whole: at a cap the NEW entry is not carried over (told once, CAP), so a flood can neither unblock itself or anyone
+ * else nor lock out a shared network. A record over MAX_BYTES, unreadable,
  * corrupt or failing its MAC is treated as EMPTY (reported once to onError) and the next write replaces it: it never
  * turns the guard off. Any other store error reaches onError and the guard carries on with per-process state (fail
  * open): the store never changes a decision by failing.
  */
 final class SharedState
 {
-    public const MAX_ENTRIES = 5000;
+    public const MAX_ENTRIES = 16384;
     public const RECORDS = 256;
-    /** entries per table in one record: MAX_ENTRIES / RECORDS rounded up */
-    public const RECORD_CAP = 20;
-    /** one record's size limit (a full record is a few KB) */
+    /** live entries per table in one record (MAX_ENTRIES / RECORDS); raised from 20 on 24 Dec: a full store measured 0.22 ms clean / 0.63 ms decoy median, records ~24 KB */
+    public const RECORD_CAP = 64;
+    /** one record's size limit (a full record is about 24 KB) */
     public const MAX_BYTES = 256 * 1024;
     /** a record's lock was not free within the retry budget: the change is kept in this request only (fail open) */
     public const BUSY = 'xdefend shared state: store busy; this change kept in this request only';
+    /** a cap was reached (a record's table, or one network's share of it): the NEW entry is not carried over */
+    public const CAP = 'xdefend shared state: store cap reached for a network; this new block / hold is not carried over (existing ones stay)';
     /** neither default folder is usable (another local user owns it, or it is open to others or a symlink) */
     public const NO_FOLDER = 'xdefend shared state: the default store folders are refused (owned by another user, open to others or a symlink); set XDEFEND_SHARED_STATE_DIR (or the sharedState dir option) to a 0700 folder of yours';
     private const VERSION = 2;
@@ -249,13 +255,16 @@ final class SharedState
         return substr(hash_hmac('sha256', $k, $this->secret()), 0, 32);
     }
 
-    /** the record that holds a source: from the HMAC of its widest network key (the file backend: its first byte) */
-    public function recordOf(string $wideHash): string
+    /**
+     * the record that holds a source: the first byte of the HMAC of its ADDRESS key (the IPv4 /32, the IPv6 /64), for
+     * both backends (so APCu holds at most 256 record keys however many /64s a network rotates through)
+     */
+    public function recordOf(string $addressHash): string
     {
         if (self::$forceRecordForTests !== null) {
             return self::$forceRecordForTests;
         }
-        return $this->backend === 'apcu' ? $wideHash : substr($wideHash, 0, 2);
+        return substr($addressHash, 0, 2);
     }
 
     /** one record's tables, or null when there is nothing or it is unusable (throws only on an unsafe store) */

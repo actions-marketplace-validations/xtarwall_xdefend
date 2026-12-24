@@ -8,7 +8,7 @@
   `sys_get_temp_dir()` (files `0600`; written as a temp file, byte-checked and `rename()`d under a lock file; layout in
   the review-fix entry below):
   source keys HMAC-hashed under a random key in a `0600` file beside it, no body / path / header / secret, expired
-  entries dropped and at most 5000 per table in all on every write. A corrupt, unreadable or oversized record is treated as
+  entries dropped on every write, at most 16384 live entries per table in all (64 per record; caps never evict, see below). A corrupt, unreadable or oversized record is treated as
   empty (`onError` told once) and replaced on the next write; a symlinked, foreign or open folder or file or any other
   I/O error reaches `onError` and the guard carries on with per-process state (fail open). APCu only by opt-in
   (`backend => 'apcu'` or `XDEFEND_SHARED_STATE=apcu`; safe only with a single-tenant FPM pool): MACed blob, key never in
@@ -24,8 +24,9 @@
   ranges) keys and persists the block on `getClientIp()` (one visitor behind a hosted load balancer is blocked, not all;
   the proxy with no client address is never kept); a CATCH-ALL list (`0.0.0.0/0`, `::/0`, Laravel `'*'` / `'**'`, a
   `REMOTE_ADDR` entry, i.e. the caller's own bare address; name a single proxy as `/32` to be explicit) persists only
-  only when `getClientIp()` equals the peer and no forwarding header at all is sent (`X-Forwarded-For`, `Forwarded`,
-  `X-Real-IP` or another client-address header; keyed on the normalised peer), and any other is kept nowhere, not even in memory:
+  only when `getClientIp()` equals the peer and no forwarding header at all is sent (any `X-Forwarded-*`, including
+  `-Proto` / `-Host` / `-Port` alone, any `Forwarded`, `X-Real-IP` or another client-address header; keyed on the
+  normalised peer), and any other is kept nowhere, not even in memory:
   with catch-all trust and a forwarding header, cross-request blocking and rate limiting are off by design (`onError`
   once, on the first such request: "catch-all trusted proxies: cross-request blocking off; set proxyHops or ipOf");
   an explicit list whose resolved client is itself a shared address (CDN edge, CGNAT, private) is kept nowhere either;
@@ -46,24 +47,27 @@
   nowhere), and Laravel's own `TrustProxies` before and after the middleware in `php/tests/FrameworkTest.php`, the APCu path against an in-process stand-in: APCu itself is not loaded in
   the test PHP) in `php/tests/SharedStateTest.php`.
 - **PHP shared store: fixes from an independent review (PR #68).** (1) A busy store never holds a request: the state is
-  256 small record files (APCu: one key per network record, own TTL), picked by the HMAC of a source's /16 or /32, each
-  with its own lock taken non-blocking within about 1 ms (still busy: the change is kept for this request only, told
-  once); a request reads one record, a change rewrites one, and a change that cannot alter anything (a match with
+  256 small record files (APCu: one key per record, own TTL), picked by the HMAC of a source's own address (IPv4 /32,
+  IPv6 /64, never a network), each with its own lock taken non-blocking with backoff within about 1 ms after a rule
+  match and about 25 ms after a decoy touch (still busy: the change is kept for this request only, told once); a request reads one record, a change rewrites one, and a change that cannot alter anything (a match with
   `rateLimit => false`, a source already blocked) writes nothing; with every record full a clean request and a decoy hit
-  each stay well under 2 ms (median, tested; 0.14 ms / 0.44 ms measured). The key file is read under a shared lock.
-  (2) One IPv6 /48 can no longer evict every block: a network holds at most half a record's blocks, a /48 past that
-  becomes one /48 block, and trimming drops the most crowded network first (tested: 5000 /64s of one /48, then 5000
-  addresses of one IPv4 /16, all forced into one record, leave a lone IPv4 block in place). Long-lived servers keep the
-  guard.js tables. (3) Amazon CloudFront and Fastly edges join Cloudflare's in `EDGE_V4` / `EDGE_V6` (from
+  each stay well under 2 ms (median, tested; 0.22 ms / 0.63 ms measured with 64 entries per table). The key file is
+  read under a shared lock. (2) One rule for every store cap: a record holds at most 64 live blocks, holds and
+  repeat-match windows, one network (/24 or /16, /48 or /32) at most half; a live block or hold is never evicted and no
+  network is ever blocked as a whole: at a cap the NEW entry is not carried over (`onError` once: "store cap reached for
+  a network"). So no flood can unblock itself or anyone else, or lock out a shared network (tested: 5000 /64s of one
+  /48, then 5000 addresses of one IPv4 /16, all forced into one record: the first blocks stay, another /56 or /48 is
+  not blocked; 100 touchers of one /24; 65 held sources of one /16). Long-lived servers keep the guard.js tables. (3) Amazon CloudFront and Fastly edges join Cloudflare's in `EDGE_V4` / `EDGE_V6` (from
   ip-ranges.json services CLOUDFRONT + CLOUDFRONT_ORIGIN_FACING and api.fastly.com/public-ip-list, 2026-12-24); the
   README warns that behind any other CDN or hosted load balancer `proxyHops` or `ipOf` must be set. (4) With `proxyHops`,
   an `X-Forwarded-For` client that is itself a shared address (CDN edge, CGNAT, private) is never persisted (an
-  intranet / VPN app with private clients sets `ipOf`). (5) Report-once holds across requests (a 24 h marker file in
+  intranet / VPN app with private clients sets `ipOf`), and is not kept in memory by a long-lived guard either. (5) Report-once holds across requests (a 24 h marker file in
   the store folder). (6) Temp files left by killed workers are swept after 5 minutes; the default namespace is the app
   root above `vendor/` (release-directory deploys: set `namespace`). (7) A refused default folder (pre-created by
   another local user) falls back to a second default, then tells `onError` once to set `XDEFEND_SHARED_STATE_DIR`.
-  Catch-all trust and the forwarding notes now look at client-address headers only: `X-Forwarded-Proto` / `-Host` /
-  `-Port` and `Forwarded` without `for=` no longer turn carry-over off.
+  Two header checks: catch-all trust turns carry-over off for ANY forwarding header (`X-Forwarded-Proto` / `-Host` /
+  `-Port` alone too: a load balancer is in front), and so does the Laravel order report; the public-peer note
+  ("forwarding headers seen from a public peer") looks at client-address headers only.
 - **READMEs (from a stranger install of 0.1.6 from every registry):** the npm Express and Worker quick starts lead with
   the local-only form (the console plug-in is a separate install); every port README shows a decoy route and `onEvent`;
   the Rust quick start lists `axum`, `tokio` and `tower-layer` and is a whole program; the JVM section has its imports,
