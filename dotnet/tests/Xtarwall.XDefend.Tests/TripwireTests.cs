@@ -7,7 +7,13 @@ using System.Net.Sockets;
 using System.Text;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Xtarwall.XDefend.AspNetCore;
 using Xunit;
 using static Xtarwall.XDefend.Tests.ConformanceTests;
 
@@ -389,6 +395,138 @@ public class TripwireTests
         Assert.Equal("-;-;-;identity", r.Text);
         var (o, _) = await Edge(Mode.Observe, echo, rq);
         Assert.Equal("bytes=0-3;\"e1\";utf-16;gzip, br", o.Text);
+    }
+
+    [Fact]
+    public async Task ARefusalNeverCarriesTheAppsOnStartingHeaders()
+    {
+        RequestDelegate app(string body) => async ctx =>
+        {
+            var order = new List<string>();
+            ctx.Response.OnStarting(() => { order.Add("a"); ctx.Response.Headers["x-order"] = string.Join(",", order); return Task.CompletedTask; });
+            ctx.Response.OnStarting(() => { order.Add("b"); ctx.Response.Headers.Append("Set-Cookie", "sid=1; path=/"); return Task.CompletedTask; });
+            await ctx.Response.WriteAsync(body);
+        };
+        var (r, evs) = await Edge(Mode.Block, app("dump " + Marker));
+        Assert.Equal((403, "Forbidden", "blocked:1"), (r.Status, r.Text, Acts(evs)));
+        Assert.False(r.Headers.ContainsKey("Set-Cookie"));
+        Assert.False(r.Headers.ContainsKey("x-order"));
+        Assert.Equal(("text/plain", "9"), (r.Headers["Content-Type"], r.Headers["Content-Length"]));
+        // a clean response runs them, last registered first, as the server would
+        var (c, _) = await Edge(Mode.Block, app("clean"));
+        Assert.Equal((200, "clean", "sid=1; path=/", "b,a"), (c.Status, c.Text, c.Headers["Set-Cookie"], c.Headers["x-order"]));
+        // an empty response that starts after the guard returned runs them too
+        var (e, _) = await Edge(Mode.Block, ctx => { ctx.Response.OnStarting(() => { ctx.Response.Headers["x-late"] = "1"; return Task.CompletedTask; }); return Task.CompletedTask; });
+        Assert.Equal((200, "1"), (e.Status, e.Headers["x-late"]));
+    }
+
+    /// <summary>a host WITHOUT AddXDefend: the pipeline is exactly what <paramref name="pipeline"/> builds</summary>
+    sealed class Bare : IAsyncDisposable
+    {
+        internal WebApplication App;
+        internal int Port;
+
+        internal static async Task<Bare> Start(Action<IServiceCollection> services, Action<WebApplication> pipeline)
+        {
+            var b = WebApplication.CreateBuilder(new WebApplicationOptions { ApplicationName = typeof(Kestrel).Assembly.GetName().Name });
+            b.Logging.ClearProviders();
+            b.WebHost.UseKestrel(k => k.Listen(IPAddress.Loopback, 0));
+            services?.Invoke(b.Services);
+            var app = b.Build();
+            pipeline(app);
+            await app.StartAsync();
+            var addr = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>().Addresses.First();
+            return new Bare { App = app, Port = new Uri(addr).Port };
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await App.StopAsync();
+            await App.DisposeAsync();
+        }
+    }
+
+    static Action<Options> Trip(Mode mode, List<Event> evs, double? maxScan = null) =>
+        o => o.Hints(false).RateLimitOff().Mode(mode).OnEvent(e => { lock (evs) evs.Add(e); }).ResponseTripwire(new[] { Marker }, maxScan);
+
+    [Fact]
+    public async Task AnErrorPageReExecutedOutsideTheGuardIsScanned()
+    {
+        foreach (Mode mode in new[] { Mode.Block, Mode.Observe })
+        {
+            var evs = new List<Event>();
+            await using var k = await Bare.Start(null, app =>
+            {
+                app.UseExceptionHandler("/error");
+                app.UseStatusCodePagesWithReExecute("/error");
+                app.UseXDefend(Trip(mode, evs));
+                app.MapGet("/export", (HttpContext ctx) =>
+                {
+                    if (ctx.Request.Query.ContainsKey("token")) throw new InvalidOperationException("boom");
+                    return Task.CompletedTask;
+                });
+                app.MapGet("/error", (HttpContext ctx) => ctx.Response.WriteAsync("error page " + Marker));
+            });
+            var r = await Get(k.Port);
+            if (mode == Mode.Block) Assert.Equal((403, "Forbidden", "blocked:1"), (r.Status, r.Text, Acts(await Wait(evs, 1))));
+            else Assert.Equal((500, "error page " + Marker, "observed:1"), (r.Status, r.Text, Acts(await Wait(evs, 1))));
+        }
+        // status-code pages re-execute the same way: an empty 404 becomes the error page, which is scanned
+        var sevs = new List<Event>();
+        await using var s = await Bare.Start(null, app =>
+        {
+            app.UseStatusCodePagesWithReExecute("/error");
+            app.UseXDefend(Trip(Mode.Block, sevs));
+            app.MapGet("/export", (HttpContext ctx) => { ctx.Response.StatusCode = 404; return Task.CompletedTask; });
+            app.MapGet("/error", (HttpContext ctx) => ctx.Response.WriteAsync("not found " + Marker));
+        });
+        var sr = await Get(s.Port);
+        Assert.Equal((403, "Forbidden", "blocked:1"), (sr.Status, sr.Text, Acts(await Wait(sevs, 1))));
+    }
+
+    static byte[] Gunzip(byte[] b)
+    {
+        using var z = new System.IO.Compression.GZipStream(new MemoryStream(b), System.IO.Compression.CompressionMode.Decompress);
+        using var m = new MemoryStream();
+        z.CopyTo(m);
+        return m.ToArray();
+    }
+
+    [Fact]
+    public async Task CompressionOutsideTheGuardSeesTheClientsAcceptEncoding()
+    {
+        var evs = new List<Event>();
+        string big = new string('a', 2000);
+        await using var k = await Bare.Start(sv => sv.AddResponseCompression(), app =>
+        {
+            app.UseResponseCompression();
+            app.UseXDefend(Trip(Mode.Block, evs, 256));
+            app.MapGet("/export", async (HttpContext ctx) =>
+            {
+                string seen = ctx.Request.Headers.AcceptEncoding.ToString();
+                ctx.Response.ContentType = "text/plain";
+                // past maxScan: the clean head goes live while the app is still writing
+                await ctx.Response.WriteAsync(ctx.Request.Query.ContainsKey("token") && seen == "identity" ? big : "app saw " + seen);
+            });
+            app.MapGet("/hit", (HttpContext ctx) => ctx.Response.WriteAsync("dump " + Marker));
+        });
+        var r = await Get(k.Port, "Accept-Encoding: gzip\r\n");
+        Assert.Equal((200, "gzip"), (r.Status, r.Headers.TryGetValue("Content-Encoding", out var ce) ? ce : "-"));
+        Assert.Equal(big, Encoding.UTF8.GetString(Gunzip(r.Body)));
+        // a refusal through the same compression is still a well-formed 403
+        using var c = new TcpClient();
+        await c.ConnectAsync(IPAddress.Loopback, k.Port);
+        var st = c.GetStream();
+        await st.WriteAsync(Encoding.ASCII.GetBytes("GET /hit HTTP/1.0\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip\r\n\r\n"));
+        var all = new MemoryStream();
+        await st.CopyToAsync(all);
+        string raw = Encoding.Latin1.GetString(all.ToArray());
+        int he = raw.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+        Assert.StartsWith("HTTP/1.1 403", raw);
+        byte[] body = all.ToArray().Skip(he + 4).ToArray();
+        string text = raw.Substring(0, he).Contains("Content-Encoding: gzip", StringComparison.OrdinalIgnoreCase) ? Encoding.UTF8.GetString(Gunzip(body)) : Encoding.UTF8.GetString(body);
+        Assert.Equal("Forbidden", text);
+        Assert.DoesNotContain(Marker, raw);
     }
 
     [Fact]

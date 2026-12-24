@@ -18,8 +18,9 @@ namespace Xtarwall.XDefend.AspNetCore;
 /// bytes: a write that crosses it is cut there) and, at maxScan bytes or the end, refuses a response carrying a marker
 /// (403 Forbidden text/plain, every app header removed) or releases it; StartAsync is deferred until then (ASP.NET calls
 /// it before every Response.WriteAsync). Never silent: an explicit Response.Body flush scans what is held first (refuse on a hit, go live only when clean); a live response (text/event-stream, after a clean
-/// flush) keeps being counted up to maxScan and a delivered marker is recorded as "observed"; an encoded body or a charset
-/// .NET cannot decode gets a not_scannable event every time; observe mode records at a full window, the end, or when the
+/// flush) keeps being counted up to maxScan and a delivered marker is recorded as "observed"; an encoded body gets a
+/// not_scannable event every time; a charset .NET cannot decode is still held and scanned as UTF-8 + Latin-1, and a clean
+/// non-empty one, or a clean non-empty 206 / Content-Range part, gets one not_scannable event; observe mode records at a full window, the end, or when the
 /// app throws. While held, <c>Response.Clear()</c> (the exception handler's first step) drops what is held. A
 /// PipeWriter's routine flush (serializers flush mid-body) is not an app flush. FAIL OPEN: an error in the tripwire
 /// delivers the response (OnError told).

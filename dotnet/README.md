@@ -92,11 +92,15 @@ builder.Services.AddXDefend(o => o.Mode(Mode.Block).ResponseTripwire(new[] { "CA
 
 - Limits (shared with every port, `conformance/tripwire-cases.json`): each marker 8-512 characters (UTF-16 units), at
   most 256 distinct; the first `maxScan` bytes (default 65536, clamped to [256, 262144]) are searched as UTF-8 and, when
-  Content-Type names another charset .NET decodes (UTF-16, UTF-32, ISO-8859-1), in that charset too. Null or an empty
+  Content-Type names another charset .NET decodes (UTF-16, UTF-32, ISO-8859-1, and the legacy code pages such as
+  windows-1252 or shift_jis, read without registering a provider for your app), in that charset too. A UTF-16 label
+  other than an explicit "utf-16le" is read both little- and big-endian. Null or an empty
   list is off; a list with no usable marker, or an `onTimeout` other than "open" / "closed", throws at `XDefend.Create`.
 - Every way the app writes a body is scanned: `Response.Body`, `Response.BodyWriter` (minimal APIs, `WriteAsJsonAsync`,
   `Results.Text`), `SendFileAsync` (read through the tripwire) and `CompleteAsync`; error pages written by an exception
-  handler inside the guard too. Block mode holds at most `maxScan` bytes, then refuses or releases them;
+  handler inside the guard too, and an error or status-code page re-executed by `UseExceptionHandler` /
+  `UseStatusCodePagesWithReExecute` mounted OUTSIDE the guard (it gets a fresh tripwire; the request is never inspected
+  twice). Block mode holds at most `maxScan` bytes, then refuses or releases them;
   `StartAsync` is deferred until that decision (ASP.NET calls it before every `Response.WriteAsync`). While the body is
   held, `Response.Clear()` (the exception handler's first step) drops what is held. When the app throws, nothing held is
   sent (Kestrel answers 500).
@@ -105,12 +109,17 @@ builder.Services.AddXDefend(o => o.Mode(Mode.Block).ResponseTripwire(new[] { "CA
   and is counted the same way. A serializer that flushes `Response.Body` mid-body (a large JSON written to the stream)
   decides at that flush; `BodyWriter` flushes are not treated as app flushes.
 - In block mode the app sees the request without Range / If-Range / Accept-Charset and with `Accept-Encoding: identity`.
-  The client's own values are put back when the app returns, so a compression middleware OUTSIDE the guard still
-  compresses a body that was held to the end; a body that went live while the app ran (over `maxScan`, after an explicit
-  flush, an event stream) reaches it while Accept-Encoding still reads identity and goes out uncompressed.
-- Never silent: a response with a Content-Encoding other than identity, a charset .NET cannot decode (windows-1252 and
-  other code pages need `CodePagesEncodingProvider` registered), or an upgraded connection (101) is delivered unscanned
-  with a `not_scannable` event every time (`OnError` is warned once per guard). Put `UseResponseCompression` OUTSIDE
+  The client's own values are put back just before the first byte leaves the guard (the held body released, a clean
+  flush, an event stream, the 403) or when the app returns, whichever is first, so a compression middleware OUTSIDE
+  the guard sees the client's own Accept-Encoding. After a body went live the app reads the client's values too.
+- In block mode the app's `Response.OnStarting` callbacks run (last registered first) only when the response is not
+  refused: the 403 never carries the Set-Cookie or other headers such a callback would add. Callbacks registered by
+  middleware OUTSIDE (before) the guard still run on every response, the 403 included.
+- Never silent: a response with a Content-Encoding other than identity or an upgraded connection (101) is delivered
+  unscanned with a `not_scannable` event every time (`OnError` is warned once per guard). A charset .NET cannot decode
+  is still held and scanned as UTF-8 and Latin-1 (a marker is refused); a clean, non-empty one gets one
+  `not_scannable` event, and so does a clean, non-empty 206 / Content-Range part (a marker may be split across ranges;
+  block mode hides Range from the app, so it only sees a 206 the app makes up itself). Put `UseResponseCompression` OUTSIDE
   (before) the guard; in observe mode a compression middleware inside the guard makes every compressed response
   not_scannable.
 - FAIL OPEN: an error inside the tripwire delivers the response (`OnError` told). `onTimeout` has no effect (the
