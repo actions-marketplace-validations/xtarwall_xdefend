@@ -8,7 +8,7 @@ already compressed and pass unscanned, so the middleware refuses to start (Impro
 
 import re
 
-from .adapters import info_from_environ, spool_stream
+from .adapters import fallback_info, info_from_environ, spool_stream
 from .guard import create_guard
 from .rules import SPEC
 
@@ -87,7 +87,10 @@ class XDefendMiddleware(object):
             self.guard._on_error(e)
             d = None
         if not d or not d["respond"]:
-            trip = self.guard._trip is not None and info is not None
+            trip = self.guard._trip is not None   # gated only on the tripwire: a failed info gets the minimal one
+            if trip and info is None:
+                m = getattr(request, "META", None) or {}
+                info = fallback_info(m.get("REQUEST_METHOD"), m.get("PATH_INFO"), m.get("REMOTE_ADDR"))
             token = None
             if trip and self.guard.mode() == "block":
                 # block mode: the view sees no Range / If-Range / Accept-Charset and Accept-Encoding identity, so the

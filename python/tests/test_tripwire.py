@@ -819,3 +819,123 @@ def test_django_still_scans_the_response_when_decide_raises():
     assert r.status_code == 403, "fail open on the guard, never on the tripwire"
     assert _trip(events) == [("blocked", "1", None)]
     assert any("decide failed" in str(e) for e in errors)
+
+
+# ---- FIX-LIST-XDB #19: a failed body read never skips the response tripwire ---------------------------------------
+class _Broken(object):
+    def read(self, *a):
+        raise OSError("client reset mid-body")
+
+    def readline(self, *a):
+        raise OSError("client reset mid-body")
+
+
+_MP_HEAD = {"CONTENT_TYPE": "multipart/form-data; boundary=xx", "CONTENT_LENGTH": "120"}
+
+
+def test_a_read_all_that_raises_still_runs_the_tripwire_in_wsgi_and_django():
+    for mode, want in (("block", 403), ("observe", 200)):
+        events, errors = [], []
+        g = make_guard(mode, {"markers": [MARK]}, events, errors)
+
+        def app(environ, start_response):
+            start_response("200 OK", [("content-type", "text/plain")])
+            return [b"leak " + MARK.encode()]
+        env = environ_for()
+        env.update(_MP_HEAD, REQUEST_METHOD="POST", **{"wsgi.input": _Broken()})
+        got = {}
+        body = b"".join(g.wsgi(app)(env, lambda st, hs, exc_info=None: got.setdefault("st", st)))
+        assert int(got["st"].split()[0]) == want, (mode, got, body)
+        assert _trip(events) == [("blocked" if mode == "block" else "observed", "1", None)], (mode, events)
+        assert any("client reset" in str(e) for e in errors), errors
+
+        events.clear()
+        errors.clear()
+        with fake_django({"mode": mode, "hints": False, "on_event": events.append, "on_error": errors.append,
+                          "response_tripwire": {"markers": [MARK]}}) as M:
+            req = django_request(REQUEST_METHOD="POST", **_MP_HEAD)
+            req._stream = _Broken()
+            r = M(lambda req: _Resp(b"leak " + MARK.encode()))(req)
+        assert r.status_code == want, (mode, r.status_code)
+        assert _trip(events) == [("blocked" if mode == "block" else "observed", "1", None)], (mode, events)
+        assert any("client reset" in str(e) for e in errors), errors
+
+
+def test_a_read_all_that_raises_marks_the_body_unscanned_for_strict_uploads():
+    from xdefend.adapters import info_from_environ
+    errors = []
+    g = make_guard("block", None, [], errors, strict_uploads=True)
+
+    def read_all(scan):
+        raise OSError("boom")
+    env = dict(environ_for(), REQUEST_METHOD="POST", **_MP_HEAD)
+    info = info_from_environ(g, env, None, read_all)
+    assert info["method"] == "POST" and info["ip"] == "203.0.113.5" and info.get("unread") == "unscanned"
+    assert g.decide(info)["respond"]["status"] == 403
+    assert any("boom" in str(e) for e in errors)
+    # a plain body whose read_body raises: reported, left uninspected (fail open), the info kept
+    del errors[:]
+    env = dict(environ_for(), REQUEST_METHOD="POST", CONTENT_TYPE="application/json", CONTENT_LENGTH="10")
+    info = info_from_environ(g, env, lambda cap: (_ for _ in ()).throw(OSError("boom2")), None)
+    assert info["method"] == "POST" and "unread" not in info and not g.decide(info)["respond"]
+    assert any("boom2" in str(e) for e in errors)
+
+
+def test_the_tripwire_runs_with_a_fallback_info_when_request_info_fails(monkeypatch):
+    import xdefend.adapters as A
+
+    def boom(*a, **k):
+        raise RuntimeError("info failed")
+    monkeypatch.setattr(A, "source_ip", boom)
+    for adapter, (status, hs, got), evs in _every_adapter("block", 200, {"content-type": "text/plain"}, [MARK.encode()], []):
+        assert status == 403, adapter
+        assert _trip(evs) == [("blocked", "1", None)], (adapter, evs)
+        ev = [e for e in evs if e["type"] == "response_tripwire"][0]
+        assert ev["method"] == "GET" and ev["path"] == "/export" and "SECRET" not in json.dumps(ev), (adapter, ev)
+
+
+# ---- FIX-LIST-XDB #24: an alternate charset that fails to decode keeps the UTF-8 reading ---------------------------
+def _picky_codec(name):
+    import codecs
+
+    def search(n):
+        if n != name:
+            return None
+
+        def decode(data, errors="strict"):
+            if len(data) > 2:
+                raise RuntimeError("picky codec cannot decode this")
+            return bytes(data).decode("latin-1"), len(data)
+        return codecs.CodecInfo(lambda s, errors="strict": (s.encode("latin-1"), len(s)), decode, name=name)
+    codecs.register(search)
+
+
+def test_response_charset_validates_with_the_scans_own_call():
+    import codecs
+    from xdefend.tripwire import response_charset
+
+    def search(n):
+        if n != "xdf_rejects_data":
+            return None
+
+        def decode(data, errors="strict"):
+            if data:
+                raise RuntimeError("no")
+            return "", 0
+        return codecs.CodecInfo(lambda s, errors="strict": (b"", 0), decode, name="xdf_rejects_data")
+    codecs.register(search)
+    assert response_charset("text/plain; charset=xdf_rejects_data") == (None, "xdf_rejects_data")
+
+
+def test_an_alt_charset_that_raises_on_the_body_keeps_the_utf8_hit_and_flags_charset():
+    from xdefend.tripwire import scan_count, response_charset
+    _picky_codec("xdf_picky")
+    assert response_charset("text/plain; charset=xdf_picky") == ("xdf_picky", "")
+    assert scan_count(b"leak " + MARK.encode(), 4096, [MARK], "xdf_picky") == 1, "the UTF-8 hit is kept"
+    events, errors = [], []
+    g = make_guard("block", {"markers": [MARK]}, events, errors)
+    status, hs, body = run_wsgi(g, 200, {"content-type": "text/plain; charset=xdf_picky"}, [b"leak " + MARK.encode()])
+    assert status == 403 and _trip(events) == [("blocked", "1", None)]
+    events.clear()
+    status, hs, body = run_wsgi(g, 200, {"content-type": "text/plain; charset=xdf_picky"}, [b"a clean page"])
+    assert status == 200 and _trip(events) == [("not_scannable", None, "charset")], events

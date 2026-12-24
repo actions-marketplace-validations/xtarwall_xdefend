@@ -132,19 +132,31 @@ def bom_codecs(raw):
     return ()
 
 
-def scan_count(buf, cap, markers, charset=None):
+def scan_count(buf, cap, markers, charset=None, failed=None):
     """how many DISTINCT markers appear in the first ``cap`` bytes, decoded as UTF-8, when ``charset`` names another
     text codec in that charset as well, and in the encoding a leading byte-order mark names whatever the declared
-    charset (a cut or invalid sequence becomes U+FFFD). Never raises: a failure fails open to 0."""
+    charset (a cut or invalid sequence becomes U+FFFD). Never raises. Each alternate decode runs in its own try: one
+    that fails is skipped (its codec name appended to the ``failed`` list when given) and the UTF-8 reading still
+    counts, so a codec that raises on the body never discards a UTF-8 hit."""
     try:
         raw = bytes(buf[:cap])
         texts = [raw.decode("utf-8", "replace")]
-        if charset:
-            texts.append(raw.decode(charset, "replace"))
-            if charset in ("utf-16", "utf-32"):   # no BOM: Python reads little-endian, RFC 2781 says big-endian
-                texts.append(raw.decode(charset + "-be", "replace"))
-        for codec in bom_codecs(raw):
-            texts.append(raw[4 if codec.startswith("utf-32") else 2:].decode(codec, "replace"))
+    except Exception:
+        return 0
+    alts = []
+    if charset:
+        alts.append((charset, raw))
+        if charset in ("utf-16", "utf-32"):   # no BOM: Python reads little-endian, RFC 2781 says big-endian
+            alts.append((charset + "-be", raw))
+    for codec in bom_codecs(raw):
+        alts.append((codec, raw[4 if codec.startswith("utf-32") else 2:]))
+    for codec, data in alts:
+        try:
+            texts.append(data.decode(codec, "replace"))
+        except Exception:
+            if failed is not None:
+                failed.append(codec)
+    try:
         return sum(1 for m in markers if any(m in t for t in texts))
     except Exception:
         return 0
@@ -163,7 +175,7 @@ def response_charset(content_type):
         ci = codecs.lookup(name)
         if not getattr(ci, "_is_text_encoding", True):
             raise LookupError(name)
-        b"".decode(ci.name)
+        b"xx".decode(ci.name, "replace")   # the scan's own call: a codec that cannot decode bytes is not usable
     except Exception:
         return None, name[:40]
     return (None if ci.name == "utf-8" else ci.name), ""
@@ -241,7 +253,10 @@ class _Scan(object):
         for this response if it was not a full reading (as guard.js): an undecodable declared charset ("charset", the
         bytes were only read as UTF-8) wins over a 206 / Content-Range partial body ("partial"). A hit still blocks /
         observes as usual."""
-        n = scan_count(self.buf, self.cap, self.markers, self.charset)
+        failed = []
+        n = scan_count(self.buf, self.cap, self.markers, self.charset, failed)
+        if self.charset and self.charset in failed and not self.bad_charset:
+            self.bad_charset = self.charset[:40]   # the declared charset raised on these bytes: only read as UTF-8
         if not n and self.buf and not self.flagged:
             if self.bad_charset:
                 self.flagged = True
