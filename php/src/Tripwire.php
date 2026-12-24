@@ -1,0 +1,301 @@
+<?php
+
+declare(strict_types=1);
+
+namespace XDefend;
+
+/**
+ * The RESPONSE TRIPWIRE (opt-in, default OFF; option `responseTripwire`), ported from guard.js: the guard inspects the
+ * OUTGOING response for operator-planted honey-markers (a canary API key, a secret-file sentinel). Block mode refuses a
+ * response that carries one (403 Forbidden text/plain, the original body and every staged header discarded) so a data
+ * dump never leaves the app; observe mode delivers the body unchanged and records a `response_tripwire` event. Same
+ * limits as the JS guard (conformance/tripwire-cases.json): each marker 8-512 characters (UTF-16 code units, as JS
+ * counts), at most 256 distinct, the first maxScan bytes (default 65536, clamped to [256, 262144]) searched as UTF-8
+ * AND, when the response names another charset (Content-Type charset=), decoded from that charset too. Never held past
+ * maxScan. FAIL OPEN: an error in the tripwire delivers the original response (onError told).
+ *
+ * Never silent: a response that cannot be scanned (a Content-Encoding other than identity, a charset PHP cannot decode,
+ * a streamed framework response) gets a `not_scannable` event EVERY time (only the onError warning is once per guard);
+ * a response that had to go live in block mode (text/event-stream, after a clean flush) keeps being counted up to
+ * maxScan and a delivered marker is recorded as `observed`. The event carries method, path without query, ip and
+ * user-agent, and the count of markers found as its ref; never a marker or a body byte.
+ *
+ * This class is the scanning core; Globals (plain PHP / auto_prepend_file, via TripBuffer), the PSR-15 middleware, the
+ * Laravel middleware and the Symfony subscriber drive it.
+ */
+final class Tripwire
+{
+    public const MARKER_MIN = 8;
+    public const MARKER_MAX = 512;
+    public const MARKER_COUNT = 256;
+    public const MAX_SCAN = ['default' => 65536, 'min' => 256, 'max' => 262144];
+    /** request headers a block-mode app never sees (a partial or re-charset response could hide or split a marker) */
+    public const STRIP = ['Range', 'If-Range', 'Accept-Charset'];
+    private const UTF8_LIKE = ['utf-8', 'utf8', 'us-ascii', 'ascii'];
+
+    private XDefend $guard;
+    /** @var list<string> */
+    private array $markers;
+    private int $maxScan;
+    private bool $warned = false;
+
+    /** @param list<string> $markers */
+    private function __construct(XDefend $guard, array $markers, int $maxScan)
+    {
+        $this->guard = $guard;
+        $this->markers = $markers;
+        $this->maxScan = $maxScan;
+    }
+
+    /** guard.js order: onTimeout checked first, then the markers; throws where guard.js throws; null = off */
+    public static function create(XDefend $guard, $rt): ?self
+    {
+        if ($rt === null || $rt === false) {
+            return null;
+        }
+        if (is_object($rt)) {
+            $rt = get_object_vars($rt);
+        }
+        if (!is_array($rt)) {
+            throw new \InvalidArgumentException('live guard: responseTripwire must be { markers, maxScan?, onTimeout? } or false');
+        }
+        $t = $rt['onTimeout'] ?? null;
+        if ($t !== null && $t !== 'open' && $t !== 'closed') {
+            $s = is_bool($t) ? ($t ? 'true' : 'false') : (is_scalar($t) ? (string) $t : gettype($t));
+            throw new \InvalidArgumentException('live guard: responseTripwire.onTimeout must be "open" or "closed" (got '
+                . substr((string) json_encode($s, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE), 0, 40) . ')');
+        }
+        $mk = $rt['markers'] ?? null;
+        if ($mk === null) {
+            return null;
+        }
+        if (is_string($mk) || !is_iterable($mk)) {
+            throw new \InvalidArgumentException('live guard: responseTripwire.markers must be an iterable of opaque string markers (not a string)');
+        }
+        $keep = [];
+        $set = [];
+        $seen = 0;
+        foreach ($mk as $x) {
+            $seen++;
+            if (count($keep) >= self::MARKER_COUNT) {
+                break;
+            }
+            if (is_string($x) && !isset($set['s' . $x])) {
+                $n = Js::len($x);
+                if ($n >= self::MARKER_MIN && $n <= self::MARKER_MAX) {
+                    $set['s' . $x] = true;
+                    $keep[] = $x;
+                }
+            }
+        }
+        if ($seen > 0 && !$keep) {
+            throw new \InvalidArgumentException('live guard: responseTripwire.markers had no usable marker (each must be a string of 8-512 characters)');
+        }
+        if (!$keep) {
+            return null;
+        }
+        $v = array_key_exists('maxScan', $rt) && $rt['maxScan'] !== null ? XDefend::jsNumber($rt['maxScan']) : NAN;
+        $cap = is_finite($v) ? max(self::MAX_SCAN['min'], min($v, self::MAX_SCAN['max'])) : self::MAX_SCAN['default'];
+        return new self($guard, $keep, (int) floor($cap));
+    }
+
+    /** response bytes scanned; a marker beyond them is not seen */
+    public function maxScan(): int
+    {
+        return $this->maxScan;
+    }
+
+    /** how many usable markers are in force (never the markers themselves) */
+    public function markerCount(): int
+    {
+        return count($this->markers);
+    }
+
+    public function guard(): XDefend
+    {
+        return $this->guard;
+    }
+
+    /**
+     * how many distinct markers appear in the first maxScan bytes: searched as UTF-8 (a valid marker's bytes are found
+     * exactly where a U+FFFD-substituting decoder would find it; a marker cut at the cap is not seen) and, for a
+     * non-UTF-8 $charset, in the bytes decoded from that charset as well
+     */
+    public function count(string $body, ?string $charset = null): int
+    {
+        $head = strlen($body) > $this->maxScan ? substr($body, 0, $this->maxScan) : $body;
+        $alt = null;
+        if ($charset !== null && !in_array($charset, self::UTF8_LIKE, true)) {
+            $alt = self::decode($head, $charset);
+        }
+        $n = 0;
+        foreach ($this->markers as $m) {
+            if (str_contains($head, $m) || ($alt !== null && str_contains($alt, $m))) {
+                $n++;
+            }
+        }
+        return $n;
+    }
+
+    /** a `response_tripwire` event: action "blocked" or "observed", ref = the count as a string */
+    public function event(array $info, string $action, int $count): void
+    {
+        $this->guard->tripEvent($action, $info, (string) $count);
+    }
+
+    /** a body that cannot be scanned: one not_scannable event EVERY time (no ref); onError warned once per guard */
+    public function notScannable(array $info, string $why): void
+    {
+        if (!$this->warned) {
+            $this->warned = true;
+            $this->guard->onError(new \RuntimeException('response tripwire: a response was not scanned (' . substr($why, 0, 60)
+                . '); mount compression OUTSIDE the guard so it scans the plaintext body (more such responses each get a not_scannable event)'));
+        }
+        $this->guard->tripEvent('not_scannable', $info, null);
+    }
+
+    /** a Content-Encoding value that makes the body unscannable, null for none / identity */
+    public static function encoding(?string $v): ?string
+    {
+        if ($v === null) {
+            return null;
+        }
+        $e = strtolower(trim($v));
+        return $e === '' || $e === 'identity' ? null : $e;
+    }
+
+    /** a text/event-stream Content-Type (streams live in block mode, still counted) */
+    public static function eventStream(?string $contentType): bool
+    {
+        return $contentType !== null && preg_match('/^\s*text\/event-stream\b/i', $contentType) === 1;
+    }
+
+    /** the lower-cased charset parameter of a Content-Type, null when none is named */
+    public static function charset(?string $contentType): ?string
+    {
+        if ($contentType === null || !preg_match('/;\s*charset\s*=\s*"?([^";\s]+)/i', $contentType, $m)) {
+            return null;
+        }
+        return strtolower($m[1]);
+    }
+
+    /** true when the body can be searched in this charset (UTF-8 itself, or one mbstring / iconv decodes) */
+    public static function decodable(?string $charset): bool
+    {
+        return $charset === null || in_array($charset, self::UTF8_LIKE, true) || self::decode('x', $charset) !== null;
+    }
+
+    private static function decode(string $b, string $charset): ?string
+    {
+        if (function_exists('mb_convert_encoding')) {
+            try {
+                $r = @mb_convert_encoding($b, 'UTF-8', $charset);
+                if (is_string($r)) {
+                    return $r;
+                }
+            } catch (\Throwable $e) {
+                // not an mbstring encoding: try iconv
+            }
+        }
+        if (function_exists('iconv')) {
+            try {
+                $r = @iconv($charset, 'UTF-8//IGNORE', $b);
+                if (is_string($r)) {
+                    return $r;
+                }
+            } catch (\Throwable $e) {
+                // unknown to iconv too
+            }
+        }
+        return null;
+    }
+
+    /** the 403 a block-mode hit answers with */
+    public static function refusalStatus(): int
+    {
+        Rules::load();
+        return (int) Rules::$SPEC['guard']['responses']['blocked']['status'];
+    }
+
+    public static function refusalText(): string
+    {
+        Rules::load();
+        return (string) Rules::$SPEC['guard']['responses']['blocked']['text'];
+    }
+
+    public static function contentType(): string
+    {
+        Rules::load();
+        return (string) Rules::$SPEC['guard']['responses']['contentType'];
+    }
+
+    // ---- Symfony HttpFoundation (the Laravel middleware and the Symfony subscriber) -------------------------------
+
+    /** a block-mode request as the app sees it: no Range / If-Range / Accept-Charset, Accept-Encoding: identity */
+    public static function stripHttpFoundation($request): void
+    {
+        foreach (self::STRIP as $h) {
+            $request->headers->remove($h);
+            $request->server->remove('HTTP_' . strtoupper(str_replace('-', '_', $h)));
+        }
+        $request->headers->set('Accept-Encoding', 'identity');
+        $request->server->set('HTTP_ACCEPT_ENCODING', 'identity');
+    }
+
+    /**
+     * check a Symfony / Laravel Response before it is sent: true = refuse it (block mode, a marker found; the caller
+     * answers 403), false = deliver it. A StreamedResponse (its body is produced while sending) is not_scannable; a
+     * BinaryFileResponse has its file's first maxScan bytes scanned. Fails open.
+     */
+    public function refuseHttpFoundation(array $info, $response, bool $block): bool
+    {
+        try {
+            $h = $response->headers;
+            $enc = self::encoding($h->get('Content-Encoding'));
+            if ($enc !== null) {
+                $this->notScannable($info, $enc . '-encoded');
+                return false;
+            }
+            $ct = $h->get('Content-Type');
+            $cs = self::charset($ct);
+            if (!self::decodable($cs)) {
+                $this->notScannable($info, 'charset ' . $cs);
+                return false;
+            }
+            $body = $response->getContent();
+            if ($body === false) {
+                if (!$response instanceof \Symfony\Component\HttpFoundation\BinaryFileResponse) {
+                    $this->notScannable($info, 'a streamed response');
+                    return false;
+                }
+                $fh = @fopen($response->getFile()->getPathname(), 'rb');
+                if ($fh === false) {
+                    $this->notScannable($info, 'an unreadable file response');
+                    return false;
+                }
+                $body = '';
+                while (strlen($body) < $this->maxScan && !feof($fh)) {
+                    $piece = fread($fh, $this->maxScan - strlen($body));
+                    if ($piece === false || $piece === '') {
+                        break;
+                    }
+                    $body .= $piece;
+                }
+                fclose($fh);
+            }
+            $n = $this->count((string) $body, $cs);
+            if ($n === 0) {
+                return false;
+            }
+            if ($block) {
+                $this->event($info, 'blocked', $n);
+                return true;
+            }
+            $this->event($info, 'observed', $n);
+            return false;
+        } catch (\Throwable $e) {
+            $this->guard->onError($e);
+            return false;
+        }
+    }
+}

@@ -100,6 +100,10 @@ final class Feeds
     public static function feedSeverity(array $ev): string
     {
         $t = $ev['type'] ?? null;
+        if ($t === 'response_tripwire') { // a refused leak is high, a delivered one medium, an unscannable body info (feeds.js)
+            $a = $ev['action'] ?? null;
+            return $a === 'not_scannable' ? 'info' : ($a === 'blocked' ? 'high' : 'medium');
+        }
         if ($t === 'decoy_hit' || $t === 'slam_blocked') {
             return 'high';
         }
@@ -123,6 +127,14 @@ final class Feeds
         if ($t === 'slam_blocked') {
             $rule = self::truthy($ev['ruleId'] ?? null) ? ' (rule ' . $ev['ruleId'] . ')' : '';
             return 'Blocked a request to a path Xtarwall proved for your organisation' . $rule . ' (' . $where . ').';
+        }
+        if ($t === 'response_tripwire') {
+            if (($ev['action'] ?? null) === 'not_scannable') {
+                return "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned \u{2014} check the guard's mounting (" . $where . ').';
+            }
+            $ref = $ev['ref'] ?? null;
+            return (($ev['action'] ?? null) === 'blocked' ? 'Refused an outgoing response carrying' : 'Recorded an outgoing response carrying')
+                . ' ' . ($ref ?? '?') . ' planted marker(s) (' . $where . ').';
         }
         $blocked = ($ev['action'] ?? null) === 'blocked';
         $verb = $blocked ? 'Blocked a request matching' : 'Recorded a match for';

@@ -54,6 +54,24 @@ final class Globals
             if ($exit) {
                 exit;
             }
+        } elseif (PHP_SAPI !== 'cli' && ($trip = $g->tripwire()) !== null) {
+            // RESPONSE TRIPWIRE (opt-in): an output-buffer handler scans what the app sends (TripBuffer). In block mode
+            // the app sees no Range / If-Range / Accept-Charset and Accept-Encoding: identity in $_SERVER, so the body it
+            // writes is whole and plain (getallheaders() still shows the client's originals: a residual).
+            try {
+                $block = $g->mode() === 'block';
+                if ($block) {
+                    foreach (Tripwire::STRIP as $h) {
+                        unset($_SERVER['HTTP_' . strtoupper(str_replace('-', '_', $h))]);
+                    }
+                    $_SERVER['HTTP_ACCEPT_ENCODING'] = 'identity';
+                }
+                if (!TripBuffer::start($trip, $info, $block)) {
+                    $trip->notScannable($info, 'output buffering unavailable');
+                }
+            } catch (\Throwable $e) {
+                $g->onError($e);
+            }
         }
         return $d;
     }

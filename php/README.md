@@ -153,6 +153,33 @@ an `identityOf` that blocks forever would block the request, so do not do that. 
 cannot be configured through `prepend.php` / the `XDEFEND_*` environment variables — build the guard explicitly with
 `XDefend\Globals::guard(XDefend\XDefend::create([... 'onEvent' => ...]))`.
 
+## Response tripwire (opt-in, default OFF)
+
+Plant markers that must never leave the app (a canary API key in a config file, a honey row in a table); the guard
+looks for them in the OUTGOING response:
+
+```php
+XDefend::create(['mode' => 'block', 'responseTripwire' => ['markers' => ['CANARY_7f3a9b2c4d', 'HONEY_ROW_51e0aa']]]);
+```
+
+Same option and limits as the JavaScript guard (conformance/tripwire-cases.json): each marker 8-512 characters, at most
+256 distinct, `maxScan` bytes scanned (default 65536, clamped to 256-262144), `onTimeout` "open"/"closed" accepted for
+parity (PHP never waits on a timer). Block mode answers a response that carries a marker with 403 `Forbidden`
+(text/plain, none of the app's headers); observe mode delivers it and records a `response_tripwire` event (onEvent).
+The event has method, path without query, ip, user-agent and the count of markers found; never a marker or body byte.
+Never silent: a response the guard could not scan gets a `not_scannable` event every time.
+
+| Where | How it sees the body | Residual |
+|---|---|---|
+| plain PHP / `prepend.php` / `Globals::guard` | an output-buffer handler started after the request check: block mode holds up to `maxScan` bytes (and so the headers), `ob_flush()` scans what is held first, `ob_clean()` discards it, error and `exit` output included; a text/event-stream goes live and is still counted | `getallheaders()` still shows the client's Range / Accept-Encoding (the guard rewrites `$_SERVER` only); a body written with `fpassthru`/`readfile` goes through the buffer and is scanned, but output sent with `header()`-only tricks or `fastcgi_finish_request()` after the end is not |
+| PSR-15 `Middleware` | reads the first `maxScan` bytes of the handler's response body (rewound, or joined back) | a non-seekable event stream and a non-seekable body without a StreamFactory are not_scannable; mount error middleware INSIDE the guard so error pages are scanned |
+| Laravel `Middleware`, Symfony `RequestSubscriber` | the Response before it is sent (a BinaryFileResponse's file head too); Symfony checks last on kernel.response | a `StreamedResponse` is not_scannable (its body is produced while sending) |
+
+In block mode the app sees no `Range`, `If-Range` or `Accept-Charset` and `Accept-Encoding: identity`, so the body is
+whole and plain. A body in another charset (Content-Type `charset=`) is searched in that charset as well as UTF-8; a
+charset PHP cannot decode, or a Content-Encoding other than identity (mount `ob_gzhandler` / compression OUTSIDE the
+guard), is delivered with a not_scannable event. Fails open: an error inside the tripwire delivers the response.
+
 ## How it reads the body
 
 The one rule: the guard inspects exactly what your app will read. Verified under `php -S` (PHP 8.5; the CI runs 8.2 and

@@ -7,8 +7,10 @@ namespace XDefend\Symfony;
 use Symfony\Component\EventDispatcher\EventSubscriberInterface;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpKernel\Event\RequestEvent;
+use Symfony\Component\HttpKernel\Event\ResponseEvent;
 use Symfony\Component\HttpKernel\KernelEvents;
 use XDefend\Rules;
+use XDefend\Tripwire;
 use XDefend\XDefend;
 
 /**
@@ -28,7 +30,7 @@ final class RequestSubscriber implements EventSubscriberInterface
 
     public static function getSubscribedEvents(): array
     {
-        return [KernelEvents::REQUEST => ['onKernelRequest', 256]];
+        return [KernelEvents::REQUEST => ['onKernelRequest', 256], KernelEvents::RESPONSE => ['onKernelResponse', -1024]];
     }
 
     public function onKernelRequest(RequestEvent $event): void
@@ -49,6 +51,32 @@ final class RequestSubscriber implements EventSubscriberInterface
         if ($d['respond']) {
             $headers = ['Content-Type' => Rules::$SPEC['guard']['responses']['contentType']] + ($d['respond']['headers'] ?? []);
             $event->setResponse(new Response($d['respond']['text'], (int) $d['respond']['status'], $headers));
+        } elseif ($this->guard->tripwire() !== null) {
+            $r->attributes->set('_xdefend_trip', $info); // for onKernelResponse (never in a response)
+            if ($this->guard->mode() === 'block') {
+                Tripwire::stripHttpFoundation($r);
+            }
+        }
+    }
+
+    /**
+     * RESPONSE TRIPWIRE (opt-in): the main response is checked last (priority -1024, after other listeners changed it,
+     * error pages from kernel.exception included) before it is sent (Tripwire::refuseHttpFoundation). A StreamedResponse
+     * is not_scannable (its body is produced while sending: a residual).
+     */
+    public function onKernelResponse(ResponseEvent $event): void
+    {
+        if (method_exists($event, 'isMainRequest') ? !$event->isMainRequest() : !$event->isMasterRequest()) {
+            return;
+        }
+        $trip = $this->guard->tripwire();
+        $info = $event->getRequest()->attributes->get('_xdefend_trip');
+        if ($trip === null || !is_array($info)) {
+            return;
+        }
+        $event->getRequest()->attributes->remove('_xdefend_trip');
+        if ($trip->refuseHttpFoundation($info, $event->getResponse(), $this->guard->mode() === 'block')) {
+            $event->setResponse(new Response(Tripwire::refusalText(), Tripwire::refusalStatus(), ['Content-Type' => Tripwire::contentType()]));
         }
     }
 }
