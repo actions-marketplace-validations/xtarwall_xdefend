@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.1.7 (24 December 2026)
+
+The JavaScript package `@xtarwall/xdefend` (npm, JSR) and the Python, JVM, .NET and Ruby packages move to 0.1.7; Go is tagged
+`go/v0.1.7` and the PHP split `v0.1.7`. The Rust crate moves to **0.3.1** (no public API change since 0.3.0: only
+`rust/README.md` and the embedded rules version changed).
 
 - **PHP: decoy blocks and rate limits now hold across requests (shared store).** Under PHP-FPM, mod_php, CGI, LiteSpeed
   and `php -S` every request starts with fresh state, so a decoy toucher was never blocked on its next request and the
