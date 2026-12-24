@@ -319,15 +319,14 @@ func TestTripwireSwallowsWritesAfterARefusalAndFailsOpen(t *testing.T) {
 	}
 }
 
-func TestTripwireCheckAndHijackStepAside(t *testing.T) {
+func TestTripwireCheckAndNoHijack(t *testing.T) {
 	g := New(Options{Mode: Block, Hints: Bool(false), ResponseTripwire: &ResponseTripwire{Markers: []string{gMark}}})
 	rec := httptest.NewRecorder()
 	if !g.Check(rec, httptest.NewRequest("GET", "/", nil)) {
 		t.Fatal("Check lets a clean request through (it has no response to scan)")
 	}
-	tw := g.newTripWriter(httptest.NewRecorder(), Info{Method: "GET", URL: "/"})
-	if _, _, err := tw.Hijack(); err != http.ErrNotSupported {
-		t.Fatalf("a writer that cannot hijack says so: %v", err)
+	if _, ok := any(g.newTripWriter(rec, Info{})).(http.Hijacker); ok {
+		t.Fatal("no Hijack: the package holds no network code (ResponseController reaches it through Unwrap)")
 	}
 	defer func() {
 		if recover() == nil {

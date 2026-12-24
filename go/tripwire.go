@@ -9,17 +9,15 @@ package xdefend
 // never buffered past that. FAIL OPEN: a panic in the wrapper delivers the original response (OnError told).
 //
 // Block mode defers WriteHeader and holds the body until MaxScan bytes or the handler returns, then replays the calls
-// verbatim (so Content-Length and content sniffing are as before). A text/event-stream response, a Flush() or a Hijack()
-// before the scan switches the response live, unscanned (as the JS adapter does for SSE and flushHeaders). A response
+// verbatim (so Content-Length and content sniffing are as before). A text/event-stream response or a Flush() before the
+// scan switches the response live, unscanned (as the JS adapter does for SSE and flushHeaders). A response
 // with a Content-Encoding other than identity is passed through unscanned with one not_scannable warning per guard:
 // mount compression OUTSIDE (after) the guard. The tripwire runs in Middleware only; Check cannot see the response.
 
 import (
-	"bufio"
 	"errors"
 	"io"
 	"math"
-	"net"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -320,18 +318,9 @@ func (t *tripWriter) Flush() {
 	}
 }
 
-// Hijack hands the connection over: anything held is replayed first and the wrapper steps aside.
-func (t *tripWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	hj, ok := t.w.(http.Hijacker)
-	if !ok {
-		return nil, nil, http.ErrNotSupported
-	}
-	if t.block {
-		t.live()
-	}
-	t.state = twPassthrough
-	return hj.Hijack()
-}
+// No Hijack method: this package imports no network code (net.Conn would). A WebSocket upgrade through
+// http.NewResponseController(w).Hijack() reaches the server's writer via Unwrap; a direct w.(http.Hijacker) assertion
+// fails while the tripwire is on (mount the guard without ResponseTripwire on upgrade routes).
 
 // finish runs after the handler returned normally: a held response is scanned and refused or delivered; observe mode
 // records a hit. (A panicking handler skips it: nothing held is sent, the panic propagates as without the tripwire.)
