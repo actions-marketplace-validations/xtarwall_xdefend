@@ -1,0 +1,1356 @@
+[
+ {
+  "ev": {
+   "type": "response_tripwire",
+   "ruleId": null,
+   "method": "GET",
+   "path": "/export",
+   "ip": "203.0.113.5",
+   "asn": null,
+   "country": null,
+   "userAgent": "ua",
+   "timestamp": 1766563200000,
+   "action": "observed",
+   "ref": "1"
+  },
+  "severity": "medium",
+  "message": "Recorded an outgoing response carrying 1 planted marker(s) (GET /export).",
+  "ocsf": {
+   "activity_id": 1,
+   "activity_name": "Create",
+   "category_uid": 2,
+   "category_name": "Findings",
+   "class_uid": 2004,
+   "class_name": "Detection Finding",
+   "type_uid": 200401,
+   "type_name": "Detection Finding: Create",
+   "time": 1766563200000,
+   "severity_id": 3,
+   "severity": "Medium",
+   "status_id": 1,
+   "status": "New",
+   "is_alert": false,
+   "message": "Recorded an outgoing response carrying 1 planted marker(s) (GET /export).",
+   "metadata": {
+    "version": "1.10.0",
+    "product": {
+     "name": "XDefend",
+     "vendor_name": "Xtarwall",
+     "url_string": "https://github.com/xtarwall/xdefend"
+    },
+    "uid": "response_tripwire:1:203.0.113.5:1766563200000",
+    "labels": [
+     "response_tripwire",
+     "observed"
+    ]
+   },
+   "finding_info": {
+    "uid": "response_tripwire:1:203.0.113.5:1766563200000",
+    "title": "Recorded an outgoing response carrying 1 planted marker(s) (GET /export).",
+    "desc": "Recorded an outgoing response carrying 1 planted marker(s) (GET /export).",
+    "types": [
+     "response_tripwire"
+    ],
+    "analytic": {
+     "name": "1",
+     "type_id": 1,
+     "type": "Rule",
+     "uid": "response_tripwire/1"
+    }
+   },
+   "evidences": [
+    {
+     "url": {
+      "path": "/export"
+     },
+     "src_endpoint": {
+      "ip": "203.0.113.5"
+     },
+     "http_request": {
+      "http_method": "GET",
+      "url": {
+       "path": "/export"
+      },
+      "user_agent": "ua"
+     }
+    }
+   ],
+   "resources": [
+    {
+     "name": "/export",
+     "uid": "XDefend:/export",
+     "type": "application"
+    }
+   ],
+   "unmapped": {
+    "type": "response_tripwire",
+    "action": "observed",
+    "ref": "1"
+   }
+  },
+  "ecs": {
+   "@timestamp": "2025-12-24T08:00:00.000Z",
+   "message": "Recorded an outgoing response carrying 1 planted marker(s) (GET /export).",
+   "event": {
+    "kind": "event",
+    "category": [
+     "intrusion_detection"
+    ],
+    "type": [
+     "allowed"
+    ],
+    "action": "response_tripwire",
+    "outcome": "unknown",
+    "provider": "xdefend",
+    "module": "xdefend",
+    "dataset": "xdefend.guard",
+    "severity": 3
+   },
+   "rule": {
+    "uuid": "1",
+    "ruleset": "xdefend"
+   },
+   "source": {
+    "ip": "203.0.113.5"
+   },
+   "http": {
+    "request": {
+     "method": "GET"
+    }
+   },
+   "url": {
+    "path": "/export"
+   },
+   "user_agent": {
+    "original": "ua"
+   },
+   "observer": {
+    "vendor": "Xtarwall",
+    "product": "XDefend",
+    "type": "waf"
+   },
+   "tags": [
+    "response_tripwire",
+    "observed"
+   ]
+  },
+  "siem": {
+   "TimeGenerated": "2025-12-24T08:00:00.000Z",
+   "Tool": "XDefend",
+   "ToolVersion": "",
+   "Type": "response_tripwire",
+   "Action": "observed",
+   "RuleId": "",
+   "Ref": "1",
+   "Severity": "Medium",
+   "Method": "GET",
+   "Path": "/export",
+   "SourceIp": "203.0.113.5",
+   "Asn": "",
+   "Country": "",
+   "UserAgent": "ua",
+   "Message": "Recorded an outgoing response carrying 1 planted marker(s) (GET /export)."
+  }
+ },
+ {
+  "ev": {
+   "type": "response_tripwire",
+   "ruleId": null,
+   "method": "GET",
+   "path": "/export",
+   "ip": "203.0.113.5",
+   "asn": null,
+   "country": null,
+   "userAgent": "ua",
+   "timestamp": 1766563200000,
+   "action": "blocked",
+   "ref": "2"
+  },
+  "severity": "high",
+  "message": "Refused an outgoing response carrying 2 planted marker(s) (GET /export).",
+  "ocsf": {
+   "activity_id": 1,
+   "activity_name": "Create",
+   "category_uid": 2,
+   "category_name": "Findings",
+   "class_uid": 2004,
+   "class_name": "Detection Finding",
+   "type_uid": 200401,
+   "type_name": "Detection Finding: Create",
+   "time": 1766563200000,
+   "severity_id": 4,
+   "severity": "High",
+   "status_id": 1,
+   "status": "New",
+   "is_alert": true,
+   "message": "Refused an outgoing response carrying 2 planted marker(s) (GET /export).",
+   "metadata": {
+    "version": "1.10.0",
+    "product": {
+     "name": "XDefend",
+     "vendor_name": "Xtarwall",
+     "url_string": "https://github.com/xtarwall/xdefend"
+    },
+    "uid": "response_tripwire:2:203.0.113.5:1766563200000",
+    "labels": [
+     "response_tripwire",
+     "blocked"
+    ]
+   },
+   "finding_info": {
+    "uid": "response_tripwire:2:203.0.113.5:1766563200000",
+    "title": "Refused an outgoing response carrying 2 planted marker(s) (GET /export).",
+    "desc": "Refused an outgoing response carrying 2 planted marker(s) (GET /export).",
+    "types": [
+     "response_tripwire"
+    ],
+    "analytic": {
+     "name": "2",
+     "type_id": 1,
+     "type": "Rule",
+     "uid": "response_tripwire/2"
+    }
+   },
+   "evidences": [
+    {
+     "url": {
+      "path": "/export"
+     },
+     "src_endpoint": {
+      "ip": "203.0.113.5"
+     },
+     "http_request": {
+      "http_method": "GET",
+      "url": {
+       "path": "/export"
+      },
+      "user_agent": "ua"
+     }
+    }
+   ],
+   "resources": [
+    {
+     "name": "/export",
+     "uid": "XDefend:/export",
+     "type": "application"
+    }
+   ],
+   "unmapped": {
+    "type": "response_tripwire",
+    "action": "blocked",
+    "ref": "2"
+   }
+  },
+  "ecs": {
+   "@timestamp": "2025-12-24T08:00:00.000Z",
+   "message": "Refused an outgoing response carrying 2 planted marker(s) (GET /export).",
+   "event": {
+    "kind": "alert",
+    "category": [
+     "intrusion_detection"
+    ],
+    "type": [
+     "denied"
+    ],
+    "action": "response_tripwire",
+    "outcome": "success",
+    "provider": "xdefend",
+    "module": "xdefend",
+    "dataset": "xdefend.guard",
+    "severity": 4
+   },
+   "rule": {
+    "uuid": "2",
+    "ruleset": "xdefend"
+   },
+   "source": {
+    "ip": "203.0.113.5"
+   },
+   "http": {
+    "request": {
+     "method": "GET"
+    }
+   },
+   "url": {
+    "path": "/export"
+   },
+   "user_agent": {
+    "original": "ua"
+   },
+   "observer": {
+    "vendor": "Xtarwall",
+    "product": "XDefend",
+    "type": "waf"
+   },
+   "tags": [
+    "response_tripwire",
+    "blocked"
+   ]
+  },
+  "siem": {
+   "TimeGenerated": "2025-12-24T08:00:00.000Z",
+   "Tool": "XDefend",
+   "ToolVersion": "",
+   "Type": "response_tripwire",
+   "Action": "blocked",
+   "RuleId": "",
+   "Ref": "2",
+   "Severity": "High",
+   "Method": "GET",
+   "Path": "/export",
+   "SourceIp": "203.0.113.5",
+   "Asn": "",
+   "Country": "",
+   "UserAgent": "ua",
+   "Message": "Refused an outgoing response carrying 2 planted marker(s) (GET /export)."
+  }
+ },
+ {
+  "ev": {
+   "type": "response_tripwire",
+   "ruleId": null,
+   "method": "GET",
+   "path": "/export",
+   "ip": "203.0.113.5",
+   "asn": null,
+   "country": null,
+   "userAgent": "ua",
+   "timestamp": 1766563200000,
+   "action": "observed",
+   "ref": null
+  },
+  "severity": "medium",
+  "message": "Recorded an outgoing response carrying ? planted marker(s) (GET /export).",
+  "ocsf": {
+   "activity_id": 1,
+   "activity_name": "Create",
+   "category_uid": 2,
+   "category_name": "Findings",
+   "class_uid": 2004,
+   "class_name": "Detection Finding",
+   "type_uid": 200401,
+   "type_name": "Detection Finding: Create",
+   "time": 1766563200000,
+   "severity_id": 3,
+   "severity": "Medium",
+   "status_id": 1,
+   "status": "New",
+   "is_alert": false,
+   "message": "Recorded an outgoing response carrying ? planted marker(s) (GET /export).",
+   "metadata": {
+    "version": "1.10.0",
+    "product": {
+     "name": "XDefend",
+     "vendor_name": "Xtarwall",
+     "url_string": "https://github.com/xtarwall/xdefend"
+    },
+    "uid": "response_tripwire:-:203.0.113.5:1766563200000",
+    "labels": [
+     "response_tripwire",
+     "observed"
+    ]
+   },
+   "finding_info": {
+    "uid": "response_tripwire:-:203.0.113.5:1766563200000",
+    "title": "Recorded an outgoing response carrying ? planted marker(s) (GET /export).",
+    "desc": "Recorded an outgoing response carrying ? planted marker(s) (GET /export).",
+    "types": [
+     "response_tripwire"
+    ],
+    "analytic": {
+     "name": "response_tripwire",
+     "type_id": 1,
+     "type": "Rule",
+     "uid": "response_tripwire/-"
+    }
+   },
+   "evidences": [
+    {
+     "url": {
+      "path": "/export"
+     },
+     "src_endpoint": {
+      "ip": "203.0.113.5"
+     },
+     "http_request": {
+      "http_method": "GET",
+      "url": {
+       "path": "/export"
+      },
+      "user_agent": "ua"
+     }
+    }
+   ],
+   "resources": [
+    {
+     "name": "/export",
+     "uid": "XDefend:/export",
+     "type": "application"
+    }
+   ],
+   "unmapped": {
+    "type": "response_tripwire",
+    "action": "observed"
+   }
+  },
+  "ecs": {
+   "@timestamp": "2025-12-24T08:00:00.000Z",
+   "message": "Recorded an outgoing response carrying ? planted marker(s) (GET /export).",
+   "event": {
+    "kind": "event",
+    "category": [
+     "intrusion_detection"
+    ],
+    "type": [
+     "allowed"
+    ],
+    "action": "response_tripwire",
+    "outcome": "unknown",
+    "provider": "xdefend",
+    "module": "xdefend",
+    "dataset": "xdefend.guard",
+    "severity": 3
+   },
+   "source": {
+    "ip": "203.0.113.5"
+   },
+   "http": {
+    "request": {
+     "method": "GET"
+    }
+   },
+   "url": {
+    "path": "/export"
+   },
+   "user_agent": {
+    "original": "ua"
+   },
+   "observer": {
+    "vendor": "Xtarwall",
+    "product": "XDefend",
+    "type": "waf"
+   },
+   "tags": [
+    "response_tripwire",
+    "observed"
+   ]
+  },
+  "siem": {
+   "TimeGenerated": "2025-12-24T08:00:00.000Z",
+   "Tool": "XDefend",
+   "ToolVersion": "",
+   "Type": "response_tripwire",
+   "Action": "observed",
+   "RuleId": "",
+   "Ref": "",
+   "Severity": "Medium",
+   "Method": "GET",
+   "Path": "/export",
+   "SourceIp": "203.0.113.5",
+   "Asn": "",
+   "Country": "",
+   "UserAgent": "ua",
+   "Message": "Recorded an outgoing response carrying ? planted marker(s) (GET /export)."
+  }
+ },
+ {
+  "ev": {
+   "type": "response_tripwire",
+   "ruleId": null,
+   "method": "GET",
+   "path": "/export",
+   "ip": "203.0.113.5",
+   "asn": null,
+   "country": null,
+   "userAgent": "ua",
+   "timestamp": 1766563200000,
+   "action": "not_scannable",
+   "ref": null
+  },
+  "severity": "info",
+  "message": "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned — check the guard's mounting (GET /export).",
+  "ocsf": {
+   "activity_id": 1,
+   "activity_name": "Create",
+   "category_uid": 2,
+   "category_name": "Findings",
+   "class_uid": 2004,
+   "class_name": "Detection Finding",
+   "type_uid": 200401,
+   "type_name": "Detection Finding: Create",
+   "time": 1766563200000,
+   "severity_id": 1,
+   "severity": "Informational",
+   "status_id": 1,
+   "status": "New",
+   "is_alert": false,
+   "message": "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned — check the guard's mounting (GET /export).",
+   "metadata": {
+    "version": "1.10.0",
+    "product": {
+     "name": "XDefend",
+     "vendor_name": "Xtarwall",
+     "url_string": "https://github.com/xtarwall/xdefend"
+    },
+    "uid": "response_tripwire:-:203.0.113.5:1766563200000",
+    "labels": [
+     "response_tripwire",
+     "not_scannable"
+    ]
+   },
+   "finding_info": {
+    "uid": "response_tripwire:-:203.0.113.5:1766563200000",
+    "title": "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned — check the guard's mounting (GET /export).",
+    "desc": "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned — check the guard's mounting (GET /export).",
+    "types": [
+     "response_tripwire"
+    ],
+    "analytic": {
+     "name": "response_tripwire",
+     "type_id": 1,
+     "type": "Rule",
+     "uid": "response_tripwire/-"
+    }
+   },
+   "evidences": [
+    {
+     "url": {
+      "path": "/export"
+     },
+     "src_endpoint": {
+      "ip": "203.0.113.5"
+     },
+     "http_request": {
+      "http_method": "GET",
+      "url": {
+       "path": "/export"
+      },
+      "user_agent": "ua"
+     }
+    }
+   ],
+   "resources": [
+    {
+     "name": "/export",
+     "uid": "XDefend:/export",
+     "type": "application"
+    }
+   ],
+   "unmapped": {
+    "type": "response_tripwire",
+    "action": "not_scannable"
+   }
+  },
+  "ecs": {
+   "@timestamp": "2025-12-24T08:00:00.000Z",
+   "message": "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned — check the guard's mounting (GET /export).",
+   "event": {
+    "kind": "event",
+    "category": [
+     "intrusion_detection"
+    ],
+    "type": [
+     "allowed"
+    ],
+    "action": "response_tripwire",
+    "outcome": "unknown",
+    "provider": "xdefend",
+    "module": "xdefend",
+    "dataset": "xdefend.guard",
+    "severity": 1
+   },
+   "source": {
+    "ip": "203.0.113.5"
+   },
+   "http": {
+    "request": {
+     "method": "GET"
+    }
+   },
+   "url": {
+    "path": "/export"
+   },
+   "user_agent": {
+    "original": "ua"
+   },
+   "observer": {
+    "vendor": "Xtarwall",
+    "product": "XDefend",
+    "type": "waf"
+   },
+   "tags": [
+    "response_tripwire",
+    "not_scannable"
+   ]
+  },
+  "siem": {
+   "TimeGenerated": "2025-12-24T08:00:00.000Z",
+   "Tool": "XDefend",
+   "ToolVersion": "",
+   "Type": "response_tripwire",
+   "Action": "not_scannable",
+   "RuleId": "",
+   "Ref": "",
+   "Severity": "Informational",
+   "Method": "GET",
+   "Path": "/export",
+   "SourceIp": "203.0.113.5",
+   "Asn": "",
+   "Country": "",
+   "UserAgent": "ua",
+   "Message": "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned — check the guard's mounting (GET /export)."
+  }
+ },
+ {
+  "ev": {
+   "type": "response_tripwire",
+   "ruleId": null,
+   "method": "",
+   "path": "",
+   "ip": "203.0.113.5",
+   "asn": null,
+   "country": null,
+   "userAgent": "ua",
+   "timestamp": 1766563200000,
+   "action": "not_scannable",
+   "ref": null
+  },
+  "severity": "info",
+  "message": "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned — check the guard's mounting (? /).",
+  "ocsf": {
+   "activity_id": 1,
+   "activity_name": "Create",
+   "category_uid": 2,
+   "category_name": "Findings",
+   "class_uid": 2004,
+   "class_name": "Detection Finding",
+   "type_uid": 200401,
+   "type_name": "Detection Finding: Create",
+   "time": 1766563200000,
+   "severity_id": 1,
+   "severity": "Informational",
+   "status_id": 1,
+   "status": "New",
+   "is_alert": false,
+   "message": "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned — check the guard's mounting (? /).",
+   "metadata": {
+    "version": "1.10.0",
+    "product": {
+     "name": "XDefend",
+     "vendor_name": "Xtarwall",
+     "url_string": "https://github.com/xtarwall/xdefend"
+    },
+    "uid": "response_tripwire:-:203.0.113.5:1766563200000",
+    "labels": [
+     "response_tripwire",
+     "not_scannable"
+    ]
+   },
+   "finding_info": {
+    "uid": "response_tripwire:-:203.0.113.5:1766563200000",
+    "title": "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned — check the guard's mounting (? /).",
+    "desc": "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned — check the guard's mounting (? /).",
+    "types": [
+     "response_tripwire"
+    ],
+    "analytic": {
+     "name": "response_tripwire",
+     "type_id": 1,
+     "type": "Rule",
+     "uid": "response_tripwire/-"
+    }
+   },
+   "evidences": [
+    {
+     "url": {
+      "path": ""
+     },
+     "src_endpoint": {
+      "ip": "203.0.113.5"
+     },
+     "http_request": {
+      "http_method": "",
+      "url": {
+       "path": ""
+      },
+      "user_agent": "ua"
+     }
+    }
+   ],
+   "resources": [
+    {
+     "name": "app",
+     "uid": "XDefend:app",
+     "type": "application"
+    }
+   ],
+   "unmapped": {
+    "type": "response_tripwire",
+    "action": "not_scannable"
+   }
+  },
+  "ecs": {
+   "@timestamp": "2025-12-24T08:00:00.000Z",
+   "message": "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned — check the guard's mounting (? /).",
+   "event": {
+    "kind": "event",
+    "category": [
+     "intrusion_detection"
+    ],
+    "type": [
+     "allowed"
+    ],
+    "action": "response_tripwire",
+    "outcome": "unknown",
+    "provider": "xdefend",
+    "module": "xdefend",
+    "dataset": "xdefend.guard",
+    "severity": 1
+   },
+   "source": {
+    "ip": "203.0.113.5"
+   },
+   "http": {
+    "request": {
+     "method": ""
+    }
+   },
+   "url": {
+    "path": ""
+   },
+   "user_agent": {
+    "original": "ua"
+   },
+   "observer": {
+    "vendor": "Xtarwall",
+    "product": "XDefend",
+    "type": "waf"
+   },
+   "tags": [
+    "response_tripwire",
+    "not_scannable"
+   ]
+  },
+  "siem": {
+   "TimeGenerated": "2025-12-24T08:00:00.000Z",
+   "Tool": "XDefend",
+   "ToolVersion": "",
+   "Type": "response_tripwire",
+   "Action": "not_scannable",
+   "RuleId": "",
+   "Ref": "",
+   "Severity": "Informational",
+   "Method": "",
+   "Path": "",
+   "SourceIp": "203.0.113.5",
+   "Asn": "",
+   "Country": "",
+   "UserAgent": "ua",
+   "Message": "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned — check the guard's mounting (? /)."
+  }
+ },
+ {
+  "ev": {
+   "type": "response_tripwire",
+   "ruleId": null,
+   "method": "GET",
+   "path": "/export",
+   "ip": "203.0.113.5",
+   "asn": null,
+   "country": null,
+   "userAgent": "ua",
+   "timestamp": 1766563200000,
+   "action": "not_scannable",
+   "ref": null,
+   "reason": "scan_timeout",
+   "bytesScanned": 4096,
+   "limit": 65536,
+   "timeoutMs": 50
+  },
+  "severity": "info",
+  "message": "Delivered an outgoing response whose tripwire scan timed out: only the first 4096 of 65536 bytes were checked, the rest was not scanned (GET /export).",
+  "ocsf": {
+   "activity_id": 1,
+   "activity_name": "Create",
+   "category_uid": 2,
+   "category_name": "Findings",
+   "class_uid": 2004,
+   "class_name": "Detection Finding",
+   "type_uid": 200401,
+   "type_name": "Detection Finding: Create",
+   "time": 1766563200000,
+   "severity_id": 1,
+   "severity": "Informational",
+   "status_id": 1,
+   "status": "New",
+   "is_alert": false,
+   "message": "Delivered an outgoing response whose tripwire scan timed out: only the first 4096 of 65536 bytes were checked, the rest was not scanned (GET /export).",
+   "metadata": {
+    "version": "1.10.0",
+    "product": {
+     "name": "XDefend",
+     "vendor_name": "Xtarwall",
+     "url_string": "https://github.com/xtarwall/xdefend"
+    },
+    "uid": "response_tripwire:-:203.0.113.5:1766563200000",
+    "labels": [
+     "response_tripwire",
+     "not_scannable"
+    ]
+   },
+   "finding_info": {
+    "uid": "response_tripwire:-:203.0.113.5:1766563200000",
+    "title": "Delivered an outgoing response whose tripwire scan timed out: only the first 4096 of 65536 bytes were checked, the rest was not scanned (GET /export).",
+    "desc": "Delivered an outgoing response whose tripwire scan timed out: only the first 4096 of 65536 bytes were checked, the rest was not scanned (GET /export).",
+    "types": [
+     "response_tripwire"
+    ],
+    "analytic": {
+     "name": "response_tripwire",
+     "type_id": 1,
+     "type": "Rule",
+     "uid": "response_tripwire/-"
+    }
+   },
+   "evidences": [
+    {
+     "url": {
+      "path": "/export"
+     },
+     "src_endpoint": {
+      "ip": "203.0.113.5"
+     },
+     "http_request": {
+      "http_method": "GET",
+      "url": {
+       "path": "/export"
+      },
+      "user_agent": "ua"
+     }
+    }
+   ],
+   "resources": [
+    {
+     "name": "/export",
+     "uid": "XDefend:/export",
+     "type": "application"
+    }
+   ],
+   "unmapped": {
+    "type": "response_tripwire",
+    "action": "not_scannable"
+   }
+  },
+  "ecs": {
+   "@timestamp": "2025-12-24T08:00:00.000Z",
+   "message": "Delivered an outgoing response whose tripwire scan timed out: only the first 4096 of 65536 bytes were checked, the rest was not scanned (GET /export).",
+   "event": {
+    "kind": "event",
+    "category": [
+     "intrusion_detection"
+    ],
+    "type": [
+     "allowed"
+    ],
+    "action": "response_tripwire",
+    "outcome": "unknown",
+    "provider": "xdefend",
+    "module": "xdefend",
+    "dataset": "xdefend.guard",
+    "severity": 1
+   },
+   "source": {
+    "ip": "203.0.113.5"
+   },
+   "http": {
+    "request": {
+     "method": "GET"
+    }
+   },
+   "url": {
+    "path": "/export"
+   },
+   "user_agent": {
+    "original": "ua"
+   },
+   "observer": {
+    "vendor": "Xtarwall",
+    "product": "XDefend",
+    "type": "waf"
+   },
+   "tags": [
+    "response_tripwire",
+    "not_scannable"
+   ]
+  },
+  "siem": {
+   "TimeGenerated": "2025-12-24T08:00:00.000Z",
+   "Tool": "XDefend",
+   "ToolVersion": "",
+   "Type": "response_tripwire",
+   "Action": "not_scannable",
+   "RuleId": "",
+   "Ref": "",
+   "Severity": "Informational",
+   "Method": "GET",
+   "Path": "/export",
+   "SourceIp": "203.0.113.5",
+   "Asn": "",
+   "Country": "",
+   "UserAgent": "ua",
+   "Message": "Delivered an outgoing response whose tripwire scan timed out: only the first 4096 of 65536 bytes were checked, the rest was not scanned (GET /export)."
+  }
+ },
+ {
+  "ev": {
+   "type": "response_tripwire",
+   "ruleId": null,
+   "method": "GET",
+   "path": "/export",
+   "ip": "203.0.113.5",
+   "asn": null,
+   "country": null,
+   "userAgent": "ua",
+   "timestamp": 1766563200000,
+   "action": "blocked",
+   "ref": null,
+   "reason": "scan_timeout",
+   "bytesScanned": 100,
+   "limit": 256,
+   "timeoutMs": 50
+  },
+  "severity": "low",
+  "message": "Refused an outgoing response whose tripwire scan timed out (onTimeout: closed): only the first 100 of 256 bytes were checked, the rest was not scanned (GET /export).",
+  "ocsf": {
+   "activity_id": 1,
+   "activity_name": "Create",
+   "category_uid": 2,
+   "category_name": "Findings",
+   "class_uid": 2004,
+   "class_name": "Detection Finding",
+   "type_uid": 200401,
+   "type_name": "Detection Finding: Create",
+   "time": 1766563200000,
+   "severity_id": 2,
+   "severity": "Low",
+   "status_id": 1,
+   "status": "New",
+   "is_alert": true,
+   "message": "Refused an outgoing response whose tripwire scan timed out (onTimeout: closed): only the first 100 of 256 bytes were checked, the rest was not scanned (GET /export).",
+   "metadata": {
+    "version": "1.10.0",
+    "product": {
+     "name": "XDefend",
+     "vendor_name": "Xtarwall",
+     "url_string": "https://github.com/xtarwall/xdefend"
+    },
+    "uid": "response_tripwire:-:203.0.113.5:1766563200000",
+    "labels": [
+     "response_tripwire",
+     "blocked"
+    ]
+   },
+   "finding_info": {
+    "uid": "response_tripwire:-:203.0.113.5:1766563200000",
+    "title": "Refused an outgoing response whose tripwire scan timed out (onTimeout: closed): only the first 100 of 256 bytes were checked, the rest was not scanned (GET /export).",
+    "desc": "Refused an outgoing response whose tripwire scan timed out (onTimeout: closed): only the first 100 of 256 bytes were checked, the rest was not scanned (GET /export).",
+    "types": [
+     "response_tripwire"
+    ],
+    "analytic": {
+     "name": "response_tripwire",
+     "type_id": 1,
+     "type": "Rule",
+     "uid": "response_tripwire/-"
+    }
+   },
+   "evidences": [
+    {
+     "url": {
+      "path": "/export"
+     },
+     "src_endpoint": {
+      "ip": "203.0.113.5"
+     },
+     "http_request": {
+      "http_method": "GET",
+      "url": {
+       "path": "/export"
+      },
+      "user_agent": "ua"
+     }
+    }
+   ],
+   "resources": [
+    {
+     "name": "/export",
+     "uid": "XDefend:/export",
+     "type": "application"
+    }
+   ],
+   "unmapped": {
+    "type": "response_tripwire",
+    "action": "blocked"
+   }
+  },
+  "ecs": {
+   "@timestamp": "2025-12-24T08:00:00.000Z",
+   "message": "Refused an outgoing response whose tripwire scan timed out (onTimeout: closed): only the first 100 of 256 bytes were checked, the rest was not scanned (GET /export).",
+   "event": {
+    "kind": "alert",
+    "category": [
+     "intrusion_detection"
+    ],
+    "type": [
+     "denied"
+    ],
+    "action": "response_tripwire",
+    "outcome": "success",
+    "provider": "xdefend",
+    "module": "xdefend",
+    "dataset": "xdefend.guard",
+    "severity": 2
+   },
+   "source": {
+    "ip": "203.0.113.5"
+   },
+   "http": {
+    "request": {
+     "method": "GET"
+    }
+   },
+   "url": {
+    "path": "/export"
+   },
+   "user_agent": {
+    "original": "ua"
+   },
+   "observer": {
+    "vendor": "Xtarwall",
+    "product": "XDefend",
+    "type": "waf"
+   },
+   "tags": [
+    "response_tripwire",
+    "blocked"
+   ]
+  },
+  "siem": {
+   "TimeGenerated": "2025-12-24T08:00:00.000Z",
+   "Tool": "XDefend",
+   "ToolVersion": "",
+   "Type": "response_tripwire",
+   "Action": "blocked",
+   "RuleId": "",
+   "Ref": "",
+   "Severity": "Low",
+   "Method": "GET",
+   "Path": "/export",
+   "SourceIp": "203.0.113.5",
+   "Asn": "",
+   "Country": "",
+   "UserAgent": "ua",
+   "Message": "Refused an outgoing response whose tripwire scan timed out (onTimeout: closed): only the first 100 of 256 bytes were checked, the rest was not scanned (GET /export)."
+  }
+ },
+ {
+  "ev": {
+   "type": "response_tripwire",
+   "ruleId": null,
+   "method": "GET",
+   "path": "/export",
+   "ip": "203.0.113.5",
+   "asn": null,
+   "country": null,
+   "userAgent": "ua",
+   "timestamp": 1766563200000,
+   "action": "blocked",
+   "ref": null,
+   "reason": "scan_timeout"
+  },
+  "severity": "low",
+  "message": "Refused an outgoing response whose tripwire scan timed out (onTimeout: closed): only the first 0 of 0 bytes were checked, the rest was not scanned (GET /export).",
+  "ocsf": {
+   "activity_id": 1,
+   "activity_name": "Create",
+   "category_uid": 2,
+   "category_name": "Findings",
+   "class_uid": 2004,
+   "class_name": "Detection Finding",
+   "type_uid": 200401,
+   "type_name": "Detection Finding: Create",
+   "time": 1766563200000,
+   "severity_id": 2,
+   "severity": "Low",
+   "status_id": 1,
+   "status": "New",
+   "is_alert": true,
+   "message": "Refused an outgoing response whose tripwire scan timed out (onTimeout: closed): only the first 0 of 0 bytes were checked, the rest was not scanned (GET /export).",
+   "metadata": {
+    "version": "1.10.0",
+    "product": {
+     "name": "XDefend",
+     "vendor_name": "Xtarwall",
+     "url_string": "https://github.com/xtarwall/xdefend"
+    },
+    "uid": "response_tripwire:-:203.0.113.5:1766563200000",
+    "labels": [
+     "response_tripwire",
+     "blocked"
+    ]
+   },
+   "finding_info": {
+    "uid": "response_tripwire:-:203.0.113.5:1766563200000",
+    "title": "Refused an outgoing response whose tripwire scan timed out (onTimeout: closed): only the first 0 of 0 bytes were checked, the rest was not scanned (GET /export).",
+    "desc": "Refused an outgoing response whose tripwire scan timed out (onTimeout: closed): only the first 0 of 0 bytes were checked, the rest was not scanned (GET /export).",
+    "types": [
+     "response_tripwire"
+    ],
+    "analytic": {
+     "name": "response_tripwire",
+     "type_id": 1,
+     "type": "Rule",
+     "uid": "response_tripwire/-"
+    }
+   },
+   "evidences": [
+    {
+     "url": {
+      "path": "/export"
+     },
+     "src_endpoint": {
+      "ip": "203.0.113.5"
+     },
+     "http_request": {
+      "http_method": "GET",
+      "url": {
+       "path": "/export"
+      },
+      "user_agent": "ua"
+     }
+    }
+   ],
+   "resources": [
+    {
+     "name": "/export",
+     "uid": "XDefend:/export",
+     "type": "application"
+    }
+   ],
+   "unmapped": {
+    "type": "response_tripwire",
+    "action": "blocked"
+   }
+  },
+  "ecs": {
+   "@timestamp": "2025-12-24T08:00:00.000Z",
+   "message": "Refused an outgoing response whose tripwire scan timed out (onTimeout: closed): only the first 0 of 0 bytes were checked, the rest was not scanned (GET /export).",
+   "event": {
+    "kind": "alert",
+    "category": [
+     "intrusion_detection"
+    ],
+    "type": [
+     "denied"
+    ],
+    "action": "response_tripwire",
+    "outcome": "success",
+    "provider": "xdefend",
+    "module": "xdefend",
+    "dataset": "xdefend.guard",
+    "severity": 2
+   },
+   "source": {
+    "ip": "203.0.113.5"
+   },
+   "http": {
+    "request": {
+     "method": "GET"
+    }
+   },
+   "url": {
+    "path": "/export"
+   },
+   "user_agent": {
+    "original": "ua"
+   },
+   "observer": {
+    "vendor": "Xtarwall",
+    "product": "XDefend",
+    "type": "waf"
+   },
+   "tags": [
+    "response_tripwire",
+    "blocked"
+   ]
+  },
+  "siem": {
+   "TimeGenerated": "2025-12-24T08:00:00.000Z",
+   "Tool": "XDefend",
+   "ToolVersion": "",
+   "Type": "response_tripwire",
+   "Action": "blocked",
+   "RuleId": "",
+   "Ref": "",
+   "Severity": "Low",
+   "Method": "GET",
+   "Path": "/export",
+   "SourceIp": "203.0.113.5",
+   "Asn": "",
+   "Country": "",
+   "UserAgent": "ua",
+   "Message": "Refused an outgoing response whose tripwire scan timed out (onTimeout: closed): only the first 0 of 0 bytes were checked, the rest was not scanned (GET /export)."
+  }
+ },
+ {
+  "ev": {
+   "type": "response_tripwire",
+   "ruleId": null,
+   "method": "GET",
+   "path": "/export",
+   "ip": "203.0.113.5",
+   "asn": null,
+   "country": null,
+   "userAgent": "ua",
+   "timestamp": 1766563200000,
+   "action": "not_scannable",
+   "ref": null,
+   "reason": "scan_timeout",
+   "bytesScanned": "12",
+   "limit": 300.5
+  },
+  "severity": "info",
+  "message": "Delivered an outgoing response whose tripwire scan timed out: only the first 12 of 300.5 bytes were checked, the rest was not scanned (GET /export).",
+  "ocsf": {
+   "activity_id": 1,
+   "activity_name": "Create",
+   "category_uid": 2,
+   "category_name": "Findings",
+   "class_uid": 2004,
+   "class_name": "Detection Finding",
+   "type_uid": 200401,
+   "type_name": "Detection Finding: Create",
+   "time": 1766563200000,
+   "severity_id": 1,
+   "severity": "Informational",
+   "status_id": 1,
+   "status": "New",
+   "is_alert": false,
+   "message": "Delivered an outgoing response whose tripwire scan timed out: only the first 12 of 300.5 bytes were checked, the rest was not scanned (GET /export).",
+   "metadata": {
+    "version": "1.10.0",
+    "product": {
+     "name": "XDefend",
+     "vendor_name": "Xtarwall",
+     "url_string": "https://github.com/xtarwall/xdefend"
+    },
+    "uid": "response_tripwire:-:203.0.113.5:1766563200000",
+    "labels": [
+     "response_tripwire",
+     "not_scannable"
+    ]
+   },
+   "finding_info": {
+    "uid": "response_tripwire:-:203.0.113.5:1766563200000",
+    "title": "Delivered an outgoing response whose tripwire scan timed out: only the first 12 of 300.5 bytes were checked, the rest was not scanned (GET /export).",
+    "desc": "Delivered an outgoing response whose tripwire scan timed out: only the first 12 of 300.5 bytes were checked, the rest was not scanned (GET /export).",
+    "types": [
+     "response_tripwire"
+    ],
+    "analytic": {
+     "name": "response_tripwire",
+     "type_id": 1,
+     "type": "Rule",
+     "uid": "response_tripwire/-"
+    }
+   },
+   "evidences": [
+    {
+     "url": {
+      "path": "/export"
+     },
+     "src_endpoint": {
+      "ip": "203.0.113.5"
+     },
+     "http_request": {
+      "http_method": "GET",
+      "url": {
+       "path": "/export"
+      },
+      "user_agent": "ua"
+     }
+    }
+   ],
+   "resources": [
+    {
+     "name": "/export",
+     "uid": "XDefend:/export",
+     "type": "application"
+    }
+   ],
+   "unmapped": {
+    "type": "response_tripwire",
+    "action": "not_scannable"
+   }
+  },
+  "ecs": {
+   "@timestamp": "2025-12-24T08:00:00.000Z",
+   "message": "Delivered an outgoing response whose tripwire scan timed out: only the first 12 of 300.5 bytes were checked, the rest was not scanned (GET /export).",
+   "event": {
+    "kind": "event",
+    "category": [
+     "intrusion_detection"
+    ],
+    "type": [
+     "allowed"
+    ],
+    "action": "response_tripwire",
+    "outcome": "unknown",
+    "provider": "xdefend",
+    "module": "xdefend",
+    "dataset": "xdefend.guard",
+    "severity": 1
+   },
+   "source": {
+    "ip": "203.0.113.5"
+   },
+   "http": {
+    "request": {
+     "method": "GET"
+    }
+   },
+   "url": {
+    "path": "/export"
+   },
+   "user_agent": {
+    "original": "ua"
+   },
+   "observer": {
+    "vendor": "Xtarwall",
+    "product": "XDefend",
+    "type": "waf"
+   },
+   "tags": [
+    "response_tripwire",
+    "not_scannable"
+   ]
+  },
+  "siem": {
+   "TimeGenerated": "2025-12-24T08:00:00.000Z",
+   "Tool": "XDefend",
+   "ToolVersion": "",
+   "Type": "response_tripwire",
+   "Action": "not_scannable",
+   "RuleId": "",
+   "Ref": "",
+   "Severity": "Informational",
+   "Method": "GET",
+   "Path": "/export",
+   "SourceIp": "203.0.113.5",
+   "Asn": "",
+   "Country": "",
+   "UserAgent": "ua",
+   "Message": "Delivered an outgoing response whose tripwire scan timed out: only the first 12 of 300.5 bytes were checked, the rest was not scanned (GET /export)."
+  }
+ }
+]

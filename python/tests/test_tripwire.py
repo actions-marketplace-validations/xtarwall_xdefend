@@ -16,6 +16,7 @@ from xdefend import create_guard
 HERE = os.path.dirname(os.path.abspath(__file__))
 CASES = json.load(open(os.path.join(HERE, "..", "..", "conformance", "tripwire-cases.json"), encoding="utf-8"))
 CAPS = {"untypedOptions"}   # Python takes any value; it has no explicit response flush (ASGI / WSGI / Django)
+# Python runs the STRICT (never silent) answers where a case has them: a block-mode event stream is still counted
 MARK = "CANARY_7f3a9b2c4d"
 THROWS = {"not a string": "not a string", "not an object": r"markers, maxScan", "no usable marker": "no usable marker",
           "onTimeout": "onTimeout"}
@@ -129,38 +130,63 @@ class _Resp(dict):
         self.closed = True
 
 
-def run_django(settings, status, headers, chunks, streaming):
-    django = types.ModuleType("django")
-    conf = types.ModuleType("django.conf")
-    http = types.ModuleType("django.http")
-    conf.settings = types.SimpleNamespace(XDEFEND=settings)
-    http.HttpResponse = lambda text, status=200, content_type=None: _Resp(text, status, content_type)
-    saved = {k: sys.modules.get(k) for k in ("django", "django.conf", "django.http")}
-    sys.modules.update({"django": django, "django.conf": conf, "django.http": http})
-    try:
-        from xdefend.django import XDefendMiddleware
+class ImproperlyConfigured(Exception):
+    pass
 
-        def view(req):
-            r = _Resp(status=status, streaming=list(chunks)) if streaming else _Resp(b"".join(chunks), status)
-            for k, v in headers.items():
-                r[k] = v
-            return r
-        mw = XDefendMiddleware(view)
-        req = types.SimpleNamespace(META={"REQUEST_METHOD": "GET", "PATH_INFO": "/export", "QUERY_STRING": "token=SECRET",
-                                          "REMOTE_ADDR": "203.0.113.5", "HTTP_USER_AGENT": UA}, body=b"")
-        r = mw(req)
-        body = b"".join(r.streaming_content) if r.streaming else r.content
-        return r.status_code, {k.lower(): v for k, v in r.items()}, body
-    finally:
-        for k, v in saved.items():
+
+class fake_django(object):
+    """sys.modules stand-ins for django.conf / django.http / django.core.exceptions."""
+
+    def __init__(self, settings, middleware=None):
+        self.settings, self.middleware = settings, middleware
+
+    def __enter__(self):
+        django = types.ModuleType("django")
+        conf = types.ModuleType("django.conf")
+        http = types.ModuleType("django.http")
+        core = types.ModuleType("django.core")
+        exc = types.ModuleType("django.core.exceptions")
+        conf.settings = types.SimpleNamespace(XDEFEND=self.settings)
+        if self.middleware is not None:
+            conf.settings.MIDDLEWARE = self.middleware
+        http.HttpResponse = lambda text, status=200, content_type=None: _Resp(text, status, content_type)
+        exc.ImproperlyConfigured = ImproperlyConfigured
+        mods = {"django": django, "django.conf": conf, "django.http": http, "django.core": core, "django.core.exceptions": exc}
+        self.saved = {k: sys.modules.get(k) for k in mods}
+        sys.modules.update(mods)
+        from xdefend.django import XDefendMiddleware
+        return XDefendMiddleware
+
+    def __exit__(self, *a):
+        for k, v in self.saved.items():
             if v is None:
                 sys.modules.pop(k, None)
             else:
                 sys.modules[k] = v
 
 
+def django_request(**meta):
+    m = {"REQUEST_METHOD": "GET", "PATH_INFO": "/export", "QUERY_STRING": "token=SECRET", "REMOTE_ADDR": "203.0.113.5",
+         "HTTP_USER_AGENT": UA}
+    m.update(meta)
+    return types.SimpleNamespace(META=m, body=b"")
+
+
+def run_django(settings, status, headers, chunks, streaming):
+    with fake_django(settings) as XDefendMiddleware:
+        def view(req):
+            r = _Resp(status=status, streaming=list(chunks)) if streaming else _Resp(b"".join(chunks), status)
+            for k, v in headers.items():
+                r[k] = v
+            return r
+        mw = XDefendMiddleware(view)
+        r = mw(django_request())
+        body = b"".join(r.streaming_content) if r.streaming else r.content
+        return r.status_code, {k.lower(): v for k, v in r.items()}, body
+
+
 def check(case, status, hs, body, events):
-    exp = case["expect"]
+    exp = case.get("expectStrict", case["expect"])
     original = b"".join(chunks_of(case))
     assert status == exp["status"], (case["id"], status)
     assert body == (original if exp["body"] == "original" else exp["body"].encode()), (case["id"], body[:80])
@@ -279,16 +305,35 @@ def test_asgi_app_that_never_ends_its_body_is_still_scanned_when_it_returns():
     assert sent[0]["status"] == 403 and sent[1]["body"] == b"Forbidden"
 
 
-def test_wsgi_legacy_write_goes_live_unscanned_and_exc_info_replaces_the_deferred_head():
+def test_wsgi_legacy_write_is_held_and_scanned_and_exc_info_replaces_the_deferred_head():
     events = []
     g = make_guard("block", {"markers": [MARK]}, events)
 
     def legacy(environ, start_response):
         write = start_response("200 OK", [("content-type", "text/plain")])
-        write(MARK.encode())   # documented residual: write() is delivered live, unscanned
+        write(MARK.encode())   # held and scanned like the iterable (PEP 3333 lets write() buffer)
+        write(b"more")         # after the refusal is decided: swallowed
         return []
     status, hs, body = run_wsgi(g, 0, {}, [], app=legacy)
-    assert (status, body) == (200, MARK.encode()) and events == []
+    assert (status, body) == (403, b"Forbidden") and [e["action"] for e in events] == ["blocked"]
+
+    events.clear()
+
+    def clean(environ, start_response):
+        write = start_response("200 OK", [("content-type", "text/plain")])
+        write(b"hello ")
+        return [b"world"]
+    assert run_wsgi(g, 0, {}, [], app=clean)[::2] == (200, b"hello world") and events == []
+
+    big = make_guard("block", {"markers": [MARK], "maxScan": 256}, events)
+
+    def past_cap(environ, start_response):   # a write that fills the window goes live; later writes stream
+        write = start_response("200 OK", [])
+        write(b"x" * 300)
+        write(MARK.encode())
+        return [b"!"]
+    # (run_wsgi returns the iterable's bytes, then what went through the real write())
+    assert run_wsgi(big, 0, {}, [], app=past_cap)[::2] == (200, b"!" + b"x" * 300 + MARK.encode())
 
     def retry(environ, start_response):
         start_response("200 OK", [("x-first", "1")])
@@ -298,14 +343,311 @@ def test_wsgi_legacy_write_goes_live_unscanned_and_exc_info_replaces_the_deferre
     assert (status, body, hs.get("x-err")) == (500, b"error page", "1")
 
 
-def test_wsgi_and_django_refuse_with_the_shared_answer_and_warn_once_on_encoded_bodies():
+def test_not_scannable_is_an_event_every_time_and_on_error_is_warned_once():
     events, errors = [], []
     g = make_guard("block", {"markers": [MARK]}, events, errors)
     for _ in range(3):
         status, hs, body = run_wsgi(g, 200, {"content-encoding": "gzip"}, [MARK.encode()])
         assert (status, body) == (200, MARK.encode())
-    assert [e["action"] for e in events] == ["not_scannable"] and len(errors) == 1, "warned once per guard, not per request"
+    assert [e["action"] for e in events] == ["not_scannable"] * 3 and len(errors) == 1, "every response, one warning"
     assert "compression middleware" in str(errors[0]) and MARK not in str(errors[0])
+    for e in events:
+        assert e["ref"] is None and e["path"] == "/export"
+
+
+# ---- observe mode: a client that goes away early cannot skip the event (items 2, 6) --------------------------------
+def test_observe_records_at_a_full_window_before_the_body_ends():
+    for adapter in ("asgi", "wsgi"):
+        events = []
+        g = make_guard("observe", {"markers": [MARK], "maxScan": 256}, events)
+        seen_at = []
+        chunks = [MARK.encode() + b"x" * 300, b"tail"]
+
+        if adapter == "asgi":
+            async def app(scope, receive, send):
+                await send({"type": "http.response.start", "status": 200, "headers": []})
+                await send({"type": "http.response.body", "body": chunks[0], "more_body": True})
+                seen_at.append(len(events))
+                raise ConnectionResetError("client went away")
+
+            async def send(m):
+                pass
+            scope = {"type": "http", "method": "GET", "path": "/export", "raw_path": b"/export", "query_string": b"",
+                     "headers": [], "client": ("203.0.113.5", 1)}
+            with pytest.raises(ConnectionResetError):
+                asyncio.run(g.asgi(app)(scope, _no_body, send))
+        else:
+            def app(environ, start_response):
+                start_response("200 OK", [])
+                return iter(chunks)
+            it = iter(g.wsgi(app)(environ_for(), lambda *a: None))
+            next(it)
+            seen_at.append(len(events))
+        assert seen_at == [1] and [e["action"] for e in events] == ["observed"], adapter
+
+
+def test_observe_records_when_the_server_closes_early_or_the_app_returns_without_ending():
+    events = []
+    g = make_guard("observe", {"markers": [MARK]}, events)
+
+    def app(environ, start_response):
+        start_response("200 OK", [])
+        return iter([MARK.encode(), b"rest"])
+    result = g.wsgi(app)(environ_for(), lambda *a: None)
+    assert next(iter(result)) == MARK.encode()
+    result.close()   # the client went away after the first chunk: close() records what was delivered
+    assert [e["action"] for e in events] == ["observed"]
+    events.clear()
+    g.wsgi(app)(environ_for(), lambda *a: None).close()   # closed before a byte was delivered: nothing leaked
+    assert events == []
+
+    events.clear()
+    sent = []
+
+    async def asgi_app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": MARK.encode(), "more_body": True})
+
+    async def send(m):
+        sent.append(m)
+    scope = {"type": "http", "method": "GET", "path": "/", "raw_path": b"/", "query_string": b"", "headers": [],
+             "client": ("203.0.113.5", 1)}
+    asyncio.run(g.asgi(asgi_app)(scope, _no_body, send))
+    assert [e["action"] for e in events] == ["observed"] and sent[1]["body"] == MARK.encode()
+
+    events.clear()
+    gen_closed = []
+
+    def view(req):
+        def stream():
+            yield MARK.encode()
+            yield b"rest"
+        r = _Resp(streaming=stream())
+        return r
+    with fake_django({"mode": "observe", "hints": False, "on_event": events.append, "response_tripwire": {"markers": [MARK]}}) as M:
+        r = M(view)(django_request())
+        it = r.streaming_content
+        next(it)
+        it.close()   # Django closes the response on a disconnect
+    assert [e["action"] for e in events] == ["observed"]
+
+
+# ---- ASGI: pathsend / zerocopysend, informational messages (item 3) ------------------------------------------------
+async def _no_body():
+    return {"type": "http.request", "body": b"", "more_body": False}
+
+
+def _asgi(g, app, headers=(), extensions=None):
+    sent = []
+
+    async def send(m):
+        sent.append(m)
+    scope = {"type": "http", "method": "GET", "path": "/export", "raw_path": b"/export", "query_string": b"",
+             "headers": list(headers), "client": ("203.0.113.5", 1)}
+    if extensions is not None:
+        scope["extensions"] = extensions
+    asyncio.run(g.asgi(app)(scope, _no_body, send))
+    return scope, sent
+
+
+def test_asgi_app_gets_a_scope_without_pathsend_and_zerocopysend():
+    seen = {}
+
+    async def app(scope, receive, send):
+        seen["ext"] = scope.get("extensions")
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+    ext = {"http.response.pathsend": {}, "http.response.zerocopysend": {}, "http.response.trailers": {}}
+    for mode in ("block", "observe"):
+        scope, sent = _asgi(make_guard(mode, {"markers": [MARK]}, []), app, extensions=ext)
+        assert seen["ext"] == {"http.response.trailers": {}}, mode
+        assert scope["extensions"] is ext and "http.response.pathsend" in ext, "the server's own scope is untouched"
+
+
+def test_asgi_pathsend_after_the_head_is_decided_first_then_not_scannable():
+    for mode in ("block", "observe"):
+        events, errors = [], []
+        g = make_guard(mode, {"markers": [MARK]}, events, errors)
+
+        async def app(scope, receive, send):
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.pathsend", "path": "/srv/file"})
+        scope, sent = _asgi(g, app)
+        assert [m["type"] for m in sent] == ["http.response.start", "http.response.pathsend"], mode
+        assert [e["action"] for e in events] == ["not_scannable"] and "pathsend" in str(errors[0]), mode
+
+    events = []
+    g = make_guard("block", {"markers": [MARK]}, events)
+
+    async def leaky(scope, receive, send):   # held bytes carry the marker: refused before the file goes out
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": MARK.encode(), "more_body": True})
+        await send({"type": "http.response.pathsend", "path": "/srv/file"})
+    scope, sent = _asgi(g, leaky)
+    assert sent[0]["status"] == 403 and len(sent) == 2 and [e["action"] for e in events] == ["blocked"]
+
+
+def test_asgi_informational_message_before_the_head_is_forwarded_and_the_body_still_held():
+    events = []
+    g = make_guard("block", {"markers": [MARK]}, events)
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.early_hint", "links": [b"</a.css>; rel=preload"]})
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": MARK.encode()})
+    scope, sent = _asgi(g, app)
+    assert sent[0]["type"] == "http.response.early_hint" and sent[1]["status"] == 403
+    assert [e["action"] for e in events] == ["blocked"]
+
+
+# ---- block mode: the request the app sees (items 4, 5; lesson 12) -------------------------------------------------
+HOSTILE = {"range": "bytes=5-", "if-range": '"etag"', "accept-encoding": "gzip, br", "accept-charset": "utf-16",
+           "accept": "text/html;charset=utf-16, */*"}
+
+
+def test_block_mode_app_sees_no_range_and_identity_encoding_observe_sees_the_request_unchanged():
+    for mode in ("block", "observe"):
+        seen = {}
+
+        async def app(scope, receive, send):
+            seen["asgi"] = {k.decode(): v.decode() for k, v in scope["headers"]}
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+        scope, _ = _asgi(make_guard(mode, {"markers": [MARK]}, []), app,
+                         headers=[(k.encode(), v.encode()) for k, v in HOSTILE.items()])
+        assert {k.decode(): v.decode() for k, v in scope["headers"]} == HOSTILE, "the server's scope is untouched"
+
+        def wapp(environ, start_response):
+            seen["wsgi"] = {k: environ.get(k) for k in ("HTTP_RANGE", "HTTP_IF_RANGE", "HTTP_ACCEPT_ENCODING",
+                                                        "HTTP_ACCEPT_CHARSET", "HTTP_ACCEPT")}
+            start_response("200 OK", [])
+            return [b"ok"]
+        env = environ_for()
+        env.update({"HTTP_" + k.upper().replace("-", "_"): v for k, v in HOSTILE.items()})
+        b"".join(make_guard(mode, {"markers": [MARK]}, []).wsgi(wapp)(env, lambda *a: None))
+        assert env["HTTP_RANGE"] == "bytes=5-" and env["HTTP_ACCEPT_ENCODING"] == "gzip, br"
+        if mode == "block":
+            assert seen["asgi"] == {"accept": "text/html, */*", "accept-encoding": "identity"}
+            assert seen["wsgi"] == {"HTTP_RANGE": None, "HTTP_IF_RANGE": None, "HTTP_ACCEPT_ENCODING": "identity",
+                                    "HTTP_ACCEPT_CHARSET": None, "HTTP_ACCEPT": "text/html, */*"}
+        else:
+            assert seen["asgi"] == HOSTILE
+            assert seen["wsgi"]["HTTP_RANGE"] == "bytes=5-" and seen["wsgi"]["HTTP_ACCEPT_ENCODING"] == "gzip, br"
+
+
+def test_django_block_mode_view_sees_stripped_meta_and_meta_is_restored_after():
+    seen = {}
+
+    def view(req):
+        seen["meta"] = {k: req.META.get(k) for k in ("HTTP_RANGE", "HTTP_IF_RANGE", "HTTP_ACCEPT_ENCODING", "HTTP_ACCEPT_CHARSET")}
+        seen["headers_cached"] = "headers" in req.__dict__
+        return _Resp(b"ok")
+    meta = {"HTTP_" + k.upper().replace("-", "_"): v for k, v in HOSTILE.items()}
+    req = django_request(**meta)
+    req.headers = {"Range": "bytes=5-"}   # an earlier middleware read request.headers (Django caches it)
+    with fake_django({"mode": "block", "hints": False, "response_tripwire": {"markers": [MARK]}}) as M:
+        M(view)(req)
+    assert seen["meta"] == {"HTTP_RANGE": None, "HTTP_IF_RANGE": None, "HTTP_ACCEPT_ENCODING": "identity", "HTTP_ACCEPT_CHARSET": None}
+    assert seen["headers_cached"] is False, "the view re-reads headers from the changed META"
+    for k, v in meta.items():
+        assert req.META[k] == v, k
+    assert req.headers == {"Range": "bytes=5-"}
+    req2 = django_request()
+    with fake_django({"mode": "block", "hints": False, "response_tripwire": {"markers": [MARK]}}) as M:
+        M(view)(req2)
+    assert "HTTP_ACCEPT_ENCODING" not in req2.META, "a header that was absent is absent again"
+
+
+# ---- Django middleware order (item 1) ------------------------------------------------------------------------------
+def test_django_refuses_to_start_when_gzip_sits_below_xdefend():
+    on = {"mode": "block", "hints": False, "response_tripwire": {"markers": [MARK]}}
+    bad = ["django.middleware.security.SecurityMiddleware", "xdefend.django.XDefendMiddleware",
+           "django.middleware.gzip.GZipMiddleware"]
+    good = ["django.middleware.gzip.GZipMiddleware", "xdefend.django.XDefendMiddleware",
+            "django.middleware.common.CommonMiddleware"]
+    with fake_django(on, bad) as M:
+        with pytest.raises(ImproperlyConfigured, match="GZipMiddleware is listed BELOW"):
+            M(lambda r: None)
+    with fake_django(on, good) as M:
+        M(lambda r: None)
+    with fake_django({"mode": "block"}, bad) as M:   # the tripwire off: the order does not matter to it
+        M(lambda r: None)
+
+
+# ---- non-UTF-8 response charsets (lesson 12) -----------------------------------------------------------------------
+def test_a_marker_in_a_utf16_response_is_found_in_every_adapter():
+    body = ("data " + MARK).encode("utf-16")
+    ct = {"content-type": "text/plain; charset=UTF-16"}
+    events = []
+    g = make_guard("block", {"markers": [MARK]}, events)
+    assert run_asgi(g, 200, ct, [body])[0] == 403
+    assert run_wsgi(g, 200, ct, [body])[0] == 403
+    for streaming in (False, True):
+        assert run_django({"mode": "block", "hints": False, "on_event": events.append,
+                           "response_tripwire": {"markers": [MARK]}}, 200, ct, [body], streaming)[0] == 403
+    assert [e["action"] for e in events] == ["blocked"] * 4
+    latin = ("x MARK-\u00e9-0001").encode("latin-1")
+    events.clear()
+    g2 = make_guard("observe", {"markers": ["MARK-\u00e9-0001"]}, events)
+    run_asgi(g2, 200, {"content-type": 'text/plain; charset="iso-8859-1"'}, [latin])
+    assert [(e["action"], e["ref"]) for e in events] == [("observed", "1")], "the union of both decodes, counted once"
+
+
+def test_an_undecodable_charset_is_scanned_as_utf8_and_reported_not_scannable():
+    events, errors = [], []
+    g = make_guard("block", {"markers": [MARK]}, events, errors)
+    for cs in ("x-no-such-charset", "rot13"):
+        events.clear()
+        status, hs, body = run_wsgi(g, 200, {"content-type": "text/plain; charset=" + cs}, [b"clean"])
+        assert status == 200 and [e["action"] for e in events] == ["not_scannable"], cs
+        events.clear()
+        assert run_wsgi(g, 200, {"content-type": "text/plain; charset=" + cs}, [MARK.encode()])[0] == 403, cs
+        assert [e["action"] for e in events] == ["blocked"], cs
+    assert len([e for e in errors if "charset" in str(e)]) == 1
+
+
+def test_django_block_streaming_view_that_raises_after_the_marker_is_still_refused():
+    events = []
+
+    def view(req):
+        def stream():
+            yield MARK.encode()
+            raise RuntimeError("database timeout mid-export")
+        return _Resp(streaming=stream())
+    with fake_django({"mode": "block", "hints": False, "on_event": events.append, "response_tripwire": {"markers": [MARK]}}) as M:
+        r = M(view)(django_request())
+    assert (r.status_code, r.content) == (403, b"Forbidden") and [e["action"] for e in events] == ["blocked"]
+
+
+def test_asgi_block_body_after_an_unknown_message_is_still_counted():
+    events = []
+    g = make_guard("block", {"markers": [MARK]}, events)
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"clean ", "more_body": True})
+        await send({"type": "http.response.x-extension"})
+        await send({"type": "http.response.body", "body": MARK.encode()})
+    scope, sent = _asgi(g, app)
+    assert sent[0]["status"] == 200 and [(e["action"], e["ref"]) for e in events] == [("observed", "1")]
+
+
+def test_bomless_big_endian_utf16_is_scanned():
+    events = []
+    g = make_guard("block", {"markers": [MARK]}, events)
+    assert run_wsgi(g, 200, {"content-type": "text/plain; charset=utf-16"}, [("x " + MARK).encode("utf-16-be")])[0] == 403
+
+
+def test_django_async_streaming_and_block_sse_are_never_silent():
+    events = []
+
+    def view(req):
+        r = _Resp(streaming=[MARK.encode()])
+        r.is_async = True
+        return r
+    with fake_django({"mode": "block", "hints": False, "on_event": events.append, "response_tripwire": {"markers": [MARK]}}) as M:
+        M(view)(django_request())
+    assert [e["action"] for e in events] == ["not_scannable"]
 
 
 def test_on_timeout_is_validated_but_has_no_effect():
