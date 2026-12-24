@@ -44,9 +44,9 @@ internal sealed class TripResponse : IHttpResponseBodyFeature
     List<Encoding> alts;
     string badCharset;
 
-    /// <param name="restore">idempotent: puts back the request headers block mode hid from the app (Range, If-Range,
-    /// Accept-Charset, Accept-Encoding); called just before the first byte goes to the inner body, so a compression
-    /// middleware OUTSIDE the guard sees the client's own Accept-Encoding</param>
+    // restore (idempotent): puts back the request headers block mode hid from the app (Range, If-Range, Accept-Charset,
+    // Accept-Encoding); called just before the first byte goes to the inner body, so a compression middleware OUTSIDE
+    // the guard sees the client's own Accept-Encoding
     internal TripResponse(XDefend g, Info info, HttpContext ctx, bool block, IHttpResponseBodyFeature inner, Action restore = null)
     {
         this.restore = restore;
