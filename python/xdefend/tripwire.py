@@ -5,18 +5,37 @@ delivers the body unchanged and records a ``response_tripwire`` event. Off unles
 
 The same limits as the JavaScript guard (conformance/tripwire-cases.json): each marker 8-512 characters counted as JS
 counts them (UTF-16 code units), at most 256 distinct markers; the scan reads the first ``max_scan`` bytes (default
-65536, clamped to [256, 262144]) decoded as UTF-8, and never buffers past that. FAIL OPEN: any error in the wrapper
-delivers the original response untouched (on_error told). The event carries only method, path (no query), ip / asn /
-country, user agent, a timestamp and the COUNT of distinct markers found as ``ref``: never the body, never a marker.
+65536, clamped to [256, 262144]) decoded as UTF-8 AND, when the response declares another charset (UTF-16, Latin-1,
+...), in that charset too (the distinct markers found by either decode are counted); it never buffers past that. FAIL
+OPEN: any error in the wrapper delivers the original response untouched (on_error told). The event carries only
+method, path (no query), ip / asn / country, user agent, a timestamp and the COUNT of distinct markers found as
+``ref``: never the body, never a marker.
 
-Adapters: ASGI (wraps ``send``), WSGI (defers ``start_response`` and wraps the body iterable) and the Django
-middleware (reads ``response.content`` or the first ``streaming_content`` chunks). Not covered, delivered unscanned:
-a WSGI app's legacy ``write()`` callable (it switches the response live), a Django async streaming response, ASGI
-messages other than ``http.response.start`` / ``http.response.body`` (pathsend, zerocopysend, trailers: the response
-goes live). ``on_timeout`` is accepted ("open" / "closed", anything else raises) but, as with the JS ``express()``
-adapter, Python's buffering never waits on a timer, so it has no effect.
+NEVER SILENT (stricter than the JS adapter; the conformance ``expectStrict`` answers):
+  - a response that cannot be scanned is delivered with a ``not_scannable`` event EVERY time (on_error is warned once
+    per guard per reason): a Content-Encoding other than identity (mount your compression middleware OUTSIDE the
+    guard, so it wraps it and compresses after the scan; in Django list GZipMiddleware ABOVE XDefendMiddleware), an
+    ASGI ``http.response.pathsend`` / ``zerocopysend`` message, an undecodable response charset, a Django async
+    streaming response, a body sent before the response head;
+  - a block-mode response that goes live unscanned-so-far (``text/event-stream``) keeps being counted up to
+    ``max_scan`` and a delivered marker is recorded as ``observed``;
+  - observe mode records as soon as ``max_scan`` bytes were seen, else when the body ends, the app returns or raises,
+    or the server closes the response (a client that disconnects early cannot skip the event).
+With the tripwire on, the app gets a copy of the ASGI scope without the pathsend / zerocopysend extensions (file bytes
+then arrive as body messages and are scanned). In BLOCK mode the app also sees the request without Range / If-Range
+(a partial response could split a marker across requests) and Accept-Charset, with charset parameters removed from
+Accept and with ``Accept-Encoding: identity`` (a body it compresses itself could not be scanned): a scope / environ
+copy for ASGI / WSGI, Django's request.META changed for the view and restored after it. Observe mode never changes
+the request.
+
+Adapters: ASGI (wraps ``send``), WSGI (defers ``start_response`` and wraps the body iterable; the legacy ``write()``
+callable is held and scanned like the iterable, as PEP 3333 allows) and the Django middleware (reads
+``response.content`` or the first ``streaming_content`` chunks). Python has no response flush to honour: an empty ASGI
+body message with more_body is held like any other. ``on_timeout`` is accepted ("open" / "closed", anything else
+raises) but, as with the JS ``express()`` adapter, Python's buffering never waits on a timer, so it has no effect.
 """
 
+import codecs
 import math
 import re
 
@@ -24,8 +43,20 @@ TRIP_MAXSCAN = {"default": 65536, "min": 256, "max": 262144}
 TRIP_MARKER = {"minLen": 8, "maxLen": 512, "maxCount": 256}
 TRIP_ON_TIMEOUT = ("open", "closed")
 _SSE_RE = re.compile(r"^text/event-stream\b", re.I)
-_ENCODING_WARNING = ("response tripwire: response is %s-encoded and was not scanned; mount the guard AFTER your "
-                     "compression middleware so it scans the plaintext body")
+_CHARSET_RE = re.compile(r";\s*charset\s*=\s*(\"[^\"]*\"|[^;,\s]*)", re.I)
+_FILE_SENDS = ("http.response.pathsend", "http.response.zerocopysend")
+_WARN = {
+    "encoding": ("response tripwire: a response is %s-encoded and was not scanned; mount your compression middleware "
+                 "OUTSIDE the guard (wrapping it, so it compresses after the scan; Django: GZipMiddleware ABOVE "
+                 "XDefendMiddleware). Each such response gets a not_scannable event"),
+    "file": ("response tripwire: a response was sent as %s and was not scanned (the app was given a scope without "
+             "that extension but used it anyway). Each such response gets a not_scannable event"),
+    "charset": ("response tripwire: a response declares the charset %s, which cannot be decoded; only its UTF-8 "
+                "reading was scanned. Each such response gets a not_scannable event"),
+    "async": ("response tripwire: a %s cannot be read by the synchronous Django middleware and was not scanned. "
+              "Each such response gets a not_scannable event"),
+    "unscanned": ("response tripwire: %s, so it was not scanned. Each such response gets a not_scannable event"),
+}
 
 
 def _u16len(s):
@@ -73,14 +104,37 @@ def parse_tripwire(rt, opt, clamp):
     return markers, max_scan, on_timeout
 
 
-def scan_count(buf, cap, markers):
-    """how many distinct markers appear in the first ``cap`` bytes, decoded as UTF-8 (a cut or invalid sequence becomes
-    U+FFFD). Never raises: a failure fails open to 0."""
+def scan_count(buf, cap, markers, charset=None):
+    """how many DISTINCT markers appear in the first ``cap`` bytes, decoded as UTF-8 and, when ``charset`` names
+    another text codec, decoded in that charset as well (a cut or invalid sequence becomes U+FFFD). Never raises: a
+    failure fails open to 0."""
     try:
-        text = bytes(buf[:cap]).decode("utf-8", "replace")
-        return sum(1 for m in markers if m in text)
+        raw = bytes(buf[:cap])
+        texts = [raw.decode("utf-8", "replace")]
+        if charset:
+            texts.append(raw.decode(charset, "replace"))
+        return sum(1 for m in markers if any(m in t for t in texts))
     except Exception:
         return 0
+
+
+def response_charset(content_type):
+    """(codec, bad): the Python codec of a declared charset other than UTF-8 (None when absent or UTF-8), or the
+    declared name in ``bad`` when it is not a text codec Python can decode."""
+    m = _CHARSET_RE.search(content_type or "")
+    if not m:
+        return None, ""
+    name = m.group(1).strip().strip('"').strip()
+    if not name:
+        return None, ""
+    try:
+        ci = codecs.lookup(name)
+        if not getattr(ci, "_is_text_encoding", True):
+            raise LookupError(name)
+        b"".decode(ci.name)
+    except Exception:
+        return None, name[:40]
+    return (None if ci.name == "utf-8" else ci.name), ""
 
 
 def _encoded(value):
@@ -89,12 +143,19 @@ def _encoded(value):
 
 
 class _Scan(object):
-    """the per-response state shared by every adapter: the first max_scan bytes and the guard hooks."""
+    """the per-response state shared by every adapter: the first max_scan bytes, the declared charset and the guard
+    hooks. ``reported`` keeps a response to one observed/blocked decision event."""
 
     def __init__(self, guard, info):
         self.guard, self.info = guard, info
         self.markers, self.cap = guard._trip[0], guard._trip[1]
         self.buf = bytearray()
+        self.charset, self.bad_charset = None, ""
+        self.reported = False
+        self.charset_warned = False
+
+    def set_type(self, content_type):
+        self.charset, self.bad_charset = response_charset(content_type)
 
     def add(self, chunk):
         if chunk and len(self.buf) < self.cap:
@@ -105,19 +166,101 @@ class _Scan(object):
         return len(self.buf) >= self.cap
 
     def count(self):
-        return scan_count(self.buf, self.cap, self.markers)
+        """the distinct markers in what was seen; when none and the declared charset is undecodable, one
+        not_scannable event for this response (the bytes were only read as UTF-8)."""
+        n = scan_count(self.buf, self.cap, self.markers, self.charset)
+        if not n and self.bad_charset and self.buf and not self.charset_warned:
+            self.charset_warned = True
+            self.not_scannable("charset", self.bad_charset)
+        return n
 
     def event(self, action, count):
+        self.reported = True
         self.guard._trip_event(self.info, action, count)
 
-    def not_scannable(self, enc):
-        self.guard._trip_not_scannable(self.info, _ENCODING_WARNING % enc)
+    def report(self):
+        """observe (or a block-mode response delivered live): record a delivered marker once. Never raises."""
+        if self.reported:
+            return
+        self.reported = True
+        try:
+            n = self.count()
+            if n:
+                self.event("observed", n)
+        except Exception as e:
+            self.guard._on_error(e)
+
+    def not_scannable(self, reason, what):
+        self.guard._trip_not_scannable(self.info, reason, _WARN[reason] % what)
 
 
 def _refusal():
     from .rules import SPEC
     R = SPEC["guard"]["responses"]
     return R["blocked"]["status"], R["blocked"]["text"], R["contentType"]
+
+
+# ---- the request a block-mode app sees ----------------------------------------------------------------------------
+_MISSING = object()
+_ACCEPT_CHARSET_PARAM = re.compile(r";\s*charset\s*=\s*(\"[^\"]*\"|[^;,]*)", re.I)
+
+
+def _strip_accept_charset(accept):
+    return _ACCEPT_CHARSET_PARAM.sub("", accept)
+
+
+def block_meta(meta):
+    """change a WSGI environ / Django request.META in place for a block-mode app (no Range / If-Range /
+    Accept-Charset, no charset in Accept, Accept-Encoding identity); returns what to hand ``restore_meta``."""
+    saved = {}
+
+    def put(k, v):
+        if k not in saved:
+            saved[k] = meta.get(k, _MISSING)
+        if v is None:
+            meta.pop(k, None)
+        else:
+            meta[k] = v
+    for k in ("HTTP_RANGE", "HTTP_IF_RANGE", "HTTP_ACCEPT_CHARSET"):
+        if k in meta:
+            put(k, None)
+    put("HTTP_ACCEPT_ENCODING", "identity")
+    acc = meta.get("HTTP_ACCEPT")
+    if isinstance(acc, str) and "charset" in acc.lower():
+        put("HTTP_ACCEPT", _strip_accept_charset(acc))
+    return saved
+
+
+def restore_meta(meta, saved):
+    for k, v in saved.items():
+        if v is _MISSING:
+            meta.pop(k, None)
+        else:
+            meta[k] = v
+
+
+_DROP_HEADERS = (b"range", b"if-range", b"accept-charset", b"accept-encoding")
+
+
+def app_scope(guard, scope):
+    """the ASGI scope the app gets while the tripwire is on: a copy without the pathsend / zerocopysend extensions;
+    in block mode also with the request headers a block-mode app sees (see block_meta). The original is untouched."""
+    sc = dict(scope)
+    ext = scope.get("extensions")
+    if isinstance(ext, dict) and any(k in ext for k in _FILE_SENDS):
+        sc["extensions"] = {k: v for k, v in ext.items() if k not in _FILE_SENDS}
+    if guard.mode() == "block":
+        hs = []
+        for k, v in scope.get("headers") or ():
+            name = bytes(k).lower()
+            if name in _DROP_HEADERS:
+                continue
+            if name == b"accept" and b"charset" in bytes(v).lower():
+                v = _strip_accept_charset(bytes(v).decode("latin-1")).encode("latin-1")
+            hs.append((k, v))
+        hs.append((b"accept-encoding", b"identity"))
+        sc["headers"] = hs
+    return sc
 
 
 # ---- ASGI -----------------------------------------------------------------------------------------------------------
@@ -130,16 +273,24 @@ def _asgi_header(msg, name):
 
 
 class AsgiSend(object):
-    """wraps an ASGI ``send`` for one response. Call ``await finish()`` after the app returns."""
+    """wraps an ASGI ``send`` for one response. Call ``await finish()`` after the app returns (or raises)."""
 
     def __init__(self, guard, info, send):
         self.s = _Scan(guard, info)
         self.send = send
         self.block = guard.mode() == "block"
-        self.state = "buffering"   # buffering | passthrough | blocked | done
+        self.state = "buffering"   # buffering | live | blocked | done
+        self.counting = False      # block mode, live: count the body up to max_scan and record a delivered marker
         self.start = None
         self.held = []
-        self.enc = ""
+
+    def scope(self, scope):
+        """the scope to hand the app (fail open: the original on any error)."""
+        try:
+            return app_scope(self.s.guard, scope)
+        except Exception as e:
+            self.s.guard._on_error(e)
+            return scope
 
     async def __call__(self, msg):
         if self.block:
@@ -148,30 +299,44 @@ class AsgiSend(object):
             self._observe(msg)
             await self.send(msg)
 
-    # observe: never buffers, never delays; a side copy is scanned when the body ends
+    # observe: never buffers, never delays; a side copy of the first max_scan bytes is scanned
     def _observe(self, msg):
         if self.state != "buffering":
             return
         try:
             t = msg.get("type")
             if t == "http.response.start":
-                self.enc = _encoded(_asgi_header(msg, "content-encoding"))
+                enc = _encoded(_asgi_header(msg, "content-encoding"))
+                if enc:
+                    self.state = "done"
+                    self.s.not_scannable("encoding", enc)
+                else:
+                    self.s.set_type(_asgi_header(msg, "content-type"))
             elif t == "http.response.body":
                 self.s.add(msg.get("body") or b"")
-                if not msg.get("more_body", False):
+                if self.s.full or not msg.get("more_body", False):
                     self.state = "done"
-                    if self.enc:
-                        self.s.not_scannable(self.enc)
-                    else:
-                        n = self.s.count()
-                        if n:
-                            self.s.event("observed", n)
+                    self.s.report()
+            elif t in _FILE_SENDS:
+                self.state = "done"
+                self.s.report()
+                self.s.not_scannable("file", t)
         except Exception as e:
             self.s.guard._on_error(e)
 
+    def _count_live(self, msg):
+        try:
+            self.s.add(msg.get("body") or b"")
+            if self.s.full or not msg.get("more_body", False):
+                self.counting = False
+                self.s.report()
+        except Exception as e:
+            self.counting = False
+            self.s.guard._on_error(e)
+
     async def _live(self):
-        """replay what is held and stream the rest unscanned."""
-        self.state = "passthrough"
+        """replay what is held; the rest streams live (counted while ``counting``)."""
+        self.state = "live"
         held, start = self.held, self.start
         self.held, self.start = [], None
         if start is not None:
@@ -191,23 +356,38 @@ class AsgiSend(object):
         await self.send({"type": "http.response.body", "body": text.encode("utf-8")})
 
     def _decide(self, msg):
-        """what to do with one message while buffering: 'hold', 'live' (replay + send this one live), 'live-held'
-        (this one is already held: replay), 'refuse:<n>' or 'end' (held, scanned clean: replay and finish)."""
+        """what to do with one message while buffering: 'forward' (send it, keep buffering), 'hold', 'skip',
+        'live' (replay + send this one live), 'live-held' (this one is already held: replay), 'refuse:<n>' or
+        'end' (held, scanned clean: replay and finish)."""
         t = msg.get("type")
         if t == "http.response.start" and self.start is None:
             self.start = msg
             if _SSE_RE.match(_asgi_header(msg, "content-type")):
+                self.counting = True   # a live stream: still counted, a delivered marker is recorded
+                self.s.set_type(_asgi_header(msg, "content-type"))
                 return "live-held"
             enc = _encoded(_asgi_header(msg, "content-encoding"))
             if enc:
-                self.s.not_scannable(enc)
+                self.s.not_scannable("encoding", enc)
                 return "live-held"
+            self.s.set_type(_asgi_header(msg, "content-type"))
             return "hold"
-        if t != "http.response.body" or self.start is None:
-            return "live"   # trailers, pathsend, zerocopysend, a body before start: deliver unscanned
+        if self.start is None:
+            if t == "http.response.body" or t in _FILE_SENDS:
+                self.s.not_scannable("unscanned", "a body was sent before the response head")
+                return "live"
+            return "forward"   # an informational / extension message before the head: not body, keep buffering
+        if t != "http.response.body":
+            # a non-body message after the head (pathsend, zerocopysend, trailers): what is held is decided first
+            n = self.s.count()
+            if n:
+                return "refuse:%d" % n
+            if t in _FILE_SENDS:
+                self.s.not_scannable("file", t)
+            return "live"
         body, more = msg.get("body") or b"", msg.get("more_body", False)
         if not body and more:
-            return "skip"   # an empty flush message: nothing to scan, nothing to hold
+            return "skip"   # an empty body message: nothing to scan, nothing to hold (no flush to honour)
         self.held.append(msg)
         self.s.add(body)
         if not more or self.s.full:
@@ -221,14 +401,20 @@ class AsgiSend(object):
         if self.state == "blocked":
             return   # the refusal is complete: the app's later messages are swallowed
         if self.state != "buffering":
+            if self.counting and msg.get("type") == "http.response.body":
+                self._count_live(msg)
             await self.send(msg)
             return
         try:
             what = self._decide(msg)
         except Exception as e:   # fail open: deliver the original
             self.s.guard._on_error(e)
-            what = "live-held" if (msg in self.held or msg is self.start) else "live"
+            self.counting = False
+            what = "live-held" if (any(m is msg for m in self.held) or msg is self.start) else "live"
         if what in ("hold", "skip"):
+            return
+        if what == "forward":
+            await self.send(msg)
             return
         if what.startswith("refuse:"):
             await self._refuse(int(what[7:]))
@@ -240,8 +426,19 @@ class AsgiSend(object):
             self.state = "done"
 
     async def finish(self):
-        """the app returned (or raised): a response still held is scanned and refused or delivered."""
-        if not self.block or self.state != "buffering" or self.start is None:
+        """the app returned (or raised): observe records what was seen; a block-mode response still held is scanned
+        and refused or delivered; one that went live records a delivered marker."""
+        if not self.block:
+            if self.state == "buffering":
+                self.state = "done"
+                self.s.report()
+            return
+        if self.state == "live":
+            if self.counting:
+                self.counting = False
+                self.s.report()
+            return
+        if self.state != "buffering" or self.start is None:
             return
         try:
             n = self.s.count()
@@ -262,11 +459,36 @@ def _wsgi_header(headers, name):
     return ""
 
 
-def wsgi_call(guard, info, app, environ, start_response):
-    s = _Scan(guard, info)
-    if guard.mode() != "block":
-        return _wsgi_observe(s, app, environ, start_response)
-    return _wsgi_block(s, app, environ, start_response)
+class _Closing(object):
+    """the body iterable handed back to the WSGI server: iterates ``it``; ``close()`` closes it, then runs
+    ``finalize`` once (the server calls close() even when the client went away early)."""
+
+    def __init__(self, it, finalize):
+        self._it, self._finalize, self._closed = it, finalize, False
+
+    def __iter__(self):
+        return self._it
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            close = getattr(self._it, "close", None)
+            if close is not None:
+                close()
+        finally:
+            self._finalize()
+
+
+def _once(fn):
+    done = []
+
+    def run():
+        if not done:
+            done.append(True)
+            fn()
+    return run
 
 
 def _close(result):
@@ -275,136 +497,230 @@ def _close(result):
         close()
 
 
+def wsgi_call(guard, info, app, environ, start_response):
+    s = _Scan(guard, info)
+    if guard.mode() != "block":
+        return _wsgi_observe(s, app, environ, start_response)
+    try:
+        env = dict(environ)
+        block_meta(env)
+    except Exception as e:   # fail open: the app gets the original environ
+        guard._on_error(e)
+        env = environ
+    return _wsgi_block(s, app, env, start_response)
+
+
 def _wsgi_observe(s, app, environ, start_response):
-    enc = [""]
+    st = {"skip": False}
+
+    def feed(chunk):
+        if st["skip"] or s.reported:
+            return
+        try:
+            s.add(chunk)
+            if s.full:
+                s.report()
+        except Exception as e:
+            s.guard._on_error(e)
 
     def sr(status, headers, exc_info=None):
         try:
-            enc[0] = _encoded(_wsgi_header(headers, "content-encoding"))
+            enc = _encoded(_wsgi_header(headers, "content-encoding"))
+            if enc and not st["skip"]:
+                st["skip"] = True
+                s.not_scannable("encoding", enc)
+            elif not enc:
+                s.set_type(_wsgi_header(headers, "content-type"))
         except Exception as e:
             s.guard._on_error(e)
-        return start_response(status, headers, exc_info) if exc_info is not None else start_response(status, headers)
+        w = start_response(status, headers, exc_info) if exc_info is not None else start_response(status, headers)
+
+        def write(data):   # the legacy write() callable: delivered at once, a side copy counted
+            feed(data)
+            return w(data)
+        return write
 
     result = app(environ, sr)
+    closer = _once(lambda: _close(result))
 
     def body():
         try:
             for chunk in result:
-                try:
-                    s.add(chunk)
-                except Exception as e:
-                    s.guard._on_error(e)
+                feed(chunk)
                 yield chunk
-            try:
-                if enc[0]:
-                    s.not_scannable(enc[0])
-                else:
-                    n = s.count()
-                    if n:
-                        s.event("observed", n)
-            except Exception as e:
-                s.guard._on_error(e)
+            if not st["skip"]:
+                s.report()
         finally:
-            _close(result)
-    return body()
+            closer()
+
+    def finalize():
+        try:
+            if not st["skip"]:
+                s.report()
+        finally:
+            closer()
+    return _Closing(body(), finalize)
+
+
+class _WsgiBlock(object):
+    """block-mode state for one WSGI response: the deferred head, the held chunks (from the iterable or write())."""
+
+    def __init__(self, s, start_response):
+        self.s, self.sr0 = s, start_response
+        self.head = None
+        self.live = False
+        self.real_write = None
+        self.held = []
+        self.checked = False
+        self.refused = 0
+        self.counting = False
+
+    def start_response(self, status, headers, exc_info=None):
+        if self.live:
+            self.real_write = self.sr0(status, headers, exc_info) if exc_info is not None else self.sr0(status, headers)
+            return self.real_write
+        self.head = (status, list(headers), exc_info)   # deferred (a later call with exc_info replaces it)
+        self.checked = False
+        return self.write
+
+    def go_live(self):
+        self.live = True
+        head, self.head = self.head, None
+        if head is not None:
+            self.real_write = self.sr0(head[0], head[1], head[2]) if head[2] is not None else self.sr0(head[0], head[1])
+
+    def count(self, chunk):
+        if not self.counting:
+            return
+        try:
+            self.s.add(chunk)
+            if self.s.full:
+                self.counting = False
+                self.s.report()
+        except Exception as e:
+            self.counting = False
+            self.s.guard._on_error(e)
+
+    def feed(self, chunk):
+        """one body chunk while not live: None (held), "refuse", or the chunks to deliver now, in order (live)."""
+        what = "hold"
+        try:
+            if self.head is None:
+                self.s.not_scannable("unscanned", "a body was sent before start_response")
+                what = "live"
+            elif not self.checked:
+                self.checked = True
+                hs = self.head[1]
+                enc = _encoded(_wsgi_header(hs, "content-encoding"))
+                ct = _wsgi_header(hs, "content-type")
+                if enc:
+                    self.s.not_scannable("encoding", enc)
+                    what = "live"
+                else:
+                    self.s.set_type(ct)
+                    if _SSE_RE.match(ct):
+                        self.counting = True   # a live stream: still counted, a delivered marker is recorded
+                        what = "live"
+            if what == "hold" and chunk:
+                self.held.append(chunk)
+                self.s.add(chunk)
+                if self.s.full:
+                    n = self.s.count()
+                    what = "refuse:%d" % n if n else "live-held"
+        except Exception as e:   # fail open
+            self.s.guard._on_error(e)
+            self.counting = False
+            what = "live-held" if (self.held and self.held[-1] is chunk) else "live"
+        if what == "hold":
+            return None
+        if what.startswith("refuse:"):
+            self.refused = int(what[7:])
+            self.held = []
+            return "refuse"
+        out, self.held = self.held, []
+        if what == "live":
+            self.count(chunk)
+            out.append(chunk)
+        self.go_live()
+        return out
+
+    def end(self):
+        """the body ended: None (refuse) or the held chunks to deliver."""
+        if self.live:
+            if self.counting:
+                self.counting = False
+                self.s.report()
+            return []
+        try:
+            n = self.s.count()
+        except Exception as e:
+            self.s.guard._on_error(e)
+            n = 0
+        if n and self.head is not None:
+            self.refused = n
+            self.held = []
+            return None
+        out, self.held = self.held, []
+        self.go_live()
+        return out
+
+    def write(self, data):
+        """the legacy write() callable: held and scanned like the iterable (PEP 3333 lets write() buffer)."""
+        if self.refused:
+            return None   # the refusal is decided: the app's later writes are swallowed
+        if self.live:
+            self.count(data)
+            return self.real_write(data) if self.real_write is not None else None
+        out = self.feed(data)
+        if out is None or out == "refuse":
+            return None
+        for c in out:
+            if self.real_write is not None:
+                self.real_write(c)
+        return None
+
+    def refusal(self):
+        status, text, ct = _refusal()
+        try:
+            self.s.event("blocked", self.refused)
+        except Exception as e:
+            self.s.guard._on_error(e)
+        self.sr0("%d %s" % (status, text), [("content-type", ct)])
+        return text.encode("utf-8")
 
 
 def _wsgi_block(s, app, environ, start_response):
-    st = {"head": None, "live": False}
-
-    def go_live():
-        """start the real response with the deferred head; returns the real write()."""
-        st["live"] = True
-        head, st["head"] = st["head"], None
-        if head is not None:
-            return start_response(head[0], head[1], head[2]) if head[2] is not None else start_response(head[0], head[1])
-        return None
-
-    def write(data):   # the legacy write() callable: the response goes live, unscanned (documented)
-        w = go_live() if not st["live"] else st.get("write")
-        if w is not None:
-            st["write"] = w
-            return w(data)
-
-    def sr(status, headers, exc_info=None):
-        if st["live"]:
-            w = start_response(status, headers, exc_info) if exc_info is not None else start_response(status, headers)
-            st["write"] = w
-            return w
-        st["head"] = (status, list(headers), exc_info)   # deferred (a later call with exc_info replaces it)
-        return write
-
-    result = app(environ, sr)
+    b = _WsgiBlock(s, start_response)
+    result = app(environ, b.start_response)
+    closer = _once(lambda: _close(result))
 
     def body():
-        held = []
         try:
-            it = iter(result)
-            checked = False
-            for chunk in it:
-                if st["live"]:
+            if b.refused:   # decided while the app was still calling write()
+                yield b.refusal()
+                return
+            for chunk in result:
+                if b.live:
+                    b.count(chunk)
                     yield chunk
                     continue
-                what = "hold"
-                try:
-                    if st["head"] is None:
-                        what = "live"   # a body before start_response: not ours to reorder
-                    elif not checked:
-                        checked = True
-                        hs = st["head"][1]
-                        enc = _encoded(_wsgi_header(hs, "content-encoding"))
-                        if _SSE_RE.match(_wsgi_header(hs, "content-type")):
-                            what = "live"
-                        elif enc:
-                            s.not_scannable(enc)
-                            what = "live"
-                    if what == "hold" and chunk:
-                        held.append(chunk)
-                        s.add(chunk)
-                        if s.full:
-                            n = s.count()
-                            what = "refuse:%d" % n if n else "live-held"
-                except Exception as e:   # fail open
-                    s.guard._on_error(e)
-                    what = "live-held" if (held and held[-1] is chunk) else "live"
-                if what == "hold":
+                out = b.feed(chunk)
+                if out is None:
                     continue
-                if what.startswith("refuse:"):
-                    for out in _wsgi_refuse(s, start_response, int(what[7:])):
-                        yield out
+                if out == "refuse":
+                    yield b.refusal()
                     return
-                go_live()
-                for h in held:
-                    yield h
-                held = []
-                if what == "live":
-                    yield chunk
-            if not st["live"]:
-                try:
-                    n = s.count()
-                except Exception as e:
-                    s.guard._on_error(e)
-                    n = 0
-                if n and st["head"] is not None:
-                    for out in _wsgi_refuse(s, start_response, n):
-                        yield out
-                    return
-                go_live()
-                for h in held:
-                    yield h
+                for c in out:
+                    yield c
+            out = b.end()
+            if out is None:
+                yield b.refusal()
+                return
+            for c in out:
+                yield c
         finally:
-            _close(result)
-    return body()
-
-
-def _wsgi_refuse(s, start_response, n):
-    status, text, ct = _refusal()
-    try:
-        s.event("blocked", n)
-    except Exception as e:
-        s.guard._on_error(e)
-    start_response("%d %s" % (status, text), [("content-type", ct)])
-    yield text.encode("utf-8")
+            closer()
+    return _Closing(body(), closer)
 
 
 def _chain(held, rest):
@@ -414,39 +730,84 @@ def _chain(held, rest):
         yield c
 
 
+def _chain_raise(held, exc):
+    for c in held:
+        yield c
+    raise exc
+
+
 # ---- Django ---------------------------------------------------------------------------------------------------------
+def django_block_request(request):
+    """change request.META for a block-mode view (see block_meta); returns what to hand ``django_restore_request``.
+    A ``request.headers`` cached by an earlier middleware is set aside so the view reads the changed META."""
+    saved = block_meta(request.META)
+    cached = request.__dict__.pop("headers", _MISSING) if hasattr(request, "__dict__") else _MISSING
+    return saved, cached
+
+
+def django_restore_request(request, token):
+    saved, cached = token
+    restore_meta(request.META, saved)
+    if hasattr(request, "__dict__"):
+        request.__dict__.pop("headers", None)
+        if cached is not _MISSING:
+            request.__dict__["headers"] = cached
+
+
+def _observed(s, source, guard):
+    """yield the source unchanged, counting the first max_scan bytes; a marker is recorded at max_scan, at the end,
+    or when the response is closed early (finally)."""
+    try:
+        for chunk in source:
+            if not s.reported:
+                try:
+                    s.add(chunk)
+                    if s.full:
+                        s.report()
+                except Exception as e:
+                    guard._on_error(e)
+            yield chunk
+    finally:
+        s.report()
+
+
 def django_response(guard, info, response, make_refusal):
     """scan a Django response; returns the response to send (the original, or ``make_refusal()`` on a block hit)."""
     s = _Scan(guard, info)
     block = guard.mode() == "block"
     try:
         enc = _encoded(response.get("Content-Encoding") if hasattr(response, "get") else "")
-        sse = bool(_SSE_RE.match((response.get("Content-Type") if hasattr(response, "get") else "") or ""))
+        ct = (response.get("Content-Type") if hasattr(response, "get") else "") or ""
+        sse = bool(_SSE_RE.match(ct))
         streaming = bool(getattr(response, "streaming", False))
         if enc:
-            s.not_scannable(enc)
+            s.not_scannable("encoding", enc)
             return response
+        s.set_type(ct)
         if streaming and getattr(response, "is_async", False):
-            return response   # an async iterator cannot be read from this sync middleware: delivered unscanned
+            s.not_scannable("async", "async streaming response")
+            return response
         if not streaming:
             s.add(response.content)
             n = s.count()
             if n and block and not sse:
                 s.event("blocked", n)
                 return make_refusal()
-            if n and not block:
-                s.event("observed", n)
+            if n:
+                s.event("observed", n)   # observe mode, or a block-mode event stream delivered live
             return response
-        if block:
-            if sse:
-                return response
+        if block and not sse:
             it = iter(response.streaming_content)
             held = []
-            for chunk in it:
-                held.append(chunk)
-                s.add(chunk)
-                if s.full:
-                    break
+            try:
+                for chunk in it:
+                    held.append(chunk)
+                    s.add(chunk)
+                    if s.full:
+                        break
+            except Exception as e:   # the view's own iterator raised: deliver what it gave, then its error
+                response.streaming_content = _chain_raise(held, e)
+                return response
             n = s.count()
             if n:
                 s.event("blocked", n)
@@ -457,22 +818,8 @@ def django_response(guard, info, response, make_refusal):
                 return make_refusal()
             response.streaming_content = _chain(held, it)
             return response
-        source = response.streaming_content
-
-        def observed():
-            for chunk in source:
-                try:
-                    s.add(chunk)
-                except Exception as e:
-                    guard._on_error(e)
-                yield chunk
-            try:
-                n = s.count()
-                if n:
-                    s.event("observed", n)
-            except Exception as e:
-                guard._on_error(e)
-        response.streaming_content = observed()
+        # observe mode, or a block-mode event stream delivered live: counted as it goes out
+        response.streaming_content = _observed(s, response.streaming_content, guard)
         return response
     except Exception as e:   # fail open
         guard._on_error(e)

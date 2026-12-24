@@ -29,7 +29,7 @@ def test_no_network_code_in_the_package():
                 for a in node.names:
                     assert a.name in {"base64", "html", "quopri", "tempfile", "codecs", "hashlib", "hmac", "heapq", "io", "json", "math", "os", "re", "sys", "threading", "zlib", "time", "unicodedata"}, (p, a.name)
             if isinstance(node, ast.ImportFrom) and node.level == 0:
-                assert node.module in {"decimal", "django.conf", "django.http"}, (p, node.module)
+                assert node.module in {"decimal", "django.conf", "django.http", "django.core.exceptions"}, (p, node.module)
 
 
 def test_python_3_9_syntax():

@@ -838,7 +838,7 @@ def asgi_middleware(guard, app):
                 await app(scope, replay, send)
                 return
             try:
-                await app(scope, replay, tsend)
+                await app(tsend.scope(scope), replay, tsend)
             finally:
                 await tsend.finish()
             return

@@ -399,14 +399,16 @@ class Guard(object):
         """one response_tripwire event (observed / blocked): ref is the COUNT of distinct markers found, as a string."""
         self._emit(lambda: self._ev("response_tripwire", action, info, None, str(count)))
 
-    def _trip_not_scannable(self, info, message):
-        """a content-encoded response passed through unscanned: warned ONCE per guard (on_error + one not_scannable
-        event, ref None), as guard.js does -- a mounting mistake, not a per-request event."""
+    def _trip_not_scannable(self, info, reason, message):
+        """a response passed through UNSCANNED (content-encoded, sent as a file, an undecodable charset, ...): a
+        not_scannable event (ref None) to the local on_event sink EVERY time, so no response passes unscanned silently
+        (stricter than guard.js, which warns once); on_error is warned only ONCE per guard per ``reason`` (a mounting
+        mistake is one warning, not a flood)."""
         with self._lock:
-            if "encoding" in self._trip_warned:
-                return
-            self._trip_warned.add("encoding")
-        self._on_error(RuntimeError(message))
+            first = reason not in self._trip_warned
+            self._trip_warned.add(reason)
+        if first:
+            self._on_error(RuntimeError(message))
         self._emit(lambda: self._ev("response_tripwire", "not_scannable", info, None, None))
 
     def _race_identity(self, result):

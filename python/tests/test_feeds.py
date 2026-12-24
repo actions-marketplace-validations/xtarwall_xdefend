@@ -192,3 +192,17 @@ def test_an_on_event_returning_a_coroutine_is_refused_and_closed(capsys):
     assert any("coroutine" in str(e) for e in errs)
     # no "coroutine was never awaited" RuntimeWarning leaks to stderr (the coroutine was closed)
     assert "never awaited" not in capsys.readouterr().err
+
+
+def test_response_tripwire_events_match_node_golden_byte_for_byte():
+    # severity + description + every formatter for response_tripwire events (observed / blocked / not_scannable and the
+    # JS Worker's scan_timeout reason), generated from feeds.js itself (python/tests/fixtures/tripwire_feed_golden.json)
+    rows = json.load(open(os.path.join(os.path.dirname(FIX), "tripwire_feed_golden.json"), encoding="utf-8"))
+    assert len(rows) >= 9
+    for i, r in enumerate(rows):
+        ev = r["ev"]
+        assert feed_severity(ev) == r["severity"], i
+        assert describe_feed_event(ev) == r["message"], i
+        assert json.dumps(to_ocsf(ev)) == json.dumps(r["ocsf"]), i
+        assert json.dumps(to_ecs(ev)) == json.dumps(r["ecs"]), i
+        assert json.dumps(to_siem_event(ev)) == json.dumps(r["siem"]), i
