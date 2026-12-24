@@ -214,9 +214,12 @@ guard object lives across requests there and already keeps the tables.
   block no other /56 or /48). A flood that does fill a family's half only stops NEW blocks in that family and record
   from carrying over; it never turns carry-over off for the other family (tested with no forced record: two /48s in
   two /32s flood every record, and fresh IPv4 decoy touchers and fresh touchers in a third /32 are all still 403 on
-  their next request). Repeat-match windows are only counts, so a family's full window half makes room: a network at
-  its share drops its own oldest window, else that family's most crowded network's oldest goes, and a new source is
-  always counted.
+  their next request). Repeat-match windows are only counts, so a family's full window half makes room, and a new
+  source is always counted: a network at its share drops one of its OWN windows (its oldest below the `matches`
+  threshold, else its window at the threshold closest to falling below it), and a full half drops from that family's
+  most crowded network, windows at the threshold counted, the same way inside it. A less crowded network's window never
+  goes while a more crowded one exists, so a lone visitor's count (or its 429) survives an attacker flooding from 20
+  /16s or /32s (tested; only a crowding network loses its own windows).
   A source whose 429 hold is refused at a cap keeps its own repeat-match window, so that source (and only it) still
   gets 429 while its window is at the `matches` threshold, with `Retry-After` set to when it drops below. There is no
   shared bucket for a record or a network: a full hold table never turns away an unrelated clean visitor.

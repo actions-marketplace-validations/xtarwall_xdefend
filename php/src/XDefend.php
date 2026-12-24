@@ -700,19 +700,25 @@ final class XDefend
             $span = 2 * $this->rl['perMs'];
             $c = array_filter($c, static fn ($w) => $t - $w[0] < $span);
         }
-        $cm = [];
-        foreach ($c as $k => $w) {
-            $cm[$k] = $this->rl ? self::windowEntry($w, $t, $this->rl) : [(float) $w[0], $w[3][0], $w[3][1], 0.0];
-        }
         $byFam = [];
-        foreach ($cm as $k => $w) {
-            $byFam[self::fam($w[2])][$k] = $w;
+        foreach ($c as $k => $w) {
+            $byFam[self::fam($w[3][1])][$k] = $w;
         }
-        $keep = [];
+        $over = count($c) > $max;
         foreach ($byFam as $f => $ws) {
-            $keep += $f === '' ? $ws : self::trimCrowded($ws, SharedState::FAMILY_CAP); // each family to its half
+            $over = $over || ($f !== '' && count($ws) > SharedState::FAMILY_CAP);
         }
-        $c = array_intersect_key($c, self::trimCrowded($keep, $max));
+        if ($over) { // only past a cap: rank every window (noteMatch() normally keeps the caps, so this is rare)
+            $keep = [];
+            foreach ($byFam as $f => $ws) {
+                $cm = [];
+                foreach ($ws as $k => $w) {
+                    $cm[$k] = $this->rl ? self::windowEntry($w, $t, $this->rl) : [(float) $w[0], $w[3][0], $w[3][1], 0.0];
+                }
+                $keep += $f === '' ? $cm : self::trimCrowded($cm, SharedState::FAMILY_CAP); // each family to its half
+            }
+            $c = array_intersect_key($c, self::trimCrowded($keep, $max));
+        }
         // 'x': seconds the stored tables must live (APCu TTL): the latest block / hold end and repeat-match window end
         $end = $t;
         foreach ($b as $e) {

@@ -1760,3 +1760,38 @@ T::test('XD019 13 + 15: a greedy attacker with 1..20 /16s (IPv4) or /32s (IPv6) 
         XDefend\SharedState::$forceRecordForTests = null;
     }
 });
+
+T::test('XD019: export()\'s safety-net trim ranks by the same rule: a record past its IPv4 window half (as an older guard could leave it) keeps a network\'s threshold window (its live 429) while that network has below-threshold windows to drop', function (): void {
+    XDefend\SharedState::$forceRecordForTests = '00';
+    try {
+        $hit = '/?file=../../../../etc/passwd';
+        $errs = [];
+        $mk = xdCapGuard($errs, ['rateLimit' => ['matches' => 2, 'perSeconds' => 60, 'holdSeconds' => 600]], $dir);
+        $two = static function (string $ip) use ($mk, $hit): void {
+            $mk()->decide(xdReq($hit, $ip));
+            $mk()->decide(xdReq($hit, $ip));
+        };
+        for ($n = 0; $n < 8; $n++) { // the IPv4 hold half full
+            for ($i = 0; $i < 4; $i++) {
+                $two('47.' . (10 + $n) . ".$i.1");
+            }
+        }
+        $two('198.51.100.9'); // hold refused: 429 from its own window, the oldest window in the record
+        T::eq(429, $mk()->decide(xdReq('/', '198.51.100.9'))['respond']['status'] ?? null, 'the victim is limited by its own window');
+        $st = XDefend\SharedState::fromOption(['dir' => $dir, 'namespace' => 'fix']);
+        $st->update('00', static function (array $r): array {
+            T::eq(1, count($r['c'] ?? []), 'one window stored: the victim\'s');
+            $w = reset($r['c']);
+            for ($i = 0; $i < 40; $i++) { // 40 newer below-threshold windows in the SAME /24 and /16
+                $r['c'][bin2hex(random_bytes(16))] = [$w[0] + 1 + $i, 0.0, 1.0, $w[3]];
+            }
+            return $r;
+        });
+        T::eq(41, xdFamWindows($dir, '4'), 'the record holds 41 IPv4 windows, past the half');
+        T::eq(404, $mk()->decide(xdReq('/admin-old', '203.0.113.50'))['respond']['status'] ?? null, 'a decoy hit rewrites the record');
+        T::eq(XDefend\SharedState::FAMILY_CAP, xdFamWindows($dir, '4'), 'the trim keeps the IPv4 half');
+        T::eq(429, $mk()->decide(xdReq('/', '198.51.100.9'))['respond']['status'] ?? null, 'the threshold window stayed: below-threshold windows of its network went first');
+    } finally {
+        XDefend\SharedState::$forceRecordForTests = null;
+    }
+});

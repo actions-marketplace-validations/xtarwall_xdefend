@@ -13,6 +13,15 @@
   (once, as above) names the skipped entry numbers, never their text. Over 256 entries, the first 256 stay on and the
   rest are skipped, said in the same message (was: all decoys off). `Globals::decoysFromEnv()` no longer throws: it
   takes an optional second argument that receives the message.
+- **PHP shared store: repeat-match windows, crowdedness first.** When a network is at its window share, it now drops
+  its own oldest window that is below the `matches` threshold, and only if it has none, its window at the threshold
+  closest to falling below it (was: its oldest, even one answering 429). A family's full window half drops from its most
+  crowded network, windows at the threshold counted, by the same rule inside it; a less crowded network's window never
+  goes while a more crowded one exists, no table grows past its cap, and a new source is always counted. The shared
+  store's safety-net trim ranks the same way. So a flood inside a /24 or /16 (or /48, /32) no longer resets a source's
+  429 there while a below-threshold window can go, and a lone visitor's count and 429 survive an attacker with 1 to 20
+  /16s or /32s (tested, with the REVIEW-XD-PR72 repro tests still passing). Trade-off: a crowding network's own windows
+  at the threshold can go to make room for another network's new source.
 - **Go README:** `go get github.com/xtarwall/xdefend/go@latest` (no pinned version), and the sample program's output
   re-run against the published `v0.1.8`.
 
