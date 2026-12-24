@@ -22,7 +22,9 @@ auto_prepend_file = /path/to/vendor/xtarwall/xdefend/prepend.php
 ```
 
 Options come from the environment (`XDEFEND_MODE=block`, `XDEFEND_DISABLE=rule.a,rule.b`, `XDEFEND_HINTS=0`,
-`XDEFEND_PROXY_HOPS=1`, `XDEFEND_MAX_READ`, `XDEFEND_MAX_UPLOAD`, and the response tripwire below:
+`XDEFEND_PROXY_HOPS=1`, `XDEFEND_MAX_READ`, `XDEFEND_MAX_UPLOAD`, decoy routes `XDEFEND_DECOYS=/admin-old,/wp-login.php`
+(exact paths, comma-separated; a touch answers 404 and, with the shared store, that source's next request 403; a bad
+entry is written to the error log and leaves only the decoy routes off), and the response tripwire below:
 `XDEFEND_TRIPWIRE_MARKERS` or `XDEFEND_TRIPWIRE_MARKERS_FILE`, `XDEFEND_TRIPWIRE_MAX_SCAN`; under FPM set them with
 `env[XDEFEND_MODE] = block` in the pool).
 Tested: `tests/PhpParserTest.php` starts `php -d auto_prepend_file=php/prepend.php -S …` with an app that holds no XDefend code.
@@ -199,9 +201,11 @@ guard object lives across requests there and already keeps the tables.
   store does not list visitor addresses. Every write drops expired entries. **Caps never evict a block or a hold:** a
   record holds at most 64 live blocks, 64 live 429 holds and 64 repeat-match windows (16384 / 256), **split by address
   family**: 32 of each for IPv4 and 32 for IPv6, so an IPv6 flood can never use up IPv4 carry-over (or the reverse).
-  Within a family one wide network (an IPv4 /16, an IPv6 /32) holds at most 4 (1/8 of the family's half) and one IPv4
-  /24 or IPv6 /48 at most 2 (1/16), so filling a family's half of a record takes 8 or more distinct /16s or /32s (real
-  allocations, not two free tunnel /48s). A live block or hold is never pushed out to make room and a
+  Below 3/4 of a family's half (24 of 32) any network may use the free slots, so one rotating /48 in an otherwise quiet
+  record keeps carrying its blocks. From 3/4 on, a wide network (an IPv4 /16, an IPv6 /32) gets no NEW block or hold
+  past 4 (1/8 of the half) and an IPv4 /24 or IPv6 /48 none past 2 (1/16), so one network holds at most 3/4 of a half
+  and the last quarter goes to networks still under their shares (filling a half takes 3 or more distinct /16s or /32s;
+  tested: one /48 floods, a lone /48 in another /32 still gets its block). A live block or hold is never pushed out to make room and a
   network is never blocked as a whole: at a cap the NEW block or hold is not carried over (the request is still
   answered; `onError` is told once: `store cap reached for a network`), and a decoy block refused at a cap takes no lock
   and writes nothing. So a flood can neither unblock itself or anyone else nor lock out a shared network (tested: 5000
@@ -211,14 +215,17 @@ guard object lives across requests there and already keeps the tables.
   two /32s flood every record, and fresh IPv4 decoy touchers and fresh touchers in a third /32 are all still 403 on
   their next request). Repeat-match windows are only counts, so a family's full window half makes room: a network at
   its share drops its own oldest window, else that family's most crowded network's oldest goes, and a new source is
-  always counted.
+  counted. The one exception: a window already at the threshold (a source whose hold was refused, below) is never
+  dropped; when nothing else can go, the NEW window is not carried over (`onError`: the cap message, once).
   A source whose 429 hold is refused at a cap keeps its own repeat-match window, so that source (and only it) still
   gets 429 while its window is at the `matches` threshold, with `Retry-After` set to when it drops below. There is no
   shared bucket for a record or a network: a full hold table never turns away an unrelated clean visitor.
 - **Never turns the guard off:** a record file over 256 KiB, unreadable or corrupt is treated as empty (`onError` told
   once a day) and the next write replaces it. A temp file left by a worker killed mid-write is swept after 5 minutes. If
   the default folder is refused (on a shared host another local user can pre-create `/tmp/xdefend-<your uid>`), a
-  second default (`xdefend-<uid>-<hash of the app root>`) is used; if that is refused too, `onError` is told to set
+  second default (`xdefend-<uid>-<hash of the app root>`) is used, then `~/.cache/xdefend` in your own home folder
+  (from `posix_getpwuid()`, else `$HOME`), which no other user can create, each checked the same way; if all are
+  refused (for example a `www-data` home you cannot write), `onError` is told to set
   `XDEFEND_SHARED_STATE_DIR` (or the `dir` option): once per process, so once per request under FPM, as there is no
   folder to keep a marker in. A store folder that is a symlink, not ours or open to others, a symlinked
   or foreign store file, or any other I/O error reaches `onError`, and the guard carries on with per-process state for
