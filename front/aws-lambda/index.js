@@ -11,6 +11,7 @@
 //
 // Blocks and rate-limit holds live in memory per Lambda execution environment (each warm instance has its own).
 import { createLiveGuard } from "@xtarwall/xdefend";
+import { trapOptionsSync } from "../traps.js";
 import { fromForwardedFor, cleanIp, stripHopByHop, parseMode, parseList, logDecision, jsonLog, bodyPolicy, bodyText, bodyGate, decideViews, isBlocking,
   safePath, steeringValue, rewriteForwarding, CLIENT_FORWARDING, MAX_BODY, clampBody } from "../shared.js";
 
@@ -104,11 +105,16 @@ export function toLambdaResponse(kind, event, r) {
   return { statusCode: r.status, headers, body: r.text, isBase64Encoded: false };
 }
 
+/** opts.env = the XDEFEND_* settings (default process.env), read once at cold start: trap settings too (decoy routes,
+ *  canary keys, block seconds, repeat limits; a bad value throws; the tripwire, honey records and strict uploads are
+ *  refused by name: a Lambda never sees the response as it is sent) */
 function guardFrom(opts) {
+  const env = opts.env ?? process.env;
   return opts.guard || createLiveGuard({
-    mode: parseMode(opts.mode ?? process.env.XDEFEND_MODE, (m) => console.warn(m)),
-    disable: opts.disable ?? parseList(process.env.XDEFEND_DISABLE),
+    mode: parseMode(opts.mode ?? env.XDEFEND_MODE, (m) => console.warn(m)),
+    disable: opts.disable ?? parseList(env.XDEFEND_DISABLE),
     hints: false,
+    ...trapOptionsSync(env, "function").guardOptions,
     ...(opts.guardOptions || {}),
   });
 }
@@ -141,7 +147,7 @@ export function withXDefend(handler, opts = {}) {
   if (typeof handler !== "function") throw new Error("withXDefend: handler must be a function");
   const guard = guardFrom(opts);
   const log = logOf(opts);
-  const policy = bodyPolicy(opts, process.env);
+  const policy = bodyPolicy(opts, opts.env ?? process.env);
   return async (event, context) => {
     let c = null;
     try { c = await check(guard, log, event, policy); } catch { c = null; }   // fail open
@@ -158,11 +164,11 @@ export function withXDefend(handler, opts = {}) {
  *   log?: false | ((rec: object) => void) }} [opts]
  */
 export function createOriginForwarder(opts = {}) {
-  const upstream = parseUpstream(opts.upstream ?? process.env.XDEFEND_UPSTREAM);
+  const upstream = parseUpstream(opts.upstream ?? (opts.env ?? process.env).XDEFEND_UPSTREAM);
   const f = opts.fetch || ((...a) => fetch(...a));
   const guard = guardFrom(opts);
   const log = logOf(opts);
-  const policy = bodyPolicy(opts, process.env);
+  const policy = bodyPolicy(opts, opts.env ?? process.env);
   const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 25_000;
   return async (event) => {
     const kind = eventKind(event);
@@ -240,11 +246,15 @@ const EDGE_UNTOUCHABLE = ["x-forwarded-for", "x-real-ip", "x-forwarded-proto"];
  * Forwarding headers: the client's are deleted from the request CloudFront sends on, except X-Forwarded-For (CloudFront
  * appends the viewer address on the right: your origin reads the right-most entry) and X-Real-IP / X-Forwarded-Proto
  * (CloudFront does not let a function change those two; do not trust them at the origin).
+ * Trap settings: pass them in code as opts.env, an object with the same XDEFEND_* names as the other adapters (decoy routes,
+ * canary keys, block seconds, repeat limits; checked by the same parser, a bad value throws; no *_FILE here).
  * @param {{ guard?: any, mode?: "observe"|"block", guardOptions?: object, inspectBody?: boolean, maxBody?: number,
- *   uninspectable?: "refuse"|"pass", oversizeBody?: "refuse"|"pass-binary"|"pass", log?: false | ((rec: object) => void) }} [opts]
+ *   uninspectable?: "refuse"|"pass", oversizeBody?: "refuse"|"pass-binary"|"pass", log?: false | ((rec: object) => void),
+ *   env?: Record<string, string | undefined> }} [opts]
  */
 export function createEdgeHandler(opts = {}) {
-  const guard = opts.guard || createLiveGuard({ mode: opts.mode === "block" ? "block" : "observe", hints: false, ...(opts.guardOptions || {}) });
+  const traps = opts.env ? trapOptionsSync(opts.env, "function").guardOptions : {};   // never process.env: Lambda@Edge has none
+  const guard = opts.guard || createLiveGuard({ mode: opts.mode === "block" ? "block" : "observe", hints: false, ...traps, ...(opts.guardOptions || {}) });
   const log = logOf(opts);
   const policy = bodyPolicy(opts);   // Lambda@Edge has no environment variables
   return async (event) => {

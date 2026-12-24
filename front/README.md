@@ -15,7 +15,7 @@ request goes through); block answers a match `403` before it reaches your app, a
 **These pieces forward traffic.** The guard itself has no network code. The proxy, the Cloudflare Worker and the Lambda
 origin forwarder are proxies: they open connections to the **one** upstream you configure, and to nothing else. They
 live here in `front/`, apart from the library files, and they are not part of the npm package yet. Use the container
-image, or copy the file you need next to `@xtarwall/xdefend` (keep `front/shared.js` beside it).
+image, or copy the file you need next to `@xtarwall/xdefend` (keep `front/shared.js`, `front/traps.js` and `front/traps-core.js` beside it).
 
 **It complements a cloud WAF; it does not replace one.** AWS WAF, Google Cloud Armor, Azure WAF and Cloudflare's WAF
 filter at the network edge with managed rule sets, bot controls and DDoS protection. XDefend adds XDefend's own rules
@@ -167,11 +167,23 @@ unscanned. A marker past `XDEFEND_TRIPWIRE_MAX_SCAN`, split across a pause of mo
 sends anyway, or JSON-escaped is not seen. WebSocket tunnels are not scanned; with the tripwire or honey records on, an
 upstream that refuses a WebSocket upgrade is answered a fixed `502` (its answer is never relayed or drained).
 
-**Which adapters take these settings:** the reverse proxy (all of them; also as the Cloud Run, GKE, Container Apps and
-App Service container) and forward-auth (decoy routes, canary keys, block seconds, repeat limits). The Lambda, Cloud
-Functions, Azure Functions and Cloudflare Worker adapters do not read these variables yet: pass `guardOptions` in code
-(`decoys: createDecoyGuard(...)`, `rateLimit`, `blockSeconds`) for the guard-level ones; the tripwire, honey records and
-strict uploads are not wired there.
+**Which adapters take these settings.** Every adapter checks them with the same parser (`front/traps-core.js`), once,
+before it serves anything; a bad value, or a setting the adapter cannot act on, stops it with a message naming the
+variable (never a key or a marker). Nothing is ever silently ignored.
+
+| Adapter | Decoy routes, canary keys, block seconds, repeat limits | Response tripwire | Honey records, strict uploads | `*_FILE` |
+|---|---|---|---|---|
+| reverse proxy (`front/proxy`, also the Cloud Run, GKE, Container Apps and App Service container) | yes | yes | yes | yes |
+| forward-auth (`XDEFEND_FRONT_MODE=auth`) | yes | refused | refused | yes |
+| AWS Lambda `withXDefend`, `createOriginForwarder` | yes (environment) | refused | refused | yes |
+| Lambda@Edge `createEdgeHandler` | yes, as `opts.env` in code (it has no environment) | refused | refused | refused |
+| Google Cloud Functions, Azure Functions `withXDefend` | yes (environment) | refused | refused | yes |
+| Cloudflare Worker (`front/cloudflare/worker.js`) | yes (vars / secrets; canary keys hashed with Web Crypto) | yes: the library's Worker scan (`maxScan`, the 1 s bound, `XDEFEND_TRIPWIRE_ON_TIMEOUT`) | refused | refused (no file system) |
+
+The function wrappers refuse the tripwire, honey records and strict uploads because they hand the request to your code
+in the same process: they never see the response as it is sent, and the platform has parsed the body before them. Run the
+proxy container for those. The Node wrappers also take `opts.env` (an object with the same names) in place of
+`process.env`; `guardOptions` passed in code still win over the environment.
 
 The image: official Node 24 LTS Alpine, pinned by digest, runs as the `node` user, no `npm install` (no dependencies),
 a `HEALTHCHECK` on the health path.
@@ -372,7 +384,7 @@ first 64 KB from a clone; `XDEFEND_INSPECT_BODY=0` turns it off; `XDEFEND_MAX_BO
   chunked), 8 MB bodies streamed both ways byte for byte, header handling, client IP trust off by default and on when
   told, absolute-form and `CONNECT` refused, health, `502` / `504`, a WebSocket handshake tunnelled (not a full
   WebSocket client) and `h2c` refused, graceful close, `server.js` from the environment;
-- the trap settings (`front/traps.js`): each one parsed from env and from files, each bad value refused without echoing
+- the trap settings (`front/traps-core.js`, read through `front/traps.js` in Node): each one parsed from env and from files, each bad value refused without echoing
   a key or marker, the ranges equal to the library's, and through the proxy: a decoy route `404` and never forwarded,
   then `403` for its source; a canary key `401` (observe mode too, blocking nothing); the tripwire refusing a marked
   upstream response `403` in block mode (body never delivered, upstream asked for `identity`) and logging it in observe

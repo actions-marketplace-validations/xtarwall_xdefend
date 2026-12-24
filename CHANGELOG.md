@@ -14,8 +14,11 @@
   a client charset counts only on a text type, and controls or a binary signature make a body unscanned; a real rule hit
   in any body view wins over `body.unscanned`. Forward-auth takes decoys, canary keys, block
   seconds and repeat limits, and refuses the body / response settings. Every value is checked at start; a bad one stops
-  the server with a message that never carries a key or a marker. All off unless set. Lambda, Cloud Functions, Azure
-  Functions and Worker adapters do not read these variables yet.
+  the server with a message that never carries a key or a marker. All off unless set. The Lambda, Cloud Functions and
+  Azure Functions wrappers (and Lambda@Edge, through `opts.env`) read decoy routes, canary keys, block seconds and repeat
+  limits and refuse the tripwire, honey records and strict uploads by name; the Cloudflare Worker reads the same plus the
+  response tripwire (the library's Worker scan) and refuses honey records, strict uploads and `*_FILE`. One pure parser
+  (`front/traps-core.js`) checks them for every adapter.
 - **Docs:** install lines point at the registries; all eight runtimes are released.
 - **Response tripwire: a Worker scan timeout now scans the bytes already buffered first.** Previously a slow dump that
   timed out was reported as `scan_timeout` even when its buffered part already carried a honey-marker (security-review

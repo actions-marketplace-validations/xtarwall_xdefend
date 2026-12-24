@@ -883,3 +883,11 @@ test("traps e2e: onTimeout open keeps scanning the live stream up to maxScan; a 
   assert.ok(!JSON.stringify(f.logs).includes(SECRET_MARKER));
   assert.equal(errs.length, 0, errs.map((e) => e.message).join("; "));
 });
+
+test("traps: the pure parser has no node: import; the synchronous sha256 equals the library's canarySha256 (non-ASCII too)", async () => {
+  const src = (await import("node:fs")).readFileSync(new URL("../traps-core.js", import.meta.url), "utf8");
+  assert.ok(!/from\s+["']node:/.test(src));
+  const { sha256Hex } = await import("../traps.js");
+  const { canarySha256 } = await import("@xtarwall/xdefend");
+  for (const v of ["sk_live_canary_0123456789", "kлюч-é\u{1f511}-canary"]) assert.equal(sha256Hex(v), await canarySha256(v));
+});

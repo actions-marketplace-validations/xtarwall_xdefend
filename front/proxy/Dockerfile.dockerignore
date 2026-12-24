@@ -10,6 +10,8 @@
 !LICENSE
 !NOTICE
 !front/shared.js
+!front/traps.js
+!front/traps-core.js
 !front/server.js
 !front/auth/auth.js
 !front/auth/server.js

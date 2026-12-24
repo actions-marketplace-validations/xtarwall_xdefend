@@ -8,6 +8,7 @@
 // own zone, that goes to the zone's origin. The target is always XDEFEND_ORIGIN + the request's path and query, built
 // as a string: no request can pick another host.
 import { createLiveGuard } from "@xtarwall/xdefend";
+import { parseTraps, decoysAsync } from "../traps-core.js";
 import { parseMode, parseList, stripHopByHop, logDecision, jsonLog, bodyPolicy, bodyText, bodyGate, decideViews, readPrefix, isBlocking, safePath, cleanIp, CLIENT_FORWARDING, MAX_BODY } from "../shared.js";
 
 const plainAnswer = (r) => new Response(r.text, { status: r.status, headers: { "content-type": "text/plain", ...(r.headers || {}) } });
@@ -22,15 +23,36 @@ export function createOriginWorker(opts = {}) {
   let wrapped = null;
   const f = opts.fetch || ((...a) => fetch(...a));
   const log = opts.log === false ? null : typeof opts.log === "function" ? opts.log : jsonLog;
-  function build(env) {
+  async function build(env) {
     const originRaw = opts.origin ?? env?.XDEFEND_ORIGIN;
     const origin = originRaw ? parseOrigin(originRaw) : null;
+    // trap settings from the Worker's vars / secrets, checked once (the first request; a bad value fails every request
+    // with the message, never quietly runs unprotected). No *_FILE here (no file system); canary keys hashed with Web
+    // Crypto. Honey records and strict uploads are refused by name; the response tripwire is the library's own scan.
+    const traps = opts.guard ? null : parseTraps(env || {}, { front: "worker" });
+    const decoys = traps ? await decoysAsync(traps.decoys) : undefined;
     const guard = opts.guard || createLiveGuard({
       mode: parseMode(env?.XDEFEND_MODE, (m) => console.warn(m)),
       disable: parseList(env?.XDEFEND_DISABLE),
       hints: false,
+      ...traps.guardOptions,
+      ...(decoys ? { decoys } : {}),
       ...(opts.guardOptions || {}),
     });
+    // RESPONSE TRIPWIRE: the library's Worker scan (guard.worker: maxScan, the 1 s bound, onTimeout) on a second guard
+    // with no rules, no rate limit and no decoys, wrapped around the forward only (as the proxy does with express()).
+    let tripped = null;
+    if (traps?.tripwire) {
+      const { markers, maxScan, onTimeout } = traps.tripwire;
+      const tripGuard = createLiveGuard({ mode: isBlocking(guard) ? "block" : "observe", rules: [], rateLimit: false, inspectBody: false, hints: false,
+        responseTripwire: { markers, maxScan, onTimeout },
+        onEvent: (ev) => {
+          if (!log || ev?.type !== "response_tripwire") return;
+          const action = ev.action === "blocked" ? "blocked" : ev.action === "observed" ? "observed" : "not_scannable";
+          try { log({ t: new Date().toISOString(), xdefend: action, rule: "response.tripwire", ...(ev.reason ? { reason: ev.reason } : {}), status: action === "blocked" ? 403 : null, method: String(ev.method || "").slice(0, 16), path: ev.path, ip: ev.ip ?? null, markers: Number(ev.ref) || 0 }); } catch { /* fail open */ }
+        } });
+      tripped = tripGuard.worker((request) => forward(request, new URL(request.url)));
+    }
     const policy = bodyPolicy({ ...opts, maxBody: opts.maxBody ?? opts.guardOptions?.maxBody }, env || {});
     /** what the origin gets: hop-by-hop and EVERY client forwarding header dropped; X-Forwarded-For / X-Real-IP only
      *  from cf-connecting-ip (set by Cloudflare, a client cannot write it), neither when it is missing */
@@ -78,14 +100,14 @@ export function createOriginWorker(opts = {}) {
         logDecision(log, d, info);
         if (d.tasks.length && ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(Promise.all(d.tasks));
       } catch { d = null; }
-      if (!d || !d.respond) return forward(request, u);
+      if (!d || !d.respond) return tripped ? tripped(request, _env, ctx) : forward(request, u);
       return plainAnswer(d.respond);
     };
   }
   return {
-    fetch(request, env, ctx) {
+    async fetch(request, env, ctx) {
       wrapped ??= build(env);
-      return wrapped(request, env, ctx);
+      return (await wrapped)(request, env, ctx);
     },
   };
 }

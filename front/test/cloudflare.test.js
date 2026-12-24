@@ -84,3 +84,27 @@ test("parseOrigin refuses what is not a plain http(s) origin", () => {
   assert.throws(() => parseOrigin("https://o.example/?q=1"), /query/);
   assert.throws(() => parseOrigin("https://u:p@o.example"), /credentials/);
 });
+
+test("trap settings from Worker vars (XDA item 5): decoys, canary keys (Web Crypto), repeat limits; the response tripwire via the library's Worker scan", async () => {
+  const MARK = "xd-marker-7f3a9c";
+  const calls = [];
+  const f = async (r) => { calls.push(r.url); return r.url.endsWith("/leak") ? new Response(`{"k":"${MARK}"}`, { headers: { "content-type": "application/json" } }) : new Response("ok"); };
+  const logs = [];
+  const w = createOriginWorker({ fetch: f, log: (x) => logs.push(x) });
+  const e = env({ XDEFEND_MODE: "block", XDEFEND_DECOY_ROUTES: "/old-admin", XDEFEND_CANARY_KEYS: "ci=sk_live_canary_0123456789", XDEFEND_REPEAT_LIMIT: "2/60/60", XDEFEND_TRIPWIRE_MARKERS: MARK });
+  const ctx = { waitUntil() {} };
+  assert.equal((await w.fetch(req("https://app.example.com/old-admin"), e, ctx)).status, 404);
+  assert.equal((await w.fetch(req("https://app.example.com/", { headers: { "cf-connecting-ip": "203.0.113.6", authorization: "Bearer sk_live_canary_0123456789" } }), e, ctx)).status, 401);
+  const leak = await w.fetch(req("https://app.example.com/leak", { headers: { "cf-connecting-ip": "203.0.113.7" } }), e, ctx);
+  assert.equal(leak.status, 403);
+  assert.ok(!(await leak.text()).includes(MARK));
+  assert.equal(logs.find((l) => l.rule === "response.tripwire")?.xdefend, "blocked");
+  assert.equal((await w.fetch(req("https://app.example.com/ok", { headers: { "cf-connecting-ip": "203.0.113.7" } }), e, ctx)).status, 200);
+  for (let i = 0; i < 2; i++) await w.fetch(req("https://app.example.com/.env", { headers: { "cf-connecting-ip": "203.0.113.8" } }), e, ctx);
+  assert.equal((await w.fetch(req("https://app.example.com/", { headers: { "cf-connecting-ip": "203.0.113.8" } }), e, ctx)).status, 429);
+  assert.ok(!JSON.stringify(logs).includes(MARK));
+  // refused on the Worker: honey records, strict uploads, any *_FILE; a bad value fails the request with the message
+  for (const bad of [{ XDEFEND_HONEY_RECORDS: "vip=user-1" }, { XDEFEND_STRICT_UPLOADS: "1" }, { XDEFEND_CANARY_KEYS_FILE: "/k" }, { XDEFEND_TRIPWIRE_MARKERS: "short" }]) {
+    await assert.rejects(createOriginWorker({ fetch: f }).fetch(req("https://app.example.com/"), env(bad), ctx), /xdefend: /);
+  }
+});

@@ -13,7 +13,7 @@ ENV NODE_ENV=production
 # only what the proxy runs: the guard (no network code), the front-door helpers and the proxy. No npm install: there
 # are no dependencies. Files stay owned by root, so the process cannot rewrite them.
 COPY package.json index.js guard.js rules.js client.js feeds.js identity.js LICENSE NOTICE ./
-COPY front/shared.js front/traps.js front/server.js front/
+COPY front/shared.js front/traps.js front/traps-core.js front/server.js front/
 COPY front/proxy/proxy.js front/proxy/server.js front/proxy/
 COPY front/auth/auth.js front/auth/server.js front/auth/
 
