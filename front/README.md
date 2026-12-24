@@ -372,7 +372,7 @@ first 64 KB from a clone; `XDEFEND_INSPECT_BODY=0` turns it off; `XDEFEND_MAX_BO
   then `403` for its source; a canary key `401` (observe mode too, blocking nothing); the tripwire refusing a marked
   upstream response `403` in block mode (body never delivered, upstream asked for `identity`) and logging it in observe
   mode; a honey record header stripped and its reader blocked; strict uploads refusing an opaque binary upload (and one
-  passed by `pass-binary`); repeat limit `429`; forward-auth with decoys, canaries and repeat limits, and refusing the
+  passed by `pass-binary`), judged by its bytes whatever its label (a zip, Office types, no `Content-Type`); repeat limit `429`; forward-auth with decoys, canaries and repeat limits, and refusing the
   proxy-only settings;
 - `front/test/regressions.test.js`: one test per finding of the 17 Dec 2026 review (tunnels, forwarding headers,
   charsets, compression labels, missing types, oversize bodies, `GET` bodies, dot-segment paths, duplicated headers,
