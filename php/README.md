@@ -3,7 +3,8 @@
 The XDefend in-app request guard for PHP 8.2+, with the same decisions as the JavaScript guard (`conformance/cases.json`,
 100%). No dependencies, no network code: every request is checked in your own PHP process and nothing leaves it.
 
-- **observe** (the default): a match lets the request through and is recorded.
+- **observe** (the default): a match lets the request through and is recorded (one exception: a request to a decoy
+  route is still answered 404 by the guard; the toucher is never blocked in observe mode).
 - **block**: a match is answered 403; a source that keeps matching gets 429; a decoy toucher gets 403 for `blockSeconds`;
   a body past `maxRead` gets 413, an unknown `Content-Encoding` 415.
 - Decoy routes (404), canary keys (401) and honey records (`DecoyGuard::recordRead`).
@@ -31,6 +32,17 @@ Tested: `tests/PhpParserTest.php` starts `php -d auto_prepend_file=php/prepend.p
 ```php
 require __DIR__ . '/vendor/autoload.php';          // or require 'path/to/xdefend/php/src/autoload.php';
 \XDefend\Globals::guard(['mode' => 'block']);      // answers 403 / 429 / 413 / 415 / 404 / 401 itself, then exit
+```
+
+With a decoy route and an event sink (a decoy's first touch is an ordinary 404; in block mode the source that touched
+it gets 403 on its next requests, across PHP-FPM / mod_php / `php -S` requests through the shared store below):
+
+```php
+\XDefend\Globals::guard([
+    'mode'    => 'block',
+    'decoys'  => ['routes' => [['decoyId' => 'd1', 'path' => '/admin-old']]],  // or a \XDefend\DecoyGuard
+    'onEvent' => function (array $ev): void { error_log('xdefend ' . $ev['type'] . ' ' . $ev['action']); }, // local only
+]);
 ```
 
 **PSR-15 (Slim, Mezzio, any PSR-15 pipeline).** Needs `psr/http-server-middleware`:
@@ -63,9 +75,10 @@ XDefend\Symfony\RequestSubscriber: ~   # autoconfigure tags it kernel.event_subs
 `$info = ['method' => …, 'url' => raw path?query, 'headers' => [lower-case name => value], 'ip' => …, 'body' => string or parsed]`
 returns `['respond' => null | ['status', 'text', 'headers'?], 'rule' => null | id]`.
 
-Options (as in JS, camelCase): `mode`, `allowBlock`, `disable`, `decoys` (a `DecoyGuard`), `blockSeconds`, `rateLimit`
+Options (as in JS, camelCase): `mode`, `allowBlock`, `disable`, `decoys` (a `DecoyGuard` or its options array), `blockSeconds`, `rateLimit`
 (`['matches', 'perSeconds', 'holdSeconds']` or `false`), `inspectBody`, `maxBody`, `maxRead` (102,400), `maxUpload`
-(25 MB), `ipOf`, `proxyHops`, `maxSources`, `hints`, `now`, `onError`.
+(25 MB), `ipOf`, `proxyHops`, `maxSources`, `hints`, `now`, `onError`, `onEvent`, `responseTripwire`, `denyList` +
+`identityOf`, `strictUploads`, and PHP's own `sharedState` (below).
 
 ### What is tested and what is not
 

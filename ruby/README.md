@@ -22,6 +22,23 @@ use XDefend::Rack, mode: :block     # default :observe: report, never block
 run MyApp
 ```
 
+In observe mode (the default) a matching request goes through and is only recorded; the one exception is a decoy
+route, which the guard still answers `404` itself.
+
+**Decoys and events.** A decoy route is a path no page of yours links to; its first touch is answered an ordinary
+`404`, and in block mode the source that touched it gets `403` on its next requests (`block_seconds`, default 600).
+`on_event` gets one small Hash per security decision (never a body or a query string):
+
+```ruby
+# config.ru
+require "xdefend"
+EVENTS = Queue.new
+use XDefend::Rack, mode: :block,
+    decoys: XDefend.decoys(routes: [{ "decoyId" => "d1", "path" => "/admin-old" }]), # also: canaries:, records:
+    on_event: ->(ev) { EVENTS << ev }                    # local and fast; ship events from your own code
+run MyApp
+```
+
 ## Rails (tested in CI: a real Rails app behind Puma)
 
 ```ruby
