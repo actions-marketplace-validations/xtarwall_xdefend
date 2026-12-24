@@ -113,6 +113,8 @@ def scan_count(buf, cap, markers, charset=None):
         texts = [raw.decode("utf-8", "replace")]
         if charset:
             texts.append(raw.decode(charset, "replace"))
+            if charset in ("utf-16", "utf-32"):   # no BOM: Python reads little-endian, RFC 2781 says big-endian
+                texts.append(raw.decode(charset + "-be", "replace"))
         return sum(1 for m in markers if any(m in t for t in texts))
     except Exception:
         return 0
@@ -384,6 +386,8 @@ class AsgiSend(object):
                 return "refuse:%d" % n
             if t in _FILE_SENDS:
                 self.s.not_scannable("file", t)
+            else:
+                self.counting = True   # e.g. trailers: the rest of the body is still counted, a marker recorded
             return "live"
         body, more = msg.get("body") or b"", msg.get("more_body", False)
         if not body and more:
@@ -805,8 +809,16 @@ def django_response(guard, info, response, make_refusal):
                     s.add(chunk)
                     if s.full:
                         break
-            except Exception as e:   # the view's own iterator raised: deliver what it gave, then its error
-                response.streaming_content = _chain_raise(held, e)
+            except Exception as e:   # the view's own iterator raised: what it gave is decided first
+                n = s.count()
+                if n:
+                    s.event("blocked", n)
+                    try:
+                        response.close()
+                    except Exception as e2:
+                        guard._on_error(e2)
+                    return make_refusal()
+                response.streaming_content = _chain_raise(held, e)   # clean: deliver it, then the view's error
                 return response
             n = s.count()
             if n:

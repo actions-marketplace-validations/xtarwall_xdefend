@@ -606,6 +606,38 @@ def test_an_undecodable_charset_is_scanned_as_utf8_and_reported_not_scannable():
     assert len([e for e in errors if "charset" in str(e)]) == 1
 
 
+def test_django_block_streaming_view_that_raises_after_the_marker_is_still_refused():
+    events = []
+
+    def view(req):
+        def stream():
+            yield MARK.encode()
+            raise RuntimeError("database timeout mid-export")
+        return _Resp(streaming=stream())
+    with fake_django({"mode": "block", "hints": False, "on_event": events.append, "response_tripwire": {"markers": [MARK]}}) as M:
+        r = M(view)(django_request())
+    assert (r.status_code, r.content) == (403, b"Forbidden") and [e["action"] for e in events] == ["blocked"]
+
+
+def test_asgi_block_body_after_an_unknown_message_is_still_counted():
+    events = []
+    g = make_guard("block", {"markers": [MARK]}, events)
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"clean ", "more_body": True})
+        await send({"type": "http.response.x-extension"})
+        await send({"type": "http.response.body", "body": MARK.encode()})
+    scope, sent = _asgi(g, app)
+    assert sent[0]["status"] == 200 and [(e["action"], e["ref"]) for e in events] == [("observed", "1")]
+
+
+def test_bomless_big_endian_utf16_is_scanned():
+    events = []
+    g = make_guard("block", {"markers": [MARK]}, events)
+    assert run_wsgi(g, 200, {"content-type": "text/plain; charset=utf-16"}, [("x " + MARK).encode("utf-16-be")])[0] == 403
+
+
 def test_django_async_streaming_and_block_sse_are_never_silent():
     events = []
 
