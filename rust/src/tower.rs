@@ -18,10 +18,24 @@
 //! exactly the bytes the guard read. A multipart part counts as a file only when multer (axum's Multipart) and the
 //! guard agree. What the guard saw is in the request extensions as `xdefend::Report`. A blocked request's unread body
 //! is drained (at most 4 MiB) before the answer, so the client reads the answer before the connection closes.
+//!
+//! Your service's response body type is any `From<String>` body (axum's `Body`, `String`, http-body-util's `Full<Bytes>`,
+//! ...): the guard answers in it. The RESPONSE TRIPWIRE (`Options::response_tripwire`) needs `XDefendLayer::tripwire()`
+//! (or `XDefendTripLayer`), whose service's body type must be a `ResponseBody` (axum's `Body` with feature `axum`, or
+//! http-body-util's `BoxBody` / `UnsyncBoxBody` with `Bytes` data): it wraps your body around a scanning `TripBody`.
+//! A plain `XDefendLayer` built with the tripwire set never scans: every response gets a `not_scannable` event. With
+//! the tripwire on, block mode holds the body frames until `max_scan` bytes or the end of the body
+//! and answers 403 when a planted marker is in them (the response head is sent only after that decision; a long-lived
+//! stream that is not text/event-stream is held until then too: serve it as text/event-stream, or on a guard without
+//! the tripwire); observe mode records a delivered marker. Mount compression OUTSIDE (wrapping) this layer: an encoded
+//! response cannot be scanned and gets a `not_scannable` event every time (in block mode the inner service sees
+//! `Accept-Encoding: identity`; in observe mode a compression layer inside the guard makes every compressed response
+//! not_scannable).
 
 use crate::inspect::{Inspection, Replay, Report, RequestHead};
 use crate::multipart::multer_reader;
-use crate::{Options, XDefend};
+use crate::{Info, Mode, Options, XDefend};
+pub use crate::tripwire::{ResponseBody, TripBody};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
 use http_body::{Body as HttpBody, Frame, SizeHint};
@@ -172,8 +186,8 @@ pub(crate) fn head_of(parts: &http::request::Parts, has_body: bool, ip_of: &Opti
     RequestHead { method: parts.method.as_str().to_string(), target, headers, peer, ip, has_body }
 }
 
-fn answer<R: From<String>>(r: crate::Response) -> Response<R> {
-    let mut res = Response::new(R::from(r.text));
+fn answer<R>(r: crate::Response, make: impl FnOnce(String) -> R, close: bool) -> Response<R> {
+    let mut res = Response::new(make(r.text));
     *res.status_mut() = StatusCode::from_u16(r.status).unwrap_or(StatusCode::FORBIDDEN);
     res.headers_mut().insert(http::header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
     for (k, v) in r.headers {
@@ -181,9 +195,117 @@ fn answer<R: From<String>>(r: crate::Response) -> Response<R> {
             res.headers_mut().insert(k, v);
         }
     }
+    if close {
+        res.headers_mut().insert(http::header::CONNECTION, HeaderValue::from_static("close"));
+    }
     res
 }
 
+/// What the request side decided: the guard's own answer (`close` = add Connection: close), or the request to pass on
+/// with the tripwire's event info (Some whenever `Options::response_tripwire` is set).
+enum Pre<B> {
+    Answer(crate::Response, bool),
+    Pass(Box<Request<ReplayBody<B>>>, Option<Info>),
+}
+
+/// The request side, shared by both services: inspect the head and body, drain a refused request, or build the replayed
+/// request. `scan` = this service scans responses (XDefendTripService): only then does block mode hide Range /
+/// If-Range / Accept-Charset and ask for Accept-Encoding: identity.
+async fn pre<B>(guard: &Arc<XDefend>, ip_of: &Option<IpOf>, req: Request<B>, scan: bool) -> Pre<B>
+where
+    B: HttpBody<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
+    let (parts, body) = req.into_parts();
+    let mut body = Box::pin(body);
+    let has_body = !body.is_end_stream();
+    let head = head_of(&parts, has_body, ip_of, guard);
+    let mut ins = Inspection::new(guard.clone(), head, Some(multer_reader));
+    let (mut ended, mut err, mut trailers): (bool, Option<BoxError>, Option<HeaderMap>) = (!has_body, None, None);
+    if ins.wants_body() {
+        loop {
+            match body.frame().await {
+                None => {
+                    ended = true;
+                    break;
+                }
+                Some(Ok(f)) => match f.into_data() {
+                    Ok(d) => {
+                        if !ins.feed(&d) {
+                            break;
+                        }
+                    }
+                    Err(f) => {
+                        if let Ok(t) = f.into_trailers() {
+                            trailers = Some(t);
+                        }
+                    }
+                },
+                Some(Err(e)) => {
+                    err = Some(e.into());
+                    break;
+                }
+            }
+        }
+    }
+    let (decision, report) = ins.finish(ended, err.is_some());
+    if let Some(r) = decision.respond {
+        drop(ins);
+        let mut drained = ended || err.is_some();
+        if !drained {
+            // only frames already here (never waiting on a client that trickles or stalls), at most
+            // DRAIN_MAX bytes and DRAIN_FRAMES frames (empty frames count too)
+            let (mut n, mut frames) = (0usize, 0usize);
+            while n <= DRAIN_MAX && frames < DRAIN_FRAMES {
+                let next = std::future::poll_fn(|cx| match body.as_mut().poll_frame(cx) {
+                    Poll::Pending => Poll::Ready(None),
+                    Poll::Ready(x) => Poll::Ready(Some(x)),
+                })
+                .await;
+                match next {
+                    Some(Some(Ok(f))) => {
+                        frames += 1;
+                        n += f.data_ref().map(|d| d.len()).unwrap_or(0);
+                    }
+                    Some(None) => {
+                        drained = true;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        return Pre::Answer(r, !drained && parts.version <= http::Version::HTTP_11);
+    }
+    // the response tripwire (opt-in): the request as its events read it; in block mode a scanning service's inner
+    // service sees no Range / If-Range / Accept-Charset and Accept-Encoding: identity (the guard decided on the original head)
+    let trip = guard.trip.as_ref().map(|_| ins.event_info());
+    let mut parts = parts;
+    if scan && trip.is_some() && guard.mode() == Mode::Block {
+        parts.headers.remove(http::header::RANGE);
+        parts.headers.remove(http::header::IF_RANGE);
+        parts.headers.remove(http::header::ACCEPT_CHARSET);
+        parts.headers.insert(http::header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        // no charset parameter in Accept (a body in an odd charset could hide a marker)
+        let acc: Vec<String> = parts.headers.get_all(http::header::ACCEPT).iter().map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).collect();
+        if acc.iter().any(|a| a.to_ascii_lowercase().contains("charset")) {
+            if let Ok(v) = HeaderValue::from_str(&crate::tripwire::strip_accept_charset(&acc.join(", "))) {
+                parts.headers.insert(http::header::ACCEPT, v);
+            }
+        }
+    }
+    let replay = ins.into_replay();
+    let rest = if ended || err.is_some() { None } else { Some(body) };
+    let mut req = Request::from_parts(parts, ReplayBody { replay, err, rest, trailers });
+    req.extensions_mut().insert::<Report>(report);
+    Pre::Pass(Box::new(req), trip)
+}
+
+const PLAIN_TRIP_WARNING: &str = "response tripwire: this layer was built with XDefendLayer::new / from_guard, which cannot scan responses, so every response is delivered unscanned (each gets a not_scannable event); build it with XDefendLayer::tripwire(..) (or XDefendTripLayer), whose service's body type must be a xdefend::tower::ResponseBody (axum's Body with feature `axum`, or http-body-util's BoxBody / UnsyncBoxBody)";
+
+/// The plain guard: any response body type that is `From<String>` (axum's `Body`, `String`, `Full<Bytes>`, ...).
+/// It never scans responses: with `Options::response_tripwire` set, every response gets a `not_scannable` event (use
+/// `XDefendLayer::tripwire` for the scan).
 impl<S, B, R> tower_service::Service<Request<B>> for XDefendService<S>
 where
     S: tower_service::Service<Request<ReplayBody<B>>, Response = Response<R>> + Clone + Send + 'static,
@@ -207,76 +329,105 @@ where
         let guard = self.guard.clone();
         let ip_of = self.ip_of.clone();
         Box::pin(async move {
-            let (parts, body) = req.into_parts();
-            let mut body = Box::pin(body);
-            let has_body = !body.is_end_stream();
-            let head = head_of(&parts, has_body, &ip_of, &guard);
-            let mut ins = Inspection::new(guard.clone(), head, Some(multer_reader));
-            let (mut ended, mut err, mut trailers): (bool, Option<BoxError>, Option<HeaderMap>) = (!has_body, None, None);
-            if ins.wants_body() {
-                loop {
-                    match body.frame().await {
-                        None => {
-                            ended = true;
-                            break;
-                        }
-                        Some(Ok(f)) => match f.into_data() {
-                            Ok(d) => {
-                                if !ins.feed(&d) {
-                                    break;
-                                }
-                            }
-                            Err(f) => {
-                                if let Ok(t) = f.into_trailers() {
-                                    trailers = Some(t);
-                                }
-                            }
-                        },
-                        Some(Err(e)) => {
-                            err = Some(e.into());
-                            break;
-                        }
+            match pre(&guard, &ip_of, req, false).await {
+                Pre::Answer(r, close) => Ok(answer(r, R::from, close)),
+                Pre::Pass(req, trip) => {
+                    let res = inner.call(*req).await?;
+                    if let Some(info) = trip {
+                        guard.trip_not_scannable(&info, "unscanned", PLAIN_TRIP_WARNING);
                     }
+                    Ok(res)
                 }
             }
-            let (decision, report) = ins.finish(ended, err.is_some());
-            if let Some(r) = decision.respond {
-                drop(ins);
-                let mut drained = ended || err.is_some();
-                if !drained {
-                    // only frames already here (never waiting on a client that trickles or stalls), at most
-                    // DRAIN_MAX bytes and DRAIN_FRAMES frames (empty frames count too)
-                    let (mut n, mut frames) = (0usize, 0usize);
-                    while n <= DRAIN_MAX && frames < DRAIN_FRAMES {
-                        let next = std::future::poll_fn(|cx| match body.as_mut().poll_frame(cx) {
-                            Poll::Pending => Poll::Ready(None),
-                            Poll::Ready(x) => Poll::Ready(Some(x)),
-                        })
-                        .await;
-                        match next {
-                            Some(Some(Ok(f))) => {
-                                frames += 1;
-                                n += f.data_ref().map(|d| d.len()).unwrap_or(0);
-                            }
-                            Some(None) => {
-                                drained = true;
-                                break;
-                            }
-                            _ => break,
-                        }
-                    }
+        })
+    }
+}
+
+/// The guard with the RESPONSE TRIPWIRE (`XDefendLayer::tripwire`): the same request guard, plus the scan of every
+/// response when `Options::response_tripwire` is set. Its service's response body type must be a `ResponseBody`.
+#[derive(Clone)]
+pub struct XDefendTripLayer {
+    guard: Arc<XDefend>,
+    ip_of: Option<IpOf>,
+}
+
+impl XDefendTripLayer {
+    pub fn new(o: Options) -> XDefendTripLayer {
+        XDefendLayer::new(o).tripwire()
+    }
+    /// A layer around a guard you already hold.
+    pub fn from_guard(guard: Arc<XDefend>) -> XDefendTripLayer {
+        XDefendLayer::from_guard(guard).tripwire()
+    }
+    /// Your own source-IP function (see `XDefendLayer::ip_of`).
+    pub fn ip_of(mut self, f: impl Fn(&http::request::Parts) -> Option<String> + Send + Sync + 'static) -> XDefendTripLayer {
+        self.ip_of = Some(Arc::new(f));
+        self
+    }
+    pub fn guard(&self) -> &Arc<XDefend> {
+        &self.guard
+    }
+}
+
+impl XDefendLayer {
+    /// The same guard as a layer that also runs the response tripwire (`Options::response_tripwire`). Its service's
+    /// response body type must be a `ResponseBody`: axum's `Body` (feature `axum`), or http-body-util's `BoxBody` /
+    /// `UnsyncBoxBody` with `Bytes` data.
+    pub fn tripwire(self) -> XDefendTripLayer {
+        XDefendTripLayer { guard: self.guard, ip_of: self.ip_of }
+    }
+}
+
+impl<S> tower_layer::Layer<S> for XDefendTripLayer {
+    type Service = XDefendTripService<S>;
+    fn layer(&self, inner: S) -> XDefendTripService<S> {
+        XDefendTripService { inner, guard: self.guard.clone(), ip_of: self.ip_of.clone() }
+    }
+}
+
+/// The guarded service with the response tripwire.
+#[derive(Clone)]
+pub struct XDefendTripService<S> {
+    inner: S,
+    guard: Arc<XDefend>,
+    ip_of: Option<IpOf>,
+}
+
+impl<S, B, R> tower_service::Service<Request<B>> for XDefendTripService<S>
+where
+    S: tower_service::Service<Request<ReplayBody<B>>, Response = Response<R>> + Clone + Send + 'static,
+    S::Future: Send + 'static,
+    S::Error: Send + 'static,
+    B: HttpBody<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+    R: ResponseBody,
+    R::Error: Send + 'static,
+{
+    type Response = Response<R>;
+    type Error = S::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Response<R>, S::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: Request<B>) -> Self::Future {
+        let clone = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, clone);
+        let guard = self.guard.clone();
+        let ip_of = self.ip_of.clone();
+        Box::pin(async move {
+            match pre(&guard, &ip_of, req, true).await {
+                Pre::Answer(r, close) => Ok(answer(r, R::from_text, close)),
+                Pre::Pass(req, trip) => {
+                    let res = inner.call(*req).await?;
+                    let block = guard.mode() == Mode::Block;
+                    Ok(match trip {
+                        None => res,
+                        Some(info) => crate::tripwire::respond(guard, info, block, res).await,
+                    })
                 }
-                let mut res = answer::<R>(r);
-                if !drained && parts.version <= http::Version::HTTP_11 {
-                    res.headers_mut().insert(http::header::CONNECTION, HeaderValue::from_static("close"));
-                }
-                return Ok(res);
             }
-            let replay = ins.into_replay();
-            let rest = if ended || err.is_some() { None } else { Some(body) };
-            let mut req = Request::from_parts(parts, ReplayBody { replay, err, rest, trailers });
-            req.extensions_mut().insert::<Report>(report);
-            inner.call(req).await
         })
     }
 }

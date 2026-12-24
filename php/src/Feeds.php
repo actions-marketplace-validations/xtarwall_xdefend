@@ -100,6 +100,10 @@ final class Feeds
     public static function feedSeverity(array $ev): string
     {
         $t = $ev['type'] ?? null;
+        if ($t === 'response_tripwire') { // a refused leak is high, a delivered one medium, an unscannable body info (feeds.js)
+            $a = $ev['action'] ?? null;
+            return $a === 'not_scannable' ? 'info' : ($a === 'blocked' ? 'high' : 'medium');
+        }
         if ($t === 'decoy_hit' || $t === 'slam_blocked') {
             return 'high';
         }
@@ -123,6 +127,45 @@ final class Feeds
         if ($t === 'slam_blocked') {
             $rule = self::truthy($ev['ruleId'] ?? null) ? ' (rule ' . $ev['ruleId'] . ')' : '';
             return 'Blocked a request to a path Xtarwall proved for your organisation' . $rule . ' (' . $where . ').';
+        }
+        if ($t === 'response_tripwire') {
+            if (($ev['action'] ?? null) === 'not_scannable') {
+                $reason = $ev['reason'] ?? null;
+                if ($reason === 'charset') {
+                    return 'Delivered an outgoing response in a charset the guard cannot decode; only its UTF-8 reading was checked (' . $where . ').';
+                }
+                if ($reason === 'partial') {
+                    return 'Delivered a partial (206) outgoing response; only the part sent was checked, a marker split across ranges is not seen (' . $where . ').';
+                }
+                if ($reason === 'offload') {
+                    return 'Delivered an outgoing response that hands a file to the front server (X-Accel-Redirect / X-Sendfile); that file was not scanned, only the body the app wrote (' . $where . ').';
+                }
+                if ($reason === 'upgrade') {
+                    return 'Delivered an upgraded or hijacked connection; what it carries goes straight to the socket and is not scanned (' . $where . ').';
+                }
+                if ($reason === 'encoding') {
+                    return 'Delivered a compressed (Content-Encoding) outgoing response unscanned; mount the compression outside the guard so it compresses after the scan (' . $where . ').';
+                }
+                if ($reason === 'unscanned') {
+                    return 'Delivered an outgoing response the tripwire never saw (the guard was called without the response, or the body left before its head); it was not scanned (' . $where . ').';
+                }
+                if ($reason === 'async') {
+                    return 'Delivered an asynchronous outgoing response that could not be held to the end, so it could not be refused; it was not fully scanned before it left (' . $where . ').';
+                }
+                if ($reason === 'file') {
+                    return 'Delivered an outgoing response the server sent as a file (pathsend / zero-copy send); that file was not scanned (' . $where . ').';
+                }
+                if ($reason === 'stream') {
+                    return 'Delivered a streamed outgoing response the guard could not hold or read (a streaming or non-seekable body, or an unreadable file); it was not scanned (' . $where . ').';
+                }
+                if ($reason === 'buffer') {
+                    return 'Delivered an outgoing response whose output buffer the app removed, or that ran without output buffering; what it wrote past that point was not scanned (' . $where . ').';
+                }
+                return "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned \u{2014} check the guard's mounting (" . $where . ').';
+            }
+            $ref = $ev['ref'] ?? null;
+            return (($ev['action'] ?? null) === 'blocked' ? 'Refused an outgoing response carrying' : 'Recorded an outgoing response carrying')
+                . ' ' . ($ref ?? '?') . ' planted marker(s) (' . $where . ').';
         }
         $blocked = ($ev['action'] ?? null) === 'blocked';
         $verb = $blocked ? 'Blocked a request matching' : 'Recorded a match for';

@@ -158,6 +158,9 @@ where
                 }
                 return Ok(req.into_response(res.body(r.text)).map_into_right_body());
             }
+            // the response tripwire is not built into the actix adapter yet: never silent, each response gets a
+            // not_scannable event (on_error told once)
+            let trip = guard.trip.as_ref().map(|_| ins.event_info());
             let replayed = replay_stream(ins.into_replay());
             let tail: futures_util::stream::LocalBoxStream<'static, Result<Bytes, PayloadError>> = match err {
                 Some(e) => Box::pin(stream::once(async move { Err(e) })),
@@ -168,6 +171,9 @@ where
             req.set_payload(Payload::from(all));
             req.extensions_mut().insert::<Report>(report);
             let res = service.call(req).await?;
+            if let Some(info) = trip {
+                guard.trip_not_scannable(&info, "unscanned", "response tripwire: the actix-web adapter cannot scan responses yet, so every response is delivered unscanned (each gets a not_scannable event); use the tower layer (axum, hyper) for the tripwire");
+            }
             Ok(res.map_into_left_body())
         })
     }

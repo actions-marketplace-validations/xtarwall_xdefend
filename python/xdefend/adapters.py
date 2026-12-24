@@ -770,6 +770,7 @@ def asgi_middleware(guard, app):
             await app(scope, receive, send)
             return
         replay = _Replay(receive)
+        info = None
         try:
             headers = _headers_from_asgi(scope)
             raw = scope.get("raw_path")
@@ -826,7 +827,23 @@ def asgi_middleware(guard, app):
             d = None
 
         if not d or not d["respond"]:
-            await app(scope, replay, send)
+            tsend = None
+            if guard._trip is not None:
+                try:
+                    if info is None:
+                        info = fallback_info(scope.get("method"), (scope.get("root_path") or "") + (scope.get("path") or "/"),
+                                             (scope.get("client") or [None])[0], lambda: _headers_from_asgi(scope))
+                    from .tripwire import AsgiSend
+                    tsend = AsgiSend(guard, info, send)
+                except Exception as e:  # fail open: the response is not wrapped
+                    guard._on_error(e)
+            if tsend is None:
+                await app(scope, replay, send)
+                return
+            try:
+                await app(tsend.scope(scope), replay, tsend)
+            finally:
+                await tsend.finish()
             return
         if replay.spool is not None:
             replay.spool.close()
@@ -849,6 +866,30 @@ def _headers_from_environ(env):
     if env.get("CONTENT_LENGTH"):
         h["content-length"] = env["CONTENT_LENGTH"]
     return h
+
+
+def fallback_info(method, path, ip, headers=None):
+    """the minimal request info (method, path without the query, headers, peer IP) the response tripwire uses when
+    building the full info failed: the guard fails open, the tripwire never does. ``headers`` is a callable returning
+    the header dict (its failure leaves them empty). Never raises."""
+    try:
+        p = str(path or "/").split("?", 1)[0] or "/"
+    except Exception:
+        p = "/"
+    try:
+        h = dict(headers()) if headers else {}
+    except Exception:
+        h = {}
+    return {"method": str(method or "GET"), "url": p, "headers": h, "ip": ip if isinstance(ip, str) else None}
+
+
+def fallback_info_environ(env):
+    """fallback_info from a WSGI environ / Django request.META. Never raises."""
+    try:
+        path = (env.get("SCRIPT_NAME", "") or "") + (env.get("PATH_INFO", "") or "")
+    except Exception:
+        path = "/"
+    return fallback_info(env.get("REQUEST_METHOD"), path, env.get("REMOTE_ADDR"), lambda: _headers_from_environ(env))
 
 
 def info_from_environ(guard, env, read_body=None, read_all=None):
@@ -877,7 +918,17 @@ def info_from_environ(guard, env, read_body=None, read_all=None):
         if guard._strict_uploads and not guard._too_large_on and guard._unscanned_on:
             unread = "unscanned"
     elif scan is not None:
-        if read_all and read_all(scan):
+        try:
+            whole = bool(read_all and read_all(scan))
+        except Exception as e:
+            # the body read failed (a reset client, a broken stream): reported to on_error and the body left
+            # uninspected (fail open), except under strict uploads, which fail an upload they could not scan closed
+            # as body.unscanned; the request info built above is kept, so the response tripwire still runs
+            guard._on_error(e)
+            whole = False
+            if guard._strict_uploads and guard._unscanned_on:
+                unread = "unscanned"
+        if whole:
             if scan.over_limit():
                 unread = "too-large"  # the guard stopped at max_upload; the rest goes to the app uninspected
                 # hard size cap: keep too-large unless the operator disabled body.too-large under strict, when the
@@ -895,7 +946,11 @@ def info_from_environ(guard, env, read_body=None, read_all=None):
         if skip_read(guard, kind, _int(env.get("CONTENT_LENGTH"))):
             unread = "too-large"
         else:
-            got = read_body(guard._max_read)
+            try:
+                got = read_body(guard._max_read)
+            except Exception as e:  # as above: reported, the body left uninspected (fail open), the request info kept
+                guard._on_error(e)
+                got = None
             if got:
                 data, whole = got
                 views, unread = body_info(kind, enc, data, whole, headers.get("content-type"), guard._max_read)
@@ -1032,13 +1087,20 @@ def _read_wsgi_all(environ, scan):
 
 def wsgi_middleware(guard, app):
     def middleware(environ, start_response):
+        info = None
         try:
-            d = guard.decide(info_from_environ(guard, environ, lambda cap: _read_wsgi_body(environ, cap),
-                                               lambda scan: _read_wsgi_all(environ, scan)))
+            info = info_from_environ(guard, environ, lambda cap: _read_wsgi_body(environ, cap),
+                                     lambda scan: _read_wsgi_all(environ, scan))
+            d = guard.decide(info)
         except Exception as e:  # fail open
             guard._on_error(e)
             d = None
         if not d or not d["respond"]:
+            if guard._trip is not None:
+                if info is None:
+                    info = fallback_info_environ(environ)
+                from .tripwire import wsgi_call
+                return wsgi_call(guard, info, app, environ, start_response)
             return app(environ, start_response)
         r = d["respond"]
         ct = SPEC["guard"]["responses"]["contentType"]

@@ -270,8 +270,9 @@ test("toSiemEvent: a flat row with the stable columns and the Sentinel severity"
 });
 
 test("feeds golden: every committed copy equals what scripts/gen-feeds-golden.mjs builds from feeds.js", async () => {
-  const { buildGolden, GOLDEN_PATHS } = await import("../scripts/gen-feeds-golden.mjs");
+  const { buildGolden, GOLDEN_PATHS, buildTripGolden, TRIP_GOLDEN_PATH } = await import("../scripts/gen-feeds-golden.mjs");
   const want = await buildGolden();
+  assert.equal(readFileSync(new URL(`../${TRIP_GOLDEN_PATH}`, import.meta.url), "utf8"), buildTripGolden(), `${TRIP_GOLDEN_PATH} drifted: run node scripts/gen-feeds-golden.mjs`);
   for (const p of GOLDEN_PATHS) {
     assert.equal(readFileSync(new URL(`../${p}`, import.meta.url), "utf8"), want, `${p} drifted: run node scripts/gen-feeds-golden.mjs`);
   }

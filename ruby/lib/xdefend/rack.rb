@@ -56,9 +56,32 @@ module XDefend
       end
       unless d && d["respond"]
         files = env[SPOOLS]
-        return @app.call(env) if files.nil? || files.empty?
+        trip = info && @guard.tripwire
+        if trip
+          # RESPONSE TRIPWIRE (opt-in): the app's response is checked before the server sends it (Tripwire#rack). In
+          # block mode the app sees no Range / If-Range / Accept-Charset, no charset in Accept and Accept-Encoding:
+          # identity, and an env-driven sendfile offload is off while it runs (the file body reaches the scan); every
+          # env key changed is put back after the call (an outer Rack::Deflater still compresses). A full hijack is
+          # flagged not_scannable ("upgrade").
+          blk = @guard.mode == "block"
+          app = @app
+          call_app = if blk
+                       lambda do |e|
+                         res, hj = Tripwire.watch_hijack(e) { Tripwire.with_stripped_env(e) { Tripwire.without_sendfile(e) { app.call(e) } } }
+                         trip.rack(info, res, blk, hj)
+                       end
+                     else
+                       lambda do |e|
+                         res, hj = Tripwire.watch_hijack(e) { app.call(e) }
+                         trip.rack(info, res, blk, hj)
+                       end
+                     end
+        else
+          call_app = @app
+        end
+        return call_app.call(env) if files.nil? || files.empty?
         begin
-          res = @app.call(env)
+          res = call_app.call(env)
         rescue Exception # rubocop:disable Lint/RescueException
           Rack.reap(files)
           raise

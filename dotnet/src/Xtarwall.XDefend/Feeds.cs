@@ -81,6 +81,8 @@ public static class Feeds
     public static string FeedSeverity(Event ev)
     {
         if (ev.Type == "decoy_hit" || ev.Type == "slam_blocked") return "high";
+        // a response tripwire: a refused leak is high, a recorded one medium, an unscannable body info (feeds.js)
+        if (ev.Type == "response_tripwire") return ev.Action == "not_scannable" ? "info" : ev.Action == "blocked" ? "high" : "medium";
         if (ev.Action == "blocked") return "medium";
         return "low";
     }
@@ -94,6 +96,24 @@ public static class Feeds
         {
             string r = ev.RuleId.Length == 0 ? "" : " (rule " + ev.RuleId + ")";
             return "Blocked a request to a path Xtarwall proved for your organisation" + r + " (" + where + ").";
+        }
+        if (ev.Type == "response_tripwire")
+        {
+            if (ev.Action == "not_scannable")
+            {
+                if (ev.Reason == "charset") return "Delivered an outgoing response in a charset the guard cannot decode; only its UTF-8 reading was checked (" + where + ").";
+                if (ev.Reason == "partial") return "Delivered a partial (206) outgoing response; only the part sent was checked, a marker split across ranges is not seen (" + where + ").";
+                if (ev.Reason == "offload") return "Delivered an outgoing response that hands a file to the front server (X-Accel-Redirect / X-Sendfile); that file was not scanned, only the body the app wrote (" + where + ").";
+                if (ev.Reason == "upgrade") return "Delivered an upgraded or hijacked connection; what it carries goes straight to the socket and is not scanned (" + where + ").";
+                if (ev.Reason == "encoding") return "Delivered a compressed (Content-Encoding) outgoing response unscanned; mount the compression outside the guard so it compresses after the scan (" + where + ").";
+                if (ev.Reason == "unscanned") return "Delivered an outgoing response the tripwire never saw (the guard was called without the response, or the body left before its head); it was not scanned (" + where + ").";
+                if (ev.Reason == "async") return "Delivered an asynchronous outgoing response that could not be held to the end, so it could not be refused; it was not fully scanned before it left (" + where + ").";
+                if (ev.Reason == "file") return "Delivered an outgoing response the server sent as a file (pathsend / zero-copy send); that file was not scanned (" + where + ").";
+                if (ev.Reason == "stream") return "Delivered a streamed outgoing response the guard could not hold or read (a streaming or non-seekable body, or an unreadable file); it was not scanned (" + where + ").";
+                if (ev.Reason == "buffer") return "Delivered an outgoing response whose output buffer the app removed, or that ran without output buffering; what it wrote past that point was not scanned (" + where + ").";
+                return "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned \u2014 check the guard's mounting (" + where + ").";
+            }
+            return (ev.Action == "blocked" ? "Refused an outgoing response carrying" : "Recorded an outgoing response carrying") + " " + (ev.rf ?? "?") + " planted marker(s) (" + where + ").";
         }
         bool blocked = ev.Action == "blocked";
         return (blocked ? "Blocked a request matching" : "Recorded a match for") + " rule " + (ev.rid ?? "?")

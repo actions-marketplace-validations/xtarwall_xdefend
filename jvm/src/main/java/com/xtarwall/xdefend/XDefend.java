@@ -124,6 +124,7 @@ public final class XDefend {
     final boolean identityDeny;
     final double identityTimeoutMs;
     final Semaphore identitySlots;
+    final Tripwire trip; // the response tripwire; null = off
 
     // ---- tables (guarded by this) ------------------------------------------------------------------------------------
 
@@ -192,7 +193,11 @@ public final class XDefend {
         identityDeny = identityOf != null && denySet != null && !denySet.isEmpty();
         identityTimeoutMs = clamp(o.identityTimeoutMs, IDENTITY_TIMEOUT);
         identitySlots = identityDeny ? new Semaphore(IDENTITY_THREAD_SLOTS) : null;
+        trip = Tripwire.parse(this, o);
     }
+
+    /** The response tripwire (opt-in, Options.responseTripwire), or null when it is off. */
+    public Tripwire tripwire() { return trip; }
 
     /** A guard. It never contacts anything: there is no network code in this library. */
     public static XDefend create(Options o) { return new XDefend(o == null ? new Options() : o); }

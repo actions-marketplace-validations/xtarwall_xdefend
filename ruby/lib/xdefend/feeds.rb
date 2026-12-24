@@ -8,7 +8,8 @@
 # test/fixtures/feeds_golden.json), so the JS, Python and Ruby events speak one schema.
 #
 # The event every formatter takes (exactly the PII-light fields the guard hands on_event, never a body or a query):
-#   {"type" => "rule_match" | "decoy_hit" | "slam_blocked" | "identity_denied", "action" => "observed" | "blocked",
+#   {"type" => "rule_match" | "decoy_hit" | "slam_blocked" | "identity_denied" | "response_tripwire",
+#    "action" => "observed" | "blocked" | "not_scannable" (a response_tripwire body that could not be scanned),
 #    "ruleId" => String | nil, "ref" => String | nil, "method" => String, "path" => String (no query),
 #    "ip" => String | nil, "asn" => Integer | nil, "country" => String | nil, "userAgent" => String | nil,
 #    "timestamp" => Integer (ms since the epoch, from the guard's own clock)}
@@ -69,6 +70,9 @@ module XDefend
 
     # a decoy touch or a proved-path slam is highest, then a block, then an observe (never above low for an observe)
     def feed_severity(ev)
+      if g(ev, "type") == "response_tripwire" # a refused leak is high, a delivered one medium, an unscannable body info (feeds.js)
+        return { "not_scannable" => "info", "blocked" => "high" }.fetch(g(ev, "action"), "medium")
+      end
       return "high" if %w[decoy_hit slam_blocked].include?(g(ev, "type"))
       return "medium" if g(ev, "action") == "blocked"
       "low"
@@ -83,6 +87,32 @@ module XDefend
       when "slam_blocked"
         rule = present(g(ev, "ruleId")) ? " (rule #{g(ev, 'ruleId')})" : ""
         "Blocked a request to a path Xtarwall proved for your organisation#{rule} (#{where})."
+      when "response_tripwire"
+        if g(ev, "action") == "not_scannable" && g(ev, "reason") == "charset"
+          "Delivered an outgoing response in a charset the guard cannot decode; only its UTF-8 reading was checked (#{where})."
+        elsif g(ev, "action") == "not_scannable" && g(ev, "reason") == "partial"
+          "Delivered a partial (206) outgoing response; only the part sent was checked, a marker split across ranges is not seen (#{where})."
+        elsif g(ev, "action") == "not_scannable" && g(ev, "reason") == "offload"
+          "Delivered an outgoing response that hands a file to the front server (X-Accel-Redirect / X-Sendfile); that file was not scanned, only the body the app wrote (#{where})."
+        elsif g(ev, "action") == "not_scannable" && g(ev, "reason") == "upgrade"
+          "Delivered an upgraded or hijacked connection; what it carries goes straight to the socket and is not scanned (#{where})."
+        elsif g(ev, "action") == "not_scannable" && g(ev, "reason") == "encoding"
+          "Delivered a compressed (Content-Encoding) outgoing response unscanned; mount the compression outside the guard so it compresses after the scan (#{where})."
+        elsif g(ev, "action") == "not_scannable" && g(ev, "reason") == "unscanned"
+          "Delivered an outgoing response the tripwire never saw (the guard was called without the response, or the body left before its head); it was not scanned (#{where})."
+        elsif g(ev, "action") == "not_scannable" && g(ev, "reason") == "async"
+          "Delivered an asynchronous outgoing response that could not be held to the end, so it could not be refused; it was not fully scanned before it left (#{where})."
+        elsif g(ev, "action") == "not_scannable" && g(ev, "reason") == "file"
+          "Delivered an outgoing response the server sent as a file (pathsend / zero-copy send); that file was not scanned (#{where})."
+        elsif g(ev, "action") == "not_scannable" && g(ev, "reason") == "stream"
+          "Delivered a streamed outgoing response the guard could not hold or read (a streaming or non-seekable body, or an unreadable file); it was not scanned (#{where})."
+        elsif g(ev, "action") == "not_scannable" && g(ev, "reason") == "buffer"
+          "Delivered an outgoing response whose output buffer the app removed, or that ran without output buffering; what it wrote past that point was not scanned (#{where})."
+        elsif g(ev, "action") == "not_scannable"
+          "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned \u2014 check the guard's mounting (#{where})."
+        else
+          "#{g(ev, 'action') == 'blocked' ? 'Refused an outgoing response carrying' : 'Recorded an outgoing response carrying'} #{g(ev, 'ref').nil? ? '?' : g(ev, 'ref')} planted marker(s) (#{where})."
+        end
       else
         blocked = g(ev, "action") == "blocked"
         verb = blocked ? "Blocked a request matching" : "Recorded a match for"

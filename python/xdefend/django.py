@@ -1,12 +1,45 @@
 """Django middleware: add "xdefend.django.XDefendMiddleware" near the top of MIDDLEWARE, and set the guard's options
-in settings.XDEFEND (a dict, e.g. {"mode": "block"}). Django is imported only when the middleware is created."""
+in settings.XDEFEND (a dict, e.g. {"mode": "block"}). Django is imported only when the middleware is created.
 
-from .adapters import info_from_environ, spool_stream
+With the response tripwire on, any compression middleware (django.middleware.gzip.GZipMiddleware) must be listed
+ABOVE (before) XDefendMiddleware in MIDDLEWARE: Django runs the response through MIDDLEWARE bottom-up, so GZip then
+compresses AFTER the tripwire scanned the plaintext body. Listed below it, every response would reach the tripwire
+already compressed and pass unscanned, so the middleware refuses to start (ImproperlyConfigured)."""
+
+import re
+
+from .adapters import fallback_info_environ, info_from_environ, spool_stream
 from .guard import create_guard
 from .rules import SPEC
 
 
+def _forbidden():
+    from django.http import HttpResponse
+    R = SPEC["guard"]["responses"]
+    return HttpResponse(R["blocked"]["text"], status=R["blocked"]["status"], content_type=R["contentType"])
+
+
+_COMPRESSION = re.compile(r"(GZip|Brotli|Zstd|Compression)Middleware$", re.I)
+
+
+def _check_order(middleware):
+    """the response tripwire needs every compression middleware ABOVE XDefendMiddleware (see the module docstring)."""
+    names = [m if isinstance(m, str) else getattr(m, "__name__", "") for m in (middleware or ())]
+    mine = [i for i, m in enumerate(names) if m.rsplit(".", 1)[-1] == "XDefendMiddleware"]
+    if not mine:
+        return
+    late = [m for m in names[mine[0] + 1:] if _COMPRESSION.search(m)]
+    if late:
+        from django.core.exceptions import ImproperlyConfigured
+        raise ImproperlyConfigured(
+            "XDefend response tripwire: %s is listed BELOW xdefend.django.XDefendMiddleware in MIDDLEWARE, so every "
+            "response would reach the tripwire compressed and pass unscanned. List it ABOVE (before) "
+            "XDefendMiddleware: it then compresses after the scan." % late[0])
+
+
 class XDefendMiddleware(object):
+    _refusal = staticmethod(_forbidden)
+
     sync_capable = True
     async_capable = False
 
@@ -14,9 +47,12 @@ class XDefendMiddleware(object):
         from django.conf import settings  # lazy: the package never needs Django to import
         self.get_response = get_response
         self.guard = create_guard(**dict(getattr(settings, "XDEFEND", None) or {}))
+        if self.guard._trip is not None:
+            _check_order(getattr(settings, "MIDDLEWARE", None))
 
     def __call__(self, request):
-        try:
+        info = None   # bound before decide(): a decide() that raises still gets the response tripwire (fail open on
+        try:          # the guard, never on the tripwire), as the ASGI / WSGI adapters do
             def read_body(cap):
                 # request.body: Django reads (and keeps) the whole body, chunked under ASGI too, so the app still gets
                 # it. A body declared past cap is never pulled into memory here (a multipart upload streams to the
@@ -45,12 +81,40 @@ class XDefendMiddleware(object):
                     cl = None
                 request._stream = spool_stream(request._stream, cl, scan)
                 return True
-            d = self.guard.decide(info_from_environ(self.guard, request.META, read_body, read_all))
+            info = info_from_environ(self.guard, request.META, read_body, read_all)
+            d = self.guard.decide(info)
         except Exception as e:  # fail open
             self.guard._on_error(e)
             d = None
         if not d or not d["respond"]:
-            return self.get_response(request)
+            trip = self.guard._trip is not None   # gated only on the tripwire: a failed info gets the minimal one
+            if trip and info is None:
+                info = fallback_info_environ(getattr(request, "META", None) or {})
+            token = None
+            if trip and self.guard.mode() == "block":
+                # block mode: the view sees no Range / If-Range / Accept-Charset and Accept-Encoding identity, so the
+                # body it returns is whole and scannable; request.META is shared, so it is restored after the view
+                # (an outer GZipMiddleware still reads the client's own Accept-Encoding)
+                try:
+                    from .tripwire import django_block_request
+                    token = django_block_request(request)
+                except Exception as e:  # fail open: the view gets the request unchanged
+                    self.guard._on_error(e)
+            try:
+                response = self.get_response(request)
+            finally:
+                if token is not None:
+                    try:
+                        from .tripwire import django_restore_request
+                        django_restore_request(request, token)
+                    except Exception as e:
+                        self.guard._on_error(e)
+            if trip:
+                # RESPONSE TRIPWIRE (opt-in): scan the view's response; GZipMiddleware sits ABOVE this middleware in
+                # MIDDLEWARE (checked at start-up), so it compresses after the scan
+                from .tripwire import django_response
+                return django_response(self.guard, info, response, self._refusal)
+            return response
         from django.http import HttpResponse
         r = d["respond"]
         resp = HttpResponse(r["text"], status=r["status"], content_type=SPEC["guard"]["responses"]["contentType"])

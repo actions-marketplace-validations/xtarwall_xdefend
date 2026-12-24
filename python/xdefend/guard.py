@@ -227,7 +227,8 @@ class Guard(object):
         known = {"mode", "allow_block", "allowBlock", "disable", "rules", "decoys", "block_seconds", "blockSeconds", "rate_limit", "rateLimit",
                  "inspect_body", "inspectBody", "max_body", "maxBody", "max_read", "maxRead", "max_upload", "maxUpload", "ip_of", "ipOf", "proxy_hops", "proxyHops", "max_sources", "maxSources",
                  "strict_uploads", "strictUploads", "hints", "now", "on_error", "onError",
-                 "on_event", "onEvent", "deny_list", "denyList", "identity_of", "identityOf", "identity_timeout_ms", "identityTimeoutMs"}
+                 "on_event", "onEvent", "deny_list", "denyList", "identity_of", "identityOf", "identity_timeout_ms", "identityTimeoutMs",
+                 "response_tripwire", "responseTripwire"}
         unknown = [k for k in o if k not in known]
         if unknown:
             raise TypeError("xdefend: unknown option(s): " + ", ".join(sorted(unknown)))
@@ -311,6 +312,11 @@ class Guard(object):
         # the awaited (coroutine) identity_of is bounded by this many ms (fail open on timeout); clamped to [min, max].
         self._identity_timeout_ms = _clamp(_opt(o, "identity_timeout_ms", "identityTimeoutMs"), IDENTITY_TIMEOUT_MS)
         self._identity_slots = threading.BoundedSemaphore(IDENTITY_THREAD_SLOTS) if self._identity_deny else None
+        # RESPONSE TRIPWIRE (opt-in, default OFF): scan the OUTGOING response of the ready-made adapters for operator-
+        # planted honey-markers; see tripwire.py. None = off (the adapters do not wrap the response at all).
+        from .tripwire import parse_tripwire
+        self._trip = parse_tripwire(_opt(o, "response_tripwire", "responseTripwire"), _opt, _clamp)
+        self._trip_warned = set()
         self.proxy_hops = int(_clamp(_opt(o, "proxy_hops", "proxyHops"), G["proxyHops"]))
         self._max_sources = _clamp(_opt(o, "max_sources", "maxSources"), G["maxSources"])
         ip_of = _opt(o, "ip_of", "ipOf")
@@ -382,12 +388,34 @@ class Guard(object):
         m = info.get("method")
         return (m if isinstance(m, str) and m else "GET").upper(), "/", _ua_of(info.get("headers"))
 
-    def _ev(self, ev_type, action, info, rule_id=None, ref=None):
-        """one event dict with exactly the minimal, PII-light fields (the same shape, keys and order as guard.js)."""
+    def _ev(self, ev_type, action, info, rule_id=None, ref=None, reason=None):
+        """one event dict with exactly the minimal, PII-light fields (the same shape, keys and order as guard.js).
+        ``reason`` (after ref, as guard.js) is set ONLY on a not_scannable response_tripwire event."""
         method, path, ua = self._ev_request(info)
-        return {"type": ev_type, "action": action, "ruleId": rule_id, "ref": ref, "method": method, "path": path,
-                "ip": info.get("ip"), "asn": info.get("asn"), "country": info.get("country"), "userAgent": ua,
-                "timestamp": self._ev_now()}
+        ev = {"type": ev_type, "action": action, "ruleId": rule_id, "ref": ref}
+        if reason is not None:
+            ev["reason"] = reason
+        ev.update({"method": method, "path": path, "ip": info.get("ip"), "asn": info.get("asn"),
+                   "country": info.get("country"), "userAgent": ua, "timestamp": self._ev_now()})
+        return ev
+
+    def _trip_event(self, info, action, count):
+        """one response_tripwire event (observed / blocked): ref is the COUNT of distinct markers found, as a string."""
+        self._emit(lambda: self._ev("response_tripwire", action, info, None, str(count)))
+
+    def _trip_not_scannable(self, info, reason, message):
+        """a response passed through UNSCANNED (content-encoded, sent as a file, an undecodable charset, ...): a
+        not_scannable event (ref None) to the local on_event sink EVERY time, so no response passes unscanned silently
+        (stricter than guard.js, which warns once); on_error is warned only ONCE per guard per ``reason`` (a mounting
+        mistake is one warning, not a flood). The event carries ``reason`` as guard.js does: "encoding", "charset",
+        "partial", "offload" (an X-Accel-Redirect / X-Sendfile style header), or a Python-only "file" (ASGI pathsend / zerocopysend), "async" (Django async streaming) or
+        "unscanned" (a body sent before the response head)."""
+        with self._lock:
+            first = reason not in self._trip_warned
+            self._trip_warned.add(reason)
+        if first:
+            self._on_error(RuntimeError(message))
+        self._emit(lambda: self._ev("response_tripwire", "not_scannable", info, None, None, reason))
 
     def _race_identity(self, result):
         """bound an operator-supplied identity_of result. A plain (synchronous) value -- the documented, ideal path --

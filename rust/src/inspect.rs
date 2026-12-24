@@ -353,6 +353,12 @@ impl Inspection {
     }
 
     /// The bytes read so far, for the app (spooled multipart copy, or the chunks); hand it on before the rest.
+    /// the request as an event reads it (no body): for the response tripwire's events
+    pub(crate) fn event_info(&self) -> Info {
+        let i = &self.info;
+        Info { method: i.method.clone(), url: i.url.clone(), headers: i.headers.clone(), raw_headers: i.raw_headers.clone(), ip: i.ip.clone(), body: Body::None, asn: i.asn, country: i.country.clone() }
+    }
+
     pub fn into_replay(mut self) -> Replay {
         std::mem::replace(&mut self.replay, Replay { chunks: VecDeque::new(), spool: None })
     }

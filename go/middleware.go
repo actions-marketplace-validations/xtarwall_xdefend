@@ -316,7 +316,21 @@ var unsupportedEncoding = &Response{Status: 415, Text: "Unsupported Media Type"}
 
 // Check decides r. When the guard answers the request it writes the answer to w and returns false; otherwise it
 // returns true (with r.Body put back) and your handler runs. Use it to wire the guard into any framework.
+// Check cannot see the response: with ResponseTripwire set, every request it lets through gets a not_scannable
+// response_tripwire event (Reason "unscanned") and OnError is warned once; use Middleware for the tripwire.
 func (g *Guard) Check(w http.ResponseWriter, r *http.Request) (pass bool) {
+	pass, info := g.check(w, r)
+	if pass && g.trip != nil && info.Method != "" {
+		func() {
+			defer func() { _ = recover() }() // fail open: the request still passes
+			g.tripNotScannable(info, tripReasonUnscanned, "")
+		}()
+	}
+	return pass
+}
+
+// check is Check that also hands back the request's Info (ok = it was built), for the response tripwire.
+func (g *Guard) check(w http.ResponseWriter, r *http.Request) (pass bool, info Info) {
 	defer func() {
 		if e := recover(); e != nil {
 			g.onError(errorString("xdefend: middleware: " + strings.TrimSpace(strings.Split(toString(e), "\n")[0])))
@@ -324,6 +338,7 @@ func (g *Guard) Check(w http.ResponseWriter, r *http.Request) (pass bool) {
 		}
 	}()
 	info, unread := g.InfoFrom(r)
+	built := info
 	d := g.Decide(info)
 	resp := d.Respond
 	// body.unscanned (strict uploads): a multipart part the guard could not fully inspect is a rule_match the Go port
@@ -348,7 +363,7 @@ func (g *Guard) Check(w http.ResponseWriter, r *http.Request) (pass bool) {
 		}
 	}
 	if resp == nil {
-		return true
+		return true, built
 	}
 	if sb, ok := r.Body.(*spooledBody); ok {
 		sb.sp.close() // blocked: the next handler never runs, so the spooled copy goes now
@@ -360,7 +375,7 @@ func (g *Guard) Check(w http.ResponseWriter, r *http.Request) (pass bool) {
 	}
 	w.WriteHeader(resp.Status)
 	_, _ = io.WriteString(w, resp.Text)
-	return false
+	return false, built
 }
 
 func toString(e any) string {
@@ -377,13 +392,39 @@ func toString(e any) string {
 // http.Handler): the guard checks every request first, and next runs only when the guard lets it through.
 func (g *Guard) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		pass := g.Check(w, r) // Check closes the spool itself when it blocks
+		pass, info := g.check(w, r) // check closes the spool itself when it blocks
 		if !pass {
 			return
 		}
 		sb, _ := r.Body.(*spooledBody) // saved before next runs: a handler may wrap or replace r.Body
 		if sb != nil {
 			defer sb.sp.close() // a spooled multipart copy never outlives the request, even if next panics
+		}
+		if g.trip != nil && info.Method != "" { // response tripwire (opt-in): only when the request's Info was built
+			tw := g.newTripWriter(w, info)
+			tw.upReq = r.Header.Get("Upgrade") != ""
+			if tw.block {
+				orig := r
+				r = tripRequest(r) // no Range / If-Range / Accept-Charset, Accept-Encoding: identity (whole, plain bytes)
+				r2 := r
+				defer func() {
+					// net/http removes only the original request's multipart temp files: a form parsed on the clone is
+					// removed here, on the panic path too
+					if f := r2.MultipartForm; f != nil && f != orig.MultipartForm {
+						_ = f.RemoveAll()
+					}
+				}()
+			}
+			finished := false
+			defer func() {
+				if !finished {
+					tw.abort() // the handler panicked: nothing held is sent, what was delivered is still counted
+				}
+			}()
+			next.ServeHTTP(tw, r)
+			finished = true
+			tw.finish() // not on the panic path: a panicking handler sends nothing held (leak-safe), its panic propagates
+			return
 		}
 		next.ServeHTTP(w, r)
 	})

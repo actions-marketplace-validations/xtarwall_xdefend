@@ -1,6 +1,6 @@
 [package]
 name = "xdefend"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.80"
 license = "Apache-2.0"
@@ -48,6 +48,14 @@ required-features = ["tower"]
 
 [[test]]
 name = "tower_body"
+required-features = ["tower"]
+
+[[test]]
+name = "tripwire"
+required-features = ["axum"]
+
+[[test]]
+name = "plain_tower"
 required-features = ["tower"]
 
 [[test]]

@@ -1,7 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.1.6 — 2026-12-24
 
+The JavaScript package `@xtarwall/xdefend` (npm, JSR) and the Python, JVM, .NET and Ruby packages move to 0.1.6; Go is tagged
+`go/v0.1.6` and the PHP split `v0.1.6`. The Rust crate moves to **0.3.0** (an API change: `Options` gained the public field
+`response_tripwire`, `Event` gained `reason`, and the new `XDefendTripLayer`; crates.io already holds 0.2.0).
+
+- **Response tripwire (JavaScript): `worker()` event order on an offloaded response in observe mode.** An offloaded
+  response (`X-Sendfile` / `X-Accel-Redirect` / ...) whose own body carries a marker now gives the `not_scannable`
+  (`offload`) event first and then the `observed` one, as `express()` and the shared case `observe-offload-hit` do; the
+  shared offload cases now also run against `worker()` in `test/defend-tripwire.test.js`.
 - **Front door: trap settings.** The reverse proxy (`front/proxy`) now takes decoy routes (`XDEFEND_DECOY_ROUTES`),
   canary keys (`XDEFEND_CANARY_KEYS` or `_FILE`, hashed at start, never logged), honey records (`XDEFEND_HONEY_RECORDS`:
   the app names a served honey record in a response header the proxy strips), strict uploads
@@ -31,7 +39,107 @@
   read. The Worker drops `Range` / `If-Range`, asks for `identity`, refuses a `206` in block mode and takes
   `opts.tripwire` beside `opts.guard`; Lambda@Edge reads `XDEFEND_MODE`, `XDEFEND_DISABLE` and the body settings from
   `opts.env`.
+- **Response tripwire: last parity fixes.** Python: a request body that fails to read (a reset client) no longer skips
+  the tripwire in ASGI, WSGI or Django (the request info is kept; the body is left uninspected, or refused as
+  `body.unscanned` under strict uploads), and an info that fails to build falls back to method, path and IP; a declared
+  charset whose codec raises on the body keeps the UTF-8 reading (a marker there still counts) and flags `charset`.
+  JVM: block mode reports an `offload` header on `sendError`, `sendRedirect` and async responses (header set before or
+  after `doFilter` returns). .NET runs the shared `offload` vectors.
+- **Feeds: a sentence for every not_scannable reason.** `describeFeedEvent` now names `encoding`, `unscanned`, `async`
+  and `file` (beside `charset`, `partial`, `offload`, `upgrade`); Python, Go, JVM and .NET match it, checked against
+  `python/tests/fixtures/tripwire_feed_golden.json`, which `scripts/gen-feeds-golden.mjs` now writes from feeds.js.
+- **Docs:** the README lists every not_scannable reason and which runtime emits it, the BOM sniff per runtime, Go
+  `Check`'s `unscanned` event, the JVM `Event.reason()`, and the JVM quick start registers the filter for
+  `DispatcherType.ERROR` (with the ERROR-dispatch warning's limits).
 - **Docs:** install lines point at the registries; all eight runtimes are released.
+- **Response tripwire in every runtime (opt-in, default off).** Python (ASGI, WSGI, Django), Go (`Middleware`), the JVM
+  (`XDefendFilter`), PHP (plain PHP, PSR-15, Laravel, Symfony), Ruby (`XDefend::Rack`), Rust (tower layer) and .NET
+  (`AddXDefend`) now take the same `responseTripwire` option as JavaScript, with the same limits (markers 8-512
+  characters, at most 256; `maxScan` default 65536, clamped `[256, 262144]`, never buffered past it), block = 403 /
+  observe = deliver + `response_tripwire` event, fail open, and the same minimal event (never a body byte or a marker).
+  Every port runs the shared vectors in `conformance/tripwire-cases.json`. Never silent: a response that cannot be scanned
+  gets a `not_scannable` event every time (`onError` warned once per guard); block mode hands the app the request without
+  `Range` / `If-Range` / `Accept-Charset` and with `Accept-Encoding: identity`; mount compression OUTSIDE the guard.
+  The front door (`front/`) takes them too, proxy mode only (`XDEFEND_TRIPWIRE_MARKERS` / `_FILE`, `_MAX_SCAN`,
+  `_ON_TIMEOUT`; see front/README.md). README "Response tripwire" now lists, per runtime, how to turn it
+  on, what is scanned and what is left.
+- **PHP, Ruby and Rust tripwire: review fixes.** A body starting with a byte-order mark is also read in the encoding the
+  mark names (PHP reads `FF FE 00 00` as UTF-32LE and as UTF-16LE); a delivered response with an offload header
+  (`X-Accel-Redirect` / `X-Sendfile` / `X-LiteSpeed-Location` / `X-Lighttpd-Send-File`) gets a `not_scannable` event
+  with reason `offload`, its own body still scanned; block mode removes charset parameters from `Accept`; events carry
+  `reason` (PHP `stream` / `buffer`, Ruby `stream` / `upgrade`, Rust `upgrade` / `unscanned`, besides the shared ones).
+  The three runners now run the shared `offload` vectors and PHP / Ruby assert their exact skip count. PHP: a Symfony /
+  Laravel `StreamedResponse` is scanned (its callback runs in the guard's buffer; block mode holds the first `maxScan`
+  bytes) and judged by the headers and status it has when the callback runs; after a refusal later output is discarded
+  (the body is exactly `Forbidden`, no tail); headers staged after the first write (charset, `Content-Encoding`,
+  offload) count at the decision; PHP and Ruby flag a clean 206 / `Content-Range` body `partial`. Ruby: block mode
+  restores the request env after the app, so an outer `Rack::Deflater` keeps compressing; a Rack hijack is `upgrade`.
+- **Event order, every runtime:** in observe mode an offloaded response whose own body carries a marker gives the
+  `not_scannable` (`offload`) event first, then `observed`, as guard.js `express()` (new shared vector
+  `observe-offload-hit`; PHP, the Django adapter and .NET used to emit `observed` first).
+- **Feeds:** `feeds.js` describes the `stream` and `buffer` reasons; every port's formatter now has feeds.js's sentence
+  for every `not_scannable` reason (PHP, Ruby and Rust used the generic sentence for all but `charset` / `partial`), and
+  the PHP, Ruby and Rust feeds tests read `python/tests/fixtures/tripwire_feed_golden.json` like Go, JVM, .NET and Python.
+- **Go and JVM:** a clean 206 / Content-Range response body gets a `not_scannable` event (reason "partial"), as in JS.
+- **Go and JVM observe mode:** the content encoding is read from the app's headers before the head leaves the guard
+  (`WriteHeader` / `Flush` / `flushBuffer`), so compression mounted outside the guard no longer marks plaintext bodies
+  `not_scannable`.
+- **Go:** `Event.Reason` is `"encoding"`, `"charset"` or `"partial"` on a `not_scannable` tripwire event; `OnError` is
+  warned once per guard per reason.
+- **Python:** a clean, non-empty 206 / `Content-Range` body gets a `not_scannable` event with reason `"partial"` in
+  ASGI, WSGI and Django, both modes (a marker in it still blocks / is observed; an undecodable charset wins, as in
+  guard.js). `not_scannable` events now carry `reason` after `ref`, as in JS (`encoding` / `charset` / `partial`, plus
+  the Python-only `file` / `async` / `unscanned`); the Python runner advertises `charset` and `partial`, so those shared
+  vectors now run. `feeds.py` describes the `charset` and `partial` reasons as feeds.js does.
+- **JVM:** one decision event per response, as guard.js: an observe-mode `sendError(sc, msg)` after a committed body
+  that carried a marker no longer adds a second `observed` event (after the commit the container never sends `msg`, so
+  it is not counted).
+- **Rust:** the response tripwire is `XDefendLayer::new(o).tripwire()` / `XDefendTripLayer` (its service's body must be
+  a `xdefend::tower::ResponseBody`: axum's `Body` with feature `axum`, or http-body-util's `BoxBody` / `UnsyncBoxBody`).
+  `XDefendLayer` keeps its `R: From<String>` response-body bound, so `String` and `Full<Bytes>` tower services compile
+  again; a plain layer with the option set gives each response a `not_scannable` event and one `on_error` warning
+  naming `.tripwire()`. axum's `Body` implements `ResponseBody` only with feature `axum`; the `axum-core` dependency is
+  removed. An undecodable charset is scanned as UTF-8 (`not_scannable` when clean and non-empty); UTF-16 labels other
+  than `utf-16le` are read both ways; a clean 206 / `Content-Range` response is `not_scannable` (guard.js parity).
+  Version note: crates.io already has 0.2.0 (checked 24 Dec 2026); `Options` gained the public field
+  `response_tripwire`, so the crate is released as 0.3.0.
+- **Response tripwire (JavaScript): PR #47 review fixes.** (1) A body that starts with a byte-order mark is also read in
+  the encoding the mark names (UTF-16LE / UTF-16BE / UTF-32LE / UTF-32BE), whatever the declared charset or with none:
+  a UTF-16 body labelled `charset=utf-8` used to leave in block mode with no event (a browser lets the BOM win). (2) A
+  delivered response with a non-empty `X-Accel-Redirect`, `X-Sendfile`, `X-LiteSpeed-Location` or
+  `X-Lighttpd-Send-File` header gets a `not_scannable` event with `reason: "offload"` in `express()` and `worker()`
+  (the front server sends a file the guard never saw); any body the app wrote is still scanned and a marker in it is
+  refused. (3) Pinned: in block mode a `writeHead()` after the head left throws `ERR_HTTP_HEADERS_SENT` as in plain
+  Node; while the response is held the last `writeHead()` wins. Shared vectors: `conformance/tripwire-cases.json` gains
+  BOM cases (`requires: ["bom"]`) and offload cases (`requires: ["offload"]`); a port runs them once it advertises the
+  capability. `feeds.js` describes the `offload` and `upgrade` reasons; `npm test` now runs the generator's `--check`.
+- **Response tripwire (JavaScript): review fixes.** (1) With `compression()` mounted OUTSIDE the guard (the README's own
+  setup), `express()` no longer mistakes the outer layer's `Content-Encoding: gzip` for the app's: the app's
+  content-encoding is snapshotted once, just before the head or the first byte leaves the guard, and only that snapshot
+  decides `not_scannable` / `encoding` (an app-set encoding is still flagged). (2) Block mode keeps the last
+  `writeHead(...)` headers for lookups after the response went live, so a content-type (SSE, charset) or content-range
+  declared only via `writeHead` is still read after a flush. (3) Charset parameters are removed from `Accept` by parsing
+  media ranges and parameters (quoted-string aware, one helper for `express()` and `worker()`); a leftover `charset`
+  anywhere gives the app `Accept: */*`. README: Latin-1 / Shift_JIS scanning is now tested (Node), the "headers already
+  sent" case is tested, and `req.rawHeaders` / `req.headersDistinct` are documented as unchanged.
+- **Response tripwire (JavaScript): never silent, matching the ports.** `guard.js` `express()` and `worker()` now give
+  the conformance `expectStrict` answers (the shared vectors' `expect` equals `expectStrict`; the generator fails if they
+  drift). (a) A `not_scannable` event goes to `onEvent` for **every** response that cannot be scanned, with a new
+  `reason` (`encoding` / `charset` / `partial`, beside `scan_timeout`); the `onError` warning stays once per guard per
+  reason. (b) Block mode: `flushHeaders()` scans what is held first (a marker written before the flush is refused, only
+  a clean head goes live); a response that goes live early (SSE, a clean flush) keeps being counted up to `maxScan` and a
+  delivered marker is recorded as `observed`; a marker in a response whose headers were already sent is recorded as
+  `observed`. (c) Block mode: the app sees no `Range` / `If-Range` / `Accept-Charset`, no charset parameter in `Accept`
+  and `Accept-Encoding: identity` (express: the shared `req.headers` is restored before the head, a write, a flush or the
+  end leaves the guard, so an outer `compression()` still sees the client's value; worker: a new `Request`); a clean 206
+  / `Content-Range` body gets a `not_scannable` event (`reason: "partial"`). (d) The body is scanned in its declared
+  charset as well as UTF-8 (a BOM-less `utf-16` both endians); an undecodable charset with a clean body gets a
+  `not_scannable` event (`reason: "charset"`). (e) Observe mode records at a full `maxScan` window, at end, or when the
+  response closes (a client disconnect no longer skips it). Worker: an SSE is no longer skipped — it is returned at once
+  and its clone scanned in `waitUntil` (a delivered marker = `observed`). Fail-open default and the Worker timeout rule
+  (scan the buffered bytes first) unchanged. `feeds.js` describes the new reasons; `index.d.ts` `reason` widened. New
+  shared vectors (`requires: ["charset"]` / `["partial"]`, skipped by ports that do not advertise them) and `{ hex }`
+  chunks for non-UTF-8 bodies.
 - **Response tripwire: a Worker scan timeout now scans the bytes already buffered first.** Previously a slow dump that
   timed out was reported as `scan_timeout` even when its buffered part already carried a honey-marker (security-review
   finding, MEDIUM). Now a marker in the buffered bytes is a normal hit (block mode 403, observe mode `observed`, the usual

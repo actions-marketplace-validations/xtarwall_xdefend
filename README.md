@@ -571,12 +571,12 @@ On Maven Central as `com.xtarwall:xdefend`:
 <dependency>
   <groupId>com.xtarwall</groupId>
   <artifactId>xdefend</artifactId>
-  <version>0.1.5</version>
+  <version>0.1.6</version>
 </dependency>
 ```
 
 ```kotlin
-implementation("com.xtarwall:xdefend:0.1.5") // Gradle
+implementation("com.xtarwall:xdefend:0.1.6") // Gradle
 ```
 
 Or build it from `jvm/` with `mvn install`.
@@ -592,9 +592,14 @@ FilterRegistrationBean<XDefendFilter> xdefend() {
         .multipartConfig(new MultipartConfigElement("", 1L << 20, 10L << 20, 0)); // your spring.servlet.multipart limits
     var r = new FilterRegistrationBean<>(f);
     r.setOrder(Ordered.HIGHEST_PRECEDENCE);
+    r.setDispatcherTypes(DispatcherType.REQUEST, DispatcherType.ERROR, DispatcherType.ASYNC); // error pages pass the filter too
     return r;
 }
 ```
+
+Register the filter for `DispatcherType.ERROR` (and `ASYNC`) as well as `REQUEST`, as above (or
+`@WebFilter(dispatcherTypes = {REQUEST, ERROR, ASYNC})`): a container error page runs on an ERROR dispatch, and the
+response tripwire scans it only when the filter sees that dispatch.
 
 The filter reads the raw request target (and the path the container routes on: `;params` stripped, decoded, dot
 segments resolved), every header value, the peer address (or the `proxyHops`-th `X-Forwarded-For` entry from the right;
@@ -712,7 +717,7 @@ cannot change), with no change to the app:
   `withXDefend` wrappers for AWS Lambda (API Gateway, ALB), Google Cloud Functions and Azure Functions, a Lambda@Edge
   handler for CloudFront, the proxy as a sidecar on Cloud Run or Azure Container Apps, and a Cloudflare Worker that
   guards and forwards to any origin.
-- **Traps in the front door too** (unreleased): decoy routes, canary keys, honey records, strict uploads, repeat-source
+- **Traps in the front door too** (from 0.1.6): decoy routes, canary keys, honey records, strict uploads, repeat-source
   limits and the response tripwire, set by environment variables on the reverse proxy (forward-auth takes decoys,
   canary keys and repeat limits); a bad value stops it from starting. Table in
   [front/README.md](front/README.md#trap-settings-decoys-canary-keys-honey-records-strict-uploads-repeat-limits-response-tripwire).
@@ -997,7 +1002,151 @@ Notes and limits:
 
 Plant a honey-marker — a canary API key, a secret-file sentinel, a fake customer record — where only an intruder or a
 broken query would surface it, and the tripwire **refuses the response in flight** when it sees that marker leaving your
-app, so a data dump never reaches the client:
+app, so a data dump never reaches the client. It is in all eight runtimes, with one option and one set of limits, and
+every port runs the same shared vectors (`conformance/tripwire-cases.json`, recorded from the JavaScript guard; a
+case marked `requires` runs only in the ports that advertise that capability).
+
+### The same in every runtime
+
+- **Off by default.** No markers (or none usable) = the response is not wrapped. Each marker is 8–512 characters
+  (counted as JavaScript counts them, in UTF-16 units), at most 256 distinct; a non-empty list with no usable marker
+  fails when the guard is created (throws / raises / panics), so a typo never leaves the tripwire silently off.
+- **Bounded.** Only the first `maxScan` bytes are scanned (default 65536, clamped to `[256, 262144]`), and nothing is
+  ever buffered past that. A marker beyond `maxScan`, in a response header, or inside a JSON-escaped body is not seen.
+- **Block mode** answers a response that carries a marker with `403 Forbidden` (text/plain, every header the app staged
+  removed). **Observe mode** delivers the body unchanged and records a `response_tripwire` event.
+- **The event** carries only method, path (no query), IP / ASN / country, user agent, a timestamp and the **count** of
+  distinct markers found as `ref`: never a body byte and never a marker.
+- **Fail open.** An error inside the tripwire delivers the original response untouched (`onError` told).
+- **Block mode controls what the app is asked for:** the app sees the request without `Range` / `If-Range` /
+  `Accept-Charset` and with `Accept-Encoding: identity`, so the body it writes is whole and plain. Observe mode never
+  changes the request.
+- **Never silent.** A response that cannot be scanned is delivered with a `not_scannable` event **every time**; the
+  `onError` warning is once per guard (per reason in the ports that name one). The event's `reason` says why:
+  `encoding` (a compressed body), `charset` (a charset the runtime cannot decode; only the UTF-8 reading was checked),
+  `partial` (a 206 / `Content-Range` body), `offload` (an `X-Accel-Redirect` / `X-Sendfile` / `X-LiteSpeed-Location` /
+  `X-Lighttpd-Send-File` header: the front server sends a file the guard never sees; every runtime), `upgrade` (a 101
+  or hijacked connection; Go, JVM, .NET, Ruby (a Rack hijack), Rust), `unscanned` (Go `Check`, which cannot see the
+  response; Python: a body sent before the head; Rust: the actix-web adapter), `async` (JVM after `startAsync()`;
+  Python: a Django async streaming response), `file` (Python: an ASGI pathsend), `stream` (PHP: a non-seekable PSR-15
+  body or an unreadable file response; Ruby: a Rack 3 streaming body), `buffer` (PHP: the app removed the guard's
+  output buffer, or output buffering could not start), and `scan_timeout` (JavaScript Worker). The feeds formatters
+  (`describeFeedEvent` and every port's copy) give each its own sentence, word for word the same in every runtime
+  (checked against `python/tests/fixtures/tripwire_feed_golden.json`). With an offload header in observe mode, a marker
+  in the body the app wrote gives the `not_scannable` event first, then `observed` (as `express()`; a shared vector).
+- **A byte-order mark wins.** A body that starts with a BOM is also read in the encoding the mark names, whatever the
+  declared charset: UTF-16 LE / BE and UTF-32 LE / BE in every runtime (`FF FE 00 00` is read both as UTF-32LE and as
+  UTF-16LE in JavaScript, Python, the JVM, .NET and PHP). A block-mode `text/event-stream` goes
+  live at once and is still counted up to `maxScan` (a delivered marker = `observed`), except in PHP's PSR-15 adapter (a
+  non-seekable event stream), where it is `not_scannable`. In JavaScript, Python, Go, the
+  JVM, Ruby and Rust, observe mode records at a full `maxScan` window, else at the end of the body or when the response
+  closes, so a client that disconnects early cannot skip the event.
+- **Mount compression OUTSIDE the guard** (wrapping it, so it compresses after the scan). A body with a
+  `Content-Encoding` other than identity cannot be scanned: it is delivered with a `not_scannable` event every time
+  (reason `encoding` where the event carries a reason).
+- `onTimeout` (`"open"` / `"closed"`) is accepted everywhere but only the Cloudflare Worker scan has a time bound; the
+  other adapters never wait on a timer, so it has no effect there.
+
+### Per runtime: how to turn it on, what is scanned, what is left
+
+Each port's own README has the full detail; the residuals below are copied from them.
+
+- **JavaScript** — `createLiveGuard({ responseTripwire: { markers } })`, then `guard.express()` (Express / Connect /
+  node:http) or `guard.worker()` (Cloudflare Worker). Scans the body as UTF-8, in the declared charset (whatever the
+  runtime's `TextDecoder` decodes) and in the encoding a leading byte-order mark names, whatever the declared charset.
+  A clean, non-empty body in an undecodable charset gets `reason: "charset"`, a clean 206 / `Content-Range` body
+  `reason: "partial"`, a delivered response with an `X-Accel-Redirect` / `X-Sendfile` / `X-LiteSpeed-Location` /
+  `X-Lighttpd-Send-File` header `reason: "offload"` (its own body still scanned). Left: in `express()`, `req.rawHeaders` / `req.headersDistinct` keep the
+  client's `Range` / `Accept-Encoding`; a Worker scan is bounded to 1 s (`scan_timeout`). Details below.
+- **Python** — `create_guard(response_tripwire={"markers": [...]})`, then `guard.asgi(app)` or `guard.wsgi(app)`; in
+  Django `settings.XDEFEND = {"response_tripwire": {"markers": [...]}}` with `XDefendMiddleware`. Scans what ASGI
+  `send` carries, the WSGI body iterable (and the legacy `write()`), Django's `content` or first `streaming_content`
+  chunks, as UTF-8 and in the declared charset. ASGI apps get a scope without `pathsend` / `zerocopysend`, so file bytes
+  arrive as body. Not_scannable events carry `reason`: `encoding`, `charset` (also when the declared codec raises on
+  the body: its UTF-8 reading still counts), `partial` (a clean, non-empty 206 / `Content-Range` body; `charset` wins),
+  `offload`, and the Python-only `file` (an app that sends a pathsend anyway), `async` and
+  `unscanned` (a body sent before the head). Compression: Django lists `GZipMiddleware` ABOVE `XDefendMiddleware` (with
+  the tripwire on, the middleware refuses to start otherwise). Left: a Django async streaming response is delivered
+  unscanned (`not_scannable`); `on_timeout` has no effect.
+- **Go** — `xdefend.New(xdefend.Options{ResponseTripwire: &xdefend.ResponseTripwire{Markers: []string{...}}})`, then
+  `g.Middleware`. Scans as UTF-8, in the Content-Type charset (ISO-8859-1 / US-ASCII, windows-1252, UTF-16, UTF-32) and
+  as UTF-16 after a byte-order mark; any other named charset is read as UTF-8 only. `Flush()` in block mode scans what is
+  held first (a hit is refused, only a clean head goes live). `Event.Reason` is `"encoding"`, `"charset"`,
+  `"partial"`, `"offload"`, `"upgrade"` or `"unscanned"` on a not_scannable tripwire event; `OnError` is warned once per
+  guard per reason. The content encoding is
+  read from the app's headers before the head leaves the guard, so compression mounted outside does not switch the scan
+  off. A multipart form the handler parses on the block-mode request is removed when it returns. Left: the tripwire runs
+  in `Middleware` only: `Check` cannot see the response, so with the option set every request it lets through gets a
+  not_scannable event with reason `"unscanned"` (and one `OnError` warning); `OnTimeout` has no effect.
+- **Java / Kotlin (Jakarta Servlet)** — `XDefend.create(new Options().mode(Mode.BLOCK).responseTripwire(List.of(...)))`
+  in an `XDefendFilter`. Scans the servlet output stream and writer (the writer encodes straight into the byte path, so a
+  flush, a reset or the end sees exactly what was printed), as UTF-8 and in the response's charset; a flush
+  (`flushBuffer`, the stream's or writer's) scans what is held first; `sendError(sc, msg)` scans `msg` (refused in block
+  mode, recorded in observe mode; after the commit the container never sends it, so it is not counted). One decision
+  event per response. Not_scannable events carry `Event.reason()`: `encoding`, `charset`, `partial`, `offload` (also
+  on a block-mode `sendError` / `sendRedirect` and an async response, whether the header is set before or after
+  `doFilter` returns), `upgrade` and `async`. Register the filter for `DispatcherType.ERROR` as well as REQUEST (and
+  ASYNC) so a custom error page is scanned. Left: when it is not registered for ERROR, `onError` is warned once, the
+  first time a request that ended in `sendError` or an exception is followed on its thread by the next REQUEST with no
+  ERROR dispatch in between; that check is a heuristic and can misfire (no warning when that thread never serves
+  another request, or once any ERROR dispatch was seen; a container that runs error pages on another thread can warn
+  although the filter is registered); after `startAsync()` block mode cannot hold the response to the end (what is held
+  is scanned, the rest goes live with `not_scannable` reason `async`, and a delivered marker is recorded when the async
+  cycle completes).
+- **PHP** — `XDefend::create(['responseTripwire' => ['markers' => [...]]])`; plain PHP via `Globals::guard([...])` first
+  in `index.php`, or the PSR-15 / Laravel / Symfony adapters. Scans an output buffer (plain PHP), the handler's response
+  body (PSR-15) or the Response before it is sent (Laravel, Symfony), as UTF-8 and in the declared charset. Compression:
+  mount `ob_gzhandler` / compression OUTSIDE the guard. `prepend.php` turns it on from the environment
+  (`XDEFEND_TRIPWIRE_MARKERS` or `_FILE`, `XDEFEND_TRIPWIRE_MAX_SCAN`, `XDEFEND_TRIPWIRE_ON_TIMEOUT`, the front door's
+  rules). Left: `getallheaders()` still shows the client's `Range` / `Accept-Encoding`; a plain `flush()` without
+  `ob_flush()` does not release held bytes in block mode; an app that removes the guard's buffer
+  (`while (ob_get_level()) ob_end_clean(); readfile($f);`) sends what follows unscanned, with a `not_scannable` event
+  (use PSR-15 / Laravel / Symfony for download routes); a non-seekable PSR-15 body without a StreamFactory is
+  `not_scannable` (`stream`); mount error middleware INSIDE the guard so error pages are scanned. A Symfony / Laravel
+  `StreamedResponse` is scanned: its callback runs inside the guard's buffer (block mode holds the first `maxScan` bytes
+  and refuses before anything is sent), judged by the headers and status it has when the callback runs. After a
+  refusal, output the app writes later is discarded (the body is exactly `Forbidden`). A charset, `Content-Encoding` or
+  offload header staged after the first write still counts at the decision. A clean 206 / `Content-Range` body is
+  `not_scannable` (`partial`), as is an offloaded one (`offload`); block mode hides `Range` / `If-Range` /
+  `Accept-Charset`, removes charset parameters from `Accept` and asks for `identity`.
+- **Ruby** — `use XDefend::Rack, response_tripwire: { markers: [...] }` (Rack, Rails, Sinatra). Holds the body's parts
+  up to `max_scan` bytes (a `to_path` file body has its file's head read), as UTF-8 and in the declared charset.
+  Compression: mount `Rack::Deflater` OUTSIDE the guard; block mode restores the request env after the app runs, so the
+  outer `Rack::Deflater` still sees the client's `Accept-Encoding` and compresses. A Rack 3 streaming body
+  (`call(stream)`) is `not_scannable` (`stream`), a hijacked response `not_scannable` (`upgrade`); a sendfile-offloaded
+  response (`X-Sendfile` / `X-Accel-Redirect` / `X-Lighttpd-Send-File`) gets `not_scannable` (`offload`) while the
+  body the guard holds is still scanned (a marker in it is refused); a `Rack::Sendfile` inside the guard is switched off
+  while the app runs, so its file is scanned. A clean 206 / `Content-Range` body is `not_scannable` (`partial`). Left:
+  Rack has no flush, so nothing goes out early in block mode except an event stream; an exception the app raises is not
+  a response (mount error pages, e.g. `ActionDispatch::ShowExceptions`, INSIDE the guard).
+- **Rust** — `Options { response_tripwire: Some(xdefend::ResponseTripwire { markers, ..Default::default() }), .. }`,
+  then `xdefend::tower::XDefendLayer::new(o).tripwire()` (or `XDefendTripLayer::new(o)`) on axum, hyper or anything on
+  tower. Its service's response body must be a `xdefend::tower::ResponseBody`: axum's `Body` (feature `axum`) or
+  http-body-util's `BoxBody` / `UnsyncBoxBody`. The plain `XDefendLayer::new` keeps taking any `From<String>` body
+  (`String`, `Full<Bytes>`) and never scans: with the option set, every response gets a `not_scannable` event and
+  `on_error` one warning naming `.tripwire()`. Scans as UTF-8 and in a windows-1252 / ISO-8859-1 or UTF-16 charset named
+  in Content-Type (a UTF-16 label other than `utf-16le` is read both ways); any other long-lived stream than
+  `text/event-stream` is held until `max_scan` bytes or its end. A charset the crate cannot decode (for example
+  Shift_JIS) is still searched as UTF-8 and a clean, non-empty body is then `not_scannable`; so are a clean 206 /
+  `Content-Range` body (`partial`), a 101 upgrade (`upgrade`) and an offloaded response (`offload`, the body it holds
+  still scanned). `Event::reason` names why. Block mode hides `Range` / `If-Range` / `Accept-Charset`, removes charset
+  parameters from `Accept` and asks for `identity`. Left: the actix-web adapter cannot scan responses yet (with the option set
+  every response it serves gets `not_scannable`); `on_timeout` has no effect.
+- **.NET (ASP.NET Core)** — `builder.Services.AddXDefend(o => o.Mode(Mode.Block).ResponseTripwire(new[] { ... }))`.
+  Scans `Response.Body`, `Response.BodyWriter`, `SendFileAsync` and `CompleteAsync` (and error pages written by an
+  exception handler inside the guard), as UTF-8 and in a charset .NET decodes (UTF-16, UTF-32, ISO-8859-1); an explicit
+  `Response.Body.FlushAsync()` scans what is held first. Compression: put `UseResponseCompression` OUTSIDE (before)
+  the guard. Left: windows-1252 and other code pages need `CodePagesEncodingProvider` registered (else
+  `not_scannable`); a body that went live while the app ran (over `maxScan`, after a flush, an event stream) goes out
+  uncompressed; a 101 upgrade is `not_scannable`; `onTimeout` has no effect.
+- **Front door** (`front/`) — the reverse proxy takes `XDEFEND_TRIPWIRE_MARKERS` (or `_FILE`),
+  `XDEFEND_TRIPWIRE_MAX_SCAN` and `XDEFEND_TRIPWIRE_ON_TIMEOUT`, and the Cloudflare Worker reads the same (the library's
+  Worker scan); the proxy asks upstream for `identity` and the whole response and bounds a block-mode scan to 1 s. Left:
+  forward-auth never sees the response, and the Lambda, Cloud Functions, Azure Functions and Lambda@Edge wrappers refuse
+  the tripwire settings by name (stop at start): turn it on in the app's own runtime guard above there. Table in
+  [front/README.md](front/README.md#trap-settings-decoys-canary-keys-honey-records-strict-uploads-repeat-limits-response-tripwire).
+
+### JavaScript (`express()` / `worker()`)
 
 ```js
 const guard = createLiveGuard({
@@ -1021,19 +1170,62 @@ app.use(guard.express());   // Node: mount AFTER any compression() so the tripwi
   **header**, or inside a **JSON-escaped** body is **not** seen. On a Worker the scan is additionally bounded in **time**
   (1 s): any response that has not produced its first `maxScan` bytes within that window is delivered unscanned.
 - **Fail-open everywhere.** Any error in the wrapper delivers the original response untouched (`onError` told); a response
-  whose headers were already flushed cannot be blocked and is delivered; Server-Sent Events (`text/event-stream`) and a
-  `flushHeaders()` response switch to a live pass-through so streaming never stalls. A refused (403) response also swallows
-  any further `write()` / `end()` your handler makes, so a handler that keeps writing after the block never crashes the
-  process with a write-after-end.
-- **Compressed responses are passed through unscanned, with a warning.** The tripwire scans plaintext, so a
+  whose headers were already sent before the guard could hold them (for example by a layer outside it) cannot be blocked
+  and is delivered (a marker in it is recorded as `observed`). A
+  refused (403) response also swallows any further `write()` / `end()` your handler makes, so a handler that keeps
+  writing after the block never crashes the process with a write-after-end.
+- **Never silent.** No response leaves unscanned without an event:
+  - **`flushHeaders()`** in block mode scans what is held first: a marker written before the flush is refused (403);
+    only a clean head goes live.
+  - A block-mode response that goes **live early** — Server-Sent Events (`text/event-stream`, so streaming never stalls)
+    or after a clean flush — keeps being **counted up to `maxScan`**, and a marker it delivered is recorded as an
+    `observed` event.
+  - **Observe mode** records as soon as `maxScan` bytes were seen, else at the end, else when the response closes (a
+    client that disconnects early, or a handler that never ends, cannot skip the event).
+  - A response that cannot be scanned gets a `not_scannable` event **every time** (with a `reason`; the `onError` warning
+    is once per guard per reason).
+  - **`writeHead()`**: while block mode holds the response the head has not left yet, so a second `writeHead()` replaces
+    the first (the last one wins) and `res.headersSent` stays `false`; once the head has left (a flush, a full window,
+    an event stream, the end, a refusal) a second `writeHead()` throws `ERR_HTTP_HEADERS_SENT`, as in plain Node.
+- **The body is read in its charset.** The scan decodes the first `maxScan` bytes as UTF-8 **and** in the charset the
+  response's `Content-Type` declares (tested on Node: UTF-16, Latin-1, Shift_JIS; a BOM-less `utf-16` is read both
+  little- and big-endian), so a marker counts in either reading. Which charsets decode depends on the runtime's
+  `TextDecoder`: a declared charset it cannot decode is read as UTF-8 only, and a clean body gets a `not_scannable`
+  event with `reason: "charset"`. A body that **starts with a byte-order mark** is also read in the encoding the mark
+  names (UTF-16LE / UTF-16BE / UTF-32LE / UTF-32BE; `FF FE 00 00` both UTF-32LE and UTF-16LE), whatever the declared
+  charset or with none, because a browser lets the mark win over `Content-Type`.
+- **Offloaded files are flagged.** A response carrying a non-empty `X-Accel-Redirect`, `X-Sendfile`,
+  `X-LiteSpeed-Location` or `X-Lighttpd-Send-File` header hands a file to the front server (nginx, Apache, LiteSpeed,
+  lighttpd) that the guard never sees: it is delivered with a `not_scannable` event, `reason: "offload"` (the header
+  value is never in the event). Any body the app wrote is still scanned, and a marker in it is refused (block) or
+  recorded (observe).
+- **Block mode controls what the app is asked for.** With the tripwire on in block mode the app sees the request
+  **without `Range` / `If-Range`** (a partial response could split a marker across requests), **without
+  `Accept-Charset`** and charset parameters in `Accept`, and with **`Accept-Encoding: identity`** (a body the app
+  compresses itself could not be scanned). In `express()` the shared `req.headers` is changed in place and **restored
+  before anything leaves the guard** (the head, a write, a flush, the end), so a `compression()` mounted outside the guard
+  still sees the client's real `Accept-Encoding`. `Accept` is parsed into media ranges and parameters (quoted-string
+  aware) and every parameter named `charset` dropped; if the word `charset` still appears anywhere the app gets
+  `Accept: */*`. Only `req.headers` is changed: **`req.rawHeaders` and `req.headersDistinct` keep the client's values**
+  (Node builds `headersDistinct` from the raw headers), so an app that reads those instead still sees `Range` /
+  `Accept-Charset` / its real `Accept-Encoding` (the resulting 206, odd charset or compressed body then gets its
+  `not_scannable` event). In `worker()` the handler gets a new
+  `Request` with those headers. Observe mode never changes the request. A **206 / `Content-Range`** response is still
+  scanned (a marker in it is refused or recorded); a clean one gets a `not_scannable` event with `reason: "partial"`.
+- **Compressed responses are passed through unscanned, with an event.** The tripwire scans plaintext, so a
   **content-encoded** body (`gzip` / `br` / `deflate`) would hide a marker in its compressed bytes. Rather than block every
-  compressed response (which would break normal apps), such a body is **delivered unchanged** and a one-time warning is
-  raised — on `onError`, and as a `response_tripwire` event with action `not_scannable` on your local `onEvent` sink (never
-  to the console reporter). **Mount the guard _after_ your `compression()` middleware** (as above) so it sees the plaintext
-  body; if it sees a `Content-Encoding` header it emits this warning so you can fix the order.
+  compressed response (which would break normal apps), such a body is **delivered unchanged** with a `response_tripwire`
+  event, action `not_scannable` and `reason: "encoding"`, on your local `onEvent` sink for **every** such response (never
+  to the console reporter), and a one-time `onError` warning. **Mount the guard _after_ your `compression()` middleware**
+  (as above) so it sees the plaintext body; if it sees a `Content-Encoding` header it emits this event so you can fix the
+  order. In that setup `express()` takes the **app's** `Content-Encoding` once, just before the head or the first byte
+  leaves the guard, and uses only that: the `Content-Encoding: gzip` the outer `compression()` sets afterwards (for
+  bytes the guard already saw as plaintext) never switches the scan off.
 - **Cloudflare Worker:** `worker()` scans the handler's `Response` through a **clone** (the original is never read, so
   fail-open returns it intact); a block-mode hit cancels the body and answers 403, observe mode returns the response at
-  once and scans in `waitUntil`. The block-mode scan is **time-bounded** (a short internal timer, **1 s**): a Worker
+  once and scans in `waitUntil`. An SSE response is never held in either mode: it is returned at once, its clone scanned
+  in `waitUntil` and a delivered marker recorded as `observed` (an SSE that stays open past the 1 s bound without reaching
+  `maxScan` bytes gets the `scan_timeout` `not_scannable` event described next). The block-mode scan is **time-bounded** (a short internal timer, **1 s**): a Worker
   response that does not produce its first `maxScan` bytes within that window — a long-poll or endless NDJSON stream — is
   not held: the bytes **already buffered** are scanned first, and a marker found there is a normal hit (403 in block
   mode, `observed` in observe mode, the usual hit event — never a timeout). Only when those buffered bytes are clean is
