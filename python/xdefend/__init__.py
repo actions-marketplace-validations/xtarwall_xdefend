@@ -15,7 +15,7 @@ from .rules import CONSOLE_TOGGLES, RULE_IDS, RULES, SPEC, match_rules, request_
 from .feeds import SIEM_COLUMNS, describe_feed_event, feed_severity, to_ecs, to_ocsf, to_siem_event
 from .identity import hash_identity
 
-__version__ = "0.1.6"
+__version__ = "0.1.7"
 __all__ = ["create_guard", "Guard", "create_decoy_guard", "DecoyGuard", "canary_sha256", "source_key", "source_keys",
            "RULES", "RULE_IDS", "CONSOLE_TOGGLES", "SPEC", "match_rules", "request_context",
            "feed_severity", "describe_feed_event", "to_ocsf", "to_ecs", "to_siem_event", "SIEM_COLUMNS",
