@@ -171,7 +171,8 @@ export async function trapOptions(env = {}, front = "proxy") {
     }
   }
 
-  // strict uploads (proxy): a declared binary upload the rules could not read (opaque bytes, or past XDEFEND_MAX_BODY)
+  // strict uploads (proxy): a body the rules could not fully read, whatever its Content-Type (bytes that are not clean
+  // text in the declared charset, compressed, or past XDEFEND_MAX_BODY)
   // is refused in block mode (rule body.unscanned). Needs body reading on.
   if (flag("XDEFEND_STRICT_UPLOADS", env.XDEFEND_STRICT_UPLOADS)) {
     if (given(env.XDEFEND_INSPECT_BODY) && OFF.test(String(env.XDEFEND_INSPECT_BODY).trim())) fail("XDEFEND_STRICT_UPLOADS needs body reading: it cannot be used with XDEFEND_INSPECT_BODY=0");

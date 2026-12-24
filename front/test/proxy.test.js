@@ -565,6 +565,49 @@ test("traps e2e: strict uploads refuses an opaque binary upload in block mode (b
   assert.equal((await send(f.port, { method: "POST", path: "/up", headers: { "content-type": "application/octet-stream" }, body: Buffer.alloc(4096, 0x61) })).status, 403);
 });
 
+test("traps e2e: strict uploads judges the bytes, never the label (zip, Office, no Content-Type refused; clean text in its charset passes)", async () => {
+  const zip = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00, 0x08, 0x00]), Buffer.from("word/document.xml"), Buffer.from([0x00, 0xff, 0x9c, 0x01])]);
+  const s = await trapFront({ XDEFEND_STRICT_UPLOADS: "1" });
+  const post = (headers, body) => send(s.port, { method: "POST", path: "/up", headers, body }).then((r) => r.status);
+  assert.equal(await post({ "content-type": "application/x-zip-compressed" }, zip), 403);
+  assert.equal(await post({ "content-type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document" }, zip), 403);
+  assert.equal(await post({ "content-type": "application/msword" }, zip), 403);
+  assert.equal(await post({}, zip), 403);   // no Content-Type at all
+  assert.equal(await post({ "content-type": "text/plain" }, Buffer.from([0x68, 0x69, 0xc3, 0x28])), 403);   // labelled text, not UTF-8
+  assert.equal(await post({ "content-type": "application/json" }, Buffer.from('{"a":"\u0000b"}')), 403);   // a NUL
+  assert.equal(s.u.seen.length, 0);
+  assert.ok(s.logs.filter((l) => l.rule === "body.unscanned").length >= 6);
+  // clean text passes, whatever its label: JSON with no Content-Type, a declared UTF-16 body (its zero bytes are UTF-16), latin-1
+  assert.equal(await post({}, '{"q":"hello"}'), 200);
+  assert.equal(await post({ "content-type": "text/plain; charset=utf-16le" }, Buffer.from("hello world", "utf16le")), 200);
+  assert.equal(await post({ "content-type": "text/plain; charset=iso-8859-1" }, Buffer.from([0x63, 0x61, 0x66, 0xe9])), 200);
+  assert.equal(await post({ "content-type": "multipart/form-data; boundary=XX" }, "--XX\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhello\r\n--XX--\r\n"), 200);
+  // observe mode reports it and lets it through
+  const o = await trapFront({ XDEFEND_STRICT_UPLOADS: "1" }, "observe");
+  assert.equal((await send(o.port, { method: "POST", path: "/up", headers: { "content-type": "application/x-zip-compressed" }, body: zip })).status, 200);
+  assert.equal(o.logs.find((l) => l.rule === "body.unscanned")?.xdefend, "observed");
+  // a text body past maxBody that oversizeBody lets through is still unscanned under strict
+  const u2 = await trapUpstream();
+  const t = await trapOptions({ XDEFEND_STRICT_UPLOADS: "1" });
+  const f = await front({ upstream: u2.url, mode: "block", oversizeBody: "pass", maxBody: 1024, guardOptions: t.guardOptions });
+  assert.equal((await send(f.port, { method: "POST", path: "/up", headers: { "content-type": "application/json" }, body: `{"a":"${"x".repeat(4096)}"}` })).status, 403);
+  // a compressed body that uninspectable: "pass" lets through is still unscanned under strict
+  const g = await front({ upstream: u2.url, mode: "block", uninspectable: "pass", guardOptions: t.guardOptions });
+  assert.equal((await send(g.port, { method: "POST", path: "/up", headers: { "content-type": "application/json", "content-encoding": "gzip" }, body: Buffer.from([0x1f, 0x8b, 0x08, 0x00]) })).status, 403);
+});
+
+test("shared: unscannedBody (strict uploads) by bytes and declared charset", async () => {
+  const { unscannedBody, bodyText } = await import("../shared.js");
+  const j = (ct, bytes, more = false) => unscannedBody(bodyText({ contentType: ct, bytes, more }, 1024), bytes, more, 1024);
+  assert.equal(j("application/json", Buffer.from('{"a":1}')), false);
+  assert.equal(j(undefined, Buffer.from([0, 1, 2])), true);
+  assert.equal(j("text/plain; charset=utf-7", Buffer.from("+AGE-")), true);   // cannot decode: unscanned
+  assert.equal(j("text/plain; charset=a; charset=b", Buffer.from("x")), true);
+  assert.equal(j("text/plain", Buffer.from("x"), true), true);
+  assert.equal(j("text/plain", Buffer.alloc(0)), false);
+  assert.equal(j("text/plain; charset=utf-16le", Buffer.from([0x00, 0x00])), true);   // decodes to a NUL
+});
+
 test("traps e2e: repeat-source limit 2/60/60 answers the third match 429", async () => {
   const { port } = await trapFront({ XDEFEND_REPEAT_LIMIT: "2/60/60" });
   assert.equal((await send(port, { path: "/.env" })).status, 403);

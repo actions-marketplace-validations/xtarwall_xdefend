@@ -31,7 +31,7 @@
 //   XDEFEND_HONEY_HEADER        response header (default x-xdefend-honey), which is stripped; the reader's source is blocked
 //   XDEFEND_BLOCK_SECONDS       how long a decoy / canary / honey toucher gets 403 in block mode (0-86400, default 600)
 //   XDEFEND_REPEAT_LIMIT        off | matches/perSeconds/holdSeconds (default 10/60/60): repeat matches get 429
-//   XDEFEND_STRICT_UPLOADS      1 = block mode refuses a declared binary upload the rules could not read (body.unscanned)
+//   XDEFEND_STRICT_UPLOADS      1 = block mode refuses a body the rules could not fully read, whatever its Content-Type (body.unscanned)
 //   XDEFEND_TRIPWIRE_MARKERS[_FILE] markers (8-512 characters, at most 256) that must never leave in a response: block
 //                               mode answers 403 instead, observe mode logs; never logged themselves
 //   XDEFEND_TRIPWIRE_MAX_SCAN   response bytes scanned (256-262144, default 65536)

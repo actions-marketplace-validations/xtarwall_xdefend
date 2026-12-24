@@ -21,14 +21,14 @@
 //   - the client IP is the socket peer unless you set trustProxy; every client-written forwarding header is dropped,
 //     always, and X-Forwarded-For / X-Real-IP are rebuilt from the IP computed here;
 //   - trap settings (front/traps.js, all off unless set): decoy routes and canary keys (guardOptions.decoys), the
-//     source block and repeat-source limits, strict uploads (a declared binary upload the rules could not read is
-//     marked info.unscanned), honey records (the upstream names a served honey record in one response header, which is
+//     source block and repeat-source limits, strict uploads (a body the rules could not fully read, whatever its
+//     Content-Type, is marked info.unscanned), honey records (the upstream names a served honey record in one response header, which is
 //     stripped here), and the response tripwire (the upstream's response is scanned by the library's own tripwire,
 //     through a second guard with no rules; upstream responses are then asked for uncompressed).
 import http from "node:http";
 import https from "node:https";
 import { createLiveGuard } from "@xtarwall/xdefend";
-import { stripHopByHop, fromForwardedFor, cleanIp, CLIENT_FORWARDING, logDecision, logPath, jsonLog, bodyPolicy, bodyText, bodyGate, decideViews, isBlocking, safePath, trustedChain, MAX_BODY } from "../shared.js";
+import { stripHopByHop, fromForwardedFor, cleanIp, CLIENT_FORWARDING, logDecision, logPath, jsonLog, bodyPolicy, bodyText, bodyGate, decideViews, isBlocking, safePath, trustedChain, unscannedBody, MAX_BODY } from "../shared.js";
 
 const DEFAULT_HEALTH = "/__xdefend/health";
 
@@ -55,7 +55,7 @@ export function createProxy(opts = {}) {
   const log = opts.log === false ? null : typeof opts.log === "function" ? opts.log : jsonLog;
   const mod = up.protocol === "https:" ? https : http;
   const agent = new mod.Agent({ keepAlive: true });
-  const strict = guard.strictUploads === true;   // strict uploads: mark an unreadable declared binary upload (onRequest)
+  const strict = guard.strictUploads === true;   // strict uploads: mark a body the rules could not fully read, whatever its label (onRequest)
   const honeyHeader = opts.honey && typeof opts.honey.header === "string" ? opts.honey.header.toLowerCase() : null;
   // RESPONSE TRIPWIRE: the library's own scan (guard.js wrapResponse, reached through express()), on a second guard that
   // has no rules, no rate limit and no decoys, so it never answers a request itself: it only wraps the response. Same
@@ -131,9 +131,10 @@ export function createProxy(opts = {}) {
         const bytes = Buffer.concat(peek.chunks);
         const r = bodyText({ contentType: req.headers["content-type"], contentEncoding: req.headers["content-encoding"], bytes, more: bytes.length > maxBody }, maxBody);
         info.body = r.text; views = r.views;
-        // strict uploads: a declared binary upload (multipart, image/*, octet-stream, ...) whose bytes the rules could not
-        // read (opaque binary, or longer than maxBody) is "unscanned": the guard refuses it in block mode (body.unscanned)
-        if (strict && r.binary && (bytes.length > maxBody || opaque(bytes.subarray(0, maxBody)))) info.unscanned = true;
+        // strict uploads: a body the rules could not fully read (longer than maxBody, compressed, or bytes that are not
+        // clean text in the declared charset), WHATEVER its Content-Type, is "unscanned": the guard refuses it in block
+        // mode and reports it in observe mode (body.unscanned). The client's label never exempts a body.
+        if (strict && unscannedBody(r, bytes, !peek.ended, maxBody)) info.unscanned = true;
         const refused = bodyGate(r, policy, isBlocking(guard), log, info);
         if (refused) { answer(res, refused, { connection: "close" }); return; }
       }
@@ -277,13 +278,6 @@ export function parseUpstream(v) {
   if (u.username || u.password || u.search || u.hash) throw new Error("xdefend: XDEFEND_UPSTREAM takes no credentials, query or fragment");
   return { protocol: u.protocol, hostname: u.hostname.replace(/^\[|\]$/g, ""), port: u.port || (u.protocol === "https:" ? 443 : 80), host: u.host,
     base: u.pathname.replace(/\/+$/, ""), servername: /^[\d.]+$|:/.test(u.hostname) ? undefined : u.hostname };
-}
-
-/** bytes no text rule can read: a NUL byte, or not UTF-8 (a multi-byte character cut at the end is not counted) */
-function opaque(bytes) {
-  if (!bytes || !bytes.length) return false;
-  if (bytes.includes(0)) return true;
-  try { new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: true }); return false; } catch { return true; }
 }
 
 /** whether the request carries a body (Content-Length above 0, or any Transfer-Encoding) */

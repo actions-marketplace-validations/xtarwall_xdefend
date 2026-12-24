@@ -123,6 +123,29 @@ export function bodyText(b, maxBody) {
   return { text: views[0], views, problem, binary, contentType: t.value };
 }
 
+/** strict uploads (any adapter that reads raw body bytes): whether a body is "unscanned", WHATEVER its Content-Type
+ *  says. The client's label never decides it: a zip sent as application/x-zip-compressed, an Office file, a body with no
+ *  Content-Type at all are judged by their bytes. Unscanned = longer than maxBody (the rules never saw the rest), still
+ *  content-encoded, a charset this runtime cannot decode (or two), or bytes that do not decode cleanly in the declared
+ *  charset (UTF-8 when none is declared) or that decode to a NUL. Only a body that decodes cleanly as text in its
+ *  declared, supported charset is exempt (a UTF-16 body is judged as UTF-16, so its zero bytes are not counted).
+ *  @param {{ problem?: null | { reason: string }, contentType?: string } | null} r  bodyText's result
+ *  @param {Uint8Array | undefined} bytes  the bytes read (may be longer than maxBody)
+ *  @param {boolean} more  there were more bytes than were read */
+export function unscannedBody(r, bytes, more, maxBody) {
+  const max = clampBody(maxBody);
+  if (more || (bytes && bytes.length > max)) return true;
+  const reason = r?.problem?.reason;
+  if (reason === "content-encoding" || reason === "charset") return true;
+  if (!bytes || !bytes.length) return false;
+  const cs = charsetOf(steeringValue(r?.contentType ?? "", true).value);
+  if (cs === null) return true;
+  try {
+    const text = new TextDecoder(UTF8.has(cs) ? "utf-8" : cs, { fatal: true }).decode(bytes);
+    return text.includes("\0");
+  } catch { return true; }
+}
+
 /** guard.decide once per body view (bodyText's `views`), the declared-charset view first: a request is answered as
  *  soon as one view matches (blocked in block mode, the match reported in observe mode), so a block never counts
  *  twice. One view or none (a parsed body, no body) is a single plain guard.decide. */
