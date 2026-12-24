@@ -4,6 +4,8 @@ import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -37,7 +39,9 @@ public final class Tripwire {
     private final XDefend guard;
     private final List<String> markers;
     private final int maxScan;
-    private final AtomicBoolean warned = new AtomicBoolean(), warnedCharset = new AtomicBoolean(), warnedPartial = new AtomicBoolean();
+    private final Map<String, AtomicBoolean> warned = new ConcurrentHashMap<>();
+    /** response headers that hand the body to the front server (nginx, Apache, LiteSpeed, lighttpd): an offloaded file */
+    static final String[] OFFLOAD = {"X-Accel-Redirect", "X-Sendfile", "X-LiteSpeed-Location", "X-Lighttpd-Send-File"};
 
     private Tripwire(XDefend guard, List<String> markers, int maxScan) {
         this.guard = guard;
@@ -87,7 +91,14 @@ public final class Tripwire {
         List<String> texts = new ArrayList<>(3);
         texts.add(new String(b, 0, n, StandardCharsets.UTF_8));
         if (cs != null && !cs.equals(StandardCharsets.UTF_8)) texts.add(new String(b, 0, n, cs));
-        if (n >= 2 && ((b[0] == (byte) 0xFE && b[1] == (byte) 0xFF) || (b[0] == (byte) 0xFF && b[1] == (byte) 0xFE))) {
+        // a leading byte-order mark wins over the declared charset in a browser: also read the window in the encoding it
+        // names (UTF-32 checked first; FF FE 00 00 is read as UTF-32LE and as UTF-16LE starting with U+0000)
+        if (n >= 4 && b[0] == (byte) 0xFF && b[1] == (byte) 0xFE && b[2] == 0 && b[3] == 0) {
+            addIn(texts, b, 4, n - 4, "UTF-32LE");
+            texts.add(new String(b, 2, n - 2, StandardCharsets.UTF_16LE));
+        } else if (n >= 4 && b[0] == 0 && b[1] == 0 && b[2] == (byte) 0xFE && b[3] == (byte) 0xFF) {
+            addIn(texts, b, 4, n - 4, "UTF-32BE");
+        } else if (n >= 2 && ((b[0] == (byte) 0xFE && b[1] == (byte) 0xFF) || (b[0] == (byte) 0xFF && b[1] == (byte) 0xFE))) {
             texts.add(new String(b, 0, n, StandardCharsets.UTF_16));
         }
         int c = 0;
@@ -100,6 +111,23 @@ public final class Tripwire {
             }
         }
         return c;
+    }
+
+    private static void addIn(List<String> texts, byte[] b, int off, int len, String cs) {
+        try {
+            texts.add(new String(b, off, len, Charset.forName(cs)));
+        } catch (RuntimeException e) {
+            // a JVM without that charset: the other readings still run
+        }
+    }
+
+    /** the first offload header (X-Accel-Redirect, X-Sendfile, ...) with a non-blank value in {@code get}, else null */
+    public static String offload(java.util.function.Function<String, String> get) {
+        for (String h : OFFLOAD) {
+            String v = get.apply(h);
+            if (v != null && !v.trim().isEmpty()) return h;
+        }
+        return null;
     }
 
     /** how many distinct markers appear in a piece of text the app hands the container (a sendError message) */
@@ -143,21 +171,43 @@ public final class Tripwire {
     /** a body that cannot be (fully) scanned: one not_scannable event EVERY time (no ref); onError warned once per guard
      *  per reason (an undecodable "charset ...", a "partial ..." 206 body, anything else = encoded / not held) */
     public void notScannable(Info info, String why) {
-        if (why.startsWith("charset ")) {
-            if (warnedCharset.compareAndSet(false, true)) {
-                guard.onError(new IllegalStateException("response tripwire: a response declares the " + (why.length() > 60 ? why.substring(0, 60) : why)
-                        + ", which cannot be decoded here; only its UTF-8 reading was scanned (each such response gets a not_scannable event)"));
+        String reason = why.startsWith("charset ") ? "charset" : why.startsWith("partial") ? "partial"
+                : why.startsWith("async") ? "async" : why.startsWith("offload") ? "offload" : why.startsWith("upgrade") ? "upgrade" : "encoding";
+        notScannable(info, reason, why);
+    }
+
+    /**
+     * A not_scannable event with its {@code reason} ("encoding", "charset", "partial", "offload", "upgrade", "async"),
+     * EVERY time; onError warned once per guard per reason. {@code why} names what was seen (never a body or a marker).
+     */
+    public void notScannable(Info info, String reason, String why) {
+        String w = why == null ? "" : why.length() > 60 ? why.substring(0, 60) : why;
+        if (warned.computeIfAbsent(reason, k -> new AtomicBoolean()).compareAndSet(false, true)) {
+            String msg;
+            switch (reason) {
+                case "charset":
+                    msg = "response tripwire: a response declares the " + w + ", which cannot be decoded here; only its UTF-8 reading was scanned (each such response gets a not_scannable event)";
+                    break;
+                case "partial":
+                    msg = "response tripwire: a 206 / Content-Range partial response was delivered with only the part seen scanned"
+                            + " (a marker may be split across ranges; each such response gets a not_scannable event)";
+                    break;
+                case "offload":
+                    msg = "response tripwire: a response carries " + w + ", so the front server sends a file the guard never sees; only the body the app wrote was scanned (each such response gets a not_scannable event)";
+                    break;
+                case "upgrade":
+                    msg = "response tripwire: an upgraded connection (" + w + ") writes to the socket directly and is not scanned (each such response gets a not_scannable event)";
+                    break;
+                case "async":
+                    msg = "response tripwire: a response was not scanned (" + w + "); it went live when the async cycle started (each such response gets a not_scannable event)";
+                    break;
+                default:
+                    msg = "response tripwire: a response was not scanned (" + w
+                            + "); mount compression OUTSIDE the guard so it scans the plaintext body (more such responses each get a not_scannable event)";
             }
-        } else if (why.startsWith("partial")) {
-            if (warnedPartial.compareAndSet(false, true)) {
-                guard.onError(new IllegalStateException("response tripwire: a 206 / Content-Range partial response was delivered with only the part seen scanned"
-                        + " (a marker may be split across ranges; each such response gets a not_scannable event)"));
-            }
-        } else if (warned.compareAndSet(false, true)) {
-            guard.onError(new IllegalStateException("response tripwire: a response was not scanned (" + (why.length() > 60 ? why.substring(0, 60) : why)
-                    + "); mount compression OUTSIDE the guard so it scans the plaintext body (more such responses each get a not_scannable event)"));
+            guard.onError(new IllegalStateException(msg));
         }
-        guard.emit(() -> guard.buildEvent("response_tripwire", "not_scannable", "", "", info));
+        guard.emit(() -> guard.buildEvent("response_tripwire", "not_scannable", "", "", info).withReason(reason));
     }
 
     /** a Content-Encoding value that makes the body unscannable, null for none / identity */
