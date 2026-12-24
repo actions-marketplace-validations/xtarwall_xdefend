@@ -137,7 +137,7 @@ against a node-generated golden), so XDefend's JS and Python live events speak o
 block is Medium, a decoy or slam hit is High; XDefend never calls a finding "proven".
 A `response_tripwire` event is Medium when observed, High when blocked and Informational when `not_scannable`.
 
-## Response tripwire (opt-in, default OFF, unreleased)
+## Response tripwire (opt-in, default OFF, from 0.1.6)
 
 `create_guard(response_tripwire={"markers": [...], "max_scan": 65536})` scans the OUTGOING response for markers you
 planted (a canary API key, a honey row): block mode answers 403 Forbidden instead of a response that carries one,
