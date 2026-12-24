@@ -1,0 +1,464 @@
+//! RESPONSE TRIPWIRE (opt-in, default OFF; `Options::response_tripwire`), ported from guard.js through the Go port: the
+//! tower layer inspects the OUTGOING response for operator-planted honey-markers (a canary API key, a secret-file
+//! sentinel). Block mode refuses a response that carries one (403 Forbidden text/plain, the original body dropped and
+//! every header the app set removed) so a data dump never leaves the app; observe mode delivers the body unchanged and
+//! records a `response_tripwire` event. Same limits as the JS guard (conformance/tripwire-cases.json): each marker 8-512
+//! characters counted as JS counts them (UTF-16 code units), at most 256 distinct, the first `max_scan` bytes (default
+//! 65536, clamped to [256, 262144]) decoded as UTF-8 (and, for a windows-1252 / ISO-8859-1 or UTF-16 charset named in
+//! Content-Type, decoded from that charset too). FAIL OPEN: an error in the tripwire delivers the original response
+//! (`on_error` told).
+//!
+//! Never silent (conformance expectStrict): a response with a Content-Encoding other than identity, or in a charset the
+//! crate cannot decode, is delivered unscanned with a `not_scannable` event EVERY time (`on_error` is warned once per
+//! guard); a block-mode text/event-stream goes live and is still counted up to `max_scan` (a delivered marker is
+//! recorded as "observed"); observe mode records as soon as `max_scan` bytes passed, else at the end of the body, on a
+//! body error, or when the body is dropped (a client that disconnects early cannot skip it). In block mode the inner
+//! service sees the request without Range / If-Range / Accept-Charset and with Accept-Encoding: identity, so the body it
+//! writes is whole and scannable.
+
+use crate::{Info, XDefend};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+/// The response tripwire's settings (`Options::response_tripwire`). None, or an empty `markers` list, = off.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResponseTripwire {
+    /// opaque strings that must never leave the app (each 8-512 characters as JS counts them, at most 256 distinct).
+    /// Empty = off; a non-empty list with no usable marker PANICS at `XDefend::new` (a typo'd list would silently leave
+    /// the tripwire off).
+    pub markers: Vec<String>,
+    /// response bytes scanned (default 65536, clamped to [256, 262144], a fraction floored); a marker beyond is not seen
+    pub max_scan: Option<f64>,
+    /// None / "open" / "closed"; any other value panics at `XDefend::new`. Accepted for parity with the JS option; the
+    /// crate never waits on a timer (as the Go port and the JS express() adapter), so it has no effect here.
+    pub on_timeout: Option<String>,
+}
+
+pub(crate) const MARKER_MIN: usize = 8;
+pub(crate) const MARKER_MAX: usize = 512;
+pub(crate) const MARKER_COUNT: usize = 256;
+const MAX_SCAN: crate::spec::Clamp = crate::spec::Clamp { default: 65536.0, min: 256.0, max: 262144.0 };
+
+pub(crate) struct TripConfig {
+    pub markers: Vec<String>,
+    pub max_scan: usize,
+}
+
+/// guard.js order: on_timeout checked first, then the markers; panics where guard.js throws; None = off.
+pub(crate) fn parse(rt: Option<&ResponseTripwire>) -> Option<TripConfig> {
+    let rt = rt?;
+    match rt.on_timeout.as_deref() {
+        None | Some("open") | Some("closed") => {}
+        Some(t) => panic!("live guard: responseTripwire.onTimeout must be \"open\" or \"closed\" (got {:?})", t.chars().take(30).collect::<String>()),
+    }
+    if rt.markers.is_empty() {
+        return None;
+    }
+    let mut keep: Vec<String> = Vec::new();
+    for m in &rt.markers {
+        if keep.len() >= MARKER_COUNT {
+            break;
+        }
+        let n = m.encode_utf16().count();
+        if n >= MARKER_MIN && n <= MARKER_MAX && !keep.contains(m) {
+            keep.push(m.clone());
+        }
+    }
+    if keep.is_empty() {
+        panic!("live guard: responseTripwire.markers had no usable marker (each must be a string of 8-512 characters)");
+    }
+    Some(TripConfig { markers: keep, max_scan: crate::clamp_opt(rt.max_scan, MAX_SCAN).floor() as usize })
+}
+
+/// The charset a response body is scanned in, besides UTF-8.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Charset {
+    Utf8,
+    /// windows-1252 (WHATWG decodes every ISO-8859-1 / Latin-1 label as windows-1252, so a browser shows it so)
+    Win1252,
+    Utf16Le,
+    Utf16Be,
+}
+
+/// The charset named in a Content-Type: Ok(Utf8) when none (or UTF-8 / ASCII), Err(name) for one the crate cannot decode.
+pub(crate) fn charset_of(ct: &str) -> Result<Charset, String> {
+    for p in ct.split(';').skip(1) {
+        let (k, v) = match p.split_once('=') {
+            Some(kv) => kv,
+            None => continue,
+        };
+        if !k.trim().eq_ignore_ascii_case("charset") {
+            continue;
+        }
+        let v = v.trim().trim_matches('"').trim().to_ascii_lowercase();
+        return match v.as_str() {
+            "" | "utf-8" | "utf8" | "unicode-1-1-utf-8" | "us-ascii" | "ascii" => Ok(Charset::Utf8),
+            "windows-1252" | "cp1252" | "x-cp1252" | "iso-8859-1" | "iso8859-1" | "iso_8859-1" | "iso-ir-100" | "latin1" | "latin-1" | "l1" | "cp819" | "ibm819" => Ok(Charset::Win1252),
+            // WHATWG: the bare "utf-16" label is UTF-16LE; a byte-order mark overrides either
+            "utf-16" | "utf-16le" | "unicode" | "ucs-2" => Ok(Charset::Utf16Le),
+            "utf-16be" | "unicodefffe" => Ok(Charset::Utf16Be),
+            _ => Err(v.chars().take(40).collect()),
+        };
+    }
+    Ok(Charset::Utf8)
+}
+
+const W1252: [u16; 32] = [
+    0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F, 0x0090, 0x2018, 0x2019, 0x201C, 0x201D,
+    0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+];
+
+fn decode(b: &[u8], cs: Charset) -> Option<String> {
+    match cs {
+        Charset::Utf8 => None,
+        Charset::Win1252 => Some(b.iter().map(|&c| if (0x80..0xA0).contains(&c) { char::from_u32(W1252[(c - 0x80) as usize] as u32).unwrap_or('\u{FFFD}') } else { c as char }).collect()),
+        Charset::Utf16Le | Charset::Utf16Be => {
+            let (mut le, mut b) = (cs == Charset::Utf16Le, b);
+            if b.len() >= 2 && (b[..2] == [0xFF, 0xFE] || b[..2] == [0xFE, 0xFF]) {
+                le = b[0] == 0xFF;
+                b = &b[2..];
+            }
+            let units: Vec<u16> = b.chunks(2).map(|p| if p.len() == 2 { if le { u16::from_le_bytes([p[0], p[1]]) } else { u16::from_be_bytes([p[0], p[1]]) } } else { 0xFFFD }).collect();
+            Some(String::from_utf16_lossy(&units))
+        }
+    }
+}
+
+/// How many distinct markers appear in the first `cap` bytes, decoded as UTF-8 (an invalid or cut sequence is
+/// U+FFFD, as the WHATWG decoder does) and, for another charset, decoded from it as well.
+fn count(buf: &[u8], cap: usize, markers: &[String], cs: Charset) -> usize {
+    let head = &buf[..buf.len().min(cap)];
+    let text = String::from_utf8_lossy(head);
+    let alt = decode(head, cs);
+    markers.iter().filter(|m| text.contains(m.as_str()) || alt.as_deref().is_some_and(|a| a.contains(m.as_str()))).count()
+}
+
+/// The Content-Encoding that makes a body unscannable (lower case), None for none / identity.
+pub(crate) fn encoded_as<'a>(values: impl Iterator<Item = &'a [u8]>) -> Option<String> {
+    let mut out: Vec<String> = Vec::new();
+    for v in values {
+        for p in String::from_utf8_lossy(v).split(',') {
+            let p = p.trim().to_ascii_lowercase();
+            if !p.is_empty() && p != "identity" {
+                out.push(p);
+            }
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out.join(", ").chars().take(40).collect())
+    }
+}
+
+/// text/event-stream (a block-mode stream that goes live, still counted)
+pub(crate) fn event_stream(ct: &str) -> bool {
+    let t = ct.trim_start();
+    t.len() >= 17 && t[..17].eq_ignore_ascii_case("text/event-stream") && !t[17..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+}
+
+impl XDefend {
+    pub(crate) fn trip_cap(&self) -> usize {
+        self.trip.as_ref().map(|t| t.max_scan).unwrap_or(0)
+    }
+
+    /// the marker count of a held or counted head; FAIL OPEN: a panic counts 0 (on_error told)
+    pub(crate) fn trip_count(&self, buf: &[u8], cs: Charset) -> usize {
+        let t = match &self.trip {
+            Some(t) => t,
+            None => return 0,
+        };
+        match catch_unwind(AssertUnwindSafe(|| count(buf, t.max_scan, &t.markers, cs))) {
+            Ok(n) => n,
+            Err(_) => {
+                self.on_error("xdefend: response tripwire: panic while scanning (the response was delivered)");
+                0
+            }
+        }
+    }
+
+    /// a response_tripwire event: action "blocked" or "observed", ref = the count of distinct markers found
+    pub(crate) fn trip_event(&self, info: &Info, action: &str, n: usize) {
+        self.emit(|| self.build_event("response_tripwire", action, None, Some(&n.to_string()), info));
+    }
+
+    /// a response passed unscanned: a not_scannable event (no ref) EVERY time; `warning` goes to on_error once per guard
+    /// (a mounting mistake should not flood the error log, but no response passes silently)
+    pub(crate) fn trip_not_scannable(&self, info: &Info, warning: &str) {
+        if !self.trip_warned.swap(true, Ordering::SeqCst) {
+            self.on_error(warning);
+        }
+        self.emit(|| self.build_event("response_tripwire", "not_scannable", None, None, info));
+    }
+}
+
+pub(crate) fn not_scannable_warning(why: &str) -> String {
+    format!("response tripwire: a response was not scanned ({}); mount your compression middleware OUTSIDE (wrapping) the guard so it scans the plaintext body, and send text in UTF-8 (each such response gets a not_scannable event)", why)
+}
+
+/// Counts a live body's first max_scan bytes and records a delivered marker once ("observed"): as soon as the window
+/// is full, else at the end, on an error, or when dropped (a client disconnect drops the body).
+pub(crate) struct Counter {
+    g: Arc<XDefend>,
+    info: Info,
+    cs: Charset,
+    buf: Vec<u8>,
+    reported: bool,
+}
+
+impl Counter {
+    pub(crate) fn new(g: Arc<XDefend>, info: Info, cs: Charset) -> Counter {
+        Counter { g, info, cs, buf: Vec::new(), reported: false }
+    }
+
+    pub(crate) fn note(&mut self, d: &[u8]) {
+        if self.reported {
+            return;
+        }
+        let cap = self.g.trip_cap();
+        let room = cap.saturating_sub(self.buf.len());
+        self.buf.extend_from_slice(&d[..d.len().min(room)]);
+        if self.buf.len() >= cap {
+            self.report();
+        }
+    }
+
+    pub(crate) fn report(&mut self) {
+        if self.reported {
+            return;
+        }
+        self.reported = true;
+        let n = self.g.trip_count(&self.buf, self.cs);
+        if n > 0 {
+            self.g.trip_event(&self.info, "observed", n);
+        }
+    }
+}
+
+impl Drop for Counter {
+    fn drop(&mut self) {
+        self.report();
+    }
+}
+
+#[cfg(feature = "tower")]
+pub use tower_body::{ResponseBody, TripBody};
+
+#[cfg(feature = "tower")]
+pub(crate) use tower_body::respond;
+
+#[cfg(feature = "tower")]
+mod tower_body {
+    use super::{charset_of, encoded_as, event_stream, not_scannable_warning, Counter};
+    use crate::{Info, XDefend};
+    use bytes::Bytes;
+    use http::{HeaderValue, Response, StatusCode};
+    use http_body::{Body as HttpBody, Frame, SizeHint};
+    use http_body_util::BodyExt;
+    use std::collections::VecDeque;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+
+    type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+    /// A response body type `XDefendLayer` can answer with: the guard's own text answer, and (response tripwire) the
+    /// app's body re-wrapped around a `TripBody` that scans it. Implemented for axum's `Body` (axum-core) and
+    /// http-body-util's `BoxBody` / `UnsyncBoxBody` with `Bytes` data.
+    pub trait ResponseBody: HttpBody<Data = Bytes> + Send + Sized + 'static {
+        /// the guard's own answer (403 / 404 / 401 / 429 text)
+        fn from_text(text: String) -> Self;
+        /// the app's body, scanned by the response tripwire
+        fn from_trip(body: TripBody<Self>) -> Self;
+    }
+
+    impl ResponseBody for axum_core::body::Body {
+        fn from_text(text: String) -> Self {
+            axum_core::body::Body::from(text)
+        }
+        fn from_trip(body: TripBody<Self>) -> Self {
+            axum_core::body::Body::new(body)
+        }
+    }
+
+    impl<E: Into<BoxError> + Send + Sync + 'static> ResponseBody for http_body_util::combinators::BoxBody<Bytes, E> {
+        fn from_text(text: String) -> Self {
+            http_body_util::Full::new(Bytes::from(text)).map_err(|e: std::convert::Infallible| match e {}).boxed()
+        }
+        fn from_trip(body: TripBody<Self>) -> Self {
+            http_body_util::combinators::BoxBody::new(body)
+        }
+    }
+
+    impl<E: Into<BoxError> + Send + 'static> ResponseBody for http_body_util::combinators::UnsyncBoxBody<Bytes, E> {
+        fn from_text(text: String) -> Self {
+            http_body_util::Full::new(Bytes::from(text)).map_err(|e: std::convert::Infallible| match e {}).boxed_unsync()
+        }
+        fn from_trip(body: TripBody<Self>) -> Self {
+            http_body_util::combinators::UnsyncBoxBody::new(body)
+        }
+    }
+
+    /// The app's response body under the response tripwire: the frames held for the scan first (block mode), then the
+    /// rest of the stream, its first max_scan bytes counted where a delivered marker must still be recorded.
+    pub struct TripBody<B: HttpBody> {
+        held: VecDeque<Frame<Bytes>>,
+        err: Option<B::Error>,
+        rest: Option<Pin<Box<B>>>,
+        /// the original size hint (held + rest), as the app's body gave it before any frame was read
+        hint: Option<SizeHint>,
+        sent: u64,
+        counter: Option<Counter>,
+    }
+
+    // no field is ever pinned in place: the inner body lives in its own Pin<Box<_>>
+    impl<B: HttpBody> Unpin for TripBody<B> {}
+
+    impl<B: HttpBody<Data = Bytes>> TripBody<B> {
+        fn report(&mut self) {
+            if let Some(c) = self.counter.as_mut() {
+                c.report();
+            }
+        }
+    }
+
+    impl<B: HttpBody<Data = Bytes>> HttpBody for TripBody<B> {
+        type Data = Bytes;
+        type Error = B::Error;
+
+        fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, B::Error>>> {
+            let this = self.get_mut();
+            if let Some(f) = this.held.pop_front() {
+                this.sent += f.data_ref().map(|d| d.len() as u64).unwrap_or(0);
+                return Poll::Ready(Some(Ok(f)));
+            }
+            if let Some(e) = this.err.take() {
+                return Poll::Ready(Some(Err(e)));
+            }
+            let r = match this.rest.as_mut() {
+                Some(r) => r,
+                None => {
+                    this.report();
+                    return Poll::Ready(None);
+                }
+            };
+            match r.as_mut().poll_frame(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Some(Ok(f))) => {
+                    if let Some(d) = f.data_ref() {
+                        this.sent += d.len() as u64;
+                        if let Some(c) = this.counter.as_mut() {
+                            c.note(d);
+                        }
+                    }
+                    Poll::Ready(Some(Ok(f)))
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    this.rest = None;
+                    this.report();
+                    Poll::Ready(Some(Err(e)))
+                }
+                Poll::Ready(None) => {
+                    this.rest = None;
+                    this.report();
+                    Poll::Ready(None)
+                }
+            }
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.held.is_empty() && self.err.is_none() && self.rest.as_ref().map_or(true, |r| r.is_end_stream())
+        }
+
+        fn size_hint(&self) -> SizeHint {
+            match &self.hint {
+                Some(h) => match h.exact() {
+                    Some(e) => SizeHint::with_exact(e.saturating_sub(self.sent)),
+                    None => {
+                        let mut out = SizeHint::new();
+                        let lower = h.lower().saturating_sub(self.sent);
+                        out.set_lower(lower);
+                        if let Some(u) = h.upper() {
+                            out.set_upper(u.saturating_sub(self.sent).max(lower));
+                        }
+                        out
+                    }
+                },
+                None => self.rest.as_ref().map(|r| r.size_hint()).unwrap_or_else(|| SizeHint::with_exact(0)),
+            }
+        }
+    }
+
+    fn header_text(h: &http::HeaderMap, name: http::header::HeaderName) -> String {
+        h.get_all(name).iter().map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).collect::<Vec<_>>().join(", ")
+    }
+
+    /// The tripwire over one response of the inner service (`info` = the request, for the event).
+    pub(crate) async fn respond<R: ResponseBody>(g: Arc<XDefend>, info: Info, block: bool, res: Response<R>) -> Response<R> {
+        if let Some(enc) = encoded_as(res.headers().get_all(http::header::CONTENT_ENCODING).iter().map(|v| v.as_bytes())) {
+            g.trip_not_scannable(&info, &not_scannable_warning(&format!("{}-encoded", enc)));
+            return res;
+        }
+        let ct = header_text(res.headers(), http::header::CONTENT_TYPE);
+        let cs = match charset_of(&ct) {
+            Ok(cs) => cs,
+            Err(name) => {
+                g.trip_not_scannable(&info, &not_scannable_warning(&format!("charset {}", name)));
+                return res;
+            }
+        };
+        let (parts, body) = res.into_parts();
+        let mut body = Box::pin(body);
+        if !block || event_stream(&ct) {
+            // observe mode, or a block-mode event stream (live): delivered as it comes, its first max_scan bytes counted
+            let t = TripBody { held: VecDeque::new(), err: None, rest: Some(body), hint: None, sent: 0, counter: Some(Counter::new(g, info, cs)) };
+            return Response::from_parts(parts, R::from_trip(t));
+        }
+        // block mode: hold the frames until max_scan body bytes or the end (a trailer frame is held, never counted), then
+        // refuse or release them. A single frame that crosses max_scan is held whole (it is already in memory) and the
+        // rest of the stream is never held.
+        let hint = body.size_hint();
+        let cap = g.trip_cap();
+        let (mut held, mut buf, mut err) = (VecDeque::new(), Vec::new(), None);
+        let mut ended = false;
+        while buf.len() < cap {
+            match body.frame().await {
+                None => {
+                    ended = true;
+                    break;
+                }
+                Some(Ok(f)) => {
+                    if let Some(d) = f.data_ref() {
+                        let room = cap - buf.len();
+                        buf.extend_from_slice(&d[..d.len().min(room)]);
+                    }
+                    held.push_back(f);
+                }
+                Some(Err(e)) => {
+                    // the app's body failed: what is held is still scanned first (a hit is refused); a clean head is
+                    // delivered, then the error
+                    err = Some(e);
+                    ended = true;
+                    break;
+                }
+            }
+        }
+        let n = g.trip_count(&buf, cs);
+        if n > 0 {
+            drop(body);
+            drop(held);
+            g.trip_event(&info, "blocked", n);
+            let sp = crate::spec::spec();
+            let mut r = Response::new(R::from_text(sp.blocked.text.clone()));
+            *r.status_mut() = StatusCode::from_u16(sp.blocked.status).unwrap_or(StatusCode::FORBIDDEN);
+            *r.version_mut() = parts.version;
+            if let Ok(v) = HeaderValue::from_str(&sp.content_type) {
+                r.headers_mut().insert(http::header::CONTENT_TYPE, v);
+            }
+            return r;
+        }
+        let rest = if ended { None } else { Some(body) };
+        Response::from_parts(parts, R::from_trip(TripBody { held, err, rest, hint: Some(hint), sent: 0, counter: None }))
+    }
+}

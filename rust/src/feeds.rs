@@ -18,9 +18,9 @@ use crate::json::JsValue;
 /// exactly as feeds.js does.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Event {
-    /// "rule_match", "decoy_hit", "identity_denied" (or "slam_blocked" from the JavaScript core)
+    /// "rule_match", "decoy_hit", "identity_denied", "response_tripwire" (or "slam_blocked" from the JavaScript core)
     pub kind: String,
-    /// "observed" or "blocked"
+    /// "observed" or "blocked"; "not_scannable" for a response_tripwire body that could not be scanned
     pub action: String,
     /// the matched rule id (rule_match); None otherwise
     pub rule_id: Option<String>,
@@ -66,10 +66,17 @@ pub const SIEM_COLUMNS: [&str; 15] = [
     "TimeGenerated", "Tool", "ToolVersion", "Type", "Action", "RuleId", "Ref", "Severity", "Method", "Path", "SourceIp", "Asn", "Country", "UserAgent", "Message",
 ];
 
-/// "high" for a decoy or slam hit, "medium" for a block, "low" otherwise.
+/// "high" for a decoy or slam hit, "medium" for a block, "low" otherwise. A response_tripwire event: "high" for a refused
+/// leak, "medium" for a recorded one (observe), "info" for not_scannable (no marker was found: a configuration warning).
 pub fn feed_severity(ev: &Event) -> &'static str {
     if ev.kind == "decoy_hit" || ev.kind == "slam_blocked" {
         "high"
+    } else if ev.kind == "response_tripwire" {
+        match ev.action.as_str() {
+            "not_scannable" => "info",
+            "blocked" => "high",
+            _ => "medium",
+        }
     } else if ev.action == "blocked" {
         "medium"
     } else {
@@ -81,6 +88,7 @@ fn sev_id(s: &str) -> f64 {
     match s {
         "high" => 4.0,
         "medium" => 3.0,
+        "info" => 1.0,
         _ => 2.0,
     }
 }
@@ -89,6 +97,7 @@ fn sev_name(s: &str) -> &'static str {
     match s {
         "high" => "High",
         "medium" => "Medium",
+        "info" => "Informational",
         _ => "Low",
     }
 }
@@ -115,6 +124,13 @@ pub fn describe_feed_event(ev: &Event) -> String {
     if ev.kind == "slam_blocked" {
         let rule = truthy(&ev.rule_id).map(|r| format!(" (rule {})", r)).unwrap_or_default();
         return format!("Blocked a request to a path Xtarwall proved for your organisation{} ({}).", rule, wh);
+    }
+    if ev.kind == "response_tripwire" {
+        if ev.action == "not_scannable" {
+            return format!("Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned \u{2014} check the guard's mounting ({}).", wh);
+        }
+        let verb = if ev.action == "blocked" { "Refused an outgoing response carrying" } else { "Recorded an outgoing response carrying" };
+        return format!("{} {} planted marker(s) ({}).", verb, ev.ref_id.as_deref().unwrap_or("?"), wh);
     }
     let blocked = ev.action == "blocked";
     let verb = if blocked { "Blocked a request matching" } else { "Recorded a match for" };

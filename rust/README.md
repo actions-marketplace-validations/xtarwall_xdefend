@@ -139,6 +139,46 @@ let guard = xdefend::XDefend::new(xdefend::Options {
 - `IdentityKey`'s Debug output is redacted. A non-empty `deny_list` with no non-empty token panics in `XDefend::new`.
 - The list is read once; to change it, build a new guard.
 
+## Response tripwire (opt-in, tower layer)
+
+Plant a marker that must never leave the app (a canary API key in a config row, a sentinel line in a secret file) and
+the tower layer scans each outgoing response for it. Block mode answers 403 Forbidden (text/plain, every header your
+app set removed) instead of a response that carries one; observe mode delivers it and records a `response_tripwire`
+event (`ref` = how many distinct markers were found, never a marker or a body byte).
+
+```rust
+let o = xdefend::Options {
+    mode: xdefend::Mode::Block,
+    response_tripwire: Some(xdefend::ResponseTripwire { markers: vec!["CANARY_7f3a9b2c4d".into()], ..Default::default() }),
+    ..Default::default()
+};
+```
+
+- Limits (shared with every port, `conformance/tripwire-cases.json`): each marker 8-512 characters as JavaScript counts
+  them (UTF-16 units), at most 256 distinct; the first `max_scan` bytes (default 65536, clamped to [256, 262144]) of the
+  body are searched as UTF-8, and also decoded from a windows-1252 / ISO-8859-1 or UTF-16 charset named in Content-Type.
+  An empty list is off; a list with no usable marker, or an `on_timeout` other than "open" / "closed", panics at
+  `XDefend::new`.
+- Block mode holds the body frames until `max_scan` bytes or the end of the body, then answers: the response head is
+  sent only after that decision (a clean head keeps its Content-Length). A text/event-stream response goes live at once
+  and is still counted (a delivered marker is recorded as "observed"); any other long-lived stream is held until
+  `max_scan` bytes or its end, so serve streams as text/event-stream or on a guard without the tripwire. A body error
+  after a held marker is still refused; after a clean head, the head is delivered and then the error.
+- In block mode your handler sees the request without Range / If-Range / Accept-Charset and with
+  `Accept-Encoding: identity`, so the body it writes is whole and scannable.
+- Never silent: a response with a Content-Encoding other than identity, or a charset the crate cannot decode (for
+  example Shift_JIS), is delivered unscanned with a `not_scannable` event every time (`on_error` is warned once per
+  guard). Mount compression OUTSIDE (wrapping) the layer; in observe mode a compression layer inside the guard makes
+  every compressed response not_scannable.
+- Observe mode records a delivered marker as soon as `max_scan` bytes passed, else at the end of the body, on a body
+  error, or when the body is dropped (a client that disconnects early cannot skip it).
+- Your service's response body must be a `xdefend::tower::ResponseBody`: axum's `Body`, or http-body-util's `BoxBody` /
+  `UnsyncBoxBody` with `Bytes` data (the guard answers in it and re-wraps a scanned body around it).
+- FAIL OPEN: an error inside the tripwire delivers the original response (`on_error` told).
+- Residual: the actix-web adapter cannot scan responses yet. With the option set, every response it serves gets a
+  `not_scannable` event (and `on_error` one warning); use the tower layer for the tripwire. The `on_timeout` option has
+  no effect (the crate never waits on a timer).
+
 ## Tests
 
 `cargo test --all-features` runs `conformance/cases.json` (every request, sequence and vector), the http cases of
