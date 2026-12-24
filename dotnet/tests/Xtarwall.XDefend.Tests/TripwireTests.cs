@@ -15,13 +15,14 @@ namespace Xtarwall.XDefend.Tests;
 
 /// <summary>
 /// The response tripwire on the shared vectors (conformance/tripwire-cases.json) through a real Kestrel and the
-/// middleware, raw HTTP/1.0 over a socket, using expectStrict where a case has it (this port advertises "flush"; it
-/// skips "untypedOptions", which a typed API cannot express). Then the edges the vectors do not reach: BodyWriter,
+/// middleware, raw HTTP/1.0 over a socket, using expectStrict where a case has it (this port advertises "flush", "charset"
+/// and "partial"; it skips "untypedOptions", which a typed API cannot express, and any case with a chunk type it does not
+/// know). Then the edges the vectors do not reach: BodyWriter,
 /// WriteAsJsonAsync, SendFileAsync, StartAsync, Response.Clear(), an exception, charsets, the request a block-mode app sees.
 /// </summary>
 public class TripwireTests
 {
-    static readonly HashSet<string> Caps = new(StringComparer.Ordinal) { "flush" };
+    static readonly HashSet<string> Caps = new(StringComparer.Ordinal) { "flush", "charset", "partial" };
     const string Marker = "CANARY_7f3a9b2c4d";
 
     static Js.JsObject Cases() => O(Load("conformance/tripwire-cases.json"));
@@ -56,6 +57,21 @@ public class TripwireTests
         if (to != null && to is not string) return false;
         o.ResponseTripwire(markers, max, (string)to);
         return true;
+    }
+
+    /// <summary>a case's chunks as bytes: a string (UTF-8), { pad: n } (n 'x' bytes), { hex: "..." }; null = a chunk type
+    /// this runner does not know (the case is skipped, never failed)</summary>
+    static List<byte[]> Chunks(object v)
+    {
+        var out_ = new List<byte[]>();
+        foreach (object ch in L(v))
+        {
+            if (ch is string s) out_.Add(Encoding.UTF8.GetBytes(s));
+            else if (ch is Js.JsObject p && p.keys.Count == 1 && p.get("pad") is double n) out_.Add(Enumerable.Repeat((byte)'x', (int)n).ToArray());
+            else if (ch is Js.JsObject h && h.keys.Count == 1 && h.get("hex") is string x) out_.Add(Convert.FromHexString(x));
+            else return null;
+        }
+        return out_;
     }
 
     internal sealed class Reply
@@ -164,7 +180,8 @@ public class TripwireTests
             ran++;
             var res = O(c.get("response"));
             var headers = res.get("headers") as Js.JsObject;
-            var chunks = L(res.get("chunks")).Select(ch => ch is Js.JsObject p ? Enumerable.Repeat((byte)'x', (int)(double)p.get("pad")).ToArray() : Encoding.UTF8.GetBytes((string)ch)).ToList();
+            var chunks = Chunks(res.get("chunks"));
+            if (chunks == null) { skip++; ran--; continue; }
             int flushAfter = c.get("flushAfter") is double f ? (int)f : -1;
             await using var k = await Serve(conf, async ctx =>
             {
@@ -311,7 +328,7 @@ public class TripwireTests
     }
 
     [Fact]
-    public async Task Utf16IsScannedAndAnUnknownCharsetIsNotScannable()
+    public async Task Utf16IsScannedAndAnUnknownCharsetIsStillScannedAsUtf8()
     {
         var (r, evs) = await Edge(Mode.Block, async ctx =>
         {
@@ -319,12 +336,43 @@ public class TripwireTests
             await ctx.Response.Body.WriteAsync(Encoding.Unicode.GetBytes("{\"k\":\"" + Marker + "\"}"));
         });
         Assert.Equal((403, "blocked:1"), (r.Status, Acts(evs)));
+        // a charset .NET cannot decode: still held and scanned as UTF-8, so a marker is refused, never waved through
         var (u, uevs) = await Edge(Mode.Block, async ctx =>
         {
             ctx.Response.ContentType = "text/plain; charset=x-no-such-charset";
             await ctx.Response.Body.WriteAsync(Encoding.UTF8.GetBytes(Marker));
         });
-        Assert.Equal((200, "not_scannable:"), (u.Status, Acts(uevs)));
+        Assert.Equal((403, "blocked:1"), (u.Status, Acts(uevs)));
+        // clean: delivered with ONE not_scannable event, also when the body goes out in several writes
+        var (c, cevs) = await Edge(Mode.Block, async ctx =>
+        {
+            ctx.Response.ContentType = "text/plain; charset=x-no-such-charset";
+            await ctx.Response.Body.WriteAsync(Encoding.UTF8.GetBytes("plain "));
+            await ctx.Response.Body.WriteAsync(Encoding.UTF8.GetBytes("bytes"));
+        });
+        Assert.Equal((200, "plain bytes", "not_scannable:"), (c.Status, c.Text, Acts(cevs)));
+        // an empty body in an undecodable charset carries nothing to hide: no event
+        var (e, eevs) = await Edge(Mode.Observe, ctx =>
+        {
+            ctx.Response.ContentType = "text/plain; charset=x-no-such-charset";
+            return Task.CompletedTask;
+        });
+        Assert.Equal((200, ""), (e.Status, Acts(eevs)));
+    }
+
+    [Fact]
+    public async Task LegacyCodePagesAreDecodedWithoutAGlobalProvider()
+    {
+        // "€" is 0x80 in windows-1252 (a C1 control in Latin-1, invalid in UTF-8): only a real windows-1252 decoder finds it
+        const string euro = "CANARY_\u20ac_7f3a9b2c";
+        var evs = new List<Event>();
+        await using var k = await Serve(o => o.RateLimitOff().Mode(Mode.Block).OnEvent(e => { lock (evs) evs.Add(e); }).ResponseTripwire(new[] { euro }), async ctx =>
+        {
+            ctx.Response.ContentType = "text/plain; charset=windows-1252";
+            await ctx.Response.Body.WriteAsync(System.Text.CodePagesEncodingProvider.Instance.GetEncoding(1252).GetBytes("key=" + euro));
+        });
+        var r = await Get(k.Port);
+        Assert.Equal((403, "blocked:1"), (r.Status, Acts(await Wait(evs, 1))));
     }
 
     [Fact]

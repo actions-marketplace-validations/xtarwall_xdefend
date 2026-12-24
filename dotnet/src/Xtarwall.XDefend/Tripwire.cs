@@ -11,8 +11,8 @@ namespace Xtarwall.XDefend;
 /// ASP.NET Core middleware inspects the OUTGOING response for operator-planted honey-markers (a canary API key, a
 /// secret-file sentinel). Same limits as the JS guard (conformance/tripwire-cases.json): each marker 8-512 characters
 /// (UTF-16 code units, as JS and .NET count), at most 256 distinct, the first maxScan bytes (default 65536, clamped to
-/// [256, 262144], a fraction floored) decoded as UTF-8 and, when the response names another charset .NET can decode, in
-/// that charset too.
+/// [256, 262144], a fraction floored) decoded as UTF-8 and, when the response names another charset .NET can decode
+/// (legacy code pages included), in that charset too; a charset it cannot decode is still scanned as UTF-8 and Latin-1.
 /// </summary>
 internal sealed class TripConfig
 {
@@ -53,44 +53,71 @@ internal sealed class TripConfig
     }
 
     /// <summary>how many distinct markers are in the first MaxScan bytes: UTF-8 (an invalid or cut sequence is U+FFFD)
-    /// and, with <paramref name="alt"/>, that charset as well</summary>
-    internal int Count(byte[] buf, int len, Encoding alt)
+    /// and, with <paramref name="alts"/>, each of those encodings as well</summary>
+    internal int Count(byte[] buf, int len, IReadOnlyList<Encoding> alts)
     {
         len = Math.Min(len, MaxScan);
         string text = Encoding.UTF8.GetString(buf, 0, len);
-        string other = alt?.GetString(buf, 0, len);
+        string[] other = null;
+        if (alts != null && alts.Count > 0)
+        {
+            other = new string[alts.Count];
+            for (int i = 0; i < alts.Count; i++) other[i] = alts[i].GetString(buf, 0, len);
+        }
         int n = 0;
         foreach (string m in Markers)
-            if (text.Contains(m, StringComparison.Ordinal) || (other != null && other.Contains(m, StringComparison.Ordinal))) n++;
+        {
+            bool hit = text.Contains(m, StringComparison.Ordinal);
+            if (!hit && other != null) foreach (string o in other) if (o.Contains(m, StringComparison.Ordinal)) { hit = true; break; }
+            if (hit) n++;
+        }
         return n;
     }
 
-    /// <summary>the charset of a Content-Type: true with alt null for none / UTF-8 / ASCII, true with the encoding for one
-    /// .NET decodes, false (name set) for one it cannot</summary>
-    internal static bool Charset(string contentType, out Encoding alt, out string name)
+    static Encoding Lookup(string name)
     {
-        alt = null;
-        name = null;
-        if (string.IsNullOrEmpty(contentType)) return true;
+        // the legacy code pages (windows-1252, shift_jis, gb2312...) without registering a provider for the whole app
+        Encoding e = System.Text.CodePagesEncodingProvider.Instance.GetEncoding(name, EncoderFallback.ReplacementFallback, DecoderFallback.ReplacementFallback);
+        if (e != null) return e;
+        try
+        {
+            return Encoding.GetEncoding(name, EncoderFallback.ReplacementFallback, DecoderFallback.ReplacementFallback);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    static readonly Encoding UTF16BE = new UnicodeEncoding(true, false, false);
+    static readonly Encoding LATIN1 = Encoding.Latin1;
+
+    /// <summary>the extra decoders a response's charset needs besides UTF-8 (null for none / UTF-8 / ASCII), and the
+    /// declared name in <paramref name="bad"/> when .NET cannot decode it: the body is then still held and scanned as
+    /// UTF-8 and Latin-1 (a clean, non-empty one gets a not_scannable event). A UTF-16 label other than an explicit
+    /// "utf-16le" is read both little- and big-endian (a BOM-less "utf-16" body is big-endian per RFC 2781), as guard.js does.</summary>
+    internal static List<Encoding> Charset(string contentType, out string bad)
+    {
+        bad = null;
+        if (string.IsNullOrEmpty(contentType)) return null;
         foreach (string p in contentType.Split(';'))
         {
             int eq = p.IndexOf('=');
             if (eq < 0 || !p.Substring(0, eq).Trim().Equals("charset", StringComparison.OrdinalIgnoreCase)) continue;
-            name = p.Substring(eq + 1).Trim().Trim('"').Trim().ToLowerInvariant();
-            if (name.Length > 40) name = name.Substring(0, 40);
-            if (name.Length == 0 || name == "utf-8" || name == "utf8" || name == "us-ascii" || name == "ascii") return true;
-            try
+            string name = p.Substring(eq + 1).Trim().Trim('"').Trim().ToLowerInvariant();
+            if (name.Length == 0 || name == "utf-8" || name == "utf8" || name == "us-ascii" || name == "ascii") return null;
+            Encoding e = name.Length > 64 ? null : Lookup(name);
+            if (e == null)
             {
-                Encoding e = Encoding.GetEncoding(name, EncoderFallback.ReplacementFallback, DecoderFallback.ReplacementFallback);
-                if (e.CodePage != Encoding.UTF8.CodePage) alt = e;
-                return true;
+                bad = name.Length > 40 ? name.Substring(0, 40) : name;
+                return new List<Encoding> { LATIN1 };
             }
-            catch (Exception)
-            {
-                return false;
-            }
+            if (e.CodePage == Encoding.UTF8.CodePage) return null;
+            var l = new List<Encoding> { e };
+            if (e.CodePage == 1200 && name != "utf-16le") l.Add(UTF16BE);
+            return l;
         }
-        return true;
+        return null;
     }
 
     /// <summary>the Content-Encoding that makes a body unscannable (lower case), null for none / identity</summary>
@@ -130,16 +157,16 @@ public sealed partial class XDefend
     internal void TripNotScannable(Info info, string why)
     {
         if (Interlocked.Exchange(ref tripWarned, 1) == 0)
-            OnError(new InvalidOperationException("response tripwire: a response was not scanned (" + why + "); mount UseResponseCompression OUTSIDE (before) the guard so it scans the plaintext body, and send text in a charset .NET decodes (each such response gets a not_scannable event)"));
+            OnError(new InvalidOperationException("response tripwire: a response was not scanned (" + why + "); mount UseResponseCompression OUTSIDE (before) the guard so it scans the plaintext body, and send text in a charset .NET decodes; a 206 / Content-Range part is scanned only as far as it goes (each such response gets a not_scannable event)"));
         emit(() => buildEvent("response_tripwire", "not_scannable", null, null, info));
     }
 
     /// <summary>the marker count of a scan window; FAIL OPEN: an error counts 0 (OnError told)</summary>
-    internal int TripCount(byte[] buf, int len, Encoding alt)
+    internal int TripCount(byte[] buf, int len, IReadOnlyList<Encoding> alts)
     {
         try
         {
-            return trip.Count(buf, len, alt);
+            return trip.Count(buf, len, alts);
         }
         catch (Exception e)
         {
