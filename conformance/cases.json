@@ -1,7 +1,7 @@
 {
  "format": "xdefend-conformance",
  "formatVersion": 1,
- "xdefendVersion": "0.1.7",
+ "xdefendVersion": "0.1.8",
  "generatedBy": "scripts/gen-conformance.mjs, running the JavaScript guard (do not edit by hand)",
  "defaults": {
   "hints": false,

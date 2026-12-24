@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased (0.1.8)
+## 0.1.8 (24 December 2026)
+
+The JavaScript package `@xtarwall/xdefend` (npm, JSR) and the Python, JVM, .NET and Ruby packages move to 0.1.8; Go is tagged
+`go/v0.1.8` and the PHP split `v0.1.8`. The Rust crate moves to **0.3.2** (no public API change: only the embedded rules
+version changed). The changes below are PHP-only, plus docs.
 
 - **PHP shared store: a third default folder.** When both temp-folder defaults are refused (on a shared host another
   local user can pre-create them: their names are guessable), the store uses `~/.cache/xdefend` in the PHP user's own
