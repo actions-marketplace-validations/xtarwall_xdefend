@@ -100,8 +100,8 @@ public sealed class XDefendMiddleware
     /// (UseExceptionHandler, UseStatusCodePagesWithReExecute mounted OUTSIDE the guard) gets a fresh tripwire.</summary>
     internal const string TripActiveKey = "xdefend.trip";
 
-    /// <summary>block mode hides Range / If-Range / Accept-Charset from the app and asks for Accept-Encoding: identity;
-    /// the action puts them back (idempotent)</summary>
+    /// <summary>block mode hides Range / If-Range / Accept-Charset and every charset parameter in Accept from the app and
+    /// asks for Accept-Encoding: identity; the action puts them back (idempotent)</summary>
     static Action HideRequestHeaders(IHeaderDictionary h)
     {
         var saved = new List<KeyValuePair<string, StringValues>>();
@@ -110,6 +110,15 @@ public sealed class XDefendMiddleware
         h.Remove("If-Range");
         h.Remove("Accept-Charset");
         h["Accept-Encoding"] = "identity";
+        if (h.TryGetValue("Accept", out var acc) && acc.Count > 0)
+        {
+            string joined = string.Join(", ", (IEnumerable<string>)acc);
+            if (joined.Contains("charset", StringComparison.OrdinalIgnoreCase))
+            {
+                saved.Add(new KeyValuePair<string, StringValues>("Accept", acc));
+                h["Accept"] = StripAcceptCharset(joined);
+            }
+        }
         bool done = false;
         return () =>
         {
@@ -123,9 +132,66 @@ public sealed class XDefendMiddleware
         };
     }
 
+    /// <summary>split <paramref name="s"/> on <paramref name="sep"/> outside RFC 9110 quoted-strings (inside quotes a
+    /// backslash escapes the next character), as guard.js tripSplitUnquoted</summary>
+    static List<string> SplitUnquoted(string s, char sep)
+    {
+        var out_ = new List<string>();
+        var cur = new System.Text.StringBuilder();
+        bool q = false, esc = false;
+        foreach (char ch in s)
+        {
+            if (q)
+            {
+                cur.Append(ch);
+                if (esc) esc = false;
+                else if (ch == '\\') esc = true;
+                else if (ch == '"') q = false;
+                continue;
+            }
+            if (ch == '"') { q = true; cur.Append(ch); continue; }
+            if (ch == sep) { out_.Add(cur.ToString()); cur.Clear(); continue; }
+            cur.Append(ch);
+        }
+        out_.Add(cur.ToString());
+        return out_;
+    }
+
+    /// <summary>an Accept header without any charset parameter (guard.js tripStripAcceptCharset): media ranges and their
+    /// parameters (quoted-string aware), every parameter NAMED charset dropped, the rest kept and re-serialised (";"
+    /// between parameters, ", " between ranges); if "charset" still appears anywhere the app gets "*/*". Never throws.</summary>
+    internal static string StripAcceptCharset(string acc)
+    {
+        try
+        {
+            var ranges = new List<string>();
+            foreach (string r in SplitUnquoted(acc ?? "", ','))
+            {
+                var parts = SplitUnquoted(r, ';').Select(p => p.Trim()).ToList();
+                string media = parts[0];
+                if (media.Length == 0) continue;
+                var keep = new List<string> { media };
+                foreach (string p in parts.Skip(1))
+                {
+                    if (p.Length == 0) continue;
+                    int eq = p.IndexOf('=');
+                    if ((eq < 0 ? p : p.Substring(0, eq)).Trim().Equals("charset", StringComparison.OrdinalIgnoreCase)) continue;
+                    keep.Add(p);
+                }
+                ranges.Add(string.Join(";", keep));
+            }
+            string outv = string.Join(", ", ranges);
+            return outv.Length == 0 || outv.Contains("charset", StringComparison.OrdinalIgnoreCase) ? "*/*" : outv;
+        }
+        catch (Exception)
+        {
+            return "*/*";
+        }
+    }
+
     /// <summary>
     /// RESPONSE TRIPWIRE (opt-in) around <c>next</c>: every body write goes through TripResponse. In block mode the app
-    /// sees no Range / If-Range / Accept-Charset and Accept-Encoding: identity, put back just before the first byte
+    /// sees no Range / If-Range / Accept-Charset, no charset parameter in Accept, and Accept-Encoding: identity, put back just before the first byte
     /// leaves the guard (so a compression middleware OUTSIDE the guard sees the client's own Accept-Encoding) or when the
     /// app returns; and the app's Response.OnStarting callbacks are held by <see cref="TripHead"/> and run only when the
     /// response is not refused (a 403 never carries the app's Set-Cookie). Shared by the first pass and a re-execution.

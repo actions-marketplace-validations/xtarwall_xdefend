@@ -13,6 +13,7 @@ namespace Xtarwall.XDefend;
 /// (UTF-16 code units, as JS and .NET count), at most 256 distinct, the first maxScan bytes (default 65536, clamped to
 /// [256, 262144], a fraction floored) decoded as UTF-8 and, when the response names another charset .NET can decode
 /// (legacy code pages included), in that charset too; a charset it cannot decode is still scanned as UTF-8 and Latin-1.
+/// A leading byte-order mark adds the encoding it names (UTF-16LE/BE, UTF-32LE/BE), whatever the declared charset.
 /// </summary>
 internal sealed class TripConfig
 {
@@ -58,11 +59,14 @@ internal sealed class TripConfig
     {
         len = Math.Min(len, MaxScan);
         string text = Encoding.UTF8.GetString(buf, 0, len);
+        var decoders = new List<Encoding>();
+        if (alts != null) decoders.AddRange(alts);
+        foreach (Encoding b in Bom(buf, len)) if (!decoders.Contains(b)) decoders.Add(b);
         string[] other = null;
-        if (alts != null && alts.Count > 0)
+        if (decoders.Count > 0)
         {
-            other = new string[alts.Count];
-            for (int i = 0; i < alts.Count; i++) other[i] = alts[i].GetString(buf, 0, len);
+            other = new string[decoders.Count];
+            for (int i = 0; i < decoders.Count; i++) other[i] = decoders[i].GetString(buf, 0, len);
         }
         int n = 0;
         foreach (string m in Markers)
@@ -72,6 +76,26 @@ internal sealed class TripConfig
             if (hit) n++;
         }
         return n;
+    }
+
+    static readonly Encoding UTF16LE = new UnicodeEncoding(false, false, false);
+    static readonly Encoding UTF32LE = new UTF32Encoding(false, false, false);
+    static readonly Encoding UTF32BE = new UTF32Encoding(true, false, false);
+
+    /// <summary>BOM sniff: the encoding(s) a leading byte-order mark names, whatever charset the response declares (a
+    /// browser lets the BOM win over the label, so a UTF-16 body labelled utf-8, or not labelled, shows its text). The
+    /// UTF-8 BOM needs nothing extra (the UTF-8 reading is always made); FF FE 00 00 is read as UTF-32LE AND UTF-16LE.</summary>
+    internal static List<Encoding> Bom(byte[] b, int len)
+    {
+        var l = new List<Encoding>();
+        if (len >= 4 && b[0] == 0 && b[1] == 0 && b[2] == 0xFE && b[3] == 0xFF) l.Add(UTF32BE);
+        else if (len >= 2 && b[0] == 0xFF && b[1] == 0xFE)
+        {
+            if (len >= 4 && b[2] == 0 && b[3] == 0) l.Add(UTF32LE);
+            l.Add(UTF16LE);
+        }
+        else if (len >= 2 && b[0] == 0xFE && b[1] == 0xFF) l.Add(UTF16BE);
+        return l;
     }
 
     static Encoding Lookup(string name)
@@ -145,7 +169,7 @@ internal sealed class TripConfig
 
 public sealed partial class XDefend
 {
-    int tripWarned;
+    readonly HashSet<string> tripWarned = new HashSet<string>(StringComparer.Ordinal);
 
     /// <summary>a response_tripwire event: "blocked" or "observed", ref = the count of distinct markers found</summary>
     internal void TripEvent(Info info, string action, int n)
@@ -153,12 +177,26 @@ public sealed partial class XDefend
         emit(() => buildEvent("response_tripwire", action, null, n.ToString(System.Globalization.CultureInfo.InvariantCulture), info));
     }
 
-    /// <summary>a response passed unscanned: a not_scannable event (no ref) EVERY time; OnError warned once per guard</summary>
-    internal void TripNotScannable(Info info, string why)
+    /// <summary>the OnError warning for each not_scannable reason (detail = the encoding / charset named)</summary>
+    static string TripWarning(string reason, string detail) => reason switch
     {
-        if (Interlocked.Exchange(ref tripWarned, 1) == 0)
-            OnError(new InvalidOperationException("response tripwire: a response was not scanned (" + why + "); mount UseResponseCompression OUTSIDE (before) the guard so it scans the plaintext body, and send text in a charset .NET decodes; a 206 / Content-Range part is scanned only as far as it goes (each such response gets a not_scannable event)"));
-        emit(() => buildEvent("response_tripwire", "not_scannable", null, null, info));
+        "encoding" => "response tripwire: a response is " + detail + "-encoded and was not scanned; mount UseResponseCompression OUTSIDE (before) the guard so it scans the plaintext body (each such response gets a not_scannable event)",
+        "charset" => "response tripwire: a response declares the charset " + detail + ", which .NET cannot decode; only its UTF-8 and Latin-1 readings were scanned (each such response gets a not_scannable event)",
+        "partial" => "response tripwire: a 206 / Content-Range partial response was delivered with only the part seen scanned (a marker may be split across ranges; each such response gets a not_scannable event)",
+        "offload" => "response tripwire: a response carries " + detail + ", so the front server (nginx, Apache, LiteSpeed, lighttpd) sends a file the guard never sees; only the body the app wrote was scanned (each such response gets a not_scannable event)",
+        "upgrade" => "response tripwire: an upgraded connection (101 Switching Protocols, e.g. a websocket) is not scanned (each such response gets a not_scannable event)",
+        _ => "response tripwire: a response was not scanned (" + reason + ")",
+    };
+
+    /// <summary>a response passed (wholly or partly) unscanned: a not_scannable event (no ref) with its
+    /// <paramref name="reason"/> (encoding | charset | partial | offload | upgrade) EVERY time; OnError warned once per
+    /// guard per reason (a mounting mistake is one warning, not a flood)</summary>
+    internal void TripNotScannable(Info info, string reason, string detail = null)
+    {
+        bool warn;
+        lock (tripWarned) warn = tripWarned.Add(reason);
+        if (warn) OnError(new InvalidOperationException(TripWarning(reason, detail)));
+        emit(() => buildEvent("response_tripwire", "not_scannable", null, null, info).Because(reason));
     }
 
     /// <summary>the marker count of a scan window; FAIL OPEN: an error counts 0 (OnError told)</summary>

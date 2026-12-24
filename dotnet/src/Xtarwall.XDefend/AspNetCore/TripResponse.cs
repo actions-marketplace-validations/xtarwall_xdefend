@@ -21,7 +21,8 @@ namespace Xtarwall.XDefend.AspNetCore;
 /// flush) keeps being counted up to maxScan and a delivered marker is recorded as "observed"; an encoded body gets a
 /// not_scannable event every time; a charset .NET cannot decode is still held and scanned as UTF-8 + Latin-1, and a clean
 /// non-empty one, or a clean non-empty 206 / Content-Range part, gets one not_scannable event; observe mode records at a full window, the end, or when the
-/// app throws. While held, <c>Response.Clear()</c> (the exception handler's first step) drops what is held. A
+/// app throws. A delivered response carrying an offload header (X-Accel-Redirect, X-Sendfile, X-LiteSpeed-Location,
+/// X-Lighttpd-Send-File) gets a not_scannable "offload" event after what the app wrote was scanned (a hit is refused). While held, <c>Response.Clear()</c> (the exception handler's first step) drops what is held. A
 /// PipeWriter's routine flush (serializers flush mid-body) is not an app flush. FAIL OPEN: an error in the tripwire
 /// delivers the response (OnError told).
 /// </summary>
@@ -116,8 +117,8 @@ internal sealed class TripResponse : IHttpResponseBodyFeature
         string enc = TripConfig.Encoded(r.Headers.ContentEncoding.ToString());
         if (enc != null)
         {
-            unscan = reported = true;
-            g.TripNotScannable(info, enc + "-encoded");
+            unscan = reported = flagged = true;
+            g.TripNotScannable(info, "encoding", enc);
             return true;
         }
         alts = TripConfig.Charset(r.ContentType, out badCharset);
@@ -154,11 +155,30 @@ internal sealed class TripResponse : IHttpResponseBodyFeature
     {
         if (flagged || buf.Length == 0) return;
         var r = ctx.Response;
-        string why = badCharset != null ? "charset " + badCharset
+        string why = badCharset != null ? "charset"
             : r.StatusCode == StatusCodes.Status206PartialContent || r.Headers.ContainsKey("Content-Range") ? "partial" : null;
         if (why == null) return;
         flagged = true;
-        g.TripNotScannable(info, why);
+        g.TripNotScannable(info, why, badCharset);
+    }
+
+    /// <summary>the offload headers: a front server (nginx, Apache, LiteSpeed, lighttpd) replaces the body with a file the
+    /// guard never sees</summary>
+    static readonly string[] OFFLOAD = { "X-Accel-Redirect", "X-Sendfile", "X-LiteSpeed-Location", "X-Lighttpd-Send-File" };
+
+    /// <summary>a delivered response carrying a non-empty offload header: one not_scannable "offload" event (any body
+    /// the app wrote was still scanned, and a hit refused, before this); at most one not_scannable event per response</summary>
+    void Offload()
+    {
+        if (flagged || state == St.Blocked) return;
+        var h = ctx.Response.Headers;
+        foreach (string n in OFFLOAD)
+        {
+            if (!h.TryGetValue(n, out var v) || string.IsNullOrWhiteSpace(v.ToString())) continue;
+            flagged = true;
+            g.TripNotScannable(info, "offload", n);
+            return;
+        }
     }
 
     async Task GoLiveAsync(CancellationToken ct)
@@ -166,6 +186,7 @@ internal sealed class TripResponse : IHttpResponseBodyFeature
         if (state != St.Buffering) return;
         state = St.Live;
         Restore();
+        Offload();
         if (buf.Length > 0) await inner.Stream.WriteAsync(buf.GetBuffer().AsMemory(0, (int)buf.Length), ct).ConfigureAwait(false);
     }
 
@@ -309,11 +330,12 @@ internal sealed class TripResponse : IHttpResponseBodyFeature
         {
             if (ctx.Response.StatusCode == StatusCodes.Status101SwitchingProtocols)
             {
-                g.TripNotScannable(info, "an upgraded connection");
+                g.TripNotScannable(info, "upgrade");
                 return;
             }
             if (state == St.Live) Report();
             else if (state == St.Buffering && (buf.Length > 0 || isChecked)) await DecideAsync(default).ConfigureAwait(false);
+            Offload(); // also a header-only response (the usual X-Accel-Redirect shape: nothing written, nothing held)
         }
         catch (Exception e) when (state == St.Buffering)
         {
