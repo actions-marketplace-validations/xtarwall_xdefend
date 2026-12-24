@@ -7,7 +7,8 @@ declare(strict_types=1);
 // through the PSR-15 middleware. Cases run expectStrict when present (this port never lets a response pass unscanned
 // silently). A case whose `requires` names a capability a runner does not advertise, or whose chunks use a type this
 // runner does not know, is SKIPPED (never failed). Plain PHP takes untyped options, has an explicit flush (ob_flush) and
-// scans in the declared charset; PSR-15 has no flush. Neither flags a clean 206 / Content-Range body ("partial").
+// scans in the declared charset and in the one a leading BOM names ("bom"), and flags a clean 206 / Content-Range body
+// ("partial"); PSR-15 has no flush. Every not_scannable event carries a `reason`.
 require_once __DIR__ . '/Server.php';
 
 use XDefend\Feeds;
@@ -28,8 +29,10 @@ function trip_throw_text(string $cat): string
 }
 
 /** capabilities each runner advertises (conformance/tripwire-cases.json `requires`) */
-const TRIP_CAPS_PLAIN = ['untypedOptions', 'flush', 'charset'];
-const TRIP_CAPS_PSR15 = ['untypedOptions', 'charset'];
+const TRIP_CAPS_PLAIN = ['untypedOptions', 'flush', 'charset', 'partial', 'bom'];
+const TRIP_CAPS_PSR15 = ['untypedOptions', 'charset', 'partial', 'bom'];
+/** the reasons a not_scannable event may carry in this port */
+const TRIP_REASONS = ['encoding', 'charset', 'partial', 'offload', 'stream', 'buffer'];
 
 /** one chunk's bytes: a string, { pad: N } = N bytes of 'x', { hex: '..' } = those raw bytes; null = an unknown type */
 function trip_chunk($c): ?string
@@ -110,6 +113,9 @@ function trip_check(array $case, int $status, array $headers, string $body, arra
         }
         if ($e['ruleId'] !== null || $e['method'] !== 'GET' || $e['path'] !== '/export' || $e['userAgent'] !== 'tripwire-conformance/1') {
             $bad[] = 'event fields ' . $flat;
+        }
+        if (($e['action'] === 'not_scannable') !== in_array($e['reason'] ?? null, TRIP_REASONS, true)) {
+            $bad[] = 'event reason ' . $flat;
         }
     }
     if ($got !== $x['events']) {
@@ -229,8 +235,69 @@ T::test('tripwire: plain PHP never lets a response pass unscanned silently (clea
     T::eq([403, 'Forbidden', 'blocked'], [$s, $b, $e[0]['action'] ?? null]);
     [$s, , $b, $e] = trip_get('x-exit');
     T::eq([200, 'observed'], [$s, $e[0]['action'] ?? null]);
-    [$s, , $b] = trip_get('x-range', ['Range' => 'bytes=0-3', 'If-Range' => 'x', 'Accept-Encoding' => 'gzip', 'Accept-Charset' => 'utf-16']);
-    T::eq(['range' => null, 'ifRange' => null, 'ae' => 'identity', 'ac' => null], json_decode($b, true));
+    [$s, , $b] = trip_get('x-range', ['Range' => 'bytes=0-3', 'If-Range' => 'x', 'Accept-Encoding' => 'gzip', 'Accept-Charset' => 'utf-16',
+        'Accept' => 'text/html;charset=utf-16, application/json;q=0.9']);
+    T::eq(['range' => null, 'ifRange' => null, 'ae' => 'identity', 'ac' => null, 'accept' => 'text/html, application/json;q=0.9'], json_decode($b, true));
+    // reasons on the not_scannable events
+    [, , , $e] = trip_get('x-charset-unknown-clean');
+    T::eq('charset', $e[0]['reason'] ?? null);
+    [, , , $e] = trip_get('block-gzip-encoded');
+    T::eq('encoding', $e[0]['reason'] ?? null);
+    [, , , $e] = trip_get('block-206-partial-clean');
+    T::eq('partial', $e[0]['reason'] ?? null);
+    Server::stopAll();
+    @unlink(trip_events_file());
+});
+
+T::test('tripwire: a byte-order mark wins over the declared charset (UTF-16/32, labelled utf-8 or no charset)', static function (): void {
+    foreach (['x-bom16le-utf8', 'x-bom16be-none', 'x-bom32le-utf8', 'x-bom32be-none'] as $id) {
+        [$s, $h, $b, $e] = trip_get($id);
+        T::eq([403, 'Forbidden', [['blocked', '1']]], [$s, $b, array_map(static fn ($x) => [$x['action'], $x['ref']], $e)], $id);
+        T::ok(str_starts_with($h['content-type'] ?? '', 'text/plain'), $id);
+    }
+    [$s, , , $e] = trip_get('x-bom16le-observe');
+    T::eq([200, ['observed']], [$s, array_column($e, 'action')]);
+    [$s, , , $e] = trip_get('x-bom16le-clean');
+    T::eq([200, []], [$s, $e]);
+    $t = XDefend::create(['hints' => false, 'responseTripwire' => ['markers' => ['CANARY_7f3a9b2c4d']]])->tripwire();
+    T::eq(1, $t->count("\xFF\xFE" . mb_convert_encoding('CANARY_7f3a9b2c4d', 'UTF-16LE', 'UTF-8'), 'iso-8859-1'));
+    T::eq(1, $t->count("\xEF\xBB\xBFCANARY_7f3a9b2c4d", 'utf-16le'));
+    T::eq(0, $t->count(mb_convert_encoding('CANARY_7f3a9b2c4d', 'UTF-16LE', 'UTF-8'), null), 'no BOM, no charset: UTF-8 only');
+    T::eq(['UTF-32LE', 'UTF-16LE', 'UTF-16BE', 'UTF-32BE', 'UTF-8', null], array_map([Tripwire::class, 'bom'],
+        ["\xFF\xFE\x00\x00a", "\xFF\xFEa\x00", "\xFE\xFF", "\x00\x00\xFE\xFF", "\xEF\xBB\xBF", 'abc']));
+    Server::stopAll();
+    @unlink(trip_events_file());
+});
+
+T::test('tripwire: an offload header (X-Accel-Redirect, X-Sendfile, ...) is not_scannable "offload"; the held body is still scanned', static function (): void {
+    $acts = static fn (array $e) => array_map(static fn ($x) => $x['action'] . ':' . ($x['reason'] ?? ''), $e);
+    [$s, , $b, $e] = trip_get('x-offload-clean');
+    T::eq([200, '', ['not_scannable:offload']], [$s, $b, $acts($e)]);
+    [$s, $h, $b, $e] = trip_get('x-offload-late');
+    T::eq([200, 'held ', ['not_scannable:offload'], '/f'], [$s, $b, $acts($e), $h['x-litespeed-location'] ?? null]);
+    [$s, $h, $b, $e] = trip_get('x-offload-hit');
+    T::eq([403, 'Forbidden', ['blocked:'], null], [$s, $b, $acts($e), $h['x-sendfile'] ?? null]);
+    [$s, , , $e] = trip_get('x-offload-observe-hit');
+    T::eq([200, ['observed:', 'not_scannable:offload']], [$s, $acts($e)]);
+    [$s, , , $e] = trip_get('x-offload-observe-empty');
+    T::eq([200, ['not_scannable:offload']], [$s, $acts($e)]);
+    [$s, , , $e] = trip_get('x-offload-blank');
+    T::eq([200, []], [$s, $e], 'an empty offload header is ignored');
+    Server::stopAll();
+    @unlink(trip_events_file());
+});
+
+T::test('tripwire: Accept loses its charset parameters in block mode (guard.js tripStripAcceptCharset)', static function (): void {
+    foreach ([
+        ['text/html;charset=utf-16, application/json;q=0.9', 'text/html, application/json;q=0.9'],
+        ['text/plain; CharSet = "utf-16"; q=0.5', 'text/plain;q=0.5'],
+        ['text/html;foo="a,charset=x", */*', '*/*'],
+        [';charcharset=xset=utf-16', '*/*'],
+        ['application/json', 'application/json'],
+        ['', '*/*'],
+    ] as [$in, $want]) {
+        T::eq($want, Tripwire::stripAcceptCharset($in), $in);
+    }
     Server::stopAll();
     @unlink(trip_events_file());
 });
@@ -244,9 +311,11 @@ T::test('tripwire: an app that removes the guard\'s buffer gets a not_scannable 
     [$s, , $b, $e] = trip_get('x-removed-flush-observe');
     T::eq([200, "row $mark tail", ['observed', 'not_scannable']], [$s, $b, array_column($e, 'action')]);
     // block: ob_end_flush() decides on what is held first (a hit is refused), then the removal is flagged
-    // (what the app writes after it is appended to the 403 body, unscanned: the documented residual)
+    // (the sink keeps discarding after the refusal: the body is exactly "Forbidden", never a tail)
     [$s, , $b, $e] = trip_get('x-removed-flush-block');
-    T::eq([403, 'Forbidden tail', ['blocked', 'not_scannable']], [$s, $b, array_column($e, 'action')]);
+    T::eq([403, 'Forbidden', ['blocked', 'not_scannable']], [$s, $b, array_column($e, 'action')]);
+    [$s, , $b, $e] = trip_get('x-blocked-idiom');
+    T::eq([403, 'Forbidden', ['blocked', 'not_scannable'], 'buffer'], [$s, $b, array_column($e, 'action'), $e[1]['reason'] ?? null]);
     // the download idiom ends (the buffer stays removable) and is flagged
     [$s, , $b, $e] = trip_get('x-idiom');
     T::eq([200, 'file bytes', ['not_scannable']], [$s, $b, array_column($e, 'action')]);
@@ -349,6 +418,8 @@ T::test('tripwire: feeds severity and description (feeds.js word for word)', sta
     T::eq('Recorded an outgoing response carrying 1 planted marker(s) (GET /export).', Feeds::describeFeedEvent($ev + ['action' => 'observed', 'ref' => '1']));
     T::eq("Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned \u{2014} check the guard's mounting (GET /export).",
         Feeds::describeFeedEvent($ev + ['action' => 'not_scannable', 'ref' => null]));
+    T::eq('Delivered an outgoing response in a charset the guard cannot decode; only its UTF-8 reading was checked (GET /export).', Feeds::describeFeedEvent($ev + ['action' => 'not_scannable', 'ref' => null, 'reason' => 'charset']));
+    T::eq('Delivered a partial (206) outgoing response; only the part sent was checked, a marker split across ranges is not seen (GET /export).', Feeds::describeFeedEvent($ev + ['action' => 'not_scannable', 'ref' => null, 'reason' => 'partial']));
 });
 
 if (class_exists(\Nyholm\Psr7\Factory\Psr17Factory::class) && interface_exists(\Psr\Http\Server\RequestHandlerInterface::class)) {
@@ -407,9 +478,9 @@ if (class_exists(\Symfony\Component\HttpKernel\HttpKernel::class) && class_exist
             }]);
         $seen = null;
         if ($fw === 'laravel') {
-            $req = \Illuminate\Http\Request::create('/export?token=SECRET', 'GET', [], [], [], ['HTTP_RANGE' => 'bytes=0-3', 'HTTP_ACCEPT_ENCODING' => 'gzip']);
+            $req = \Illuminate\Http\Request::create('/export?token=SECRET', 'GET', [], [], [], ['HTTP_RANGE' => 'bytes=0-3', 'HTTP_ACCEPT_ENCODING' => 'gzip', 'HTTP_ACCEPT' => 'text/csv;charset=utf-16, */*;q=0.1']);
             $res = (new \XDefend\Laravel\Middleware($g))->handle($req, static function ($r) use ($make, &$seen) {
-                $seen = [$r->headers->get('Range'), $r->headers->get('Accept-Encoding')];
+                $seen = [$r->headers->get('Range'), $r->headers->get('Accept-Encoding'), $r->headers->get('Accept')];
                 return $make();
             });
         } else {
@@ -422,15 +493,28 @@ if (class_exists(\Symfony\Component\HttpKernel\HttpKernel::class) && class_exist
 
                 public function getController(\Symfony\Component\HttpFoundation\Request $request): callable|false
                 {
-                    $this->seen = [$request->headers->get('Range'), $request->headers->get('Accept-Encoding')];
+                    $this->seen = [$request->headers->get('Range'), $request->headers->get('Accept-Encoding'), $request->headers->get('Accept')];
                     return fn () => ($this->make)();
                 }
             };
             $k = new \Symfony\Component\HttpKernel\HttpKernel($d, $resolver, null, new \Symfony\Component\HttpKernel\Controller\ArgumentResolver());
-            $req = \Symfony\Component\HttpFoundation\Request::create('/export?token=SECRET', 'GET', [], [], [], ['HTTP_RANGE' => 'bytes=0-3', 'HTTP_ACCEPT_ENCODING' => 'gzip']);
+            $req = \Symfony\Component\HttpFoundation\Request::create('/export?token=SECRET', 'GET', [], [], [], ['HTTP_RANGE' => 'bytes=0-3', 'HTTP_ACCEPT_ENCODING' => 'gzip', 'HTTP_ACCEPT' => 'text/csv;charset=utf-16, */*;q=0.1']);
             $res = $k->handle($req);
         }
         $body = $res->getContent();
+        if ($res instanceof \Symfony\Component\HttpFoundation\StreamedResponse) {
+            // what the client would get: the (wrapped) callback's output, sent now
+            $level = ob_get_level();
+            ob_start();
+            try {
+                $res->sendContent();
+            } finally {
+                $body = '';
+                while (ob_get_level() > $level) {
+                    $body = ob_get_clean() . $body;
+                }
+            }
+        }
         return [$res->getStatusCode(), $body === false ? null : $body, $events, $seen];
     }
 
@@ -441,17 +525,52 @@ if (class_exists(\Symfony\Component\HttpKernel\HttpKernel::class) && class_exist
         foreach (['laravel', 'symfony'] as $fw) {
             $R = \Symfony\Component\HttpFoundation\Response::class;
             [$s, $b, $e, $seen] = trip_fw($fw, 'block', fn () => new $R("{\"k\":\"$mark\"}", 200, ['X-Secret' => '1']));
-            T::eq([403, 'Forbidden', ['blocked'], [null, 'identity']], [$s, $b, $e, $seen], $fw);
+            T::eq([403, 'Forbidden', ['blocked'], [null, 'identity', 'text/csv, */*;q=0.1']], [$s, $b, $e, $seen], $fw);
             [$s, $b, $e] = trip_fw($fw, 'block', fn () => new $R('clean', 200));
             T::eq([200, 'clean', []], [$s, $b, $e], $fw);
             [$s, , $e] = trip_fw($fw, 'observe', fn () => new $R("x $mark", 200));
             T::eq([200, ['observed']], [$s, $e], $fw);
             [$s, , $e] = trip_fw($fw, 'block', fn () => new \Symfony\Component\HttpFoundation\BinaryFileResponse($file));
             T::eq([403, ['blocked']], [$s, $e], $fw . ' file');
-            [$s, , $e] = trip_fw($fw, 'block', fn () => new \Symfony\Component\HttpFoundation\StreamedResponse(static function () use ($mark): void {
-                echo $mark;
+            // a StreamedResponse runs inside a TripBuffer: block holds the first maxScan bytes and refuses before sending
+            $SR = \Symfony\Component\HttpFoundation\StreamedResponse::class;
+            [, $b, $e] = trip_fw($fw, 'block', fn () => new $SR(static function () use ($mark): void {
+                echo 'id,key' . "\n";
+                flush();
+                echo "1,$mark\n";
+            }, 200, ['Content-Type' => 'text/csv']));
+            T::eq(['Forbidden', ['blocked']], [$b, $e], $fw . ' streamed hit');
+            [$s, $b, $e] = trip_fw($fw, 'block', fn () => new $SR(static function (): void {
+                echo "id,key\n";
+                echo "1,clean\n";
             }));
-            T::eq([200, ['not_scannable']], [$s, $e], $fw . ' streamed');
+            T::eq([200, "id,key\n1,clean\n", []], [$s, $b, $e], $fw . ' streamed clean');
+            [, $b, $e] = trip_fw($fw, 'observe', fn () => new $SR(static function () use ($mark): void {
+                echo "1,$mark\n";
+            }));
+            T::eq(["1,$mark\n", ['observed']], [$b, $e], $fw . ' streamed observe');
+            [, $b, $e] = trip_fw($fw, 'block', fn () => new $SR(static function () use ($mark): void {
+                echo mb_convert_encoding("1,$mark", 'UTF-16LE', 'UTF-8');
+            }, 200, ['Content-Type' => 'text/csv; charset=utf-16le']));
+            T::eq(['Forbidden', ['blocked']], [$b, $e], $fw . ' streamed utf-16');
+            if (class_exists(\Symfony\Component\HttpFoundation\StreamedJsonResponse::class)) {
+                [, $b, $e] = trip_fw($fw, 'block', fn () => new \Symfony\Component\HttpFoundation\StreamedJsonResponse(['rows' => (static function () use ($mark) {
+                    yield ['k' => $mark];
+                })()]));
+                T::eq(['Forbidden', ['blocked']], [$b, $e], $fw . ' streamed json');
+            }
+            [, $b, $e] = trip_fw($fw, 'block', fn () => new $SR(static function (): void {
+                echo '';
+            }, 200, ['X-Accel-Redirect' => '/protected/export.csv']));
+            T::eq(['', ['not_scannable']], [$b, $e], $fw . ' streamed offload');
+            [$s, , $e] = trip_fw($fw, 'block', fn () => new $R('', 200, ['X-Sendfile' => '/srv/secret.txt']));
+            T::eq([200, ['not_scannable']], [$s, $e], $fw . ' offload');
+            [$s, , $e] = trip_fw($fw, 'block', fn () => new $R("x $mark", 200, ['X-Accel-Redirect' => '/p']));
+            T::eq([403, ['blocked']], [$s, $e], $fw . ' offload with a marker in the body');
+            [$s, , $e] = trip_fw($fw, 'block', fn () => new $R('0123456789', 206, ['Content-Range' => 'bytes 0-9/100']));
+            T::eq([206, ['not_scannable']], [$s, $e], $fw . ' partial');
+            [$s, , $e] = trip_fw($fw, 'block', fn () => new $R("\xFF\xFE" . mb_convert_encoding("x $mark", 'UTF-16LE', 'UTF-8'), 200, ['Content-Type' => 'text/html; charset=utf-8']));
+            T::eq([403, ['blocked']], [$s, $e], $fw . ' BOM over utf-8');
             [$s, , $e] = trip_fw($fw, 'block', fn () => new $R("x $mark", 200, ['Content-Encoding' => 'gzip']));
             T::eq([200, ['not_scannable']], [$s, $e], $fw . ' encoded');
             [$s, , $e] = trip_fw($fw, 'block', fn () => new $R(mb_convert_encoding("x $mark", 'UTF-16LE', 'UTF-8'), 200, ['Content-Type' => 'text/plain; charset=utf-16le']));

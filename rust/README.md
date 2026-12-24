@@ -163,7 +163,9 @@ let guarded = xdefend::tower::XDefendLayer::new(o).tripwire().layer(app);
   response it serves gets a `not_scannable` event (and `on_error` one warning naming `.tripwire()`).
 - Limits (shared with every port, `conformance/tripwire-cases.json`): each marker 8-512 characters as JavaScript counts
   them (UTF-16 units), at most 256 distinct; the first `max_scan` bytes (default 65536, clamped to [256, 262144]) of the
-  body are searched as UTF-8, and also decoded from a windows-1252 / ISO-8859-1 or UTF-16 charset named in Content-Type.
+  body are searched as UTF-8, and also decoded from a windows-1252 / ISO-8859-1 or UTF-16 charset named in Content-Type,
+  and from the encoding a leading byte-order mark names (UTF-16LE/BE, UTF-32LE/BE), whatever charset is declared
+  (browsers let the BOM win).
   An empty list is off; a list with no usable marker, or an `on_timeout` other than "open" / "closed", panics at
   `XDefend::new`.
 - Block mode holds the body frames until `max_scan` bytes or the end of the body, then answers: the response head is
@@ -171,10 +173,15 @@ let guarded = xdefend::tower::XDefendLayer::new(o).tripwire().layer(app);
   and is still counted (a delivered marker is recorded as "observed"); any other long-lived stream is held until
   `max_scan` bytes or its end, so serve streams as text/event-stream or on a guard without the tripwire. A body error
   after a held marker is still refused; after a clean head, the head is delivered and then the error.
-- In block mode your handler sees the request without Range / If-Range / Accept-Charset and with
-  `Accept-Encoding: identity`, so the body it writes is whole and scannable.
+- In block mode your handler sees the request without Range / If-Range / Accept-Charset, without any charset parameter
+  in Accept, and with `Accept-Encoding: identity`, so the body it writes is whole and scannable.
 - Never silent: a response with a Content-Encoding other than identity, or a 101 upgrade, is delivered unscanned with a
-  `not_scannable` event every time (`on_error` is warned once per guard). A charset the crate cannot decode (for example
+  `not_scannable` event every time. Every not_scannable event carries `Event::reason`: `encoding`, `charset`,
+  `partial`, `offload`, `upgrade` or `unscanned` (the plain layer, the actix adapter); `on_error` is warned once per
+  guard per reason. A response with a non-empty `X-Accel-Redirect`, `X-Sendfile`, `X-LiteSpeed-Location` or
+  `X-Lighttpd-Send-File` header hands a file to the front server that the guard never sees: it gets one not_scannable
+  event (reason `offload`), and the body the layer holds is still scanned (a block-mode hit is refused, which drops the
+  header). A charset the crate cannot decode (for example
   Shift_JIS) is still searched as UTF-8 (a hit is refused or recorded) and a clean, non-empty body then gets a
   `not_scannable` event; so does a clean 206 / Content-Range partial body (a marker may be split across ranges). A
   UTF-16 label other than an explicit `utf-16le` is read both little- and big-endian. Mount compression OUTSIDE (wrapping) the layer; in observe mode a compression layer inside the guard makes

@@ -15,11 +15,18 @@
 //! recorded as "observed"); observe mode records as soon as `max_scan` bytes passed, else at the end of the body, on a
 //! body error, or when the body is dropped (a client that disconnects early cannot skip it). In block mode the inner
 //! service sees the request without Range / If-Range / Accept-Charset and with Accept-Encoding: identity, so the body it
-//! writes is whole and scannable.
+//! writes is whole and scannable (and no charset parameter in Accept).
+//!
+//! A body that starts with a byte-order mark (UTF-8, UTF-16LE/BE, UTF-32LE/BE) is also decoded in the encoding the BOM
+//! names, whatever charset the response declares (browsers let the BOM win). A response with a non-empty offload header
+//! (X-Accel-Redirect, X-Sendfile, X-LiteSpeed-Location, X-Lighttpd-Send-File) hands a file to the front server that the
+//! guard never sees: it gets a not_scannable event (reason "offload"), and the body the guard holds is still scanned (a
+//! block-mode hit is refused). Every not_scannable event carries `Event::reason`: "encoding", "charset", "partial",
+//! "offload", "upgrade" (a 101) or "unscanned" (a layer or adapter that cannot see the response); `on_error` is warned
+//! once per guard per reason.
 
 use crate::{Info, XDefend};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 /// The response tripwire's settings (`Options::response_tripwire`). None, or an empty `markers` list, = off.
@@ -139,13 +146,98 @@ fn decode1(b: &[u8], cs: Charset) -> String {
     }
 }
 
+/// The body's reading in the encoding a leading byte-order mark names, None for no BOM (or a UTF-8 BOM, which the
+/// UTF-8 reading already covers). UTF-32 is checked first: FF FE 00 00 also starts like UTF-16LE.
+fn bom_reading(b: &[u8]) -> Option<String> {
+    if b.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) || b.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) {
+        let le = b[0] == 0xFF;
+        return Some(
+            b[4..]
+                .chunks(4)
+                .map(|p| {
+                    if p.len() < 4 {
+                        return '\u{FFFD}';
+                    }
+                    let u = if le { u32::from_le_bytes([p[0], p[1], p[2], p[3]]) } else { u32::from_be_bytes([p[0], p[1], p[2], p[3]]) };
+                    char::from_u32(u).unwrap_or('\u{FFFD}')
+                })
+                .collect(),
+        );
+    }
+    if b.starts_with(&[0xFF, 0xFE]) {
+        return Some(decode1(b, Charset::Utf16Le)); // decode1 reads the BOM and skips it
+    }
+    if b.starts_with(&[0xFE, 0xFF]) {
+        return Some(decode1(b, Charset::Utf16Be));
+    }
+    None
+}
+
 /// How many distinct markers appear in the first `cap` bytes, decoded as UTF-8 (an invalid or cut sequence is
-/// U+FFFD, as the WHATWG decoder does) and, for another charset, decoded from it as well.
+/// U+FFFD, as the WHATWG decoder does), for another charset decoded from it as well, and in the encoding a leading BOM
+/// names (whatever the declared charset).
 fn count(buf: &[u8], cap: usize, markers: &[String], cs: Charset) -> usize {
     let head = &buf[..buf.len().min(cap)];
     let text = String::from_utf8_lossy(head);
-    let alt = decode(head, cs);
+    let mut alt = decode(head, cs);
+    if let Some(b) = bom_reading(head) {
+        alt.push(b);
+    }
     markers.iter().filter(|m| text.contains(m.as_str()) || alt.iter().any(|a| a.contains(m.as_str()))).count()
+}
+
+/// The response headers that hand the body to the front server (nginx, Apache, LiteSpeed, lighttpd).
+#[cfg_attr(not(feature = "tower"), allow(dead_code))]
+pub(crate) const OFFLOAD: [&str; 4] = ["x-accel-redirect", "x-sendfile", "x-litespeed-location", "x-lighttpd-send-file"];
+
+/// An Accept header without any charset parameter (guard.js tripStripAcceptCharset): media ranges and their parameters
+/// parsed quoted-string aware, every parameter NAMED charset dropped, the rest re-serialised; if "charset" still appears
+/// anywhere the result is `*/*`.
+pub fn strip_accept_charset(acc: &str) -> String {
+    let mut ranges: Vec<String> = Vec::new();
+    for r in split_unquoted(acc, ',') {
+        let mut parts = split_unquoted(&r, ';').into_iter().map(|p| p.trim().to_string());
+        let media = match parts.next() {
+            Some(m) if !m.is_empty() => m,
+            _ => continue,
+        };
+        let mut out = vec![media];
+        out.extend(parts.filter(|p| !p.is_empty() && !p.split('=').next().unwrap_or("").trim().eq_ignore_ascii_case("charset")));
+        ranges.push(out.join(";"));
+    }
+    let out = ranges.join(", ");
+    if out.is_empty() || out.to_ascii_lowercase().contains("charset") {
+        "*/*".to_string()
+    } else {
+        out
+    }
+}
+
+fn split_unquoted(s: &str, sep: char) -> Vec<String> {
+    let (mut out, mut cur, mut q, mut esc) = (Vec::new(), String::new(), false, false);
+    for ch in s.chars() {
+        if q {
+            cur.push(ch);
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                q = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            q = true;
+            cur.push(ch);
+        } else if ch == sep {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    out.push(cur);
+    out
 }
 
 /// The Content-Encoding that makes a body unscannable (lower case), None for none / identity.
@@ -197,13 +289,22 @@ impl XDefend {
         self.emit(|| self.build_event("response_tripwire", action, None, Some(&n.to_string()), info));
     }
 
-    /// a response passed unscanned: a not_scannable event (no ref) EVERY time; `warning` goes to on_error once per guard
-    /// (a mounting mistake should not flood the error log, but no response passes silently)
-    pub(crate) fn trip_not_scannable(&self, info: &Info, warning: &str) {
-        if !self.trip_warned.swap(true, Ordering::SeqCst) {
+    /// a response passed (partly) unscanned: a not_scannable event (no ref, `reason` set) EVERY time; `warning` goes to
+    /// on_error once per guard per reason (a mounting mistake should not flood the error log, but no response passes
+    /// silently)
+    pub(crate) fn trip_not_scannable(&self, info: &Info, reason: &'static str, warning: &str) {
+        let first = match self.trip_warned.lock() {
+            Ok(mut w) => w.insert(reason),
+            Err(p) => p.into_inner().insert(reason),
+        };
+        if first {
             self.on_error(warning);
         }
-        self.emit(|| self.build_event("response_tripwire", "not_scannable", None, None, info));
+        self.emit(|| {
+            let mut e = self.build_event("response_tripwire", "not_scannable", None, None, info);
+            e.reason = Some(reason.to_string());
+            e
+        });
     }
 }
 
@@ -213,6 +314,11 @@ pub(crate) fn charset_warning(name: &str) -> String {
 
 pub(crate) fn partial_warning() -> String {
     "response tripwire: a 206 / Content-Range partial response was delivered with only the part seen scanned (a marker may be split across ranges; each such response gets a not_scannable event)".to_string()
+}
+
+#[cfg_attr(not(feature = "tower"), allow(dead_code))]
+pub(crate) fn offload_warning() -> String {
+    "response tripwire: a response carried an offload header (X-Accel-Redirect / X-Sendfile / X-LiteSpeed-Location / X-Lighttpd-Send-File): the front server sends a file the guard never sees (each such response gets a not_scannable event)".to_string()
 }
 
 pub(crate) fn not_scannable_warning(why: &str) -> String {
@@ -227,13 +333,13 @@ pub(crate) struct Counter {
     cs: Charset,
     buf: Vec<u8>,
     reported: bool,
-    /// a clean, non-empty body still gets a not_scannable event with this warning (an undecodable charset, read as
-    /// UTF-8 only; a 206 / Content-Range partial body)
-    flag: Option<String>,
+    /// a clean, non-empty body still gets a not_scannable event with this reason and warning (an undecodable charset,
+    /// read as UTF-8 only; a 206 / Content-Range partial body)
+    flag: Option<(&'static str, String)>,
 }
 
 impl Counter {
-    pub(crate) fn new(g: Arc<XDefend>, info: Info, cs: Charset, flag: Option<String>) -> Counter {
+    pub(crate) fn new(g: Arc<XDefend>, info: Info, cs: Charset, flag: Option<(&'static str, String)>) -> Counter {
         Counter { g, info, cs, buf: Vec::new(), reported: false, flag }
     }
 
@@ -258,8 +364,8 @@ impl Counter {
         if n > 0 {
             self.g.trip_event(&self.info, "observed", n);
         } else if !self.buf.is_empty() {
-            if let Some(w) = self.flag.take() {
-                self.g.trip_not_scannable(&self.info, &w);
+            if let Some((r, w)) = self.flag.take() {
+                self.g.trip_not_scannable(&self.info, r, &w);
             }
         }
     }
@@ -279,7 +385,7 @@ pub(crate) use tower_body::respond;
 
 #[cfg(feature = "tower")]
 mod tower_body {
-    use super::{charset_of, charset_warning, encoded_as, event_stream, not_scannable_warning, partial_warning, Counter};
+    use super::{charset_of, charset_warning, encoded_as, event_stream, not_scannable_warning, offload_warning, partial_warning, Counter, OFFLOAD};
     use crate::{Info, XDefend};
     use bytes::Bytes;
     use http::{HeaderValue, Response, StatusCode};
@@ -428,11 +534,11 @@ mod tower_body {
     pub(crate) async fn respond<R: ResponseBody>(g: Arc<XDefend>, info: Info, block: bool, res: Response<R>) -> Response<R> {
         if res.status() == StatusCode::SWITCHING_PROTOCOLS {
             // an upgrade (WebSocket): what follows is the upgraded connection, never this body
-            g.trip_not_scannable(&info, &not_scannable_warning("an upgraded connection"));
+            g.trip_not_scannable(&info, "upgrade", &not_scannable_warning("an upgraded connection"));
             return res;
         }
         if let Some(enc) = encoded_as(res.headers().get_all(http::header::CONTENT_ENCODING).iter().map(|v| v.as_bytes())) {
-            g.trip_not_scannable(&info, &not_scannable_warning(&format!("{}-encoded", enc)));
+            g.trip_not_scannable(&info, "encoding", &not_scannable_warning(&format!("{}-encoded", enc)));
             return res;
         }
         let ct = header_text(res.headers(), http::header::CONTENT_TYPE);
@@ -440,14 +546,23 @@ mod tower_body {
         // gets a not_scannable event, as does a clean 206 / Content-Range partial body (guard.js)
         let (cs, flag) = match charset_of(&ct) {
             Ok(cs) => (cs, None),
-            Err(name) => (super::Charset::Utf8, Some(charset_warning(&name))),
+            Err(name) => (super::Charset::Utf8, Some(("charset", charset_warning(&name)))),
         };
         let partial = res.status() == StatusCode::PARTIAL_CONTENT || res.headers().contains_key(http::header::CONTENT_RANGE);
-        let flag = flag.or_else(|| partial.then(partial_warning));
+        let flag = flag.or_else(|| partial.then(|| ("partial", partial_warning())));
+        // an offload header (non-empty): the file the front server sends is never seen, so one not_scannable "offload"
+        // event (instead of a charset / partial one) unless a marker in the body the guard holds gets it refused
+        let offload = OFFLOAD.iter().any(|h| res.headers().get_all(*h).iter().any(|v| !String::from_utf8_lossy(v.as_bytes()).trim().is_empty()));
         let (parts, body) = res.into_parts();
         let mut body = Box::pin(body);
         if !block || event_stream(&ct) {
             // observe mode, or a block-mode event stream (live): delivered as it comes, its first max_scan bytes counted
+            let flag = if offload {
+                g.trip_not_scannable(&info, "offload", &offload_warning());
+                None
+            } else {
+                flag
+            };
             let t = TripBody { held: VecDeque::new(), err: None, rest: Some(body), hint: None, sent: 0, counter: Some(Counter::new(g, info, cs, flag)) };
             return Response::from_parts(parts, R::from_trip(t));
         }
@@ -494,9 +609,11 @@ mod tower_body {
             }
             return r;
         }
-        if let Some(w) = flag {
+        if offload {
+            g.trip_not_scannable(&info, "offload", &offload_warning());
+        } else if let Some((r, w)) = flag {
             if !buf.is_empty() {
-                g.trip_not_scannable(&info, &w);
+                g.trip_not_scannable(&info, r, &w);
             }
         }
         let rest = if ended { None } else { Some(body) };

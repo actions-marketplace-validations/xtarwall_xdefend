@@ -488,7 +488,8 @@ pub struct XDefend {
     no_ip_told: AtomicBool,
     placement_told: AtomicBool,
     pub(crate) trip: Option<tripwire::TripConfig>,
-    pub(crate) trip_warned: AtomicBool,
+    /// the not_scannable reasons on_error was already warned about (once per guard per reason)
+    pub(crate) trip_warned: Mutex<std::collections::HashSet<&'static str>>,
 }
 
 pub(crate) fn wall_ms() -> f64 {
@@ -559,7 +560,7 @@ impl XDefend {
             no_ip_told: AtomicBool::new(false),
             placement_told: AtomicBool::new(false),
             trip,
-            trip_warned: AtomicBool::new(false),
+            trip_warned: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -646,6 +647,7 @@ impl XDefend {
             country: info.country.clone(),
             user_agent: Some(jsutil::js_slice(c.header("user-agent"), 512)),
             timestamp: ts.trunc(),
+            reason: None,
         }
     }
 
@@ -1039,6 +1041,7 @@ pub fn rule_ids() -> Vec<String> {
 pub mod __internals {
     use super::*;
     pub use crate::json::{json_parse, json_stringify};
+    pub use crate::tripwire::strip_accept_charset;
     pub const RULES_JSON: &str = crate::spec::RULES_JSON;
     pub fn lenient_decode(s: &str) -> String {
         crate::jsutil::lenient_decode(s)

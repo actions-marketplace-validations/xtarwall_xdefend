@@ -172,7 +172,7 @@ where
             req.extensions_mut().insert::<Report>(report);
             let res = service.call(req).await?;
             if let Some(info) = trip {
-                guard.trip_not_scannable(&info, "response tripwire: the actix-web adapter cannot scan responses yet, so every response is delivered unscanned (each gets a not_scannable event); use the tower layer (axum, hyper) for the tripwire");
+                guard.trip_not_scannable(&info, "unscanned", "response tripwire: the actix-web adapter cannot scan responses yet, so every response is delivered unscanned (each gets a not_scannable event); use the tower layer (axum, hyper) for the tripwire");
             }
             Ok(res.map_into_left_body())
         })

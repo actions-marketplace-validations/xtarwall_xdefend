@@ -4,13 +4,15 @@
 # every response case through XDefend::Rack with a streaming body and with an Array body, and once over a real Puma
 # socket. Cases run expectStrict when present (this port never lets a response pass unscanned silently). A case whose
 # `requires` names a capability not in CAPS, or whose chunks use an unknown type, is SKIPPED (never failed). Ruby takes
-# untyped options and scans in the declared charset; Rack has no flush; a clean 206 is not flagged ("partial").
+# untyped options, scans in the declared charset and the one a leading BOM names ("bom"), flags a clean 206 ("partial");
+# Rack has no flush. Every not_scannable event carries a reason.
 require_relative "server_helper"
 require "rack/mock"
 
 class TestTripwire < Minitest::Test
   TRIP = load_json(File.join(REPO, "conformance", "tripwire-cases.json"))
-  CAPS = %w[untypedOptions charset].freeze
+  CAPS = %w[untypedOptions charset partial bom].freeze
+  REASONS = %w[encoding charset partial offload stream upgrade].freeze
   THROWS = { "not a string" => "(not a string)", "not an object" => "must be { markers",
              "no usable marker" => "no usable marker", "onTimeout" => "onTimeout must be" }.freeze
   MARK = "CANARY_7f3a9b2c4d"
@@ -83,6 +85,7 @@ class TestTripwire < Minitest::Test
     got.each do |e|
       bad << "event fields #{e}" unless e["ruleId"].nil? && e["method"] == "GET" && e["path"] == "/export" && e["userAgent"] == "tripwire-conformance/1"
       bad << "event carries a marker" if (c.dig("tripwire", "markers") || []).any? { |m| e.to_s.include?(m) }
+      bad << "event reason #{e}" unless (e["action"] == "not_scannable") == REASONS.include?(e["reason"])
     end
     got = got.map { |e| { "action" => e["action"], "ref" => e["ref"] } }
     bad << "events #{got} want #{x['events']}" unless got == x["events"]
@@ -138,12 +141,104 @@ class TestTripwire < Minitest::Test
     assert_operator ran, :>=, 57
   end
 
-  def test_block_mode_hides_range_and_forces_identity
+  def test_block_mode_hides_range_and_forces_identity_then_restores_the_env
     seen = nil
-    app = ->(env) { seen = env.values_at("HTTP_RANGE", "HTTP_IF_RANGE", "HTTP_ACCEPT_ENCODING", "HTTP_ACCEPT_CHARSET"); [200, {}, ["ok"]] }
+    keys = %w[HTTP_RANGE HTTP_IF_RANGE HTTP_ACCEPT_ENCODING HTTP_ACCEPT_CHARSET HTTP_ACCEPT]
+    app = ->(env) { seen = env.values_at(*keys); env["app.note"] = "kept"; [200, {}, ["ok"]] }
     mw = XDefend::Rack.new(app, guard("block", { "markers" => [MARK] }, []))
-    mw.call(Rack::MockRequest.env_for("/x", "HTTP_RANGE" => "bytes=0-3", "HTTP_IF_RANGE" => "x", "HTTP_ACCEPT_ENCODING" => "gzip", "HTTP_ACCEPT_CHARSET" => "utf-16"))
-    assert_equal [nil, nil, "identity", nil], seen
+    env = Rack::MockRequest.env_for("/x", "HTTP_RANGE" => "bytes=0-3", "HTTP_IF_RANGE" => "x", "HTTP_ACCEPT_ENCODING" => "gzip",
+                                          "HTTP_ACCEPT_CHARSET" => "utf-16", "HTTP_ACCEPT" => "text/html;charset=utf-16, application/json;q=0.9")
+    mw.call(env)
+    assert_equal [nil, nil, "identity", nil, "text/html, application/json;q=0.9"], seen
+    # the shared env is put back after the call (an app's own writes stay)
+    assert_equal ["bytes=0-3", "x", "gzip", "utf-16", "text/html;charset=utf-16, application/json;q=0.9", "kept"], env.values_at(*keys, "app.note")
+    env = Rack::MockRequest.env_for("/x")
+    mw.call(env)
+    assert_equal [false, false], [env.key?("HTTP_RANGE"), env.key?("HTTP_ACCEPT_CHARSET")]
+  end
+
+  def test_block_mode_keeps_an_outer_rack_deflater_compressing
+    require "rack/deflater"
+    page = "<p>#{'row ' * 600}</p>"
+    app = ->(_e) { [200, { "content-type" => "text/html" }, [page]] }
+    %w[observe block].each do |mode|
+      ev = []
+      s, h, b = Rack::Deflater.new(XDefend::Rack.new(app, guard(mode, { "markers" => [MARK] }, ev)))
+                              .call(Rack::MockRequest.env_for("/x", "HTTP_ACCEPT_ENCODING" => "gzip"))
+      out = +""
+      b.each { |p| out << p }
+      b.close if b.respond_to?(:close)
+      assert_equal [200, "gzip", []], [s, XDefend::Tripwire.header(h, "content-encoding"), ev], mode
+      assert_operator out.bytesize, :<, page.bytesize / 4, mode
+    end
+    # a marked page is still refused in block mode with the Deflater outside
+    ev = []
+    s, = Rack::Deflater.new(XDefend::Rack.new(->(_e) { [200, {}, ["x #{MARK}"]] }, guard("block", { "markers" => [MARK] }, ev)))
+                       .call(Rack::MockRequest.env_for("/x", "HTTP_ACCEPT_ENCODING" => "gzip"))
+    assert_equal [403, ["blocked"]], [s, ev.map { |e| e["action"] }]
+  end
+
+  def test_accept_charset_strip_matches_guard_js
+    [["text/html;charset=utf-16, application/json;q=0.9", "text/html, application/json;q=0.9"],
+     ['text/plain; CharSet = "utf-16"; q=0.5', "text/plain;q=0.5"],
+     ['text/html;foo="a,charset=x", */*', "*/*"],
+     [";charcharset=xset=utf-16", "*/*"],
+     ["application/json", "application/json"],
+     ["", "*/*"]].each { |i, w| assert_equal w, XDefend::Tripwire.strip_accept_charset(i), i }
+  end
+
+  # [status, body, [action:reason]] for one app response through XDefend::Rack
+  def one(mode, res, env_extra = {})
+    ev = []
+    s, h, b = XDefend::Rack.new(res.respond_to?(:call) ? res : ->(_e) { res }, guard(mode, { "markers" => [MARK] }, ev))
+                           .call(Rack::MockRequest.env_for("/x", env_extra))
+    out = +""
+    b.each { |p| out << p.to_s } if b.respond_to?(:each)
+    b.close if b.respond_to?(:close)
+    [s, out, ev.map { |e| "#{e['action']}:#{e['reason']}" }, h]
+  end
+
+  def test_a_byte_order_mark_wins_over_the_declared_charset
+    le = "\xFF\xFE".b + "<p>a #{MARK} b</p>".encode("UTF-16LE").b
+    assert_equal [403, "Forbidden", ["blocked:"]], one("block", [200, { "content-type" => "text/html; charset=utf-8" }, [le]])[0, 3]
+    assert_equal [403, "Forbidden", ["blocked:"]], one("block", [200, {}, [le]])[0, 3]
+    be = "\xFE\xFF".b + "{\"k\":\"#{MARK}\"}".encode("UTF-16BE").b
+    assert_equal [403, "Forbidden", ["blocked:"]], one("block", [200, { "content-type" => "application/json" }, [be]])[0, 3]
+    u32 = "\x00\x00\xFE\xFF".b + "a #{MARK}".encode("UTF-32BE").b
+    assert_equal [403, "Forbidden", ["blocked:"]], one("block", [200, { "content-type" => "text/plain; charset=utf-8" }, [u32]])[0, 3]
+    u32le = "\xFF\xFE\x00\x00".b + "a #{MARK}".encode("UTF-32LE").b
+    assert_equal [403, "Forbidden", ["blocked:"]], one("block", [200, {}, [u32le]])[0, 3]
+    assert_equal [200, ["observed:"]], one("observe", [200, { "content-type" => "text/html; charset=utf-8" }, [le]]).values_at(0, 2)
+    clean = "\xFF\xFE".b + "nothing".encode("UTF-16LE").b
+    assert_equal [200, clean, []], one("block", [200, { "content-type" => "text/html; charset=utf-8" }, [clean]])[0, 3]
+    t = guard("block", { "markers" => [MARK] }, []).tripwire
+    assert_equal 0, t.count(MARK.encode("UTF-16LE").b), "no BOM, no charset: UTF-8 only"
+  end
+
+  def test_offload_headers_are_not_scannable_and_the_held_body_is_still_scanned
+    assert_equal [200, "", ["not_scannable:offload"]], one("block", [200, { "x-accel-redirect" => "/protected/a.csv" }, []])[0, 3]
+    assert_equal [200, "", ["not_scannable:offload"]], one("block", [200, { "X-LiteSpeed-Location" => "/f" }, [""]])[0, 3]
+    s, b, e, h = one("block", [200, { "x-sendfile" => "/srv/secret.txt" }, ["debug #{MARK}"]])
+    assert_equal [403, "Forbidden", ["blocked:"], nil], [s, b, e, XDefend::Tripwire.header(h, "x-sendfile")]
+    assert_equal [200, ["not_scannable:offload", "observed:"]], one("observe", [200, { "x-lighttpd-send-file" => "/a" }, ["x #{MARK}"]]).values_at(0, 2)
+    assert_equal [200, "ok", []], one("block", [200, { "x-sendfile" => "  " }, ["ok"]])[0, 3], "an empty offload header is ignored"
+  end
+
+  def test_hijacked_or_upgraded_connections_are_not_scannable
+    io = Object.new
+    hijack = lambda do |env|
+      env["rack.hijack"].call
+      [-1, {}, []]
+    end
+    %w[block observe].each do |mode|
+      assert_equal ["not_scannable:upgrade"], one(mode, hijack, "rack.hijack?" => true, "rack.hijack" => -> { io })[2], mode
+      assert_equal ["not_scannable:upgrade"], one(mode, [101, { "upgrade" => "websocket" }, []])[2], mode
+      assert_equal ["not_scannable:upgrade"], one(mode, [200, { "rack.hijack" => ->(_s) {} }, []])[2], mode
+    end
+    # the env's hijack proc is put back after the call
+    env = Rack::MockRequest.env_for("/x", "rack.hijack?" => true, "rack.hijack" => (orig = -> { io }))
+    XDefend::Rack.new(->(_e) { [200, {}, ["ok"]] }, guard("block", { "markers" => [MARK] }, [])).call(env)
+    assert_same orig, env["rack.hijack"]
   end
 
   def test_never_silent_charset_streaming_file_and_refused_body_closed
@@ -166,7 +261,7 @@ class TestTripwire < Minitest::Test
     streaming = ->(io) { io.write(MARK) }
     ev.clear
     s, = XDefend::Rack.new(->(_e) { [200, {}, streaming] }, g).call(Rack::MockRequest.env_for("/x"))
-    assert_equal [200, ["not_scannable"]], [s, ev.map { |e| e["action"] }]
+    assert_equal [200, ["not_scannable"], "stream"], [s, ev.map { |e| e["action"] }, ev[0]["reason"]]
     Tempfile.create("xdtrip") do |f|
       f.write("secret #{MARK}")
       f.flush
@@ -277,5 +372,9 @@ class TestTripwire < Minitest::Test
                  XDefend::Feeds.describe_feed_event(ev.merge("action" => "observed", "ref" => "1"))
     assert_equal "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned — check the guard's mounting (GET /export).",
                  XDefend::Feeds.describe_feed_event(ev.merge("action" => "not_scannable", "ref" => nil))
+    assert_equal "Delivered an outgoing response in a charset the guard cannot decode; only its UTF-8 reading was checked (GET /export).",
+                 XDefend::Feeds.describe_feed_event(ev.merge("action" => "not_scannable", "ref" => nil, "reason" => "charset"))
+    assert_equal "Delivered a partial (206) outgoing response; only the part sent was checked, a marker split across ranges is not seen (GET /export).",
+                 XDefend::Feeds.describe_feed_event(ev.merge("action" => "not_scannable", "ref" => nil, "reason" => "partial"))
   end
 end

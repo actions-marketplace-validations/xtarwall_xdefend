@@ -88,7 +88,11 @@ module XDefend
         rule = present(g(ev, "ruleId")) ? " (rule #{g(ev, 'ruleId')})" : ""
         "Blocked a request to a path Xtarwall proved for your organisation#{rule} (#{where})."
       when "response_tripwire"
-        if g(ev, "action") == "not_scannable"
+        if g(ev, "action") == "not_scannable" && g(ev, "reason") == "charset"
+          "Delivered an outgoing response in a charset the guard cannot decode; only its UTF-8 reading was checked (#{where})."
+        elsif g(ev, "action") == "not_scannable" && g(ev, "reason") == "partial"
+          "Delivered a partial (206) outgoing response; only the part sent was checked, a marker split across ranges is not seen (#{where})."
+        elsif g(ev, "action") == "not_scannable"
           "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned \u2014 check the guard's mounting (#{where})."
         else
           "#{g(ev, 'action') == 'blocked' ? 'Refused an outgoing response carrying' : 'Recorded an outgoing response carrying'} #{g(ev, 'ref').nil? ? '?' : g(ev, 'ref')} planted marker(s) (#{where})."

@@ -65,9 +65,13 @@ final class Globals
                         unset($_SERVER['HTTP_' . strtoupper(str_replace('-', '_', $h))]);
                     }
                     $_SERVER['HTTP_ACCEPT_ENCODING'] = 'identity';
+                    $acc = $_SERVER['HTTP_ACCEPT'] ?? null;
+                    if (is_string($acc) && stripos($acc, 'charset') !== false) {
+                        $_SERVER['HTTP_ACCEPT'] = Tripwire::stripAcceptCharset($acc);
+                    }
                 }
                 if (!TripBuffer::start($trip, $info, $block)) {
-                    $trip->notScannable($info, 'output buffering unavailable');
+                    $trip->notScannable($info, 'buffer', 'output buffering unavailable');
                 }
             } catch (\Throwable $e) {
                 $g->onError($e);
