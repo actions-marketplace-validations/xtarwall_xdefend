@@ -18,10 +18,21 @@
 //! exactly the bytes the guard read. A multipart part counts as a file only when multer (axum's Multipart) and the
 //! guard agree. What the guard saw is in the request extensions as `xdefend::Report`. A blocked request's unread body
 //! is drained (at most 4 MiB) before the answer, so the client reads the answer before the connection closes.
+//!
+//! Your service's response body type must be a `ResponseBody` (axum's `Body`, or http-body-util's `BoxBody` /
+//! `UnsyncBoxBody` with `Bytes` data): the guard answers in it, and with `Options::response_tripwire` set it wraps
+//! your body around a scanning `TripBody`. With the RESPONSE TRIPWIRE on, block mode holds the body frames until `max_scan` bytes or the end of the body
+//! and answers 403 when a planted marker is in them (the response head is sent only after that decision; a long-lived
+//! stream that is not text/event-stream is held until then too: serve it as text/event-stream, or on a guard without
+//! the tripwire); observe mode records a delivered marker. Mount compression OUTSIDE (wrapping) this layer: an encoded
+//! response cannot be scanned and gets a `not_scannable` event every time (in block mode the inner service sees
+//! `Accept-Encoding: identity`; in observe mode a compression layer inside the guard makes every compressed response
+//! not_scannable).
 
 use crate::inspect::{Inspection, Replay, Report, RequestHead};
 use crate::multipart::multer_reader;
-use crate::{Options, XDefend};
+use crate::{Mode, Options, XDefend};
+pub use crate::tripwire::{ResponseBody, TripBody};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
 use http_body::{Body as HttpBody, Frame, SizeHint};
@@ -172,8 +183,8 @@ pub(crate) fn head_of(parts: &http::request::Parts, has_body: bool, ip_of: &Opti
     RequestHead { method: parts.method.as_str().to_string(), target, headers, peer, ip, has_body }
 }
 
-fn answer<R: From<String>>(r: crate::Response) -> Response<R> {
-    let mut res = Response::new(R::from(r.text));
+fn answer<R: ResponseBody>(r: crate::Response) -> Response<R> {
+    let mut res = Response::new(R::from_text(r.text));
     *res.status_mut() = StatusCode::from_u16(r.status).unwrap_or(StatusCode::FORBIDDEN);
     res.headers_mut().insert(http::header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
     for (k, v) in r.headers {
@@ -191,7 +202,8 @@ where
     S::Error: Send + 'static,
     B: HttpBody<Data = Bytes> + Send + 'static,
     B::Error: Into<BoxError>,
-    R: From<String> + Send + 'static,
+    R: ResponseBody,
+    R::Error: Send + 'static,
 {
     type Response = Response<R>;
     type Error = S::Error;
@@ -272,11 +284,26 @@ where
                 }
                 return Ok(res);
             }
+            // the response tripwire (opt-in): the request as its events read it; in block mode the inner service sees no
+            // Range / If-Range / Accept-Charset and Accept-Encoding: identity (the guard decided on the original head)
+            let trip = guard.trip.as_ref().map(|_| ins.event_info());
+            let block = guard.mode() == Mode::Block;
+            let mut parts = parts;
+            if trip.is_some() && block {
+                parts.headers.remove(http::header::RANGE);
+                parts.headers.remove(http::header::IF_RANGE);
+                parts.headers.remove(http::header::ACCEPT_CHARSET);
+                parts.headers.insert(http::header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+            }
             let replay = ins.into_replay();
             let rest = if ended || err.is_some() { None } else { Some(body) };
             let mut req = Request::from_parts(parts, ReplayBody { replay, err, rest, trailers });
             req.extensions_mut().insert::<Report>(report);
-            inner.call(req).await
+            let res = inner.call(req).await?;
+            Ok(match trip {
+                None => res,
+                Some(info) => crate::tripwire::respond(guard, info, block, res).await,
+            })
         })
     }
 }

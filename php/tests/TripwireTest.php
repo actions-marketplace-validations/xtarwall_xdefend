@@ -1,0 +1,319 @@
+<?php
+
+declare(strict_types=1);
+
+// The response tripwire on the shared vectors (conformance/tripwire-cases.json): every option case on XDefend::create,
+// every response case through plain PHP (Globals + TripBuffer, a real `php -S` socket) and, with the dev dependencies,
+// through the PSR-15 middleware. Cases run expectStrict when present (this port never lets a response pass unscanned
+// silently). PHP takes untyped options and has an explicit flush (ob_flush), so it runs every case; PSR-15 has no flush.
+require_once __DIR__ . '/Server.php';
+
+use XDefend\Feeds;
+use XDefend\Tripwire;
+use XDefend\XDefend;
+
+function trip_cases(): array
+{
+    static $c = null;
+    return $c ??= json_decode((string) file_get_contents(XDEFEND_REPO . '/conformance/tripwire-cases.json'), true, 10000, JSON_THROW_ON_ERROR);
+}
+
+/** the substring each `throws` category maps to in the guard.js message */
+function trip_throw_text(string $cat): string
+{
+    return ['not a string' => '(not a string)', 'not an object' => 'must be { markers', 'no usable marker' => 'no usable marker',
+        'onTimeout' => 'onTimeout must be'][$cat];
+}
+
+function trip_body(array $chunks): string
+{
+    return implode('', array_map(static fn ($c) => is_array($c) ? str_repeat('x', $c['pad']) : $c, $chunks));
+}
+
+/** compare one answer with a case's expectation; [] = matches */
+function trip_check(array $case, int $status, array $headers, string $body, array $events, bool $psr = false): array
+{
+    $x = $case['expectStrict'] ?? $case['expect'];
+    $bad = [];
+    if ($status !== $x['status']) {
+        $bad[] = "status $status want {$x['status']}";
+    }
+    $want = $x['body'] === 'original' ? trip_body($case['response']['chunks']) : $x['body'];
+    if ($body !== $want) {
+        $bad[] = 'body ' . substr($body, 0, 60) . ' want ' . substr($want, 0, 60);
+    }
+    if (isset($x['contentType']) && strncmp($headers['content-type'] ?? '', $x['contentType'], strlen($x['contentType'])) !== 0) {
+        $bad[] = 'content-type ' . ($headers['content-type'] ?? '-');
+    }
+    foreach ($x['absentHeaders'] ?? [] as $h) {
+        if (isset($headers[$h])) {
+            $bad[] = "header $h present";
+        }
+    }
+    foreach ($x['keptHeaders'] ?? [] as $h) {
+        $v = $headers[$h] ?? '';
+        $w = $case['response']['headers'][$h];
+        // PHP appends its default_charset to a text/* Content-Type it sends ("; charset=UTF-8"): not the tripwire's doing
+        if ($v !== $w && !($h === 'content-type' && !$psr && strncmp($v, $w . ';', strlen($w) + 1) === 0)) {
+            $bad[] = "header $h not kept";
+        }
+    }
+    $got = [];
+    foreach ($events as $e) {
+        if ($e['type'] !== 'response_tripwire') {
+            continue;
+        }
+        $got[] = ['action' => $e['action'], 'ref' => $e['ref']];
+        $flat = json_encode($e);
+        foreach ($case['tripwire']['markers'] ?? [] as $m) {
+            if (str_contains($flat, $m)) {
+                $bad[] = 'an event carries a marker';
+            }
+        }
+        if ($e['ruleId'] !== null || $e['method'] !== 'GET' || $e['path'] !== '/export' || $e['userAgent'] !== 'tripwire-conformance/1') {
+            $bad[] = 'event fields ' . $flat;
+        }
+    }
+    if ($got !== $x['events']) {
+        $bad[] = 'events ' . json_encode($got) . ' want ' . json_encode($x['events']);
+    }
+    return $bad;
+}
+
+function trip_server(): int
+{
+    return Server::start('tripwire', ['XDEFEND_TRIP_CASES' => XDEFEND_REPO . '/conformance/tripwire-cases.json',
+        'XDEFEND_TRIP_EVENTS' => trip_events_file()], [[], [__DIR__ . '/http/trip.php']]);
+}
+
+function trip_events_file(): string
+{
+    static $f = null;
+    return $f ??= sys_get_temp_dir() . '/xdefend-trip-events-' . getmypid() . '.jsonl';
+}
+
+/** one request to the tripwire router: [status, headers, body, events] */
+function trip_get(string $id, array $extraHeaders = []): array
+{
+    $raw = "GET /export?token=SECRET HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: tripwire-conformance/1\r\nX-Case: $id\r\n";
+    foreach ($extraHeaders as $k => $v) {
+        $raw .= "$k: $v\r\n";
+    }
+    [$status, $headers, $body] = Server::send(trip_server(), $raw . "\r\n");
+    $events = [];
+    foreach (file(trip_events_file(), FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [] as $l) {
+        $events[] = json_decode($l, true);
+    }
+    return [$status, $headers, $body, $events];
+}
+
+T::test('tripwire: limits match the shared file', static function (): void {
+    $l = trip_cases()['limits'];
+    T::eq([$l['markerMinLength'], $l['markerMaxLength'], $l['markerMaxCount']], [Tripwire::MARKER_MIN, Tripwire::MARKER_MAX, Tripwire::MARKER_COUNT]);
+    T::eq($l['maxScan'], Tripwire::MAX_SCAN);
+    T::eq([$l['refusal']['status'], $l['refusal']['text'], $l['refusal']['contentType']], [Tripwire::refusalStatus(), Tripwire::refusalText(), Tripwire::contentType()]);
+});
+
+T::test('tripwire: every option case (create time)', static function (): void {
+    $bad = [];
+    foreach (trip_cases()['options'] as $c) {
+        $x = $c['expect'];
+        $o = ['hints' => false, 'mode' => 'observe'];
+        if ($c['tripwire'] !== null) {
+            $o['responseTripwire'] = $c['tripwire'];
+        }
+        try {
+            $g = XDefend::create($o);
+        } catch (\InvalidArgumentException $e) {
+            if (!isset($x['throws']) || !str_contains($e->getMessage(), trip_throw_text($x['throws']))) {
+                $bad[] = "{$c['id']}: threw " . $e->getMessage();
+            }
+            continue;
+        }
+        if (isset($x['throws'])) {
+            $bad[] = "{$c['id']}: did not throw";
+            continue;
+        }
+        $t = $g->tripwire();
+        if (($t !== null) !== $x['on']) {
+            $bad[] = "{$c['id']}: on";
+            continue;
+        }
+        if ($t !== null) {
+            $strings = array_values(array_filter($c['tripwire']['markers'], 'is_string'));
+            $n = $t->count(implode(' ', $strings));
+            if ($n !== $x['count'] && $t->maxScan() >= strlen(implode(' ', $strings))) {
+                $bad[] = "{$c['id']}: count $n want {$x['count']}";
+            }
+            if ($t->markerCount() !== $x['count']) {
+                $bad[] = "{$c['id']}: markerCount " . $t->markerCount();
+            }
+        }
+    }
+    T::eq([], $bad);
+});
+
+T::test('tripwire: every response case through plain PHP (php -S, TripBuffer)', static function (): void {
+    $bad = [];
+    $n = 0;
+    foreach (trip_cases()['responses'] as $c) {
+        [$status, $headers, $body, $events] = trip_get($c['id']);
+        foreach (trip_check($c, $status, $headers, $body, $events) as $b) {
+            $bad[] = "{$c['id']}: $b";
+        }
+        $n++;
+    }
+    T::eq([], $bad);
+    T::ok($n >= 54, 'every response case ran');
+});
+
+T::test('tripwire: plain PHP never lets a response pass unscanned silently (clean, charset, error, exit, Range)', static function (): void {
+    [$s, , $b, $e] = trip_get('x-clean');
+    T::eq([200, 'clean', []], [$s, $b, $e]);
+    [$s, $h, $b, $e] = trip_get('x-utf16');
+    T::eq([403, 'Forbidden', 'blocked', '1'], [$s, $b, $e[0]['action'] ?? null, $e[0]['ref'] ?? null]);
+    [$s, , , $e] = trip_get('x-utf16-observe');
+    T::eq([200, 'observed'], [$s, $e[0]['action'] ?? null]);
+    [$s, , $b, $e] = trip_get('x-charset-unknown');
+    T::eq([200, 'not_scannable', true], [$s, $e[0]['action'] ?? null, array_key_exists('ref', $e[0] ?? []) && $e[0]['ref'] === null]);
+    [$s, , $b, $e] = trip_get('x-fatal');
+    T::eq([403, 'Forbidden', 'blocked'], [$s, $b, $e[0]['action'] ?? null]);
+    [$s, , $b, $e] = trip_get('x-exit');
+    T::eq([200, 'observed'], [$s, $e[0]['action'] ?? null]);
+    [$s, , $b] = trip_get('x-range', ['Range' => 'bytes=0-3', 'If-Range' => 'x', 'Accept-Encoding' => 'gzip', 'Accept-Charset' => 'utf-16']);
+    T::eq(['range' => null, 'ifRange' => null, 'ae' => 'identity', 'ac' => null], json_decode($b, true));
+    Server::stopAll();
+    @unlink(trip_events_file());
+});
+
+T::test('tripwire: count scans UTF-8 and the response charset, never past maxScan', static function (): void {
+    $t = XDefend::create(['hints' => false, 'responseTripwire' => ['markers' => ['CANARY_7f3a9b2c4d', 'MARK-é-0001']]])->tripwire();
+    T::eq(1, $t->count(mb_convert_encoding('x CANARY_7f3a9b2c4d y', 'UTF-16BE', 'UTF-8'), 'utf-16be'));
+    T::eq(1, $t->count(mb_convert_encoding('MARK-é-0001', 'ISO-8859-1', 'UTF-8'), 'iso-8859-1'));
+    T::eq(0, $t->count(mb_convert_encoding('MARK-é-0001', 'ISO-8859-1', 'UTF-8'), null));
+    T::eq(0, $t->count(str_repeat('x', 65536) . 'CANARY_7f3a9b2c4d'));
+    T::eq('utf-16le', Tripwire::charset('text/plain; Charset="UTF-16LE"'));
+    T::ok(!Tripwire::decodable('x-no-such-charset'));
+    T::ok(Tripwire::decodable('windows-1252'));
+});
+
+T::test('tripwire: feeds severity and description (feeds.js word for word)', static function (): void {
+    $ev = ['type' => 'response_tripwire', 'method' => 'GET', 'path' => '/export', 'ruleId' => null];
+    T::eq('high', Feeds::feedSeverity($ev + ['action' => 'blocked', 'ref' => '2']));
+    T::eq('medium', Feeds::feedSeverity($ev + ['action' => 'observed', 'ref' => '1']));
+    T::eq('info', Feeds::feedSeverity($ev + ['action' => 'not_scannable', 'ref' => null]));
+    T::eq('Refused an outgoing response carrying 2 planted marker(s) (GET /export).', Feeds::describeFeedEvent($ev + ['action' => 'blocked', 'ref' => '2']));
+    T::eq('Recorded an outgoing response carrying 1 planted marker(s) (GET /export).', Feeds::describeFeedEvent($ev + ['action' => 'observed', 'ref' => '1']));
+    T::eq("Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned \u{2014} check the guard's mounting (GET /export).",
+        Feeds::describeFeedEvent($ev + ['action' => 'not_scannable', 'ref' => null]));
+});
+
+if (class_exists(\Nyholm\Psr7\Factory\Psr17Factory::class) && interface_exists(\Psr\Http\Server\RequestHandlerInterface::class)) {
+    T::test('tripwire: every response case through the PSR-15 middleware (no flush: flush cases skipped)', static function (): void {
+        $f = new \Nyholm\Psr7\Factory\Psr17Factory();
+        $bad = [];
+        foreach (trip_cases()['responses'] as $c) {
+            if (in_array('flush', $c['requires'] ?? [], true)) {
+                continue;
+            }
+            $events = [];
+            $o = ['mode' => $c['mode'], 'hints' => false, 'onEvent' => static function (array $e) use (&$events): void {
+                $events[] = $e;
+            }];
+            if ($c['tripwire'] !== null) {
+                $o['responseTripwire'] = $c['tripwire'];
+            }
+            $mw = new \XDefend\Psr15\Middleware(XDefend::create($o), $f, $f);
+            $handler = new class ($c['response'], $f) implements \Psr\Http\Server\RequestHandlerInterface {
+                public function __construct(private array $r, private \Nyholm\Psr7\Factory\Psr17Factory $f)
+                {
+                }
+
+                public function handle(\Psr\Http\Message\ServerRequestInterface $request): \Psr\Http\Message\ResponseInterface
+                {
+                    $res = $this->f->createResponse($this->r['status']);
+                    foreach ($this->r['headers'] as $k => $v) {
+                        $res = $res->withHeader($k, $v);
+                    }
+                    return $res->withBody($this->f->createStream(trip_body($this->r['chunks'])));
+                }
+            };
+            $req = $f->createServerRequest('GET', 'http://127.0.0.1/export?token=SECRET', ['REMOTE_ADDR' => '127.0.0.1'])
+                ->withHeader('User-Agent', 'tripwire-conformance/1');
+            $res = $mw->process($req, $handler);
+            $h = [];
+            foreach ($res->getHeaders() as $k => $v) {
+                $h[strtolower($k)] = implode(', ', $v);
+            }
+            foreach (trip_check($c, $res->getStatusCode(), $h, (string) $res->getBody(), $events, true) as $b) {
+                $bad[] = "{$c['id']}: $b";
+            }
+        }
+        T::eq([], $bad);
+    });
+}
+
+if (class_exists(\Symfony\Component\HttpKernel\HttpKernel::class) && class_exists(\Illuminate\Http\Request::class)) {
+    /** [status, body, events] for one response through the Laravel middleware or a real Symfony HttpKernel */
+    function trip_fw(string $fw, string $mode, callable $make): array
+    {
+        $events = [];
+        $g = XDefend::create(['mode' => $mode, 'hints' => false, 'responseTripwire' => ['markers' => ['CANARY_7f3a9b2c4d']],
+            'onEvent' => static function (array $e) use (&$events): void {
+                $events[] = $e['action'];
+            }]);
+        $seen = null;
+        if ($fw === 'laravel') {
+            $req = \Illuminate\Http\Request::create('/export?token=SECRET', 'GET', [], [], [], ['HTTP_RANGE' => 'bytes=0-3', 'HTTP_ACCEPT_ENCODING' => 'gzip']);
+            $res = (new \XDefend\Laravel\Middleware($g))->handle($req, static function ($r) use ($make, &$seen) {
+                $seen = [$r->headers->get('Range'), $r->headers->get('Accept-Encoding')];
+                return $make();
+            });
+        } else {
+            $d = new \Symfony\Component\EventDispatcher\EventDispatcher();
+            $d->addSubscriber(new \XDefend\Symfony\RequestSubscriber($g));
+            $resolver = new class ($make, $seen) implements \Symfony\Component\HttpKernel\Controller\ControllerResolverInterface {
+                public function __construct(private $make, private &$seen)
+                {
+                }
+
+                public function getController(\Symfony\Component\HttpFoundation\Request $request): callable|false
+                {
+                    $this->seen = [$request->headers->get('Range'), $request->headers->get('Accept-Encoding')];
+                    return fn () => ($this->make)();
+                }
+            };
+            $k = new \Symfony\Component\HttpKernel\HttpKernel($d, $resolver, null, new \Symfony\Component\HttpKernel\Controller\ArgumentResolver());
+            $req = \Symfony\Component\HttpFoundation\Request::create('/export?token=SECRET', 'GET', [], [], [], ['HTTP_RANGE' => 'bytes=0-3', 'HTTP_ACCEPT_ENCODING' => 'gzip']);
+            $res = $k->handle($req);
+        }
+        $body = $res->getContent();
+        return [$res->getStatusCode(), $body === false ? null : $body, $events, $seen];
+    }
+
+    T::test('tripwire: Laravel middleware and Symfony subscriber (block, observe, file, streamed, encoded)', static function (): void {
+        $mark = 'CANARY_7f3a9b2c4d';
+        $file = tempnam(sys_get_temp_dir(), 'xdtrip');
+        file_put_contents($file, "secret file $mark");
+        foreach (['laravel', 'symfony'] as $fw) {
+            $R = \Symfony\Component\HttpFoundation\Response::class;
+            [$s, $b, $e, $seen] = trip_fw($fw, 'block', fn () => new $R("{\"k\":\"$mark\"}", 200, ['X-Secret' => '1']));
+            T::eq([403, 'Forbidden', ['blocked'], [null, 'identity']], [$s, $b, $e, $seen], $fw);
+            [$s, $b, $e] = trip_fw($fw, 'block', fn () => new $R('clean', 200));
+            T::eq([200, 'clean', []], [$s, $b, $e], $fw);
+            [$s, , $e] = trip_fw($fw, 'observe', fn () => new $R("x $mark", 200));
+            T::eq([200, ['observed']], [$s, $e], $fw);
+            [$s, , $e] = trip_fw($fw, 'block', fn () => new \Symfony\Component\HttpFoundation\BinaryFileResponse($file));
+            T::eq([403, ['blocked']], [$s, $e], $fw . ' file');
+            [$s, , $e] = trip_fw($fw, 'block', fn () => new \Symfony\Component\HttpFoundation\StreamedResponse(static function () use ($mark): void {
+                echo $mark;
+            }));
+            T::eq([200, ['not_scannable']], [$s, $e], $fw . ' streamed');
+            [$s, , $e] = trip_fw($fw, 'block', fn () => new $R("x $mark", 200, ['Content-Encoding' => 'gzip']));
+            T::eq([200, ['not_scannable']], [$s, $e], $fw . ' encoded');
+            [$s, , $e] = trip_fw($fw, 'block', fn () => new $R(mb_convert_encoding("x $mark", 'UTF-16LE', 'UTF-8'), 200, ['Content-Type' => 'text/plain; charset=utf-16le']));
+            T::eq([403, ['blocked']], [$s, $e], $fw . ' utf-16');
+        }
+        unlink($file);
+    });
+}

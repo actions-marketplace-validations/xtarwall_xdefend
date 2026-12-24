@@ -56,9 +56,20 @@ module XDefend
       end
       unless d && d["respond"]
         files = env[SPOOLS]
-        return @app.call(env) if files.nil? || files.empty?
+        trip = info && @guard.tripwire
+        if trip
+          # RESPONSE TRIPWIRE (opt-in): the app's response is checked before the server sends it (Tripwire#rack). In
+          # block mode the app sees no Range / If-Range / Accept-Charset and Accept-Encoding: identity.
+          blk = @guard.mode == "block"
+          Tripwire.strip_env(env) if blk
+          app = @app
+          call_app = ->(e) { trip.rack(info, app.call(e), blk) }
+        else
+          call_app = @app
+        end
+        return call_app.call(env) if files.nil? || files.empty?
         begin
-          res = @app.call(env)
+          res = call_app.call(env)
         rescue Exception # rubocop:disable Lint/RescueException
           Rack.reap(files)
           raise

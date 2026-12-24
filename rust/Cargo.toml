@@ -15,7 +15,7 @@ include = ["src/**/*.rs", "tests/**", "rules.json", "README.md", "LICENSE", "NOT
 [features]
 default = []
 # a tower Layer: axum, hyper, and anything built on tower / http 1.x
-tower = ["dep:http", "dep:http-body", "dep:http-body-util", "dep:bytes", "dep:tower-service", "dep:tower-layer"]
+tower = ["dep:http", "dep:http-body", "dep:http-body-util", "dep:bytes", "dep:tower-service", "dep:tower-layer", "dep:axum-core"]
 # actix-web 4 middleware
 actix = ["dep:actix-web", "dep:futures-util", "dep:bytes"]
 # the tower Layer plus axum's own extensions: the peer from ConnectInfo<SocketAddr>, the path from OriginalUri
@@ -29,6 +29,8 @@ http-body-util = { version = "0.1", optional = true }
 bytes = { version = "1", optional = true }
 tower-service = { version = "0.3", optional = true }
 tower-layer = { version = "0.3", optional = true }
+# axum's Body type (the tower layer answers in it and re-wraps a scanned response body around it)
+axum-core = { version = "0.5", optional = true }
 actix-web = { version = "4", optional = true, default-features = false }
 futures-util = { version = "0.3", optional = true, default-features = false, features = ["std"] }
 axum = { version = "0.8", optional = true, default-features = false, features = ["tokio", "original-uri"] }
@@ -48,6 +50,10 @@ required-features = ["tower"]
 
 [[test]]
 name = "tower_body"
+required-features = ["tower"]
+
+[[test]]
+name = "tripwire"
 required-features = ["tower"]
 
 [[test]]

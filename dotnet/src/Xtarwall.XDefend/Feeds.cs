@@ -81,6 +81,8 @@ public static class Feeds
     public static string FeedSeverity(Event ev)
     {
         if (ev.Type == "decoy_hit" || ev.Type == "slam_blocked") return "high";
+        // a response tripwire: a refused leak is high, a recorded one medium, an unscannable body info (feeds.js)
+        if (ev.Type == "response_tripwire") return ev.Action == "not_scannable" ? "info" : ev.Action == "blocked" ? "high" : "medium";
         if (ev.Action == "blocked") return "medium";
         return "low";
     }
@@ -94,6 +96,12 @@ public static class Feeds
         {
             string r = ev.RuleId.Length == 0 ? "" : " (rule " + ev.RuleId + ")";
             return "Blocked a request to a path Xtarwall proved for your organisation" + r + " (" + where + ").";
+        }
+        if (ev.Type == "response_tripwire")
+        {
+            if (ev.Action == "not_scannable")
+                return "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned \u2014 check the guard's mounting (" + where + ").";
+            return (ev.Action == "blocked" ? "Refused an outgoing response carrying" : "Recorded an outgoing response carrying") + " " + (ev.rf ?? "?") + " planted marker(s) (" + where + ").";
         }
         bool blocked = ev.Action == "blocked";
         return (blocked ? "Blocked a request matching" : "Recorded a match for") + " rule " + (ev.rid ?? "?")

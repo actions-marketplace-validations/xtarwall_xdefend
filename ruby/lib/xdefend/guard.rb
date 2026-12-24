@@ -200,7 +200,8 @@ module XDefend
     "strictUploads" => :strict_uploads, "hints" => :hints, "now" => :now, "on_error" => :on_error,
     "onError" => :on_error, "on_event" => :on_event, "onEvent" => :on_event, "deny_list" => :deny_list,
     "denyList" => :deny_list, "identity_of" => :identity_of, "identityOf" => :identity_of,
-    "identity_timeout_ms" => :identity_timeout_ms, "identityTimeoutMs" => :identity_timeout_ms
+    "identity_timeout_ms" => :identity_timeout_ms, "identityTimeoutMs" => :identity_timeout_ms,
+    "response_tripwire" => :response_tripwire, "responseTripwire" => :response_tripwire
   }.freeze
   # deny-set membership is tested during the scan (XDefend.identity_hit), short-circuiting on the first hit, bounded by
   # this many EXAMINED values (guard.js IDENTITY_SCAN_CAP): an intentional DoS bound, a silent short-circuit, never
@@ -311,6 +312,8 @@ module XDefend
       # is built, zero overhead. Must be local and fast: it runs inline in the request.
       raise ArgumentError, "xdefend: on_event must be callable" if !o[:on_event].nil? && !o[:on_event].respond_to?(:call)
       @on_event = o[:on_event]
+      # RESPONSE TRIPWIRE (opt-in, default OFF): see Tripwire. Raises on a misconfigured option (as guard.js throws).
+      @trip = Tripwire.create(self, o[:response_tripwire])
       # IDENTITY DENY-LIST (opt-in, default OFF): identity_of(info) returns already-opaque token(s) (hash them with
       # XDefend.hash_identity) in the SAME form the deny-list holds. The list is a snapshot taken here. OFF unless BOTH
       # an identity_of callable and a non-empty deny-list are given.
@@ -536,6 +539,17 @@ module XDefend
     end
 
     private
+
+    # the response tripwire (XDefend::Rack drives it), nil when off
+    def tripwire
+      @trip
+    end
+
+    # a response_tripwire event to the on_event sink: ref = the marker count ("blocked" / "observed"), nil for not_scannable
+    def trip_event(action, info, ref)
+      emit { ev("response_tripwire", action, info, nil, ref) }
+    end
+    public :tripwire, :trip_event
 
     # hand one event to the local on_event sink (if set); never raises into decide. The block is a thunk: with no sink
     # it is never called, so nothing is built or read; a raise while building it is caught (on_error told) and never

@@ -37,6 +37,10 @@ public sealed class Options
     internal Func<Info, CancellationToken, IReadOnlyList<string>> identityOf;
     internal IEnumerable<string> denyList;
     internal double? identityTimeoutMs;
+    internal bool tripSet;
+    internal IEnumerable<string> tripMarkers;
+    internal double? tripMaxScan;
+    internal string tripOnTimeout;
 
     /// <summary>Observe (default) or Block.</summary>
     public Options Mode(global::Xtarwall.XDefend.Mode m) { mode = m; return this; }
@@ -178,4 +182,22 @@ public sealed class Options
 
     /// <summary>How long IdentityOf may run on the request path (default 50 ms, clamped to 1..5000); a timeout fails OPEN.</summary>
     public Options IdentityTimeoutMs(double ms) { identityTimeoutMs = ms; return this; }
+
+    /// <summary>
+    /// RESPONSE TRIPWIRE (opt-in, default OFF): the middleware scans each outgoing response for these planted markers
+    /// (opaque strings that must never leave the app, each 8-512 characters, at most 256 distinct). Block mode answers
+    /// 403 instead of a response that carries one; observe mode records a <c>response_tripwire</c> event (never a marker
+    /// or a body byte). <paramref name="maxScan"/>: response bytes scanned (default 65536, clamped to [256, 262144]).
+    /// <paramref name="onTimeout"/>: null / "open" / "closed", accepted for parity with the JS option (the middleware
+    /// never waits on a timer, so it has no effect). <see cref="XDefend.Create(Options)"/> throws on an onTimeout other
+    /// than those, or a non-empty list with no usable marker; null or an empty list = off.
+    /// </summary>
+    public Options ResponseTripwire(IEnumerable<string> markers, double? maxScan = null, string onTimeout = null)
+    {
+        tripSet = true;
+        tripMarkers = markers;
+        tripMaxScan = maxScan;
+        tripOnTimeout = onTimeout;
+        return this;
+    }
 }

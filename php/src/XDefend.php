@@ -23,7 +23,7 @@ final class XDefend
     private const CONSOLE_OPTIONS = ['consoleUrl', 'orgId', 'tripKey', 'fetch', 'reporter', 'trap'];
     private const KNOWN = ['mode', 'allowBlock', 'disable', 'decoys', 'blockSeconds', 'rateLimit', 'inspectBody', 'maxBody', 'maxRead',
         'maxUpload', 'ipOf', 'proxyHops', 'maxSources', 'strictUploads', 'hints', 'now', 'onError',
-        'onEvent', 'denyList', 'identityOf', 'identityTimeoutMs'];
+        'onEvent', 'denyList', 'identityOf', 'identityTimeoutMs', 'responseTripwire'];
     // identityOf's result is bounded by this many ms in the async ports (guard.js IDENTITY_TIMEOUT_MS). PHP has no
     // async/threads, so identityOf is called synchronously and this is accepted for PARITY only (clamped, never raced).
     private const IDENTITY_TIMEOUT_MS = ['default' => 50, 'min' => 1, 'max' => 5000];
@@ -63,6 +63,7 @@ final class XDefend
     private array $bucket = ['tokens' => 0.0, 'at' => 0.0];
     /** @var callable|null the local, fast, PII-light event sink (opt-in, default off); never network, never async */
     private $onEvent = null;
+    private ?Tripwire $trip = null;
     /** @var array<string,true>|null the opaque deny-list as a set (null = feature off) */
     private ?array $denySet = null;
     /** @var callable|null returns the request's opaque identity token(s) (null = feature off) */
@@ -131,6 +132,8 @@ final class XDefend
             throw new \InvalidArgumentException('xdefend: onEvent must be a function');
         }
         $this->onEvent = $onEvent;
+        // RESPONSE TRIPWIRE (opt-in, default OFF): see Tripwire. Throws on a misconfigured option (as guard.js does).
+        $this->trip = Tripwire::create($this, $o['responseTripwire'] ?? null);
 
         // IDENTITY DENY-LIST (opt-in, default OFF): block an inbound request whose identity token(s) are on the
         // operator's own local deny-list. The guard does no crypto and never sees a raw identity: identityOf(info)
@@ -612,6 +615,18 @@ final class XDefend
         $headers = $info['headers'] ?? null;
         $ua = is_array($headers) ? self::evText(Js::slice(Rules::headerOf($headers, 'user-agent'), 512), 512) : '';
         return [$method, '/', $ua];
+    }
+
+    /** the response tripwire, null when off (no `responseTripwire` option, or an empty marker list) */
+    public function tripwire(): ?Tripwire
+    {
+        return $this->trip;
+    }
+
+    /** a response_tripwire event to the onEvent sink: ref = the marker count ("blocked" / "observed"), null for not_scannable */
+    public function tripEvent(string $action, array $info, ?string $ref): void
+    {
+        $this->emit(fn () => $this->ev('response_tripwire', $action, $info, null, $ref));
     }
 
     /** one event array with exactly the minimal, PII-light fields (the same keys as guard.js / the other ports). */
