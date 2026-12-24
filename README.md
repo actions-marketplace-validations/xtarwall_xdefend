@@ -592,9 +592,14 @@ FilterRegistrationBean<XDefendFilter> xdefend() {
         .multipartConfig(new MultipartConfigElement("", 1L << 20, 10L << 20, 0)); // your spring.servlet.multipart limits
     var r = new FilterRegistrationBean<>(f);
     r.setOrder(Ordered.HIGHEST_PRECEDENCE);
+    r.setDispatcherTypes(DispatcherType.REQUEST, DispatcherType.ERROR, DispatcherType.ASYNC); // error pages pass the filter too
     return r;
 }
 ```
+
+Register the filter for `DispatcherType.ERROR` (and `ASYNC`) as well as `REQUEST`, as above (or
+`@WebFilter(dispatcherTypes = {REQUEST, ERROR, ASYNC})`): a container error page runs on an ERROR dispatch, and the
+response tripwire scans it only when the filter sees that dispatch.
 
 The filter reads the raw request target (and the path the container routes on: `;params` stripped, decoded, dot
 segments resolved), every header value, the peer address (or the `proxyHops`-th `X-Forwarded-For` entry from the right;
@@ -1017,7 +1022,17 @@ case marked `requires` runs only in the ports that advertise that capability).
   `Accept-Charset` and with `Accept-Encoding: identity`, so the body it writes is whole and plain. Observe mode never
   changes the request.
 - **Never silent.** A response that cannot be scanned is delivered with a `not_scannable` event **every time**; the
-  `onError` warning is once per guard (per reason in the ports that name one). A block-mode `text/event-stream` goes
+  `onError` warning is once per guard (per reason in the ports that name one). The event's `reason` says why:
+  `encoding` (a compressed body), `charset` (a charset the runtime cannot decode; only the UTF-8 reading was checked),
+  `partial` (a 206 / `Content-Range` body), `offload` (an `X-Accel-Redirect` / `X-Sendfile` / `X-LiteSpeed-Location` /
+  `X-Lighttpd-Send-File` header: the front server sends a file the guard never sees; JavaScript, Python, Go, JVM,
+  .NET), `upgrade` (a 101 or hijacked connection; Go, JVM, .NET), `unscanned` (Go `Check`, which cannot see the
+  response; Python: a body sent before the head), `async` (JVM after `startAsync()`; Python: a Django async streaming
+  response), `file` (Python: an ASGI pathsend), and `scan_timeout` (JavaScript Worker). The feeds formatters
+  (`describeFeedEvent` and the ports' copies) give each its own sentence.
+- **A byte-order mark wins.** A body that starts with a BOM is also read in the encoding the mark names, whatever the
+  declared charset: UTF-16 LE / BE and UTF-32 LE / BE in JavaScript, Python, Go, the JVM and .NET (`FF FE 00 00` is read
+  both as UTF-32LE and as UTF-16LE in JavaScript, Python, the JVM and .NET). A block-mode `text/event-stream` goes
   live at once and is still counted up to `maxScan` (a delivered marker = `observed`), except in PHP's PSR-15 (a
   non-seekable event stream), Laravel and Symfony (`StreamedResponse`) adapters, where it is `not_scannable`. In JavaScript, Python, Go, the
   JVM, Ruby and Rust, observe mode records at a full `maxScan` window, else at the end of the body or when the response
@@ -1043,29 +1058,37 @@ Each port's own README has the full detail; the residuals below are copied from 
   Django `settings.XDEFEND = {"response_tripwire": {"markers": [...]}}` with `XDefendMiddleware`. Scans what ASGI
   `send` carries, the WSGI body iterable (and the legacy `write()`), Django's `content` or first `streaming_content`
   chunks, as UTF-8 and in the declared charset. ASGI apps get a scope without `pathsend` / `zerocopysend`, so file bytes
-  arrive as body. Not_scannable events carry `reason`: `encoding`, `charset`, `partial` (a clean, non-empty 206 /
-  `Content-Range` body; `charset` wins), and the Python-only `file` (an app that sends a pathsend anyway), `async` and
+  arrive as body. Not_scannable events carry `reason`: `encoding`, `charset` (also when the declared codec raises on
+  the body: its UTF-8 reading still counts), `partial` (a clean, non-empty 206 / `Content-Range` body; `charset` wins),
+  `offload`, and the Python-only `file` (an app that sends a pathsend anyway), `async` and
   `unscanned` (a body sent before the head). Compression: Django lists `GZipMiddleware` ABOVE `XDefendMiddleware` (with
   the tripwire on, the middleware refuses to start otherwise). Left: a Django async streaming response is delivered
   unscanned (`not_scannable`); `on_timeout` has no effect.
 - **Go** — `xdefend.New(xdefend.Options{ResponseTripwire: &xdefend.ResponseTripwire{Markers: []string{...}}})`, then
   `g.Middleware`. Scans as UTF-8, in the Content-Type charset (ISO-8859-1 / US-ASCII, windows-1252, UTF-16, UTF-32) and
   as UTF-16 after a byte-order mark; any other named charset is read as UTF-8 only. `Flush()` in block mode scans what is
-  held first (a hit is refused, only a clean head goes live). `Event.Reason` is `"encoding"`, `"charset"` or
-  `"partial"` on a not_scannable tripwire event; `OnError` is warned once per guard per reason. The content encoding is
+  held first (a hit is refused, only a clean head goes live). `Event.Reason` is `"encoding"`, `"charset"`,
+  `"partial"`, `"offload"`, `"upgrade"` or `"unscanned"` on a not_scannable tripwire event; `OnError` is warned once per
+  guard per reason. The content encoding is
   read from the app's headers before the head leaves the guard, so compression mounted outside does not switch the scan
   off. A multipart form the handler parses on the block-mode request is removed when it returns. Left: the tripwire runs
-  in `Middleware` only (`Check` cannot see the response); `OnTimeout` has no effect.
+  in `Middleware` only: `Check` cannot see the response, so with the option set every request it lets through gets a
+  not_scannable event with reason `"unscanned"` (and one `OnError` warning); `OnTimeout` has no effect.
 - **Java / Kotlin (Jakarta Servlet)** — `XDefend.create(new Options().mode(Mode.BLOCK).responseTripwire(List.of(...)))`
   in an `XDefendFilter`. Scans the servlet output stream and writer (the writer encodes straight into the byte path, so a
   flush, a reset or the end sees exactly what was printed), as UTF-8 and in the response's charset; a flush
   (`flushBuffer`, the stream's or writer's) scans what is held first; `sendError(sc, msg)` scans `msg` (refused in block
   mode, recorded in observe mode; after the commit the container never sends it, so it is not counted). One decision
-  event per response. A clean 206 / `Content-Range` body and an undecodable charset get `not_scannable` (the reason is in
-  the `onError` warning; the JVM `Event` has no reason field). Left: register the filter for `DispatcherType.ERROR` as
-  well as REQUEST (and ASYNC) so a custom error page is scanned; after `startAsync()` block mode cannot hold the
-  response to the end (what is held is scanned, the rest goes live with `not_scannable`, and a delivered marker is
-  recorded when the async cycle completes).
+  event per response. Not_scannable events carry `Event.reason()`: `encoding`, `charset`, `partial`, `offload` (also
+  on a block-mode `sendError` / `sendRedirect` and an async response, whether the header is set before or after
+  `doFilter` returns), `upgrade` and `async`. Register the filter for `DispatcherType.ERROR` as well as REQUEST (and
+  ASYNC) so a custom error page is scanned. Left: when it is not registered for ERROR, `onError` is warned once, the
+  first time a request that ended in `sendError` or an exception is followed on its thread by the next REQUEST with no
+  ERROR dispatch in between; that check is a heuristic and can misfire (no warning when that thread never serves
+  another request, or once any ERROR dispatch was seen; a container that runs error pages on another thread can warn
+  although the filter is registered); after `startAsync()` block mode cannot hold the response to the end (what is held
+  is scanned, the rest goes live with `not_scannable` reason `async`, and a delivered marker is recorded when the async
+  cycle completes).
 - **PHP** — `XDefend::create(['responseTripwire' => ['markers' => [...]]])`; plain PHP via `Globals::guard([...])` first
   in `index.php`, or the PSR-15 / Laravel / Symfony adapters. Scans an output buffer (plain PHP), the handler's response
   body (PSR-15) or the Response before it is sent (Laravel, Symfony), as UTF-8 and in the declared charset. Compression:
