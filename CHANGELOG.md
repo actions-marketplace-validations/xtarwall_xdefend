@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+- **PHP: decoy blocks and rate limits now hold across requests (shared store).** Under PHP-FPM, mod_php, CGI, LiteSpeed
+  and `php -S` every request starts with fresh state, so a decoy toucher was never blocked on its next request and the
+  429 hold never built. The guard now keeps those tables in APCu when it is loaded, else in one `flock`-locked JSON file
+  in a per-user `0700` folder under `sys_get_temp_dir()`: source keys HMAC-hashed under a random key kept beside it, no
+  body / path / header / secret, expired entries dropped and at most 5000 per table on every write, a file over 2 MiB
+  ignored; a symlinked, foreign or open folder or file, a corrupt file or any I/O error reaches `onError` and the guard
+  carries on with per-process state (fail open). On by default in those SAPIs, off under plain CLI; option
+  `sharedState` (`false`, `true`, or `backend` / `dir` / `namespace`), env `XDEFEND_SHARED_STATE` /
+  `XDEFEND_SHARED_STATE_DIR` for `prepend.php`. Tested under `php -S` (decoy 404 then 403 on the next request, 429 after
+  repeated matches, observe never blocks, `false` keeps the old behaviour) in `php/tests/SharedStateTest.php`; the APCu
+  backend is not run in the tests.
+- **READMEs (from a stranger install of 0.1.6 from every registry):** the npm Express and Worker quick starts lead with
+  the local-only form (the console plug-in is a separate install); every port README shows a decoy route and `onEvent`;
+  the Rust quick start lists `axum`, `tokio` and `tower-layer` and is a whole program; the JVM section has its imports,
+  a plain-servlet embedded Jetty 12 example, `onEvent` / `responseTripwire` / `DecoyGuard.builder()` in the options, and
+  ships in the jar as `META-INF/README.md`; .NET's `OnEvent` list names `response_tripwire`; observe mode names decoy
+  routes as the one thing the guard still answers itself (404). Every new snippet was run.
+
 ## 0.1.6 — 2026-12-24
 
 The JavaScript package `@xtarwall/xdefend` (npm, JSR) and the Python, JVM, .NET and Ruby packages move to 0.1.6; Go is tagged
