@@ -263,9 +263,9 @@ mod tower_body {
 
     type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-    /// A response body type `XDefendLayer` can answer with: the guard's own text answer, and (response tripwire) the
-    /// app's body re-wrapped around a `TripBody` that scans it. Implemented for axum's `Body` (axum-core) and
-    /// http-body-util's `BoxBody` / `UnsyncBoxBody` with `Bytes` data.
+    /// A response body type `XDefendTripLayer` (`XDefendLayer::tripwire()`) can answer with: the guard's own text answer,
+    /// and the app's body re-wrapped around a `TripBody` that scans it. Implemented for axum's `Body` (feature `axum`)
+    /// and http-body-util's `BoxBody` / `UnsyncBoxBody` with `Bytes` data; implement it for your own boxed body type.
     pub trait ResponseBody: HttpBody<Data = Bytes> + Send + Sized + 'static {
         /// the guard's own answer (403 / 404 / 401 / 429 text)
         fn from_text(text: String) -> Self;
@@ -273,12 +273,13 @@ mod tower_body {
         fn from_trip(body: TripBody<Self>) -> Self;
     }
 
-    impl ResponseBody for axum_core::body::Body {
+    #[cfg(feature = "axum")]
+    impl ResponseBody for axum::body::Body {
         fn from_text(text: String) -> Self {
-            axum_core::body::Body::from(text)
+            axum::body::Body::from(text)
         }
         fn from_trip(body: TripBody<Self>) -> Self {
-            axum_core::body::Body::new(body)
+            axum::body::Body::new(body)
         }
     }
 

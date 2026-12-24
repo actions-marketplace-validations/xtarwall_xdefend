@@ -93,7 +93,7 @@ fn serve(rt: &tokio::runtime::Runtime, o: Options, sp: Spec) -> SocketAddr {
     let sp = Arc::new(sp);
     rt.spawn(async move {
         let l = tokio::net::TcpListener::from_std(l).unwrap();
-        let app = XDefendLayer::new(o).layer(axum::Router::new().fallback(move || {
+        let app = XDefendLayer::new(o).tripwire().layer(axum::Router::new().fallback(move || {
             let sp = sp.clone();
             async move { app_response(&sp) }
         }));
@@ -280,7 +280,7 @@ async fn call(mode: Mode, seen: &Seen, headers: &[(&str, &str)], frames: Frames,
             b.body(Body::new(http_body_util::StreamBody::new(futures_util::stream::iter(frames)))).unwrap()
         }
     });
-    let mut svc = XDefendLayer::new(opts(mode, Some(rt), seen)).layer(app);
+    let mut svc = XDefendLayer::new(opts(mode, Some(rt), seen)).tripwire().layer(app);
     let mut req = http::Request::builder().uri("/export?token=SECRET").header("user-agent", "tripwire-conformance/1");
     for (k, v) in req_headers {
         req = req.header(*k, *v);
@@ -327,7 +327,7 @@ async fn observe_a_dropped_body_still_records_what_was_delivered() {
         let s = futures_util::stream::iter(vec![Ok::<Bytes, Infallible>(Bytes::from_static(b"CANARY_7f3a9b2c4d"))]).chain(futures_util::stream::pending());
         Body::from_stream(s)
     });
-    let mut svc = XDefendLayer::new(opts(Mode::Observe, Some(rt), &seen)).layer(app);
+    let mut svc = XDefendLayer::new(opts(Mode::Observe, Some(rt), &seen)).tripwire().layer(app);
     let req = http::Request::builder().uri("/export").body(Body::empty()).unwrap();
     let r = tower_service::Service::call(&mut svc, req).await.unwrap();
     let mut b = r.into_body();
@@ -368,7 +368,7 @@ async fn an_upgrade_is_not_scannable() {
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
     let rt = ResponseTripwire { markers: vec!["CANARY_7f3a9b2c4d".into()], ..Default::default() };
     let app = axum::Router::new().fallback(|| async { axum::response::Response::builder().status(101).header("upgrade", "websocket").body(Body::empty()).unwrap() });
-    let mut svc = XDefendLayer::new(opts(Mode::Block, Some(rt), &seen)).layer(app);
+    let mut svc = XDefendLayer::new(opts(Mode::Block, Some(rt), &seen)).tripwire().layer(app);
     let r = tower_service::Service::call(&mut svc, http::Request::builder().uri("/export").body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(r.status(), 101);
     assert_eq!(actions(&seen), vec!["not_scannable:"]);
@@ -404,7 +404,7 @@ fn a_clean_full_body_keeps_its_content_length() {
     let o = opts(Mode::Block, Some(ResponseTripwire { markers: vec!["CANARY_7f3a9b2c4d".into()], ..Default::default() }), &seen);
     rt.spawn(async move {
         let l = tokio::net::TcpListener::from_std(l).unwrap();
-        let app = XDefendLayer::new(o).layer(axum::Router::new().fallback(|| async { "hello world" }));
+        let app = XDefendLayer::new(o).tripwire().layer(axum::Router::new().fallback(|| async { "hello world" }));
         let _ = axum::serve(l, axum::ServiceExt::<axum::extract::Request>::into_make_service(app)).await;
     });
     let r = get(addr, "");
