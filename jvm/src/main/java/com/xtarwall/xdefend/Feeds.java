@@ -89,6 +89,9 @@ public final class Feeds {
      * highest. Never above Low for an un-acted (observe) rule match — XDefend does not claim a match is real.
      */
     public static String feedSeverity(Event ev) {
+        // a response tripwire: a refused leak is high, a recorded (delivered) one medium, a body that could not be scanned
+        // (compressed) is informational: no marker was found, the operator's mounting needs a look (feeds.js)
+        if (ev.type().equals("response_tripwire")) return ev.action().equals("not_scannable") ? "info" : ev.action().equals("blocked") ? "high" : "medium";
         if (ev.type().equals("decoy_hit") || ev.type().equals("slam_blocked")) return "high";
         if (ev.action().equals("blocked")) return "medium";
         return "low";
@@ -106,6 +109,13 @@ public final class Feeds {
         if (ev.type().equals("slam_blocked")) {
             String rule = ev.ruleId().isEmpty() ? "" : " (rule " + ev.ruleId() + ")";
             return "Blocked a request to a path Xtarwall proved for your organisation" + rule + " (" + where + ").";
+        }
+        if (ev.type().equals("response_tripwire")) {
+            if (ev.action().equals("not_scannable")) {
+                return "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned \u2014 check the guard's mounting (" + where + ").";
+            }
+            String ref = ev.hasRef() ? ev.ref() : "?";
+            return (ev.action().equals("blocked") ? "Refused an outgoing response carrying " : "Recorded an outgoing response carrying ") + ref + " planted marker(s) (" + where + ").";
         }
         boolean blocked = ev.action().equals("blocked");
         String verb = blocked ? "Blocked a request matching" : "Recorded a match for";

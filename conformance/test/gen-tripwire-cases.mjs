@@ -18,6 +18,10 @@ const UMARK = "MARK-é-0001";           // 11 UTF-16 units, 12 UTF-8 bytes
 const EMOJI = "\u{1F600}".repeat(4);        // 8 UTF-16 units (4 code points, 16 bytes): usable in JS
 const EURO = "€".repeat(3);            // 3 UTF-16 units (9 bytes): too short in JS
 const MANY = Array.from({ length: 257 }, (_, i) => `MARKER-${String(i).padStart(3, "0")}-abcdef`);
+// expectStrict (hand-written, NOT recorded from the oracle): what a port that never lets a response pass unscanned
+// silently does instead (scan what is held on a flush; keep counting up to maxScan after going live and record a marker
+// that was delivered). The JS guard keeps its recorded `expect`; a port advertising "silentLive" runs `expect`.
+const REFUSED1 = { status: 403, body: "Forbidden", events: [{ action: "blocked", ref: "1" }], contentType: "text/plain", absentHeaders: [] };
 const REQUEST = { method: "GET", url: "/export?token=SECRET", headers: { "user-agent": "tripwire-conformance/1" } };
 
 const bodyOf = (chunks) => chunks.map((c) => (typeof c === "string" ? c : "x".repeat(c.pad))).join("");
@@ -91,11 +95,12 @@ const responseCases = [
   { id: "observe-br-encoded", mode: "observe", tripwire: tw(), response: { status: 200, headers: { "content-encoding": "br" }, chunks: [`plaintext ${MARK}`] } },
   { id: "block-identity-encoding-scanned", mode: "block", tripwire: tw(), response: { status: 200, headers: { "content-encoding": "identity" }, chunks: [MARK] } },
   // an SSE response streams live in block mode (never buffered, so never scanned); observe mode still records it
-  { id: "block-sse-live", mode: "block", tripwire: tw(), response: { status: 200, headers: { "content-type": "text/event-stream" }, chunks: [`data: ${MARK}\n\n`] } },
+  { id: "block-sse-live", mode: "block", tripwire: tw(), response: { status: 200, headers: { "content-type": "text/event-stream" }, chunks: [`data: ${MARK}\n\n`] }, expectStrict: { status: 200, body: "original", events: [{ action: "observed", ref: "1" }], keptHeaders: ["content-type"] } },
   { id: "observe-sse-recorded", mode: "observe", tripwire: tw(), response: { status: 200, headers: { "content-type": "text/event-stream" }, chunks: [`data: ${MARK}\n\n`] } },
   // an explicit flush (node flushHeaders / Go Flush / servlet flushBuffer) before any byte switches block mode to live
-  { id: "block-flush-then-marker", mode: "block", tripwire: tw(), flushAfter: 0, response: { status: 200, headers: {}, chunks: [MARK] }, requires: ["flush"] },
-  { id: "block-marker-then-flush", mode: "block", tripwire: tw(), flushAfter: 1, response: { status: 200, headers: {}, chunks: [MARK, " more"] }, requires: ["flush"] },
+  { id: "block-flush-then-marker", mode: "block", tripwire: tw(), flushAfter: 0, response: { status: 200, headers: {}, chunks: [MARK] }, requires: ["flush"], expectStrict: REFUSED1 },
+  { id: "block-marker-then-flush", mode: "block", tripwire: tw(), flushAfter: 1, response: { status: 200, headers: {}, chunks: [MARK, " more"] }, requires: ["flush"], expectStrict: REFUSED1 },
+  { id: "block-clean-flush-then-marker", mode: "block", tripwire: tw(), flushAfter: 0, response: { status: 200, headers: {}, chunks: ["clean head ", MARK] }, requires: ["flush"], expectStrict: { status: 200, body: "original", events: [{ action: "observed", ref: "1" }], keptHeaders: [] } },
 ];
 // maxScan values: the cap each one clamps to, proven by a marker ending at the cap (hit) and one byte later (miss)
 const MAXSCAN_INPUTS = [
@@ -178,6 +183,7 @@ const doc = {
     "expect: status the client gets; body 'original' (every byte the app wrote, unchanged) or 'Forbidden' (the 403 refusal, content-type text/plain, every header the app staged removed: absentHeaders); keptHeaders = app headers delivered unchanged on a non-403; events = the response_tripwire events in order as { action, ref } (ref = the count of distinct markers as a string, null for not_scannable). Every event also has type 'response_tripwire', ruleId null, method 'GET', path '/export' (no query), userAgent from the request, and never a marker or body byte.",
     "Scanning: the first maxScan bytes of the body as sent are decoded as UTF-8 (invalid or cut sequences become U+FFFD) and searched for each marker. Response headers are never scanned. A content-encoding other than identity is never scanned (one not_scannable event per guard). Block mode streams an SSE (text/event-stream) response or a flushed one live, unscanned; observe mode never buffers and records at the end.",
     "effectiveMaxScan: the cap a maxScan input clamps to (default 65536, clamped to [256, 262144]; a fractional value scans floor(value) bytes). requires: capabilities a port must advertise to run the case (untypedOptions = option values a typed API cannot express; flush = the framework has an explicit flush); a case a port cannot run is SKIPPED, never failed.",
+    "expectStrict (hand-written, not recorded from the JS guard): the answer a port gives when it never lets a response pass unscanned silently. A flush scans what is held first (refuse on a hit, go live only when clean); a response that went live in block mode (SSE, after a clean flush) keeps being counted up to maxScan and a delivered marker is recorded as an 'observed' event; a not_scannable event is emitted for EVERY content-encoded response (only the operator warning is once per guard). Ports run expectStrict when present; the JS guard (capability silentLive) is what `expect` records.",
   ],
   limits: { markerMinLength: 8, markerMaxLength: 512, markerMaxCount: 256, maxScan: { default: 65536, min: 256, max: 262144 }, refusal: { status: 403, text: "Forbidden", contentType: "text/plain" } },
   request: REQUEST,

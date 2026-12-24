@@ -3,6 +3,7 @@ package com.xtarwall.xdefend.servlet;
 import com.xtarwall.xdefend.Mode;
 import com.xtarwall.xdefend.Options;
 import com.xtarwall.xdefend.Response;
+import com.xtarwall.xdefend.Tripwire;
 import com.xtarwall.xdefend.XDefend;
 import jakarta.servlet.AsyncEvent;
 import jakarta.servlet.AsyncListener;
@@ -228,10 +229,51 @@ public class XDefendFilter implements Filter {
         }
         boolean deferred = false;
         try {
-            chain.doFilter(ins.body() == null ? r : new Replay(r, ins, charset, multipart), res);
+            HttpServletRequest inner = ins.body() == null ? r : new Replay(r, ins, charset, multipart);
+            Tripwire tw = guard.tripwire();
+            if (tw == null) chain.doFilter(inner, res);
+            else tripwire(tw, r, inner, w, ins, chain);
             deferred = closeWhenAsyncDone(r, ins);
         } finally {
             if (!deferred) ins.close(); // a spooled multipart copy never outlives the request
+        }
+    }
+
+    /**
+     * The response tripwire (opt-in, Options.responseTripwire; see {@link Tripwire}): the app writes into a
+     * {@link TripResponse}; in block mode it also sees the request without Range / If-Range and with
+     * Accept-Encoding: identity, so the body it answers with is whole and scannable. Register any compressing filter
+     * BEFORE (outside) this one, so it compresses after the scan.
+     */
+    void tripwire(Tripwire tw, HttpServletRequest r, HttpServletRequest inner, HttpServletResponse w,
+            XDefend.Inspection ins, FilterChain chain) throws IOException, ServletException {
+        boolean block = guard.mode() == Mode.BLOCK;
+        TripResponse t;
+        HttpServletRequest seen;
+        try {
+            t = new TripResponse(w, guard, tw, ins.info(), block);
+            seen = block ? new TripResponse.TripRequest(inner) : inner;
+        } catch (RuntimeException e) {
+            guard.onError(e); // fail open: the app answers without the tripwire
+            chain.doFilter(inner, w);
+            return;
+        }
+        boolean ok = false;
+        try {
+            chain.doFilter(seen, t);
+            ok = true;
+        } finally {
+            if (!ok) t.abort();
+        }
+        if (asyncStarted(r)) t.async(r);
+        else t.finish();
+    }
+
+    static boolean asyncStarted(HttpServletRequest r) {
+        try {
+            return r.isAsyncStarted();
+        } catch (RuntimeException e) {
+            return false;
         }
     }
 

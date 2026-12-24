@@ -34,6 +34,10 @@ public final class Options {
     Function<Info, List<String>> identityOf;
     Iterable<String> denyList;
     Double identityTimeoutMs;
+    boolean tripSet;
+    List<String> tripMarkers;
+    Double tripMaxScan;
+    String tripOnTimeout;
 
     /** OBSERVE (default) or BLOCK. */
     public Options mode(Mode m) { mode = m == null ? Mode.OBSERVE : m; return this; }
@@ -150,4 +154,26 @@ public final class Options {
 
     /** How long {@link #identityOf} may run on the request path (default 50 ms, clamped to 1..5000); a timeout fails OPEN. */
     public Options identityTimeoutMs(double ms) { identityTimeoutMs = ms; return this; }
+
+    /**
+     * The RESPONSE TRIPWIRE (opt-in, default OFF; see {@link Tripwire}): the servlet filter scans the OUTGOING response
+     * for these planted honey-markers (each 8-512 characters, at most 256 distinct). Block mode refuses a response
+     * carrying one (403); observe mode delivers it and records a {@code response_tripwire} event. null or an empty list
+     * = off; a non-empty list with no usable marker THROWS at create (a typo'd list would silently leave it off).
+     * Markers are never logged and never put in an event.
+     */
+    public Options responseTripwire(List<String> markers) { return responseTripwire(markers, null, null); }
+
+    /**
+     * The response tripwire with its other settings: {@code maxScan} = response bytes scanned (null = 65536, clamped to
+     * [256, 262144]); {@code onTimeout} = null / "open" / "closed" (any other value throws; accepted for parity with the
+     * JS option: the servlet adapter's buffering never waits on a timer, so it has no effect here).
+     */
+    public Options responseTripwire(List<String> markers, Double maxScan, String onTimeout) {
+        tripSet = true;
+        tripMarkers = markers == null ? null : new ArrayList<>(markers);
+        tripMaxScan = maxScan;
+        tripOnTimeout = onTimeout;
+        return this;
+    }
 }

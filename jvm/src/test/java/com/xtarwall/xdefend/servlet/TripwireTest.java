@@ -1,0 +1,361 @@
+package com.xtarwall.xdefend.servlet;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
+
+import com.xtarwall.xdefend.Event;
+import com.xtarwall.xdefend.Feeds;
+import com.xtarwall.xdefend.Mode;
+import com.xtarwall.xdefend.Options;
+import com.xtarwall.xdefend.XDefend;
+import jakarta.servlet.AsyncContext;
+import jakarta.servlet.AsyncEvent;
+import jakarta.servlet.AsyncListener;
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletOutputStream;
+import jakarta.servlet.WriteListener;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Function;
+import org.junit.jupiter.api.Test;
+
+/**
+ * The opt-in RESPONSE TRIPWIRE on the shared vectors of conformance/tripwire-cases.json (recorded from the JS guard;
+ * expectStrict where present), through XDefendFilter, plus the JVM edges: Range / If-Range / Accept-Encoding in block
+ * mode, a client that disconnects early, not_scannable every time, the writer, an app that throws, async, feeds.
+ */
+class TripwireTest {
+    static final Set<String> CAPS = Set.of("flush"); // the typed Options cannot express the untypedOptions cases
+
+    /** a servlet response: status, headers, body, committed, reset, flushBuffer; optionally failing after N writes */
+    static final class Res {
+        int status = 200;
+        final Map<String, String> headers = new LinkedHashMap<>();
+        final ByteArrayOutputStream body = new ByteArrayOutputStream();
+        boolean committed;
+        int failAfterWrites = -1, writes;
+
+        HttpServletResponse proxy() {
+            ServletOutputStream sout = new ServletOutputStream() {
+                @Override public void write(int b) throws IOException { write(new byte[] {(byte) b}, 0, 1); }
+
+                @Override public void write(byte[] b, int off, int len) throws IOException {
+                    if (failAfterWrites >= 0 && writes++ >= failAfterWrites) throw new IOException("broken pipe");
+                    body.write(b, off, len);
+                }
+
+                @Override public boolean isReady() { return true; }
+
+                @Override public void setWriteListener(WriteListener l) {}
+            };
+            return (HttpServletResponse) Proxy.newProxyInstance(TripwireTest.class.getClassLoader(), new Class<?>[] {HttpServletResponse.class}, (p, m, a) -> {
+                switch (m.getName()) {
+                    case "setStatus": if (!committed) status = (Integer) a[0]; return null;
+                    case "getStatus": return status;
+                    case "setContentType": if (!committed) headers.put("content-type", (String) a[0]); return null;
+                    case "getContentType": return headers.get("content-type");
+                    case "setHeader": case "addHeader": if (!committed) headers.put(((String) a[0]).toLowerCase(Locale.ROOT), (String) a[1]); return null;
+                    case "getHeader": return headers.get(((String) a[0]).toLowerCase(Locale.ROOT));
+                    case "setContentLength": case "setContentLengthLong": if (!committed) headers.put("content-length", String.valueOf(a[0])); return null;
+                    case "getCharacterEncoding": return "UTF-8";
+                    case "getOutputStream": return sout;
+                    case "isCommitted": return committed;
+                    case "flushBuffer": committed = true; return null;
+                    case "reset":
+                        if (committed) throw new IllegalStateException("committed");
+                        status = 200;
+                        headers.clear();
+                        body.reset();
+                        return null;
+                    case "hashCode": return System.identityHashCode(p);
+                    case "equals": return p == a[0];
+                    case "toString": return "response";
+                    default: throw new UnsupportedOperationException(m.getName());
+                }
+            });
+        }
+    }
+
+    static final String UA = "tripwire-conformance/1";
+
+    static HttpServletRequest get(List<String[]> extraHeaders, Map<String, Function<Object[], Object>> extra) {
+        List<String[]> h = new ArrayList<>();
+        h.add(new String[] {"Host", "h.test"});
+        h.add(new String[] {"User-Agent", UA});
+        h.addAll(extraHeaders);
+        return HttpCasesTest.request("GET", "/export?token=SECRET", h, new byte[0], false, "UTF-8", extra);
+    }
+
+    static Map<?, ?> load() throws IOException {
+        return (Map<?, ?>) HttpCasesTest.MiniJson.parse(new String(Files.readAllBytes(Paths.get("..", "conformance", "tripwire-cases.json")), StandardCharsets.UTF_8));
+    }
+
+    /** the case's option value applied to Options; false = it is absent or not expressible */
+    @SuppressWarnings("unchecked")
+    static Options withTripwire(Options o, Object tw) {
+        if (!(tw instanceof Map)) return o;
+        Map<String, Object> m = (Map<String, Object>) tw;
+        List<String> markers = m.get("markers") == null ? null : new ArrayList<>((List<String>) m.get("markers"));
+        Double maxScan = m.get("maxScan") instanceof Number ? ((Number) m.get("maxScan")).doubleValue() : null;
+        return o.responseTripwire(markers, maxScan, (String) m.get("onTimeout"));
+    }
+
+    static byte[] chunk(Object c) {
+        if (c instanceof String) return ((String) c).getBytes(StandardCharsets.UTF_8);
+        byte[] b = new byte[((Number) ((Map<?, ?>) c).get("pad")).intValue()];
+        java.util.Arrays.fill(b, (byte) 'x');
+        return b;
+    }
+
+    static boolean runnable(Map<?, ?> c) {
+        Object req = c.get("requires");
+        return !(req instanceof List) || CAPS.containsAll((List<?>) req);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void sharedOptionCases() throws Exception {
+        List<String> bad = new ArrayList<>();
+        int ran = 0;
+        for (Object o : (List<?>) load().get("options")) {
+            Map<?, ?> c = (Map<?, ?>) o;
+            if (!runnable(c)) continue;
+            ran++;
+            String id = (String) c.get("id");
+            Map<?, ?> want = (Map<?, ?>) c.get("expect");
+            Options opts;
+            try {
+                opts = withTripwire(new Options().hints(false), c.get("tripwire"));
+                XDefend g0 = XDefend.create(opts);
+                if (want.get("throws") != null) {
+                    bad.add(id + ": no throw, want " + want.get("throws"));
+                    continue;
+                }
+                boolean on = g0.tripwire() != null;
+                if (on != (Boolean) want.get("on")) {
+                    bad.add(id + ": on=" + on);
+                    continue;
+                }
+                if (!on) continue;
+            } catch (IllegalArgumentException e) {
+                String t = (String) want.get("throws");
+                if (t == null || !e.getMessage().contains(t)) bad.add(id + ": threw " + e.getMessage());
+                continue;
+            }
+            // count: a body holding every string marker joined by ' ' (observe mode, the event's ref)
+            List<String> markers = new ArrayList<>();
+            for (Object m : (List<?>) ((Map<?, ?>) c.get("tripwire")).get("markers")) if (m instanceof String) markers.add((String) m);
+            List<Event> evs = new ArrayList<>();
+            XDefend g = XDefend.create(withTripwire(new Options().hints(false).onEvent(evs::add), c.get("tripwire")));
+            byte[] text = String.join(" ", markers).getBytes(StandardCharsets.UTF_8);
+            new XDefendFilter(g).doFilter(get(List.of(), null), new Res().proxy(), (rq, rs) -> rs.getOutputStream().write(text));
+            String ref = evs.isEmpty() ? "0" : evs.get(0).ref();
+            if (!ref.equals(String.valueOf(((Number) want.get("count")).intValue()))) bad.add(id + ": count " + ref);
+        }
+        assertTrue(ran >= 18, "ran " + ran);
+        if (!bad.isEmpty()) fail(String.join("\n", bad));
+    }
+
+    @Test
+    void sharedResponseCases() throws Exception {
+        List<String> bad = new ArrayList<>();
+        int ran = 0, strict = 0;
+        for (Object o : (List<?>) load().get("responses")) {
+            Map<?, ?> c = (Map<?, ?>) o;
+            if (!runnable(c)) continue;
+            ran++;
+            String id = (String) c.get("id");
+            Map<?, ?> want = (Map<?, ?>) (c.get("expectStrict") != null ? c.get("expectStrict") : c.get("expect"));
+            if (c.get("expectStrict") != null) strict++;
+            Map<?, ?> resp = (Map<?, ?>) c.get("response");
+            List<Event> evs = new ArrayList<>();
+            Options opts = new Options().hints(false).onEvent(evs::add).mode("block".equals(c.get("mode")) ? Mode.BLOCK : Mode.OBSERVE);
+            XDefend g = XDefend.create(withTripwire(opts, c.get("tripwire")));
+            Res res = new Res();
+            ByteArrayOutputStream sent = new ByteArrayOutputStream();
+            int flushAfter = c.get("flushAfter") == null ? -2 : ((Number) c.get("flushAfter")).intValue();
+            FilterChain app = (rq, rs) -> {
+                HttpServletResponse hr = (HttpServletResponse) rs;
+                hr.setStatus(((Number) resp.get("status")).intValue());
+                for (Map.Entry<?, ?> h : ((Map<?, ?>) resp.get("headers")).entrySet()) hr.setHeader((String) h.getKey(), (String) h.getValue());
+                int i = 0;
+                for (Object ch : (List<?>) resp.get("chunks")) {
+                    byte[] b = chunk(ch);
+                    sent.write(b);
+                    hr.getOutputStream().write(b);
+                    if (flushAfter == i++) hr.flushBuffer();
+                }
+            };
+            new XDefendFilter(g).doFilter(get(List.of(), null), res.proxy(), app);
+            int status = ((Number) want.get("status")).intValue();
+            if (res.status != status) bad.add(id + ": status " + res.status + " want " + status);
+            byte[] body = "original".equals(want.get("body")) ? sent.toByteArray() : ((String) want.get("body")).getBytes(StandardCharsets.UTF_8);
+            if (!java.util.Arrays.equals(res.body.toByteArray(), body)) bad.add(id + ": body " + res.body.size() + " bytes, want " + body.length);
+            List<String> got = new ArrayList<>(), exp = new ArrayList<>();
+            for (Event e : evs) {
+                got.add(e.action() + ":" + (e.ref().isEmpty() ? null : e.ref()));
+                if (!e.type().equals("response_tripwire") || !e.ruleId().isEmpty() || !e.method().equals("GET") || !e.path().equals("/export") || !e.userAgent().equals(UA)) bad.add(id + ": event fields " + e);
+            }
+            for (Object e : (List<?>) want.get("events")) exp.add(((Map<?, ?>) e).get("action") + ":" + ((Map<?, ?>) e).get("ref"));
+            if (!got.equals(exp)) bad.add(id + ": events " + got + " want " + exp);
+            if (want.get("contentType") != null && !String.valueOf(res.headers.get("content-type")).startsWith((String) want.get("contentType"))) bad.add(id + ": content-type " + res.headers.get("content-type"));
+            if (want.get("absentHeaders") instanceof List) for (Object h : (List<?>) want.get("absentHeaders")) if (res.headers.containsKey(h)) bad.add(id + ": header " + h + " kept");
+            if (want.get("keptHeaders") instanceof List) for (Object h : (List<?>) want.get("keptHeaders")) if (!res.headers.containsKey(h)) bad.add(id + ": header " + h + " lost");
+        }
+        assertTrue(ran >= 50, "ran " + ran);
+        assertEquals(4, strict, "expectStrict cases run");
+        System.out.println("tripwire-cases: " + (ran - bad.size()) + " of " + ran + " response cases (" + strict + " strict)");
+        if (!bad.isEmpty()) fail(String.join("\n", bad));
+    }
+
+    static final String MARK = "CANARY_7f3a9b2c4d";
+
+    static XDefend guard(Mode mode, List<Event> evs, List<Throwable> errs, Double maxScan) {
+        return XDefend.create(new Options().hints(false).mode(mode).onEvent(evs::add).onError(errs::add).responseTripwire(List.of(MARK), maxScan, null));
+    }
+
+    @Test
+    void blockModeHidesRangeAndAsksForIdentity() throws Exception {
+        List<String[]> h = List.of(new String[] {"Range", "bytes=0-5"}, new String[] {"If-Range", "\"e1\""}, new String[] {"Accept-Encoding", "gzip, br"});
+        Map<String, String> seen = new LinkedHashMap<>();
+        FilterChain app = (rq, rs) -> {
+            HttpServletRequest r = (HttpServletRequest) rq;
+            seen.put("range", r.getHeader("Range"));
+            seen.put("if-range", r.getHeader("if-range"));
+            seen.put("ae", r.getHeader("Accept-Encoding"));
+            seen.put("names", String.join(",", Collections.list(r.getHeaderNames())).toLowerCase(Locale.ROOT));
+            rs.getOutputStream().write("ok".getBytes(StandardCharsets.UTF_8));
+        };
+        new XDefendFilter(guard(Mode.BLOCK, new ArrayList<>(), new ArrayList<>(), null)).doFilter(get(h, null), new Res().proxy(), app);
+        assertNull(seen.get("range"));
+        assertNull(seen.get("if-range"));
+        assertEquals("identity", seen.get("ae"));
+        assertFalse(seen.get("names").contains("range"));
+        // observe mode changes nothing the app sees
+        new XDefendFilter(guard(Mode.OBSERVE, new ArrayList<>(), new ArrayList<>(), null)).doFilter(get(h, null), new Res().proxy(), app);
+        assertEquals("bytes=0-5", seen.get("range"));
+        assertEquals("gzip, br", seen.get("ae"));
+    }
+
+    @Test
+    void observeRecordsWhenTheClientDisconnects() throws Exception {
+        List<Event> evs = new ArrayList<>();
+        Res res = new Res();
+        res.failAfterWrites = 1; // the second write hits a closed connection
+        FilterChain app = (rq, rs) -> {
+            rs.getOutputStream().write(("{\"k\":\"" + MARK + "\"").getBytes(StandardCharsets.UTF_8));
+            rs.getOutputStream().write(",\"more\":1}".getBytes(StandardCharsets.UTF_8));
+        };
+        assertThrows(IOException.class, () -> new XDefendFilter(guard(Mode.OBSERVE, evs, new ArrayList<>(), null)).doFilter(get(List.of(), null), res.proxy(), app));
+        assertEquals(1, evs.size());
+        assertEquals("observed", evs.get(0).action());
+        assertEquals("1", evs.get(0).ref());
+    }
+
+    @Test
+    void observeRecordsAsSoonAsTheWindowIsFull() throws Exception {
+        List<Event> evs = new ArrayList<>();
+        int[] atWrite = {-1};
+        FilterChain app = (rq, rs) -> {
+            byte[] head = (MARK + "x".repeat(300)).getBytes(StandardCharsets.UTF_8);
+            rs.getOutputStream().write(head);
+            atWrite[0] = evs.size(); // recorded before the app goes on (or a client goes away)
+            rs.getOutputStream().write("tail".getBytes(StandardCharsets.UTF_8));
+        };
+        new XDefendFilter(guard(Mode.OBSERVE, evs, new ArrayList<>(), 256.0)).doFilter(get(List.of(), null), new Res().proxy(), app);
+        assertEquals(1, atWrite[0]);
+        assertEquals(1, evs.size(), "recorded once");
+    }
+
+    @Test
+    void notScannableEveryTimeWarningOnce() throws Exception {
+        List<Event> evs = new ArrayList<>();
+        List<Throwable> errs = new ArrayList<>();
+        XDefendFilter f = new XDefendFilter(guard(Mode.BLOCK, evs, errs, null));
+        for (int i = 0; i < 3; i++) {
+            Res res = new Res();
+            f.doFilter(get(List.of(), null), res.proxy(), (rq, rs) -> {
+                ((HttpServletResponse) rs).setHeader("Content-Encoding", "gzip");
+                rs.getOutputStream().write(MARK.getBytes(StandardCharsets.UTF_8));
+            });
+            assertEquals(200, res.status);
+        }
+        assertEquals(3, evs.size());
+        for (Event e : evs) assertEquals("not_scannable", e.action());
+        assertEquals(1, errs.size());
+        assertEquals("info", Feeds.feedSeverity(evs.get(0)));
+        assertTrue(Feeds.describeFeedEvent(evs.get(0)).startsWith("Could not scan an outgoing response"));
+    }
+
+    @Test
+    void writerAndFeeds() throws Exception {
+        List<Event> evs = new ArrayList<>();
+        Res res = new Res();
+        new XDefendFilter(guard(Mode.BLOCK, evs, new ArrayList<>(), null)).doFilter(get(List.of(), null), res.proxy(), (rq, rs) -> {
+            ((HttpServletResponse) rs).setHeader("X-Secret", "1");
+            rs.getWriter().print("row," + MARK);
+        });
+        assertEquals(403, res.status);
+        assertEquals("Forbidden", res.body.toString(StandardCharsets.UTF_8));
+        assertFalse(res.headers.containsKey("x-secret"));
+        assertEquals("high", Feeds.feedSeverity(evs.get(0)));
+        assertEquals("Refused an outgoing response carrying 1 planted marker(s) (GET /export).", Feeds.describeFeedEvent(evs.get(0)));
+        evs.clear();
+        new XDefendFilter(guard(Mode.OBSERVE, evs, new ArrayList<>(), null)).doFilter(get(List.of(), null), new Res().proxy(), (rq, rs) -> rs.getWriter().print(MARK));
+        assertEquals("medium", Feeds.feedSeverity(evs.get(0)));
+        assertEquals("Recorded an outgoing response carrying 1 planted marker(s) (GET /export).", Feeds.describeFeedEvent(evs.get(0)));
+    }
+
+    @Test
+    void anAppThatThrowsSendsNothingHeld() {
+        List<Event> evs = new ArrayList<>();
+        Res res = new Res();
+        assertThrows(IllegalStateException.class, () -> new XDefendFilter(guard(Mode.BLOCK, evs, new ArrayList<>(), null)).doFilter(get(List.of(), null), res.proxy(), (rq, rs) -> {
+            rs.getOutputStream().write(MARK.getBytes(StandardCharsets.UTF_8));
+            throw new IllegalStateException("app bug");
+        }));
+        assertEquals(0, res.body.size());
+        assertTrue(evs.isEmpty());
+    }
+
+    @Test
+    void asyncGoesLiveWithAnEventAndRecordsAtCompletion() throws Exception {
+        List<Event> evs = new ArrayList<>();
+        List<AsyncListener> listeners = new ArrayList<>();
+        AsyncContext ac = (AsyncContext) Proxy.newProxyInstance(TripwireTest.class.getClassLoader(), new Class<?>[] {AsyncContext.class}, (p, m, a) -> {
+            if (m.getName().equals("addListener")) listeners.add((AsyncListener) a[0]);
+            return null;
+        });
+        Map<String, Function<Object[], Object>> extra = new LinkedHashMap<>();
+        extra.put("isAsyncStarted", a -> true);
+        extra.put("getAsyncContext", a -> ac);
+        Res res = new Res();
+        HttpServletResponse[] later = {null};
+        new XDefendFilter(guard(Mode.BLOCK, evs, new ArrayList<>(), null)).doFilter(get(List.of(), extra), res.proxy(), (rq, rs) -> {
+            rs.getOutputStream().write("head ".getBytes(StandardCharsets.UTF_8));
+            later[0] = (HttpServletResponse) rs;
+        });
+        assertEquals("head ", res.body.toString(StandardCharsets.UTF_8), "held bytes go out when the app goes async");
+        assertEquals(List.of("not_scannable"), evs.stream().map(Event::action).toList());
+        later[0].getOutputStream().write(MARK.getBytes(StandardCharsets.UTF_8));
+        for (AsyncListener l : new ArrayList<>(listeners)) l.onComplete(new AsyncEvent(ac));
+        assertEquals(List.of("not_scannable", "observed"), evs.stream().map(Event::action).toList());
+    }
+}

@@ -1,0 +1,113 @@
+package com.xtarwall.xdefend;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
+
+/**
+ * The RESPONSE TRIPWIRE (opt-in, default OFF; {@link Options#responseTripwire}), ported from guard.js: the servlet
+ * filter inspects the OUTGOING response for operator-planted honey-markers (a canary API key, a secret-file sentinel).
+ * Block mode refuses a response that carries one (403 Forbidden text/plain, the original body and every staged header
+ * discarded) so a data dump never leaves the app; observe mode delivers the body unchanged and records a
+ * {@code response_tripwire} event. Same limits as the JS guard (conformance/tripwire-cases.json): each marker 8-512
+ * characters (UTF-16 code units, Java's String.length), at most 256 distinct, the first maxScan bytes (default 65536,
+ * clamped to [256, 262144]) decoded as UTF-8 and never buffered past that. FAIL OPEN: an error in the tripwire delivers
+ * the original response (onError told).
+ *
+ * <p>Never silent: a response that cannot be scanned (a Content-Encoding other than identity) gets a
+ * {@code not_scannable} event EVERY time (only the onError warning is once per guard); a response that had to go live
+ * in block mode (text/event-stream, after a clean flush, an async servlet) keeps being counted up to maxScan and a
+ * delivered marker is recorded as an {@code observed} event. The event carries the method, the path without its query,
+ * the source and the user-agent, and the count of markers found as its ref; never a marker or a body byte.
+ *
+ * <p>This class is the scanning core; the servlet adapter (com.xtarwall.xdefend.servlet.XDefendFilter) drives it.
+ */
+public final class Tripwire {
+    static final double[] MAX_SCAN = {65536, 256, 262144};
+    static final int MARKER_MIN = 8, MARKER_MAX = 512, MARKER_COUNT = 256;
+    private static final Pattern SSE = Pattern.compile("(?i)^\\s*text/event-stream\\b.*", Pattern.DOTALL);
+
+    private final XDefend guard;
+    private final List<String> markers;
+    private final int maxScan;
+    private final AtomicBoolean warned = new AtomicBoolean();
+
+    private Tripwire(XDefend guard, List<String> markers, int maxScan) {
+        this.guard = guard;
+        this.markers = markers;
+        this.maxScan = maxScan;
+    }
+
+    /** guard.js order: onTimeout checked first, then the markers; throws where guard.js throws; null = off */
+    static Tripwire parse(XDefend guard, Options o) {
+        if (!o.tripSet) return null;
+        String t = o.tripOnTimeout;
+        if (t != null && !t.isEmpty() && !t.equals("open") && !t.equals("closed")) {
+            throw new IllegalArgumentException("live guard: responseTripwire.onTimeout must be \"open\" or \"closed\" (got \""
+                    + (t.length() > 30 ? t.substring(0, 30) : t) + "\")");
+        }
+        if (o.tripMarkers == null || o.tripMarkers.isEmpty()) return null;
+        Set<String> seen = new HashSet<>();
+        List<String> keep = new ArrayList<>();
+        for (String m : o.tripMarkers) {
+            if (keep.size() >= MARKER_COUNT) break;
+            if (m != null && m.length() >= MARKER_MIN && m.length() <= MARKER_MAX && seen.add(m)) keep.add(m);
+        }
+        if (keep.isEmpty()) {
+            throw new IllegalArgumentException("live guard: responseTripwire.markers had no usable marker (each must be a string of 8-512 characters)");
+        }
+        Double v = o.tripMaxScan;
+        double cap = v == null || v.isNaN() || v.isInfinite() ? MAX_SCAN[0] : Math.max(MAX_SCAN[1], Math.min(v, MAX_SCAN[2]));
+        return new Tripwire(guard, Collections.unmodifiableList(keep), (int) Math.floor(cap));
+    }
+
+    /** response bytes scanned; a marker beyond them is not seen */
+    public int maxScan() { return maxScan; }
+
+    /** how many usable markers are in force (never the markers themselves) */
+    public int markerCount() { return markers.size(); }
+
+    /** how many distinct markers appear in the first min(len, maxScan) bytes, decoded as UTF-8 (bad bytes are U+FFFD) */
+    public int count(byte[] b, int len) {
+        int n = Math.max(0, Math.min(Math.min(len, b.length), maxScan));
+        String text = new String(b, 0, n, StandardCharsets.UTF_8);
+        int c = 0;
+        for (String m : markers) if (text.contains(m)) c++;
+        return c;
+    }
+
+    /** a {@code response_tripwire} event: action "blocked" or "observed", ref = the count as a string */
+    public void event(Info info, String action, int count) {
+        guard.emit(() -> guard.buildEvent("response_tripwire", action, "", Integer.toString(count), info));
+    }
+
+    /** a body that cannot be scanned: one not_scannable event EVERY time (no ref); onError warned once per guard */
+    public void notScannable(Info info, String why) {
+        if (warned.compareAndSet(false, true)) {
+            guard.onError(new IllegalStateException("response tripwire: a response was not scanned (" + (why.length() > 60 ? why.substring(0, 60) : why)
+                    + "); mount compression OUTSIDE the guard so it scans the plaintext body (more such responses each get a not_scannable event)"));
+        }
+        guard.emit(() -> guard.buildEvent("response_tripwire", "not_scannable", "", "", info));
+    }
+
+    /** a Content-Encoding value that makes the body unscannable, null for none / identity */
+    public static String encoding(String v) {
+        if (v == null) return null;
+        String e = v.trim().toLowerCase(Locale.ROOT);
+        return e.isEmpty() || e.equals("identity") ? null : e;
+    }
+
+    /** a text/event-stream Content-Type (streams live in block mode, still counted) */
+    public static boolean eventStream(String contentType) { return contentType != null && SSE.matcher(contentType).matches(); }
+
+    /** the refusal a block-mode hit answers with */
+    public static int refusalStatus() { return XDefend.BLOCKED.status(); }
+
+    public static String refusalText() { return XDefend.BLOCKED.text(); }
+}

@@ -8,7 +8,8 @@
   "responses[]: each runs on a FRESH guard (hints off, no other option) with `request` below. The app sets response.status and response.headers, then writes each chunk in order (a chunk is a UTF-8 string, or { pad: N } = N bytes of 'x'), flushing after chunk index `flushAfter` when present, then ends.",
   "expect: status the client gets; body 'original' (every byte the app wrote, unchanged) or 'Forbidden' (the 403 refusal, content-type text/plain, every header the app staged removed: absentHeaders); keptHeaders = app headers delivered unchanged on a non-403; events = the response_tripwire events in order as { action, ref } (ref = the count of distinct markers as a string, null for not_scannable). Every event also has type 'response_tripwire', ruleId null, method 'GET', path '/export' (no query), userAgent from the request, and never a marker or body byte.",
   "Scanning: the first maxScan bytes of the body as sent are decoded as UTF-8 (invalid or cut sequences become U+FFFD) and searched for each marker. Response headers are never scanned. A content-encoding other than identity is never scanned (one not_scannable event per guard). Block mode streams an SSE (text/event-stream) response or a flushed one live, unscanned; observe mode never buffers and records at the end.",
-  "effectiveMaxScan: the cap a maxScan input clamps to (default 65536, clamped to [256, 262144]; a fractional value scans floor(value) bytes). requires: capabilities a port must advertise to run the case (untypedOptions = option values a typed API cannot express; flush = the framework has an explicit flush); a case a port cannot run is SKIPPED, never failed."
+  "effectiveMaxScan: the cap a maxScan input clamps to (default 65536, clamped to [256, 262144]; a fractional value scans floor(value) bytes). requires: capabilities a port must advertise to run the case (untypedOptions = option values a typed API cannot express; flush = the framework has an explicit flush); a case a port cannot run is SKIPPED, never failed.",
+  "expectStrict (hand-written, not recorded from the JS guard): the answer a port gives when it never lets a response pass unscanned silently. A flush scans what is held first (refuse on a hit, go live only when clean); a response that went live in block mode (SSE, after a clean flush) keeps being counted up to maxScan and a delivered marker is recorded as an 'observed' event; a not_scannable event is emitted for EVERY content-encoded response (only the operator warning is once per guard). Ports run expectStrict when present; the JS guard (capability silentLive) is what `expect` records."
  ],
  "limits": {
   "markerMinLength": 8,
@@ -2171,6 +2172,19 @@
      "data: CANARY_7f3a9b2c4d\n\n"
     ]
    },
+   "expectStrict": {
+    "status": 200,
+    "body": "original",
+    "events": [
+     {
+      "action": "observed",
+      "ref": "1"
+     }
+    ],
+    "keptHeaders": [
+     "content-type"
+    ]
+   },
    "expect": {
     "status": 200,
     "body": "original",
@@ -2230,6 +2244,18 @@
    "requires": [
     "flush"
    ],
+   "expectStrict": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": []
+   },
    "expect": {
     "status": 200,
     "body": "original",
@@ -2257,6 +2283,56 @@
    "requires": [
     "flush"
    ],
+   "expectStrict": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": []
+   },
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [],
+    "keptHeaders": []
+   }
+  },
+  {
+   "id": "block-clean-flush-then-marker",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "flushAfter": 0,
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     "clean head ",
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "requires": [
+    "flush"
+   ],
+   "expectStrict": {
+    "status": 200,
+    "body": "original",
+    "events": [
+     {
+      "action": "observed",
+      "ref": "1"
+     }
+    ],
+    "keptHeaders": []
+   },
    "expect": {
     "status": 200,
     "body": "original",
