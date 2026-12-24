@@ -67,6 +67,8 @@ final class TripResponse extends HttpServletResponseWrapper {
     private int n;
     private int state;
     private boolean checked, reported, unscannable, charsetNoted, done;
+    /** one observed / blocked decision event per response (guard.js): set by the first one, later ones are dropped */
+    private boolean decided;
     private Out out;
     private Chars chars;
     private PrintWriter writer;
@@ -149,7 +151,7 @@ final class TripResponse extends HttpServletResponseWrapper {
         w.setStatus(Tripwire.refusalStatus());
         w.setContentType(com.xtarwall.xdefend.Response.contentType());
         w.getOutputStream().write(Tripwire.refusalText().getBytes(StandardCharsets.UTF_8));
-        tw.event(info, "blocked", c);
+        decision("blocked", c);
         w.flushBuffer(); // committed: a later setStatus or setHeader from the app changes nothing
     }
 
@@ -171,8 +173,15 @@ final class TripResponse extends HttpServletResponseWrapper {
         if (reported || unscannable) return;
         reported = true;
         int c = scan();
-        if (c > 0) tw.event(info, "observed", c);
+        if (c > 0) decision("observed", c);
         else cleanButPartly();
+    }
+
+    /** the response's one observed / blocked event (guard.js keeps one decision event per response) */
+    private void decision(String action, int c) {
+        if (decided) return;
+        decided = true;
+        tw.event(info, action, c);
     }
 
     private void failOpen(RuntimeException e) throws IOException {
@@ -358,22 +367,26 @@ final class TripResponse extends HttpServletResponseWrapper {
 
     /**
      * The container's error page replaces the body: nothing the app wrote is sent. The message itself is scanned: a
-     * marker in it is refused in block mode (while the response is uncommitted) and recorded in observe mode.
+     * marker in it is refused in block mode (while the response is uncommitted) and recorded in observe mode. Once the
+     * response is committed the container refuses sendError (IllegalStateException), so the message is never sent and
+     * is not counted: only bytes already delivered are recorded (dropHeld), keeping one decision event per response.
      */
     @Override public void sendError(int sc, String msg) throws IOException {
         if (state == BLOCKED) return;
         int c = 0;
-        try {
-            c = tw.countText(msg);
-        } catch (RuntimeException e) {
-            guard.onError(new IllegalStateException("xdefend: response tripwire: " + e, e)); // fail open
+        if (!w.isCommitted()) {
+            try {
+                c = tw.countText(msg);
+            } catch (RuntimeException e) {
+                guard.onError(new IllegalStateException("xdefend: response tripwire: " + e, e)); // fail open
+            }
         }
         if (c > 0 && block && !w.isCommitted()) {
             reported = true;
             refuse(c);
             return;
         }
-        if (c > 0 && !block) tw.event(info, "observed", c);
+        if (c > 0 && !block) decision("observed", c);
         dropHeld();
         w.sendError(sc, msg);
     }

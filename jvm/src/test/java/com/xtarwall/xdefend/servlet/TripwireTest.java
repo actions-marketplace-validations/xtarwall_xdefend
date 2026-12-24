@@ -331,6 +331,33 @@ class TripwireTest {
         assertTrue(evs.isEmpty(), "events " + evs);
     }
 
+    /** FIN-D (FIX-LIST-XDB 18): sendError with a marker after a committed marked body keeps ONE decision event */
+    @Test
+    void sendErrorAfterACommittedMarkedBodyIsOneEvent() throws Exception {
+        for (Mode mode : new Mode[] {Mode.OBSERVE, Mode.BLOCK}) {
+            for (boolean markedBody : new boolean[] {true, false}) {
+                List<Event> evs = new ArrayList<>();
+                new XDefendFilter(guard(mode, evs, new ArrayList<>(), null)).doFilter(get(List.of(), null), new Res().proxy(), (rq, rs) -> {
+                    HttpServletResponse hr = (HttpServletResponse) rs;
+                    hr.getOutputStream().write("clean head ".getBytes(StandardCharsets.UTF_8));
+                    hr.flushBuffer(); // committed (block mode: the clean head went live)
+                    if (markedBody) hr.getOutputStream().write(MARK.getBytes(StandardCharsets.UTF_8));
+                    try {
+                        hr.sendError(500, "lookup failed for " + MARK);
+                    } catch (IllegalStateException committed) {
+                        // as a container does after the commit: the message is never sent
+                    }
+                });
+                if (markedBody) {
+                    assertEquals(List.of("observed"), actions(evs), mode + " " + evs);
+                    assertEquals("1", evs.get(0).ref());
+                } else {
+                    assertEquals(List.of(), actions(evs), mode + ": the refused message was never delivered " + evs);
+                }
+            }
+        }
+    }
+
     static XDefend guard(Mode mode, List<Event> evs, List<Throwable> errs, Double maxScan) {
         return XDefend.create(new Options().hints(false).mode(mode).onEvent(evs::add).onError(errs::add).responseTripwire(List.of(MARK), maxScan, null));
     }
