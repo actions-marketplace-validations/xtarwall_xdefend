@@ -142,5 +142,5 @@ test("trap settings (XDA item 5): withXDefend and the forwarder read env; Lambda
   assert.equal((await edge(cloudfront({ uri: "/old-admin", querystring: "" }))).status, "404");
   assert.throws(() => withXDefend(ok, { env: { XDEFEND_TRIPWIRE_MARKERS: "xd-marker-7f3a9c" } }), /not supported by this wrapper/);
   assert.throws(() => createEdgeHandler({ env: { XDEFEND_STRICT_UPLOADS: "1" } }), /not supported by this wrapper/);
-  assert.throws(() => createEdgeHandler({ env: { XDEFEND_CANARY_KEYS_FILE: "/etc/keys" } }), /XDEFEND_CANARY_KEYS_FILE/);
+  assert.throws(() => createEdgeHandler({ env: { XDEFEND_CANARY_KEYS_FILE: "/etc/keys" } }), /XDEFEND_CANARY_KEYS_FILE: this runtime has no file system/);
 });

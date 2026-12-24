@@ -169,7 +169,8 @@ upstream that refuses a WebSocket upgrade is answered a fixed `502` (its answer 
 
 **Which adapters take these settings.** Every adapter checks them with the same parser (`front/traps-core.js`), once,
 before it serves anything; a bad value, or a setting the adapter cannot act on, stops it with a message naming the
-variable (never a key or a marker). Nothing is ever silently ignored.
+variable (never a key or a marker). Nothing is silently ignored, unless you pass your own `guard` to an adapter: the
+`XDEFEND_*` trap settings are then not read.
 
 | Adapter | Decoy routes, canary keys, block seconds, repeat limits | Response tripwire | Honey records, strict uploads | `*_FILE` |
 |---|---|---|---|---|
@@ -178,7 +179,7 @@ variable (never a key or a marker). Nothing is ever silently ignored.
 | AWS Lambda `withXDefend`, `createOriginForwarder` | yes (environment) | refused | refused | yes |
 | Lambda@Edge `createEdgeHandler` | yes, as `opts.env` in code (it has no environment) | refused | refused | refused |
 | Google Cloud Functions, Azure Functions `withXDefend` | yes (environment) | refused | refused | yes |
-| Cloudflare Worker (`front/cloudflare/worker.js`) | yes (vars / secrets; canary keys hashed with Web Crypto) | yes: the library's Worker scan (`maxScan`, the 1 s bound, `XDEFEND_TRIPWIRE_ON_TIMEOUT`) | refused | refused (no file system) |
+| Cloudflare Worker (`front/cloudflare/worker.js`) | yes (vars / secrets; canary keys hashed with Web Crypto) | yes: the library's Worker scan (`maxScan`, the 1 s bound, `XDEFEND_TRIPWIRE_ON_TIMEOUT`; with `open`, the rest after the bound is delivered unscanned: the proxy's live scan is not on the Worker yet) | refused | refused (no file system) |
 
 The function wrappers refuse the tripwire, honey records and strict uploads because they hand the request to your code
 in the same process: they never see the response as it is sent, and the platform has parsed the body before them. Run the

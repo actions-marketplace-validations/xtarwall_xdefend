@@ -11,7 +11,7 @@
 //
 // Blocks and rate-limit holds live in memory per Lambda execution environment (each warm instance has its own).
 import { createLiveGuard } from "@xtarwall/xdefend";
-import { trapOptionsSync } from "../traps.js";
+import { trapOptionsSync, parseTraps, decoysSync, sha256Hex } from "../traps.js";
 import { fromForwardedFor, cleanIp, stripHopByHop, parseMode, parseList, logDecision, jsonLog, bodyPolicy, bodyText, bodyGate, decideViews, isBlocking,
   safePath, steeringValue, rewriteForwarding, CLIENT_FORWARDING, MAX_BODY, clampBody } from "../shared.js";
 
@@ -253,7 +253,9 @@ const EDGE_UNTOUCHABLE = ["x-forwarded-for", "x-real-ip", "x-forwarded-proto"];
  *   env?: Record<string, string | undefined> }} [opts]
  */
 export function createEdgeHandler(opts = {}) {
-  const traps = opts.env ? trapOptionsSync(opts.env, "function").guardOptions : {};   // never process.env: Lambda@Edge has none
+  // never process.env (Lambda@Edge has none) and no *_FILE (the settings are in code): parsed with no readFile
+  let traps = {};
+  if (opts.env && !opts.guard) { const t = parseTraps(opts.env, { front: "function" }); const decoys = decoysSync(t.decoys, sha256Hex); traps = decoys ? { ...t.guardOptions, decoys } : t.guardOptions; }
   const guard = opts.guard || createLiveGuard({ mode: opts.mode === "block" ? "block" : "observe", hints: false, ...traps, ...(opts.guardOptions || {}) });
   const log = logOf(opts);
   const policy = bodyPolicy(opts);   // Lambda@Edge has no environment variables

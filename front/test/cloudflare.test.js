@@ -104,7 +104,14 @@ test("trap settings from Worker vars (XDA item 5): decoys, canary keys (Web Cryp
   assert.equal((await w.fetch(req("https://app.example.com/", { headers: { "cf-connecting-ip": "203.0.113.8" } }), e, ctx)).status, 429);
   assert.ok(!JSON.stringify(logs).includes(MARK));
   // refused on the Worker: honey records, strict uploads, any *_FILE; a bad value fails the request with the message
-  for (const bad of [{ XDEFEND_HONEY_RECORDS: "vip=user-1" }, { XDEFEND_STRICT_UPLOADS: "1" }, { XDEFEND_CANARY_KEYS_FILE: "/k" }, { XDEFEND_TRIPWIRE_MARKERS: "short" }]) {
-    await assert.rejects(createOriginWorker({ fetch: f }).fetch(req("https://app.example.com/"), env(bad), ctx), /xdefend: /);
+  for (const [bad, why] of [[{ XDEFEND_HONEY_RECORDS: "vip=user-1" }, /not supported on the Cloudflare Worker/], [{ XDEFEND_STRICT_UPLOADS: "1" }, /not supported on the Cloudflare Worker/],
+    [{ XDEFEND_CANARY_KEYS_FILE: "/k" }, /no file system/], [{ XDEFEND_TRIPWIRE_MARKERS: "short" }, /XDEFEND_TRIPWIRE_MARKERS: entry 1/]]) {
+    await assert.rejects(createOriginWorker({ fetch: f }).fetch(req("https://app.example.com/"), env(bad), ctx), why);
   }
+  // XDEFEND_TRIPWIRE_ON_TIMEOUT reaches the library's Worker scan: closed refuses a response that never ends, after ~1 s
+  const endless = async () => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode("x")); } }));
+  const t0 = Date.now();
+  const r = await createOriginWorker({ fetch: endless, log: false }).fetch(req("https://app.example.com/poll"), env({ XDEFEND_MODE: "block", XDEFEND_TRIPWIRE_MARKERS: MARK, XDEFEND_TRIPWIRE_ON_TIMEOUT: "closed" }), ctx);
+  assert.equal(r.status, 403);
+  assert.ok(Date.now() - t0 >= 900 && Date.now() - t0 < 3000);
 });
