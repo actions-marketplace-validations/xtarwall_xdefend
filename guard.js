@@ -216,6 +216,15 @@ const TRIP_TEXT_ENC = new TextEncoder();
 // per-request budget. (Node's own block-mode buffering is synchronous and never waits, so express() has no timeout path.)
 const TRIP_SCAN_TIMEOUT_MS = 1000;
 const TRIP_ON_TIMEOUT = Object.freeze(["open", "closed"]);
+// response headers that hand the body to the front server (nginx X-Accel-Redirect, Apache / lighttpd X-Sendfile,
+// LiteSpeed X-LiteSpeed-Location, lighttpd X-Lighttpd-Send-File): the file it then sends is never seen by the guard.
+const TRIP_OFFLOAD_HEADERS = Object.freeze(["x-accel-redirect", "x-sendfile", "x-litespeed-location", "x-lighttpd-send-file"]);
+/** the first offload header (lower case) a response carries with a non-empty value, else "". `get(name)` reads one
+ *  response header. Never throws. */
+function tripOffloadHeader(get) {
+  for (const n of TRIP_OFFLOAD_HEADERS) { try { if (String(get(n) ?? "").trim()) return n; } catch { /* ignore */ } }
+  return "";
+}
 /** one write / response chunk as bytes for the tripwire scan: a Uint8Array (Buffer included) as-is, another typed-array
  *  view or ArrayBuffer over its bytes, a string encoded by `enc` (UTF-8 by default; a non-UTF-8 node:http string write —
  *  "latin1" / "base64" / "hex" — is decoded with Buffer when it is available, else UTF-8); anything else, or empty, is
@@ -237,7 +246,8 @@ function tripBytes(chunk, enc) {
   } catch { return null; }
 }
 /** decode the first `cap` bytes across the collected pieces as UTF-8 (non-fatal) AND, when `labels` lists the
- *  response's declared charset (tripCharset), in that charset too, and count how many DISTINCT `markers` appear in
+ *  response's declared charset (tripCharset), in that charset too, AND in the encoding a leading byte-order mark names
+ *  (tripBomTexts, whatever the declared charset), and count how many DISTINCT `markers` appear in
  *  either reading. A marker lying entirely beyond `cap` bytes is NOT seen — the documented maxScan bound; the body is
  *  never buffered past `cap` for the scan. Never throws (a decode / includes failure fails open to no hit). */
 function tripScan(pieces, cap, markers, labels) {
@@ -254,10 +264,42 @@ function tripScan(pieces, cap, markers, labels) {
     }
     const texts = [new TextDecoder("utf-8", { fatal: false }).decode(buf)];
     if (labels) for (const l of labels) { try { texts.push(new TextDecoder(l, { fatal: false }).decode(buf)); } catch { /* checked by tripCharset */ } }
+    for (const t of tripBomTexts(buf)) texts.push(t);
     let count = 0;
     for (const m of markers) if (texts.some((t) => t.includes(m))) count++;
     return { hit: count > 0, count };
   } catch { return { hit: false, count: 0 }; }
+}
+/** UTF-32 (no BOM handling; TextDecoder has no UTF-32): each 4-byte unit as a code point, U+FFFD for a surrogate, a value
+ *  past U+10FFFF or a cut last unit. Never throws. */
+function tripUtf32(buf, le) {
+  try {
+    let out = "";
+    const cps = [];
+    for (let i = 0; i < buf.length; i += 4) {
+      if (i + 4 > buf.length) { cps.push(0xfffd); break; }
+      const cp = le ? (buf[i] | (buf[i + 1] << 8) | (buf[i + 2] << 16) | (buf[i + 3] << 24)) >>> 0 : ((buf[i] << 24) | (buf[i + 1] << 16) | (buf[i + 2] << 8) | buf[i + 3]) >>> 0;
+      cps.push(cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) ? 0xfffd : cp);
+      if (cps.length >= 8192) { out += String.fromCodePoint(...cps); cps.length = 0; }
+    }
+    if (cps.length) out += String.fromCodePoint(...cps);
+    return out;
+  } catch { return ""; }
+}
+/** the extra readings a leading byte-order mark asks for, WHATEVER the declared charset (a browser lets the BOM win over
+ *  Content-Type, so a UTF-16 body labelled utf-8, or with no charset, still shows its text): FF FE = UTF-16LE,
+ *  FE FF = UTF-16BE, FF FE 00 00 = UTF-32LE (and UTF-16LE: both readings), 00 00 FE FF = UTF-32BE. A UTF-8 BOM needs
+ *  nothing (the UTF-8 reading always runs). Only the first bytes of the body are looked at. Never throws. */
+function tripBomTexts(buf) {
+  try {
+    if (!buf || buf.length < 2) return [];
+    const b0 = buf[0], b1 = buf[1];
+    const dec = (l) => { try { return new TextDecoder(l, { fatal: false }).decode(buf); } catch { return ""; } };
+    if (buf.length >= 4 && b0 === 0x00 && b1 === 0x00 && buf[2] === 0xfe && buf[3] === 0xff) return [tripUtf32(buf.subarray(4), false)];
+    if (b0 === 0xff && b1 === 0xfe) return buf.length >= 4 && buf[2] === 0x00 && buf[3] === 0x00 ? [tripUtf32(buf.subarray(4), true), dec("utf-16le")] : [dec("utf-16le")];
+    if (b0 === 0xfe && b1 === 0xff) return [dec("utf-16be")];
+    return [];
+  } catch { return []; }
 }
 const TRIP_CHARSET_RE = /;\s*charset\s*=\s*("[^"]*"|[^;,\s]*)/i;
 const TRIP_NO_CHARSET = Object.freeze({ labels: null, bad: "" });
@@ -1035,7 +1077,8 @@ export function createLiveGuard(opts = {}) {
   }
   /** a response the tripwire could NOT (fully) scan: a content-encoded body ("encoding"), a declared charset this runtime
    *  cannot decode ("charset", nothing matched in its UTF-8 reading), a 206 / Content-Range partial body ("partial", a
-   *  marker may be split across ranges; nothing matched in the part seen). The body is passed through UNCHANGED (fail-OPEN
+   *  marker may be split across ranges; nothing matched in the part seen), an offloaded response ("offload": an
+   *  X-Accel-Redirect / X-Sendfile / ... header hands a file the guard never sees to the front server). The body is passed through UNCHANGED (fail-OPEN
    *  — blocking every compressed response would break normal apps). NEVER SILENT: EVERY such response emits one
    *  `not_scannable` event (with its `reason`) to the local `onEvent` sink ONLY — never to the console reporter, whose
    *  feed would otherwise render it as a false "recorded an outgoing marker" leak; `ref` is null (no marker count). The
@@ -1054,6 +1097,7 @@ export function createLiveGuard(opts = {}) {
     encoding: (ce) => `response tripwire: a response is ${ce}-encoded and was not scanned; mount the guard AFTER your compression middleware so it scans the plaintext body (each such response gets a not_scannable event)`,
     charset: (cs) => `response tripwire: a response declares the charset ${cs}, which cannot be decoded here; only its UTF-8 reading was scanned (each such response gets a not_scannable event)`,
     partial: () => "response tripwire: a 206 / Content-Range partial response was delivered with only the part seen scanned (a marker may be split across ranges; each such response gets a not_scannable event)",
+    offload: (h) => `response tripwire: a response carries ${h}, so the front server sends a file the guard never saw; only the body the app wrote was scanned (each such response gets a not_scannable event)`,
   };
   /** the per-response scan state shared by the node:http wrappers: the first maxScan body bytes, at most ONE decision
    *  event (`reported`) and at most ONE not_scannable event (`flagged`) per response. `headerOf(name)` reads a response
@@ -1070,6 +1114,11 @@ export function createLiveGuard(opts = {}) {
     /** the app's content-encoding ("" = identity): the snapshot once taken, else (nothing has left the guard yet) live */
     t.encoding = () => (t.ce !== null ? t.ce : readCE());
     t.unscannable = (reason, arg) => { if (t.flagged) return; t.flagged = true; warnNotScannable(info, reason, TRIP_WARN[reason](arg)); };
+    /** an offloaded response (X-Accel-Redirect / X-Sendfile / ...): the name of its header, else "" */
+    t.offloadHeader = () => tripOffloadHeader(headerOf);
+    /** a DELIVERED offloaded response gets its one not_scannable event (reason "offload"), whatever its own body held:
+     *  the file the front server sends was never seen. Called where the response is delivered (never on a refusal). */
+    t.offload = () => { try { const h = t.offloadHeader(); if (h) t.unscannable("offload", h); } catch (e) { onError(e); } };
     const partial = () => { let s = 0, cr = ""; try { s = Number(res.statusCode); } catch { s = 0; } try { cr = String(headerOf("content-range") || ""); } catch { cr = ""; } return s === 206 || !!cr; };
     /** scan what is held (UTF-8 + the declared charset); a clean scan of a non-empty body in an undecodable charset, or
      *  of a partial (206) body, flags the response not_scannable. */
@@ -1077,7 +1126,8 @@ export function createLiveGuard(opts = {}) {
       let ct = ""; try { ct = headerOf("content-type"); } catch { ct = ""; }
       const cs = tripCharset(ct);
       const r = tripScan(t.pieces, tripMaxScan, tripMarkers, cs.labels);
-      if (!r.hit && t.plen) { if (cs.bad) t.unscannable("charset", cs.bad); else if (partial()) t.unscannable("partial"); }
+      // an offloaded response is flagged "offload" where it is delivered (t.offload), which wins over charset / partial
+      if (!r.hit && t.plen && !t.offloadHeader()) { if (cs.bad) t.unscannable("charset", cs.bad); else if (partial()) t.unscannable("partial"); }
       return r;
     };
     /** a DELIVERED body (observe mode, or a block-mode response that went live): record a marker as `observed`, once.
@@ -1086,6 +1136,7 @@ export function createLiveGuard(opts = {}) {
       if (t.reported) return;
       t.reported = true;
       try {
+        t.offload();
         const ce = t.encoding();
         if (ce) { if (t.plen) t.unscannable("encoding", ce); return; }
         const { hit, count } = t.scan();
@@ -1180,7 +1231,7 @@ export function createLiveGuard(opts = {}) {
     const t = tripTracker(res, info, headerNow);
     // t.freeze() first: the app's content-encoding is snapshotted before the head or a byte leaves the guard (an outer
     // compression() may set its own as soon as they do; with no stashed writeHead the head leaves inside replayWrites).
-    const replayHead = () => { t.freeze(); restore(); if (headArgs && origWriteHead) { try { origWriteHead.apply(res, headArgs); } catch (e) { onError(e); } } headArgs = null; };
+    const replayHead = () => { t.freeze(); restore(); t.offload(); if (headArgs && origWriteHead) { try { origWriteHead.apply(res, headArgs); } catch (e) { onError(e); } } headArgs = null; };
     const replayWrites = () => { t.freeze(); restore(); for (const [c, e] of calls) { try { origWrite.call(res, c, e); } catch (err) { onError(err); } } calls.length = 0; };
     const toLive = () => { if (state !== "buffering") return; state = "live"; t.freeze(); replayHead(); replayWrites(); };
     /** a delivered (live) chunk: counted up to maxScan, recorded at a full window. Never throws. */
@@ -1329,15 +1380,23 @@ export function createLiveGuard(opts = {}) {
    *  read simply does not match (fail-open, an inherent limit). Fail-OPEN throughout. */
   async function scanWorkerResponse(resp, info, ctx) {
     try {
-      if (!resp || !resp.body || resp.webSocket || resp.status === 101 || resp.status === 204 || resp.status === 205 || resp.status === 304) return resp;
+      if (!resp || resp.webSocket || resp.status === 101) return resp;
+      const wait = (tasks) => { if (tasks && tasks.length && ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(Promise.all(tasks)); };
+      // an offloaded response (X-Accel-Redirect / X-Sendfile / ...): the front server sends a file this scan never sees,
+      // so a delivered one gets a not_scannable "offload" event; any body it carries is still scanned (a hit is refused)
+      const offload = tripOffloadHeader((n) => resp.headers.get(n));
+      const flagOffload = () => (offload ? warnNotScannable(info, "offload", TRIP_WARN.offload(offload)) : []);
+      if (!resp.body || resp.status === 204 || resp.status === 205 || resp.status === 304) { wait(flagOffload()); return resp; }
       const ctype = resp.headers.get("content-type") || "";
       const sse = /^text\/event-stream\b/i.test(ctype);
       const cs = tripCharset(ctype);
       const partial = resp.status === 206 || !!resp.headers.get("content-range");
-      const wait = (tasks) => { if (tasks && tasks.length && ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(Promise.all(tasks)); };
-      /** a clean scan of a non-empty body in an undecodable charset, or of a partial body: one not_scannable event */
+      /** a delivered offloaded response: one not_scannable "offload" event; else a clean scan of a non-empty body in an
+       *  undecodable charset, or of a partial body: one not_scannable event */
       const flagClean = (result) => {
-        if (result.hit || !result.bytes) return [];
+        if (result.hit) return [];
+        if (offload) return flagOffload();
+        if (!result.bytes) return [];
         if (cs.bad) return warnNotScannable(info, "charset", TRIP_WARN.charset(cs.bad));
         if (partial) return warnNotScannable(info, "partial", TRIP_WARN.partial());
         return [];
@@ -1385,7 +1444,7 @@ export function createLiveGuard(opts = {}) {
       // in the background and record a delivered marker as observed
       const task = scanBounded(resp.clone().body.getReader()).then((result) => {
         if (result.timedOut) { const t = emitTripTimeout(info, "not_scannable", result.bytes); return t.length ? Promise.all(t) : undefined; }
-        if (result.hit) { const t = emitTripTasks(info, "observed", result.count); return t.length ? Promise.all(t) : undefined; }
+        if (result.hit) { const t = [...emitTripTasks(info, "observed", result.count), ...flagOffload()]; return t.length ? Promise.all(t) : undefined; }
         const t = flagClean(result); return t.length ? Promise.all(t) : undefined;
       }).catch(onError);
       if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(task);

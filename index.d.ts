@@ -243,10 +243,12 @@ export interface GuardEvent {
   timestamp: number;
   /** ONLY on a response_tripwire `not_scannable` (or a refused timeout): "encoding" = content-encoded body; "charset" =
    *  a declared charset this runtime cannot decode (nothing matched in its UTF-8 reading); "partial" = a 206 /
-   *  Content-Range body (nothing matched in the part seen); "scan_timeout" = a Worker scan hit its time bound (action
+   *  Content-Range body (nothing matched in the part seen); "offload" = the response carries X-Accel-Redirect /
+   *  X-Sendfile / X-LiteSpeed-Location / X-Lighttpd-Send-File, so the front server sends a file the guard never saw (the
+   *  body the app wrote was still scanned; a marker in it is refused or recorded); "scan_timeout" = a Worker scan hit its time bound (action
    *  "not_scannable" = delivered with only the buffered part checked, "blocked" = refused because onTimeout is "closed";
    *  ref is null — only the first bytesScanned bytes were checked; a marker in them is a normal hit, not a timeout) */
-  reason?: "encoding" | "charset" | "partial" | "scan_timeout";
+  reason?: "encoding" | "charset" | "partial" | "offload" | "scan_timeout";
   /** scan_timeout only: bytes read before the time bound */
   bytesScanned?: number;
   /** scan_timeout only: the maxScan byte limit the scan was reading towards */
