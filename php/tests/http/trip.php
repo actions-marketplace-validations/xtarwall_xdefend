@@ -21,6 +21,9 @@ $extra = [
     'x-removed-flush-block' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
     'x-idiom' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
     'x-shutdown-echo' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
+    'x-wp-flush' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
+    'x-wp-flush-observe' => ['mode' => 'observe', 'tripwire' => ['markers' => [$mark]]],
+    'x-shutdown-clean' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
     'x-fatal' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
     'x-exit' => ['mode' => 'observe', 'tripwire' => ['markers' => [$mark]]],
     'x-range' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
@@ -87,6 +90,26 @@ switch ($id) {
         });
         echo 'clean ';
         exit;
+    case 'x-wp-flush':
+    case 'x-wp-flush-observe':
+        // WordPress: wp_ob_end_flush_all() on the shutdown hook ends every buffer with ob_end_flush()
+        register_shutdown_function(static function (): void {
+            while (ob_get_level()) {
+                ob_end_flush();
+            }
+        });
+        echo "row $mark";
+        return;
+    case 'x-shutdown-clean':
+        // an ob_end_clean() during shutdown is still a removal: what follows goes out unscanned, with an event
+        register_shutdown_function(static function () use ($mark): void {
+            while (ob_get_level()) {
+                ob_end_clean();
+            }
+            echo "late $mark";
+        });
+        echo 'page';
+        return;
     case 'x-fatal':
         ini_set('display_errors', '1');
         ini_set('html_errors', '0');

@@ -21,8 +21,9 @@ namespace XDefend;
  * not_scannable event ("the output buffer was removed by the app"): what was delivered until then is recorded first
  * (observe, or a block-mode body that went live), an ob_end_flush() first decides on what is held, and what the app
  * writes afterwards goes out unscanned. The end of the request is told apart by a flag a shutdown function sets (PHP
- * runs shutdown functions before it flushes the remaining buffers); fastcgi_finish_request() /
- * litespeed_finish_request() ending the buffers early is not a removal.
+ * runs shutdown functions before it flushes the remaining buffers); an ob_end_flush() inside a shutdown function
+ * (WordPress's wp_ob_end_flush_all) and fastcgi_finish_request() / litespeed_finish_request() ending the buffers early
+ * are not removals.
  */
 final class TripBuffer
 {
@@ -44,6 +45,9 @@ final class TripBuffer
     private ?string $bad = null;
     /** set by the last shutdown function: a FINAL call after it is the request's end, not a removal by the app */
     private bool $ending = false;
+    /** set by the first shutdown function: an ob_end_flush() during shutdown (WordPress's wp_ob_end_flush_all) ends the
+     *  response with what is held scanned, so it is not a removal; an ob_end_clean() there still is */
+    private bool $shutdown = false;
 
     public function __construct(Tripwire $trip, array $info, bool $block)
     {
@@ -59,8 +63,9 @@ final class TripBuffer
         if (!ob_start([$b, 'handle'], 1)) {
             return false;
         }
-        // registered from inside a shutdown function, so it runs after every one the app registers later too
+        // the first marks the shutdown phase; the nested one runs after every shutdown function the app registers later
         register_shutdown_function(static function () use ($b): void {
+            $b->shuttingDown();
             register_shutdown_function([$b, 'end']);
         });
         return true;
@@ -70,6 +75,12 @@ final class TripBuffer
     public function end(): void
     {
         $this->ending = true;
+    }
+
+    /** the request reached its shutdown functions */
+    public function shuttingDown(): void
+    {
+        $this->shutdown = true;
     }
 
     /** the ob_start callback */
@@ -93,7 +104,8 @@ final class TripBuffer
 
     private function step(string $out, int $phase, bool &$appended): string
     {
-        $removed = ($phase & PHP_OUTPUT_HANDLER_FINAL) !== 0 && !$this->ending && !self::finishing();
+        $removed = ($phase & PHP_OUTPUT_HANDLER_FINAL) !== 0 && !$this->ending
+            && !($this->shutdown && ($phase & PHP_OUTPUT_HANDLER_CLEAN) === 0) && !self::finishing();
         $r = $this->run($out, $phase, $appended);
         if ($removed) {
             // the app removed the buffer before the request ended: what it writes next goes out unscanned

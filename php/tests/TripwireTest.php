@@ -253,6 +253,14 @@ T::test('tripwire: an app that removes the guard\'s buffer gets a not_scannable 
     // a handler that does not remove the buffer: the request's own end is not a removal (exit, a shutdown function)
     [$s, , $b, $e] = trip_get('x-shutdown-echo');
     T::eq([403, 'Forbidden', ['blocked']], [$s, $b, array_column($e, 'action')]);
+    // WordPress's wp_ob_end_flush_all() (ob_end_flush in a shutdown function) is the response's end, not a removal
+    [$s, , $b, $e] = trip_get('x-wp-flush');
+    T::eq([403, 'Forbidden', ['blocked']], [$s, $b, array_column($e, 'action')]);
+    [$s, , $b, $e] = trip_get('x-wp-flush-observe');
+    T::eq([200, "row $mark", ['observed']], [$s, $b, array_column($e, 'action')]);
+    // an ob_end_clean() in a shutdown function still is
+    [$s, , $b, $e] = trip_get('x-shutdown-clean');
+    T::eq([200, "late $mark", ['not_scannable']], [$s, $b, array_column($e, 'action')]);
     Server::stopAll();
     @unlink(trip_events_file());
 });

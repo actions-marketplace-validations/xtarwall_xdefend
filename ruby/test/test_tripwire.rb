@@ -220,15 +220,16 @@ class TestTripwire < Minitest::Test
       f.flush
       file_body = Struct.new(:to_path) { def each; yield File.binread(to_path); end }.new(f.path)
       app = ->(_e) { [200, {}, file_body] }
-      env = -> { Rack::MockRequest.env_for("/x", "sendfile.type" => "x-sendfile") }
+      env = -> { Rack::MockRequest.env_for("/x", "sendfile.type" => "X-Sendfile") } # Rack 2.2 matches it case-sensitively
+      hdr = ->(h) { XDefend::Tripwire.header(h, "x-sendfile") }
       # block mode, an env-driven Rack::Sendfile inside the guard: offload is off for the inner app, the file is scanned
       e = env.call
       s, = XDefend::Rack.new(Rack::Sendfile.new(app), guard("block", { "markers" => [MARK] }, ev)).call(e)
-      assert_equal [403, ["blocked"], "x-sendfile"], [s, ev.map { |x| x["action"] }, e["sendfile.type"]]
+      assert_equal [403, ["blocked"], "X-Sendfile"], [s, ev.map { |x| x["action"] }, e["sendfile.type"]]
       # a constructor-set variation cannot be turned off: delivered offloaded, with a not_scannable event
       ev.clear
-      s, h, = XDefend::Rack.new(Rack::Sendfile.new(app, "x-sendfile"), guard("block", { "markers" => [MARK] }, ev)).call(env.call)
-      assert_equal [200, f.path, ["not_scannable"]], [s, h["x-sendfile"], ev.map { |x| x["action"] }]
+      s, h, = XDefend::Rack.new(Rack::Sendfile.new(app, "X-Sendfile"), guard("block", { "markers" => [MARK] }, ev)).call(env.call)
+      assert_equal [200, f.path, ["not_scannable"]], [s, hdr.call(h), ev.map { |x| x["action"] }]
       # observe mode: same
       ev.clear
       s, = XDefend::Rack.new(Rack::Sendfile.new(app), guard("observe", { "markers" => [MARK] }, ev)).call(env.call)
@@ -237,7 +238,7 @@ class TestTripwire < Minitest::Test
       ev.clear
       File.write(f.path, "clean file")
       s, h, = Rack::Sendfile.new(XDefend::Rack.new(app, guard("block", { "markers" => [MARK] }, ev))).call(env.call)
-      assert_equal [200, f.path, []], [s, h["x-sendfile"], ev]
+      assert_equal [200, f.path, []], [s, hdr.call(h), ev]
     end
   end
 
