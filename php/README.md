@@ -138,7 +138,7 @@ guard object lives across requests there and already keeps the tables.
   `404`, probe `403`); only the carry-over to the next request is skipped, and `onError` is told `shared block
   skipped: set proxyHops or ipOf` (once per request under FPM / `php -S`, once per process in a long-running CLI
   server). So behind a proxy or load balancer, set `proxyHops` (or `ipOf`), or decoy blocks and 429 holds will not
-  carry across requests; behind a CDN whose edge addresses are public (Cloudflare and the like), set them too, or the
+  carry across requests; behind a CDN or hosted load balancer whose edge addresses are public, set them too, or the
   edge address is the source and is shared by every visitor on that edge. Laravel / Symfony: with `proxyHops` 0 the
   check reads the framework's peer (`REMOTE_ADDR`), not `getClientIp()`, so set `proxyHops` (or `ipOf`) even when
   TrustProxies / trusted proxies is configured.
