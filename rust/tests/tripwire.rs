@@ -19,7 +19,7 @@ use xdefend::{Event, JsValue, Mode, Options, RateLimit, ResponseTripwire};
 /// the shared-file features this port runs: a body scanned in its declared charset (and an undecodable one read as UTF-8
 /// with a not_scannable event when clean), a clean 206 / Content-Range partial body flagged not_scannable, a body read in
 /// the encoding its leading byte-order mark names whatever the declared charset
-const CAPS: &[&str] = &["charset", "partial", "bom"];
+const CAPS: &[&str] = &["charset", "partial", "bom", "offload"];
 
 /// a `{ hex }` chunk's raw bytes
 fn hex(h: &str) -> Vec<u8> {

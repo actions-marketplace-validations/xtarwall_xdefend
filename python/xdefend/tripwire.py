@@ -913,6 +913,7 @@ def _django_scan(s, guard, response, make_refusal):
                 s.event("blocked", n)
                 return make_refusal()
             if n:
+                s.offload_release()      # guard.js order: a delivered offloaded response's not_scannable event first
                 s.event("observed", n)   # observe mode, or a block-mode event stream delivered live
             return response
         if block and not sse:

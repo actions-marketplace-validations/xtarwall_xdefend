@@ -139,9 +139,10 @@ final class Tripwire
         $head = strlen($body) > $this->maxScan ? substr($body, 0, $this->maxScan) : $body;
         $texts = [$head];
         $labels = $charset !== null && !in_array($charset, self::UTF8_LIKE, true) ? self::labels($charset) : [];
-        $bom = self::bom($head);
-        if ($bom !== null && $bom !== 'UTF-8' && !in_array($bom, $labels, true)) {
-            $labels[] = $bom; // whatever the declared charset (or none): the BOM's reading is searched too
+        foreach (self::boms($head) as $bom) {
+            if ($bom !== 'UTF-8' && !in_array($bom, $labels, true)) {
+                $labels[] = $bom; // whatever the declared charset (or none): the BOM's reading is searched too
+            }
         }
         foreach ($labels as $l) {
             $alt = self::decode($head, $l);
@@ -171,15 +172,27 @@ final class Tripwire
         return self::decodable($charset) ? [$charset, null] : [null, $charset];
     }
 
-    /** the encoding a leading byte-order mark names (UTF-8 / UTF-16LE / UTF-16BE / UTF-32LE / UTF-32BE), null for none */
+    /** the encoding a leading byte-order mark names (UTF-8 / UTF-16LE / UTF-16BE / UTF-32LE / UTF-32BE), null for none;
+     *  FF FE 00 00 names UTF-32LE first (boms() lists every reading a leading mark allows) */
     public static function bom(string $head): ?string
     {
+        return self::boms($head)[0] ?? null;
+    }
+
+    /**
+     * every encoding a leading byte-order mark may name: FF FE 00 00 is a UTF-32LE mark AND a UTF-16LE mark followed by a
+     * NUL character, so both readings are searched (as .NET does); any other mark names one encoding
+     * @return list<string>
+     */
+    public static function boms(string $head): array
+    {
+        $out = [];
         foreach (self::BOMS as $b => $enc) {
             if (strncmp($head, $b, strlen($b)) === 0) {
-                return $enc;
+                $out[] = $enc;
             }
         }
-        return null;
+        return $out;
     }
 
     /**
@@ -440,7 +453,7 @@ final class Tripwire
             $body = $response->getContent();
             if ($body === false) {
                 if ($response instanceof \Symfony\Component\HttpFoundation\StreamedResponse) {
-                    $this->wrapStreamed($info, $response, $block, $hdrs); // the buffer flags offload / charset / partial
+                    $this->wrapStreamed($info, $response, $block); // the buffer flags offload / charset / partial
                     return false;
                 }
                 if (!$response instanceof \Symfony\Component\HttpFoundation\BinaryFileResponse) {
@@ -467,12 +480,13 @@ final class Tripwire
                 $this->event($info, 'blocked', $n);
                 return true;
             }
-            if ($n > 0) {
-                $this->event($info, 'observed', $n);
-            }
+            // guard.js order: a delivered offloaded response's not_scannable event first, then the observed one
             if ($offload) {
                 $this->notScannable($info, 'offload', 'an offloaded file');
-            } elseif ($n === 0) {
+            }
+            if ($n > 0) {
+                $this->event($info, 'observed', $n);
+            } elseif (!$offload) {
                 $this->cleanScan($info, (string) $body, $bad, $partial);
             }
             return false;
@@ -483,7 +497,7 @@ final class Tripwire
     }
 
     /** run a StreamedResponse's callback inside a TripBuffer (see refuseHttpFoundation); a callback it cannot read is flagged */
-    private function wrapStreamed(array $info, $response, bool $block, array $hdrs): void
+    private function wrapStreamed(array $info, $response, bool $block): void
     {
         $cb = null;
         if (method_exists($response, 'getCallback')) {
@@ -497,7 +511,10 @@ final class Tripwire
             return;
         }
         $trip = $this;
-        $status = (int) $response->getStatusCode();
+        // the headers and status are read when the callback runs (FIX-LIST-XDC 14), not now: a listener or middleware that
+        // runs after the guard may still change them before the response is sent
+        $hdrs = static fn (): array => self::bagHeaders($response->headers);
+        $status = static fn (): int => (int) $response->getStatusCode();
         $response->setCallback(static function () use ($trip, $info, $block, $hdrs, $status, $cb) {
             $b = new TripBuffer($trip, $info, $block, $hdrs, $status);
             $base = ob_get_level();

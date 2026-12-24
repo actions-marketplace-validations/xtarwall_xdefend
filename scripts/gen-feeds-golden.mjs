@@ -55,7 +55,7 @@ const HMAC = { secret: "s3cr3t-key", value: "alice@example.com" };
 
 // response_tripwire events (inputs only): every formatter's output for observed / blocked / not_scannable with each
 // reason a port emits, and the JS Worker's scan_timeout. One master copy, read in place by the Python, Go, JVM and .NET
-// feeds tests (PHP, Ruby and Rust do not read it yet).
+// feeds tests, and by the PHP, Ruby and Rust feeds tests.
 export const TRIP_GOLDEN_PATH = "python/tests/fixtures/tripwire_feed_golden.json";
 const TRIP_EVENTS = [
   {"type": "response_tripwire", "ruleId": null, "method": "GET", "path": "/export", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000, "action": "observed", "ref": "1"},
@@ -74,7 +74,9 @@ const TRIP_EVENTS = [
   {"type": "response_tripwire", "action": "not_scannable", "ruleId": null, "ref": null, "reason": "upgrade", "method": "GET", "path": "/export", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000},
   {"type": "response_tripwire", "action": "not_scannable", "ruleId": null, "ref": null, "reason": "unscanned", "method": "GET", "path": "/export", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000},
   {"type": "response_tripwire", "action": "not_scannable", "ruleId": null, "ref": null, "reason": "async", "method": "GET", "path": "/export", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000},
-  {"type": "response_tripwire", "action": "not_scannable", "ruleId": null, "ref": null, "reason": "file", "method": "GET", "path": "/export", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000}
+  {"type": "response_tripwire", "action": "not_scannable", "ruleId": null, "ref": null, "reason": "file", "method": "GET", "path": "/export", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000},
+  {"type": "response_tripwire", "action": "not_scannable", "ruleId": null, "ref": null, "reason": "stream", "method": "GET", "path": "/export", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000},
+  {"type": "response_tripwire", "action": "not_scannable", "ruleId": null, "ref": null, "reason": "buffer", "method": "GET", "path": "/export", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000}
 ];
 
 /** the response_tripwire golden as the exact text the copy holds (1-space JSON + newline). */

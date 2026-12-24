@@ -11,7 +11,7 @@ require "rack/mock"
 
 class TestTripwire < Minitest::Test
   TRIP = load_json(File.join(REPO, "conformance", "tripwire-cases.json"))
-  CAPS = %w[untypedOptions charset partial bom].freeze
+  CAPS = %w[untypedOptions charset partial bom offload].freeze
   REASONS = %w[encoding charset partial offload stream upgrade].freeze
   THROWS = { "not a string" => "(not a string)", "not an object" => "must be { markers",
              "no usable marker" => "no usable marker", "onTimeout" => "onTimeout must be" }.freeze
@@ -139,6 +139,8 @@ class TestTripwire < Minitest::Test
     assert_equal [], bad
     assert_equal want, ran
     assert_operator ran, :>=, 57
+    # exact: only the 3 flush cases skip (Rack has no explicit flush); a new shared case that skips is a missing feature
+    assert_equal 3, TRIP["responses"].size - want, "response cases skipped by Rack"
   end
 
   def test_block_mode_hides_range_and_forces_identity_then_restores_the_env
