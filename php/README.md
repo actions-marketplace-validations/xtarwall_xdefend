@@ -23,7 +23,7 @@ auto_prepend_file = /path/to/vendor/xtarwall/xdefend/prepend.php
 
 Options come from the environment (`XDEFEND_MODE=block`, `XDEFEND_DISABLE=rule.a,rule.b`, `XDEFEND_HINTS=0`,
 `XDEFEND_PROXY_HOPS=1`, `XDEFEND_MAX_READ`, `XDEFEND_MAX_UPLOAD`, decoy routes `XDEFEND_DECOYS=/admin-old,/wp-login.php`
-(exact paths, comma-separated; a touch answers 404 and, with the shared store, that source's next request 403; a bad
+(exact paths, comma-separated, not `/` alone; a touch answers 404 and, with the shared store, that source's next request 403; a bad
 entry is written to the error log and leaves only the decoy routes off), and the response tripwire below:
 `XDEFEND_TRIPWIRE_MARKERS` or `XDEFEND_TRIPWIRE_MARKERS_FILE`, `XDEFEND_TRIPWIRE_MAX_SCAN`; under FPM set them with
 `env[XDEFEND_MODE] = block` in the pool).
@@ -216,11 +216,7 @@ guard object lives across requests there and already keeps the tables.
   two /32s flood every record, and fresh IPv4 decoy touchers and fresh touchers in a third /32 are all still 403 on
   their next request). Repeat-match windows are only counts, so a family's full window half makes room: a network at
   its share drops its own oldest window, else that family's most crowded network's oldest goes, and a new source is
-  counted. The one exception: a window already at the threshold (a source whose hold was refused, below) is never
-  dropped for another network's source; when nothing else can go, the NEW window still goes in, so a new source is
-  always counted: one past its network's share, after that in place of its OWN network's threshold window closest to
-  expiry (a network churns only itself), and beside a family full of them in 8 extra window slots per family; past
-  those 40, the family's threshold window closest to expiry goes.
+  always counted.
   A source whose 429 hold is refused at a cap keeps its own repeat-match window, so that source (and only it) still
   gets 429 while its window is at the `matches` threshold, with `Retry-After` set to when it drops below. There is no
   shared bucket for a record or a network: a full hold table never turns away an unrelated clean visitor.
@@ -228,7 +224,8 @@ guard object lives across requests there and already keeps the tables.
   once a day) and the next write replaces it. A temp file left by a worker killed mid-write is swept after 5 minutes. If
   the default folder is refused (on a shared host another local user can pre-create `/tmp/xdefend-<your uid>`), a
   second default (`xdefend-<uid>-<hash of the app root>`) is used, then `~/.cache/xdefend` in your own home folder
-  (from `posix_getpwuid()`, else `$HOME`), which no other user can create, each checked the same way; if all are
+  (from `posix_getpwuid()`, else `$HOME`), which no other user can create, each checked the same way (the home one
+  never when that home is, holds or sits under the document root, where the store and its key could be served); if all are
   refused (for example a `www-data` home you cannot write), `onError` is told to set
   `XDEFEND_SHARED_STATE_DIR` (or the `dir` option): once per process, so once per request under FPM, as there is no
   folder to keep a marker in. A store folder that is a symlink, not ours or open to others, a symlinked

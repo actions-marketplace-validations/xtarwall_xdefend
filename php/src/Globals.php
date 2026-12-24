@@ -437,7 +437,8 @@ final class Globals
      * decoy routes from the environment (0.1.8 item 9): XDEFEND_DECOYS="/admin-old,/wp-login.php", a comma-separated list
      * of exact request paths (no query string: '/admin-old?x=1' still matches '/admin-old'; a path with a query or
      * fragment is refused). Each entry is trimmed; blanks and repeats are dropped; each must start with '/', hold no
-     * whitespace, control character, '?' or '#', and be at most ENV_DECOY_MAX_BYTES; at most ENV_DECOYS_MAX entries.
+     * whitespace, control character, '?' or '#', not be '/' alone (every home-page visitor would be blocked), and be at
+     * most ENV_DECOY_MAX_BYTES; at most ENV_DECOYS_MAX entries.
      * A touch answers 404 and, with the shared store, the source's next request 403 (the decoyId is 'env:' + the path).
      * Null when unset or blank; throws InvalidArgumentException naming the variable and entry number on a bad entry.
      * @param callable(string): ?string $env
@@ -454,9 +455,9 @@ final class Globals
             if ($p === '' || isset($routes[$p])) {
                 continue;
             }
-            if ($p[0] !== '/' || strlen($p) > self::ENV_DECOY_MAX_BYTES || preg_match('/[\x00-\x20\x7f?#]/', $p)) {
-                throw new \InvalidArgumentException('XDEFEND_DECOYS entry ' . ($i + 1) . ': a decoy route is a path starting with /'
-                    . ' (no spaces, control characters, ? or #), at most ' . self::ENV_DECOY_MAX_BYTES . ' bytes');
+            if ($p[0] !== '/' || $p === '/' || strlen($p) > self::ENV_DECOY_MAX_BYTES || preg_match('/[\x00-\x20\x7f?#]/', $p)) {
+                throw new \InvalidArgumentException('XDEFEND_DECOYS entry ' . ($i + 1) . ': a decoy route is a path starting with /,'
+                    . ' not / alone (the home page; no spaces, control characters, ? or #), at most ' . self::ENV_DECOY_MAX_BYTES . ' bytes');
             }
             if (count($routes) >= self::ENV_DECOYS_MAX) {
                 throw new \InvalidArgumentException('XDEFEND_DECOYS: at most ' . self::ENV_DECOYS_MAX . ' decoy routes');

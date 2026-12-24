@@ -682,11 +682,10 @@ T::test('shared state (FIX-LIST 22): one IPv6 /48 touching decoys from 5000 /64s
 });
 
 /** a fresh one-record store, a +1 ms clock and the cap message counter */
-function xdCapGuard(array &$errs, array $extra = [], ?string &$dirOut = null): callable
+function xdCapGuard(array &$errs, array $extra = []): callable
 {
     XDefend\SharedState::resetToldForTests();
     $dir = xdTmpDir();
-    $dirOut = $dir;
     $t = 1.0e12;
     $clock = static function () use (&$t): float {
         return $t += 1;
@@ -1201,6 +1200,30 @@ T::test('XD018 1: both temp default folders refused (one open to others, as if a
     T::eq("$base/home/.cache/xdefend", $dirs[2], 'the third is ~/.cache/xdefend');
     T::eq(2, count(XDefend\SharedState::defaultDirsFor('/srv/app', "$base/tmp", null)), 'no home folder: the two temp folders only');
     T::eq(2, count(XDefend\SharedState::defaultDirsFor('/srv/app', "$base/tmp", '')), 'an empty home: the two temp folders only');
+    // REVIEW-XD-PR72 LOW: a home that is, holds or sits under the document root is refused (its store and HMAC key
+    // could be served); the defaults then end in NO_FOLDER as on 0.1.7
+    mkdir("$base/home/public_html", 0700);
+    foreach (["$base/home" => 'is', "$base/home/" => 'is (trailing /)', "$base/home/public_html" => 'holds', $base => 'sits under'] as $docRoot => $how) {
+        T::eq(2, count(XDefend\SharedState::defaultDirsFor('/srv/app', "$base/tmp", "$base/home", $docRoot)), "a home that $how the document root: refused");
+    }
+    T::eq(3, count(XDefend\SharedState::defaultDirsFor('/srv/app', "$base/tmp", "$base/home", "$base/tmp")), 'an unrelated document root: kept');
+    T::eq(3, count(XDefend\SharedState::defaultDirsFor('/srv/app', "$base/tmp", "$base/home", "$base/homework")), 'a sibling sharing a name prefix: kept');
+    T::eq(3, count(XDefend\SharedState::defaultDirsFor('/srv/app', "$base/tmp", "$base/home", '')), 'no document root known: kept');
+    $h = XDefend\SharedState::homeDir();
+    if ($h !== null) { // the late default reads $_SERVER['DOCUMENT_ROOT']
+        $m = new \ReflectionMethod(XDefend\SharedState::class, 'defaultDirs'); // PHP >= 8.1: no setAccessible needed
+        $old = $_SERVER['DOCUMENT_ROOT'] ?? null;
+        $_SERVER['DOCUMENT_ROOT'] = $h;
+        try {
+            T::eq(null, $m->invoke(null, '/srv/app')[2](), 'the home default is refused when DOCUMENT_ROOT is the home');
+        } finally {
+            if ($old === null) {
+                unset($_SERVER['DOCUMENT_ROOT']);
+            } else {
+                $_SERVER['DOCUMENT_ROOT'] = $old;
+            }
+        }
+    }
     $want = function_exists('posix_getpwuid') && function_exists('posix_geteuid')
         ? ((posix_getpwuid(posix_geteuid()) ?: [])['dir'] ?? null) : (getenv('HOME') ?: null);
     T::eq($want ?: null, XDefend\SharedState::homeDir(), 'home from posix_getpwuid(), else $HOME');
@@ -1329,113 +1352,13 @@ T::test('XD018 12: a greedy flood needs >= 8 distinct /32s (IPv6) or /16s (IPv4)
     }
 });
 
-T::test('XD018 13: a new source is still counted in a record flooded with threshold windows (refused holds): a /24 whose share is all threshold windows, and a family half of them; across requests', function (): void {
-    XDefend\SharedState::$forceRecordForTests = '00';
-    try {
-        $hit = '/?file=../../../../etc/passwd';
-        $errs = [];
-        $mk = xdCapGuard($errs, ['rateLimit' => ['matches' => 2, 'perSeconds' => 60, 'holdSeconds' => 600]], $dir);
-        $v4c = static function () use ($dir): int { // IPv4 repeat-match windows stored in the forced record
-            $n = 0;
-            foreach (glob($dir . '/*-r-*.json') ?: [] as $f) {
-                foreach (json_decode((string) file_get_contents($f), true)['c'] ?? [] as $e) {
-                    $n += strncmp((string) ($e[3][1] ?? ''), '4.', 2) === 0 ? 1 : 0;
-                }
-            }
-            return $n;
-        };
-        $two = static function (string $ip) use ($mk, $hit): void {
-            $mk()->decide(xdReq($hit, $ip));
-            $mk()->decide(xdReq($hit, $ip));
-        };
-        $share = XDefend\SharedState::WIDE_SHARE;
-        for ($n = 0; $n < intdiv(XDefend\SharedState::FAMILY_CAP, $share); $n++) { // the IPv4 hold half full
-            for ($i = 0; $i < $share; $i++) {
-                $two('45.' . (90 + $n) . ".$i.1");
-            }
-        }
-        $two('45.120.0.1');
-        $two('45.120.0.2'); // the /24's window share (NET_SHARE 2) is now all threshold windows
-        T::eq([XDefend\SharedState::CAP], $errs, 'their holds were refused at the cap');
-        $two('45.120.0.3');
-        T::eq(429, $mk()->decide(xdReq('/', '45.120.0.3'))['respond']['status'] ?? null, 'a new source in that /24 is counted (its own window reaches the threshold)');
-        T::eq(429, $mk()->decide(xdReq('/', '45.120.0.1'))['respond']['status'] ?? null, 'the first threshold window stays');
-        for ($n = 0; $n < 8; $n++) { // a whole family half of threshold windows
-            for ($i = 0; $i < $share; $i++) {
-                $two('45.' . (110 + $n) . ".$i.1");
-            }
-        }
-        $two('198.51.100.7');
-        T::eq(429, $mk()->decide(xdReq('/', '198.51.100.7'))['respond']['status'] ?? null, 'a new source in a family half of threshold windows is counted');
-        T::eq(429, $mk()->decide(xdReq('/', '45.110.0.1'))['respond']['status'] ?? null, 'threshold windows are not dropped for another network');
-        // one /24 whose holds are all refused churns only its own windows: share + 1 at most, never the family
-        $before = $v4c();
-        for ($i = 1; $i <= 50; $i++) {
-            $two("45.130.7.$i");
-        }
-        T::ok($v4c() - $before <= XDefend\SharedState::NET_SHARE + 1, 'a one-/24 flood of threshold windows keeps at most its share + 1 (' . ($v4c() - $before) . ')');
-        T::eq(429, $mk()->decide(xdReq('/', '198.51.100.7'))['respond']['status'] ?? null, 'another network\'s threshold window stays');
-        $two('192.0.2.77');
-        T::eq(429, $mk()->decide(xdReq('/', '192.0.2.77'))['respond']['status'] ?? null, 'a new source in a third /16 is counted after the /24 flood');
-        // the family past FAMILY_CAP + WINDOW_EXTRA threshold windows: its window closest to expiry goes, a new source is counted
-        for ($n = 0; $n < 10; $n++) {
-            $two('47.' . (10 + $n) . '.1.1');
-        }
-        T::ok($v4c() <= XDefend\SharedState::FAMILY_CAP + XDefend\SharedState::WINDOW_EXTRA, 'the IPv4 windows stay within FAMILY_CAP + WINDOW_EXTRA (' . $v4c() . ')');
-        $two('203.0.113.50');
-        T::eq(429, $mk()->decide(xdReq('/', '203.0.113.50'))['respond']['status'] ?? null, 'a new source is counted in a family full of threshold windows');
-        T::eq(429, $mk()->decide(xdReq('/', '47.19.1.1'))['respond']['status'] ?? null, 'the latest threshold windows stay');
-        T::eq(null, $mk()->decide(xdReq('/', '203.0.113.140'))['respond'], 'an unrelated clean source passes');
-    } finally {
-        XDefend\SharedState::$forceRecordForTests = null;
-    }
-});
-
-T::test('XD018 6: a window at the threshold whose hold was refused is never evicted by a count flood in its /24, its /16 or its family; it keeps its 429; a clean source passes', function (): void {
-    XDefend\SharedState::$forceRecordForTests = '00';
-    try {
-        $rl = ['rateLimit' => ['matches' => 2, 'perSeconds' => 60, 'holdSeconds' => 600]];
-        $hit = '/?file=../../../../etc/passwd';
-        $errs = [];
-        $mk = xdCapGuard($errs, $rl);
-        $share = XDefend\SharedState::WIDE_SHARE;
-        for ($n = 0; $n < intdiv(XDefend\SharedState::FAMILY_CAP, $share); $n++) { // the IPv4 hold half full
-            for ($i = 0; $i < $share; $i++) {
-                $mk()->decide(xdReq($hit, '45.' . (90 + $n) . ".$i.1"));
-                $mk()->decide(xdReq($hit, '45.' . (90 + $n) . ".$i.1"));
-            }
-        }
-        $r = '198.51.104.7';
-        $mk()->decide(xdReq($hit, $r));
-        $mk()->decide(xdReq($hit, $r));
-        T::eq([XDefend\SharedState::CAP], $errs, 'its hold was refused at the cap');
-        T::eq(429, $mk()->decide(xdReq('/', $r))['respond']['status'] ?? null, 'limited by its own window');
-        for ($i = 10; $i < 250; $i++) { // one match each: its /24 at its share over and over
-            $mk()->decide(xdReq($hit, "198.51.104.$i"));
-        }
-        T::eq(429, $mk()->decide(xdReq('/', $r))['respond']['status'] ?? null, 'still limited after a /24 count flood');
-        for ($i = 105; $i < 250; $i++) { // its /16 at its share
-            $mk()->decide(xdReq($hit, "198.51.$i.1"));
-        }
-        T::eq(429, $mk()->decide(xdReq('/', $r))['respond']['status'] ?? null, 'still limited after a /16 count flood');
-        for ($i = 0; $i < 300; $i++) { // the IPv4 window half full, over and over
-            $mk()->decide(xdReq($hit, '45.' . (100 + $i % 100) . '.' . intdiv($i, 100) . '.9'));
-        }
-        T::eq(429, $mk()->decide(xdReq('/', $r))['respond']['status'] ?? null, 'still limited after a family count flood');
-        T::eq(null, $mk()->decide(xdReq('/', '203.0.113.140'))['respond'], 'an unrelated clean source passes');
-        T::eq(429, $mk()->decide(xdReq('/', '45.90.0.1'))['respond']['status'] ?? null, 'the first hold stays');
-    } finally {
-        XDefend\SharedState::$forceRecordForTests = null;
-    }
-});
-
 T::test('XD018 9: prepend.php env XDEFEND_DECOYS="/admin-old,/wp-login.php" turns on decoy routes (exact paths); a bad entry is logged and leaves only the decoys off', function (): void {
     $env = static fn (array $m): callable => static fn (string $k): ?string => $m[$k] ?? null;
     T::eq(['routes' => [['path' => '/admin-old', 'decoyId' => 'env:/admin-old'], ['path' => '/wp-login.php', 'decoyId' => 'env:/wp-login.php']]],
         XDefend\Globals::decoysFromEnv($env(['XDEFEND_DECOYS' => ' /admin-old , /wp-login.php,,/admin-old '])), 'trimmed, blanks and repeats dropped');
     T::eq(null, XDefend\Globals::decoysFromEnv($env([])), 'unset: no decoys');
     T::eq(null, XDefend\Globals::decoysFromEnv($env(['XDEFEND_DECOYS' => ' , '])), 'only blanks: no decoys');
-    foreach (['admin-old' => 1, '/ok,/a b' => 2, "/x\x01" => 1, '/a?b=1' => 1, '/a#b' => 1, '/' . str_repeat('a', 2048) => 1] as $bad => $n) {
+    foreach (['admin-old' => 1, '/' => 1, '/ok, / ' => 2, '/ok,/a b' => 2, "/x\x01" => 1, '/a?b=1' => 1, '/a#b' => 1, '/' . str_repeat('a', 2048) => 1] as $bad => $n) {
         try {
             XDefend\Globals::decoysFromEnv($env(['XDEFEND_DECOYS' => $bad]));
             T::ok(false, 'refused: ' . json_encode($bad));
@@ -1479,4 +1402,68 @@ T::test('XD018 9: prepend.php env XDEFEND_DECOYS="/admin-old,/wp-login.php" turn
     T::eq('block', $o['mode'] ?? null, 'the rest of the options stay');
     $logged = (string) @file_get_contents($log);
     T::ok(strpos($logged, 'XDEFEND_DECOYS') !== false && strpos($logged, 'decoy routes are OFF') !== false, 'logged: ' . $logged);
+});
+
+// ---- XD018C (24 Dec): REVIEW-XD-PR72 HIGH, the reviewer's repro: threshold windows never cost another network's window ----
+
+T::test('REVIEW-XD-PR72 A: 7 attacker /16s (IPv4) or /32s (IPv6) full of threshold windows plus 20 fresh sources never evict a lone victim\'s below-threshold window: its 2nd match still gets 429', function (): void {
+    XDefend\SharedState::$forceRecordForTests = '00';
+    try {
+        $hit = '/?file=../../../../etc/passwd';
+        foreach (['6' => '2001:db9:1::7', '4' => '198.51.100.7'] as $fam => $victim) {
+            $errs = [];
+            $mk = xdCapGuard($errs, ['rateLimit' => ['matches' => 2, 'perSeconds' => 60, 'holdSeconds' => 600]]);
+            $ip = static fn (int $n, int $i): string => (int) $fam === 6 ? sprintf('2a01:%x:%x::1', 0x600 + $n, $i) : '46.' . (10 + $n) . ".$i.1";
+            for ($n = 0; $n < 7; $n++) {
+                for ($i = 0; $i < 10; $i++) {
+                    $mk()->decide(xdReq($hit, $ip($n, $i)));
+                    $mk()->decide(xdReq($hit, $ip($n, $i)));
+                }
+            }
+            $mk()->decide(xdReq($hit, $victim)); // the victim: 1 match
+            for ($i = 0; $i < 20; $i++) {
+                $mk()->decide(xdReq($hit, $ip($i % 7, 50 + $i)));
+            }
+            $mk()->decide(xdReq($hit, $victim)); // its 2nd match
+            T::eq(429, $mk()->decide(xdReq('/', (string) $victim))['respond']['status'] ?? null, "IPv$fam: the victim's window was kept and its 2nd match limits it");
+            T::eq(null, $mk()->decide(xdReq('/', (int) $fam === 6 ? '2001:db8:77::1' : '203.0.113.140'))['respond'], "IPv$fam: an unrelated clean source passes");
+        }
+    } finally {
+        XDefend\SharedState::$forceRecordForTests = null;
+    }
+});
+
+T::test('REVIEW-XD-PR72 B: the IPv4 hold half full, a lone victim\'s hold is refused and its window gives 429; threshold windows from 8 or 20 attacker /16s plus 20 fresh sources never drop that 429', function (): void {
+    XDefend\SharedState::$forceRecordForTests = '00';
+    try {
+        $hit = '/?file=../../../../etc/passwd';
+        foreach ([8, 20] as $nets) {
+            $errs = [];
+            $mk = xdCapGuard($errs, ['rateLimit' => ['matches' => 2, 'perSeconds' => 60, 'holdSeconds' => 600]]);
+            $two = static function (string $ip) use ($mk, $hit): void {
+                $mk()->decide(xdReq($hit, $ip));
+                $mk()->decide(xdReq($hit, $ip));
+            };
+            for ($n = 0; $n < 8; $n++) { // the IPv4 hold half full
+                for ($i = 0; $i < 4; $i++) {
+                    $two('47.' . (10 + $n) . ".$i.1");
+                }
+            }
+            $two('198.51.100.9'); // the victim: hold refused, 429 from its window
+            T::eq(429, $mk()->decide(xdReq('/', '198.51.100.9'))['respond']['status'] ?? null, "N=$nets: the victim is limited by its own window");
+            for ($r = 0; $r < 3; $r++) {
+                for ($n = 0; $n < $nets; $n++) {
+                    for ($i = 0; $i < 8; $i++) {
+                        $two('46.' . (10 + $n) . '.' . (20 * $r + $i) . '.1');
+                    }
+                }
+            }
+            for ($i = 0; $i < 20; $i++) {
+                $mk()->decide(xdReq($hit, '46.' . (10 + $i % $nets) . '.' . (100 + $i) . '.1'));
+            }
+            T::eq(429, $mk()->decide(xdReq('/', '198.51.100.9'))['respond']['status'] ?? null, "N=$nets: the victim's 429 is kept");
+        }
+    } finally {
+        XDefend\SharedState::$forceRecordForTests = null;
+    }
 });

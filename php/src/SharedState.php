@@ -40,11 +40,7 @@ namespace XDefend;
  * whole: at a cap the NEW block or hold is not carried over (told once, CAP), so a flood can neither unblock itself or
  * anyone else nor lock out a shared network; a decoy block refused at a cap takes no lock and writes nothing. Repeat-
  * match windows are counts, not blocks (FIX-LIST item 24): a family's full window half drops the oldest window of that
- * family's most crowded network (a network at its share drops its own oldest), so a new source is counted, except that a
- * window at the threshold whose hold was refused is never dropped (0.1.8 item 6): when nothing else can go, the NEW
- * source's window still goes in (0.1.8 item 13): one past its network's share, then in place of its own network's
- * threshold window closest to expiry, and into its family's WINDOW_EXTRA; past that, the family's threshold window
- * closest to expiry goes. A source whose hold
+ * family's most crowded network (a network at its share drops its own oldest), so a new source is always counted. A source whose hold
  * is refused at a cap keeps its own repeat-match window and gets 429 while that window is at the threshold (FIX-LIST
  * item 27): no record- or network-wide bucket, so a full table never limits an unrelated source. An 'o' field in an
  * older record is ignored and dropped on the next write. A record over MAX_BYTES, unreadable,
@@ -76,21 +72,14 @@ final class SharedState
      * distinct /16s or /32s (7 networks hold at most 7 x 4 + 3 = 31 of 32; XD-REVIEW2 finding 1's bar)
      */
     public const WIDE_EXCESS = 3;
-    /**
-     * repeat-match windows a family may keep past FAMILY_CAP, used only when every window it could drop is at the
-     * threshold (a refused hold's 429; 0.1.8 item 13): a new source is still counted, and an IPv6 count flood still
-     * never takes IPv4's half (the windows table holds at most RECORD_CAP + 2 x WINDOW_EXTRA; past a family's extra,
-     * its threshold window closest to expiry goes)
-     */
-    public const WINDOW_EXTRA = 8;
     /** one record's size limit (a full record is about 24 KB) */
     public const MAX_BYTES = 256 * 1024;
     /** a record's lock was not free within the retry budget: the change is kept in this request only (fail open) */
     public const BUSY = 'xdefend shared state: store busy; this change kept in this request only';
     /** a cap was reached (a record's table, or one network's share of it): the NEW entry is not carried over */
     public const CAP = 'xdefend shared state: store cap reached for a network; this new block / hold is not carried over (existing ones stay)';
-    /** none of the default folders is usable (another local user owns it, or it is open to others or a symlink) */
-    public const NO_FOLDER = 'xdefend shared state: the default store folders are refused (owned by another user, open to others or a symlink); set XDEFEND_SHARED_STATE_DIR (or the sharedState dir option) to a 0700 folder of yours';
+    /** none of the default folders is usable (another local user owns it, or it is open to others or a symlink; the home one also when it is, holds or sits under the document root) */
+    public const NO_FOLDER = 'xdefend shared state: the default store folders are refused (owned by another user, open to others or a symlink; ~/.cache/xdefend also when the home folder is, holds or sits under the document root); set XDEFEND_SHARED_STATE_DIR (or the sharedState dir option) to a 0700 folder of yours';
     private const VERSION = 2;
     /** the bounded lock wait (FIX-LIST item 23): a rule match waits about 1 ms in all, a decoy block about 25 ms */
     public const LOCK_BUDGET_NS = 1000000;
@@ -226,7 +215,10 @@ final class SharedState
     {
         $tmp = sys_get_temp_dir();
         $dirs = self::defaultDirsFor($root, $tmp, null);
-        $dirs[] = static fn (): ?string => self::defaultDirsFor($root, $tmp, self::homeDir())[2] ?? null;
+        $dirs[] = static function () use ($root, $tmp): ?string {
+            $doc = $_SERVER['DOCUMENT_ROOT'] ?? null;
+            return self::defaultDirsFor($root, $tmp, self::homeDir(), is_string($doc) ? $doc : null)[2] ?? null;
+        };
         return $dirs;
     }
 
@@ -235,19 +227,42 @@ final class SharedState
      * too, then ~/.cache/xdefend in this user's home (XD-REVIEW2 finding 4, 0.1.8 item 1). On a shared host another local
      * user can pre-create both temp folders (their names are guessable; refused: not ours), which must not turn the
      * store off: nobody else can create a folder in our home. Each is checked the same way (ours, 0700, not a symlink).
-     * No home folder known: the two temp folders only.
+     * No home folder known, or a home that is, holds or sits under the web document root $docRoot (when known; its store
+     * and HMAC key could be served, REVIEW-XD-PR72): the two temp folders only, so the defaults end in NO_FOLDER.
      * @return list<string>
      */
-    public static function defaultDirsFor(string $root, string $tmp, ?string $home): array
+    public static function defaultDirsFor(string $root, string $tmp, ?string $home, ?string $docRoot = null): array
     {
         $uid = function_exists('posix_geteuid') ? (string) posix_geteuid() : substr(hash('sha256', (string) get_current_user()), 0, 12);
         $base = rtrim($tmp, '/\\') . DIRECTORY_SEPARATOR . 'xdefend-' . $uid;
         $dirs = [$base, $base . '-' . substr(hash('sha256', $root), 0, 12)];
         $home = $home !== null ? rtrim($home, '/\\') : '';
-        if ($home !== '') {
+        if ($home !== '' && !self::overlapsDocRoot($home, $docRoot)) {
             $dirs[] = $home . DIRECTORY_SEPARATOR . '.cache' . DIRECTORY_SEPARATOR . 'xdefend';
         }
         return $dirs;
+    }
+
+    /** whether $home is, holds or sits under $docRoot (as given, and with symlinks resolved); an empty $docRoot: unknown */
+    private static function overlapsDocRoot(string $home, ?string $docRoot): bool
+    {
+        if ($docRoot === null || trim($docRoot) === '') {
+            return false;
+        }
+        $pairs = [[$home, $docRoot]];
+        $rh = @realpath($home);
+        $rd = @realpath($docRoot);
+        if (is_string($rh) || is_string($rd)) {
+            $pairs[] = [is_string($rh) ? $rh : $home, is_string($rd) ? $rd : $docRoot];
+        }
+        foreach ($pairs as [$a, $b]) {
+            $a = rtrim(str_replace('\\', '/', $a), '/') . '/';
+            $b = rtrim(str_replace('\\', '/', $b), '/') . '/';
+            if (strncmp($a, $b, strlen($b)) === 0 || strncmp($b, $a, strlen($a)) === 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** this user's home folder: posix_getpwuid(posix_geteuid()) (the passwd entry, not the environment), else $HOME */

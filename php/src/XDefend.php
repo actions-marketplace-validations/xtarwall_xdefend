@@ -707,27 +707,11 @@ final class XDefend
         foreach ($cm as $k => $w) {
             $byFam[self::fam($w[2])][$k] = $w;
         }
-        // a window at the threshold (a refused hold's 429) goes last (0.1.8 item 6; noteMatch() never needs this trim)
-        $lim = [];
-        if ($this->rl) {
-            foreach ($c as $k => $w) {
-                if (self::windowWait($w, $t, $this->rl) > 0) {
-                    $lim[$k] = true;
-                }
-            }
-        }
         $keep = [];
         foreach ($byFam as $f => $ws) {
-            // each family to its half, plus WINDOW_EXTRA while it holds threshold windows (0.1.8 item 13: the new
-            // source noteMatch() let in beside them is kept)
-            $cap = SharedState::FAMILY_CAP + min(SharedState::WINDOW_EXTRA, count(array_intersect_key($lim, $ws)));
-            $keep += $f === '' ? $ws : self::trimCrowded($ws, $cap, $lim);
+            $keep += $f === '' ? $ws : self::trimCrowded($ws, SharedState::FAMILY_CAP); // each family to its half
         }
-        $extra = 0;
-        foreach ($byFam as $f => $ws) {
-            $extra += $f === '' ? 0 : max(0, min(count($ws), SharedState::FAMILY_CAP + SharedState::WINDOW_EXTRA) - SharedState::FAMILY_CAP);
-        }
-        $c = array_intersect_key($c, self::trimCrowded($keep, $max + min($extra, 2 * SharedState::WINDOW_EXTRA), $lim));
+        $c = array_intersect_key($c, self::trimCrowded($keep, $max));
         // 'x': seconds the stored tables must live (APCu TTL): the latest block / hold end and repeat-match window end
         $end = $t;
         foreach ($b as $e) {
@@ -744,15 +728,11 @@ final class XDefend
         return ['b' => $b, 'h' => $h, 'c' => $c, 'x' => (int) ceil(($end - $t) / 1000)];
     }
 
-    /**
-     * $e: key => [end, net1, net2]; drop from the most crowded net1, then net2, then the earliest end, to $cap; keys in
-     * $last only once no other key is left to drop
-     */
-    private static function trimCrowded(array $e, int $cap, array $last = []): array
+    /** $e: key => [end, net1, net2]; drop from the most crowded net1, then net2, then the earliest end, to $cap */
+    private static function trimCrowded(array $e, int $cap): array
     {
         while (count($e) > $cap) {
-            $free = array_diff_key($e, $last);
-            unset($e[self::crowdedVictim($free ?: $e)]);
+            unset($e[self::crowdedVictim($e)]);
         }
         return $e;
     }
@@ -1230,86 +1210,30 @@ final class XDefend
             }
         } elseif ($this->store !== null) {
             // the shared store (FIX-LIST item 24): repeat-match windows are counts, not blocks, so a full table makes
-            // room and the NEW source is counted (unless every window it could drop is at the threshold, below): a
-            // network at its share drops its own oldest window, then a full record drops the oldest window of the most
-            // crowded network (never a block or a hold)
+            // room and the NEW source is always counted: a network at its share drops its own oldest window, then a
+            // full record drops the oldest window of the most crowded network (never a block or a hold)
             foreach ($this->counts as $x => $cw) {
                 if ($t - $cw[0] >= 2 * $rl['perMs']) {
                     $this->uncount((string) $x);
                 }
             }
-            // a window at the threshold (its hold was refused at a cap, FIX-LIST item 27) is never dropped to make room
-            // for ANOTHER network's source (0.1.8 item 6): it is that source's 429. A new source is still always counted
-            // (0.1.8 item 13): when its network's share holds only such windows, it goes in one past the share, and
-            // after that the network gives up its OWN threshold window closest to expiry (a network churns only itself)
-            $limited = function ($x) use ($t, $rl): bool {
-                return self::windowWait($this->counts[$x], $t, $rl) > 0;
-            };
-            $soonest = function (array $xs) use ($t, $rl): string {
-                $v = null;
-                $best = INF;
-                foreach ($xs as $x => $_) {
-                    $wt = self::windowWait($this->counts[$x], $t, $rl);
-                    if ($wt < $best) {
-                        $best = $wt;
-                        $v = (string) $x;
-                    }
-                }
-                return (string) $v;
-            };
             foreach ([1, 2] as $i) {
                 while (($s = $this->nets[$keys[$i]] ?? null) && count($s) >= self::netShare($i)) {
-                    $v = null;
-                    foreach ($s as $x => $_) {
-                        if (!$limited($x)) {
-                            $v = (string) $x;
-                            break;
-                        }
-                    }
-                    if ($v === null) {
-                        if (count($s) <= self::netShare($i)) {
-                            break; // one past the share
-                        }
-                        $v = $soonest($s);
-                    }
-                    $this->uncount($v);
+                    $this->uncount((string) array_key_first($s));
                 }
             }
             // a full family half drops from that family only (an IPv6 count flood never evicts an IPv4 window)
             $f = self::fam($keys[2]);
-            $same = 0;
-            foreach ($this->counts as $cw) {
-                $same += $f !== '' && self::fam($cw[3][1]) === $f ? 1 : 0;
+            $cm = [];
+            foreach ($this->counts as $x => $cw) {
+                if ($f === '' || self::fam($cw[3][1]) === $f) {
+                    $cm[$x] = [$cw[0], $cw[3][0], $cw[3][1]];
+                }
             }
-            $famFull = $f !== '' && $same >= SharedState::FAMILY_CAP;
-            $recCap = $f === '' ? SharedState::RECORD_CAP : SharedState::RECORD_CAP + 2 * SharedState::WINDOW_EXTRA;
-            if ($famFull || count($this->counts) >= $recCap) { // the record: only with untagged older windows
-                $cm = [];
-                foreach ($this->counts as $x => $cw) {
-                    if ((!$famFull || self::fam($cw[3][1]) === $f) && !$limited($x)) {
-                        $cm[$x] = [$cw[0], $cw[3][0], $cw[3][1]];
-                    }
-                }
-                if ($cm) {
-                    $this->uncount(self::crowdedVictim($cm));
-                } elseif ($f === '') {
-                    $this->capReached(); // untagged older windows only
-                    return false;
-                } elseif ($same >= SharedState::FAMILY_CAP + SharedState::WINDOW_EXTRA || count($this->counts) >= $recCap) {
-                    // only threshold windows left and the family's WINDOW_EXTRA used up too (0.1.8 item 13): the
-                    // family's threshold window closest to expiry goes, so the new source is still counted
-                    $fw = [];
-                    foreach ($this->counts as $x => $cw) {
-                        if (self::fam($cw[3][1]) === $f) {
-                            $fw[$x] = true;
-                        }
-                    }
-                    if (!$fw) {
-                        $this->capReached();
-                        return false;
-                    }
-                    $this->uncount($soonest($fw));
-                }
+            if ($f !== '' && count($cm) >= SharedState::FAMILY_CAP) {
+                $this->uncount(self::crowdedVictim($cm));
+            } elseif (count($this->counts) >= SharedState::RECORD_CAP) { // only with untagged older windows
+                $this->uncount(self::crowdedVictim(array_map(static fn ($cw) => [$cw[0], $cw[3][0], $cw[3][1]], $this->counts)));
             }
             $w = [$t, 0, 0, [$keys[1], $keys[2]]];
             $this->counts[$k] = $w;
