@@ -14,7 +14,7 @@ namespace XDefend;
  * engine error on request input, which is answered as body.uninspectable (never a silent pass).
  *
  * The 429 / decoy-block tables live in this object. Under PHP-FPM, mod_php, CGI or `php -S` every request starts with
- * fresh state, so there they are also kept in a shared store (SharedState: APCu, else a locked file; option
+ * fresh state, so there they are also kept in a shared store (SharedState: a locked file, APCu by opt-in; option
  * sharedState, on by default in those SAPIs, off under plain CLI where a long-running server keeps this object).
  */
 final class XDefend
@@ -174,6 +174,9 @@ final class XDefend
         // SHARED STATE (decoy blocks + rate limits across requests): see SharedState. A bad option throws here; a
         // store that fails at run time reaches onError and the guard carries on with per-process state.
         $this->store = SharedState::fromOption($o['sharedState'] ?? null);
+        if ($this->store !== null) {
+            $this->store->setReporter(fn (\Throwable $e) => $this->onError($e));
+        }
     }
 
     /** which shared store this guard uses: 'apcu', 'file' or null (per-process state only) */
@@ -223,10 +226,22 @@ final class XDefend
         }
     }
 
-    /** run one table change (a decoy block, a repeat match) as a locked read-modify-write of the shared store */
-    private function persist(callable $change): void
+    /**
+     * run one table change (a decoy block, a repeat match) as a locked read-modify-write of the shared store. An
+     * AMBIGUOUS source is never written to the shared store (the change stays in this request only, reported once):
+     * without ipOf, a private/loopback source IP (the peer of a proxy we were not told about) or, with proxyHops 0,
+     * a request carrying X-Forwarded-For / Forwarded. Behind such a proxy every visitor shares one IP, so one decoy
+     * touch would block them all. The answer to this request is the same either way.
+     */
+    private function persist(callable $change, array $info = []): void
     {
         if ($this->store === null) {
+            $change();
+            return;
+        }
+        if ($this->ambiguousSource($info)) {
+            SharedState::tellOnce($this->userOnError ? fn (\Throwable $e) => $this->onError($e) : null,
+                'xdefend: shared block skipped: set proxyHops or ipOf');
             $change();
             return;
         }
@@ -244,6 +259,31 @@ final class XDefend
                 $change();
             }
         }
+    }
+
+    /** see persist(): true when the source IP may be shared by many visitors (a proxy we were not told about) */
+    private function ambiguousSource(array $info): bool
+    {
+        if ($this->ipOf !== null) {
+            return false; // the operator names the client address
+        }
+        $ip = $info['ip'] ?? null;
+        if (!is_string($ip) || filter_var($ip, FILTER_VALIDATE_IP) === false) {
+            return true;
+        }
+        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false
+            || (strpos($ip, ':') === false && (ip2long($ip) & 0xFFC00000) === (ip2long('100.64.0.0') & 0xFFC00000))) {
+            return true; // private, loopback, link-local, unique-local or carrier-grade NAT (100.64.0.0/10)
+        }
+        if ($this->proxyHops === 0) {
+            foreach ((array) ($info['headers'] ?? []) as $name => $v) {
+                $n = strtolower((string) $name);
+                if ($n === 'x-forwarded-for' || $n === 'forwarded') {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private function import(?array $t): void
@@ -295,7 +335,22 @@ final class XDefend
             $span = 2 * $this->rl['perMs'];
             $c = array_filter($c, static fn ($w) => $t - $w[0] < $span);
         }
-        return ['b' => $b, 'h' => array_slice($h, -$max, null, true), 'c' => array_slice($c, -$max, null, true)];
+        $h = array_slice($h, -$max, null, true);
+        $c = array_slice($c, -$max, null, true);
+        // 'x': seconds the stored tables must live (APCu TTL): the latest block / hold end and repeat-match window end
+        $end = $t;
+        foreach ($b as $u) {
+            $end = max($end, (float) $u);
+        }
+        foreach ($h as $u) {
+            $end = max($end, (float) $u);
+        }
+        if ($this->rl) {
+            foreach ($c as $w) {
+                $end = max($end, (float) $w[0] + 2 * $this->rl['perMs']);
+            }
+        }
+        return ['b' => $b, 'h' => $h, 'c' => $c, 'x' => (int) ceil(($end - $t) / 1000)];
     }
 
     // ---- option numbers (JavaScript Number(v), then guard.js clamp) ----------------------------------------------
@@ -833,7 +888,7 @@ final class XDefend
                 if ($hit) {
                     try {
                         if ($blocking) {
-                            $this->persist(fn () => $this->blockIp($ip, $this->blockMs));
+                            $this->persist(fn () => $this->blockIp($ip, $this->blockMs), $info);
                         } else {
                             $this->blockIp($ip, $this->blockMs);
                         }
@@ -946,7 +1001,7 @@ final class XDefend
                 return ['respond' => self::resp($resp['blocked']), 'rule' => $r];
             }
             try {
-                $this->persist(fn () => $this->noteMatch($ip));
+                $this->persist(fn () => $this->noteMatch($ip), $info);
             } catch (\Throwable $e) {
                 $this->onError($e);
             }

@@ -4,15 +4,22 @@
 
 - **PHP: decoy blocks and rate limits now hold across requests (shared store).** Under PHP-FPM, mod_php, CGI, LiteSpeed
   and `php -S` every request starts with fresh state, so a decoy toucher was never blocked on its next request and the
-  429 hold never built. The guard now keeps those tables in APCu when it is loaded, else in one `flock`-locked JSON file
-  in a per-user `0700` folder under `sys_get_temp_dir()`: source keys HMAC-hashed under a random key kept beside it, no
-  body / path / header / secret, expired entries dropped and at most 5000 per table on every write, a file over 2 MiB
-  ignored; a symlinked, foreign or open folder or file, a corrupt file or any I/O error reaches `onError` and the guard
-  carries on with per-process state (fail open). On by default in those SAPIs, off under plain CLI; option
-  `sharedState` (`false`, `true`, or `backend` / `dir` / `namespace`), env `XDEFEND_SHARED_STATE` /
-  `XDEFEND_SHARED_STATE_DIR` for `prepend.php`. Tested under `php -S` (decoy 404 then 403 on the next request, 429 after
-  repeated matches, observe never blocks, `false` keeps the old behaviour) in `php/tests/SharedStateTest.php`; the APCu
-  backend is not run in the tests.
+  429 hold never built. The guard now keeps those tables in one JSON file in a per-user `0700` folder under
+  `sys_get_temp_dir()` (file `0600`; written as a temp file, byte-checked and `rename()`d under a separate lock file):
+  source keys HMAC-hashed under a random key in a `0600` file beside it, no body / path / header / secret, expired
+  entries dropped and at most 5000 per table on every write. A corrupt, unreadable or over-2-MiB store is treated as
+  empty (`onError` told once) and replaced on the next write; a symlinked, foreign or open folder or file or any other
+  I/O error reaches `onError` and the guard carries on with per-process state (fail open). APCu only by opt-in
+  (`backend => 'apcu'` or `XDEFEND_SHARED_STATE=apcu`; safe only with a single-tenant FPM pool): MACed blob, key never in
+  APCu, owner-token lock, TTL covering block / hold ends and repeat-match windows. A block or hold is never persisted for
+  an ambiguous source (private / loopback peer without `ipOf`, or `X-Forwarded-For` / `Forwarded` with `proxyHops` 0):
+  the in-request answer is unchanged and `onError` is told once ("shared block skipped: set proxyHops or ipOf"). On by
+  default in those SAPIs, off under plain CLI; option `sharedState` (`false`, `true`, or `backend` / `dir` /
+  `namespace`), env `XDEFEND_SHARED_STATE` (`0` / `1` / `file` / `apcu`) / `XDEFEND_SHARED_STATE_DIR` for `prepend.php`.
+  Tested under `php -S` (decoy 404 then 403 on the next request, 429 after repeated matches, observe never blocks,
+  `false` keeps the old behaviour, two visitors behind one proxy with `proxyHops` 0 are not blocked) and in unit tests
+  (corrupt-store recovery, ambiguous sources, the APCu path against an in-process stand-in: APCu itself is not loaded in
+  the test PHP) in `php/tests/SharedStateTest.php`.
 - **READMEs (from a stranger install of 0.1.6 from every registry):** the npm Express and Worker quick starts lead with
   the local-only form (the console plug-in is a separate install); every port README shows a decoy route and `onEvent`;
   the Rust quick start lists `axum`, `tokio` and `tower-layer` and is a whole program; the JVM section has its imports,

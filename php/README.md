@@ -35,7 +35,7 @@ require __DIR__ . '/vendor/autoload.php';          // or require 'path/to/xdefen
 ```
 
 With a decoy route and an event sink (a decoy's first touch is an ordinary 404; in block mode the source that touched
-it gets 403 on its next requests, across PHP-FPM / mod_php / `php -S` requests through the shared store below):
+it gets 403 on its next requests, across PHP-FPM / mod_php / `php -S` requests through the shared store below; behind a proxy set `proxyHops` or `ipOf`):
 
 ```php
 \XDefend\Globals::guard([
@@ -119,31 +119,47 @@ inspected (written `\0…` in the views).
 
 **Decoy blocks and rate limits across requests: the shared store (on by default where requests start fresh).**
 Under PHP-FPM, mod_php, CGI, LiteSpeed and `php -S` every request starts with fresh PHP state, so the guard keeps its
-decoy-block and repeat-match tables in a store shared by every worker of the app: **APCu** when the extension is
-loaded and enabled for that SAPI, else **one JSON file** in a per-user folder under `sys_get_temp_dir()`
-(`xdefend-<uid>`, made `0700`, the file `0600`), locked with `flock` (shared to read, exclusive to write). So a decoy
-route's first touch is answered `404` and the NEXT request from that source gets `403` for `blockSeconds`, and a source
-that keeps matching gets `429` with `Retry-After`, exactly as in the JS guard (tested under `php -S`, two separate
-requests, in `tests/SharedStateTest.php`). Under plain CLI (RoadRunner, Swoole, ReactPHP workers, tests) it is off by
-default: the guard object lives across requests there and already keeps the tables.
+decoy-block and repeat-match tables in a store shared by every worker of the app: by default **one JSON file** in a
+per-user folder under `sys_get_temp_dir()` (`xdefend-<uid>`, made `0700`, the file `0600`). A writer takes an exclusive
+`flock` on a separate, stable lock file, writes a temp file in the same folder, checks every byte landed and `rename()`s
+it over the store, so a reader sees the old store or the new one, never half of one. So a decoy route's first touch is
+answered `404` and the NEXT request from that source gets `403` for `blockSeconds`, and a source that keeps matching gets
+`429` with `Retry-After`, exactly as in the JS guard (tested under `php -S`, separate requests, in
+`tests/SharedStateTest.php`). Under plain CLI (RoadRunner, Swoole, ReactPHP workers, tests) it is off by default: the
+guard object lives across requests there and already keeps the tables.
 
+- **Behind a proxy, set `proxyHops` or `ipOf` (upgrade note).** A block or 429 hold is written to the shared store only
+  when the source is unambiguous. Without `ipOf`, the guard never persists one for a private, loopback, link-local,
+  unique-local or carrier-grade-NAT source (the address of a proxy it was not told about), nor, with `proxyHops` at 0,
+  for a request that carries `X-Forwarded-For` or `Forwarded`: there every visitor shares the proxy's address, so one
+  decoy touch would block them all. The answer to that request is unchanged (decoy `404`, probe `403`); only the carry-over
+  to the next request is skipped, and `onError` is told once per process: `shared block skipped: set proxyHops or ipOf`.
+  If you upgrade from the first shared-store build and run behind a proxy, set `proxyHops` (or `ipOf`) to get the
+  cross-request blocks back.
 - **What is in it:** per source, when its decoy block ends, when its 429 hold ends, and its repeat-match window. Never a
   body, path, header, token or marker. Source keys (the IP and its /24 and /16, or /64 /48 /32) are stored as
-  HMAC-SHA-256 under a random key made on first use (`random_bytes`) and kept beside the store (a `0600` file, or an
-  APCu entry), so the file does not list visitor addresses. Every write drops expired entries and keeps at most 5000
-  per table; a file over 2 MiB is ignored.
-- **Fails open:** a store folder that is a symlink, not ours or open to others, a symlinked or foreign store file, a
-  corrupt file or any I/O error reaches `onError`, and the guard carries on with per-process state for that request.
-  The store never turns a pass into a block by failing.
+  HMAC-SHA-256 under a random key made on first use (`random_bytes`) and kept in a `0600` file beside the store, so the
+  store does not list visitor addresses. Every write drops expired entries and keeps at most 5000 per table.
+- **Never turns the guard off:** a store file over 2 MiB, unreadable or corrupt is treated as empty (`onError` told once
+  per process) and the next write replaces it. A store folder that is a symlink, not ours or open to others, a symlinked
+  or foreign store file, or any other I/O error reaches `onError`, and the guard carries on with per-process state for
+  that request. The store never turns a pass into a block by failing.
+- **APCu, by opt-in only:** `'sharedState' => ['backend' => 'apcu']` (or `XDEFEND_SHARED_STATE=apcu` with
+  `prepend.php`). APCu is one memory area for every app in an FPM pool, so use it **only with a single-tenant FPM pool**
+  (one app per pool). The blob is MACed (HMAC-SHA-256) with the key from the `0600` file (the key is never put in APCu),
+  so a tampered entry is treated as empty; it is written only while this request holds the lock (a random owner token,
+  released only by its owner; if the lock stays busy the change is kept for this request only and `onError` is told);
+  its TTL covers every block and hold end and every repeat-match window (window start + 2 x `perSeconds`). APCu is not
+  loaded in the test PHP: this path is run against an in-process stand-in for APCu in `tests/SharedStateTest.php`.
+  Asking for APCu when the extension is not loaded is refused at start.
 - **Options:** `'sharedState' => false` turns it off (per-process state only, the old behaviour); `true` turns it on
-  under CLI too; `['backend' => 'auto'|'apcu'|'file', 'dir' => '/path', 'namespace' => 'my-app']` picks the backend,
-  the folder of the file store, and which store (default: one per installed copy of the library, so every worker of
-  one app shares it). With `prepend.php`: `XDEFEND_SHARED_STATE=0` (off) or `1` (on), `XDEFEND_SHARED_STATE_DIR=/path`.
-  `$guard->sharedState()` says which backend is in use (`apcu`, `file` or `null`).
+  under CLI too; `['backend' => 'auto'|'file'|'apcu', 'dir' => '/path', 'namespace' => 'my-app']` picks the backend
+  (`auto` = the file), the folder of the file store and the key, and which store (default: one per installed copy of the
+  library, so every worker of one app shares it). With `prepend.php`: `XDEFEND_SHARED_STATE=0` (off), `1` (on), `file`
+  or `apcu`, and `XDEFEND_SHARED_STATE_DIR=/path`. `$guard->sharedState()` says which backend is in use (`file`, `apcu`
+  or `null`).
 - **Not shared:** the overflow token bucket used only when `maxSources` is full, and decoy blocks made by
   `DecoyGuard::recordRead()` (honey records) when you call it yourself. On several servers each host has its own store.
-  The APCu backend is written to the same contract but was not run in the tests (APCu is not in the test PHP); the file
-  backend is what `tests/SharedStateTest.php` runs.
 
 ## SIEM / SOAR feeds and the identity deny-list (both opt-in, default OFF)
 

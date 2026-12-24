@@ -357,7 +357,8 @@ final class Globals
      *  XDEFEND_TRIPWIRE_MARKERS (comma list) or XDEFEND_TRIPWIRE_MARKERS_FILE (one per line), XDEFEND_TRIPWIRE_MAX_SCAN
      *  (see tripwireFromEnv; a bad tripwire setting is logged and leaves only the tripwire off), and the shared store
      *  for decoy blocks and rate limits: XDEFEND_SHARED_STATE (0 / false / off = per-process state only; 1 / true / on
-     *  = on even under plain CLI) and XDEFEND_SHARED_STATE_DIR (the folder of the file store) */
+     *  = on even under plain CLI; file = the file store; apcu = APCu, opt-in only) and XDEFEND_SHARED_STATE_DIR (the
+     *  folder of the file store and of the HMAC key) */
     public static function optionsFromEnv(): array
     {
         $env = static function (string $k) {
@@ -384,11 +385,15 @@ final class Globals
         }
         $ss = $env('XDEFEND_SHARED_STATE');
         $ssDir = $env('XDEFEND_SHARED_STATE_DIR');
-        if ($ss !== null && in_array(Js::lower(trim($ss)), ['0', 'false', 'off', 'no'], true)) {
+        $ssv = $ss !== null ? Js::lower(trim($ss)) : null;
+        if ($ssv !== null && in_array($ssv, ['0', 'false', 'off', 'no'], true)) {
             $o['sharedState'] = false;
+        } elseif ($ssv === 'apcu' || $ssv === 'file') {
+            // APCu only by this explicit opt-in (safe only with a single-tenant FPM pool); 'file' is the default
+            $o['sharedState'] = ['backend' => $ssv] + ($ssDir !== null ? ['dir' => $ssDir] : []);
         } elseif ($ssDir !== null) {
             $o['sharedState'] = ['dir' => $ssDir];
-        } elseif ($ss !== null && in_array(Js::lower(trim($ss)), ['1', 'true', 'on', 'yes'], true)) {
+        } elseif ($ssv !== null && in_array($ssv, ['1', 'true', 'on', 'yes'], true)) {
             $o['sharedState'] = true;
         }
         try {

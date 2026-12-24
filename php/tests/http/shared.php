@@ -8,7 +8,7 @@ $dir = getenv('XDEFEND_TEST_STATE_DIR');
 $opts = [
     'mode' => getenv('XDEFEND_TEST_MODE') ?: 'block',
     'hints' => false,
-    'proxyHops' => 1,
+    'proxyHops' => getenv('XDEFEND_TEST_HOPS') === false ? 1 : (int) getenv('XDEFEND_TEST_HOPS'),
     'decoys' => ['routes' => [['decoyId' => 'd1', 'path' => '/admin-old']]],
     'rateLimit' => ['matches' => 3, 'perSeconds' => 60, 'holdSeconds' => 60],
     'sharedState' => getenv('XDEFEND_TEST_STATE') === 'off' ? false : ['dir' => $dir, 'namespace' => 'shared-test'],
