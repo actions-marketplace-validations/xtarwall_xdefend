@@ -21,6 +21,8 @@ builder.Services.AddXDefend(o => o.Mode(Mode.Block));   // one guard, put first 
 var app = builder.Build();
 app.MapPost("/orders", (Order o) => Results.Ok(o));    // the JSON body the guard inspected
 app.Run();
+
+record Order(string Item, int Qty);                    // your request type
 ```
 
 Tested with minimal APIs (`HttpContext`, `[FromForm]`, a JSON body parameter), MVC controllers (`[FromForm]`,
