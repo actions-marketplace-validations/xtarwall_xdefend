@@ -650,3 +650,103 @@ test("worker block: an SSE is returned live and a delivered marker is recorded a
   assert.equal(u16.status, 403);
   assert.deepEqual(trips(events).map((e) => [e.action, e.reason]), [["observed", undefined], ["not_scannable", "partial"], ["not_scannable", "charset"], ["blocked", undefined]]);
 });
+
+// ---- XD-JS2: an OUTER middleware that changes the shared res (the README's compression()-outside setup) ---------------
+/** mount guard.express() INSIDE an outer middleware that sets Content-Encoding: gzip in its writeHead wrapper, the way
+ *  compression() decides at head time (installed BEFORE the guard wraps res, so it runs after the guard's wrapper). */
+function serveOuterGzip(guard, appHandler) {
+  const mw = guard.express();
+  return http.createServer((req, res) => {
+    const ow = res.writeHead;
+    res.writeHead = function (...a) { if (!res.getHeader("content-encoding")) res.setHeader("content-encoding", "gzip"); return ow.apply(res, a); };
+    mw(req, res, (err) => { if (err) { res.statusCode = 500; res.end("mw-err"); return; } appHandler(req, res); });
+  });
+}
+
+test("outer gzip middleware: observe write('head ') + end(MARK) is scanned -> observed (not flagged encoding)", async () => {
+  const events = [];
+  const g = createLiveGuard({ mode: "observe", hints: false, onEvent: (e) => events.push(e), responseTripwire: { markers: [MARK] } });
+  const r = await rawHit(serveOuterGzip(g, (req, res) => { res.write("head "); res.end(MARK); }));
+  await settle();
+  assert.equal(r.status, 200);
+  assert.deepEqual(trips(events).map((e) => e.action), ["observed"]);
+});
+
+test("outer gzip middleware: block write('clean ') + flushHeaders() + end(MARK) is scanned -> observed (not flagged encoding)", async () => {
+  const events = [];
+  const g = createLiveGuard({ mode: "block", hints: false, onEvent: (e) => events.push(e), responseTripwire: { markers: [MARK] } });
+  const r = await rawHit(serveOuterGzip(g, (req, res) => { res.write("clean "); res.flushHeaders(); res.end(MARK); }));
+  await settle();
+  assert.equal(r.status, 200);
+  assert.deepEqual(trips(events).map((e) => e.action), ["observed"]);
+});
+
+test("outer gzip middleware: an APP-set content-encoding is still not_scannable (block and observe)", async () => {
+  for (const mode of ["block", "observe"]) {
+    const events = [];
+    const g = createLiveGuard({ mode, hints: false, onEvent: (e) => events.push(e), responseTripwire: { markers: [MARK] } });
+    const r = await rawHit(serveOuterGzip(g, (req, res) => { res.setHeader("content-encoding", "gzip"); res.end(zlib.gzipSync(`plaintext ${MARK}`)); }));
+    await settle();
+    assert.equal(r.status, 200, mode);
+    assert.deepEqual(trips(events).map((e) => [e.action, e.reason]), [["not_scannable", "encoding"]], mode);
+  }
+});
+
+test("block: a header declared only via writeHead is still read after the response went live (charset after a flush)", async () => {
+  const events = [];
+  const g = createLiveGuard({ mode: "block", hints: false, onEvent: (e) => events.push(e), responseTripwire: { markers: [MARK] } });
+  const r = await rawHit(serve(g, (req, res) => { res.writeHead(200, { "content-type": "text/plain; charset=x-no-such" }); res.flushHeaders(); res.end("clean"); }));
+  await settle();
+  assert.equal(r.status, 200);
+  assert.deepEqual(trips(events).map((e) => [e.action, e.reason]), [["not_scannable", "charset"]]);
+});
+
+test("block: a marker in a response whose headers were already sent (by an outer layer) is delivered and recorded as observed", async () => {
+  const events = [];
+  const g = createLiveGuard({ mode: "block", hints: false, onEvent: (e) => events.push(e), responseTripwire: { markers: [MARK] } });
+  const mw = g.express();
+  const server = http.createServer((req, res) => {
+    http.ServerResponse.prototype.writeHead.call(res, 200); res.flushHeaders();   // the head is on the wire before the guard
+    mw(req, res, () => res.end(`dump ${MARK}`));
+  });
+  const r = await rawHit(server);
+  await settle();
+  assert.equal(r.status, 200);
+  assert.match(r.body.toString(), /CANARY/);
+  assert.deepEqual(trips(events).map((e) => e.action), ["observed"]);
+});
+
+test("block: charset parameters are removed from Accept by parsing (quoted-string aware); a leftover 'charset' falls back to */*", async () => {
+  const cases = [
+    ["text/html;charset=utf-16, */*", "text/html, */*"],
+    ["text/html; foo=\"a,b;c\"; charset=utf-16, application/json;q=0.9", "text/html;foo=\"a,b;c\", application/json;q=0.9"],
+    ["text/plain; CHARSET = x, */*", "text/plain, */*"],
+    ["text/html;charcharset=xset=utf-16", "*/*"],                    // reassembly attempt: never left half-stripped
+    ["text/html; foo=\"x\\\"; charset=utf-16\"", "*/*"],               // a charset hidden inside a quoted value
+    ["text/html; charset", "text/html"],
+  ];
+  const g = createLiveGuard({ mode: "block", hints: false, responseTripwire: { markers: [MARK] } });
+  for (const [accept, want] of cases) {
+    let seen = null;
+    await rawHit(serve(g, (req, res) => { seen = req.headers.accept; res.end("ok"); }), { accept });
+    assert.equal(seen, want, `express: ${accept}`);
+    let wseen = null;
+    const fetchFn = g.worker(async (req) => { wseen = req.headers.get("accept"); return new Response("ok"); });
+    await fetchFn(new Request("https://app.example/x", { headers: { "cf-connecting-ip": "203.0.113.2", accept } }), {}, { waitUntil: () => {} });
+    assert.equal(wseen, want, `worker: ${accept}`);
+  }
+});
+
+test("express block: a non-ASCII marker is found in a Latin-1 and a Shift_JIS body (Node's TextDecoder)", async () => {
+  const L1 = "CANARY_café_7f3a9b", SJ = "CANARY_日本語_7f3a9b";
+  const events = [];
+  const g = createLiveGuard({ mode: "block", hints: false, onEvent: (e) => events.push(e), responseTripwire: { markers: [L1, SJ] } });
+  const sjBytes = Buffer.from(new Uint8Array([...Buffer.from("k=CANARY_"), 0x93, 0xfa, 0x96, 0x7b, 0x8c, 0xea, ...Buffer.from("_7f3a9b")]));
+  assert.equal(new TextDecoder("shift_jis").decode(sjBytes), `k=${SJ}`, "fixture is Shift_JIS");
+  const r1 = await rawHit(serve(g, (req, res) => { res.setHeader("content-type", "text/plain; charset=iso-8859-1"); res.end(Buffer.from(`k=${L1}`, "latin1")); }));
+  const r2 = await rawHit(serve(g, (req, res) => { res.setHeader("content-type", "text/plain; charset=Shift_JIS"); res.end(sjBytes); }));
+  await settle();
+  assert.equal(r1.status, 403, "Latin-1 marker refused");
+  assert.equal(r2.status, 403, "Shift_JIS marker refused");
+  assert.deepEqual(trips(events).map((e) => e.action), ["blocked", "blocked"]);
+});

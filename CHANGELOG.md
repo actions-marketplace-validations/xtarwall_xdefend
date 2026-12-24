@@ -3,6 +3,15 @@
 ## Unreleased
 
 - **Docs:** install lines point at the registries; all eight runtimes are released.
+- **Response tripwire (JavaScript): review fixes.** (1) With `compression()` mounted OUTSIDE the guard (the README's own
+  setup), `express()` no longer mistakes the outer layer's `Content-Encoding: gzip` for the app's: the app's
+  content-encoding is snapshotted once, just before the head or the first byte leaves the guard, and only that snapshot
+  decides `not_scannable` / `encoding` (an app-set encoding is still flagged). (2) Block mode keeps the last
+  `writeHead(...)` headers for lookups after the response went live, so a content-type (SSE, charset) or content-range
+  declared only via `writeHead` is still read after a flush. (3) Charset parameters are removed from `Accept` by parsing
+  media ranges and parameters (quoted-string aware, one helper for `express()` and `worker()`); a leftover `charset`
+  anywhere gives the app `Accept: */*`. README: Latin-1 / Shift_JIS scanning is now tested (Node), the "headers already
+  sent" case is tested, and `req.rawHeaders` / `req.headersDistinct` are documented as unchanged.
 - **Response tripwire (JavaScript): never silent, matching the ports.** `guard.js` `express()` and `worker()` now give
   the conformance `expectStrict` answers (the shared vectors' `expect` equals `expectStrict`; the generator fails if they
   drift). (a) A `not_scannable` event goes to `onEvent` for **every** response that cannot be scanned, with a new

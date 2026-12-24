@@ -280,7 +280,38 @@ function tripCharset(contentType) {
     return { labels: [enc], bad: "" };
   } catch { return TRIP_NO_CHARSET; }
 }
-const TRIP_ACCEPT_CHARSET_PARAM = /;\s*charset\s*=\s*("[^"]*"|[^;,]*)/gi;
+/** split `s` on the one-character `sep` outside RFC 9110 quoted-strings (inside quotes a backslash escapes the next
+ *  character), so a `,` or `;` inside a quoted parameter value never splits it. */
+function tripSplitUnquoted(s, sep) {
+  const out = []; let cur = "", q = false, esc = false;
+  for (const ch of s) {
+    if (q) { cur += ch; if (esc) esc = false; else if (ch === "\\") esc = true; else if (ch === "\"") q = false; continue; }
+    if (ch === "\"") { q = true; cur += ch; continue; }
+    if (ch === sep) { out.push(cur); cur = ""; continue; }
+    cur += ch;
+  }
+  out.push(cur);
+  return out;
+}
+/** an Accept header without any charset parameter, shared by express() and worker(): parsed into media ranges and their
+ *  parameters (quoted-string aware), every parameter NAMED charset (any case, any spacing) dropped, the rest kept as
+ *  written and re-serialised (`;` between parameters, `, ` between ranges). If "charset" still appears anywhere (a
+ *  quoted value, a reassembly attempt such as `;charcharset=xset=utf-16`, a malformed quote) the app gets `*` + `/*`
+ *  instead: the result never carries a charset preference. Never throws. */
+function tripStripAcceptCharset(acc) {
+  try {
+    const ranges = [];
+    for (const r of tripSplitUnquoted(String(acc), ",")) {
+      const parts = tripSplitUnquoted(r, ";").map((p) => p.trim());
+      const media = parts.shift();
+      if (!media) continue;
+      const params = parts.filter((p) => p && p.split("=", 1)[0].trim().toLowerCase() !== "charset");
+      ranges.push([media, ...params].join(";"));
+    }
+    const out = ranges.join(", ");
+    return !out || /charset/i.test(out) ? "*/*" : out;
+  } catch { return "*/*"; }
+}
 /** BLOCK mode (express): change the shared node:http request's headers in place for the app — no Range / If-Range (a
  *  partial response could split a marker across requests), no Accept-Charset and no charset parameter in Accept (a body
  *  in an odd charset could hide a marker), Accept-Encoding: identity (a body the app compresses itself could not be
@@ -297,7 +328,7 @@ function tripBlockRequest(req) {
     for (const k of ["range", "if-range", "accept-charset"]) if (h[k] !== undefined) put(k, undefined);
     put("accept-encoding", "identity");
     const acc = h.accept;
-    if (typeof acc === "string" && /charset/i.test(acc)) put("accept", acc.replace(TRIP_ACCEPT_CHARSET_PARAM, ""));
+    if (typeof acc === "string" && /charset/i.test(acc)) put("accept", tripStripAcceptCharset(acc));
     let restored = false;
     return () => {
       if (restored) return; restored = true;
@@ -313,7 +344,7 @@ function tripBlockWorkerRequest(request) {
     for (const k of ["range", "if-range", "accept-charset"]) h.delete(k);
     h.set("accept-encoding", "identity");
     const acc = h.get("accept");
-    if (acc && /charset/i.test(acc)) h.set("accept", acc.replace(TRIP_ACCEPT_CHARSET_PARAM, ""));
+    if (acc && /charset/i.test(acc)) h.set("accept", tripStripAcceptCharset(acc));
     try { return new Request(request, { headers: h }); } catch { return new Request(request, { headers: h, duplex: "half" }); }
   } catch { return request; }
 }
@@ -1028,10 +1059,16 @@ export function createLiveGuard(opts = {}) {
    *  event (`reported`) and at most ONE not_scannable event (`flagged`) per response. `headerOf(name)` reads a response
    *  header (applied or still only in a deferred writeHead). */
   function tripTracker(res, info, headerOf) {
-    const t = { pieces: [], plen: 0, reported: false, flagged: false };
+    const t = { pieces: [], plen: 0, reported: false, flagged: false, ce: null };
     t.add = (chunk, enc) => { if (t.plen >= tripMaxScan) return; const b = tripBytes(chunk, typeof enc === "string" ? enc : undefined); if (!b) return; const take = t.plen + b.length <= tripMaxScan ? b : b.subarray(0, tripMaxScan - t.plen); t.pieces.push(take); t.plen += take.length; };
     t.full = () => t.plen >= tripMaxScan;
-    t.encoding = () => { let ce = ""; try { ce = String(headerOf("content-encoding") || "").trim().toLowerCase(); } catch { ce = ""; } return ce && ce !== "identity" ? ce : ""; };
+    const readCE = () => { let ce = ""; try { ce = String(headerOf("content-encoding") || "").trim().toLowerCase(); } catch { ce = ""; } return ce && ce !== "identity" ? ce : ""; };
+    /** snapshot the APP's content-encoding, once, just before the first head / byte leaves the guard: after that an
+     *  OUTER middleware (compression() mounted outside the guard, as the README sets it up) may set Content-Encoding on
+     *  the shared res for bytes the guard saw as plaintext, and must not switch the scan off. Idempotent; never throws. */
+    t.freeze = () => { if (t.ce === null) t.ce = readCE(); };
+    /** the app's content-encoding ("" = identity): the snapshot once taken, else (nothing has left the guard yet) live */
+    t.encoding = () => (t.ce !== null ? t.ce : readCE());
     t.unscannable = (reason, arg) => { if (t.flagged) return; t.flagged = true; warnNotScannable(info, reason, TRIP_WARN[reason](arg)); };
     const partial = () => { let s = 0, cr = ""; try { s = Number(res.statusCode); } catch { s = 0; } try { cr = String(headerOf("content-range") || ""); } catch { cr = ""; } return s === 206 || !!cr; };
     /** scan what is held (UTF-8 + the declared charset); a clean scan of a non-empty body in an undecodable charset, or
@@ -1086,6 +1123,9 @@ export function createLiveGuard(opts = {}) {
       return "";
     } catch { return ""; }
   };
+  /** true when a writeHead(...) argument list carries a headers object / array (Node's own implicit writeHead(status)
+   *  does not, and must not erase the headers an explicit writeHead declared). */
+  const writeHeadHasHeaders = (args) => { try { for (let i = 1; i < args.length; i++) if (args[i] && typeof args[i] === "object") return true; } catch { /* ignore */ } return false; };
   /** OBSERVE mode wrapping (node:http res): never changes the body and never adds latency — the original write / end run
    *  immediately; a side copy of the first maxScan bytes is scanned and a marker recorded (observed) as soon as maxScan
    *  bytes were seen, else at end, else when the response closes (a client that disconnects early, or an app that never
@@ -1094,16 +1134,18 @@ export function createLiveGuard(opts = {}) {
     const origWrite = res.write, origEnd = res.end;
     // observe never defers headers (no latency); it only RECORDS writeHead(...) args so a content-encoding / content-type
     // declared solely through writeHead (which getHeader does not reflect) is still seen by the scan.
+    // The app's content-encoding is snapshotted (t.freeze) in each wrapper BEFORE the original runs: Node's write() and
+    // flushHeaders() send the implicit head through this.writeHead, where an outer middleware may then set its own.
     let headArgs = null;
-    if (typeof res.writeHead === "function") { const origWriteHead = res.writeHead; res.writeHead = function (...args) { headArgs = args; return origWriteHead.apply(res, args); }; }
     const headerOf = (name) => { let v = ""; try { v = String(res.getHeader?.(name) || ""); } catch { v = ""; } return v || writeHeadHeader(headArgs, name); };
     const t = tripTracker(res, info, headerOf);
+    if (typeof res.writeHead === "function") { const origWriteHead = res.writeHead; res.writeHead = function (...args) { try { if (writeHeadHasHeaders(args)) headArgs = args; t.freeze(); } catch (e) { onError(e); } return origWriteHead.apply(res, args); }; }
     res.write = function (chunk, enc, cb) {
-      try { if (!t.reported) { t.add(chunk, enc); if (t.full()) t.record(); } } catch (e) { onError(e); }
+      try { t.freeze(); if (!t.reported) { t.add(chunk, enc); if (t.full()) t.record(); } } catch (e) { onError(e); }
       return origWrite.call(res, chunk, enc, cb);
     };
     res.end = function (chunk, enc, cb) {
-      try { if (!t.reported) { if (chunk != null && typeof chunk !== "function") t.add(chunk, enc); t.record(); } } catch (e) { onError(e); }
+      try { t.freeze(); if (!t.reported) { if (chunk != null && typeof chunk !== "function") t.add(chunk, enc); t.record(); } } catch (e) { onError(e); }
       return origEnd.call(res, chunk, enc, cb);
     };
     try { res.once?.("close", () => t.record()); } catch (e) { onError(e); }
@@ -1124,25 +1166,32 @@ export function createLiveGuard(opts = {}) {
     const origWrite = res.write, origEnd = res.end;
     const origFlush = typeof res.flushHeaders === "function" ? res.flushHeaders : null;
     let state = "buffering";              // "buffering" | "live" (delivered, still counted up to maxScan) | "done" | "blocked" (refused: swallow further write/end)
-    let headArgs = null;                   // deferred writeHead(...) arguments, replayed verbatim
+    let headArgs = null;                   // deferred writeHead(...) arguments, replayed verbatim (cleared once replayed)
+    let seenHead = null;                   // the last writeHead(...) carrying headers, in EVERY state, for header lookups
     const calls = [];                      // deferred [chunk, enc] writes, replayed in order
     const SSE_RE = /^text\/event-stream\b/i;
-    // a content-type / content-encoding declared ONLY via a STASHED writeHead(...) is seen here while block mode is still
-    // deferring that writeHead (otherwise getHeader() alone misses it and the body is wrongly buffered / scanned).
-    const headArgHeader = (name) => writeHeadHeader(headArgs, name);
-    const headerNow = (name) => { let v = ""; try { v = String(res.getHeader?.(name) || ""); } catch { v = ""; } return v || headArgHeader(name); };
-    // SSE either way (an applied content-type OR one still only in the deferred writeHead): it streams live (a buffered
-    // SSE would stall) and is counted up to maxScan as it goes.
-    const isSSE = () => { try { return SSE_RE.test(headerNow("content-type")) || SSE_RE.test(headArgHeader("content-type")); } catch { return false; } };
+    // a content-type / content-range declared ONLY via writeHead(...) — still stashed, or already replayed (node:http does
+    // not reflect writeHead headers through getHeader()) — is seen here, so the SSE / charset / partial lookups never go
+    // blind once the response went live.
+    const headerNow = (name) => { let v = ""; try { v = String(res.getHeader?.(name) || ""); } catch { v = ""; } return v || writeHeadHeader(seenHead, name); };
+    // SSE either way (an applied content-type OR one only in a writeHead): it streams live (a buffered SSE would stall)
+    // and is counted up to maxScan as it goes.
+    const isSSE = () => { try { return SSE_RE.test(headerNow("content-type")); } catch { return false; } };
     const t = tripTracker(res, info, headerNow);
-    const replayHead = () => { restore(); if (headArgs && origWriteHead) { try { origWriteHead.apply(res, headArgs); } catch (e) { onError(e); } } headArgs = null; };
-    const replayWrites = () => { restore(); for (const [c, e] of calls) { try { origWrite.call(res, c, e); } catch (err) { onError(err); } } calls.length = 0; };
-    const toLive = () => { if (state !== "buffering") return; state = "live"; replayHead(); replayWrites(); };
+    // t.freeze() first: the app's content-encoding is snapshotted before the head or a byte leaves the guard (an outer
+    // compression() may set its own as soon as they do; with no stashed writeHead the head leaves inside replayWrites).
+    const replayHead = () => { t.freeze(); restore(); if (headArgs && origWriteHead) { try { origWriteHead.apply(res, headArgs); } catch (e) { onError(e); } } headArgs = null; };
+    const replayWrites = () => { t.freeze(); restore(); for (const [c, e] of calls) { try { origWrite.call(res, c, e); } catch (err) { onError(err); } } calls.length = 0; };
+    const toLive = () => { if (state !== "buffering") return; state = "live"; t.freeze(); replayHead(); replayWrites(); };
     /** a delivered (live) chunk: counted up to maxScan, recorded at a full window. Never throws. */
     const countLive = (chunk, enc) => { try { if (!t.reported) { t.add(chunk, enc); if (t.full()) t.record(); } } catch (e) { onError(e); } };
 
     if (origWriteHead) res.writeHead = function (...args) {
-      try { if (state === "buffering") { headArgs = args; if (typeof args[0] === "number") res.statusCode = args[0]; return res; } } catch (e) { onError(e); }
+      try {
+        if (writeHeadHasHeaders(args)) seenHead = args;
+        if (state === "buffering") { headArgs = args; if (typeof args[0] === "number") res.statusCode = args[0]; return res; }
+        t.freeze();
+      } catch (e) { onError(e); }
       return origWriteHead.apply(res, args);
     };
     if (origFlush) res.flushHeaders = function (...a) {
@@ -1213,7 +1262,7 @@ export function createLiveGuard(opts = {}) {
       } catch (e) {
         onError(e);
         try { state = "done"; replayHead(); replayWrites(); return origEnd.call(res, chunk, enc, cb); }
-        catch (e3) { onError(e3); try { restore(); return origEnd.call(res, chunk, enc, cb); } catch { return res; } }
+        catch (e3) { onError(e3); try { t.freeze(); restore(); return origEnd.call(res, chunk, enc, cb); } catch { return res; } }
       }
     };
     // a response that went live and then closed before end (client gone, app error) still records what was delivered

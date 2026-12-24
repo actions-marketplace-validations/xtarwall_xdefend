@@ -195,12 +195,15 @@ export interface LiveGuardBaseOptions {
    *  footgun; a non-empty list with no usable marker throws at create time). The scan is bounded by `maxScan` bytes
    *  (default 65536, clamped [256, 262144]); a marker beyond it, in headers, or in a JSON-escaped body is not seen, and
    *  the response is never buffered past `maxScan`. Fail-OPEN: any wrapper error delivers the original response untouched.
-   *  Mount AFTER any compression middleware (it scans the bytes it is given, i.e. plaintext). The body is read as UTF-8
-   *  and in its declared charset. NEVER SILENT: a response that cannot be scanned gets a `not_scannable` event EVERY
+   *  Mount AFTER any compression middleware (it scans the bytes it is given, i.e. plaintext); express() snapshots the
+   *  app's own Content-Encoding just before the head or a byte leaves the guard, so an outer compression() setting its
+   *  own afterwards never switches the scan off. The body is read as UTF-8 and in its declared charset. NEVER SILENT: a response that cannot be scanned gets a `not_scannable` event EVERY
    *  time; in block mode a flush scans what is held first, and a response that went live early (SSE, a clean flush) keeps
    *  being counted up to `maxScan`, a delivered marker recorded as `observed`; observe mode records at a full window, at
    *  end or on close. In block mode the app sees the request without Range / If-Range / Accept-Charset, without a
-   *  charset in Accept and with Accept-Encoding: identity (express(): restored before anything leaves the guard).
+   *  charset parameter in Accept (parsed, quoted-string aware; a leftover "charset" becomes `*` + `/*`) and with
+   *  Accept-Encoding: identity (express(): `req.headers` only, restored before anything leaves the guard;
+   *  `req.rawHeaders` and `req.headersDistinct` keep the client's values).
    *  `onTimeout` (Worker block mode only): the Worker scan is time-bounded (1 s); "open" (default) delivers a response
    *  that did not produce `maxScan` bytes in time UNSCANNED, "closed" refuses it with the same 403 as a hit. Either way
    *  EVERY timeout emits a `response_tripwire` event with `reason: "scan_timeout"`. Any other value throws at create
