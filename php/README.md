@@ -21,7 +21,9 @@ auto_prepend_file = /path/to/vendor/xtarwall/xdefend/prepend.php
 ```
 
 Options come from the environment (`XDEFEND_MODE=block`, `XDEFEND_DISABLE=rule.a,rule.b`, `XDEFEND_HINTS=0`,
-`XDEFEND_PROXY_HOPS=1`, `XDEFEND_MAX_READ`, `XDEFEND_MAX_UPLOAD`; under FPM set them with `env[XDEFEND_MODE] = block` in the pool).
+`XDEFEND_PROXY_HOPS=1`, `XDEFEND_MAX_READ`, `XDEFEND_MAX_UPLOAD`, and the response tripwire below:
+`XDEFEND_TRIPWIRE_MARKERS` or `XDEFEND_TRIPWIRE_MARKERS_FILE`, `XDEFEND_TRIPWIRE_MAX_SCAN`; under FPM set them with
+`env[XDEFEND_MODE] = block` in the pool).
 Tested: `tests/PhpParserTest.php` starts `php -d auto_prepend_file=php/prepend.php -S …` with an app that holds no XDefend code.
 
 **Or the first line of `index.php`:**
@@ -169,16 +171,29 @@ parity (PHP never waits on a timer). Block mode answers a response that carries 
 The event has method, path without query, ip, user-agent and the count of markers found; never a marker or body byte.
 Never silent: a response the guard could not scan gets a `not_scannable` event every time.
 
+With `prepend.php` (no code change) the tripwire is turned on from the environment, with the front door's rules:
+`XDEFEND_TRIPWIRE_MARKERS=CANARY_7f3a9b2c4d,HONEY_ROW_51e0aa` (comma-separated) or `XDEFEND_TRIPWIRE_MARKERS_FILE=/path`
+(one marker per line; blank lines and `#` lines skipped; at most 1 MiB; use the file for a marker with a comma), not
+both; each marker at least 8 characters and at most 512 bytes in UTF-8, at most 256; `XDEFEND_TRIPWIRE_MAX_SCAN` a
+whole number from 256 to 262144 (default 65536), only with markers, no shorter than the longest marker. Markers are
+never logged. A bad tripwire setting is written to PHP's error log (the variable and entry number, never a marker)
+and leaves only the tripwire off: the request guard keeps running. Tested in `tests/TripwireTest.php` (parsing, each
+refusal, and a marked page answered 403 under `php -d auto_prepend_file=prepend.php -S`).
+
 | Where | How it sees the body | Residual |
 |---|---|---|
-| plain PHP: `Globals::guard(['responseTripwire' => ...])` first in index.php (`prepend.php` reads its options from the environment, which has no tripwire setting yet, so it cannot turn it on) | an output-buffer handler started after the request check: block mode holds up to `maxScan` bytes (and so the headers), `ob_flush()` scans what is held first, `ob_clean()` discards it, error and `exit` output included; a text/event-stream goes live and is still counted | `getallheaders()` still shows the client's Range / Accept-Encoding (the guard rewrites `$_SERVER` only); a plain `flush()` without `ob_flush()` does not release held bytes in block mode (only an event stream goes out early); an app that REMOVES the guard's buffer (`while (ob_get_level()) ob_end_clean(); readfile($f);`, a common download idiom) sends what follows straight out, unscanned and with no event: use PSR-15 / Laravel / Symfony for such routes, or keep the guard's buffer |
+| plain PHP: `Globals::guard(['responseTripwire' => ...])` first in index.php, or `prepend.php` with `XDEFEND_TRIPWIRE_MARKERS[_FILE]` | an output-buffer handler started after the request check: block mode holds up to `maxScan` bytes (and so the headers), `ob_flush()` scans what is held first, `ob_clean()` discards it, error and `exit` output included; a text/event-stream goes live and is still counted | `getallheaders()` still shows the client's Range / Accept-Encoding (the guard rewrites `$_SERVER` only); a plain `flush()` without `ob_flush()` does not release held bytes in block mode (only an event stream goes out early); an app that REMOVES the guard's buffer before the request ends (`ob_end_clean()`, `ob_get_clean()`, `ob_end_flush()`, or the download idiom `while (ob_get_level()) ob_end_clean(); readfile($f);`, which still ends: the buffer stays removable) sends what follows straight out, unscanned, with a `not_scannable` event ("the output buffer was removed by the app"); what was delivered before is recorded first (observe), and `ob_end_flush()` first decides on what is held (a hit is refused, but what the app writes after it is appended to the 403 body unscanned). Use PSR-15 / Laravel / Symfony for download routes. Not counted as a removal: an `ob_end_flush()` inside a shutdown function (WordPress's `wp_ob_end_flush_all()`; tested), and `fastcgi_finish_request()` (the response is complete; detected from the call stack, not covered by the `php -S` tests). A Symfony / Laravel app run through `prepend.php` WITHOUT `fastcgi_finish_request` (mod_php, `php artisan serve`) closes every buffer in `Response::send()`, so each such response gets a not_scannable event: use their middleware there |
 | PSR-15 `Middleware` | reads the first `maxScan` bytes of the handler's response body (rewound, or joined back) | a non-seekable event stream and a non-seekable body without a StreamFactory are not_scannable; mount error middleware INSIDE the guard so error pages are scanned |
 | Laravel `Middleware`, Symfony `RequestSubscriber` | the Response before it is sent (a BinaryFileResponse's file head too); Symfony checks last on kernel.response | a `StreamedResponse` is not_scannable (its body is produced while sending) |
 
 In block mode the app sees no `Range`, `If-Range` or `Accept-Charset` and `Accept-Encoding: identity`, so the body is
-whole and plain. A body in another charset (Content-Type `charset=`) is searched in that charset as well as UTF-8; a
-charset PHP cannot decode, or a Content-Encoding other than identity (mount `ob_gzhandler` / compression OUTSIDE the
-guard), is delivered with a not_scannable event. Fails open: an error inside the tripwire delivers the response.
+whole and plain. A body in another charset (Content-Type `charset=`) is searched in that charset as well as UTF-8 (a
+UTF-16 label without a byte order, e.g. `utf-16`, both little- and big-endian); a body in a charset PHP cannot decode is
+still searched as UTF-8 (a marker is refused / recorded) and, when clean, delivered with a not_scannable event; a
+Content-Encoding other than identity (mount `ob_gzhandler` / compression OUTSIDE the guard) is delivered with a
+not_scannable event. A 206 / Content-Range partial body the app produces itself is scanned like any other but is NOT
+flagged not_scannable when clean (the JS guard flags it; block mode hides `Range` from the app, so only an app that
+builds its own partial responses is affected). Fails open: an error inside the tripwire delivers the response.
 
 ## How it reads the body
 

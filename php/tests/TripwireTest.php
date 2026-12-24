@@ -5,7 +5,9 @@ declare(strict_types=1);
 // The response tripwire on the shared vectors (conformance/tripwire-cases.json): every option case on XDefend::create,
 // every response case through plain PHP (Globals + TripBuffer, a real `php -S` socket) and, with the dev dependencies,
 // through the PSR-15 middleware. Cases run expectStrict when present (this port never lets a response pass unscanned
-// silently). PHP takes untyped options and has an explicit flush (ob_flush), so it runs every case; PSR-15 has no flush.
+// silently). A case whose `requires` names a capability a runner does not advertise, or whose chunks use a type this
+// runner does not know, is SKIPPED (never failed). Plain PHP takes untyped options, has an explicit flush (ob_flush) and
+// scans in the declared charset; PSR-15 has no flush. Neither flags a clean 206 / Content-Range body ("partial").
 require_once __DIR__ . '/Server.php';
 
 use XDefend\Feeds;
@@ -25,9 +27,45 @@ function trip_throw_text(string $cat): string
         'onTimeout' => 'onTimeout must be'][$cat];
 }
 
+/** capabilities each runner advertises (conformance/tripwire-cases.json `requires`) */
+const TRIP_CAPS_PLAIN = ['untypedOptions', 'flush', 'charset'];
+const TRIP_CAPS_PSR15 = ['untypedOptions', 'charset'];
+
+/** one chunk's bytes: a string, { pad: N } = N bytes of 'x', { hex: '..' } = those raw bytes; null = an unknown type */
+function trip_chunk($c): ?string
+{
+    if (is_string($c)) {
+        return $c;
+    }
+    if (is_array($c) && isset($c['pad']) && is_int($c['pad'])) {
+        return str_repeat('x', $c['pad']);
+    }
+    if (is_array($c) && isset($c['hex']) && is_string($c['hex'])) {
+        $b = hex2bin($c['hex']);
+        return $b === false ? null : $b;
+    }
+    return null;
+}
+
 function trip_body(array $chunks): string
 {
-    return implode('', array_map(static fn ($c) => is_array($c) ? str_repeat('x', $c['pad']) : $c, $chunks));
+    return implode('', array_map(static fn ($c) => (string) trip_chunk($c), $chunks));
+}
+
+/** true when this runner can run the case: every `requires` advertised and every chunk of a known type */
+function trip_runs(array $case, array $caps): bool
+{
+    foreach ($case['requires'] ?? [] as $r) {
+        if (!in_array($r, $caps, true)) {
+            return false;
+        }
+    }
+    foreach ($case['response']['chunks'] ?? [] as $c) {
+        if (trip_chunk($c) === null) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /** compare one answer with a case's expectation; [] = matches */
@@ -117,6 +155,9 @@ T::test('tripwire: limits match the shared file', static function (): void {
 T::test('tripwire: every option case (create time)', static function (): void {
     $bad = [];
     foreach (trip_cases()['options'] as $c) {
+        if (!trip_runs($c, TRIP_CAPS_PLAIN)) {
+            continue;
+        }
         $x = $c['expect'];
         $o = ['hints' => false, 'mode' => 'observe'];
         if ($c['tripwire'] !== null) {
@@ -156,7 +197,12 @@ T::test('tripwire: every option case (create time)', static function (): void {
 T::test('tripwire: every response case through plain PHP (php -S, TripBuffer)', static function (): void {
     $bad = [];
     $n = 0;
+    $want = 0;
     foreach (trip_cases()['responses'] as $c) {
+        if (!trip_runs($c, TRIP_CAPS_PLAIN)) {
+            continue;
+        }
+        $want++;
         [$status, $headers, $body, $events] = trip_get($c['id']);
         foreach (trip_check($c, $status, $headers, $body, $events) as $b) {
             $bad[] = "{$c['id']}: $b";
@@ -164,7 +210,7 @@ T::test('tripwire: every response case through plain PHP (php -S, TripBuffer)', 
         $n++;
     }
     T::eq([], $bad);
-    T::ok($n >= 54, 'every response case ran');
+    T::ok($n === $want && $n >= 60, "every runnable response case ran ($n)");
 });
 
 T::test('tripwire: plain PHP never lets a response pass unscanned silently (clean, charset, error, exit, Range)', static function (): void {
@@ -174,8 +220,11 @@ T::test('tripwire: plain PHP never lets a response pass unscanned silently (clea
     T::eq([403, 'Forbidden', 'blocked', '1'], [$s, $b, $e[0]['action'] ?? null, $e[0]['ref'] ?? null]);
     [$s, , , $e] = trip_get('x-utf16-observe');
     T::eq([200, 'observed'], [$s, $e[0]['action'] ?? null]);
+    // an undecodable charset is still searched as UTF-8: a marker written in UTF-8 is refused; a clean body is flagged
     [$s, , $b, $e] = trip_get('x-charset-unknown');
-    T::eq([200, 'not_scannable', true], [$s, $e[0]['action'] ?? null, array_key_exists('ref', $e[0] ?? []) && $e[0]['ref'] === null]);
+    T::eq([403, 'Forbidden', ['blocked']], [$s, $b, array_column($e, 'action')]);
+    [$s, , $b, $e] = trip_get('x-charset-unknown-clean');
+    T::eq([200, 'a b', 'not_scannable', true], [$s, $b, $e[0]['action'] ?? null, array_key_exists('ref', $e[0] ?? []) && $e[0]['ref'] === null]);
     [$s, , $b, $e] = trip_get('x-fatal');
     T::eq([403, 'Forbidden', 'blocked'], [$s, $b, $e[0]['action'] ?? null]);
     [$s, , $b, $e] = trip_get('x-exit');
@@ -184,6 +233,100 @@ T::test('tripwire: plain PHP never lets a response pass unscanned silently (clea
     T::eq(['range' => null, 'ifRange' => null, 'ae' => 'identity', 'ac' => null], json_decode($b, true));
     Server::stopAll();
     @unlink(trip_events_file());
+});
+
+T::test('tripwire: an app that removes the guard\'s buffer gets a not_scannable event (ob_end_clean, ob_end_flush, the download idiom)', static function (): void {
+    $mark = 'CANARY_7f3a9b2c4d';
+    // block: ob_end_clean() then a marker: delivered (the buffer is gone), never silently
+    [$s, , $b, $e] = trip_get('x-removed');
+    T::eq([200, "late $mark", ['not_scannable']], [$s, $b, array_column($e, 'action')]);
+    // observe: what was delivered before ob_end_flush() is recorded first
+    [$s, , $b, $e] = trip_get('x-removed-flush-observe');
+    T::eq([200, "row $mark tail", ['observed', 'not_scannable']], [$s, $b, array_column($e, 'action')]);
+    // block: ob_end_flush() decides on what is held first (a hit is refused), then the removal is flagged
+    // (what the app writes after it is appended to the 403 body, unscanned: the documented residual)
+    [$s, , $b, $e] = trip_get('x-removed-flush-block');
+    T::eq([403, 'Forbidden tail', ['blocked', 'not_scannable']], [$s, $b, array_column($e, 'action')]);
+    // the download idiom ends (the buffer stays removable) and is flagged
+    [$s, , $b, $e] = trip_get('x-idiom');
+    T::eq([200, 'file bytes', ['not_scannable']], [$s, $b, array_column($e, 'action')]);
+    // a handler that does not remove the buffer: the request's own end is not a removal (exit, a shutdown function)
+    [$s, , $b, $e] = trip_get('x-shutdown-echo');
+    T::eq([403, 'Forbidden', ['blocked']], [$s, $b, array_column($e, 'action')]);
+    // WordPress's wp_ob_end_flush_all() (ob_end_flush in a shutdown function) is the response's end, not a removal
+    [$s, , $b, $e] = trip_get('x-wp-flush');
+    T::eq([403, 'Forbidden', ['blocked']], [$s, $b, array_column($e, 'action')]);
+    [$s, , $b, $e] = trip_get('x-wp-flush-observe');
+    T::eq([200, "row $mark", ['observed']], [$s, $b, array_column($e, 'action')]);
+    // an ob_end_clean() in a shutdown function still is
+    [$s, , $b, $e] = trip_get('x-shutdown-clean');
+    T::eq([200, "late $mark", ['not_scannable']], [$s, $b, array_column($e, 'action')]);
+    Server::stopAll();
+    @unlink(trip_events_file());
+});
+
+T::test('tripwire: prepend.php settings from the environment (XDEFEND_TRIPWIRE_MARKERS[_FILE], MAX_SCAN): parsing and refusals', static function (): void {
+    $mark = 'CANARY_7f3a9b2c4d';
+    $from = static fn (array $e) => \XDefend\Globals::tripwireFromEnv(static fn (string $k) => $e[$k] ?? null);
+    T::eq(null, $from([]));
+    T::eq(['markers' => [$mark, 'HONEY_ROW_51e0aa'], 'maxScan' => 65536], $from(['XDEFEND_TRIPWIRE_MARKERS' => " $mark , HONEY_ROW_51e0aa,,$mark "]));
+    T::eq(['markers' => [$mark], 'maxScan' => 300], $from(['XDEFEND_TRIPWIRE_MARKERS' => $mark, 'XDEFEND_TRIPWIRE_MAX_SCAN' => '300']));
+    $file = tempnam(sys_get_temp_dir(), 'xdmk');
+    file_put_contents($file, "# planted 2026-12\r\n$mark\n\nwith,comma-marker\n");
+    T::eq(['markers' => [$mark, 'with,comma-marker'], 'maxScan' => 65536], $from(['XDEFEND_TRIPWIRE_MARKERS_FILE' => $file]));
+    $refused = [
+        [['XDEFEND_TRIPWIRE_MARKERS' => $mark, 'XDEFEND_TRIPWIRE_MARKERS_FILE' => $file], 'not both'],
+        [['XDEFEND_TRIPWIRE_MARKERS_FILE' => $file . '.missing'], 'cannot read'],
+        [['XDEFEND_TRIPWIRE_MARKERS' => "$mark,short"], 'XDEFEND_TRIPWIRE_MARKERS: entry 2 is 5 characters'],
+        [['XDEFEND_TRIPWIRE_MARKERS' => str_repeat('é', 300)], 'at most 512 bytes'],
+        [['XDEFEND_TRIPWIRE_MARKERS' => implode(',', array_map(static fn ($i) => sprintf('marker-%05d', $i), range(1, 257)))], 'at most 256 markers'],
+        [['XDEFEND_TRIPWIRE_MAX_SCAN' => '1000'], 'no markers are'],
+        [['XDEFEND_TRIPWIRE_MARKERS' => $mark, 'XDEFEND_TRIPWIRE_MAX_SCAN' => '255'], 'whole number from 256 to 262144'],
+        [['XDEFEND_TRIPWIRE_MARKERS' => $mark, 'XDEFEND_TRIPWIRE_MAX_SCAN' => '1e5'], 'whole number'],
+        [['XDEFEND_TRIPWIRE_MARKERS' => str_repeat('m', 300), 'XDEFEND_TRIPWIRE_MAX_SCAN' => '256'], 'longer than XDEFEND_TRIPWIRE_MAX_SCAN'],
+    ];
+    foreach ($refused as [$e, $want]) {
+        try {
+            $from($e);
+            T::ok(false, "accepted, want: $want");
+        } catch (\InvalidArgumentException $x) {
+            T::ok(str_contains($x->getMessage(), $want), $x->getMessage());
+            T::ok(!str_contains($x->getMessage(), $mark) && !str_contains($x->getMessage(), 'short,'), 'a refusal never carries a marker');
+        }
+    }
+    // a bad tripwire setting leaves the rest of the options (and so the request guard) in force
+    putenv('XDEFEND_MODE=block');
+    putenv('XDEFEND_TRIPWIRE_MARKERS=short');
+    $log = ini_set('error_log', '/dev/null');
+    $o = \XDefend\Globals::optionsFromEnv();
+    ini_set('error_log', (string) $log);
+    putenv('XDEFEND_MODE');
+    putenv('XDEFEND_TRIPWIRE_MARKERS');
+    T::eq(['block', false], [$o['mode'] ?? null, isset($o['responseTripwire'])]);
+    unlink($file);
+});
+
+T::test('tripwire: prepend.php turns the tripwire on from the environment (env list and file, block mode, over php -S)', static function (): void {
+    $prepend = realpath(__DIR__ . '/../prepend.php');
+    $doc = __DIR__ . '/http';
+    $file = tempnam(sys_get_temp_dir(), 'xdmk');
+    file_put_contents($file, "CANARY_7f3a9b2c4d\n");
+    $args = [['-d', 'auto_prepend_file=' . $prepend], ['-t', $doc]];
+    $get = "GET /leak.php HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: t\r\n\r\n";
+    $env = Server::start('trip-env', ['XDEFEND_MODE' => 'block', 'XDEFEND_HINTS' => '0', 'XDEFEND_TRIPWIRE_MARKERS' => 'HONEY_ROW_51e0aa,CANARY_7f3a9b2c4d'], $args);
+    $fil = Server::start('trip-file', ['XDEFEND_MODE' => 'block', 'XDEFEND_HINTS' => '0', 'XDEFEND_TRIPWIRE_MARKERS_FILE' => $file, 'XDEFEND_TRIPWIRE_MAX_SCAN' => '4096'], $args);
+    $bad = Server::start('trip-bad', ['XDEFEND_MODE' => 'block', 'XDEFEND_HINTS' => '0', 'XDEFEND_TRIPWIRE_MARKERS' => 'short'], $args);
+    $off = Server::start('trip-off', ['XDEFEND_MODE' => 'block', 'XDEFEND_HINTS' => '0'], $args);
+    foreach ([[$env, 403], [$fil, 403], [$bad, 200], [$off, 200]] as [$port, $want]) {
+        [$s, $h, $b] = Server::send($port, $get);
+        T::eq($want, $s);
+        T::eq($want === 403 ? [null, 'Forbidden'] : ['1', null], [$h['x-secret'] ?? null, $want === 403 ? $b : null]);
+    }
+    // the bad setting left the request guard running (a decoy-style probe is still refused)
+    [$s] = Server::send($bad, "GET /.env HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n");
+    T::ok($s >= 400, "a probe is still refused ($s)");
+    Server::stopAll();
+    unlink($file);
 });
 
 T::test('tripwire: count scans UTF-8 and the response charset, never past maxScan', static function (): void {
@@ -213,7 +356,7 @@ if (class_exists(\Nyholm\Psr7\Factory\Psr17Factory::class) && interface_exists(\
         $f = new \Nyholm\Psr7\Factory\Psr17Factory();
         $bad = [];
         foreach (trip_cases()['responses'] as $c) {
-            if (in_array('flush', $c['requires'] ?? [], true)) {
+            if (!trip_runs($c, TRIP_CAPS_PSR15)) {
                 continue;
             }
             $events = [];
@@ -313,6 +456,10 @@ if (class_exists(\Symfony\Component\HttpKernel\HttpKernel::class) && class_exist
             T::eq([200, ['not_scannable']], [$s, $e], $fw . ' encoded');
             [$s, , $e] = trip_fw($fw, 'block', fn () => new $R(mb_convert_encoding("x $mark", 'UTF-16LE', 'UTF-8'), 200, ['Content-Type' => 'text/plain; charset=utf-16le']));
             T::eq([403, ['blocked']], [$s, $e], $fw . ' utf-16');
+            [$s, , $e] = trip_fw($fw, 'block', fn () => new $R("x $mark", 200, ['Content-Type' => 'text/plain; charset=x-no-such-charset']));
+            T::eq([403, ['blocked']], [$s, $e], $fw . ' undecodable charset, UTF-8 marker');
+            [$s, , $e] = trip_fw($fw, 'block', fn () => new $R('clean', 200, ['Content-Type' => 'text/plain; charset=x-no-such-charset']));
+            T::eq([200, ['not_scannable']], [$s, $e], $fw . ' undecodable charset, clean');
         }
         unlink($file);
     });

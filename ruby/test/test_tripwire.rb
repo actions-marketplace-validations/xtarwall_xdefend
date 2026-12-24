@@ -2,14 +2,15 @@
 
 # The response tripwire on the shared vectors (conformance/tripwire-cases.json): every option case on XDefend.create,
 # every response case through XDefend::Rack with a streaming body and with an Array body, and once over a real Puma
-# socket. Cases run expectStrict when present (this port never lets a response pass unscanned silently). Ruby takes
-# untyped options; Rack has no flush, so the flush cases are skipped.
+# socket. Cases run expectStrict when present (this port never lets a response pass unscanned silently). A case whose
+# `requires` names a capability not in CAPS, or whose chunks use an unknown type, is SKIPPED (never failed). Ruby takes
+# untyped options and scans in the declared charset; Rack has no flush; a clean 206 is not flagged ("partial").
 require_relative "server_helper"
 require "rack/mock"
 
 class TestTripwire < Minitest::Test
   TRIP = load_json(File.join(REPO, "conformance", "tripwire-cases.json"))
-  CAPS = %w[untypedOptions].freeze
+  CAPS = %w[untypedOptions charset].freeze
   THROWS = { "not a string" => "(not a string)", "not an object" => "must be { markers",
              "no usable marker" => "no usable marker", "onTimeout" => "onTimeout must be" }.freeze
   MARK = "CANARY_7f3a9b2c4d"
@@ -31,12 +32,20 @@ class TestTripwire < Minitest::Test
     end
   end
 
+  # one chunk's bytes: a string, { pad: N } = N bytes of "x", { hex: ".." } = those raw bytes; nil = an unknown type
+  def self.chunk(c)
+    return c.b if c.is_a?(String)
+    return "x" * c["pad"] if c.is_a?(Hash) && c["pad"].is_a?(Integer)
+    return [c["hex"]].pack("H*") if c.is_a?(Hash) && c["hex"].is_a?(String)
+    nil
+  end
+
   def self.body_of(chunks)
-    chunks.map { |c| c.is_a?(Hash) ? "x" * c["pad"] : c.b }
+    chunks.map { |c| chunk(c) }
   end
 
   def runs?(c)
-    (c["requires"] || []).all? { |r| CAPS.include?(r) }
+    (c["requires"] || []).all? { |r| CAPS.include?(r) } && (c.dig("response", "chunks") || []).none? { |x| TestTripwire.chunk(x).nil? }
   end
 
   def guard(mode, tripwire, events)
@@ -116,6 +125,7 @@ class TestTripwire < Minitest::Test
   def test_every_response_case_through_rack_streaming_and_array_bodies
     bad = []
     ran = 0
+    want = TRIP["responses"].count { |c| runs?(c) }
     TRIP["responses"].each do |c|
       next unless runs?(c)
       [false, true].each do |arr|
@@ -124,7 +134,8 @@ class TestTripwire < Minitest::Test
       ran += 1
     end
     assert_equal [], bad
-    assert_operator ran, :>=, 51
+    assert_equal want, ran
+    assert_operator ran, :>=, 57
   end
 
   def test_block_mode_hides_range_and_forces_identity
@@ -148,7 +159,10 @@ class TestTripwire < Minitest::Test
       [s, out, ev.map { |e| e["action"] }]
     end
     assert_equal [403, "Forbidden", ["blocked"]], call.call([200, { "content-type" => "text/plain; charset=utf-16le" }, [utf16]])
-    assert_equal [200, ["not_scannable"]], call.call([200, { "content-type" => "text/plain; charset=x-no-such" }, ["#{MARK}"]]).values_at(0, 2)
+    # an undecodable charset is still searched as UTF-8: a marker written in UTF-8 is refused; a clean body is flagged
+    assert_equal [403, "Forbidden", ["blocked"]], call.call([200, { "content-type" => "text/plain; charset=x-no-such" }, ["#{MARK}"]])
+    assert_equal [200, "clean", ["not_scannable"]], call.call([200, { "content-type" => "text/plain; charset=x-no-such" }, ["clean"]])
+    assert_equal [403, "Forbidden", ["blocked"]], call.call([200, { "content-type" => "text/plain; charset=utf-16" }, ["k #{MARK}".encode("UTF-16BE").b]])
     streaming = ->(io) { io.write(MARK) }
     ev.clear
     s, = XDefend::Rack.new(->(_e) { [200, {}, streaming] }, g).call(Rack::MockRequest.env_for("/x"))
@@ -162,6 +176,70 @@ class TestTripwire < Minitest::Test
     st = Stream.new(["#{MARK} dump"])
     call.call([200, { "x-secret" => "1" }, st])
     assert st.closed, "a refused body is closed"
+  end
+
+  # an app body that raises part-way (block mode): what it gave first is scanned, never released unscanned
+  class Raising
+    attr_reader :closed
+
+    def initialize(parts)
+      @parts = parts
+    end
+
+    def each
+      @parts.each { |p| yield p }
+      raise IOError, "db cursor died"
+    end
+
+    def close
+      @closed = true
+    end
+  end
+
+  def test_block_mode_body_error_scans_what_was_held_then_raises
+    ev = []
+    g = guard("block", { "markers" => [MARK] }, ev)
+    body = Raising.new(["{\"k\":\"#{MARK}\"", ",\"more\":1"])
+    s, _h, b = XDefend::Rack.new(->(_e) { [200, { "x-secret" => "1" }, body] }, g).call(Rack::MockRequest.env_for("/x"))
+    out = +""
+    b.each { |p| out << p }
+    assert_equal [403, "Forbidden", ["blocked"]], [s, out, ev.map { |e| e["action"] }]
+    assert body.closed, "a refused body is closed"
+    ev.clear
+    s, _h, b = XDefend::Rack.new(->(_e) { [200, {}, Raising.new(["clean ", "rows"])] }, g).call(Rack::MockRequest.env_for("/x"))
+    got = []
+    err = assert_raises(IOError) { b.each { |p| got << p } }
+    assert_equal ["db cursor died", 200, ["clean ", "rows"], []], [err.message, s, got, ev]
+  end
+
+  def test_sendfile_offload_is_never_silent
+    require "rack/sendfile"
+    ev = []
+    Tempfile.create("xdsend") do |f|
+      f.write("secret #{MARK}")
+      f.flush
+      file_body = Struct.new(:to_path) { def each; yield File.binread(to_path); end }.new(f.path)
+      app = ->(_e) { [200, {}, file_body] }
+      env = -> { Rack::MockRequest.env_for("/x", "sendfile.type" => "X-Sendfile") } # Rack 2.2 matches it case-sensitively
+      hdr = ->(h) { XDefend::Tripwire.header(h, "x-sendfile") }
+      # block mode, an env-driven Rack::Sendfile inside the guard: offload is off for the inner app, the file is scanned
+      e = env.call
+      s, = XDefend::Rack.new(Rack::Sendfile.new(app), guard("block", { "markers" => [MARK] }, ev)).call(e)
+      assert_equal [403, ["blocked"], "X-Sendfile"], [s, ev.map { |x| x["action"] }, e["sendfile.type"]]
+      # a constructor-set variation cannot be turned off: delivered offloaded, with a not_scannable event
+      ev.clear
+      s, h, = XDefend::Rack.new(Rack::Sendfile.new(app, "X-Sendfile"), guard("block", { "markers" => [MARK] }, ev)).call(env.call)
+      assert_equal [200, f.path, ["not_scannable"]], [s, hdr.call(h), ev.map { |x| x["action"] }]
+      # observe mode: same
+      ev.clear
+      s, = XDefend::Rack.new(Rack::Sendfile.new(app), guard("observe", { "markers" => [MARK] }, ev)).call(env.call)
+      assert_equal [200, ["not_scannable"]], [s, ev.map { |x| x["action"] }]
+      # a Rack::Sendfile OUTSIDE the guard still offloads the (already scanned, clean) file in block mode
+      ev.clear
+      File.write(f.path, "clean file")
+      s, h, = Rack::Sendfile.new(XDefend::Rack.new(app, guard("block", { "markers" => [MARK] }, ev))).call(env.call)
+      assert_equal [200, f.path, []], [s, hdr.call(h), ev]
+    end
   end
 
   def test_observe_records_when_the_client_goes_away

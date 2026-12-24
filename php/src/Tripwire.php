@@ -14,8 +14,9 @@ namespace XDefend;
  * AND, when the response names another charset (Content-Type charset=), decoded from that charset too. Never held past
  * maxScan. FAIL OPEN: an error in the tripwire delivers the original response (onError told).
  *
- * Never silent: a response that cannot be scanned (a Content-Encoding other than identity, a charset PHP cannot decode,
- * a streamed framework response) gets a `not_scannable` event EVERY time (only the onError warning is once per guard);
+ * Never silent: a response that cannot be scanned (a Content-Encoding other than identity, a streamed framework
+ * response, a CLEAN non-empty body in a charset PHP cannot decode: such a body is still searched as UTF-8, so a marker
+ * written in UTF-8 is refused / recorded) gets a `not_scannable` event EVERY time (only the onError warning is once per guard);
  * a response that had to go live in block mode (text/event-stream, after a clean flush) keeps being counted up to
  * maxScan and a delivered marker is recorded as `observed`. The event carries method, path without query, ip and
  * user-agent, and the count of markers found as its ref; never a marker or a body byte.
@@ -32,6 +33,8 @@ final class Tripwire
     /** request headers a block-mode app never sees (a partial or re-charset response could hide or split a marker) */
     public const STRIP = ['Range', 'If-Range', 'Accept-Charset'];
     private const UTF8_LIKE = ['utf-8', 'utf8', 'us-ascii', 'ascii'];
+    /** labels WHATWG reads as UTF-16 without naming the byte order: read both little- and big-endian (guard.js) */
+    private const UTF16_EITHER = ['utf-16', 'utf16', 'ucs-2', 'unicode', 'csunicode', 'iso-10646-ucs-2', 'unicodefeff'];
 
     private XDefend $guard;
     /** @var list<string> */
@@ -124,17 +127,55 @@ final class Tripwire
     public function count(string $body, ?string $charset = null): int
     {
         $head = strlen($body) > $this->maxScan ? substr($body, 0, $this->maxScan) : $body;
-        $alt = null;
+        $texts = [$head];
         if ($charset !== null && !in_array($charset, self::UTF8_LIKE, true)) {
-            $alt = self::decode($head, $charset);
+            foreach (self::labels($charset) as $l) {
+                $alt = self::decode($head, $l);
+                if ($alt !== null) {
+                    $texts[] = $alt;
+                }
+            }
         }
         $n = 0;
         foreach ($this->markers as $m) {
-            if (str_contains($head, $m) || ($alt !== null && str_contains($alt, $m))) {
-                $n++;
+            foreach ($texts as $t) {
+                if (str_contains($t, $m)) {
+                    $n++;
+                    break;
+                }
             }
         }
         return $n;
+    }
+
+    /**
+     * the charset to scan in besides UTF-8 (null = UTF-8 only) and, when PHP cannot decode the declared one, its name:
+     * such a body is still scanned as UTF-8 (a hit is refused / recorded) and gets a not_scannable event when clean
+     * @return array{0: ?string, 1: ?string}
+     */
+    public static function scanCharset(?string $charset): array
+    {
+        return self::decodable($charset) ? [$charset, null] : [null, $charset];
+    }
+
+    /** after a CLEAN scan: a non-empty body in a charset PHP cannot decode gets its not_scannable event */
+    public function cleanScan(array $info, string $scanned, ?string $bad): void
+    {
+        if ($bad !== null && $scanned !== '') {
+            $this->notScannable($info, 'charset ' . $bad);
+        }
+    }
+
+    /** the decoders a declared charset needs: an unordered UTF-16 label is read both little- and big-endian */
+    private static function labels(string $charset): array
+    {
+        if (in_array($charset, self::UTF16_EITHER, true)) {
+            return ['UTF-16LE', 'UTF-16BE'];
+        }
+        if ($charset === 'unicodefffe') {
+            return ['UTF-16BE'];
+        }
+        return [$charset];
     }
 
     /** a `response_tripwire` event: action "blocked" or "observed", ref = the count as a string */
@@ -182,7 +223,7 @@ final class Tripwire
     /** true when the body can be searched in this charset (UTF-8 itself, or one mbstring / iconv decodes) */
     public static function decodable(?string $charset): bool
     {
-        return $charset === null || in_array($charset, self::UTF8_LIKE, true) || self::decode('x', $charset) !== null;
+        return $charset === null || in_array($charset, self::UTF8_LIKE, true) || self::decode('xx', self::labels($charset)[0]) !== null;
     }
 
     private static function decode(string $b, string $charset): ?string
@@ -256,12 +297,7 @@ final class Tripwire
                 $this->notScannable($info, $enc . '-encoded');
                 return false;
             }
-            $ct = $h->get('Content-Type');
-            $cs = self::charset($ct);
-            if (!self::decodable($cs)) {
-                $this->notScannable($info, 'charset ' . $cs);
-                return false;
-            }
+            [$cs, $bad] = self::scanCharset(self::charset($h->get('Content-Type')));
             $body = $response->getContent();
             if ($body === false) {
                 if (!$response instanceof \Symfony\Component\HttpFoundation\BinaryFileResponse) {
@@ -285,6 +321,7 @@ final class Tripwire
             }
             $n = $this->count((string) $body, $cs);
             if ($n === 0) {
+                $this->cleanScan($info, (string) $body, $bad);
                 return false;
             }
             if ($block) {

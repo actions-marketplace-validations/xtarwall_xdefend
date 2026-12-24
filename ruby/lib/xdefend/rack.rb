@@ -59,11 +59,16 @@ module XDefend
         trip = info && @guard.tripwire
         if trip
           # RESPONSE TRIPWIRE (opt-in): the app's response is checked before the server sends it (Tripwire#rack). In
-          # block mode the app sees no Range / If-Range / Accept-Charset and Accept-Encoding: identity.
+          # block mode the app sees no Range / If-Range / Accept-Charset and Accept-Encoding: identity, and an env-driven
+          # sendfile offload is off while it runs (the file body reaches the scan).
           blk = @guard.mode == "block"
           Tripwire.strip_env(env) if blk
           app = @app
-          call_app = ->(e) { trip.rack(info, app.call(e), blk) }
+          call_app = if blk
+                       ->(e) { trip.rack(info, Tripwire.without_sendfile(e) { app.call(e) }, blk) }
+                     else
+                       ->(e) { trip.rack(info, app.call(e), blk) }
+                     end
         else
           call_app = @app
         end

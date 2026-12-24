@@ -87,7 +87,7 @@ final class Middleware implements MiddlewareInterface
      * RESPONSE TRIPWIRE (opt-in): the handler's response is whole here, so its body's first maxScan bytes are read
      * (a seekable body is rewound; a non-seekable one is replaced by the read prefix joined to the unread rest) and
      * scanned. Block mode answers a hit with a fresh 403 (none of the app's headers); observe mode records it. A
-     * Content-Encoding body, a charset PHP cannot decode, or a non-seekable text/event-stream (it may never end) is
+     * Content-Encoding body (a clean body in a charset PHP cannot decode is scanned as UTF-8 and flagged), or a non-seekable text/event-stream (it may never end) is
      * delivered unscanned with a not_scannable event. A block-mode event stream that is seekable is counted and
      * delivered (a hit = "observed"). An exception the handler throws is not a response: mount your error middleware
      * INSIDE this one so error pages are scanned. Fails open.
@@ -101,11 +101,7 @@ final class Middleware implements MiddlewareInterface
                 return $res;
             }
             $ct = $res->getHeaderLine('Content-Type') ?: null;
-            $cs = Tripwire::charset($ct);
-            if (!Tripwire::decodable($cs)) {
-                $trip->notScannable($info, 'charset ' . $cs);
-                return $res;
-            }
+            [$cs, $bad] = Tripwire::scanCharset(Tripwire::charset($ct));
             $sse = Tripwire::eventStream($ct);
             $body = $res->getBody();
             $seekable = $body->isSeekable();
@@ -134,6 +130,7 @@ final class Middleware implements MiddlewareInterface
             }
             $n = $trip->count($head, $cs);
             if ($n === 0) {
+                $trip->cleanScan($info, $head, $bad);
                 return $res;
             }
             if ($block && !$sse) {

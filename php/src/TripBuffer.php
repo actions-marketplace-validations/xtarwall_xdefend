@@ -12,8 +12,18 @@ namespace XDefend;
  * maxScan (a later marker is recorded as "observed"). An ob_flush() scans what is held first (refused on a hit, live
  * only when clean); an ob_clean() discards what is held. Observe mode delivers every write as it comes and records once
  * maxScan bytes are seen, else at the end (PHP runs the handler at shutdown, after exit, a fatal error or an aborted
- * client too). A Content-Encoding other than identity (ob_gzhandler inside the guard) or a charset PHP cannot decode is
- * delivered unscanned with a not_scannable event. Fails open: an error in the handler releases what is held.
+ * client too). A Content-Encoding other than identity (ob_gzhandler inside the guard) is delivered unscanned with a
+ * not_scannable event; a body in a charset PHP cannot decode is still searched as UTF-8 (a hit is refused / recorded) and
+ * gets a not_scannable event when clean. Fails open: an error in the handler releases what is held.
+ *
+ * The buffer stays removable (the download idiom `while (ob_get_level()) ob_end_clean(); readfile($f);` must end), so an
+ * app that removes it (ob_end_clean, ob_get_clean, ob_end_flush, ob_get_flush) before the request ends gets a
+ * not_scannable event ("the output buffer was removed by the app"): what was delivered until then is recorded first
+ * (observe, or a block-mode body that went live), an ob_end_flush() first decides on what is held, and what the app
+ * writes afterwards goes out unscanned. The end of the request is told apart by a flag a shutdown function sets (PHP
+ * runs shutdown functions before it flushes the remaining buffers); an ob_end_flush() inside a shutdown function
+ * (WordPress's wp_ob_end_flush_all) and fastcgi_finish_request() / litespeed_finish_request() ending the buffers early
+ * are not removals.
  */
 final class TripBuffer
 {
@@ -31,6 +41,13 @@ final class TripBuffer
     private bool $reported = false;
     private bool $unscan = false;
     private ?string $charset = null;
+    /** the declared charset when PHP cannot decode it (the body is then searched as UTF-8 only) */
+    private ?string $bad = null;
+    /** set by the last shutdown function: a FINAL call after it is the request's end, not a removal by the app */
+    private bool $ending = false;
+    /** set by the first shutdown function: an ob_end_flush() during shutdown (WordPress's wp_ob_end_flush_all) ends the
+     *  response with what is held scanned, so it is not a removal; an ob_end_clean() there still is */
+    private bool $shutdown = false;
 
     public function __construct(Tripwire $trip, array $info, bool $block)
     {
@@ -43,7 +60,27 @@ final class TripBuffer
     public static function start(Tripwire $trip, array $info, bool $block): bool
     {
         $b = new self($trip, $info, $block);
-        return ob_start([$b, 'handle'], 1);
+        if (!ob_start([$b, 'handle'], 1)) {
+            return false;
+        }
+        // the first marks the shutdown phase; the nested one runs after every shutdown function the app registers later
+        register_shutdown_function(static function () use ($b): void {
+            $b->shuttingDown();
+            register_shutdown_function([$b, 'end']);
+        });
+        return true;
+    }
+
+    /** the request is ending (the last shutdown function): the next FINAL call is PHP flushing the buffers */
+    public function end(): void
+    {
+        $this->ending = true;
+    }
+
+    /** the request reached its shutdown functions */
+    public function shuttingDown(): void
+    {
+        $this->shutdown = true;
     }
 
     /** the ob_start callback */
@@ -66,6 +103,29 @@ final class TripBuffer
     }
 
     private function step(string $out, int $phase, bool &$appended): string
+    {
+        $removed = ($phase & PHP_OUTPUT_HANDLER_FINAL) !== 0 && !$this->ending
+            && !($this->shutdown && ($phase & PHP_OUTPUT_HANDLER_CLEAN) === 0) && !self::finishing();
+        $r = $this->run($out, $phase, $appended);
+        if ($removed) {
+            // the app removed the buffer before the request ended: what it writes next goes out unscanned
+            $this->trip->notScannable($this->info, 'the output buffer was removed by the app');
+        }
+        return $r;
+    }
+
+    /** fastcgi_finish_request() / litespeed_finish_request() end every buffer early: the response is complete */
+    private static function finishing(): bool
+    {
+        foreach (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 8) as $f) {
+            if (in_array($f['function'] ?? '', ['fastcgi_finish_request', 'litespeed_finish_request'], true)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private function run(string $out, int $phase, bool &$appended): string
     {
         $final = ($phase & PHP_OUTPUT_HANDLER_FINAL) !== 0;
         $flush = ($phase & PHP_OUTPUT_HANDLER_FLUSH) !== 0;
@@ -125,13 +185,7 @@ final class TripBuffer
             return true;
         }
         $ct = $h['content-type'] ?? null;
-        $cs = Tripwire::charset($ct);
-        if (!Tripwire::decodable($cs)) {
-            $this->unscan = $this->reported = true;
-            $this->trip->notScannable($this->info, 'charset ' . $cs);
-            return true;
-        }
-        $this->charset = $cs;
+        [$this->charset, $this->bad] = Tripwire::scanCharset(Tripwire::charset($ct));
         return $this->block && Tripwire::eventStream($ct);
     }
 
@@ -164,6 +218,8 @@ final class TripBuffer
         $n = $this->trip->count($this->buf, $this->charset);
         if ($n > 0) {
             $this->trip->event($this->info, 'observed', $n);
+        } else {
+            $this->trip->cleanScan($this->info, $this->buf, $this->bad);
         }
     }
 
@@ -185,6 +241,7 @@ final class TripBuffer
         }
         if (strlen($this->buf) >= $this->trip->maxScan() || $final) {
             $this->reported = true;
+            $this->trip->cleanScan($this->info, $this->buf, $this->bad);
         }
         $this->state = self::LIVE;
         $s = $this->held;

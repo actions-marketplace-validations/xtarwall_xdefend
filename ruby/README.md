@@ -172,13 +172,23 @@ head read instead. Observe mode delivers the body unchanged and records a `respo
 soon as `max_scan` bytes went out, else when the body is closed or its iteration raises (a client that disconnects).
 The event has method, path without query, ip, user-agent and the count of markers found; never a marker or body byte.
 
-Never silent: a Content-Encoding other than identity (mount `Rack::Deflater` OUTSIDE the guard), a charset Ruby cannot
-decode, a Rack 3 streaming body (`call(stream)`) or a hijacked response is delivered with a `not_scannable` event every
-time; a block-mode text/event-stream is delivered live and still counted (a marker = "observed"). A body in another
-charset (Content-Type `charset=`) is searched in it as well as UTF-8. In block mode the app sees no `HTTP_RANGE`,
-`HTTP_IF_RANGE` or `HTTP_ACCEPT_CHARSET` and `HTTP_ACCEPT_ENCODING=identity`. Fails open. Residuals: Rack has no flush,
-so nothing goes out early in block mode except an event stream; an exception the app raises is not a response (mount
-error pages, e.g. `ActionDispatch::ShowExceptions`, INSIDE the guard so they are scanned).
+Never silent: a Content-Encoding other than identity (mount `Rack::Deflater` OUTSIDE the guard), a Rack 3 streaming
+body (`call(stream)`), a hijacked response or a sendfile-offloaded body (an `X-Sendfile` / `X-Accel-Redirect` /
+`X-Lighttpd-Send-File` response header) is delivered with a `not_scannable` event every time; a block-mode
+text/event-stream is delivered live and still counted (a marker = "observed"). A body in another charset (Content-Type
+`charset=`) is searched in it as well as UTF-8 (a UTF-16 / UTF-32 label without a byte order both little- and
+big-endian); a body in a charset Ruby cannot decode is still searched as UTF-8 (a marker is refused / recorded) and,
+when clean, gets a `not_scannable` event. In block mode the app sees no `HTTP_RANGE`, `HTTP_IF_RANGE` or
+`HTTP_ACCEPT_CHARSET` and `HTTP_ACCEPT_ENCODING=identity`, and an env-driven sendfile offload (`sendfile.type`,
+`X-Sendfile-Type`) is off while the inner app runs, so a `Rack::Sendfile` INSIDE the guard leaves the file body for the
+scan (the env is restored afterwards, so a `Rack::Sendfile` OUTSIDE the guard, as Rails mounts it, still offloads the
+already-scanned file). A `Rack::Sendfile` inside the guard with a variation set in its constructor cannot be turned off:
+those responses are the not_scannable ones. When the app's body raises while block mode holds it, what it gave first is
+scanned: a marker is refused (the error goes with the refused body), a clean head is delivered and the error raised
+after it. Fails open. Residuals: Rack has no flush, so nothing goes out early in block mode except an event stream; an
+exception the app raises is not a response (mount error pages, e.g. `ActionDispatch::ShowExceptions`, INSIDE the guard
+so they are scanned); a clean 206 / Content-Range body the app builds itself is not flagged not_scannable (the JS guard
+flags it; block mode hides `Range` from the app).
 
 ## Tests
 
