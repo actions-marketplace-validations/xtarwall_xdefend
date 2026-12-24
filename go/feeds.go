@@ -51,8 +51,9 @@ type Event struct {
 	Country   string
 	UserAgent string
 	Timestamp float64
-	// Reason: why a response_tripwire not_scannable response was not (fully) scanned: "encoding", "charset" or
-	// "partial" (as guard.js); empty on every other event.
+	// Reason: why a response_tripwire not_scannable response was not (fully) scanned: "encoding", "charset",
+	// "partial", "offload" (X-Accel-Redirect / X-Sendfile ...), "upgrade" (101 / hijacked) or "unscanned" (Check);
+	// empty on every other event.
 	Reason string `json:",omitempty"`
 
 	HasRuleID bool `json:",omitempty"` // omitempty: json.Marshal of a guard-built event stays as before

@@ -7,8 +7,8 @@ package xdefend
 // (conformance/tripwire-cases.json): each marker 8-512 characters counted as JS counts them (UTF-16 code units), at
 // most 256 distinct markers, the first MaxScan bytes (default 65536, clamped to [256, 262144]) decoded as UTF-8, in the
 // Content-Type charset (ISO-8859-1 / US-ASCII, windows-1252, UTF-16 and UTF-32; any other named charset is scanned as
-// UTF-8 only and gets a not_scannable event when clean) and as UTF-16 after a byte-order mark, never buffered past
-// that. FAIL OPEN: a panic in the wrapper delivers the original response (OnError told).
+// UTF-8 only and gets a not_scannable event when clean) and in the encoding a leading byte-order mark names (UTF-16 /
+// UTF-32, LE or BE: a browser lets the BOM win over the declared charset), never buffered past that. FAIL OPEN: a panic in the wrapper delivers the original response (OnError told).
 //
 // Block mode defers WriteHeader and holds the body until MaxScan bytes or the handler returns, then replays the calls
 // verbatim (so Content-Length and content sniffing are as before). A single write that fills the window is decided at
@@ -22,11 +22,16 @@ package xdefend
 // the guard (its WriteHeader, Flush or first Write, in both modes), so an outer wrapper that sets Content-Encoding then
 // does not switch the scan off. A clean, non-empty window in an undecodable charset (Reason "charset") or of a 206 /
 // Content-Range partial body (Reason "partial": a marker may be split across ranges) also gets a not_scannable event;
-// OnError is warned once per guard per reason. In block mode the handler sees the request without Range /
+// OnError is warned once per guard per reason. A response carrying X-Accel-Redirect / X-Sendfile /
+// X-LiteSpeed-Location / X-Lighttpd-Send-File (non-empty) gets a not_scannable event (Reason "offload": the front
+// server sends a file the guard never sees); any body the handler wrote is still scanned and refused on a hit. A 101
+// Switching Protocols head, or an Upgrade request whose connection was hijacked (http.NewResponseController(w).Hijack()),
+// gets one (Reason "upgrade": the socket is written directly). In block mode the handler sees the request without Range /
 // If-Range / Accept-Charset (and no charset parameter in Accept) and with Accept-Encoding: identity, so the body it
 // writes is whole, plain and in the server's default charset; a multipart form it parses on that request is removed
 // when it returns (net/http only cleans up the original request's form). The tripwire runs in
-// Middleware only; Check cannot see the response.
+// Middleware only; Check cannot see the response: with ResponseTripwire set, every request Check lets through gets a
+// not_scannable event (Reason "unscanned") and OnError is warned once.
 
 import (
 	"errors"
@@ -143,7 +148,8 @@ func tripCount(buf []byte, cap int, markers []string) (n int) {
 }
 
 // tripCountIn is tripCount over every decoding a browser could apply to the window: UTF-8, the Content-Type charset,
-// and UTF-16 after a byte-order mark; a marker found in more than one counts once. unknown = the Content-Type names a
+// and the UTF-16 / UTF-32 encoding a leading byte-order mark names (whatever the declared charset); a marker found in
+// more than one counts once. unknown = the Content-Type names a
 // charset this package cannot decode (the window was scanned as UTF-8 only).
 func tripCountIn(buf []byte, cap int, markers []string, contentType string) (n int, unknown bool) {
 	defer func() {
@@ -180,9 +186,15 @@ func tripCountIn(buf []byte, cap int, markers []string, contentType string) (n i
 	default:
 		unknown = true
 	}
-	if len(buf) >= 2 && buf[0] == 0xFE && buf[1] == 0xFF {
+	switch {
+	case len(buf) >= 4 && buf[0] == 0xFF && buf[1] == 0xFE && buf[2] == 0 && buf[3] == 0:
+		// UTF-32LE, or UTF-16LE whose first character is U+0000: both readings
+		texts = append(texts, utf32Text(buf, false), utf16Text(buf, false))
+	case len(buf) >= 4 && buf[0] == 0 && buf[1] == 0 && buf[2] == 0xFE && buf[3] == 0xFF:
+		texts = append(texts, utf32Text(buf, true))
+	case len(buf) >= 2 && buf[0] == 0xFE && buf[1] == 0xFF:
 		texts = append(texts, utf16Text(buf, true))
-	} else if len(buf) >= 2 && buf[0] == 0xFF && buf[1] == 0xFE {
+	case len(buf) >= 2 && buf[0] == 0xFF && buf[1] == 0xFE:
 		texts = append(texts, utf16Text(buf, false))
 	}
 	for _, m := range markers {
@@ -277,9 +289,16 @@ const (
 	tripReasonEncoding = iota
 	tripReasonCharset
 	tripReasonPartial
+	tripReasonOffload   // X-Accel-Redirect / X-Sendfile / ...: the front server sends a file the guard never sees
+	tripReasonUpgrade   // a 101 head or a hijacked connection: the socket is written directly
+	tripReasonUnscanned // Check with ResponseTripwire set: Check cannot see the response
+	tripReasonCount
 )
 
-var tripReasonNames = [3]string{"encoding", "charset", "partial"}
+var tripReasonNames = [tripReasonCount]string{"encoding", "charset", "partial", "offload", "upgrade", "unscanned"}
+
+// tripOffloadHeaders hand the body to the front server (nginx, Apache, LiteSpeed, lighttpd): an offloaded file
+var tripOffloadHeaders = [...]string{"X-Accel-Redirect", "X-Sendfile", "X-Litespeed-Location", "X-Lighttpd-Send-File"}
 
 // tripNotScannable: a not_scannable event (no ref, Reason set) EVERY time a response passes unscanned; OnError is
 // warned once per guard per reason (a mounting mistake should not flood the error log, but no response passes silently).
@@ -291,6 +310,12 @@ func (g *Guard) tripNotScannable(info Info, reason int, arg string) {
 			msg = "response tripwire: a response is " + jsSlice(arg, 40) + "-encoded and was not scanned; mount your compression middleware OUTSIDE (wrapping) the guard so it scans the plaintext body (each such response gets a not_scannable event)"
 		case tripReasonCharset:
 			msg = "response tripwire: a response declares the charset " + jsSlice(arg, 60) + ", which cannot be decoded here; only its UTF-8 reading was scanned (each such response gets a not_scannable event)"
+		case tripReasonOffload:
+			msg = "response tripwire: a response carries " + arg + ", so the front server sends a file the guard never sees; only the body the handler wrote was scanned (each such response gets a not_scannable event)"
+		case tripReasonUpgrade:
+			msg = "response tripwire: an upgraded / hijacked connection (" + arg + ") writes to the socket directly and is not scanned (each such response gets a not_scannable event)"
+		case tripReasonUnscanned:
+			msg = "response tripwire: Check cannot see the response, so nothing it lets through is scanned; wrap the handler with Middleware instead (each such request gets a not_scannable event)"
 		default:
 			msg = "response tripwire: a 206 / Content-Range partial response was delivered with only the part seen scanned (a marker may be split across ranges; each such response gets a not_scannable event)"
 		}
@@ -365,6 +390,9 @@ type tripWriter struct {
 	reported bool // the first MaxScan bytes were decided or recorded (once)
 	unscan   bool // a Content-Encoding body: never scanned
 	csNoted  bool // a not_scannable event for an undecodable charset or a partial body was emitted (once)
+	offNoted bool // the offload not_scannable event was emitted (once)
+	upNoted  bool // the upgrade not_scannable event was emitted (once)
+	upReq    bool // the request asked for a protocol upgrade (an Upgrade header)
 	held     [][]byte
 	buf      []byte
 }
@@ -432,6 +460,30 @@ func (t *tripWriter) cleanButPartly(unknown bool) {
 	}
 }
 
+// offloadCheck: an offload header with a value is one not_scannable "offload" event per response. Scanning goes on (a
+// body the handler wrote is still held and refused on a hit).
+func (t *tripWriter) offloadCheck() {
+	if t.offNoted {
+		return
+	}
+	h := t.w.Header()
+	for _, name := range tripOffloadHeaders {
+		if strings.TrimSpace(h.Get(name)) != "" {
+			t.offNoted = true
+			t.g.tripNotScannable(t.info, tripReasonOffload, name)
+			return
+		}
+	}
+}
+
+// upgraded: one not_scannable "upgrade" event per response
+func (t *tripWriter) upgraded(what string) {
+	if !t.upNoted {
+		t.upNoted = true
+		t.g.tripNotScannable(t.info, tripReasonUpgrade, what)
+	}
+}
+
 // firstCheck runs once, at the first write or flush: an encoded body is never scanned (a not_scannable event);
 // a block-mode text/event-stream goes live (and is still counted). true = go live now.
 func (t *tripWriter) firstCheck() bool {
@@ -439,6 +491,7 @@ func (t *tripWriter) firstCheck() bool {
 		return false
 	}
 	t.checked = true
+	t.offloadCheck()
 	h := t.w.Header()
 	if enc := encodedAs(h.Get("Content-Encoding")); enc != "" {
 		t.unscan, t.reported = true, true
@@ -479,6 +532,9 @@ func (t *tripWriter) failOpen(e any) {
 
 func (t *tripWriter) WriteHeader(code int) {
 	informational := code >= 100 && code < 200
+	if code == http.StatusSwitchingProtocols {
+		t.recoverTo(func() { t.upgraded("101 Switching Protocols") })
+	}
 	if !t.block {
 		// observe: decide encoded-or-not from the APP's headers before the head leaves the guard: an outer wrapper
 		// (compression mounted outside, as documented) may set Content-Encoding inside this WriteHeader on bytes the
@@ -628,8 +684,20 @@ func (t *tripWriter) Flush() {
 }
 
 // No Hijack method: this package imports no network code (net.Conn would). A WebSocket upgrade through
-// http.NewResponseController(w).Hijack() reaches the server's writer via Unwrap; a direct w.(http.Hijacker) assertion
-// fails while the tripwire is on (mount the guard without ResponseTripwire on upgrade routes).
+// http.NewResponseController(w).Hijack() reaches the server's writer via Unwrap (finish() then flags it not_scannable
+// "upgrade"); a direct w.(http.Hijacker) assertion fails while the tripwire is on (mount the guard without
+// ResponseTripwire on upgrade routes).
+
+// hijacked: an Upgrade request the handler answered without writing through the guard: a zero-length Write on the
+// server's writer reports http.ErrHijacked when the connection was taken over (no bytes, nothing logged); on a
+// connection that was not, it only sends the implicit 200 head the server sends anyway when the handler returns.
+func (t *tripWriter) hijacked() bool {
+	if !t.upReq || t.started || t.upNoted {
+		return false
+	}
+	_, err := t.w.Write(nil)
+	return errors.Is(err, http.ErrHijacked)
+}
 
 // finish runs after the handler returned normally: a held response is scanned and refused or delivered; observe mode
 // records a hit. (A panicking handler skips it: nothing held is sent, the panic propagates as without the tripwire.)
@@ -639,6 +707,13 @@ func (t *tripWriter) finish() {
 			t.failOpen(e)
 		}
 	}()
+	if t.state != twBlocked {
+		t.offloadCheck() // a handler that only set the header (an empty body, maybe no WriteHeader) is seen here
+		if t.hijacked() {
+			t.upgraded("a hijacked connection")
+			return
+		}
+	}
 	if !t.block || t.state == twPassthrough {
 		t.report() // observe mode, or a block-mode response that went live: a delivered marker is recorded
 		return
