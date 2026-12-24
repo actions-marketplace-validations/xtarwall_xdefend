@@ -395,7 +395,16 @@ func (g *Guard) Middleware(next http.Handler) http.Handler {
 		if g.trip != nil && info.Method != "" { // response tripwire (opt-in): only when the request's Info was built
 			tw := g.newTripWriter(w, info)
 			if tw.block {
-				r = tripRequest(r) // no Range / If-Range, Accept-Encoding: identity (the body must be whole and plain)
+				orig := r
+				r = tripRequest(r) // no Range / If-Range / Accept-Charset, Accept-Encoding: identity (whole, plain bytes)
+				r2 := r
+				defer func() {
+					// net/http removes only the original request's multipart temp files: a form parsed on the clone is
+					// removed here, on the panic path too
+					if f := r2.MultipartForm; f != nil && f != orig.MultipartForm {
+						_ = f.RemoveAll()
+					}
+				}()
 			}
 			finished := false
 			defer func() {
