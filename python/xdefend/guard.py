@@ -408,7 +408,7 @@ class Guard(object):
         not_scannable event (ref None) to the local on_event sink EVERY time, so no response passes unscanned silently
         (stricter than guard.js, which warns once); on_error is warned only ONCE per guard per ``reason`` (a mounting
         mistake is one warning, not a flood). The event carries ``reason`` as guard.js does: "encoding", "charset",
-        "partial", or a Python-only "file" (ASGI pathsend / zerocopysend), "async" (Django async streaming) or
+        "partial", "offload" (an X-Accel-Redirect / X-Sendfile style header), or a Python-only "file" (ASGI pathsend / zerocopysend), "async" (Django async streaming) or
         "unscanned" (a body sent before the response head)."""
         with self._lock:
             first = reason not in self._trip_warned

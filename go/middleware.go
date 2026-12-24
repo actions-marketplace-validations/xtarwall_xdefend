@@ -316,8 +316,16 @@ var unsupportedEncoding = &Response{Status: 415, Text: "Unsupported Media Type"}
 
 // Check decides r. When the guard answers the request it writes the answer to w and returns false; otherwise it
 // returns true (with r.Body put back) and your handler runs. Use it to wire the guard into any framework.
+// Check cannot see the response: with ResponseTripwire set, every request it lets through gets a not_scannable
+// response_tripwire event (Reason "unscanned") and OnError is warned once; use Middleware for the tripwire.
 func (g *Guard) Check(w http.ResponseWriter, r *http.Request) (pass bool) {
-	pass, _ = g.check(w, r)
+	pass, info := g.check(w, r)
+	if pass && g.trip != nil && info.Method != "" {
+		func() {
+			defer func() { _ = recover() }() // fail open: the request still passes
+			g.tripNotScannable(info, tripReasonUnscanned, "")
+		}()
+	}
 	return pass
 }
 
@@ -394,6 +402,7 @@ func (g *Guard) Middleware(next http.Handler) http.Handler {
 		}
 		if g.trip != nil && info.Method != "" { // response tripwire (opt-in): only when the request's Info was built
 			tw := g.newTripWriter(w, info)
+			tw.upReq = r.Header.Get("Upgrade") != ""
 			if tw.block {
 				orig := r
 				r = tripRequest(r) // no Range / If-Range / Accept-Charset, Accept-Encoding: identity (whole, plain bytes)

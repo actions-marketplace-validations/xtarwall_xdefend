@@ -70,6 +70,7 @@ final class TripResponse extends HttpServletResponseWrapper {
     private boolean checked, reported, unscannable, charsetNoted, done;
     /** one observed / blocked decision event per response (guard.js): set by the first one, later ones are dropped */
     private boolean decided;
+    private boolean offloadNoted, upgradeNoted, errorSent;
     private Out out;
     private Chars chars;
     private PrintWriter writer;
@@ -96,14 +97,42 @@ final class TripResponse extends HttpServletResponseWrapper {
     }
 
     /** at the first byte: an encoded body is never scanned (an event each time); a block-mode SSE stream goes live */
+    /**
+     * an offload header (X-Accel-Redirect, X-Sendfile, ...) with a value: one not_scannable "offload" event per response
+     * (the front server sends a file the guard never sees). Scanning goes on: a held body is still refused on a hit.
+     */
+    private void offloadCheck() {
+        if (offloadNoted || state == BLOCKED) return;
+        String h = Tripwire.offload(w::getHeader);
+        if (h != null) {
+            offloadNoted = true;
+            tw.notScannable(info, "offload", h);
+        }
+    }
+
+    /** an upgraded connection (HttpServletRequest.upgrade, or a 101 status): one not_scannable "upgrade" event */
+    void upgraded(String what) {
+        if (upgradeNoted) return;
+        upgradeNoted = true;
+        try {
+            tw.notScannable(info, "upgrade", what);
+        } catch (RuntimeException e) {
+            guard.onError(e); // fail open
+        }
+    }
+
+    /** the app called sendError (the container then runs its error page, which this filter sees only on an ERROR dispatch) */
+    boolean errorSent() { return errorSent; }
+
     private void check() throws IOException {
         if (checked) return;
         checked = true;
+        if (!block) offloadCheck(); // observe: the head leaves as written (block mode reports it in live())
         String enc = Tripwire.encoding(w.getHeader("Content-Encoding"));
         if (enc != null) {
             unscannable = true;
             reported = true;
-            tw.notScannable(info, enc + "-encoded");
+            tw.notScannable(info, "encoding", enc + "-encoded");
             live();
             return;
         }
@@ -125,19 +154,20 @@ final class TripResponse extends HttpServletResponseWrapper {
         String cs = w.getCharacterEncoding();
         if (!Tripwire.decodable(cs)) {
             charsetNoted = true;
-            tw.notScannable(info, "charset " + cs);
+            tw.notScannable(info, "charset", "charset " + cs);
             return;
         }
         String cr = w.getHeader("Content-Range");
         if (w.getStatus() == 206 || (cr != null && !cr.isEmpty())) {
             charsetNoted = true;
-            tw.notScannable(info, "partial 206 / Content-Range");
+            tw.notScannable(info, "partial", "partial 206 / Content-Range");
         }
     }
 
     /** replays what is held and streams the rest (still counted up to maxScan) */
     private void live() throws IOException {
         if (state != BUFFERING) return;
+        offloadCheck(); // the head leaves now: an offload header is reported (a refused response never offloads)
         state = LIVE;
         byte[] h = held.toByteArray();
         held.reset();
@@ -252,8 +282,10 @@ final class TripResponse extends HttpServletResponseWrapper {
         done = true;
         if (chars != null) chars.drain(true); // a dangling half of a surrogate pair is encoded (as the charset's '?')
         try {
+            if (!block) offloadCheck(); // a response that only set the header (an empty body) is seen here
             if (state == BUFFERING) {
                 if (held.size() == 0) {
+                    offloadCheck();
                     state = LIVE; // an empty body: nothing to scan
                     return;
                 }
@@ -291,7 +323,7 @@ final class TripResponse extends HttpServletResponseWrapper {
                 if (held.size() > 0) decide();
                 if (state == BLOCKED) return;
                 state = LIVE;
-                if (!reported && !unscannable) tw.notScannable(info, "async response, cannot be held");
+                if (!reported && !unscannable) tw.notScannable(info, "async", "async response, cannot be held");
             }
             r.getAsyncContext().addListener(new AsyncListener() {
                 @Override public void onComplete(AsyncEvent e) { finishQuietly(); }
@@ -389,12 +421,14 @@ final class TripResponse extends HttpServletResponseWrapper {
         }
         if (c > 0 && !block) decision("observed", c);
         dropHeld();
+        errorSent = true;
         w.sendError(sc, msg);
     }
 
     @Override public void sendError(int sc) throws IOException {
         if (state == BLOCKED) return;
         dropHeld();
+        errorSent = true;
         w.sendError(sc);
     }
 
@@ -423,7 +457,11 @@ final class TripResponse extends HttpServletResponseWrapper {
         reported = true;
     }
 
-    @Override public void setStatus(int sc) { if (state != BLOCKED) w.setStatus(sc); }
+    @Override public void setStatus(int sc) {
+        if (state == BLOCKED) return;
+        if (sc == 101) upgraded("101 Switching Protocols");
+        w.setStatus(sc);
+    }
 
     @Override public void setHeader(String name, String value) { if (state != BLOCKED) w.setHeader(name, value); }
 
@@ -572,6 +610,12 @@ final class TripResponse extends HttpServletResponseWrapper {
 
         /** the default context hands the async servlet the container's raw response: hand it the wrapped one */
         @Override public AsyncContext startAsync() { return super.startAsync(this, t); }
+
+        /** an upgraded connection writes to the socket directly: flagged not_scannable "upgrade", then upgraded as asked */
+        @Override public <T extends jakarta.servlet.http.HttpUpgradeHandler> T upgrade(Class<T> handlerClass) throws IOException, jakarta.servlet.ServletException {
+            t.upgraded("HttpServletRequest.upgrade");
+            return super.upgrade(handlerClass);
+        }
 
         static boolean hidden(String n) {
             return n != null && (n.equalsIgnoreCase("range") || n.equalsIgnoreCase("if-range") || n.equalsIgnoreCase("accept-charset"));

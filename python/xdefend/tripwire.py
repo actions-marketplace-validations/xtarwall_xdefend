@@ -6,7 +6,9 @@ delivers the body unchanged and records a ``response_tripwire`` event. Off unles
 The same limits as the JavaScript guard (conformance/tripwire-cases.json): each marker 8-512 characters counted as JS
 counts them (UTF-16 code units), at most 256 distinct markers; the scan reads the first ``max_scan`` bytes (default
 65536, clamped to [256, 262144]) decoded as UTF-8 AND, when the response declares another charset (UTF-16, Latin-1,
-...), in that charset too (the distinct markers found by either decode are counted); it never buffers past that. FAIL
+...), in that charset too, and in the encoding a leading byte-order mark names (UTF-16 / UTF-32 LE or BE) whatever
+the declared charset, as a browser lets the BOM win (the distinct markers found by any decode are counted); it never
+buffers past that. FAIL
 OPEN: any error in the wrapper delivers the original response untouched (on_error told). The event carries only
 method, path (no query), ip / asn / country, user agent, a timestamp and the COUNT of distinct markers found as
 ``ref``: never the body, never a marker.
@@ -17,8 +19,10 @@ NEVER SILENT (stricter than the JS adapter; the conformance ``expectStrict`` ans
     guard, so it wraps it and compresses after the scan; in Django list GZipMiddleware ABOVE XDefendMiddleware), an
     ASGI ``http.response.pathsend`` / ``zerocopysend`` message, an undecodable response charset or a 206 /
     Content-Range partial body when nothing matched (the charset reason wins; a hit still blocks / observes), a Django
-    async streaming response, a body sent before the response head. The event carries ``reason`` ("encoding",
-    "charset", "partial", or the Python-only "file", "async", "unscanned");
+    async streaming response, a body sent before the response head, and a response carrying an offload header
+    (X-Accel-Redirect, X-Sendfile, X-LiteSpeed-Location, X-Lighttpd-Send-File: the front server sends a file the guard
+    never sees; any body the app wrote is still scanned and refused on a hit). The event carries ``reason``
+    ("encoding", "charset", "partial", "offload", or the Python-only "file", "async", "unscanned");
   - a block-mode response that goes live unscanned-so-far (``text/event-stream``) keeps being counted up to
     ``max_scan`` and a delivered marker is recorded as ``observed``;
   - observe mode records as soon as ``max_scan`` bytes were seen, else when the body ends, the app returns or raises,
@@ -47,6 +51,8 @@ TRIP_ON_TIMEOUT = ("open", "closed")
 _SSE_RE = re.compile(r"^text/event-stream\b", re.I)
 _CHARSET_RE = re.compile(r";\s*charset\s*=\s*(\"[^\"]*\"|[^;,\s]*)", re.I)
 _FILE_SENDS = ("http.response.pathsend", "http.response.zerocopysend")
+# response headers that hand the body to the front server (an offloaded file): the guard never sees that file
+_OFFLOAD = ("x-accel-redirect", "x-sendfile", "x-litespeed-location", "x-lighttpd-send-file")
 _WARN = {
     "encoding": ("response tripwire: a response is %s-encoded and was not scanned; mount your compression middleware "
                  "OUTSIDE the guard (wrapping it, so it compresses after the scan; Django: GZipMiddleware ABOVE "
@@ -58,6 +64,9 @@ _WARN = {
     "async": ("response tripwire: a %s cannot be read by the synchronous Django middleware and was not scanned. "
               "Each such response gets a not_scannable event"),
     "unscanned": ("response tripwire: %s, so it was not scanned. Each such response gets a not_scannable event"),
+    "offload": ("response tripwire: a response carries %s, so the front server (nginx, Apache, LiteSpeed, lighttpd) "
+                "sends a file the guard never sees; only the body the app wrote was scanned. Each such response gets a "
+                "not_scannable event"),
     "partial": ("response tripwire: a 206 / Content-Range partial response was delivered with only the part seen "
                 "scanned (a marker may be split across ranges)%s. Each such response gets a not_scannable event"),
 }
@@ -108,10 +117,25 @@ def parse_tripwire(rt, opt, clamp):
     return markers, max_scan, on_timeout
 
 
+def bom_codecs(raw):
+    """the codecs a leading byte-order mark names (a browser lets the BOM win over the declared charset): UTF-32 is
+    checked before UTF-16, and FF FE 00 00 is read both ways (UTF-32LE, or UTF-16LE starting with U+0000). The UTF-8
+    BOM needs nothing: the UTF-8 reading always runs (the BOM decodes as U+FEFF)."""
+    if raw[:4] == b"\xff\xfe\x00\x00":
+        return ("utf-32-le", "utf-16-le")
+    if raw[:4] == b"\x00\x00\xfe\xff":
+        return ("utf-32-be",)
+    if raw[:2] == b"\xff\xfe":
+        return ("utf-16-le",)
+    if raw[:2] == b"\xfe\xff":
+        return ("utf-16-be",)
+    return ()
+
+
 def scan_count(buf, cap, markers, charset=None):
-    """how many DISTINCT markers appear in the first ``cap`` bytes, decoded as UTF-8 and, when ``charset`` names
-    another text codec, decoded in that charset as well (a cut or invalid sequence becomes U+FFFD). Never raises: a
-    failure fails open to 0."""
+    """how many DISTINCT markers appear in the first ``cap`` bytes, decoded as UTF-8, when ``charset`` names another
+    text codec in that charset as well, and in the encoding a leading byte-order mark names whatever the declared
+    charset (a cut or invalid sequence becomes U+FFFD). Never raises: a failure fails open to 0."""
     try:
         raw = bytes(buf[:cap])
         texts = [raw.decode("utf-8", "replace")]
@@ -119,6 +143,8 @@ def scan_count(buf, cap, markers, charset=None):
             texts.append(raw.decode(charset, "replace"))
             if charset in ("utf-16", "utf-32"):   # no BOM: Python reads little-endian, RFC 2781 says big-endian
                 texts.append(raw.decode(charset + "-be", "replace"))
+        for codec in bom_codecs(raw):
+            texts.append(raw[4 if codec.startswith("utf-32") else 2:].decode(codec, "replace"))
         return sum(1 for m in markers if any(m in t for t in texts))
     except Exception:
         return 0
@@ -160,6 +186,36 @@ class _Scan(object):
         self.reported = False
         self.flagged = False       # one charset / partial not_scannable event per response (guard.js t.flagged)
         self.partial = False       # a 206 status or a Content-Range header: only one range of the body is seen
+        self.offloaded = False     # one offload not_scannable event per response
+        self.offload_pending = ""  # block mode: the offload header seen, reported once the response is delivered
+
+    def offload_check(self, get, defer=False):
+        """an offload header (X-Accel-Redirect, X-Sendfile, ...) with a value: one not_scannable "offload" event for
+        this response (the front server sends a file the guard never sees). Scanning goes on: a body the app wrote is
+        still held and refused on a hit. ``defer`` (block mode): reported by ``offload_release`` when the response is
+        delivered; a refused response never reaches the front server, so it gets only its "blocked" event (as guard.js).
+        ``get(name)`` returns the response header's value or ""."""
+        if self.offloaded or self.offload_pending:
+            return
+        for h in _OFFLOAD:
+            v = get(h)
+            if v and str(v).strip():
+                if defer:
+                    self.offload_pending = h
+                else:
+                    self.offloaded = True
+                    self.not_scannable("offload", h)
+                return
+
+    def offload_release(self):
+        """the response is delivered: report a deferred offload header. Never raises."""
+        h, self.offload_pending = self.offload_pending, ""
+        if h and not self.offloaded:
+            self.offloaded = True
+            try:
+                self.not_scannable("offload", h)
+            except Exception as e:
+                self.guard._on_error(e)
 
     def set_type(self, content_type):
         self.charset, self.bad_charset = response_charset(content_type)
@@ -327,6 +383,7 @@ class AsgiSend(object):
         try:
             t = msg.get("type")
             if t == "http.response.start":
+                self.s.offload_check(lambda h: _asgi_header(msg, h))
                 enc = _encoded(_asgi_header(msg, "content-encoding"))
                 if enc:
                     self.state = "done"
@@ -359,6 +416,7 @@ class AsgiSend(object):
     async def _live(self):
         """replay what is held; the rest streams live (counted while ``counting``)."""
         self.state = "live"
+        self.s.offload_release()
         held, start = self.held, self.start
         self.held, self.start = [], None
         if start is not None:
@@ -385,6 +443,7 @@ class AsgiSend(object):
         if t == "http.response.start" and self.start is None:
             self.start = msg
             self.s.set_head(msg.get("status"), _asgi_header(msg, "content-range"))
+            self.s.offload_check(lambda h: _asgi_header(msg, h), defer=True)
             if _SSE_RE.match(_asgi_header(msg, "content-type")):
                 self.counting = True   # a live stream: still counted, a delivered marker is recorded
                 self.s.set_type(_asgi_header(msg, "content-type"))
@@ -550,6 +609,7 @@ def _wsgi_observe(s, app, environ, start_response):
 
     def sr(status, headers, exc_info=None):
         try:
+            s.offload_check(lambda h: _wsgi_header(headers, h))
             enc = _encoded(_wsgi_header(headers, "content-encoding"))
             if enc and not st["skip"]:
                 st["skip"] = True
@@ -609,12 +669,15 @@ class _WsgiBlock(object):
         self.checked = False
         try:
             self.s.set_head(status, _wsgi_header(headers, "content-range"))
+            self.s.offload_pending = ""   # a later start_response (exc_info) replaces the head
+            self.s.offload_check(lambda h: _wsgi_header(headers, h), defer=True)
         except Exception as e:   # fail open: never break the app's start_response
             self.s.guard._on_error(e)
         return self.write
 
     def go_live(self):
         self.live = True
+        self.s.offload_release()
         head, self.head = self.head, None
         if head is not None:
             self.real_write = self.sr0(head[0], head[1], head[2]) if head[2] is not None else self.sr0(head[0], head[1])
@@ -802,14 +865,24 @@ def _observed(s, source, guard):
 
 
 def django_response(guard, info, response, make_refusal):
-    """scan a Django response; returns the response to send (the original, or ``make_refusal()`` on a block hit)."""
+    """scan a Django response; returns the response to send (the original, or ``make_refusal()`` on a block hit). An
+    offload header is reported only when the original response is delivered."""
     s = _Scan(guard, info)
+    out = _django_scan(s, guard, response, make_refusal)
+    if out is response:
+        s.offload_release()
+    return out
+
+
+def _django_scan(s, guard, response, make_refusal):
     block = guard.mode() == "block"
     try:
         enc = _encoded(response.get("Content-Encoding") if hasattr(response, "get") else "")
         ct = (response.get("Content-Type") if hasattr(response, "get") else "") or ""
         sse = bool(_SSE_RE.match(ct))
         streaming = bool(getattr(response, "streaming", False))
+        if hasattr(response, "get"):
+            s.offload_check(lambda h: response.get(h) or "", defer=True)
         if enc:
             s.not_scannable("encoding", enc)
             return response

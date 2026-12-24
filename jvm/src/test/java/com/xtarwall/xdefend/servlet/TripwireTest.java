@@ -44,7 +44,7 @@ import org.junit.jupiter.api.Test;
 class TripwireTest {
     /** scans in the declared charset, flags a clean 206 / Content-Range body; the typed Options cannot express the
      *  untypedOptions cases. An unknown requirement or chunk type is skipped, never a load failure. */
-    static final Set<String> CAPS = Set.of("flush", "charset", "partial");
+    static final Set<String> CAPS = Set.of("flush", "charset", "partial", "bom", "offload"); // bom, offload: TripwireRf2Test
 
     /** a servlet response: status, headers, body, committed, reset, flushBuffer; optionally failing after N writes */
     static final class Res {

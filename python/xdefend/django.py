@@ -51,7 +51,8 @@ class XDefendMiddleware(object):
             _check_order(getattr(settings, "MIDDLEWARE", None))
 
     def __call__(self, request):
-        try:
+        info = None   # bound before decide(): a decide() that raises still gets the response tripwire (fail open on
+        try:          # the guard, never on the tripwire), as the ASGI / WSGI adapters do
             def read_body(cap):
                 # request.body: Django reads (and keeps) the whole body, chunked under ASGI too, so the app still gets
                 # it. A body declared past cap is never pulled into memory here (a multipart upload streams to the
@@ -86,7 +87,7 @@ class XDefendMiddleware(object):
             self.guard._on_error(e)
             d = None
         if not d or not d["respond"]:
-            trip = self.guard._trip is not None and d is not None
+            trip = self.guard._trip is not None and info is not None
             token = None
             if trip and self.guard.mode() == "block":
                 # block mode: the view sees no Range / If-Range / Accept-Charset and Accept-Encoding identity, so the

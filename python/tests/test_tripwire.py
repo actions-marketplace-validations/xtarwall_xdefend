@@ -15,7 +15,7 @@ from xdefend import create_guard
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CASES = json.load(open(os.path.join(HERE, "..", "..", "conformance", "tripwire-cases.json"), encoding="utf-8"))
-CAPS = {"untypedOptions", "charset", "partial"}   # Python takes any value; it has no explicit response flush (ASGI / WSGI / Django)
+CAPS = {"untypedOptions", "charset", "partial", "bom", "offload"}   # bom: a leading BOM wins over the declared charset; offload: X-Accel-Redirect & co (RF-2 tests); Python takes any value; it has no explicit response flush (ASGI / WSGI / Django)
 # Python runs the STRICT (never silent) answers where a case has them: a block-mode event stream is still counted
 MARK = "CANARY_7f3a9b2c4d"
 THROWS = {"not a string": "not a string", "not an object": r"markers, maxScan", "no usable marker": "no usable marker",
@@ -196,7 +196,7 @@ def check(case, status, hs, body, events):
     for e in tev:
         reason = ["reason"] if e["action"] == "not_scannable" else []   # as guard.js: only a not_scannable event has it
         assert list(e) == ["type", "action", "ruleId", "ref"] + reason + ["method", "path", "ip", "asn", "country", "userAgent", "timestamp"]
-        assert e.get("reason") in ((None,) if not reason else ("encoding", "charset", "partial")), (case["id"], e)
+        assert e.get("reason") in ((None,) if not reason else ("encoding", "charset", "partial", "offload")), (case["id"], e)
         assert (e["ruleId"], e["method"], e["path"], e["userAgent"]) == (None, "GET", "/export", UA)
         assert not re.search(r"SECRET|CANARY|HONEY|MARKER-", json.dumps(e))
     if status == 403:
@@ -723,3 +723,99 @@ def test_python_only_not_scannable_reasons_are_named():
     with fake_django({"mode": "observe", "hints": False, "on_event": events.append, "response_tripwire": {"markers": [MARK]}}) as M:
         M(view)(django_request())
     assert _trip(events) == [("not_scannable", None, "async")]
+
+
+# ---- RF-2 (REVIEW-XD-PR47): BOM sniff, offload headers, Django decide() failure -------------------------------------
+def _every_adapter(settings_mode, status, headers, chunks, events, errors=None):
+    """(adapter, (status, headers, body)) for ASGI, WSGI, Django content and Django streaming."""
+    out = []
+    for adapter in ("asgi", "wsgi", "django-content", "django-streaming"):
+        del events[:]
+        if errors is not None:
+            del errors[:]
+        if adapter.startswith("django"):
+            settings = {"mode": settings_mode, "hints": False, "on_event": events.append,
+                        "response_tripwire": {"markers": [MARK]}}
+            if errors is not None:
+                settings["on_error"] = errors.append
+            got = run_django(settings, status, headers, chunks, adapter.endswith("streaming"))
+        else:
+            g = make_guard(settings_mode, {"markers": [MARK]}, events, errors)
+            got = (run_asgi if adapter == "asgi" else run_wsgi)(g, status, headers, list(chunks))
+        out.append((adapter, got, list(events)))
+    return out
+
+
+BOM_BODIES = [
+    ("utf-16le", b"\xff\xfe" + ("<p>" + MARK + "</p>").encode("utf-16-le")),
+    ("utf-16be", b"\xfe\xff" + ("<p>" + MARK + "</p>").encode("utf-16-be")),
+    ("utf-32le", b"\xff\xfe\x00\x00" + ("<p>" + MARK + "</p>").encode("utf-32-le")),
+    ("utf-32be", b"\x00\x00\xfe\xff" + ("<p>" + MARK + "</p>").encode("utf-32-be")),
+]
+
+
+@pytest.mark.parametrize("label", ["text/html; charset=utf-8", "text/html", "text/html; charset=iso-8859-1"])
+@pytest.mark.parametrize("name,body", BOM_BODIES)
+def test_a_bom_overrides_the_declared_charset_in_every_adapter(label, name, body):
+    events = []
+    for adapter, (status, hs, got), evs in _every_adapter("block", 200, {"content-type": label}, [body], events):
+        assert status == 403 and MARK.encode() not in got, (adapter, name, label)
+        assert _trip(evs) == [("blocked", "1", None)], (adapter, name, label, evs)
+    for adapter, (status, hs, got), evs in _every_adapter("observe", 200, {"content-type": label}, [body], events):
+        assert status == 200 and got == body, (adapter, name)
+        assert _trip(evs) == [("observed", "1", None)], (adapter, name, label, evs)
+
+
+def test_bom_sniff_is_only_a_leading_bom_and_clean_bom_bodies_pass():
+    from xdefend.tripwire import scan_count
+    assert scan_count(b"\xff\xfe" + "clean page".encode("utf-16-le"), 4096, [MARK], None) == 0
+    assert scan_count(b"x\xff\xfe" + MARK.encode("utf-16-le"), 4096, [MARK], None) == 0   # not at the start: no BOM
+    assert scan_count(b"\xef\xbb\xbf" + MARK.encode(), 4096, [MARK], None) == 1           # UTF-8 BOM: the UTF-8 reading
+    events = []
+    clean = b"\xff\xfe" + "<p>nothing here</p>".encode("utf-16-le")
+    for adapter, (status, hs, got), evs in _every_adapter("block", 200, {"content-type": "text/html"}, [clean], events):
+        assert status == 200 and got == clean and _trip(evs) == [], (adapter, evs)
+
+
+@pytest.mark.parametrize("header", ["X-Accel-Redirect", "X-Sendfile", "X-LiteSpeed-Location", "X-Lighttpd-Send-File"])
+@pytest.mark.parametrize("mode", ["block", "observe"])
+def test_an_offload_header_is_not_scannable_offload_every_time(header, mode):
+    events, errors = [], []
+    for _ in range(2):
+        for adapter, (status, hs, got), evs in _every_adapter(mode, 200, {header: "/protected/report.pdf"}, [], events, errors):
+            assert status == 200 and got == b"", (adapter, header)
+            assert _trip(evs) == [("not_scannable", None, "offload")], (adapter, header, evs)
+            assert len(errors) == 1 and header.lower() in str(errors[0]).lower(), (adapter, errors)
+            assert "/protected" not in str(errors[0])
+
+
+@pytest.mark.parametrize("mode", ["block", "observe"])
+def test_an_offload_response_with_a_marked_body_is_still_scanned(mode):
+    events = []
+    for adapter, (status, hs, got), evs in _every_adapter(mode, 200, {"x-sendfile": "/f"}, [b"x " + MARK.encode()], events):
+        if mode == "block":   # refused: never reaches the front server, only the blocked event (as guard.js)
+            assert status == 403 and _trip(evs) == [("blocked", "1", None)], (adapter, evs)
+        else:
+            assert status == 200 and sorted(_trip(evs), key=str) == sorted(
+                [("not_scannable", None, "offload"), ("observed", "1", None)], key=str), (adapter, evs)
+    # an empty offload header value is not an offload
+    for adapter, (status, hs, got), evs in _every_adapter(mode, 200, {"x-accel-redirect": "  "}, [b"ok"], events):
+        assert _trip(evs) == [], (adapter, evs)
+
+
+def test_django_still_scans_the_response_when_decide_raises():
+    events, errors = [], []
+
+    def view(req):
+        return _Resp(b"leak " + MARK.encode())
+    with fake_django({"mode": "block", "hints": False, "on_event": events.append, "on_error": errors.append,
+                      "response_tripwire": {"markers": [MARK]}}) as M:
+        mw = M(view)
+
+        def boom(info):
+            raise RuntimeError("decide failed")
+        mw.guard.decide = boom
+        r = mw(django_request())
+    assert r.status_code == 403, "fail open on the guard, never on the tripwire"
+    assert _trip(events) == [("blocked", "1", None)]
+    assert any("decide failed" in str(e) for e in errors)

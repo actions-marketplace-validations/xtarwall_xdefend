@@ -21,7 +21,7 @@ import (
 
 // Go scans in the declared charset and flags a clean 206 / Content-Range body; its typed Options cannot express the
 // untypedOptions cases. An unknown requirement is skipped (never a load failure).
-var tripCaps = map[string]bool{"flush": true, "charset": true, "partial": true}
+var tripCaps = map[string]bool{"flush": true, "charset": true, "partial": true, "bom": true, "offload": true} // bom, offload: tripwire_rf2_test.go
 
 type tripCase struct {
 	ID         string          `json:"id"`

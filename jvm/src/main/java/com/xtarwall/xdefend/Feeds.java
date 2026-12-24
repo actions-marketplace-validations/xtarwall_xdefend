@@ -112,6 +112,8 @@ public final class Feeds {
         }
         if (ev.type().equals("response_tripwire")) {
             if (ev.action().equals("not_scannable")) {
+                if (ev.reason().equals("charset")) return "Delivered an outgoing response in a charset the guard cannot decode; only its UTF-8 reading was checked (" + where + ").";
+                if (ev.reason().equals("partial")) return "Delivered a partial (206) outgoing response; only the part sent was checked, a marker split across ranges is not seen (" + where + ").";
                 return "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned \u2014 check the guard's mounting (" + where + ").";
             }
             String ref = ev.hasRef() ? ev.ref() : "?";
