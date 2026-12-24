@@ -394,8 +394,18 @@ func (g *Guard) Middleware(next http.Handler) http.Handler {
 		}
 		if g.trip != nil && info.Method != "" { // response tripwire (opt-in): only when the request's Info was built
 			tw := g.newTripWriter(w, info)
+			if tw.block {
+				r = tripRequest(r) // no Range / If-Range, Accept-Encoding: identity (the body must be whole and plain)
+			}
+			finished := false
+			defer func() {
+				if !finished {
+					tw.abort() // the handler panicked: nothing held is sent, what was delivered is still counted
+				}
+			}()
 			next.ServeHTTP(tw, r)
-			tw.finish() // not deferred: a panicking handler sends nothing held (leak-safe) and its panic propagates
+			finished = true
+			tw.finish() // not on the panic path: a panicking handler sends nothing held (leak-safe), its panic propagates
 			return
 		}
 		next.ServeHTTP(w, r)

@@ -23,11 +23,13 @@ import (
 
 // Event is one security-relevant event the guard hands OnEvent (and the input to every feed formatter). It mirrors the
 // JS event object, with the empty string / 0 standing in for JS null/undefined:
-//   - Type: "rule_match" | "decoy_hit" | "slam_blocked" | "identity_denied" (the Go guard never emits slam_blocked: it
+//   - Type: "rule_match" | "decoy_hit" | "slam_blocked" | "identity_denied" | "response_tripwire" (the Go guard never emits slam_blocked: it
 //     has no console/reporter; the formatters still shape one, so a shared pipeline reads every kind the same way).
-//   - Action: "observed" (observe mode) or "blocked" (block mode).
+//   - Action: "observed" (observe mode, or a response_tripwire marker that was delivered) or "blocked" (block mode);
+//     "not_scannable" only for a response_tripwire whose outgoing body could not be scanned (compressed).
 //   - RuleID: the matched rule id (a rule_match / a slammed rule); "" otherwise.
-//   - Ref: the decoy id (decoy_hit) or the slam id (slam_blocked); "" otherwise.
+//   - Ref: the decoy id (decoy_hit), the slam id (slam_blocked) or the count of planted markers found
+//     (response_tripwire; "" for a not_scannable one); "" otherwise.
 //   - Method, Path: the request method and path; Path carries no query string.
 //   - IP, ASN, Country, UserAgent: the PII-light source fields; "" / 0 when unknown (ASN 0 is read as absent unless
 //     HasASN is set, as a real autonomous-system number is never 0).
@@ -117,6 +119,15 @@ var (
 // FeedSeverity is the severity level for an event: a block is weightier than an observe; a decoy touch or a proved-path
 // slam is highest. Never above Low for an un-acted (observe) rule match — XDefend does not claim a match is real.
 func FeedSeverity(ev Event) string {
+	if ev.Type == "response_tripwire" { // a refused leak is high, a delivered one medium, an unscannable body info (feeds.js)
+		switch ev.Action {
+		case "not_scannable":
+			return "info"
+		case "blocked":
+			return "high"
+		}
+		return "medium"
+	}
 	if ev.Type == "decoy_hit" || ev.Type == "slam_blocked" {
 		return "high"
 	}
@@ -151,6 +162,19 @@ func DescribeFeedEvent(ev Event) string {
 			rule = " (rule " + ev.RuleID + ")"
 		}
 		return "Blocked a request to a path Xtarwall proved for your organisation" + rule + " (" + where + ")."
+	case "response_tripwire":
+		if ev.Action == "not_scannable" {
+			return "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned \u2014 check the guard's mounting (" + where + ")."
+		}
+		ref := ev.Ref
+		if !ev.refSet() {
+			ref = "?"
+		}
+		verb := "Recorded an outgoing response carrying "
+		if ev.Action == "blocked" {
+			verb = "Refused an outgoing response carrying "
+		}
+		return verb + ref + " planted marker(s) (" + where + ")."
 	}
 	verb := "Recorded a match for"
 	mode := "observe"

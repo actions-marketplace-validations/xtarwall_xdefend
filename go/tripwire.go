@@ -9,10 +9,15 @@ package xdefend
 // never buffered past that. FAIL OPEN: a panic in the wrapper delivers the original response (OnError told).
 //
 // Block mode defers WriteHeader and holds the body until MaxScan bytes or the handler returns, then replays the calls
-// verbatim (so Content-Length and content sniffing are as before). A text/event-stream response or a Flush() before the
-// scan switches the response live, unscanned (as the JS adapter does for SSE and flushHeaders). A response
-// with a Content-Encoding other than identity is passed through unscanned with one not_scannable warning per guard:
-// mount compression OUTSIDE (after) the guard. The tripwire runs in Middleware only; Check cannot see the response.
+// verbatim (so Content-Length and content sniffing are as before). Never silent (stricter than the JS adapter, see
+// conformance expectStrict): a Flush() scans what is held first (a hit is refused, only a clean head goes live); a
+// response that goes live in block mode (text/event-stream, after a clean flush) keeps being counted up to MaxScan and
+// a delivered marker is recorded as "observed"; observe mode records as soon as MaxScan bytes are seen, else when the
+// handler returns or panics (a client that disconnects early cannot skip it). A response with a Content-Encoding other
+// than identity is passed through unscanned with a not_scannable event EVERY time (OnError warned once per guard):
+// mount compression OUTSIDE (before, wrapping) the guard. In block mode the handler sees the request without Range /
+// If-Range and with Accept-Encoding: identity, so the body it writes is whole and scannable. The tripwire runs in
+// Middleware only; Check cannot see the response.
 
 import (
 	"errors"
@@ -143,13 +148,24 @@ func (g *Guard) tripEvent(info Info, action string, count int) {
 	})
 }
 
-// tripNotScannable warns ONCE per guard (OnError + one not_scannable event, no ref): a mounting mistake, not a flood.
+// tripNotScannable: a not_scannable event (no ref) EVERY time a response passes unscanned; OnError is warned once per
+// guard (a mounting mistake should not flood the error log, but no response passes silently).
 func (g *Guard) tripNotScannable(info Info, enc string) {
-	if !g.tripWarned.CompareAndSwap(false, true) {
-		return
+	if g.tripWarned.CompareAndSwap(false, true) {
+		g.onError(errors.New("response tripwire: a response is " + jsSlice(enc, 40) + "-encoded and was not scanned; mount your compression middleware OUTSIDE (wrapping) the guard so it scans the plaintext body (each such response gets a not_scannable event)"))
 	}
-	g.onError(errors.New("response tripwire: response is " + jsSlice(enc, 40) + "-encoded and was not scanned; mount the guard AFTER your compression middleware so it scans the plaintext body"))
 	g.emit(func() Event { return g.buildEvent("response_tripwire", "not_scannable", "", "", info) })
+}
+
+// tripRequest: the request a block-mode handler sees: no Range / If-Range (a partial response could split a marker
+// across requests) and Accept-Encoding: identity (a handler that compresses would hand the guard unscannable bytes).
+// The original request (seen by any compression middleware outside the guard) is untouched.
+func tripRequest(r *http.Request) *http.Request {
+	r2 := r.Clone(r.Context())
+	r2.Header.Del("Range")
+	r2.Header.Del("If-Range")
+	r2.Header.Set("Accept-Encoding", "identity")
+	return r2
 }
 
 const (
@@ -169,6 +185,8 @@ type tripWriter struct {
 	explicit bool // the handler called WriteHeader
 	started  bool // WriteHeader or a Write happened
 	checked  bool
+	reported bool // the first MaxScan bytes were decided or recorded (once)
+	unscan   bool // a Content-Encoding body: never scanned
 	held     [][]byte
 	buf      []byte
 }
@@ -189,6 +207,65 @@ func (t *tripWriter) collect(p []byte) {
 		}
 		t.buf = append(t.buf, p...)
 	}
+}
+
+// count: a live byte stream's first MaxScan bytes are counted; a delivered marker is recorded once as "observed".
+func (t *tripWriter) count(p []byte) {
+	if t.reported || t.unscan {
+		return
+	}
+	t.collect(p)
+	if len(t.buf) >= t.g.trip.maxScan {
+		t.report()
+	}
+}
+
+func (t *tripWriter) report() {
+	if t.reported || t.unscan {
+		return
+	}
+	t.reported = true
+	if c := tripCount(t.buf, t.g.trip.maxScan, t.g.trip.markers); c > 0 {
+		t.g.tripEvent(t.info, "observed", c)
+	}
+}
+
+// firstCheck runs once, at the first write or flush: an encoded body is never scanned (a not_scannable event);
+// a block-mode text/event-stream goes live (and is still counted). true = go live now.
+func (t *tripWriter) firstCheck() bool {
+	if t.checked {
+		return false
+	}
+	t.checked = true
+	h := t.w.Header()
+	if enc := encodedAs(h.Get("Content-Encoding")); enc != "" {
+		t.unscan, t.reported = true, true
+		t.g.tripNotScannable(t.info, enc)
+		return true
+	}
+	return t.block && sseRe.MatchString(h.Get("Content-Type"))
+}
+
+// decide: a held head with a marker is refused; a clean one goes live (still counted when the window is not full).
+func (t *tripWriter) decide() {
+	if c := tripCount(t.buf, t.g.trip.maxScan, t.g.trip.markers); c > 0 {
+		t.reported = true
+		t.refuse(c)
+		return
+	}
+	if len(t.buf) >= t.g.trip.maxScan {
+		t.reported = true
+	}
+	t.live()
+}
+
+func (t *tripWriter) recoverTo(fn func()) {
+	defer func() {
+		if e := recover(); e != nil {
+			t.g.onError(errors.New("xdefend: response tripwire: " + toString(e)))
+		}
+	}()
+	fn()
 }
 
 func (t *tripWriter) failOpen(e any) {
@@ -239,22 +316,17 @@ func (t *tripWriter) refuse(n int) {
 
 func (t *tripWriter) Write(p []byte) (n int, err error) {
 	if !t.block {
-		if t.state == twBuffering {
-			func() {
-				defer func() {
-					if e := recover(); e != nil {
-						t.g.onError(errors.New("xdefend: response tripwire: " + toString(e)))
-					}
-				}()
-				t.collect(p)
-			}()
-		}
+		t.recoverTo(func() {
+			t.firstCheck()
+			t.count(p)
+		})
 		return t.w.Write(p)
 	}
 	switch t.state {
 	case twBlocked:
 		return len(p), nil // the refusal is complete: the handler's later writes are swallowed
 	case twPassthrough:
+		t.recoverTo(func() { t.count(p) })
 		return t.w.Write(p)
 	}
 	goLive, done, appended := false, false, false
@@ -266,18 +338,9 @@ func (t *tripWriter) Write(p []byte) (n int, err error) {
 			}
 		}()
 		t.started = true
-		if !t.checked {
-			t.checked = true
-			h := t.w.Header()
-			if sseRe.MatchString(h.Get("Content-Type")) {
-				goLive = true
-				return
-			}
-			if enc := encodedAs(h.Get("Content-Encoding")); enc != "" {
-				t.g.tripNotScannable(t.info, enc)
-				goLive = true
-				return
-			}
+		if t.firstCheck() {
+			goLive = true
+			return
 		}
 		if len(p) == 0 {
 			done = true
@@ -287,11 +350,7 @@ func (t *tripWriter) Write(p []byte) (n int, err error) {
 		appended = true
 		t.collect(p)
 		if len(t.buf) >= t.g.trip.maxScan {
-			if c := tripCount(t.buf, t.g.trip.maxScan, t.g.trip.markers); c > 0 {
-				t.refuse(c)
-			} else {
-				t.live()
-			}
+			t.decide()
 		}
 		done = true
 	}()
@@ -302,16 +361,33 @@ func (t *tripWriter) Write(p []byte) (n int, err error) {
 	if appended {
 		return len(p), nil // this write was already held and has just been replayed
 	}
+	t.recoverTo(func() { t.count(p) })
 	return t.w.Write(p)
 }
 
-// Flush before the scan switches the response live, unscanned (the JS flushHeaders rule), then flushes.
+// Flush scans what is held first: a marker is refused (403), only a clean head goes live (and is still counted up to
+// MaxScan, so a marker written after the flush is recorded as "observed"). Stricter than the JS flushHeaders rule.
 func (t *tripWriter) Flush() {
 	if t.state == twBlocked {
 		return
 	}
-	if t.block {
-		t.live()
+	if t.block && t.state == twBuffering {
+		func() {
+			defer func() {
+				if e := recover(); e != nil {
+					t.failOpen(e)
+				}
+			}()
+			t.started = true
+			if t.firstCheck() {
+				t.live()
+				return
+			}
+			t.decide()
+		}()
+		if t.state == twBlocked {
+			return
+		}
 	}
 	if f, ok := t.w.(http.Flusher); ok {
 		f.Flush()
@@ -330,24 +406,22 @@ func (t *tripWriter) finish() {
 			t.failOpen(e)
 		}
 	}()
-	if t.state != twBuffering {
+	if !t.block || t.state == twPassthrough {
+		t.report() // observe mode, or a block-mode response that went live: a delivered marker is recorded
 		return
 	}
-	if !t.block {
-		t.state = twPassthrough
-		if enc := encodedAs(t.w.Header().Get("Content-Encoding")); enc != "" {
-			t.g.tripNotScannable(t.info, enc)
-		} else if c := tripCount(t.buf, t.g.trip.maxScan, t.g.trip.markers); c > 0 {
-			t.g.tripEvent(t.info, "observed", c)
+	if t.state != twBuffering || !t.started {
+		return
+	}
+	t.decide()
+}
+
+// abort runs when the handler panicked (http.ErrAbortHandler on a client disconnect included): nothing held is sent;
+// bytes already delivered (observe mode, or live) are counted, so an early disconnect cannot skip the event.
+func (t *tripWriter) abort() {
+	t.recoverTo(func() {
+		if !t.block || t.state == twPassthrough {
+			t.report()
 		}
-		return
-	}
-	if !t.started {
-		return
-	}
-	if c := tripCount(t.buf, t.g.trip.maxScan, t.g.trip.markers); c > 0 {
-		t.refuse(c)
-		return
-	}
-	t.live()
+	})
 }
