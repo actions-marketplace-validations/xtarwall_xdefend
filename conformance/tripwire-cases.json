@@ -1,0 +1,2818 @@
+{
+ "formatVersion": 1,
+ "generatedBy": "node conformance/gen-tripwire-cases.mjs (the JavaScript guard is the oracle; --check compares)",
+ "format": [
+  "The opt-in RESPONSE TRIPWIRE (createLiveGuard option responseTripwire: { markers, maxScan?, onTimeout? }), recorded from guard.express() over a real socket.",
+  "limits: the bounds every port enforces. Marker length is counted in UTF-16 code units (JS String.length), not code points or bytes. At most markerMaxCount DISTINCT usable markers are kept, in list order; iteration stops at the cap.",
+  "options[]: `tripwire` is the option value (null = the option is absent). expect is { throws: 'not a string' | 'not an object' | 'no usable marker' | 'onTimeout' } (create time) or { on, count }: count = distinct markers found in a body holding every string marker of the list joined by ' ' (observe mode, the event's ref).",
+  "responses[]: each runs on a FRESH guard (hints off, no other option) with `request` below. The app sets response.status and response.headers, then writes each chunk in order (a chunk is a UTF-8 string, or { pad: N } = N bytes of 'x'), flushing after chunk index `flushAfter` when present, then ends.",
+  "expect: status the client gets; body 'original' (every byte the app wrote, unchanged) or 'Forbidden' (the 403 refusal, content-type text/plain, every header the app staged removed: absentHeaders); keptHeaders = app headers delivered unchanged on a non-403; events = the response_tripwire events in order as { action, ref } (ref = the count of distinct markers as a string, null for not_scannable). Every event also has type 'response_tripwire', ruleId null, method 'GET', path '/export' (no query), userAgent from the request, and never a marker or body byte.",
+  "Scanning: the first maxScan bytes of the body as sent are decoded as UTF-8 (invalid or cut sequences become U+FFFD) and searched for each marker. Response headers are never scanned. A content-encoding other than identity is never scanned (one not_scannable event per guard). Block mode streams an SSE (text/event-stream) response or a flushed one live, unscanned; observe mode never buffers and records at the end.",
+  "effectiveMaxScan: the cap a maxScan input clamps to (default 65536, clamped to [256, 262144]; a fractional value scans floor(value) bytes). requires: capabilities a port must advertise to run the case (untypedOptions = option values a typed API cannot express; flush = the framework has an explicit flush); a case a port cannot run is SKIPPED, never failed."
+ ],
+ "limits": {
+  "markerMinLength": 8,
+  "markerMaxLength": 512,
+  "markerMaxCount": 256,
+  "maxScan": {
+   "default": 65536,
+   "min": 256,
+   "max": 262144
+  },
+  "refusal": {
+   "status": 403,
+   "text": "Forbidden",
+   "contentType": "text/plain"
+  }
+ },
+ "request": {
+  "method": "GET",
+  "url": "/export?token=SECRET",
+  "headers": {
+   "user-agent": "tripwire-conformance/1"
+  }
+ },
+ "options": [
+  {
+   "id": "absent",
+   "tripwire": null,
+   "expect": {
+    "on": false,
+    "count": 0
+   }
+  },
+  {
+   "id": "false",
+   "tripwire": false,
+   "expect": {
+    "on": false,
+    "count": 0
+   }
+  },
+  {
+   "id": "no-markers-key",
+   "tripwire": {},
+   "expect": {
+    "on": false,
+    "count": 0
+   }
+  },
+  {
+   "id": "empty-list",
+   "tripwire": {
+    "markers": []
+   },
+   "expect": {
+    "on": false,
+    "count": 0
+   }
+  },
+  {
+   "id": "bare-string",
+   "tripwire": {
+    "markers": "CANARY_7f3a9b2c4d"
+   },
+   "requires": [
+    "untypedOptions"
+   ],
+   "expect": {
+    "throws": "not a string"
+   }
+  },
+  {
+   "id": "not-an-object",
+   "tripwire": 7,
+   "requires": [
+    "untypedOptions"
+   ],
+   "expect": {
+    "throws": "not an object"
+   }
+  },
+  {
+   "id": "only-short",
+   "tripwire": {
+    "markers": [
+     "short"
+    ]
+   },
+   "expect": {
+    "throws": "no usable marker"
+   }
+  },
+  {
+   "id": "only-non-string",
+   "tripwire": {
+    "markers": [
+     7
+    ]
+   },
+   "requires": [
+    "untypedOptions"
+   ],
+   "expect": {
+    "throws": "no usable marker"
+   }
+  },
+  {
+   "id": "short-and-usable",
+   "tripwire": {
+    "markers": [
+     "short",
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "expect": {
+    "on": true,
+    "count": 1
+   }
+  },
+  {
+   "id": "duplicates",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d",
+     "CANARY_7f3a9b2c4d",
+     "HONEY_ROW_51e0aa"
+    ]
+   },
+   "expect": {
+    "on": true,
+    "count": 2
+   }
+  },
+  {
+   "id": "len-8",
+   "tripwire": {
+    "markers": [
+     "abcdefgh"
+    ]
+   },
+   "expect": {
+    "on": true,
+    "count": 1
+   }
+  },
+  {
+   "id": "len-7",
+   "tripwire": {
+    "markers": [
+     "abcdefg"
+    ]
+   },
+   "expect": {
+    "throws": "no usable marker"
+   }
+  },
+  {
+   "id": "len-512",
+   "tripwire": {
+    "markers": [
+     "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm"
+    ]
+   },
+   "expect": {
+    "on": true,
+    "count": 1
+   }
+  },
+  {
+   "id": "len-513",
+   "tripwire": {
+    "markers": [
+     "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm"
+    ]
+   },
+   "expect": {
+    "throws": "no usable marker"
+   }
+  },
+  {
+   "id": "utf16-emoji-8-units",
+   "tripwire": {
+    "markers": [
+     "😀😀😀😀"
+    ]
+   },
+   "expect": {
+    "on": true,
+    "count": 1
+   }
+  },
+  {
+   "id": "utf16-euro-3-units",
+   "tripwire": {
+    "markers": [
+     "€€€"
+    ]
+   },
+   "expect": {
+    "throws": "no usable marker"
+   }
+  },
+  {
+   "id": "cap-256-distinct",
+   "tripwire": {
+    "markers": [
+     "MARKER-000-abcdef",
+     "MARKER-001-abcdef",
+     "MARKER-002-abcdef",
+     "MARKER-003-abcdef",
+     "MARKER-004-abcdef",
+     "MARKER-005-abcdef",
+     "MARKER-006-abcdef",
+     "MARKER-007-abcdef",
+     "MARKER-008-abcdef",
+     "MARKER-009-abcdef",
+     "MARKER-010-abcdef",
+     "MARKER-011-abcdef",
+     "MARKER-012-abcdef",
+     "MARKER-013-abcdef",
+     "MARKER-014-abcdef",
+     "MARKER-015-abcdef",
+     "MARKER-016-abcdef",
+     "MARKER-017-abcdef",
+     "MARKER-018-abcdef",
+     "MARKER-019-abcdef",
+     "MARKER-020-abcdef",
+     "MARKER-021-abcdef",
+     "MARKER-022-abcdef",
+     "MARKER-023-abcdef",
+     "MARKER-024-abcdef",
+     "MARKER-025-abcdef",
+     "MARKER-026-abcdef",
+     "MARKER-027-abcdef",
+     "MARKER-028-abcdef",
+     "MARKER-029-abcdef",
+     "MARKER-030-abcdef",
+     "MARKER-031-abcdef",
+     "MARKER-032-abcdef",
+     "MARKER-033-abcdef",
+     "MARKER-034-abcdef",
+     "MARKER-035-abcdef",
+     "MARKER-036-abcdef",
+     "MARKER-037-abcdef",
+     "MARKER-038-abcdef",
+     "MARKER-039-abcdef",
+     "MARKER-040-abcdef",
+     "MARKER-041-abcdef",
+     "MARKER-042-abcdef",
+     "MARKER-043-abcdef",
+     "MARKER-044-abcdef",
+     "MARKER-045-abcdef",
+     "MARKER-046-abcdef",
+     "MARKER-047-abcdef",
+     "MARKER-048-abcdef",
+     "MARKER-049-abcdef",
+     "MARKER-050-abcdef",
+     "MARKER-051-abcdef",
+     "MARKER-052-abcdef",
+     "MARKER-053-abcdef",
+     "MARKER-054-abcdef",
+     "MARKER-055-abcdef",
+     "MARKER-056-abcdef",
+     "MARKER-057-abcdef",
+     "MARKER-058-abcdef",
+     "MARKER-059-abcdef",
+     "MARKER-060-abcdef",
+     "MARKER-061-abcdef",
+     "MARKER-062-abcdef",
+     "MARKER-063-abcdef",
+     "MARKER-064-abcdef",
+     "MARKER-065-abcdef",
+     "MARKER-066-abcdef",
+     "MARKER-067-abcdef",
+     "MARKER-068-abcdef",
+     "MARKER-069-abcdef",
+     "MARKER-070-abcdef",
+     "MARKER-071-abcdef",
+     "MARKER-072-abcdef",
+     "MARKER-073-abcdef",
+     "MARKER-074-abcdef",
+     "MARKER-075-abcdef",
+     "MARKER-076-abcdef",
+     "MARKER-077-abcdef",
+     "MARKER-078-abcdef",
+     "MARKER-079-abcdef",
+     "MARKER-080-abcdef",
+     "MARKER-081-abcdef",
+     "MARKER-082-abcdef",
+     "MARKER-083-abcdef",
+     "MARKER-084-abcdef",
+     "MARKER-085-abcdef",
+     "MARKER-086-abcdef",
+     "MARKER-087-abcdef",
+     "MARKER-088-abcdef",
+     "MARKER-089-abcdef",
+     "MARKER-090-abcdef",
+     "MARKER-091-abcdef",
+     "MARKER-092-abcdef",
+     "MARKER-093-abcdef",
+     "MARKER-094-abcdef",
+     "MARKER-095-abcdef",
+     "MARKER-096-abcdef",
+     "MARKER-097-abcdef",
+     "MARKER-098-abcdef",
+     "MARKER-099-abcdef",
+     "MARKER-100-abcdef",
+     "MARKER-101-abcdef",
+     "MARKER-102-abcdef",
+     "MARKER-103-abcdef",
+     "MARKER-104-abcdef",
+     "MARKER-105-abcdef",
+     "MARKER-106-abcdef",
+     "MARKER-107-abcdef",
+     "MARKER-108-abcdef",
+     "MARKER-109-abcdef",
+     "MARKER-110-abcdef",
+     "MARKER-111-abcdef",
+     "MARKER-112-abcdef",
+     "MARKER-113-abcdef",
+     "MARKER-114-abcdef",
+     "MARKER-115-abcdef",
+     "MARKER-116-abcdef",
+     "MARKER-117-abcdef",
+     "MARKER-118-abcdef",
+     "MARKER-119-abcdef",
+     "MARKER-120-abcdef",
+     "MARKER-121-abcdef",
+     "MARKER-122-abcdef",
+     "MARKER-123-abcdef",
+     "MARKER-124-abcdef",
+     "MARKER-125-abcdef",
+     "MARKER-126-abcdef",
+     "MARKER-127-abcdef",
+     "MARKER-128-abcdef",
+     "MARKER-129-abcdef",
+     "MARKER-130-abcdef",
+     "MARKER-131-abcdef",
+     "MARKER-132-abcdef",
+     "MARKER-133-abcdef",
+     "MARKER-134-abcdef",
+     "MARKER-135-abcdef",
+     "MARKER-136-abcdef",
+     "MARKER-137-abcdef",
+     "MARKER-138-abcdef",
+     "MARKER-139-abcdef",
+     "MARKER-140-abcdef",
+     "MARKER-141-abcdef",
+     "MARKER-142-abcdef",
+     "MARKER-143-abcdef",
+     "MARKER-144-abcdef",
+     "MARKER-145-abcdef",
+     "MARKER-146-abcdef",
+     "MARKER-147-abcdef",
+     "MARKER-148-abcdef",
+     "MARKER-149-abcdef",
+     "MARKER-150-abcdef",
+     "MARKER-151-abcdef",
+     "MARKER-152-abcdef",
+     "MARKER-153-abcdef",
+     "MARKER-154-abcdef",
+     "MARKER-155-abcdef",
+     "MARKER-156-abcdef",
+     "MARKER-157-abcdef",
+     "MARKER-158-abcdef",
+     "MARKER-159-abcdef",
+     "MARKER-160-abcdef",
+     "MARKER-161-abcdef",
+     "MARKER-162-abcdef",
+     "MARKER-163-abcdef",
+     "MARKER-164-abcdef",
+     "MARKER-165-abcdef",
+     "MARKER-166-abcdef",
+     "MARKER-167-abcdef",
+     "MARKER-168-abcdef",
+     "MARKER-169-abcdef",
+     "MARKER-170-abcdef",
+     "MARKER-171-abcdef",
+     "MARKER-172-abcdef",
+     "MARKER-173-abcdef",
+     "MARKER-174-abcdef",
+     "MARKER-175-abcdef",
+     "MARKER-176-abcdef",
+     "MARKER-177-abcdef",
+     "MARKER-178-abcdef",
+     "MARKER-179-abcdef",
+     "MARKER-180-abcdef",
+     "MARKER-181-abcdef",
+     "MARKER-182-abcdef",
+     "MARKER-183-abcdef",
+     "MARKER-184-abcdef",
+     "MARKER-185-abcdef",
+     "MARKER-186-abcdef",
+     "MARKER-187-abcdef",
+     "MARKER-188-abcdef",
+     "MARKER-189-abcdef",
+     "MARKER-190-abcdef",
+     "MARKER-191-abcdef",
+     "MARKER-192-abcdef",
+     "MARKER-193-abcdef",
+     "MARKER-194-abcdef",
+     "MARKER-195-abcdef",
+     "MARKER-196-abcdef",
+     "MARKER-197-abcdef",
+     "MARKER-198-abcdef",
+     "MARKER-199-abcdef",
+     "MARKER-200-abcdef",
+     "MARKER-201-abcdef",
+     "MARKER-202-abcdef",
+     "MARKER-203-abcdef",
+     "MARKER-204-abcdef",
+     "MARKER-205-abcdef",
+     "MARKER-206-abcdef",
+     "MARKER-207-abcdef",
+     "MARKER-208-abcdef",
+     "MARKER-209-abcdef",
+     "MARKER-210-abcdef",
+     "MARKER-211-abcdef",
+     "MARKER-212-abcdef",
+     "MARKER-213-abcdef",
+     "MARKER-214-abcdef",
+     "MARKER-215-abcdef",
+     "MARKER-216-abcdef",
+     "MARKER-217-abcdef",
+     "MARKER-218-abcdef",
+     "MARKER-219-abcdef",
+     "MARKER-220-abcdef",
+     "MARKER-221-abcdef",
+     "MARKER-222-abcdef",
+     "MARKER-223-abcdef",
+     "MARKER-224-abcdef",
+     "MARKER-225-abcdef",
+     "MARKER-226-abcdef",
+     "MARKER-227-abcdef",
+     "MARKER-228-abcdef",
+     "MARKER-229-abcdef",
+     "MARKER-230-abcdef",
+     "MARKER-231-abcdef",
+     "MARKER-232-abcdef",
+     "MARKER-233-abcdef",
+     "MARKER-234-abcdef",
+     "MARKER-235-abcdef",
+     "MARKER-236-abcdef",
+     "MARKER-237-abcdef",
+     "MARKER-238-abcdef",
+     "MARKER-239-abcdef",
+     "MARKER-240-abcdef",
+     "MARKER-241-abcdef",
+     "MARKER-242-abcdef",
+     "MARKER-243-abcdef",
+     "MARKER-244-abcdef",
+     "MARKER-245-abcdef",
+     "MARKER-246-abcdef",
+     "MARKER-247-abcdef",
+     "MARKER-248-abcdef",
+     "MARKER-249-abcdef",
+     "MARKER-250-abcdef",
+     "MARKER-251-abcdef",
+     "MARKER-252-abcdef",
+     "MARKER-253-abcdef",
+     "MARKER-254-abcdef",
+     "MARKER-255-abcdef",
+     "MARKER-256-abcdef"
+    ]
+   },
+   "expect": {
+    "on": true,
+    "count": 256
+   }
+  },
+  {
+   "id": "onTimeout-open",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ],
+    "onTimeout": "open"
+   },
+   "expect": {
+    "on": true,
+    "count": 1
+   }
+  },
+  {
+   "id": "onTimeout-closed",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ],
+    "onTimeout": "closed"
+   },
+   "expect": {
+    "on": true,
+    "count": 1
+   }
+  },
+  {
+   "id": "onTimeout-bad",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ],
+    "onTimeout": "sometimes"
+   },
+   "expect": {
+    "throws": "onTimeout"
+   }
+  },
+  {
+   "id": "onTimeout-bad-no-markers",
+   "tripwire": {
+    "onTimeout": "never"
+   },
+   "expect": {
+    "throws": "onTimeout"
+   }
+  }
+ ],
+ "responses": [
+  {
+   "id": "block-hit-json",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {
+     "content-type": "application/json",
+     "x-secret": "1"
+    },
+    "chunks": [
+     "{\"apiKey\":\"CANARY_7f3a9b2c4d\",\"rows\":9999}"
+    ]
+   },
+   "expect": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": [
+     "x-secret"
+    ]
+   }
+  },
+  {
+   "id": "block-miss",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     "hello world"
+    ]
+   },
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [],
+    "keptHeaders": []
+   }
+  },
+  {
+   "id": "block-miss-status-201",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 201,
+    "headers": {
+     "x-app": "kept"
+    },
+    "chunks": [
+     "created"
+    ]
+   },
+   "expect": {
+    "status": 201,
+    "body": "original",
+    "events": [],
+    "keptHeaders": [
+     "x-app"
+    ]
+   }
+  },
+  {
+   "id": "block-hit-status-500",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 500,
+    "headers": {},
+    "chunks": [
+     "error dump CANARY_7f3a9b2c4d"
+    ]
+   },
+   "expect": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": []
+   }
+  },
+  {
+   "id": "block-split-chunks",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     "CANARY",
+     "_7f3a9b2c4d"
+    ]
+   },
+   "expect": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": []
+   }
+  },
+  {
+   "id": "block-many-small-chunks",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     "C",
+     "A",
+     "N",
+     "A",
+     "R",
+     "Y",
+     "_",
+     "7",
+     "f",
+     "3",
+     "a",
+     "9",
+     "b",
+     "2",
+     "c",
+     "4",
+     "d",
+     " tail"
+    ]
+   },
+   "expect": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": []
+   }
+  },
+  {
+   "id": "block-two-markers",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d",
+     "HONEY_ROW_51e0aa"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     "CANARY_7f3a9b2c4d and HONEY_ROW_51e0aa"
+    ]
+   },
+   "expect": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "2"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": []
+   }
+  },
+  {
+   "id": "block-same-marker-twice",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     "CANARY_7f3a9b2c4dCANARY_7f3a9b2c4d"
+    ]
+   },
+   "expect": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": []
+   }
+  },
+  {
+   "id": "block-empty-body",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": []
+   },
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [],
+    "keptHeaders": []
+   }
+  },
+  {
+   "id": "block-marker-in-header-only",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {
+     "x-key": "CANARY_7f3a9b2c4d"
+    },
+    "chunks": [
+     "clean body"
+    ]
+   },
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [],
+    "keptHeaders": [
+     "x-key"
+    ]
+   }
+  },
+  {
+   "id": "block-json-escaped-marker",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY/7f3a9b2c"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     "{\"k\":\"CANARY\\/7f3a9b2c\"}"
+    ]
+   },
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [],
+    "keptHeaders": []
+   }
+  },
+  {
+   "id": "observe-hit",
+   "mode": "observe",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {
+     "content-type": "application/json"
+    },
+    "chunks": [
+     "{\"apiKey\":\"CANARY_7f3a9b2c4d\"}"
+    ]
+   },
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [
+     {
+      "action": "observed",
+      "ref": "1"
+     }
+    ],
+    "keptHeaders": [
+     "content-type"
+    ]
+   }
+  },
+  {
+   "id": "observe-hit-two",
+   "mode": "observe",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d",
+     "HONEY_ROW_51e0aa"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     "HONEY_ROW_51e0aa",
+     " ",
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [
+     {
+      "action": "observed",
+      "ref": "2"
+     }
+    ],
+    "keptHeaders": []
+   }
+  },
+  {
+   "id": "observe-miss",
+   "mode": "observe",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     "nothing here"
+    ]
+   },
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [],
+    "keptHeaders": []
+   }
+  },
+  {
+   "id": "off-block-marker",
+   "mode": "block",
+   "tripwire": null,
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     "{\"k\":\"CANARY_7f3a9b2c4d\"}"
+    ]
+   },
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [],
+    "keptHeaders": []
+   }
+  },
+  {
+   "id": "off-observe-marker",
+   "mode": "observe",
+   "tripwire": null,
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     "{\"k\":\"CANARY_7f3a9b2c4d\"}"
+    ]
+   },
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [],
+    "keptHeaders": []
+   }
+  },
+  {
+   "id": "maxscan-256-ends-at-cap",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ],
+    "maxScan": 256
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     {
+      "pad": 239
+     },
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "expect": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": []
+   }
+  },
+  {
+   "id": "maxscan-256-ends-past-cap",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ],
+    "maxScan": 256
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     {
+      "pad": 240
+     },
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [],
+    "keptHeaders": []
+   }
+  },
+  {
+   "id": "maxscan-256-far",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ],
+    "maxScan": 256
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     {
+      "pad": 400
+     },
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [],
+    "keptHeaders": []
+   }
+  },
+  {
+   "id": "maxscan-256-near-long-body",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ],
+    "maxScan": 256
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     "CANARY_7f3a9b2c4d",
+     {
+      "pad": 400
+     }
+    ]
+   },
+   "expect": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": []
+   }
+  },
+  {
+   "id": "maxscan-256-observe-far",
+   "mode": "observe",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ],
+    "maxScan": 256
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     {
+      "pad": 400
+     },
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [],
+    "keptHeaders": []
+   }
+  },
+  {
+   "id": "maxscan-256-multibyte-cut-at-cap",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ],
+    "maxScan": 256
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     {
+      "pad": 230
+     },
+     "CANARY_7f3a9b2c4d",
+     "€€€€"
+    ]
+   },
+   "expect": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": []
+   }
+  },
+  {
+   "id": "maxscan-256-utf8-marker-ends-at-cap",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "MARK-é-0001"
+    ],
+    "maxScan": 256
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     {
+      "pad": 244
+     },
+     "MARK-é-0001"
+    ]
+   },
+   "expect": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": []
+   }
+  },
+  {
+   "id": "maxscan-256-utf8-marker-ends-past-cap",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "MARK-é-0001"
+    ],
+    "maxScan": 256
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     {
+      "pad": 245
+     },
+     "MARK-é-0001"
+    ]
+   },
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [],
+    "keptHeaders": []
+   }
+  },
+  {
+   "id": "utf16-emoji-marker-hit",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "😀😀😀😀"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     "x😀😀😀😀y"
+    ]
+   },
+   "expect": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": []
+   }
+  },
+  {
+   "id": "cap-256-marker-257-ignored",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "MARKER-000-abcdef",
+     "MARKER-001-abcdef",
+     "MARKER-002-abcdef",
+     "MARKER-003-abcdef",
+     "MARKER-004-abcdef",
+     "MARKER-005-abcdef",
+     "MARKER-006-abcdef",
+     "MARKER-007-abcdef",
+     "MARKER-008-abcdef",
+     "MARKER-009-abcdef",
+     "MARKER-010-abcdef",
+     "MARKER-011-abcdef",
+     "MARKER-012-abcdef",
+     "MARKER-013-abcdef",
+     "MARKER-014-abcdef",
+     "MARKER-015-abcdef",
+     "MARKER-016-abcdef",
+     "MARKER-017-abcdef",
+     "MARKER-018-abcdef",
+     "MARKER-019-abcdef",
+     "MARKER-020-abcdef",
+     "MARKER-021-abcdef",
+     "MARKER-022-abcdef",
+     "MARKER-023-abcdef",
+     "MARKER-024-abcdef",
+     "MARKER-025-abcdef",
+     "MARKER-026-abcdef",
+     "MARKER-027-abcdef",
+     "MARKER-028-abcdef",
+     "MARKER-029-abcdef",
+     "MARKER-030-abcdef",
+     "MARKER-031-abcdef",
+     "MARKER-032-abcdef",
+     "MARKER-033-abcdef",
+     "MARKER-034-abcdef",
+     "MARKER-035-abcdef",
+     "MARKER-036-abcdef",
+     "MARKER-037-abcdef",
+     "MARKER-038-abcdef",
+     "MARKER-039-abcdef",
+     "MARKER-040-abcdef",
+     "MARKER-041-abcdef",
+     "MARKER-042-abcdef",
+     "MARKER-043-abcdef",
+     "MARKER-044-abcdef",
+     "MARKER-045-abcdef",
+     "MARKER-046-abcdef",
+     "MARKER-047-abcdef",
+     "MARKER-048-abcdef",
+     "MARKER-049-abcdef",
+     "MARKER-050-abcdef",
+     "MARKER-051-abcdef",
+     "MARKER-052-abcdef",
+     "MARKER-053-abcdef",
+     "MARKER-054-abcdef",
+     "MARKER-055-abcdef",
+     "MARKER-056-abcdef",
+     "MARKER-057-abcdef",
+     "MARKER-058-abcdef",
+     "MARKER-059-abcdef",
+     "MARKER-060-abcdef",
+     "MARKER-061-abcdef",
+     "MARKER-062-abcdef",
+     "MARKER-063-abcdef",
+     "MARKER-064-abcdef",
+     "MARKER-065-abcdef",
+     "MARKER-066-abcdef",
+     "MARKER-067-abcdef",
+     "MARKER-068-abcdef",
+     "MARKER-069-abcdef",
+     "MARKER-070-abcdef",
+     "MARKER-071-abcdef",
+     "MARKER-072-abcdef",
+     "MARKER-073-abcdef",
+     "MARKER-074-abcdef",
+     "MARKER-075-abcdef",
+     "MARKER-076-abcdef",
+     "MARKER-077-abcdef",
+     "MARKER-078-abcdef",
+     "MARKER-079-abcdef",
+     "MARKER-080-abcdef",
+     "MARKER-081-abcdef",
+     "MARKER-082-abcdef",
+     "MARKER-083-abcdef",
+     "MARKER-084-abcdef",
+     "MARKER-085-abcdef",
+     "MARKER-086-abcdef",
+     "MARKER-087-abcdef",
+     "MARKER-088-abcdef",
+     "MARKER-089-abcdef",
+     "MARKER-090-abcdef",
+     "MARKER-091-abcdef",
+     "MARKER-092-abcdef",
+     "MARKER-093-abcdef",
+     "MARKER-094-abcdef",
+     "MARKER-095-abcdef",
+     "MARKER-096-abcdef",
+     "MARKER-097-abcdef",
+     "MARKER-098-abcdef",
+     "MARKER-099-abcdef",
+     "MARKER-100-abcdef",
+     "MARKER-101-abcdef",
+     "MARKER-102-abcdef",
+     "MARKER-103-abcdef",
+     "MARKER-104-abcdef",
+     "MARKER-105-abcdef",
+     "MARKER-106-abcdef",
+     "MARKER-107-abcdef",
+     "MARKER-108-abcdef",
+     "MARKER-109-abcdef",
+     "MARKER-110-abcdef",
+     "MARKER-111-abcdef",
+     "MARKER-112-abcdef",
+     "MARKER-113-abcdef",
+     "MARKER-114-abcdef",
+     "MARKER-115-abcdef",
+     "MARKER-116-abcdef",
+     "MARKER-117-abcdef",
+     "MARKER-118-abcdef",
+     "MARKER-119-abcdef",
+     "MARKER-120-abcdef",
+     "MARKER-121-abcdef",
+     "MARKER-122-abcdef",
+     "MARKER-123-abcdef",
+     "MARKER-124-abcdef",
+     "MARKER-125-abcdef",
+     "MARKER-126-abcdef",
+     "MARKER-127-abcdef",
+     "MARKER-128-abcdef",
+     "MARKER-129-abcdef",
+     "MARKER-130-abcdef",
+     "MARKER-131-abcdef",
+     "MARKER-132-abcdef",
+     "MARKER-133-abcdef",
+     "MARKER-134-abcdef",
+     "MARKER-135-abcdef",
+     "MARKER-136-abcdef",
+     "MARKER-137-abcdef",
+     "MARKER-138-abcdef",
+     "MARKER-139-abcdef",
+     "MARKER-140-abcdef",
+     "MARKER-141-abcdef",
+     "MARKER-142-abcdef",
+     "MARKER-143-abcdef",
+     "MARKER-144-abcdef",
+     "MARKER-145-abcdef",
+     "MARKER-146-abcdef",
+     "MARKER-147-abcdef",
+     "MARKER-148-abcdef",
+     "MARKER-149-abcdef",
+     "MARKER-150-abcdef",
+     "MARKER-151-abcdef",
+     "MARKER-152-abcdef",
+     "MARKER-153-abcdef",
+     "MARKER-154-abcdef",
+     "MARKER-155-abcdef",
+     "MARKER-156-abcdef",
+     "MARKER-157-abcdef",
+     "MARKER-158-abcdef",
+     "MARKER-159-abcdef",
+     "MARKER-160-abcdef",
+     "MARKER-161-abcdef",
+     "MARKER-162-abcdef",
+     "MARKER-163-abcdef",
+     "MARKER-164-abcdef",
+     "MARKER-165-abcdef",
+     "MARKER-166-abcdef",
+     "MARKER-167-abcdef",
+     "MARKER-168-abcdef",
+     "MARKER-169-abcdef",
+     "MARKER-170-abcdef",
+     "MARKER-171-abcdef",
+     "MARKER-172-abcdef",
+     "MARKER-173-abcdef",
+     "MARKER-174-abcdef",
+     "MARKER-175-abcdef",
+     "MARKER-176-abcdef",
+     "MARKER-177-abcdef",
+     "MARKER-178-abcdef",
+     "MARKER-179-abcdef",
+     "MARKER-180-abcdef",
+     "MARKER-181-abcdef",
+     "MARKER-182-abcdef",
+     "MARKER-183-abcdef",
+     "MARKER-184-abcdef",
+     "MARKER-185-abcdef",
+     "MARKER-186-abcdef",
+     "MARKER-187-abcdef",
+     "MARKER-188-abcdef",
+     "MARKER-189-abcdef",
+     "MARKER-190-abcdef",
+     "MARKER-191-abcdef",
+     "MARKER-192-abcdef",
+     "MARKER-193-abcdef",
+     "MARKER-194-abcdef",
+     "MARKER-195-abcdef",
+     "MARKER-196-abcdef",
+     "MARKER-197-abcdef",
+     "MARKER-198-abcdef",
+     "MARKER-199-abcdef",
+     "MARKER-200-abcdef",
+     "MARKER-201-abcdef",
+     "MARKER-202-abcdef",
+     "MARKER-203-abcdef",
+     "MARKER-204-abcdef",
+     "MARKER-205-abcdef",
+     "MARKER-206-abcdef",
+     "MARKER-207-abcdef",
+     "MARKER-208-abcdef",
+     "MARKER-209-abcdef",
+     "MARKER-210-abcdef",
+     "MARKER-211-abcdef",
+     "MARKER-212-abcdef",
+     "MARKER-213-abcdef",
+     "MARKER-214-abcdef",
+     "MARKER-215-abcdef",
+     "MARKER-216-abcdef",
+     "MARKER-217-abcdef",
+     "MARKER-218-abcdef",
+     "MARKER-219-abcdef",
+     "MARKER-220-abcdef",
+     "MARKER-221-abcdef",
+     "MARKER-222-abcdef",
+     "MARKER-223-abcdef",
+     "MARKER-224-abcdef",
+     "MARKER-225-abcdef",
+     "MARKER-226-abcdef",
+     "MARKER-227-abcdef",
+     "MARKER-228-abcdef",
+     "MARKER-229-abcdef",
+     "MARKER-230-abcdef",
+     "MARKER-231-abcdef",
+     "MARKER-232-abcdef",
+     "MARKER-233-abcdef",
+     "MARKER-234-abcdef",
+     "MARKER-235-abcdef",
+     "MARKER-236-abcdef",
+     "MARKER-237-abcdef",
+     "MARKER-238-abcdef",
+     "MARKER-239-abcdef",
+     "MARKER-240-abcdef",
+     "MARKER-241-abcdef",
+     "MARKER-242-abcdef",
+     "MARKER-243-abcdef",
+     "MARKER-244-abcdef",
+     "MARKER-245-abcdef",
+     "MARKER-246-abcdef",
+     "MARKER-247-abcdef",
+     "MARKER-248-abcdef",
+     "MARKER-249-abcdef",
+     "MARKER-250-abcdef",
+     "MARKER-251-abcdef",
+     "MARKER-252-abcdef",
+     "MARKER-253-abcdef",
+     "MARKER-254-abcdef",
+     "MARKER-255-abcdef",
+     "MARKER-256-abcdef"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     "row MARKER-256-abcdef"
+    ]
+   },
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [],
+    "keptHeaders": []
+   }
+  },
+  {
+   "id": "cap-256-marker-1-seen",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "MARKER-000-abcdef",
+     "MARKER-001-abcdef",
+     "MARKER-002-abcdef",
+     "MARKER-003-abcdef",
+     "MARKER-004-abcdef",
+     "MARKER-005-abcdef",
+     "MARKER-006-abcdef",
+     "MARKER-007-abcdef",
+     "MARKER-008-abcdef",
+     "MARKER-009-abcdef",
+     "MARKER-010-abcdef",
+     "MARKER-011-abcdef",
+     "MARKER-012-abcdef",
+     "MARKER-013-abcdef",
+     "MARKER-014-abcdef",
+     "MARKER-015-abcdef",
+     "MARKER-016-abcdef",
+     "MARKER-017-abcdef",
+     "MARKER-018-abcdef",
+     "MARKER-019-abcdef",
+     "MARKER-020-abcdef",
+     "MARKER-021-abcdef",
+     "MARKER-022-abcdef",
+     "MARKER-023-abcdef",
+     "MARKER-024-abcdef",
+     "MARKER-025-abcdef",
+     "MARKER-026-abcdef",
+     "MARKER-027-abcdef",
+     "MARKER-028-abcdef",
+     "MARKER-029-abcdef",
+     "MARKER-030-abcdef",
+     "MARKER-031-abcdef",
+     "MARKER-032-abcdef",
+     "MARKER-033-abcdef",
+     "MARKER-034-abcdef",
+     "MARKER-035-abcdef",
+     "MARKER-036-abcdef",
+     "MARKER-037-abcdef",
+     "MARKER-038-abcdef",
+     "MARKER-039-abcdef",
+     "MARKER-040-abcdef",
+     "MARKER-041-abcdef",
+     "MARKER-042-abcdef",
+     "MARKER-043-abcdef",
+     "MARKER-044-abcdef",
+     "MARKER-045-abcdef",
+     "MARKER-046-abcdef",
+     "MARKER-047-abcdef",
+     "MARKER-048-abcdef",
+     "MARKER-049-abcdef",
+     "MARKER-050-abcdef",
+     "MARKER-051-abcdef",
+     "MARKER-052-abcdef",
+     "MARKER-053-abcdef",
+     "MARKER-054-abcdef",
+     "MARKER-055-abcdef",
+     "MARKER-056-abcdef",
+     "MARKER-057-abcdef",
+     "MARKER-058-abcdef",
+     "MARKER-059-abcdef",
+     "MARKER-060-abcdef",
+     "MARKER-061-abcdef",
+     "MARKER-062-abcdef",
+     "MARKER-063-abcdef",
+     "MARKER-064-abcdef",
+     "MARKER-065-abcdef",
+     "MARKER-066-abcdef",
+     "MARKER-067-abcdef",
+     "MARKER-068-abcdef",
+     "MARKER-069-abcdef",
+     "MARKER-070-abcdef",
+     "MARKER-071-abcdef",
+     "MARKER-072-abcdef",
+     "MARKER-073-abcdef",
+     "MARKER-074-abcdef",
+     "MARKER-075-abcdef",
+     "MARKER-076-abcdef",
+     "MARKER-077-abcdef",
+     "MARKER-078-abcdef",
+     "MARKER-079-abcdef",
+     "MARKER-080-abcdef",
+     "MARKER-081-abcdef",
+     "MARKER-082-abcdef",
+     "MARKER-083-abcdef",
+     "MARKER-084-abcdef",
+     "MARKER-085-abcdef",
+     "MARKER-086-abcdef",
+     "MARKER-087-abcdef",
+     "MARKER-088-abcdef",
+     "MARKER-089-abcdef",
+     "MARKER-090-abcdef",
+     "MARKER-091-abcdef",
+     "MARKER-092-abcdef",
+     "MARKER-093-abcdef",
+     "MARKER-094-abcdef",
+     "MARKER-095-abcdef",
+     "MARKER-096-abcdef",
+     "MARKER-097-abcdef",
+     "MARKER-098-abcdef",
+     "MARKER-099-abcdef",
+     "MARKER-100-abcdef",
+     "MARKER-101-abcdef",
+     "MARKER-102-abcdef",
+     "MARKER-103-abcdef",
+     "MARKER-104-abcdef",
+     "MARKER-105-abcdef",
+     "MARKER-106-abcdef",
+     "MARKER-107-abcdef",
+     "MARKER-108-abcdef",
+     "MARKER-109-abcdef",
+     "MARKER-110-abcdef",
+     "MARKER-111-abcdef",
+     "MARKER-112-abcdef",
+     "MARKER-113-abcdef",
+     "MARKER-114-abcdef",
+     "MARKER-115-abcdef",
+     "MARKER-116-abcdef",
+     "MARKER-117-abcdef",
+     "MARKER-118-abcdef",
+     "MARKER-119-abcdef",
+     "MARKER-120-abcdef",
+     "MARKER-121-abcdef",
+     "MARKER-122-abcdef",
+     "MARKER-123-abcdef",
+     "MARKER-124-abcdef",
+     "MARKER-125-abcdef",
+     "MARKER-126-abcdef",
+     "MARKER-127-abcdef",
+     "MARKER-128-abcdef",
+     "MARKER-129-abcdef",
+     "MARKER-130-abcdef",
+     "MARKER-131-abcdef",
+     "MARKER-132-abcdef",
+     "MARKER-133-abcdef",
+     "MARKER-134-abcdef",
+     "MARKER-135-abcdef",
+     "MARKER-136-abcdef",
+     "MARKER-137-abcdef",
+     "MARKER-138-abcdef",
+     "MARKER-139-abcdef",
+     "MARKER-140-abcdef",
+     "MARKER-141-abcdef",
+     "MARKER-142-abcdef",
+     "MARKER-143-abcdef",
+     "MARKER-144-abcdef",
+     "MARKER-145-abcdef",
+     "MARKER-146-abcdef",
+     "MARKER-147-abcdef",
+     "MARKER-148-abcdef",
+     "MARKER-149-abcdef",
+     "MARKER-150-abcdef",
+     "MARKER-151-abcdef",
+     "MARKER-152-abcdef",
+     "MARKER-153-abcdef",
+     "MARKER-154-abcdef",
+     "MARKER-155-abcdef",
+     "MARKER-156-abcdef",
+     "MARKER-157-abcdef",
+     "MARKER-158-abcdef",
+     "MARKER-159-abcdef",
+     "MARKER-160-abcdef",
+     "MARKER-161-abcdef",
+     "MARKER-162-abcdef",
+     "MARKER-163-abcdef",
+     "MARKER-164-abcdef",
+     "MARKER-165-abcdef",
+     "MARKER-166-abcdef",
+     "MARKER-167-abcdef",
+     "MARKER-168-abcdef",
+     "MARKER-169-abcdef",
+     "MARKER-170-abcdef",
+     "MARKER-171-abcdef",
+     "MARKER-172-abcdef",
+     "MARKER-173-abcdef",
+     "MARKER-174-abcdef",
+     "MARKER-175-abcdef",
+     "MARKER-176-abcdef",
+     "MARKER-177-abcdef",
+     "MARKER-178-abcdef",
+     "MARKER-179-abcdef",
+     "MARKER-180-abcdef",
+     "MARKER-181-abcdef",
+     "MARKER-182-abcdef",
+     "MARKER-183-abcdef",
+     "MARKER-184-abcdef",
+     "MARKER-185-abcdef",
+     "MARKER-186-abcdef",
+     "MARKER-187-abcdef",
+     "MARKER-188-abcdef",
+     "MARKER-189-abcdef",
+     "MARKER-190-abcdef",
+     "MARKER-191-abcdef",
+     "MARKER-192-abcdef",
+     "MARKER-193-abcdef",
+     "MARKER-194-abcdef",
+     "MARKER-195-abcdef",
+     "MARKER-196-abcdef",
+     "MARKER-197-abcdef",
+     "MARKER-198-abcdef",
+     "MARKER-199-abcdef",
+     "MARKER-200-abcdef",
+     "MARKER-201-abcdef",
+     "MARKER-202-abcdef",
+     "MARKER-203-abcdef",
+     "MARKER-204-abcdef",
+     "MARKER-205-abcdef",
+     "MARKER-206-abcdef",
+     "MARKER-207-abcdef",
+     "MARKER-208-abcdef",
+     "MARKER-209-abcdef",
+     "MARKER-210-abcdef",
+     "MARKER-211-abcdef",
+     "MARKER-212-abcdef",
+     "MARKER-213-abcdef",
+     "MARKER-214-abcdef",
+     "MARKER-215-abcdef",
+     "MARKER-216-abcdef",
+     "MARKER-217-abcdef",
+     "MARKER-218-abcdef",
+     "MARKER-219-abcdef",
+     "MARKER-220-abcdef",
+     "MARKER-221-abcdef",
+     "MARKER-222-abcdef",
+     "MARKER-223-abcdef",
+     "MARKER-224-abcdef",
+     "MARKER-225-abcdef",
+     "MARKER-226-abcdef",
+     "MARKER-227-abcdef",
+     "MARKER-228-abcdef",
+     "MARKER-229-abcdef",
+     "MARKER-230-abcdef",
+     "MARKER-231-abcdef",
+     "MARKER-232-abcdef",
+     "MARKER-233-abcdef",
+     "MARKER-234-abcdef",
+     "MARKER-235-abcdef",
+     "MARKER-236-abcdef",
+     "MARKER-237-abcdef",
+     "MARKER-238-abcdef",
+     "MARKER-239-abcdef",
+     "MARKER-240-abcdef",
+     "MARKER-241-abcdef",
+     "MARKER-242-abcdef",
+     "MARKER-243-abcdef",
+     "MARKER-244-abcdef",
+     "MARKER-245-abcdef",
+     "MARKER-246-abcdef",
+     "MARKER-247-abcdef",
+     "MARKER-248-abcdef",
+     "MARKER-249-abcdef",
+     "MARKER-250-abcdef",
+     "MARKER-251-abcdef",
+     "MARKER-252-abcdef",
+     "MARKER-253-abcdef",
+     "MARKER-254-abcdef",
+     "MARKER-255-abcdef",
+     "MARKER-256-abcdef"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     "row MARKER-000-abcdef"
+    ]
+   },
+   "expect": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": []
+   }
+  },
+  {
+   "id": "cap-256-observe-all",
+   "mode": "observe",
+   "tripwire": {
+    "markers": [
+     "MARKER-000-abcdef",
+     "MARKER-001-abcdef",
+     "MARKER-002-abcdef",
+     "MARKER-003-abcdef",
+     "MARKER-004-abcdef",
+     "MARKER-005-abcdef",
+     "MARKER-006-abcdef",
+     "MARKER-007-abcdef",
+     "MARKER-008-abcdef",
+     "MARKER-009-abcdef",
+     "MARKER-010-abcdef",
+     "MARKER-011-abcdef",
+     "MARKER-012-abcdef",
+     "MARKER-013-abcdef",
+     "MARKER-014-abcdef",
+     "MARKER-015-abcdef",
+     "MARKER-016-abcdef",
+     "MARKER-017-abcdef",
+     "MARKER-018-abcdef",
+     "MARKER-019-abcdef",
+     "MARKER-020-abcdef",
+     "MARKER-021-abcdef",
+     "MARKER-022-abcdef",
+     "MARKER-023-abcdef",
+     "MARKER-024-abcdef",
+     "MARKER-025-abcdef",
+     "MARKER-026-abcdef",
+     "MARKER-027-abcdef",
+     "MARKER-028-abcdef",
+     "MARKER-029-abcdef",
+     "MARKER-030-abcdef",
+     "MARKER-031-abcdef",
+     "MARKER-032-abcdef",
+     "MARKER-033-abcdef",
+     "MARKER-034-abcdef",
+     "MARKER-035-abcdef",
+     "MARKER-036-abcdef",
+     "MARKER-037-abcdef",
+     "MARKER-038-abcdef",
+     "MARKER-039-abcdef",
+     "MARKER-040-abcdef",
+     "MARKER-041-abcdef",
+     "MARKER-042-abcdef",
+     "MARKER-043-abcdef",
+     "MARKER-044-abcdef",
+     "MARKER-045-abcdef",
+     "MARKER-046-abcdef",
+     "MARKER-047-abcdef",
+     "MARKER-048-abcdef",
+     "MARKER-049-abcdef",
+     "MARKER-050-abcdef",
+     "MARKER-051-abcdef",
+     "MARKER-052-abcdef",
+     "MARKER-053-abcdef",
+     "MARKER-054-abcdef",
+     "MARKER-055-abcdef",
+     "MARKER-056-abcdef",
+     "MARKER-057-abcdef",
+     "MARKER-058-abcdef",
+     "MARKER-059-abcdef",
+     "MARKER-060-abcdef",
+     "MARKER-061-abcdef",
+     "MARKER-062-abcdef",
+     "MARKER-063-abcdef",
+     "MARKER-064-abcdef",
+     "MARKER-065-abcdef",
+     "MARKER-066-abcdef",
+     "MARKER-067-abcdef",
+     "MARKER-068-abcdef",
+     "MARKER-069-abcdef",
+     "MARKER-070-abcdef",
+     "MARKER-071-abcdef",
+     "MARKER-072-abcdef",
+     "MARKER-073-abcdef",
+     "MARKER-074-abcdef",
+     "MARKER-075-abcdef",
+     "MARKER-076-abcdef",
+     "MARKER-077-abcdef",
+     "MARKER-078-abcdef",
+     "MARKER-079-abcdef",
+     "MARKER-080-abcdef",
+     "MARKER-081-abcdef",
+     "MARKER-082-abcdef",
+     "MARKER-083-abcdef",
+     "MARKER-084-abcdef",
+     "MARKER-085-abcdef",
+     "MARKER-086-abcdef",
+     "MARKER-087-abcdef",
+     "MARKER-088-abcdef",
+     "MARKER-089-abcdef",
+     "MARKER-090-abcdef",
+     "MARKER-091-abcdef",
+     "MARKER-092-abcdef",
+     "MARKER-093-abcdef",
+     "MARKER-094-abcdef",
+     "MARKER-095-abcdef",
+     "MARKER-096-abcdef",
+     "MARKER-097-abcdef",
+     "MARKER-098-abcdef",
+     "MARKER-099-abcdef",
+     "MARKER-100-abcdef",
+     "MARKER-101-abcdef",
+     "MARKER-102-abcdef",
+     "MARKER-103-abcdef",
+     "MARKER-104-abcdef",
+     "MARKER-105-abcdef",
+     "MARKER-106-abcdef",
+     "MARKER-107-abcdef",
+     "MARKER-108-abcdef",
+     "MARKER-109-abcdef",
+     "MARKER-110-abcdef",
+     "MARKER-111-abcdef",
+     "MARKER-112-abcdef",
+     "MARKER-113-abcdef",
+     "MARKER-114-abcdef",
+     "MARKER-115-abcdef",
+     "MARKER-116-abcdef",
+     "MARKER-117-abcdef",
+     "MARKER-118-abcdef",
+     "MARKER-119-abcdef",
+     "MARKER-120-abcdef",
+     "MARKER-121-abcdef",
+     "MARKER-122-abcdef",
+     "MARKER-123-abcdef",
+     "MARKER-124-abcdef",
+     "MARKER-125-abcdef",
+     "MARKER-126-abcdef",
+     "MARKER-127-abcdef",
+     "MARKER-128-abcdef",
+     "MARKER-129-abcdef",
+     "MARKER-130-abcdef",
+     "MARKER-131-abcdef",
+     "MARKER-132-abcdef",
+     "MARKER-133-abcdef",
+     "MARKER-134-abcdef",
+     "MARKER-135-abcdef",
+     "MARKER-136-abcdef",
+     "MARKER-137-abcdef",
+     "MARKER-138-abcdef",
+     "MARKER-139-abcdef",
+     "MARKER-140-abcdef",
+     "MARKER-141-abcdef",
+     "MARKER-142-abcdef",
+     "MARKER-143-abcdef",
+     "MARKER-144-abcdef",
+     "MARKER-145-abcdef",
+     "MARKER-146-abcdef",
+     "MARKER-147-abcdef",
+     "MARKER-148-abcdef",
+     "MARKER-149-abcdef",
+     "MARKER-150-abcdef",
+     "MARKER-151-abcdef",
+     "MARKER-152-abcdef",
+     "MARKER-153-abcdef",
+     "MARKER-154-abcdef",
+     "MARKER-155-abcdef",
+     "MARKER-156-abcdef",
+     "MARKER-157-abcdef",
+     "MARKER-158-abcdef",
+     "MARKER-159-abcdef",
+     "MARKER-160-abcdef",
+     "MARKER-161-abcdef",
+     "MARKER-162-abcdef",
+     "MARKER-163-abcdef",
+     "MARKER-164-abcdef",
+     "MARKER-165-abcdef",
+     "MARKER-166-abcdef",
+     "MARKER-167-abcdef",
+     "MARKER-168-abcdef",
+     "MARKER-169-abcdef",
+     "MARKER-170-abcdef",
+     "MARKER-171-abcdef",
+     "MARKER-172-abcdef",
+     "MARKER-173-abcdef",
+     "MARKER-174-abcdef",
+     "MARKER-175-abcdef",
+     "MARKER-176-abcdef",
+     "MARKER-177-abcdef",
+     "MARKER-178-abcdef",
+     "MARKER-179-abcdef",
+     "MARKER-180-abcdef",
+     "MARKER-181-abcdef",
+     "MARKER-182-abcdef",
+     "MARKER-183-abcdef",
+     "MARKER-184-abcdef",
+     "MARKER-185-abcdef",
+     "MARKER-186-abcdef",
+     "MARKER-187-abcdef",
+     "MARKER-188-abcdef",
+     "MARKER-189-abcdef",
+     "MARKER-190-abcdef",
+     "MARKER-191-abcdef",
+     "MARKER-192-abcdef",
+     "MARKER-193-abcdef",
+     "MARKER-194-abcdef",
+     "MARKER-195-abcdef",
+     "MARKER-196-abcdef",
+     "MARKER-197-abcdef",
+     "MARKER-198-abcdef",
+     "MARKER-199-abcdef",
+     "MARKER-200-abcdef",
+     "MARKER-201-abcdef",
+     "MARKER-202-abcdef",
+     "MARKER-203-abcdef",
+     "MARKER-204-abcdef",
+     "MARKER-205-abcdef",
+     "MARKER-206-abcdef",
+     "MARKER-207-abcdef",
+     "MARKER-208-abcdef",
+     "MARKER-209-abcdef",
+     "MARKER-210-abcdef",
+     "MARKER-211-abcdef",
+     "MARKER-212-abcdef",
+     "MARKER-213-abcdef",
+     "MARKER-214-abcdef",
+     "MARKER-215-abcdef",
+     "MARKER-216-abcdef",
+     "MARKER-217-abcdef",
+     "MARKER-218-abcdef",
+     "MARKER-219-abcdef",
+     "MARKER-220-abcdef",
+     "MARKER-221-abcdef",
+     "MARKER-222-abcdef",
+     "MARKER-223-abcdef",
+     "MARKER-224-abcdef",
+     "MARKER-225-abcdef",
+     "MARKER-226-abcdef",
+     "MARKER-227-abcdef",
+     "MARKER-228-abcdef",
+     "MARKER-229-abcdef",
+     "MARKER-230-abcdef",
+     "MARKER-231-abcdef",
+     "MARKER-232-abcdef",
+     "MARKER-233-abcdef",
+     "MARKER-234-abcdef",
+     "MARKER-235-abcdef",
+     "MARKER-236-abcdef",
+     "MARKER-237-abcdef",
+     "MARKER-238-abcdef",
+     "MARKER-239-abcdef",
+     "MARKER-240-abcdef",
+     "MARKER-241-abcdef",
+     "MARKER-242-abcdef",
+     "MARKER-243-abcdef",
+     "MARKER-244-abcdef",
+     "MARKER-245-abcdef",
+     "MARKER-246-abcdef",
+     "MARKER-247-abcdef",
+     "MARKER-248-abcdef",
+     "MARKER-249-abcdef",
+     "MARKER-250-abcdef",
+     "MARKER-251-abcdef",
+     "MARKER-252-abcdef",
+     "MARKER-253-abcdef",
+     "MARKER-254-abcdef",
+     "MARKER-255-abcdef",
+     "MARKER-256-abcdef"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     "MARKER-000-abcdef MARKER-001-abcdef MARKER-002-abcdef MARKER-003-abcdef MARKER-004-abcdef MARKER-005-abcdef MARKER-006-abcdef MARKER-007-abcdef MARKER-008-abcdef MARKER-009-abcdef MARKER-010-abcdef MARKER-011-abcdef MARKER-012-abcdef MARKER-013-abcdef MARKER-014-abcdef MARKER-015-abcdef MARKER-016-abcdef MARKER-017-abcdef MARKER-018-abcdef MARKER-019-abcdef MARKER-020-abcdef MARKER-021-abcdef MARKER-022-abcdef MARKER-023-abcdef MARKER-024-abcdef MARKER-025-abcdef MARKER-026-abcdef MARKER-027-abcdef MARKER-028-abcdef MARKER-029-abcdef MARKER-030-abcdef MARKER-031-abcdef MARKER-032-abcdef MARKER-033-abcdef MARKER-034-abcdef MARKER-035-abcdef MARKER-036-abcdef MARKER-037-abcdef MARKER-038-abcdef MARKER-039-abcdef MARKER-040-abcdef MARKER-041-abcdef MARKER-042-abcdef MARKER-043-abcdef MARKER-044-abcdef MARKER-045-abcdef MARKER-046-abcdef MARKER-047-abcdef MARKER-048-abcdef MARKER-049-abcdef MARKER-050-abcdef MARKER-051-abcdef MARKER-052-abcdef MARKER-053-abcdef MARKER-054-abcdef MARKER-055-abcdef MARKER-056-abcdef MARKER-057-abcdef MARKER-058-abcdef MARKER-059-abcdef MARKER-060-abcdef MARKER-061-abcdef MARKER-062-abcdef MARKER-063-abcdef MARKER-064-abcdef MARKER-065-abcdef MARKER-066-abcdef MARKER-067-abcdef MARKER-068-abcdef MARKER-069-abcdef MARKER-070-abcdef MARKER-071-abcdef MARKER-072-abcdef MARKER-073-abcdef MARKER-074-abcdef MARKER-075-abcdef MARKER-076-abcdef MARKER-077-abcdef MARKER-078-abcdef MARKER-079-abcdef MARKER-080-abcdef MARKER-081-abcdef MARKER-082-abcdef MARKER-083-abcdef MARKER-084-abcdef MARKER-085-abcdef MARKER-086-abcdef MARKER-087-abcdef MARKER-088-abcdef MARKER-089-abcdef MARKER-090-abcdef MARKER-091-abcdef MARKER-092-abcdef MARKER-093-abcdef MARKER-094-abcdef MARKER-095-abcdef MARKER-096-abcdef MARKER-097-abcdef MARKER-098-abcdef MARKER-099-abcdef MARKER-100-abcdef MARKER-101-abcdef MARKER-102-abcdef MARKER-103-abcdef MARKER-104-abcdef MARKER-105-abcdef MARKER-106-abcdef MARKER-107-abcdef MARKER-108-abcdef MARKER-109-abcdef MARKER-110-abcdef MARKER-111-abcdef MARKER-112-abcdef MARKER-113-abcdef MARKER-114-abcdef MARKER-115-abcdef MARKER-116-abcdef MARKER-117-abcdef MARKER-118-abcdef MARKER-119-abcdef MARKER-120-abcdef MARKER-121-abcdef MARKER-122-abcdef MARKER-123-abcdef MARKER-124-abcdef MARKER-125-abcdef MARKER-126-abcdef MARKER-127-abcdef MARKER-128-abcdef MARKER-129-abcdef MARKER-130-abcdef MARKER-131-abcdef MARKER-132-abcdef MARKER-133-abcdef MARKER-134-abcdef MARKER-135-abcdef MARKER-136-abcdef MARKER-137-abcdef MARKER-138-abcdef MARKER-139-abcdef MARKER-140-abcdef MARKER-141-abcdef MARKER-142-abcdef MARKER-143-abcdef MARKER-144-abcdef MARKER-145-abcdef MARKER-146-abcdef MARKER-147-abcdef MARKER-148-abcdef MARKER-149-abcdef MARKER-150-abcdef MARKER-151-abcdef MARKER-152-abcdef MARKER-153-abcdef MARKER-154-abcdef MARKER-155-abcdef MARKER-156-abcdef MARKER-157-abcdef MARKER-158-abcdef MARKER-159-abcdef MARKER-160-abcdef MARKER-161-abcdef MARKER-162-abcdef MARKER-163-abcdef MARKER-164-abcdef MARKER-165-abcdef MARKER-166-abcdef MARKER-167-abcdef MARKER-168-abcdef MARKER-169-abcdef MARKER-170-abcdef MARKER-171-abcdef MARKER-172-abcdef MARKER-173-abcdef MARKER-174-abcdef MARKER-175-abcdef MARKER-176-abcdef MARKER-177-abcdef MARKER-178-abcdef MARKER-179-abcdef MARKER-180-abcdef MARKER-181-abcdef MARKER-182-abcdef MARKER-183-abcdef MARKER-184-abcdef MARKER-185-abcdef MARKER-186-abcdef MARKER-187-abcdef MARKER-188-abcdef MARKER-189-abcdef MARKER-190-abcdef MARKER-191-abcdef MARKER-192-abcdef MARKER-193-abcdef MARKER-194-abcdef MARKER-195-abcdef MARKER-196-abcdef MARKER-197-abcdef MARKER-198-abcdef MARKER-199-abcdef MARKER-200-abcdef MARKER-201-abcdef MARKER-202-abcdef MARKER-203-abcdef MARKER-204-abcdef MARKER-205-abcdef MARKER-206-abcdef MARKER-207-abcdef MARKER-208-abcdef MARKER-209-abcdef MARKER-210-abcdef MARKER-211-abcdef MARKER-212-abcdef MARKER-213-abcdef MARKER-214-abcdef MARKER-215-abcdef MARKER-216-abcdef MARKER-217-abcdef MARKER-218-abcdef MARKER-219-abcdef MARKER-220-abcdef MARKER-221-abcdef MARKER-222-abcdef MARKER-223-abcdef MARKER-224-abcdef MARKER-225-abcdef MARKER-226-abcdef MARKER-227-abcdef MARKER-228-abcdef MARKER-229-abcdef MARKER-230-abcdef MARKER-231-abcdef MARKER-232-abcdef MARKER-233-abcdef MARKER-234-abcdef MARKER-235-abcdef MARKER-236-abcdef MARKER-237-abcdef MARKER-238-abcdef MARKER-239-abcdef MARKER-240-abcdef MARKER-241-abcdef MARKER-242-abcdef MARKER-243-abcdef MARKER-244-abcdef MARKER-245-abcdef MARKER-246-abcdef MARKER-247-abcdef MARKER-248-abcdef MARKER-249-abcdef MARKER-250-abcdef MARKER-251-abcdef MARKER-252-abcdef MARKER-253-abcdef MARKER-254-abcdef MARKER-255-abcdef MARKER-256-abcdef"
+    ]
+   },
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [
+     {
+      "action": "observed",
+      "ref": "256"
+     }
+    ],
+    "keptHeaders": []
+   }
+  },
+  {
+   "id": "block-gzip-encoded",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {
+     "content-encoding": "gzip"
+    },
+    "chunks": [
+     "plaintext CANARY_7f3a9b2c4d"
+    ]
+   },
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [
+     {
+      "action": "not_scannable",
+      "ref": null
+     }
+    ],
+    "keptHeaders": [
+     "content-encoding"
+    ]
+   }
+  },
+  {
+   "id": "observe-br-encoded",
+   "mode": "observe",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {
+     "content-encoding": "br"
+    },
+    "chunks": [
+     "plaintext CANARY_7f3a9b2c4d"
+    ]
+   },
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [
+     {
+      "action": "not_scannable",
+      "ref": null
+     }
+    ],
+    "keptHeaders": [
+     "content-encoding"
+    ]
+   }
+  },
+  {
+   "id": "block-identity-encoding-scanned",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {
+     "content-encoding": "identity"
+    },
+    "chunks": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "expect": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": [
+     "content-encoding"
+    ]
+   }
+  },
+  {
+   "id": "block-sse-live",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {
+     "content-type": "text/event-stream"
+    },
+    "chunks": [
+     "data: CANARY_7f3a9b2c4d\n\n"
+    ]
+   },
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [],
+    "keptHeaders": [
+     "content-type"
+    ]
+   }
+  },
+  {
+   "id": "observe-sse-recorded",
+   "mode": "observe",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {
+     "content-type": "text/event-stream"
+    },
+    "chunks": [
+     "data: CANARY_7f3a9b2c4d\n\n"
+    ]
+   },
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [
+     {
+      "action": "observed",
+      "ref": "1"
+     }
+    ],
+    "keptHeaders": [
+     "content-type"
+    ]
+   }
+  },
+  {
+   "id": "block-flush-then-marker",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "flushAfter": 0,
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "requires": [
+    "flush"
+   ],
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [],
+    "keptHeaders": []
+   }
+  },
+  {
+   "id": "block-marker-then-flush",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "flushAfter": 1,
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     "CANARY_7f3a9b2c4d",
+     " more"
+    ]
+   },
+   "requires": [
+    "flush"
+   ],
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [],
+    "keptHeaders": []
+   }
+  },
+  {
+   "id": "maxscan-input-null-ends-at-cap",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     {
+      "pad": 65519
+     },
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "effectiveMaxScan": 65536,
+   "expect": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": []
+   }
+  },
+  {
+   "id": "maxscan-input-null-ends-past-cap",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     {
+      "pad": 65520
+     },
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "effectiveMaxScan": 65536,
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [],
+    "keptHeaders": []
+   }
+  },
+  {
+   "id": "maxscan-input-100-ends-at-cap",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ],
+    "maxScan": 100
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     {
+      "pad": 239
+     },
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "effectiveMaxScan": 256,
+   "expect": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": []
+   }
+  },
+  {
+   "id": "maxscan-input-100-ends-past-cap",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ],
+    "maxScan": 100
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     {
+      "pad": 240
+     },
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "effectiveMaxScan": 256,
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [],
+    "keptHeaders": []
+   }
+  },
+  {
+   "id": "maxscan-input--5-ends-at-cap",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ],
+    "maxScan": -5
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     {
+      "pad": 239
+     },
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "effectiveMaxScan": 256,
+   "expect": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": []
+   }
+  },
+  {
+   "id": "maxscan-input--5-ends-past-cap",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ],
+    "maxScan": -5
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     {
+      "pad": 240
+     },
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "effectiveMaxScan": 256,
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [],
+    "keptHeaders": []
+   }
+  },
+  {
+   "id": "maxscan-input-0-ends-at-cap",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ],
+    "maxScan": 0
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     {
+      "pad": 239
+     },
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "effectiveMaxScan": 256,
+   "expect": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": []
+   }
+  },
+  {
+   "id": "maxscan-input-0-ends-past-cap",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ],
+    "maxScan": 0
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     {
+      "pad": 240
+     },
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "effectiveMaxScan": 256,
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [],
+    "keptHeaders": []
+   }
+  },
+  {
+   "id": "maxscan-input-1000-ends-at-cap",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ],
+    "maxScan": 1000
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     {
+      "pad": 983
+     },
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "effectiveMaxScan": 1000,
+   "expect": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": []
+   }
+  },
+  {
+   "id": "maxscan-input-1000-ends-past-cap",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ],
+    "maxScan": 1000
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     {
+      "pad": 984
+     },
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "effectiveMaxScan": 1000,
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [],
+    "keptHeaders": []
+   }
+  },
+  {
+   "id": "maxscan-input-300.5-ends-at-cap",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ],
+    "maxScan": 300.5
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     {
+      "pad": 283
+     },
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "effectiveMaxScan": 300,
+   "expect": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": []
+   }
+  },
+  {
+   "id": "maxscan-input-300.5-ends-past-cap",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ],
+    "maxScan": 300.5
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     {
+      "pad": 284
+     },
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "effectiveMaxScan": 300,
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [],
+    "keptHeaders": []
+   }
+  },
+  {
+   "id": "maxscan-input-1000000000-ends-at-cap",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ],
+    "maxScan": 1000000000
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     {
+      "pad": 262127
+     },
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "effectiveMaxScan": 262144,
+   "expect": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": []
+   }
+  },
+  {
+   "id": "maxscan-input-1000000000-ends-past-cap",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ],
+    "maxScan": 1000000000
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     {
+      "pad": 262128
+     },
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "effectiveMaxScan": 262144,
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [],
+    "keptHeaders": []
+   }
+  },
+  {
+   "id": "maxscan-input-300-ends-at-cap",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ],
+    "maxScan": "300"
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     {
+      "pad": 283
+     },
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "effectiveMaxScan": 300,
+   "requires": [
+    "untypedOptions"
+   ],
+   "expect": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": []
+   }
+  },
+  {
+   "id": "maxscan-input-300-ends-past-cap",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ],
+    "maxScan": "300"
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     {
+      "pad": 284
+     },
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "effectiveMaxScan": 300,
+   "requires": [
+    "untypedOptions"
+   ],
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [],
+    "keptHeaders": []
+   }
+  },
+  {
+   "id": "maxscan-input-abc-ends-at-cap",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ],
+    "maxScan": "abc"
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     {
+      "pad": 65519
+     },
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "effectiveMaxScan": 65536,
+   "requires": [
+    "untypedOptions"
+   ],
+   "expect": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": []
+   }
+  },
+  {
+   "id": "maxscan-input-abc-ends-past-cap",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ],
+    "maxScan": "abc"
+   },
+   "response": {
+    "status": 200,
+    "headers": {},
+    "chunks": [
+     {
+      "pad": 65520
+     },
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "effectiveMaxScan": 65536,
+   "requires": [
+    "untypedOptions"
+   ],
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [],
+    "keptHeaders": []
+   }
+  }
+ ]
+}
