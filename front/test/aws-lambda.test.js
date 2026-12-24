@@ -144,3 +144,19 @@ test("trap settings (XDA item 5): withXDefend and the forwarder read env; Lambda
   assert.throws(() => createEdgeHandler({ env: { XDEFEND_STRICT_UPLOADS: "1" } }), /not supported by this wrapper/);
   assert.throws(() => createEdgeHandler({ env: { XDEFEND_CANARY_KEYS_FILE: "/etc/keys" } }), /XDEFEND_CANARY_KEYS_FILE: this runtime has no file system/);
 });
+
+test("Lambda@Edge reads XDEFEND_MODE, XDEFEND_DISABLE and the body settings from opts.env (FIX-LIST XDA 16); an option in code wins", async () => {
+  const probe = () => cloudfront({ uri: "/.env", querystring: "" });
+  assert.equal((await createEdgeHandler({ env: { XDEFEND_MODE: "block" }, log: false })(probe())).status, "403");
+  const ev = probe();
+  assert.equal(await createEdgeHandler({ env: { XDEFEND_MODE: "block" }, mode: "observe", log: false })(ev), ev.Records[0].cf.request);
+  const ev2 = probe();
+  assert.equal(await createEdgeHandler({ env: { XDEFEND_MODE: "block", XDEFEND_DISABLE: "probe.secret-file" }, log: false })(ev2), ev2.Records[0].cf.request);
+  // body reading off from opts.env: a body CloudFront did not include is no longer refused as too large
+  const noBody = () => cloudfront({ method: "POST", uri: "/upload", querystring: "", headers: { "content-length": [{ key: "Content-Length", value: "10" }] } });
+  assert.equal((await createEdgeHandler({ env: { XDEFEND_MODE: "block" }, log: false })(noBody())).status, "413");
+  const ev3 = noBody();
+  assert.equal(await createEdgeHandler({ env: { XDEFEND_MODE: "block", XDEFEND_INSPECT_BODY: "0" }, log: false })(ev3), ev3.Records[0].cf.request);
+  // a misspelt trap setting in opts.env stops it, naming it
+  assert.throws(() => createEdgeHandler({ env: { XDEFEND_DECOY_ROUTE: "/old-admin" } }), /unknown setting XDEFEND_DECOY_ROUTE/);
+});

@@ -115,3 +115,63 @@ test("trap settings from Worker vars (XDA item 5): decoys, canary keys (Web Cryp
   assert.equal(r.status, 403);
   assert.ok(Date.now() - t0 >= 900 && Date.now() - t0 < 3000);
 });
+
+/* ---------- XDA4: tripwire mode per request, Range / If-Range / identity, 206, undecodable content-encoding ---------- */
+test("Worker tripwire (FIX-LIST XDA 13-15): no Range / If-Range and Accept-Encoding identity to the origin; 206 refused in block, logged in observe", async () => {
+  const MARK = "xd-marker-7f3a9c";
+  const seen = [];
+  const f = async (r) => { seen.push(Object.fromEntries(r.headers)); return new Response("slice", { status: 206, headers: { "content-range": "bytes 0-4/99" } }); };
+  const logs = [];
+  const r = await createOriginWorker({ fetch: f, log: (x) => logs.push(x) }).fetch(req("https://app.example.com/file", { headers: { range: "bytes=0-4", "if-range": '"v1"', "accept-encoding": "gzip, br" } }), env({ XDEFEND_MODE: "block", XDEFEND_TRIPWIRE_MARKERS: MARK }), {});
+  assert.equal(r.status, 502);
+  assert.equal(seen[0].range, undefined);
+  assert.equal(seen[0]["if-range"], undefined);
+  assert.equal(seen[0]["accept-encoding"], "identity");
+  assert.equal(logs.find((l) => l.reason === "partial_content")?.xdefend, "blocked");
+  const ologs = [];
+  const o = await createOriginWorker({ fetch: f, log: (x) => ologs.push(x) }).fetch(req("https://app.example.com/file"), env({ XDEFEND_TRIPWIRE_MARKERS: MARK }), {});
+  assert.equal(o.status, 206);
+  assert.equal(ologs.find((l) => l.reason === "partial_content")?.xdefend, "observed");
+  // the zone's own origin (no XDEFEND_ORIGIN) gets the same headers
+  const z = [];
+  await createOriginWorker({ fetch: async (rq) => { z.push(Object.fromEntries(rq.headers)); return new Response("ok"); }, log: false }).fetch(req("https://app.example.com/x", { headers: { range: "bytes=0-1" } }), { XDEFEND_TRIPWIRE_MARKERS: MARK }, {});
+  assert.equal(z[0].range, undefined);
+  assert.equal(z[0]["accept-encoding"], "identity");
+  // tripwire off: Range passes through untouched
+  const n = [];
+  await createOriginWorker({ fetch: async (rq) => { n.push(Object.fromEntries(rq.headers)); return new Response("ok"); }, log: false }).fetch(req("https://app.example.com/x", { headers: { range: "bytes=0-1" } }), env(), {});
+  assert.equal(n[0].range, "bytes=0-1");
+});
+
+test("Worker tripwire: a content-encoding the runtime does not decode is logged, and refused 502 with onTimeout closed", async () => {
+  const MARK = "xd-marker-7f3a9c";
+  const f = async () => new Response(`{"k":"${MARK}"}`, { status: 200, headers: { "content-encoding": "x-custom" } });
+  const logs = [];
+  const open = await createOriginWorker({ fetch: f, log: (x) => logs.push(x) }).fetch(req("https://app.example.com/a"), env({ XDEFEND_MODE: "block", XDEFEND_TRIPWIRE_MARKERS: MARK }), {});
+  assert.equal(logs.find((l) => l.reason === "content_encoding")?.xdefend, "not_scannable");
+  assert.ok([200, 403].includes(open.status));   // the library still scans what it reads (here the bytes are plain)
+  const clogs = [];
+  const closed = await createOriginWorker({ fetch: f, log: (x) => clogs.push(x) }).fetch(req("https://app.example.com/a"), env({ XDEFEND_MODE: "block", XDEFEND_TRIPWIRE_MARKERS: MARK, XDEFEND_TRIPWIRE_ON_TIMEOUT: "closed" }), {});
+  assert.equal(closed.status, 502);
+  assert.deepEqual((({ xdefend, reason, status }) => ({ xdefend, reason, status }))(clogs.find((l) => l.reason === "content_encoding")), { xdefend: "blocked", reason: "content_encoding", status: 502 });
+});
+
+test("Worker tripwire: its mode follows the main guard per request (a console switch is honoured both ways; FIX-LIST XDA 15)", async () => {
+  const MARK = "xd-marker-7f3a9c";
+  let mode = "observe";
+  const { createLiveGuard } = await import("@xtarwall/xdefend");
+  const real = createLiveGuard({ mode: "observe", hints: false });
+  const guard = { decide: (...a) => real.decide(...a), mode: () => mode };   // stands in for a console-switched guard
+  const f = async () => new Response(`{"k":"${MARK}"}`, { status: 200, headers: { "content-type": "application/json" } });
+  const logs = [];
+  const w = createOriginWorker({ fetch: f, guard, tripwire: { markers: [MARK] }, log: (x) => logs.push(x) });
+  const ctx = { waitUntil: () => {} };
+  const a = await w.fetch(req("https://app.example.com/a"), env(), ctx);
+  assert.equal(a.status, 200);   // started in observe: delivered
+  mode = "block";
+  const b = await w.fetch(req("https://app.example.com/a"), env(), ctx);
+  assert.equal(b.status, 403);   // switched to block after the first request: refused
+  assert.ok(!(await b.text()).includes(MARK));
+  mode = "observe";
+  assert.equal((await w.fetch(req("https://app.example.com/a"), env(), ctx)).status, 200);   // and back
+});

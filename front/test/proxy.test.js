@@ -895,3 +895,150 @@ test("traps: the pure parser has no node: import; the synchronous sha256 equals 
   const { canarySha256 } = await import("@xtarwall/xdefend");
   for (const v of ["sk_live_canary_0123456789", "kлюч-é\u{1f511}-canary"]) assert.equal(sha256Hex(v), await canarySha256(v));
 });
+
+/* ---------- XDA4: review fix round (REVIEW-XD-PR48 M1-M4 + LOWs) ---------- */
+import { parseTraps } from "../traps-core.js";
+import { createLiveGuard as liveGuard4 } from "@xtarwall/xdefend";
+
+async function rawUpstream(handler) {
+  const st = { seen: [], closed: 0 };
+  const srv = http.createServer((q, s) => { st.seen.push({ url: q.url, headers: q.headers }); q.socket.on("close", () => { st.closed++; }); q.resume(); handler(q, s); });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  servers.push(() => new Promise((r) => { srv.closeAllConnections(); srv.close(() => r()); }));
+  return { url: `http://127.0.0.1:${srv.address().port}`, st };
+}
+const lineOf = (logs, pred) => { const l = logs.find(pred); return l ? (({ xdefend, reason, status, markers }) => ({ xdefend, reason, status, markers }))(l) : null; };
+
+test("XDA4 parser: a mistyped canary hash is refused (never kept as a plain key), and the message carries no key", () => {
+  for (const v of ["sha256:" + "a".repeat(63), "sha256:" + "a".repeat(65), "SHA256:" + "a".repeat(63) + "g", "sha256: " + "a".repeat(64)]) {
+    assert.throws(() => parseTraps({ XDEFEND_CANARY_KEYS: `ci=${v}` }), (e) => /entry 1 looks like a sha256 hash/.test(e.message) && !e.message.includes("aaaa"));
+  }
+  assert.equal(parseTraps({ XDEFEND_CANARY_KEYS: "ci=sha256:" + "A".repeat(64) }).decoys.canaries[0].sha256, "a".repeat(64));
+});
+
+test("XDA4 parser: markers are measured in UTF-8 bytes and must fit maxScan; unknown trap names and reserved honey headers stop it", () => {
+  assert.throws(() => parseTraps({ XDEFEND_TRIPWIRE_MARKERS: "m".repeat(300), XDEFEND_TRIPWIRE_MAX_SCAN: "256" }), /300 bytes, longer than XDEFEND_TRIPWIRE_MAX_SCAN \(256\)/);
+  assert.throws(() => parseTraps({ XDEFEND_TRIPWIRE_MARKERS: "é".repeat(300) }), /at most 512 bytes in UTF-8 \(this one is 600 bytes\)/);
+  assert.equal(parseTraps({ XDEFEND_TRIPWIRE_MARKERS: "é".repeat(200) }).tripwire.markers.length, 1);
+  for (const n of ["XDEFEND_TRIPWIRE_MARKER", "XDEFEND_DECOY_ROUTE", "XDEFEND_CANARY_KEY_FILE", "XDEFEND_HONEY_RECORD", "XDEFEND_STRICT_UPLOAD", "XDEFEND_REPEAT_LIMITS"]) {
+    assert.throws(() => parseTraps({ [n]: "x" }), new RegExp(`unknown setting ${n}\\b`));
+  }
+  assert.equal(parseTraps({ XDEFEND_UPSTREAM: "http://x", XDEFEND_HINTS: "0", XDEFEND_TRIPWIRE_MARKER: "" }).tripwire, null);   // other adapters' names, and unset ones, pass
+  for (const h of ["authorization", "cookie", "set-cookie", "content-length", "content-type", "host", "transfer-encoding", "location", "x-forwarded-for", "x-api-key"]) {
+    assert.throws(() => parseTraps({ XDEFEND_HONEY_RECORDS: "vip=user-1", XDEFEND_HONEY_HEADER: h }), /XDEFEND_HONEY_HEADER cannot be/, h);
+  }
+  assert.throws(() => parseTraps({ XDEFEND_CANARY_KEYS: `k=${CANARY}`, XDEFEND_CANARY_HEADERS: "x-token", XDEFEND_HONEY_RECORDS: "vip=u", XDEFEND_HONEY_HEADER: "x-token" }), /cannot be "x-token"/);
+  assert.equal(parseTraps({ XDEFEND_HONEY_RECORDS: "vip=user-1", XDEFEND_HONEY_HEADER: "x-app-honey" }).honey.header, "x-app-honey");
+});
+
+test("XDA4 parser: decoy routes and honey records take a _FILE; a route's trailing '/' is dropped; repeats are caught in any case", () => {
+  const dir = mkdtempSync(join(tmpdir(), "xd4-"));
+  writeFileSync(join(dir, "routes"), "# decoys\n/wp-admin-old\nbk=/backup/\n");
+  writeFileSync(join(dir, "records"), "vip=user-4242\n");
+  const t = parseTraps({ XDEFEND_DECOY_ROUTES_FILE: join(dir, "routes"), XDEFEND_HONEY_RECORDS_FILE: join(dir, "records") }, { readFile: (p) => readFileSync4(p) });
+  assert.deepEqual(t.decoys.routes.map((r) => r.path), ["/wp-admin-old", "/backup"]);
+  assert.equal(t.decoys.records[0].ref, "user-4242");
+  assert.equal(t.decoys.ignoreCase, true);
+  assert.throws(() => parseTraps({ XDEFEND_DECOY_ROUTES: "/a,/A/" }), /repeats a path/);
+  assert.throws(() => parseTraps({ XDEFEND_DECOY_ROUTES_FILE: "/r" }, { front: "worker" }), /no file system/);
+});
+import { readFileSync as readFileSync4 } from "node:fs";
+
+test("XDA4 decoys: spellings of a decoy route are answered 404 and never forwarded (block and observe); a '/trap/' route matches '/trap'", async () => {
+  for (const mode of ["block", "observe"]) {
+    const u = await rawUpstream((_q, s) => { s.writeHead(200); s.end("upstream"); });
+    const t = await trapOptions({ XDEFEND_DECOY_ROUTES: "/wp-admin-old,/trap/", XDEFEND_BLOCK_SECONDS: "0" }, "proxy");   // 0: each spelling is answered as a decoy, not as a blocked source
+    const f = await front({ upstream: u.url, mode, guardOptions: t.guardOptions });
+    for (const path of ["//wp-admin-old", "/%77p-admin-old", "/wp-admin-old;x=1", "/WP-ADMIN-OLD", "/wp-admin-old%2f", "/wp-admin-old/", "/trap", "/TRAP/"]) {
+      const r = await send(f.port, { path });
+      assert.equal(r.status, 404, `${mode} ${path}`);
+    }
+    assert.equal(u.st.seen.length, 0, `${mode}: nothing forwarded`);
+    assert.equal((await send(f.port, { path: "/wp-admin-older" })).status, 200);
+  }
+});
+
+test("XDA4 tripwire: a marker in a UTF-16 / UTF-32 / declared-charset body is refused in block mode and logged in observe mode", async () => {
+  const M = SECRET_MARKER, NM = "xd-märker-7f3a9c";
+  const bodies = {
+    "/u16le": [Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(`{"k":"${M}"}`, "utf16le")]), "text/plain; charset=utf-16le"],
+    "/u16be": [Buffer.from(`{"k":"${M}"}`, "utf16le").swap16(), "application/json; charset=UTF-16BE"],
+    "/u16nolabel": [Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(`{"k":"${M}"}`, "utf16le")]), "application/json"],
+    "/u32": [Buffer.from([...`{"k":"${M}"}`].flatMap((c) => [0, 0, 0, c.charCodeAt(0)])), "text/plain; charset=utf-32be"],
+    "/latin1": [Buffer.from(`{"k":"${NM}"}`, "latin1"), "text/plain; charset=iso-8859-1"],
+    "/clean16": [Buffer.from("all clean here", "utf16le"), "text/plain; charset=utf-16le"],
+  };
+  const u = await rawUpstream((q, s) => { const [b, ct] = bodies[q.url] || [Buffer.from("ok"), "text/plain"]; s.writeHead(200, { "content-type": ct }); s.end(b); });
+  const t = await trapOptions({ XDEFEND_TRIPWIRE_MARKERS: `${M},${NM}` });
+  const b = await front({ upstream: u.url, mode: "block", tripwire: t.tripwire });
+  for (const p of ["/u16le", "/u16be", "/u16nolabel", "/u32", "/latin1"]) {
+    const r = await send(b.port, { path: p });
+    assert.equal(r.status, 403, p);
+    assert.equal(r.text, "Forbidden");
+  }
+  assert.equal((await send(b.port, { path: "/clean16" })).status, 200);
+  assert.equal(b.logs.filter((l) => l.rule === "response.tripwire" && l.xdefend === "blocked" && l.status === 403 && l.markers === 1).length, 5);
+  const o = await front({ upstream: u.url, mode: "observe", tripwire: t.tripwire });
+  for (const p of ["/u16le", "/u32", "/latin1"]) assert.equal((await send(o.port, { path: p })).status, 200);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(o.logs.filter((l) => l.rule === "response.tripwire" && l.xdefend === "observed" && l.markers === 1).length, 3);
+  assert.ok(!JSON.stringify([...b.logs, ...o.logs]).includes(M) && !JSON.stringify([...b.logs, ...o.logs]).includes(NM));
+});
+
+test("XDA4 tripwire: an unknown charset or a content-encoding the scan cannot read is refused 502 under closed, logged under open and observe", async () => {
+  const u = await rawUpstream((q, s) => {
+    if (q.url === "/enc") { s.writeHead(200, { "content-type": "text/plain", "content-encoding": "x-none" }); s.end(`k=${SECRET_MARKER}`); return; }
+    s.writeHead(200, { "content-type": "text/plain; charset=x-made-up" }); s.end("hello");
+  });
+  const closed = await trapOptions({ XDEFEND_TRIPWIRE_MARKERS: SECRET_MARKER, XDEFEND_TRIPWIRE_ON_TIMEOUT: "closed" });
+  const c = await front({ upstream: u.url, mode: "block", tripwire: closed.tripwire });
+  assert.equal((await send(c.port, { path: "/cs" })).status, 502);
+  assert.equal((await send(c.port, { path: "/enc" })).status, 502);
+  assert.deepEqual(lineOf(c.logs, (l) => l.reason === "charset"), { xdefend: "blocked", reason: "charset", status: 502, markers: 0 });
+  assert.deepEqual(lineOf(c.logs, (l) => l.reason === "content_encoding"), { xdefend: "blocked", reason: "content_encoding", status: 502, markers: 0 });
+  const open = await trapOptions({ XDEFEND_TRIPWIRE_MARKERS: SECRET_MARKER });
+  const o = await front({ upstream: u.url, mode: "block", tripwire: open.tripwire });
+  assert.equal((await send(o.port, { path: "/cs" })).status, 200);
+  assert.equal(lineOf(o.logs, (l) => l.reason === "charset")?.xdefend, "not_scannable");
+  const ob = await front({ upstream: u.url, mode: "observe", tripwire: closed.tripwire });
+  assert.equal((await send(ob.port, { path: "/cs" })).status, 200);
+  assert.equal((await send(ob.port, { path: "/enc" })).status, 200);
+  assert.equal(lineOf(ob.logs, (l) => l.reason === "charset")?.xdefend, "not_scannable");
+  assert.equal(lineOf(ob.logs, (l) => l.reason === "content_encoding")?.xdefend, "not_scannable");
+});
+
+test("XDA4 tripwire: its mode follows the main guard per request (REVIEW M3): observe->block refuses, block->observe delivers", async () => {
+  let mode = "observe";
+  const real = liveGuard4({ mode: "observe", hints: false });
+  const guard = { decide: (...a) => real.decide(...a), honeyRead: (...a) => real.honeyRead(...a), mode: () => mode };
+  const u = await rawUpstream((_q, s) => { s.writeHead(200, { "content-type": "application/json" }); s.end(`{"k":"${SECRET_MARKER}"}`); });
+  const f = await front({ upstream: u.url, guard, tripwire: { markers: [SECRET_MARKER] } });
+  const a = await send(f.port, { path: "/leak" });
+  assert.equal(a.status, 200);
+  mode = "block";
+  const b = await send(f.port, { path: "/leak" });
+  assert.equal(b.status, 403);
+  assert.ok(!b.text.includes(SECRET_MARKER));
+  mode = "observe";
+  assert.equal((await send(f.port, { path: "/leak" })).status, 200);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(f.logs.filter((l) => l.rule === "response.tripwire").map((l) => l.xdefend), ["observed", "blocked", "observed"]);
+});
+
+test("XDA4 tripwire observe: a marker is logged at a full window or when the response is aborted, not only at its end", async () => {
+  const u = await rawUpstream((q, s) => {
+    s.writeHead(200, { "content-type": "text/plain" });
+    if (q.url === "/window") { s.write(`k=${SECRET_MARKER}`); s.write("z".repeat(400)); return; }   // never ends
+    s.write(`k=${SECRET_MARKER}`);   // /abort: never ends; the client leaves
+  });
+  const t = await trapOptions({ XDEFEND_TRIPWIRE_MARKERS: SECRET_MARKER, XDEFEND_TRIPWIRE_MAX_SCAN: "256" });
+  const o = await front({ upstream: u.url, mode: "observe", tripwire: t.tripwire });
+  const w = await firstBytes(o.port, "/window");
+  assert.equal(w.status, 200);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(o.logs.filter((l) => l.xdefend === "observed" && l.path === "/window").length, 1);
+  const a = await firstBytes(o.port, "/abort");
+  assert.equal(a.status, 200);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(o.logs.filter((l) => l.xdefend === "observed" && l.path === "/abort").length, 1);
+});
