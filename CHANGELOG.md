@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased (0.1.9)
+
+- **PHP `prepend.php`: a bad setting is logged once, not on every request.** A bad `XDEFEND_DECOYS` entry (or a bad
+  response-tripwire setting) was written to the error log on every request, flooding FPM logs. It is now written once per
+  process and, with the shared store, once per 24 h across requests and workers (a marker file in the store folder, as
+  the store's own warnings). With the shared store off it is still logged, once per process. The feature stays off and
+  the request guard still runs, as before.
+- **Go README:** `go get github.com/xtarwall/xdefend/go@latest` (no pinned version), and the sample program's output
+  re-run against the published `v0.1.8`.
+
 ## 0.1.8 (24 December 2026)
 
 The JavaScript package `@xtarwall/xdefend` (npm, JSR) and the Python, JVM, .NET and Ruby packages move to 0.1.8; Go is tagged

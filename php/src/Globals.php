@@ -369,7 +369,8 @@ final class Globals
      *  for decoy blocks and rate limits: XDEFEND_SHARED_STATE (0 / false / off = per-process state only; 1 / true / on
      *  = on even under plain CLI; file = the file store; apcu = APCu, opt-in only) and XDEFEND_SHARED_STATE_DIR (the
      *  folder of the file store and of the HMAC key), and decoy routes: XDEFEND_DECOYS (comma list of exact paths, see
-     *  decoysFromEnv; a bad entry is logged and leaves only the decoy routes off) */
+     *  decoysFromEnv; a bad entry is logged and leaves only the decoy routes off). A bad tripwire or decoy setting is
+     *  logged once per process, and once per 24 h across requests with the shared store (logOnce), not per request */
     public static function optionsFromEnv(): array
     {
         $env = static function (string $k) {
@@ -413,8 +414,8 @@ final class Globals
                 $o['decoys'] = $dr;
             }
         } catch (\InvalidArgumentException $e) {
-            // as the tripwire below: logged, and only the decoy routes off (never the whole guard for a typo)
-            error_log('[xdefend] ' . $e->getMessage() . '; the decoy routes are OFF (the request guard still runs)');
+            // as the tripwire below: logged (once, see logOnce), and only the decoy routes off (never the whole guard for a typo)
+            self::logOnce($e->getMessage() . '; the decoy routes are OFF (the request guard still runs)', $o['sharedState'] ?? null);
         }
         try {
             $t = self::tripwireFromEnv($env);
@@ -424,9 +425,29 @@ final class Globals
         } catch (\InvalidArgumentException $e) {
             // never silently ignored, and never the whole guard off for a tripwire typo (a bad option to
             // XDefend::create would let every request through): the message names the variable and entry, never a marker
-            error_log('[xdefend] ' . $e->getMessage() . '; the response tripwire is OFF (the request guard still runs)');
+            self::logOnce($e->getMessage() . '; the response tripwire is OFF (the request guard still runs)', $o['sharedState'] ?? null);
         }
         return $o;
+    }
+
+    /**
+     * write a bad-setting message to the error log once, not on every request (0.1.9 item 17: prepend.php reads the
+     * environment per request, so a bad XDEFEND_DECOYS entry flooded FPM logs): once per process, and with the shared
+     * store this environment selects, once per 24 h across requests and workers (a marker file in the store folder, as
+     * SharedState::tellOnce does for the store's own warnings). Fails open: no usable store means the per-process part only.
+     * The store is only opened here, on the bad-setting path; a good environment costs nothing.
+     */
+    private static function logOnce(string $msg, $sharedState): void
+    {
+        $store = null;
+        try {
+            $store = SharedState::fromOption($sharedState);
+        } catch (\Throwable $e) {
+            // a bad store setting is XDefend::create's to report; here it only means per-process
+        }
+        SharedState::tellOnce(static function (\Throwable $e): void {
+            error_log('[xdefend] ' . $e->getMessage());
+        }, $msg, $store);
     }
 
     /** most decoy routes XDEFEND_DECOYS takes, and the longest one in bytes */
