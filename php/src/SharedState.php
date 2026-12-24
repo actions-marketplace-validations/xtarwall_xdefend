@@ -19,7 +19,8 @@ namespace XDefend;
  *   the same folder, checks every byte landed, then rename()s it over the record, so a reader (no lock needed) sees
  *   the old record or the new one, never half of one.
  * - APCu ONLY when you opt in (`['backend' => 'apcu']` or XDEFEND_SHARED_STATE=apcu): one APCu key per record (256 at
- *   most), with its own TTL. APCu is shared by every app in one FPM pool, so it is safe only with a single-tenant pool; each
+ *   most), with its own TTL. APCu memory belongs to the PHP-FPM master and is shared by ALL pools it forks (other users'
+ *   pools included), so use APCu only when the whole PHP-FPM master (every pool) serves this one app; each
  *   blob is MACed with the key from the 0600 file (the key itself is never put in APCu) and written only under an
  *   owned lock (same bounded retry).
  *
@@ -27,12 +28,16 @@ namespace XDefend;
  * with the source's two network keys. Never a body, a path, a header or a secret: source keys (the IP, its /24 and
  * /16, or /64 /48 /32) are stored as HMAC-SHA-256 under a random key kept in a 0600 file beside it, so the store does not
  * list your visitors' addresses. Every write drops expired entries. Caps (FIX-LIST item 22): at most RECORD_CAP live
- * blocks, holds and repeat-match windows per table in a record (MAX_ENTRIES / 256), and one network (/24 or /16, /48 or
- * /32) at most half of that. A live block or hold is NEVER evicted to make room and a network is never blocked as a
+ * blocks, holds and repeat-match windows per table in a record (MAX_ENTRIES / 256), split by address family: FAMILY_CAP
+ * (half) for IPv4 and FAMILY_CAP for IPv6, so an IPv6 flood never touches IPv4 carry-over (or the reverse). Within a
+ * family one wide network (/16, /32) holds at most WIDE_SHARE (1/8 of the half) and one /24 or /48 at most NET_SHARE
+ * (1/16), so filling a family's half takes 8 or more distinct /16s or /32s (the network keys carry a '4.' / '6.' family
+ * tag outside the HMAC; an untagged older key counts only toward RECORD_CAP). A live block or hold is NEVER evicted to
+ * make room and a network is never blocked as a
  * whole: at a cap the NEW block or hold is not carried over (told once, CAP), so a flood can neither unblock itself or
  * anyone else nor lock out a shared network; a decoy block refused at a cap takes no lock and writes nothing. Repeat-
- * match windows are counts, not blocks (FIX-LIST item 24): a full window table drops the oldest window of the most
- * crowded network (a network at its share drops its own oldest), so a new source is always counted. A source whose hold
+ * match windows are counts, not blocks (FIX-LIST item 24): a family's full window half drops the oldest window of that
+ * family's most crowded network (a network at its share drops its own oldest), so a new source is always counted. A source whose hold
  * is refused at a cap keeps its own repeat-match window and gets 429 while that window is at the threshold (FIX-LIST
  * item 27): no record- or network-wide bucket, so a full table never limits an unrelated source. An 'o' field in an
  * older record is ignored and dropped on the next write. A record over MAX_BYTES, unreadable,
@@ -46,6 +51,12 @@ final class SharedState
     public const RECORDS = 256;
     /** live entries per table in one record (MAX_ENTRIES / RECORDS); raised from 20 on 24 Dec: a full store measured 0.22 ms clean / 0.63 ms decoy median, records ~24 KB */
     public const RECORD_CAP = 64;
+    /** each address family's half of a record's table (XD-REVIEW2 finding 1): an IPv6 flood never fills the IPv4 half */
+    public const FAMILY_CAP = 32;
+    /** one wide network (IPv4 /16, IPv6 /32) in a family's half: 1/8 of it, so filling a half takes 8+ such networks */
+    public const WIDE_SHARE = 4;
+    /** one IPv4 /24 or IPv6 /48 in a family's half: 1/16 of it */
+    public const NET_SHARE = 2;
     /** one record's size limit (a full record is about 24 KB) */
     public const MAX_BYTES = 256 * 1024;
     /** a record's lock was not free within the retry budget: the change is kept in this request only (fail open) */

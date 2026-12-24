@@ -149,7 +149,8 @@ guard object lives across requests there and already keeps the tables.
   a proxy it was not told about and every visitor shares the proxy's address, so one decoy touch would block them all.
   A public peer is always persisted by its address, whatever `X-Forwarded-For` or `Forwarded` say, so a direct visitor
   cannot dodge the block by adding them; when they are there, `onError` is told once `forwarding headers seen from a
-  public peer: set proxyHops or ipOf`. With `proxyHops` > 0, a request with fewer `X-Forwarded-For` entries than
+  public peer: set proxyHops or ipOf`. With `proxyHops` > 0, an entry with a port (`1.2.3.4:56789`, as Azure App
+  Service sends, or `[2001:db8::1]:443`) is read as its address; a request with fewer `X-Forwarded-For` entries than
   `proxyHops` falls back to the peer, and that is persisted only for a public peer (`onError`: `fewer X-Forwarded-For
   entries than proxyHops and the peer is not public`), and the address `proxyHops` picks from `X-Forwarded-For` is
   never kept, not even in memory by a long-lived guard, when it is itself a shared address (a CDN edge, CGNAT or private
@@ -192,14 +193,21 @@ guard object lives across requests there and already keeps the tables.
   body, path, header, token or marker. Source keys (the IP and its /24 and /16, or /64 /48 /32) are stored as
   HMAC-SHA-256 under a random key made on first use (`random_bytes`) and kept in a `0600` file beside the store, so the
   store does not list visitor addresses. Every write drops expired entries. **Caps never evict a block or a hold:** a
-  record holds at most 64 live blocks, 64 live 429 holds and 64 repeat-match windows (16384 / 256), and one network (an
-  IPv4 /24 or /16, an IPv6 /48 or /32) at most half of each. A live block or hold is never pushed out to make room and a
+  record holds at most 64 live blocks, 64 live 429 holds and 64 repeat-match windows (16384 / 256), **split by address
+  family**: 32 of each for IPv4 and 32 for IPv6, so an IPv6 flood can never use up IPv4 carry-over (or the reverse).
+  Within a family one wide network (an IPv4 /16, an IPv6 /32) holds at most 4 (1/8 of the family's half) and one IPv4
+  /24 or IPv6 /48 at most 2 (1/16), so filling a family's half of a record takes 8 or more distinct /16s or /32s (real
+  allocations, not two free tunnel /48s). A live block or hold is never pushed out to make room and a
   network is never blocked as a whole: at a cap the NEW block or hold is not carried over (the request is still
   answered; `onError` is told once: `store cap reached for a network`), and a decoy block refused at a cap takes no lock
   and writes nothing. So a flood can neither unblock itself or anyone else nor lock out a shared network (tested: 5000
   /64s of one /48, then 5000 addresses of one IPv4 /16, all forced into one record, leave the first blocks in place and
-  block no other /56 or /48). Repeat-match windows are only counts, so a full window table makes room: a network at its
-  share drops its own oldest window, else the most crowded network's oldest goes, and a new source is always counted.
+  block no other /56 or /48). A flood that does fill a family's half only stops NEW blocks in that family and record
+  from carrying over; it never turns carry-over off for the other family (tested with no forced record: two /48s in
+  two /32s flood every record, and fresh IPv4 decoy touchers and fresh touchers in a third /32 are all still 403 on
+  their next request). Repeat-match windows are only counts, so a family's full window half makes room: a network at
+  its share drops its own oldest window, else that family's most crowded network's oldest goes, and a new source is
+  always counted.
   A source whose 429 hold is refused at a cap keeps its own repeat-match window, so that source (and only it) still
   gets 429 while its window is at the `matches` threshold, with `Retry-After` set to when it drops below. There is no
   shared bucket for a record or a network: a full hold table never turns away an unrelated clean visitor.
@@ -212,8 +220,10 @@ guard object lives across requests there and already keeps the tables.
   or foreign store file, or any other I/O error reaches `onError`, and the guard carries on with per-process state for
   that request. The store never turns a pass into a block by failing.
 - **APCu, by opt-in only:** `'sharedState' => ['backend' => 'apcu']` (or `XDEFEND_SHARED_STATE=apcu` with
-  `prepend.php`). APCu is one memory area for every app in an FPM pool, so use it **only with a single-tenant FPM pool**
-  (one app per pool). One APCu key per record (256 at most, picked as for the files), each with its own TTL and its own lock. Each
+  `prepend.php`). APCu memory belongs to the PHP-FPM master and is shared by **every pool** that master forks, pools
+  running as other users included, so **use APCu only when the whole PHP-FPM master (every pool) serves this one app**.
+  A co-tenant in another pool cannot forge a blob or get anyone blocked (the MAC key is in your `0600` file), but it can
+  delete, replay or lock your records and so turn carry-over off. One APCu key per record (256 at most, picked as for the files), each with its own TTL and its own lock. Each
   blob is MACed (HMAC-SHA-256, bound to its record) with the key from the `0600` file (the key is never put in APCu),
   so a tampered entry is treated as empty; it is written only while this request holds the lock (a random owner token,
   released only by its owner, tried for about 1 ms after a match and about 25 ms after a decoy touch; if it stays busy the change is kept for this request only and

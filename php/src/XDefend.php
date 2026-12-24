@@ -299,7 +299,11 @@ final class XDefend
             return $k;
         }
         try {
-            return array_map([$this->store, 'hashKey'], $k);
+            $h = array_map([$this->store, 'hashKey'], $k);
+            // the family tag (outside the HMAC) splits each record by address family: '4.' or '6.' on the network keys;
+            // the address key stays bare (recordOf() reads its first byte)
+            $f = strpos($k[0], ':') === false ? '4.' : '6.';
+            return [$h[0], $f . $h[1], $f . $h[2]];
         } catch (\Throwable $e) {
             $this->storeFailed($e);
             return $k;
@@ -699,7 +703,15 @@ final class XDefend
         foreach ($c as $k => $w) {
             $cm[$k] = [$w[0], $w[3][0], $w[3][1]];
         }
-        $c = array_intersect_key($c, self::trimCrowded($cm, $max));
+        $byFam = [];
+        foreach ($cm as $k => $w) {
+            $byFam[self::fam($w[2])][$k] = $w;
+        }
+        $keep = [];
+        foreach ($byFam as $f => $ws) {
+            $keep += $f === '' ? $ws : self::trimCrowded($ws, SharedState::FAMILY_CAP); // each family to its half
+        }
+        $c = array_intersect_key($c, self::trimCrowded($keep, $max));
         // 'x': seconds the stored tables must live (APCu TTL): the latest block / hold end and repeat-match window end
         $end = $t;
         foreach ($b as $e) {
@@ -982,10 +994,27 @@ final class XDefend
         return $k !== null && ($this->blocked[$k[0]] ?? 0) >= $until;
     }
 
-    /** the shared store's per-network share of a record: half of it, and never more than guard.js's own net cap */
+    /**
+     * the shared store's per-network share of a family's half of a record (XD-REVIEW2 finding 1): a /24 or /48 1/16 of
+     * it, a /16 or /32 1/8, and never more than guard.js's own net cap
+     */
     private static function netShare(int $i): int
     {
-        return min(intdiv(SharedState::RECORD_CAP, 2), (int) Rules::$SPEC['guard'][$i === 1 ? 'netCap' : 'wideCap']);
+        return min($i === 1 ? SharedState::NET_SHARE : SharedState::WIDE_SHARE,
+            (int) Rules::$SPEC['guard'][$i === 1 ? 'netCap' : 'wideCap']);
+    }
+
+    /** a stored network key's address family: '4.' / '6.' (srcKeys() tags it), '' for an untagged older key */
+    private static function fam(?string $n): string
+    {
+        $f = substr((string) $n, 0, 2);
+        return $f === '4.' || $f === '6.' ? $f : '';
+    }
+
+    /** a family's half and the whole record: true while both have room ($fam and $all counted by the caller) */
+    private static function familyRoom(string $f, int $fam, int $all): bool
+    {
+        return $all < SharedState::RECORD_CAP && ($f === '' || $fam < SharedState::FAMILY_CAP);
     }
 
     /** a store cap was reached: the new entry is not carried over (told once; existing entries stay) */
@@ -995,8 +1024,9 @@ final class XDefend
     }
 
     /**
-     * the shared store's block caps (FIX-LIST item 22): a NEW block is refused when the record holds RECORD_CAP live
-     * blocks or its network (/24 or /48, /16 or /32) already holds its share; nothing live is evicted and no network is
+     * the shared store's block caps (FIX-LIST item 22, split by family per XD-REVIEW2 finding 1): a NEW block is refused
+     * when the record holds RECORD_CAP live blocks, its family's half FAMILY_CAP, or its network (/24 or /48, /16 or
+     * /32) already holds its share; nothing live is evicted and no network is
      * blocked as a whole. Extending a live block is always allowed. Long-lived servers (no store) keep guard.js
      * behaviour (never capped here).
      */
@@ -1006,13 +1036,16 @@ final class XDefend
         if ($this->store === null || ($this->blocked[$k] ?? 0) > $t) {
             return false;
         }
+        $f = self::fam($n2);
         $live = 0;
-        foreach ($this->blocked as $u) {
+        $same = 0;
+        foreach ($this->blocked as $x => $u) {
             if ($u > $t) {
                 $live++;
+                $same += $f !== '' && self::fam($this->bnet[$x][1] ?? null) === $f ? 1 : 0;
             }
         }
-        return $live >= SharedState::RECORD_CAP || count($this->liveIn($n1, $t)) >= self::netShare(1)
+        return !self::familyRoom($f, $same, $live) || count($this->liveIn($n1, $t)) >= self::netShare(1)
             || count($this->liveIn($n2, $t)) >= self::netShare(2);
     }
 
@@ -1152,12 +1185,18 @@ final class XDefend
                     $this->uncount((string) array_key_first($s));
                 }
             }
-            if (count($this->counts) >= SharedState::RECORD_CAP) {
-                $cm = [];
-                foreach ($this->counts as $x => $cw) {
+            // a full family half drops from that family only (an IPv6 count flood never evicts an IPv4 window)
+            $f = self::fam($keys[2]);
+            $cm = [];
+            foreach ($this->counts as $x => $cw) {
+                if ($f === '' || self::fam($cw[3][1]) === $f) {
                     $cm[$x] = [$cw[0], $cw[3][0], $cw[3][1]];
                 }
+            }
+            if ($f !== '' && count($cm) >= SharedState::FAMILY_CAP) {
                 $this->uncount(self::crowdedVictim($cm));
+            } elseif (count($this->counts) >= SharedState::RECORD_CAP) { // only with untagged older windows
+                $this->uncount(self::crowdedVictim(array_map(static fn ($cw) => [$cw[0], $cw[3][0], $cw[3][1]], $this->counts)));
             }
             $w = [$t, 0, 0, [$keys[1], $keys[2]]];
             $this->counts[$k] = $w;
@@ -1217,10 +1256,15 @@ final class XDefend
         return true;
     }
 
-    /** the shared store's hold caps: fewer than RECORD_CAP live holds in the record and its networks below their share */
+    /**
+     * the shared store's hold caps: fewer than RECORD_CAP live holds in the record, fewer than FAMILY_CAP in its family's
+     * half, and its networks below their share
+     */
     private function holdRoom(array $keys, float $t): bool
     {
+        $f = self::fam($keys[2]);
         $all = 0;
+        $same = 0;
         $in = [1 => 0, 2 => 0];
         foreach ($this->holds as $x => $u) {
             if ($u <= $t) {
@@ -1229,11 +1273,12 @@ final class XDefend
             $all++;
             $n = $this->hnet[$x] ?? null;
             if ($n !== null) {
+                $same += $f !== '' && self::fam($n[1]) === $f ? 1 : 0;
                 $in[1] += $n[0] === $keys[1] ? 1 : 0;
                 $in[2] += $n[1] === $keys[2] ? 1 : 0;
             }
         }
-        return $all < SharedState::RECORD_CAP && $in[1] < self::netShare(1) && $in[2] < self::netShare(2);
+        return self::familyRoom($f, $same, $all) && $in[1] < self::netShare(1) && $in[2] < self::netShare(2);
     }
 
     private function limitedFor($ip): float
@@ -1638,6 +1683,12 @@ final class XDefend
         if ($this->proxyHops > 0) {
             $parts = array_values(array_filter(array_map('trim', explode(',', (string) $xff)), static fn ($x) => $x !== ''));
             $ip = count($parts) >= $this->proxyHops ? $parts[count($parts) - $this->proxyHops] : null;
+            // a proxy that adds the client's port (Azure App Service: 1.2.3.4:56789; [2001:db8::1]:443): the address
+            // only. A bare IPv6 address is never cut (its last group may be all digits)
+            if ($ip !== null && (preg_match('/^([0-9]{1,3}(?:\.[0-9]{1,3}){3}):[0-9]{1,5}$/D', $ip, $m)
+                || preg_match('/^\[([0-9a-fA-F:.]{2,45})\](?::[0-9]{1,5})?$/D', $ip, $m))) {
+                $ip = $m[1];
+            }
             if ($ip !== null && preg_match('/^[0-9a-fA-F:.]{2,45}$/D', $ip)) {
                 return $ip;
             }

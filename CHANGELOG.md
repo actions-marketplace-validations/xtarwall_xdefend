@@ -46,6 +46,17 @@
   request), an explicitly trusted private load balancer with a CDN edge / CGNAT / private resolved client (kept
   nowhere), and Laravel's own `TrustProxies` before and after the middleware in `php/tests/FrameworkTest.php`, the APCu path against an in-process stand-in: APCu itself is not loaded in
   the test PHP) in `php/tests/SharedStateTest.php`.
+- **PHP shared store: second review fixes (PR #68).** (1) Each record is split by address family: 32 blocks, holds and
+  repeat-match windows for IPv4 and 32 for IPv6, and within a family one /16 or /32 holds at most 4 and one /24 or /48
+  at most 2. Before, two networks could fill every record (two free tunnel /48s in two /32s, about 30 decoy requests a
+  second), and after that no new decoy block from any source, IPv4 included, carried over to the next request. Now a
+  family's half needs 8 or more distinct /16s or /32s to fill, and an IPv6 flood never touches IPv4 carry-over (tested
+  with no forced record: two /48s flood every record; fresh IPv4 touchers and fresh touchers in a third /32 are all 403
+  on their next request; this test fails on the old shares). Network keys carry a `4.` / `6.` family tag outside the
+  HMAC. The hostile timing test (under 2 ms median, every record full) is unchanged and passes. (2) README and the
+  `SharedState` docblock: use APCu only when the whole PHP-FPM master (every pool) serves this one app; APCu is shared
+  by all pools of a master. (3) An `X-Forwarded-For` entry with a port (`1.2.3.4:56789`, `[2001:db8::1]:443`) is read
+  as its address (before, it silently turned off cross-request blocking with a misleading "shared address" reason).
 - **PHP shared store: fixes from an independent review (PR #68).** (1) A busy store never holds a request: the state is
   256 small record files (APCu: one key per record, own TTL), picked by the HMAC of a source's own address (IPv4 /32,
   IPv6 /64, never a network), each with its own lock taken non-blocking with backoff within about 1 ms after a rule
@@ -53,7 +64,7 @@
   `rateLimit => false`, a source already blocked) writes nothing; with every record full a clean request and a decoy hit
   each stay well under 2 ms (median, tested; 0.22 ms / 0.63 ms measured with 64 entries per table). The key file is
   read under a shared lock. (2) One rule for every store cap: a record holds at most 64 live blocks, holds and
-  repeat-match windows, one network (/24 or /16, /48 or /32) at most half; a live block or hold is never evicted and no
+  repeat-match windows, split by family with small per-network shares (see the second review fixes above); a live block or hold is never evicted and no
   network is ever blocked as a whole: at a cap the NEW block or hold is not carried over (`onError` once: "store cap reached for
   a network"). So no flood can unblock itself or anyone else, or lock out a shared network (tested: 5000 /64s of one
   /48, then 5000 addresses of one IPv4 /16, all forced into one record: the first blocks stay, another /56 or /48 is
