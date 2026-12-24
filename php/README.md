@@ -191,13 +191,18 @@ guard object lives across requests there and already keeps the tables.
 - **What is in it:** per source, when its decoy block ends, when its 429 hold ends, and its repeat-match window. Never a
   body, path, header, token or marker. Source keys (the IP and its /24 and /16, or /64 /48 /32) are stored as
   HMAC-SHA-256 under a random key made on first use (`random_bytes`) and kept in a `0600` file beside the store, so the
-  store does not list visitor addresses. Every write drops expired entries. **Caps never evict:** a record holds at
-  most 64 live blocks, 64 live 429 holds and 64 repeat-match windows (16384 / 256), and one network (an IPv4 /24 or /16,
-  an IPv6 /48 or /32) at most half of each. A live block or hold is never pushed out to make room and a network is never
-  blocked as a whole: at a cap the NEW block or hold is not carried over (the request is still answered; `onError` is
-  told once: `store cap reached for a network`). So a flood can neither unblock itself or anyone else nor lock out a
-  shared network (tested: 5000 /64s of one /48, then 5000 addresses of one IPv4 /16, all forced into one record, leave
-  the first blocks in place and block no other /56 or /48).
+  store does not list visitor addresses. Every write drops expired entries. **Caps never evict a block or a hold:** a
+  record holds at most 64 live blocks, 64 live 429 holds and 64 repeat-match windows (16384 / 256), and one network (an
+  IPv4 /24 or /16, an IPv6 /48 or /32) at most half of each. A live block or hold is never pushed out to make room and a
+  network is never blocked as a whole: at a cap the NEW block or hold is not carried over (the request is still
+  answered; `onError` is told once: `store cap reached for a network`), and a decoy block refused at a cap takes no lock
+  and writes nothing. So a flood can neither unblock itself or anyone else nor lock out a shared network (tested: 5000
+  /64s of one /48, then 5000 addresses of one IPv4 /16, all forced into one record, leave the first blocks in place and
+  block no other /56 or /48). Repeat-match windows are only counts, so a full window table makes room: a network at its
+  share drops its own oldest window, else the most crowded network's oldest goes, and a new source is always counted.
+  A hold refused at a cap falls back to the record's overflow token bucket, as a long-lived guard does when its tables
+  are full: each refused hold spends a token (`matches` per `perSeconds`), and once the bucket is spent a source with
+  no hold room in its record gets 429 until it refills; other networks are not touched.
 - **Never turns the guard off:** a record file over 256 KiB, unreadable or corrupt is treated as empty (`onError` told
   once a day) and the next write replaces it. A temp file left by a worker killed mid-write is swept after 5 minutes. If
   the default folder is refused (on a shared host another local user can pre-create `/tmp/xdefend-<your uid>`), a

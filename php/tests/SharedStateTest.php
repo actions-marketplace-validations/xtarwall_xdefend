@@ -904,3 +904,115 @@ T::test('FIX-LIST 23: a busy record: a decoy block waits ~25 ms (bounded) before
     xdSharedGuard($dir, $errs)->decide(xdReq('/admin-old', $ip));
     T::eq(403, xdSharedGuard($dir, $errs)->decide(xdReq('/', $ip))['respond']['status'] ?? null, 'a free record carries the block');
 });
+
+// ---- XD-FIX68C (24 Dec): FIX-LIST items 24-25 + a decoy refused at a cap writes nothing ----
+
+T::test('a decoy block refused at a cap takes no lock and rewrites nothing (CAP told, never BUSY; the record file is the same inode)', function (): void {
+    XDefend\SharedState::$forceRecordForTests = '00';
+    XDefend\SharedState::resetToldForTests();
+    try {
+        $dir = xdTmpDir();
+        $errs = [];
+        $t = 1.0e12;
+        $clock = static function () use (&$t): float {
+            return $t += 1;
+        };
+        $share = intdiv(XDefend\SharedState::RECORD_CAP, 2);
+        for ($i = 1; $i <= $share; $i++) { // one /24 at its share of blocks
+            xdSharedGuard($dir, $errs, ['now' => $clock])->decide(xdReq('/admin-old', "45.73.1.$i"));
+        }
+        T::eq([], $errs, 'the share filled with nothing to report');
+        $rec = (glob($dir . '/*-r-00.json') ?: [''])[0];
+        clearstatcache();
+        [$ino, $sum] = [fileinode($rec), sha1_file($rec)];
+        T::eq(404, xdSharedGuard($dir, $errs, ['now' => $clock])->decide(xdReq('/admin-old', '45.73.1.200'))['respond']['status'] ?? null, 'a refused decoy is still answered');
+        clearstatcache();
+        T::eq($ino, fileinode($rec), 'the record was not rewritten (same inode)');
+        T::eq([XDefend\SharedState::CAP], $errs, 'CAP told once');
+        // with the record lock held by someone else, the refused decoy does not wait for it
+        $lock = $dir . '/xdefend-' . substr(hash('sha256', 'fix'), 0, 24) . '-r-00.lock';
+        $old = umask(0077);
+        $h = fopen($lock, 'c+');
+        umask($old);
+        T::ok(flock($h, LOCK_EX), 'the test holds the record lock');
+        try {
+            $t0 = hrtime(true);
+            T::eq(404, xdSharedGuard($dir, $errs, ['now' => $clock])->decide(xdReq('/admin-old', '45.73.1.201'))['respond']['status'] ?? null, 'answered');
+            $ms = (hrtime(true) - $t0) / 1e6;
+            T::ok($ms < 15.0, sprintf('no ~25 ms lock wait for a refused decoy (%.2f ms)', $ms));
+            T::eq(0, count(array_keys($errs, XDefend\SharedState::BUSY, true)), 'never BUSY: the lock was not even tried');
+        } finally {
+            flock($h, LOCK_UN);
+            fclose($h);
+        }
+        clearstatcache();
+        T::eq($sum, sha1_file($rec), 'the record is byte for byte the same');
+        T::eq(403, xdSharedGuard($dir, $errs, ['now' => $clock])->decide(xdReq('/', '45.73.1.1'))['respond']['status'] ?? null, 'the first block stays');
+    } finally {
+        XDefend\SharedState::$forceRecordForTests = null;
+    }
+});
+
+T::test('FIX-LIST 24: a full repeat-match table evicts from the most crowded network; a lone source is always counted (and held); a full network evicts its own oldest', function (): void {
+    XDefend\SharedState::$forceRecordForTests = '00';
+    try {
+        $rl = ['rateLimit' => ['matches' => 2, 'perSeconds' => 60, 'holdSeconds' => 600]];
+        $hit = '/?file=../../../../etc/passwd';
+        $share = intdiv(XDefend\SharedState::RECORD_CAP, 2);
+        $errs = [];
+        $mk = xdCapGuard($errs, $rl);
+        for ($i = 0; $i < $share; $i++) { // two /16s, each at its share: the window table is full
+            $mk()->decide(xdReq($hit, "45.71.$i.1"));
+            $mk()->decide(xdReq($hit, "45.72.$i.1"));
+        }
+        $mk()->decide(xdReq($hit, '198.51.100.9'));
+        $mk()->decide(xdReq($hit, '198.51.100.9'));
+        T::eq(429, $mk()->decide(xdReq('/', '198.51.100.9'))['respond']['status'] ?? null, 'a lone source in a full table is counted and held');
+        T::eq([], $errs, 'counts never report a cap');
+        $errs = [];
+        $mk = xdCapGuard($errs, $rl);
+        for ($i = 0; $i < $share; $i++) {
+            $mk()->decide(xdReq($hit, "45.71.$i.1"));
+            if ($i < $share - 1) {
+                $mk()->decide(xdReq($hit, "45.72.$i.1"));
+            }
+        }
+        $mk()->decide(xdReq($hit, "45.71.$share.1")); // its /16 is at its share: its own oldest window goes
+        $mk()->decide(xdReq($hit, '45.72.0.1'));
+        T::eq(429, $mk()->decide(xdReq('/', '45.72.0.1'))['respond']['status'] ?? null, "the other network's window was kept (second match = hold)");
+        $mk()->decide(xdReq($hit, '45.71.0.1'));
+        T::eq(null, $mk()->decide(xdReq('/', '45.71.0.1'))['respond'], "the full network's oldest window was the one dropped (counting again from 1)");
+        $mk()->decide(xdReq($hit, "45.71.$share.1"));
+        T::eq(429, $mk()->decide(xdReq('/', "45.71.$share.1"))['respond']['status'] ?? null, 'the newcomer was counted');
+    } finally {
+        XDefend\SharedState::$forceRecordForTests = null;
+    }
+});
+
+T::test('FIX-LIST 25: a hold refused at a cap spends the record\'s overflow token bucket; once spent, sources with no hold room get 429 across requests; other networks are not touched', function (): void {
+    XDefend\SharedState::$forceRecordForTests = '00';
+    try {
+        $rl = ['rateLimit' => ['matches' => 2, 'perSeconds' => 60, 'holdSeconds' => 600]];
+        $hit = '/?file=../../../../etc/passwd';
+        $share = intdiv(XDefend\SharedState::RECORD_CAP, 2);
+        $errs = [];
+        $mk = xdCapGuard($errs, $rl);
+        for ($i = 0; $i < $share; $i++) { // one /16 at its share of holds
+            $mk()->decide(xdReq($hit, "45.74.$i.1"));
+            $mk()->decide(xdReq($hit, "45.74.$i.1"));
+        }
+        T::eq(429, $mk()->decide(xdReq('/', '45.74.0.1'))['respond']['status'] ?? null, 'held');
+        T::eq(null, $mk()->decide(xdReq('/', '45.74.200.1'))['respond'], 'bucket full: a new source in the /16 passes');
+        foreach (['45.74.200.1', '45.74.201.1'] as $ip) { // two refused holds spend the 2 tokens
+            $mk()->decide(xdReq($hit, $ip));
+            $mk()->decide(xdReq($hit, $ip));
+        }
+        T::eq([XDefend\SharedState::CAP], $errs, 'hold cap told once');
+        T::eq(429, $mk()->decide(xdReq('/', '45.74.200.1'))['respond']['status'] ?? null, 'the refused source is limited by the spent bucket on its next request');
+        T::eq(429, $mk()->decide(xdReq('/', '45.74.202.1'))['respond']['status'] ?? null, 'so is any source in the /16 with no hold room');
+        T::eq(null, $mk()->decide(xdReq('/', '198.51.100.10'))['respond'], 'a source in another network (hold room left) is not');
+        T::eq(429, $mk()->decide(xdReq('/', '45.74.0.1'))['respond']['status'] ?? null, 'the first hold stays');
+    } finally {
+        XDefend\SharedState::$forceRecordForTests = null;
+    }
+});

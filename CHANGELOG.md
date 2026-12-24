@@ -54,10 +54,15 @@
   each stay well under 2 ms (median, tested; 0.22 ms / 0.63 ms measured with 64 entries per table). The key file is
   read under a shared lock. (2) One rule for every store cap: a record holds at most 64 live blocks, holds and
   repeat-match windows, one network (/24 or /16, /48 or /32) at most half; a live block or hold is never evicted and no
-  network is ever blocked as a whole: at a cap the NEW entry is not carried over (`onError` once: "store cap reached for
+  network is ever blocked as a whole: at a cap the NEW block or hold is not carried over (`onError` once: "store cap reached for
   a network"). So no flood can unblock itself or anyone else, or lock out a shared network (tested: 5000 /64s of one
   /48, then 5000 addresses of one IPv4 /16, all forced into one record: the first blocks stay, another /56 or /48 is
-  not blocked; 100 touchers of one /24; 65 held sources of one /16). Long-lived servers keep the guard.js tables. (3) Amazon CloudFront and Fastly edges join Cloudflare's in `EDGE_V4` / `EDGE_V6` (from
+  not blocked; 100 touchers of one /24; 65 held sources of one /16). A decoy block refused at a cap takes no lock and
+  rewrites nothing (tested: same record inode and bytes, no wait behind a held lock). Repeat-match windows are counts,
+  not blocks: a full window table drops a network's own oldest window at its share, else the most crowded network's
+  oldest, so a new source is always counted. A hold refused at a cap spends the record's overflow token bucket (as the
+  long-lived path does); once it is spent, sources with no hold room in that record get 429 until it refills. Long-lived
+  servers keep the guard.js tables. (3) Amazon CloudFront and Fastly edges join Cloudflare's in `EDGE_V4` / `EDGE_V6` (from
   ip-ranges.json services CLOUDFRONT + CLOUDFRONT_ORIGIN_FACING and api.fastly.com/public-ip-list, 2026-12-24); the
   README warns that behind any other CDN or hosted load balancer `proxyHops` or `ipOf` must be set. (4) With `proxyHops`,
   an `X-Forwarded-For` client that is itself a shared address (CDN edge, CGNAT, private) is never persisted (an

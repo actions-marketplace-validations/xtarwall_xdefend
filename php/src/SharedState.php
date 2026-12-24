@@ -29,8 +29,12 @@ namespace XDefend;
  * list your visitors' addresses. Every write drops expired entries. Caps (FIX-LIST item 22): at most RECORD_CAP live
  * blocks, holds and repeat-match windows per table in a record (MAX_ENTRIES / 256), and one network (/24 or /16, /48 or
  * /32) at most half of that. A live block or hold is NEVER evicted to make room and a network is never blocked as a
- * whole: at a cap the NEW entry is not carried over (told once, CAP), so a flood can neither unblock itself or anyone
- * else nor lock out a shared network. A record over MAX_BYTES, unreadable,
+ * whole: at a cap the NEW block or hold is not carried over (told once, CAP), so a flood can neither unblock itself or
+ * anyone else nor lock out a shared network; a decoy block refused at a cap takes no lock and writes nothing. Repeat-
+ * match windows are counts, not blocks (FIX-LIST item 24): a full window table drops the oldest window of the most
+ * crowded network (a network at its share drops its own oldest), so a new source is always counted. A hold refused at
+ * a cap falls back to the record's overflow token bucket (FIX-LIST item 25, as the guard's no-store path): once the
+ * bucket is spent, a source with no hold room gets 429 until it refills. A record over MAX_BYTES, unreadable,
  * corrupt or failing its MAC is treated as EMPTY (reported once to onError) and the next write replaces it: it never
  * turns the guard off. Any other store error reaches onError and the guard carries on with per-process state (fail
  * open): the store never changes a decision by failing.
@@ -295,7 +299,8 @@ final class SharedState
     }
 
     /**
-     * read-modify-write of one record under its exclusive lock: $fn(?array tables): array tables. The lock is tried
+     * read-modify-write of one record under its exclusive lock: $fn(?array tables): ?array tables (null = nothing
+     * changed: the record is not rewritten). The lock is tried
      * with LOCK_NB and a bounded retry with backoff for at most $budgetNs (LOCK_BUDGET_NS ~1 ms for a rule match,
      * DECOY_LOCK_BUDGET_NS ~25 ms for a decoy block); not free in time = RuntimeException(BUSY) and nothing written (the
      * caller keeps the change in this request only).
@@ -314,6 +319,9 @@ final class SharedState
                 throw new \RuntimeException(self::BUSY);
             }
             $out = $fn($this->read($rid));
+            if ($out === null) {
+                return; // nothing changed: no rewrite
+            }
             $this->replace($this->file('r-' . $rid . '.json'), self::encode($out));
             if (self::$sweepEvery <= 1 || random_int(1, self::$sweepEvery) === 1) {
                 $this->sweep();
@@ -412,6 +420,9 @@ final class SharedState
         }
         try {
             $out = $fn($this->read($rid));
+            if ($out === null) {
+                return; // nothing changed: no rewrite
+            }
             self::apcu('store', $this->apcuName('r:' . $rid), $this->mac(self::encode($out), $rid), self::ttl($out));
         } finally {
             $cur = self::apcu('fetch', $lock);

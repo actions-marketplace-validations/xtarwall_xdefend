@@ -374,7 +374,7 @@ final class XDefend
      * - persisted otherwise. A peer that is not a trusted proxy is judged by itself, never by headers: a public peer is
      *   persisted whatever X-Forwarded-For / Forwarded say (a direct attacker adding them must not dodge the block).
      */
-    private function persist(callable $change, array $info, $ip, int $budgetNs = SharedState::LOCK_BUDGET_NS): void
+    private function persist(callable $change, array $info, $ip, int $budgetNs = SharedState::LOCK_BUDGET_NS, ?callable $refused = null): void
     {
         $st = $this->store;
         $tell = $this->userOnError ? fn (\Throwable $e) => $this->onError($e) : null;
@@ -403,6 +403,10 @@ final class XDefend
                 SharedState::tellOnce($tell, self::MSG_PEER_DIFFERS, $st);
             }
         }
+        if ($refused !== null && $refused()) {
+            // refused at a cap on the tables this request already read: no lock, no rewrite (told once by $refused)
+            return;
+        }
         $rid = $this->recordFor($ip);
         if ($rid === null || $this->store === null) {
             $change();
@@ -410,11 +414,11 @@ final class XDefend
         }
         $ran = false;
         try {
-            $this->store->update($rid, function (?array $cur) use ($change, &$ran): array {
+            $this->store->update($rid, function (?array $cur) use ($change, &$ran): ?array {
                 $this->import($cur);
                 $ran = true;
-                $change();
-                return $this->export();
+                // a change that altered nothing (refused at a cap once the record was locked) rewrites nothing
+                return $change() === false ? null : $this->export();
             }, $budgetNs);
         } catch (\Throwable $e) {
             if ($e->getMessage() === SharedState::BUSY) {
@@ -636,6 +640,10 @@ final class XDefend
         $this->counts = [];
         $this->nets = [];
         $this->heap = new \SplMinHeap();
+        // the record's overflow token bucket (FIX-LIST item 25); absent = full (refill() starts it at 'matches')
+        $o = $t['o'] ?? null;
+        $this->bucket = is_array($o) && count($o) === 2 && $num($o[0] ?? null) && $num($o[1] ?? null) && $o[1] > 0
+            ? ['tokens' => max(0.0, (float) $o[0]), 'at' => (float) $o[1]] : ['tokens' => 0.0, 'at' => 0.0];
         foreach ((array) ($t['b'] ?? []) as $k => $e) {
             if (is_array($e) && count($e) === 3 && $num($e[0] ?? null) && $nets([$e[1] ?? null, $e[2] ?? null])) {
                 $this->setBlock((string) $k, (float) $e[0], $e[1], $e[2]);
@@ -664,8 +672,10 @@ final class XDefend
 
     /**
      * the record's tables to store: expired entries dropped. Live blocks and holds are written as they are, never
-     * trimmed: the caps are kept when an entry is added (blockIp(), noteMatch(): a new entry at a cap is not added), so
-     * nothing live is ever evicted here. Repeat-match windows keep a safety trim (they are not blocks or holds).
+     * trimmed: the caps are kept when an entry is added (blockIp(), noteMatch(): a new block or hold at a cap is not
+     * added), so nothing live is ever evicted here. Repeat-match windows are counts (FIX-LIST item 24): noteMatch()
+     * makes room by dropping the most crowded network's oldest window, and this keeps the same trim as a safety net.
+     * 'o' is the overflow token bucket (FIX-LIST item 25).
      */
     private function export(): array
     {
@@ -706,31 +716,41 @@ final class XDefend
                 $end = max($end, (float) $w[0] + 2 * $this->rl['perMs']);
             }
         }
-        return ['b' => $b, 'h' => $h, 'c' => $c, 'x' => (int) ceil(($end - $t) / 1000)];
+        $out = ['b' => $b, 'h' => $h, 'c' => $c, 'x' => (int) ceil(($end - $t) / 1000)];
+        if ($this->bucket['at'] > 0 && $this->rl && $this->bucket['tokens'] < $this->rl['matches']) {
+            $out['o'] = [$this->bucket['tokens'], $this->bucket['at']]; // a full bucket is the default: not written
+        }
+        return $out;
     }
 
     /** $e: key => [end, net1, net2]; drop from the most crowded net1, then net2, then the earliest end, to $cap */
     private static function trimCrowded(array $e, int $cap): array
     {
         while (count($e) > $cap) {
-            $n1 = [];
-            $n2 = [];
-            foreach ($e as $x) {
-                $n1[$x[1]] = ($n1[$x[1]] ?? 0) + 1;
-                $n2[$x[2]] = ($n2[$x[2]] ?? 0) + 1;
-            }
-            $worst = null;
-            $wk = null;
-            foreach ($e as $k => $x) {
-                $score = [$n1[$x[1]], $n2[$x[2]], -$x[0]];
-                if ($worst === null || $score > $worst) {
-                    $worst = $score;
-                    $wk = $k;
-                }
-            }
-            unset($e[$wk]);
+            unset($e[self::crowdedVictim($e)]);
         }
         return $e;
+    }
+
+    /** $e: key => [time, net1, net2]; the key in the most crowded net1, then net2, then with the earliest time */
+    private static function crowdedVictim(array $e): string
+    {
+        $n1 = [];
+        $n2 = [];
+        foreach ($e as $x) {
+            $n1[$x[1]] = ($n1[$x[1]] ?? 0) + 1;
+            $n2[$x[2]] = ($n2[$x[2]] ?? 0) + 1;
+        }
+        $worst = null;
+        $wk = null;
+        foreach ($e as $k => $x) {
+            $score = [$n1[$x[1]], $n2[$x[2]], -$x[0]];
+            if ($worst === null || $score > $worst) {
+                $worst = $score;
+                $wk = $k;
+            }
+        }
+        return (string) $wk;
     }
 
     // ---- option numbers (JavaScript Number(v), then guard.js clamp) ----------------------------------------------
@@ -981,40 +1001,62 @@ final class XDefend
         $this->reportOnce(SharedState::CAP);
     }
 
-    private function blockIp($ip, float $ms): void
+    /**
+     * the shared store's block caps (FIX-LIST item 22): a NEW block is refused when the record holds RECORD_CAP live
+     * blocks or its network (/24 or /48, /16 or /32) already holds its share; nothing live is evicted and no network is
+     * blocked as a whole. Extending a live block is always allowed. Long-lived servers (no store) keep guard.js
+     * behaviour (never capped here).
+     */
+    private function blockCapped(array $keys, float $t): bool
+    {
+        [$k, $n1, $n2] = $keys;
+        if ($this->store === null || ($this->blocked[$k] ?? 0) > $t) {
+            return false;
+        }
+        $live = 0;
+        foreach ($this->blocked as $u) {
+            if ($u > $t) {
+                $live++;
+            }
+        }
+        return $live >= SharedState::RECORD_CAP || count($this->liveIn($n1, $t)) >= self::netShare(1)
+            || count($this->liveIn($n2, $t)) >= self::netShare(2);
+    }
+
+    /** a decoy block this request's tables already refuse at a cap: told once, and persist() takes no lock */
+    private function decoyCapped($ip): bool
+    {
+        $keys = $this->store !== null ? $this->srcKeys($ip) : null;
+        if (!$keys || !$this->blockCapped($keys, $this->now())) {
+            return false;
+        }
+        $this->capReached();
+        return true;
+    }
+
+    /** add or extend a block; false when nothing changed (already covered, refused at a cap, no room) */
+    private function blockIp($ip, float $ms): bool
     {
         $keys = $this->srcKeys($ip);
         if (!$keys || $ms <= 0) {
-            return;
+            return false;
         }
         [$k, $n1, $n2] = $keys;
         $t = $this->now();
         $until = $t + $ms;
         if (($this->blocked[$k] ?? 0) >= $until) {
-            return;
+            return false;
         }
-        if ($this->store !== null && ($this->blocked[$k] ?? 0) <= $t) {
-            // the shared store's caps (FIX-LIST item 22): a NEW block is refused when the record holds RECORD_CAP live
-            // blocks or its network (/24 or /48, /16 or /32) already holds its share; nothing live is evicted and no
-            // network is blocked as a whole. Extending a live block is always allowed. Long-lived servers (no store)
-            // keep guard.js behaviour.
-            $live = 0;
-            foreach ($this->blocked as $u) {
-                if ($u > $t) {
-                    $live++;
-                }
-            }
-            if ($live >= SharedState::RECORD_CAP || count($this->liveIn($n1, $t)) >= self::netShare(1)
-                || count($this->liveIn($n2, $t)) >= self::netShare(2)) {
-                $this->capReached();
-                return;
-            }
+        if ($this->blockCapped($keys, $t)) {
+            $this->capReached();
+            return false;
         }
         if (!$this->blockRoom($k, $until)) {
             $this->onError(new \RuntimeException('live guard: block table full of longer blocks; block not added'));
-            return;
+            return false;
         }
         $this->setBlock($k, $until, $n1, $n2);
+        return true;
     }
 
     /** blocked: the source itself (its address key: the IPv4 /32, the IPv6 /64), never a whole network */
@@ -1078,19 +1120,20 @@ final class XDefend
         return $this->bucket['tokens'];
     }
 
-    private function noteMatch($ip): void
+    /** count a rule match; false when nothing changed (no rate limit, no source, already held) */
+    private function noteMatch($ip): bool
     {
         $keys = $this->srcKeys($ip);
         $rl = $this->rl;
         if (!$rl || !$keys) {
-            return;
+            return false;
         }
         $t = $this->now();
         $k = $keys[0];
         $this->purgeHolds($t);
         if (isset($this->holds[$k])) {
             if ($this->holds[$k] > $t) {
-                return;
+                return false;
             }
             unset($this->holds[$k]);
         }
@@ -1103,17 +1146,25 @@ final class XDefend
                 $this->nets[$p][$k] = true;
             }
         } elseif ($this->store !== null) {
-            // the shared store (FIX-LIST item 22): a NEW repeat-match window is not added at a cap (the record's
-            // RECORD_CAP live windows, or its network's share); no other source's window is pushed out
+            // the shared store (FIX-LIST item 24): repeat-match windows are counts, not blocks, so a full table makes
+            // room and the NEW source is always counted: a network at its share drops its own oldest window, then a
+            // full record drops the oldest window of the most crowded network (never a block or a hold)
             foreach ($this->counts as $x => $cw) {
                 if ($t - $cw[0] >= 2 * $rl['perMs']) {
                     $this->uncount((string) $x);
                 }
             }
-            if (count($this->counts) >= SharedState::RECORD_CAP || count($this->nets[$keys[1]] ?? []) >= self::netShare(1)
-                || count($this->nets[$keys[2]] ?? []) >= self::netShare(2)) {
-                $this->capReached();
-                return;
+            foreach ([1, 2] as $i) {
+                while (($s = $this->nets[$keys[$i]] ?? null) && count($s) >= self::netShare($i)) {
+                    $this->uncount((string) array_key_first($s));
+                }
+            }
+            if (count($this->counts) >= SharedState::RECORD_CAP) {
+                $cm = [];
+                foreach ($this->counts as $x => $cw) {
+                    $cm[$x] = [$cw[0], $cw[3][0], $cw[3][1]];
+                }
+                $this->uncount(self::crowdedVictim($cm));
             }
             $w = [$t, 0, 0, [$keys[1], $keys[2]]];
             $this->counts[$k] = $w;
@@ -1131,7 +1182,7 @@ final class XDefend
                 if (!$this->counts) {
                     $this->refill($t);
                     $this->bucket['tokens'] = max(0, $this->bucket['tokens'] - 1);
-                    return;
+                    return true;
                 }
                 $this->uncount((string) array_key_first($this->counts));
             }
@@ -1157,8 +1208,14 @@ final class XDefend
         $inside = min(1, max(0, 1 - ($t - $w[0]) / $rl['perMs']));
         if ($w[1] * $inside + $w[2] >= $rl['matches']) {
             if ($this->store !== null && !$this->holdRoom($keys, $t)) {
-                $this->capReached(); // the new hold is not carried over; the window stays as it is
-                return;
+                // the new hold is not carried over (FIX-LIST item 22); the source falls back to the record's overflow
+                // token bucket (item 25, as the no-store path): its window goes and it spends a token, and once the
+                // bucket is spent limitedFor() answers 429 to sources with no hold room until it refills
+                $this->capReached();
+                $this->uncount($k);
+                $this->refill($t);
+                $this->bucket['tokens'] = max(0, $this->bucket['tokens'] - 1);
+                return true;
             }
             $this->uncount($k);
             unset($this->holds[$k]);
@@ -1167,6 +1224,7 @@ final class XDefend
                 $this->hnet[$k] = [$keys[1], $keys[2]]; // store only: rebuilt from the record on every import
             }
         }
+        return true;
     }
 
     /** the shared store's hold caps: fewer than RECORD_CAP live holds in the record and its networks below their share */
@@ -1204,6 +1262,17 @@ final class XDefend
                 return $this->holds[$k] - $t;
             }
             unset($this->holds[$k]);
+        }
+        if ($this->store !== null) {
+            // FIX-LIST item 25: a source with no hold room in its record (the record at RECORD_CAP live holds or one
+            // of its networks at its share) is judged by the record's overflow token bucket. Read only: no lock, no
+            // write; a window of its own does not exempt it (a refused flooder keeps counting)
+            $keys = $this->srcKeys($ip);
+            if (!$keys || $this->holdRoom($keys, $t)) {
+                return 0;
+            }
+            $tokens = $this->refill($t);
+            return $tokens >= 1 ? 0 : ceil(((1 - $tokens) * $rl['perMs']) / $rl['matches']);
         }
         if (isset($this->counts[$k]) || count($this->holds) < $this->maxSources) {
             return 0;
@@ -1390,7 +1459,8 @@ final class XDefend
                             // no store write when it cannot change anything (already blocked to a later time)
                             if ($this->blockMs > 0 && !$this->blockCovered($ip, $this->now() + $this->blockMs)) {
                                 // a decoy block may wait ~25 ms for a busy record (rare, and worth carrying over)
-                                $this->persist(fn () => $this->blockIp($ip, $this->blockMs), $info, $ip, SharedState::DECOY_LOCK_BUDGET_NS);
+                                $this->persist(fn () => $this->blockIp($ip, $this->blockMs), $info, $ip, SharedState::DECOY_LOCK_BUDGET_NS,
+                                    fn (): bool => $this->decoyCapped($ip));
                             }
                         } else {
                             $this->blockIp($ip, $this->blockMs);
