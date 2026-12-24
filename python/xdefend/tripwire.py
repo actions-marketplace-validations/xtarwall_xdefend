@@ -15,8 +15,10 @@ NEVER SILENT (stricter than the JS adapter; the conformance ``expectStrict`` ans
   - a response that cannot be scanned is delivered with a ``not_scannable`` event EVERY time (on_error is warned once
     per guard per reason): a Content-Encoding other than identity (mount your compression middleware OUTSIDE the
     guard, so it wraps it and compresses after the scan; in Django list GZipMiddleware ABOVE XDefendMiddleware), an
-    ASGI ``http.response.pathsend`` / ``zerocopysend`` message, an undecodable response charset, a Django async
-    streaming response, a body sent before the response head;
+    ASGI ``http.response.pathsend`` / ``zerocopysend`` message, an undecodable response charset or a 206 /
+    Content-Range partial body when nothing matched (the charset reason wins; a hit still blocks / observes), a Django
+    async streaming response, a body sent before the response head. The event carries ``reason`` ("encoding",
+    "charset", "partial", or the Python-only "file", "async", "unscanned");
   - a block-mode response that goes live unscanned-so-far (``text/event-stream``) keeps being counted up to
     ``max_scan`` and a delivered marker is recorded as ``observed``;
   - observe mode records as soon as ``max_scan`` bytes were seen, else when the body ends, the app returns or raises,
@@ -56,6 +58,8 @@ _WARN = {
     "async": ("response tripwire: a %s cannot be read by the synchronous Django middleware and was not scanned. "
               "Each such response gets a not_scannable event"),
     "unscanned": ("response tripwire: %s, so it was not scanned. Each such response gets a not_scannable event"),
+    "partial": ("response tripwire: a 206 / Content-Range partial response was delivered with only the part seen "
+                "scanned (a marker may be split across ranges)%s. Each such response gets a not_scannable event"),
 }
 
 
@@ -154,10 +158,19 @@ class _Scan(object):
         self.buf = bytearray()
         self.charset, self.bad_charset = None, ""
         self.reported = False
-        self.charset_warned = False
+        self.flagged = False       # one charset / partial not_scannable event per response (guard.js t.flagged)
+        self.partial = False       # a 206 status or a Content-Range header: only one range of the body is seen
 
     def set_type(self, content_type):
         self.charset, self.bad_charset = response_charset(content_type)
+
+    def set_head(self, status, content_range):
+        """the response head: a 206 status or any Content-Range header marks the body partial (only one range seen)."""
+        try:
+            code = int(str(status).split()[0]) if status is not None else 0
+        except (ValueError, IndexError):
+            code = 0
+        self.partial = code == 206 or bool((content_range or "").strip())
 
     def add(self, chunk):
         if chunk and len(self.buf) < self.cap:
@@ -168,12 +181,18 @@ class _Scan(object):
         return len(self.buf) >= self.cap
 
     def count(self):
-        """the distinct markers in what was seen; when none and the declared charset is undecodable, one
-        not_scannable event for this response (the bytes were only read as UTF-8)."""
+        """the distinct markers in what was seen; when none were found in a non-empty window, one not_scannable event
+        for this response if it was not a full reading (as guard.js): an undecodable declared charset ("charset", the
+        bytes were only read as UTF-8) wins over a 206 / Content-Range partial body ("partial"). A hit still blocks /
+        observes as usual."""
         n = scan_count(self.buf, self.cap, self.markers, self.charset)
-        if not n and self.bad_charset and self.buf and not self.charset_warned:
-            self.charset_warned = True
-            self.not_scannable("charset", self.bad_charset)
+        if not n and self.buf and not self.flagged:
+            if self.bad_charset:
+                self.flagged = True
+                self.not_scannable("charset", self.bad_charset)
+            elif self.partial:
+                self.flagged = True
+                self.not_scannable("partial", "")
         return n
 
     def event(self, action, count):
@@ -314,6 +333,7 @@ class AsgiSend(object):
                     self.s.not_scannable("encoding", enc)
                 else:
                     self.s.set_type(_asgi_header(msg, "content-type"))
+                    self.s.set_head(msg.get("status"), _asgi_header(msg, "content-range"))
             elif t == "http.response.body":
                 self.s.add(msg.get("body") or b"")
                 if self.s.full or not msg.get("more_body", False):
@@ -364,6 +384,7 @@ class AsgiSend(object):
         t = msg.get("type")
         if t == "http.response.start" and self.start is None:
             self.start = msg
+            self.s.set_head(msg.get("status"), _asgi_header(msg, "content-range"))
             if _SSE_RE.match(_asgi_header(msg, "content-type")):
                 self.counting = True   # a live stream: still counted, a delivered marker is recorded
                 self.s.set_type(_asgi_header(msg, "content-type"))
@@ -535,6 +556,7 @@ def _wsgi_observe(s, app, environ, start_response):
                 s.not_scannable("encoding", enc)
             elif not enc:
                 s.set_type(_wsgi_header(headers, "content-type"))
+                s.set_head(status, _wsgi_header(headers, "content-range"))
         except Exception as e:
             s.guard._on_error(e)
         w = start_response(status, headers, exc_info) if exc_info is not None else start_response(status, headers)
@@ -585,6 +607,10 @@ class _WsgiBlock(object):
             return self.real_write
         self.head = (status, list(headers), exc_info)   # deferred (a later call with exc_info replaces it)
         self.checked = False
+        try:
+            self.s.set_head(status, _wsgi_header(headers, "content-range"))
+        except Exception as e:   # fail open: never break the app's start_response
+            self.s.guard._on_error(e)
         return self.write
 
     def go_live(self):
@@ -788,6 +814,7 @@ def django_response(guard, info, response, make_refusal):
             s.not_scannable("encoding", enc)
             return response
         s.set_type(ct)
+        s.set_head(getattr(response, "status_code", 200), (response.get("Content-Range") if hasattr(response, "get") else "") or "")
         if streaming and getattr(response, "is_async", False):
             s.not_scannable("async", "async streaming response")
             return response

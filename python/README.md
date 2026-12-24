@@ -154,7 +154,10 @@ Python never lets a response pass unscanned silently (the cases' `expectStrict` 
 - ASGI apps get a scope without the `http.response.pathsend` / `zerocopysend` extensions, so file bytes arrive as body
   and are scanned; an app that sends one anyway gets `not_scannable`. WSGI's legacy `write()` is held and scanned.
 - A body is read as UTF-8 and, when the response declares another charset (UTF-16, Latin-1, ...), in that charset too;
-  an undecodable charset is scanned as UTF-8 and reported `not_scannable`.
+  an undecodable charset is scanned as UTF-8 and reported `not_scannable`. A clean, non-empty 206 / `Content-Range`
+  body is reported `not_scannable` too (only one range was seen; a marker in it still blocks / is observed). Each
+  `not_scannable` event carries a `reason` as in JavaScript: `encoding`, `charset` (it wins over `partial`), `partial`,
+  or the Python-only `file`, `async` and `unscanned`.
 - Observe mode records at `max_scan` bytes, else when the body ends, the app returns or raises, or the server closes
   the response early. A block-mode `text/event-stream` is delivered live but still counted (a marker = `observed`).
 - Residuals: a Django async streaming response is delivered unscanned (`not_scannable`); Python has no response flush,

@@ -10,8 +10,9 @@ The event every formatter takes (exactly the PII-light fields the guard hands on
      "action": "observed" | "blocked" | "not_scannable",   # not_scannable: ONLY a response_tripwire whose outgoing
                                                            #   body could not be scanned; delivered unscanned
      "ruleId": str | None, "ref": str | None,   # ref: the decoy / slam id, or a response_tripwire's marker count
-     # "reason": "scan_timeout", "bytesScanned", "limit", "timeoutMs": ONLY a JS Worker tripwire scan that hit its
-     #   time bound (the Python guard never emits them; the formatters still read them, as feeds.js does)
+     # "reason": ONLY on a not_scannable response_tripwire: "encoding" | "charset" | "partial" (as guard.js), or the
+     #   Python-only "file" | "async" | "unscanned"; "scan_timeout" with "bytesScanned", "limit", "timeoutMs" is ONLY a
+     #   JS Worker tripwire scan that hit its time bound (the Python guard never emits it; the formatters still read it)
      "method": str, "path": str,                 # path has no query string
      "ip": str | None, "asn": int | None, "country": str | None, "userAgent": str | None,
      "timestamp": int}                            # ms since the epoch, from the guard's own clock
@@ -127,6 +128,10 @@ def describe_feed_event(ev):
                 "Refused" if blocked else "Delivered", " (onTimeout: closed)" if blocked else "",
                 _js_num_or_0(ev.get("bytesScanned")), _js_num_or_0(ev.get("limit")), where)
         if ev.get("action") == "not_scannable":
+            if ev.get("reason") == "charset":
+                return "Delivered an outgoing response in a charset the guard cannot decode; only its UTF-8 reading was checked (%s)." % where
+            if ev.get("reason") == "partial":
+                return "Delivered a partial (206) outgoing response; only the part sent was checked, a marker split across ranges is not seen (%s)." % where
             return "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned \u2014 check the guard's mounting (%s)." % where
         ref = ev.get("ref")
         return "%s %s planted marker(s) (%s)." % ("Refused an outgoing response carrying" if blocked else "Recorded an outgoing response carrying",
