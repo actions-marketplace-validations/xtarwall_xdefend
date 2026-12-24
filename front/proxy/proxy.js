@@ -200,7 +200,16 @@ export function createProxy(opts = {}) {
       const upReq = mod.request({ protocol: up.protocol, hostname: up.hostname, port: up.port, method: req.method, path: up.base + target, headers, servername: up.servername });
       upReq.setTimeout(timeoutMs, () => upReq.destroy());
       upReq.on("error", (e) => { onError(e); rawAnswer(socket, { status: 502, text: "Bad Gateway" }); });
-      upReq.on("response", (ur) => {   // the upstream refused the upgrade: pass its answer on and close
+      upReq.on("response", (ur) => {   // the upstream refused the upgrade
+        // with the response tripwire or honey records on, a refused upgrade's answer is never relayed raw: this path
+        // cannot scan a body or strip a header the way forward() does, so the answer is discarded (a honey record it
+        // names still counts as read) and the client gets a fixed 502. With both off, the answer is passed on and closed.
+        if (tripMw || honeyHeader) {
+          if (honeyHeader && ur.headers[honeyHeader] !== undefined) honeyRead(ur.headers[honeyHeader], ip, req);
+          ur.resume();
+          rawAnswer(socket, { status: 502, text: "Bad Gateway" });
+          return;
+        }
         socket.write(statusLine(ur.statusCode, ur.statusMessage) + headerLines(ur.rawHeaders, true) + "\r\n");
         ur.pipe(socket);
       });
@@ -211,7 +220,9 @@ export function createProxy(opts = {}) {
           upSock.destroy(); onError(new Error("xdefend: upstream switched to a protocol other than websocket"));
           rawAnswer(socket, { status: 502, text: "Bad Gateway" }); return;
         }
-        socket.write(statusLine(ur.statusCode, ur.statusMessage) + headerLines(ur.rawHeaders, false) + "\r\n");
+        // a honey record named on the 101 is read (the reader's source is blocked) and its header never reaches the client
+        if (honeyHeader && ur.headers[honeyHeader] !== undefined) honeyRead(ur.headers[honeyHeader], ip, req);
+        socket.write(statusLine(ur.statusCode, ur.statusMessage) + headerLines(ur.rawHeaders, false, honeyHeader) + "\r\n");
         if (upHead?.length) socket.write(upHead);
         if (head?.length) upSock.write(head);
         tunnels.add(socket); tunnels.add(upSock);
@@ -283,10 +294,11 @@ function peekBody(req, max, ms) {
 }
 
 const statusLine = (code, msg) => `HTTP/1.1 ${code} ${String(msg || "").replace(/[\r\n]/g, "")}\r\n`;
-function headerLines(raw, dropHop) {
+function headerLines(raw, dropHop, dropName = null) {
   let s = "";
   for (let i = 0; i + 1 < raw.length; i += 2) {
     if (dropHop && /^(?:connection|keep-alive|transfer-encoding|upgrade)$/i.test(raw[i])) continue;
+    if (dropName && String(raw[i]).toLowerCase() === dropName) continue;
     s += `${raw[i]}: ${String(raw[i + 1]).replace(/[\r\n]/g, "")}\r\n`;
   }
   return dropHop ? s + "connection: close\r\n" : s;

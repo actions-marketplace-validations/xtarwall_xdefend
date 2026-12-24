@@ -473,6 +473,45 @@ test("traps e2e: a honey record named by the upstream is stripped from the respo
   assert.equal(u.seen.length, 1);
 });
 
+/** a WebSocket handshake through the front door: { status, headers, text } (a 101 is closed at once) */
+const wsUpgrade = (port, path, headers = {}) => new Promise((resolve, reject) => {
+  const req = http.request({ host: "127.0.0.1", port, path, headers: { connection: "Upgrade", upgrade: "websocket", ...headers } });
+  req.on("upgrade", (res, socket) => { socket.destroy(); resolve({ status: res.statusCode, headers: res.headers, text: "" }); });
+  req.on("response", (res) => { let b = ""; res.on("data", (c) => { b += c; }); res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, text: b })); });
+  req.on("error", reject);
+  req.end();
+});
+
+test("traps e2e: a refused upgrade never relays a marked body or a honey header (fixed 502); a 101's honey header is stripped and read", async () => {
+  const t = await trapFront({ XDEFEND_TRIPWIRE_MARKERS: SECRET_MARKER }, "observe");
+  const r = await wsUpgrade(t.port, "/leak");   // the upstream answers the upgrade with a 200 carrying the marker
+  assert.equal(r.status, 502);
+  assert.ok(!r.text.includes(SECRET_MARKER));
+  const h = await trapFront({ XDEFEND_HONEY_RECORDS: "vip=user-4242" });
+  const r2 = await wsUpgrade(h.port, "/honey");
+  assert.equal(r2.status, 502);
+  assert.equal(r2.headers["x-xdefend-honey"], undefined);
+  assert.equal(h.logs.find((l) => l.rule === "front.honey-record")?.decoyId, "vip");
+  assert.equal((await send(h.port, { path: "/" })).status, 403);   // the reader's source is blocked
+  // nothing on: the refused answer is passed on as before
+  const plain = await trapFront({});
+  const r3 = await wsUpgrade(plain.port, "/");
+  assert.equal(r3.status, 200);
+  assert.equal(r3.text, "ok");
+  // an upstream that switches (101) and names a honey record: the header never reaches the client, the source is blocked
+  const srv = http.createServer((_q, res) => res.end("no"));
+  srv.on("upgrade", (_q, socket) => { socket.end("HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nx-xdefend-honey: user-4242\r\n\r\n"); });
+  await new Promise((r4) => srv.listen(0, "127.0.0.1", r4));
+  servers.push(() => new Promise((r4) => { srv.closeAllConnections(); srv.close(() => r4()); }));
+  const tt = await trapOptions({ XDEFEND_HONEY_RECORDS: "vip=user-4242" });
+  const f = await front({ upstream: `http://127.0.0.1:${srv.address().port}`, mode: "block", guardOptions: tt.guardOptions, honey: tt.honey });
+  const r5 = await wsUpgrade(f.port, "/ws");
+  assert.equal(r5.status, 101);
+  assert.equal(r5.headers["x-xdefend-honey"], undefined);
+  assert.equal(f.logs.find((l) => l.rule === "front.honey-record")?.decoyId, "vip");
+  assert.equal((await send(f.port, { path: "/" })).status, 403);
+});
+
 test("traps e2e: strict uploads refuses an opaque binary upload in block mode (body.unscanned); off, it passes", async () => {
   const png = Buffer.concat([Buffer.from("--XX\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xfe]), Buffer.from("\r\n--XX--\r\n")]);
   const mp = { "content-type": "multipart/form-data; boundary=XX" };
