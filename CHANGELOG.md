@@ -1,5 +1,97 @@
 # Changelog
 
+## Unreleased
+
+- **PHP: decoy blocks and rate limits now hold across requests (shared store).** Under PHP-FPM, mod_php, CGI, LiteSpeed
+  and `php -S` every request starts with fresh state, so a decoy toucher was never blocked on its next request and the
+  429 hold never built. The guard now keeps those tables in small JSON record files in a per-user `0700` folder under
+  `sys_get_temp_dir()` (files `0600`; written as a temp file, byte-checked and `rename()`d under a lock file; layout in
+  the review-fix entry below):
+  source keys HMAC-hashed under a random key in a `0600` file beside it, no body / path / header / secret, expired
+  entries dropped on every write, at most 16384 live entries per table in all (64 per record; caps never evict, see below). A corrupt, unreadable or oversized record is treated as
+  empty (`onError` told once) and replaced on the next write; a symlinked, foreign or open folder or file or any other
+  I/O error reaches `onError` and the guard carries on with per-process state (fail open). APCu only by opt-in
+  (`backend => 'apcu'` or `XDEFEND_SHARED_STATE=apcu`; safe only with a single-tenant FPM pool): MACed blob, key never in
+  APCu, owner-token lock, TTL covering block / hold ends and repeat-match windows. A block or hold is never persisted for
+  an ambiguous source (with `proxyHops` 0 and no `ipOf`: the peer, `REMOTE_ADDR`, is private / loopback / link-local /
+  unique-local / CGNAT or in a published CDN edge range (a static list dated 2026-12-24 in `XDefend::EDGE_V4` /
+  `EDGE_V6`), IPv4-mapped IPv6 judged as its IPv4; headers are never judged, so a public peer adding
+  `X-Forwarded-For` / `Forwarded` is still blocked next request, and `onError` is told once "forwarding headers seen
+  from a public peer: set proxyHops or ipOf"; with `proxyHops` > 0, a fallback to the peer because `X-Forwarded-For`
+  has too few entries is persisted only for a public peer; the info carries `ipSource` = `xff` / `peer` / `ipOf`):
+  the in-request answer is unchanged and `onError` is told once ("shared block skipped: set proxyHops or ipOf").
+  Laravel / Symfony with `proxyHops` 0: a peer (`REMOTE_ADDR`) in an EXPLICIT trusted-proxy list (named addresses /
+  ranges) keys and persists the block on `getClientIp()` (one visitor behind a hosted load balancer is blocked, not all;
+  the proxy with no client address is never kept); a CATCH-ALL list (`0.0.0.0/0`, `::/0`, Laravel `'*'` / `'**'`, a
+  `REMOTE_ADDR` entry, i.e. the caller's own bare address; name a single proxy as `/32` to be explicit) persists only
+  only when `getClientIp()` equals the peer and no forwarding header at all is sent (any `X-Forwarded-*`, including
+  `-Proto` / `-Host` / `-Port` alone, any `Forwarded`, `X-Real-IP` or another client-address header; keyed on the
+  normalised peer), and any other is kept nowhere, not even in memory:
+  with catch-all trust and a forwarding header, cross-request blocking and rate limiting are off by design (`onError`
+  once, on the first such request: "catch-all trusted proxies: cross-request blocking off; set proxyHops or ipOf");
+  an explicit list whose resolved client is itself a shared address (CDN edge, CGNAT, private) is kept nowhere either;
+  other peers are judged and keyed on `REMOTE_ADDR`, never `getClientIp()`. The Laravel README registers the
+  middleware AFTER `TrustProxies` (`->append(...)`, was `->prepend(...)`, which under FPM ran before any proxy was
+  trusted); registered before it, forwarding headers from a private / edge peer with nothing trusted are reported once
+  ("register XDefend after TrustProxies or set proxyHops/ipOf"). On by
+  default in those SAPIs, off under plain CLI; option `sharedState` (`false`, `true`, or `backend` / `dir` /
+  `namespace`), env `XDEFEND_SHARED_STATE` (`0` / `1` / `file` / `apcu`) / `XDEFEND_SHARED_STATE_DIR` for `prepend.php`.
+  Tested under `php -S` (decoy 404 then 403 on the next request, 429 after repeated matches, observe never blocks,
+  `false` keeps the old behaviour, two visitors behind one proxy with `proxyHops` 0 are not blocked) and in unit tests
+  (corrupt-store recovery, ambiguous sources, a public peer with a forged `X-Forwarded-For`, IPv4-mapped peers, CDN
+  edge peers and near misses, `proxyHops` 2 with one `X-Forwarded-For` entry, the peer-keyed block under a forged client
+  ip, plus Symfony and Laravel behind explicitly trusted public and private proxies (A blocked, B 200) and catch-all
+  trusted proxies with a forged `X-Forwarded-For`, `X-Forwarded-For: <peer>, <attacker>`, `Forwarded` or `X-Real-IP`
+  (no shared block, no cross-user block, also in one long-lived guard, reported on the first
+  request), an explicitly trusted private load balancer with a CDN edge / CGNAT / private resolved client (kept
+  nowhere), and Laravel's own `TrustProxies` before and after the middleware in `php/tests/FrameworkTest.php`, the APCu path against an in-process stand-in: APCu itself is not loaded in
+  the test PHP) in `php/tests/SharedStateTest.php`.
+- **PHP shared store: second review fixes (PR #68).** (1) Each record is split by address family: 32 blocks, holds and
+  repeat-match windows for IPv4 and 32 for IPv6, and within a family one /16 or /32 holds at most 4 and one /24 or /48
+  at most 2. Before, two networks could fill every record (two free tunnel /48s in two /32s, about 30 decoy requests a
+  second), and after that no new decoy block from any source, IPv4 included, carried over to the next request. Now a
+  family's half needs 8 or more distinct /16s or /32s to fill, and an IPv6 flood never touches IPv4 carry-over (tested
+  with no forced record: two /48s flood every record; fresh IPv4 touchers and fresh touchers in a third /32 are all 403
+  on their next request; this test fails on the old shares). Network keys carry a `4.` / `6.` family tag outside the
+  HMAC. The hostile timing test (under 2 ms median, every record full) is unchanged and passes. (2) README and the
+  `SharedState` docblock: use APCu only when the whole PHP-FPM master (every pool) serves this one app; APCu is shared
+  by all pools of a master. (3) An `X-Forwarded-For` entry with a port (`1.2.3.4:56789`, `[2001:db8::1]:443`) is read
+  as its address (before, it silently turned off cross-request blocking with a misleading "shared address" reason).
+- **PHP shared store: fixes from an independent review (PR #68).** (1) A busy store never holds a request: the state is
+  256 small record files (APCu: one key per record, own TTL), picked by the HMAC of a source's own address (IPv4 /32,
+  IPv6 /64, never a network), each with its own lock taken non-blocking with backoff within about 1 ms after a rule
+  match and about 25 ms after a decoy touch (still busy: the change is kept for this request only, told once); a request reads one record, a change rewrites one, and a change that cannot alter anything (a match with
+  `rateLimit => false`, a source already blocked) writes nothing; with every record full a clean request and a decoy hit
+  each stay well under 2 ms (median, tested; 0.22 ms / 0.63 ms measured with 64 entries per table). The key file is
+  read under a shared lock. (2) One rule for every store cap: a record holds at most 64 live blocks, holds and
+  repeat-match windows, split by family with small per-network shares (see the second review fixes above); a live block or hold is never evicted and no
+  network is ever blocked as a whole: at a cap the NEW block or hold is not carried over (`onError` once: "store cap reached for
+  a network"). So no flood can unblock itself or anyone else, or lock out a shared network (tested: 5000 /64s of one
+  /48, then 5000 addresses of one IPv4 /16, all forced into one record: the first blocks stay, another /56 or /48 is
+  not blocked; 100 touchers of one /24; 65 held sources of one /16). A decoy block refused at a cap takes no lock and
+  rewrites nothing (tested: same record inode and bytes, no wait behind a held lock). Repeat-match windows are counts,
+  not blocks: a full window table drops a network's own oldest window at its share, else the most crowded network's
+  oldest, so a new source is always counted. A source whose 429 hold is refused at a cap keeps its own repeat-match
+  window and gets 429 itself while that window is at the threshold (`Retry-After` = when it drops below); there is no
+  record- or network-wide bucket, so a full table never limits an unrelated clean source (tested). Long-lived
+  servers keep the guard.js tables. (3) Amazon CloudFront and Fastly edges join Cloudflare's in `EDGE_V4` / `EDGE_V6` (from
+  ip-ranges.json services CLOUDFRONT + CLOUDFRONT_ORIGIN_FACING and api.fastly.com/public-ip-list, 2026-12-24); the
+  README warns that behind any other CDN or hosted load balancer `proxyHops` or `ipOf` must be set. (4) With `proxyHops`,
+  an `X-Forwarded-For` client that is itself a shared address (CDN edge, CGNAT, private) is never persisted (an
+  intranet / VPN app with private clients sets `ipOf`), and is not kept in memory by a long-lived guard either. (5) Report-once holds across requests (a 24 h marker file in
+  the store folder). (6) Temp files left by killed workers are swept after 5 minutes; the default namespace is the app
+  root above `vendor/` (release-directory deploys: set `namespace`). (7) A refused default folder (pre-created by
+  another local user) falls back to a second default, then tells `onError` once to set `XDEFEND_SHARED_STATE_DIR`.
+  Two header checks: catch-all trust turns carry-over off for ANY forwarding header (`X-Forwarded-Proto` / `-Host` /
+  `-Port` alone too: a load balancer is in front), and so does the Laravel order report; the public-peer note
+  ("forwarding headers seen from a public peer") looks at client-address headers only.
+- **READMEs (from a stranger install of 0.1.6 from every registry):** the npm Express and Worker quick starts lead with
+  the local-only form (the console plug-in is a separate install); every port README shows a decoy route and `onEvent`;
+  the Rust quick start lists `axum`, `tokio` and `tower-layer` and is a whole program; the JVM section has its imports,
+  a plain-servlet embedded Jetty 12 example, `onEvent` / `responseTripwire` / `DecoyGuard.builder()` in the options, and
+  ships in the jar as `META-INF/README.md`; .NET's `OnEvent` list names `response_tripwire`; observe mode names decoy
+  routes as the one thing the guard still answers itself (404). Every new snippet was run.
+
 ## 0.1.6 — 2026-12-24
 
 The JavaScript package `@xtarwall/xdefend` (npm, JSR) and the Python, JVM, .NET and Ruby packages move to 0.1.6; Go is tagged

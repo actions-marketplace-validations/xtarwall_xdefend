@@ -10,6 +10,8 @@ MSRV: Rust 1.80. The core depends on `regex` only; the adapters are optional fea
 
 ```sh
 cargo add xdefend --features axum   # or: tower, actix
+cargo add axum tokio --features tokio/full
+cargo add tower-layer               # the quick start below uses tower_layer::Layer
 ```
 
 ## axum, hyper, anything on tower (feature `tower`; with axum, feature `axum`)
@@ -18,16 +20,38 @@ Wrap the whole app, so the guard sees the raw request target and every byte of t
 serve it with the peer address (`features = ["axum"]` reads axum's `ConnectInfo<SocketAddr>`):
 
 ```rust
-use tower_layer::Layer;
-let app = axum::Router::new().route("/", axum::routing::post(handler));
-let guarded = xdefend::tower::XDefendLayer::new(xdefend::Options { mode: xdefend::Mode::Block, ..Default::default() })
-    .layer(app);
-axum::serve(
-    listener,
-    axum::ServiceExt::<axum::extract::Request>::into_make_service_with_connect_info::<std::net::SocketAddr>(guarded),
-)
-.await?;
+use std::sync::Arc;
+use tower_layer::Layer; // brings .layer(app) into scope
+use xdefend::{DecoyGuard, DecoyOptions, DecoyRoute, Mode, Options};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // optional: a decoy route, a path no page of yours links to
+    let decoys = Arc::new(DecoyGuard::new(DecoyOptions {
+        routes: vec![DecoyRoute { decoy_id: "d1".into(), path: "/admin-old".into() }],
+        ..Default::default()
+    }));
+    let options = Options {
+        mode: Mode::Block, // default Mode::Observe: record matches, never answer them
+        decoys: Some(decoys),
+        // optional: one small event per security decision, local only
+        on_event: Some(Arc::new(|e: &xdefend::Event| println!("{} {} {}", e.kind, e.action, e.path))),
+        ..Default::default()
+    };
+    let app = axum::Router::new().route("/", axum::routing::get(|| async { "hello" }));
+    let guarded = xdefend::tower::XDefendLayer::new(options).layer(app); // wrap the whole Router
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
+    // with the peer address, so rate limiting and decoy blocking work
+    axum::serve(
+        listener,
+        axum::ServiceExt::<axum::extract::Request>::into_make_service_with_connect_info::<std::net::SocketAddr>(guarded),
+    )
+    .await?;
+    Ok(())
+}
 ```
+
+A probe such as `GET /?file=../../../../etc/passwd` is answered `403`; a decoy route's first touch is an ordinary `404`, and in block mode the source that touched it gets `403` on its next requests. Observe mode still answers a decoy route `404` itself (a `decoy_hit` event) but never blocks the toucher.
 
 - **The source IP:** without one, rate limiting (429) and decoy blocking cannot work. The guard then tells `on_error`
   once (or prints it once when `hints` is on) and sets `Report::ip_unknown`. Serve with

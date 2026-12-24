@@ -178,7 +178,7 @@ final class Middleware implements MiddlewareInterface
         foreach ($request->getHeaders() as $n => $vals) {
             $raw[Js::lower((string) $n)] = array_map(static fn ($v) => Js::latin1((string) $v), $vals);
         }
-        $ip = Globals::ip($g, $request, $server['REMOTE_ADDR'] ?? null, $headers['x-forwarded-for'] ?? null);
+        [$ip, $ipSource] = Globals::ipAndSource($g, $request, $server['REMOTE_ADDR'] ?? null, $headers['x-forwarded-for'] ?? null);
         $body = $request->getBody();
         $uninspectable = false;
         $over = false;
@@ -211,6 +211,7 @@ final class Middleware implements MiddlewareInterface
         $files = [];
         self::flatFiles($request->getUploadedFiles(), '', $files);
         $info = Globals::build($g, $request->getMethod(), Js::latin1($uri), $headers, $ip, $request->getParsedBody(), $files, $open, $raw);
+        $info['ipSource'] = $ipSource;
         if ($temp !== null) {
             rewind($temp); // the app reads the copy from its first byte
         }

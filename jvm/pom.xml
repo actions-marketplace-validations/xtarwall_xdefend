@@ -62,6 +62,20 @@
   </dependencies>
 
   <build>
+    <!-- the default resources folder, plus README.md as META-INF/README.md in the jar (Maven Central shows no README,
+         so the jar carries one) -->
+    <resources>
+      <resource>
+        <directory>src/main/resources</directory>
+      </resource>
+      <resource>
+        <directory>${project.basedir}</directory>
+        <includes>
+          <include>README.md</include>
+        </includes>
+        <targetPath>META-INF</targetPath>
+      </resource>
+    </resources>
     <plugins>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>

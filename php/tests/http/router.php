@@ -3,7 +3,8 @@
 // php -S router for the HTTP tests: Globals::guard() is the first line, as in an app's index.php. The mode comes from
 // the server's environment (never from the request bytes); the app answers 200 "app" and names the observed rule.
 require __DIR__ . '/../../src/autoload.php';
-$opts = ['mode' => getenv('XDEFEND_TEST_MODE') ?: 'observe', 'hints' => false];
+// sharedState off: every conformance case is one request on its own (SharedStateTest covers the shared store)
+$opts = ['mode' => getenv('XDEFEND_TEST_MODE') ?: 'observe', 'hints' => false, 'sharedState' => false];
 if (getenv('XDEFEND_TEST_STRICT')) {
     $opts['strictUploads'] = true; // the strictUploads conformance cases run against a strict guard (server-level, not request bytes)
 }

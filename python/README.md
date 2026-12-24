@@ -13,12 +13,32 @@ pip install xdefend
 from xdefend import create_guard
 guard = create_guard(mode="observe")        # "block" answers matches with 403
 
+# then ONE of these, for the app you have:
 app = guard.asgi(app)                       # FastAPI, Starlette, any ASGI app
-app.wsgi_app = guard.wsgi(app.wsgi_app)     # Flask, any WSGI app
+# app.wsgi_app = guard.wsgi(app.wsgi_app)   # Flask, any WSGI app
 # Django: MIDDLEWARE = ["xdefend.django.XDefendMiddleware", ...]; options in settings.XDEFEND = {"mode": "block"}
 
 decision = guard.decide({"method": "GET", "url": "/.env?x=1", "headers": {}, "ip": "203.0.113.5"})
 # {"respond": None or {"status": 403, "text": "Forbidden"}, "rule": "probe.secret-file" or None}
+```
+
+In observe mode (the default) a matching request goes through and is only recorded; the one exception is a decoy
+route, which the guard still answers `404` itself.
+
+**Decoys and events.** A decoy route is a path no page of yours links to; its first touch is answered an ordinary
+`404`, and in block mode the source that touched it gets `403` on its next requests (`block_seconds`, default 600).
+`on_event` gets one small dict per security decision (never a body or a query string):
+
+```python
+from xdefend import create_guard, create_decoy_guard
+
+events = []
+guard = create_guard(
+    mode="block",
+    decoys=create_decoy_guard(routes=[{"decoyId": "d1", "path": "/admin-old"}]),  # also: canaries=, records=
+    on_event=events.append,  # local and fast; ship events from your own code, outside the guard
+)
+app = guard.asgi(app)
 ```
 
 Full guide: https://github.com/xtarwall/xdefend#python
