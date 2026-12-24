@@ -23,7 +23,7 @@
   ranges) keys and persists the block on `getClientIp()` (one visitor behind a hosted load balancer is blocked, not all;
   the proxy with no client address is never kept); a CATCH-ALL list (`0.0.0.0/0`, `::/0`, Laravel `'*'` / `'**'`, a
   `REMOTE_ADDR` entry, i.e. the caller's own bare address; name a single proxy as `/32` to be explicit) persists only
-  when `getClientIp()` equals the peer (keyed on the normalised peer), and a differing one is kept nowhere, not even in
+  when `getClientIp()` equals the peer and no `X-Forwarded-For` / `Forwarded` is sent (keyed on the normalised peer), and any other is kept nowhere, not even in
   memory (`onError` once: "catch-all trusted proxies: set proxyHops or ipOf"); other peers are judged and keyed on
   `REMOTE_ADDR`, never `getClientIp()`. On by
   default in those SAPIs, off under plain CLI; option `sharedState` (`false`, `true`, or `backend` / `dir` /

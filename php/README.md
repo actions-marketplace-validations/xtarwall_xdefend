@@ -151,8 +151,8 @@ guard object lives across requests there and already keeps the tables.
   with no client address is never kept (`onError`: `a trusted proxy sent no client address`). When the list trusts ANY
   caller (`0.0.0.0/0`, `::/0`, Laravel `'*'` / `'**'`, or a `REMOTE_ADDR` entry: the last two put the caller's own
   address in the list at request time, so a single proxy named as a bare address reads the same; name it as a range
-  such as `203.0.113.10/32`), `getClientIp()` is whatever `X-Forwarded-For` says: a request where it equals the peer is
-  judged and keyed on the peer as above, and one where it differs is never kept, not even in memory (`onError`:
+  such as `203.0.113.10/32`), `getClientIp()` is whatever `X-Forwarded-For` says: a request where it equals the peer and
+  carries no `X-Forwarded-For` / `Forwarded` is judged and keyed on the peer as above, and one where it differs is never kept, not even in memory (`onError`:
   `catch-all trusted proxies: set proxyHops or ipOf`), so a forged header can neither dodge a block nor put one on
   another visitor. Peers that are not trusted proxies are judged as above. So with catch-all trust, set `proxyHops`
   (or `ipOf`).

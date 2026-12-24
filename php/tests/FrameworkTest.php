@@ -234,6 +234,13 @@ T::test('symfony / laravel: CATCH-ALL trusted proxies + a forged X-Forwarded-For
             T::eq(404, $one('/admin-old', '192.0.2.1'), 'long-lived: A decoy' . $at);
             T::eq(200, $one('/', '192.0.2.2'), 'long-lived: B 200' . $at);
             T::eq(200, $one('/', '192.0.2.1'), 'long-lived: B forging A 200' . $at);
+            // X-Forwarded-For set to the proxy's own address: getClientIp() equals the peer, still never kept
+            T::eq(404, $one('/admin-old', '198.51.100.95'), 'long-lived: forged XFF = peer, decoy' . $at);
+            T::eq(200, $one('/', '192.0.2.2'), 'long-lived: B after a forged XFF = peer: 200' . $at);
+            T::eq(200, $one('/', null), 'long-lived: the peer itself after a forged XFF = peer: 200' . $at);
+            T::eq(404, $sym('eq', '/admin-old', '198.51.100.95'), 'forged XFF = peer: decoy' . $at);
+            T::eq(200, $sym('eq', '/', '192.0.2.2'), 'forged XFF = peer: B not blocked through the store' . $at);
+            T::eq(200, $sym('eq', '/', null), 'forged XFF = peer: the peer not blocked through the store' . $at);
             // a direct caller (getClientIp() == the peer) is still persisted on the peer and cannot dodge with a header
             T::eq(404, $sym('dir', '/admin-old', null), 'direct caller decoy' . $at);
             T::eq(403, $sym('dir', '/', null), 'direct caller blocked next request' . $at);
@@ -244,6 +251,8 @@ T::test('symfony / laravel: CATCH-ALL trusted proxies + a forged X-Forwarded-For
             T::eq(404, $lar('/admin-old', '192.0.2.3'), 'laravel decoy 404' . $at);
             T::eq(200, $lar('/', '192.0.2.4'), 'laravel: no shared block' . $at);
             T::eq(200, $lar('/', '192.0.2.3'), 'laravel: no cross-user block' . $at);
+            T::eq(404, $lar('/admin-old', '198.51.100.95'), 'laravel: forged XFF = peer, decoy' . $at);
+            T::eq(200, $lar('/', '192.0.2.4'), 'laravel: forged XFF = peer, B not blocked' . $at);
         });
     }
 });

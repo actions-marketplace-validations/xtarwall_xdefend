@@ -273,12 +273,8 @@ final class XDefend
             return;
         }
         if ($this->ipOf === null && $this->proxyHops <= 0 && $this->proxyTrust($info) !== 'explicit') {
-            foreach (array_keys((array) ($info['headers'] ?? [])) as $h) {
-                $h = Js::lower((string) $h);
-                if ($h === 'x-forwarded-for' || $h === 'forwarded') {
-                    SharedState::tellOnce($tell, self::MSG_FORWARDED); // persisted all the same (see above)
-                    break;
-                }
+            if (self::forwarding($info)) {
+                SharedState::tellOnce($tell, self::MSG_FORWARDED); // persisted all the same (see above)
             }
             if (array_key_exists('peer', $info) && $this->srcKey($info['ip'] ?? null) !== $this->srcKey($info['peer'])) {
                 SharedState::tellOnce($tell, self::MSG_PEER_DIFFERS);
@@ -320,6 +316,18 @@ final class XDefend
         return $t === 'explicit' || $t === 'catchAll' ? $t : null;
     }
 
+    /** true when the request carries X-Forwarded-For or Forwarded */
+    private static function forwarding(array $info): bool
+    {
+        foreach (array_keys((array) ($info['headers'] ?? [])) as $h) {
+            $h = Js::lower((string) $h);
+            if ($h === 'x-forwarded-for' || $h === 'forwarded') {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** true when getClientIp() is not the peer itself (normalised) */
     private static function clientDiffers(array $info): bool
     {
@@ -328,13 +336,15 @@ final class XDefend
 
     /**
      * the reason a table change is dropped entirely (store and memory), else null: catch-all trusted proxies with a
-     * getClientIp() other than the peer (any caller could have chosen it, and the peer may be a proxy shared by
+     * getClientIp() other than the peer or any forwarding header (any caller could have chosen it, and the peer may be a proxy shared by
      * all), or an explicitly trusted proxy that forwarded no client (its own address stands for every visitor).
      */
     private function noCarryOver(array $info): ?string
     {
         $t = $this->proxyTrust($info);
-        if ($t === 'catchAll' && self::clientDiffers($info)) {
+        if ($t === 'catchAll' && (self::clientDiffers($info) || self::forwarding($info))) {
+            // a forwarding header under catch-all trust: getClientIp() was chosen by the caller even when it
+            // equals the peer (X-Forwarded-For: <the proxy's own address> must not block everyone behind it)
             return self::MSG_CATCH_ALL;
         }
         if ($t === 'explicit' && !self::clientDiffers($info)) {
