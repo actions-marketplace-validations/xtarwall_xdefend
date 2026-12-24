@@ -568,10 +568,14 @@ test("traps e2e: block-mode tripwire scan bound: a stalled response is released 
   assert.ok(!JSON.stringify([...o.logs, ...c.logs]).includes(SECRET_MARKER));
   await new Promise((r3) => setTimeout(r3, 50));
   assert.equal(errs.length, 0, `onError on our own destroy: ${errs.map((e) => e.message).join("; ")}`);   // dropping the upstream is not an error
-  // an event stream is never held
-  const sse = await firstBytes(c.port, "/sse");
+  // an event stream is never held: under "open" it goes out at once (scanned live); under "closed" the scan cannot
+  // hold it, so it is refused 502 with one line (XDA4: never a silent fail-open)
+  const sse = await firstBytes(o.port, "/sse");
   assert.equal(sse.status, 200);
   assert.ok(sse.ms < 800, `sse held ${sse.ms} ms`);
+  const sseClosed = await send(c.port, { path: "/sse" });
+  assert.equal(sseClosed.status, 502);
+  assert.deepEqual((({ xdefend, reason, status }) => ({ xdefend, reason, status }))(c.logs.find((l) => l.reason === "sse")), { xdefend: "blocked", reason: "sse", status: 502 });
   // observe mode holds nothing either
   const ob = await front({ upstream: u.url, mode: "observe", tripwire: closed.tripwire });
   const r4 = await firstBytes(ob.port, "/stall");

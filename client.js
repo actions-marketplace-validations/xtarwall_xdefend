@@ -35,6 +35,25 @@ function pathOnly(url) {
   if (/^https?:\/\//i.test(s)) p = absolutePath(s); else p = s.split(/[?#]/, 1)[0];
   return p || "/";
 }
+/** the form a server is likely to route a path by, so a decoy cannot be dodged by spelling: %XX of an unreserved
+ *  character, '/' or '\\' decoded once (never %25, %3F, %23, %3B: those keep their meaning), '\\' read as '/', each
+ *  segment's ";params" dropped (Tomcat, Spring), "//" collapsed, "." and ".." segments resolved. One trailing '/' is
+ *  kept (the caller strips it as for the exact match). ignoreCase also lowercases (IIS, case-insensitive routers). */
+function canonicalPath(p, ignoreCase) {
+  let s = String(p).replace(/%([0-9A-Fa-f]{2})/g, (m, h) => { const c = String.fromCharCode(parseInt(h, 16)); return /[A-Za-z0-9\-._~/\\]/.test(c) ? c : m; });
+  s = s.replace(/\\/g, "/");
+  const trailing = s.length > 1 && s.endsWith("/");
+  const out = [];
+  for (const raw of s.split("/")) {
+    const seg = raw.split(";", 1)[0];
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") { out.pop(); continue; }
+    out.push(seg);
+  }
+  let c = "/" + out.join("/");
+  if (trailing && c.length > 1) c += "/";
+  return ignoreCase ? c.toLowerCase() : c;
+}
 /** the credential strings a request presents in the configured headers (Bearer value, Basic user and password). */
 function credentialsOf(headers, names) {
   const out = [];
@@ -54,7 +73,7 @@ function credentialsOf(headers, names) {
  * No reporter = local only (touches are answered and, with blockSeconds, blocked; nothing is sent).
  * reporter = createDecoyReporter(...) from @xtarwall/xdefend-console (or any object with trip(decoyId, req)).
  * @param {{ routes?: {decoyId: string, path: string}[], canaries?: {decoyId: string, sha256: string}[],
- *   records?: {decoyId: string, ref: string}[], credentialHeaders?: string[], blockSeconds?: number,
+ *   records?: {decoyId: string, ref: string}[], credentialHeaders?: string[], blockSeconds?: number, ignoreCase?: boolean,
  *   reporter?: { trip: (decoyId: string, req: object) => Promise<number> },
  *   now?: () => number, onError?: (e: unknown) => void }} [opts]
  */
@@ -78,6 +97,11 @@ export function createDecoyGuard(opts = {}) {
     reporter = opts.reporter;
   }
   const routes = new Map((opts.routes || []).map((r) => [r.path, r.decoyId]));
+  // the same routes by their canonical spelling (canonicalPath), looked up when the exact path misses: "//a",
+  // "/%61", "/a;x=1", "/x/../a" reach the decoy "/a". ignoreCase (off by default) also folds case: "/A" reaches "/a".
+  const ignoreCase = opts.ignoreCase === true;
+  const canonRoutes = new Map((opts.routes || []).map((r) => [canonicalPath(r.path, ignoreCase), r.decoyId]));
+  const routeOf = (m, p) => m.get(p) ?? (p.length > 1 && p.endsWith("/") ? m.get(p.slice(0, -1)) : undefined);
   const canaries = new Map((opts.canaries || []).map((c) => [String(c.sha256).toLowerCase(), c.decoyId]));
   const records = new Map((opts.records || []).map((r) => [String(r.ref), r.decoyId]));
   const credHeaders = opts.credentialHeaders || ["authorization", "x-api-key"];
@@ -89,7 +113,7 @@ export function createDecoyGuard(opts = {}) {
   /** @returns {Promise<{decoyId: string, kind: "route"|"canary"} | null>} */
   async function inspect(req) {
     const p = pathOnly(req.path ?? req.url);
-    const r = routes.get(p) ?? (p.length > 1 && p.endsWith("/") ? routes.get(p.slice(0, -1)) : undefined);
+    const r = routeOf(routes, p) ?? (canonRoutes.size ? routeOf(canonRoutes, canonicalPath(p, ignoreCase)) : undefined);
     if (r) return { decoyId: r, kind: "route" };
     if (canaries.size) {
       for (const c of credentialsOf(req.headers, credHeaders)) {

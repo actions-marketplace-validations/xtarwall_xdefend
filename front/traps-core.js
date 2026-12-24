@@ -38,6 +38,19 @@ const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const HEADER = /^[a-z0-9-]{1,64}$/;
 const SHA = /^sha256:([0-9a-f]{64})$/i;
 const fail = (m) => { throw new Error(`xdefend: ${m}`); };
+const utf8Len = (v) => new TextEncoder().encode(v).length;
+/** every trap setting name: any other name under these prefixes is a typo (or a *_FILE that does not exist) and stops
+ *  the server, naming it, so a misspelt setting never leaves a protection off. Other XDEFEND_* names belong to the
+ *  adapters and the language ports and are not judged here. */
+export const TRAP_NAMES = Object.freeze(["XDEFEND_DECOY_ROUTES", "XDEFEND_DECOY_ROUTES_FILE", "XDEFEND_CANARY_KEYS", "XDEFEND_CANARY_KEYS_FILE", "XDEFEND_CANARY_HEADERS",
+  "XDEFEND_HONEY_RECORDS", "XDEFEND_HONEY_RECORDS_FILE", "XDEFEND_HONEY_HEADER", "XDEFEND_TRIPWIRE_MARKERS", "XDEFEND_TRIPWIRE_MARKERS_FILE", "XDEFEND_TRIPWIRE_MAX_SCAN",
+  "XDEFEND_TRIPWIRE_ON_TIMEOUT", "XDEFEND_STRICT_UPLOADS", "XDEFEND_REPEAT_LIMIT", "XDEFEND_BLOCK_SECONDS"]);
+const TRAP_PREFIX = /^XDEFEND_(?:DECOY|CANARY|HONEY|TRIPWIRE|STRICT|REPEAT|BLOCK)_/;
+/** header names the honey header can never be: the proxy deletes it from every request and response, so these would
+ *  strip credentials, cookies, framing, routing or forwarding from all traffic */
+const RESERVED_HEADER = new Set(["authorization", "proxy-authorization", "cookie", "set-cookie", "host", "transfer-encoding", "connection", "keep-alive",
+  "upgrade", "te", "trailer", "location", "forwarded", "x-real-ip", "via", "accept-encoding", "range", "if-range", "x-api-key", "etag", "vary", "cache-control"]);
+const reservedHeader = (h) => RESERVED_HEADER.has(h) || /^(?:content-|x-forwarded-|proxy-|sec-|access-control-)/.test(h);
 const given = (v) => v !== undefined && v !== null && String(v).trim() !== "";
 const ON = /^(?:1|true|yes|on)$/i, OFF = /^(?:0|false|no|off)$/i;
 
@@ -87,8 +100,10 @@ function routePath(from, i, p) {
   if (!p.startsWith("/") || p.length > 256 || /[\s?#\x00-\x1f\x7f]/.test(p) || p.split("/").some((seg) => seg === "." || seg === "..")) {
     fail(`${from}: entry ${i + 1} is not a path such as /wp-admin-old (it must start with '/', at most 256 characters, no query, spaces or '.' segments)`);
   }
-  return p;
+  return p.length > 1 ? p.replace(/\/+$/, "") || "/" : p;   // "/trap/" is stored as "/trap": the request matches with or without the '/'
 }
+/** the spelling two routes are compared by for repeats (the front door matches decoys case-insensitively) */
+const routeKey = (p) => p.toLowerCase().replace(/\/{2,}/g, "/");
 
 /**
  * Read and check the trap settings, synchronously. `front` = "proxy" (the reverse proxy), "auth" (forward-auth),
@@ -107,17 +122,19 @@ export function parseTraps(env = {}, { front = "proxy", readFile } = {}) {
     const set = REFUSED[front][0].filter((n) => given(env[n]));
     if (set.length) fail(`${set.join(", ")} ${REFUSED[front][1]}`);
   }
+  const typo = Object.keys(env).filter((n) => TRAP_PREFIX.test(n) && !TRAP_NAMES.includes(n) && given(env[n]));
+  if (typo.length) fail(`unknown setting ${typo.join(", ")}: the trap settings are ${TRAP_NAMES.join(", ")}`);
   const guardOptions = {};
   const summary = { decoyRoutes: 0, canaryKeys: 0, honeyRecords: 0, tripwireMarkers: 0, strictUploads: false, repeatLimit: "default", blockSeconds: null };
   // decoy routes: "path" or "id=path"
   const routes = [];
-  { const { from, items } = entries(env, "XDEFEND_DECOY_ROUTES", false, readFile);
+  { const { from, items } = entries(env, "XDEFEND_DECOY_ROUTES", true, readFile);
     const seen = new Set();
     items.forEach((s, i) => {
       const [id, p] = s.startsWith("/") ? [null, s] : pair(from, i, s, "/path");
       const path = routePath(from, i, p);
-      if (seen.has(path)) fail(`${from}: entry ${i + 1} repeats a path`);
-      seen.add(path);
+      if (seen.has(routeKey(path))) fail(`${from}: entry ${i + 1} repeats a path`);
+      seen.add(routeKey(path));
       routes.push({ decoyId: id || `route:${path}`, path });
     }); }
 
@@ -128,6 +145,8 @@ export function parseTraps(env = {}, { front = "proxy", readFile } = {}) {
       const [id, v] = pair(from, i, items[i], "key");
       const m = SHA.exec(v);
       if (m) { canaries.push({ decoyId: id, sha256: m[1].toLowerCase() }); continue; }
+      // a mistyped hash would otherwise become a plain key whose value is the text "sha256:..." and never fire
+      if (/^sha256:/i.test(v)) fail(`${from}: entry ${i + 1} looks like a sha256 hash but is not "sha256:" followed by exactly 64 hex digits`);
       if (v.length < LIMITS.canary.minLen || v.length > LIMITS.canary.maxLen || /[\s\x00-\x1f\x7f]/.test(v)) {
         fail(`${from}: entry ${i + 1} is ${v.length} characters; a canary key must be ${LIMITS.canary.minLen}-${LIMITS.canary.maxLen} characters with no spaces (or "id=sha256:<64 hex>")`);
       }
@@ -144,7 +163,7 @@ export function parseTraps(env = {}, { front = "proxy", readFile } = {}) {
   // honey records: "id=ref"; the upstream names the record it served in a response header (proxy only)
   const records = [];
   let honey = null;
-  { const { from, items } = entries(env, "XDEFEND_HONEY_RECORDS", false, readFile);
+  { const { from, items } = entries(env, "XDEFEND_HONEY_RECORDS", true, readFile);
     const seen = new Set();
     items.forEach((s, i) => {
       const [id, ref] = pair(from, i, s, "record-ref");
@@ -156,11 +175,13 @@ export function parseTraps(env = {}, { front = "proxy", readFile } = {}) {
   if (given(env.XDEFEND_HONEY_HEADER)) {
     const h = String(env.XDEFEND_HONEY_HEADER).trim().toLowerCase();
     if (!HEADER.test(h)) fail("XDEFEND_HONEY_HEADER must be one header name (letters, digits, '-')");
+    if (reservedHeader(h) || (credentialHeaders || ["authorization", "x-api-key"]).includes(h)) fail(`XDEFEND_HONEY_HEADER cannot be "${h}": the proxy strips it from every request and response (use a name of your own, such as ${DEFAULT_HONEY_HEADER})`);
     if (!records.length) fail("XDEFEND_HONEY_HEADER is set but XDEFEND_HONEY_RECORDS is not");
     honey = { header: h };
   } else if (records.length) honey = { header: DEFAULT_HONEY_HEADER };
 
-  const decoys = routes.length || canaries.length || records.length ? { routes, canaries, records, ...(credentialHeaders ? { credentialHeaders } : {}) } : null;
+  // ignoreCase: the front door matches decoy routes case-insensitively (an upstream may route /WP-ADMIN-OLD to /wp-admin-old)
+  const decoys = routes.length || canaries.length || records.length ? { routes, canaries, records, ignoreCase: true, ...(credentialHeaders ? { credentialHeaders } : {}) } : null;
   summary.decoyRoutes = routes.length; summary.canaryKeys = canaries.length; summary.honeyRecords = records.length;
 
   // how long a source that touched a decoy (route, canary key, honey record) is answered 403 in block mode
@@ -193,7 +214,9 @@ export function parseTraps(env = {}, { front = "proxy", readFile } = {}) {
   { const { from, items } = entries(env, "XDEFEND_TRIPWIRE_MARKERS", true, readFile);
     const M = LIMITS.marker;
     if (items.length > M.maxCount) fail(`${from}: at most ${M.maxCount} markers (got ${items.length})`);
-    items.forEach((m, i) => { if (m.length < M.minLen || m.length > M.maxLen) fail(`${from}: entry ${i + 1} is ${m.length} characters; each marker must be ${M.minLen}-${M.maxLen} characters`); });
+    // at least minLen characters (the library's own floor) and at most maxLen UTF-8 BYTES: the scan bound (maxScan) is
+    // in bytes, and a marker within both is one the library keeps (it counts characters, never more than the bytes)
+    items.forEach((m, i) => { const n = utf8Len(m); if (m.length < M.minLen || n > M.maxLen) fail(`${from}: entry ${i + 1} is ${m.length} characters; each marker must be ${M.minLen}-${M.maxLen} characters and at most ${M.maxLen} bytes in UTF-8 (this one is ${n} bytes)`); });
     const markers = [...new Set(items)];
     let maxScan = LIMITS.maxScan.default;
     if (given(env.XDEFEND_TRIPWIRE_MAX_SCAN)) {
@@ -210,6 +233,8 @@ export function parseTraps(env = {}, { front = "proxy", readFile } = {}) {
       if (v !== "open" && v !== "closed") fail(`XDEFEND_TRIPWIRE_ON_TIMEOUT must be "open" or "closed" (got "${String(env.XDEFEND_TRIPWIRE_ON_TIMEOUT).trim().slice(0, 16)}")`);
       onTimeout = v;
     }
+    const longest = markers.reduce((a, m) => Math.max(a, utf8Len(m)), 0);
+    if (longest > maxScan) fail(`${from}: a marker is ${longest} bytes, longer than XDEFEND_TRIPWIRE_MAX_SCAN (${maxScan}): it could never be found`);
     if (markers.length) { tripwire = { markers, maxScan, onTimeout }; summary.tripwireMarkers = markers.length; } }
 
   return { decoys, guardOptions, tripwire, honey, summary };

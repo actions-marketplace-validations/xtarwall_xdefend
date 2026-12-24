@@ -50,6 +50,38 @@ function tripScanHeld(chunks, cap, markers) {
   } catch { return false; }
 }
 
+/** each marker's bytes in every Unicode encoding a body can carry it in: UTF-8, UTF-16LE/BE, UTF-32LE/BE. Matched as
+ *  bytes, so a UTF-16/32 body is scanned whatever its label or BOM says (Node's TextDecoder has no UTF-32) */
+function markerPatterns(m) {
+  const le16 = Buffer.from(m, "utf16le"), be16 = Buffer.from(le16).swap16();
+  const cps = [...m].map((c) => c.codePointAt(0));
+  const le32 = Buffer.alloc(cps.length * 4), be32 = Buffer.alloc(cps.length * 4);
+  cps.forEach((cp, i) => { le32.writeUInt32LE(cp, i * 4); be32.writeUInt32BE(cp, i * 4); });
+  return [Buffer.from(m, "utf8"), le16, be16, le32, be32];
+}
+
+/** the response's declared charset: "plain" (none, UTF-8, ASCII), "wide" (UTF-16/32: the byte patterns cover it),
+ *  "decode" (another charset TextDecoder reads: the held bytes are also decoded with it) or "unknown" (cannot scan) */
+export function charsetPlan(ctype) {
+  const m = /;\s*charset\s*=\s*"?([^";,\s]+)"?/i.exec(String(ctype ?? ""));
+  if (!m) return { kind: "plain" };
+  const label = m[1].toLowerCase();
+  if (/^(?:utf-?8|us-ascii|ascii)$/.test(label)) return { kind: "plain" };
+  if (/^(?:utf-?16|utf-?32|ucs-?2|ucs-?4)(?:-?[lb]e)?$/.test(label)) return { kind: "wide" };
+  try { const d = new TextDecoder(label); return d.encoding === "replacement" ? { kind: "unknown" } : d.encoding === "utf-8" ? { kind: "plain" } : { kind: "decode", encoding: d.encoding }; } catch { return { kind: "unknown" }; }
+}
+
+/** how many markers the first `cap` held bytes carry, in any encoding: the byte patterns, and for a "decode" charset
+ *  the text decoded with it (union). Never throws (0). */
+function heldCount(chunks, cap, hold, cs) {
+  try {
+    const buf = Buffer.concat(chunks).subarray(0, cap);
+    let text = null;
+    if (cs && cs.kind === "decode") { try { text = new TextDecoder(cs.encoding).decode(buf); } catch { text = null; } }
+    return hold.markers.filter((m, i) => hold.patterns[i].some((p) => buf.indexOf(p) >= 0) || (text !== null && text.includes(m))).length;
+  } catch { return 0; }
+}
+
 /**
  * @param {{ upstream: string, mode?: "observe"|"block", guard?: any, guardOptions?: object, trustProxy?: null | { hops?: number, header?: string },
  *   preserveHost?: boolean, trustForwardedHost?: boolean, inspectBody?: boolean, maxBody?: number, uninspectable?: "refuse"|"pass",
@@ -75,10 +107,12 @@ export function createProxy(opts = {}) {
   const agent = new mod.Agent({ keepAlive: true });
   const strict = guard.strictUploads === true;   // strict uploads: mark a body the rules could not fully read, whatever its label (onRequest)
   const honeyHeader = opts.honey && typeof opts.honey.header === "string" ? opts.honey.header.toLowerCase() : null;
-  // RESPONSE TRIPWIRE: the library's own scan (guard.js wrapResponse, reached through express()), on a second guard that
-  // has no rules, no rate limit and no decoys, so it never answers a request itself: it only wraps the response. Same
-  // mode as the main guard (local mode is fixed at start). Its events are logged as one line each, with the number of
-  // markers found and never a marker or a byte of the body.
+  // RESPONSE TRIPWIRE. Block mode: the library's own scan (guard.js wrapResponse, reached through express()), on a
+  // second guard that has no rules, no rate limit and no decoys, so it never answers a request itself: it only wraps the
+  // response. Observe mode: the proxy's own scan of the first maxScan bytes (observeScan), logged at a full window, the
+  // end or an abort. The mode is the main guard's, read ONCE per request (a console can switch it at any time), so the
+  // tripwire never acts in a mode the proxy is not in. Events are logged as one line each, with the number of markers
+  // found and never a marker or a byte of the body. Markers are matched in UTF-8, UTF-16 and UTF-32 (markerPatterns).
   let tripMw = null, tripHold = null;
   if (opts.tripwire && Array.isArray(opts.tripwire.markers) && opts.tripwire.markers.length) {
     // BLOCK-MODE HOLD (forward): the proxy holds the upstream response until it has maxScan bytes, ends, or the scan
@@ -89,10 +123,10 @@ export function createProxy(opts = {}) {
     const onTimeout = opts.tripwire.onTimeout === "closed" ? "closed" : "open";
     if (opts.tripwire.onTimeout !== undefined && opts.tripwire.onTimeout !== null && opts.tripwire.onTimeout !== "open" && opts.tripwire.onTimeout !== "closed") throw new Error("xdefend: tripwire.onTimeout must be \"open\" or \"closed\"");
     const markers = [...new Set(opts.tripwire.markers.map(String))];
-    const markerBytes = markers.map((m) => Buffer.from(m, "utf8"));
-    tripHold = { markers, markerBytes, longest: Math.max(...markerBytes.map((b) => b.length)), maxScan: Number(opts.tripwire.maxScan) > 0 ? Number(opts.tripwire.maxScan) : TRIP_MAX_SCAN,
+    const patterns = markers.map(markerPatterns);
+    tripHold = { markers, patterns, flat: patterns.flat(), longest: Math.max(...patterns.flat().map((b) => b.length)), longestUtf8: Math.max(...patterns.map((p) => p[0].length)), maxScan: Number(opts.tripwire.maxScan) > 0 ? Number(opts.tripwire.maxScan) : TRIP_MAX_SCAN,
       onTimeout, ms: Number(opts.tripwire.scanTimeoutMs) > 0 ? Number(opts.tripwire.scanTimeoutMs) : TRIP_SCAN_TIMEOUT_MS };
-    const tripGuard = createLiveGuard({ mode: isBlocking(guard) ? "block" : "observe", rules: [], rateLimit: false, inspectBody: false, hints: false, onError,
+    const tripGuard = createLiveGuard({ mode: "block", rules: [], rateLimit: false, inspectBody: false, hints: false, onError,
       responseTripwire: { markers: opts.tripwire.markers, ...(opts.tripwire.maxScan ? { maxScan: opts.tripwire.maxScan } : {}) },
       onEvent: (ev) => {
         if (!log || ev?.type !== "response_tripwire") return;
@@ -172,12 +206,13 @@ export function createProxy(opts = {}) {
       // an unread body is never forwarded: close the connection after the answer rather than read it
       const bodyLeft = peek ? !peek.ended : Number(req.headers["content-length"] || 0) > 0 || !!req.headers["transfer-encoding"];
       if (d.respond) { answer(res, d.respond, bodyLeft ? { connection: "close" } : {}); return; }
-      if (tripMw) tripMw({ method: req.method, url: target, originalUrl: target, headers: req.headers, ip, socket: req.socket }, res, () => forward(req, res, ip, peek));
-      else forward(req, res, ip, peek);
+      const tripBlock = !!tripHold && isBlocking(guard);   // the tripwire's mode for this request, read once
+      if (tripBlock) tripMw({ method: req.method, url: target, originalUrl: target, headers: req.headers, ip, socket: req.socket }, res, () => forward(req, res, ip, peek, true));
+      else forward(req, res, ip, peek, false);
     } catch (e) { onError(e); if (!res.headersSent) answer(res, { status: 502, text: "Bad Gateway" }); else res.destroy(); }
   }
 
-  function forward(req, res, ip, peek) {
+  function forward(req, res, ip, peek, tripBlock) {
     const upReq = mod.request({ protocol: up.protocol, hostname: up.hostname, port: up.port, method: req.method, path: up.base + req.url,
       headers: upstreamHeaders(req, ip), agent, servername: up.servername });
     let done = false;
@@ -190,10 +225,10 @@ export function createProxy(opts = {}) {
       if (honeyHeader) { const v = outHeaders[honeyHeader]; delete outHeaders[honeyHeader]; if (v !== undefined) honeyRead(v, ip, req); }
       // the tripwire asked for the whole response (no Range): a 206 slice anyway cannot be scanned as a whole. Block mode
       // refuses it (502, the upstream connection destroyed, never drained); observe mode delivers it and logs one line.
-      if (tripMw && ur.statusCode === 206) {
-        const blocking = isBlocking(guard);
-        tripLog(blocking ? "blocked" : "observed", "partial_content", blocking ? 502 : null, req, ip);
-        if (blocking) { done = true; ur.on("error", () => {}); upReq.destroy(); answer(res, { status: 502, text: "Bad Gateway" }); return; }
+      const refuseUp = (status) => { done = true; ur.on("error", () => {}); upReq.destroy(); answer(res, { status, text: status === 403 ? "Forbidden" : "Bad Gateway" }); };
+      if (tripHold && ur.statusCode === 206) {
+        tripLog(tripBlock ? "blocked" : "observed", "partial_content", tripBlock ? 502 : null, req, ip);
+        if (tripBlock) { refuseUp(502); return; }
       }
       // the response finished before the upstream's did (the tripwire refused it 403 at maxScan and swallows the rest):
       // drop the upstream connection rather than read an endless or huge body to its end
@@ -202,8 +237,25 @@ export function createProxy(opts = {}) {
       ur.on("end", () => { done = true; });
       const ctype = String(outHeaders["content-type"] ?? "");
       const cenc = String(outHeaders["content-encoding"] ?? "").trim().toLowerCase();
-      // the proxy holds what the library's block-mode wrapper would buffer (not SSE, not content-encoded): see tripHold
-      if (tripHold && isBlocking(guard) && !/^text\/event-stream\b/i.test(ctype) && (!cenc || cenc === "identity")) { hold(req, res, ip, ur, outHeaders, upReq, () => { done = true; }); return; }
+      if (tripHold) {
+        const encoded = !!cenc && cenc !== "identity", sse = /^text\/event-stream\b/i.test(ctype), cs = charsetPlan(ctype);
+        if (tripBlock) {
+          // a response the scan cannot read (content-encoded although identity was asked for, an unknown charset) or one
+          // it does not hold (SSE): onTimeout "closed" refuses it 502 with one line; "open" delivers it and says so
+          const cannot = encoded ? "content_encoding" : sse ? "sse" : cs.kind === "unknown" ? "charset" : null;
+          if (cannot && tripHold.onTimeout === "closed") { tripLog("blocked", cannot, 502, req, ip); refuseUp(502); return; }
+          if (cannot === "charset") tripLog("not_scannable", "charset", null, req, ip);
+          // SSE: never held (each event goes out as it comes), but still scanned live up to maxScan
+          if (sse && !encoded) { res.writeHead(ur.statusCode || 502, ur.statusMessage, outHeaders); if (typeof res.flushHeaders === "function") res.flushHeaders(); liveScan(req, res, ip, ur, upReq, () => { done = true; }, Buffer.alloc(0), 0, cs, true); return; }
+          // the proxy holds what the library's block-mode wrapper would buffer: see tripHold
+          if (!encoded) { hold(req, res, ip, ur, outHeaders, upReq, () => { done = true; }, cs); return; }
+        } else {
+          res.writeHead(ur.statusCode || 502, ur.statusMessage, outHeaders);
+          observeScan(req, res, ip, ur, cs, encoded);
+          ur.pipe(res);
+          return;
+        }
+      }
       res.writeHead(ur.statusCode || 502, ur.statusMessage, outHeaders);
       ur.pipe(res);
     });
@@ -229,23 +281,35 @@ export function createProxy(opts = {}) {
    *  with flushHeaders() FIRST (the wrapper's only switch to live pass-through, so it never buffers them again) and the
    *  rest streams unscanned ("open"), or the response is refused 403 ("closed"). Never replays unscanned bytes as
    *  scanned: what is delivered past the bound was scanned, and what follows is logged as not scanned. */
-  function hold(req, res, ip, ur, outHeaders, upReq, markDone) {
+  function hold(req, res, ip, ur, outHeaders, upReq, markDone, cs) {
     const chunks = []; let n = 0, settled = false;
+    // a marker the library's UTF-8 scan cannot see (UTF-16/32 bytes, or text in a declared non-UTF-8 charset) is
+    // refused HERE, through the wrapped res (as the "closed" timeout is): 403 and one line with the marker count
+    const ownHit = () => {
+      if (tripScanHeld(chunks, tripHold.maxScan, tripHold.markers)) return false;   // a UTF-8 hit: the library refuses it
+      const c = heldCount(chunks, tripHold.maxScan, tripHold, cs);
+      if (!c) return false;
+      tripLog("blocked", undefined, 403, req, ip, { markers: c, bytesScanned: Math.min(n, tripHold.maxScan) });
+      ur.on("error", () => {}); upReq.destroy(); markDone();
+      answer(res, { status: 403, text: "Forbidden" }, { connection: "close" });
+      return true;
+    };
     const status = ur.statusCode || 502;
     const head = () => res.writeHead(status, ur.statusMessage, outHeaders);
     const stop = () => { settled = true; clearTimeout(timer); ur.off("data", onData); ur.off("end", onEnd); };
     const onData = (c) => {
       chunks.push(c); n += c.length;
-      if (n >= tripHold.maxScan) { stop(); ur.pause(); head(); for (const x of chunks) res.write(x); ur.pipe(res); ur.resume(); }
+      if (n >= tripHold.maxScan) { stop(); ur.pause(); if (gone() || ownHit()) return; head(); for (const x of chunks) res.write(x); ur.pipe(res); ur.resume(); }
     };
     const gone = () => res.writableEnded || res.destroyed;   // answered elsewhere (upstream timeout 504, an error) or the client left
-    const onEnd = () => { if (settled) return; stop(); if (gone()) return; head(); for (const x of chunks) res.write(x); res.end(); };
+    const onEnd = () => { if (settled) return; stop(); if (gone() || ownHit()) return; head(); for (const x of chunks) res.write(x); res.end(); };
     const timer = setTimeout(() => {
       if (settled) return;
       stop(); ur.pause();
       if (gone()) return;
       const hit = tripScanHeld(chunks, tripHold.maxScan, tripHold.markers);
       if (hit) { ur.on("error", () => {}); upReq.destroy(); markDone(); head(); for (const x of chunks) res.write(x); res.end(); return; }
+      if (ownHit()) return;
       const bytesScanned = Math.min(n, tripHold.maxScan);
       if (tripHold.onTimeout === "closed") {
         tripLog("blocked", "scan_timeout", 403, req, ip, { bytesScanned, timeoutMs: tripHold.ms });
@@ -256,7 +320,7 @@ export function createProxy(opts = {}) {
       tripLog("not_scannable", "scan_timeout", null, req, ip, { bytesScanned, timeoutMs: tripHold.ms });
       head();
       if (typeof res.flushHeaders === "function") res.flushHeaders();   // the wrapper goes live: these bytes are not buffered again
-      liveScan(req, res, ip, ur, upReq, markDone, Buffer.concat(chunks), n);
+      liveScan(req, res, ip, ur, upReq, markDone, Buffer.concat(chunks), n, cs);
     }, tripHold.ms);
     timer.unref?.();
     res.on("close", () => { if (!settled) stop(); });
@@ -271,20 +335,35 @@ export function createProxy(opts = {}) {
    *  logged (action "blocked", reason "live_scan", status null). Past maxScan the rest is piped unscanned, as the
    *  library's own scan stops at maxScan. A held-back tail that sees no new bytes for the scan bound is released (a
    *  stream of small messages is not stalled; the residual is a marker split across such a pause). */
-  function liveScan(req, res, ip, ur, upReq, markDone, held, scanned) {
-    const keepN = Math.max(0, tripHold.longest - 1);
-    let tail = held, idle = null, over = false;
-    const hit = (buf) => tripHold.markerBytes.some((m) => buf.indexOf(m) >= 0);
-    const send = (buf) => { if (buf.length && !res.write(buf)) { ur.pause(); res.once("drain", () => { if (!over) ur.resume(); }); } };
-    const release = () => { idle = null; if (over || !tail.length) return; const t = tail; tail = Buffer.alloc(0); send(t); };
-    const arm = () => { clearTimeout(idle); idle = tail.length ? setTimeout(release, tripHold.ms) : null; idle?.unref?.(); };
+  function liveScan(req, res, ip, ur, upReq, markDone, held, scanned, cs, sse = false) {
+    // the bytes held back for the next chunk: the longest UTF-8 marker, or the longest pattern (UTF-32 is 4 bytes a
+    // character) when the body is declared UTF-16/32 or starts with such a BOM; unsplit wide markers are matched either way
+    const bom = (b) => b.length >= 2 && ((b[0] === 0xff && b[1] === 0xfe) || (b[0] === 0xfe && b[1] === 0xff) || (b.length >= 4 && b[0] === 0 && b[1] === 0 && b[2] === 0xfe && b[3] === 0xff));
+    let keepN = Math.max(0, (cs && cs.kind === "wide") || bom(held) ? tripHold.longest - 1 : tripHold.longestUtf8 - 1), first = held.length === 0;
+    let tail = held, idle = null, over = false, paused = false;
+    const hit = (buf) => tripHold.flat.some((m) => buf.indexOf(m) >= 0);
+    // a live scan matches bytes: text in a declared non-UTF-8 charset is seen for ASCII markers only (said once)
+    if (cs && cs.kind === "decode" && tripHold.markers.some((m) => /[^\x00-\x7f]/.test(m))) tripLog("not_scannable", "charset", null, req, ip);
+    // backpressure: while the client is not reading, the held tail is never released by the idle timer (it would leave
+    // half of a split marker unscanned); on 'drain' the upstream resumes and the timer is armed again
+    const send = (buf) => {
+      if (!buf.length || res.write(buf) || paused) return;
+      paused = true; clearTimeout(idle); idle = null; ur.pause();
+      res.once("drain", () => { paused = false; if (!over) { ur.resume(); arm(); } });
+    };
+    const release = () => { idle = null; if (over || paused || !tail.length) return; const t = tail; tail = Buffer.alloc(0); send(t); };
+    const arm = () => { clearTimeout(idle); idle = null; if (paused) return; idle = tail.length ? setTimeout(release, tripHold.ms) : null; idle?.unref?.(); };
     const finish = () => { over = true; clearTimeout(idle); ur.off("data", onData); ur.off("end", onEnd); };
-    const keep = () => { const k = Math.min(tail.length, keepN); send(tail.subarray(0, tail.length - k)); tail = Buffer.from(tail.subarray(tail.length - k)); arm(); };
+    // an event stream (UTF-8 by its spec) is released whole at the end of a line: no marker spans a newline, so a tail
+    // ending in '\n' cannot be the start of one, and small events are never held back for the idle timer
+    const lineFlush = sse && !tripHold.markers.some((m) => m.includes("\n"));
+    const keep = () => { const k = lineFlush && tail.length && tail[tail.length - 1] === 0x0a ? 0 : Math.min(tail.length, keepN); send(tail.subarray(0, tail.length - k)); tail = Buffer.from(tail.subarray(tail.length - k)); arm(); };
     const onData = (c) => {
       if (over) return;
       const room = tripHold.maxScan - scanned;
       const part = c.length <= room ? c : c.subarray(0, room), rest = c.length <= room ? null : c.subarray(room);
       scanned += part.length;
+      if (first) { first = false; if (bom(part)) keepN = Math.max(0, tripHold.longest - 1); }
       const buf = tail.length ? Buffer.concat([tail, part]) : part;
       if (hit(buf)) {
         finish(); markDone();
@@ -306,6 +385,23 @@ export function createProxy(opts = {}) {
     keep();
     ur.on("data", onData); ur.on("end", onEnd);
     ur.resume();
+  }
+
+  /** observe mode: the response streams through untouched while its first maxScan bytes are kept (bounded) and scanned
+   *  in every encoding (heldCount) at a full window, at the end, or when either side aborts, so a long-poll, an endless
+   *  stream or a dropped response is still reported. One line on a hit (count only); a content-encoded or unknown-charset
+   *  answer is logged as not scannable. */
+  function observeScan(req, res, ip, ur, cs, encoded) {
+    if (encoded) { tripLog("not_scannable", "content_encoding", null, req, ip); return; }
+    if (cs.kind === "unknown") tripLog("not_scannable", "charset", null, req, ip);
+    const chunks = []; let n = 0, over = false;
+    const check = () => {
+      if (over) return; over = true; ur.off("data", onData);
+      const c = heldCount(chunks, tripHold.maxScan, tripHold, cs);
+      if (c) tripLog("observed", undefined, null, req, ip, { markers: c, bytesScanned: n });
+    };
+    const onData = (c) => { const room = tripHold.maxScan - n; const part = c.length <= room ? c : c.subarray(0, room); chunks.push(part); n += part.length; if (n >= tripHold.maxScan) check(); };
+    ur.on("data", onData); ur.once("end", check); ur.once("close", check); res.once("close", check);
   }
 
   /** the upstream served honey record(s) named in the honey header: each known ref blocks the reader's source (block
