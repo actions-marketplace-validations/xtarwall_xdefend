@@ -170,7 +170,7 @@ public class TripwireTests
     [Fact]
     public async Task ResponseCases()
     {
-        int ran = 0, skip = 0;
+        int ran = 0, skip = 0, unknown = 0;
         foreach (var x in L(Cases().get("responses")))
         {
             var c = O(x);
@@ -187,7 +187,7 @@ public class TripwireTests
             var res = O(c.get("response"));
             var headers = res.get("headers") as Js.JsObject;
             var chunks = Chunks(res.get("chunks"));
-            if (chunks == null) { skip++; ran--; continue; }
+            if (chunks == null) { unknown++; ran--; continue; } // a chunk type this runner does not know: skipped, never failed
             int flushAfter = c.get("flushAfter") is double f ? (int)f : -1;
             await using var k = await Serve(conf, async ctx =>
             {
@@ -221,7 +221,7 @@ public class TripwireTests
             Assert.True(wantEv.SequenceEqual(got2.Select(e => e.Action + ":" + e.Ref)), id + ": events " + string.Join(",", got2.Select(e => e.Action + ":" + e.Ref)));
             foreach (var e in got2) Assert.True(e.RuleId == "" && e.Method == "GET" && e.Path == "/export" && e.UserAgent == "tripwire-conformance/1", id);
         }
-        Assert.True(ran >= 47 && skip == 4, "ran " + ran + " skipped " + skip);
+        Assert.True(ran + unknown >= 59 && skip == 4, "ran " + ran + " skipped " + skip + " unknown chunk types " + unknown);
     }
 
     // ---- edges ----------------------------------------------------------------------------------------------------------
@@ -462,13 +462,15 @@ public class TripwireTests
                 app.UseXDefend(Trip(mode, evs));
                 app.MapGet("/export", (HttpContext ctx) =>
                 {
+                    // a cookie callback registered before the throw: never on the refused error page
+                    ctx.Response.OnStarting(() => { ctx.Response.Headers.Append("Set-Cookie", "sid=1"); return Task.CompletedTask; });
                     if (ctx.Request.Query.ContainsKey("token")) throw new InvalidOperationException("boom");
                     return Task.CompletedTask;
                 });
                 app.MapGet("/error", (HttpContext ctx) => ctx.Response.WriteAsync("error page " + Marker));
             });
             var r = await Get(k.Port);
-            if (mode == Mode.Block) Assert.Equal((403, "Forbidden", "blocked:1"), (r.Status, r.Text, Acts(await Wait(evs, 1))));
+            if (mode == Mode.Block) Assert.Equal((403, "Forbidden", "blocked:1", false), (r.Status, r.Text, Acts(await Wait(evs, 1)), r.Headers.ContainsKey("Set-Cookie")));
             else Assert.Equal((500, "error page " + Marker, "observed:1"), (r.Status, r.Text, Acts(await Wait(evs, 1))));
         }
         // status-code pages re-execute the same way: an empty 404 becomes the error page, which is scanned
@@ -477,11 +479,16 @@ public class TripwireTests
         {
             app.UseStatusCodePagesWithReExecute("/error");
             app.UseXDefend(Trip(Mode.Block, sevs));
-            app.MapGet("/export", (HttpContext ctx) => { ctx.Response.StatusCode = 404; return Task.CompletedTask; });
+            app.MapGet("/export", (HttpContext ctx) =>
+            {
+                ctx.Response.OnStarting(() => { ctx.Response.Headers.Append("Set-Cookie", "sid=1"); return Task.CompletedTask; });
+                ctx.Response.StatusCode = 404;
+                return Task.CompletedTask;
+            });
             app.MapGet("/error", (HttpContext ctx) => ctx.Response.WriteAsync("not found " + Marker));
         });
         var sr = await Get(s.Port);
-        Assert.Equal((403, "Forbidden", "blocked:1"), (sr.Status, sr.Text, Acts(await Wait(sevs, 1))));
+        Assert.Equal((403, "Forbidden", "blocked:1", false), (sr.Status, sr.Text, Acts(await Wait(sevs, 1)), sr.Headers.ContainsKey("Set-Cookie")));
     }
 
     static byte[] Gunzip(byte[] b)

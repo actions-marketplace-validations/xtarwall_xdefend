@@ -79,8 +79,12 @@ internal sealed class TripResponse : IHttpResponseBodyFeature
         badCharset = null;
     }
 
-    /// <summary>true once the response was refused (the 403 is what goes out)</summary>
-    internal bool Refused => state == St.Blocked;
+    /// <summary>HttpContext.Items key set once a tripwire refused the request's response: no TripHead of ANY pass (a
+    /// first pass that threw and was re-executed included) runs the app's OnStarting callbacks after that</summary>
+    internal const string RefusedKey = "xdefend.refused";
+
+    /// <summary>true once this request's response was refused (the 403 is what goes out)</summary>
+    internal bool Refused => state == St.Blocked || ctx.Items.ContainsKey(RefusedKey);
 
     void Restore()
     {
@@ -183,6 +187,7 @@ internal sealed class TripResponse : IHttpResponseBodyFeature
     async Task RefuseAsync(int n, CancellationToken ct)
     {
         state = St.Blocked;
+        ctx.Items[RefusedKey] = true;
         buf.SetLength(0);
         g.TripEvent(info, "blocked", n);
         var r = ctx.Response;
