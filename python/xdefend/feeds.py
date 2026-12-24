@@ -132,6 +132,18 @@ def describe_feed_event(ev):
                 return "Delivered an outgoing response in a charset the guard cannot decode; only its UTF-8 reading was checked (%s)." % where
             if ev.get("reason") == "partial":
                 return "Delivered a partial (206) outgoing response; only the part sent was checked, a marker split across ranges is not seen (%s)." % where
+            if ev.get("reason") == "offload":
+                return "Delivered an outgoing response that hands a file to the front server (X-Accel-Redirect / X-Sendfile); that file was not scanned, only the body the app wrote (%s)." % where
+            if ev.get("reason") == "upgrade":
+                return "Delivered an upgraded or hijacked connection; what it carries goes straight to the socket and is not scanned (%s)." % where
+            if ev.get("reason") == "encoding":
+                return "Delivered a compressed (Content-Encoding) outgoing response unscanned; mount the compression outside the guard so it compresses after the scan (%s)." % where
+            if ev.get("reason") == "unscanned":
+                return "Delivered an outgoing response the tripwire never saw (the guard was called without the response, or the body left before its head); it was not scanned (%s)." % where
+            if ev.get("reason") == "async":
+                return "Delivered an asynchronous outgoing response that could not be held to the end, so it could not be refused; it was not fully scanned before it left (%s)." % where
+            if ev.get("reason") == "file":
+                return "Delivered an outgoing response the server sent as a file (pathsend / zero-copy send); that file was not scanned (%s)." % where
             return "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned \u2014 check the guard's mounting (%s)." % where
         ref = ev.get("ref")
         return "%s %s planted marker(s) (%s)." % ("Refused an outgoing response carrying" if blocked else "Recorded an outgoing response carrying",

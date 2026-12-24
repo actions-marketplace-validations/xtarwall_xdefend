@@ -446,7 +446,7 @@ class TripwireTest {
         for (Event e : evs) assertEquals("not_scannable", e.action());
         assertEquals(1, errs.size());
         assertEquals("info", Feeds.feedSeverity(evs.get(0)));
-        assertTrue(Feeds.describeFeedEvent(evs.get(0)).startsWith("Could not scan an outgoing response"));
+        assertTrue(Feeds.describeFeedEvent(evs.get(0)).startsWith("Delivered a compressed (Content-Encoding) outgoing response unscanned"));
     }
 
     @Test

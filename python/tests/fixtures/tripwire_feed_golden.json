@@ -1667,7 +1667,7 @@
    "timestamp": 1766563200000
   },
   "severity": "info",
-  "message": "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned — check the guard's mounting (GET /export).",
+  "message": "Delivered a compressed (Content-Encoding) outgoing response unscanned; mount the compression outside the guard so it compresses after the scan (GET /export).",
   "ocsf": {
    "activity_id": 1,
    "activity_name": "Create",
@@ -1683,7 +1683,7 @@
    "status_id": 1,
    "status": "New",
    "is_alert": false,
-   "message": "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned — check the guard's mounting (GET /export).",
+   "message": "Delivered a compressed (Content-Encoding) outgoing response unscanned; mount the compression outside the guard so it compresses after the scan (GET /export).",
    "metadata": {
     "version": "1.10.0",
     "product": {
@@ -1699,8 +1699,8 @@
    },
    "finding_info": {
     "uid": "response_tripwire:-:203.0.113.5:1766563200000",
-    "title": "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned — check the guard's mounting (GET /export).",
-    "desc": "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned — check the guard's mounting (GET /export).",
+    "title": "Delivered a compressed (Content-Encoding) outgoing response unscanned; mount the compression outside the guard so it compresses after the scan (GET /export).",
+    "desc": "Delivered a compressed (Content-Encoding) outgoing response unscanned; mount the compression outside the guard so it compresses after the scan (GET /export).",
     "types": [
      "response_tripwire"
     ],
@@ -1742,7 +1742,7 @@
   },
   "ecs": {
    "@timestamp": "2025-12-24T08:00:00.000Z",
-   "message": "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned — check the guard's mounting (GET /export).",
+   "message": "Delivered a compressed (Content-Encoding) outgoing response unscanned; mount the compression outside the guard so it compresses after the scan (GET /export).",
    "event": {
     "kind": "event",
     "category": [
@@ -1797,7 +1797,752 @@
    "Asn": "",
    "Country": "",
    "UserAgent": "ua",
-   "Message": "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned — check the guard's mounting (GET /export)."
+   "Message": "Delivered a compressed (Content-Encoding) outgoing response unscanned; mount the compression outside the guard so it compresses after the scan (GET /export)."
+  }
+ },
+ {
+  "ev": {
+   "type": "response_tripwire",
+   "action": "not_scannable",
+   "ruleId": null,
+   "ref": null,
+   "reason": "offload",
+   "method": "GET",
+   "path": "/export",
+   "ip": "203.0.113.5",
+   "asn": null,
+   "country": null,
+   "userAgent": "ua",
+   "timestamp": 1766563200000
+  },
+  "severity": "info",
+  "message": "Delivered an outgoing response that hands a file to the front server (X-Accel-Redirect / X-Sendfile); that file was not scanned, only the body the app wrote (GET /export).",
+  "ocsf": {
+   "activity_id": 1,
+   "activity_name": "Create",
+   "category_uid": 2,
+   "category_name": "Findings",
+   "class_uid": 2004,
+   "class_name": "Detection Finding",
+   "type_uid": 200401,
+   "type_name": "Detection Finding: Create",
+   "time": 1766563200000,
+   "severity_id": 1,
+   "severity": "Informational",
+   "status_id": 1,
+   "status": "New",
+   "is_alert": false,
+   "message": "Delivered an outgoing response that hands a file to the front server (X-Accel-Redirect / X-Sendfile); that file was not scanned, only the body the app wrote (GET /export).",
+   "metadata": {
+    "version": "1.10.0",
+    "product": {
+     "name": "XDefend",
+     "vendor_name": "Xtarwall",
+     "url_string": "https://github.com/xtarwall/xdefend"
+    },
+    "uid": "response_tripwire:-:203.0.113.5:1766563200000",
+    "labels": [
+     "response_tripwire",
+     "not_scannable"
+    ]
+   },
+   "finding_info": {
+    "uid": "response_tripwire:-:203.0.113.5:1766563200000",
+    "title": "Delivered an outgoing response that hands a file to the front server (X-Accel-Redirect / X-Sendfile); that file was not scanned, only the body the app wrote (GET /export).",
+    "desc": "Delivered an outgoing response that hands a file to the front server (X-Accel-Redirect / X-Sendfile); that file was not scanned, only the body the app wrote (GET /export).",
+    "types": [
+     "response_tripwire"
+    ],
+    "analytic": {
+     "name": "response_tripwire",
+     "type_id": 1,
+     "type": "Rule",
+     "uid": "response_tripwire/-"
+    }
+   },
+   "evidences": [
+    {
+     "url": {
+      "path": "/export"
+     },
+     "src_endpoint": {
+      "ip": "203.0.113.5"
+     },
+     "http_request": {
+      "http_method": "GET",
+      "url": {
+       "path": "/export"
+      },
+      "user_agent": "ua"
+     }
+    }
+   ],
+   "resources": [
+    {
+     "name": "/export",
+     "uid": "XDefend:/export",
+     "type": "application"
+    }
+   ],
+   "unmapped": {
+    "type": "response_tripwire",
+    "action": "not_scannable"
+   }
+  },
+  "ecs": {
+   "@timestamp": "2025-12-24T08:00:00.000Z",
+   "message": "Delivered an outgoing response that hands a file to the front server (X-Accel-Redirect / X-Sendfile); that file was not scanned, only the body the app wrote (GET /export).",
+   "event": {
+    "kind": "event",
+    "category": [
+     "intrusion_detection"
+    ],
+    "type": [
+     "allowed"
+    ],
+    "action": "response_tripwire",
+    "outcome": "unknown",
+    "provider": "xdefend",
+    "module": "xdefend",
+    "dataset": "xdefend.guard",
+    "severity": 1
+   },
+   "source": {
+    "ip": "203.0.113.5"
+   },
+   "http": {
+    "request": {
+     "method": "GET"
+    }
+   },
+   "url": {
+    "path": "/export"
+   },
+   "user_agent": {
+    "original": "ua"
+   },
+   "observer": {
+    "vendor": "Xtarwall",
+    "product": "XDefend",
+    "type": "waf"
+   },
+   "tags": [
+    "response_tripwire",
+    "not_scannable"
+   ]
+  },
+  "siem": {
+   "TimeGenerated": "2025-12-24T08:00:00.000Z",
+   "Tool": "XDefend",
+   "ToolVersion": "",
+   "Type": "response_tripwire",
+   "Action": "not_scannable",
+   "RuleId": "",
+   "Ref": "",
+   "Severity": "Informational",
+   "Method": "GET",
+   "Path": "/export",
+   "SourceIp": "203.0.113.5",
+   "Asn": "",
+   "Country": "",
+   "UserAgent": "ua",
+   "Message": "Delivered an outgoing response that hands a file to the front server (X-Accel-Redirect / X-Sendfile); that file was not scanned, only the body the app wrote (GET /export)."
+  }
+ },
+ {
+  "ev": {
+   "type": "response_tripwire",
+   "action": "not_scannable",
+   "ruleId": null,
+   "ref": null,
+   "reason": "upgrade",
+   "method": "GET",
+   "path": "/export",
+   "ip": "203.0.113.5",
+   "asn": null,
+   "country": null,
+   "userAgent": "ua",
+   "timestamp": 1766563200000
+  },
+  "severity": "info",
+  "message": "Delivered an upgraded or hijacked connection; what it carries goes straight to the socket and is not scanned (GET /export).",
+  "ocsf": {
+   "activity_id": 1,
+   "activity_name": "Create",
+   "category_uid": 2,
+   "category_name": "Findings",
+   "class_uid": 2004,
+   "class_name": "Detection Finding",
+   "type_uid": 200401,
+   "type_name": "Detection Finding: Create",
+   "time": 1766563200000,
+   "severity_id": 1,
+   "severity": "Informational",
+   "status_id": 1,
+   "status": "New",
+   "is_alert": false,
+   "message": "Delivered an upgraded or hijacked connection; what it carries goes straight to the socket and is not scanned (GET /export).",
+   "metadata": {
+    "version": "1.10.0",
+    "product": {
+     "name": "XDefend",
+     "vendor_name": "Xtarwall",
+     "url_string": "https://github.com/xtarwall/xdefend"
+    },
+    "uid": "response_tripwire:-:203.0.113.5:1766563200000",
+    "labels": [
+     "response_tripwire",
+     "not_scannable"
+    ]
+   },
+   "finding_info": {
+    "uid": "response_tripwire:-:203.0.113.5:1766563200000",
+    "title": "Delivered an upgraded or hijacked connection; what it carries goes straight to the socket and is not scanned (GET /export).",
+    "desc": "Delivered an upgraded or hijacked connection; what it carries goes straight to the socket and is not scanned (GET /export).",
+    "types": [
+     "response_tripwire"
+    ],
+    "analytic": {
+     "name": "response_tripwire",
+     "type_id": 1,
+     "type": "Rule",
+     "uid": "response_tripwire/-"
+    }
+   },
+   "evidences": [
+    {
+     "url": {
+      "path": "/export"
+     },
+     "src_endpoint": {
+      "ip": "203.0.113.5"
+     },
+     "http_request": {
+      "http_method": "GET",
+      "url": {
+       "path": "/export"
+      },
+      "user_agent": "ua"
+     }
+    }
+   ],
+   "resources": [
+    {
+     "name": "/export",
+     "uid": "XDefend:/export",
+     "type": "application"
+    }
+   ],
+   "unmapped": {
+    "type": "response_tripwire",
+    "action": "not_scannable"
+   }
+  },
+  "ecs": {
+   "@timestamp": "2025-12-24T08:00:00.000Z",
+   "message": "Delivered an upgraded or hijacked connection; what it carries goes straight to the socket and is not scanned (GET /export).",
+   "event": {
+    "kind": "event",
+    "category": [
+     "intrusion_detection"
+    ],
+    "type": [
+     "allowed"
+    ],
+    "action": "response_tripwire",
+    "outcome": "unknown",
+    "provider": "xdefend",
+    "module": "xdefend",
+    "dataset": "xdefend.guard",
+    "severity": 1
+   },
+   "source": {
+    "ip": "203.0.113.5"
+   },
+   "http": {
+    "request": {
+     "method": "GET"
+    }
+   },
+   "url": {
+    "path": "/export"
+   },
+   "user_agent": {
+    "original": "ua"
+   },
+   "observer": {
+    "vendor": "Xtarwall",
+    "product": "XDefend",
+    "type": "waf"
+   },
+   "tags": [
+    "response_tripwire",
+    "not_scannable"
+   ]
+  },
+  "siem": {
+   "TimeGenerated": "2025-12-24T08:00:00.000Z",
+   "Tool": "XDefend",
+   "ToolVersion": "",
+   "Type": "response_tripwire",
+   "Action": "not_scannable",
+   "RuleId": "",
+   "Ref": "",
+   "Severity": "Informational",
+   "Method": "GET",
+   "Path": "/export",
+   "SourceIp": "203.0.113.5",
+   "Asn": "",
+   "Country": "",
+   "UserAgent": "ua",
+   "Message": "Delivered an upgraded or hijacked connection; what it carries goes straight to the socket and is not scanned (GET /export)."
+  }
+ },
+ {
+  "ev": {
+   "type": "response_tripwire",
+   "action": "not_scannable",
+   "ruleId": null,
+   "ref": null,
+   "reason": "unscanned",
+   "method": "GET",
+   "path": "/export",
+   "ip": "203.0.113.5",
+   "asn": null,
+   "country": null,
+   "userAgent": "ua",
+   "timestamp": 1766563200000
+  },
+  "severity": "info",
+  "message": "Delivered an outgoing response the tripwire never saw (the guard was called without the response, or the body left before its head); it was not scanned (GET /export).",
+  "ocsf": {
+   "activity_id": 1,
+   "activity_name": "Create",
+   "category_uid": 2,
+   "category_name": "Findings",
+   "class_uid": 2004,
+   "class_name": "Detection Finding",
+   "type_uid": 200401,
+   "type_name": "Detection Finding: Create",
+   "time": 1766563200000,
+   "severity_id": 1,
+   "severity": "Informational",
+   "status_id": 1,
+   "status": "New",
+   "is_alert": false,
+   "message": "Delivered an outgoing response the tripwire never saw (the guard was called without the response, or the body left before its head); it was not scanned (GET /export).",
+   "metadata": {
+    "version": "1.10.0",
+    "product": {
+     "name": "XDefend",
+     "vendor_name": "Xtarwall",
+     "url_string": "https://github.com/xtarwall/xdefend"
+    },
+    "uid": "response_tripwire:-:203.0.113.5:1766563200000",
+    "labels": [
+     "response_tripwire",
+     "not_scannable"
+    ]
+   },
+   "finding_info": {
+    "uid": "response_tripwire:-:203.0.113.5:1766563200000",
+    "title": "Delivered an outgoing response the tripwire never saw (the guard was called without the response, or the body left before its head); it was not scanned (GET /export).",
+    "desc": "Delivered an outgoing response the tripwire never saw (the guard was called without the response, or the body left before its head); it was not scanned (GET /export).",
+    "types": [
+     "response_tripwire"
+    ],
+    "analytic": {
+     "name": "response_tripwire",
+     "type_id": 1,
+     "type": "Rule",
+     "uid": "response_tripwire/-"
+    }
+   },
+   "evidences": [
+    {
+     "url": {
+      "path": "/export"
+     },
+     "src_endpoint": {
+      "ip": "203.0.113.5"
+     },
+     "http_request": {
+      "http_method": "GET",
+      "url": {
+       "path": "/export"
+      },
+      "user_agent": "ua"
+     }
+    }
+   ],
+   "resources": [
+    {
+     "name": "/export",
+     "uid": "XDefend:/export",
+     "type": "application"
+    }
+   ],
+   "unmapped": {
+    "type": "response_tripwire",
+    "action": "not_scannable"
+   }
+  },
+  "ecs": {
+   "@timestamp": "2025-12-24T08:00:00.000Z",
+   "message": "Delivered an outgoing response the tripwire never saw (the guard was called without the response, or the body left before its head); it was not scanned (GET /export).",
+   "event": {
+    "kind": "event",
+    "category": [
+     "intrusion_detection"
+    ],
+    "type": [
+     "allowed"
+    ],
+    "action": "response_tripwire",
+    "outcome": "unknown",
+    "provider": "xdefend",
+    "module": "xdefend",
+    "dataset": "xdefend.guard",
+    "severity": 1
+   },
+   "source": {
+    "ip": "203.0.113.5"
+   },
+   "http": {
+    "request": {
+     "method": "GET"
+    }
+   },
+   "url": {
+    "path": "/export"
+   },
+   "user_agent": {
+    "original": "ua"
+   },
+   "observer": {
+    "vendor": "Xtarwall",
+    "product": "XDefend",
+    "type": "waf"
+   },
+   "tags": [
+    "response_tripwire",
+    "not_scannable"
+   ]
+  },
+  "siem": {
+   "TimeGenerated": "2025-12-24T08:00:00.000Z",
+   "Tool": "XDefend",
+   "ToolVersion": "",
+   "Type": "response_tripwire",
+   "Action": "not_scannable",
+   "RuleId": "",
+   "Ref": "",
+   "Severity": "Informational",
+   "Method": "GET",
+   "Path": "/export",
+   "SourceIp": "203.0.113.5",
+   "Asn": "",
+   "Country": "",
+   "UserAgent": "ua",
+   "Message": "Delivered an outgoing response the tripwire never saw (the guard was called without the response, or the body left before its head); it was not scanned (GET /export)."
+  }
+ },
+ {
+  "ev": {
+   "type": "response_tripwire",
+   "action": "not_scannable",
+   "ruleId": null,
+   "ref": null,
+   "reason": "async",
+   "method": "GET",
+   "path": "/export",
+   "ip": "203.0.113.5",
+   "asn": null,
+   "country": null,
+   "userAgent": "ua",
+   "timestamp": 1766563200000
+  },
+  "severity": "info",
+  "message": "Delivered an asynchronous outgoing response that could not be held to the end, so it could not be refused; it was not fully scanned before it left (GET /export).",
+  "ocsf": {
+   "activity_id": 1,
+   "activity_name": "Create",
+   "category_uid": 2,
+   "category_name": "Findings",
+   "class_uid": 2004,
+   "class_name": "Detection Finding",
+   "type_uid": 200401,
+   "type_name": "Detection Finding: Create",
+   "time": 1766563200000,
+   "severity_id": 1,
+   "severity": "Informational",
+   "status_id": 1,
+   "status": "New",
+   "is_alert": false,
+   "message": "Delivered an asynchronous outgoing response that could not be held to the end, so it could not be refused; it was not fully scanned before it left (GET /export).",
+   "metadata": {
+    "version": "1.10.0",
+    "product": {
+     "name": "XDefend",
+     "vendor_name": "Xtarwall",
+     "url_string": "https://github.com/xtarwall/xdefend"
+    },
+    "uid": "response_tripwire:-:203.0.113.5:1766563200000",
+    "labels": [
+     "response_tripwire",
+     "not_scannable"
+    ]
+   },
+   "finding_info": {
+    "uid": "response_tripwire:-:203.0.113.5:1766563200000",
+    "title": "Delivered an asynchronous outgoing response that could not be held to the end, so it could not be refused; it was not fully scanned before it left (GET /export).",
+    "desc": "Delivered an asynchronous outgoing response that could not be held to the end, so it could not be refused; it was not fully scanned before it left (GET /export).",
+    "types": [
+     "response_tripwire"
+    ],
+    "analytic": {
+     "name": "response_tripwire",
+     "type_id": 1,
+     "type": "Rule",
+     "uid": "response_tripwire/-"
+    }
+   },
+   "evidences": [
+    {
+     "url": {
+      "path": "/export"
+     },
+     "src_endpoint": {
+      "ip": "203.0.113.5"
+     },
+     "http_request": {
+      "http_method": "GET",
+      "url": {
+       "path": "/export"
+      },
+      "user_agent": "ua"
+     }
+    }
+   ],
+   "resources": [
+    {
+     "name": "/export",
+     "uid": "XDefend:/export",
+     "type": "application"
+    }
+   ],
+   "unmapped": {
+    "type": "response_tripwire",
+    "action": "not_scannable"
+   }
+  },
+  "ecs": {
+   "@timestamp": "2025-12-24T08:00:00.000Z",
+   "message": "Delivered an asynchronous outgoing response that could not be held to the end, so it could not be refused; it was not fully scanned before it left (GET /export).",
+   "event": {
+    "kind": "event",
+    "category": [
+     "intrusion_detection"
+    ],
+    "type": [
+     "allowed"
+    ],
+    "action": "response_tripwire",
+    "outcome": "unknown",
+    "provider": "xdefend",
+    "module": "xdefend",
+    "dataset": "xdefend.guard",
+    "severity": 1
+   },
+   "source": {
+    "ip": "203.0.113.5"
+   },
+   "http": {
+    "request": {
+     "method": "GET"
+    }
+   },
+   "url": {
+    "path": "/export"
+   },
+   "user_agent": {
+    "original": "ua"
+   },
+   "observer": {
+    "vendor": "Xtarwall",
+    "product": "XDefend",
+    "type": "waf"
+   },
+   "tags": [
+    "response_tripwire",
+    "not_scannable"
+   ]
+  },
+  "siem": {
+   "TimeGenerated": "2025-12-24T08:00:00.000Z",
+   "Tool": "XDefend",
+   "ToolVersion": "",
+   "Type": "response_tripwire",
+   "Action": "not_scannable",
+   "RuleId": "",
+   "Ref": "",
+   "Severity": "Informational",
+   "Method": "GET",
+   "Path": "/export",
+   "SourceIp": "203.0.113.5",
+   "Asn": "",
+   "Country": "",
+   "UserAgent": "ua",
+   "Message": "Delivered an asynchronous outgoing response that could not be held to the end, so it could not be refused; it was not fully scanned before it left (GET /export)."
+  }
+ },
+ {
+  "ev": {
+   "type": "response_tripwire",
+   "action": "not_scannable",
+   "ruleId": null,
+   "ref": null,
+   "reason": "file",
+   "method": "GET",
+   "path": "/export",
+   "ip": "203.0.113.5",
+   "asn": null,
+   "country": null,
+   "userAgent": "ua",
+   "timestamp": 1766563200000
+  },
+  "severity": "info",
+  "message": "Delivered an outgoing response the server sent as a file (pathsend / zero-copy send); that file was not scanned (GET /export).",
+  "ocsf": {
+   "activity_id": 1,
+   "activity_name": "Create",
+   "category_uid": 2,
+   "category_name": "Findings",
+   "class_uid": 2004,
+   "class_name": "Detection Finding",
+   "type_uid": 200401,
+   "type_name": "Detection Finding: Create",
+   "time": 1766563200000,
+   "severity_id": 1,
+   "severity": "Informational",
+   "status_id": 1,
+   "status": "New",
+   "is_alert": false,
+   "message": "Delivered an outgoing response the server sent as a file (pathsend / zero-copy send); that file was not scanned (GET /export).",
+   "metadata": {
+    "version": "1.10.0",
+    "product": {
+     "name": "XDefend",
+     "vendor_name": "Xtarwall",
+     "url_string": "https://github.com/xtarwall/xdefend"
+    },
+    "uid": "response_tripwire:-:203.0.113.5:1766563200000",
+    "labels": [
+     "response_tripwire",
+     "not_scannable"
+    ]
+   },
+   "finding_info": {
+    "uid": "response_tripwire:-:203.0.113.5:1766563200000",
+    "title": "Delivered an outgoing response the server sent as a file (pathsend / zero-copy send); that file was not scanned (GET /export).",
+    "desc": "Delivered an outgoing response the server sent as a file (pathsend / zero-copy send); that file was not scanned (GET /export).",
+    "types": [
+     "response_tripwire"
+    ],
+    "analytic": {
+     "name": "response_tripwire",
+     "type_id": 1,
+     "type": "Rule",
+     "uid": "response_tripwire/-"
+    }
+   },
+   "evidences": [
+    {
+     "url": {
+      "path": "/export"
+     },
+     "src_endpoint": {
+      "ip": "203.0.113.5"
+     },
+     "http_request": {
+      "http_method": "GET",
+      "url": {
+       "path": "/export"
+      },
+      "user_agent": "ua"
+     }
+    }
+   ],
+   "resources": [
+    {
+     "name": "/export",
+     "uid": "XDefend:/export",
+     "type": "application"
+    }
+   ],
+   "unmapped": {
+    "type": "response_tripwire",
+    "action": "not_scannable"
+   }
+  },
+  "ecs": {
+   "@timestamp": "2025-12-24T08:00:00.000Z",
+   "message": "Delivered an outgoing response the server sent as a file (pathsend / zero-copy send); that file was not scanned (GET /export).",
+   "event": {
+    "kind": "event",
+    "category": [
+     "intrusion_detection"
+    ],
+    "type": [
+     "allowed"
+    ],
+    "action": "response_tripwire",
+    "outcome": "unknown",
+    "provider": "xdefend",
+    "module": "xdefend",
+    "dataset": "xdefend.guard",
+    "severity": 1
+   },
+   "source": {
+    "ip": "203.0.113.5"
+   },
+   "http": {
+    "request": {
+     "method": "GET"
+    }
+   },
+   "url": {
+    "path": "/export"
+   },
+   "user_agent": {
+    "original": "ua"
+   },
+   "observer": {
+    "vendor": "Xtarwall",
+    "product": "XDefend",
+    "type": "waf"
+   },
+   "tags": [
+    "response_tripwire",
+    "not_scannable"
+   ]
+  },
+  "siem": {
+   "TimeGenerated": "2025-12-24T08:00:00.000Z",
+   "Tool": "XDefend",
+   "ToolVersion": "",
+   "Type": "response_tripwire",
+   "Action": "not_scannable",
+   "RuleId": "",
+   "Ref": "",
+   "Severity": "Informational",
+   "Method": "GET",
+   "Path": "/export",
+   "SourceIp": "203.0.113.5",
+   "Asn": "",
+   "Country": "",
+   "UserAgent": "ua",
+   "Message": "Delivered an outgoing response the server sent as a file (pathsend / zero-copy send); that file was not scanned (GET /export)."
   }
  }
 ]

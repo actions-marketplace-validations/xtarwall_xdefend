@@ -588,3 +588,42 @@ func TestOnEventBodyUninspectableEmitsNothing(t *testing.T) {
 		}
 	}
 }
+
+// The response_tripwire golden (python/tests/fixtures/tripwire_feed_golden.json, written by scripts/gen-feeds-golden.mjs
+// from feeds.js): every not_scannable reason a port emits gets feeds.js's own sentence and severity (FIX-LIST-XDB #20).
+func TestTripwireNotScannableSentencesMatchFeedsJs(t *testing.T) {
+	raw, err := os.ReadFile("../python/tests/fixtures/tripwire_feed_golden.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []struct {
+		Ev       map[string]any `json:"ev"`
+		Severity string         `json:"severity"`
+		Message  string         `json:"message"`
+	}
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for i, r := range rows {
+		reason, _ := r.Ev["reason"].(string)
+		if r.Ev["action"] != "not_scannable" || reason == "scan_timeout" {
+			continue
+		}
+		s := func(k string) string { v, _ := r.Ev[k].(string); return v }
+		ev := Event{Type: s("type"), Action: s("action"), Method: s("method"), Path: s("path"), IP: s("ip"), UserAgent: s("userAgent"), Reason: reason}
+		if got := DescribeFeedEvent(ev); got != r.Message {
+			t.Errorf("row %d (%q): DescribeFeedEvent = %q, feeds.js %q", i, reason, got, r.Message)
+		}
+		if got := FeedSeverity(ev); got != r.Severity {
+			t.Errorf("row %d (%q): FeedSeverity = %q, feeds.js %q", i, reason, got, r.Severity)
+		}
+		seen[reason] = true
+	}
+	for _, want := range []string{"charset", "partial", "encoding", "offload", "upgrade", "unscanned", "async"} {
+		if !seen[want] {
+			t.Errorf("the tripwire golden has no not_scannable %q row", want)
+		}
+	}
+}
+
