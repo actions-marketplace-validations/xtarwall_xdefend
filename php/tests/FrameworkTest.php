@@ -283,8 +283,8 @@ T::test('symfony / laravel: CATCH-ALL trust + ANY client-address header (XFF "<p
             T::eq(1, count(array_keys($errs, XDefend::MSG_CATCH_ALL, true)), 'still reported once' . $at);
         });
     }
-    // FIX-LIST 18: X-Forwarded-Host / -Proto / -Port and Forwarded without for= carry no client address, so
-    // getClientIp() is the peer itself (the direct caller): persisted on it, nothing reported
+    // FIX-LIST 19 (reverses 18 for carry-over): X-Forwarded-Host / -Proto / -Port or Forwarded without for= carry no
+    // client address, but they still mean a proxy is in front (the peer is the load balancer): not kept, told once
     foreach (['x-forwarded-host' => ['HTTP_X_FORWARDED_HOST' => 'shop.example'], 'x-forwarded-proto' => ['HTTP_X_FORWARDED_PROTO' => 'https'],
         'forwarded proto=' => ['HTTP_FORWARDED' => 'proto=https;host=shop.example']] as $name => $h) {
         fw_trust(['0.0.0.0/0', '::/0'], static function (callable $mk, array &$errs) use ($name, $h): void {
@@ -292,10 +292,10 @@ T::test('symfony / laravel: CATCH-ALL trust + ANY client-address header (XFF "<p
             $Sym::setTrustedProxies(['0.0.0.0/0', '::/0'], $Sym::HEADER_X_FORWARDED_FOR | $Sym::HEADER_FORWARDED | $Sym::HEADER_X_FORWARDED_HOST | $Sym::HEADER_X_FORWARDED_PROTO);
             $at = ' (' . $name . ')';
             $sym = static fn (string $url, array $hh) => ($g = $mk('h'))->decide(\XDefend\Symfony\RequestInfo::build($g, $Sym::create($url, 'GET', [], [], [], ['REMOTE_ADDR' => '198.51.100.95'] + $hh)))['respond']['status'] ?? 200;
-            T::eq(404, $sym('/admin-old', $h), 'the direct caller touches the decoy' . $at);
-            T::eq(403, $sym('/', $h), 'blocked on its next request' . $at);
-            T::eq(403, $sym('/', []), 'and without the header' . $at);
-            T::ok(!in_array(XDefend::MSG_CATCH_ALL, $errs, true), 'no catch-all report' . $at);
+            T::eq(404, $sym('/admin-old', $h), 'a caller behind the load balancer touches the decoy' . $at);
+            T::eq(200, $sym('/', $h), 'not kept: the next request through the same load balancer passes' . $at);
+            T::eq(200, $sym('/', []), 'and the load balancer itself is not blocked' . $at);
+            T::eq(1, count(array_keys($errs, XDefend::MSG_CATCH_ALL, true)), 'catch-all reported once' . $at);
         });
     }
     T::ok(strpos(XDefend::MSG_CATCH_ALL, 'cross-request blocking off') !== false, 'the message says cross-request blocking is off');

@@ -38,8 +38,9 @@ final class XDefend
     public const MSG_AFTER_TRUST_PROXIES = 'xdefend: forwarding headers from a private or CDN edge peer and no trusted proxies yet: register XDefend after TrustProxies or set proxyHops/ipOf';
     /**
      * request headers that carry a CLIENT ADDRESS chosen by a proxy (or a caller posing as one): X-Forwarded-For, the
-     * ones below, and Forwarded when it has a for= parameter (FORWARDED_FOR). X-Forwarded-Proto / -Host / -Port carry
-     * no client address and do not count (FIX-LIST item 18).
+     * ones below, and Forwarded when it has a for= parameter: clientAddressHeader(), used only to word a report
+     * (MSG_FORWARDED). Whether a proxy is in front at all is proxied(): any of these, any X-Forwarded-* (Proto / Host /
+     * Port too: the peer is then a load balancer) or any Forwarded (FIX-LIST item 19).
      */
     private const FORWARDING = ['x-forwarded-for', 'x-real-ip', 'x-original-forwarded-for', 'cf-connecting-ip', 'true-client-ip',
         'x-client-ip', 'x-cluster-client-ip', 'fastly-client-ip'];
@@ -370,7 +371,7 @@ final class XDefend
      * - persisted otherwise. A peer that is not a trusted proxy is judged by itself, never by headers: a public peer is
      *   persisted whatever X-Forwarded-For / Forwarded say (a direct attacker adding them must not dodge the block).
      */
-    private function persist(callable $change, array $info, $ip): void
+    private function persist(callable $change, array $info, $ip, int $budgetNs = SharedState::LOCK_BUDGET_NS): void
     {
         $st = $this->store;
         $tell = $this->userOnError ? fn (\Throwable $e) => $this->onError($e) : null;
@@ -392,7 +393,7 @@ final class XDefend
             return;
         }
         if ($this->ipOf === null && $this->proxyHops <= 0 && $this->proxyTrust($info) !== 'explicit') {
-            if (self::forwarding($info)) {
+            if (self::clientAddressHeader($info)) {
                 SharedState::tellOnce($tell, self::MSG_FORWARDED, $st); // persisted all the same (see above)
             }
             if (array_key_exists('peer', $info) && $this->srcKey($info['ip'] ?? null) !== $this->srcKey($info['peer'])) {
@@ -411,7 +412,7 @@ final class XDefend
                 $ran = true;
                 $change();
                 return $this->export();
-            });
+            }, $budgetNs);
         } catch (\Throwable $e) {
             if ($e->getMessage() === SharedState::BUSY) {
                 $this->storeError($e); // the store stays on: only this change is kept in this request alone
@@ -444,9 +445,26 @@ final class XDefend
         return $t === 'explicit' || $t === 'catchAll' ? $t : null;
     }
 
+    /**
+     * true when a proxy is in front (or a caller poses as one): any X-Forwarded-* header (X-Forwarded-Proto / -Host /
+     * -Port alone too), any Forwarded, or a client-address header (clientAddressHeader()). Under catch-all trust this
+     * turns carry-over off (noCarryOver()) and is reported once (MSG_CATCH_ALL).
+     */
+    public static function proxied(array $info): bool
+    {
+        foreach ((array) ($info['headers'] ?? []) as $h => $_) {
+            $h = Js::lower((string) $h);
+            if ($h === 'forwarded' || strncmp($h, 'x-forwarded-', 12) === 0 || in_array($h, self::FORWARDING, true)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** true when the request carries a client-address header: X-Forwarded-For, X-Real-IP or another one in
-     * self::FORWARDING, or Forwarded with a for= parameter (never X-Forwarded-Proto / -Host / -Port alone) */
-    public static function forwarding(array $info): bool
+     * self::FORWARDING, or Forwarded with a for= parameter (never X-Forwarded-Proto / -Host / -Port alone).
+     * Only words a report (MSG_FORWARDED); proxied() decides carry-over. */
+    public static function clientAddressHeader(array $info): bool
     {
         foreach ((array) ($info['headers'] ?? []) as $h => $v) {
             $h = Js::lower((string) $h);
@@ -480,13 +498,21 @@ final class XDefend
     /**
      * the reason a table change is dropped entirely (store and memory), else null: catch-all trusted proxies with a
      * getClientIp() other than the peer or any forwarding header (any caller could have chosen it, and the peer may be
-     * a proxy shared by all), or an explicitly trusted proxy that forwarded no client (its own address stands for every
-     * visitor) or whose resolved client is a shared address (a CDN edge or private hop it was not told to trust).
+     * a proxy shared by all), an explicitly trusted proxy that forwarded no client (its own address stands for every
+     * visitor) or whose resolved client is a shared address (a CDN edge or private hop it was not told to trust), or
+     * with proxyHops > 0 a client taken from X-Forwarded-For that is itself a shared address (FIX-LIST item 20: dropped
+     * from memory too, so a long-lived guard without a store does not block everyone on that hop either).
      */
     private function noCarryOver(array $info): ?string
     {
+        if ($this->ipOf === null && $this->proxyHops > 0 && ($info['ipSource'] ?? null) === 'xff'
+            && self::sharedAddress($info['ip'] ?? null)) {
+            // the proxyHops-th X-Forwarded-For entry is itself a shared hop (a CDN edge, CGNAT or private proxy in
+            // front of the one you counted): every visitor on it would share the block
+            return self::MSG_XFF_SHARED;
+        }
         $t = $this->proxyTrust($info);
-        if ($t === 'catchAll' && (self::clientDiffers($info) || self::forwarding($info))) {
+        if ($t === 'catchAll' && (self::clientDiffers($info) || self::proxied($info))) {
             // a forwarding header under catch-all trust: getClientIp() was chosen by the caller even when it
             // equals the peer (X-Forwarded-For: <the proxy's own address> must not block everyone behind it)
             return self::MSG_CATCH_ALL;
@@ -509,12 +535,8 @@ final class XDefend
             return null; // the operator told us how to find the client address
         }
         if ($this->proxyHops > 0) {
+            // a shared client from X-Forwarded-For is dropped entirely by noCarryOver()
             $src = $info['ipSource'] ?? null;
-            if ($src === 'xff' && self::sharedAddress($info['ip'] ?? null)) {
-                // the proxyHops-th X-Forwarded-For entry is itself a shared hop (a CDN edge, CGNAT or private proxy in
-                // front of the one you counted): every visitor on it would share the block
-                return self::MSG_XFF_SHARED;
-            }
             return $src === 'peer' && self::sharedAddress($info['ip'] ?? null) ? self::MSG_FEW_HOPS : null;
         }
         return self::sharedAddress(array_key_exists('peer', $info) ? $info['peer'] : ($info['ip'] ?? null)) ? self::MSG_SKIPPED : null;
@@ -1303,7 +1325,7 @@ final class XDefend
         try {
             $resp = Rules::$SPEC['guard']['responses'];
             $ip = $this->blockSource($info);
-            if ($this->proxyTrust($info) === 'catchAll' && self::forwarding($info)) {
+            if ($this->proxyTrust($info) === 'catchAll' && self::proxied($info)) {
                 $this->reportOnce(self::MSG_CATCH_ALL); // on the first such request, not only at a decoy or a match
             }
             $blocking = $this->mode() === 'block';
@@ -1333,7 +1355,8 @@ final class XDefend
                         if ($blocking) {
                             // no store write when it cannot change anything (already blocked to a later time)
                             if ($this->blockMs > 0 && !$this->blockCovered($ip, $this->now() + $this->blockMs)) {
-                                $this->persist(fn () => $this->blockIp($ip, $this->blockMs), $info, $ip);
+                                // a decoy block may wait ~25 ms for a busy record (rare, and worth carrying over)
+                                $this->persist(fn () => $this->blockIp($ip, $this->blockMs), $info, $ip, SharedState::DECOY_LOCK_BUDGET_NS);
                             }
                         } else {
                             $this->blockIp($ip, $this->blockMs);

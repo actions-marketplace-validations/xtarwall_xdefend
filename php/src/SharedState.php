@@ -44,9 +44,12 @@ final class SharedState
     /** neither default folder is usable (another local user owns it, or it is open to others or a symlink) */
     public const NO_FOLDER = 'xdefend shared state: the default store folders are refused (owned by another user, open to others or a symlink); set XDEFEND_SHARED_STATE_DIR (or the sharedState dir option) to a 0700 folder of yours';
     private const VERSION = 2;
-    /** the bounded lock retry: at most this many tries and this long in all */
-    private const LOCK_TRIES = 50;
-    private const LOCK_BUDGET_NS = 1000000;
+    /** the bounded lock wait (FIX-LIST item 23): a rule match waits about 1 ms in all, a decoy block about 25 ms */
+    public const LOCK_BUDGET_NS = 1000000;
+    public const DECOY_LOCK_BUDGET_NS = 25000000;
+    /** the backoff between tries: from this many microseconds, doubling, at most LOCK_SLEEP_MAX_US */
+    private const LOCK_SLEEP_US = 20;
+    private const LOCK_SLEEP_MAX_US = 2000;
     /** a temp file older than this (seconds) was left by a killed worker and is swept */
     private const TMP_AGE = 300;
     /** a once-only message is told again after this long (seconds) */
@@ -284,19 +287,20 @@ final class SharedState
 
     /**
      * read-modify-write of one record under its exclusive lock: $fn(?array tables): array tables. The lock is tried
-     * with LOCK_NB and a bounded retry; not free in time = RuntimeException(BUSY) and nothing written (the caller keeps
-     * the change in this request only).
+     * with LOCK_NB and a bounded retry with backoff for at most $budgetNs (LOCK_BUDGET_NS ~1 ms for a rule match,
+     * DECOY_LOCK_BUDGET_NS ~25 ms for a decoy block); not free in time = RuntimeException(BUSY) and nothing written (the
+     * caller keeps the change in this request only).
      */
-    public function update(string $rid, callable $fn): void
+    public function update(string $rid, callable $fn, int $budgetNs = self::LOCK_BUDGET_NS): void
     {
         if ($this->backend === 'apcu') {
-            $this->apcuUpdate($rid, $fn);
+            $this->apcuUpdate($rid, $fn, $budgetNs);
             return;
         }
         $lock = $this->open($this->file('r-' . $rid . '.lock'));
         $got = false;
         try {
-            $got = self::retry(static fn (): bool => flock($lock, LOCK_EX | LOCK_NB));
+            $got = self::retry(static fn (): bool => flock($lock, LOCK_EX | LOCK_NB), $budgetNs);
             if (!$got) {
                 throw new \RuntimeException(self::BUSY);
             }
@@ -313,20 +317,25 @@ final class SharedState
         }
     }
 
-    /** try $try until it returns true: at most LOCK_TRIES times within LOCK_BUDGET_NS */
-    private static function retry(callable $try): bool
+    /**
+     * try $try until it returns true, within $budgetNs in all: the first try at once, then sleeps from LOCK_SLEEP_US
+     * doubling to LOCK_SLEEP_MAX_US, the last one clamped to what is left of the budget
+     */
+    private static function retry(callable $try, int $budgetNs): bool
     {
         $t0 = hrtime(true);
-        for ($i = 0; $i < self::LOCK_TRIES; $i++) {
+        $sleep = self::LOCK_SLEEP_US;
+        while (true) {
             if ($try()) {
                 return true;
             }
-            if (hrtime(true) - $t0 >= self::LOCK_BUDGET_NS) {
-                break;
+            $left = $budgetNs - (hrtime(true) - $t0);
+            if ($left <= 0) {
+                return false;
             }
-            usleep(20);
+            usleep(max(1, min($sleep, intdiv($left, 1000))));
+            $sleep = min(self::LOCK_SLEEP_MAX_US, $sleep * 2);
         }
-        return false;
     }
 
     /** unlink this namespace's temp files older than TMP_AGE (left by a worker killed between write and rename) */
@@ -385,11 +394,11 @@ final class SharedState
     }
 
     /** APCu: an owned lock per record (random token, released only by its owner); no lock = no write (BUSY) */
-    private function apcuUpdate(string $rid, callable $fn): void
+    private function apcuUpdate(string $rid, callable $fn, int $budgetNs): void
     {
         $lock = $this->apcuName('lock:' . $rid);
         $token = bin2hex(random_bytes(16));
-        if (!self::retry(static fn (): bool => (bool) self::apcu('add', $lock, $token, 2))) {
+        if (!self::retry(static fn (): bool => (bool) self::apcu('add', $lock, $token, 2), $budgetNs)) {
             throw new \RuntimeException(self::BUSY);
         }
         try {

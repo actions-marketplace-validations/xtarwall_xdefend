@@ -522,8 +522,21 @@ T::test('shared state: proxyHops 1 + X-Forwarded-For "<attacker>, 162.158.1.1" (
     T::eq(403, xdSharedGuard($dir, $errs, $h1)->decide(xdReq('/', '198.51.100.32') + ['ipSource' => 'xff'])['respond']['status'] ?? null, 'public xff client persisted');
 });
 
-T::test('forwarding(): client-address headers only (FIX-LIST 18): X-Forwarded-Proto / -Host / -Port and Forwarded without for= are not', function (): void {
-    $f = static fn (array $h) => XDefend\XDefend::forwarding(['headers' => $h]);
+T::test('proxied() (FIX-LIST 19): any X-Forwarded-*, any Forwarded or a client-address header; nothing else', function (): void {
+    $p = static fn (array $h) => XDefend\XDefend::proxied(['headers' => $h]);
+    foreach (['X-Forwarded-For' => '1.2.3.4', 'X-Forwarded-Proto' => 'https', 'x-forwarded-host' => 'shop.example',
+        'X-Forwarded-Port' => '443', 'X-Forwarded-Prefix' => '/app', 'Forwarded' => 'proto=https', 'forwarded' => ['by=10.0.0.1'],
+        'X-Real-IP' => '1.2.3.4', 'CF-Connecting-IP' => '1.2.3.4', 'Fastly-Client-IP' => '1.2.3.4'] as $h => $v) {
+        T::ok($p([$h => $v]), "$h means a proxy");
+    }
+    foreach (['Host' => 'shop.example', 'X-Forwarded' => 'x', 'Via' => '1.1 lb', 'User-Agent' => 'x', 'X-Request-Id' => '1'] as $h => $v) {
+        T::ok(!$p([$h => $v]), "$h does not");
+    }
+    T::ok(!$p([]), 'no headers: not proxied');
+});
+
+T::test('clientAddressHeader(): client-address headers only (words MSG_FORWARDED): X-Forwarded-Proto / -Host / -Port and Forwarded without for= are not', function (): void {
+    $f = static fn (array $h) => XDefend\XDefend::clientAddressHeader(['headers' => $h]);
     foreach (['X-Forwarded-For' => '1.2.3.4', 'x-real-ip' => '1.2.3.4', 'X-Original-Forwarded-For' => '1.2.3.4',
         'CF-Connecting-IP' => '1.2.3.4', 'True-Client-IP' => '1.2.3.4', 'X-Client-IP' => '1.2.3.4',
         'X-Cluster-Client-IP' => '1.2.3.4', 'Fastly-Client-IP' => '1.2.3.4', 'Forwarded' => 'for=1.2.3.4',
@@ -730,4 +743,72 @@ T::test('shared state: a refused default folder (another user pre-created it) fa
         @chmod($first, 0700);
         @chmod($second, 0700);
     }
+});
+
+// ---- XD-FIX68B (24 Dec): FIX-LIST items 19-23 ----
+
+T::test('FIX-LIST 20: proxyHops + a shared X-Forwarded-For client, sharedState => false, ONE long-lived guard: no in-memory block either, told once', function (): void {
+    XDefend\SharedState::resetToldForTests();
+    $errs = [];
+    $g = XDefend\XDefend::create(['mode' => 'block', 'hints' => false, 'sharedState' => false, 'proxyHops' => 1,
+        'decoys' => ['routes' => [['decoyId' => 'd1', 'path' => '/admin-old']]],
+        'onError' => static function (\Throwable $e) use (&$errs): void {
+            $errs[] = $e->getMessage();
+        }]);
+    T::eq(null, $g->sharedState(), 'no store');
+    foreach (['162.158.1.1', '10.0.0.9', '100.64.3.3'] as $ip) {
+        T::eq(404, $g->decide(xdReq('/admin-old', $ip) + ['ipSource' => 'xff'])['respond']['status'] ?? null, "decoy 404 ($ip)");
+        T::eq(null, $g->decide(xdReq('/', $ip) + ['ipSource' => 'xff'])['respond'], "the next visitor on $ip is not blocked in memory");
+    }
+    T::eq([XDefend\XDefend::MSG_XFF_SHARED], $errs, 'reported once');
+    // control: a public client from X-Forwarded-For is still blocked in memory
+    $g->decide(xdReq('/admin-old', '198.51.100.40') + ['ipSource' => 'xff']);
+    T::eq(403, $g->decide(xdReq('/', '198.51.100.40') + ['ipSource' => 'xff'])['respond']['status'] ?? null, 'public xff client blocked');
+    // ipOf wins: the operator named the client
+    $g = XDefend\XDefend::create(['mode' => 'block', 'hints' => false, 'sharedState' => false, 'proxyHops' => 1, 'ipOf' => static fn () => '10.0.0.9',
+        'decoys' => ['routes' => [['decoyId' => 'd1', 'path' => '/admin-old']]]]);
+    $g->decide(xdReq('/admin-old', '10.0.0.9') + ['ipSource' => 'ipOf']);
+    T::eq(403, $g->decide(xdReq('/', '10.0.0.9') + ['ipSource' => 'ipOf'])['respond']['status'] ?? null, 'ipOf: blocked');
+});
+
+T::test('FIX-LIST 23: a busy record: a decoy block waits ~25 ms (bounded) before "store busy", a rule match keeps the ~1 ms budget', function (): void {
+    XDefend\SharedState::resetToldForTests();
+    $dir = xdTmpDir();
+    $errs = [];
+    $ip = '203.0.113.93';
+    xdSharedGuard($dir, $errs)->decide(xdReq('/', $ip)); // warm: key, folder, rules
+    $lock = $dir . '/xdefend-' . substr(hash('sha256', 'fix'), 0, 24) . '-r-' . xdRecord($dir, 'fix', $ip) . '.lock';
+    $old = umask(0077);
+    $h = fopen($lock, 'c+');
+    umask($old);
+    T::ok(flock($h, LOCK_EX), 'the test holds the record lock');
+    $median = static function (array $xs): float {
+        sort($xs);
+        return $xs[intdiv(count($xs), 2)];
+    };
+    try {
+        $match = [];
+        $decoy = [];
+        for ($i = 0; $i < 5; $i++) {
+            $g = xdSharedGuard($dir, $errs);
+            $t0 = hrtime(true);
+            T::eq(403, $g->decide(xdReq('/?file=../../../../etc/passwd', $ip))['respond']['status'] ?? null, "match $i answered");
+            $match[] = (hrtime(true) - $t0) / 1e6;
+            $g = xdSharedGuard($dir, $errs);
+            $t0 = hrtime(true);
+            T::eq(404, $g->decide(xdReq('/admin-old', $ip))['respond']['status'] ?? null, "decoy $i answered");
+            $decoy[] = (hrtime(true) - $t0) / 1e6;
+        }
+        T::ok($median($decoy) >= 20.0, sprintf('a decoy block waits for the lock (median %.2f ms)', $median($decoy)));
+        T::ok(max($decoy) < 50.0, sprintf('and the wait is bounded (max %.2f ms)', max($decoy)));
+        T::ok($median($match) < 5.0, sprintf('a rule match keeps the ~1 ms budget (median %.2f ms)', $median($match)));
+        T::eq(1, count(array_keys($errs, XDefend\SharedState::BUSY, true)), 'busy told once');
+    } finally {
+        flock($h, LOCK_UN);
+        fclose($h);
+    }
+    // nothing was written while busy; once the record is free the decoy block lands
+    T::eq(null, xdSharedGuard($dir, $errs)->decide(xdReq('/', $ip))['respond'], 'nothing written while busy');
+    xdSharedGuard($dir, $errs)->decide(xdReq('/admin-old', $ip));
+    T::eq(403, xdSharedGuard($dir, $errs)->decide(xdReq('/', $ip))['respond']['status'] ?? null, 'a free record carries the block');
 });

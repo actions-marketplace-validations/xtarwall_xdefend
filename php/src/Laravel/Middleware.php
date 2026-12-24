@@ -75,7 +75,7 @@ final class Middleware
         if ($this->guard->ipOf !== null || $this->guard->proxyHops > 0 || !array_key_exists('peer', $info)) {
             return;
         }
-        if (\Symfony\Component\HttpFoundation\Request::getTrustedProxies() === [] && XDefend::forwarding($info)
+        if (\Symfony\Component\HttpFoundation\Request::getTrustedProxies() === [] && XDefend::proxied($info)
             && XDefend::sharedAddress($info['peer'])) {
             $this->guard->reportOnce(XDefend::MSG_AFTER_TRUST_PROXIES);
         }
