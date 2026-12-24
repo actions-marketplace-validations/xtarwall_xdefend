@@ -45,6 +45,14 @@ test("default off: absent, false, or empty markers = no-op; a too-short / string
 });
 
 // ---- Express / node:http: block ------------------------------------------------------------------------------------
+test("express block: writeHead(200,{gzip}) then writeHead(500) then a marker body -> 403 (the replayed head rules lookups)", async () => {
+  const g = createLiveGuard({ mode: "block", responseTripwire: { markers: [MARK] } });
+  const server = serve(g, (req, res) => { res.writeHead(200, { "content-encoding": "gzip" }); res.writeHead(500); res.end(MARK); });
+  const r = await hit(server);
+  assert.equal(r.status, 403);
+  assert.doesNotMatch(r.text, /CANARY/);
+});
+
 test("express block: a marker in the response body -> 403, the original body is NOT sent", async () => {
   const g = createLiveGuard({ mode: "block", responseTripwire: { markers: [MARK] } });
   const server = serve(g, (req, res) => { res.setHeader("content-type", "application/json"); res.setHeader("x-secret", "1"); res.end(JSON.stringify({ apiKey: MARK, rows: 9999 })); });

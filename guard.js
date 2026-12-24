@@ -1188,8 +1188,11 @@ export function createLiveGuard(opts = {}) {
 
     if (origWriteHead) res.writeHead = function (...args) {
       try {
+        // while buffering, the head that will be replayed IS this one, so lookups must read the same args (a second
+        // writeHead without headers must not leave an older content-encoding in force); once live, Node's implicit
+        // writeHead(status) carries no headers and must not erase what the app declared.
+        if (state === "buffering") { headArgs = args; seenHead = args; if (typeof args[0] === "number") res.statusCode = args[0]; return res; }
         if (writeHeadHasHeaders(args)) seenHead = args;
-        if (state === "buffering") { headArgs = args; if (typeof args[0] === "number") res.statusCode = args[0]; return res; }
         t.freeze();
       } catch (e) { onError(e); }
       return origWriteHead.apply(res, args);
