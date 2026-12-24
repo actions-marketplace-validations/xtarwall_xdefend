@@ -6,7 +6,7 @@
   local user can pre-create them: their names are guessable), the store uses `~/.cache/xdefend` in the PHP user's own
   home (from `posix_getpwuid()`, else `$HOME`), checked the same way (ours, `0700`, not a symlink), and never when that
   home is, holds or sits under the web server's document root (the store and its key could be served; the store is then
-  off with the same `NO_FOLDER` message as before). Tested with one
+  off with the `NO_FOLDER` outcome of 0.1.7). Tested with one
   temp default open to others and the other a symlink (XD-REVIEW2 finding 4).
 - **PHP shared store: small network shares only when a family's half is nearly full, with a ceiling below that.** The
   per-network block and hold shares (4 per /16 or /32, 2 per /24 or /48 in a record) apply in full once that family's
