@@ -1067,24 +1067,33 @@ Each port's own README has the full detail; the residuals below are copied from 
 - **PHP** — `XDefend::create(['responseTripwire' => ['markers' => [...]]])`; plain PHP via `Globals::guard([...])` first
   in `index.php`, or the PSR-15 / Laravel / Symfony adapters. Scans an output buffer (plain PHP), the handler's response
   body (PSR-15) or the Response before it is sent (Laravel, Symfony), as UTF-8 and in the declared charset. Compression:
-  mount `ob_gzhandler` / compression OUTSIDE the guard. Left: `prepend.php` cannot turn the tripwire on (no environment
-  setting); `getallheaders()` still shows the client's `Range` / `Accept-Encoding`; a plain `flush()` without
+  mount `ob_gzhandler` / compression OUTSIDE the guard. `prepend.php` turns it on from the environment
+  (`XDEFEND_TRIPWIRE_MARKERS` or `_FILE`, `XDEFEND_TRIPWIRE_MAX_SCAN`, `XDEFEND_TRIPWIRE_ON_TIMEOUT`, the front door's
+  rules). Left: `getallheaders()` still shows the client's `Range` / `Accept-Encoding`; a plain `flush()` without
   `ob_flush()` does not release held bytes in block mode; an app that removes the guard's buffer
-  (`while (ob_get_level()) ob_end_clean(); readfile($f);`) sends what follows unscanned and with no event; a Symfony /
-  Laravel `StreamedResponse` and a non-seekable PSR-15 body without a StreamFactory are `not_scannable`; mount error
-  middleware INSIDE the guard so error pages are scanned.
+  (`while (ob_get_level()) ob_end_clean(); readfile($f);`) sends what follows unscanned, with a `not_scannable` event
+  (use PSR-15 / Laravel / Symfony for download routes); a Symfony / Laravel `StreamedResponse` and a non-seekable PSR-15
+  body without a StreamFactory are `not_scannable`; a clean 206 / `Content-Range` body the app builds itself is not
+  flagged `not_scannable`; mount error middleware INSIDE the guard so error pages are scanned.
 - **Ruby** — `use XDefend::Rack, response_tripwire: { markers: [...] }` (Rack, Rails, Sinatra). Holds the body's parts
   up to `max_scan` bytes (a `to_path` file body has its file's head read), as UTF-8 and in the declared charset.
-  Compression: mount `Rack::Deflater` OUTSIDE the guard. A Rack 3 streaming body (`call(stream)`) or a hijacked response
-  is `not_scannable`. Left: Rack has no flush, so nothing goes out early in block mode except an event stream; an
-  exception the app raises is not a response (mount error pages, e.g. `ActionDispatch::ShowExceptions`, INSIDE the
-  guard).
-- **Rust** — `Options { response_tripwire: Some(xdefend::ResponseTripwire { markers, ..Default::default() }), .. }` on
-  the tower layer (axum, hyper, anything on tower). <!-- FIN-B: the final tower layer API for the tripwire goes here. -->
-  Scans as UTF-8 and in a windows-1252 / ISO-8859-1 or UTF-16 charset named in Content-Type; any other long-lived
-  stream than `text/event-stream` is held until `max_scan` bytes or its end. A charset the crate cannot decode (for
-  example Shift_JIS) or a 101 upgrade is `not_scannable`. Left: the actix-web adapter cannot scan responses yet (with the
-  option set every response it serves gets `not_scannable`); `on_timeout` has no effect.
+  Compression: mount `Rack::Deflater` OUTSIDE the guard. A Rack 3 streaming body (`call(stream)`), a hijacked response
+  or a sendfile-offloaded body (`X-Sendfile` / `X-Accel-Redirect` / `X-Lighttpd-Send-File`) is `not_scannable`; a
+  `Rack::Sendfile` inside the guard is switched off while the app runs, so its file is scanned. Left: Rack has no flush,
+  so nothing goes out early in block mode except an event stream; an exception the app raises is not a response (mount
+  error pages, e.g. `ActionDispatch::ShowExceptions`, INSIDE the guard); a clean 206 / `Content-Range` body the app
+  builds itself is not flagged `not_scannable`.
+- **Rust** — `Options { response_tripwire: Some(xdefend::ResponseTripwire { markers, ..Default::default() }), .. }`,
+  then `xdefend::tower::XDefendLayer::new(o).tripwire()` (or `XDefendTripLayer::new(o)`) on axum, hyper or anything on
+  tower. Its service's response body must be a `xdefend::tower::ResponseBody`: axum's `Body` (feature `axum`) or
+  http-body-util's `BoxBody` / `UnsyncBoxBody`. The plain `XDefendLayer::new` keeps taking any `From<String>` body
+  (`String`, `Full<Bytes>`) and never scans: with the option set, every response gets a `not_scannable` event and
+  `on_error` one warning naming `.tripwire()`. Scans as UTF-8 and in a windows-1252 / ISO-8859-1 or UTF-16 charset named
+  in Content-Type (a UTF-16 label other than `utf-16le` is read both ways); any other long-lived stream than
+  `text/event-stream` is held until `max_scan` bytes or its end. A charset the crate cannot decode (for example
+  Shift_JIS) is still searched as UTF-8 and a clean, non-empty body is then `not_scannable`; so are a clean 206 /
+  `Content-Range` body and a 101 upgrade. Left: the actix-web adapter cannot scan responses yet (with the option set
+  every response it serves gets `not_scannable`); `on_timeout` has no effect.
 - **.NET (ASP.NET Core)** — `builder.Services.AddXDefend(o => o.Mode(Mode.Block).ResponseTripwire(new[] { ... }))`.
   Scans `Response.Body`, `Response.BodyWriter`, `SendFileAsync` and `CompleteAsync` (and error pages written by an
   exception handler inside the guard), as UTF-8 and in a charset .NET decodes (UTF-16, UTF-32, ISO-8859-1); an explicit
@@ -1092,7 +1101,12 @@ Each port's own README has the full detail; the residuals below are copied from 
   the guard. Left: windows-1252 and other code pages need `CodePagesEncodingProvider` registered (else
   `not_scannable`); a body that went live while the app ran (over `maxScan`, after a flush, an event stream) goes out
   uncompressed; a 101 upgrade is `not_scannable`; `onTimeout` has no effect.
-- **Front door** (`front/`) — does not take tripwire settings yet: turn it on in the app's own runtime guard above.
+- **Front door** (`front/`) — the reverse proxy takes `XDEFEND_TRIPWIRE_MARKERS` (or `_FILE`),
+  `XDEFEND_TRIPWIRE_MAX_SCAN` and `XDEFEND_TRIPWIRE_ON_TIMEOUT`, and the Cloudflare Worker reads the same (the library's
+  Worker scan); the proxy asks upstream for `identity` and the whole response and bounds a block-mode scan to 1 s. Left:
+  forward-auth never sees the response, and the Lambda, Cloud Functions, Azure Functions and Lambda@Edge wrappers refuse
+  the tripwire settings by name (stop at start): turn it on in the app's own runtime guard above there. Table in
+  [front/README.md](front/README.md#trap-settings-decoys-canary-keys-honey-records-strict-uploads-repeat-limits-response-tripwire).
 
 ### JavaScript (`express()` / `worker()`)
 

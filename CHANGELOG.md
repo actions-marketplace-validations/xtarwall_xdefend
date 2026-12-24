@@ -56,7 +56,15 @@
 - **JVM:** one decision event per response, as guard.js: an observe-mode `sendError(sc, msg)` after a committed body
   that carried a marker no longer adds a second `observed` event (after the commit the container never sends `msg`, so
   it is not counted).
-<!-- FIN-B: Rust tower layer API line (final shape) + version note goes here. -->
+- **Rust:** the response tripwire is `XDefendLayer::new(o).tripwire()` / `XDefendTripLayer` (its service's body must be
+  a `xdefend::tower::ResponseBody`: axum's `Body` with feature `axum`, or http-body-util's `BoxBody` / `UnsyncBoxBody`).
+  `XDefendLayer` keeps its `R: From<String>` response-body bound, so `String` and `Full<Bytes>` tower services compile
+  again; a plain layer with the option set gives each response a `not_scannable` event and one `on_error` warning
+  naming `.tripwire()`. axum's `Body` implements `ResponseBody` only with feature `axum`; the `axum-core` dependency is
+  removed. An undecodable charset is scanned as UTF-8 (`not_scannable` when clean and non-empty); UTF-16 labels other
+  than `utf-16le` are read both ways; a clean 206 / `Content-Range` response is `not_scannable` (guard.js parity).
+  Version note: crates.io already has 0.2.0 (checked 24 Dec 2026) and `rust/Cargo.toml` still says 0.2.0; `Options`
+  gained the public field `response_tripwire`, so the crate needs 0.3.0 at its release (not bumped here).
 - **Response tripwire (JavaScript): review fixes.** (1) With `compression()` mounted OUTSIDE the guard (the README's own
   setup), `express()` no longer mistakes the outer layer's `Content-Encoding: gzip` for the app's: the app's
   content-encoding is snapshotted once, just before the head or the first byte leaves the guard, and only that snapshot
