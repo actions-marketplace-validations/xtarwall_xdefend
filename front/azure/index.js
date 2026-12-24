@@ -12,6 +12,7 @@
 // same rules as every front-door adapter (front/README.md). Your handler gets the request with every client forwarding
 // header removed (Azure's X-Forwarded-Proto kept) and X-Forwarded-For / X-Real-IP set to the client IP computed here.
 import { createLiveGuard } from "@xtarwall/xdefend";
+import { trapOptionsSync } from "../traps.js";
 import { parseMode, parseList, fromForwardedFor, logDecision, jsonLog, bodyPolicy, bodyText, bodyGate, decideViews, isBlocking, readPrefix, rewriteForwarding, MAX_BODY } from "../shared.js";
 
 const headerOf = (headers, name) => (typeof headers?.get === "function" ? headers.get(name) : headers?.[name] ?? headers?.[name.toLowerCase()]) ?? undefined;
@@ -19,18 +20,24 @@ const headerOf = (headers, name) => (typeof headers?.get === "function" ? header
 /**
  * @param {Function} handler  your HTTP-trigger handler
  * @param {{ guard?: any, mode?: "observe"|"block", guardOptions?: object, ipOf?: (headers: any) => string | undefined, inspectBody?: boolean,
- *   maxBody?: number, uninspectable?: "refuse"|"pass", oversizeBody?: "refuse"|"pass-binary"|"pass", log?: false | ((rec: object) => void) }} [opts]
+ *   maxBody?: number, uninspectable?: "refuse"|"pass", oversizeBody?: "refuse"|"pass-binary"|"pass", log?: false | ((rec: object) => void),
+ *   env?: Record<string, string | undefined> }} [opts]  env = the XDEFEND_* settings (default process.env), trap settings
+ *   included (front/README.md "Trap settings"; a bad value throws)
  */
 export function withXDefend(handler, opts = {}) {
   if (typeof handler !== "function") throw new Error("withXDefend: handler must be a function");
+  const env = opts.env ?? process.env;
+  // trap settings (decoy routes, canary keys, block seconds, repeat limits) from env, checked once at cold start; the
+  // tripwire, honey records and strict uploads are refused here by name (this wrapper never sees the response)
   const guard = opts.guard || createLiveGuard({
-    mode: parseMode(opts.mode ?? process.env.XDEFEND_MODE, (m) => console.warn(m)),
-    disable: parseList(process.env.XDEFEND_DISABLE),
+    mode: parseMode(opts.mode ?? env.XDEFEND_MODE, (m) => console.warn(m)),
+    disable: parseList(env.XDEFEND_DISABLE),
     hints: false,
+    ...trapOptionsSync(env, "function").guardOptions,
     ...(opts.guardOptions || {}),
   });
   const log = opts.log === false ? null : typeof opts.log === "function" ? opts.log : jsonLog;
-  const policy = bodyPolicy(opts, process.env);
+  const policy = bodyPolicy(opts, env);
   const ipOf = typeof opts.ipOf === "function" ? opts.ipOf : (headers) => fromForwardedFor(headerOf(headers, "x-forwarded-for"), 1);
 
   /** bodyFn() = { bytes, more } (the first maxBody + 1 bytes) or { parsed } or undefined */

@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+- **Front door: trap settings.** The reverse proxy (`front/proxy`) now takes decoy routes (`XDEFEND_DECOY_ROUTES`),
+  canary keys (`XDEFEND_CANARY_KEYS` or `_FILE`, hashed at start, never logged), honey records (`XDEFEND_HONEY_RECORDS`:
+  the app names a served honey record in a response header the proxy strips), strict uploads
+  (`XDEFEND_STRICT_UPLOADS`: a body the rules could not fully read is refused whatever its `Content-Type` says), the source block length and repeat-source limits (`XDEFEND_BLOCK_SECONDS`,
+  `XDEFEND_REPEAT_LIMIT`) and the response tripwire (`XDEFEND_TRIPWIRE_MARKERS` or `_FILE`, `XDEFEND_TRIPWIRE_MAX_SCAN`,
+  `XDEFEND_TRIPWIRE_ON_TIMEOUT=open|closed`; the library's own scan, upstream asked for `identity` encoding and the whole
+  response, a block-mode scan bound of 1 s after which the held bytes are scanned and the rest refused (`closed`) or
+  delivered and still scanned live up to `maxScan` (`open`, the default: a marker found then cuts the response and drops
+  the upstream); a refused response drops the upstream instead of reading it to the end). Strict uploads judge the bytes:
+  a client charset counts only on a text type, and controls or a binary signature make a body unscanned; a real rule hit
+  in any body view wins over `body.unscanned`. Forward-auth takes decoys, canary keys, block
+  seconds and repeat limits, and refuses the body / response settings. Every value is checked at start; a bad one stops
+  the server with a message that never carries a key or a marker. All off unless set. The Lambda, Cloud Functions and
+  Azure Functions wrappers (and Lambda@Edge, through `opts.env`) read decoy routes, canary keys, block seconds and repeat
+  limits and refuse the tripwire, honey records and strict uploads by name; the Cloudflare Worker reads the same plus the
+  response tripwire (the library's Worker scan) and refuses honey records, strict uploads and `*_FILE`. One pure parser
+  (`front/traps-core.js`) checks them for every adapter.
+- **Front door: review fixes (PR #48).** Decoy routes match any spelling an upstream may route to the same handler
+  (percent-decoded unreserved characters and `%2F`, `//`, `;params`, `.` / `..`, `\`, case, a trailing `/`; the library's
+  `createDecoyGuard` gains this canonical match, with case folded only under the new `ignoreCase` option, which the front
+  door turns on). A mistyped `id=sha256:` canary, a marker longer than `XDEFEND_TRIPWIRE_MAX_SCAN` (counted in UTF-8 bytes),
+  a misspelt trap setting name and a honey header the traffic needs (`authorization`, `cookie`, `content-length`, ...)
+  stop the server. `XDEFEND_DECOY_ROUTES_FILE` and `XDEFEND_HONEY_RECORDS_FILE` are read. The tripwire's mode follows
+  the guard per request in the proxy and the Worker; the proxy finds markers in UTF-16 / UTF-32 and declared non-UTF-8
+  bodies, scans SSE live, never releases a held-back tail while the client is not reading, logs observe-mode hits at a
+  full window or an abort, and with `closed` refuses (`502`) SSE, an unknown charset or a content-encoding it cannot
+  read. The Worker drops `Range` / `If-Range`, asks for `identity`, refuses a `206` in block mode and takes
+  `opts.tripwire` beside `opts.guard`; Lambda@Edge reads `XDEFEND_MODE`, `XDEFEND_DISABLE` and the body settings from
+  `opts.env`.
 - **Docs:** install lines point at the registries; all eight runtimes are released.
 - **Response tripwire: a Worker scan timeout now scans the bytes already buffered first.** Previously a slow dump that
   timed out was reported as `scan_timeout` even when its buffered part already carried a honey-marker (security-review

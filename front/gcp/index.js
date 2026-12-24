@@ -15,26 +15,32 @@
 // Your function gets the request with every client forwarding header removed (Google's X-Forwarded-Proto kept) and
 // X-Forwarded-For / X-Real-IP set to the client IP computed here, so req.ip agrees with the guard.
 import { createLiveGuard } from "@xtarwall/xdefend";
+import { trapOptionsSync } from "../traps.js";
 import { parseMode, parseList, fromForwardedFor, logDecision, jsonLog, bodyPolicy, bodyText, bodyGate, decideViews, isBlocking, rewriteForwarding, MAX_BODY } from "../shared.js";
 
 /**
  * @param {(req: any, res: any) => any} fn  your HTTP function
  * @param {{ guard?: any, mode?: "observe"|"block", guardOptions?: object, trustProxy?: number, ipOf?: (req: any) => string | undefined,
  *   inspectBody?: boolean, maxBody?: number, uninspectable?: "refuse"|"pass", oversizeBody?: "refuse"|"pass-binary"|"pass",
- *   log?: false | ((rec: object) => void) }} [opts]  trustProxy = how many proxies append to X-Forwarded-For in front of the
+ *   log?: false | ((rec: object) => void), env?: Record<string, string | undefined> }} [opts]  env = the XDEFEND_* settings (default
+ *   process.env), read once here: trap settings too (front/README.md "Trap settings"; a bad value throws). trustProxy = how many proxies append to X-Forwarded-For in front of the
  *   function, read from the right (default 1: Google's front end)
  */
 export function withXDefend(fn, opts = {}) {
   if (typeof fn !== "function") throw new Error("withXDefend: fn must be a function");
+  const env = opts.env ?? process.env;
+  // trap settings (decoy routes, canary keys, block seconds, repeat limits) from env, checked once at cold start; the
+  // tripwire, honey records and strict uploads are refused here by name (this wrapper never sees the response)
   const guard = opts.guard || createLiveGuard({
-    mode: parseMode(opts.mode ?? process.env.XDEFEND_MODE, (m) => console.warn(m)),
-    disable: parseList(process.env.XDEFEND_DISABLE),
+    mode: parseMode(opts.mode ?? env.XDEFEND_MODE, (m) => console.warn(m)),
+    disable: parseList(env.XDEFEND_DISABLE),
     hints: false,
+    ...trapOptionsSync(env, "function").guardOptions,
     ...(opts.guardOptions || {}),
   });
   const log = opts.log === false ? null : typeof opts.log === "function" ? opts.log : jsonLog;
-  const policy = bodyPolicy(opts, process.env);
-  const t = opts.trustProxy ?? process.env.XDEFEND_TRUST_PROXY;
+  const policy = bodyPolicy(opts, env);
+  const t = opts.trustProxy ?? env.XDEFEND_TRUST_PROXY;
   const hops = t === undefined || t === "" ? 1 : Math.min(Math.max(Number(t) || 0, 0), 10);
   const ipOf = typeof opts.ipOf === "function" ? opts.ipOf
     : (req) => (hops > 0 ? fromForwardedFor(req.headers?.["x-forwarded-for"], hops) : undefined) || req.socket?.remoteAddress;
