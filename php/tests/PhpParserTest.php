@@ -160,3 +160,19 @@ T::test('http-cases-php.json: PHP reads each listed case as appReads (the proof 
     }
     T::ok(!$bad, implode("\n", $bad));
 });
+
+T::test('auto_prepend_file + XDEFEND_DECOYS (XD018 9): an env decoy route answers 404 and the next request from that source is 403; others 200', static function (): void {
+    $prepend = realpath(__DIR__ . '/../prepend.php');
+    $doc = __DIR__ . '/http';
+    $dir = sys_get_temp_dir() . '/xdefend-prepdecoy-' . bin2hex(random_bytes(6));
+    register_shutdown_function(static function () use ($dir): void {
+        exec('rm -rf ' . escapeshellarg($dir));
+    });
+    $p = Server::start('prepend-decoys', ['XDEFEND_MODE' => 'block', 'XDEFEND_HINTS' => '0', 'XDEFEND_PROXY_HOPS' => '1',
+        'XDEFEND_DECOYS' => '/app.php/old-admin,/wp-login.php', 'XDEFEND_SHARED_STATE' => 'file', 'XDEFEND_SHARED_STATE_DIR' => $dir],
+        [['-d', 'auto_prepend_file=' . $prepend], ['-t', $doc]]);
+    $get = static fn (string $t, string $ip) => Server::send($p, "GET $t HTTP/1.1\r\nHost: h.test\r\nX-Forwarded-For: $ip\r\nConnection: close\r\n\r\n");
+    T::eq(404, $get('/app.php/old-admin', '203.0.113.130')[0], 'the env decoy answers 404');
+    T::eq(403, $get('/app.php?q=shoes', '203.0.113.130')[0], 'the toucher is blocked on its next request');
+    T::eq(200, $get('/app.php?q=shoes', '203.0.113.131')[0], 'another visitor passes');
+});

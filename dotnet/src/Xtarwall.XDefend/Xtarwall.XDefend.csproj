@@ -4,7 +4,7 @@
     <RootNamespace>Xtarwall.XDefend</RootNamespace>
     <AssemblyName>Xtarwall.XDefend</AssemblyName>
     <PackageId>Xtarwall.XDefend</PackageId>
-    <Version>0.1.7</Version>
+    <Version>0.1.8</Version>
     <RepositoryType>git</RepositoryType>
     <Authors>Bhawesh Tibrewal</Authors>
     <Description>XDefend: an in-process request guard for ASP.NET Core (the same rules and answers as the JavaScript, Python, Go and JVM guards). Observe by default; an error inside the guard is never a silent pass; no network.</Description>

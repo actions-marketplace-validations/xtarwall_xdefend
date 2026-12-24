@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.1.8 (24 December 2026)
+
+The JavaScript package `@xtarwall/xdefend` (npm, JSR) and the Python, JVM, .NET and Ruby packages move to 0.1.8; Go is tagged
+`go/v0.1.8` and the PHP split `v0.1.8`. The Rust crate moves to **0.3.2** (no public API change: only the embedded rules
+version changed). The changes below are PHP-only, plus docs.
+
+- **PHP shared store: a third default folder.** When both temp-folder defaults are refused (on a shared host another
+  local user can pre-create them: their names are guessable), the store uses `~/.cache/xdefend` in the PHP user's own
+  home (from `posix_getpwuid()`, else `$HOME`), checked the same way (ours, `0700`, not a symlink), and never when that
+  home is, holds or sits under the web server's document root (the store and its key could be served; the store is then
+  off with the `NO_FOLDER` outcome of 0.1.7). Tested with one
+  temp default open to others and the other a symlink (XD-REVIEW2 finding 4).
+- **PHP shared store: small network shares only when a family's half is nearly full, with a ceiling below that.** The
+  per-network block and hold shares (4 per /16 or /32, 2 per /24 or /48 in a record) apply in full once that family's
+  half holds 24 of its 32 slots (3/4). Below that, a wide network may go past its 4 only while the half's wide networks
+  together hold fewer than 3 past theirs, so a rotating /48 in an otherwise quiet record carries up to 7 blocks (was 2)
+  and **filling a family's half still takes 8 or more distinct /16s or /32s** (the XD-REVIEW2 finding 1 bar; tested
+  with a greedy flood of blocks and of holds). Still never evicts a live block or hold and never blocks a network as a
+  whole; the two-network flood test of XD-REVIEW2 finding 1 still passes (fresh IPv4 and third-/32 decoy touchers are
+  403 on their next request). Repeat-match windows are unchanged from 0.1.7.
+- **PHP `prepend.php`: decoy routes from the environment.** `XDEFEND_DECOYS=/admin-old,/wp-login.php` (exact paths,
+  comma-separated; `/` alone is refused, as it would block every home-page visitor); a bad entry is written to the error
+  log and leaves only the decoy routes off. Tested under
+  `php -d auto_prepend_file=prepend.php -S` (404 on the decoy, 403 on that source's next request).
+
 ## 0.1.7 (24 December 2026)
 
 The JavaScript package `@xtarwall/xdefend` (npm, JSR) and the Python, JVM, .NET and Ruby packages move to 0.1.7; Go is tagged

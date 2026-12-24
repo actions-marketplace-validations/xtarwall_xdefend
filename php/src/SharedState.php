@@ -30,9 +30,12 @@ namespace XDefend;
  * list your visitors' addresses. Every write drops expired entries. Caps (FIX-LIST item 22): at most RECORD_CAP live
  * blocks, holds and repeat-match windows per table in a record (MAX_ENTRIES / 256), split by address family: FAMILY_CAP
  * (half) for IPv4 and FAMILY_CAP for IPv6, so an IPv6 flood never touches IPv4 carry-over (or the reverse). Within a
- * family one wide network (/16, /32) holds at most WIDE_SHARE (1/8 of the half) and one /24 or /48 at most NET_SHARE
- * (1/16), so filling a family's half takes 8 or more distinct /16s or /32s (the network keys carry a '4.' / '6.' family
- * tag outside the HMAC; an untagged older key counts only toward RECORD_CAP). A live block or hold is NEVER evicted to
+ * family, once its half holds SHARE_FROM (3/4) live blocks or holds, one wide network (/16, /32) gets no new one past
+ * WIDE_SHARE (1/8 of the half) and one /24 or /48 none past NET_SHARE (1/16); below 3/4 a network may go past its
+ * WIDE_SHARE only while the half's wide networks together hold fewer than WIDE_EXCESS (3) past theirs (0.1.8 items 6 and
+ * 12), so a lone rotating /48 carries up to 7 and filling a half still takes 8 or more distinct /16s or /32s
+ * (the network keys carry a '4.' / '6.' family tag outside the HMAC; an untagged older key counts only toward
+ * RECORD_CAP, and a key with no family keeps its shares always). A live block or hold is NEVER evicted to
  * make room and a network is never blocked as a
  * whole: at a cap the NEW block or hold is not carried over (told once, CAP), so a flood can neither unblock itself or
  * anyone else nor lock out a shared network; a decoy block refused at a cap takes no lock and writes nothing. Repeat-
@@ -53,18 +56,30 @@ final class SharedState
     public const RECORD_CAP = 64;
     /** each address family's half of a record's table (XD-REVIEW2 finding 1): an IPv6 flood never fills the IPv4 half */
     public const FAMILY_CAP = 32;
-    /** one wide network (IPv4 /16, IPv6 /32) in a family's half: 1/8 of it, so filling a half takes 8+ such networks */
+    /** one wide network (IPv4 /16, IPv6 /32) in a family's half: 1/8 of it (past it below SHARE_FROM only within WIDE_EXCESS; filling a half takes 8+ such networks) */
     public const WIDE_SHARE = 4;
     /** one IPv4 /24 or IPv6 /48 in a family's half: 1/16 of it */
     public const NET_SHARE = 2;
+    /**
+     * the small shares (WIDE_SHARE, NET_SHARE) apply to blocks and holds only once a family's half holds this many live
+     * entries (3/4 of FAMILY_CAP; XDefend 0.1.8 item 6): below that a network may use free slots, so a rotating /48 in an
+     * otherwise empty record keeps carrying blocks. Never by eviction: at a cap the NEW entry is still not carried over.
+     */
+    public const SHARE_FROM = 24;
+    /**
+     * below SHARE_FROM, the slots that wide networks (/16, /32) together may hold past their WIDE_SHARE in a family's
+     * half (XDefend 0.1.8 item 12): 3, so a lone network carries up to 7 and filling a half still takes 8 or more
+     * distinct /16s or /32s (7 networks hold at most 7 x 4 + 3 = 31 of 32; XD-REVIEW2 finding 1's bar)
+     */
+    public const WIDE_EXCESS = 3;
     /** one record's size limit (a full record is about 24 KB) */
     public const MAX_BYTES = 256 * 1024;
     /** a record's lock was not free within the retry budget: the change is kept in this request only (fail open) */
     public const BUSY = 'xdefend shared state: store busy; this change kept in this request only';
     /** a cap was reached (a record's table, or one network's share of it): the NEW entry is not carried over */
     public const CAP = 'xdefend shared state: store cap reached for a network; this new block / hold is not carried over (existing ones stay)';
-    /** neither default folder is usable (another local user owns it, or it is open to others or a symlink) */
-    public const NO_FOLDER = 'xdefend shared state: the default store folders are refused (owned by another user, open to others or a symlink); set XDEFEND_SHARED_STATE_DIR (or the sharedState dir option) to a 0700 folder of yours';
+    /** none of the default folders is usable (another local user owns it, or it is open to others or a symlink; the home one also when it is, holds or sits under the document root) */
+    public const NO_FOLDER = 'xdefend shared state: the default store folders are refused (owned by another user, open to others or a symlink; ~/.cache/xdefend also when the home folder is, holds or sits under the document root); set XDEFEND_SHARED_STATE_DIR (or the sharedState dir option) to a 0700 folder of yours';
     private const VERSION = 2;
     /** the bounded lock wait (FIX-LIST item 23): a rule match waits about 1 ms in all, a decoy block about 25 ms */
     public const LOCK_BUDGET_NS = 1000000;
@@ -85,7 +100,7 @@ final class SharedState
     public static $apcuFake = null;
     /** tests only: every source in this one record (the worst case of a crowded record) */
     public static ?string $forceRecordForTests = null;
-    /** tests only: the two default folders */
+    /** tests only: the default folders (see defaultDirsFor()) */
     public static ?array $defaultDirsForTests = null;
     /** a write sweeps stale temp files once in this many writes (1 = every write) */
     public static int $sweepEvery = 64;
@@ -94,7 +109,7 @@ final class SharedState
 
     private string $backend;
     private string $ns;
-    /** @var list<string> the folders to try, in order (two when defaulted) */
+    /** @var list<string|\Closure> the folders to try, in order (two or three when defaulted; a Closure resolves one late, null = none) */
     private array $dirs;
     private ?string $dir = null;
     private ?string $key = null;
@@ -195,15 +210,73 @@ final class SharedState
         throw new \LogicException('xdefend shared state: unknown APCu op');
     }
 
-    /**
-     * the per-user folder under sys_get_temp_dir(), then a second one named for this app too: on a shared host another
-     * local user can pre-create the first one (refused: not ours), which must not turn the store off for good
-     */
+    /** the default folders; the home one is looked up only once both temp folders are refused (no passwd lookup per request) */
     private static function defaultDirs(string $root): array
     {
+        $tmp = sys_get_temp_dir();
+        $dirs = self::defaultDirsFor($root, $tmp, null);
+        $dirs[] = static function () use ($root, $tmp): ?string {
+            $doc = $_SERVER['DOCUMENT_ROOT'] ?? null;
+            return self::defaultDirsFor($root, $tmp, self::homeDir(), is_string($doc) ? $doc : null)[2] ?? null;
+        };
+        return $dirs;
+    }
+
+    /**
+     * the default folders, tried in order: the per-user folder under the temp folder, a second one named for this app
+     * too, then ~/.cache/xdefend in this user's home (XD-REVIEW2 finding 4, 0.1.8 item 1). On a shared host another local
+     * user can pre-create both temp folders (their names are guessable; refused: not ours), which must not turn the
+     * store off: nobody else can create a folder in our home. Each is checked the same way (ours, 0700, not a symlink).
+     * No home folder known, or a home that is, holds or sits under the web document root $docRoot (when known; its store
+     * and HMAC key could be served, REVIEW-XD-PR72): the two temp folders only, so the defaults end in NO_FOLDER.
+     * @return list<string>
+     */
+    public static function defaultDirsFor(string $root, string $tmp, ?string $home, ?string $docRoot = null): array
+    {
         $uid = function_exists('posix_geteuid') ? (string) posix_geteuid() : substr(hash('sha256', (string) get_current_user()), 0, 12);
-        $base = rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'xdefend-' . $uid;
-        return [$base, $base . '-' . substr(hash('sha256', $root), 0, 12)];
+        $base = rtrim($tmp, '/\\') . DIRECTORY_SEPARATOR . 'xdefend-' . $uid;
+        $dirs = [$base, $base . '-' . substr(hash('sha256', $root), 0, 12)];
+        $home = $home !== null ? rtrim($home, '/\\') : '';
+        if ($home !== '' && !self::overlapsDocRoot($home, $docRoot)) {
+            $dirs[] = $home . DIRECTORY_SEPARATOR . '.cache' . DIRECTORY_SEPARATOR . 'xdefend';
+        }
+        return $dirs;
+    }
+
+    /** whether $home is, holds or sits under $docRoot (as given, and with symlinks resolved); an empty $docRoot: unknown */
+    private static function overlapsDocRoot(string $home, ?string $docRoot): bool
+    {
+        if ($docRoot === null || trim($docRoot) === '') {
+            return false;
+        }
+        $pairs = [[$home, $docRoot]];
+        $rh = @realpath($home);
+        $rd = @realpath($docRoot);
+        if (is_string($rh) || is_string($rd)) {
+            $pairs[] = [is_string($rh) ? $rh : $home, is_string($rd) ? $rd : $docRoot];
+        }
+        foreach ($pairs as [$a, $b]) {
+            $a = rtrim(str_replace('\\', '/', $a), '/') . '/';
+            $b = rtrim(str_replace('\\', '/', $b), '/') . '/';
+            if (strncmp($a, $b, strlen($b)) === 0 || strncmp($b, $a, strlen($a)) === 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** this user's home folder: posix_getpwuid(posix_geteuid()) (the passwd entry, not the environment), else $HOME */
+    public static function homeDir(): ?string
+    {
+        if (function_exists('posix_getpwuid') && function_exists('posix_geteuid')) {
+            $pw = @posix_getpwuid(posix_geteuid());
+            $d = is_array($pw) ? ($pw['dir'] ?? null) : null;
+            if (is_string($d) && $d !== '') {
+                return $d;
+            }
+        }
+        $h = getenv('HOME');
+        return is_string($h) && $h !== '' ? $h : null;
     }
 
     public function backend(): string
@@ -513,6 +586,9 @@ final class SharedState
         if ($this->dir === null) {
             $err = null;
             foreach ($this->dirs as $d) {
+                if ($d instanceof \Closure && ($d = $d()) === null) {
+                    continue;
+                }
                 try {
                     self::checkDir($d);
                     $this->dir = $d;
