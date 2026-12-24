@@ -763,15 +763,20 @@ final class XDefend
     {
         $n1 = [];
         $n2 = [];
+        $old2 = [];
         foreach ($e as $x) {
             $n1[$x[1]] = ($n1[$x[1]] ?? 0) + 1;
             $n2[$x[2]] = ($n2[$x[2]] ?? 0) + 1;
+            $old2[$x[2]] = min($old2[$x[2]] ?? INF, $x[0]);
         }
         $worst = null;
         $wk = null;
         foreach ($e as $k => $x) {
             $below = $x[3] > 0 ? 0 : 1;
-            $score = [$crowd ? $n1[$x[1]] : 0, $crowd ? $n2[$x[2]] : 0, $below, $below ? -$x[0] : -$x[3]];
+            // the NETWORK is chosen first (most crowded, ties broken by that network's oldest window, as 0.1.7 drops the
+            // oldest); below-threshold first and closest-to-expiry apply only inside it (XDREVIEW4 MEDIUM: with every
+            // network at one window, the below flag must not pick across networks)
+            $score = [$crowd ? $n1[$x[1]] : 0, $crowd ? $n2[$x[2]] : 0, $crowd ? -$old2[$x[2]] : 0, $below, $below ? -$x[0] : -$x[3]];
             if ($worst === null || $score > $worst) {
                 $worst = $score;
                 $wk = $k;
