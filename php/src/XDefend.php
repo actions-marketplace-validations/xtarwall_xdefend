@@ -157,6 +157,9 @@ final class XDefend
     /** @var callable|null */
     public $ipOf;
     private array $blocked = [];
+    /** @var array<string,array{0:string,1:string}> a block key's two network keys; $bnets: network => its block keys */
+    private array $bnet = [];
+    private array $bnets = [];
     private \SplMinHeap $heap;
     private array $holds = [];
     private array $counts = [];
@@ -308,22 +311,46 @@ final class XDefend
 
     private function storeFailed(\Throwable $e): void
     {
-        $this->onError($e);
+        $this->storeError($e);
         $this->store = null; // per-process state from here on (fail open), never a shut door
     }
 
-    /** load the shared tables before a block-mode decision (a shared lock; any failure = per-process state) */
-    private function pull(): void
+    /** the shared store's record for this source (its widest network key decides), or null (no store / no address) */
+    private function recordFor($ip): ?string
+    {
+        if ($this->store === null) {
+            return null;
+        }
+        $k = $this->srcKeys($ip);
+        return $k !== null && $this->store !== null ? $this->store->recordOf($k[2]) : null;
+    }
+
+    /** load this source's record before a block-mode decision (no lock; any failure = per-process state) */
+    private function pull($ip): void
     {
         if ($this->store === null) {
             return;
         }
         try {
             $this->store->hashKey('');  // the key first: a store that cannot hash is turned off before any table is read
-            $this->import($this->store->read());
+            $rid = $this->recordFor($ip);
+            if ($rid !== null) {
+                $this->import($this->store->read($rid));
+            }
         } catch (\Throwable $e) {
             $this->storeFailed($e);
         }
+    }
+
+    /** a store error: a busy record or refused default folders are told once (not on every request), others each time */
+    private function storeError(\Throwable $e): void
+    {
+        $m = $e->getMessage();
+        if ($m === SharedState::BUSY || $m === SharedState::NO_FOLDER) {
+            SharedState::tellOnce($this->userOnError ? fn (\Throwable $x) => $this->onError($x) : null, $m, $m === SharedState::BUSY ? $this->store : null);
+            return;
+        }
+        $this->onError($e);
     }
 
     /**
@@ -343,14 +370,15 @@ final class XDefend
      * - persisted otherwise. A peer that is not a trusted proxy is judged by itself, never by headers: a public peer is
      *   persisted whatever X-Forwarded-For / Forwarded say (a direct attacker adding them must not dodge the block).
      */
-    private function persist(callable $change, array $info = []): void
+    private function persist(callable $change, array $info, $ip): void
     {
+        $st = $this->store;
         $tell = $this->userOnError ? fn (\Throwable $e) => $this->onError($e) : null;
         $no = $this->noCarryOver($info);
         if ($no !== null) {
             // no carry-over at all, not even in this process: neither the caller-chosen getClientIp() nor the
             // proxy's own address may hold a block (the answer to this request is unchanged)
-            SharedState::tellOnce($tell, $no);
+            SharedState::tellOnce($tell, $no, $st);
             return;
         }
         if ($this->store === null) {
@@ -359,28 +387,37 @@ final class XDefend
         }
         $skip = $this->ambiguousSource($info);
         if ($skip !== null) {
-            SharedState::tellOnce($tell, $skip);
+            SharedState::tellOnce($tell, $skip, $st);
             $change();
             return;
         }
         if ($this->ipOf === null && $this->proxyHops <= 0 && $this->proxyTrust($info) !== 'explicit') {
             if (self::forwarding($info)) {
-                SharedState::tellOnce($tell, self::MSG_FORWARDED); // persisted all the same (see above)
+                SharedState::tellOnce($tell, self::MSG_FORWARDED, $st); // persisted all the same (see above)
             }
             if (array_key_exists('peer', $info) && $this->srcKey($info['ip'] ?? null) !== $this->srcKey($info['peer'])) {
-                SharedState::tellOnce($tell, self::MSG_PEER_DIFFERS);
+                SharedState::tellOnce($tell, self::MSG_PEER_DIFFERS, $st);
             }
+        }
+        $rid = $this->recordFor($ip);
+        if ($rid === null || $this->store === null) {
+            $change();
+            return;
         }
         $ran = false;
         try {
-            $this->store->update(function (?array $cur) use ($change, &$ran): array {
+            $this->store->update($rid, function (?array $cur) use ($change, &$ran): array {
                 $this->import($cur);
                 $ran = true;
                 $change();
                 return $this->export();
             });
         } catch (\Throwable $e) {
-            $this->storeFailed($e);
+            if ($e->getMessage() === SharedState::BUSY) {
+                $this->storeError($e); // the store stays on: only this change is kept in this request alone
+            } else {
+                $this->storeFailed($e);
+            }
             if (!$ran) {
                 $change();
             }
@@ -428,10 +465,10 @@ final class XDefend
         return false;
     }
 
-    /** tell onError once per process (once per request under FPM / php -S); nothing when no onError was given */
+    /** tell onError once per process, and once per 24 h across requests with a store (FPM / php -S); nothing without onError */
     public function reportOnce(string $msg): void
     {
-        SharedState::tellOnce($this->userOnError ? fn (\Throwable $e) => $this->onError($e) : null, $msg);
+        SharedState::tellOnce($this->userOnError ? fn (\Throwable $e) => $this->onError($e) : null, $msg, $this->store);
     }
 
     /** true when getClientIp() is not the peer itself (normalised) */
@@ -565,13 +602,17 @@ final class XDefend
     private function import(?array $t): void
     {
         $num = static fn ($v) => (is_int($v) || is_float($v)) && is_finite((float) $v);
+        $nets = static fn ($n) => is_array($n) && count($n) === 2 && is_string($n[0] ?? null) && is_string($n[1] ?? null);
         $this->blocked = [];
+        $this->bnet = [];
+        $this->bnets = [];
         $this->holds = [];
         $this->counts = [];
         $this->nets = [];
-        foreach ((array) ($t['b'] ?? []) as $k => $u) {
-            if ($num($u)) {
-                $this->blocked[(string) $k] = (float) $u;
+        $this->heap = new \SplMinHeap();
+        foreach ((array) ($t['b'] ?? []) as $k => $e) {
+            if (is_array($e) && count($e) === 3 && $num($e[0] ?? null) && $nets([$e[1] ?? null, $e[2] ?? null])) {
+                $this->setBlock((string) $k, (float) $e[0], $e[1], $e[2]);
             }
         }
         foreach ((array) ($t['h'] ?? []) as $k => $u) {
@@ -581,7 +622,7 @@ final class XDefend
         }
         foreach ((array) ($t['c'] ?? []) as $k => $w) {
             if (is_array($w) && count($w) === 4 && $num($w[0] ?? null) && $num($w[1] ?? null) && $num($w[2] ?? null)
-                && is_array($w[3] ?? null) && count($w[3]) === 2 && is_string($w[3][0] ?? null) && is_string($w[3][1] ?? null)) {
+                && $nets($w[3] ?? null)) {
                 $k = (string) $k;
                 $this->counts[$k] = [(float) $w[0], (float) $w[1], (float) $w[2], [$w[3][0], $w[3][1]]];
                 foreach ($this->counts[$k][3] as $p) {
@@ -589,34 +630,40 @@ final class XDefend
                 }
             }
         }
-        $this->heap = new \SplMinHeap();
-        foreach ($this->blocked as $key => $u) {
-            $this->heap->insert([$u, (string) $key]);
-        }
     }
 
-    /** the tables to store: expired entries dropped, at most SharedState::MAX_ENTRIES each (the newest kept) */
+    /**
+     * the record's tables to store: expired entries dropped, at most SharedState::RECORD_CAP per table. Blocks and
+     * repeat-match windows are trimmed from the most crowded network first (its /24 or /48, then its /16 or /32, then
+     * the earliest end), so one network flooding a record evicts its own entries, never a lone source's block.
+     */
     private function export(): array
     {
         $t = $this->now();
-        $max = SharedState::MAX_ENTRIES;
-        $b = array_filter($this->blocked, static fn ($u) => $u > $t);
-        if (count($b) > $max) {
-            arsort($b);
-            $b = array_slice($b, 0, $max, true);
+        $max = SharedState::RECORD_CAP;
+        $b = [];
+        foreach ($this->blocked as $k => $u) {
+            if ($u > $t) {
+                $b[$k] = [$u, $this->bnet[$k][0] ?? '', $this->bnet[$k][1] ?? ''];
+            }
         }
+        $b = self::trimCrowded($b, $max);
         $h = array_filter($this->holds, static fn ($u) => $u > $t);
         $c = $this->counts;
         if ($this->rl) {
             $span = 2 * $this->rl['perMs'];
             $c = array_filter($c, static fn ($w) => $t - $w[0] < $span);
         }
+        $cm = [];
+        foreach ($c as $k => $w) {
+            $cm[$k] = [$w[0], $w[3][0], $w[3][1]];
+        }
+        $c = array_intersect_key($c, self::trimCrowded($cm, $max));
         $h = array_slice($h, -$max, null, true);
-        $c = array_slice($c, -$max, null, true);
         // 'x': seconds the stored tables must live (APCu TTL): the latest block / hold end and repeat-match window end
         $end = $t;
-        foreach ($b as $u) {
-            $end = max($end, (float) $u);
+        foreach ($b as $e) {
+            $end = max($end, (float) $e[0]);
         }
         foreach ($h as $u) {
             $end = max($end, (float) $u);
@@ -627,6 +674,30 @@ final class XDefend
             }
         }
         return ['b' => $b, 'h' => $h, 'c' => $c, 'x' => (int) ceil(($end - $t) / 1000)];
+    }
+
+    /** $e: key => [end, net1, net2]; drop from the most crowded net1, then net2, then the earliest end, to $cap */
+    private static function trimCrowded(array $e, int $cap): array
+    {
+        while (count($e) > $cap) {
+            $n1 = [];
+            $n2 = [];
+            foreach ($e as $x) {
+                $n1[$x[1]] = ($n1[$x[1]] ?? 0) + 1;
+                $n2[$x[2]] = ($n2[$x[2]] ?? 0) + 1;
+            }
+            $worst = null;
+            $wk = null;
+            foreach ($e as $k => $x) {
+                $score = [$n1[$x[1]], $n2[$x[2]], -$x[0]];
+                if ($worst === null || $score > $worst) {
+                    $worst = $score;
+                    $wk = $k;
+                }
+            }
+            unset($e[$wk]);
+        }
+        return $e;
     }
 
     // ---- option numbers (JavaScript Number(v), then guard.js clamp) ----------------------------------------------
@@ -810,7 +881,7 @@ final class XDefend
             }
             if ($r <= $t || $r < $until) {
                 $this->heap->extract();
-                unset($this->blocked[$key]);
+                $this->unblock((string) $key);
                 return true;
             }
             return false;
@@ -818,19 +889,12 @@ final class XDefend
         return false;
     }
 
-    private function blockIp($ip, float $ms): void
+    private function setBlock(string $k, float $until, string $n1, string $n2): void
     {
-        $k = $this->srcKey($ip);
-        if (!$k || $ms <= 0) {
-            return;
-        }
-        $until = $this->now() + $ms;
-        if (($this->blocked[$k] ?? 0) >= $until) {
-            return;
-        }
-        if (!$this->blockRoom($k, $until)) {
-            $this->onError(new \RuntimeException('live guard: block table full of longer blocks; block not added'));
-            return;
+        if (!isset($this->bnet[$k])) {
+            $this->bnet[$k] = [$n1, $n2];
+            $this->bnets[$n1][$k] = true;
+            $this->bnets[$n2][$k] = true;
         }
         $this->blocked[$k] = $until;
         $this->heap->insert([$until, $k]);
@@ -842,17 +906,117 @@ final class XDefend
         }
     }
 
+    private function unblock(string $k): void
+    {
+        unset($this->blocked[$k]);
+        foreach ($this->bnet[$k] ?? [] as $n) {
+            unset($this->bnets[$n][$k]);
+            if (empty($this->bnets[$n])) {
+                unset($this->bnets[$n]);
+            }
+        }
+        unset($this->bnet[$k]);
+    }
+
+    /** the live block keys of network $n (expired ones dropped) */
+    private function liveIn(string $n, float $t): array
+    {
+        foreach ($this->bnets[$n] ?? [] as $k => $_) {
+            if (($this->blocked[$k] ?? 0) <= $t) {
+                $this->unblock((string) $k);
+            }
+        }
+        return $this->bnets[$n] ?? [];
+    }
+
+    /** true when $ip is already blocked (itself or its escalated /48) until $until or later: a block would change nothing */
+    private function blockCovered($ip, float $until): bool
+    {
+        $k = $this->srcKeys($ip);
+        return $k !== null && (($this->blocked[$k[0]] ?? 0) >= $until || ($this->blocked[$k[1]] ?? 0) >= $until);
+    }
+
+    private function blockIp($ip, float $ms): void
+    {
+        $keys = $this->srcKeys($ip);
+        if (!$keys || $ms <= 0) {
+            return;
+        }
+        [$k, $n1, $n2] = $keys;
+        $t = $this->now();
+        $until = $t + $ms;
+        if (($this->blocked[$k] ?? 0) >= $until || ($this->blocked[$n1] ?? 0) >= $until) {
+            return;
+        }
+        if ($this->store !== null && !isset($this->blocked[$k])) {
+            // the shared store's per-network caps (review finding 2): one network may hold half a record's blocks
+            // (RECORD_CAP / 2, so the rest of the record keeps room); an IPv6 /48 past it becomes ONE block on the /48
+            // (its /64 entries folded in), an IPv4 /24 or a /16 or /32 past it drops its own earliest-ending block.
+            // Long-lived servers (no store) keep guard.js behaviour.
+            $v6 = strpos((string) self::sourceKey($ip), ':') !== false;
+            $cap = intdiv(SharedState::RECORD_CAP, 2);
+            if ($v6 && ($this->blocked[$n1] ?? 0) > $t) {
+                $this->setBlock($n1, $until, $n1, $n2); // the /48 is blocked already: extend it
+                return;
+            }
+            $in1 = $this->liveIn($n1, $t);
+            if (count($in1) >= min($cap, (int) Rules::$SPEC['guard']['netCap'])) {
+                if ($v6) {
+                    $end = $until;
+                    foreach ($in1 as $x => $_) {
+                        $end = max($end, $this->blocked[$x] ?? 0);
+                        $this->unblock((string) $x);
+                    }
+                    $this->setBlock($n1, $end, $n1, $n2);
+                    return;
+                }
+                $this->unblock($this->earliest($in1));
+            }
+            $in2 = $this->liveIn($n2, $t);
+            if (count($in2) >= min($cap, (int) Rules::$SPEC['guard']['wideCap'])) {
+                $this->unblock($this->earliest($in2));
+            }
+        }
+        if (!$this->blockRoom($k, $until)) {
+            $this->onError(new \RuntimeException('live guard: block table full of longer blocks; block not added'));
+            return;
+        }
+        $this->setBlock($k, $until, $n1, $n2);
+    }
+
+    /** the block key in $set that ends first */
+    private function earliest(array $set): string
+    {
+        $best = null;
+        $bk = '';
+        foreach ($set as $x => $_) {
+            $u = $this->blocked[$x] ?? 0;
+            if ($best === null || $u < $best) {
+                $best = $u;
+                $bk = (string) $x;
+            }
+        }
+        return $bk;
+    }
+
+    /** blocked: the source itself, or (IPv6, shared store) its /48 after a network flood */
     public function isBlocked($ip): bool
     {
-        $k = $this->srcKey($ip);
-        if (!$k || !isset($this->blocked[$k])) {
+        $keys = $this->srcKeys($ip);
+        if (!$keys) {
             return false;
         }
-        if ($this->blocked[$k] <= $this->now()) {
-            unset($this->blocked[$k]);
-            return false;
+        foreach ([$keys[0], $keys[1]] as $k) {
+            if (!isset($this->blocked[$k])) {
+                continue;
+            }
+            if ($this->blocked[$k] <= $this->now()) {
+                $this->unblock($k);
+                continue;
+            }
+            return true;
         }
-        return true;
+        return false;
     }
 
     public function isHeld($ip): bool
@@ -1145,7 +1309,7 @@ final class XDefend
             $blocking = $this->mode() === 'block';
             $wait = 0;
             if ($blocking) {
-                $this->pull();
+                $this->pull($ip);
                 if ($this->isBlocked($ip)) {
                     return ['respond' => self::resp($resp['blocked']), 'rule' => null];
                 }
@@ -1167,7 +1331,10 @@ final class XDefend
                 if ($hit) {
                     try {
                         if ($blocking) {
-                            $this->persist(fn () => $this->blockIp($ip, $this->blockMs), $info);
+                            // no store write when it cannot change anything (already blocked to a later time)
+                            if ($this->blockMs > 0 && !$this->blockCovered($ip, $this->now() + $this->blockMs)) {
+                                $this->persist(fn () => $this->blockIp($ip, $this->blockMs), $info, $ip);
+                            }
                         } else {
                             $this->blockIp($ip, $this->blockMs);
                         }
@@ -1280,7 +1447,9 @@ final class XDefend
                 return ['respond' => self::resp($resp['blocked']), 'rule' => $r];
             }
             try {
-                $this->persist(fn () => $this->noteMatch($ip), $info);
+                if ($this->rl !== null) { // rate limit off: a match changes no table, so no store write
+                    $this->persist(fn () => $this->noteMatch($ip), $info, $ip);
+                }
             } catch (\Throwable $e) {
                 $this->onError($e);
             }

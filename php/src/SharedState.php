@@ -9,17 +9,24 @@ namespace XDefend;
  * mod_php, CGI, LiteSpeed, `php -S`). Without it a decoy toucher is never blocked on its next request and the 429 hold
  * never builds, because the guard's tables die with the request.
  *
- * Backends: a JSON FILE by default, in a per-user 0700 folder under sys_get_temp_dir() (or the folder you name), the
- * file 0600. Writers take an exclusive flock on a separate, stable lock file, write a temp file in the same folder,
- * check every byte landed, then rename() it over the store, so a reader (no lock needed) sees the old store or the new
- * one, never half of one. APCu ONLY when you opt in (`['backend' => 'apcu']` or XDEFEND_SHARED_STATE=apcu): APCu is
- * shared by every app in one FPM pool, so it is safe only with a single-tenant pool; the blob is then MACed with the
- * key from the 0600 file (the key itself is never put in APCu) and written only under an owned lock.
+ * The state is split into small RECORDS, so a request reads one record and a change rewrites one: the record of a
+ * source is picked by the HMAC of its widest network key (the IPv4 /16, the IPv6 /32), so a source, its networks and
+ * a /48 escalation block always share one record and the per-network caps are exact inside it.
+ * - FILE backend (default): 256 record files (`xdefend-<ns>-r-<xx>.json`, xx = the first HMAC byte), each with its own
+ *   lock file, in a per-user 0700 folder under sys_get_temp_dir() (or the folder you name), every file 0600. A writer
+ *   takes its record's lock with LOCK_NB and a bounded retry (about 1 ms in all; a busy record = the change is kept in
+ *   this request only, fail open), writes a temp file in the same folder, checks every byte landed, then rename()s it
+ *   over the record, so a reader (no lock needed) sees the old record or the new one, never half of one.
+ * - APCu ONLY when you opt in (`['backend' => 'apcu']` or XDEFEND_SHARED_STATE=apcu): one APCu key per network record,
+ *   with its own TTL. APCu is shared by every app in one FPM pool, so it is safe only with a single-tenant pool; each
+ *   blob is MACed with the key from the 0600 file (the key itself is never put in APCu) and written only under an
+ *   owned lock (same bounded retry).
  *
- * What it holds: per source key, the time a decoy block ends, the time a 429 hold ends and the repeat-match window.
- * Never a body, a path, a header or a secret: source keys (the IP, its /24 and /16, or /64 /48 /32) are stored as
- * HMAC-SHA-256 under a random key kept in a 0600 file beside it, so the store does not list your visitors' addresses.
- * Every write drops expired entries and keeps at most MAX_ENTRIES per table. A store over MAX_BYTES, unreadable,
+ * What a record holds: per source key, the time a decoy block ends, the time a 429 hold ends and the repeat-match window,
+ * with the source's two network keys. Never a body, a path, a header or a secret: source keys (the IP, its /24 and
+ * /16, or /64 /48 /32) are stored as HMAC-SHA-256 under a random key kept in a 0600 file beside it, so the store does not
+ * list your visitors' addresses. Every write drops expired entries and keeps at most RECORD_CAP entries per table in
+ * that record (MAX_ENTRIES / 256), dropping from the most crowded network first. A record over MAX_BYTES, unreadable,
  * corrupt or failing its MAC is treated as EMPTY (reported once to onError) and the next write replaces it: it never
  * turns the guard off. Any other store error reaches onError and the guard carries on with per-process state (fail
  * open): the store never changes a decision by failing.
@@ -27,8 +34,23 @@ namespace XDefend;
 final class SharedState
 {
     public const MAX_ENTRIES = 5000;
-    public const MAX_BYTES = 2 * 1024 * 1024;
-    private const VERSION = 1;
+    public const RECORDS = 256;
+    /** entries per table in one record: MAX_ENTRIES / RECORDS rounded up */
+    public const RECORD_CAP = 20;
+    /** one record's size limit (a full record is a few KB) */
+    public const MAX_BYTES = 256 * 1024;
+    /** a record's lock was not free within the retry budget: the change is kept in this request only (fail open) */
+    public const BUSY = 'xdefend shared state: store busy; this change kept in this request only';
+    /** neither default folder is usable (another local user owns it, or it is open to others or a symlink) */
+    public const NO_FOLDER = 'xdefend shared state: the default store folders are refused (owned by another user, open to others or a symlink); set XDEFEND_SHARED_STATE_DIR (or the sharedState dir option) to a 0700 folder of yours';
+    private const VERSION = 2;
+    /** the bounded lock retry: at most this many tries and this long in all */
+    private const LOCK_TRIES = 50;
+    private const LOCK_BUDGET_NS = 1000000;
+    /** a temp file older than this (seconds) was left by a killed worker and is swept */
+    private const TMP_AGE = 300;
+    /** a once-only message is told again after this long (seconds) */
+    private const TOLD_TTL = 86400;
     /** the longest an APCu blob lives (a block or window longer than this is still dropped by the guard on read) */
     private const MAX_TTL = 7 * 86400;
     /** SAPIs where every request starts with fresh PHP state: the store is on there unless turned off */
@@ -36,21 +58,29 @@ final class SharedState
 
     /** tests only: an object with fetch/store/add/delete methods standing in for the APCu extension */
     public static $apcuFake = null;
+    /** tests only: every source in this one record (the worst case of a crowded record) */
+    public static ?string $forceRecordForTests = null;
+    /** tests only: the two default folders */
+    public static ?array $defaultDirsForTests = null;
+    /** a write sweeps stale temp files once in this many writes (1 = every write) */
+    public static int $sweepEvery = 64;
     /** messages already reported in this process (a corrupt store is reported once, not on every request) */
     private static array $told = [];
 
     private string $backend;
     private string $ns;
-    private string $dir;
+    /** @var list<string> the folders to try, in order (two when defaulted) */
+    private array $dirs;
+    private ?string $dir = null;
     private ?string $key = null;
     /** @var callable|null */
     private $reporter = null;
 
-    private function __construct(string $backend, string $ns, string $dir)
+    private function __construct(string $backend, string $ns, array $dirs)
     {
         $this->backend = $backend;
         $this->ns = $ns;
-        $this->dir = $dir;
+        $this->dirs = $dirs;
     }
 
     /**
@@ -96,10 +126,22 @@ final class SharedState
         if ($backend === 'auto') {
             $backend = 'file'; // never APCu by default: it is shared across every app in an FPM pool
         }
-        // one store per installed copy of the library unless named: every worker of one app shares it
-        $ns = substr(hash('sha256', $ns ?? ('lib:' . __DIR__)), 0, 24);
+        // one store per app unless named: the app root above vendor/ (every worker of one app shares it). A release-
+        // directory deploy (Deployer, Envoyer, Capistrano) has a new root per release: name a namespace there.
+        $root = self::appRoot(__DIR__);
+        $ns = substr(hash('sha256', $ns ?? ('lib:' . $root)), 0, 24);
         // the folder holds the HMAC key for both backends (the key never goes into APCu)
-        return new self($backend, $ns, $dir ?? self::defaultDir());
+        return new self($backend, $ns, $dir !== null ? [$dir] : (self::$defaultDirsForTests ?? self::defaultDirs($root)));
+    }
+
+    /** the app root: the folder above the nearest vendor/ in $dir (Composer installs), else $dir itself */
+    public static function appRoot(string $dir): string
+    {
+        $p = strrpos($dir, DIRECTORY_SEPARATOR . 'vendor' . DIRECTORY_SEPARATOR);
+        if ($p === false && substr($dir, -7) === DIRECTORY_SEPARATOR . 'vendor') {
+            $p = strlen($dir) - 7;
+        }
+        return $p !== false && $p > 0 ? substr($dir, 0, $p) : $dir;
     }
 
     private static function apcuAvailable(): bool
@@ -128,10 +170,15 @@ final class SharedState
         throw new \LogicException('xdefend shared state: unknown APCu op');
     }
 
-    private static function defaultDir(): string
+    /**
+     * the per-user folder under sys_get_temp_dir(), then a second one named for this app too: on a shared host another
+     * local user can pre-create the first one (refused: not ours), which must not turn the store off for good
+     */
+    private static function defaultDirs(string $root): array
     {
         $uid = function_exists('posix_geteuid') ? (string) posix_geteuid() : substr(hash('sha256', (string) get_current_user()), 0, 12);
-        return rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'xdefend-' . $uid;
+        $base = rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'xdefend-' . $uid;
+        return [$base, $base . '-' . substr(hash('sha256', $root), 0, 12)];
     }
 
     public function backend(): string
@@ -139,23 +186,55 @@ final class SharedState
         return $this->backend;
     }
 
-    /** where a corrupt / oversized / tampered store is reported (once per process per message) */
+    /** where a corrupt / oversized / tampered store is reported (once per message) */
     public function setReporter(?callable $fn): void
     {
         $this->reporter = $fn;
     }
 
-    /** report a message once per process (also used by the guard for "shared block skipped") */
-    public static function tellOnce(?callable $fn, string $msg): void
+    /**
+     * report a message once: once per process, and with a store, once per 24 h across requests (a marker file in the
+     * store folder; under FPM every request is a new process state). Fails open: a marker that cannot be read or made
+     * means the message is told.
+     */
+    public static function tellOnce(?callable $fn, string $msg, ?self $store = null): void
     {
         if ($fn === null || isset(self::$told[$msg])) {
             return;
         }
         self::$told[$msg] = true;
+        if ($store !== null && $store->toldRecently($msg)) {
+            return;
+        }
         $fn(new \RuntimeException($msg));
     }
 
-    /** for tests: let once-only messages show again */
+    /** true when $msg was told from this store folder in the last 24 h; else marks it told now (false) */
+    private function toldRecently(string $msg): bool
+    {
+        try {
+            $path = $this->file('told-' . sha1($msg));
+            clearstatcache(true, $path);
+            if (is_link($path)) {
+                return false;
+            }
+            $m = @filemtime($path);
+            if ($m !== false && $m > time() - self::TOLD_TTL) {
+                return true;
+            }
+            $old = umask(0077);
+            try {
+                @touch($path);
+            } finally {
+                umask($old);
+            }
+        } catch (\Throwable $e) {
+            // no usable folder: told (per process only)
+        }
+        return false;
+    }
+
+    /** for tests: let once-only messages show again (the per-process part; markers live in the store folder) */
     public static function resetToldForTests(): void
     {
         self::$told = [];
@@ -167,14 +246,23 @@ final class SharedState
         return substr(hash_hmac('sha256', $k, $this->secret()), 0, 32);
     }
 
-    /** the stored tables, or null when there is nothing or it is unusable (throws only on an unsafe store) */
-    public function read(): ?array
+    /** the record that holds a source: from the HMAC of its widest network key (the file backend: its first byte) */
+    public function recordOf(string $wideHash): string
+    {
+        if (self::$forceRecordForTests !== null) {
+            return self::$forceRecordForTests;
+        }
+        return $this->backend === 'apcu' ? $wideHash : substr($wideHash, 0, 2);
+    }
+
+    /** one record's tables, or null when there is nothing or it is unusable (throws only on an unsafe store) */
+    public function read(string $rid): ?array
     {
         if ($this->backend === 'apcu') {
-            $v = self::apcu('fetch', $this->apcuName('state'));
-            return is_string($v) ? $this->unmac($v) : null;
+            $v = self::apcu('fetch', $this->apcuName('r:' . $rid));
+            return is_string($v) ? $this->unmac($v, $rid) : null;
         }
-        $path = $this->file('state.json');
+        $path = $this->file('r-' . $rid . '.json');
         clearstatcache(true, $path);
         if (is_link($path)) {
             throw new \RuntimeException('xdefend shared state: the store file is a symlink; not used');
@@ -194,23 +282,62 @@ final class SharedState
         }
     }
 
-    /** read-modify-write under an exclusive lock: $fn(?array tables): array tables */
-    public function update(callable $fn): void
+    /**
+     * read-modify-write of one record under its exclusive lock: $fn(?array tables): array tables. The lock is tried
+     * with LOCK_NB and a bounded retry; not free in time = RuntimeException(BUSY) and nothing written (the caller keeps
+     * the change in this request only).
+     */
+    public function update(string $rid, callable $fn): void
     {
         if ($this->backend === 'apcu') {
-            $this->apcuUpdate($fn);
+            $this->apcuUpdate($rid, $fn);
             return;
         }
-        $lock = $this->open($this->file('state.lock'));
+        $lock = $this->open($this->file('r-' . $rid . '.lock'));
+        $got = false;
         try {
-            if (!flock($lock, LOCK_EX)) {
-                throw new \RuntimeException('xdefend shared state: cannot lock the store');
+            $got = self::retry(static fn (): bool => flock($lock, LOCK_EX | LOCK_NB));
+            if (!$got) {
+                throw new \RuntimeException(self::BUSY);
             }
-            $out = $fn($this->read());
-            $this->replace($this->file('state.json'), self::encode($out));
+            $out = $fn($this->read($rid));
+            $this->replace($this->file('r-' . $rid . '.json'), self::encode($out));
+            if (self::$sweepEvery <= 1 || random_int(1, self::$sweepEvery) === 1) {
+                $this->sweep();
+            }
         } finally {
-            flock($lock, LOCK_UN);
+            if ($got) {
+                flock($lock, LOCK_UN);
+            }
             fclose($lock);
+        }
+    }
+
+    /** try $try until it returns true: at most LOCK_TRIES times within LOCK_BUDGET_NS */
+    private static function retry(callable $try): bool
+    {
+        $t0 = hrtime(true);
+        for ($i = 0; $i < self::LOCK_TRIES; $i++) {
+            if ($try()) {
+                return true;
+            }
+            if (hrtime(true) - $t0 >= self::LOCK_BUDGET_NS) {
+                break;
+            }
+            usleep(20);
+        }
+        return false;
+    }
+
+    /** unlink this namespace's temp files older than TMP_AGE (left by a worker killed between write and rename) */
+    private function sweep(): void
+    {
+        $cut = time() - self::TMP_AGE;
+        foreach (glob($this->dir . DIRECTORY_SEPARATOR . 'xdefend-' . $this->ns . '-tmp-*', GLOB_NOSORT) ?: [] as $f) {
+            $st = @lstat($f);
+            if ($st && ($st['mode'] & 0170000) === 0100000 && $st['mtime'] < $cut) {
+                @unlink($f);
+            }
         }
     }
 
@@ -257,25 +384,17 @@ final class SharedState
         return 'xdefend:' . $this->ns . ':' . $what;
     }
 
-    /** APCu: an owned lock (random token, released only by its owner); no lock = no write (the caller fails open) */
-    private function apcuUpdate(callable $fn): void
+    /** APCu: an owned lock per record (random token, released only by its owner); no lock = no write (BUSY) */
+    private function apcuUpdate(string $rid, callable $fn): void
     {
-        $lock = $this->apcuName('lock');
+        $lock = $this->apcuName('lock:' . $rid);
         $token = bin2hex(random_bytes(16));
-        $got = false;
-        for ($i = 0; $i < 50; $i++) {
-            if (self::apcu('add', $lock, $token, 2)) {
-                $got = true;
-                break;
-            }
-            usleep(1000);
-        }
-        if (!$got) {
-            throw new \RuntimeException('xdefend shared state: APCu store busy; this change kept per-request only');
+        if (!self::retry(static fn (): bool => (bool) self::apcu('add', $lock, $token, 2))) {
+            throw new \RuntimeException(self::BUSY);
         }
         try {
-            $out = $fn($this->read());
-            self::apcu('store', $this->apcuName('state'), $this->mac(self::encode($out)), self::ttl($out));
+            $out = $fn($this->read($rid));
+            self::apcu('store', $this->apcuName('r:' . $rid), $this->mac(self::encode($out), $rid), self::ttl($out));
         } finally {
             $cur = self::apcu('fetch', $lock);
             if (is_string($cur) && hash_equals($token, $cur)) {
@@ -284,16 +403,17 @@ final class SharedState
         }
     }
 
-    private function mac(string $json): string
+    /** the MAC binds the blob to its record (a blob copied to another record's key fails it) */
+    private function mac(string $json, string $rid): string
     {
-        return hash_hmac('sha256', 'xdefend-state:' . $json, $this->secret()) . '.' . $json;
+        return hash_hmac('sha256', 'xdefend-state:' . $rid . ':' . $json, $this->secret()) . '.' . $json;
     }
 
-    private function unmac(string $v): ?array
+    private function unmac(string $v, string $rid): ?array
     {
         $mac = substr($v, 0, 64);
         $json = (string) substr($v, 65);
-        if (strlen($v) < 66 || $v[64] !== '.' || !hash_equals(hash_hmac('sha256', 'xdefend-state:' . $json, $this->secret()), $mac)) {
+        if (strlen($v) < 66 || $v[64] !== '.' || !hash_equals(hash_hmac('sha256', 'xdefend-state:' . $rid . ':' . $json, $this->secret()), $mac)) {
             $this->unusable('xdefend shared state: APCu store failed its MAC check; treated as empty');
             return null;
         }
@@ -335,20 +455,41 @@ final class SharedState
 
     private function unusable(string $msg): void
     {
-        self::tellOnce($this->reporter, $msg);
+        self::tellOnce($this->reporter, $msg, $this);
     }
 
     /** @param resource $h */
-    private static function slurp($h): string
+    private static function slurp($h, int $max = self::MAX_BYTES): string
     {
         rewind($h);
-        $s = stream_get_contents($h, self::MAX_BYTES + 1);
+        $s = stream_get_contents($h, $max + 1);
         return is_string($s) ? $s : '';
     }
 
+    /** a path in the store folder; the folder is checked once per guard (ours, 0700, not a symlink) */
     private function file(string $name): string
     {
-        $d = $this->dir;
+        if ($this->dir === null) {
+            $err = null;
+            foreach ($this->dirs as $d) {
+                try {
+                    self::checkDir($d);
+                    $this->dir = $d;
+                    break;
+                } catch (\RuntimeException $e) {
+                    $err = $err ?? $e;
+                }
+            }
+            if ($this->dir === null) {
+                // one folder you named: its own reason; the defaults: point to the setting that fixes it
+                throw count($this->dirs) > 1 ? new \RuntimeException(self::NO_FOLDER) : ($err ?? new \RuntimeException(self::NO_FOLDER));
+            }
+        }
+        return $this->dir . DIRECTORY_SEPARATOR . 'xdefend-' . $this->ns . '-' . $name;
+    }
+
+    private static function checkDir(string $d): void
+    {
         if (is_link($d)) {
             throw new \RuntimeException('xdefend shared state: the store folder is a symlink; not used');
         }
@@ -370,7 +511,6 @@ final class SharedState
         if (($st['mode'] & 0077) !== 0 || $st['uid'] !== self::myUid($d)) {
             throw new \RuntimeException('xdefend shared state: the store folder must be ours and closed to others (0700); not used');
         }
-        return $d . DIRECTORY_SEPARATOR . 'xdefend-' . $this->ns . '-' . $name;
     }
 
     /** this process's user id: posix when present, else the owner of a file we just made (php -n has no posix) */
@@ -385,7 +525,7 @@ final class SharedState
         }
         $t = @tempnam($dir, 'xd');
         if ($t === false) {
-            return $uid = -1;
+            return -1; // not cached: a later folder may let us find out
         }
         $uid = (int) @fileowner($t);
         @unlink($t);
@@ -398,7 +538,7 @@ final class SharedState
         $f = fstat($h);
         $l = @lstat($path);
         if (!$f || !$l || $f['ino'] !== $l['ino'] || $f['dev'] !== $l['dev'] || ($l['mode'] & 0170000) !== 0100000
-            || $f['uid'] !== self::myUid($this->dir)) {
+            || $f['uid'] !== self::myUid((string) $this->dir)) {
             throw new \RuntimeException('xdefend shared state: the store file is not a plain file of ours; not used');
         }
     }
@@ -428,24 +568,33 @@ final class SharedState
         return $h;
     }
 
-    /** the random HMAC key: made once (random_bytes), kept in a 0600 file beside the store (never in APCu), never logged */
+    /**
+     * the random HMAC key: made once (random_bytes), kept in a 0600 file beside the store (never in APCu), never logged.
+     * Read under a SHARED lock (every request reads it; only the one-time creation takes the exclusive lock).
+     */
     private function secret(): string
     {
         if ($this->key !== null) {
             return $this->key;
         }
         $h = $this->open($this->file('key'));
+        $valid = static fn (string $k): bool => preg_match('/^[0-9a-f]{64}$/D', $k) === 1;
         try {
-            flock($h, LOCK_EX);
-            $k = trim(self::slurp($h));
-            if (!preg_match('/^[0-9a-f]{64}$/D', $k)) {
-                $k = bin2hex(random_bytes(32));
-                ftruncate($h, 0);
-                rewind($h);
-                if (fwrite($h, $k) !== 64) {
-                    throw new \RuntimeException('xdefend shared state: cannot write the key file');
+            flock($h, LOCK_SH);
+            $k = trim(self::slurp($h, 128));
+            if (!$valid($k)) {
+                flock($h, LOCK_UN);
+                flock($h, LOCK_EX);
+                $k = trim(self::slurp($h, 128)); // another worker may have made it meanwhile
+                if (!$valid($k)) {
+                    $k = bin2hex(random_bytes(32));
+                    ftruncate($h, 0);
+                    rewind($h);
+                    if (fwrite($h, $k) !== 64) {
+                        throw new \RuntimeException('xdefend shared state: cannot write the key file');
+                    }
+                    fflush($h);
                 }
-                fflush($h);
             }
         } finally {
             flock($h, LOCK_UN);
