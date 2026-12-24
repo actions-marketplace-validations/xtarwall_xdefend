@@ -1404,6 +1404,52 @@ T::test('XD018 9: prepend.php env XDEFEND_DECOYS="/admin-old,/wp-login.php" turn
     T::ok(strpos($logged, 'XDEFEND_DECOYS') !== false && strpos($logged, 'decoy routes are OFF') !== false, 'logged: ' . $logged);
 });
 
+T::test('0.1.9 item 17: a bad XDEFEND_DECOYS entry (or tripwire setting) is logged once per process and, with the shared store, once per 24 h across requests, never once per request', function (): void {
+    $log = xdTmpDir() . '.log';
+    register_shutdown_function(static function () use ($log): void {
+        @unlink($log);
+    });
+    $dir = xdTmpDir();
+    $run = static function (array $vars) use ($log): array {
+        foreach ($vars as $k => $v) {
+            putenv("$k=$v");
+        }
+        $old = ini_set('error_log', $log);
+        try {
+            return XDefend\Globals::optionsFromEnv();
+        } finally {
+            ini_set('error_log', (string) $old);
+            foreach ($vars as $k => $v) {
+                putenv($k);
+            }
+        }
+    };
+    $count = static fn (string $needle): int => substr_count((string) @file_get_contents($log), $needle);
+    $bad = ['XDEFEND_DECOYS' => 'admin-old', 'XDEFEND_TRIPWIRE_MARKERS' => 'short', 'XDEFEND_SHARED_STATE_DIR' => $dir];
+    XDefend\SharedState::resetToldForTests();
+    for ($i = 0; $i < 5; $i++) {
+        $o = $run($bad);
+        T::ok(!isset($o['decoys']) && !isset($o['responseTripwire']), 'each request: decoys and tripwire off');
+    }
+    T::eq(1, $count('decoy routes are OFF'), 'five requests in one process: the decoy message once');
+    T::eq(1, $count('response tripwire is OFF'), 'and the tripwire message once');
+    // a new FPM request starts with fresh process state: the marker in the store folder still holds it for 24 h
+    XDefend\SharedState::resetToldForTests();
+    $run($bad);
+    T::eq(1, $count('decoy routes are OFF'), 'a later request (fresh process state, same store): not logged again');
+    T::ok(count(glob($dir . '/xdefend-*-told-*') ?: []) >= 2, 'the markers live in the store folder');
+    // another bad entry is a different message: told on its own
+    $run(['XDEFEND_DECOYS' => '/ok,/a b', 'XDEFEND_SHARED_STATE_DIR' => $dir]);
+    T::eq(2, $count('decoy routes are OFF'), 'a different bad entry is logged once');
+    T::ok($count('XDEFEND_DECOYS entry 2') === 1, 'naming its entry');
+    // no usable store (shared state off): once per process all the same
+    XDefend\SharedState::resetToldForTests();
+    $run(['XDEFEND_DECOYS' => 'admin-old', 'XDEFEND_SHARED_STATE' => 'off']);
+    $run(['XDEFEND_DECOYS' => 'admin-old', 'XDEFEND_SHARED_STATE' => 'off']);
+    T::eq(2, $count('XDEFEND_DECOYS entry 1'), 'store off: told again in a fresh process state, then once (fails open, never silent)');
+    XDefend\SharedState::resetToldForTests();
+});
+
 // ---- XD018C (24 Dec): REVIEW-XD-PR72 HIGH, the reviewer's repro: threshold windows never cost another network's window ----
 
 T::test('REVIEW-XD-PR72 A: 7 attacker /16s (IPv4) or /32s (IPv6) full of threshold windows plus 20 fresh sources never evict a lone victim\'s below-threshold window: its 2nd match still gets 429', function (): void {

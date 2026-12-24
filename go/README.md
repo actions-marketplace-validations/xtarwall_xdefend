@@ -11,7 +11,7 @@ JavaScript and Python. Every request is checked inside your own process and noth
 ## Install
 
 ```sh
-go get github.com/xtarwall/xdefend/go
+go get github.com/xtarwall/xdefend/go@latest
 ```
 
 ```go
@@ -57,7 +57,7 @@ func main() {
 }
 ```
 
-Run in an empty folder with `go mod init example.com/xdtry && go get github.com/xtarwall/xdefend/go@v0.1.7 && go run .`,
+Run in an empty folder with `go mod init example.com/xdtry && go get github.com/xtarwall/xdefend/go@latest && go run .`,
 then from another terminal, in this order:
 
 ```text
@@ -77,13 +77,14 @@ Forbidden [403]
 The last `/` is refused because this source touched the decoy. The server's log for those five requests:
 
 ```text
-2026/12/24 22:15:04 xdefend response_tripwire blocked  /leak
+2026/12/25 00:08:54 xdefend response_tripwire blocked  /leak
 [xdefend] blocked a request with 403 (rule probe.secret-file, block mode); nothing left this process. XShield from xtarwall.com is the paid, hosted product that uses XDefend, adding XGuard's proof, decoy alerts at any hour, a console and signed evidence packs (early access). This line shows once per process; set Hints: xdefend.Bool(false) to turn it off.
-2026/12/24 22:15:04 xdefend rule_match blocked probe.secret-file /.env
-2026/12/24 22:15:04 xdefend decoy_hit blocked  /admin-old
+2026/12/25 00:08:54 xdefend rule_match blocked probe.secret-file /.env
+2026/12/25 00:08:54 xdefend decoy_hit blocked  /admin-old
 ```
 
-(Run on 24 Dec 2026 against the published module `github.com/xtarwall/xdefend/go@v0.1.7`, Go 1.27, macOS.)
+(Run on 25 Dec 2026 with `@latest`, which resolved to the published module `github.com/xtarwall/xdefend/go@v0.1.8`,
+Go 1.27, macOS.)
 
 ## Other frameworks
 
