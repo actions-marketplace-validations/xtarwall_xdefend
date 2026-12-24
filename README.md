@@ -712,6 +712,10 @@ cannot change), with no change to the app:
   `withXDefend` wrappers for AWS Lambda (API Gateway, ALB), Google Cloud Functions and Azure Functions, a Lambda@Edge
   handler for CloudFront, the proxy as a sidecar on Cloud Run or Azure Container Apps, and a Cloudflare Worker that
   guards and forwards to any origin.
+- **Traps in the front door too** (unreleased): decoy routes, canary keys, honey records, strict uploads, repeat-source
+  limits and the response tripwire, set by environment variables on the reverse proxy (forward-auth takes decoys,
+  canary keys and repeat limits); a bad value stops it from starting. Table in
+  [front/README.md](front/README.md#trap-settings-decoys-canary-keys-honey-records-strict-uploads-repeat-limits-response-tripwire).
 - **Already run a proxy?** Forward-auth mode (`XDEFEND_FRONT_MODE=auth`) answers the check your proxy makes before it
   forwards: allow, or deny before the request reaches your app. Paths, queries, headers and decoys are checked; bodies
   are not (proxies send none: use the reverse proxy or an in-app version for body rules). Tested in CI with nginx

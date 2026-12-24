@@ -14,6 +14,14 @@ services:
       XDEFEND_UPSTREAM: http://app:8000
       XDEFEND_MODE: observe          # block = answer matches 403 here
       # XDEFEND_TRUST_PROXY: "1"     # only if YOUR load balancer sits in front and appends X-Forwarded-For
+      # Traps (all off unless set; front/README.md "Trap settings"). A bad value stops the container from starting.
+      # XDEFEND_DECOY_ROUTES: "/wp-admin-old,backup=/backup.zip"   # 404, never forwarded; the source is then blocked
+      # XDEFEND_CANARY_KEYS_FILE: /run/secrets/xdefend-canaries     # id=key per line; a request presenting one gets 401
+      # XDEFEND_TRIPWIRE_MARKERS_FILE: /run/secrets/xdefend-markers # block mode: a response carrying one gets 403
+      # XDEFEND_HONEY_RECORDS: "vip=user-4242"                      # your app sets x-xdefend-honey: user-4242 when it serves it
+      # XDEFEND_STRICT_UPLOADS: "1"                                 # block mode: refuse uploads the rules cannot read
+      # XDEFEND_REPEAT_LIMIT: "10/60/60"                            # matches/perSeconds/holdSeconds, or off
+      # XDEFEND_BLOCK_SECONDS: "600"
     depends_on:
       - app
     restart: unless-stopped

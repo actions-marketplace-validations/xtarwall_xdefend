@@ -63,6 +63,8 @@ export interface DecoyGuardOptions {
   /** sha256 hex of each canary value you planted (canarySha256(value)) */
   canaries?: { decoyId: string; sha256: string }[];
   records?: { decoyId: string; ref: string }[];
+  /** match decoy routes case-insensitively too (IIS, case-insensitive routers); default false. The front door turns it on. */
+  ignoreCase?: boolean;
   /** default ["authorization", "x-api-key"] */
   credentialHeaders?: string[];
   /** 0 (default) = never block; otherwise hold a decoy toucher's IP with 403 in this process for that long (max 86,400) */
