@@ -1025,18 +1025,20 @@ case marked `requires` runs only in the ports that advertise that capability).
   `onError` warning is once per guard (per reason in the ports that name one). The event's `reason` says why:
   `encoding` (a compressed body), `charset` (a charset the runtime cannot decode; only the UTF-8 reading was checked),
   `partial` (a 206 / `Content-Range` body), `offload` (an `X-Accel-Redirect` / `X-Sendfile` / `X-LiteSpeed-Location` /
-  `X-Lighttpd-Send-File` header: the front server sends a file the guard never sees; JavaScript, Python, Go, JVM,
-  .NET), `upgrade` (a 101 or hijacked connection; Go, JVM, .NET), `unscanned` (Go `Check`, which cannot see the
-  response; Python: a body sent before the head), `async` (JVM after `startAsync()`; Python: a Django async streaming
-  response), `file` (Python: an ASGI pathsend), and `scan_timeout` (JavaScript Worker). PHP, Ruby and Rust name their
-  reasons too (their own sections), including PHP / Ruby `stream` and PHP `buffer`, which the feeds formatters still
-  describe with the generic sentence. The feeds formatters
-  (`describeFeedEvent` and the ports' copies) give each its own sentence.
+  `X-Lighttpd-Send-File` header: the front server sends a file the guard never sees; every runtime), `upgrade` (a 101
+  or hijacked connection; Go, JVM, .NET, Ruby (a Rack hijack), Rust), `unscanned` (Go `Check`, which cannot see the
+  response; Python: a body sent before the head; Rust: the actix-web adapter), `async` (JVM after `startAsync()`;
+  Python: a Django async streaming response), `file` (Python: an ASGI pathsend), `stream` (PHP: a non-seekable PSR-15
+  body or an unreadable file response; Ruby: a Rack 3 streaming body), `buffer` (PHP: the app removed the guard's
+  output buffer, or output buffering could not start), and `scan_timeout` (JavaScript Worker). The feeds formatters
+  (`describeFeedEvent` and every port's copy) give each its own sentence, word for word the same in every runtime
+  (checked against `python/tests/fixtures/tripwire_feed_golden.json`). With an offload header in observe mode, a marker
+  in the body the app wrote gives the `not_scannable` event first, then `observed` (as `express()`; a shared vector).
 - **A byte-order mark wins.** A body that starts with a BOM is also read in the encoding the mark names, whatever the
-  declared charset: UTF-16 LE / BE and UTF-32 LE / BE in JavaScript, Python, Go, the JVM and .NET (`FF FE 00 00` is read
-  both as UTF-32LE and as UTF-16LE in JavaScript, Python, the JVM and .NET). A block-mode `text/event-stream` goes
-  live at once and is still counted up to `maxScan` (a delivered marker = `observed`), except in PHP's PSR-15 (a
-  non-seekable event stream), Laravel and Symfony (`StreamedResponse`) adapters, where it is `not_scannable`. In JavaScript, Python, Go, the
+  declared charset: UTF-16 LE / BE and UTF-32 LE / BE in every runtime (`FF FE 00 00` is read both as UTF-32LE and as
+  UTF-16LE in JavaScript, Python, the JVM, .NET and PHP). A block-mode `text/event-stream` goes
+  live at once and is still counted up to `maxScan` (a delivered marker = `observed`), except in PHP's PSR-15 adapter (a
+  non-seekable event stream), where it is `not_scannable`. In JavaScript, Python, Go, the
   JVM, Ruby and Rust, observe mode records at a full `maxScan` window, else at the end of the body or when the response
   closes, so a client that disconnects early cannot skip the event.
 - **Mount compression OUTSIDE the guard** (wrapping it, so it compresses after the scan). A body with a
@@ -1099,17 +1101,24 @@ Each port's own README has the full detail; the residuals below are copied from 
   rules). Left: `getallheaders()` still shows the client's `Range` / `Accept-Encoding`; a plain `flush()` without
   `ob_flush()` does not release held bytes in block mode; an app that removes the guard's buffer
   (`while (ob_get_level()) ob_end_clean(); readfile($f);`) sends what follows unscanned, with a `not_scannable` event
-  (use PSR-15 / Laravel / Symfony for download routes); a Symfony / Laravel `StreamedResponse` and a non-seekable PSR-15
-  body without a StreamFactory are `not_scannable`; a clean 206 / `Content-Range` body the app builds itself is not
-  flagged `not_scannable`; mount error middleware INSIDE the guard so error pages are scanned.
+  (use PSR-15 / Laravel / Symfony for download routes); a non-seekable PSR-15 body without a StreamFactory is
+  `not_scannable` (`stream`); mount error middleware INSIDE the guard so error pages are scanned. A Symfony / Laravel
+  `StreamedResponse` is scanned: its callback runs inside the guard's buffer (block mode holds the first `maxScan` bytes
+  and refuses before anything is sent), judged by the headers and status it has when the callback runs. After a
+  refusal, output the app writes later is discarded (the body is exactly `Forbidden`). A charset, `Content-Encoding` or
+  offload header staged after the first write still counts at the decision. A clean 206 / `Content-Range` body is
+  `not_scannable` (`partial`), as is an offloaded one (`offload`); block mode hides `Range` / `If-Range` /
+  `Accept-Charset`, removes charset parameters from `Accept` and asks for `identity`.
 - **Ruby** — `use XDefend::Rack, response_tripwire: { markers: [...] }` (Rack, Rails, Sinatra). Holds the body's parts
   up to `max_scan` bytes (a `to_path` file body has its file's head read), as UTF-8 and in the declared charset.
-  Compression: mount `Rack::Deflater` OUTSIDE the guard. A Rack 3 streaming body (`call(stream)`), a hijacked response
-  or a sendfile-offloaded body (`X-Sendfile` / `X-Accel-Redirect` / `X-Lighttpd-Send-File`) is `not_scannable`; a
-  `Rack::Sendfile` inside the guard is switched off while the app runs, so its file is scanned. Left: Rack has no flush,
-  so nothing goes out early in block mode except an event stream; an exception the app raises is not a response (mount
-  error pages, e.g. `ActionDispatch::ShowExceptions`, INSIDE the guard); a clean 206 / `Content-Range` body the app
-  builds itself is not flagged `not_scannable`.
+  Compression: mount `Rack::Deflater` OUTSIDE the guard; block mode restores the request env after the app runs, so the
+  outer `Rack::Deflater` still sees the client's `Accept-Encoding` and compresses. A Rack 3 streaming body
+  (`call(stream)`) is `not_scannable` (`stream`), a hijacked response `not_scannable` (`upgrade`); a sendfile-offloaded
+  response (`X-Sendfile` / `X-Accel-Redirect` / `X-Lighttpd-Send-File`) gets `not_scannable` (`offload`) while the
+  body the guard holds is still scanned (a marker in it is refused); a `Rack::Sendfile` inside the guard is switched off
+  while the app runs, so its file is scanned. A clean 206 / `Content-Range` body is `not_scannable` (`partial`). Left:
+  Rack has no flush, so nothing goes out early in block mode except an event stream; an exception the app raises is not
+  a response (mount error pages, e.g. `ActionDispatch::ShowExceptions`, INSIDE the guard).
 - **Rust** — `Options { response_tripwire: Some(xdefend::ResponseTripwire { markers, ..Default::default() }), .. }`,
   then `xdefend::tower::XDefendLayer::new(o).tripwire()` (or `XDefendTripLayer::new(o)`) on axum, hyper or anything on
   tower. Its service's response body must be a `xdefend::tower::ResponseBody`: axum's `Body` (feature `axum`) or
@@ -1119,7 +1128,9 @@ Each port's own README has the full detail; the residuals below are copied from 
   in Content-Type (a UTF-16 label other than `utf-16le` is read both ways); any other long-lived stream than
   `text/event-stream` is held until `max_scan` bytes or its end. A charset the crate cannot decode (for example
   Shift_JIS) is still searched as UTF-8 and a clean, non-empty body is then `not_scannable`; so are a clean 206 /
-  `Content-Range` body and a 101 upgrade. Left: the actix-web adapter cannot scan responses yet (with the option set
+  `Content-Range` body (`partial`), a 101 upgrade (`upgrade`) and an offloaded response (`offload`, the body it holds
+  still scanned). `Event::reason` names why. Block mode hides `Range` / `If-Range` / `Accept-Charset`, removes charset
+  parameters from `Accept` and asks for `identity`. Left: the actix-web adapter cannot scan responses yet (with the option set
   every response it serves gets `not_scannable`); `on_timeout` has no effect.
 - **.NET (ASP.NET Core)** — `builder.Services.AddXDefend(o => o.Mode(Mode.Block).ResponseTripwire(new[] { ... }))`.
   Scans `Response.Body`, `Response.BodyWriter`, `SendFileAsync` and `CompleteAsync` (and error pages written by an

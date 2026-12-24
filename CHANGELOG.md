@@ -52,8 +52,26 @@
   Every port runs the shared vectors in `conformance/tripwire-cases.json`. Never silent: a response that cannot be scanned
   gets a `not_scannable` event every time (`onError` warned once per guard); block mode hands the app the request without
   `Range` / `If-Range` / `Accept-Charset` and with `Accept-Encoding: identity`; mount compression OUTSIDE the guard.
-  The front door (`front/`) does not take tripwire settings yet. README "Response tripwire" now lists, per runtime, how to turn it
+  The front door (`front/`) takes them too, proxy mode only (`XDEFEND_TRIPWIRE_MARKERS` / `_FILE`, `_MAX_SCAN`,
+  `_ON_TIMEOUT`; see front/README.md). README "Response tripwire" now lists, per runtime, how to turn it
   on, what is scanned and what is left.
+- **PHP, Ruby and Rust tripwire: review fixes.** A body starting with a byte-order mark is also read in the encoding the
+  mark names (PHP reads `FF FE 00 00` as UTF-32LE and as UTF-16LE); a delivered response with an offload header
+  (`X-Accel-Redirect` / `X-Sendfile` / `X-LiteSpeed-Location` / `X-Lighttpd-Send-File`) gets a `not_scannable` event
+  with reason `offload`, its own body still scanned; block mode removes charset parameters from `Accept`; events carry
+  `reason` (PHP `stream` / `buffer`, Ruby `stream` / `upgrade`, Rust `upgrade` / `unscanned`, besides the shared ones).
+  The three runners now run the shared `offload` vectors and PHP / Ruby assert their exact skip count. PHP: a Symfony /
+  Laravel `StreamedResponse` is scanned (its callback runs in the guard's buffer; block mode holds the first `maxScan`
+  bytes) and judged by the headers and status it has when the callback runs; after a refusal later output is discarded
+  (the body is exactly `Forbidden`, no tail); headers staged after the first write (charset, `Content-Encoding`,
+  offload) count at the decision; PHP and Ruby flag a clean 206 / `Content-Range` body `partial`. Ruby: block mode
+  restores the request env after the app, so an outer `Rack::Deflater` keeps compressing; a Rack hijack is `upgrade`.
+- **Event order, every runtime:** in observe mode an offloaded response whose own body carries a marker gives the
+  `not_scannable` (`offload`) event first, then `observed`, as guard.js `express()` (new shared vector
+  `observe-offload-hit`; PHP used to emit `observed` first).
+- **Feeds:** `feeds.js` describes the `stream` and `buffer` reasons; every port's formatter now has feeds.js's sentence
+  for every `not_scannable` reason (PHP, Ruby and Rust used the generic sentence for all but `charset` / `partial`), and
+  the PHP, Ruby and Rust feeds tests read `python/tests/fixtures/tripwire_feed_golden.json` like Go, JVM, .NET and Python.
 - **Go and JVM:** a clean 206 / Content-Range response body gets a `not_scannable` event (reason "partial"), as in JS.
 - **Go and JVM observe mode:** the content encoding is read from the app's headers before the head leaves the guard
   (`WriteHeader` / `Flush` / `flushBuffer`), so compression mounted outside the guard no longer marks plaintext bodies
