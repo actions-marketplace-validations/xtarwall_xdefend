@@ -640,10 +640,7 @@ final class XDefend
         $this->counts = [];
         $this->nets = [];
         $this->heap = new \SplMinHeap();
-        // the record's overflow token bucket (FIX-LIST item 25); absent = full (refill() starts it at 'matches')
-        $o = $t['o'] ?? null;
-        $this->bucket = is_array($o) && count($o) === 2 && $num($o[0] ?? null) && $num($o[1] ?? null) && $o[1] > 0
-            ? ['tokens' => max(0.0, (float) $o[0]), 'at' => (float) $o[1]] : ['tokens' => 0.0, 'at' => 0.0];
+        // an 'o' field (the removed record overflow bucket of FIX-LIST item 25, superseded by item 27) is ignored
         foreach ((array) ($t['b'] ?? []) as $k => $e) {
             if (is_array($e) && count($e) === 3 && $num($e[0] ?? null) && $nets([$e[1] ?? null, $e[2] ?? null])) {
                 $this->setBlock((string) $k, (float) $e[0], $e[1], $e[2]);
@@ -675,7 +672,7 @@ final class XDefend
      * trimmed: the caps are kept when an entry is added (blockIp(), noteMatch(): a new block or hold at a cap is not
      * added), so nothing live is ever evicted here. Repeat-match windows are counts (FIX-LIST item 24): noteMatch()
      * makes room by dropping the most crowded network's oldest window, and this keeps the same trim as a safety net.
-     * 'o' is the overflow token bucket (FIX-LIST item 25).
+     * No record- or network-wide overflow bucket is written (FIX-LIST item 27): an old 'o' field goes on the next write.
      */
     private function export(): array
     {
@@ -716,11 +713,7 @@ final class XDefend
                 $end = max($end, (float) $w[0] + 2 * $this->rl['perMs']);
             }
         }
-        $out = ['b' => $b, 'h' => $h, 'c' => $c, 'x' => (int) ceil(($end - $t) / 1000)];
-        if ($this->bucket['at'] > 0 && $this->rl && $this->bucket['tokens'] < $this->rl['matches']) {
-            $out['o'] = [$this->bucket['tokens'], $this->bucket['at']]; // a full bucket is the default: not written
-        }
-        return $out;
+        return ['b' => $b, 'h' => $h, 'c' => $c, 'x' => (int) ceil(($end - $t) / 1000)];
     }
 
     /** $e: key => [end, net1, net2]; drop from the most crowded net1, then net2, then the earliest end, to $cap */
@@ -1208,16 +1201,10 @@ final class XDefend
         $inside = min(1, max(0, 1 - ($t - $w[0]) / $rl['perMs']));
         if ($w[1] * $inside + $w[2] >= $rl['matches']) {
             if ($this->store !== null && !$this->holdRoom($keys, $t)) {
-                // the new hold is not carried over (FIX-LIST item 22). Only when the record's whole hold table is full
-                // (item 25, as the no-store path at maxSources): its window goes and it spends a token of the record's
-                // overflow bucket; once the bucket is spent limitedFor() answers 429 in that record until it refills.
-                // A network at its share is not a full table: the window stays, the bucket is not touched.
+                // the new hold is not carried over (FIX-LIST item 22) and the source KEEPS its own repeat-match window
+                // (FIX-LIST item 27: no uncount, no record- or network-wide bucket): limitedFor() answers 429 to this
+                // source only, while its own window is at the threshold
                 $this->capReached();
-                if ($this->holdsFull($t)) {
-                    $this->uncount($k);
-                    $this->refill($t);
-                    $this->bucket['tokens'] = max(0, $this->bucket['tokens'] - 1);
-                }
                 return true;
             }
             $this->uncount($k);
@@ -1228,18 +1215,6 @@ final class XDefend
             }
         }
         return true;
-    }
-
-    /** the record's hold table is full: RECORD_CAP live holds (a network at its share alone never fills it) */
-    private function holdsFull(float $t): bool
-    {
-        $all = 0;
-        foreach ($this->holds as $u) {
-            if ($u > $t && ++$all >= SharedState::RECORD_CAP) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /** the shared store's hold caps: fewer than RECORD_CAP live holds in the record and its networks below their share */
@@ -1279,15 +1254,10 @@ final class XDefend
             unset($this->holds[$k]);
         }
         if ($this->store !== null) {
-            // FIX-LIST item 25: once the record's whole hold table is full (RECORD_CAP live holds; never one network
-            // at its share, which must not lock out that network), a source with no hold is judged by the record's
-            // overflow token bucket, as the no-store path at maxSources. Read only: no lock, no write; a window of its
-            // own does not exempt it (a refused flooder keeps counting)
-            if (!$this->holdsFull($t)) {
-                return 0;
-            }
-            $tokens = $this->refill($t);
-            return $tokens >= 1 ? 0 : ceil(((1 - $tokens) * $rl['perMs']) / $rl['matches']);
+            // FIX-LIST item 27: only a source with its OWN evidence is limited: a hold refused at a cap kept its
+            // repeat-match window, so it gets 429 while that window is at the threshold. No record- or network-wide
+            // bucket: a full table never limits an unrelated source. Read only: no lock, no write.
+            return isset($this->counts[$k]) ? self::windowWait($this->counts[$k], $t, $rl) : 0;
         }
         if (isset($this->counts[$k]) || count($this->holds) < $this->maxSources) {
             return 0;
@@ -1298,6 +1268,34 @@ final class XDefend
         }
         $tokens = $this->refill($t);
         return $tokens >= 1 ? 0 : ceil(((1 - $tokens) * $rl['perMs']) / $rl['matches']);
+    }
+
+    /**
+     * ms until a repeat-match window [start, previous, current] estimates below the threshold (0 if it already does), on
+     * noteMatch()'s sliding-window estimate previous * (1 - elapsed / perMs) + current, with no further matches
+     */
+    private static function windowWait(array $w, float $t, array $rl): float
+    {
+        $per = $rl['perMs'];
+        $m = $rl['matches'];
+        [$s, $p, $c] = [(float) $w[0], (float) $w[1], (float) $w[2]];
+        $d = $t - $s;
+        if ($d >= 2 * $per) {
+            return 0;
+        }
+        if ($d >= $per) { // rolled once: the current count becomes the previous one
+            [$s, $p, $c] = [$s + $per, $c, 0.0];
+            $d -= $per;
+        }
+        if ($p * min(1, max(0, 1 - $d / $per)) + $c < $m) {
+            return 0;
+        }
+        if ($c < $m) { // the previous count decays below the threshold inside this window
+            $end = $s + $per * (1 - ($m - $c) / $p);
+        } else { // only after the roll, as the current count (now previous) decays
+            $end = $s + $per + $per * (1 - $m / $c);
+        }
+        return max(1.0, ceil($end - $t) + 1);
     }
 
     public function sources(): array

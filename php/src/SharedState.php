@@ -32,10 +32,10 @@ namespace XDefend;
  * whole: at a cap the NEW block or hold is not carried over (told once, CAP), so a flood can neither unblock itself or
  * anyone else nor lock out a shared network; a decoy block refused at a cap takes no lock and writes nothing. Repeat-
  * match windows are counts, not blocks (FIX-LIST item 24): a full window table drops the oldest window of the most
- * crowded network (a network at its share drops its own oldest), so a new source is always counted. A hold refused at
- * a FULL hold table (RECORD_CAP live holds, never one network at its share) falls back to the record's overflow token
- * bucket (FIX-LIST item 25, as the guard's no-store path at maxSources): once the bucket is spent, every new source in
- * that record gets 429 until it refills. A record over MAX_BYTES, unreadable,
+ * crowded network (a network at its share drops its own oldest), so a new source is always counted. A source whose hold
+ * is refused at a cap keeps its own repeat-match window and gets 429 while that window is at the threshold (FIX-LIST
+ * item 27): no record- or network-wide bucket, so a full table never limits an unrelated source. An 'o' field in an
+ * older record is ignored and dropped on the next write. A record over MAX_BYTES, unreadable,
  * corrupt or failing its MAC is treated as EMPTY (reported once to onError) and the next write replaces it: it never
  * turns the guard off. Any other store error reaches onError and the guard carries on with per-process state (fail
  * open): the store never changes a decision by failing.

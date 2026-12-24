@@ -989,7 +989,7 @@ T::test('FIX-LIST 24: a full repeat-match table evicts from the most crowded net
     }
 });
 
-T::test('FIX-LIST 25: a hold refused at a FULL hold table spends the record\'s overflow token bucket, then new sources in that record get 429 across requests; one network at its share never locks out that network', function (): void {
+T::test('FIX-LIST 27: no shared overflow bucket: a hold refused at a cap keeps that source\'s own window, so only THAT source gets 429 (across requests, until its window decays); a full hold table never limits an unrelated clean source; an old record with an \'o\' field still reads', function (): void {
     XDefend\SharedState::$forceRecordForTests = '00';
     try {
         $rl = ['rateLimit' => ['matches' => 2, 'perSeconds' => 60, 'holdSeconds' => 600]];
@@ -999,7 +999,7 @@ T::test('FIX-LIST 25: a hold refused at a FULL hold table spends the record\'s o
             $mk()->decide(xdReq($hit, $ip));
             $mk()->decide(xdReq($hit, $ip));
         };
-        // (a) one /16 at its share of holds, the record not full: item 22 only, no 429 for that network
+        // (a) one /16 at its share of holds (item 22): the refused sources keep their own windows and only they get 429
         $errs = [];
         $mk = xdCapGuard($errs, $rl);
         for ($i = 0; $i < $share; $i++) {
@@ -1010,22 +1010,53 @@ T::test('FIX-LIST 25: a hold refused at a FULL hold table spends the record\'s o
         }
         T::eq([XDefend\SharedState::CAP], $errs, '(a) hold cap told once');
         T::eq(null, $mk()->decide(xdReq('/', '45.74.202.1'))['respond'], '(a) a clean source in the /16 at its share passes');
-        T::eq(null, $mk()->decide(xdReq('/', '45.74.200.1'))['respond'], '(a) so does a refused one (not carried over, no bucket)');
+        T::eq(429, $mk()->decide(xdReq('/', '45.74.200.1'))['respond']['status'] ?? null, '(a) a refused source is limited by its own window (no hold carried over)');
         T::eq(429, $mk()->decide(xdReq('/', '45.74.0.1'))['respond']['status'] ?? null, '(a) the first hold stays');
-        // (b) the record's whole hold table full (two /16s at their share), then two refused holds spend the 2 tokens
+        // (b) the record's whole hold table full (two /16s at their share)
+        XDefend\SharedState::resetToldForTests();
         $errs = [];
-        $mk = xdCapGuard($errs, $rl);
+        $dir = xdTmpDir();
+        $t = 1.0e12;
+        $clock = static function () use (&$t): float {
+            return $t += 1;
+        };
+        $mk = static function () use ($dir, &$errs, $clock, $rl) {
+            return xdSharedGuard($dir, $errs, $rl + ['now' => $clock]);
+        };
         for ($i = 0; $i < $share; $i++) {
             $twice($mk, "45.74.$i.1");
             $twice($mk, "45.75.$i.1");
         }
-        T::eq(null, $mk()->decide(xdReq('/', '203.0.113.49'))['respond'], '(b) full table, bucket full: a new source passes');
+        T::eq(null, $mk()->decide(xdReq('/', '203.0.113.49'))['respond'], '(b) full hold table: a new clean source passes');
         $twice($mk, '198.51.100.11');
         $twice($mk, '198.51.100.12');
+        $twice($mk, '198.51.100.13');
         T::eq([XDefend\SharedState::CAP], $errs, '(b) hold cap told once');
-        T::eq(429, $mk()->decide(xdReq('/', '198.51.100.11'))['respond']['status'] ?? null, '(b) a refused source is limited by the spent bucket on its next request');
-        T::eq(429, $mk()->decide(xdReq('/', '203.0.113.50'))['respond']['status'] ?? null, '(b) so is any new source in that record (as a long-lived guard at maxSources)');
+        $r = $mk()->decide(xdReq('/', '198.51.100.11'))['respond'];
+        T::eq(429, $r['status'] ?? null, '(b) a refused source is limited by its own window on its next request');
+        $after = (int) (array_values($r['headers'] ?? [])[0] ?? 0);
+        T::ok($after >= 59 && $after <= 61, "(b) Retry-After is when its own window drops below the threshold (~60 s, got $after)");
+        T::eq(429, $mk()->decide(xdReq('/', '198.51.100.12'))['respond']['status'] ?? null, '(b) so is the other refused source');
+        T::eq(null, $mk()->decide(xdReq('/', '203.0.113.50'))['respond'], '(b) an unrelated clean source in the full table passes (no shared bucket)');
+        T::eq(null, $mk()->decide(xdReq('/', '203.0.113.49'))['respond'], '(b) and so does the earlier clean source, again');
         T::eq(429, $mk()->decide(xdReq('/', '45.74.0.1'))['respond']['status'] ?? null, '(b) the first hold stays');
+        // its own window decays: two windows later (120 s) the refused source passes again; the 600 s holds stay
+        $t += 120001;
+        T::eq(null, $mk()->decide(xdReq('/', '198.51.100.11'))['respond'], '(b) the refused source passes once its own window has decayed');
+        T::eq(429, $mk()->decide(xdReq('/', '45.74.0.1'))['respond']['status'] ?? null, '(b) the first hold still stays');
+        // (c) an old record carrying the removed bucket ('o', here spent) still reads; the field is ignored and dropped
+        $st = XDefend\SharedState::fromOption(['dir' => $dir, 'namespace' => 'fix']);
+        $now = $t;
+        $st->update('00', static function (?array $cur) use ($now): array {
+            $cur = $cur ?? [];
+            $cur['o'] = [0.0, $now];
+            return $cur;
+        });
+        T::ok(isset($st->read('00')['o']), "(c) the old 'o' field is in the record");
+        T::eq(null, $mk()->decide(xdReq('/', '203.0.113.51'))['respond'], "(c) a spent old bucket limits no clean source");
+        T::eq(429, $mk()->decide(xdReq('/', '45.74.0.1'))['respond']['status'] ?? null, '(c) the record still reads: the first hold stays');
+        $mk()->decide(xdReq($hit, '203.0.113.52')); // one match: a write
+        T::eq(false, isset($st->read('00')['o']), "(c) the next write drops the 'o' field");
     } finally {
         XDefend\SharedState::$forceRecordForTests = null;
     }

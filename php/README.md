@@ -200,10 +200,9 @@ guard object lives across requests there and already keeps the tables.
   /64s of one /48, then 5000 addresses of one IPv4 /16, all forced into one record, leave the first blocks in place and
   block no other /56 or /48). Repeat-match windows are only counts, so a full window table makes room: a network at its
   share drops its own oldest window, else the most crowded network's oldest goes, and a new source is always counted.
-  A hold refused because the record's whole hold table is full (64 live holds; one network at its share never fills
-  it) falls back to the record's overflow token bucket, as a long-lived guard does at `maxSources`: each such refusal
-  spends a token (`matches` per `perSeconds`), and once the bucket is spent every new source in that record gets 429
-  until it refills.
+  A source whose 429 hold is refused at a cap keeps its own repeat-match window, so that source (and only it) still
+  gets 429 while its window is at the `matches` threshold, with `Retry-After` set to when it drops below. There is no
+  shared bucket for a record or a network: a full hold table never turns away an unrelated clean visitor.
 - **Never turns the guard off:** a record file over 256 KiB, unreadable or corrupt is treated as empty (`onError` told
   once a day) and the next write replaces it. A temp file left by a worker killed mid-write is swept after 5 minutes. If
   the default folder is refused (on a shared host another local user can pre-create `/tmp/xdefend-<your uid>`), a

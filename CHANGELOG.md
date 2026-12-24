@@ -60,9 +60,9 @@
   not blocked; 100 touchers of one /24; 65 held sources of one /16). A decoy block refused at a cap takes no lock and
   rewrites nothing (tested: same record inode and bytes, no wait behind a held lock). Repeat-match windows are counts,
   not blocks: a full window table drops a network's own oldest window at its share, else the most crowded network's
-  oldest, so a new source is always counted. A hold refused at a full hold table (64 live holds; one network at its share
-  never fills it) spends the record's overflow token bucket (as the long-lived path at `maxSources`); once it is spent,
-  every new source in that record gets 429 until it refills. Long-lived
+  oldest, so a new source is always counted. A source whose 429 hold is refused at a cap keeps its own repeat-match
+  window and gets 429 itself while that window is at the threshold (`Retry-After` = when it drops below); there is no
+  record- or network-wide bucket, so a full table never limits an unrelated clean source (tested). Long-lived
   servers keep the guard.js tables. (3) Amazon CloudFront and Fastly edges join Cloudflare's in `EDGE_V4` / `EDGE_V6` (from
   ip-ranges.json services CLOUDFRONT + CLOUDFRONT_ORIGIN_FACING and api.fastly.com/public-ip-list, 2026-12-24); the
   README warns that behind any other CDN or hosted load balancer `proxyHops` or `ipOf` must be set. (4) With `proxyHops`,
