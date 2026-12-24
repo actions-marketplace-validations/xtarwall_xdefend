@@ -1444,7 +1444,8 @@ export function createLiveGuard(opts = {}) {
       // in the background and record a delivered marker as observed
       const task = scanBounded(resp.clone().body.getReader()).then((result) => {
         if (result.timedOut) { const t = emitTripTimeout(info, "not_scannable", result.bytes); return t.length ? Promise.all(t) : undefined; }
-        if (result.hit) { const t = [...emitTripTasks(info, "observed", result.count), ...flagOffload()]; return t.length ? Promise.all(t) : undefined; }
+        // an offloaded response: its not_scannable "offload" event first, then the observed one (express() order)
+        if (result.hit) { const t = [...flagOffload(), ...emitTripTasks(info, "observed", result.count)]; return t.length ? Promise.all(t) : undefined; }
         const t = flagClean(result); return t.length ? Promise.all(t) : undefined;
       }).catch(onError);
       if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(task);
