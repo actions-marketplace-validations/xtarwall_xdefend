@@ -7,6 +7,12 @@
   process and, with the shared store, once per 24 h across requests and workers (a marker file in the store folder, as
   the store's own warnings). With the shared store off it is still logged, once per process. The feature stays off and
   the request guard still runs, as before.
+- **PHP `prepend.php`: a bad `XDEFEND_DECOYS` entry is skipped on its own.** One bad entry (no leading `/`, `/` alone,
+  whitespace or a control character, `?` or `#`, over 2048 bytes) used to switch off every decoy route; now only that
+  entry is skipped and the valid ones stay on (`/admin-old,/,bad entry` keeps `/admin-old`). The error-log message
+  (once, as above) names the skipped entry numbers, never their text. Over 256 entries, the first 256 stay on and the
+  rest are skipped, said in the same message (was: all decoys off). `Globals::decoysFromEnv()` no longer throws: it
+  takes an optional second argument that receives the message.
 - **Go README:** `go get github.com/xtarwall/xdefend/go@latest` (no pinned version), and the sample program's output
   re-run against the published `v0.1.8`.
 
