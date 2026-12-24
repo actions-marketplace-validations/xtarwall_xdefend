@@ -1208,13 +1208,16 @@ final class XDefend
         $inside = min(1, max(0, 1 - ($t - $w[0]) / $rl['perMs']));
         if ($w[1] * $inside + $w[2] >= $rl['matches']) {
             if ($this->store !== null && !$this->holdRoom($keys, $t)) {
-                // the new hold is not carried over (FIX-LIST item 22); the source falls back to the record's overflow
-                // token bucket (item 25, as the no-store path): its window goes and it spends a token, and once the
-                // bucket is spent limitedFor() answers 429 to sources with no hold room until it refills
+                // the new hold is not carried over (FIX-LIST item 22). Only when the record's whole hold table is full
+                // (item 25, as the no-store path at maxSources): its window goes and it spends a token of the record's
+                // overflow bucket; once the bucket is spent limitedFor() answers 429 in that record until it refills.
+                // A network at its share is not a full table: the window stays, the bucket is not touched.
                 $this->capReached();
-                $this->uncount($k);
-                $this->refill($t);
-                $this->bucket['tokens'] = max(0, $this->bucket['tokens'] - 1);
+                if ($this->holdsFull($t)) {
+                    $this->uncount($k);
+                    $this->refill($t);
+                    $this->bucket['tokens'] = max(0, $this->bucket['tokens'] - 1);
+                }
                 return true;
             }
             $this->uncount($k);
@@ -1225,6 +1228,18 @@ final class XDefend
             }
         }
         return true;
+    }
+
+    /** the record's hold table is full: RECORD_CAP live holds (a network at its share alone never fills it) */
+    private function holdsFull(float $t): bool
+    {
+        $all = 0;
+        foreach ($this->holds as $u) {
+            if ($u > $t && ++$all >= SharedState::RECORD_CAP) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** the shared store's hold caps: fewer than RECORD_CAP live holds in the record and its networks below their share */
@@ -1264,11 +1279,11 @@ final class XDefend
             unset($this->holds[$k]);
         }
         if ($this->store !== null) {
-            // FIX-LIST item 25: a source with no hold room in its record (the record at RECORD_CAP live holds or one
-            // of its networks at its share) is judged by the record's overflow token bucket. Read only: no lock, no
-            // write; a window of its own does not exempt it (a refused flooder keeps counting)
-            $keys = $this->srcKeys($ip);
-            if (!$keys || $this->holdRoom($keys, $t)) {
+            // FIX-LIST item 25: once the record's whole hold table is full (RECORD_CAP live holds; never one network
+            // at its share, which must not lock out that network), a source with no hold is judged by the record's
+            // overflow token bucket, as the no-store path at maxSources. Read only: no lock, no write; a window of its
+            // own does not exempt it (a refused flooder keeps counting)
+            if (!$this->holdsFull($t)) {
                 return 0;
             }
             $tokens = $this->refill($t);

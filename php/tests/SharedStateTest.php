@@ -989,29 +989,43 @@ T::test('FIX-LIST 24: a full repeat-match table evicts from the most crowded net
     }
 });
 
-T::test('FIX-LIST 25: a hold refused at a cap spends the record\'s overflow token bucket; once spent, sources with no hold room get 429 across requests; other networks are not touched', function (): void {
+T::test('FIX-LIST 25: a hold refused at a FULL hold table spends the record\'s overflow token bucket, then new sources in that record get 429 across requests; one network at its share never locks out that network', function (): void {
     XDefend\SharedState::$forceRecordForTests = '00';
     try {
         $rl = ['rateLimit' => ['matches' => 2, 'perSeconds' => 60, 'holdSeconds' => 600]];
         $hit = '/?file=../../../../etc/passwd';
         $share = intdiv(XDefend\SharedState::RECORD_CAP, 2);
+        $twice = static function (callable $mk, string $ip) use ($hit): void {
+            $mk()->decide(xdReq($hit, $ip));
+            $mk()->decide(xdReq($hit, $ip));
+        };
+        // (a) one /16 at its share of holds, the record not full: item 22 only, no 429 for that network
         $errs = [];
         $mk = xdCapGuard($errs, $rl);
-        for ($i = 0; $i < $share; $i++) { // one /16 at its share of holds
-            $mk()->decide(xdReq($hit, "45.74.$i.1"));
-            $mk()->decide(xdReq($hit, "45.74.$i.1"));
+        for ($i = 0; $i < $share; $i++) {
+            $twice($mk, "45.74.$i.1");
         }
-        T::eq(429, $mk()->decide(xdReq('/', '45.74.0.1'))['respond']['status'] ?? null, 'held');
-        T::eq(null, $mk()->decide(xdReq('/', '45.74.200.1'))['respond'], 'bucket full: a new source in the /16 passes');
-        foreach (['45.74.200.1', '45.74.201.1'] as $ip) { // two refused holds spend the 2 tokens
-            $mk()->decide(xdReq($hit, $ip));
-            $mk()->decide(xdReq($hit, $ip));
+        foreach (['45.74.200.1', '45.74.201.1', '45.74.203.1'] as $ip) {
+            $twice($mk, $ip);
         }
-        T::eq([XDefend\SharedState::CAP], $errs, 'hold cap told once');
-        T::eq(429, $mk()->decide(xdReq('/', '45.74.200.1'))['respond']['status'] ?? null, 'the refused source is limited by the spent bucket on its next request');
-        T::eq(429, $mk()->decide(xdReq('/', '45.74.202.1'))['respond']['status'] ?? null, 'so is any source in the /16 with no hold room');
-        T::eq(null, $mk()->decide(xdReq('/', '198.51.100.10'))['respond'], 'a source in another network (hold room left) is not');
-        T::eq(429, $mk()->decide(xdReq('/', '45.74.0.1'))['respond']['status'] ?? null, 'the first hold stays');
+        T::eq([XDefend\SharedState::CAP], $errs, '(a) hold cap told once');
+        T::eq(null, $mk()->decide(xdReq('/', '45.74.202.1'))['respond'], '(a) a clean source in the /16 at its share passes');
+        T::eq(null, $mk()->decide(xdReq('/', '45.74.200.1'))['respond'], '(a) so does a refused one (not carried over, no bucket)');
+        T::eq(429, $mk()->decide(xdReq('/', '45.74.0.1'))['respond']['status'] ?? null, '(a) the first hold stays');
+        // (b) the record's whole hold table full (two /16s at their share), then two refused holds spend the 2 tokens
+        $errs = [];
+        $mk = xdCapGuard($errs, $rl);
+        for ($i = 0; $i < $share; $i++) {
+            $twice($mk, "45.74.$i.1");
+            $twice($mk, "45.75.$i.1");
+        }
+        T::eq(null, $mk()->decide(xdReq('/', '203.0.113.49'))['respond'], '(b) full table, bucket full: a new source passes');
+        $twice($mk, '198.51.100.11');
+        $twice($mk, '198.51.100.12');
+        T::eq([XDefend\SharedState::CAP], $errs, '(b) hold cap told once');
+        T::eq(429, $mk()->decide(xdReq('/', '198.51.100.11'))['respond']['status'] ?? null, '(b) a refused source is limited by the spent bucket on its next request');
+        T::eq(429, $mk()->decide(xdReq('/', '203.0.113.50'))['respond']['status'] ?? null, '(b) so is any new source in that record (as a long-lived guard at maxSources)');
+        T::eq(429, $mk()->decide(xdReq('/', '45.74.0.1'))['respond']['status'] ?? null, '(b) the first hold stays');
     } finally {
         XDefend\SharedState::$forceRecordForTests = null;
     }
