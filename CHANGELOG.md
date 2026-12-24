@@ -65,6 +65,16 @@
   than `utf-16le` are read both ways; a clean 206 / `Content-Range` response is `not_scannable` (guard.js parity).
   Version note: crates.io already has 0.2.0 (checked 24 Dec 2026) and `rust/Cargo.toml` still says 0.2.0; `Options`
   gained the public field `response_tripwire`, so the crate needs 0.3.0 at its release (not bumped here).
+- **Response tripwire (JavaScript): PR #47 review fixes.** (1) A body that starts with a byte-order mark is also read in
+  the encoding the mark names (UTF-16LE / UTF-16BE / UTF-32LE / UTF-32BE), whatever the declared charset or with none:
+  a UTF-16 body labelled `charset=utf-8` used to leave in block mode with no event (a browser lets the BOM win). (2) A
+  delivered response with a non-empty `X-Accel-Redirect`, `X-Sendfile`, `X-LiteSpeed-Location` or
+  `X-Lighttpd-Send-File` header gets a `not_scannable` event with `reason: "offload"` in `express()` and `worker()`
+  (the front server sends a file the guard never saw); any body the app wrote is still scanned and a marker in it is
+  refused. (3) Pinned: in block mode a `writeHead()` after the head left throws `ERR_HTTP_HEADERS_SENT` as in plain
+  Node; while the response is held the last `writeHead()` wins. Shared vectors: `conformance/tripwire-cases.json` gains
+  BOM cases (`requires: ["bom"]`) and offload cases (`requires: ["offload"]`); a port runs them once it advertises the
+  capability. `feeds.js` describes the `offload` and `upgrade` reasons; `npm test` now runs the generator's `--check`.
 - **Response tripwire (JavaScript): review fixes.** (1) With `compression()` mounted OUTSIDE the guard (the README's own
   setup), `express()` no longer mistakes the outer layer's `Content-Encoding: gzip` for the app's: the app's
   content-encoding is snapshotted once, just before the head or the first byte leaves the guard, and only that snapshot

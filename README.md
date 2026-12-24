@@ -1033,9 +1033,11 @@ case marked `requires` runs only in the ports that advertise that capability).
 Each port's own README has the full detail; the residuals below are copied from them.
 
 - **JavaScript** — `createLiveGuard({ responseTripwire: { markers } })`, then `guard.express()` (Express / Connect /
-  node:http) or `guard.worker()` (Cloudflare Worker). Scans the body as UTF-8 and in the declared charset (whatever the
-  runtime's `TextDecoder` decodes). A clean, non-empty body in an undecodable charset gets `reason: "charset"`, a clean
-  206 / `Content-Range` body `reason: "partial"`. Left: in `express()`, `req.rawHeaders` / `req.headersDistinct` keep the
+  node:http) or `guard.worker()` (Cloudflare Worker). Scans the body as UTF-8, in the declared charset (whatever the
+  runtime's `TextDecoder` decodes) and in the encoding a leading byte-order mark names, whatever the declared charset.
+  A clean, non-empty body in an undecodable charset gets `reason: "charset"`, a clean 206 / `Content-Range` body
+  `reason: "partial"`, a delivered response with an `X-Accel-Redirect` / `X-Sendfile` / `X-LiteSpeed-Location` /
+  `X-Lighttpd-Send-File` header `reason: "offload"` (its own body still scanned). Left: in `express()`, `req.rawHeaders` / `req.headersDistinct` keep the
   client's `Range` / `Accept-Encoding`; a Worker scan is bounded to 1 s (`scan_timeout`). Details below.
 - **Python** — `create_guard(response_tripwire={"markers": [...]})`, then `guard.asgi(app)` or `guard.wsgi(app)`; in
   Django `settings.XDEFEND = {"response_tripwire": {"markers": [...]}}` with `XDefendMiddleware`. Scans what ASGI
@@ -1146,11 +1148,21 @@ app.use(guard.express());   // Node: mount AFTER any compression() so the tripwi
     client that disconnects early, or a handler that never ends, cannot skip the event).
   - A response that cannot be scanned gets a `not_scannable` event **every time** (with a `reason`; the `onError` warning
     is once per guard per reason).
+  - **`writeHead()`**: while block mode holds the response the head has not left yet, so a second `writeHead()` replaces
+    the first (the last one wins) and `res.headersSent` stays `false`; once the head has left (a flush, a full window,
+    an event stream, the end, a refusal) a second `writeHead()` throws `ERR_HTTP_HEADERS_SENT`, as in plain Node.
 - **The body is read in its charset.** The scan decodes the first `maxScan` bytes as UTF-8 **and** in the charset the
   response's `Content-Type` declares (tested on Node: UTF-16, Latin-1, Shift_JIS; a BOM-less `utf-16` is read both
   little- and big-endian), so a marker counts in either reading. Which charsets decode depends on the runtime's
   `TextDecoder`: a declared charset it cannot decode is read as UTF-8 only, and a clean body gets a `not_scannable`
-  event with `reason: "charset"`.
+  event with `reason: "charset"`. A body that **starts with a byte-order mark** is also read in the encoding the mark
+  names (UTF-16LE / UTF-16BE / UTF-32LE / UTF-32BE; `FF FE 00 00` both UTF-32LE and UTF-16LE), whatever the declared
+  charset or with none, because a browser lets the mark win over `Content-Type`.
+- **Offloaded files are flagged.** A response carrying a non-empty `X-Accel-Redirect`, `X-Sendfile`,
+  `X-LiteSpeed-Location` or `X-Lighttpd-Send-File` header hands a file to the front server (nginx, Apache, LiteSpeed,
+  lighttpd) that the guard never sees: it is delivered with a `not_scannable` event, `reason: "offload"` (the header
+  value is never in the event). Any body the app wrote is still scanned, and a marker in it is refused (block) or
+  recorded (observe).
 - **Block mode controls what the app is asked for.** With the tripwire on in block mode the app sees the request
   **without `Range` / `If-Range`** (a partial response could split a marker across requests), **without
   `Accept-Charset`** and charset parameters in `Accept`, and with **`Accept-Encoding: identity`** (a body the app
