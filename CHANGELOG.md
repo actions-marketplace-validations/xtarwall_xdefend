@@ -6,7 +6,7 @@
   and `php -S` every request starts with fresh state, so a decoy toucher was never blocked on its next request and the
   429 hold never built. The guard now keeps those tables in small JSON record files in a per-user `0700` folder under
   `sys_get_temp_dir()` (files `0600`; written as a temp file, byte-checked and `rename()`d under a lock file; layout in
-  the review-fix entry above):
+  the review-fix entry below):
   source keys HMAC-hashed under a random key in a `0600` file beside it, no body / path / header / secret, expired
   entries dropped and at most 5000 per table in all on every write. A corrupt, unreadable or oversized record is treated as
   empty (`onError` told once) and replaced on the next write; a symlinked, foreign or open folder or file or any other

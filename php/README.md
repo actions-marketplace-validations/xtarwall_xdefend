@@ -196,8 +196,9 @@ guard object lives across requests there and already keeps the tables.
 - **Never turns the guard off:** a record file over 256 KiB, unreadable or corrupt is treated as empty (`onError` told
   once a day) and the next write replaces it. A temp file left by a worker killed mid-write is swept after 5 minutes. If
   the default folder is refused (on a shared host another local user can pre-create `/tmp/xdefend-<your uid>`), a
-  second default (`xdefend-<uid>-<hash of the app root>`) is used; if that is refused too, `onError` is told once to set
-  `XDEFEND_SHARED_STATE_DIR` (or the `dir` option). A store folder that is a symlink, not ours or open to others, a symlinked
+  second default (`xdefend-<uid>-<hash of the app root>`) is used; if that is refused too, `onError` is told to set
+  `XDEFEND_SHARED_STATE_DIR` (or the `dir` option): once per process, so once per request under FPM, as there is no
+  folder to keep a marker in. A store folder that is a symlink, not ours or open to others, a symlinked
   or foreign store file, or any other I/O error reaches `onError`, and the guard carries on with per-process state for
   that request. The store never turns a pass into a block by failing.
 - **APCu, by opt-in only:** `'sharedState' => ['backend' => 'apcu']` (or `XDEFEND_SHARED_STATE=apcu` with
