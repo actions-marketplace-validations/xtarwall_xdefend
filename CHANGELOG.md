@@ -23,9 +23,15 @@
   ranges) keys and persists the block on `getClientIp()` (one visitor behind a hosted load balancer is blocked, not all;
   the proxy with no client address is never kept); a CATCH-ALL list (`0.0.0.0/0`, `::/0`, Laravel `'*'` / `'**'`, a
   `REMOTE_ADDR` entry, i.e. the caller's own bare address; name a single proxy as `/32` to be explicit) persists only
-  when `getClientIp()` equals the peer and no `X-Forwarded-For` / `Forwarded` is sent (keyed on the normalised peer), and any other is kept nowhere, not even in
-  memory (`onError` once: "catch-all trusted proxies: set proxyHops or ipOf"); other peers are judged and keyed on
-  `REMOTE_ADDR`, never `getClientIp()`. On by
+  only when `getClientIp()` equals the peer and no forwarding header at all is sent (`X-Forwarded-For`, `Forwarded`,
+  `X-Real-IP`, any `X-Forwarded-*`; keyed on the normalised peer), and any other is kept nowhere, not even in memory:
+  with catch-all trust and a forwarding header, cross-request blocking and rate limiting are off by design (`onError`
+  once, on the first such request: "catch-all trusted proxies: cross-request blocking off; set proxyHops or ipOf");
+  an explicit list whose resolved client is itself a shared address (CDN edge, CGNAT, private) is kept nowhere either;
+  other peers are judged and keyed on `REMOTE_ADDR`, never `getClientIp()`. The Laravel README registers the
+  middleware AFTER `TrustProxies` (`->append(...)`, was `->prepend(...)`, which under FPM ran before any proxy was
+  trusted); registered before it, forwarding headers from a private / edge peer with nothing trusted are reported once
+  ("register XDefend after TrustProxies or set proxyHops/ipOf"). On by
   default in those SAPIs, off under plain CLI; option `sharedState` (`false`, `true`, or `backend` / `dir` /
   `namespace`), env `XDEFEND_SHARED_STATE` (`0` / `1` / `file` / `apcu`) / `XDEFEND_SHARED_STATE_DIR` for `prepend.php`.
   Tested under `php -S` (decoy 404 then 403 on the next request, 429 after repeated matches, observe never blocks,
@@ -33,8 +39,10 @@
   (corrupt-store recovery, ambiguous sources, a public peer with a forged `X-Forwarded-For`, IPv4-mapped peers, CDN
   edge peers and near misses, `proxyHops` 2 with one `X-Forwarded-For` entry, the peer-keyed block under a forged client
   ip, plus Symfony and Laravel behind explicitly trusted public and private proxies (A blocked, B 200) and catch-all
-  trusted proxies with a forged `X-Forwarded-For` (no shared block, no cross-user block, also in one long-lived guard)
-  in `php/tests/FrameworkTest.php`, the APCu path against an in-process stand-in: APCu itself is not loaded in
+  trusted proxies with a forged `X-Forwarded-For`, `X-Forwarded-For: <peer>, <attacker>`, `Forwarded`, `X-Real-IP` or
+  `X-Forwarded-Host` (no shared block, no cross-user block, also in one long-lived guard, reported on the first
+  request), an explicitly trusted private load balancer with a CDN edge / CGNAT / private resolved client (kept
+  nowhere), and Laravel's own `TrustProxies` before and after the middleware in `php/tests/FrameworkTest.php`, the APCu path against an in-process stand-in: APCu itself is not loaded in
   the test PHP) in `php/tests/SharedStateTest.php`.
 - **READMEs (from a stranger install of 0.1.6 from every registry):** the npm Express and Worker quick starts lead with
   the local-only form (the console plug-in is a separate install); every port README shows a decoy route and `onEvent`;

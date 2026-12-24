@@ -256,3 +256,102 @@ T::test('symfony / laravel: CATCH-ALL trusted proxies + a forged X-Forwarded-For
         });
     }
 });
+
+T::test('symfony / laravel: CATCH-ALL trust + ANY forwarding header (XFF "<peer>, <attacker>", Forwarded, X-Real-IP, X-Forwarded-Host): never persisted; reported once on the first request', static function (): void {
+    if (!fw_need('Symfony\\Component\\HttpFoundation\\Request') || !fw_need('Illuminate\\Http\\Request')) {
+        return;
+    }
+    $cases = [
+        'xff peer, attacker' => static fn (string $c) => ['HTTP_X_FORWARDED_FOR' => '198.51.100.95, ' . $c],
+        'forwarded' => static fn (string $c) => ['HTTP_FORWARDED' => 'for=' . $c],
+        'x-real-ip' => static fn (string $c) => ['HTTP_X_REAL_IP' => $c],
+        'x-forwarded-host' => static fn (string $c) => ['HTTP_X_FORWARDED_HOST' => 'shop.example'],
+    ];
+    foreach ($cases as $name => $hdr) {
+        fw_trust(['0.0.0.0/0', '::/0'], static function (callable $mk, array &$errs) use ($name, $hdr): void {
+            $Sym = \Symfony\Component\HttpFoundation\Request::class;
+            $Sym::setTrustedProxies(['0.0.0.0/0', '::/0'], $Sym::HEADER_X_FORWARDED_FOR | $Sym::HEADER_FORWARDED | $Sym::HEADER_X_FORWARDED_HOST);
+            $at = ' (' . $name . ')';
+            $req = static fn (string $url, array $h) => $Sym::create($url, 'GET', [], [], [], ['REMOTE_ADDR' => '198.51.100.95'] + $h);
+            $sym = static fn (string $ns, string $url, array $h) => ($g = $mk($ns))->decide(\XDefend\Symfony\RequestInfo::build($g, $req($url, $h)))['respond']['status'] ?? 200;
+            // reported on the FIRST request with a header (no decoy, no match needed)
+            T::eq(200, $sym('first', '/', $hdr('192.0.2.50')), 'a plain request' . $at);
+            T::ok(in_array(XDefend::MSG_CATCH_ALL, $errs, true), 'catch-all + header reported on the first request' . $at);
+            T::eq(1, count(array_keys($errs, XDefend::MSG_CATCH_ALL, true)), 'reported once' . $at);
+            T::eq(404, $sym('s', '/admin-old', $hdr('192.0.2.1')), 'A touches the decoy' . $at);
+            T::eq(200, $sym('s', '/', $hdr('192.0.2.2')), 'B behind the same peer is not blocked' . $at);
+            T::eq(200, $sym('s', '/', []), 'the peer itself is not blocked' . $at);
+            T::eq(1, count(array_keys($errs, XDefend::MSG_CATCH_ALL, true)), 'still reported once' . $at);
+        });
+    }
+    T::ok(strpos(XDefend::MSG_CATCH_ALL, 'cross-request blocking off') !== false, 'the message says cross-request blocking is off');
+});
+
+T::test('symfony: an EXPLICITLY trusted proxy whose resolved client is a shared address (CDN edge, CGNAT, private): kept nowhere', static function (): void {
+    if (!fw_need('Symfony\\Component\\HttpFoundation\\Request')) {
+        return;
+    }
+    fw_trust(['10.0.0.0/8'], static function (callable $mk, array &$errs): void {
+        $Sym = \Symfony\Component\HttpFoundation\Request::class;
+        $req = static fn (string $url, string $xff) => $Sym::create($url, 'GET', [], [], [], fw_srv($xff, '10.0.0.5'));
+        T::eq('172.64.1.1', $req('/', '198.51.100.7, 172.64.1.1')->getClientIp(), 'the edge is the resolved client');
+        foreach (['edge' => ['198.51.100.7, 172.64.1.1', '198.51.100.8, 172.64.1.1'], 'cgnat' => ['100.64.1.2', '100.64.1.2'],
+            'private' => ['192.168.1.9', '192.168.1.9']] as $name => [$a, $b]) {
+            $g = $mk('x' . $name);
+            T::eq(404, $g->decide(\XDefend\Symfony\RequestInfo::build($g, $req('/admin-old', $a)))['respond']['status'] ?? null, "$name: decoy 404");
+            $g = $mk('x' . $name);
+            T::eq(null, $g->decide(\XDefend\Symfony\RequestInfo::build($g, $req('/', $b)))['respond'], "$name: the next visitor on that address is not blocked through the store");
+            $one = $mk('m' . $name);
+            $one->decide(\XDefend\Symfony\RequestInfo::build($one, $req('/admin-old', $a)));
+            T::eq(null, $one->decide(\XDefend\Symfony\RequestInfo::build($one, $req('/', $b)))['respond'], "$name: nor in one long-lived guard");
+        }
+        T::ok(in_array(XDefend::MSG_TRUSTED_SHARED, $errs, true), 'reported');
+    });
+});
+
+// a minimal Laravel TrustProxies naming the private load balancer (no config() lookup: $proxies is set)
+if (class_exists('Illuminate\\Http\\Middleware\\TrustProxies')) {
+    final class FwTrustLb extends \Illuminate\Http\Middleware\TrustProxies
+    {
+        protected $proxies = ['10.0.0.0/8'];
+    }
+}
+
+T::test('laravel: XDefend registered AFTER TrustProxies keys on the client behind the LB; BEFORE it (FPM: nothing trusted yet) is reported once', static function (): void {
+    if (!fw_need('Illuminate\\Http\\Request') || !fw_need('Illuminate\\Http\\Middleware\\TrustProxies')) {
+        return;
+    }
+    fw_trust([], static function (callable $mk, array &$errs): void {
+        $Sym = \Symfony\Component\HttpFoundation\Request::class;
+        $L = \Illuminate\Http\Request::class;
+        $app = static fn ($r) => new \Illuminate\Http\Response('app');
+        // each request is a fresh FPM process: nothing is trusted until TrustProxies runs
+        $after = static function (string $url, string $xff) use ($mk, $L, $Sym, $app): int {
+            $Sym::setTrustedProxies([], -1);
+            $xd = new \XDefend\Laravel\Middleware($mk('after'));
+            return (new FwTrustLb())->handle($L::create($url, 'GET', [], [], [], fw_srv($xff, '10.0.0.5')), static fn ($r) => $xd->handle($r, $app))->getStatusCode();
+        };
+        T::eq(404, $after('/admin-old', '192.0.2.1'), 'after: A touches the decoy');
+        T::eq(403, $after('/', '192.0.2.1'), 'after: A blocked on the next request');
+        T::eq(200, $after('/', '192.0.2.2'), 'after: B behind the same LB is not blocked');
+        T::ok(!in_array(XDefend::MSG_AFTER_TRUST_PROXIES, $errs, true), 'after: no order report');
+        $before = static function (string $url, string $xff, string $peer = '10.0.0.5') use ($mk, $L, $Sym, $app): int {
+            $Sym::setTrustedProxies([], -1);
+            $xd = new \XDefend\Laravel\Middleware($mk('before'));
+            return $xd->handle($L::create($url, 'GET', [], [], [], fw_srv($xff, $peer)), static fn ($r) => (new FwTrustLb())->handle($r, $app))->getStatusCode();
+        };
+        T::eq(200, $before('/', '192.0.2.3'), 'before: a plain request');
+        T::ok(in_array(XDefend::MSG_AFTER_TRUST_PROXIES, $errs, true), 'before: reported (private peer, forwarding header, nothing trusted)');
+        $before('/', '192.0.2.4');
+        T::eq(1, count(array_keys($errs, XDefend::MSG_AFTER_TRUST_PROXIES, true)), 'reported once');
+    });
+    // a public peer with forwarding headers and nothing trusted is not an order problem (no report)
+    fw_trust([], static function (callable $mk, array &$errs): void {
+        $L = \Illuminate\Http\Request::class;
+        (new \XDefend\Laravel\Middleware($mk('pub')))->handle($L::create('/', 'GET', [], [], [], fw_srv('192.0.2.5', '198.51.100.95')), static fn ($r) => new \Illuminate\Http\Response('app'));
+        T::ok(!in_array(XDefend::MSG_AFTER_TRUST_PROXIES, $errs, true), 'public peer: no order report');
+        // a CDN edge peer is
+        (new \XDefend\Laravel\Middleware($mk('edge')))->handle($L::create('/', 'GET', [], [], [], fw_srv('192.0.2.6', '172.64.1.1')), static fn ($r) => new \Illuminate\Http\Response('app'));
+        T::ok(in_array(XDefend::MSG_AFTER_TRUST_PROXIES, $errs, true), 'edge peer: reported');
+    });
+});

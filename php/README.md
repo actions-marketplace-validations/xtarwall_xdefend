@@ -52,14 +52,19 @@ $f = new \Nyholm\Psr7\Factory\Psr17Factory();     // any PSR-17 factory
 $app->add(new \XDefend\Psr15\Middleware(\XDefend\XDefend::create(['mode' => 'block']), $f, $f));
 ```
 
-**Laravel.** Bind the guard and prepend the middleware:
+**Laravel.** Bind the guard and register the middleware AFTER `TrustProxies`:
 
 ```php
 // a service provider
 $this->app->singleton(\XDefend\XDefend::class, fn () => \XDefend\XDefend::create(['mode' => 'block']));
-// bootstrap/app.php (Laravel 11+); Laravel 10: app/Http/Kernel.php $middleware
-->withMiddleware(fn ($m) => $m->prepend(\XDefend\Laravel\Middleware::class))
+// bootstrap/app.php (Laravel 11+): append puts it after the framework's TrustProxies
+->withMiddleware(fn ($m) => $m->append(\XDefend\Laravel\Middleware::class))
+// Laravel 10: app/Http/Kernel.php $middleware, listed after \App\Http\Middleware\TrustProxies::class
 ```
+
+Registered before `TrustProxies` (`prepend`), nothing is trusted yet under FPM, so every visitor behind a private or
+CDN edge proxy arrives from the proxy's address; the middleware then tells `onError` once `register XDefend after
+TrustProxies or set proxyHops/ipOf` (tested with Laravel's own `TrustProxies` in both orders).
 
 **Symfony.** A `kernel.request` subscriber at priority 256 (before the router and the firewall):
 
@@ -151,11 +156,18 @@ guard object lives across requests there and already keeps the tables.
   with no client address is never kept (`onError`: `a trusted proxy sent no client address`). When the list trusts ANY
   caller (`0.0.0.0/0`, `::/0`, Laravel `'*'` / `'**'`, or a `REMOTE_ADDR` entry: the last two put the caller's own
   address in the list at request time, so a single proxy named as a bare address reads the same; name it as a range
-  such as `203.0.113.10/32`), `getClientIp()` is whatever `X-Forwarded-For` says: a request where it equals the peer and
-  carries no `X-Forwarded-For` / `Forwarded` is judged and keyed on the peer as above, and one where it differs is never kept, not even in memory (`onError`:
-  `catch-all trusted proxies: set proxyHops or ipOf`), so a forged header can neither dodge a block nor put one on
-  another visitor. Peers that are not trusted proxies are judged as above. So with catch-all trust, set `proxyHops`
-  (or `ipOf`).
+  such as `203.0.113.10/32`), `getClientIp()` is whatever `X-Forwarded-For` says. **So with catch-all trust and any
+  forwarding header, cross-request blocking and rate limiting are OFF, by design:** a request that carries any
+  forwarding header (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`, any `X-Forwarded-*`) or whose `getClientIp()` differs
+  from the peer is never kept, not even in memory, and `onError` is told once, on the first such request:
+  `catch-all trusted proxies: cross-request blocking off; set proxyHops or ipOf`. Each request is still answered on its
+  own (decoy `404`, probe `403`). A forged header can then neither dodge a block nor put one on another visitor, and
+  there is no peer-keyed counter instead (it would rate-limit every user behind a public load balancer). A request
+  with no forwarding header at all is judged and keyed on the peer as above. When the list NAMES your proxies and the
+  client it resolves is itself a shared address (a CDN edge, CGNAT or private hop you did not trust), the block is
+  kept nowhere either (`onError`: `the client behind your trusted proxy is a shared address`): trust that hop too.
+  Peers that are not trusted proxies are judged as above. So with catch-all trust, set `proxyHops` (or `ipOf`) to get
+  cross-request blocking back.
 - **What is in it:** per source, when its decoy block ends, when its 429 hold ends, and its repeat-match window. Never a
   body, path, header, token or marker. Source keys (the IP and its /24 and /16, or /64 /48 /32) are stored as
   HMAC-SHA-256 under a random key made on first use (`random_bytes`) and kept in a `0600` file beside the store, so the

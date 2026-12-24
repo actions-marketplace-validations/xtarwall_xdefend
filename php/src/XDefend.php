@@ -33,7 +33,12 @@ final class XDefend
     public const MSG_FEW_HOPS = 'xdefend: shared block skipped: fewer X-Forwarded-For entries than proxyHops and the peer is not public';
     public const MSG_FORWARDED = 'xdefend: forwarding headers seen from a public peer: set proxyHops or ipOf';
     public const MSG_PEER_DIFFERS = 'xdefend: getClientIp() differs from REMOTE_ADDR; the shared block is keyed on REMOTE_ADDR: set proxyHops or ipOf';
-    public const MSG_CATCH_ALL = 'xdefend: shared block skipped: catch-all trusted proxies: set proxyHops or ipOf';
+    public const MSG_CATCH_ALL = 'xdefend: catch-all trusted proxies: cross-request blocking off; set proxyHops or ipOf';
+    public const MSG_TRUSTED_SHARED = 'xdefend: shared block skipped: the client behind your trusted proxy is a shared address (private, CGNAT or a CDN edge): trust that hop too or set proxyHops or ipOf';
+    public const MSG_AFTER_TRUST_PROXIES = 'xdefend: forwarding headers from a private or CDN edge peer and no trusted proxies yet: register XDefend after TrustProxies or set proxyHops/ipOf';
+    /** request headers that mean a proxy (or a caller posing as one) chose the client address or the request's origin */
+    private const FORWARDING = ['forwarded', 'x-real-ip', 'x-original-forwarded-for', 'cf-connecting-ip', 'true-client-ip',
+        'x-client-ip', 'x-cluster-client-ip', 'fastly-client-ip'];
     public const MSG_TRUSTED_NO_FWD = 'xdefend: shared block skipped: a trusted proxy sent no client address';
     /**
      * Cloudflare's published edge ranges, as served at https://www.cloudflare.com/ips-v4 and /ips-v6 on 2026-12-24.
@@ -244,13 +249,21 @@ final class XDefend
     }
 
     /**
-     * run one table change (a decoy block, a repeat match) as a locked read-modify-write of the shared store. An
-     * AMBIGUOUS source is never written to the shared store (the change stays in this request only, reported once):
-     * with proxyHops 0 and no ipOf, a peer (REMOTE_ADDR) that is private, loopback, link-local, unique-local or CGNAT
-     * (a proxy we were not told about). Behind such a proxy every visitor shares one IP, so one decoy touch would
-     * block them all. Only the peer is judged, never headers: a public peer is always persisted, whatever
-     * X-Forwarded-For / Forwarded say (a direct attacker adding them must not dodge the block). The answer to this
-     * request is the same either way.
+     * run one table change (a decoy block, a repeat match) as a locked read-modify-write of the shared store. The
+     * answer to this request is the same in every case below; only the carry-over to later requests differs.
+     * - DROPPED entirely, not even kept in memory (noCarryOver(), reported once), Symfony / Laravel with proxyHops 0
+     *   and no ipOf: (a) CATCH-ALL trusted proxies (0.0.0.0/0, ::/0, Laravel '*' / '**', a REMOTE_ADDR entry) with
+     *   getClientIp() other than the peer or ANY forwarding header (X-Forwarded-*, Forwarded, X-Real-IP, ...): the
+     *   framework already trusts any client address a caller forges, so cross-request blocking and rate limiting are
+     *   OFF by design there (no peer-keyed counter either: it would hold every user behind a public load balancer);
+     *   (b) an EXPLICITLY trusted proxy that forwarded no client, or whose resolved client is itself a shared address
+     *   (private, CGNAT, a CDN edge).
+     * - kept in this request only, never written to the shared store (ambiguousSource(), reported once): with
+     *   proxyHops 0 and no ipOf, a peer (REMOTE_ADDR) that is private, loopback, link-local, unique-local, CGNAT or a
+     *   CDN edge (a proxy we were not told about; every visitor behind it shares one IP, so one decoy touch would block
+     *   them all); with proxyHops > 0, a fallback to such a peer.
+     * - persisted otherwise. A peer that is not a trusted proxy is judged by itself, never by headers: a public peer is
+     *   persisted whatever X-Forwarded-For / Forwarded say (a direct attacker adding them must not dodge the block).
      */
     private function persist(callable $change, array $info = []): void
     {
@@ -316,16 +329,23 @@ final class XDefend
         return $t === 'explicit' || $t === 'catchAll' ? $t : null;
     }
 
-    /** true when the request carries X-Forwarded-For or Forwarded */
-    private static function forwarding(array $info): bool
+    /** true when the request carries any forwarding header: X-Forwarded-* (every header the frameworks trust is one
+     * of them or Forwarded), Forwarded, X-Real-IP or another client-address header (self::FORWARDING) */
+    public static function forwarding(array $info): bool
     {
         foreach (array_keys((array) ($info['headers'] ?? [])) as $h) {
             $h = Js::lower((string) $h);
-            if ($h === 'x-forwarded-for' || $h === 'forwarded') {
+            if (strncmp($h, 'x-forwarded-', 12) === 0 || in_array($h, self::FORWARDING, true)) {
                 return true;
             }
         }
         return false;
+    }
+
+    /** tell onError once per process (once per request under FPM / php -S); nothing when no onError was given */
+    public function reportOnce(string $msg): void
+    {
+        SharedState::tellOnce($this->userOnError ? fn (\Throwable $e) => $this->onError($e) : null, $msg);
     }
 
     /** true when getClientIp() is not the peer itself (normalised) */
@@ -336,8 +356,9 @@ final class XDefend
 
     /**
      * the reason a table change is dropped entirely (store and memory), else null: catch-all trusted proxies with a
-     * getClientIp() other than the peer or any forwarding header (any caller could have chosen it, and the peer may be a proxy shared by
-     * all), or an explicitly trusted proxy that forwarded no client (its own address stands for every visitor).
+     * getClientIp() other than the peer or any forwarding header (any caller could have chosen it, and the peer may be
+     * a proxy shared by all), or an explicitly trusted proxy that forwarded no client (its own address stands for every
+     * visitor) or whose resolved client is a shared address (a CDN edge or private hop it was not told to trust).
      */
     private function noCarryOver(array $info): ?string
     {
@@ -349,6 +370,9 @@ final class XDefend
         }
         if ($t === 'explicit' && !self::clientDiffers($info)) {
             return self::MSG_TRUSTED_NO_FWD;
+        }
+        if ($t === 'explicit' && self::sharedAddress($info['ip'] ?? null)) {
+            return self::MSG_TRUSTED_SHARED;
         }
         return null;
     }
@@ -998,6 +1022,9 @@ final class XDefend
         try {
             $resp = Rules::$SPEC['guard']['responses'];
             $ip = $this->blockSource($info);
+            if ($this->proxyTrust($info) === 'catchAll' && self::forwarding($info)) {
+                $this->reportOnce(self::MSG_CATCH_ALL); // on the first such request, not only at a decoy or a match
+            }
             $blocking = $this->mode() === 'block';
             $wait = 0;
             if ($blocking) {
