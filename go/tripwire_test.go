@@ -5,6 +5,7 @@ package xdefend
 // after a refusal, Hijack and Check (which has no response to scan).
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,7 +19,9 @@ import (
 	"unicode/utf16"
 )
 
-var tripCaps = map[string]bool{"flush": true} // Go's typed Options cannot express the untypedOptions cases
+// Go scans in the declared charset and flags a clean 206 / Content-Range body; its typed Options cannot express the
+// untypedOptions cases. An unknown requirement is skipped (never a load failure).
+var tripCaps = map[string]bool{"flush": true, "charset": true, "partial": true}
 
 type tripCase struct {
 	ID         string          `json:"id"`
@@ -105,11 +108,25 @@ func chunkBytes(t *testing.T, raw []json.RawMessage) [][]byte {
 			out = append(out, []byte(s))
 			continue
 		}
-		var p struct{ Pad int }
+		var p struct {
+			Pad *int
+			Hex *string
+		}
 		if err := json.Unmarshal(c, &p); err != nil {
 			t.Fatal(err)
 		}
-		out = append(out, []byte(strings.Repeat("x", p.Pad)))
+		switch {
+		case p.Pad != nil:
+			out = append(out, []byte(strings.Repeat("x", *p.Pad)))
+		case p.Hex != nil:
+			b, err := hex.DecodeString(*p.Hex)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, b)
+		default:
+			return nil // a chunk type this runner does not know: the caller skips the case
+		}
 	}
 	return out
 }
@@ -155,6 +172,9 @@ func TestTripwireConformanceResponses(t *testing.T) {
 			}
 			g := New(Options{Mode: mode, Hints: Bool(false), OnEvent: func(e Event) { events = append(events, e) }, ResponseTripwire: toTripwire(t, c.Tripwire)})
 			chunks := chunkBytes(t, c.Response.Chunks)
+			if chunks == nil && len(c.Response.Chunks) > 0 {
+				t.Skip("unknown chunk type")
+			}
 			res := tripServe(g, c.Response.Status, c.Response.Headers, chunks, c.FlushAfter, f.Request.URL, ua)
 			body, _ := io.ReadAll(res.Body)
 			want := string(joinBytes(chunks))
@@ -174,6 +194,9 @@ func TestTripwireConformanceResponses(t *testing.T) {
 					ref = e.Ref
 				}
 				got = append(got, e.Action+"/"+ref)
+				if (e.Action == "not_scannable") != (e.Reason != "") {
+					t.Fatalf("reason %q on a %s event", e.Reason, e.Action)
+				}
 				if e.RuleID != "" || e.Method != "GET" || e.Path != "/export" || e.UserAgent != ua {
 					t.Fatalf("event fields: %+v", e)
 				}
@@ -644,5 +667,106 @@ func TestTripwireBlockModeRemovesMultipartTempFiles(t *testing.T) {
 		if len(left) != 0 {
 			t.Fatalf("panics=%v: multipart temp files left behind: %v", panics, left)
 		}
+	}
+}
+
+// outerCE stands for compression mounted OUTSIDE the guard: it sets Content-Encoding on the shared header map when the
+// head leaves (its WriteHeader, or a Flush before any write), as gzip wrappers do, without touching the bytes here.
+type outerCE struct {
+	*httptest.ResponseRecorder
+	wrote bool
+}
+
+func (o *outerCE) WriteHeader(code int) {
+	if !o.wrote && code >= 200 {
+		o.wrote = true
+		o.Header().Set("Content-Encoding", "gzip")
+	}
+	o.ResponseRecorder.WriteHeader(code)
+}
+
+func (o *outerCE) Write(p []byte) (int, error) {
+	if !o.wrote {
+		o.WriteHeader(200)
+	}
+	return o.ResponseRecorder.Write(p)
+}
+
+func (o *outerCE) Flush() {
+	if !o.wrote {
+		o.WriteHeader(200)
+	}
+	o.ResponseRecorder.Flush()
+}
+
+// FIN-C item 1: in observe mode an outer wrapper that sets Content-Encoding at WriteHeader / Flush must not make the
+// guard's plaintext body look encoded (the encoding is read from the app's headers before the head leaves the guard).
+func TestTripwireObserveOuterEncodingAtWriteHeaderOrFlush(t *testing.T) {
+	for _, viaFlush := range []bool{false, true} {
+		var events []Event
+		g := New(Options{Mode: Observe, Hints: Bool(false), OnEvent: func(e Event) { events = append(events, e) }, ResponseTripwire: &ResponseTripwire{Markers: []string{gMark}}})
+		out := &outerCE{ResponseRecorder: httptest.NewRecorder()}
+		g.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if viaFlush {
+				w.(http.Flusher).Flush()
+			} else {
+				w.WriteHeader(200)
+			}
+			_, _ = io.WriteString(w, `{"k":"`+gMark+`"}`)
+		})).ServeHTTP(out, httptest.NewRequest("GET", "/export", nil))
+		if len(events) != 1 || events[0].Action != "observed" || events[0].Ref != "1" {
+			t.Fatalf("viaFlush=%v: events %+v, want one observed/1", viaFlush, events)
+		}
+	}
+	// the app's OWN Content-Encoding (set before WriteHeader) is still not scanned: one not_scannable "encoding"
+	var events []Event
+	g := New(Options{Mode: Observe, Hints: Bool(false), OnEvent: func(e Event) { events = append(events, e) }, ResponseTripwire: &ResponseTripwire{Markers: []string{gMark}}})
+	g.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", "br")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte{1, 2, 3})
+	})).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/export", nil))
+	if len(events) != 1 || events[0].Action != "not_scannable" || events[0].Reason != "encoding" {
+		t.Fatalf("app-encoded: %+v", events)
+	}
+}
+
+// FIN-C item 4: a clean 206 (or a Content-Range body) is flagged not_scannable "partial" in both modes; OnError is
+// warned once per guard per reason.
+func TestTripwirePartialAndReasonWarnings(t *testing.T) {
+	var events []Event
+	var errs []error
+	g := New(Options{Mode: Observe, Hints: Bool(false), OnError: func(e error) { errs = append(errs, e) }, OnEvent: func(e Event) { events = append(events, e) }, ResponseTripwire: &ResponseTripwire{Markers: []string{gMark}}})
+	serve := func(status int, ct, cr string) {
+		g.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if ct != "" {
+				w.Header().Set("Content-Type", ct)
+			}
+			if cr != "" {
+				w.Header().Set("Content-Range", cr)
+			}
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, "0123456789")
+		})).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/export", nil))
+	}
+	serve(206, "", "")                           // partial by status
+	serve(200, "", "bytes 0-9/100")              // partial by Content-Range
+	serve(206, "text/plain; charset=x-nope", "") // undecodable charset wins over partial (as guard.js)
+	serve(200, "text/plain; charset=utf-8", "")  // a whole clean body: no event
+	var got []string
+	for _, e := range events {
+		got = append(got, e.Action+":"+e.Reason)
+	}
+	if strings.Join(got, ",") != "not_scannable:partial,not_scannable:partial,not_scannable:charset" {
+		t.Fatalf("events %v", got)
+	}
+	if d := DescribeFeedEvent(events[0]); !strings.Contains(d, "partial (206)") {
+		t.Fatalf("describe: %s", d)
+	}
+	if d := DescribeFeedEvent(events[2]); !strings.Contains(d, "charset the guard cannot decode") {
+		t.Fatalf("describe: %s", d)
+	}
+	if len(errs) != 2 {
+		t.Fatalf("want one warning per reason (2), got %d: %v", len(errs), errs)
 	}
 }

@@ -46,7 +46,11 @@ import java.util.List;
  *   <li>observe mode records as soon as maxScan bytes are seen, else when the app returns or throws (a client that
  *       disconnects early cannot skip the event);</li>
  *   <li>sendError(sc, msg) scans msg: refused in block mode, recorded in observe mode;</li>
- *   <li>a Content-Encoding other than identity gets a not_scannable event every time.</li>
+ *   <li>a Content-Encoding other than identity gets a not_scannable event every time (read from the app's headers
+ *       before the first byte or flush leaves the guard, so an outer filter that sets one at commit cannot hide the
+ *       body);</li>
+ *   <li>a clean 206 / Content-Range partial body gets a not_scannable event (a marker may be split across ranges);</li>
+ *   <li>an error page or redirect after bytes were delivered records a marker among them first.</li>
  * </ul>
  * Any error in the tripwire itself fails OPEN: what is held is delivered and onError is told.
  */
@@ -108,13 +112,24 @@ final class TripResponse extends HttpServletResponseWrapper {
         return tw.count(buf, n, Tripwire.charset(w.getCharacterEncoding()));
     }
 
-    /** a charset this JVM cannot decode: the body was scanned as UTF-8 only, so say so (once per response) */
-    private void undecodable() {
-        if (charsetNoted || unscannable) return;
+    /**
+     * A clean scan of a non-empty window that was not a full reading says so, once per response (as guard.js): a charset
+     * this JVM cannot decode (scanned as UTF-8 only), else a 206 / Content-Range partial body (only this range was seen;
+     * a marker may be split across ranges).
+     */
+    private void cleanButPartly() {
+        if (charsetNoted || unscannable || n == 0) return;
         String cs = w.getCharacterEncoding();
-        if (Tripwire.decodable(cs)) return;
-        charsetNoted = true;
-        tw.notScannable(info, "charset " + cs);
+        if (!Tripwire.decodable(cs)) {
+            charsetNoted = true;
+            tw.notScannable(info, "charset " + cs);
+            return;
+        }
+        String cr = w.getHeader("Content-Range");
+        if (w.getStatus() == 206 || (cr != null && !cr.isEmpty())) {
+            charsetNoted = true;
+            tw.notScannable(info, "partial 206 / Content-Range");
+        }
     }
 
     /** replays what is held and streams the rest (still counted up to maxScan) */
@@ -147,7 +162,7 @@ final class TripResponse extends HttpServletResponseWrapper {
             return;
         }
         if (n >= buf.length) reported = true; // the whole window was scanned clean
-        undecodable();
+        cleanButPartly();
         live();
     }
 
@@ -157,7 +172,7 @@ final class TripResponse extends HttpServletResponseWrapper {
         reported = true;
         int c = scan();
         if (c > 0) tw.event(info, "observed", c);
-        else undecodable();
+        else cleanButPartly();
     }
 
     private void failOpen(RuntimeException e) throws IOException {
@@ -209,6 +224,14 @@ final class TripResponse extends HttpServletResponseWrapper {
                 failOpen(e);
             }
             if (state == BLOCKED) return;
+        } else {
+            // LIVE (observe mode, or a block-mode response already live): read the APP's Content-Encoding before the
+            // commit below, so an outer filter that sets one at commit time cannot make the plaintext look encoded
+            try {
+                check();
+            } catch (RuntimeException e) {
+                failOpen(e);
+            }
         }
         w.flushBuffer();
     }
@@ -367,10 +390,22 @@ final class TripResponse extends HttpServletResponseWrapper {
         w.sendRedirect(location);
     }
 
+    /**
+     * An error page or a redirect replaces the body. Bytes already delivered (LIVE and committed) are counted first, so a
+     * marker that left before the error is still recorded; when nothing was sent there is nothing to record.
+     */
     private void dropHeld() {
+        boolean sent = state == LIVE && w.isCommitted();
         held.reset();
         if (chars != null) chars.discard(false);
         if (state == BUFFERING) state = LIVE;
+        if (sent && n > 0) {
+            try {
+                report();
+            } catch (RuntimeException e) {
+                guard.onError(new IllegalStateException("xdefend: response tripwire: " + e, e)); // fail open
+            }
+        }
         reported = true;
     }
 

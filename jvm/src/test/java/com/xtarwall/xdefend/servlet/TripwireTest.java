@@ -42,7 +42,9 @@ import org.junit.jupiter.api.Test;
  * mode, a client that disconnects early, not_scannable every time, the writer, an app that throws, async, feeds.
  */
 class TripwireTest {
-    static final Set<String> CAPS = Set.of("flush"); // the typed Options cannot express the untypedOptions cases
+    /** scans in the declared charset, flags a clean 206 / Content-Range body; the typed Options cannot express the
+     *  untypedOptions cases. An unknown requirement or chunk type is skipped, never a load failure. */
+    static final Set<String> CAPS = Set.of("flush", "charset", "partial");
 
     /** a servlet response: status, headers, body, committed, reset, flushBuffer; optionally failing after N writes */
     static final class Res {
@@ -50,6 +52,7 @@ class TripwireTest {
         final Map<String, String> headers = new LinkedHashMap<>();
         final ByteArrayOutputStream body = new ByteArrayOutputStream();
         boolean committed;
+        String ceAtCommit; // an outer compression filter: sets this Content-Encoding when the response commits
         int failAfterWrites = -1, writes;
         final List<Integer> writeSizes = new ArrayList<>();
         String errorMsg;
@@ -58,7 +61,11 @@ class TripwireTest {
         String charset() {
             String ct = headers.get("content-type");
             int i = ct == null ? -1 : ct.toLowerCase(Locale.ROOT).indexOf("charset=");
-            return i < 0 ? "UTF-8" : ct.substring(i + 8).trim();
+            if (i < 0) return "UTF-8";
+            String cs = ct.substring(i + 8);
+            int semi = cs.indexOf(';');
+            cs = (semi < 0 ? cs : cs.substring(0, semi)).trim();
+            return cs.length() >= 2 && cs.startsWith("\"") && cs.endsWith("\"") ? cs.substring(1, cs.length() - 1) : cs; // as a container parses it
         }
 
         HttpServletResponse proxy() {
@@ -87,7 +94,10 @@ class TripwireTest {
                     case "getCharacterEncoding": return charset();
                     case "getOutputStream": return sout;
                     case "isCommitted": return committed;
-                    case "flushBuffer": committed = true; return null;
+                    case "flushBuffer":
+                        if (!committed && ceAtCommit != null) headers.put("content-encoding", ceAtCommit);
+                        committed = true;
+                        return null;
                     case "reset":
                         if (committed) throw new IllegalStateException("committed");
                         status = 200;
@@ -138,16 +148,33 @@ class TripwireTest {
         return o.responseTripwire(markers, maxScan, (String) m.get("onTimeout"));
     }
 
+    /** a chunk's bytes: a UTF-8 string, { pad: N } or { hex }; null for a chunk type this runner does not know */
     static byte[] chunk(Object c) {
         if (c instanceof String) return ((String) c).getBytes(StandardCharsets.UTF_8);
-        byte[] b = new byte[((Number) ((Map<?, ?>) c).get("pad")).intValue()];
-        java.util.Arrays.fill(b, (byte) 'x');
-        return b;
+        if (!(c instanceof Map)) return null;
+        Map<?, ?> m = (Map<?, ?>) c;
+        if (m.get("pad") instanceof Number) {
+            byte[] b = new byte[((Number) m.get("pad")).intValue()];
+            java.util.Arrays.fill(b, (byte) 'x');
+            return b;
+        }
+        if (m.get("hex") instanceof String) {
+            String h = (String) m.get("hex");
+            byte[] b = new byte[h.length() / 2];
+            for (int i = 0; i < b.length; i++) b[i] = (byte) Integer.parseInt(h.substring(2 * i, 2 * i + 2), 16);
+            return b;
+        }
+        return null;
     }
 
     static boolean runnable(Map<?, ?> c) {
         Object req = c.get("requires");
-        return !(req instanceof List) || CAPS.containsAll((List<?>) req);
+        if (req instanceof List && !CAPS.containsAll((List<?>) req)) return false;
+        Object resp = c.get("response");
+        if (resp instanceof Map && ((Map<?, ?>) resp).get("chunks") instanceof List) {
+            for (Object ch : (List<?>) ((Map<?, ?>) resp).get("chunks")) if (chunk(ch) == null) return false;
+        }
+        return true;
     }
 
     @Test
@@ -247,6 +274,62 @@ class TripwireTest {
     }
 
     static final String MARK = "CANARY_7f3a9b2c4d";
+
+    /** FIN-C item 2: in observe mode a flush before any byte reads the app's Content-Encoding before it commits, so an
+     *  outer filter that sets one at commit cannot make the plaintext body look encoded */
+    @Test
+    void observeFlushReadsTheAppsEncodingBeforeTheCommit() throws Exception {
+        List<Event> evs = new ArrayList<>();
+        Res res = new Res();
+        res.ceAtCommit = "gzip";
+        new XDefendFilter(guard(Mode.OBSERVE, evs, new ArrayList<>(), null)).doFilter(get(List.of(), null), res.proxy(), (rq, rs) -> {
+            rs.flushBuffer();
+            rs.getOutputStream().write(("{\"k\":\"" + MARK + "\"}").getBytes(StandardCharsets.UTF_8));
+        });
+        assertEquals(1, evs.size(), "events " + evs);
+        assertEquals("observed", evs.get(0).action());
+        assertEquals("1", evs.get(0).ref());
+        // the app's OWN Content-Encoding is still never scanned
+        List<Event> evs2 = new ArrayList<>();
+        new XDefendFilter(guard(Mode.OBSERVE, evs2, new ArrayList<>(), null)).doFilter(get(List.of(), null), new Res().proxy(), (rq, rs) -> {
+            ((HttpServletResponse) rs).setHeader("Content-Encoding", "br");
+            rs.flushBuffer();
+            rs.getOutputStream().write(new byte[] {1, 2, 3});
+        });
+        assertEquals(1, evs2.size(), "events " + evs2);
+        assertEquals("not_scannable", evs2.get(0).action());
+    }
+
+    /** FIN-C item 3: an error after bytes were delivered (LIVE and committed) records a marker among them first */
+    @Test
+    void errorAfterDeliveredBytesStillRecordsTheMarker() throws Exception {
+        for (Mode mode : new Mode[] {Mode.OBSERVE, Mode.BLOCK}) {
+            List<Event> evs = new ArrayList<>();
+            new XDefendFilter(guard(mode, evs, new ArrayList<>(), null)).doFilter(get(List.of(), null), new Res().proxy(), (rq, rs) -> {
+                HttpServletResponse hr = (HttpServletResponse) rs;
+                hr.getOutputStream().write("clean head ".getBytes(StandardCharsets.UTF_8));
+                hr.flushBuffer(); // block mode: a clean head goes live; both modes: committed
+                hr.getOutputStream().write(MARK.getBytes(StandardCharsets.UTF_8));
+                try {
+                    hr.sendError(500);
+                } catch (IllegalStateException committed) {
+                    // as a container does after the commit
+                }
+            });
+            assertEquals(1, evs.size(), mode + " events " + evs);
+            assertEquals("observed", evs.get(0).action(), mode + "");
+            assertEquals("1", evs.get(0).ref());
+        }
+        // nothing sent before the error: nothing recorded (the error page replaces the held body)
+        List<Event> evs = new ArrayList<>();
+        Res res = new Res();
+        new XDefendFilter(guard(Mode.BLOCK, evs, new ArrayList<>(), null)).doFilter(get(List.of(), null), res.proxy(), (rq, rs) -> {
+            rs.getOutputStream().write(MARK.getBytes(StandardCharsets.UTF_8));
+            ((HttpServletResponse) rs).sendError(500);
+        });
+        assertEquals(500, res.status);
+        assertTrue(evs.isEmpty(), "events " + evs);
+    }
 
     static XDefend guard(Mode mode, List<Event> evs, List<Throwable> errs, Double maxScan) {
         return XDefend.create(new Options().hints(false).mode(mode).onEvent(evs::add).onError(errs::add).responseTripwire(List.of(MARK), maxScan, null));
