@@ -1,5 +1,6 @@
 package com.xtarwall.xdefend;
 
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -17,8 +18,8 @@ import java.util.regex.Pattern;
  * discarded) so a data dump never leaves the app; observe mode delivers the body unchanged and records a
  * {@code response_tripwire} event. Same limits as the JS guard (conformance/tripwire-cases.json): each marker 8-512
  * characters (UTF-16 code units, Java's String.length), at most 256 distinct, the first maxScan bytes (default 65536,
- * clamped to [256, 262144]) decoded as UTF-8 and never buffered past that. FAIL OPEN: an error in the tripwire delivers
- * the original response (onError told).
+ * clamped to [256, 262144]) decoded as UTF-8 and in the response's own charset (and as UTF-16 after a byte-order mark),
+ * never buffered past that. FAIL OPEN: an error in the tripwire delivers the original response (onError told).
  *
  * <p>Never silent: a response that cannot be scanned (a Content-Encoding other than identity) gets a
  * {@code not_scannable} event EVERY time (only the onError warning is once per guard); a response that had to go live
@@ -74,12 +75,64 @@ public final class Tripwire {
     public int markerCount() { return markers.size(); }
 
     /** how many distinct markers appear in the first min(len, maxScan) bytes, decoded as UTF-8 (bad bytes are U+FFFD) */
-    public int count(byte[] b, int len) {
+    public int count(byte[] b, int len) { return count(b, len, null); }
+
+    /**
+     * How many distinct markers appear in the first min(len, maxScan) bytes, decoded as UTF-8 AND in {@code cs} (the
+     * response's own charset; null = UTF-8 only) AND, when the bytes start with a UTF-16 byte-order mark, as UTF-16 (a
+     * browser honours the mark over any charset). A marker found in more than one decoding counts once.
+     */
+    public int count(byte[] b, int len, Charset cs) {
         int n = Math.max(0, Math.min(Math.min(len, b.length), maxScan));
-        String text = new String(b, 0, n, StandardCharsets.UTF_8);
+        List<String> texts = new ArrayList<>(3);
+        texts.add(new String(b, 0, n, StandardCharsets.UTF_8));
+        if (cs != null && !cs.equals(StandardCharsets.UTF_8)) texts.add(new String(b, 0, n, cs));
+        if (n >= 2 && ((b[0] == (byte) 0xFE && b[1] == (byte) 0xFF) || (b[0] == (byte) 0xFF && b[1] == (byte) 0xFE))) {
+            texts.add(new String(b, 0, n, StandardCharsets.UTF_16));
+        }
         int c = 0;
-        for (String m : markers) if (text.contains(m)) c++;
+        for (String m : markers) {
+            for (String t : texts) {
+                if (t.contains(m)) {
+                    c++;
+                    break;
+                }
+            }
+        }
         return c;
+    }
+
+    /** how many distinct markers appear in a piece of text the app hands the container (a sendError message) */
+    public int countText(String s) {
+        if (s == null || s.isEmpty()) return 0;
+        String t = s.length() > maxScan ? s.substring(0, maxScan) : s;
+        int c = 0;
+        for (String m : markers) if (t.contains(m)) c++;
+        return c;
+    }
+
+    /**
+     * The charset a response body is decoded in besides UTF-8: null for none, UTF-8, or a charset this JVM does not
+     * know (see {@link #decodable}).
+     */
+    public static Charset charset(String name) {
+        if (name == null || name.trim().isEmpty()) return null;
+        try {
+            Charset cs = Charset.forName(name.trim());
+            return cs.equals(StandardCharsets.UTF_8) ? null : cs;
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** false for a named charset this JVM cannot decode: such a body is scanned as UTF-8 only and gets not_scannable */
+    public static boolean decodable(String name) {
+        if (name == null || name.trim().isEmpty()) return true;
+        try {
+            return Charset.isSupported(name.trim());
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
 
     /** a {@code response_tripwire} event: action "blocked" or "observed", ref = the count as a string */
