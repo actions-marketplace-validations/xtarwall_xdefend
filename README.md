@@ -1014,7 +1014,8 @@ case marked `requires` runs only in the ports that advertise that capability).
   changes the request.
 - **Never silent.** A response that cannot be scanned is delivered with a `not_scannable` event **every time**; the
   `onError` warning is once per guard (per reason in the ports that name one). A block-mode `text/event-stream` goes
-  live at once and is still counted up to `maxScan` (a delivered marker = `observed`). In JavaScript, Python, Go, the
+  live at once and is still counted up to `maxScan` (a delivered marker = `observed`), except in PHP's PSR-15 (a
+  non-seekable event stream), Laravel and Symfony (`StreamedResponse`) adapters, where it is `not_scannable`. In JavaScript, Python, Go, the
   JVM, Ruby and Rust, observe mode records at a full `maxScan` window, else at the end of the body or when the response
   closes, so a client that disconnects early cannot skip the event.
 - **Mount compression OUTSIDE the guard** (wrapping it, so it compresses after the scan). A body with a
@@ -1087,7 +1088,7 @@ Each port's own README has the full detail; the residuals below are copied from 
   the guard. Left: windows-1252 and other code pages need `CodePagesEncodingProvider` registered (else
   `not_scannable`); a body that went live while the app ran (over `maxScan`, after a flush, an event stream) goes out
   uncompressed; a 101 upgrade is `not_scannable`; `onTimeout` has no effect.
-- **Front door** (`front/`) — no tripwire settings in this release: turn it on in the app's own runtime guard above.
+- **Front door** (`front/`) — does not take tripwire settings yet: turn it on in the app's own runtime guard above.
 
 ### JavaScript (`express()` / `worker()`)
 

@@ -11,7 +11,7 @@
   Every port runs the shared vectors in `conformance/tripwire-cases.json`. Never silent: a response that cannot be scanned
   gets a `not_scannable` event every time (`onError` warned once per guard); block mode hands the app the request without
   `Range` / `If-Range` / `Accept-Charset` and with `Accept-Encoding: identity`; mount compression OUTSIDE the guard.
-  The front door (`front/`) has no tripwire settings. README "Response tripwire" now lists, per runtime, how to turn it
+  The front door (`front/`) does not take tripwire settings yet. README "Response tripwire" now lists, per runtime, how to turn it
   on, what is scanned and what is left.
 - **Go and JVM:** a clean 206 / Content-Range response body gets a `not_scannable` event (reason "partial"), as in JS.
 - **Go and JVM observe mode:** the content encoding is read from the app's headers before the head leaves the guard
