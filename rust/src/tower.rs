@@ -286,6 +286,13 @@ where
         parts.headers.remove(http::header::IF_RANGE);
         parts.headers.remove(http::header::ACCEPT_CHARSET);
         parts.headers.insert(http::header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        // no charset parameter in Accept (a body in an odd charset could hide a marker)
+        let acc: Vec<String> = parts.headers.get_all(http::header::ACCEPT).iter().map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).collect();
+        if acc.iter().any(|a| a.to_ascii_lowercase().contains("charset")) {
+            if let Ok(v) = HeaderValue::from_str(&crate::tripwire::strip_accept_charset(&acc.join(", "))) {
+                parts.headers.insert(http::header::ACCEPT, v);
+            }
+        }
     }
     let replay = ins.into_replay();
     let rest = if ended || err.is_some() { None } else { Some(body) };
@@ -327,7 +334,7 @@ where
                 Pre::Pass(req, trip) => {
                     let res = inner.call(*req).await?;
                     if let Some(info) = trip {
-                        guard.trip_not_scannable(&info, PLAIN_TRIP_WARNING);
+                        guard.trip_not_scannable(&info, "unscanned", PLAIN_TRIP_WARNING);
                     }
                     Ok(res)
                 }

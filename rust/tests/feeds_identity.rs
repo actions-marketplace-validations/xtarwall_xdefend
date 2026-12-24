@@ -28,6 +28,7 @@ fn event_of(e: &JsValue) -> Event {
         country: opt_str(e.get("country")),
         user_agent: opt_str(e.get("userAgent")),
         timestamp: e.get("timestamp").and_then(|t| t.as_f64()).unwrap_or(f64::NAN),
+        reason: opt_str(e.get("reason")),
     }
 }
 

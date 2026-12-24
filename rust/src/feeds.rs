@@ -40,6 +40,9 @@ pub struct Event {
     pub user_agent: Option<String>,
     /// milliseconds since the epoch, from the guard's clock
     pub timestamp: f64,
+    /// a not_scannable response_tripwire event only: why the body was not (fully) scanned ("encoding", "charset",
+    /// "partial", "offload", "upgrade", "unscanned"); None otherwise
+    pub reason: Option<String>,
 }
 
 /// The product stamped on the output; each None keeps the default (XDefend / Xtarwall / the repository URL).
@@ -126,6 +129,12 @@ pub fn describe_feed_event(ev: &Event) -> String {
         return format!("Blocked a request to a path Xtarwall proved for your organisation{} ({}).", rule, wh);
     }
     if ev.kind == "response_tripwire" {
+        if ev.action == "not_scannable" && ev.reason.as_deref() == Some("charset") {
+            return format!("Delivered an outgoing response in a charset the guard cannot decode; only its UTF-8 reading was checked ({}).", wh);
+        }
+        if ev.action == "not_scannable" && ev.reason.as_deref() == Some("partial") {
+            return format!("Delivered a partial (206) outgoing response; only the part sent was checked, a marker split across ranges is not seen ({}).", wh);
+        }
         if ev.action == "not_scannable" {
             return format!("Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned \u{2014} check the guard's mounting ({}).", wh);
         }

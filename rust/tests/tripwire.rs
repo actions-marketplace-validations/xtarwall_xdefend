@@ -17,8 +17,9 @@ use xdefend::tower::XDefendLayer;
 use xdefend::{Event, JsValue, Mode, Options, RateLimit, ResponseTripwire};
 
 /// the shared-file features this port runs: a body scanned in its declared charset (and an undecodable one read as UTF-8
-/// with a not_scannable event when clean), a clean 206 / Content-Range partial body flagged not_scannable
-const CAPS: &[&str] = &["charset", "partial"];
+/// with a not_scannable event when clean), a clean 206 / Content-Range partial body flagged not_scannable, a body read in
+/// the encoding its leading byte-order mark names whatever the declared charset
+const CAPS: &[&str] = &["charset", "partial", "bom"];
 
 /// a `{ hex }` chunk's raw bytes
 fn hex(h: &str) -> Vec<u8> {
@@ -269,6 +270,7 @@ fn response_cases() {
         assert_eq!(got, want, "{}: events", id);
         for e in &evs {
             assert!(e.rule_id.is_none() && e.method == "GET" && e.path == "/export" && e.user_agent.as_deref() == Some("tripwire-conformance/1"), "{}: {:?}", id, e);
+            assert_eq!(e.action == "not_scannable", e.reason.is_some(), "{}: reason {:?}", id, e);
         }
     }
     assert!(ran >= 45 && skip == 7, "ran {} skipped {}", ran, skip);
@@ -291,7 +293,7 @@ async fn call(mode: Mode, seen: &Seen, headers: &[(&str, &str)], frames: Frames,
             for (k, v) in &hs {
                 b = b.header(k.as_str(), v.as_str());
             }
-            for n in ["range", "if-range", "accept-charset", "accept-encoding"] {
+            for n in ["range", "if-range", "accept-charset", "accept-encoding", "accept"] {
                 b = b.header(format!("x-seen-{}", n), req.headers().get(n).map(|v| v.to_str().unwrap_or("?")).unwrap_or("-"));
             }
             b.body(Body::new(http_body_util::StreamBody::new(futures_util::stream::iter(frames)))).unwrap()
@@ -308,6 +310,69 @@ async fn call(mode: Mode, seen: &Seen, headers: &[(&str, &str)], frames: Frames,
 
 fn data(s: &[u8]) -> Result<Frame<Bytes>, std::io::Error> {
     Ok(Frame::data(Bytes::from(s.to_vec())))
+}
+
+fn reasons(seen: &Seen) -> Vec<String> {
+    seen.lock().unwrap().iter().filter(|e| e.kind == "response_tripwire").map(|e| format!("{}:{}", e.action, e.reason.clone().unwrap_or_default())).collect()
+}
+
+#[tokio::test]
+async fn a_byte_order_mark_wins_over_the_declared_charset() {
+    let mk = "CANARY_7f3a9b2c4d";
+    let le: Vec<u8> = [0xFF, 0xFE].into_iter().chain(format!("<p>a {} b</p>", mk).encode_utf16().flat_map(|u| u.to_le_bytes())).collect();
+    let be: Vec<u8> = [0xFE, 0xFF].into_iter().chain(format!("{{\"k\":\"{}\"}}", mk).encode_utf16().flat_map(|u| u.to_be_bytes())).collect();
+    let u32be: Vec<u8> = [0, 0, 0xFE, 0xFF].into_iter().chain(format!("a {}", mk).chars().flat_map(|c| (c as u32).to_be_bytes())).collect();
+    let u32le: Vec<u8> = [0xFF, 0xFE, 0, 0].into_iter().chain(format!("a {}", mk).chars().flat_map(|c| (c as u32).to_le_bytes())).collect();
+    for (ct, body) in [("text/html; charset=utf-8", &le), ("", &le), ("application/json", &be), ("text/plain; charset=utf-8", &u32be), ("", &u32le)] {
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let hs: Vec<(&str, &str)> = if ct.is_empty() { vec![] } else { vec![("content-type", ct)] };
+        let r = call(Mode::Block, &seen, &hs, vec![data(body)], &[]).await;
+        assert_eq!((r.status().as_u16(), actions(&seen)), (403, vec!["blocked:1".to_string()]), "{:?}", ct);
+    }
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let r = call(Mode::Observe, &seen, &[("content-type", "text/html; charset=utf-8")], vec![data(&le)], &[]).await;
+    let _ = r.into_body().collect().await;
+    assert_eq!(actions(&seen), vec!["observed:1"]);
+    // no BOM and no charset: UTF-8 only (a BOM-less UTF-16 body labelled nothing is not decoded as UTF-16)
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let plain: Vec<u8> = mk.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    let r = call(Mode::Block, &seen, &[], vec![data(&plain)], &[]).await;
+    assert_eq!((r.status().as_u16(), actions(&seen)), (200, Vec::<String>::new()));
+}
+
+#[tokio::test]
+async fn an_offload_header_is_not_scannable_and_the_held_body_is_still_scanned() {
+    let mk = "CANARY_7f3a9b2c4d";
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let r = call(Mode::Block, &seen, &[("x-accel-redirect", "/protected/a.csv")], vec![], &[]).await;
+    assert_eq!((r.status().as_u16(), reasons(&seen)), (200, vec!["not_scannable:offload".to_string()]));
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let r = call(Mode::Block, &seen, &[("x-sendfile", "/srv/secret.txt")], vec![data(format!("debug {}", mk).as_bytes())], &[]).await;
+    assert_eq!((r.status().as_u16(), reasons(&seen), r.headers().get("x-sendfile").is_none()), (403, vec!["blocked:".to_string()], true));
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let r = call(Mode::Observe, &seen, &[("x-litespeed-location", "/f")], vec![data(format!("x {}", mk).as_bytes())], &[]).await;
+    let _ = r.into_body().collect().await;
+    assert_eq!(reasons(&seen), vec!["not_scannable:offload", "observed:"]);
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let r = call(Mode::Block, &seen, &[("x-lighttpd-send-file", "/a"), ("content-type", "text/plain; charset=shift_jis")], vec![data(b"clean")], &[]).await;
+    assert_eq!((r.status().as_u16(), reasons(&seen)), (200, vec!["not_scannable:offload".to_string()]), "one event per response");
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let r = call(Mode::Block, &seen, &[("x-sendfile", "  ")], vec![data(b"ok")], &[]).await;
+    assert_eq!((r.status().as_u16(), reasons(&seen)), (200, Vec::<String>::new()), "an empty offload header is ignored");
+}
+
+#[test]
+fn accept_charset_strip_matches_guard_js() {
+    for (i, w) in [
+        ("text/html;charset=utf-16, application/json;q=0.9", "text/html, application/json;q=0.9"),
+        ("text/plain; CharSet = \"utf-16\"; q=0.5", "text/plain;q=0.5"),
+        ("text/html;foo=\"a,charset=x\", */*", "*/*"),
+        (";charcharset=xset=utf-16", "*/*"),
+        ("application/json", "application/json"),
+        ("", "*/*"),
+    ] {
+        assert_eq!(xdefend::__internals::strip_accept_charset(i), w, "{}", i);
+    }
 }
 
 fn actions(seen: &Seen) -> Vec<String> {
@@ -388,7 +453,7 @@ async fn an_upgrade_is_not_scannable() {
     let mut svc = XDefendLayer::new(opts(Mode::Block, Some(rt), &seen)).tripwire().layer(app);
     let r = tower_service::Service::call(&mut svc, http::Request::builder().uri("/export").body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(r.status(), 101);
-    assert_eq!(actions(&seen), vec!["not_scannable:"]);
+    assert_eq!(reasons(&seen), vec!["not_scannable:upgrade"]);
 }
 
 #[tokio::test]
@@ -401,7 +466,7 @@ async fn an_undecodable_charset_is_scanned_as_utf8_and_flagged_when_clean() {
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
     let r = call(Mode::Block, &seen, &ct, vec![data(b"clean")], &[]).await;
     assert_eq!(r.status(), 200);
-    assert_eq!(actions(&seen), vec!["not_scannable:"]);
+    assert_eq!(reasons(&seen), vec!["not_scannable:charset"]);
     // observe: a delivered hit is observed (never also not_scannable); a clean body is flagged once, at the end
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
     let r = call(Mode::Observe, &seen, &ct, vec![data(b"CANARY_7f3a9b2c4d")], &[]).await;
@@ -421,10 +486,11 @@ async fn an_undecodable_charset_is_scanned_as_utf8_and_flagged_when_clean() {
 #[tokio::test]
 async fn block_mode_hides_range_and_charset_and_asks_for_identity() {
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
-    let rq = [("range", "bytes=0-3"), ("if-range", "\"e1\""), ("accept-charset", "utf-16"), ("accept-encoding", "gzip, br")];
+    let rq = [("range", "bytes=0-3"), ("if-range", "\"e1\""), ("accept-charset", "utf-16"), ("accept-encoding", "gzip, br"), ("accept", "text/html;charset=utf-16, application/json;q=0.9")];
     let r = call(Mode::Block, &seen, &[], vec![data(b"ok")], &rq).await;
     let h = |n: &str| r.headers().get(format!("x-seen-{}", n)).unwrap().to_str().unwrap().to_string();
     assert_eq!((h("range"), h("if-range"), h("accept-charset"), h("accept-encoding")), ("-".into(), "-".into(), "-".into(), "identity".into()));
+    assert_eq!(h("accept"), "text/html, application/json;q=0.9");
     let seen2: Seen = Arc::new(Mutex::new(Vec::new()));
     let r = call(Mode::Observe, &seen2, &[], vec![data(b"ok")], &rq).await;
     assert_eq!(r.headers().get("x-seen-range").unwrap(), "bytes=0-3", "observe mode leaves the request alone");
@@ -455,6 +521,14 @@ fn feeds_describe_tripwire_events() {
     assert_eq!(xdefend::feed_severity(&ev("not_scannable", None)), "info");
     assert_eq!(xdefend::describe_feed_event(&ev("blocked", Some("2"))), "Refused an outgoing response carrying 2 planted marker(s) (GET /export).");
     assert_eq!(xdefend::describe_feed_event(&ev("observed", Some("1"))), "Recorded an outgoing response carrying 1 planted marker(s) (GET /export).");
+    assert_eq!(
+        xdefend::describe_feed_event(&Event { reason: Some("partial".into()), ..ev("not_scannable", None) }),
+        "Delivered a partial (206) outgoing response; only the part sent was checked, a marker split across ranges is not seen (GET /export)."
+    );
+    assert_eq!(
+        xdefend::describe_feed_event(&Event { reason: Some("charset".into()), ..ev("not_scannable", None) }),
+        "Delivered an outgoing response in a charset the guard cannot decode; only its UTF-8 reading was checked (GET /export)."
+    );
     assert_eq!(
         xdefend::describe_feed_event(&ev("not_scannable", None)),
         "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned \u{2014} check the guard's mounting (GET /export)."
