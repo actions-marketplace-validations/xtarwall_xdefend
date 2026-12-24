@@ -127,7 +127,7 @@ final class TripResponse extends HttpServletResponseWrapper {
     private void check() throws IOException {
         if (checked) return;
         checked = true;
-        offloadCheck();
+        if (!block) offloadCheck(); // observe: the head leaves as written (block mode reports it in live())
         String enc = Tripwire.encoding(w.getHeader("Content-Encoding"));
         if (enc != null) {
             unscannable = true;
@@ -167,6 +167,7 @@ final class TripResponse extends HttpServletResponseWrapper {
     /** replays what is held and streams the rest (still counted up to maxScan) */
     private void live() throws IOException {
         if (state != BUFFERING) return;
+        offloadCheck(); // the head leaves now: an offload header is reported (a refused response never offloads)
         state = LIVE;
         byte[] h = held.toByteArray();
         held.reset();
@@ -281,9 +282,10 @@ final class TripResponse extends HttpServletResponseWrapper {
         done = true;
         if (chars != null) chars.drain(true); // a dangling half of a surrogate pair is encoded (as the charset's '?')
         try {
-            offloadCheck(); // a response that only set the header (an empty body) is seen here
+            if (!block) offloadCheck(); // a response that only set the header (an empty body) is seen here
             if (state == BUFFERING) {
                 if (held.size() == 0) {
+                    offloadCheck();
                     state = LIVE; // an empty body: nothing to scan
                     return;
                 }

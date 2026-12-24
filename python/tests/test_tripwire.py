@@ -15,7 +15,7 @@ from xdefend import create_guard
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CASES = json.load(open(os.path.join(HERE, "..", "..", "conformance", "tripwire-cases.json"), encoding="utf-8"))
-CAPS = {"untypedOptions", "charset", "partial", "bom"}   # bom: a leading BOM wins over the declared charset (RF-2 tests); Python takes any value; it has no explicit response flush (ASGI / WSGI / Django)
+CAPS = {"untypedOptions", "charset", "partial", "bom", "offload"}   # bom: a leading BOM wins over the declared charset; offload: X-Accel-Redirect & co (RF-2 tests); Python takes any value; it has no explicit response flush (ASGI / WSGI / Django)
 # Python runs the STRICT (never silent) answers where a case has them: a block-mode event stream is still counted
 MARK = "CANARY_7f3a9b2c4d"
 THROWS = {"not a string": "not a string", "not an object": r"markers, maxScan", "no usable marker": "no usable marker",
@@ -793,12 +793,11 @@ def test_an_offload_header_is_not_scannable_offload_every_time(header, mode):
 def test_an_offload_response_with_a_marked_body_is_still_scanned(mode):
     events = []
     for adapter, (status, hs, got), evs in _every_adapter(mode, 200, {"x-sendfile": "/f"}, [b"x " + MARK.encode()], events):
-        acts = [a for a, _, _ in _trip(evs)]
-        assert acts[0] == "not_scannable" and _trip(evs)[0][2] == "offload", (adapter, evs)
-        if mode == "block":
-            assert status == 403 and acts[1:] == ["blocked"], (adapter, evs)
+        if mode == "block":   # refused: never reaches the front server, only the blocked event (as guard.js)
+            assert status == 403 and _trip(evs) == [("blocked", "1", None)], (adapter, evs)
         else:
-            assert status == 200 and acts[1:] == ["observed"], (adapter, evs)
+            assert status == 200 and sorted(_trip(evs), key=str) == sorted(
+                [("not_scannable", None, "offload"), ("observed", "1", None)], key=str), (adapter, evs)
     # an empty offload header value is not an offload
     for adapter, (status, hs, got), evs in _every_adapter(mode, 200, {"x-accel-redirect": "  "}, [b"ok"], events):
         assert _trip(evs) == [], (adapter, evs)

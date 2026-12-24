@@ -109,7 +109,8 @@ class TripwireRf2Test {
                 rs.getOutputStream().write(("x " + MARK).getBytes(StandardCharsets.UTF_8));
             });
             assertEquals(mode == Mode.BLOCK ? 403 : 200, res.status);
-            assertEquals(List.of("not_scannable:offload", mode == Mode.BLOCK ? "blocked/1" : "observed/1"), shape(evs));
+            // refused: never reaches the front server, only the blocked event (as guard.js)
+            assertEquals(mode == Mode.BLOCK ? List.of("blocked/1") : List.of("not_scannable:offload", "observed/1"), shape(evs));
             evs.clear();
             new XDefendFilter(guard(mode, evs, new ArrayList<>(), null)).doFilter(get(List.of(), null), new TripwireTest.Res().proxy(), (rq, rs) -> {
                 ((HttpServletResponse) rs).setHeader("X-Accel-Redirect", "  ");

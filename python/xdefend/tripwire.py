@@ -187,19 +187,35 @@ class _Scan(object):
         self.flagged = False       # one charset / partial not_scannable event per response (guard.js t.flagged)
         self.partial = False       # a 206 status or a Content-Range header: only one range of the body is seen
         self.offloaded = False     # one offload not_scannable event per response
+        self.offload_pending = ""  # block mode: the offload header seen, reported once the response is delivered
 
-    def offload_check(self, get):
+    def offload_check(self, get, defer=False):
         """an offload header (X-Accel-Redirect, X-Sendfile, ...) with a value: one not_scannable "offload" event for
         this response (the front server sends a file the guard never sees). Scanning goes on: a body the app wrote is
-        still held and refused on a hit. ``get(name)`` returns the response header's value or ""."""
-        if self.offloaded:
+        still held and refused on a hit. ``defer`` (block mode): reported by ``offload_release`` when the response is
+        delivered; a refused response never reaches the front server, so it gets only its "blocked" event (as guard.js).
+        ``get(name)`` returns the response header's value or ""."""
+        if self.offloaded or self.offload_pending:
             return
         for h in _OFFLOAD:
             v = get(h)
             if v and str(v).strip():
-                self.offloaded = True
-                self.not_scannable("offload", h)
+                if defer:
+                    self.offload_pending = h
+                else:
+                    self.offloaded = True
+                    self.not_scannable("offload", h)
                 return
+
+    def offload_release(self):
+        """the response is delivered: report a deferred offload header. Never raises."""
+        h, self.offload_pending = self.offload_pending, ""
+        if h and not self.offloaded:
+            self.offloaded = True
+            try:
+                self.not_scannable("offload", h)
+            except Exception as e:
+                self.guard._on_error(e)
 
     def set_type(self, content_type):
         self.charset, self.bad_charset = response_charset(content_type)
@@ -400,6 +416,7 @@ class AsgiSend(object):
     async def _live(self):
         """replay what is held; the rest streams live (counted while ``counting``)."""
         self.state = "live"
+        self.s.offload_release()
         held, start = self.held, self.start
         self.held, self.start = [], None
         if start is not None:
@@ -426,7 +443,7 @@ class AsgiSend(object):
         if t == "http.response.start" and self.start is None:
             self.start = msg
             self.s.set_head(msg.get("status"), _asgi_header(msg, "content-range"))
-            self.s.offload_check(lambda h: _asgi_header(msg, h))
+            self.s.offload_check(lambda h: _asgi_header(msg, h), defer=True)
             if _SSE_RE.match(_asgi_header(msg, "content-type")):
                 self.counting = True   # a live stream: still counted, a delivered marker is recorded
                 self.s.set_type(_asgi_header(msg, "content-type"))
@@ -652,13 +669,15 @@ class _WsgiBlock(object):
         self.checked = False
         try:
             self.s.set_head(status, _wsgi_header(headers, "content-range"))
-            self.s.offload_check(lambda h: _wsgi_header(headers, h))
+            self.s.offload_pending = ""   # a later start_response (exc_info) replaces the head
+            self.s.offload_check(lambda h: _wsgi_header(headers, h), defer=True)
         except Exception as e:   # fail open: never break the app's start_response
             self.s.guard._on_error(e)
         return self.write
 
     def go_live(self):
         self.live = True
+        self.s.offload_release()
         head, self.head = self.head, None
         if head is not None:
             self.real_write = self.sr0(head[0], head[1], head[2]) if head[2] is not None else self.sr0(head[0], head[1])
@@ -846,8 +865,16 @@ def _observed(s, source, guard):
 
 
 def django_response(guard, info, response, make_refusal):
-    """scan a Django response; returns the response to send (the original, or ``make_refusal()`` on a block hit)."""
+    """scan a Django response; returns the response to send (the original, or ``make_refusal()`` on a block hit). An
+    offload header is reported only when the original response is delivered."""
     s = _Scan(guard, info)
+    out = _django_scan(s, guard, response, make_refusal)
+    if out is response:
+        s.offload_release()
+    return out
+
+
+def _django_scan(s, guard, response, make_refusal):
     block = guard.mode() == "block"
     try:
         enc = _encoded(response.get("Content-Encoding") if hasattr(response, "get") else "")
@@ -855,7 +882,7 @@ def django_response(guard, info, response, make_refusal):
         sse = bool(_SSE_RE.match(ct))
         streaming = bool(getattr(response, "streaming", False))
         if hasattr(response, "get"):
-            s.offload_check(lambda h: response.get(h) or "")
+            s.offload_check(lambda h: response.get(h) or "", defer=True)
         if enc:
             s.not_scannable("encoding", enc)
             return response

@@ -102,7 +102,7 @@ func TestTripwireOffloadHeadersAreNotScannable(t *testing.T) {
 		var errs []error
 		res := tripServe(tripGuard(mode, &evs, &errs, nil), 200, map[string]string{"X-Sendfile": "/f"},
 			[][]byte{[]byte("x " + gMark)}, nil, "/x", "ua")
-		want, wantEv := 403, "not_scannable:offload,blocked/1"
+		want, wantEv := 403, "blocked/1" // refused: never reaches the front server (as guard.js)
 		if mode == Observe {
 			want, wantEv = 200, "not_scannable:offload,observed/1"
 		}

@@ -491,7 +491,9 @@ func (t *tripWriter) firstCheck() bool {
 		return false
 	}
 	t.checked = true
-	t.offloadCheck()
+	if !t.block {
+		t.offloadCheck() // observe: the head leaves now (block mode reports it in live(): a refusal never offloads)
+	}
 	h := t.w.Header()
 	if enc := encodedAs(h.Get("Content-Encoding")); enc != "" {
 		t.unscan, t.reported = true, true
@@ -565,6 +567,7 @@ func (t *tripWriter) live() {
 		return
 	}
 	t.state = twPassthrough
+	t.offloadCheck() // the head leaves now: an offload header is reported (a refused response never offloads)
 	if t.explicit {
 		t.w.WriteHeader(t.status)
 	}
@@ -707,8 +710,10 @@ func (t *tripWriter) finish() {
 			t.failOpen(e)
 		}
 	}()
+	if !t.block || (t.state == twBuffering && !t.started) {
+		t.offloadCheck() // a handler that only set the header (no body, no WriteHeader): the server sends the head now
+	}
 	if t.state != twBlocked {
-		t.offloadCheck() // a handler that only set the header (an empty body, maybe no WriteHeader) is seen here
 		if t.hijacked() {
 			t.upgraded("a hijacked connection")
 			return

@@ -157,7 +157,12 @@ Python never lets a response pass unscanned silently (the cases' `expectStrict` 
   an undecodable charset is scanned as UTF-8 and reported `not_scannable`. A clean, non-empty 206 / `Content-Range`
   body is reported `not_scannable` too (only one range was seen; a marker in it still blocks / is observed). Each
   `not_scannable` event carries a `reason` as in JavaScript: `encoding`, `charset` (it wins over `partial`), `partial`,
-  or the Python-only `file`, `async` and `unscanned`.
+  `offload` (the response carries X-Accel-Redirect, X-Sendfile, X-LiteSpeed-Location or X-Lighttpd-Send-File, so the
+  front server sends a file the guard never sees; a body the app wrote is still scanned, and a refused response gets
+  only its `blocked` event), or the Python-only `file`, `async` and `unscanned`. A body that starts with a UTF-16 /
+  UTF-32 byte-order mark is also read in the encoding the BOM names, whatever charset it declares (browsers let the
+  BOM win). Django scans the response even when the guard's own decision failed (fail open on the guard, not on the
+  tripwire).
 - Observe mode records at `max_scan` bytes, else when the body ends, the app returns or raises, or the server closes
   the response early. A block-mode `text/event-stream` is delivered live but still counted (a marker = `observed`).
 - Residuals: a Django async streaming response is delivered unscanned (`not_scannable`); Python has no response flush,
