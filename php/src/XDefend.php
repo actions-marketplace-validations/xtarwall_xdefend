@@ -1195,8 +1195,9 @@ final class XDefend
             }
         } elseif ($this->store !== null) {
             // the shared store (FIX-LIST item 24): repeat-match windows are counts, not blocks, so a full table makes
-            // room and the NEW source is always counted: a network at its share drops its own oldest window, then a
-            // full record drops the oldest window of the most crowded network (never a block or a hold)
+            // room and the NEW source is counted (unless every window it could drop is at the threshold, below): a
+            // network at its share drops its own oldest window, then a full record drops the oldest window of the most
+            // crowded network (never a block or a hold)
             foreach ($this->counts as $x => $cw) {
                 if ($t - $cw[0] >= 2 * $rl['perMs']) {
                     $this->uncount((string) $x);

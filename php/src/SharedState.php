@@ -39,7 +39,7 @@ namespace XDefend;
  * whole: at a cap the NEW block or hold is not carried over (told once, CAP), so a flood can neither unblock itself or
  * anyone else nor lock out a shared network; a decoy block refused at a cap takes no lock and writes nothing. Repeat-
  * match windows are counts, not blocks (FIX-LIST item 24): a family's full window half drops the oldest window of that
- * family's most crowded network (a network at its share drops its own oldest), so a new source is always counted, except that a
+ * family's most crowded network (a network at its share drops its own oldest), so a new source is counted, except that a
  * window at the threshold whose hold was refused is never dropped (0.1.8 item 6): when nothing else can go, the NEW
  * source's window is not carried over (told once, CAP). A source whose hold
  * is refused at a cap keeps its own repeat-match window and gets 429 while that window is at the threshold (FIX-LIST
@@ -57,7 +57,7 @@ final class SharedState
     public const RECORD_CAP = 64;
     /** each address family's half of a record's table (XD-REVIEW2 finding 1): an IPv6 flood never fills the IPv4 half */
     public const FAMILY_CAP = 32;
-    /** one wide network (IPv4 /16, IPv6 /32) in a family's half: 1/8 of it, so filling a half takes 8+ such networks */
+    /** one wide network (IPv4 /16, IPv6 /32) in a family's half: 1/8 of it (from SHARE_FROM on; filling a half takes 3+ such networks) */
     public const WIDE_SHARE = 4;
     /** one IPv4 /24 or IPv6 /48 in a family's half: 1/16 of it */
     public const NET_SHARE = 2;
@@ -104,7 +104,7 @@ final class SharedState
 
     private string $backend;
     private string $ns;
-    /** @var list<string> the folders to try, in order (two or three when defaulted) */
+    /** @var list<string|\Closure> the folders to try, in order (two or three when defaulted; a Closure resolves one late, null = none) */
     private array $dirs;
     private ?string $dir = null;
     private ?string $key = null;
@@ -205,9 +205,13 @@ final class SharedState
         throw new \LogicException('xdefend shared state: unknown APCu op');
     }
 
+    /** the default folders; the home one is looked up only once both temp folders are refused (no passwd lookup per request) */
     private static function defaultDirs(string $root): array
     {
-        return self::defaultDirsFor($root, sys_get_temp_dir(), self::homeDir());
+        $tmp = sys_get_temp_dir();
+        $dirs = self::defaultDirsFor($root, $tmp, null);
+        $dirs[] = static fn (): ?string => self::defaultDirsFor($root, $tmp, self::homeDir())[2] ?? null;
+        return $dirs;
     }
 
     /**
@@ -551,6 +555,9 @@ final class SharedState
         if ($this->dir === null) {
             $err = null;
             foreach ($this->dirs as $d) {
+                if ($d instanceof \Closure && ($d = $d()) === null) {
+                    continue;
+                }
                 try {
                     self::checkDir($d);
                     $this->dir = $d;
