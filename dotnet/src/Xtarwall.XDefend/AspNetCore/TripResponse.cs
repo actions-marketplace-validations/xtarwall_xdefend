@@ -1,5 +1,6 @@
 #nullable disable
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.IO.Pipelines;
 using System.Text;
@@ -17,8 +18,9 @@ namespace Xtarwall.XDefend.AspNetCore;
 /// bytes: a write that crosses it is cut there) and, at maxScan bytes or the end, refuses a response carrying a marker
 /// (403 Forbidden text/plain, every app header removed) or releases it; StartAsync is deferred until then (ASP.NET calls
 /// it before every Response.WriteAsync). Never silent: an explicit Response.Body flush scans what is held first (refuse on a hit, go live only when clean); a live response (text/event-stream, after a clean
-/// flush) keeps being counted up to maxScan and a delivered marker is recorded as "observed"; an encoded body or a charset
-/// .NET cannot decode gets a not_scannable event every time; observe mode records at a full window, the end, or when the
+/// flush) keeps being counted up to maxScan and a delivered marker is recorded as "observed"; an encoded body gets a
+/// not_scannable event every time; a charset .NET cannot decode is still held and scanned as UTF-8 + Latin-1, and a clean
+/// non-empty one, or a clean non-empty 206 / Content-Range part, gets one not_scannable event; observe mode records at a full window, the end, or when the
 /// app throws. While held, <c>Response.Clear()</c> (the exception handler's first step) drops what is held. A
 /// PipeWriter's routine flush (serializers flush mid-body) is not an app flush. FAIL OPEN: an error in the tripwire
 /// delivers the response (OnError told).
@@ -37,11 +39,17 @@ internal sealed class TripResponse : IHttpResponseBodyFeature
     readonly TripStream stream;
     PipeWriter writer;
     St state;
-    bool isChecked, reported, unscan, finished;
-    Encoding alt;
+    readonly Action restore;
+    bool isChecked, reported, unscan, finished, flagged;
+    List<Encoding> alts;
+    string badCharset;
 
-    internal TripResponse(XDefend g, Info info, HttpContext ctx, bool block, IHttpResponseBodyFeature inner)
+    // restore (idempotent): puts back the request headers block mode hid from the app (Range, If-Range, Accept-Charset,
+    // Accept-Encoding); called just before the first byte goes to the inner body, so a compression middleware OUTSIDE
+    // the guard sees the client's own Accept-Encoding
+    internal TripResponse(XDefend g, Info info, HttpContext ctx, bool block, IHttpResponseBodyFeature inner, Action restore = null)
     {
+        this.restore = restore;
         this.g = g;
         this.info = info;
         this.ctx = ctx;
@@ -67,7 +75,27 @@ internal sealed class TripResponse : IHttpResponseBodyFeature
     {
         buf.SetLength(0);
         isChecked = false;
-        alt = null;
+        alts = null;
+        badCharset = null;
+    }
+
+    /// <summary>HttpContext.Items key set once a tripwire refused the request's response: no TripHead of ANY pass (a
+    /// first pass that threw and was re-executed included) runs the app's OnStarting callbacks after that</summary>
+    internal const string RefusedKey = "xdefend.refused";
+
+    /// <summary>true once this request's response was refused (the 403 is what goes out)</summary>
+    internal bool Refused => state == St.Blocked || ctx.Items.ContainsKey(RefusedKey);
+
+    void Restore()
+    {
+        try
+        {
+            restore?.Invoke();
+        }
+        catch (Exception e)
+        {
+            g.OnError(e);
+        }
     }
 
     bool Sync => ctx.Features.Get<IHttpBodyControlFeature>()?.AllowSynchronousIO ?? false;
@@ -77,8 +105,9 @@ internal sealed class TripResponse : IHttpResponseBodyFeature
         if (!Sync) throw new InvalidOperationException("Synchronous operations are disallowed. Call WriteAsync or set AllowSynchronousIO to true instead.");
     }
 
-    /// <summary>runs once, at the first write or flush: an encoded body or an undecodable charset is never scanned (a
-    /// not_scannable event); a block-mode text/event-stream goes live (still counted). true = go live now.</summary>
+    /// <summary>runs once, at the first write or flush: an encoded body is never scanned (a not_scannable event); a
+    /// charset .NET cannot decode is still held and scanned as UTF-8 + Latin-1 (see <see cref="Flag"/>); a block-mode
+    /// text/event-stream goes live (still counted). true = go live now.</summary>
     bool FirstCheck()
     {
         if (isChecked) return false;
@@ -91,12 +120,7 @@ internal sealed class TripResponse : IHttpResponseBodyFeature
             g.TripNotScannable(info, enc + "-encoded");
             return true;
         }
-        if (!TripConfig.Charset(r.ContentType, out alt, out string name))
-        {
-            unscan = reported = true;
-            g.TripNotScannable(info, "charset " + name);
-            return true;
-        }
+        alts = TripConfig.Charset(r.ContentType, out badCharset);
         return block && TripConfig.EventStream(r.ContentType);
     }
 
@@ -118,27 +142,44 @@ internal sealed class TripResponse : IHttpResponseBodyFeature
     {
         if (reported || unscan) return;
         reported = true;
-        int n = g.TripCount(buf.GetBuffer(), (int)buf.Length, alt);
+        int n = g.TripCount(buf.GetBuffer(), (int)buf.Length, alts);
         if (n > 0) g.TripEvent(info, "observed", n);
+        else Flag();
+    }
+
+    /// <summary>a CLEAN scan of a non-empty body that could not be read whole: a charset .NET cannot decode (only its
+    /// UTF-8 / Latin-1 reading was scanned) or a 206 / Content-Range part (a marker may be split across ranges): one
+    /// not_scannable event per response</summary>
+    void Flag()
+    {
+        if (flagged || buf.Length == 0) return;
+        var r = ctx.Response;
+        string why = badCharset != null ? "charset " + badCharset
+            : r.StatusCode == StatusCodes.Status206PartialContent || r.Headers.ContainsKey("Content-Range") ? "partial" : null;
+        if (why == null) return;
+        flagged = true;
+        g.TripNotScannable(info, why);
     }
 
     async Task GoLiveAsync(CancellationToken ct)
     {
         if (state != St.Buffering) return;
         state = St.Live;
+        Restore();
         if (buf.Length > 0) await inner.Stream.WriteAsync(buf.GetBuffer().AsMemory(0, (int)buf.Length), ct).ConfigureAwait(false);
     }
 
     /// <summary>a held head with a marker is refused; a clean one goes live (still counted when the window is not full)</summary>
     async Task DecideAsync(CancellationToken ct)
     {
-        int n = g.TripCount(buf.GetBuffer(), (int)buf.Length, alt);
+        int n = g.TripCount(buf.GetBuffer(), (int)buf.Length, alts);
         if (n > 0)
         {
             reported = true;
             await RefuseAsync(n, ct).ConfigureAwait(false);
             return;
         }
+        Flag();
         if (buf.Length >= cap) reported = true;
         await GoLiveAsync(ct).ConfigureAwait(false);
     }
@@ -146,6 +187,7 @@ internal sealed class TripResponse : IHttpResponseBodyFeature
     async Task RefuseAsync(int n, CancellationToken ct)
     {
         state = St.Blocked;
+        ctx.Items[RefusedKey] = true;
         buf.SetLength(0);
         g.TripEvent(info, "blocked", n);
         var r = ctx.Response;
@@ -154,6 +196,7 @@ internal sealed class TripResponse : IHttpResponseBodyFeature
         r.Headers.Clear();
         r.ContentType = Response.ContentType;
         r.ContentLength = text.Length;
+        Restore();
         await inner.Stream.WriteAsync(text, ct).ConfigureAwait(false);
     }
 
