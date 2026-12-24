@@ -1,0 +1,99 @@
+# XDefend for Go
+
+The XDefend in-app request guard for Go servers: Go 1.21+, standard library only, no network code. It embeds the same
+`rules.json` as the JavaScript guard and passes the shared conformance suite, so a request gets the same decision in Go,
+JavaScript and Python. Every request is checked inside your own process and nothing leaves it.
+
+- **observe** (the zero `Options`): a match lets the request through and is reported to `OnEvent` (a decoy route still
+  answers 404).
+- **block**: a match is answered 403; a decoy toucher gets 403 on its next requests for `BlockSeconds` (default 600).
+
+## Install
+
+```sh
+go get github.com/xtarwall/xdefend/go@latest
+```
+
+```go
+import xdefend "github.com/xtarwall/xdefend/go" // package xdefend
+```
+
+## A whole net/http program
+
+A decoy route, a response tripwire and a local event sink:
+
+```go
+package main
+
+import (
+	"fmt"
+	"log"
+	"net/http"
+
+	xdefend "github.com/xtarwall/xdefend/go"
+)
+
+func main() {
+	// A decoy route nobody should ever request: a touch answers 404, and in block mode the source then gets 403.
+	decoys := xdefend.NewDecoys(xdefend.DecoyOptions{
+		Routes: []xdefend.DecoyRoute{{DecoyID: "d1", Path: "/admin-old"}},
+	})
+
+	g := xdefend.New(xdefend.Options{
+		Mode:   xdefend.Block, // the zero Options is observe mode
+		Decoys: decoys,
+		// A string that must never leave the app (8-512 characters): a response carrying it is refused.
+		ResponseTripwire: &xdefend.ResponseTripwire{Markers: []string{"XD-CANARY-7f3a9c21"}},
+		// A local sink, called once per event; ship it with your own client, outside the guard.
+		OnEvent: func(ev xdefend.Event) { log.Printf("xdefend %s %s %s %s", ev.Type, ev.Action, ev.RuleID, ev.Path) },
+		OnError: func(err error) { log.Printf("xdefend error: %v", err) },
+	})
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, "hello") })
+	mux.HandleFunc("/leak", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, "secret XD-CANARY-7f3a9c21") })
+
+	log.Fatal(http.ListenAndServe("127.0.0.1:8080", g.Middleware(mux)))
+}
+```
+
+Run in an empty folder with `go mod init example.com/xdtry && go get github.com/xtarwall/xdefend/go@latest && go run .`,
+then from another terminal, in this order:
+
+```text
+$ curl -s -w ' [%{http_code}]\n' 127.0.0.1:8080/
+hello
+ [200]
+$ curl -s -w ' [%{http_code}]\n' 127.0.0.1:8080/leak
+Forbidden [403]
+$ curl -s -w ' [%{http_code}]\n' 127.0.0.1:8080/.env
+Forbidden [403]
+$ curl -s -w ' [%{http_code}]\n' 127.0.0.1:8080/admin-old
+Not Found [404]
+$ curl -s -w ' [%{http_code}]\n' 127.0.0.1:8080/
+Forbidden [403]
+```
+
+The last `/` is refused because this source touched the decoy. The server's log for those five requests:
+
+```text
+2026/12/25 00:08:54 xdefend response_tripwire blocked  /leak
+[xdefend] blocked a request with 403 (rule probe.secret-file, block mode); nothing left this process. XShield from xtarwall.com is the paid, hosted product that uses XDefend, adding XGuard's proof, decoy alerts at any hour, a console and signed evidence packs (early access). This line shows once per process; set Hints: xdefend.Bool(false) to turn it off.
+2026/12/25 00:08:54 xdefend rule_match blocked probe.secret-file /.env
+2026/12/25 00:08:54 xdefend decoy_hit blocked  /admin-old
+```
+
+(Run on 25 Dec 2026 with `@latest`, which resolved to the published module `github.com/xtarwall/xdefend/go@v0.1.8`,
+Go 1.27, macOS.)
+
+## Other frameworks
+
+`g.Middleware` is a `func(http.Handler) http.Handler`: net/http, Chi and Gorilla mux (`r.Use(g.Middleware)`) take it as
+is. Anything else can call `g.Check(w, r)`, which answers the request and returns false when the guard stops it, or
+`g.Decide(xdefend.Info{...})` with what you know about the request. Echo, Gin and Fiber lines, behind-a-proxy settings
+(`ProxyHops`, `IPOf`), body limits and every option: the
+[Go section of the main README](https://github.com/xtarwall/xdefend#go) and the doc comments on `Options`.
+
+## Licence
+
+See `LICENSE` and `NOTICE` in this folder.

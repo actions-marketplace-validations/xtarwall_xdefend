@@ -11,9 +11,12 @@ use XDefend\Tripwire;
 use XDefend\XDefend;
 
 /**
- * Laravel middleware: register it globally (Laravel 11+: bootstrap/app.php ->withMiddleware(fn ($m) =>
- * $m->prepend(\XDefend\Laravel\Middleware::class)); Laravel 10: app/Http/Kernel.php $middleware) and bind the guard in a
- * service provider: $this->app->singleton(\XDefend\XDefend::class, fn () => \XDefend\XDefend::create(['mode' => 'block'])).
+ * Laravel middleware: register it globally AFTER TrustProxies (Laravel 11+: bootstrap/app.php ->withMiddleware(fn ($m) =>
+ * $m->append(\XDefend\Laravel\Middleware::class)); Laravel 10: app/Http/Kernel.php $middleware, listed after
+ * \App\Http\Middleware\TrustProxies::class) and bind the guard in a service provider:
+ * $this->app->singleton(\XDefend\XDefend::class, fn () => \XDefend\XDefend::create(['mode' => 'block'])).
+ * Before TrustProxies (prepend) nothing is trusted yet under FPM, so a request through a private or CDN edge proxy is
+ * judged on the proxy's address: that is reported once (XDefend::MSG_AFTER_TRUST_PROXIES).
  * Without a binding the container builds an observe-mode guard. The decision is kept in the request attribute `xdefend`.
  */
 final class Middleware
@@ -34,6 +37,11 @@ final class Middleware
             // reading the request threw: uninspectable (403 in block mode), never a pass
             $this->guard->onError($e);
             $info = RequestInfo::failInfo($request);
+        }
+        try {
+            $this->checkOrder($info); // a report only: never changes the answer
+        } catch (\Throwable $e) {
+            // the decision below still stands
         }
         $d = $this->guard->decide($info);
         $request->attributes->set('xdefend', $d);
@@ -56,5 +64,20 @@ final class Middleware
         }
         $headers = ['Content-Type' => Rules::$SPEC['guard']['responses']['contentType']] + ($d['respond']['headers'] ?? []);
         return new Response($d['respond']['text'], (int) $d['respond']['status'], $headers);
+    }
+
+    /**
+     * proxyHops 0 and no ipOf: forwarding headers from a private / CGNAT / CDN edge peer while no proxy is trusted yet
+     * means this middleware runs before TrustProxies (or no proxy is configured): reported once
+     */
+    private function checkOrder(array $info): void
+    {
+        if ($this->guard->ipOf !== null || $this->guard->proxyHops > 0 || !array_key_exists('peer', $info)) {
+            return;
+        }
+        if (\Symfony\Component\HttpFoundation\Request::getTrustedProxies() === [] && XDefend::proxied($info)
+            && XDefend::sharedAddress($info['peer'])) {
+            $this->guard->reportOnce(XDefend::MSG_AFTER_TRUST_PROXIES);
+        }
     }
 }

@@ -21,6 +21,8 @@ builder.Services.AddXDefend(o => o.Mode(Mode.Block));   // one guard, put first 
 var app = builder.Build();
 app.MapPost("/orders", (Order o) => Results.Ok(o));    // the JSON body the guard inspected
 app.Run();
+
+record Order(string Item, int Qty);                    // your request type
 ```
 
 Tested with minimal APIs (`HttpContext`, `[FromForm]`, a JSON body parameter), MVC controllers (`[FromForm]`,
@@ -137,7 +139,8 @@ builder.Services.AddXDefend(o => o.Mode(Mode.Block).ResponseTripwire(new[] { "CA
 
 ### OnEvent: one event per security decision
 
-`OnEvent` is a local callback the guard calls once for each `rule_match`, `decoy_hit` or `identity_denied`, with a small
+`OnEvent` is a local callback the guard calls once for each `rule_match`, `decoy_hit`, `identity_denied` or
+`response_tripwire` (when the response tripwire is on), with a small
 `Event` (type, action, rule id or decoy id, method, path without the query string, source IP, optional ASN and country,
 User-Agent cut to 512 characters, timestamp). It never carries a request body. The guard never sends it anywhere: shape
 it with the pure `Feeds` formatters and ship it with your own client.

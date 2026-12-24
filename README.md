@@ -21,8 +21,8 @@
 
 **XDefend (`@xtarwall/xdefend`) is a free, open-source guard that checks every request inside your own app, with no network code and no dependencies.**
 It matches each request against a short list of known attack signatures **inside that same request**. In observe mode,
-the default, a match is only recorded and the request goes through untouched; in block mode the match is answered `403`
-before your handler runs. It also carries the client side of decoys: decoy routes, canary keys and honey records. On
+the default, a match is only recorded and the request goes through untouched (one exception: a request to one of your
+decoy routes is still answered `404` by the guard); in block mode the match is answered `403` before your handler runs. It also carries the client side of decoys: decoy routes, canary keys and honey records. On
 its own, nothing leaves your process ([What leaves your app](#what-leaves-your-app)).
 
 Ready-made for Express-style middleware (`guard.express()`: Express, Connect, plain `node:http`, and any framework that
@@ -192,7 +192,8 @@ output encoding for HTML, and a JWT library that refuses `alg: none`.
 
 ## Observe and block
 
-- **Observe** (the default): a matching request goes through untouched and is only recorded.
+- **Observe** (the default): a matching request goes through untouched and is only recorded. The one exception is a
+  decoy route: the guard still answers it `404` itself (and records a `decoy_hit`), but never blocks the toucher.
 - **Block**: a matching request is answered `403 Forbidden` in that request; your handler never runs.
 - **Repeat sources (block mode only).** A source that keeps matching (by default 10 matches within 60 seconds) gets
   `429 Too Many Requests`, with `retry-after`, on every request for `holdSeconds` (default 60). One ordinary rule match
@@ -277,8 +278,31 @@ The guard for the other languages installs from each language's own registry; ea
 
 ```js
 import express from "express";
-import { createLiveGuard } from "@xtarwall/xdefend";
-import { createConsoleReporter } from "@xtarwall/xdefend-console";   // optional: only to report to a console
+import { createLiveGuard, createDecoyGuard } from "@xtarwall/xdefend";
+
+const guard = createLiveGuard({
+  mode: "block",                                    // default "observe": record matches, never answer them
+  decoys: createDecoyGuard({ routes: [{ decoyId: "d1", path: "/admin-old" }] }), // optional: a path no page links to
+  onEvent: (e) => console.log(e.type, e.action, e.path), // optional: one small event per security decision, local only
+});
+
+const app = express();
+app.set("trust proxy", 1);                  // so req.ip is the client, not your proxy
+app.use(express.json());                    // optional: mount after your body parser to check parsed bodies
+app.use(guard.express());
+app.get("/", (req, res) => res.send("hello"));
+app.listen(3000);
+```
+
+Only `@xtarwall/xdefend` is needed for this; nothing leaves the process. `GET /?file=../../../../etc/passwd` is answered
+`403`. A decoy route's first touch is answered an ordinary `404` (so it looks like any missing page) and in block mode
+the source that touched it gets `403` on its next requests, for `blockSeconds` (default 600).
+
+**Reporting to an XShield console** is a separate, optional install (`npm install @xtarwall/xdefend-console`), passed
+as `reporter`:
+
+```js
+import { createConsoleReporter } from "@xtarwall/xdefend-console";
 
 const guard = createLiveGuard({
   mode: "observe",                          // until a verified console answer says otherwise
@@ -288,11 +312,6 @@ const guard = createLiveGuard({
     tripKey: process.env.XTARWALL_TRIP_KEY, // server-side only
   }),
 });
-
-const app = express();
-app.set("trust proxy", 1);                  // so req.ip is the client, not your proxy
-app.use(express.json());                    // optional: mount after your body parser to check parsed bodies
-app.use(guard.express());
 ```
 
 ### node:http
@@ -313,16 +332,17 @@ createServer((req, res) => check(req, res, () => {
 
 ```js
 import { createLiveGuard } from "@xtarwall/xdefend";
-import { createConsoleReporter } from "@xtarwall/xdefend-console";
 
-let guard;
+const guard = createLiveGuard({ mode: "block" });  // local only: nothing leaves the Worker
 export default {
   fetch(request, env, ctx) {
-    guard ??= createLiveGuard({ reporter: createConsoleReporter({ consoleUrl: env.XTARWALL_CONSOLE_URL, orgId: env.XTARWALL_ORG_ID, tripKey: env.XTARWALL_TRIP_KEY }) });
     return guard.worker(yourHandler)(request, env, ctx);
   },
 };
 ```
+
+With the console plug-in (installed separately), build the guard on the first request, when `env` is known:
+`guard ??= createLiveGuard({ reporter: createConsoleReporter({ consoleUrl: env.XTARWALL_CONSOLE_URL, orgId: env.XTARWALL_ORG_ID, tripKey: env.XTARWALL_TRIP_KEY }) })`.
 
 In a Worker, body inspection is off unless `workerInspectBody: true` (then a JSON body up to `maxBody`, 16 KB, is read).
 
@@ -571,18 +591,66 @@ On Maven Central as `com.xtarwall:xdefend`:
 <dependency>
   <groupId>com.xtarwall</groupId>
   <artifactId>xdefend</artifactId>
-  <version>0.1.6</version>
+  <version>0.1.8</version>
 </dependency>
 ```
 
 ```kotlin
-implementation("com.xtarwall:xdefend:0.1.6") // Gradle
+implementation("com.xtarwall:xdefend:0.1.8") // Gradle
 ```
 
 Or build it from `jvm/` with `mvn install`.
 
 A Jakarta Servlet 6 `Filter` puts it in front of an app built on the Servlet API (tested through the Servlet API on
-Java 17 and 21). Register it first in the chain; in Spring Boot 3, for example (a sketch, not yet run in a Spring app):
+Java 17 and 21). The Servlet API is `provided` scope: your container supplies it (Jetty 12 ee10, Tomcat 10.1+, any
+Servlet 6 container). A whole app on embedded Jetty 12, run as written:
+
+```java
+import com.xtarwall.xdefend.*;                     // XDefend, Options, Mode, DecoyGuard, Event
+import com.xtarwall.xdefend.servlet.XDefendFilter;
+import jakarta.servlet.DispatcherType;
+import jakarta.servlet.http.HttpServlet;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import java.io.IOException;
+import java.util.EnumSet;
+import java.util.List;
+import org.eclipse.jetty.ee10.servlet.FilterHolder;  // org.eclipse.jetty.ee10:jetty-ee10-servlet 12.x
+import org.eclipse.jetty.ee10.servlet.ServletContextHandler;
+import org.eclipse.jetty.ee10.servlet.ServletHolder;
+import org.eclipse.jetty.server.Server;
+
+public class Main {
+  public static void main(String[] args) throws Exception {
+    XDefend guard = XDefend.create(new Options()
+        .mode(Mode.BLOCK)                                               // default OBSERVE: record, never answer
+        .decoys(DecoyGuard.builder().route("d1", "/admin-old").build()) // optional: a path no page links to
+        .responseTripwire(List.of("AKIA_CANARY_7f3a9b2c4d"))           // optional: refuse a response carrying it
+        .onEvent(e -> System.out.println(e.type() + " " + e.action() + " " + e.path()))); // optional, local only
+
+    ServletContextHandler ctx = new ServletContextHandler();
+    // first in the chain, and on ERROR / ASYNC dispatches too (error pages pass the filter and the tripwire)
+    ctx.addFilter(new FilterHolder(new XDefendFilter(guard)), "/*",
+        EnumSet.of(DispatcherType.REQUEST, DispatcherType.ERROR, DispatcherType.ASYNC));
+    ctx.addServlet(new ServletHolder(new HttpServlet() {
+      @Override
+      protected void doGet(HttpServletRequest req, HttpServletResponse res) throws IOException {
+        res.setContentType("text/plain");
+        res.getWriter().print("hello");
+      }
+    }), "/");
+
+    Server server = new Server(8080);
+    server.setHandler(ctx);
+    server.start();
+    server.join();
+  }
+}
+```
+
+`GET /?file=../../../../etc/passwd` is answered `403`; a page that writes `AKIA_CANARY_7f3a9b2c4d` is refused with
+`403`; a decoy route's first touch is an ordinary `404` and the source that touched it gets `403` on its next requests
+(block mode). Spring Boot 3, the same filter (a sketch, not yet run in a Spring app):
 
 ```java
 @Bean
@@ -626,8 +694,9 @@ intercept(ApplicationCallPipeline.Plugins) {
 ```
 
 `decide` with no body checks the target and headers; pass `.jsonBody(text)` or `.body(text)` when you have the body.
-Options mirror the JavaScript ones (`mode`, `allowBlock`, `disable`, `decoys`, `blockSeconds`, `rateLimit`,
-`inspectBody`, `maxBody`, `maxRead`, `maxUpload`, `proxyHops`, `ipOf`, `maxSources`, `hints`, `now`, `onError`). A
+Options mirror the JavaScript ones (`mode`, `allowBlock`, `disable`, `decoys` (`DecoyGuard.builder().route(id, path)
+.canary(id, sha256).record(id, ref).build()`), `blockSeconds`, `rateLimit`, `inspectBody`, `maxBody`, `maxRead`,
+`maxUpload`, `proxyHops`, `ipOf`, `maxSources`, `hints`, `now`, `onError`, `onEvent`, `responseTripwire`). A
 guard is safe to share between threads. Tests: `mvn verify` in `jvm/`.
 
 ## PHP
@@ -694,16 +763,43 @@ adapters: a tower Layer (feature `tower`: axum, hyper, anything on tower / http 
 
 ```sh
 cargo add xdefend --features axum   # or: tower, actix
+cargo add axum tokio --features tokio/full
+cargo add tower-layer               # the quick start below uses tower_layer::Layer
 ```
 
 ```rust
-use tower_layer::Layer;
-let guarded = xdefend::tower::XDefendLayer::new(xdefend::Options { mode: xdefend::Mode::Block, ..Default::default() })
-    .layer(app); // wrap the whole axum Router
-// with features = ["axum"]: the peer IP from ConnectInfo, so rate limiting and decoy blocking work
-axum::serve(listener, axum::ServiceExt::<axum::extract::Request>::into_make_service_with_connect_info::<std::net::SocketAddr>(guarded)).await?;
+use std::sync::Arc;
+use tower_layer::Layer; // brings .layer(app) into scope
+use xdefend::{DecoyGuard, DecoyOptions, DecoyRoute, Mode, Options};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // optional: a decoy route, a path no page of yours links to
+    let decoys = Arc::new(DecoyGuard::new(DecoyOptions {
+        routes: vec![DecoyRoute { decoy_id: "d1".into(), path: "/admin-old".into() }],
+        ..Default::default()
+    }));
+    let options = Options {
+        mode: Mode::Block, // default Mode::Observe: record matches, never answer them
+        decoys: Some(decoys),
+        // optional: one small event per security decision, local only
+        on_event: Some(Arc::new(|e: &xdefend::Event| println!("{} {} {}", e.kind, e.action, e.path))),
+        ..Default::default()
+    };
+    let app = axum::Router::new().route("/", axum::routing::get(|| async { "hello" }));
+    let guarded = xdefend::tower::XDefendLayer::new(options).layer(app); // wrap the whole Router
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
+    // with the peer address, so rate limiting and decoy blocking work
+    axum::serve(
+        listener,
+        axum::ServiceExt::<axum::extract::Request>::into_make_service_with_connect_info::<std::net::SocketAddr>(guarded),
+    )
+    .await?;
+    Ok(())
+}
 ```
 
+A probe such as `GET /?file=../../../../etc/passwd` is answered `403`; a decoy route's first touch is an ordinary `404`, and in block mode the source that touched it gets `403` on its next requests.
 Details, the actix-web wiring and `decide()` for other frameworks: [rust/README.md](rust/README.md).
 
 ## Protect any server (front-door mode)

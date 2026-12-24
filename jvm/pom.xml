@@ -4,11 +4,11 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>com.xtarwall</groupId>
   <artifactId>xdefend</artifactId>
-  <version>0.1.6</version>
+  <version>0.1.8</version>
   <packaging>jar</packaging>
   <name>XDefend for the JVM</name>
-  <description>The XDefend in-app guard for Java and Kotlin servers: local-only, the same rules and answers as the JavaScript, Python and Go guards.</description>
-  <url>https://github.com/xtarwall/xdefend</url>
+  <description>The XDefend in-app guard for Java and Kotlin servers: local-only, the same rules and answers as the JavaScript, Python and Go guards. Quick start (servlet filter, decoys, response tripwire): https://github.com/xtarwall/xdefend/blob/main/jvm/README.md</description>
+  <url>https://github.com/xtarwall/xdefend/blob/main/jvm/README.md</url>
   <licenses>
     <license>
       <name>Apache-2.0</name>
@@ -62,6 +62,20 @@
   </dependencies>
 
   <build>
+    <!-- the default resources folder, plus README.md as META-INF/README.md in the jar (Maven Central shows no README,
+         so the jar carries one) -->
+    <resources>
+      <resource>
+        <directory>src/main/resources</directory>
+      </resource>
+      <resource>
+        <directory>${project.basedir}</directory>
+        <includes>
+          <include>README.md</include>
+        </includes>
+        <targetPath>META-INF</targetPath>
+      </resource>
+    </resources>
     <plugins>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>

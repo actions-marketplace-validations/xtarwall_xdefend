@@ -81,7 +81,7 @@ if ($case === null) {
         }
     }
 }
-$opts = ['mode' => $case['mode'], 'hints' => false, 'onEvent' => static function (array $e) use ($file): void {
+$opts = ['mode' => $case['mode'], 'hints' => false, 'sharedState' => false, 'onEvent' => static function (array $e) use ($file): void {
     file_put_contents($file, json_encode($e) . "\n", FILE_APPEND);
 }];
 if ($case['tripwire'] !== null) {

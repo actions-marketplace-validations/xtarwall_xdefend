@@ -1,0 +1,123 @@
+# XDefend for Java / Kotlin
+
+The same guard and the same answers for JVM servers, in this artifact (source: `jvm/` in github.com/xtarwall/xdefend): Java 17+, one small dependency (RE2/J, so every rule
+runs in linear time), no network code. It embeds `rules.json` and passes the whole shared conformance suite
+(`conformance/cases.json` and `conformance/http-cases.json`), so a request gets the same decision as in JavaScript,
+Python and Go. Local-only: no console reporter and no slam yet.
+
+On Maven Central as `com.xtarwall:xdefend`:
+
+```xml
+<dependency>
+  <groupId>com.xtarwall</groupId>
+  <artifactId>xdefend</artifactId>
+  <version>0.1.8</version>
+</dependency>
+```
+
+```kotlin
+implementation("com.xtarwall:xdefend:0.1.8") // Gradle
+```
+
+Or build it from `jvm/` with `mvn install`.
+
+A Jakarta Servlet 6 `Filter` puts it in front of an app built on the Servlet API (tested through the Servlet API on
+Java 17 and 21). The Servlet API is `provided` scope: your container supplies it (Jetty 12 ee10, Tomcat 10.1+, any
+Servlet 6 container). A whole app on embedded Jetty 12, run as written:
+
+```java
+import com.xtarwall.xdefend.*;                     // XDefend, Options, Mode, DecoyGuard, Event
+import com.xtarwall.xdefend.servlet.XDefendFilter;
+import jakarta.servlet.DispatcherType;
+import jakarta.servlet.http.HttpServlet;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import java.io.IOException;
+import java.util.EnumSet;
+import java.util.List;
+import org.eclipse.jetty.ee10.servlet.FilterHolder;  // org.eclipse.jetty.ee10:jetty-ee10-servlet 12.x
+import org.eclipse.jetty.ee10.servlet.ServletContextHandler;
+import org.eclipse.jetty.ee10.servlet.ServletHolder;
+import org.eclipse.jetty.server.Server;
+
+public class Main {
+  public static void main(String[] args) throws Exception {
+    XDefend guard = XDefend.create(new Options()
+        .mode(Mode.BLOCK)                                               // default OBSERVE: record, never answer
+        .decoys(DecoyGuard.builder().route("d1", "/admin-old").build()) // optional: a path no page links to
+        .responseTripwire(List.of("AKIA_CANARY_7f3a9b2c4d"))           // optional: refuse a response carrying it
+        .onEvent(e -> System.out.println(e.type() + " " + e.action() + " " + e.path()))); // optional, local only
+
+    ServletContextHandler ctx = new ServletContextHandler();
+    // first in the chain, and on ERROR / ASYNC dispatches too (error pages pass the filter and the tripwire)
+    ctx.addFilter(new FilterHolder(new XDefendFilter(guard)), "/*",
+        EnumSet.of(DispatcherType.REQUEST, DispatcherType.ERROR, DispatcherType.ASYNC));
+    ctx.addServlet(new ServletHolder(new HttpServlet() {
+      @Override
+      protected void doGet(HttpServletRequest req, HttpServletResponse res) throws IOException {
+        res.setContentType("text/plain");
+        res.getWriter().print("hello");
+      }
+    }), "/");
+
+    Server server = new Server(8080);
+    server.setHandler(ctx);
+    server.start();
+    server.join();
+  }
+}
+```
+
+`GET /?file=../../../../etc/passwd` is answered `403`; a page that writes `AKIA_CANARY_7f3a9b2c4d` is refused with
+`403`; a decoy route's first touch is an ordinary `404` and the source that touched it gets `403` on its next requests
+(block mode). Spring Boot 3, the same filter (a sketch, not yet run in a Spring app):
+
+```java
+@Bean
+FilterRegistrationBean<XDefendFilter> xdefend() {
+    var f = new XDefendFilter(XDefend.create(new Options().mode(Mode.BLOCK)))
+        .defaultCharset("UTF-8")                                                   // as CharacterEncodingFilter sets it
+        .multipartConfig(new MultipartConfigElement("", 1L << 20, 10L << 20, 0)); // your spring.servlet.multipart limits
+    var r = new FilterRegistrationBean<>(f);
+    r.setOrder(Ordered.HIGHEST_PRECEDENCE);
+    r.setDispatcherTypes(DispatcherType.REQUEST, DispatcherType.ERROR, DispatcherType.ASYNC); // error pages pass the filter too
+    return r;
+}
+```
+
+Register the filter for `DispatcherType.ERROR` (and `ASYNC`) as well as `REQUEST`, as above (or
+`@WebFilter(dispatcherTypes = {REQUEST, ERROR, ASYNC})`): a container error page runs on an ERROR dispatch, and the
+response tripwire scans it only when the filter sees that dispatch.
+
+The filter reads the raw request target (and the path the container routes on: `;params` stripped, decoded, dot
+segments resolved), every header value, the peer address (or the `proxyHops`-th `X-Forwarded-For` entry from the right;
+or your own `ipOf`) and the body under the shared body policy (every view an app may read, each checked whole; 413 past
+`maxRead`, 415 for an encoding it cannot undo, strict multipart). Your app reads exactly what the guard inspected:
+`getInputStream` and `getReader` give the original bytes; the form parameters of a urlencoded POST are parsed from the
+bytes the guard read whole; the parts of a multipart body (and its fields as parameters) are the parts the guard's own
+scanner read, served from its spooled copy. A body it could not read whole and inspect gives the query parameters only,
+and `getParts` throws `IllegalStateException`, as a container does past its limits. The body charset is fixed when the
+request arrives (the Content-Type charset, else `defaultCharset`, else ISO-8859-1 as the Servlet spec says) and the guard
+reads the body in it too; `setCharacterEncoding` later accepts only that charset or UTF-8. A filter cannot read your
+servlet's multipart config, so pass the same limits to `multipartConfig` (`null` = none: `getParts` throws).
+
+Anything else (Ktor, Vert.x, Micronaut, a gateway) calls `decide` itself; a Ktor sketch (not yet tested in a Ktor app):
+
+```kotlin
+val guard = XDefend.create(Options().mode(Mode.BLOCK))
+intercept(ApplicationCallPipeline.Plugins) {
+    val r = call.request
+    val info = Info.of(r.httpMethod.value, r.uri).ip(r.origin.remoteAddress)
+    r.headers.forEach { name, values -> info.headerValues(name, values) }
+    guard.decide(info).respond()?.let { call.respondText(it.text(), status = HttpStatusCode.fromValue(it.status())); finish() }
+}
+```
+
+`decide` with no body checks the target and headers; pass `.jsonBody(text)` or `.body(text)` when you have the body.
+Options mirror the JavaScript ones (`mode`, `allowBlock`, `disable`, `decoys` (`DecoyGuard.builder().route(id, path)
+.canary(id, sha256).record(id, ref).build()`), `blockSeconds`, `rateLimit`, `inspectBody`, `maxBody`, `maxRead`,
+`maxUpload`, `proxyHops`, `ipOf`, `maxSources`, `hints`, `now`, `onError`, `onEvent`, `responseTripwire`). A
+guard is safe to share between threads. Tests: `mvn verify` in `jvm/`.
+
+Full guide (front door, response tripwire per runtime, decoys, feeds): https://github.com/xtarwall/xdefend#java--kotlin
+Licence: Apache-2.0.
