@@ -16,7 +16,14 @@ use xdefend::__internals::json_parse;
 use xdefend::tower::XDefendLayer;
 use xdefend::{Event, JsValue, Mode, Options, RateLimit, ResponseTripwire};
 
-const CAPS: &[&str] = &[];
+/// the shared-file features this port runs: a body scanned in its declared charset (and an undecodable one read as UTF-8
+/// with a not_scannable event when clean), a clean 206 / Content-Range partial body flagged not_scannable
+const CAPS: &[&str] = &["charset", "partial"];
+
+/// a `{ hex }` chunk's raw bytes
+fn hex(h: &str) -> Vec<u8> {
+    (0..h.len() / 2).map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).expect("hex chunk")).collect()
+}
 
 fn cases() -> JsValue {
     let p = concat!(env!("CARGO_MANIFEST_DIR"), "/../conformance/tripwire-cases.json");
@@ -220,9 +227,13 @@ fn response_cases() {
             .as_array()
             .unwrap()
             .iter()
-            .map(|ch| match ch.get("pad").and_then(|p| p.as_f64()) {
-                Some(n) => vec![b'x'; n as usize],
-                None => s(ch).as_bytes().to_vec(),
+            .map(|ch| match (ch.get("pad").and_then(|p| p.as_f64()), ch.get("hex")) {
+                (Some(n), _) => vec![b'x'; n as usize],
+                (None, Some(h)) => hex(s(h)),
+                (None, None) => {
+                    assert!(ch.as_str().is_some(), "{}: unknown chunk type {:?}", id, ch);
+                    s(ch).as_bytes().to_vec()
+                }
             })
             .collect();
         let original: Vec<u8> = chunks.concat();
@@ -375,11 +386,30 @@ async fn an_upgrade_is_not_scannable() {
 }
 
 #[tokio::test]
-async fn an_undecodable_charset_is_delivered_with_a_not_scannable_event() {
+async fn an_undecodable_charset_is_scanned_as_utf8_and_flagged_when_clean() {
+    let ct = [("content-type", "text/plain; charset=shift_jis")];
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
-    let r = call(Mode::Block, &seen, &[("content-type", "text/plain; charset=shift_jis")], vec![data(b"CANARY_7f3a9b2c4d")], &[]).await;
+    let r = call(Mode::Block, &seen, &ct, vec![data(b"CANARY_7f3a9b2c4d")], &[]).await;
+    assert_eq!(r.status(), 403);
+    assert_eq!(actions(&seen), vec!["blocked:1"]);
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let r = call(Mode::Block, &seen, &ct, vec![data(b"clean")], &[]).await;
     assert_eq!(r.status(), 200);
     assert_eq!(actions(&seen), vec!["not_scannable:"]);
+    // observe: a delivered hit is observed (never also not_scannable); a clean body is flagged once, at the end
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let r = call(Mode::Observe, &seen, &ct, vec![data(b"CANARY_7f3a9b2c4d")], &[]).await;
+    let _ = r.into_body().collect().await;
+    assert_eq!(actions(&seen), vec!["observed:1"]);
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let r = call(Mode::Observe, &seen, &ct, vec![data(b"clean")], &[]).await;
+    let _ = r.into_body().collect().await;
+    assert_eq!(actions(&seen), vec!["not_scannable:"]);
+    // an empty body in an undecodable charset hides nothing: no event
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let r = call(Mode::Block, &seen, &ct, vec![], &[]).await;
+    assert_eq!(r.status(), 200);
+    assert!(actions(&seen).is_empty());
 }
 
 #[tokio::test]

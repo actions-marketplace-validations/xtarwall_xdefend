@@ -214,7 +214,8 @@ pub struct Options {
     /// the opaque identity tokens to deny (the same form `identity_of` returns). Read once by `XDefend::new`. A
     /// non-empty list with no non-empty token panics there (a typo'd list would silently leave the control off).
     pub deny_list: Vec<String>,
-    /// opt-in, default None: the RESPONSE TRIPWIRE. The tower layer scans each outgoing response for your planted
+    /// opt-in, default None: the RESPONSE TRIPWIRE. The tower layer built with `XDefendLayer::tripwire()` (a plain
+    /// `XDefendLayer::new` gives each response a `not_scannable` event instead) scans each outgoing response for your planted
     /// honey-markers: block mode refuses a response carrying one (403), observe mode records a `response_tripwire`
     /// event. Never silent: a response it cannot scan gets a `not_scannable` event. See `ResponseTripwire`. The actix
     /// adapter cannot scan responses yet: with this set, each response it serves gets a `not_scannable` event.

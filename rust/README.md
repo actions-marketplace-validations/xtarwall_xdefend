@@ -152,8 +152,15 @@ let o = xdefend::Options {
     response_tripwire: Some(xdefend::ResponseTripwire { markers: vec!["CANARY_7f3a9b2c4d".into()], ..Default::default() }),
     ..Default::default()
 };
+// the scan needs the tripwire layer: XDefendLayer::new(o).tripwire() (or XDefendTripLayer::new(o))
+let guarded = xdefend::tower::XDefendLayer::new(o).tripwire().layer(app);
 ```
 
+- Build the layer with `.tripwire()` (or `xdefend::tower::XDefendTripLayer`). Its service's response body must be a
+  `xdefend::tower::ResponseBody`: axum's `Body` (enable feature `axum`), or http-body-util's `BoxBody` / `UnsyncBoxBody`
+  with `Bytes` data (the guard answers in it and re-wraps a scanned body around it). The plain `XDefendLayer::new` keeps
+  taking any `From<String>` body (`String`, `Full<Bytes>`, axum's `Body`) and never scans: with the option set, every
+  response it serves gets a `not_scannable` event (and `on_error` one warning naming `.tripwire()`).
 - Limits (shared with every port, `conformance/tripwire-cases.json`): each marker 8-512 characters as JavaScript counts
   them (UTF-16 units), at most 256 distinct; the first `max_scan` bytes (default 65536, clamped to [256, 262144]) of the
   body are searched as UTF-8, and also decoded from a windows-1252 / ISO-8859-1 or UTF-16 charset named in Content-Type.
@@ -166,14 +173,14 @@ let o = xdefend::Options {
   after a held marker is still refused; after a clean head, the head is delivered and then the error.
 - In block mode your handler sees the request without Range / If-Range / Accept-Charset and with
   `Accept-Encoding: identity`, so the body it writes is whole and scannable.
-- Never silent: a response with a Content-Encoding other than identity, a charset the crate cannot decode (for
-  example Shift_JIS), or a 101 upgrade is delivered unscanned with a `not_scannable` event every time (`on_error` is warned once per
-  guard). Mount compression OUTSIDE (wrapping) the layer; in observe mode a compression layer inside the guard makes
+- Never silent: a response with a Content-Encoding other than identity, or a 101 upgrade, is delivered unscanned with a
+  `not_scannable` event every time (`on_error` is warned once per guard). A charset the crate cannot decode (for example
+  Shift_JIS) is still searched as UTF-8 (a hit is refused or recorded) and a clean, non-empty body then gets a
+  `not_scannable` event; so does a clean 206 / Content-Range partial body (a marker may be split across ranges). A
+  UTF-16 label other than an explicit `utf-16le` is read both little- and big-endian. Mount compression OUTSIDE (wrapping) the layer; in observe mode a compression layer inside the guard makes
   every compressed response not_scannable.
 - Observe mode records a delivered marker as soon as `max_scan` bytes passed, else at the end of the body, on a body
   error, or when the body is dropped (a client that disconnects early cannot skip it).
-- Your service's response body must be a `xdefend::tower::ResponseBody`: axum's `Body`, or http-body-util's `BoxBody` /
-  `UnsyncBoxBody` with `Bytes` data (the guard answers in it and re-wraps a scanned body around it).
 - FAIL OPEN: an error inside the tripwire delivers the original response (`on_error` told).
 - Residual: the actix-web adapter cannot scan responses yet. With the option set, every response it serves gets a
   `not_scannable` event (and `on_error` one warning); use the tower layer for the tripwire. The `on_timeout` option has

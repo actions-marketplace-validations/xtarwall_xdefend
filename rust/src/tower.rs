@@ -205,7 +205,7 @@ fn answer<R>(r: crate::Response, make: impl FnOnce(String) -> R, close: bool) ->
 /// with the tripwire's event info (Some whenever `Options::response_tripwire` is set).
 enum Pre<B> {
     Answer(crate::Response, bool),
-    Pass(Request<ReplayBody<B>>, Option<Info>),
+    Pass(Box<Request<ReplayBody<B>>>, Option<Info>),
 }
 
 /// The request side, shared by both services: inspect the head and body, drain a refused request, or build the replayed
@@ -291,7 +291,7 @@ where
     let rest = if ended || err.is_some() { None } else { Some(body) };
     let mut req = Request::from_parts(parts, ReplayBody { replay, err, rest, trailers });
     req.extensions_mut().insert::<Report>(report);
-    Pre::Pass(req, trip)
+    Pre::Pass(Box::new(req), trip)
 }
 
 const PLAIN_TRIP_WARNING: &str = "response tripwire: this layer was built with XDefendLayer::new / from_guard, which cannot scan responses, so every response is delivered unscanned (each gets a not_scannable event); build it with XDefendLayer::tripwire(..) (or XDefendTripLayer), whose service's body type must be a xdefend::tower::ResponseBody (axum's Body with feature `axum`, or http-body-util's BoxBody / UnsyncBoxBody)";
@@ -325,7 +325,7 @@ where
             match pre(&guard, &ip_of, req, false).await {
                 Pre::Answer(r, close) => Ok(answer(r, R::from, close)),
                 Pre::Pass(req, trip) => {
-                    let res = inner.call(req).await?;
+                    let res = inner.call(*req).await?;
                     if let Some(info) = trip {
                         guard.trip_not_scannable(&info, PLAIN_TRIP_WARNING);
                     }
@@ -413,7 +413,7 @@ where
             match pre(&guard, &ip_of, req, true).await {
                 Pre::Answer(r, close) => Ok(answer(r, R::from_text, close)),
                 Pre::Pass(req, trip) => {
-                    let res = inner.call(req).await?;
+                    let res = inner.call(*req).await?;
                     let block = guard.mode() == Mode::Block;
                     Ok(match trip {
                         None => res,

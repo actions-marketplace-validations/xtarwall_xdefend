@@ -8,9 +8,10 @@
 //! Content-Type, decoded from that charset too). FAIL OPEN: an error in the tripwire delivers the original response
 //! (`on_error` told).
 //!
-//! Never silent (conformance expectStrict): a response with a Content-Encoding other than identity, or in a charset the
-//! crate cannot decode, is delivered unscanned with a `not_scannable` event EVERY time (`on_error` is warned once per
-//! guard); a block-mode text/event-stream goes live and is still counted up to `max_scan` (a delivered marker is
+//! Never silent (conformance expectStrict): a response with a Content-Encoding other than identity is delivered
+//! unscanned with a `not_scannable` event EVERY time (`on_error` is warned once per guard); a body in a charset the crate
+//! cannot decode is still scanned as UTF-8 (a hit is refused / observed) and, when clean and not empty, gets a
+//! `not_scannable` event, as does a clean 206 / Content-Range partial body; a block-mode text/event-stream goes live and is still counted up to `max_scan` (a delivered marker is
 //! recorded as "observed"); observe mode records as soon as `max_scan` bytes passed, else at the end of the body, on a
 //! body error, or when the body is dropped (a client that disconnects early cannot skip it). In block mode the inner
 //! service sees the request without Range / If-Range / Accept-Charset and with Accept-Encoding: identity, so the body it
@@ -79,6 +80,9 @@ pub(crate) enum Charset {
     Win1252,
     Utf16Le,
     Utf16Be,
+    /// a UTF-16 label other than an explicit "utf-16le" ("utf-16", "unicode", "ucs-2", ...): read both little- and
+    /// big-endian (a BOM-less "utf-16" body is big-endian per RFC 2781; WHATWG reads it little-endian), as guard.js
+    Utf16Both,
 }
 
 /// The charset named in a Content-Type: Ok(Utf8) when none (or UTF-8 / ASCII), Err(name) for one the crate cannot decode.
@@ -95,8 +99,10 @@ pub(crate) fn charset_of(ct: &str) -> Result<Charset, String> {
         return match v.as_str() {
             "" | "utf-8" | "utf8" | "unicode-1-1-utf-8" | "us-ascii" | "ascii" => Ok(Charset::Utf8),
             "windows-1252" | "cp1252" | "x-cp1252" | "iso-8859-1" | "iso8859-1" | "iso_8859-1" | "iso-ir-100" | "latin1" | "latin-1" | "l1" | "cp819" | "ibm819" => Ok(Charset::Win1252),
-            // WHATWG: the bare "utf-16" label is UTF-16LE; a byte-order mark overrides either
-            "utf-16" | "utf-16le" | "unicode" | "ucs-2" => Ok(Charset::Utf16Le),
+            // an explicit utf-16le is read little-endian only; every other UTF-16LE label both ways (guard.js); a
+            // byte-order mark overrides either
+            "utf-16le" => Ok(Charset::Utf16Le),
+            "utf-16" | "unicode" | "ucs-2" | "csunicode" | "iso-10646-ucs-2" | "unicodefeff" => Ok(Charset::Utf16Both),
             "utf-16be" | "unicodefffe" => Ok(Charset::Utf16Be),
             _ => Err(v.chars().take(40).collect()),
         };
@@ -109,10 +115,18 @@ const W1252: [u16; 32] = [
     0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
 ];
 
-fn decode(b: &[u8], cs: Charset) -> Option<String> {
+fn decode(b: &[u8], cs: Charset) -> Vec<String> {
     match cs {
-        Charset::Utf8 => None,
-        Charset::Win1252 => Some(b.iter().map(|&c| if (0x80..0xA0).contains(&c) { char::from_u32(W1252[(c - 0x80) as usize] as u32).unwrap_or('\u{FFFD}') } else { c as char }).collect()),
+        Charset::Utf8 => Vec::new(),
+        Charset::Utf16Both => vec![decode1(b, Charset::Utf16Le), decode1(b, Charset::Utf16Be)],
+        _ => vec![decode1(b, cs)],
+    }
+}
+
+fn decode1(b: &[u8], cs: Charset) -> String {
+    match cs {
+        Charset::Utf8 | Charset::Utf16Both => String::from_utf8_lossy(b).into_owned(),
+        Charset::Win1252 => b.iter().map(|&c| if (0x80..0xA0).contains(&c) { char::from_u32(W1252[(c - 0x80) as usize] as u32).unwrap_or('\u{FFFD}') } else { c as char }).collect(),
         Charset::Utf16Le | Charset::Utf16Be => {
             let (mut le, mut b) = (cs == Charset::Utf16Le, b);
             if b.len() >= 2 && (b[..2] == [0xFF, 0xFE] || b[..2] == [0xFE, 0xFF]) {
@@ -120,7 +134,7 @@ fn decode(b: &[u8], cs: Charset) -> Option<String> {
                 b = &b[2..];
             }
             let units: Vec<u16> = b.chunks(2).map(|p| if p.len() == 2 { if le { u16::from_le_bytes([p[0], p[1]]) } else { u16::from_be_bytes([p[0], p[1]]) } } else { 0xFFFD }).collect();
-            Some(String::from_utf16_lossy(&units))
+            String::from_utf16_lossy(&units)
         }
     }
 }
@@ -131,7 +145,7 @@ fn count(buf: &[u8], cap: usize, markers: &[String], cs: Charset) -> usize {
     let head = &buf[..buf.len().min(cap)];
     let text = String::from_utf8_lossy(head);
     let alt = decode(head, cs);
-    markers.iter().filter(|m| text.contains(m.as_str()) || alt.as_deref().is_some_and(|a| a.contains(m.as_str()))).count()
+    markers.iter().filter(|m| text.contains(m.as_str()) || alt.iter().any(|a| a.contains(m.as_str()))).count()
 }
 
 /// The Content-Encoding that makes a body unscannable (lower case), None for none / identity.
@@ -193,6 +207,14 @@ impl XDefend {
     }
 }
 
+pub(crate) fn charset_warning(name: &str) -> String {
+    format!("response tripwire: a response declares the charset {}, which cannot be decoded here; only its UTF-8 reading was scanned (each such response gets a not_scannable event)", name)
+}
+
+pub(crate) fn partial_warning() -> String {
+    "response tripwire: a 206 / Content-Range partial response was delivered with only the part seen scanned (a marker may be split across ranges; each such response gets a not_scannable event)".to_string()
+}
+
 pub(crate) fn not_scannable_warning(why: &str) -> String {
     format!("response tripwire: a response was not scanned ({}); mount your compression middleware OUTSIDE (wrapping) the guard so it scans the plaintext body, and send text in UTF-8 (each such response gets a not_scannable event)", why)
 }
@@ -205,11 +227,14 @@ pub(crate) struct Counter {
     cs: Charset,
     buf: Vec<u8>,
     reported: bool,
+    /// a clean, non-empty body still gets a not_scannable event with this warning (an undecodable charset, read as
+    /// UTF-8 only; a 206 / Content-Range partial body)
+    flag: Option<String>,
 }
 
 impl Counter {
-    pub(crate) fn new(g: Arc<XDefend>, info: Info, cs: Charset) -> Counter {
-        Counter { g, info, cs, buf: Vec::new(), reported: false }
+    pub(crate) fn new(g: Arc<XDefend>, info: Info, cs: Charset, flag: Option<String>) -> Counter {
+        Counter { g, info, cs, buf: Vec::new(), reported: false, flag }
     }
 
     pub(crate) fn note(&mut self, d: &[u8]) {
@@ -232,6 +257,10 @@ impl Counter {
         let n = self.g.trip_count(&self.buf, self.cs);
         if n > 0 {
             self.g.trip_event(&self.info, "observed", n);
+        } else if !self.buf.is_empty() {
+            if let Some(w) = self.flag.take() {
+                self.g.trip_not_scannable(&self.info, &w);
+            }
         }
     }
 }
@@ -250,7 +279,7 @@ pub(crate) use tower_body::respond;
 
 #[cfg(feature = "tower")]
 mod tower_body {
-    use super::{charset_of, encoded_as, event_stream, not_scannable_warning, Counter};
+    use super::{charset_of, charset_warning, encoded_as, event_stream, not_scannable_warning, partial_warning, Counter};
     use crate::{Info, XDefend};
     use bytes::Bytes;
     use http::{HeaderValue, Response, StatusCode};
@@ -407,18 +436,19 @@ mod tower_body {
             return res;
         }
         let ct = header_text(res.headers(), http::header::CONTENT_TYPE);
-        let cs = match charset_of(&ct) {
-            Ok(cs) => cs,
-            Err(name) => {
-                g.trip_not_scannable(&info, &not_scannable_warning(&format!("charset {}", name)));
-                return res;
-            }
+        // an undecodable charset is still scanned as UTF-8 (a hit is refused / observed); a clean, non-empty body then
+        // gets a not_scannable event, as does a clean 206 / Content-Range partial body (guard.js)
+        let (cs, flag) = match charset_of(&ct) {
+            Ok(cs) => (cs, None),
+            Err(name) => (super::Charset::Utf8, Some(charset_warning(&name))),
         };
+        let partial = res.status() == StatusCode::PARTIAL_CONTENT || res.headers().contains_key(http::header::CONTENT_RANGE);
+        let flag = flag.or_else(|| partial.then(partial_warning));
         let (parts, body) = res.into_parts();
         let mut body = Box::pin(body);
         if !block || event_stream(&ct) {
             // observe mode, or a block-mode event stream (live): delivered as it comes, its first max_scan bytes counted
-            let t = TripBody { held: VecDeque::new(), err: None, rest: Some(body), hint: None, sent: 0, counter: Some(Counter::new(g, info, cs)) };
+            let t = TripBody { held: VecDeque::new(), err: None, rest: Some(body), hint: None, sent: 0, counter: Some(Counter::new(g, info, cs, flag)) };
             return Response::from_parts(parts, R::from_trip(t));
         }
         // block mode: hold the frames until max_scan body bytes or the end (a trailer frame is held, never counted), then
@@ -463,6 +493,11 @@ mod tower_body {
                 r.headers_mut().insert(http::header::CONTENT_TYPE, v);
             }
             return r;
+        }
+        if let Some(w) = flag {
+            if !buf.is_empty() {
+                g.trip_not_scannable(&info, &w);
+            }
         }
         let rest = if ended { None } else { Some(body) };
         Response::from_parts(parts, R::from_trip(TripBody { held, err, rest, hint: Some(hint), sent: 0, counter: None }))
