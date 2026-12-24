@@ -140,6 +140,9 @@ type Options struct {
 	// IdentityTimeoutMs bounds how long IdentityOf may run on the request path (default 50, min 1, max 5000). A slow or
 	// hung IdentityOf is raced against this timer and fails OPEN on timeout (OnError told); a request is never stalled.
 	IdentityTimeoutMs *float64
+	// ResponseTripwire (opt-in, default nil = off): Middleware scans the OUTGOING response for your planted
+	// honey-markers; block mode refuses a response carrying one (403), observe mode records it (see tripwire.go).
+	ResponseTripwire *ResponseTripwire
 }
 
 // Bool returns a pointer to b, for the optional switches of Options (Hints: xdefend.Bool(false)).
@@ -385,6 +388,8 @@ type Guard struct {
 	denySet           map[string]struct{}
 	identityDeny      bool
 	identityTimeoutMs float64
+	trip              *tripConfig                  // response tripwire; nil = off
+	tripWarned        [tripReasonCount]atomic.Bool // the one not_scannable warning per guard per reason (tripReasonNames)
 
 	mu       sync.Mutex
 	lastNow  float64
@@ -423,6 +428,7 @@ func New(o Options) *Guard {
 	if o.Mode == Block {
 		g.localMode = Block
 	}
+	g.trip = parseTripwire(o.ResponseTripwire)
 	off := map[string]bool{}
 	for _, id := range o.Disable {
 		off[id] = true

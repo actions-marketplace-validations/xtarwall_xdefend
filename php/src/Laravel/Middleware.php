@@ -7,6 +7,7 @@ namespace XDefend\Laravel;
 use Symfony\Component\HttpFoundation\Response;
 use XDefend\Rules;
 use XDefend\Symfony\RequestInfo;
+use XDefend\Tripwire;
 use XDefend\XDefend;
 
 /**
@@ -37,7 +38,21 @@ final class Middleware
         $d = $this->guard->decide($info);
         $request->attributes->set('xdefend', $d);
         if (!$d['respond']) {
-            return $next($request);
+            $trip = $this->guard->tripwire();
+            if ($trip === null) {
+                return $next($request);
+            }
+            // RESPONSE TRIPWIRE (opt-in): the response is checked before it is sent (Tripwire::refuseHttpFoundation);
+            // a StreamedResponse is not_scannable (its body is produced while sending: a residual).
+            $block = $this->guard->mode() === 'block';
+            if ($block) {
+                Tripwire::stripHttpFoundation($request);
+            }
+            $response = $next($request);
+            if ($trip->refuseHttpFoundation($info, $response, $block)) {
+                return new Response(Tripwire::refusalText(), Tripwire::refusalStatus(), ['Content-Type' => Tripwire::contentType()]);
+            }
+            return $response;
         }
         $headers = ['Content-Type' => Rules::$SPEC['guard']['responses']['contentType']] + ($d['respond']['headers'] ?? []);
         return new Response($d['respond']['text'], (int) $d['respond']['status'], $headers);

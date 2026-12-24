@@ -53,6 +53,38 @@ const CASES = {
 
 const HMAC = { secret: "s3cr3t-key", value: "alice@example.com" };
 
+// response_tripwire events (inputs only): every formatter's output for observed / blocked / not_scannable with each
+// reason a port emits, and the JS Worker's scan_timeout. One master copy, read in place by the Python, Go, JVM and .NET
+// feeds tests, and by the PHP, Ruby and Rust feeds tests.
+export const TRIP_GOLDEN_PATH = "python/tests/fixtures/tripwire_feed_golden.json";
+const TRIP_EVENTS = [
+  {"type": "response_tripwire", "ruleId": null, "method": "GET", "path": "/export", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000, "action": "observed", "ref": "1"},
+  {"type": "response_tripwire", "ruleId": null, "method": "GET", "path": "/export", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000, "action": "blocked", "ref": "2"},
+  {"type": "response_tripwire", "ruleId": null, "method": "GET", "path": "/export", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000, "action": "observed", "ref": null},
+  {"type": "response_tripwire", "ruleId": null, "method": "GET", "path": "/export", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000, "action": "not_scannable", "ref": null},
+  {"type": "response_tripwire", "ruleId": null, "method": "", "path": "", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000, "action": "not_scannable", "ref": null},
+  {"type": "response_tripwire", "ruleId": null, "method": "GET", "path": "/export", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000, "action": "not_scannable", "ref": null, "reason": "scan_timeout", "bytesScanned": 4096, "limit": 65536, "timeoutMs": 50},
+  {"type": "response_tripwire", "ruleId": null, "method": "GET", "path": "/export", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000, "action": "blocked", "ref": null, "reason": "scan_timeout", "bytesScanned": 100, "limit": 256, "timeoutMs": 50},
+  {"type": "response_tripwire", "ruleId": null, "method": "GET", "path": "/export", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000, "action": "blocked", "ref": null, "reason": "scan_timeout"},
+  {"type": "response_tripwire", "ruleId": null, "method": "GET", "path": "/export", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000, "action": "not_scannable", "ref": null, "reason": "scan_timeout", "bytesScanned": "12", "limit": 300.5},
+  {"type": "response_tripwire", "action": "not_scannable", "ruleId": null, "ref": null, "reason": "charset", "method": "GET", "path": "/export", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000},
+  {"type": "response_tripwire", "action": "not_scannable", "ruleId": null, "ref": null, "reason": "partial", "method": "GET", "path": "/export", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000},
+  {"type": "response_tripwire", "action": "not_scannable", "ruleId": null, "ref": null, "reason": "encoding", "method": "GET", "path": "/export", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000},
+  {"type": "response_tripwire", "action": "not_scannable", "ruleId": null, "ref": null, "reason": "offload", "method": "GET", "path": "/export", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000},
+  {"type": "response_tripwire", "action": "not_scannable", "ruleId": null, "ref": null, "reason": "upgrade", "method": "GET", "path": "/export", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000},
+  {"type": "response_tripwire", "action": "not_scannable", "ruleId": null, "ref": null, "reason": "unscanned", "method": "GET", "path": "/export", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000},
+  {"type": "response_tripwire", "action": "not_scannable", "ruleId": null, "ref": null, "reason": "async", "method": "GET", "path": "/export", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000},
+  {"type": "response_tripwire", "action": "not_scannable", "ruleId": null, "ref": null, "reason": "file", "method": "GET", "path": "/export", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000},
+  {"type": "response_tripwire", "action": "not_scannable", "ruleId": null, "ref": null, "reason": "stream", "method": "GET", "path": "/export", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000},
+  {"type": "response_tripwire", "action": "not_scannable", "ruleId": null, "ref": null, "reason": "buffer", "method": "GET", "path": "/export", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000}
+];
+
+/** the response_tripwire golden as the exact text the copy holds (1-space JSON + newline). */
+export function buildTripGolden() {
+  const rows = TRIP_EVENTS.map((ev) => ({ ev, severity: feedSeverity(ev), message: describeFeedEvent(ev), ocsf: toOcsf(ev), ecs: toEcs(ev), siem: toSiemEvent(ev) }));
+  return JSON.stringify(rows, null, 1) + "\n";
+}
+
 /** the golden as the exact text every copy holds (2-space JSON + newline). */
 export async function buildGolden() {
   const cases = {};
@@ -72,16 +104,18 @@ export async function buildGolden() {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const text = await buildGolden();
+  const trip = buildTripGolden();
   const check = process.argv.includes("--check");
   let drift = 0;
-  for (const p of GOLDEN_PATHS) {
+  for (const p of [...GOLDEN_PATHS, TRIP_GOLDEN_PATH]) {
+    const text2 = p === TRIP_GOLDEN_PATH ? trip : text;
     const file = fileURLToPath(new URL(p, root));
     let cur = null;
     try { cur = readFileSync(file, "utf8"); } catch { /* missing = drift */ }
-    if (cur === text) continue;
+    if (cur === text2) continue;
     if (check) { console.error(`drift: ${p} differs from feeds.js (run node scripts/gen-feeds-golden.mjs)`); drift++; }
-    else { writeFileSync(file, text); console.log(`wrote ${p}`); }
+    else { writeFileSync(file, text2); console.log(`wrote ${p}`); }
   }
   if (drift) process.exit(1);
-  if (check) console.log(`feeds golden: ${GOLDEN_PATHS.length} copies match feeds.js`);
+  if (check) console.log(`feeds golden: ${GOLDEN_PATHS.length + 1} copies match feeds.js`);
 }

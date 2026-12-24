@@ -66,7 +66,19 @@ public sealed class Event
         hasAsn = asn != null;
     }
 
-    /// <summary>"rule_match", "decoy_hit", "slam_blocked" or "identity_denied"</summary>
+    /// <summary>why a response_tripwire "not_scannable" event's body was not (fully) scanned: "encoding", "charset",
+    /// "partial", "offload" (X-Accel-Redirect / X-Sendfile / X-LiteSpeed-Location / X-Lighttpd-Send-File) or "upgrade";
+    /// "" on every other event (as JS leaves <c>reason</c> out)</summary>
+    public string Reason { get; private set; } = "";
+
+    /// <summary>sets <see cref="Reason"/> on a guard-built event before it is emitted (null = absent)</summary>
+    internal Event Because(string reason)
+    {
+        Reason = reason == null ? "" : WellFormed(reason);
+        return this;
+    }
+
+    /// <summary>"rule_match", "decoy_hit", "slam_blocked", "identity_denied" or "response_tripwire"</summary>
     public string Type { get; }
 
     /// <summary>"observed" or "blocked"</summary>

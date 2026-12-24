@@ -29,6 +29,7 @@ mod multipart;
 mod rules;
 mod sha256;
 mod spec;
+mod tripwire;
 
 #[cfg(feature = "actix")]
 pub mod actix;
@@ -41,6 +42,7 @@ pub use multipart::PartReader;
 pub use json::JsValue;
 pub use feeds::{describe_feed_event, feed_severity, to_ecs, to_ocsf, to_siem_event, Event, FeedOptions, Product, SIEM_COLUMNS};
 pub use identity::{hash_identity, IdentityError, IdentityKey, IDENTITY_SCAN_CAP};
+pub use tripwire::ResponseTripwire;
 
 use rules::{match_rules, new_ctx, set_view, Rule};
 use spec::{pat, spec, Clamp};
@@ -212,6 +214,17 @@ pub struct Options {
     /// the opaque identity tokens to deny (the same form `identity_of` returns). Read once by `XDefend::new`. A
     /// non-empty list with no non-empty token panics there (a typo'd list would silently leave the control off).
     pub deny_list: Vec<String>,
+    /// opt-in, default None: the RESPONSE TRIPWIRE. The tower layer built with `XDefendLayer::tripwire()` (a plain
+    /// `XDefendLayer::new` gives each response a `not_scannable` event instead) scans each outgoing response for your planted
+    /// honey-markers: block mode refuses a response carrying one (403), observe mode records a `response_tripwire`
+    /// event. Never silent: a response it cannot scan gets a `not_scannable` event. See `ResponseTripwire`. The actix
+    /// adapter cannot scan responses yet: with this set, each response it serves gets a `not_scannable` event.
+    ///
+    /// # Panics
+    ///
+    /// At `XDefend::new`, when `on_timeout` is not None / "open" / "closed", or `markers` is non-empty but holds no
+    /// usable marker (each 8-512 characters).
+    pub response_tripwire: Option<ResponseTripwire>,
     #[doc(hidden)]
     pub fault_injection: bool,
 }
@@ -238,6 +251,7 @@ impl Default for Options {
             on_event: None,
             identity_of: None,
             deny_list: Vec::new(),
+            response_tripwire: None,
             fault_injection: false,
         }
     }
@@ -317,7 +331,7 @@ pub(crate) fn source_key(ip: &str) -> String {
     source_keys(ip).map(|k| k[0].clone()).unwrap_or_default()
 }
 
-fn clamp_opt(v: Option<f64>, c: Clamp) -> f64 {
+pub(crate) fn clamp_opt(v: Option<f64>, c: Clamp) -> f64 {
     match v {
         Some(x) if x.is_finite() => c.min.max(x.min(c.max)),
         _ => c.default,
@@ -473,6 +487,9 @@ pub struct XDefend {
     state: Mutex<State>,
     no_ip_told: AtomicBool,
     placement_told: AtomicBool,
+    pub(crate) trip: Option<tripwire::TripConfig>,
+    /// the not_scannable reasons on_error was already warned about (once per guard per reason)
+    pub(crate) trip_warned: Mutex<std::collections::HashSet<&'static str>>,
 }
 
 pub(crate) fn wall_ms() -> f64 {
@@ -500,6 +517,7 @@ impl XDefend {
         if !o.deny_list.is_empty() && deny.is_empty() {
             panic!("live guard: deny_list must hold non-empty strings (received a non-empty list with no valid token)");
         }
+        let trip = tripwire::parse(o.response_tripwire.as_ref());
         let max_read = if o.max_read == 0 { g.body_read_cap } else { o.max_read }.min(64 << 20);
         XDefend {
             local_mode: o.mode,
@@ -541,6 +559,8 @@ impl XDefend {
             }),
             no_ip_told: AtomicBool::new(false),
             placement_told: AtomicBool::new(false),
+            trip,
+            trip_warned: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -627,6 +647,7 @@ impl XDefend {
             country: info.country.clone(),
             user_agent: Some(jsutil::js_slice(c.header("user-agent"), 512)),
             timestamp: ts.trunc(),
+            reason: None,
         }
     }
 
@@ -1020,6 +1041,7 @@ pub fn rule_ids() -> Vec<String> {
 pub mod __internals {
     use super::*;
     pub use crate::json::{json_parse, json_stringify};
+    pub use crate::tripwire::strip_accept_charset;
     pub const RULES_JSON: &str = crate::spec::RULES_JSON;
     pub fn lenient_decode(s: &str) -> String {
         crate::jsutil::lenient_decode(s)

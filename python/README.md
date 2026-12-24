@@ -110,7 +110,8 @@ identity deny), with only the minimal, PII-light fields — **never a body and n
 ```python
 events = []
 guard = create_guard(mode="block", on_event=events.append)
-# each event: {"type": "rule_match"|"decoy_hit"|"identity_denied", "action": "observed"|"blocked",
+# each event: {"type": "rule_match"|"decoy_hit"|"identity_denied"|"response_tripwire",
+#              "action": "observed"|"blocked"|"not_scannable",
 #              "ruleId": str|None, "ref": str|None, "method": str, "path": str,  # path has no query
 #              "ip": str|None, "asn": int|None, "country": str|None, "userAgent": str|None, "timestamp": int}
 ```
@@ -134,6 +135,38 @@ ecs = to_ecs(events[0])                                    # Elastic Common Sche
 The output keys and severity mapping are **identical to the JavaScript package's `feeds.js`** (proven byte-for-byte
 against a node-generated golden), so XDefend's JS and Python live events speak one schema. An observed match is Low, a
 block is Medium, a decoy or slam hit is High; XDefend never calls a finding "proven".
+A `response_tripwire` event is Medium when observed, High when blocked and Informational when `not_scannable`.
+
+## Response tripwire (opt-in, default OFF, unreleased)
+
+`create_guard(response_tripwire={"markers": [...], "max_scan": 65536})` scans the OUTGOING response for markers you
+planted (a canary API key, a honey row): block mode answers 403 Forbidden instead of a response that carries one,
+observe mode delivers it and records a `response_tripwire` event (`ref` = the count of distinct markers, never a
+marker or a body byte). Same limits as the JS guard (`conformance/tripwire-cases.json`, run in ASGI, WSGI and Django).
+Python never lets a response pass unscanned silently (the cases' `expectStrict` answers):
+
+- **Compression must wrap the guard.** A `Content-Encoding` other than identity cannot be scanned: it is delivered with
+  a `not_scannable` event every time (`on_error` warned once). In Django list `GZipMiddleware` ABOVE
+  `XDefendMiddleware`; with the tripwire on, the middleware refuses to start (`ImproperlyConfigured`) otherwise.
+- **Block mode** hands the app the request without `Range` / `If-Range` / `Accept-Charset`, without charset parameters
+  in `Accept` and with `Accept-Encoding: identity` (an ASGI scope / WSGI environ copy; Django's `request.META` is
+  changed for the view and restored after it). Observe mode never changes the request.
+- ASGI apps get a scope without the `http.response.pathsend` / `zerocopysend` extensions, so file bytes arrive as body
+  and are scanned; an app that sends one anyway gets `not_scannable`. WSGI's legacy `write()` is held and scanned.
+- A body is read as UTF-8 and, when the response declares another charset (UTF-16, Latin-1, ...), in that charset too;
+  an undecodable charset is scanned as UTF-8 and reported `not_scannable`. A clean, non-empty 206 / `Content-Range`
+  body is reported `not_scannable` too (only one range was seen; a marker in it still blocks / is observed). Each
+  `not_scannable` event carries a `reason` as in JavaScript: `encoding`, `charset` (it wins over `partial`), `partial`,
+  `offload` (the response carries X-Accel-Redirect, X-Sendfile, X-LiteSpeed-Location or X-Lighttpd-Send-File, so the
+  front server sends a file the guard never sees; a body the app wrote is still scanned, and a refused response gets
+  only its `blocked` event), or the Python-only `file`, `async` and `unscanned`. A body that starts with a UTF-16 /
+  UTF-32 byte-order mark is also read in the encoding the BOM names, whatever charset it declares (browsers let the
+  BOM win). Django scans the response even when the guard's own decision failed (fail open on the guard, not on the
+  tripwire).
+- Observe mode records at `max_scan` bytes, else when the body ends, the app returns or raises, or the server closes
+  the response early. A block-mode `text/event-stream` is delivered live but still counted (a marker = `observed`).
+- Residuals: a Django async streaming response is delivered unscanned (`not_scannable`); Python has no response flush,
+  so nothing is ever sent before the scan decides; `on_timeout` is validated but has no effect.
 
 ## Identity deny-list (opt-in, default OFF)
 

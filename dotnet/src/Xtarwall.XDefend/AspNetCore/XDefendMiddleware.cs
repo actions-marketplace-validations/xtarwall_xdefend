@@ -91,8 +91,151 @@ public sealed class XDefendMiddleware
         return q;
     }
 
-    /// <summary>HttpContext.Items key set by the first XDefend middleware on a request: a second one passes straight through.</summary>
+    /// <summary>HttpContext.Items key set by the first XDefend middleware on a request (its value: the request's Info once
+    /// inspected): a second one, or a re-execution of the pipeline, never inspects or decides again.</summary>
     internal const string SeenKey = "xdefend.seen";
+
+    /// <summary>HttpContext.Items key present while a response tripwire covers the request's body: a nested XDefend
+    /// (AddXDefend + UseXDefend) passes straight through; a re-execution after the first one returned or threw
+    /// (UseExceptionHandler, UseStatusCodePagesWithReExecute mounted OUTSIDE the guard) gets a fresh tripwire.</summary>
+    internal const string TripActiveKey = "xdefend.trip";
+
+    /// <summary>block mode hides Range / If-Range / Accept-Charset and every charset parameter in Accept from the app and
+    /// asks for Accept-Encoding: identity; the action puts them back (idempotent)</summary>
+    static Action HideRequestHeaders(IHeaderDictionary h)
+    {
+        var saved = new List<KeyValuePair<string, StringValues>>();
+        foreach (string n in new[] { "Range", "If-Range", "Accept-Charset", "Accept-Encoding" }) saved.Add(new KeyValuePair<string, StringValues>(n, h.TryGetValue(n, out var v) ? v : StringValues.Empty));
+        h.Remove("Range");
+        h.Remove("If-Range");
+        h.Remove("Accept-Charset");
+        h["Accept-Encoding"] = "identity";
+        if (h.TryGetValue("Accept", out var acc) && acc.Count > 0)
+        {
+            string joined = string.Join(", ", (IEnumerable<string>)acc);
+            if (joined.Contains("charset", StringComparison.OrdinalIgnoreCase))
+            {
+                saved.Add(new KeyValuePair<string, StringValues>("Accept", acc));
+                h["Accept"] = StripAcceptCharset(joined);
+            }
+        }
+        bool done = false;
+        return () =>
+        {
+            if (done) return;
+            done = true;
+            foreach (var kv in saved)
+            {
+                if (kv.Value.Count == 0) h.Remove(kv.Key);
+                else h[kv.Key] = kv.Value;
+            }
+        };
+    }
+
+    /// <summary>split <paramref name="s"/> on <paramref name="sep"/> outside RFC 9110 quoted-strings (inside quotes a
+    /// backslash escapes the next character), as guard.js tripSplitUnquoted</summary>
+    static List<string> SplitUnquoted(string s, char sep)
+    {
+        var out_ = new List<string>();
+        var cur = new System.Text.StringBuilder();
+        bool q = false, esc = false;
+        foreach (char ch in s)
+        {
+            if (q)
+            {
+                cur.Append(ch);
+                if (esc) esc = false;
+                else if (ch == '\\') esc = true;
+                else if (ch == '"') q = false;
+                continue;
+            }
+            if (ch == '"') { q = true; cur.Append(ch); continue; }
+            if (ch == sep) { out_.Add(cur.ToString()); cur.Clear(); continue; }
+            cur.Append(ch);
+        }
+        out_.Add(cur.ToString());
+        return out_;
+    }
+
+    /// <summary>an Accept header without any charset parameter (guard.js tripStripAcceptCharset): media ranges and their
+    /// parameters (quoted-string aware), every parameter NAMED charset dropped, the rest kept and re-serialised (";"
+    /// between parameters, ", " between ranges); if "charset" still appears anywhere the app gets "*/*". Never throws.</summary>
+    internal static string StripAcceptCharset(string acc)
+    {
+        try
+        {
+            var ranges = new List<string>();
+            foreach (string r in SplitUnquoted(acc ?? "", ','))
+            {
+                var parts = SplitUnquoted(r, ';').Select(p => p.Trim()).ToList();
+                string media = parts[0];
+                if (media.Length == 0) continue;
+                var keep = new List<string> { media };
+                foreach (string p in parts.Skip(1))
+                {
+                    if (p.Length == 0) continue;
+                    int eq = p.IndexOf('=');
+                    if ((eq < 0 ? p : p.Substring(0, eq)).Trim().Equals("charset", StringComparison.OrdinalIgnoreCase)) continue;
+                    keep.Add(p);
+                }
+                ranges.Add(string.Join(";", keep));
+            }
+            string outv = string.Join(", ", ranges);
+            return outv.Length == 0 || outv.Contains("charset", StringComparison.OrdinalIgnoreCase) ? "*/*" : outv;
+        }
+        catch (Exception)
+        {
+            return "*/*";
+        }
+    }
+
+    /// <summary>
+    /// RESPONSE TRIPWIRE (opt-in) around <c>next</c>: every body write goes through TripResponse. In block mode the app
+    /// sees no Range / If-Range / Accept-Charset, no charset parameter in Accept, and Accept-Encoding: identity, put back just before the first byte
+    /// leaves the guard (so a compression middleware OUTSIDE the guard sees the client's own Accept-Encoding) or when the
+    /// app returns; and the app's Response.OnStarting callbacks are held by <see cref="TripHead"/> and run only when the
+    /// response is not refused (a 403 never carries the app's Set-Cookie). Shared by the first pass and a re-execution.
+    /// </summary>
+    async Task WithTripwire(HttpContext ctx, Info info)
+    {
+        var bodyFeature = guard.trip != null ? ctx.Features.Get<IHttpResponseBodyFeature>() : null;
+        if (bodyFeature == null)
+        {
+            await next(ctx).ConfigureAwait(false);
+            return;
+        }
+        bool block = guard.Mode == Mode.Block;
+        Action restore = block ? HideRequestHeaders(ctx.Request.Headers) : null;
+        var trip = new TripResponse(guard, info, ctx, block, bodyFeature, restore);
+        var headFeature = block ? ctx.Features.Get<IHttpResponseFeature>() : null;
+        TripHead head = headFeature != null && !headFeature.HasStarted ? new TripHead(headFeature, trip) : null;
+        ctx.Features.Set<IHttpResponseBodyFeature>(trip);
+        if (head != null) ctx.Features.Set<IHttpResponseFeature>(head);
+        ctx.Items[TripActiveKey] = true;
+        try
+        {
+            try
+            {
+                await next(ctx).ConfigureAwait(false);
+            }
+            catch
+            {
+                trip.Abort();
+                throw;
+            }
+            finally
+            {
+                restore?.Invoke();
+            }
+            await trip.FinishAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            ctx.Items.Remove(TripActiveKey);
+            if (ReferenceEquals(ctx.Features.Get<IHttpResponseBodyFeature>(), trip)) ctx.Features.Set(bodyFeature);
+            if (head != null && ReferenceEquals(ctx.Features.Get<IHttpResponseFeature>(), head)) ctx.Features.Set(headFeature);
+        }
+    }
 
     static async Task Write(HttpContext ctx, Response resp)
     {
@@ -107,9 +250,12 @@ public sealed class XDefendMiddleware
     public async Task InvokeAsync(HttpContext ctx)
     {
         // AddXDefend puts the guard first (a startup filter); an app.UseXDefend() too never inspects or decides twice
-        if (ctx.Items.ContainsKey(SeenKey))
+        if (ctx.Items.TryGetValue(SeenKey, out object seen))
         {
-            await next(ctx).ConfigureAwait(false);
+            // a re-execution (the exception handler or status-code pages after the first pass) is never inspected again,
+            // but its body is still scanned when no tripwire is covering it
+            if (seen is Info first && guard.trip != null && !ctx.Items.ContainsKey(TripActiveKey)) await WithTripwire(ctx, first).ConfigureAwait(false);
+            else await next(ctx).ConfigureAwait(false);
             return;
         }
         ctx.Items[SeenKey] = true;
@@ -142,6 +288,7 @@ public sealed class XDefendMiddleware
         try
         {
             // one decision per request: the report and the answer share it (rate-limit strikes counted once, decoys answer)
+            ctx.Items[SeenKey] = ins.info;
             Response resp = guard.Answer(ins, out string reported);
             if (reported != null) ctx.Items[ReportedKey] = reported;
             if (resp != null)
@@ -155,7 +302,7 @@ public sealed class XDefendMiddleware
             if (formFeature != null) ctx.Features.Set<IFormFeature>(formFeature);
             try
             {
-                await next(ctx).ConfigureAwait(false);
+                await WithTripwire(ctx, ins.info).ConfigureAwait(false);
             }
             finally
             {

@@ -8,12 +8,13 @@
 // never a query string):
 //   { type: "rule_match" | "decoy_hit" | "slam_blocked" | "identity_denied" | "response_tripwire",
 //     action: "observed" | "blocked" | "not_scannable",   // not_scannable: ONLY a response_tripwire whose outgoing body
-//                                                          //   could not be scanned (compressed, or a Worker stream that
-//                                                          //   did not close in time); delivered unscanned, a warning
+//                                                          //   could not be (fully) scanned (see reason); delivered
+//                                                          //   unscanned, a warning
 //     ruleId: string | null,   // the matched rule id (rule_match / a slammed rule); null otherwise
 //     ref: string | null,      // the decoy id (decoy_hit), slam id (slam_blocked) or marker count (response_tripwire); null for a not_scannable tripwire
-//     reason?: "scan_timeout", bytesScanned?: number, limit?: number, timeoutMs?: number,   // ONLY a Worker tripwire scan
-//                              //   that hit its time bound (action not_scannable = delivered, blocked = onTimeout "closed")
+//     reason?: "encoding" | "charset" | "partial" | "offload" | "upgrade" | "unscanned" | "async" | "file" | "stream" | "buffer" | "scan_timeout",   // ONLY a not_scannable tripwire (or a refused timeout)
+//     bytesScanned?: number, limit?: number, timeoutMs?: number,   // ONLY a Worker tripwire scan that hit its time bound
+//                              //   (action not_scannable = delivered, blocked = onTimeout "closed")
 //     method: string, path: string,              // path has no query string
 //     ip?: string, asn?: number, country?: string, userAgent?: string,
 //     timestamp: number }      // ms since the epoch, from the guard's own clock
@@ -54,7 +55,19 @@ export function describeFeedEvent(ev) {
   if (ev.type === "slam_blocked") return `Blocked a request to a path Xtarwall proved for your organisation${ev.ruleId ? ` (rule ${ev.ruleId})` : ""} (${where}).`;
   if (ev.type === "response_tripwire") {
     if (ev.reason === "scan_timeout") return `${ev.action === "blocked" ? "Refused" : "Delivered"} an outgoing response whose tripwire scan timed out${ev.action === "blocked" ? " (onTimeout: closed)" : ""}: only the first ${Number(ev.bytesScanned) || 0} of ${Number(ev.limit) || 0} bytes were checked, the rest was not scanned (${where}).`;
-    if (ev.action === "not_scannable") return `Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned — check the guard's mounting (${where}).`;
+    if (ev.action === "not_scannable") {
+      if (ev.reason === "charset") return `Delivered an outgoing response in a charset the guard cannot decode; only its UTF-8 reading was checked (${where}).`;
+      if (ev.reason === "partial") return `Delivered a partial (206) outgoing response; only the part sent was checked, a marker split across ranges is not seen (${where}).`;
+      if (ev.reason === "offload") return `Delivered an outgoing response that hands a file to the front server (X-Accel-Redirect / X-Sendfile); that file was not scanned, only the body the app wrote (${where}).`;
+      if (ev.reason === "upgrade") return `Delivered an upgraded or hijacked connection; what it carries goes straight to the socket and is not scanned (${where}).`;
+      if (ev.reason === "encoding") return `Delivered a compressed (Content-Encoding) outgoing response unscanned; mount the compression outside the guard so it compresses after the scan (${where}).`;
+      if (ev.reason === "unscanned") return `Delivered an outgoing response the tripwire never saw (the guard was called without the response, or the body left before its head); it was not scanned (${where}).`;
+      if (ev.reason === "async") return `Delivered an asynchronous outgoing response that could not be held to the end, so it could not be refused; it was not fully scanned before it left (${where}).`;
+      if (ev.reason === "file") return `Delivered an outgoing response the server sent as a file (pathsend / zero-copy send); that file was not scanned (${where}).`;
+      if (ev.reason === "stream") return `Delivered a streamed outgoing response the guard could not hold or read (a streaming or non-seekable body, or an unreadable file); it was not scanned (${where}).`;
+      if (ev.reason === "buffer") return `Delivered an outgoing response whose output buffer the app removed, or that ran without output buffering; what it wrote past that point was not scanned (${where}).`;
+      return `Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned — check the guard's mounting (${where}).`;
+    }
     return `${ev.action === "blocked" ? "Refused an outgoing response carrying" : "Recorded an outgoing response carrying"} ${ev.ref ?? "?"} planted marker(s) (${where}).`;
   }
   const verb = ev.action === "blocked" ? "Blocked a request matching" : "Recorded a match for";

@@ -89,6 +89,9 @@ public final class Feeds {
      * highest. Never above Low for an un-acted (observe) rule match — XDefend does not claim a match is real.
      */
     public static String feedSeverity(Event ev) {
+        // a response tripwire: a refused leak is high, a recorded (delivered) one medium, a body that could not be scanned
+        // (compressed) is informational: no marker was found, the operator's mounting needs a look (feeds.js)
+        if (ev.type().equals("response_tripwire")) return ev.action().equals("not_scannable") ? "info" : ev.action().equals("blocked") ? "high" : "medium";
         if (ev.type().equals("decoy_hit") || ev.type().equals("slam_blocked")) return "high";
         if (ev.action().equals("blocked")) return "medium";
         return "low";
@@ -106,6 +109,23 @@ public final class Feeds {
         if (ev.type().equals("slam_blocked")) {
             String rule = ev.ruleId().isEmpty() ? "" : " (rule " + ev.ruleId() + ")";
             return "Blocked a request to a path Xtarwall proved for your organisation" + rule + " (" + where + ").";
+        }
+        if (ev.type().equals("response_tripwire")) {
+            if (ev.action().equals("not_scannable")) {
+                if (ev.reason().equals("charset")) return "Delivered an outgoing response in a charset the guard cannot decode; only its UTF-8 reading was checked (" + where + ").";
+                if (ev.reason().equals("partial")) return "Delivered a partial (206) outgoing response; only the part sent was checked, a marker split across ranges is not seen (" + where + ").";
+                if (ev.reason().equals("offload")) return "Delivered an outgoing response that hands a file to the front server (X-Accel-Redirect / X-Sendfile); that file was not scanned, only the body the app wrote (" + where + ").";
+                if (ev.reason().equals("upgrade")) return "Delivered an upgraded or hijacked connection; what it carries goes straight to the socket and is not scanned (" + where + ").";
+                if (ev.reason().equals("encoding")) return "Delivered a compressed (Content-Encoding) outgoing response unscanned; mount the compression outside the guard so it compresses after the scan (" + where + ").";
+                if (ev.reason().equals("unscanned")) return "Delivered an outgoing response the tripwire never saw (the guard was called without the response, or the body left before its head); it was not scanned (" + where + ").";
+                if (ev.reason().equals("async")) return "Delivered an asynchronous outgoing response that could not be held to the end, so it could not be refused; it was not fully scanned before it left (" + where + ").";
+                if (ev.reason().equals("file")) return "Delivered an outgoing response the server sent as a file (pathsend / zero-copy send); that file was not scanned (" + where + ").";
+                if (ev.reason().equals("stream")) return "Delivered a streamed outgoing response the guard could not hold or read (a streaming or non-seekable body, or an unreadable file); it was not scanned (" + where + ").";
+                if (ev.reason().equals("buffer")) return "Delivered an outgoing response whose output buffer the app removed, or that ran without output buffering; what it wrote past that point was not scanned (" + where + ").";
+                return "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned \u2014 check the guard's mounting (" + where + ").";
+            }
+            String ref = ev.hasRef() ? ev.ref() : "?";
+            return (ev.action().equals("blocked") ? "Refused an outgoing response carrying " : "Recorded an outgoing response carrying ") + ref + " planted marker(s) (" + where + ").";
         }
         boolean blocked = ev.action().equals("blocked");
         String verb = blocked ? "Blocked a request matching" : "Recorded a match for";

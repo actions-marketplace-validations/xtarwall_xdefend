@@ -3,9 +3,11 @@ package com.xtarwall.xdefend.servlet;
 import com.xtarwall.xdefend.Mode;
 import com.xtarwall.xdefend.Options;
 import com.xtarwall.xdefend.Response;
+import com.xtarwall.xdefend.Tripwire;
 import com.xtarwall.xdefend.XDefend;
 import jakarta.servlet.AsyncEvent;
 import jakarta.servlet.AsyncListener;
+import jakarta.servlet.DispatcherType;
 import jakarta.servlet.Filter;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.MultipartConfigElement;
@@ -58,6 +60,15 @@ import java.util.Objects;
  * <p>The body charset is fixed when the request arrives: the container's getCharacterEncoding() (the Content-Type
  * charset, or what an earlier filter set), else {@link #defaultCharset}, else ISO-8859-1 as the Servlet spec says. The
  * guard reads the body in it as well; setCharacterEncoding later accepts only that charset or UTF-8.
+ *
+ * <p>With the response tripwire on ({@link com.xtarwall.xdefend.Options#responseTripwire}), the message of
+ * {@code sendError(sc, msg)} is scanned like a body, but the error page the container renders is not part of the
+ * response this filter wraps: register the filter for {@code DispatcherType.ERROR} as well as REQUEST (and ASYNC) so a
+ * custom error page is scanned too. When it is not (the @WebFilter and FilterRegistrationBean default is REQUEST only),
+ * onError is warned once, the first time a request that ended in sendError or an exception is followed on its thread by
+ * the next request with no ERROR dispatch in between. Also never silent: a response carrying X-Accel-Redirect /
+ * X-Sendfile / X-LiteSpeed-Location / X-Lighttpd-Send-File (not_scannable reason "offload"; a body the app wrote is
+ * still scanned) and an upgraded connection (HttpServletRequest.upgrade or a 101 status; reason "upgrade").
  *
  * <pre>{@code
  * @Bean FilterRegistrationBean<XDefendFilter> xdefend() {
@@ -206,6 +217,7 @@ public class XDefendFilter implements Filter {
         }
         HttpServletRequest r = (HttpServletRequest) req;
         HttpServletResponse w = (HttpServletResponse) res;
+        errorDispatchCheck(r);
         String charset = effectiveCharset(r, defaultCharset);
         XDefend.Inspection ins;
         try {
@@ -228,10 +240,83 @@ public class XDefendFilter implements Filter {
         }
         boolean deferred = false;
         try {
-            chain.doFilter(ins.body() == null ? r : new Replay(r, ins, charset, multipart), res);
+            HttpServletRequest inner = ins.body() == null ? r : new Replay(r, ins, charset, multipart);
+            Tripwire tw = guard.tripwire();
+            if (tw == null) chain.doFilter(inner, res);
+            else tripwire(tw, r, inner, w, ins, chain);
             deferred = closeWhenAsyncDone(r, ins);
         } finally {
             if (!deferred) ins.close(); // a spooled multipart copy never outlives the request
+        }
+    }
+
+    /**
+     * The response tripwire (opt-in, Options.responseTripwire; see {@link Tripwire}): the app writes into a
+     * {@link TripResponse}; in block mode it also sees the request without Range / If-Range / Accept-Charset (and no
+     * charset parameter in Accept) and with Accept-Encoding: identity, so the body it answers with is whole and
+     * scannable. In both modes startAsync() hands the async context the wrapped response. Register any compressing filter
+     * BEFORE (outside) this one, so it compresses after the scan.
+     */
+    void tripwire(Tripwire tw, HttpServletRequest r, HttpServletRequest inner, HttpServletResponse w,
+            XDefend.Inspection ins, FilterChain chain) throws IOException, ServletException {
+        boolean block = guard.mode() == Mode.BLOCK;
+        TripResponse t;
+        HttpServletRequest seen;
+        try {
+            t = new TripResponse(w, guard, tw, ins.info(), block);
+            seen = new TripResponse.TripRequest(inner, t, block); // both modes: startAsync() keeps the wrapper
+        } catch (RuntimeException e) {
+            guard.onError(e); // fail open: the app answers without the tripwire
+            chain.doFilter(inner, w);
+            return;
+        }
+        boolean ok = false;
+        try {
+            chain.doFilter(seen, t);
+            ok = true;
+        } finally {
+            if (!ok) t.abort();
+            if ((!ok || t.errorSent()) && !sawErrorDispatch && !errorWarned.get()) errorPending.set(Boolean.TRUE);
+        }
+        if (asyncStarted(r)) t.async(r);
+        else t.finish();
+    }
+
+    // ERROR-dispatch check (tripwire only): a container error page (sendError, or an exception the app threw) runs on an
+    // ERROR dispatch, which this filter sees only when it is registered for DispatcherType.ERROR (the @WebFilter and
+    // Spring FilterRegistrationBean default is REQUEST only). The error dispatch follows on the SAME thread right after
+    // the request's filter chain unwinds; so when the next REQUEST dispatch on that thread comes first and no ERROR
+    // dispatch was ever seen, the error page went out unscanned: onError is warned once.
+    private volatile boolean sawErrorDispatch;
+    private final java.util.concurrent.atomic.AtomicBoolean errorWarned = new java.util.concurrent.atomic.AtomicBoolean();
+    private final ThreadLocal<Boolean> errorPending = new ThreadLocal<>();
+
+    void errorDispatchCheck(HttpServletRequest r) {
+        if (sawErrorDispatch || errorWarned.get() || guard.tripwire() == null) return;
+        DispatcherType type;
+        try {
+            type = r.getDispatcherType();
+        } catch (RuntimeException e) {
+            type = DispatcherType.REQUEST;
+        }
+        if (type == DispatcherType.ERROR) {
+            sawErrorDispatch = true;
+            errorPending.remove();
+        } else if (type == DispatcherType.REQUEST && errorPending.get() != null) {
+            errorPending.remove();
+            if (!sawErrorDispatch && errorWarned.compareAndSet(false, true)) {
+                guard.onError(new IllegalStateException("response tripwire: a container error page (sendError, or an exception the app threw) was sent "
+                        + "without passing this filter, so it was not scanned: register XDefendFilter for DispatcherType.ERROR as well as REQUEST "
+                        + "(and ASYNC), e.g. @WebFilter(dispatcherTypes = {REQUEST, ERROR, ASYNC}) or FilterRegistrationBean.setDispatcherTypes(...)"));
+            }
+        }
+    }
+
+    static boolean asyncStarted(HttpServletRequest r) {
+        try {
+            return r.isAsyncStarted();
+        } catch (RuntimeException e) {
+            return false;
         }
     }
 

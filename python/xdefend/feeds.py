@@ -6,9 +6,13 @@ stays "no dependencies, no network code"). The output keys and envelope are IDEN
 against the node reference in tests/fixtures/feeds_golden.json), so XDefend's JS and Python live events speak one schema.
 
 The event every formatter takes (exactly the PII-light fields the guard hands on_event, never a body, never a query):
-    {"type": "rule_match" | "decoy_hit" | "slam_blocked" | "identity_denied",
-     "action": "observed" | "blocked",
-     "ruleId": str | None, "ref": str | None,
+    {"type": "rule_match" | "decoy_hit" | "slam_blocked" | "identity_denied" | "response_tripwire",
+     "action": "observed" | "blocked" | "not_scannable",   # not_scannable: ONLY a response_tripwire whose outgoing
+                                                           #   body could not be scanned; delivered unscanned
+     "ruleId": str | None, "ref": str | None,   # ref: the decoy / slam id, or a response_tripwire's marker count
+     # "reason": ONLY on a not_scannable response_tripwire: "encoding" | "charset" | "partial" (as guard.js), or the
+     #   Python-only "file" | "async" | "unscanned"; "scan_timeout" with "bytesScanned", "limit", "timeoutMs" is ONLY a
+     #   JS Worker tripwire scan that hit its time bound (the Python guard never emits it; the formatters still read it)
      "method": str, "path": str,                 # path has no query string
      "ip": str | None, "asn": int | None, "country": str | None, "userAgent": str | None,
      "timestamp": int}                            # ms since the epoch, from the guard's own clock
@@ -32,6 +36,32 @@ _SENTINEL_SEV = {"critical": "High", "high": "High", "medium": "Medium", "low": 
 def _finite(x):
     """JavaScript Number.isFinite(x): a real int/float (never a bool), finite; everything else (None, str) is False."""
     return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def _js_num_or_0(x):
+    """`${Number(x) || 0}` in feeds.js: the number as JS prints it, 0 for NaN / 0 / None / anything not numeric."""
+    if isinstance(x, bool):
+        v = float(x)
+    elif isinstance(x, (int, float)):
+        v = float(x)
+    elif isinstance(x, str):
+        t = x.strip()
+        try:
+            v = float(t) if t else 0.0
+        except ValueError:
+            try:
+                v = float(int(t, 0)) if t[:2].lower() in ("0x", "0o", "0b") else 0.0
+            except ValueError:
+                v = 0.0
+    else:
+        v = 0.0
+    if v != v or v == 0:
+        return "0"
+    if math.isinf(v):
+        return "Infinity" if v > 0 else "-Infinity"
+    if v.is_integer() and abs(v) < 1e21:
+        return str(int(v))
+    return repr(v)
 
 
 def _ms(ev):
@@ -72,6 +102,10 @@ def feed_severity(ev):
     Never above low for an un-acted (observe) rule match -- XDefend does not claim a match is real."""
     if ev.get("type") in ("decoy_hit", "slam_blocked"):
         return "high"
+    if ev.get("type") == "response_tripwire" and ev.get("reason") == "scan_timeout":
+        return "low" if ev.get("action") == "blocked" else "info"
+    if ev.get("type") == "response_tripwire":
+        return "info" if ev.get("action") == "not_scannable" else "high" if ev.get("action") == "blocked" else "medium"
     if ev.get("action") == "blocked":
         return "medium"
     return "low"
@@ -87,6 +121,37 @@ def describe_feed_event(ev):
     if t == "slam_blocked":
         rule = " (rule %s)" % ev.get("ruleId") if ev.get("ruleId") else ""
         return "Blocked a request to a path Xtarwall proved for your organisation%s (%s)." % (rule, where)
+    if t == "response_tripwire":
+        blocked = ev.get("action") == "blocked"
+        if ev.get("reason") == "scan_timeout":
+            return "%s an outgoing response whose tripwire scan timed out%s: only the first %s of %s bytes were checked, the rest was not scanned (%s)." % (
+                "Refused" if blocked else "Delivered", " (onTimeout: closed)" if blocked else "",
+                _js_num_or_0(ev.get("bytesScanned")), _js_num_or_0(ev.get("limit")), where)
+        if ev.get("action") == "not_scannable":
+            if ev.get("reason") == "charset":
+                return "Delivered an outgoing response in a charset the guard cannot decode; only its UTF-8 reading was checked (%s)." % where
+            if ev.get("reason") == "partial":
+                return "Delivered a partial (206) outgoing response; only the part sent was checked, a marker split across ranges is not seen (%s)." % where
+            if ev.get("reason") == "offload":
+                return "Delivered an outgoing response that hands a file to the front server (X-Accel-Redirect / X-Sendfile); that file was not scanned, only the body the app wrote (%s)." % where
+            if ev.get("reason") == "upgrade":
+                return "Delivered an upgraded or hijacked connection; what it carries goes straight to the socket and is not scanned (%s)." % where
+            if ev.get("reason") == "encoding":
+                return "Delivered a compressed (Content-Encoding) outgoing response unscanned; mount the compression outside the guard so it compresses after the scan (%s)." % where
+            if ev.get("reason") == "unscanned":
+                return "Delivered an outgoing response the tripwire never saw (the guard was called without the response, or the body left before its head); it was not scanned (%s)." % where
+            if ev.get("reason") == "async":
+                return "Delivered an asynchronous outgoing response that could not be held to the end, so it could not be refused; it was not fully scanned before it left (%s)." % where
+            if ev.get("reason") == "file":
+                return "Delivered an outgoing response the server sent as a file (pathsend / zero-copy send); that file was not scanned (%s)." % where
+            if ev.get("reason") == "stream":
+                return "Delivered a streamed outgoing response the guard could not hold or read (a streaming or non-seekable body, or an unreadable file); it was not scanned (%s)." % where
+            if ev.get("reason") == "buffer":
+                return "Delivered an outgoing response whose output buffer the app removed, or that ran without output buffering; what it wrote past that point was not scanned (%s)." % where
+            return "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned \u2014 check the guard's mounting (%s)." % where
+        ref = ev.get("ref")
+        return "%s %s planted marker(s) (%s)." % ("Refused an outgoing response carrying" if blocked else "Recorded an outgoing response carrying",
+                                                 "?" if ref is None else ref, where)
     verb = "Blocked a request matching" if ev.get("action") == "blocked" else "Recorded a match for"
     rid = ev.get("ruleId")
     return "%s rule %s (%s, %s mode)." % (verb, "?" if rid is None else rid, where, "block" if ev.get("action") == "blocked" else "observe")

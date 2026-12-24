@@ -14,6 +14,7 @@ require_relative "xdefend/guard"
 require_relative "xdefend/decoys"
 require_relative "xdefend/body"
 require_relative "xdefend/feeds"
+require_relative "xdefend/tripwire"
 require_relative "xdefend/identity"
 
 module XDefend

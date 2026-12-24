@@ -411,4 +411,23 @@ class FeedsTest {
         assertEquals(64500, row.get("Asn"));
         assertEquals("US", row.get("Country"));
     }
+
+    /** the response_tripwire golden (written by scripts/gen-feeds-golden.mjs from feeds.js): every not_scannable reason
+     *  gets feeds.js's own sentence and severity (FIX-LIST-XDB #20) */
+    @Test void tripwireNotScannableSentencesMatchFeedsJs() throws Exception {
+        List<?> rows = (List<?>) Js.jsonParse(new String(
+                Files.readAllBytes(Paths.get("../python/tests/fixtures/tripwire_feed_golden.json")), StandardCharsets.UTF_8));
+        List<String> seen = new ArrayList<>();
+        for (Object o : rows) {
+            Js.JsObject r = (Js.JsObject) o, e = (Js.JsObject) r.get("ev");
+            String reason = str(e, "reason");
+            if (!"not_scannable".equals(str(e, "action")) || "scan_timeout".equals(reason)) continue;
+            Event ev = new Event(str(e, "type"), str(e, "action"), null, null, str(e, "method"), str(e, "path"), str(e, "ip"), 0,
+                    null, str(e, "userAgent"), 0).withReason(reason);
+            assertEquals(str(r, "message"), Feeds.describeFeedEvent(ev), String.valueOf(reason));
+            assertEquals(str(r, "severity"), Feeds.feedSeverity(ev), String.valueOf(reason));
+            seen.add(reason);
+        }
+        assertTrue(seen.containsAll(List.of("charset", "partial", "encoding", "offload", "upgrade", "unscanned", "async")), seen.toString());
+    }
 }

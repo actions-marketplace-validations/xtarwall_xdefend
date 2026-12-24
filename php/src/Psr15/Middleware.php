@@ -16,6 +16,7 @@ use XDefend\Body;
 use XDefend\Globals;
 use XDefend\Js;
 use XDefend\Rules;
+use XDefend\Tripwire;
 use XDefend\XDefend;
 
 /**
@@ -60,7 +61,22 @@ final class Middleware implements MiddlewareInterface
         $d = $g->decide($info);
         $request = $request->withAttribute('xdefend', $d);
         if (!$d['respond']) {
-            return $handler->handle($request);
+            $trip = $g->tripwire();
+            if ($trip === null) {
+                return $handler->handle($request);
+            }
+            $block = $g->mode() === 'block';
+            if ($block) {
+                foreach (Tripwire::STRIP as $h) {
+                    $request = $request->withoutHeader($h);
+                }
+                $request = $request->withHeader('Accept-Encoding', 'identity');
+                $acc = $request->getHeaderLine('Accept');
+                if (stripos($acc, 'charset') !== false) {
+                    $request = $request->withHeader('Accept', Tripwire::stripAcceptCharset($acc));
+                }
+            }
+            return $this->tripwire($trip, $info, $handler->handle($request), $block);
         }
         $r = $d['respond'];
         $res = $this->responses->createResponse((int) $r['status'])->withHeader('Content-Type', Rules::$SPEC['guard']['responses']['contentType']);
@@ -69,6 +85,83 @@ final class Middleware implements MiddlewareInterface
         }
         $res->getBody()->write($r['text']);
         return $res;
+    }
+
+    /**
+     * RESPONSE TRIPWIRE (opt-in): the handler's response is whole here, so its body's first maxScan bytes are read
+     * (a seekable body is rewound; a non-seekable one is replaced by the read prefix joined to the unread rest) and
+     * scanned. Block mode answers a hit with a fresh 403 (none of the app's headers); observe mode records it. A
+     * Content-Encoding body (a clean body in a charset PHP cannot decode is scanned as UTF-8 and flagged), or a non-seekable text/event-stream (it may never end) is
+     * delivered unscanned with a not_scannable event. A block-mode event stream that is seekable is counted and
+     * delivered (a hit = "observed"). An exception the handler throws is not a response: mount your error middleware
+     * INSIDE this one so error pages are scanned. Fails open.
+     */
+    private function tripwire(Tripwire $trip, array $info, ResponseInterface $res, bool $block): ResponseInterface
+    {
+        try {
+            $enc = Tripwire::encoding($res->getHeaderLine('Content-Encoding') ?: null);
+            if ($enc !== null) {
+                $trip->notScannable($info, 'encoding', $enc . '-encoded');
+                return $res;
+            }
+            $ct = $res->getHeaderLine('Content-Type') ?: null;
+            [$cs, $bad] = Tripwire::scanCharset(Tripwire::charset($ct));
+            $sse = Tripwire::eventStream($ct);
+            $body = $res->getBody();
+            $seekable = $body->isSeekable();
+            if (!$seekable && ($sse || $this->streams === null)) {
+                $trip->notScannable($info, 'stream', $sse ? 'a non-seekable event stream' : 'a non-seekable body (no StreamFactory)');
+                return $res;
+            }
+            if ($seekable) {
+                $body->rewind();
+            }
+            $head = '';
+            while (strlen($head) < $trip->maxScan() && !$body->eof()) {
+                $piece = $body->read($trip->maxScan() - strlen($head));
+                if ($piece === '') {
+                    break;
+                }
+                $head .= $piece;
+            }
+            if ($seekable) {
+                $body->rewind();
+            } else {
+                $tmp = fopen('php://temp', 'w+b');
+                fwrite($tmp, $head);
+                rewind($tmp);
+                $res = $res->withBody(new JoinedStream($tmp, $body));
+            }
+            $n = $trip->count($head, $cs);
+            $hdrs = [];
+            foreach (Tripwire::OFFLOAD as $o) {
+                $hdrs[$o] = $res->getHeaderLine($o);
+            }
+            $offload = Tripwire::offloaded($hdrs);
+            if ($n === 0) {
+                if ($offload) {
+                    $trip->notScannable($info, 'offload', 'an offloaded file');
+                } else {
+                    $trip->cleanScan($info, $head, $bad, Tripwire::partial($res->getStatusCode(), $res->getHeaderLine('Content-Range') ?: null));
+                }
+                return $res;
+            }
+            if ($block && !$sse) {
+                $trip->event($info, 'blocked', $n);
+                $out = $this->responses->createResponse(Tripwire::refusalStatus())->withHeader('Content-Type', Tripwire::contentType());
+                $out->getBody()->write(Tripwire::refusalText());
+                return $out;
+            }
+            // guard.js order: a delivered offloaded response's not_scannable event first, then the observed one
+            if ($offload) {
+                $trip->notScannable($info, 'offload', 'an offloaded file');
+            }
+            $trip->event($info, 'observed', $n);
+            return $res;
+        } catch (\Throwable $e) {
+            $this->guard->onError($e);
+            return $res;
+        }
     }
 
     /** [info, the request the app gets (its body replaced only when it was copied)] */

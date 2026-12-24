@@ -19,6 +19,9 @@ package com.xtarwall.xdefend;
  *       source enrichment you add to {@link Info} (for example from Cloudflare request headers); they are {@code ""} / 0
  *       unless you set them.</li>
  *   <li>{@link #timestamp()}: milliseconds since the epoch, from the guard's own clock.</li>
+ *   <li>{@link #reason()}: only on a {@code response_tripwire} {@code not_scannable} event, why the response was not
+ *       (fully) scanned: {@code "encoding"}, {@code "charset"}, {@code "partial"}, {@code "offload"}, {@code "upgrade"}
+ *       or {@code "async"} (as guard.js and the other ports); {@code ""} on every other event.</li>
  * </ul>
  *
  * <p>The event is immutable. An {@code onEvent} sink is called on request threads and may be called concurrently.
@@ -27,6 +30,7 @@ public final class Event {
     private final String type, action, ruleId, ref, method, path, ip, country, userAgent;
     private final int asn;
     private final double timestamp;
+    private final String reason;
     // feeds.js keeps an explicit "" apart from null where it reads `??` (ruleId / ref / ip). The guard builds every event
     // with "" for absent, so the existing (package-private) constructor path reads "" as absent; {@link #of} (package-private) marks an
     // explicit "" as present. The accessors still return "" (never null) either way. Likewise asn: feeds.js reads
@@ -46,6 +50,7 @@ public final class Event {
         this.country = country == null ? "" : country;
         this.userAgent = userAgent == null ? "" : userAgent;
         this.timestamp = timestamp;
+        this.reason = "";
         this.hasRuleId = !this.ruleId.isEmpty();
         this.hasRef = !this.ref.isEmpty();
         this.hasIp = !this.ip.isEmpty();
@@ -56,8 +61,20 @@ public final class Event {
         this.type = e.type; this.action = e.action; this.ruleId = e.ruleId; this.ref = e.ref; this.method = e.method;
         this.path = e.path; this.ip = e.ip; this.asn = e.asn; this.country = e.country; this.userAgent = e.userAgent;
         this.timestamp = e.timestamp;
+        this.reason = e.reason;
         this.hasRuleId = hasRuleId; this.hasRef = hasRef; this.hasIp = hasIp; this.hasAsn = hasAsn;
     }
+
+    private Event(Event e, String reason) {
+        this.type = e.type; this.action = e.action; this.ruleId = e.ruleId; this.ref = e.ref; this.method = e.method;
+        this.path = e.path; this.ip = e.ip; this.asn = e.asn; this.country = e.country; this.userAgent = e.userAgent;
+        this.timestamp = e.timestamp;
+        this.reason = reason == null ? "" : reason;
+        this.hasRuleId = e.hasRuleId; this.hasRef = e.hasRef; this.hasIp = e.hasIp; this.hasAsn = e.hasAsn;
+    }
+
+    /** this event with a not_scannable reason (package-private: the guard builds every event) */
+    Event withReason(String reason) { return new Event(this, reason); }
 
     /**
      * An event with JS null semantics for ruleId / ref / ip / asn: {@code null} is absent, {@code ""} (or an asn of 0)
@@ -107,8 +124,11 @@ public final class Event {
     /** milliseconds since the epoch, from the guard's own clock */
     public double timestamp() { return timestamp; }
 
+    /** why a response_tripwire not_scannable response was not (fully) scanned; {@code ""} on every other event */
+    public String reason() { return reason; }
+
     @Override public String toString() {
         return "Event{" + type + "/" + action + (ruleId.isEmpty() ? "" : " rule=" + ruleId)
-                + (ref.isEmpty() ? "" : " ref=" + ref) + " " + method + " " + path + "}";
+                + (ref.isEmpty() ? "" : " ref=" + ref) + (reason.isEmpty() ? "" : " reason=" + reason) + " " + method + " " + path + "}";
     }
 }

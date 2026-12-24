@@ -51,6 +51,14 @@ name = "tower_body"
 required-features = ["tower"]
 
 [[test]]
+name = "tripwire"
+required-features = ["axum"]
+
+[[test]]
+name = "plain_tower"
+required-features = ["tower"]
+
+[[test]]
 name = "actix_cases"
 required-features = ["actix"]
 

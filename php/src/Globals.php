@@ -54,6 +54,28 @@ final class Globals
             if ($exit) {
                 exit;
             }
+        } elseif (PHP_SAPI !== 'cli' && ($trip = $g->tripwire()) !== null) {
+            // RESPONSE TRIPWIRE (opt-in): an output-buffer handler scans what the app sends (TripBuffer). In block mode
+            // the app sees no Range / If-Range / Accept-Charset and Accept-Encoding: identity in $_SERVER, so the body it
+            // writes is whole and plain (getallheaders() still shows the client's originals: a residual).
+            try {
+                $block = $g->mode() === 'block';
+                if ($block) {
+                    foreach (Tripwire::STRIP as $h) {
+                        unset($_SERVER['HTTP_' . strtoupper(str_replace('-', '_', $h))]);
+                    }
+                    $_SERVER['HTTP_ACCEPT_ENCODING'] = 'identity';
+                    $acc = $_SERVER['HTTP_ACCEPT'] ?? null;
+                    if (is_string($acc) && stripos($acc, 'charset') !== false) {
+                        $_SERVER['HTTP_ACCEPT'] = Tripwire::stripAcceptCharset($acc);
+                    }
+                }
+                if (!TripBuffer::start($trip, $info, $block)) {
+                    $trip->notScannable($info, 'buffer', 'output buffering unavailable');
+                }
+            } catch (\Throwable $e) {
+                $g->onError($e);
+            }
         }
         return $d;
     }
@@ -331,7 +353,9 @@ final class Globals
     }
 
     /** options from the environment, for php/prepend.php: XDEFEND_MODE, XDEFEND_DISABLE (comma list), XDEFEND_HINTS
-     *  (0 / false = off), XDEFEND_PROXY_HOPS, XDEFEND_MAX_READ, XDEFEND_MAX_UPLOAD */
+     *  (0 / false = off), XDEFEND_PROXY_HOPS, XDEFEND_MAX_READ, XDEFEND_MAX_UPLOAD, and the response tripwire:
+     *  XDEFEND_TRIPWIRE_MARKERS (comma list) or XDEFEND_TRIPWIRE_MARKERS_FILE (one per line), XDEFEND_TRIPWIRE_MAX_SCAN
+     *  (see tripwireFromEnv; a bad tripwire setting is logged and leaves only the tripwire off) */
     public static function optionsFromEnv(): array
     {
         $env = static function (string $k) {
@@ -356,7 +380,99 @@ final class Globals
                 $o[$n] = $v;
             }
         }
+        try {
+            $t = self::tripwireFromEnv($env);
+            if ($t !== null) {
+                $o['responseTripwire'] = $t;
+            }
+        } catch (\InvalidArgumentException $e) {
+            // never silently ignored, and never the whole guard off for a tripwire typo (a bad option to
+            // XDefend::create would let every request through): the message names the variable and entry, never a marker
+            error_log('[xdefend] ' . $e->getMessage() . '; the response tripwire is OFF (the request guard still runs)');
+        }
         return $o;
+    }
+
+    /**
+     * the response tripwire from the environment (same rules as the front door's XDEFEND_TRIPWIRE_* settings):
+     * XDEFEND_TRIPWIRE_MARKERS (comma-separated) or XDEFEND_TRIPWIRE_MARKERS_FILE (one marker per line; blank lines and
+     * lines starting with '#' skipped; at most 1 MiB), not both; each marker at least 8 characters and at most 512 bytes
+     * in UTF-8, at most 256; XDEFEND_TRIPWIRE_MAX_SCAN a whole number from 256 to 262144, only with markers, and no
+     * shorter than the longest marker. Null when no marker is set; throws InvalidArgumentException (naming the variable
+     * and the entry number, never a marker) on a bad setting. Markers are never logged.
+     * @param callable(string): ?string $env
+     */
+    public static function tripwireFromEnv(callable $env): ?array
+    {
+        $name = 'XDEFEND_TRIPWIRE_MARKERS';
+        $fileName = $name . '_FILE';
+        $inline = $env($name);
+        $path = $env($fileName);
+        $given = static fn (?string $v): bool => $v !== null && trim($v) !== '';
+        if ($given($inline) && $given($path)) {
+            throw new \InvalidArgumentException("set $name or $fileName, not both");
+        }
+        $from = $name;
+        $items = [];
+        if ($given($path)) {
+            $from = $fileName;
+            $p = trim((string) $path);
+            $size = @filesize($p);
+            if ($size === false || !is_file($p) || !is_readable($p)) {
+                throw new \InvalidArgumentException("$fileName: cannot read " . substr($p, 0, 200));
+            }
+            if ($size > 1048576) {
+                throw new \InvalidArgumentException("$fileName: the file is larger than 1048576 bytes");
+            }
+            $buf = @file_get_contents($p);
+            if ($buf === false) {
+                throw new \InvalidArgumentException("$fileName: cannot read " . substr($p, 0, 200));
+            }
+            if (str_starts_with($buf, "\xEF\xBB\xBF")) {
+                $buf = substr($buf, 3);
+            }
+            foreach (preg_split('/\r?\n/', $buf) as $l) {
+                $l = trim($l);
+                if ($l !== '' && $l[0] !== '#') {
+                    $items[] = $l;
+                }
+            }
+        } elseif ($given($inline)) {
+            $items = array_values(array_filter(array_map('trim', explode(',', (string) $inline)), static fn ($x) => $x !== ''));
+        }
+        if (count($items) > Tripwire::MARKER_COUNT) {
+            throw new \InvalidArgumentException("$from: at most " . Tripwire::MARKER_COUNT . ' markers (got ' . count($items) . ')');
+        }
+        foreach ($items as $i => $m) {
+            $chars = preg_match('//u', $m) === 1 ? Js::len($m) : -1;
+            if ($chars < Tripwire::MARKER_MIN || strlen($m) > Tripwire::MARKER_MAX) {
+                throw new \InvalidArgumentException("$from: entry " . ($i + 1) . ($chars < 0 ? ' is not valid UTF-8' : " is $chars characters")
+                    . '; each marker must be ' . Tripwire::MARKER_MIN . '-' . Tripwire::MARKER_MAX . ' characters and at most '
+                    . Tripwire::MARKER_MAX . ' bytes in UTF-8 (this one is ' . strlen($m) . ' bytes)');
+            }
+        }
+        $markers = array_values(array_unique($items));
+        $maxScan = Tripwire::MAX_SCAN['default'];
+        $ms = $env('XDEFEND_TRIPWIRE_MAX_SCAN');
+        if ($given($ms)) {
+            if (!$markers) {
+                throw new \InvalidArgumentException("XDEFEND_TRIPWIRE_MAX_SCAN is set but no markers are ($name or $fileName)");
+            }
+            $v = trim((string) $ms);
+            if (preg_match('/^\d{1,7}$/', $v) !== 1 || (int) $v < Tripwire::MAX_SCAN['min'] || (int) $v > Tripwire::MAX_SCAN['max']) {
+                throw new \InvalidArgumentException('XDEFEND_TRIPWIRE_MAX_SCAN must be a whole number from ' . Tripwire::MAX_SCAN['min'] . ' to '
+                    . Tripwire::MAX_SCAN['max'] . ' (got "' . substr(preg_replace('/[^\x20-\x7e]/', '?', $v), 0, 40) . '")');
+            }
+            $maxScan = (int) $v;
+        }
+        if (!$markers) {
+            return null;
+        }
+        $longest = max(array_map('strlen', $markers));
+        if ($longest > $maxScan) {
+            throw new \InvalidArgumentException("$from: a marker is $longest bytes, longer than XDEFEND_TRIPWIRE_MAX_SCAN ($maxScan): it could never be found");
+        }
+        return ['markers' => $markers, 'maxScan' => $maxScan];
     }
 
     /** for tests: let guard() run again for the same $_SERVER */
