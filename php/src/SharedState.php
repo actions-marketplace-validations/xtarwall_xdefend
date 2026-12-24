@@ -39,8 +39,11 @@ namespace XDefend;
  * make room and a network is never blocked as a
  * whole: at a cap the NEW block or hold is not carried over (told once, CAP), so a flood can neither unblock itself or
  * anyone else nor lock out a shared network; a decoy block refused at a cap takes no lock and writes nothing. Repeat-
- * match windows are counts, not blocks (FIX-LIST item 24): a family's full window half drops the oldest window of that
- * family's most crowded network (a network at its share drops its own oldest), so a new source is always counted. A source whose hold
+ * match windows are counts, not blocks (FIX-LIST item 24; 0.1.9 items 13 + 15, crowdedness first): a network at its
+ * share drops one of its OWN windows (its oldest below the threshold, else its threshold window closest to expiry), and a
+ * family's full window half drops from that family's most crowded network, threshold windows counted, the same way
+ * inside it; a less crowded network's window never goes while a more crowded one exists, and no table grows past its
+ * cap, so a new source is always counted. A source whose hold
  * is refused at a cap keeps its own repeat-match window and gets 429 while that window is at the threshold (FIX-LIST
  * item 27): no record- or network-wide bucket, so a full table never limits an unrelated source. An 'o' field in an
  * older record is ignored and dropped on the next write. A record over MAX_BYTES, unreadable,
