@@ -19,15 +19,22 @@
   from a public peer: set proxyHops or ipOf"; with `proxyHops` > 0, a fallback to the peer because `X-Forwarded-For`
   has too few entries is persisted only for a public peer; the info carries `ipSource` = `xff` / `peer` / `ipOf`):
   the in-request answer is unchanged and `onError` is told once ("shared block skipped: set proxyHops or ipOf").
-  Laravel / Symfony with `proxyHops` 0 judge AND key the block on `REMOTE_ADDR` (normalised), never `getClientIp()`,
-  which trusted proxies let a visitor forge per request; a `getClientIp()` that differs is reported once. On by
+  Laravel / Symfony with `proxyHops` 0: a peer (`REMOTE_ADDR`) in an EXPLICIT trusted-proxy list (named addresses /
+  ranges) keys and persists the block on `getClientIp()` (one visitor behind a hosted load balancer is blocked, not all;
+  the proxy with no client address is never kept); a CATCH-ALL list (`0.0.0.0/0`, `::/0`, Laravel `'*'` / `'**'`, a
+  `REMOTE_ADDR` entry, i.e. the caller's own bare address; name a single proxy as `/32` to be explicit) persists only
+  when `getClientIp()` equals the peer (keyed on the normalised peer), and a differing one is kept nowhere, not even in
+  memory (`onError` once: "catch-all trusted proxies: set proxyHops or ipOf"); other peers are judged and keyed on
+  `REMOTE_ADDR`, never `getClientIp()`. On by
   default in those SAPIs, off under plain CLI; option `sharedState` (`false`, `true`, or `backend` / `dir` /
   `namespace`), env `XDEFEND_SHARED_STATE` (`0` / `1` / `file` / `apcu`) / `XDEFEND_SHARED_STATE_DIR` for `prepend.php`.
   Tested under `php -S` (decoy 404 then 403 on the next request, 429 after repeated matches, observe never blocks,
   `false` keeps the old behaviour, two visitors behind one proxy with `proxyHops` 0 are not blocked) and in unit tests
   (corrupt-store recovery, ambiguous sources, a public peer with a forged `X-Forwarded-For`, IPv4-mapped peers, CDN
   edge peers and near misses, `proxyHops` 2 with one `X-Forwarded-For` entry, the peer-keyed block under a forged client
-  ip, plus Symfony and Laravel with every proxy trusted in `php/tests/FrameworkTest.php`, the APCu path against an in-process stand-in: APCu itself is not loaded in
+  ip, plus Symfony and Laravel behind explicitly trusted public and private proxies (A blocked, B 200) and catch-all
+  trusted proxies with a forged `X-Forwarded-For` (no shared block, no cross-user block, also in one long-lived guard)
+  in `php/tests/FrameworkTest.php`, the APCu path against an in-process stand-in: APCu itself is not loaded in
   the test PHP) in `php/tests/SharedStateTest.php`.
 - **READMEs (from a stranger install of 0.1.6 from every registry):** the npm Express and Worker quick starts lead with
   the local-only form (the console plug-in is a separate install); every port README shows a decoy route and `onEvent`;

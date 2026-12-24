@@ -144,11 +144,18 @@ guard object lives across requests there and already keeps the tables.
   skipped: set proxyHops or ipOf` (once per request under FPM / `php -S`, once per process in a long-running CLI
   server). So behind a proxy or load balancer, set `proxyHops` (or `ipOf`), or decoy blocks and 429 holds will not
   carry across requests; behind a CDN or hosted load balancer whose edge addresses are public, set them too, or the
-  edge address is the source and is shared by every visitor on that edge. Laravel / Symfony: with `proxyHops` 0 the
-  check reads the framework's peer (`REMOTE_ADDR`), not `getClientIp()`, and a public peer is also the address the
-  block is keyed on (with every proxy trusted, `getClientIp()` is whatever `X-Forwarded-For` says, new on each
-  request); a `getClientIp()` that differs is reported once to `onError`. So set `proxyHops` (or `ipOf`) even when
-  TrustProxies / trusted proxies is configured.
+  edge address is the source and is shared by every visitor on that edge. Laravel / Symfony with `proxyHops` 0: when
+  the peer (`REMOTE_ADDR`) is one of your trusted proxies and the list NAMES them (addresses or ranges, e.g.
+  `203.0.113.0/24`), the block is keyed on `getClientIp()`, the client behind the proxy, and persisted (two visitors
+  behind one hosted load balancer: the one who touched a decoy is blocked, the other is not); a request from that proxy
+  with no client address is never kept (`onError`: `a trusted proxy sent no client address`). When the list trusts ANY
+  caller (`0.0.0.0/0`, `::/0`, Laravel `'*'` / `'**'`, or a `REMOTE_ADDR` entry: the last two put the caller's own
+  address in the list at request time, so a single proxy named as a bare address reads the same; name it as a range
+  such as `203.0.113.10/32`), `getClientIp()` is whatever `X-Forwarded-For` says: a request where it equals the peer is
+  judged and keyed on the peer as above, and one where it differs is never kept, not even in memory (`onError`:
+  `catch-all trusted proxies: set proxyHops or ipOf`), so a forged header can neither dodge a block nor put one on
+  another visitor. Peers that are not trusted proxies are judged as above. So with catch-all trust, set `proxyHops`
+  (or `ipOf`).
 - **What is in it:** per source, when its decoy block ends, when its 429 hold ends, and its repeat-match window. Never a
   body, path, header, token or marker. Source keys (the IP and its /24 and /16, or /64 /48 /32) are stored as
   HMAC-SHA-256 under a random key made on first use (`random_bytes`) and kept in a `0600` file beside the store, so the

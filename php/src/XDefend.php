@@ -33,6 +33,8 @@ final class XDefend
     public const MSG_FEW_HOPS = 'xdefend: shared block skipped: fewer X-Forwarded-For entries than proxyHops and the peer is not public';
     public const MSG_FORWARDED = 'xdefend: forwarding headers seen from a public peer: set proxyHops or ipOf';
     public const MSG_PEER_DIFFERS = 'xdefend: getClientIp() differs from REMOTE_ADDR; the shared block is keyed on REMOTE_ADDR: set proxyHops or ipOf';
+    public const MSG_CATCH_ALL = 'xdefend: shared block skipped: catch-all trusted proxies: set proxyHops or ipOf';
+    public const MSG_TRUSTED_NO_FWD = 'xdefend: shared block skipped: a trusted proxy sent no client address';
     /**
      * Cloudflare's published edge ranges, as served at https://www.cloudflare.com/ips-v4 and /ips-v6 on 2026-12-24.
      * A static list on purpose (the guard makes no network calls). A peer in these ranges is a CDN edge, shared by
@@ -252,18 +254,25 @@ final class XDefend
      */
     private function persist(callable $change, array $info = []): void
     {
+        $tell = $this->userOnError ? fn (\Throwable $e) => $this->onError($e) : null;
+        $no = $this->noCarryOver($info);
+        if ($no !== null) {
+            // no carry-over at all, not even in this process: neither the caller-chosen getClientIp() nor the
+            // proxy's own address may hold a block (the answer to this request is unchanged)
+            SharedState::tellOnce($tell, $no);
+            return;
+        }
         if ($this->store === null) {
             $change();
             return;
         }
-        $tell = $this->userOnError ? fn (\Throwable $e) => $this->onError($e) : null;
         $skip = $this->ambiguousSource($info);
         if ($skip !== null) {
             SharedState::tellOnce($tell, $skip);
             $change();
             return;
         }
-        if ($this->ipOf === null && $this->proxyHops <= 0) {
+        if ($this->ipOf === null && $this->proxyHops <= 0 && $this->proxyTrust($info) !== 'explicit') {
             foreach (array_keys((array) ($info['headers'] ?? [])) as $h) {
                 $h = Js::lower((string) $h);
                 if ($h === 'x-forwarded-for' || $h === 'forwarded') {
@@ -298,8 +307,47 @@ final class XDefend
      * X-Forwarded-For (ipSource 'xff') or ipOf is trusted; a FALLBACK to the peer (ipSource 'peer': fewer
      * X-Forwarded-For entries than proxyHops) is judged like a peer under proxyHops 0.
      */
+    /**
+     * Symfony / Laravel with proxyHops 0 and no ipOf, the peer in your trusted proxies ($info['proxyTrust'], set by
+     * RequestInfo): 'explicit' (addresses / ranges you named) or 'catchAll' (any caller trusted); else null.
+     */
+    private function proxyTrust(array $info): ?string
+    {
+        if ($this->ipOf !== null || $this->proxyHops > 0 || !array_key_exists('peer', $info)) {
+            return null;
+        }
+        $t = $info['proxyTrust'] ?? null;
+        return $t === 'explicit' || $t === 'catchAll' ? $t : null;
+    }
+
+    /** true when getClientIp() is not the peer itself (normalised) */
+    private static function clientDiffers(array $info): bool
+    {
+        return self::sourceKeys($info['ip'] ?? null) !== self::sourceKeys($info['peer'] ?? null);
+    }
+
+    /**
+     * the reason a table change is dropped entirely (store and memory), else null: catch-all trusted proxies with a
+     * getClientIp() other than the peer (any caller could have chosen it, and the peer may be a proxy shared by
+     * all), or an explicitly trusted proxy that forwarded no client (its own address stands for every visitor).
+     */
+    private function noCarryOver(array $info): ?string
+    {
+        $t = $this->proxyTrust($info);
+        if ($t === 'catchAll' && self::clientDiffers($info)) {
+            return self::MSG_CATCH_ALL;
+        }
+        if ($t === 'explicit' && !self::clientDiffers($info)) {
+            return self::MSG_TRUSTED_NO_FWD;
+        }
+        return null;
+    }
+
     private function ambiguousSource(array $info): ?string
     {
+        if ($this->proxyTrust($info) === 'explicit') {
+            return null; // getClientIp() is the client behind a proxy you named (noCarryOver() took the rest)
+        }
         if ($this->ipOf !== null) {
             return null; // the operator told us how to find the client address
         }
@@ -316,6 +364,9 @@ final class XDefend
      */
     private function blockSource(array $info)
     {
+        if ($this->proxyTrust($info) === 'explicit') {
+            return $info['ip'] ?? null; // the client behind a proxy you named
+        }
         if ($this->ipOf === null && $this->proxyHops <= 0 && array_key_exists('peer', $info) && !self::sharedAddress($info['peer'])) {
             return $info['peer'];
         }

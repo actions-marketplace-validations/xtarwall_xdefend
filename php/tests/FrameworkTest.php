@@ -138,14 +138,15 @@ T::test('laravel: Middleware with illuminate/http requests (query, JSON, form, u
     T::eq('app', $res->getContent());
 });
 
-T::test('symfony / laravel: trust-all proxies + a forged X-Forwarded-For per request: the shared block is keyed on REMOTE_ADDR', static function (): void {
-    if (!fw_need('Symfony\\Component\\HttpFoundation\\Request') || !fw_need('Illuminate\\Http\\Request')) {
-        return;
-    }
+// the trusted-proxy keying (proxyHops 0, no ipOf): explicit trusted proxies key on getClientIp(); catch-all ones
+// persist only when getClientIp() is the peer itself
+function fw_trust(array $proxies, callable $body): void
+{
     $Sym = \Symfony\Component\HttpFoundation\Request::class;
     $prev = [$Sym::getTrustedProxies(), $Sym::getTrustedHeaderSet()];
-    $Sym::setTrustedProxies(['0.0.0.0/0', '::/0'], $Sym::HEADER_X_FORWARDED_FOR);
+    $Sym::setTrustedProxies($proxies, $Sym::HEADER_X_FORWARDED_FOR);
     $dir = sys_get_temp_dir() . '/xdefend-fw-' . bin2hex(random_bytes(6));
+    \XDefend\SharedState::resetToldForTests();
     try {
         $errs = [];
         $mk = static function (string $ns) use ($dir, &$errs) {
@@ -156,27 +157,93 @@ T::test('symfony / laravel: trust-all proxies + a forged X-Forwarded-For per req
                     $errs[] = $e->getMessage();
                 }]);
         };
-        $srv = static fn (int $n, string $peer = '198.51.100.95') => ['REMOTE_ADDR' => $peer, 'HTTP_X_FORWARDED_FOR' => "192.0.2.$n"];
-        // Symfony: each request is a fresh guard (as under FPM), so the block can only come through the store
-        $r1 = $Sym::create('/admin-old', 'GET', [], [], [], $srv(1));
-        T::eq('192.0.2.1', $r1->getClientIp(), 'trust-all: getClientIp() follows the forged header');
-        $g = $mk('sym');
-        T::eq(404, $g->decide(\XDefend\Symfony\RequestInfo::build($g, $r1))['respond']['status'] ?? null, 'symfony decoy 404');
-        $g = $mk('sym');
-        T::eq(403, $g->decide(\XDefend\Symfony\RequestInfo::build($g, $Sym::create('/', 'GET', [], [], [], $srv(2))))['respond']['status'] ?? null,
-            'symfony: a new forged client ip is still blocked');
-        $g = $mk('sym');
-        T::eq(null, $g->decide(\XDefend\Symfony\RequestInfo::build($g, $Sym::create('/', 'GET', [], [], [], $srv(1, '198.51.100.96'))))['respond'],
-            'symfony: another peer forging the first client ip is not blocked');
-        // Laravel: through the middleware
-        $next = static fn ($r) => new \Illuminate\Http\Response('app');
-        $L = \Illuminate\Http\Request::class;
-        T::eq(404, (new \XDefend\Laravel\Middleware($mk('lar')))->handle($L::create('/admin-old', 'GET', [], [], [], $srv(3)), $next)->getStatusCode(), 'laravel decoy 404');
-        T::eq(403, (new \XDefend\Laravel\Middleware($mk('lar')))->handle($L::create('/', 'GET', [], [], [], $srv(4)), $next)->getStatusCode(), 'laravel: a new forged client ip is still blocked');
-        T::eq(200, (new \XDefend\Laravel\Middleware($mk('lar')))->handle($L::create('/', 'GET', [], [], [], $srv(3, '198.51.100.97')), $next)->getStatusCode(), 'laravel: another peer not blocked');
-        T::ok(in_array('xdefend: getClientIp() differs from REMOTE_ADDR; the shared block is keyed on REMOTE_ADDR: set proxyHops or ipOf', $errs, true), 'differing pair reported');
+        $body($mk, $errs);
     } finally {
         $Sym::setTrustedProxies($prev[0], $prev[1]);
+        \XDefend\SharedState::resetToldForTests();
         exec('rm -rf ' . escapeshellarg($dir));
+    }
+}
+
+function fw_srv(?string $xff, string $peer = '198.51.100.95'): array
+{
+    return ['REMOTE_ADDR' => $peer] + ($xff === null ? [] : ['HTTP_X_FORWARDED_FOR' => $xff]);
+}
+
+T::test('symfony / laravel: two clients behind one EXPLICITLY trusted public proxy: A blocked, B 200 (keyed on getClientIp())', static function (): void {
+    if (!fw_need('Symfony\\Component\\HttpFoundation\\Request') || !fw_need('Illuminate\\Http\\Request')) {
+        return;
+    }
+    foreach ([['198.51.100.0/24'], ['203.0.113.7', '198.51.100.95/32']] as $list) {
+        fw_trust($list, static function (callable $mk, array &$errs) use ($list): void {
+            $Sym = \Symfony\Component\HttpFoundation\Request::class;
+            $at = ' (' . implode(',', $list) . ')';
+            $sym = static fn (string $ns, string $url, ?string $xff, string $peer = '198.51.100.95') => ($g = $mk($ns))->decide(\XDefend\Symfony\RequestInfo::build($g, $Sym::create($url, 'GET', [], [], [], fw_srv($xff, $peer))))['respond']['status'] ?? 200;
+            T::eq(404, $sym('sym', '/admin-old', '192.0.2.1'), 'symfony: A touches the decoy' . $at);
+            T::eq(403, $sym('sym', '/', '192.0.2.1'), 'symfony: A blocked on the next request' . $at);
+            T::eq(200, $sym('sym', '/', '192.0.2.2'), 'symfony: B behind the same proxy is not blocked' . $at);
+            $next = static fn ($r) => new \Illuminate\Http\Response('app');
+            $L = \Illuminate\Http\Request::class;
+            $lar = static fn (string $url, ?string $xff) => (new \XDefend\Laravel\Middleware($mk('lar')))->handle($L::create($url, 'GET', [], [], [], fw_srv($xff)), $next)->getStatusCode();
+            T::eq(404, $lar('/admin-old', '192.0.2.3'), 'laravel: A touches the decoy' . $at);
+            T::eq(403, $lar('/', '192.0.2.3'), 'laravel: A blocked' . $at);
+            T::eq(200, $lar('/', '192.0.2.4'), 'laravel: B not blocked' . $at);
+            T::ok(!in_array(XDefend::MSG_FORWARDED, $errs, true) && !in_array(XDefend::MSG_PEER_DIFFERS, $errs, true), 'no forwarding / differs report for a named proxy' . $at);
+            // the proxy itself (no X-Forwarded-For: getClientIp() is the proxy's own address) never holds a block
+            T::eq(404, $sym('own', '/admin-old', null), 'the proxy without a client: decoy 404' . $at);
+            T::eq(200, $sym('own', '/', null), 'the proxy address is not blocked' . $at);
+            T::eq(200, $sym('own', '/', '192.0.2.5'), 'nor anyone behind it' . $at);
+            T::ok(in_array(XDefend::MSG_TRUSTED_NO_FWD, $errs, true), 'trusted proxy with no client reported' . $at);
+        });
+    }
+    // an explicitly trusted private load balancer: shared by its clients' addresses, not skipped as ambiguous
+    fw_trust(['10.0.0.0/8'], static function (callable $mk, array &$errs): void {
+        $Sym = \Symfony\Component\HttpFoundation\Request::class;
+        $g = $mk('lb');
+        T::eq(404, $g->decide(\XDefend\Symfony\RequestInfo::build($g, $Sym::create('/admin-old', 'GET', [], [], [], fw_srv('192.0.2.8', '10.0.0.5'))))['respond']['status'] ?? null);
+        $g = $mk('lb');
+        T::eq(403, $g->decide(\XDefend\Symfony\RequestInfo::build($g, $Sym::create('/', 'GET', [], [], [], fw_srv('192.0.2.8', '10.0.0.6'))))['respond']['status'] ?? null, 'private named LB: A blocked through the store');
+        $g = $mk('lb');
+        T::eq(null, $g->decide(\XDefend\Symfony\RequestInfo::build($g, $Sym::create('/', 'GET', [], [], [], fw_srv('192.0.2.9', '10.0.0.5'))))['respond'], 'private named LB: B not blocked');
+    });
+});
+
+T::test('symfony / laravel: CATCH-ALL trusted proxies + a forged X-Forwarded-For: no shared block, no cross-user block', static function (): void {
+    if (!fw_need('Symfony\\Component\\HttpFoundation\\Request') || !fw_need('Illuminate\\Http\\Request')) {
+        return;
+    }
+    T::ok(\XDefend\Symfony\RequestInfo::catchAll(['10.0.0.0/8', '0.0.0.0/0'], '198.51.100.95'), '/0 is catch-all');
+    T::ok(\XDefend\Symfony\RequestInfo::catchAll(['::/0'], '2001:db8::1'), '::/0 is catch-all');
+    T::ok(\XDefend\Symfony\RequestInfo::catchAll(['10.0.0.1', '198.51.100.95'], '198.51.100.95'), "Laravel '*' / a REMOTE_ADDR entry (the caller's own address) is catch-all");
+    T::ok(!\XDefend\Symfony\RequestInfo::catchAll(['198.51.100.0/24', '198.51.100.95/32', '10.0.0.0/8'], '198.51.100.95'), 'named ranges are explicit');
+    // 0.0.0.0/0 + ::/0, then Laravel '*' as it is at request time (the caller's own address)
+    foreach ([['0.0.0.0/0', '::/0'], ['198.51.100.95']] as $list) {
+        fw_trust($list, static function (callable $mk, array &$errs) use ($list): void {
+            $Sym = \Symfony\Component\HttpFoundation\Request::class;
+            $at = ' (' . implode(',', $list) . ')';
+            $req = static fn (string $url, ?string $xff) => $Sym::create($url, 'GET', [], [], [], fw_srv($xff));
+            $sym = static fn (string $ns, string $url, ?string $xff) => ($g = $mk($ns))->decide(\XDefend\Symfony\RequestInfo::build($g, $req($url, $xff)))['respond']['status'] ?? 200;
+            T::eq('192.0.2.1', $req('/', '192.0.2.1')->getClientIp(), 'catch-all: getClientIp() follows the forged header' . $at);
+            T::eq(404, $sym('sym', '/admin-old', '192.0.2.1'), 'symfony decoy 404' . $at);
+            T::eq(200, $sym('sym', '/', '192.0.2.2'), 'symfony: no shared block on the peer (every client of a proxy)' . $at);
+            T::eq(200, $sym('sym', '/', '192.0.2.1'), 'symfony: nor on the forged address (a victim)' . $at);
+            T::ok(in_array(XDefend::MSG_CATCH_ALL, $errs, true), 'catch-all reported' . $at);
+            // one long-lived guard (RoadRunner / Swoole): no carry-over in memory either
+            $g = $mk('mem');
+            $one = static fn (string $url, ?string $xff) => $g->decide(\XDefend\Symfony\RequestInfo::build($g, $req($url, $xff)))['respond']['status'] ?? 200;
+            T::eq(404, $one('/admin-old', '192.0.2.1'), 'long-lived: A decoy' . $at);
+            T::eq(200, $one('/', '192.0.2.2'), 'long-lived: B 200' . $at);
+            T::eq(200, $one('/', '192.0.2.1'), 'long-lived: B forging A 200' . $at);
+            // a direct caller (getClientIp() == the peer) is still persisted on the peer and cannot dodge with a header
+            T::eq(404, $sym('dir', '/admin-old', null), 'direct caller decoy' . $at);
+            T::eq(403, $sym('dir', '/', null), 'direct caller blocked next request' . $at);
+            T::eq(403, $sym('dir', '/', '192.0.2.77'), 'direct caller adding X-Forwarded-For is still blocked' . $at);
+            $next = static fn ($r) => new \Illuminate\Http\Response('app');
+            $L = \Illuminate\Http\Request::class;
+            $lar = static fn (string $url, ?string $xff) => (new \XDefend\Laravel\Middleware($mk('lar')))->handle($L::create($url, 'GET', [], [], [], fw_srv($xff)), $next)->getStatusCode();
+            T::eq(404, $lar('/admin-old', '192.0.2.3'), 'laravel decoy 404' . $at);
+            T::eq(200, $lar('/', '192.0.2.4'), 'laravel: no shared block' . $at);
+            T::eq(200, $lar('/', '192.0.2.3'), 'laravel: no cross-user block' . $at);
+        });
     }
 });
