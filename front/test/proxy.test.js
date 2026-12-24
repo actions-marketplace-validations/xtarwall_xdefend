@@ -297,3 +297,223 @@ test("server.js: starts from env, answers health, stops cleanly on SIGTERM", asy
   const code = await new Promise((r) => { child.on("exit", r); child.kill("SIGTERM"); });
   assert.equal(code, 0);
 });
+
+/* ---------- trap settings (front/traps.js): parsing, refusals, and one request each through the proxy ---------- */
+import { trapOptions, LIMITS } from "../traps.js";
+import { GUARD } from "../../guard.js";
+import { writeFileSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const SECRET_MARKER = "xd-marker-7f3a9c";
+const CANARY = "sk_live_canary_0123456789";
+
+/** an upstream for the trap tests: /leak answers a body with the marker, /honey names a honey record, the rest "ok" */
+async function trapUpstream() {
+  const seen = [];
+  const srv = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      seen.push({ method: req.method, url: req.url, headers: req.headers });
+      if (req.url === "/leak") { res.writeHead(200, { "content-type": "application/json" }); res.write('{"rows":[{"k":"'); res.end(`${SECRET_MARKER}"}]}`); return; }
+      if (req.url === "/honey") { res.writeHead(200, { "content-type": "application/json", "x-xdefend-honey": "user-4242" }); res.end('{"id":"user-4242"}'); return; }
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("ok");
+    });
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  servers.push(() => new Promise((r) => { srv.closeAllConnections(); srv.close(() => r()); }));
+  return { url: `http://127.0.0.1:${srv.address().port}`, seen };
+}
+async function trapFront(env, mode = "block") {
+  const u = await trapUpstream();
+  const t = await trapOptions(env, "proxy");
+  const f = await front({ upstream: u.url, mode, guardOptions: t.guardOptions, tripwire: t.tripwire, honey: t.honey });
+  return { ...f, u, t };
+}
+
+test("traps: the front door's ranges match the library's (guard.js GUARD)", () => {
+  assert.equal(LIMITS.blockSeconds.min, GUARD.blockSeconds.min);
+  assert.equal(LIMITS.blockSeconds.max, GUARD.blockSeconds.max);
+  for (const k of ["matches", "perSeconds", "holdSeconds"]) {
+    assert.equal(LIMITS.repeat[k].min, GUARD.rateLimit[k].min, k);
+    assert.equal(LIMITS.repeat[k].max, GUARD.rateLimit[k].max, k);
+  }
+});
+
+test("traps: nothing set = nothing on", async () => {
+  const t = await trapOptions({}, "proxy");
+  assert.deepEqual(t.guardOptions, {});
+  assert.equal(t.tripwire, null);
+  assert.equal(t.honey, null);
+});
+
+test("traps: every setting parses (env and files), canary keys hashed and never kept in plain", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "xd-traps-"));
+  writeFileSync(join(dir, "canaries"), `# planted keys\nbilling=${CANARY}\n\nold=sha256:${"a".repeat(64)}\n`);
+  writeFileSync(join(dir, "markers"), `${SECRET_MARKER}\nanother,marker-with-comma\n`);
+  const t = await trapOptions({ XDEFEND_DECOY_ROUTES: "/wp-admin-old, backup=/backup.zip", XDEFEND_CANARY_KEYS_FILE: join(dir, "canaries"), XDEFEND_CANARY_HEADERS: "authorization,x-api-key,x-token",
+    XDEFEND_HONEY_RECORDS: "vip=user-4242", XDEFEND_BLOCK_SECONDS: "120", XDEFEND_REPEAT_LIMIT: "3/30/90", XDEFEND_STRICT_UPLOADS: "1",
+    XDEFEND_TRIPWIRE_MARKERS_FILE: join(dir, "markers"), XDEFEND_TRIPWIRE_MAX_SCAN: "4096" }, "proxy");
+  assert.deepEqual(t.summary, { decoyRoutes: 2, canaryKeys: 2, honeyRecords: 1, tripwireMarkers: 2, strictUploads: true, repeatLimit: "3/30/90", blockSeconds: 120 });
+  assert.equal(t.guardOptions.blockSeconds, 120);
+  assert.deepEqual(t.guardOptions.rateLimit, { matches: 3, perSeconds: 30, holdSeconds: 90 });
+  assert.equal(t.guardOptions.strictUploads, true);
+  assert.deepEqual(t.tripwire, { markers: [SECRET_MARKER, "another,marker-with-comma"], maxScan: 4096 });
+  assert.deepEqual(t.honey, { header: "x-xdefend-honey" });
+  assert.equal(await t.guardOptions.decoys.inspect({ url: "/backup.zip", headers: {} }).then((h) => h.decoyId), "backup");
+  assert.equal(await t.guardOptions.decoys.inspect({ url: "/wp-admin-old", headers: {} }).then((h) => h.decoyId), "route:/wp-admin-old");
+  assert.deepEqual(await t.guardOptions.decoys.inspect({ url: "/", headers: { "x-token": CANARY } }), { decoyId: "billing", kind: "canary" });
+  assert.equal(t.guardOptions.decoys.recordOf("user-4242"), "vip");
+  assert.ok(!JSON.stringify(t.summary).includes(CANARY));
+  assert.deepEqual((await trapOptions({ XDEFEND_REPEAT_LIMIT: "off" })).guardOptions.rateLimit, false);
+});
+
+test("traps: a bad value stops the start with a clear message, never echoing a key or a marker", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "xd-traps-"));
+  writeFileSync(join(dir, "m"), "x");
+  const bad = [
+    [{ XDEFEND_DECOY_ROUTES: "wp-admin" }, /XDEFEND_DECOY_ROUTES: entry 1/],
+    [{ XDEFEND_DECOY_ROUTES: "/a/../b" }, /'\.' segments/],
+    [{ XDEFEND_DECOY_ROUTES: "/a,/a" }, /repeats a path/],
+    [{ XDEFEND_CANARY_KEYS: "k=short7" }, /entry 1 is 6 characters/],
+    [{ XDEFEND_CANARY_KEYS: CANARY }, /"id=key"/],
+    [{ XDEFEND_CANARY_KEYS: `k=${CANARY}`, XDEFEND_CANARY_KEYS_FILE: "/nope" }, /not both/],
+    [{ XDEFEND_CANARY_KEYS_FILE: join(dir, "missing") }, /cannot read/],
+    [{ XDEFEND_CANARY_HEADERS: "authorization" }, /no canary keys/],
+    [{ XDEFEND_HONEY_HEADER: "x-honey" }, /XDEFEND_HONEY_RECORDS is not/],
+    [{ XDEFEND_BLOCK_SECONDS: "-1" }, /0 to 86400/],
+    [{ XDEFEND_BLOCK_SECONDS: "90000" }, /0 to 86400/],
+    [{ XDEFEND_REPEAT_LIMIT: "10/60" }, /matches\/perSeconds\/holdSeconds/],
+    [{ XDEFEND_REPEAT_LIMIT: "1/60/60" }, /matches must be a whole number from 2 to 10000/],
+    [{ XDEFEND_REPEAT_LIMIT: "10/0/60" }, /perSeconds must be a whole number from 1 to 3600/],
+    [{ XDEFEND_STRICT_UPLOADS: "yes please" }, /XDEFEND_STRICT_UPLOADS must be 1 or 0/],
+    [{ XDEFEND_STRICT_UPLOADS: "1", XDEFEND_INSPECT_BODY: "0" }, /needs body reading/],
+    [{ XDEFEND_TRIPWIRE_MARKERS: `${SECRET_MARKER},short` }, /entry 2 is 5 characters; each marker must be 8-512/],
+    [{ XDEFEND_TRIPWIRE_MARKERS: "y".repeat(513) }, /entry 1 is 513 characters/],
+    [{ XDEFEND_TRIPWIRE_MARKERS: Array.from({ length: 257 }, (_, i) => `marker-${String(i).padStart(4, "0")}`).join(",") }, /at most 256 markers/],
+    [{ XDEFEND_TRIPWIRE_MARKERS_FILE: join(dir, "m") }, /XDEFEND_TRIPWIRE_MARKERS_FILE: entry 1 is 1 characters/],
+    [{ XDEFEND_TRIPWIRE_MARKERS: SECRET_MARKER, XDEFEND_TRIPWIRE_MAX_SCAN: "255" }, /256 to 262144/],
+    [{ XDEFEND_TRIPWIRE_MARKERS: SECRET_MARKER, XDEFEND_TRIPWIRE_MAX_SCAN: "262145" }, /256 to 262144/],
+    [{ XDEFEND_TRIPWIRE_MAX_SCAN: "4096" }, /no markers are/],
+    [{ XDEFEND_TRIPWIRE_MARKERS: SECRET_MARKER, XDEFEND_TRIPWIRE_ON_TIMEOUT: "open" }, /XDEFEND_TRIPWIRE_ON_TIMEOUT has nothing to switch/],
+  ];
+  for (const [env, re] of bad) {
+    await assert.rejects(trapOptions(env, "proxy"), (e) => {
+      assert.match(e.message, re, JSON.stringify(Object.keys(env)));
+      assert.ok(!e.message.includes(CANARY) && !e.message.includes(SECRET_MARKER), `secret echoed: ${e.message}`);
+      return true;
+    });
+  }
+});
+
+test("traps: forward-auth refuses the proxy-only settings (tripwire, honey records, strict uploads)", async () => {
+  for (const env of [{ XDEFEND_TRIPWIRE_MARKERS: SECRET_MARKER }, { XDEFEND_HONEY_RECORDS: "a=b" }, { XDEFEND_STRICT_UPLOADS: "1" }]) {
+    await assert.rejects(trapOptions(env, "auth"), /reverse proxy only/);
+  }
+  const t = await trapOptions({ XDEFEND_DECOY_ROUTES: "/old-admin", XDEFEND_REPEAT_LIMIT: "2/60/60" }, "auth");
+  assert.equal(t.summary.decoyRoutes, 1);
+});
+
+test("traps e2e: a decoy route is answered 404 and never forwarded; the source then gets 403 (block mode)", async () => {
+  const { port, u } = await trapFront({ XDEFEND_DECOY_ROUTES: "/wp-admin-old" });
+  assert.equal((await send(port, { path: "/wp-admin-old" })).status, 404);
+  assert.equal(u.seen.length, 0);
+  assert.equal((await send(port, { path: "/" })).status, 403);
+  assert.equal(u.seen.length, 0);
+});
+
+test("traps e2e: a canary key is answered 401 and never forwarded; observe mode answers it too but blocks nothing", async () => {
+  const b = await trapFront({ XDEFEND_CANARY_KEYS: `billing=${CANARY}` });
+  assert.equal((await send(b.port, { path: "/", headers: { authorization: `Bearer ${CANARY}` } })).status, 401);
+  assert.equal(b.u.seen.length, 0);
+  assert.ok(!JSON.stringify(b.logs).includes(CANARY));
+  const o = await trapFront({ XDEFEND_CANARY_KEYS: `billing=${CANARY}` }, "observe");
+  assert.equal((await send(o.port, { path: "/", headers: { "x-api-key": CANARY } })).status, 401);
+  assert.equal((await send(o.port, { path: "/" })).status, 200);
+});
+
+test("traps e2e: the tripwire refuses a marked upstream response in block mode (403, body never delivered)", async () => {
+  const { port, u, logs } = await trapFront({ XDEFEND_TRIPWIRE_MARKERS: SECRET_MARKER });
+  const r = await send(port, { path: "/leak", headers: { "accept-encoding": "gzip, br" } });
+  assert.equal(r.status, 403);
+  assert.equal(r.text, "Forbidden");
+  assert.ok(!r.text.includes(SECRET_MARKER));
+  assert.equal(u.seen[0].headers["accept-encoding"], "identity");   // asked for plaintext: the scan can read it
+  const ok = await send(port, { path: "/" });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.text, "ok");
+  await new Promise((r2) => setTimeout(r2, 20));
+  const line = logs.find((l) => l.rule === "response.tripwire");
+  assert.deepEqual({ xdefend: line.xdefend, status: line.status, path: line.path, markers: line.markers }, { xdefend: "blocked", status: 403, path: "/leak", markers: 1 });
+  assert.ok(!JSON.stringify(logs).includes(SECRET_MARKER));
+});
+
+test("traps e2e: the tripwire in observe mode delivers the response and logs one line (count only)", async () => {
+  const { port, logs } = await trapFront({ XDEFEND_TRIPWIRE_MARKERS: SECRET_MARKER }, "observe");
+  const r = await send(port, { path: "/leak" });
+  assert.equal(r.status, 200);
+  assert.ok(r.text.includes(SECRET_MARKER));
+  await new Promise((r2) => setTimeout(r2, 20));
+  const lines = logs.filter((l) => l.rule === "response.tripwire");
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0].xdefend, "observed");
+  assert.equal(lines[0].markers, 1);
+  assert.ok(!JSON.stringify(logs).includes(SECRET_MARKER));
+});
+
+test("traps e2e: a honey record named by the upstream is stripped from the response and blocks its reader (block mode)", async () => {
+  const { port, u, logs } = await trapFront({ XDEFEND_HONEY_RECORDS: "vip=user-4242" });
+  const r = await send(port, { path: "/honey", headers: { "x-xdefend-honey": "user-4242" } });
+  assert.equal(r.status, 200);
+  assert.equal(r.headers["x-xdefend-honey"], undefined);
+  assert.equal(u.seen[0].headers["x-xdefend-honey"], undefined);   // a client cannot send it upstream
+  assert.equal(logs.find((l) => l.rule === "front.honey-record").decoyId, "vip");
+  assert.equal((await send(port, { path: "/" })).status, 403);
+  assert.equal(u.seen.length, 1);
+});
+
+test("traps e2e: strict uploads refuses an opaque binary upload in block mode (body.unscanned); off, it passes", async () => {
+  const png = Buffer.concat([Buffer.from("--XX\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xfe]), Buffer.from("\r\n--XX--\r\n")]);
+  const mp = { "content-type": "multipart/form-data; boundary=XX" };
+  const s = await trapFront({ XDEFEND_STRICT_UPLOADS: "1" });
+  assert.equal((await send(s.port, { method: "POST", path: "/up", headers: mp, body: png })).status, 403);
+  assert.equal(s.u.seen.length, 0);
+  assert.equal(s.logs.find((l) => l.rule === "body.unscanned")?.xdefend, "blocked");
+  assert.equal((await send(s.port, { method: "POST", path: "/up", headers: mp, body: "--XX\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhello\r\n--XX--\r\n" })).status, 200);
+  const n = await trapFront({});
+  assert.equal((await send(n.port, { method: "POST", path: "/up", headers: mp, body: png })).status, 200);
+  // with pass-binary, an upload past maxBody would pass unread: strict uploads still refuses it
+  const u2 = await trapUpstream();
+  const t = await trapOptions({ XDEFEND_STRICT_UPLOADS: "1" });
+  const f = await front({ upstream: u2.url, mode: "block", oversizeBody: "pass-binary", maxBody: 1024, guardOptions: t.guardOptions });
+  assert.equal((await send(f.port, { method: "POST", path: "/up", headers: { "content-type": "application/octet-stream" }, body: Buffer.alloc(4096, 0x61) })).status, 403);
+});
+
+test("traps e2e: repeat-source limit 2/60/60 answers the third match 429", async () => {
+  const { port } = await trapFront({ XDEFEND_REPEAT_LIMIT: "2/60/60" });
+  assert.equal((await send(port, { path: "/.env" })).status, 403);
+  assert.equal((await send(port, { path: "/.env" })).status, 403);
+  const r = await send(port, { path: "/" });
+  assert.equal(r.status, 429);
+  assert.ok(Number(r.headers["retry-after"]) > 0);
+});
+
+test("server.js: trap settings from env; a bad one exits 2 without echoing it", async () => {
+  const u = await trapUpstream();
+  const bad = spawn(process.execPath, [new URL("../proxy/server.js", import.meta.url).pathname], { env: { PATH: process.env.PATH, XDEFEND_UPSTREAM: u.url, XDEFEND_TRIPWIRE_MARKERS: "short" }, stdio: ["ignore", "ignore", "pipe"] });
+  let err = ""; bad.stderr.on("data", (c) => { err += c; });
+  assert.equal(await new Promise((r) => bad.on("exit", r)), 2);
+  assert.match(err, /XDEFEND_TRIPWIRE_MARKERS: entry 1 is 5 characters/);
+  assert.ok(!err.includes("short"));
+  const child = spawn(process.execPath, [new URL("../proxy/server.js", import.meta.url).pathname], { env: { PATH: process.env.PATH, XDEFEND_UPSTREAM: u.url, XDEFEND_MODE: "block", XDEFEND_PORT: "0", XDEFEND_HOST: "127.0.0.1", XDEFEND_LOG: "off",
+    XDEFEND_DECOY_ROUTES: "/old-admin", XDEFEND_TRIPWIRE_MARKERS: SECRET_MARKER }, stdio: ["ignore", "pipe", "pipe"] });
+  const line = await new Promise((resolve) => { let out = ""; child.stdout.on("data", (c) => { out += c; if (out.includes("\n")) resolve(JSON.parse(out.split("\n")[0])); }); });
+  assert.equal(line.traps.decoyRoutes, 1);
+  assert.equal(line.traps.tripwireMarkers, 1);
+  assert.ok(!JSON.stringify(line).includes(SECRET_MARKER));
+  assert.equal((await send(line.port, { path: "/leak" })).status, 403);
+  assert.equal((await send(line.port, { path: "/old-admin" })).status, 404);
+  const code = await new Promise((r) => { child.on("exit", r); child.kill("SIGTERM"); });
+  assert.equal(code, 0);
+});

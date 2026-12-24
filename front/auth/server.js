@@ -13,14 +13,19 @@
 //   XDEFEND_HEALTH_PATH         default /__xdefend/health
 //   XDEFEND_SHUTDOWN_SECONDS    grace for checks in flight on SIGTERM / SIGINT (default 10)
 //   XDEFEND_LOG                 matches (default: one JSON line per rule match) | off
+//   XDEFEND_DECOY_ROUTES, XDEFEND_CANARY_KEYS[_FILE], XDEFEND_CANARY_HEADERS, XDEFEND_BLOCK_SECONDS, XDEFEND_REPEAT_LIMIT
+//                               trap settings, as on the reverse proxy (front/README.md "Trap settings"). The tripwire,
+//                               honey records and strict uploads need the body or the response: set here, they stop the server
 import { createAuth } from "./auth.js";
+import { trapOptions } from "../traps.js";
 import { parseMode, parseList } from "../shared.js";
 
 const env = process.env;
 const num = (v, d) => (v !== undefined && v !== "" && Number.isFinite(Number(v)) ? Number(v) : d);
 
-let auth;
+let auth, traps;
 try {
+  traps = await trapOptions(env, "auth");
   auth = createAuth({
     proxy: env.XDEFEND_AUTH_PROXY,
     trustedProxies: env.XDEFEND_TRUSTED_PROXIES,
@@ -29,7 +34,7 @@ try {
     allowHeaders: env.XDEFEND_AUTH_ALLOW_HEADERS || undefined,
     healthPath: env.XDEFEND_HEALTH_PATH || undefined,
     log: /^(?:off|0|false|no)$/i.test(env.XDEFEND_LOG || "") ? false : undefined,
-    guardOptions: { disable: parseList(env.XDEFEND_DISABLE) },
+    guardOptions: { disable: parseList(env.XDEFEND_DISABLE), ...traps.guardOptions },
     onError: (e) => console.error(`xdefend: ${e && e.message ? e.message : e}`),
   });
 } catch (e) {
@@ -40,7 +45,7 @@ try {
 const port = num(env.XDEFEND_PORT, num(env.PORT, 8080));
 const host = env.XDEFEND_HOST || "0.0.0.0";
 auth.server.listen(port, host, () => {
-  console.log(JSON.stringify({ t: new Date().toISOString(), xdefend: "listening", front: "auth", proxy: auth.proxy, port: auth.server.address().port, mode: auth.guard.mode() }));
+  console.log(JSON.stringify({ t: new Date().toISOString(), xdefend: "listening", front: "auth", proxy: auth.proxy, port: auth.server.address().port, mode: auth.guard.mode(), traps: traps.summary }));
 });
 
 let stopping = false;

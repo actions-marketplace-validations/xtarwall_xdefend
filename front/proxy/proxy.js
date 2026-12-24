@@ -19,11 +19,16 @@
 //     only a WebSocket upgrade (GET, Upgrade: websocket) is checked and tunnelled, and only when the upstream's 101
 //     names websocket too; any other Upgrade (h2c, ...) is answered 400;
 //   - the client IP is the socket peer unless you set trustProxy; every client-written forwarding header is dropped,
-//     always, and X-Forwarded-For / X-Real-IP are rebuilt from the IP computed here.
+//     always, and X-Forwarded-For / X-Real-IP are rebuilt from the IP computed here;
+//   - trap settings (front/traps.js, all off unless set): decoy routes and canary keys (guardOptions.decoys), the
+//     source block and repeat-source limits, strict uploads (a declared binary upload the rules could not read is
+//     marked info.unscanned), honey records (the upstream names a served honey record in one response header, which is
+//     stripped here), and the response tripwire (the upstream's response is scanned by the library's own tripwire,
+//     through a second guard with no rules; upstream responses are then asked for uncompressed).
 import http from "node:http";
 import https from "node:https";
 import { createLiveGuard } from "@xtarwall/xdefend";
-import { stripHopByHop, fromForwardedFor, cleanIp, CLIENT_FORWARDING, logDecision, jsonLog, bodyPolicy, bodyText, bodyGate, decideViews, isBlocking, safePath, trustedChain, MAX_BODY } from "../shared.js";
+import { stripHopByHop, fromForwardedFor, cleanIp, CLIENT_FORWARDING, logDecision, logPath, jsonLog, bodyPolicy, bodyText, bodyGate, decideViews, isBlocking, safePath, trustedChain, MAX_BODY } from "../shared.js";
 
 const DEFAULT_HEALTH = "/__xdefend/health";
 
@@ -31,7 +36,8 @@ const DEFAULT_HEALTH = "/__xdefend/health";
  * @param {{ upstream: string, mode?: "observe"|"block", guard?: any, guardOptions?: object, trustProxy?: null | { hops?: number, header?: string },
  *   preserveHost?: boolean, trustForwardedHost?: boolean, inspectBody?: boolean, maxBody?: number, uninspectable?: "refuse"|"pass",
  *   oversizeBody?: "refuse"|"pass-binary"|"pass", healthPath?: string, timeoutMs?: number, bodyPeekMs?: number, tunnelIdleMs?: number,
- *   maxConnections?: number, log?: false | ((rec: object) => void), onError?: (e: unknown) => void }} opts
+ *   maxConnections?: number, log?: false | ((rec: object) => void), onError?: (e: unknown) => void,
+ *   tripwire?: null | { markers: string[], maxScan?: number }, honey?: null | { header: string } }} opts
  */
 export function createProxy(opts = {}) {
   const up = parseUpstream(opts.upstream);
@@ -49,6 +55,23 @@ export function createProxy(opts = {}) {
   const log = opts.log === false ? null : typeof opts.log === "function" ? opts.log : jsonLog;
   const mod = up.protocol === "https:" ? https : http;
   const agent = new mod.Agent({ keepAlive: true });
+  const strict = guard.strictUploads === true;   // strict uploads: mark an unreadable declared binary upload (onRequest)
+  const honeyHeader = opts.honey && typeof opts.honey.header === "string" ? opts.honey.header.toLowerCase() : null;
+  // RESPONSE TRIPWIRE: the library's own scan (guard.js wrapResponse, reached through express()), on a second guard that
+  // has no rules, no rate limit and no decoys, so it never answers a request itself: it only wraps the response. Same
+  // mode as the main guard (local mode is fixed at start). Its events are logged as one line each, with the number of
+  // markers found and never a marker or a byte of the body.
+  let tripMw = null;
+  if (opts.tripwire && Array.isArray(opts.tripwire.markers) && opts.tripwire.markers.length) {
+    const tripGuard = createLiveGuard({ mode: isBlocking(guard) ? "block" : "observe", rules: [], rateLimit: false, inspectBody: false, hints: false, onError,
+      responseTripwire: { markers: opts.tripwire.markers, ...(opts.tripwire.maxScan ? { maxScan: opts.tripwire.maxScan } : {}) },
+      onEvent: (ev) => {
+        if (!log || ev?.type !== "response_tripwire") return;
+        const action = ev.action === "blocked" ? "blocked" : ev.action === "observed" ? "observed" : "not_scannable";
+        try { log({ t: new Date().toISOString(), xdefend: action, rule: "response.tripwire", status: action === "blocked" ? 403 : null, method: String(ev.method || "").slice(0, 16), path: ev.path, ip: ev.ip ?? null, markers: Number(ev.ref) || 0 }); } catch { /* fail open */ }
+      } });
+    tripMw = tripGuard.express();
+  }
 
   /** the client address the guard keys on */
   function clientIp(req) {
@@ -70,6 +93,8 @@ export function createProxy(opts = {}) {
     for (const n of CLIENT_FORWARDING) delete h[n];
     delete h["http2-settings"];
     if (trust?.header) delete h[trust.header];
+    if (honeyHeader) delete h[honeyHeader];        // a client can never name a honey record
+    if (tripMw) h["accept-encoding"] = "identity";  // the tripwire reads plaintext only: ask the upstream for it
     h["x-forwarded-for"] = [...chain, peer].filter(Boolean).join(", ");
     h["x-real-ip"] = ip || peer;
     h["x-forwarded-host"] = (/^[a-z0-9.-]+(?::\d{1,5})?$|^\[[0-9a-f:.]+\](?::\d{1,5})?$/i.test(fHost) ? fHost : "") || req.headers.host || up.host;
@@ -103,6 +128,9 @@ export function createProxy(opts = {}) {
         const bytes = Buffer.concat(peek.chunks);
         const r = bodyText({ contentType: req.headers["content-type"], contentEncoding: req.headers["content-encoding"], bytes, more: bytes.length > maxBody }, maxBody);
         info.body = r.text; views = r.views;
+        // strict uploads: a declared binary upload (multipart, image/*, octet-stream, ...) whose bytes the rules could not
+        // read (opaque binary, or longer than maxBody) is "unscanned": the guard refuses it in block mode (body.unscanned)
+        if (strict && r.binary && (bytes.length > maxBody || opaque(bytes.subarray(0, maxBody)))) info.unscanned = true;
         const refused = bodyGate(r, policy, isBlocking(guard), log, info);
         if (refused) { answer(res, refused, { connection: "close" }); return; }
       }
@@ -111,7 +139,8 @@ export function createProxy(opts = {}) {
       // an unread body is never forwarded: close the connection after the answer rather than read it
       const bodyLeft = peek ? !peek.ended : Number(req.headers["content-length"] || 0) > 0 || !!req.headers["transfer-encoding"];
       if (d.respond) { answer(res, d.respond, bodyLeft ? { connection: "close" } : {}); return; }
-      forward(req, res, ip, peek);
+      if (tripMw) tripMw({ method: req.method, url: target, originalUrl: target, headers: req.headers, ip, socket: req.socket }, res, () => forward(req, res, ip, peek));
+      else forward(req, res, ip, peek);
     } catch (e) { onError(e); if (!res.headersSent) answer(res, { status: 502, text: "Bad Gateway" }); else res.destroy(); }
   }
 
@@ -123,7 +152,9 @@ export function createProxy(opts = {}) {
     upReq.setTimeout(timeoutMs, () => { upReq.destroy(); fail(504, "Gateway Timeout"); });
     upReq.on("error", (e) => { onError(e); fail(502, "Bad Gateway"); });
     upReq.on("response", (ur) => {
-      res.writeHead(ur.statusCode || 502, ur.statusMessage, stripHopByHop(ur.headers));
+      const outHeaders = stripHopByHop(ur.headers);
+      if (honeyHeader) { const v = outHeaders[honeyHeader]; delete outHeaders[honeyHeader]; if (v !== undefined) honeyRead(v, ip, req); }
+      res.writeHead(ur.statusCode || 502, ur.statusMessage, outHeaders);
       ur.pipe(res);
       ur.on("error", (e) => { onError(e); res.destroy(); });
       ur.on("end", () => { done = true; });
@@ -134,6 +165,20 @@ export function createProxy(opts = {}) {
       for (const c of peek.chunks) upReq.write(c);
       if (peek.ended) upReq.end(); else req.pipe(upReq);
     } else req.pipe(upReq);
+  }
+
+  /** the upstream served honey record(s) named in the honey header: each known ref blocks the reader's source (block
+   *  mode: 403 for blockSeconds) and is logged with its decoy id. An unknown ref is ignored (the header is still stripped). */
+  function honeyRead(v, ip, req) {
+    try {
+      const refs = (Array.isArray(v) ? v : [v]).flatMap((x) => String(x).split(",")).map((x) => x.trim()).filter(Boolean).slice(0, 16);
+      for (const ref of refs) {
+        const r = guard.honeyRead(ref, null, { ip });
+        if (!r) continue;
+        if (Array.isArray(r.tasks) && r.tasks.length) Promise.allSettled(r.tasks).catch(() => {});
+        if (log) { try { log({ t: new Date().toISOString(), xdefend: isBlocking(guard) ? "blocked" : "observed", rule: "front.honey-record", status: null, method: String(req.method || "GET").slice(0, 16), path: logPath(req.url), ip: ip ?? null, decoyId: r.decoyId }); } catch { /* fail open */ } }
+      }
+    } catch (e) { onError(e); }
   }
 
   async function onUpgrade(req, socket, head) {
@@ -211,6 +256,13 @@ export function parseUpstream(v) {
   if (u.username || u.password || u.search || u.hash) throw new Error("xdefend: XDEFEND_UPSTREAM takes no credentials, query or fragment");
   return { protocol: u.protocol, hostname: u.hostname.replace(/^\[|\]$/g, ""), port: u.port || (u.protocol === "https:" ? 443 : 80), host: u.host,
     base: u.pathname.replace(/\/+$/, ""), servername: /^[\d.]+$|:/.test(u.hostname) ? undefined : u.hostname };
+}
+
+/** bytes no text rule can read: a NUL byte, or not UTF-8 (a multi-byte character cut at the end is not counted) */
+function opaque(bytes) {
+  if (!bytes || !bytes.length) return false;
+  if (bytes.includes(0)) return true;
+  try { new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: true }); return false; } catch { return true; }
 }
 
 /** whether the request carries a body (Content-Length above 0, or any Transfer-Encoding) */
