@@ -11,8 +11,6 @@ import { createLiveGuard } from "@xtarwall/xdefend";
 import { parseTraps, decoysAsync } from "../traps-core.js";
 import { parseMode, parseList, stripHopByHop, logDecision, jsonLog, logPath as logPathOf, bodyPolicy, bodyText, bodyGate, decideViews, readPrefix, isBlocking, safePath, cleanIp, CLIENT_FORWARDING, MAX_BODY } from "../shared.js";
 
-/** the content-encodings the Workers runtime decodes when a response body is read (anything else reads as raw bytes) */
-const RUNTIME_DECODES = ["identity", "gzip", "x-gzip", "deflate", "br"];
 const plainAnswer = (r) => new Response(r.text, { status: r.status, headers: { "content-type": "text/plain", ...(r.headers || {}) } });
 
 /**
@@ -46,8 +44,10 @@ export function createOriginWorker(opts = {}) {
     // with no rules, no rate limit and no decoys, wrapped around the forward only (as the proxy does with express()).
     // Two of them, block and observe, picked per request by the main guard's mode (a console can switch it at any time).
     // The origin is asked for the whole, uncompressed response (no Range / If-Range, Accept-Encoding: identity); a 206
-    // anyway is refused 502 in block mode and logged in observe mode; a content-encoding the runtime does not decode
-    // (anything but gzip, deflate and br) cannot be scanned: logged, and refused 502 with onTimeout "closed".
+    // anyway is refused 502 in block mode and logged in observe mode. As on the proxy, identity was asked for, so ANY
+    // other Content-Encoding (gzip, br, ... included) is treated as unscannable, and so is text/event-stream (the
+    // library's Worker scan passes SSE through unread; no live scan here yet): either is logged, and refused 502 in
+    // block mode with onTimeout "closed" (reason content_encoding or sse). Never silent.
     let tripped = null;
     const tripLog = (action, reason, status, request) => {
       if (!log) return;
@@ -69,9 +69,11 @@ export function createOriginWorker(opts = {}) {
         const refuse = (reason) => { tripLog("blocked", reason, 502, request); try { r.body?.cancel().catch(() => {}); } catch { /* ignore */ } return plainAnswer({ status: 502, text: "Bad Gateway" }); };
         if (r.status === 206) { if (blocking) return refuse("partial_content"); tripLog("observed", "partial_content", null, request); }
         const cenc = String(r.headers.get("content-encoding") || "").trim().toLowerCase();
-        if (cenc && !RUNTIME_DECODES.includes(cenc)) {
-          if (blocking && onTimeout === "closed") return refuse("content_encoding");
-          tripLog("not_scannable", "content_encoding", null, request);
+        const cannot = cenc && cenc !== "identity" ? "content_encoding"
+          : /^text\/event-stream\b/i.test(r.headers.get("content-type") || "") ? "sse" : null;
+        if (cannot) {
+          if (blocking && onTimeout === "closed") return refuse(cannot);
+          tripLog("not_scannable", cannot, null, request);
         }
         return r;
       };
