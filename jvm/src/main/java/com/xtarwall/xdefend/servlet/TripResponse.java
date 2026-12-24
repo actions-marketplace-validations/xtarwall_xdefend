@@ -45,7 +45,8 @@ import java.util.List;
  *       counted up to maxScan, and a delivered marker is recorded as "observed";</li>
  *   <li>observe mode records as soon as maxScan bytes are seen, else when the app returns or throws (a client that
  *       disconnects early cannot skip the event);</li>
- *   <li>sendError(sc, msg) scans msg: refused in block mode, recorded in observe mode;</li>
+ *   <li>sendError(sc, msg) scans msg: refused in block mode, recorded in observe mode (after the commit the container
+ *       never sends msg, so it is not counted); one observed / blocked decision event per response;</li>
  *   <li>a Content-Encoding other than identity gets a not_scannable event every time (read from the app's headers
  *       before the first byte or flush leaves the guard, so an outer filter that sets one at commit cannot hide the
  *       body);</li>

@@ -3,6 +3,31 @@
 ## Unreleased
 
 - **Docs:** install lines point at the registries; all eight runtimes are released.
+- **Response tripwire in every runtime (opt-in, default off).** Python (ASGI, WSGI, Django), Go (`Middleware`), the JVM
+  (`XDefendFilter`), PHP (plain PHP, PSR-15, Laravel, Symfony), Ruby (`XDefend::Rack`), Rust (tower layer) and .NET
+  (`AddXDefend`) now take the same `responseTripwire` option as JavaScript, with the same limits (markers 8-512
+  characters, at most 256; `maxScan` default 65536, clamped `[256, 262144]`, never buffered past it), block = 403 /
+  observe = deliver + `response_tripwire` event, fail open, and the same minimal event (never a body byte or a marker).
+  Every port runs the shared vectors in `conformance/tripwire-cases.json`. Never silent: a response that cannot be scanned
+  gets a `not_scannable` event every time (`onError` warned once per guard); block mode hands the app the request without
+  `Range` / `If-Range` / `Accept-Charset` and with `Accept-Encoding: identity`; mount compression OUTSIDE the guard.
+  The front door (`front/`) has no tripwire settings. README "Response tripwire" now lists, per runtime, how to turn it
+  on, what is scanned and what is left.
+- **Go and JVM:** a clean 206 / Content-Range response body gets a `not_scannable` event (reason "partial"), as in JS.
+- **Go and JVM observe mode:** the content encoding is read from the app's headers before the head leaves the guard
+  (`WriteHeader` / `Flush` / `flushBuffer`), so compression mounted outside the guard no longer marks plaintext bodies
+  `not_scannable`.
+- **Go:** `Event.Reason` is `"encoding"`, `"charset"` or `"partial"` on a `not_scannable` tripwire event; `OnError` is
+  warned once per guard per reason.
+- **Python:** a clean, non-empty 206 / `Content-Range` body gets a `not_scannable` event with reason `"partial"` in
+  ASGI, WSGI and Django, both modes (a marker in it still blocks / is observed; an undecodable charset wins, as in
+  guard.js). `not_scannable` events now carry `reason` after `ref`, as in JS (`encoding` / `charset` / `partial`, plus
+  the Python-only `file` / `async` / `unscanned`); the Python runner advertises `charset` and `partial`, so those shared
+  vectors now run. `feeds.py` describes the `charset` and `partial` reasons as feeds.js does.
+- **JVM:** one decision event per response, as guard.js: an observe-mode `sendError(sc, msg)` after a committed body
+  that carried a marker no longer adds a second `observed` event (after the commit the container never sends `msg`, so
+  it is not counted).
+<!-- FIN-B: Rust tower layer API line (final shape) + version note goes here. -->
 - **Response tripwire (JavaScript): review fixes.** (1) With `compression()` mounted OUTSIDE the guard (the README's own
   setup), `express()` no longer mistakes the outer layer's `Content-Encoding: gzip` for the app's: the app's
   content-encoding is snapshotted once, just before the head or the first byte leaves the guard, and only that snapshot
