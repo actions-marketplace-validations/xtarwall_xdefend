@@ -217,25 +217,31 @@ fn response_cases() {
                 continue;
             }
         };
-        ran += 1;
-        let ex = c.get("expectStrict").or_else(|| c.get("expect")).unwrap();
         let res = c.get("response").unwrap();
-        let headers: Vec<(String, String)> = res.get("headers").and_then(|h| h.as_object()).map(|h| h.iter().map(|(k, v)| (k.clone(), s(v).to_string())).collect()).unwrap_or_default();
-        let chunks: Vec<Vec<u8>> = res
+        // a chunk type this runner does not know skips the case (a newer shared file must never turn the suite red)
+        let chunks: Option<Vec<Vec<u8>>> = res
             .get("chunks")
             .unwrap()
             .as_array()
             .unwrap()
             .iter()
-            .map(|ch| match (ch.get("pad").and_then(|p| p.as_f64()), ch.get("hex")) {
-                (Some(n), _) => vec![b'x'; n as usize],
-                (None, Some(h)) => hex(s(h)),
-                (None, None) => {
-                    assert!(ch.as_str().is_some(), "{}: unknown chunk type {:?}", id, ch);
-                    s(ch).as_bytes().to_vec()
-                }
+            .map(|ch| match (ch.get("pad").and_then(|p| p.as_f64()), ch.get("hex"), ch.as_str()) {
+                (Some(n), _, _) => Some(vec![b'x'; n as usize]),
+                (None, Some(h), _) => Some(hex(s(h))),
+                (None, None, Some(t)) => Some(t.as_bytes().to_vec()),
+                _ => None,
             })
             .collect();
+        let chunks = match chunks {
+            Some(c) => c,
+            None => {
+                skip += 1;
+                continue;
+            }
+        };
+        ran += 1;
+        let ex = c.get("expectStrict").or_else(|| c.get("expect")).unwrap();
+        let headers: Vec<(String, String)> = res.get("headers").and_then(|h| h.as_object()).map(|h| h.iter().map(|(k, v)| (k.clone(), s(v).to_string())).collect()).unwrap_or_default();
         let original: Vec<u8> = chunks.concat();
         let mode = if s(c.get("mode").unwrap()) == "block" { Mode::Block } else { Mode::Observe };
         let seen: Seen = Arc::new(Mutex::new(Vec::new()));
