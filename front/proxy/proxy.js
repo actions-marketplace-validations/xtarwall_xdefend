@@ -193,7 +193,7 @@ export function createProxy(opts = {}) {
         tripLog(blocking ? "blocked" : "observed", "partial_content", blocking ? 502 : null, req, ip);
         if (blocking) { done = true; ur.on("error", () => {}); upReq.destroy(); answer(res, { status: 502, text: "Bad Gateway" }); return; }
       }
-      ur.on("error", (e) => { onError(e); res.destroy(); });
+      ur.on("error", (e) => { if (done) return; onError(e); res.destroy(); });   // done: answered here (hold() refused it), the destroy is ours
       ur.on("end", () => { done = true; });
       const ctype = String(outHeaders["content-type"] ?? "");
       const cenc = String(outHeaders["content-encoding"] ?? "").trim().toLowerCase();
@@ -202,7 +202,7 @@ export function createProxy(opts = {}) {
       res.writeHead(ur.statusCode || 502, ur.statusMessage, outHeaders);
       ur.pipe(res);
     });
-    res.on("close", () => { if (!res.writableFinished) upReq.destroy(); });
+    res.on("close", () => { if (!res.writableFinished) { done = true; upReq.destroy(); } });   // the client left: not an upstream error
     req.on("error", () => upReq.destroy());
     if (peek) {
       for (const c of peek.chunks) upReq.write(c);

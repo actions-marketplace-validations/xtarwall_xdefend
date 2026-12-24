@@ -540,7 +540,8 @@ const firstBytes = (port, path) => new Promise((resolve, reject) => {
 test("traps e2e: block-mode tripwire scan bound: a stalled response is released after ~1 s (open: scanned bytes then live; closed: 403)", async () => {
   const u = await stallUpstream();
   const open = await trapOptions({ XDEFEND_TRIPWIRE_MARKERS: SECRET_MARKER });
-  const o = await front({ upstream: u.url, mode: "block", tripwire: open.tripwire });
+  const errs = [];
+  const o = await front({ upstream: u.url, mode: "block", tripwire: open.tripwire, onError: (e) => errs.push(e) });
   const r = await firstBytes(o.port, "/stall");   // the upstream never ends: the bytes arrive before it does
   assert.equal(r.status, 200);
   assert.equal(r.text, "hello-clean");
@@ -549,7 +550,7 @@ test("traps e2e: block-mode tripwire scan bound: a stalled response is released 
   assert.deepEqual({ xdefend: line.xdefend, status: line.status, bytesScanned: line.bytesScanned, rule: line.rule }, { xdefend: "not_scannable", status: null, bytesScanned: 11, rule: "response.tripwire" });
   // closed: refused 403, the held bytes never delivered, the upstream connection dropped
   const closed = await trapOptions({ XDEFEND_TRIPWIRE_MARKERS: SECRET_MARKER, XDEFEND_TRIPWIRE_ON_TIMEOUT: "closed" });
-  const c = await front({ upstream: u.url, mode: "block", tripwire: closed.tripwire });
+  const c = await front({ upstream: u.url, mode: "block", tripwire: closed.tripwire, onError: (e) => errs.push(e) });
   const before = u.st.closed;
   const r2 = await send(c.port, { path: "/stall" });
   assert.equal(r2.status, 403);
@@ -565,6 +566,8 @@ test("traps e2e: block-mode tripwire scan bound: a stalled response is released 
     assert.equal(f.logs.filter((l) => l.rule === "response.tripwire" && l.markers === 1 && l.xdefend === "blocked").length, 1);
   }
   assert.ok(!JSON.stringify([...o.logs, ...c.logs]).includes(SECRET_MARKER));
+  await new Promise((r3) => setTimeout(r3, 50));
+  assert.equal(errs.length, 0, `onError on our own destroy: ${errs.map((e) => e.message).join("; ")}`);   // dropping the upstream is not an error
   // an event stream is never held
   const sse = await firstBytes(c.port, "/sse");
   assert.equal(sse.status, 200);
