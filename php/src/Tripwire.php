@@ -377,7 +377,60 @@ final class Tripwire
                 // unknown to iconv too
             }
         }
-        return null;
+        return self::native($b, $charset);
+    }
+
+    /**
+     * decoders written in PHP for the encodings a byte-order mark can name (UTF-16LE/BE, UTF-32LE/BE) and Latin-1, so a
+     * PHP built without mbstring and iconv still reads them (else a BOM body labelled utf-8 would carry a marker out
+     * unseen). Anything else returns null (the caller then flags it not_scannable).
+     */
+    private static function native(string $b, string $charset): ?string
+    {
+        $u = strtoupper(str_replace('_', '-', trim($charset)));
+        if (in_array($u, ['ISO-8859-1', 'ISO8859-1', 'LATIN1', 'LATIN-1', 'L1', 'US-ASCII', 'ASCII'], true)) {
+            $out = '';
+            $len = strlen($b);
+            for ($i = 0; $i < $len; $i++) {
+                $out .= self::utf8(ord($b[$i]));
+            }
+            return $out;
+        }
+        $fmt = ['UTF-16LE' => [2, 'v'], 'UTF-16BE' => [2, 'n'], 'UTF-32LE' => [4, 'V'], 'UTF-32BE' => [4, 'N']][$u] ?? null;
+        if ($fmt === null) {
+            return null;
+        }
+        [$w, $code] = $fmt;
+        $even = intdiv(strlen($b), $w) * $w;
+        $units = $even > 0 ? array_values(unpack($code . '*', substr($b, 0, $even))) : [];
+        $out = '';
+        $n = count($units);
+        for ($i = 0; $i < $n; $i++) {
+            $c = $units[$i];
+            if ($w === 2 && $c >= 0xD800 && $c <= 0xDBFF && $i + 1 < $n && $units[$i + 1] >= 0xDC00 && $units[$i + 1] <= 0xDFFF) {
+                $c = 0x10000 + (($c - 0xD800) << 10) + ($units[++$i] - 0xDC00);
+            }
+            $out .= self::utf8($c);
+        }
+        return $out;
+    }
+
+    /** one code point as UTF-8; a lone surrogate or a value past U+10FFFF becomes U+FFFD */
+    private static function utf8(int $c): string
+    {
+        if ($c < 0 || $c > 0x10FFFF || ($c >= 0xD800 && $c <= 0xDFFF)) {
+            $c = 0xFFFD;
+        }
+        if ($c < 0x80) {
+            return chr($c);
+        }
+        if ($c < 0x800) {
+            return chr(0xC0 | ($c >> 6)) . chr(0x80 | ($c & 0x3F));
+        }
+        if ($c < 0x10000) {
+            return chr(0xE0 | ($c >> 12)) . chr(0x80 | (($c >> 6) & 0x3F)) . chr(0x80 | ($c & 0x3F));
+        }
+        return chr(0xF0 | ($c >> 18)) . chr(0x80 | (($c >> 12) & 0x3F)) . chr(0x80 | (($c >> 6) & 0x3F)) . chr(0x80 | ($c & 0x3F));
     }
 
     /** the 403 a block-mode hit answers with */
