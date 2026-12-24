@@ -13,8 +13,9 @@ namespace XDefend;
  * blockSeconds. Any error inside the guard lets the request through (fail open; onError is told), except a regex
  * engine error on request input, which is answered as body.uninspectable (never a silent pass).
  *
- * The 429 / decoy-block tables live in this object: under PHP-FPM or mod_php each request starts a fresh process
- * state, so they hold only within one long-running process (RoadRunner, Swoole, ReactPHP, a test). See README.md.
+ * The 429 / decoy-block tables live in this object. Under PHP-FPM, mod_php, CGI or `php -S` every request starts with
+ * fresh state, so there they are also kept in a shared store (SharedState: APCu, else a locked file; option
+ * sharedState, on by default in those SAPIs, off under plain CLI where a long-running server keeps this object).
  */
 final class XDefend
 {
@@ -23,7 +24,7 @@ final class XDefend
     private const CONSOLE_OPTIONS = ['consoleUrl', 'orgId', 'tripKey', 'fetch', 'reporter', 'trap'];
     private const KNOWN = ['mode', 'allowBlock', 'disable', 'decoys', 'blockSeconds', 'rateLimit', 'inspectBody', 'maxBody', 'maxRead',
         'maxUpload', 'ipOf', 'proxyHops', 'maxSources', 'strictUploads', 'hints', 'now', 'onError',
-        'onEvent', 'denyList', 'identityOf', 'identityTimeoutMs', 'responseTripwire'];
+        'onEvent', 'denyList', 'identityOf', 'identityTimeoutMs', 'responseTripwire', 'sharedState'];
     // identityOf's result is bounded by this many ms in the async ports (guard.js IDENTITY_TIMEOUT_MS). PHP has no
     // async/threads, so identityOf is called synchronously and this is accepted for PARITY only (clamped, never raced).
     private const IDENTITY_TIMEOUT_MS = ['default' => 50, 'min' => 1, 'max' => 5000];
@@ -64,6 +65,7 @@ final class XDefend
     /** @var callable|null the local, fast, PII-light event sink (opt-in, default off); never network, never async */
     private $onEvent = null;
     private ?Tripwire $trip = null;
+    private ?SharedState $store = null;
     /** @var array<string,true>|null the opaque deny-list as a set (null = feature off) */
     private ?array $denySet = null;
     /** @var callable|null returns the request's opaque identity token(s) (null = feature off) */
@@ -169,6 +171,131 @@ final class XDefend
         $this->identityTimeoutMs = self::clamp($o['identityTimeoutMs'] ?? null, self::IDENTITY_TIMEOUT_MS);
 
         $this->heap = new \SplMinHeap();
+        // SHARED STATE (decoy blocks + rate limits across requests): see SharedState. A bad option throws here; a
+        // store that fails at run time reaches onError and the guard carries on with per-process state.
+        $this->store = SharedState::fromOption($o['sharedState'] ?? null);
+    }
+
+    /** which shared store this guard uses: 'apcu', 'file' or null (per-process state only) */
+    public function sharedState(): ?string
+    {
+        return $this->store !== null ? $this->store->backend() : null;
+    }
+
+    /** the source keys as the tables hold them: HMAC-hashed when a shared store is on (it never stores an address) */
+    private function srcKeys($ip): ?array
+    {
+        $k = self::sourceKeys($ip);
+        if ($k === null || $this->store === null) {
+            return $k;
+        }
+        try {
+            return array_map([$this->store, 'hashKey'], $k);
+        } catch (\Throwable $e) {
+            $this->storeFailed($e);
+            return $k;
+        }
+    }
+
+    private function srcKey($ip): ?string
+    {
+        $k = $this->srcKeys($ip);
+        return $k ? $k[0] : null;
+    }
+
+    private function storeFailed(\Throwable $e): void
+    {
+        $this->onError($e);
+        $this->store = null; // per-process state from here on (fail open), never a shut door
+    }
+
+    /** load the shared tables before a block-mode decision (a shared lock; any failure = per-process state) */
+    private function pull(): void
+    {
+        if ($this->store === null) {
+            return;
+        }
+        try {
+            $this->store->hashKey('');  // the key first: a store that cannot hash is turned off before any table is read
+            $this->import($this->store->read());
+        } catch (\Throwable $e) {
+            $this->storeFailed($e);
+        }
+    }
+
+    /** run one table change (a decoy block, a repeat match) as a locked read-modify-write of the shared store */
+    private function persist(callable $change): void
+    {
+        if ($this->store === null) {
+            $change();
+            return;
+        }
+        $ran = false;
+        try {
+            $this->store->update(function (?array $cur) use ($change, &$ran): array {
+                $this->import($cur);
+                $ran = true;
+                $change();
+                return $this->export();
+            });
+        } catch (\Throwable $e) {
+            $this->storeFailed($e);
+            if (!$ran) {
+                $change();
+            }
+        }
+    }
+
+    private function import(?array $t): void
+    {
+        $num = static fn ($v) => (is_int($v) || is_float($v)) && is_finite((float) $v);
+        $this->blocked = [];
+        $this->holds = [];
+        $this->counts = [];
+        $this->nets = [];
+        foreach ((array) ($t['b'] ?? []) as $k => $u) {
+            if ($num($u)) {
+                $this->blocked[(string) $k] = (float) $u;
+            }
+        }
+        foreach ((array) ($t['h'] ?? []) as $k => $u) {
+            if ($num($u)) {
+                $this->holds[(string) $k] = (float) $u;
+            }
+        }
+        foreach ((array) ($t['c'] ?? []) as $k => $w) {
+            if (is_array($w) && count($w) === 4 && $num($w[0] ?? null) && $num($w[1] ?? null) && $num($w[2] ?? null)
+                && is_array($w[3] ?? null) && count($w[3]) === 2 && is_string($w[3][0] ?? null) && is_string($w[3][1] ?? null)) {
+                $k = (string) $k;
+                $this->counts[$k] = [(float) $w[0], (float) $w[1], (float) $w[2], [$w[3][0], $w[3][1]]];
+                foreach ($this->counts[$k][3] as $p) {
+                    $this->nets[$p][$k] = true;
+                }
+            }
+        }
+        $this->heap = new \SplMinHeap();
+        foreach ($this->blocked as $key => $u) {
+            $this->heap->insert([$u, (string) $key]);
+        }
+    }
+
+    /** the tables to store: expired entries dropped, at most SharedState::MAX_ENTRIES each (the newest kept) */
+    private function export(): array
+    {
+        $t = $this->now();
+        $max = SharedState::MAX_ENTRIES;
+        $b = array_filter($this->blocked, static fn ($u) => $u > $t);
+        if (count($b) > $max) {
+            arsort($b);
+            $b = array_slice($b, 0, $max, true);
+        }
+        $h = array_filter($this->holds, static fn ($u) => $u > $t);
+        $c = $this->counts;
+        if ($this->rl) {
+            $span = 2 * $this->rl['perMs'];
+            $c = array_filter($c, static fn ($w) => $t - $w[0] < $span);
+        }
+        return ['b' => $b, 'h' => array_slice($h, -$max, null, true), 'c' => array_slice($c, -$max, null, true)];
     }
 
     // ---- option numbers (JavaScript Number(v), then guard.js clamp) ----------------------------------------------
@@ -362,7 +489,7 @@ final class XDefend
 
     private function blockIp($ip, float $ms): void
     {
-        $k = self::sourceKey($ip);
+        $k = $this->srcKey($ip);
         if (!$k || $ms <= 0) {
             return;
         }
@@ -386,7 +513,7 @@ final class XDefend
 
     public function isBlocked($ip): bool
     {
-        $k = self::sourceKey($ip);
+        $k = $this->srcKey($ip);
         if (!$k || !isset($this->blocked[$k])) {
             return false;
         }
@@ -399,7 +526,7 @@ final class XDefend
 
     public function isHeld($ip): bool
     {
-        $k = self::sourceKey($ip);
+        $k = $this->srcKey($ip);
         return $k !== null && isset($this->holds[$k]) && $this->holds[$k] > $this->now();
     }
 
@@ -446,7 +573,7 @@ final class XDefend
 
     private function noteMatch($ip): void
     {
-        $keys = self::sourceKeys($ip);
+        $keys = $this->srcKeys($ip);
         $rl = $this->rl;
         if (!$rl || !$keys) {
             return;
@@ -516,7 +643,7 @@ final class XDefend
         if (!$rl) {
             return 0;
         }
-        $k = self::sourceKey($ip);
+        $k = $this->srcKey($ip);
         if (!$k) {
             return 0;
         }
@@ -684,6 +811,7 @@ final class XDefend
             $blocking = $this->mode() === 'block';
             $wait = 0;
             if ($blocking) {
+                $this->pull();
                 if ($this->isBlocked($ip)) {
                     return ['respond' => self::resp($resp['blocked']), 'rule' => null];
                 }
@@ -704,7 +832,11 @@ final class XDefend
                 }
                 if ($hit) {
                     try {
-                        $this->blockIp($ip, $this->blockMs);
+                        if ($blocking) {
+                            $this->persist(fn () => $this->blockIp($ip, $this->blockMs));
+                        } else {
+                            $this->blockIp($ip, $this->blockMs);
+                        }
                     } catch (\Throwable $e) {  // the decoy answer is decided: a bookkeeping error never undoes it
                         $this->onError($e);
                     }
@@ -814,7 +946,7 @@ final class XDefend
                 return ['respond' => self::resp($resp['blocked']), 'rule' => $r];
             }
             try {
-                $this->noteMatch($ip);
+                $this->persist(fn () => $this->noteMatch($ip));
             } catch (\Throwable $e) {
                 $this->onError($e);
             }

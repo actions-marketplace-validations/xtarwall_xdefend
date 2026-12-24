@@ -17,7 +17,7 @@ final class Server
         $port = (int) substr((string) stream_socket_get_name($s, false), strrpos((string) stream_socket_get_name($s, false), ':') + 1);
         fclose($s);
         $cmd = array_merge([PHP_BINARY], $args[0], ['-S', '127.0.0.1:' . $port], $args[1]);
-        $proc = proc_open($cmd, [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, null, $env + getenv());
+        $proc = proc_open($cmd, [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, null, $env + ['XDEFEND_SHARED_STATE' => '0'] + getenv());
         for ($i = 0; $i < 100; $i++) {
             $c = @stream_socket_client('tcp://127.0.0.1:' . $port, $no, $str, 0.2);
             if ($c) {

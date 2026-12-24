@@ -355,7 +355,9 @@ final class Globals
     /** options from the environment, for php/prepend.php: XDEFEND_MODE, XDEFEND_DISABLE (comma list), XDEFEND_HINTS
      *  (0 / false = off), XDEFEND_PROXY_HOPS, XDEFEND_MAX_READ, XDEFEND_MAX_UPLOAD, and the response tripwire:
      *  XDEFEND_TRIPWIRE_MARKERS (comma list) or XDEFEND_TRIPWIRE_MARKERS_FILE (one per line), XDEFEND_TRIPWIRE_MAX_SCAN
-     *  (see tripwireFromEnv; a bad tripwire setting is logged and leaves only the tripwire off) */
+     *  (see tripwireFromEnv; a bad tripwire setting is logged and leaves only the tripwire off), and the shared store
+     *  for decoy blocks and rate limits: XDEFEND_SHARED_STATE (0 / false / off = per-process state only; 1 / true / on
+     *  = on even under plain CLI) and XDEFEND_SHARED_STATE_DIR (the folder of the file store) */
     public static function optionsFromEnv(): array
     {
         $env = static function (string $k) {
@@ -379,6 +381,15 @@ final class Globals
             if (($v = $env($k)) !== null) {
                 $o[$n] = $v;
             }
+        }
+        $ss = $env('XDEFEND_SHARED_STATE');
+        $ssDir = $env('XDEFEND_SHARED_STATE_DIR');
+        if ($ss !== null && in_array(Js::lower(trim($ss)), ['0', 'false', 'off', 'no'], true)) {
+            $o['sharedState'] = false;
+        } elseif ($ssDir !== null) {
+            $o['sharedState'] = ['dir' => $ssDir];
+        } elseif ($ss !== null && in_array(Js::lower(trim($ss)), ['1', 'true', 'on', 'yes'], true)) {
+            $o['sharedState'] = true;
         }
         try {
             $t = self::tripwireFromEnv($env);
