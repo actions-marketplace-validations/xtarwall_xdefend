@@ -770,6 +770,7 @@ def asgi_middleware(guard, app):
             await app(scope, receive, send)
             return
         replay = _Replay(receive)
+        info = None
         try:
             headers = _headers_from_asgi(scope)
             raw = scope.get("raw_path")
@@ -826,7 +827,20 @@ def asgi_middleware(guard, app):
             d = None
 
         if not d or not d["respond"]:
-            await app(scope, replay, send)
+            tsend = None
+            if guard._trip is not None and info is not None:
+                try:
+                    from .tripwire import AsgiSend
+                    tsend = AsgiSend(guard, info, send)
+                except Exception as e:  # fail open: the response is not wrapped
+                    guard._on_error(e)
+            if tsend is None:
+                await app(scope, replay, send)
+                return
+            try:
+                await app(scope, replay, tsend)
+            finally:
+                await tsend.finish()
             return
         if replay.spool is not None:
             replay.spool.close()
@@ -1032,13 +1046,18 @@ def _read_wsgi_all(environ, scan):
 
 def wsgi_middleware(guard, app):
     def middleware(environ, start_response):
+        info = None
         try:
-            d = guard.decide(info_from_environ(guard, environ, lambda cap: _read_wsgi_body(environ, cap),
-                                               lambda scan: _read_wsgi_all(environ, scan)))
+            info = info_from_environ(guard, environ, lambda cap: _read_wsgi_body(environ, cap),
+                                     lambda scan: _read_wsgi_all(environ, scan))
+            d = guard.decide(info)
         except Exception as e:  # fail open
             guard._on_error(e)
             d = None
         if not d or not d["respond"]:
+            if guard._trip is not None and info is not None:
+                from .tripwire import wsgi_call
+                return wsgi_call(guard, info, app, environ, start_response)
             return app(environ, start_response)
         r = d["respond"]
         ct = SPEC["guard"]["responses"]["contentType"]

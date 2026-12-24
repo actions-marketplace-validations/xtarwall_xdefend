@@ -227,7 +227,8 @@ class Guard(object):
         known = {"mode", "allow_block", "allowBlock", "disable", "rules", "decoys", "block_seconds", "blockSeconds", "rate_limit", "rateLimit",
                  "inspect_body", "inspectBody", "max_body", "maxBody", "max_read", "maxRead", "max_upload", "maxUpload", "ip_of", "ipOf", "proxy_hops", "proxyHops", "max_sources", "maxSources",
                  "strict_uploads", "strictUploads", "hints", "now", "on_error", "onError",
-                 "on_event", "onEvent", "deny_list", "denyList", "identity_of", "identityOf", "identity_timeout_ms", "identityTimeoutMs"}
+                 "on_event", "onEvent", "deny_list", "denyList", "identity_of", "identityOf", "identity_timeout_ms", "identityTimeoutMs",
+                 "response_tripwire", "responseTripwire"}
         unknown = [k for k in o if k not in known]
         if unknown:
             raise TypeError("xdefend: unknown option(s): " + ", ".join(sorted(unknown)))
@@ -311,6 +312,11 @@ class Guard(object):
         # the awaited (coroutine) identity_of is bounded by this many ms (fail open on timeout); clamped to [min, max].
         self._identity_timeout_ms = _clamp(_opt(o, "identity_timeout_ms", "identityTimeoutMs"), IDENTITY_TIMEOUT_MS)
         self._identity_slots = threading.BoundedSemaphore(IDENTITY_THREAD_SLOTS) if self._identity_deny else None
+        # RESPONSE TRIPWIRE (opt-in, default OFF): scan the OUTGOING response of the ready-made adapters for operator-
+        # planted honey-markers; see tripwire.py. None = off (the adapters do not wrap the response at all).
+        from .tripwire import parse_tripwire
+        self._trip = parse_tripwire(_opt(o, "response_tripwire", "responseTripwire"), _opt, _clamp)
+        self._trip_warned = set()
         self.proxy_hops = int(_clamp(_opt(o, "proxy_hops", "proxyHops"), G["proxyHops"]))
         self._max_sources = _clamp(_opt(o, "max_sources", "maxSources"), G["maxSources"])
         ip_of = _opt(o, "ip_of", "ipOf")
@@ -388,6 +394,20 @@ class Guard(object):
         return {"type": ev_type, "action": action, "ruleId": rule_id, "ref": ref, "method": method, "path": path,
                 "ip": info.get("ip"), "asn": info.get("asn"), "country": info.get("country"), "userAgent": ua,
                 "timestamp": self._ev_now()}
+
+    def _trip_event(self, info, action, count):
+        """one response_tripwire event (observed / blocked): ref is the COUNT of distinct markers found, as a string."""
+        self._emit(lambda: self._ev("response_tripwire", action, info, None, str(count)))
+
+    def _trip_not_scannable(self, info, message):
+        """a content-encoded response passed through unscanned: warned ONCE per guard (on_error + one not_scannable
+        event, ref None), as guard.js does -- a mounting mistake, not a per-request event."""
+        with self._lock:
+            if "encoding" in self._trip_warned:
+                return
+            self._trip_warned.add("encoding")
+        self._on_error(RuntimeError(message))
+        self._emit(lambda: self._ev("response_tripwire", "not_scannable", info, None, None))
 
     def _race_identity(self, result):
         """bound an operator-supplied identity_of result. A plain (synchronous) value -- the documented, ideal path --

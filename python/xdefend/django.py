@@ -6,7 +6,15 @@ from .guard import create_guard
 from .rules import SPEC
 
 
+def _forbidden():
+    from django.http import HttpResponse
+    R = SPEC["guard"]["responses"]
+    return HttpResponse(R["blocked"]["text"], status=R["blocked"]["status"], content_type=R["contentType"])
+
+
 class XDefendMiddleware(object):
+    _refusal = staticmethod(_forbidden)
+
     sync_capable = True
     async_capable = False
 
@@ -45,12 +53,19 @@ class XDefendMiddleware(object):
                     cl = None
                 request._stream = spool_stream(request._stream, cl, scan)
                 return True
-            d = self.guard.decide(info_from_environ(self.guard, request.META, read_body, read_all))
+            info = info_from_environ(self.guard, request.META, read_body, read_all)
+            d = self.guard.decide(info)
         except Exception as e:  # fail open
             self.guard._on_error(e)
             d = None
         if not d or not d["respond"]:
-            return self.get_response(request)
+            response = self.get_response(request)
+            if self.guard._trip is not None and d is not None:
+                # RESPONSE TRIPWIRE (opt-in): scan the view's response; keep GZipMiddleware BELOW this middleware in
+                # MIDDLEWARE (it then compresses after the scan), or every response is passed through unscanned
+                from .tripwire import django_response
+                return django_response(self.guard, info, response, self._refusal)
+            return response
         from django.http import HttpResponse
         r = d["respond"]
         resp = HttpResponse(r["text"], status=r["status"], content_type=SPEC["guard"]["responses"]["contentType"])
