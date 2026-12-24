@@ -1028,7 +1028,8 @@ case marked `requires` runs only in the ports that advertise that capability).
   `X-Lighttpd-Send-File` header: the front server sends a file the guard never sees; JavaScript, Python, Go, JVM,
   .NET), `upgrade` (a 101 or hijacked connection; Go, JVM, .NET), `unscanned` (Go `Check`, which cannot see the
   response; Python: a body sent before the head), `async` (JVM after `startAsync()`; Python: a Django async streaming
-  response), `file` (Python: an ASGI pathsend), and `scan_timeout` (JavaScript Worker). The feeds formatters
+  response), `file` (Python: an ASGI pathsend), and `scan_timeout` (JavaScript Worker). PHP, Ruby and Rust events carry
+  no `reason` yet (the cause is in the `onError` warning). The feeds formatters
   (`describeFeedEvent` and the ports' copies) give each its own sentence.
 - **A byte-order mark wins.** A body that starts with a BOM is also read in the encoding the mark names, whatever the
   declared charset: UTF-16 LE / BE and UTF-32 LE / BE in JavaScript, Python, Go, the JVM and .NET (`FF FE 00 00` is read

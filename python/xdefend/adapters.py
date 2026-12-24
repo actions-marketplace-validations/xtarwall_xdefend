@@ -831,7 +831,8 @@ def asgi_middleware(guard, app):
             if guard._trip is not None:
                 try:
                     if info is None:
-                        info = fallback_info(scope.get("method"), scope.get("path"), (scope.get("client") or [None])[0])
+                        info = fallback_info(scope.get("method"), (scope.get("root_path") or "") + (scope.get("path") or "/"),
+                                             (scope.get("client") or [None])[0], lambda: _headers_from_asgi(scope))
                     from .tripwire import AsgiSend
                     tsend = AsgiSend(guard, info, send)
                 except Exception as e:  # fail open: the response is not wrapped
@@ -867,14 +868,28 @@ def _headers_from_environ(env):
     return h
 
 
-def fallback_info(method, path, ip):
-    """the minimal request info (method, path without the query, peer IP) the response tripwire uses when building the
-    full info failed: the guard fails open, the tripwire never does. Never raises."""
+def fallback_info(method, path, ip, headers=None):
+    """the minimal request info (method, path without the query, headers, peer IP) the response tripwire uses when
+    building the full info failed: the guard fails open, the tripwire never does. ``headers`` is a callable returning
+    the header dict (its failure leaves them empty). Never raises."""
     try:
         p = str(path or "/").split("?", 1)[0] or "/"
     except Exception:
         p = "/"
-    return {"method": str(method or "GET"), "url": p, "headers": {}, "ip": ip if isinstance(ip, str) else None}
+    try:
+        h = dict(headers()) if headers else {}
+    except Exception:
+        h = {}
+    return {"method": str(method or "GET"), "url": p, "headers": h, "ip": ip if isinstance(ip, str) else None}
+
+
+def fallback_info_environ(env):
+    """fallback_info from a WSGI environ / Django request.META. Never raises."""
+    try:
+        path = (env.get("SCRIPT_NAME", "") or "") + (env.get("PATH_INFO", "") or "")
+    except Exception:
+        path = "/"
+    return fallback_info(env.get("REQUEST_METHOD"), path, env.get("REMOTE_ADDR"), lambda: _headers_from_environ(env))
 
 
 def info_from_environ(guard, env, read_body=None, read_all=None):
@@ -1083,7 +1098,7 @@ def wsgi_middleware(guard, app):
         if not d or not d["respond"]:
             if guard._trip is not None:
                 if info is None:
-                    info = fallback_info(environ.get("REQUEST_METHOD"), environ.get("PATH_INFO"), environ.get("REMOTE_ADDR"))
+                    info = fallback_info_environ(environ)
                 from .tripwire import wsgi_call
                 return wsgi_call(guard, info, app, environ, start_response)
             return app(environ, start_response)

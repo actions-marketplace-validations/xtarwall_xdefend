@@ -892,6 +892,7 @@ def test_the_tripwire_runs_with_a_fallback_info_when_request_info_fails(monkeypa
         assert _trip(evs) == [("blocked", "1", None)], (adapter, evs)
         ev = [e for e in evs if e["type"] == "response_tripwire"][0]
         assert ev["method"] == "GET" and ev["path"] == "/export" and "SECRET" not in json.dumps(ev), (adapter, ev)
+        assert ev["ip"] == "203.0.113.5" and ev["userAgent"] == UA, (adapter, ev)  # the peer IP (no proxy hops)
 
 
 # ---- FIX-LIST-XDB #24: an alternate charset that fails to decode keeps the UTF-8 reading ---------------------------
