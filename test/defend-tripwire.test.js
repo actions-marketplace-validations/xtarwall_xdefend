@@ -840,6 +840,28 @@ test("worker: an offloaded response gets a not_scannable offload event, body-les
   assert.equal(res.status, 403);
 });
 
+test("worker: the shared offload cases (conformance/tripwire-cases.json) give the express() answers, in the same event order", async () => {
+  const { readFileSync } = await import("node:fs");
+  const doc = JSON.parse(readFileSync(new URL("../conformance/tripwire-cases.json", import.meta.url), "utf8"));
+  const cases = doc.responses.filter((c) => (c.requires || []).includes("offload"));
+  assert.ok(cases.some((c) => c.id === "observe-offload-hit"), "the observe-offload-hit case is in the shared file");
+  const bytes = (ch) => (typeof ch === "string" ? Buffer.from(ch, "utf8") : ch.hex !== undefined ? Buffer.from(ch.hex, "hex") : Buffer.alloc(ch.pad, "x"));
+  for (const c of cases) {
+    if (c.flushAfter !== undefined) continue;   // a Worker has no explicit flush
+    const events = [];
+    const g = createLiveGuard({ mode: c.mode, hints: false, onEvent: (e) => events.push(e), responseTripwire: c.tripwire });
+    const original = Buffer.concat(c.response.chunks.map(bytes));
+    const fetchFn = g.worker(async () => new Response(original.length ? original : null, { status: c.response.status, headers: c.response.headers }));
+    const tasks = [];
+    const res = await fetchFn(new Request("https://app.example/export?token=SECRET", { headers: { "user-agent": "tripwire-conformance/1" } }), {}, { waitUntil: (p) => tasks.push(p) });
+    const body = Buffer.from(await res.arrayBuffer());
+    await Promise.allSettled(tasks);
+    assert.equal(res.status, c.expect.status, c.id);
+    assert.equal(body.equals(original) ? "original" : body.toString("utf8") === "Forbidden" ? "Forbidden" : "OTHER", c.expect.body, c.id);
+    assert.deepEqual(events.filter((e) => e.type === "response_tripwire").map((e) => ({ action: e.action, ref: e.ref })), c.expect.events, c.id);
+  }
+});
+
 test("express block: a writeHead after the head left throws ERR_HTTP_HEADERS_SENT like plain Node (while buffering the last one wins)", async () => {
   const seen = [];
   const g = createLiveGuard({ mode: "block", responseTripwire: { markers: [MARK] } });

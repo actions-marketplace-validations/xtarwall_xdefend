@@ -1,7 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.1.6 — 2026-12-24
 
+The JavaScript package `@xtarwall/xdefend` (npm, JSR) and the Python, JVM, .NET and Ruby packages move to 0.1.6; Go is tagged
+`go/v0.1.6` and the PHP split `v0.1.6`. The Rust crate moves to **0.3.0** (an API change: `Options` gained the public field
+`response_tripwire`, `Event` gained `reason`, and the new `XDefendTripLayer`; crates.io already holds 0.2.0).
+
+- **Response tripwire (JavaScript): `worker()` event order on an offloaded response in observe mode.** An offloaded
+  response (`X-Sendfile` / `X-Accel-Redirect` / ...) whose own body carries a marker now gives the `not_scannable`
+  (`offload`) event first and then the `observed` one, as `express()` and the shared case `observe-offload-hit` do; the
+  shared offload cases now also run against `worker()` in `test/defend-tripwire.test.js`.
 - **Front door: trap settings.** The reverse proxy (`front/proxy`) now takes decoy routes (`XDEFEND_DECOY_ROUTES`),
   canary keys (`XDEFEND_CANARY_KEYS` or `_FILE`, hashed at start, never logged), honey records (`XDEFEND_HONEY_RECORDS`:
   the app names a served honey record in a response header the proxy strips), strict uploads
@@ -93,8 +101,8 @@
   naming `.tripwire()`. axum's `Body` implements `ResponseBody` only with feature `axum`; the `axum-core` dependency is
   removed. An undecodable charset is scanned as UTF-8 (`not_scannable` when clean and non-empty); UTF-16 labels other
   than `utf-16le` are read both ways; a clean 206 / `Content-Range` response is `not_scannable` (guard.js parity).
-  Version note: crates.io already has 0.2.0 (checked 24 Dec 2026) and `rust/Cargo.toml` still says 0.2.0; `Options`
-  gained the public field `response_tripwire`, so the crate needs 0.3.0 at its release (not bumped here).
+  Version note: crates.io already has 0.2.0 (checked 24 Dec 2026); `Options` gained the public field
+  `response_tripwire`, so the crate is released as 0.3.0.
 - **Response tripwire (JavaScript): PR #47 review fixes.** (1) A body that starts with a byte-order mark is also read in
   the encoding the mark names (UTF-16LE / UTF-16BE / UTF-32LE / UTF-32BE), whatever the declared charset or with none:
   a UTF-16 body labelled `charset=utf-8` used to leave in block mode with no event (a browser lets the BOM win). (2) A

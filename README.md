@@ -571,12 +571,12 @@ On Maven Central as `com.xtarwall:xdefend`:
 <dependency>
   <groupId>com.xtarwall</groupId>
   <artifactId>xdefend</artifactId>
-  <version>0.1.5</version>
+  <version>0.1.6</version>
 </dependency>
 ```
 
 ```kotlin
-implementation("com.xtarwall:xdefend:0.1.5") // Gradle
+implementation("com.xtarwall:xdefend:0.1.6") // Gradle
 ```
 
 Or build it from `jvm/` with `mvn install`.
@@ -717,7 +717,7 @@ cannot change), with no change to the app:
   `withXDefend` wrappers for AWS Lambda (API Gateway, ALB), Google Cloud Functions and Azure Functions, a Lambda@Edge
   handler for CloudFront, the proxy as a sidecar on Cloud Run or Azure Container Apps, and a Cloudflare Worker that
   guards and forwards to any origin.
-- **Traps in the front door too** (unreleased): decoy routes, canary keys, honey records, strict uploads, repeat-source
+- **Traps in the front door too** (from 0.1.6): decoy routes, canary keys, honey records, strict uploads, repeat-source
   limits and the response tripwire, set by environment variables on the reverse proxy (forward-auth takes decoys,
   canary keys and repeat limits); a bad value stops it from starting. Table in
   [front/README.md](front/README.md#trap-settings-decoys-canary-keys-honey-records-strict-uploads-repeat-limits-response-tripwire).
