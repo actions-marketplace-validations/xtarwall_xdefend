@@ -45,6 +45,10 @@ it gets 403 on its next requests, across PHP-FPM / mod_php / `php -S` requests t
 ]);
 ```
 
+Trying it from localhost or a LAN? Test with a public client address, or wire `onError`: a private peer or private
+`X-Forwarded-For` address is treated as shared, so the decoy still answers 404 but the block does not carry to the next
+request (`onError` says `shared block skipped: set proxyHops or ipOf`; details under the store below).
+
 **PSR-15 (Slim, Mezzio, any PSR-15 pipeline).** Needs `psr/http-server-middleware`:
 
 ```php

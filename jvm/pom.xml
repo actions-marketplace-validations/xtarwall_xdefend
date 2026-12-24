@@ -7,8 +7,8 @@
   <version>0.1.7</version>
   <packaging>jar</packaging>
   <name>XDefend for the JVM</name>
-  <description>The XDefend in-app guard for Java and Kotlin servers: local-only, the same rules and answers as the JavaScript, Python and Go guards.</description>
-  <url>https://github.com/xtarwall/xdefend</url>
+  <description>The XDefend in-app guard for Java and Kotlin servers: local-only, the same rules and answers as the JavaScript, Python and Go guards. Quick start (servlet filter, decoys, response tripwire): https://github.com/xtarwall/xdefend/blob/main/jvm/README.md</description>
+  <url>https://github.com/xtarwall/xdefend/blob/main/jvm/README.md</url>
   <licenses>
     <license>
       <name>Apache-2.0</name>
