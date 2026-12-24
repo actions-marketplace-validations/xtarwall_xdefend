@@ -153,13 +153,54 @@ public sealed class XDefendMiddleware
             if (ins.Body != null) ctx.Request.Body = ins.Body;
             var formFeature = GuardForm.For(ctx, ins);
             if (formFeature != null) ctx.Features.Set<IFormFeature>(formFeature);
+            // RESPONSE TRIPWIRE (opt-in): every body write goes through TripResponse; in block mode the app sees no Range /
+            // If-Range / Accept-Charset and Accept-Encoding: identity (put back before the held body is released, so a
+            // compression middleware OUTSIDE the guard still sees the client's own Accept-Encoding)
+            var bodyFeature = guard.trip != null ? ctx.Features.Get<IHttpResponseBodyFeature>() : null;
+            TripResponse trip = bodyFeature != null ? new TripResponse(guard, ins.info, ctx, guard.Mode == Mode.Block, bodyFeature) : null;
+            Dictionary<string, StringValues> saved = null;
+            if (trip != null)
+            {
+                if (guard.Mode == Mode.Block)
+                {
+                    saved = new Dictionary<string, StringValues>(StringComparer.OrdinalIgnoreCase);
+                    var h = ctx.Request.Headers;
+                    foreach (string n in new[] { "Range", "If-Range", "Accept-Charset", "Accept-Encoding" }) saved[n] = h.TryGetValue(n, out var v) ? v : StringValues.Empty;
+                    h.Remove("Range");
+                    h.Remove("If-Range");
+                    h.Remove("Accept-Charset");
+                    h["Accept-Encoding"] = "identity";
+                }
+                ctx.Features.Set<IHttpResponseBodyFeature>(trip);
+            }
             try
             {
-                await next(ctx).ConfigureAwait(false);
+                try
+                {
+                    await next(ctx).ConfigureAwait(false);
+                }
+                catch
+                {
+                    trip?.Abort();
+                    throw;
+                }
+                finally
+                {
+                    ctx.Request.Body = original;
+                    if (saved != null)
+                    {
+                        foreach (var kv in saved)
+                        {
+                            if (kv.Value.Count == 0) ctx.Request.Headers.Remove(kv.Key);
+                            else ctx.Request.Headers[kv.Key] = kv.Value;
+                        }
+                    }
+                }
+                if (trip != null) await trip.FinishAsync().ConfigureAwait(false);
             }
             finally
             {
-                ctx.Request.Body = original;
+                if (trip != null && ReferenceEquals(ctx.Features.Get<IHttpResponseBodyFeature>(), trip)) ctx.Features.Set(bodyFeature);
             }
         }
         finally

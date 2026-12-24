@@ -79,6 +79,41 @@ address: without `ProxyHops` / `IpOf` nothing is blocked or rate-limited by sour
 Regexes run on .NET's linear-time `RegexOptions.NonBacktracking` engine; the patterns it cannot read are small code checks,
 as in the Go port. Tests: `dotnet test` in `dotnet/`.
 
+## Response tripwire (opt-in, default off)
+
+Plant a marker that must never leave the app (a canary API key in a config row, a sentinel line in a secret file) and
+the middleware scans each outgoing response for it. Block mode answers 403 Forbidden (text/plain, every header the app
+set removed) instead of a response that carries one; observe mode delivers it and records a `response_tripwire` event
+(`Ref` = how many distinct markers were found, never a marker or a body byte).
+
+```csharp
+builder.Services.AddXDefend(o => o.Mode(Mode.Block).ResponseTripwire(new[] { "CANARY_7f3a9b2c4d" }));
+```
+
+- Limits (shared with every port, `conformance/tripwire-cases.json`): each marker 8-512 characters (UTF-16 units), at
+  most 256 distinct; the first `maxScan` bytes (default 65536, clamped to [256, 262144]) are searched as UTF-8 and, when
+  Content-Type names another charset .NET decodes (UTF-16, UTF-32, ISO-8859-1), in that charset too. Null or an empty
+  list is off; a list with no usable marker, or an `onTimeout` other than "open" / "closed", throws at `XDefend.Create`.
+- Every way the app writes a body is scanned: `Response.Body`, `Response.BodyWriter` (minimal APIs, `WriteAsJsonAsync`,
+  `Results.Text`), `SendFileAsync` (read through the tripwire) and `CompleteAsync`; error pages written by an exception
+  handler inside the guard too. Block mode holds at most `maxScan` bytes, then refuses or releases them;
+  `StartAsync` is deferred until that decision (ASP.NET calls it before every `Response.WriteAsync`). While the body is
+  held, `Response.Clear()` (the exception handler's first step) drops what is held. When the app throws, nothing held is
+  sent (Kestrel answers 500).
+- An explicit `Response.Body.FlushAsync()` scans what is held first: a marker is refused, a clean head goes live and the
+  rest is still counted (a delivered marker is recorded as "observed"). A text/event-stream response goes live at once
+  and is counted the same way. A serializer that flushes `Response.Body` mid-body (a large JSON written to the stream)
+  decides at that flush; `BodyWriter` flushes are not treated as app flushes.
+- In block mode the app sees the request without Range / If-Range / Accept-Charset and with `Accept-Encoding: identity`
+  (the client's own values are put back before the held body is released, so compression OUTSIDE the guard still works).
+- Never silent: a response with a Content-Encoding other than identity, a charset .NET cannot decode (windows-1252 and
+  other code pages need `CodePagesEncodingProvider` registered), or an upgraded connection (101) is delivered unscanned
+  with a `not_scannable` event every time (`OnError` is warned once per guard). Put `UseResponseCompression` OUTSIDE
+  (before) the guard; in observe mode a compression middleware inside the guard makes every compressed response
+  not_scannable.
+- FAIL OPEN: an error inside the tripwire delivers the response (`OnError` told). `onTimeout` has no effect (the
+  middleware never waits on a timer).
+
 ## Events and the identity deny-list (both opt-in, default off)
 
 ### OnEvent: one event per security decision

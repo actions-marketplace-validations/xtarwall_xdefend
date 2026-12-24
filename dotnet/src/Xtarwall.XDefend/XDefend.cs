@@ -23,7 +23,7 @@ namespace Xtarwall.XDefend;
 /// Decision d = guard.Decide(Info.Of("GET", "/.env?x=1").Ip("203.0.113.5"));
 /// if (d.Respond != null) { ... answer d.Respond.Status ... }
 /// </code></example>
-public sealed class XDefend
+public sealed partial class XDefend
 {
     // NOTE: inside this class the public property Rules hides the static class Rules in expressions, so those
     // references are written global::Xtarwall.XDefend.Rules (type positions such as Rules.Rule are unaffected).
@@ -183,7 +183,12 @@ public sealed class XDefend
         identityDeny = identityOf != null && denySet != null && denySet.Count != 0;
         identityTimeoutMs = clamp(o.identityTimeoutMs, IDENTITY_TIMEOUT);
         identitySlots = identityDeny ? new SemaphoreSlim(IDENTITY_THREAD_SLOTS, IDENTITY_THREAD_SLOTS) : null;
+        // RESPONSE TRIPWIRE (opt-in, default OFF): throws on a misconfigured option (as guard.js does)
+        trip = TripConfig.Parse(o);
     }
+
+    /// <summary>the response tripwire in force (the ASP.NET Core middleware drives it), null when off</summary>
+    internal readonly TripConfig trip;
 
     // ---- the local event sink (opt-in) -------------------------------------------------------------------------------
 
