@@ -449,6 +449,42 @@ test("traps e2e: the tripwire refuses a marked upstream response in block mode (
   assert.ok(!JSON.stringify(logs).includes(SECRET_MARKER));
 });
 
+test("traps e2e: with the tripwire on, a client Range / If-Range never reaches the upstream; an unasked 206 is refused in block mode", async () => {
+  const body = `{"pad":"${"p".repeat(40)}","k":"${SECRET_MARKER}"}`;
+  const seen = [];
+  const srv = http.createServer((req, res) => {
+    seen.push(req.headers);
+    const m = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range || "");
+    if (req.url === "/always-206" || m) {   // a slice: here, the bytes just before the marker
+      const [a, b] = m ? [Number(m[1]), Number(m[2])] : [0, 10];
+      res.writeHead(206, { "content-type": "application/json", "content-range": `bytes ${a}-${b}/${body.length}` });
+      res.end(body.slice(a, b + 1));
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(body);
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  servers.push(() => new Promise((r) => { srv.closeAllConnections(); srv.close(() => r()); }));
+  const url = `http://127.0.0.1:${srv.address().port}`;
+  const t = await trapOptions({ XDEFEND_TRIPWIRE_MARKERS: SECRET_MARKER });
+  const b = await front({ upstream: url, mode: "block", tripwire: t.tripwire });
+  const r = await send(b.port, { path: "/rows", headers: { range: "bytes=0-20", "if-range": '"v1"' } });
+  assert.equal(r.status, 403);
+  assert.equal(seen[0].range, undefined);
+  assert.equal(seen[0]["if-range"], undefined);
+  const r2 = await send(b.port, { path: "/always-206" });
+  assert.equal(r2.status, 502);
+  assert.equal(b.logs.find((l) => l.reason === "partial_content")?.xdefend, "blocked");
+  const o = await front({ upstream: url, mode: "observe", tripwire: t.tripwire });
+  const r3 = await send(o.port, { path: "/always-206" });
+  assert.equal(r3.status, 206);
+  assert.equal(o.logs.find((l) => l.reason === "partial_content")?.xdefend, "observed");
+  // tripwire off: Range passes through untouched
+  const n = await front({ upstream: url, mode: "block" });
+  assert.equal((await send(n.port, { path: "/rows", headers: { range: "bytes=0-9" } })).status, 206);
+});
+
 test("traps e2e: the tripwire in observe mode delivers the response and logs one line (count only)", async () => {
   const { port, logs } = await trapFront({ XDEFEND_TRIPWIRE_MARKERS: SECRET_MARKER }, "observe");
   const r = await send(port, { path: "/leak" });

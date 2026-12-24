@@ -94,7 +94,10 @@ export function createProxy(opts = {}) {
     delete h["http2-settings"];
     if (trust?.header) delete h[trust.header];
     if (honeyHeader) delete h[honeyHeader];        // a client can never name a honey record
-    if (tripMw) h["accept-encoding"] = "identity";  // the tripwire reads plaintext only: ask the upstream for it
+    if (tripMw) {
+      h["accept-encoding"] = "identity";  // the tripwire reads plaintext only: ask the upstream for it
+      delete h.range; delete h["if-range"];   // and the whole response: a slice could cut a marker in two or skip it
+    }
     h["x-forwarded-for"] = [...chain, peer].filter(Boolean).join(", ");
     h["x-real-ip"] = ip || peer;
     h["x-forwarded-host"] = (/^[a-z0-9.-]+(?::\d{1,5})?$|^\[[0-9a-f:.]+\](?::\d{1,5})?$/i.test(fHost) ? fHost : "") || req.headers.host || up.host;
@@ -152,6 +155,13 @@ export function createProxy(opts = {}) {
     upReq.setTimeout(timeoutMs, () => { upReq.destroy(); fail(504, "Gateway Timeout"); });
     upReq.on("error", (e) => { onError(e); fail(502, "Bad Gateway"); });
     upReq.on("response", (ur) => {
+      // the tripwire asked for the whole response (no Range): a 206 slice anyway cannot be scanned as a whole. Block mode
+      // refuses it (502); observe mode delivers it and logs one line.
+      if (tripMw && ur.statusCode === 206) {
+        const blocking = isBlocking(guard);
+        if (log) { try { log({ t: new Date().toISOString(), xdefend: blocking ? "blocked" : "observed", rule: "response.tripwire", reason: "partial_content", status: blocking ? 502 : null, method: String(req.method || "").slice(0, 16), path: logPath(req.url), ip: ip ?? null, markers: 0 }); } catch { /* fail open */ } }
+        if (blocking) { done = true; ur.resume(); upReq.destroy(); answer(res, { status: 502, text: "Bad Gateway" }); return; }
+      }
       const outHeaders = stripHopByHop(ur.headers);
       if (honeyHeader) { const v = outHeaders[honeyHeader]; delete outHeaders[honeyHeader]; if (v !== undefined) honeyRead(v, ip, req); }
       res.writeHead(ur.statusCode || 502, ur.statusMessage, outHeaders);
