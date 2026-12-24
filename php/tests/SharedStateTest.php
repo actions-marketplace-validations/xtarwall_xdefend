@@ -695,12 +695,27 @@ function xdCapGuard(array &$errs, array $extra = []): callable
     };
 }
 
-T::test('shared state (FIX-LIST 22): IPv4 caps never evict: one /16 across /24s, one /24 with 100 touchers; the first stays 403, the cap told once', function (): void {
+/**
+ * XD018 item 6: fill a family's half of the forced record to SHARE_FROM (3/4, where the small network shares start to
+ * apply) from distinct /16s or /32s, one source each (blocks: one decoy touch; holds: two rule matches)
+ */
+function xdFillToShares(callable $mk, string $fam, bool $holds = false): void
+{
+    for ($i = 0; $i < XDefend\SharedState::SHARE_FROM; $i++) {
+        $ip = $fam === '6' ? sprintf('2a01:%x::1', 0x500 + $i) : '45.' . (100 + $i) . '.1.1';
+        foreach ($holds ? [1, 2] : [1] as $_) {
+            $mk()->decide(xdReq($holds ? '/?file=../../../../etc/passwd' : '/admin-old', $ip));
+        }
+    }
+}
+
+T::test('shared state (FIX-LIST 22): IPv4 caps never evict: one /16 across /24s, one /24 with 100 touchers (the IPv4 half at 3/4, where the shares apply: XD018 6); the first stays 403, the cap told once', function (): void {
     XDefend\SharedState::$forceRecordForTests = '00';
     try {
         $share = XDefend\SharedState::WIDE_SHARE;
         $errs = [];
         $mk = xdCapGuard($errs);
+        xdFillToShares($mk, '4');
         for ($i = 0; $i <= $share; $i++) { // one more /24 than a network's share, all in one /16
             T::eq(404, $mk()->decide(xdReq('/admin-old', "45.68.$i.1"))['respond']['status'] ?? null, "toucher $i answered 404");
         }
@@ -709,6 +724,7 @@ T::test('shared state (FIX-LIST 22): IPv4 caps never evict: one /16 across /24s,
         T::eq([XDefend\SharedState::CAP], $errs, '/16: cap told once');
         $errs = [];
         $mk = xdCapGuard($errs);
+        xdFillToShares($mk, '4');
         for ($i = 1; $i <= 100; $i++) {
             $mk()->decide(xdReq('/admin-old', "45.69.1.$i"));
         }
@@ -741,12 +757,13 @@ T::test('shared state (FIX-LIST 22): holds never evict: RECORD_CAP + 1 held sour
     }
 });
 
-T::test('shared state (FIX-LIST 22): IPv6 caps never evict or escalate: share + 1 /48s in one /32; the first stays 403; another /56 in a flooded /48 is not blocked', function (): void {
+T::test('shared state (FIX-LIST 22): IPv6 caps never evict or escalate: share + 1 /48s in one /32 (the IPv6 half at 3/4, where the shares apply: XD018 6); the first stays 403; another /56 in a flooded /48 is not blocked', function (): void {
     XDefend\SharedState::$forceRecordForTests = '00';
     try {
         $share = XDefend\SharedState::WIDE_SHARE;
         $errs = [];
         $mk = xdCapGuard($errs);
+        xdFillToShares($mk, '6');
         for ($i = 0; $i <= $share; $i++) {
             $mk()->decide(xdReq('/admin-old', sprintf('2a01:4f9:%x::1', $i)));
         }
@@ -755,6 +772,7 @@ T::test('shared state (FIX-LIST 22): IPv6 caps never evict or escalate: share + 
         T::eq([XDefend\SharedState::CAP], $errs, '/32: cap told once');
         $errs = [];
         $mk = xdCapGuard($errs);
+        xdFillToShares($mk, '6');
         for ($i = 0; $i <= XDefend\SharedState::NET_SHARE; $i++) { // flood one /48 from /64s in its first /56
             $mk()->decide(xdReq('/admin-old', sprintf('2a01:4fa:1:%x::1', $i)));
         }
@@ -920,6 +938,9 @@ T::test('a decoy block refused at a cap takes no lock and rewrites nothing (CAP 
             return $t += 1;
         };
         $share = XDefend\SharedState::NET_SHARE;
+        xdFillToShares(static function () use ($dir, &$errs, $clock) { // the IPv4 half at 3/4: the shares apply (XD018 6)
+            return xdSharedGuard($dir, $errs, ['now' => $clock]);
+        }, '4');
         for ($i = 1; $i <= $share; $i++) { // one /24 at its share of blocks
             xdSharedGuard($dir, $errs, ['now' => $clock])->decide(xdReq('/admin-old', "45.73.1.$i"));
         }
@@ -1002,9 +1023,11 @@ T::test('FIX-LIST 27: no shared overflow bucket: a hold refused at a cap keeps t
             $mk()->decide(xdReq($hit, $ip));
             $mk()->decide(xdReq($hit, $ip));
         };
-        // (a) one /16 at its share of holds (item 22): the refused sources keep their own windows and only they get 429
+        // (a) one /16 at its share of holds (item 22; the IPv4 hold half at 3/4, where the shares apply: XD018 6): the
+        // refused sources keep their own windows and only they get 429
         $errs = [];
         $mk = xdCapGuard($errs, $rl);
+        xdFillToShares($mk, '4', true);
         for ($i = 0; $i < $share; $i++) {
             $twice($mk, "45.74.$i.1");
         }
@@ -1083,7 +1106,8 @@ T::test('XD-REVIEW2 1: each record is split by address family: two /48s in two /
     $mk()->decide(xdReq('/', '198.51.100.1')); // makes the store and its key
     $st = XDefend\SharedState::fromOption(['dir' => $dir, 'namespace' => 'fix']);
     // pick, per record, 32 /64s of each flooding /48: under the old shares (half a record per network) that fills
-    // every record; now each /48 gets NET_SHARE per record, and the rest of the IPv6 half stays free
+    // every record; now the first /48 takes free slots up to 3/4 of the IPv6 half (XD018 6: below that the small shares
+    // do not apply), the second then gets only its NET_SHARE, and the rest of the IPv6 half stays free
     $per = [];
     foreach (['2001:470:abcd', '2a0e:b107:1234'] as $j => $p48) {
         for ($i = 0, $left = XDefend\SharedState::RECORDS; $left > 0 && $i < 200000; $i++) {
@@ -1110,10 +1134,11 @@ T::test('XD-REVIEW2 1: each record is split by address family: two /48s in two /
     foreach (glob($dir . '/*-r-*.json') ?: [] as $f) {
         $b = json_decode((string) file_get_contents($f), true)['b'] ?? [];
         $v6 = count(array_filter($b, static fn ($e) => strncmp((string) ($e[2] ?? ''), '6.', 2) === 0));
-        T::ok($v6 <= 2 * XDefend\SharedState::NET_SHARE, "record $f: the two /48s hold at most their shares ($v6)");
-        $full += $v6 === 2 * XDefend\SharedState::NET_SHARE ? 1 : 0;
+        T::ok($v6 <= XDefend\SharedState::SHARE_FROM + XDefend\SharedState::NET_SHARE, "record $f: the two /48s hold at most 3/4 of the IPv6 half plus one share ($v6)");
+        T::ok($v6 < XDefend\SharedState::FAMILY_CAP, "record $f: the IPv6 half keeps free slots ($v6)");
+        $full += $v6 === XDefend\SharedState::SHARE_FROM + XDefend\SharedState::NET_SHARE ? 1 : 0;
     }
-    T::eq(XDefend\SharedState::RECORDS, $full, 'both /48s reached their share in every record');
+    T::eq(XDefend\SharedState::RECORDS, $full, 'the flood reached 3/4 of the IPv6 half plus one share in every record');
     T::eq(403, $mk()->decide(xdReq('/', $first))['respond']['status'] ?? null, 'the first flooding /64 stays blocked (nothing expired)');
     // 40 fresh IPv4 touchers (one /24) and 40 in a third /32 (one /48 each), each in its own record, so their own
     // network shares (2 per /24, 4 per /32 in a record) never decide the outcome: only the flood could
@@ -1160,4 +1185,167 @@ T::test('XD-REVIEW2 3: an X-Forwarded-For entry with a port ("1.2.3.4:56789", "[
     $ip2 = $g2->ipFrom('10.0.0.5', '198.51.100.40:222');
     T::eq(403, $g2->decide(xdReq('/', $ip2) + ['ipSource' => 'xff'])['respond']['status'] ?? null, 'the next request from another port is blocked');
     T::eq([], $errs, 'nothing to report (not taken for a shared address)');
+});
+
+// ---- XD018 (24 Dec): XDefend 0.1.8 PHP items 1, 6 and 9 ----
+
+T::test('XD018 1: both temp default folders refused (one open to others, as if another user made it; one a symlink): the third default, this user\'s ~/.cache/xdefend, carries the block', function (): void {
+    XDefend\SharedState::resetToldForTests();
+    $base = xdTmpDir();
+    mkdir("$base/tmp", 0700, true);
+    mkdir("$base/home", 0700, true);
+    $dirs = XDefend\SharedState::defaultDirsFor('/srv/app', "$base/tmp", "$base/home");
+    T::eq(3, count($dirs), 'three default folders');
+    T::eq("$base/home/.cache/xdefend", $dirs[2], 'the third is ~/.cache/xdefend');
+    T::eq(2, count(XDefend\SharedState::defaultDirsFor('/srv/app', "$base/tmp", null)), 'no home folder: the two temp folders only');
+    T::eq(2, count(XDefend\SharedState::defaultDirsFor('/srv/app', "$base/tmp", '')), 'an empty home: the two temp folders only');
+    $want = function_exists('posix_getpwuid') && function_exists('posix_geteuid')
+        ? ((posix_getpwuid(posix_geteuid()) ?: [])['dir'] ?? null) : (getenv('HOME') ?: null);
+    T::eq($want ?: null, XDefend\SharedState::homeDir(), 'home from posix_getpwuid(), else $HOME');
+    mkdir($dirs[0], 0700);
+    chmod($dirs[0], 0777); // refused: open to others (a folder another local user made is refused the same way: not ours)
+    mkdir("$base/elsewhere", 0700);
+    symlink("$base/elsewhere", $dirs[1]); // refused: a symlink
+    XDefend\SharedState::$defaultDirsForTests = $dirs;
+    try {
+        $errs = [];
+        $mk = static function () use ($base, &$errs) {
+            return xdSharedGuard($base, $errs, ['sharedState' => true]);
+        };
+        T::eq(404, $mk()->decide(xdReq('/admin-old', '203.0.113.110'))['respond']['status'] ?? null, 'decoy');
+        T::eq(403, $mk()->decide(xdReq('/', '203.0.113.110'))['respond']['status'] ?? null, 'the third default folder carries the block');
+        T::eq([], $errs, 'nothing to report');
+        T::eq(0700, fileperms($dirs[2]) & 0777, 'third folder 0700');
+        T::ok(count(glob($dirs[2] . '/xdefend-*') ?: []) > 0, 'the store is in the third folder');
+        T::eq([], glob("$base/elsewhere/*") ?: [], 'nothing written through the symlink');
+        T::eq([], glob($dirs[0] . '/*') ?: [], 'nothing written in the refused folder');
+    } finally {
+        XDefend\SharedState::$defaultDirsForTests = null;
+        @chmod($dirs[0], 0700);
+    }
+});
+
+T::test('XD018 6: one /48 rotating /64s in an otherwise empty record keeps carrying blocks (the small shares apply only from 3/4 of the family half); from there they do, nothing is evicted, a lone network still gets a block; holds likewise', function (): void {
+    XDefend\SharedState::$forceRecordForTests = '00';
+    try {
+        $from = XDefend\SharedState::SHARE_FROM;
+        T::eq(intdiv(3 * XDefend\SharedState::FAMILY_CAP, 4), $from, '3/4 of the family half');
+        $errs = [];
+        $mk = xdCapGuard($errs);
+        for ($i = 0; $i < $from; $i++) {
+            $ip = sprintf('2a01:4fc:1:%x::1', $i);
+            T::eq(404, $mk()->decide(xdReq('/admin-old', $ip))['respond']['status'] ?? null, "rotating /64 $i answered 404");
+            T::eq(403, $mk()->decide(xdReq('/', $ip))['respond']['status'] ?? null, "rotating /64 $i blocked on its next request");
+        }
+        T::eq([], $errs, 'below 3/4 nothing is capped');
+        $mk()->decide(xdReq('/admin-old', sprintf('2a01:4fc:1:%x::1', $from)));
+        T::eq(null, $mk()->decide(xdReq('/', sprintf('2a01:4fc:1:%x::1', $from)))['respond'], 'at 3/4 the /48 (far past its share) carries no NEW block');
+        T::eq([XDefend\SharedState::CAP], $errs, 'the cap told once');
+        T::eq(403, $mk()->decide(xdReq('/', '2a01:4fc:1:0::1'))['respond']['status'] ?? null, 'the first /64 stays blocked (nothing evicted)');
+        $mk()->decide(xdReq('/admin-old', '2a01:4fd:1::1'));
+        T::eq(403, $mk()->decide(xdReq('/', '2a01:4fd:1::1'))['respond']['status'] ?? null, 'a lone /48 in another /32 still gets a block');
+        $mk()->decide(xdReq('/admin-old', '45.82.1.1'));
+        T::eq(403, $mk()->decide(xdReq('/', '45.82.1.1'))['respond']['status'] ?? null, 'IPv4 is untouched by the IPv6 flood');
+        // holds: eight sources in one /24 (NET_SHARE 2) in an empty record are all held
+        $errs = [];
+        $mk = xdCapGuard($errs, ['rateLimit' => ['matches' => 2, 'perSeconds' => 60, 'holdSeconds' => 600]]);
+        for ($i = 1; $i <= 8; $i++) {
+            $mk()->decide(xdReq('/?file=../../../../etc/passwd', "45.83.1.$i"));
+            $mk()->decide(xdReq('/?file=../../../../etc/passwd', "45.83.1.$i"));
+            T::eq(429, $mk()->decide(xdReq('/', "45.83.1.$i"))['respond']['status'] ?? null, "/24 source $i held across requests");
+        }
+        T::eq([], $errs, 'holds below 3/4: nothing capped');
+    } finally {
+        XDefend\SharedState::$forceRecordForTests = null;
+    }
+});
+
+T::test('XD018 6: a window at the threshold whose hold was refused is never evicted by a count flood in its /24, its /16 or its family; it keeps its 429; a clean source passes', function (): void {
+    XDefend\SharedState::$forceRecordForTests = '00';
+    try {
+        $rl = ['rateLimit' => ['matches' => 2, 'perSeconds' => 60, 'holdSeconds' => 600]];
+        $hit = '/?file=../../../../etc/passwd';
+        $errs = [];
+        $mk = xdCapGuard($errs, $rl);
+        $share = XDefend\SharedState::WIDE_SHARE;
+        for ($n = 0; $n < intdiv(XDefend\SharedState::FAMILY_CAP, $share); $n++) { // the IPv4 hold half full
+            for ($i = 0; $i < $share; $i++) {
+                $mk()->decide(xdReq($hit, '45.' . (90 + $n) . ".$i.1"));
+                $mk()->decide(xdReq($hit, '45.' . (90 + $n) . ".$i.1"));
+            }
+        }
+        $r = '198.51.104.7';
+        $mk()->decide(xdReq($hit, $r));
+        $mk()->decide(xdReq($hit, $r));
+        T::eq([XDefend\SharedState::CAP], $errs, 'its hold was refused at the cap');
+        T::eq(429, $mk()->decide(xdReq('/', $r))['respond']['status'] ?? null, 'limited by its own window');
+        for ($i = 10; $i < 250; $i++) { // one match each: its /24 at its share over and over
+            $mk()->decide(xdReq($hit, "198.51.104.$i"));
+        }
+        T::eq(429, $mk()->decide(xdReq('/', $r))['respond']['status'] ?? null, 'still limited after a /24 count flood');
+        for ($i = 105; $i < 250; $i++) { // its /16 at its share
+            $mk()->decide(xdReq($hit, "198.51.$i.1"));
+        }
+        T::eq(429, $mk()->decide(xdReq('/', $r))['respond']['status'] ?? null, 'still limited after a /16 count flood');
+        for ($i = 0; $i < 300; $i++) { // the IPv4 window half full, over and over
+            $mk()->decide(xdReq($hit, '45.' . (100 + $i % 100) . '.' . intdiv($i, 100) . '.9'));
+        }
+        T::eq(429, $mk()->decide(xdReq('/', $r))['respond']['status'] ?? null, 'still limited after a family count flood');
+        T::eq(null, $mk()->decide(xdReq('/', '203.0.113.140'))['respond'], 'an unrelated clean source passes');
+        T::eq(429, $mk()->decide(xdReq('/', '45.90.0.1'))['respond']['status'] ?? null, 'the first hold stays');
+    } finally {
+        XDefend\SharedState::$forceRecordForTests = null;
+    }
+});
+
+T::test('XD018 9: prepend.php env XDEFEND_DECOYS="/admin-old,/wp-login.php" turns on decoy routes (exact paths); a bad entry is logged and leaves only the decoys off', function (): void {
+    $env = static fn (array $m): callable => static fn (string $k): ?string => $m[$k] ?? null;
+    T::eq(['routes' => [['path' => '/admin-old', 'decoyId' => 'env:/admin-old'], ['path' => '/wp-login.php', 'decoyId' => 'env:/wp-login.php']]],
+        XDefend\Globals::decoysFromEnv($env(['XDEFEND_DECOYS' => ' /admin-old , /wp-login.php,,/admin-old '])), 'trimmed, blanks and repeats dropped');
+    T::eq(null, XDefend\Globals::decoysFromEnv($env([])), 'unset: no decoys');
+    T::eq(null, XDefend\Globals::decoysFromEnv($env(['XDEFEND_DECOYS' => ' , '])), 'only blanks: no decoys');
+    foreach (['admin-old' => 1, '/ok,/a b' => 2, "/x\x01" => 1, '/a?b=1' => 1, '/a#b' => 1, '/' . str_repeat('a', 2048) => 1] as $bad => $n) {
+        try {
+            XDefend\Globals::decoysFromEnv($env(['XDEFEND_DECOYS' => $bad]));
+            T::ok(false, 'refused: ' . json_encode($bad));
+        } catch (\InvalidArgumentException $e) {
+            T::ok(strpos($e->getMessage(), 'XDEFEND_DECOYS') !== false && strpos($e->getMessage(), "entry $n") !== false, 'names the variable and entry: ' . $e->getMessage());
+        }
+    }
+    try {
+        XDefend\Globals::decoysFromEnv($env(['XDEFEND_DECOYS' => implode(',', array_map(static fn ($i) => "/d$i", range(1, 257)))]));
+        T::ok(false, 'more than 256 refused');
+    } catch (\InvalidArgumentException $e) {
+        T::ok(strpos($e->getMessage(), 'XDEFEND_DECOYS') !== false, 'too many: names the variable');
+    }
+    putenv('XDEFEND_DECOYS=/admin-old,/wp-login.php');
+    try {
+        $o = XDefend\Globals::optionsFromEnv();
+    } finally {
+        putenv('XDEFEND_DECOYS');
+    }
+    T::eq('/wp-login.php', $o['decoys']['routes'][1]['path'] ?? null, 'optionsFromEnv carries the decoys');
+    $dir = xdTmpDir();
+    $g = static fn () => XDefend\XDefend::create($o + ['mode' => 'block', 'hints' => false, 'sharedState' => ['dir' => $dir, 'namespace' => 'fix']]);
+    T::eq(404, $g()->decide(xdReq('/wp-login.php', '203.0.113.120'))['respond']['status'] ?? null, 'the env decoy route answers 404');
+    T::eq(403, $g()->decide(xdReq('/', '203.0.113.120'))['respond']['status'] ?? null, 'and blocks that source on its next request');
+    T::eq(null, $g()->decide(xdReq('/', '203.0.113.121'))['respond'], 'another source passes');
+    $log = xdTmpDir() . '.log';
+    register_shutdown_function(static function () use ($log): void {
+        @unlink($log);
+    });
+    putenv('XDEFEND_DECOYS=admin-old');
+    putenv('XDEFEND_MODE=block');
+    $old = ini_set('error_log', $log);
+    try {
+        $o = XDefend\Globals::optionsFromEnv();
+    } finally {
+        ini_set('error_log', (string) $old);
+        putenv('XDEFEND_DECOYS');
+        putenv('XDEFEND_MODE');
+    }
+    T::ok(!isset($o['decoys']), 'a bad entry: decoys off');
+    T::eq('block', $o['mode'] ?? null, 'the rest of the options stay');
+    $logged = (string) @file_get_contents($log);
+    T::ok(strpos($logged, 'XDEFEND_DECOYS') !== false && strpos($logged, 'decoy routes are OFF') !== false, 'logged: ' . $logged);
 });

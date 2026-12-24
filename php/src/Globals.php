@@ -368,7 +368,8 @@ final class Globals
      *  (see tripwireFromEnv; a bad tripwire setting is logged and leaves only the tripwire off), and the shared store
      *  for decoy blocks and rate limits: XDEFEND_SHARED_STATE (0 / false / off = per-process state only; 1 / true / on
      *  = on even under plain CLI; file = the file store; apcu = APCu, opt-in only) and XDEFEND_SHARED_STATE_DIR (the
-     *  folder of the file store and of the HMAC key) */
+     *  folder of the file store and of the HMAC key), and decoy routes: XDEFEND_DECOYS (comma list of exact paths, see
+     *  decoysFromEnv; a bad entry is logged and leaves only the decoy routes off) */
     public static function optionsFromEnv(): array
     {
         $env = static function (string $k) {
@@ -407,6 +408,15 @@ final class Globals
             $o['sharedState'] = true;
         }
         try {
+            $dr = self::decoysFromEnv($env);
+            if ($dr !== null) {
+                $o['decoys'] = $dr;
+            }
+        } catch (\InvalidArgumentException $e) {
+            // as the tripwire below: logged, and only the decoy routes off (never the whole guard for a typo)
+            error_log('[xdefend] ' . $e->getMessage() . '; the decoy routes are OFF (the request guard still runs)');
+        }
+        try {
             $t = self::tripwireFromEnv($env);
             if ($t !== null) {
                 $o['responseTripwire'] = $t;
@@ -417,6 +427,43 @@ final class Globals
             error_log('[xdefend] ' . $e->getMessage() . '; the response tripwire is OFF (the request guard still runs)');
         }
         return $o;
+    }
+
+    /** most decoy routes XDEFEND_DECOYS takes, and the longest one in bytes */
+    public const ENV_DECOYS_MAX = 256;
+    public const ENV_DECOY_MAX_BYTES = 2048;
+
+    /**
+     * decoy routes from the environment (0.1.8 item 9): XDEFEND_DECOYS="/admin-old,/wp-login.php", a comma-separated list
+     * of exact request paths (no query string: '/admin-old?x=1' still matches '/admin-old'; a path with a query or
+     * fragment is refused). Each entry is trimmed; blanks and repeats are dropped; each must start with '/', hold no
+     * whitespace, control character, '?' or '#', and be at most ENV_DECOY_MAX_BYTES; at most ENV_DECOYS_MAX entries.
+     * A touch answers 404 and, with the shared store, the source's next request 403 (the decoyId is 'env:' + the path).
+     * Null when unset or blank; throws InvalidArgumentException naming the variable and entry number on a bad entry.
+     * @param callable(string): ?string $env
+     */
+    public static function decoysFromEnv(callable $env): ?array
+    {
+        $v = $env('XDEFEND_DECOYS');
+        if ($v === null) {
+            return null;
+        }
+        $routes = [];
+        foreach (explode(',', $v) as $i => $p) {
+            $p = trim($p);
+            if ($p === '' || isset($routes[$p])) {
+                continue;
+            }
+            if ($p[0] !== '/' || strlen($p) > self::ENV_DECOY_MAX_BYTES || preg_match('/[\x00-\x20\x7f?#]/', $p)) {
+                throw new \InvalidArgumentException('XDEFEND_DECOYS entry ' . ($i + 1) . ': a decoy route is a path starting with /'
+                    . ' (no spaces, control characters, ? or #), at most ' . self::ENV_DECOY_MAX_BYTES . ' bytes');
+            }
+            if (count($routes) >= self::ENV_DECOYS_MAX) {
+                throw new \InvalidArgumentException('XDEFEND_DECOYS: at most ' . self::ENV_DECOYS_MAX . ' decoy routes');
+            }
+            $routes[$p] = ['path' => $p, 'decoyId' => 'env:' . $p];
+        }
+        return $routes ? ['routes' => array_values($routes)] : null;
     }
 
     /**

@@ -707,11 +707,20 @@ final class XDefend
         foreach ($cm as $k => $w) {
             $byFam[self::fam($w[2])][$k] = $w;
         }
+        // a window at the threshold (a refused hold's 429) goes last (0.1.8 item 6; noteMatch() never needs this trim)
+        $lim = [];
+        if ($this->rl) {
+            foreach ($c as $k => $w) {
+                if (self::windowWait($w, $t, $this->rl) > 0) {
+                    $lim[$k] = true;
+                }
+            }
+        }
         $keep = [];
         foreach ($byFam as $f => $ws) {
-            $keep += $f === '' ? $ws : self::trimCrowded($ws, SharedState::FAMILY_CAP); // each family to its half
+            $keep += $f === '' ? $ws : self::trimCrowded($ws, SharedState::FAMILY_CAP, $lim); // each family to its half
         }
-        $c = array_intersect_key($c, self::trimCrowded($keep, $max));
+        $c = array_intersect_key($c, self::trimCrowded($keep, $max, $lim));
         // 'x': seconds the stored tables must live (APCu TTL): the latest block / hold end and repeat-match window end
         $end = $t;
         foreach ($b as $e) {
@@ -728,11 +737,15 @@ final class XDefend
         return ['b' => $b, 'h' => $h, 'c' => $c, 'x' => (int) ceil(($end - $t) / 1000)];
     }
 
-    /** $e: key => [end, net1, net2]; drop from the most crowded net1, then net2, then the earliest end, to $cap */
-    private static function trimCrowded(array $e, int $cap): array
+    /**
+     * $e: key => [end, net1, net2]; drop from the most crowded net1, then net2, then the earliest end, to $cap; keys in
+     * $last only once no other key is left to drop
+     */
+    private static function trimCrowded(array $e, int $cap, array $last = []): array
     {
         while (count($e) > $cap) {
-            unset($e[self::crowdedVictim($e)]);
+            $free = array_diff_key($e, $last);
+            unset($e[self::crowdedVictim($free ?: $e)]);
         }
         return $e;
     }
@@ -1017,6 +1030,15 @@ final class XDefend
         return $all < SharedState::RECORD_CAP && ($f === '' || $fam < SharedState::FAMILY_CAP);
     }
 
+    /**
+     * whether the small network shares apply to a new block or hold (0.1.8 item 6): only once its family's half holds
+     * SHARE_FROM (3/4) live entries; below that a network may use free slots. A key with no family keeps them always.
+     */
+    private static function sharesApply(string $f, int $fam): bool
+    {
+        return $f === '' || $fam >= SharedState::SHARE_FROM;
+    }
+
     /** a store cap was reached: the new entry is not carried over (told once; existing entries stay) */
     private function capReached(): void
     {
@@ -1025,8 +1047,8 @@ final class XDefend
 
     /**
      * the shared store's block caps (FIX-LIST item 22, split by family per XD-REVIEW2 finding 1): a NEW block is refused
-     * when the record holds RECORD_CAP live blocks, its family's half FAMILY_CAP, or its network (/24 or /48, /16 or
-     * /32) already holds its share; nothing live is evicted and no network is
+     * when the record holds RECORD_CAP live blocks, its family's half FAMILY_CAP, or, once that half holds SHARE_FROM
+     * (3/4; 0.1.8 item 6), its network (/24 or /48, /16 or /32) already holds its share; nothing live is evicted and no network is
      * blocked as a whole. Extending a live block is always allowed. Long-lived servers (no store) keep guard.js
      * behaviour (never capped here).
      */
@@ -1045,8 +1067,8 @@ final class XDefend
                 $same += $f !== '' && self::fam($this->bnet[$x][1] ?? null) === $f ? 1 : 0;
             }
         }
-        return !self::familyRoom($f, $same, $live) || count($this->liveIn($n1, $t)) >= self::netShare(1)
-            || count($this->liveIn($n2, $t)) >= self::netShare(2);
+        return !self::familyRoom($f, $same, $live) || (self::sharesApply($f, $same)
+            && (count($this->liveIn($n1, $t)) >= self::netShare(1) || count($this->liveIn($n2, $t)) >= self::netShare(2)));
     }
 
     /** a decoy block this request's tables already refuse at a cap: told once, and persist() takes no lock */
@@ -1180,23 +1202,46 @@ final class XDefend
                     $this->uncount((string) $x);
                 }
             }
+            // a window at the threshold (its hold was refused at a cap, FIX-LIST item 27) is never dropped to make room
+            // (0.1.8 item 6): it is that source's 429. When nothing else can go, the NEW window is not carried over.
+            $limited = function ($x) use ($t, $rl): bool {
+                return self::windowWait($this->counts[$x], $t, $rl) > 0;
+            };
             foreach ([1, 2] as $i) {
                 while (($s = $this->nets[$keys[$i]] ?? null) && count($s) >= self::netShare($i)) {
-                    $this->uncount((string) array_key_first($s));
+                    $v = null;
+                    foreach ($s as $x => $_) {
+                        if (!$limited($x)) {
+                            $v = (string) $x;
+                            break;
+                        }
+                    }
+                    if ($v === null) {
+                        $this->capReached();
+                        return false;
+                    }
+                    $this->uncount($v);
                 }
             }
             // a full family half drops from that family only (an IPv6 count flood never evicts an IPv4 window)
             $f = self::fam($keys[2]);
-            $cm = [];
-            foreach ($this->counts as $x => $cw) {
-                if ($f === '' || self::fam($cw[3][1]) === $f) {
-                    $cm[$x] = [$cw[0], $cw[3][0], $cw[3][1]];
-                }
+            $same = 0;
+            foreach ($this->counts as $cw) {
+                $same += $f !== '' && self::fam($cw[3][1]) === $f ? 1 : 0;
             }
-            if ($f !== '' && count($cm) >= SharedState::FAMILY_CAP) {
+            $famFull = $f !== '' && $same >= SharedState::FAMILY_CAP;
+            if ($famFull || count($this->counts) >= SharedState::RECORD_CAP) { // the record: only with untagged older windows
+                $cm = [];
+                foreach ($this->counts as $x => $cw) {
+                    if ((!$famFull || self::fam($cw[3][1]) === $f) && !$limited($x)) {
+                        $cm[$x] = [$cw[0], $cw[3][0], $cw[3][1]];
+                    }
+                }
+                if (!$cm) {
+                    $this->capReached();
+                    return false;
+                }
                 $this->uncount(self::crowdedVictim($cm));
-            } elseif (count($this->counts) >= SharedState::RECORD_CAP) { // only with untagged older windows
-                $this->uncount(self::crowdedVictim(array_map(static fn ($cw) => [$cw[0], $cw[3][0], $cw[3][1]], $this->counts)));
             }
             $w = [$t, 0, 0, [$keys[1], $keys[2]]];
             $this->counts[$k] = $w;
@@ -1258,7 +1303,7 @@ final class XDefend
 
     /**
      * the shared store's hold caps: fewer than RECORD_CAP live holds in the record, fewer than FAMILY_CAP in its family's
-     * half, and its networks below their share
+     * half, and, once that half holds SHARE_FROM (3/4; 0.1.8 item 6), its networks below their share
      */
     private function holdRoom(array $keys, float $t): bool
     {
@@ -1278,7 +1323,8 @@ final class XDefend
                 $in[2] += $n[1] === $keys[2] ? 1 : 0;
             }
         }
-        return self::familyRoom($f, $same, $all) && $in[1] < self::netShare(1) && $in[2] < self::netShare(2);
+        return self::familyRoom($f, $same, $all)
+            && (!self::sharesApply($f, $same) || ($in[1] < self::netShare(1) && $in[2] < self::netShare(2)));
     }
 
     private function limitedFor($ip): float

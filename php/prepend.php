@@ -5,8 +5,9 @@
 // Options come from the environment: XDEFEND_MODE=block (default observe), XDEFEND_DISABLE=rule.a,rule.b,
 // XDEFEND_HINTS=0, XDEFEND_PROXY_HOPS=1, XDEFEND_MAX_READ, XDEFEND_MAX_UPLOAD, and the response tripwire (off unless
 // markers are set; never logged): XDEFEND_TRIPWIRE_MARKERS=a,b (comma-separated) or XDEFEND_TRIPWIRE_MARKERS_FILE=/path
-// (one per line), XDEFEND_TRIPWIRE_MAX_SCAN=65536. A bad tripwire setting is written to the error log and leaves only the
-// tripwire off. Command-line scripts are left alone.
+// (one per line), XDEFEND_TRIPWIRE_MAX_SCAN=65536, and decoy routes: XDEFEND_DECOYS=/admin-old,/wp-login.php (exact
+// paths, comma-separated; a touch answers 404 and, with the shared store, the source's next request 403). A bad tripwire
+// or decoy setting is written to the error log and leaves only that feature off. Command-line scripts are left alone.
 if (PHP_SAPI !== 'cli' && !class_exists('XDefend\\Globals', false)) {
     require_once __DIR__ . '/src/autoload.php';
 }
