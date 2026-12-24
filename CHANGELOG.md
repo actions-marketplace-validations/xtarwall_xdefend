@@ -68,7 +68,7 @@
   restores the request env after the app, so an outer `Rack::Deflater` keeps compressing; a Rack hijack is `upgrade`.
 - **Event order, every runtime:** in observe mode an offloaded response whose own body carries a marker gives the
   `not_scannable` (`offload`) event first, then `observed`, as guard.js `express()` (new shared vector
-  `observe-offload-hit`; PHP used to emit `observed` first).
+  `observe-offload-hit`; PHP, the Django adapter and .NET used to emit `observed` first).
 - **Feeds:** `feeds.js` describes the `stream` and `buffer` reasons; every port's formatter now has feeds.js's sentence
   for every `not_scannable` reason (PHP, Ruby and Rust used the generic sentence for all but `charset` / `partial`), and
   the PHP, Ruby and Rust feeds tests read `python/tests/fixtures/tripwire_feed_golden.json` like Go, JVM, .NET and Python.

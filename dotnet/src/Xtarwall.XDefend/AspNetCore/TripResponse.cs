@@ -144,7 +144,11 @@ internal sealed class TripResponse : IHttpResponseBodyFeature
         if (reported || unscan) return;
         reported = true;
         int n = g.TripCount(buf.GetBuffer(), (int)buf.Length, alts);
-        if (n > 0) g.TripEvent(info, "observed", n);
+        if (n > 0)
+        {
+            Offload(); // guard.js order: a delivered offloaded response's not_scannable event first, then the observed one
+            g.TripEvent(info, "observed", n);
+        }
         else Flag();
     }
 
