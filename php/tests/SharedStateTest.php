@@ -219,18 +219,24 @@ T::test('shared state: ambiguous sources are never persisted; onError told once'
         T::eq(null, $g2->decide(xdReq('/', '203.0.113.60'))['respond'], "not blocked in the next request ($i)");
         T::eq($i === 0 ? 1 : 0, count(array_keys($errs, $msg, true)), "told once per process ($i)");
     }
-    // a private / loopback source (a proxy's own address) is skipped too, even with proxyHops set
+    // a private / loopback peer (a proxy's own address) with proxyHops 0 is skipped too
     XDefend\SharedState::resetToldForTests();
-    foreach (['10.0.0.5', '127.0.0.1', '::1', 'fd00::5', '100.64.1.2'] as $ip) {
+    foreach (['10.0.0.5', '127.0.0.1', '::1', 'fd00::5', 'fe80::5'] as $ip) {
         $dir = xdTmpDir();
         $errs = [];
-        $g = xdSharedGuard($dir, $errs, ['proxyHops' => 1]);
+        $g = xdSharedGuard($dir, $errs);
         T::eq(404, $g->decide(xdReq('/admin-old', $ip))['respond']['status'] ?? null, "decoy 404 for $ip");
         T::eq(null, xdSharedGuard($dir, $errs)->decide(xdReq('/', $ip))['respond'], "$ip not blocked next request");
         if ($ip === '10.0.0.5') {
             T::ok(in_array($msg, $errs, true), 'private skip reported');
         }
     }
+    // control: with proxyHops set, a private client address taken from X-Forwarded-For (intranet / VPN) IS shared
+    $dir = xdTmpDir();
+    $errs = [];
+    xdSharedGuard($dir, $errs, ['proxyHops' => 1])->decide(xdReq('/admin-old', '10.0.0.6', ['x-forwarded-for' => '10.0.0.6']));
+    T::eq(403, xdSharedGuard($dir, $errs, ['proxyHops' => 1])->decide(xdReq('/', '10.0.0.6'))['respond']['status'] ?? null, 'proxyHops 1: private client shared');
+    T::eq([], $errs, 'proxyHops 1: nothing to report');
     // control: a public source with no forwarding header IS shared, and ipOf makes a forwarded one unambiguous
     $dir = xdTmpDir();
     $errs = [];

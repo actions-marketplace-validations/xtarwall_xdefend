@@ -128,20 +128,22 @@ answered `404` and the NEXT request from that source gets `403` for `blockSecond
 `tests/SharedStateTest.php`). Under plain CLI (RoadRunner, Swoole, ReactPHP workers, tests) it is off by default: the
 guard object lives across requests there and already keeps the tables.
 
-- **Behind a proxy, set `proxyHops` or `ipOf` (upgrade note).** A block or 429 hold is written to the shared store only
-  when the source is unambiguous. Without `ipOf`, the guard never persists one for a private, loopback, link-local,
-  unique-local or carrier-grade-NAT source (the address of a proxy it was not told about), nor, with `proxyHops` at 0,
-  for a request that carries `X-Forwarded-For` or `Forwarded`: there every visitor shares the proxy's address, so one
-  decoy touch would block them all. The answer to that request is unchanged (decoy `404`, probe `403`); only the carry-over
-  to the next request is skipped, and `onError` is told once per process: `shared block skipped: set proxyHops or ipOf`.
-  If you upgrade from the first shared-store build and run behind a proxy, set `proxyHops` (or `ipOf`) to get the
-  cross-request blocks back.
+- **Behind a proxy, set `proxyHops` or `ipOf` (upgrade note for 0.1.6 users: the shared store is new).** A block or
+  429 hold is written to the shared store only when the source is unambiguous. With `proxyHops` at 0 and no `ipOf`, the
+  guard never persists one when the peer is private, loopback, link-local or unique-local (a proxy it was not told
+  about), or when the request carries `X-Forwarded-For` or `Forwarded`: there every visitor shares the proxy's address,
+  so one decoy touch would block them all. The answer to that request is unchanged (decoy `404`, probe `403`); only the
+  carry-over to the next request is skipped, and `onError` is told `shared block skipped: set proxyHops or ipOf` (once
+  per request under FPM / `php -S`, once per process in a long-running CLI server). So behind a proxy or load
+  balancer, set `proxyHops` (or `ipOf`), or decoy blocks and 429 holds will not carry across requests. Laravel /
+  Symfony: set `proxyHops` even when TrustProxies is configured (the guard does not read the framework's trusted-proxy
+  setting for this check).
 - **What is in it:** per source, when its decoy block ends, when its 429 hold ends, and its repeat-match window. Never a
   body, path, header, token or marker. Source keys (the IP and its /24 and /16, or /64 /48 /32) are stored as
   HMAC-SHA-256 under a random key made on first use (`random_bytes`) and kept in a `0600` file beside the store, so the
   store does not list visitor addresses. Every write drops expired entries and keeps at most 5000 per table.
-- **Never turns the guard off:** a store file over 2 MiB, unreadable or corrupt is treated as empty (`onError` told once
-  per process) and the next write replaces it. A store folder that is a symlink, not ours or open to others, a symlinked
+- **Never turns the guard off:** a store file over 2 MiB, unreadable or corrupt is treated as empty (`onError` told,
+  once per request) and the next write replaces it. A store folder that is a symlink, not ours or open to others, a symlinked
   or foreign store file, or any other I/O error reaches `onError`, and the guard carries on with per-process state for
   that request. The store never turns a pass into a block by failing.
 - **APCu, by opt-in only:** `'sharedState' => ['backend' => 'apcu']` (or `XDEFEND_SHARED_STATE=apcu` with

@@ -12,7 +12,7 @@
   I/O error reaches `onError` and the guard carries on with per-process state (fail open). APCu only by opt-in
   (`backend => 'apcu'` or `XDEFEND_SHARED_STATE=apcu`; safe only with a single-tenant FPM pool): MACed blob, key never in
   APCu, owner-token lock, TTL covering block / hold ends and repeat-match windows. A block or hold is never persisted for
-  an ambiguous source (private / loopback peer without `ipOf`, or `X-Forwarded-For` / `Forwarded` with `proxyHops` 0):
+  an ambiguous source (with `proxyHops` 0 and no `ipOf`: a private / loopback peer, or `X-Forwarded-For` / `Forwarded`):
   the in-request answer is unchanged and `onError` is told once ("shared block skipped: set proxyHops or ipOf"). On by
   default in those SAPIs, off under plain CLI; option `sharedState` (`false`, `true`, or `backend` / `dir` /
   `namespace`), env `XDEFEND_SHARED_STATE` (`0` / `1` / `file` / `apcu`) / `XDEFEND_SHARED_STATE_DIR` for `prepend.php`.

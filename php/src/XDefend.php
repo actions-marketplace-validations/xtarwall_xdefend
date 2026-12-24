@@ -229,9 +229,9 @@ final class XDefend
     /**
      * run one table change (a decoy block, a repeat match) as a locked read-modify-write of the shared store. An
      * AMBIGUOUS source is never written to the shared store (the change stays in this request only, reported once):
-     * without ipOf, a private/loopback source IP (the peer of a proxy we were not told about) or, with proxyHops 0,
-     * a request carrying X-Forwarded-For / Forwarded. Behind such a proxy every visitor shares one IP, so one decoy
-     * touch would block them all. The answer to this request is the same either way.
+     * with proxyHops 0 and no ipOf, a private/loopback peer (a proxy we were not told about) or a request carrying
+     * X-Forwarded-For / Forwarded. Behind such a proxy every visitor shares one IP, so one decoy touch would block
+     * them all. The answer to this request is the same either way.
      */
     private function persist(callable $change, array $info = []): void
     {
@@ -264,23 +264,20 @@ final class XDefend
     /** see persist(): true when the source IP may be shared by many visitors (a proxy we were not told about) */
     private function ambiguousSource(array $info): bool
     {
-        if ($this->ipOf !== null) {
-            return false; // the operator names the client address
+        if ($this->ipOf !== null || $this->proxyHops > 0) {
+            return false; // the operator told us how to find the client address
         }
         $ip = $info['ip'] ?? null;
         if (!is_string($ip) || filter_var($ip, FILTER_VALIDATE_IP) === false) {
             return true;
         }
-        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false
-            || (strpos($ip, ':') === false && (ip2long($ip) & 0xFFC00000) === (ip2long('100.64.0.0') & 0xFFC00000))) {
-            return true; // private, loopback, link-local, unique-local or carrier-grade NAT (100.64.0.0/10)
+        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
+            return true; // the peer is private, loopback, link-local or unique-local: likely a proxy
         }
-        if ($this->proxyHops === 0) {
-            foreach ((array) ($info['headers'] ?? []) as $name => $v) {
-                $n = strtolower((string) $name);
-                if ($n === 'x-forwarded-for' || $n === 'forwarded') {
-                    return true;
-                }
+        foreach ((array) ($info['headers'] ?? []) as $name => $v) {
+            $n = strtolower((string) $name);
+            if ($n === 'x-forwarded-for' || $n === 'forwarded') {
+                return true;
             }
         }
         return false;
