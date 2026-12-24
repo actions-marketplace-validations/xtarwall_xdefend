@@ -244,8 +244,9 @@ T::test('tripwire: an app that removes the guard\'s buffer gets a not_scannable 
     [$s, , $b, $e] = trip_get('x-removed-flush-observe');
     T::eq([200, "row $mark tail", ['observed', 'not_scannable']], [$s, $b, array_column($e, 'action')]);
     // block: ob_end_flush() decides on what is held first (a hit is refused), then the removal is flagged
+    // (what the app writes after it is appended to the 403 body, unscanned: the documented residual)
     [$s, , $b, $e] = trip_get('x-removed-flush-block');
-    T::eq([403, ['blocked', 'not_scannable']], [$s, array_column($e, 'action')]);
+    T::eq([403, 'Forbidden tail', ['blocked', 'not_scannable']], [$s, $b, array_column($e, 'action')]);
     // the download idiom ends (the buffer stays removable) and is flagged
     [$s, , $b, $e] = trip_get('x-idiom');
     T::eq([200, 'file bytes', ['not_scannable']], [$s, $b, array_column($e, 'action')]);
@@ -254,6 +255,70 @@ T::test('tripwire: an app that removes the guard\'s buffer gets a not_scannable 
     T::eq([403, 'Forbidden', ['blocked']], [$s, $b, array_column($e, 'action')]);
     Server::stopAll();
     @unlink(trip_events_file());
+});
+
+T::test('tripwire: prepend.php settings from the environment (XDEFEND_TRIPWIRE_MARKERS[_FILE], MAX_SCAN): parsing and refusals', static function (): void {
+    $mark = 'CANARY_7f3a9b2c4d';
+    $from = static fn (array $e) => \XDefend\Globals::tripwireFromEnv(static fn (string $k) => $e[$k] ?? null);
+    T::eq(null, $from([]));
+    T::eq(['markers' => [$mark, 'HONEY_ROW_51e0aa'], 'maxScan' => 65536], $from(['XDEFEND_TRIPWIRE_MARKERS' => " $mark , HONEY_ROW_51e0aa,,$mark "]));
+    T::eq(['markers' => [$mark], 'maxScan' => 300], $from(['XDEFEND_TRIPWIRE_MARKERS' => $mark, 'XDEFEND_TRIPWIRE_MAX_SCAN' => '300']));
+    $file = tempnam(sys_get_temp_dir(), 'xdmk');
+    file_put_contents($file, "# planted 2026-12\r\n$mark\n\nwith,comma-marker\n");
+    T::eq(['markers' => [$mark, 'with,comma-marker'], 'maxScan' => 65536], $from(['XDEFEND_TRIPWIRE_MARKERS_FILE' => $file]));
+    $refused = [
+        [['XDEFEND_TRIPWIRE_MARKERS' => $mark, 'XDEFEND_TRIPWIRE_MARKERS_FILE' => $file], 'not both'],
+        [['XDEFEND_TRIPWIRE_MARKERS_FILE' => $file . '.missing'], 'cannot read'],
+        [['XDEFEND_TRIPWIRE_MARKERS' => "$mark,short"], 'XDEFEND_TRIPWIRE_MARKERS: entry 2 is 5 characters'],
+        [['XDEFEND_TRIPWIRE_MARKERS' => str_repeat('é', 300)], 'at most 512 bytes'],
+        [['XDEFEND_TRIPWIRE_MARKERS' => implode(',', array_map(static fn ($i) => sprintf('marker-%05d', $i), range(1, 257)))], 'at most 256 markers'],
+        [['XDEFEND_TRIPWIRE_MAX_SCAN' => '1000'], 'no markers are'],
+        [['XDEFEND_TRIPWIRE_MARKERS' => $mark, 'XDEFEND_TRIPWIRE_MAX_SCAN' => '255'], 'whole number from 256 to 262144'],
+        [['XDEFEND_TRIPWIRE_MARKERS' => $mark, 'XDEFEND_TRIPWIRE_MAX_SCAN' => '1e5'], 'whole number'],
+        [['XDEFEND_TRIPWIRE_MARKERS' => str_repeat('m', 300), 'XDEFEND_TRIPWIRE_MAX_SCAN' => '256'], 'longer than XDEFEND_TRIPWIRE_MAX_SCAN'],
+    ];
+    foreach ($refused as [$e, $want]) {
+        try {
+            $from($e);
+            T::ok(false, "accepted, want: $want");
+        } catch (\InvalidArgumentException $x) {
+            T::ok(str_contains($x->getMessage(), $want), $x->getMessage());
+            T::ok(!str_contains($x->getMessage(), $mark) && !str_contains($x->getMessage(), 'short,'), 'a refusal never carries a marker');
+        }
+    }
+    // a bad tripwire setting leaves the rest of the options (and so the request guard) in force
+    putenv('XDEFEND_MODE=block');
+    putenv('XDEFEND_TRIPWIRE_MARKERS=short');
+    $log = ini_set('error_log', '/dev/null');
+    $o = \XDefend\Globals::optionsFromEnv();
+    ini_set('error_log', (string) $log);
+    putenv('XDEFEND_MODE');
+    putenv('XDEFEND_TRIPWIRE_MARKERS');
+    T::eq(['block', false], [$o['mode'] ?? null, isset($o['responseTripwire'])]);
+    unlink($file);
+});
+
+T::test('tripwire: prepend.php turns the tripwire on from the environment (env list and file, block mode, over php -S)', static function (): void {
+    $prepend = realpath(__DIR__ . '/../prepend.php');
+    $doc = __DIR__ . '/http';
+    $file = tempnam(sys_get_temp_dir(), 'xdmk');
+    file_put_contents($file, "CANARY_7f3a9b2c4d\n");
+    $args = [['-d', 'auto_prepend_file=' . $prepend], ['-t', $doc]];
+    $get = "GET /leak.php HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: t\r\n\r\n";
+    $env = Server::start('trip-env', ['XDEFEND_MODE' => 'block', 'XDEFEND_HINTS' => '0', 'XDEFEND_TRIPWIRE_MARKERS' => 'HONEY_ROW_51e0aa,CANARY_7f3a9b2c4d'], $args);
+    $fil = Server::start('trip-file', ['XDEFEND_MODE' => 'block', 'XDEFEND_HINTS' => '0', 'XDEFEND_TRIPWIRE_MARKERS_FILE' => $file, 'XDEFEND_TRIPWIRE_MAX_SCAN' => '4096'], $args);
+    $bad = Server::start('trip-bad', ['XDEFEND_MODE' => 'block', 'XDEFEND_HINTS' => '0', 'XDEFEND_TRIPWIRE_MARKERS' => 'short'], $args);
+    $off = Server::start('trip-off', ['XDEFEND_MODE' => 'block', 'XDEFEND_HINTS' => '0'], $args);
+    foreach ([[$env, 403], [$fil, 403], [$bad, 200], [$off, 200]] as [$port, $want]) {
+        [$s, $h, $b] = Server::send($port, $get);
+        T::eq($want, $s);
+        T::eq($want === 403 ? [null, 'Forbidden'] : ['1', null], [$h['x-secret'] ?? null, $want === 403 ? $b : null]);
+    }
+    // the bad setting left the request guard running (a decoy-style probe is still refused)
+    [$s] = Server::send($bad, "GET /.env HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n");
+    T::ok($s >= 400, "a probe is still refused ($s)");
+    Server::stopAll();
+    unlink($file);
 });
 
 T::test('tripwire: count scans UTF-8 and the response charset, never past maxScan', static function (): void {
