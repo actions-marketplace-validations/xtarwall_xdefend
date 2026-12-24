@@ -218,8 +218,9 @@ guard object lives across requests there and already keeps the tables.
   source is always counted: a network at its share drops one of its OWN windows (its oldest below the `matches`
   threshold, else its window at the threshold closest to falling below it), and a full half drops from that family's
   most crowded network, windows at the threshold counted, the same way inside it. A less crowded network's window never
-  goes while a more crowded one exists, so a lone visitor's count (or its 429) survives an attacker flooding from 20
-  /16s or /32s (tested; only a crowding network loses its own windows).
+  goes while a more crowded one exists, so a lone visitor's count (or its 429) survives an attacker flooding from up
+  to 20 /16s or /32s (tested with 1 to 20). That holds until a half holds windows from 32 different /16s or /32s,
+  one each: then every network is as crowded as the visitor's and the oldest window goes.
   A source whose 429 hold is refused at a cap keeps its own repeat-match window, so that source (and only it) still
   gets 429 while its window is at the `matches` threshold, with `Retry-After` set to when it drops below. There is no
   shared bucket for a record or a network: a full hold table never turns away an unrelated clean visitor.
