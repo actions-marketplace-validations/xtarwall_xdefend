@@ -1,6 +1,6 @@
 {
  "formatVersion": 1,
- "generatedBy": "node conformance/gen-tripwire-cases.mjs (the JavaScript guard is the oracle; --check compares)",
+ "generatedBy": "node conformance/test/gen-tripwire-cases.mjs (the JavaScript guard is the oracle; --check compares)",
  "format": [
   "The opt-in RESPONSE TRIPWIRE (createLiveGuard option responseTripwire: { markers, maxScan?, onTimeout? }), recorded from guard.express() over a real socket.",
   "limits: the bounds every port enforces. Marker length is counted in UTF-16 code units (JS String.length), not code points or bytes. At most markerMaxCount DISTINCT usable markers are kept, in list order; iteration stops at the cap.",

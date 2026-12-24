@@ -1,16 +1,17 @@
 // Writes conformance/tripwire-cases.json: the RESPONSE TRIPWIRE answers every XDefend port must give, recorded from the
-// JavaScript guard itself (guard.js is the oracle). Each response case is replayed through guard.express() mounted in a
+// JavaScript guard itself (guard.js is the oracle). It lives under a test/ folder so xdefend-check's wiring scan of
+// this repo does not count its express() mount as the library mounting a guard. Each response case is replayed through guard.express() mounted in a
 // REAL node:http server and read back with a raw node:http client (no auto-decompression), exactly as
 // test/defend-tripwire.test.js does. node:http is used ONLY here (a dev script, never a shipped file).
 //
-//   node conformance/gen-tripwire-cases.mjs           # rewrite the file
-//   node conformance/gen-tripwire-cases.mjs --check   # exit 1 when the guard's answers and the file differ
+//   node conformance/test/gen-tripwire-cases.mjs           # rewrite the file
+//   node conformance/test/gen-tripwire-cases.mjs --check   # exit 1 when the guard's answers and the file differ
 import http from "node:http";
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { createLiveGuard } from "../index.js";
+import { createLiveGuard } from "../../index.js";
 
-const OUT = fileURLToPath(new URL("./tripwire-cases.json", import.meta.url));
+const OUT = fileURLToPath(new URL("../tripwire-cases.json", import.meta.url));
 const MARK = "CANARY_7f3a9b2c4d";          // 17 chars
 const MARK2 = "HONEY_ROW_51e0aa";          // 16 chars
 const UMARK = "MARK-é-0001";           // 11 UTF-16 units, 12 UTF-8 bytes
@@ -168,7 +169,7 @@ async function runResponse(c) {
 
 const doc = {
   formatVersion: 1,
-  generatedBy: "node conformance/gen-tripwire-cases.mjs (the JavaScript guard is the oracle; --check compares)",
+  generatedBy: "node conformance/test/gen-tripwire-cases.mjs (the JavaScript guard is the oracle; --check compares)",
   format: [
     "The opt-in RESPONSE TRIPWIRE (createLiveGuard option responseTripwire: { markers, maxScan?, onTimeout? }), recorded from guard.express() over a real socket.",
     "limits: the bounds every port enforces. Marker length is counted in UTF-16 code units (JS String.length), not code points or bytes. At most markerMaxCount DISTINCT usable markers are kept, in list order; iteration stops at the cap.",
@@ -189,7 +190,7 @@ for (const c of responseCases) doc.responses.push({ ...c, expect: await runRespo
 const text = JSON.stringify(doc, null, 1) + "\n";
 if (process.argv.includes("--check")) {
   let old = ""; try { old = readFileSync(OUT, "utf8"); } catch { /* missing */ }
-  if (old !== text) { console.error("tripwire-cases.json differs from the guard's answers: run node conformance/gen-tripwire-cases.mjs"); process.exit(1); }
+  if (old !== text) { console.error("tripwire-cases.json differs from the guard's answers: run node conformance/test/gen-tripwire-cases.mjs"); process.exit(1); }
   console.log(`tripwire-cases.json matches the guard (${doc.options.length} option cases, ${doc.responses.length} response cases)`);
 } else {
   writeFileSync(OUT, text);
