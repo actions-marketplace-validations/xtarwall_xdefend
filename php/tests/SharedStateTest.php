@@ -1621,7 +1621,11 @@ T::test('XD019 15: a window at the threshold whose hold was refused is never dro
         }
         T::eq(429, $mk()->decide(xdReq('/', $r))['respond']['status'] ?? null, 'still limited after a /16 count flood');
         // the same in IPv6: its /48 (share 2) and its /32 (share 4)
-        $v = '2001:db8:4:1::7';
+        // never 2001:db8::/32 here: PHP 8.2's FILTER_FLAG_NO_RES_RANGE calls the documentation prefix reserved (8.5 does
+        // not), so sharedAddress() skips it on 8.2 and the victim is never counted (XD019D, CI php (8.2))
+        $v = '2001:db9:4:1::7';
+        T::ok(!XDefend\XDefend::sharedAddress($v) && !XDefend\XDefend::sharedAddress('2001:db9:4:100::1')
+            && !XDefend\XDefend::sharedAddress('2001:db9:100::1'), 'IPv6: the victim and its flood are public peers on this PHP');
         for ($n = 0; $n < intdiv(XDefend\SharedState::FAMILY_CAP, $share); $n++) { // the IPv6 hold half full
             for ($i = 0; $i < $share; $i++) {
                 $mk()->decide(xdReq($hit, sprintf('2a02:%x:%x::1', 0x100 + $n, $i)));
@@ -1632,11 +1636,11 @@ T::test('XD019 15: a window at the threshold whose hold was refused is never dro
         $mk()->decide(xdReq($hit, $v));
         T::eq(429, $mk()->decide(xdReq('/', $v))['respond']['status'] ?? null, 'IPv6: limited by its own window');
         for ($i = 0; $i < 120; $i++) { // its /48: other /64s
-            $mk()->decide(xdReq($hit, sprintf('2001:db8:4:%x::1', 0x100 + $i)));
+            $mk()->decide(xdReq($hit, sprintf('2001:db9:4:%x::1', 0x100 + $i)));
         }
         T::eq(429, $mk()->decide(xdReq('/', $v))['respond']['status'] ?? null, 'IPv6: still limited after a /48 count flood');
         for ($i = 0; $i < 120; $i++) { // its /32: other /48s
-            $mk()->decide(xdReq($hit, sprintf('2001:db8:%x::1', 0x100 + $i)));
+            $mk()->decide(xdReq($hit, sprintf('2001:db9:%x::1', 0x100 + $i)));
         }
         T::eq(429, $mk()->decide(xdReq('/', $v))['respond']['status'] ?? null, 'IPv6: still limited after a /32 count flood');
         T::eq(null, $mk()->decide(xdReq('/', '203.0.113.140'))['respond'], 'an unrelated clean source passes');
