@@ -17,8 +17,12 @@ package xdefend
 // response that goes live in block mode (text/event-stream, after a clean flush) keeps being counted up to MaxScan and
 // a delivered marker is recorded as "observed"; observe mode records as soon as MaxScan bytes are seen, else when the
 // handler returns or panics (a client that disconnects early cannot skip it). A response with a Content-Encoding other
-// than identity is passed through unscanned with a not_scannable event EVERY time (OnError warned once per guard):
-// mount compression OUTSIDE (before, wrapping) the guard. In block mode the handler sees the request without Range /
+// than identity is passed through unscanned with a not_scannable event (Reason "encoding") EVERY time: mount
+// compression OUTSIDE (before, wrapping) the guard. The encoding is read from the APP's headers before the head leaves
+// the guard (its WriteHeader, Flush or first Write, in both modes), so an outer wrapper that sets Content-Encoding then
+// does not switch the scan off. A clean, non-empty window in an undecodable charset (Reason "charset") or of a 206 /
+// Content-Range partial body (Reason "partial": a marker may be split across ranges) also gets a not_scannable event;
+// OnError is warned once per guard per reason. In block mode the handler sees the request without Range /
 // If-Range / Accept-Charset (and no charset parameter in Accept) and with Accept-Encoding: identity, so the body it
 // writes is whole, plain and in the server's default charset; a multipart form it parses on that request is removed
 // when it returns (net/http only cleans up the original request's form). The tripwire runs in
@@ -267,13 +271,36 @@ func (g *Guard) tripEvent(info Info, action string, count int) {
 	})
 }
 
-// tripNotScannable: a not_scannable event (no ref) EVERY time a response passes unscanned; OnError is warned once per
-// guard (a mounting mistake should not flood the error log, but no response passes silently).
-func (g *Guard) tripNotScannable(info Info, enc string) {
-	if g.tripWarned.CompareAndSwap(false, true) {
-		g.onError(errors.New("response tripwire: a response is " + jsSlice(enc, 40) + "-encoded and was not scanned; mount your compression middleware OUTSIDE (wrapping) the guard so it scans the plaintext body (each such response gets a not_scannable event)"))
+// not_scannable reasons (as guard.js): a content-encoded body, a charset this package cannot decode (scanned as UTF-8
+// only, nothing matched), a 206 / Content-Range partial body (a marker may be split across ranges, nothing matched).
+const (
+	tripReasonEncoding = iota
+	tripReasonCharset
+	tripReasonPartial
+)
+
+var tripReasonNames = [3]string{"encoding", "charset", "partial"}
+
+// tripNotScannable: a not_scannable event (no ref, Reason set) EVERY time a response passes unscanned; OnError is
+// warned once per guard per reason (a mounting mistake should not flood the error log, but no response passes silently).
+func (g *Guard) tripNotScannable(info Info, reason int, arg string) {
+	if g.tripWarned[reason].CompareAndSwap(false, true) {
+		var msg string
+		switch reason {
+		case tripReasonEncoding:
+			msg = "response tripwire: a response is " + jsSlice(arg, 40) + "-encoded and was not scanned; mount your compression middleware OUTSIDE (wrapping) the guard so it scans the plaintext body (each such response gets a not_scannable event)"
+		case tripReasonCharset:
+			msg = "response tripwire: a response declares the charset " + jsSlice(arg, 60) + ", which cannot be decoded here; only its UTF-8 reading was scanned (each such response gets a not_scannable event)"
+		default:
+			msg = "response tripwire: a 206 / Content-Range partial response was delivered with only the part seen scanned (a marker may be split across ranges; each such response gets a not_scannable event)"
+		}
+		g.onError(errors.New(msg))
 	}
-	g.emit(func() Event { return g.buildEvent("response_tripwire", "not_scannable", "", "", info) })
+	g.emit(func() Event {
+		ev := g.buildEvent("response_tripwire", "not_scannable", "", "", info)
+		ev.Reason = tripReasonNames[reason]
+		return ev
+	})
 }
 
 // tripRequest: the request a block-mode handler sees: no Range / If-Range (a partial response could split a marker
@@ -331,13 +358,13 @@ type tripWriter struct {
 	info     Info
 	block    bool
 	state    int
-	status   int  // a deferred explicit WriteHeader
-	explicit bool // the handler called WriteHeader
+	status   int  // the handler's WriteHeader status (deferred in block mode)
+	explicit bool // the handler called WriteHeader (a final, non-1xx status)
 	started  bool // WriteHeader or a Write happened
 	checked  bool
 	reported bool // the first MaxScan bytes were decided or recorded (once)
 	unscan   bool // a Content-Encoding body: never scanned
-	csNoted  bool // a not_scannable event for an undecodable charset was emitted
+	csNoted  bool // a not_scannable event for an undecodable charset or a partial body was emitted (once)
 	held     [][]byte
 	buf      []byte
 }
@@ -379,8 +406,8 @@ func (t *tripWriter) report() {
 	c, unknown := t.scan()
 	if c > 0 {
 		t.g.tripEvent(t.info, "observed", c)
-	} else if unknown {
-		t.undecodable()
+	} else {
+		t.cleanButPartly(unknown)
 	}
 }
 
@@ -389,13 +416,20 @@ func (t *tripWriter) scan() (int, bool) {
 	return tripCountIn(t.buf, t.g.trip.maxScan, t.g.trip.markers, t.w.Header().Get("Content-Type"))
 }
 
-// undecodable: a charset this package cannot decode was scanned as UTF-8 only: say so, once per response
-func (t *tripWriter) undecodable() {
-	if t.csNoted || t.unscan {
+// cleanButPartly: a clean scan of a non-empty window that was not a full reading says so, once per response (as
+// guard.js): a charset this package cannot decode (scanned as UTF-8 only), else a 206 / Content-Range partial body
+// (only this range was seen; a marker may be split across ranges).
+func (t *tripWriter) cleanButPartly(unknown bool) {
+	if t.csNoted || t.unscan || len(t.buf) == 0 {
 		return
 	}
-	t.csNoted = true
-	t.g.tripNotScannable(t.info, "charset "+jsSlice(t.w.Header().Get("Content-Type"), 60))
+	if unknown {
+		t.csNoted = true
+		t.g.tripNotScannable(t.info, tripReasonCharset, t.w.Header().Get("Content-Type"))
+	} else if t.status == http.StatusPartialContent || t.w.Header().Get("Content-Range") != "" {
+		t.csNoted = true
+		t.g.tripNotScannable(t.info, tripReasonPartial, "")
+	}
 }
 
 // firstCheck runs once, at the first write or flush: an encoded body is never scanned (a not_scannable event);
@@ -408,7 +442,7 @@ func (t *tripWriter) firstCheck() bool {
 	h := t.w.Header()
 	if enc := encodedAs(h.Get("Content-Encoding")); enc != "" {
 		t.unscan, t.reported = true, true
-		t.g.tripNotScannable(t.info, enc)
+		t.g.tripNotScannable(t.info, tripReasonEncoding, enc)
 		return true
 	}
 	return t.block && sseRe.MatchString(h.Get("Content-Type"))
@@ -425,9 +459,7 @@ func (t *tripWriter) decide() {
 	if len(t.buf) >= t.g.trip.maxScan {
 		t.reported = true
 	}
-	if unknown {
-		t.undecodable()
-	}
+	t.cleanButPartly(unknown)
 	t.live()
 }
 
@@ -446,7 +478,23 @@ func (t *tripWriter) failOpen(e any) {
 }
 
 func (t *tripWriter) WriteHeader(code int) {
-	if !t.block || t.state != twBuffering || (code >= 100 && code < 200) {
+	informational := code >= 100 && code < 200
+	if !t.block {
+		// observe: decide encoded-or-not from the APP's headers before the head leaves the guard: an outer wrapper
+		// (compression mounted outside, as documented) may set Content-Encoding inside this WriteHeader on bytes the
+		// guard sees as plaintext, which must not switch the scan off
+		if !informational {
+			t.recoverTo(func() {
+				if !t.explicit {
+					t.status, t.explicit = code, true
+				}
+				t.firstCheck()
+			})
+		}
+		t.w.WriteHeader(code)
+		return
+	}
+	if t.state != twBuffering || informational {
 		t.w.WriteHeader(code)
 		return
 	}
@@ -552,6 +600,9 @@ func (t *tripWriter) Write(p []byte) (n int, err error) {
 func (t *tripWriter) Flush() {
 	if t.state == twBlocked {
 		return
+	}
+	if !t.block {
+		t.recoverTo(func() { t.firstCheck() }) // observe: the head may leave now (see WriteHeader)
 	}
 	if t.block && t.state == twBuffering {
 		func() {

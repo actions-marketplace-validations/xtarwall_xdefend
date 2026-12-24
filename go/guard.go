@@ -388,8 +388,8 @@ type Guard struct {
 	denySet           map[string]struct{}
 	identityDeny      bool
 	identityTimeoutMs float64
-	trip              *tripConfig // response tripwire; nil = off
-	tripWarned        atomic.Bool // the one not_scannable warning per guard
+	trip              *tripConfig    // response tripwire; nil = off
+	tripWarned        [3]atomic.Bool // the one not_scannable warning per guard per reason (encoding, charset, partial)
 
 	mu       sync.Mutex
 	lastNow  float64

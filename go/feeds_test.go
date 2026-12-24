@@ -525,6 +525,7 @@ func TestFeedsMatchSharedGolden(t *testing.T) {
 		ev.Path, _ = str(c.Ev, "path")
 		ev.Country, _ = str(c.Ev, "country")
 		ev.UserAgent, _ = str(c.Ev, "userAgent")
+		ev.Reason, _ = str(c.Ev, "reason")
 		if n, ok := c.Ev["asn"].(float64); ok {
 			ev.ASN, ev.HasASN = int(n), true
 		}

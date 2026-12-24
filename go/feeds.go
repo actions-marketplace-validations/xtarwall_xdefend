@@ -26,7 +26,7 @@ import (
 //   - Type: "rule_match" | "decoy_hit" | "slam_blocked" | "identity_denied" | "response_tripwire" (the Go guard never emits slam_blocked: it
 //     has no console/reporter; the formatters still shape one, so a shared pipeline reads every kind the same way).
 //   - Action: "observed" (observe mode, or a response_tripwire marker that was delivered) or "blocked" (block mode);
-//     "not_scannable" only for a response_tripwire whose outgoing body could not be scanned (compressed).
+//     "not_scannable" only for a response_tripwire whose outgoing body could not be (fully) scanned (see Reason).
 //   - RuleID: the matched rule id (a rule_match / a slammed rule); "" otherwise.
 //   - Ref: the decoy id (decoy_hit), the slam id (slam_blocked) or the count of planted markers found
 //     (response_tripwire; "" for a not_scannable one); "" otherwise.
@@ -51,6 +51,9 @@ type Event struct {
 	Country   string
 	UserAgent string
 	Timestamp float64
+	// Reason: why a response_tripwire not_scannable response was not (fully) scanned: "encoding", "charset" or
+	// "partial" (as guard.js); empty on every other event.
+	Reason string `json:",omitempty"`
 
 	HasRuleID bool `json:",omitempty"` // omitempty: json.Marshal of a guard-built event stays as before
 	HasRef    bool `json:",omitempty"`
@@ -164,6 +167,12 @@ func DescribeFeedEvent(ev Event) string {
 		return "Blocked a request to a path Xtarwall proved for your organisation" + rule + " (" + where + ")."
 	case "response_tripwire":
 		if ev.Action == "not_scannable" {
+			switch ev.Reason {
+			case "charset":
+				return "Delivered an outgoing response in a charset the guard cannot decode; only its UTF-8 reading was checked (" + where + ")."
+			case "partial":
+				return "Delivered a partial (206) outgoing response; only the part sent was checked, a marker split across ranges is not seen (" + where + ")."
+			}
 			return "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned \u2014 check the guard's mounting (" + where + ")."
 		}
 		ref := ev.Ref
