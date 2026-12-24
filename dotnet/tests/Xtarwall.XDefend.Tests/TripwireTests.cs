@@ -21,14 +21,14 @@ namespace Xtarwall.XDefend.Tests;
 
 /// <summary>
 /// The response tripwire on the shared vectors (conformance/tripwire-cases.json) through a real Kestrel and the
-/// middleware, raw HTTP/1.0 over a socket, using expectStrict where a case has it (this port advertises "flush", "charset"
-/// and "partial"; it skips "untypedOptions", which a typed API cannot express, and any case with a chunk type it does not
+/// middleware, raw HTTP/1.0 over a socket, using expectStrict where a case has it (this port advertises "flush", "charset",
+/// "partial" and "bom"; it skips "untypedOptions", which a typed API cannot express, and any case with a chunk type it does not
 /// know). Then the edges the vectors do not reach: BodyWriter,
 /// WriteAsJsonAsync, SendFileAsync, StartAsync, Response.Clear(), an exception, charsets, the request a block-mode app sees.
 /// </summary>
 public class TripwireTests
 {
-    static readonly HashSet<string> Caps = new(StringComparer.Ordinal) { "flush", "charset", "partial" };
+    static readonly HashSet<string> Caps = new(StringComparer.Ordinal) { "flush", "charset", "partial", "bom" };
     const string Marker = "CANARY_7f3a9b2c4d";
 
     static Js.JsObject Cases() => O(Load("conformance/tripwire-cases.json"));
@@ -366,6 +366,82 @@ public class TripwireTests
         Assert.Equal((200, ""), (e.Status, Acts(eevs)));
     }
 
+    static byte[] Bom(byte[] bom, Encoding e, string text) => bom.Concat(e.GetBytes(text)).ToArray();
+
+    [Fact]
+    public async Task ABomOverridesTheDeclaredCharset()
+    {
+        // a browser lets the BOM win over the label: a UTF-16 body labelled utf-8 (or not labelled) shows its marker
+        var bodies = new[]
+        {
+            Bom(new byte[] { 0xFF, 0xFE }, new UnicodeEncoding(false, false), "<p>" + Marker + "</p>"),
+            Bom(new byte[] { 0xFE, 0xFF }, new UnicodeEncoding(true, false), "<p>" + Marker + "</p>"),
+            Bom(new byte[] { 0xFF, 0xFE, 0, 0 }, new UTF32Encoding(false, false), "<p>" + Marker + "</p>"),
+            Bom(new byte[] { 0, 0, 0xFE, 0xFF }, new UTF32Encoding(true, false), "<p>" + Marker + "</p>"),
+        };
+        foreach (string ct in new[] { "text/html; charset=utf-8", "text/html", null, "text/html; charset=windows-1252" })
+        {
+            foreach (var b in bodies)
+            {
+                var (r, evs) = await Edge(Mode.Block, async ctx =>
+                {
+                    if (ct != null) ctx.Response.ContentType = ct;
+                    await ctx.Response.Body.WriteAsync(b);
+                });
+                Assert.Equal((403, "Forbidden", "blocked:1"), (r.Status, r.Text, Acts(evs)));
+            }
+        }
+        // observe mode records it; a clean BOM body is delivered byte for byte with no event
+        var (o, oevs) = await Edge(Mode.Observe, ctx => ctx.Response.Body.WriteAsync(bodies[0]).AsTask());
+        Assert.Equal((200, "observed:1"), (o.Status, Acts(oevs)));
+        var clean = Bom(new byte[] { 0xFF, 0xFE }, new UnicodeEncoding(false, false), "<p>nothing here</p>");
+        var (c, cevs) = await Edge(Mode.Block, async ctx => { ctx.Response.ContentType = "text/html; charset=utf-8"; await ctx.Response.Body.WriteAsync(clean); });
+        Assert.Equal((200, ""), (c.Status, Acts(cevs)));
+        Assert.Equal(clean, c.Body);
+    }
+
+    [Fact]
+    public async Task AnOffloadHeaderIsNotScannableAndAHeldHitIsStillRefused()
+    {
+        foreach (string h in new[] { "X-Accel-Redirect", "X-Sendfile", "X-LiteSpeed-Location", "X-Lighttpd-Send-File" })
+        {
+            foreach (var mode in new[] { Mode.Block, Mode.Observe })
+            {
+                // the usual shape: headers only, the front server sends the file
+                var (r, evs) = await Edge(mode, ctx => { ctx.Response.Headers[h] = "/protected/secret.txt"; return Task.CompletedTask; });
+                Assert.Equal((200, "not_scannable:"), (r.Status, Acts(evs)));
+                Assert.Equal("offload", evs[0].Reason);
+                // a short body is still scanned too, and delivered when clean
+                var (s, sevs) = await Edge(mode, async ctx => { ctx.Response.Headers[h] = "/f"; await ctx.Response.WriteAsync("redirecting"); });
+                Assert.Equal((200, "redirecting", "not_scannable:"), (s.Status, s.Text, Acts(sevs)));
+            }
+            // a marker in the held body is refused (the offload header goes with every other app header)
+            var (b, bevs) = await Edge(Mode.Block, async ctx => { ctx.Response.Headers[h] = "/f"; await ctx.Response.WriteAsync("x " + Marker); });
+            Assert.Equal((403, "blocked:1"), (b.Status, Acts(bevs)));
+            Assert.False(b.Headers.ContainsKey(h));
+        }
+        // an empty offload header is ignored
+        var (e, eevs) = await Edge(Mode.Block, ctx => { ctx.Response.Headers["X-Sendfile"] = ""; return ctx.Response.WriteAsync("ok"); });
+        Assert.Equal((200, ""), (e.Status, Acts(eevs)));
+    }
+
+    [Fact]
+    public async Task NotScannableEventsCarryAReason()
+    {
+        var (_, cevs) = await Edge(Mode.Block, ctx => { ctx.Response.ContentType = "text/plain; charset=x-no-such-charset"; return ctx.Response.WriteAsync("plain"); });
+        Assert.Equal("charset", Assert.Single(cevs).Reason);
+        var (_, pevs) = await Edge(Mode.Block, ctx => { ctx.Response.StatusCode = 206; ctx.Response.Headers["Content-Range"] = "bytes 0-4/99"; return ctx.Response.WriteAsync("plain"); });
+        Assert.Equal("partial", Assert.Single(pevs).Reason);
+        var (_, eevs) = await Edge(Mode.Block, ctx => { ctx.Response.Headers["Content-Encoding"] = "gzip"; return ctx.Response.Body.WriteAsync(new byte[] { 31, 139, 8 }).AsTask(); });
+        Assert.Equal("encoding", Assert.Single(eevs).Reason);
+        // encoded AND offloaded: still one not_scannable event per response
+        var (_, bothevs) = await Edge(Mode.Block, ctx => { ctx.Response.Headers["Content-Encoding"] = "gzip"; ctx.Response.Headers["X-Sendfile"] = "/f"; return ctx.Response.Body.WriteAsync(new byte[] { 31, 139, 8 }).AsTask(); });
+        Assert.Equal("encoding", Assert.Single(bothevs).Reason);
+        // a hit carries no reason
+        var (_, hevs) = await Edge(Mode.Block, ctx => ctx.Response.WriteAsync(Marker));
+        Assert.Equal("", Assert.Single(hevs).Reason);
+    }
+
     [Fact]
     public async Task LegacyCodePagesAreDecodedWithoutAGlobalProvider()
     {
@@ -395,6 +471,16 @@ public class TripwireTests
         Assert.Equal("-;-;-;identity", r.Text);
         var (o, _) = await Edge(Mode.Observe, echo, rq);
         Assert.Equal("bytes=0-3;\"e1\";utf-16;gzip, br", o.Text);
+        // Accept: every parameter NAMED charset dropped in block mode (quoted values kept whole), untouched in observe
+        RequestDelegate acc = ctx => ctx.Response.WriteAsync(ctx.Request.Headers.TryGetValue("Accept", out var a) ? a.ToString() : "-");
+        string aq = "Accept: text/html;charset=utf-16, application/json; q=0.9\r\n";
+        Assert.Equal("text/html, application/json;q=0.9", (await Edge(Mode.Block, acc, aq)).Item1.Text);
+        Assert.Equal("text/html;charset=utf-16, application/json; q=0.9", (await Edge(Mode.Observe, acc, aq)).Item1.Text);
+        Assert.Equal("text/plain", (await Edge(Mode.Block, acc, "Accept: text/plain\r\n")).Item1.Text);
+        Assert.Equal("-", (await Edge(Mode.Block, acc)).Item1.Text);
+        Assert.Equal("text/x;a=\"1,2\"", AspNetCore.XDefendMiddleware.StripAcceptCharset("text/x;a=\"1,2\";CharSet = utf-16"));
+        Assert.Equal("*/*", AspNetCore.XDefendMiddleware.StripAcceptCharset("text/x;charcharset=xset=utf-16"));
+        Assert.Equal("*/*", AspNetCore.XDefendMiddleware.StripAcceptCharset("text/x;a=\"charset=utf-16\""));
     }
 
     [Fact]
@@ -548,5 +634,7 @@ public class TripwireTests
         Assert.Equal("Refused an outgoing response carrying 2 planted marker(s) (GET /export).", Feeds.DescribeFeedEvent(ev("blocked", "2")));
         Assert.Equal("Recorded an outgoing response carrying 1 planted marker(s) (GET /export).", Feeds.DescribeFeedEvent(ev("observed", "1")));
         Assert.Equal("Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned — check the guard's mounting (GET /export).", Feeds.DescribeFeedEvent(ev("not_scannable", null)));
+        Assert.Equal("Delivered an outgoing response in a charset the guard cannot decode; only its UTF-8 reading was checked (GET /export).", Feeds.DescribeFeedEvent(ev("not_scannable", null).Because("charset")));
+        Assert.Equal("Delivered a partial (206) outgoing response; only the part sent was checked, a marker split across ranges is not seen (GET /export).", Feeds.DescribeFeedEvent(ev("not_scannable", null).Because("partial")));
     }
 }

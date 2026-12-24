@@ -100,7 +100,11 @@ public static class Feeds
         if (ev.Type == "response_tripwire")
         {
             if (ev.Action == "not_scannable")
+            {
+                if (ev.Reason == "charset") return "Delivered an outgoing response in a charset the guard cannot decode; only its UTF-8 reading was checked (" + where + ").";
+                if (ev.Reason == "partial") return "Delivered a partial (206) outgoing response; only the part sent was checked, a marker split across ranges is not seen (" + where + ").";
                 return "Could not scan an outgoing response (it was compressed, or a stream that did not close in time); delivered unscanned \u2014 check the guard's mounting (" + where + ").";
+            }
             return (ev.Action == "blocked" ? "Refused an outgoing response carrying" : "Recorded an outgoing response carrying") + " " + (ev.rf ?? "?") + " planted marker(s) (" + where + ").";
         }
         bool blocked = ev.Action == "blocked";
