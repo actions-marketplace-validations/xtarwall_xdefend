@@ -152,10 +152,11 @@ final class Middleware implements MiddlewareInterface
                 $out->getBody()->write(Tripwire::refusalText());
                 return $out;
             }
-            $trip->event($info, 'observed', $n);
+            // guard.js order: a delivered offloaded response's not_scannable event first, then the observed one
             if ($offload) {
                 $trip->notScannable($info, 'offload', 'an offloaded file');
             }
+            $trip->event($info, 'observed', $n);
             return $res;
         } catch (\Throwable $e) {
             $this->guard->onError($e);

@@ -40,6 +40,8 @@ $extra = [
     'x-offload-observe-empty' => ['mode' => 'observe', 'tripwire' => ['markers' => [$mark]]],
     'x-offload-blank' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
     'x-blocked-idiom' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
+    'x-late-charset' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
+    'x-late-encoding' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
 ];
 $offloadHeaders = ['x-offload-clean' => 'X-Accel-Redirect: /protected/report.csv', 'x-offload-late' => 'X-LiteSpeed-Location: /f',
     'x-offload-hit' => 'X-Sendfile: /srv/secret.txt', 'x-offload-observe-hit' => 'X-Lighttpd-Send-File: /srv/a',
@@ -175,6 +177,15 @@ switch ($id) {
     case 'x-offload-observe-hit':
         header($offloadHeaders[$id]);
         echo "debug $mark";
+        return;
+    // headers staged after the first write, while block mode still holds the head (FIX-LIST-XDC 15): decide() reads them
+    case 'x-late-charset':
+        echo mb_convert_encoding("a $mark", 'UTF-16BE', 'UTF-8');
+        header('Content-Type: text/plain; charset=utf-16be');
+        return;
+    case 'x-late-encoding':
+        echo 'not really gzip';
+        header('Content-Encoding: gzip');
         return;
     // refused at maxScan, then the download idiom removes every buffer: the sink keeps the body "Forbidden" until it goes
     case 'x-blocked-idiom':

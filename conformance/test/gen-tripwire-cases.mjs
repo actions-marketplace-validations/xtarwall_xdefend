@@ -136,6 +136,8 @@ const responseCases = [
   { id: "block-offload-sendfile-clean-body", mode: "block", tripwire: tw(), response: { status: 200, headers: { "content-type": "text/plain", "x-sendfile": "/srv/files/report.csv" }, chunks: ["see file"] }, requires: ["offload"] },
   { id: "block-offload-litespeed-hit", mode: "block", tripwire: tw(), response: { status: 200, headers: { "x-litespeed-location": "/files/a" }, chunks: [MARK] }, requires: ["offload"] },
   { id: "observe-offload-lighttpd-empty", mode: "observe", tripwire: tw(), response: { status: 200, headers: { "x-lighttpd-send-file": "/srv/a" }, chunks: [] }, requires: ["offload"] },
+  // observe + offload + a marker in the app's own body: the offload event first, then the observed one (express() order)
+  { id: "observe-offload-hit", mode: "observe", tripwire: tw(), response: { status: 200, headers: { "x-sendfile": "/srv/files/report.csv" }, chunks: [`see ${MARK}`] }, requires: ["offload"] },
   { id: "block-offload-empty-value-ignored", mode: "block", tripwire: tw(), response: { status: 200, headers: { "x-accel-redirect": "" }, chunks: ["plain body"] }, requires: ["offload"] },
 ];
 // maxScan values: the cap each one clamps to, proven by a marker ending at the cap (hit) and one byte later (miss)

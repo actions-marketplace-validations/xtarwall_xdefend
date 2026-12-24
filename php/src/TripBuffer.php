@@ -61,11 +61,18 @@ final class TripBuffer
     private bool $offload = false;
     /** the sink already passed the refusal text: everything after it is discarded */
     private bool $refusalOut = false;
-    /** @var ?array<string, string> the response's headers when a framework holds them (null = PHP's staged headers) */
-    private ?array $headers;
-    private ?int $status;
+    /** @var array<string, string>|\Closure|null the response's headers when a framework holds them (null = PHP's staged
+     *  headers); a Closure is read each time (a StreamedResponse: the headers as they are when its callback runs, merged
+     *  with what PHP has staged, the staged value winning) */
+    private $headers;
+    /** @var int|\Closure|null */
+    private $status;
 
-    public function __construct(Tripwire $trip, array $info, bool $block, ?array $headers = null, ?int $status = null)
+    /**
+     * @param array<string, string>|\Closure|null $headers
+     * @param int|\Closure|null $status
+     */
+    public function __construct(Tripwire $trip, array $info, bool $block, $headers = null, $status = null)
     {
         $this->trip = $trip;
         $this->info = $info;
@@ -262,9 +269,14 @@ final class TripBuffer
         $this->reported = true;
         $n = $this->trip->count($this->buf, $this->charset);
         if ($n > 0) {
+            // guard.js order: a delivered offloaded response's not_scannable event first, then the observed one
+            if ($this->offload) {
+                $this->trip->notScannable($this->info, 'offload', 'an offloaded file');
+            }
             $this->trip->event($this->info, 'observed', $n);
+            return;
         }
-        $this->flag($n);
+        $this->flag(0);
     }
 
     /** the one not_scannable event a scanned (not refused) response may need: offload, else charset / partial when clean */
@@ -281,6 +293,9 @@ final class TripBuffer
     /** the response status as staged (or as the framework holds it) */
     private function status(): int
     {
+        if ($this->status instanceof \Closure) {
+            return (int) ($this->status)();
+        }
         if ($this->status !== null) {
             return $this->status;
         }
@@ -291,6 +306,10 @@ final class TripBuffer
     /** a held head with a marker is refused; a clean one is released (still counted when the window is not full) */
     private function decide(bool $final): string
     {
+        // the headers are read again now (FIX-LIST-XDC 15): a charset, Content-Encoding or offload header staged after the
+        // first write counts for the decision
+        $h = $this->stagedHeaders();
+        [$this->charset, $this->bad] = Tripwire::scanCharset(Tripwire::charset($h['content-type'] ?? null));
         $n = $this->trip->count($this->buf, $this->charset);
         if ($n > 0) {
             $this->state = self::BLOCKED;
@@ -304,8 +323,20 @@ final class TripBuffer
             $this->trip->event($this->info, 'blocked', $n);
             return Tripwire::refusalText();
         }
+        $enc = Tripwire::encoding($h['content-encoding'] ?? null);
+        if ($enc !== null) {
+            // a Content-Encoding staged after the first write: what is held is passed as written, never silently
+            $this->unscan = $this->reported = true;
+            if ($this->buf !== '') {
+                $this->trip->notScannable($this->info, 'encoding', $enc . '-encoded');
+            }
+            $this->state = self::LIVE;
+            $s = $this->held;
+            $this->held = '';
+            return $s;
+        }
         // the held head is released with the headers staged now: an offload header added after the first write counts
-        $this->offload = $this->offload || Tripwire::offloaded($this->stagedHeaders());
+        $this->offload = $this->offload || Tripwire::offloaded($h);
         if (strlen($this->buf) >= $this->trip->maxScan() || $final) {
             $this->reported = true;
             $this->flag(0);
@@ -319,10 +350,10 @@ final class TripBuffer
     /** the headers staged so far (or the framework response's), lower-case name => last value */
     private function stagedHeaders(): array
     {
-        if ($this->headers !== null) {
+        if (is_array($this->headers)) {
             return $this->headers;
         }
-        $h = [];
+        $h = $this->headers instanceof \Closure ? ($this->headers)() : [];
         foreach (headers_list() as $line) {
             $i = strpos($line, ':');
             if ($i !== false) {

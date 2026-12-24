@@ -29,8 +29,8 @@ function trip_throw_text(string $cat): string
 }
 
 /** capabilities each runner advertises (conformance/tripwire-cases.json `requires`) */
-const TRIP_CAPS_PLAIN = ['untypedOptions', 'flush', 'charset', 'partial', 'bom'];
-const TRIP_CAPS_PSR15 = ['untypedOptions', 'charset', 'partial', 'bom'];
+const TRIP_CAPS_PLAIN = ['untypedOptions', 'flush', 'charset', 'partial', 'bom', 'offload'];
+const TRIP_CAPS_PSR15 = ['untypedOptions', 'charset', 'partial', 'bom', 'offload'];
 /** the reasons a not_scannable event may carry in this port */
 const TRIP_REASONS = ['encoding', 'charset', 'partial', 'offload', 'stream', 'buffer'];
 
@@ -217,6 +217,8 @@ T::test('tripwire: every response case through plain PHP (php -S, TripBuffer)', 
     }
     T::eq([], $bad);
     T::ok($n === $want && $n >= 60, "every runnable response case ran ($n)");
+    // exact: plain PHP advertises every capability, so a new shared case that skips here is a missing feature, not a pass
+    T::eq(0, count(trip_cases()['responses']) - $want, 'response cases skipped by plain PHP');
 });
 
 T::test('tripwire: plain PHP never lets a response pass unscanned silently (clean, charset, error, exit, Range)', static function (): void {
@@ -265,6 +267,10 @@ T::test('tripwire: a byte-order mark wins over the declared charset (UTF-16/32, 
     T::eq(0, $t->count(mb_convert_encoding('CANARY_7f3a9b2c4d', 'UTF-16LE', 'UTF-8'), null), 'no BOM, no charset: UTF-8 only');
     T::eq(['UTF-32LE', 'UTF-16LE', 'UTF-16BE', 'UTF-32BE', 'UTF-8', null], array_map([Tripwire::class, 'bom'],
         ["\xFF\xFE\x00\x00a", "\xFF\xFEa\x00", "\xFE\xFF", "\x00\x00\xFE\xFF", "\xEF\xBB\xBF", 'abc']));
+    // FF FE 00 00 is read as UTF-32LE AND as UTF-16LE (a UTF-16LE mark, then a NUL character): FIX-LIST-XDC 13
+    T::eq(['UTF-32LE', 'UTF-16LE'], Tripwire::boms("\xFF\xFE\x00\x00a"));
+    T::eq(1, $t->count("\xFF\xFE\x00\x00" . mb_convert_encoding('CANARY_7f3a9b2c4d', 'UTF-16LE', 'UTF-8'), null), 'FF FE 00 00 + a UTF-16LE marker');
+    T::eq(1, $t->count("\xFF\xFE\x00\x00" . mb_convert_encoding('CANARY_7f3a9b2c4d', 'UTF-32LE', 'UTF-8'), null), 'FF FE 00 00 + a UTF-32LE marker');
     Server::stopAll();
     @unlink(trip_events_file());
 });
@@ -277,8 +283,13 @@ T::test('tripwire: an offload header (X-Accel-Redirect, X-Sendfile, ...) is not_
     T::eq([200, 'held ', ['not_scannable:offload'], '/f'], [$s, $b, $acts($e), $h['x-litespeed-location'] ?? null]);
     [$s, $h, $b, $e] = trip_get('x-offload-hit');
     T::eq([403, 'Forbidden', ['blocked:'], null], [$s, $b, $acts($e), $h['x-sendfile'] ?? null]);
+    // FIX-LIST-XDC 15: decide() reads the headers staged after the first write (a charset; a Content-Encoding)
+    [$s, , $b, $e] = trip_get('x-late-charset');
+    T::eq([403, 'Forbidden', ['blocked:']], [$s, $b, $acts($e)], 'a charset staged after the first write');
+    [$s, , $b, $e] = trip_get('x-late-encoding');
+    T::eq([200, 'not really gzip', ['not_scannable:encoding']], [$s, $b, $acts($e)], 'a Content-Encoding staged after the first write');
     [$s, , , $e] = trip_get('x-offload-observe-hit');
-    T::eq([200, ['observed:', 'not_scannable:offload']], [$s, $acts($e)]);
+    T::eq([200, ['not_scannable:offload', 'observed:']], [$s, $acts($e)]);
     [$s, , , $e] = trip_get('x-offload-observe-empty');
     T::eq([200, ['not_scannable:offload']], [$s, $acts($e)]);
     [$s, , , $e] = trip_get('x-offload-blank');
@@ -422,12 +433,33 @@ T::test('tripwire: feeds severity and description (feeds.js word for word)', sta
     T::eq('Delivered a partial (206) outgoing response; only the part sent was checked, a marker split across ranges is not seen (GET /export).', Feeds::describeFeedEvent($ev + ['action' => 'not_scannable', 'ref' => null, 'reason' => 'partial']));
 });
 
+T::test('tripwire: every tripwire row of the feeds.js golden (python/tests/fixtures/tripwire_feed_golden.json): same sentence and severity', static function (): void {
+    $rows = json_decode((string) file_get_contents(dirname(__DIR__, 2) . '/python/tests/fixtures/tripwire_feed_golden.json'), true, 512, JSON_THROW_ON_ERROR);
+    $seen = [];
+    foreach ($rows as $i => $r) {
+        $ev = $r['ev'];
+        if (($ev['reason'] ?? null) === 'scan_timeout') {
+            continue; // the JS Worker's timeout: PHP never emits it
+        }
+        T::eq($r['message'], Feeds::describeFeedEvent($ev), "row $i");
+        T::eq($r['severity'], Feeds::feedSeverity($ev), "row $i");
+        if ($ev['action'] === 'not_scannable' && isset($ev['reason'])) {
+            $seen[$ev['reason']] = true;
+        }
+    }
+    foreach (['charset', 'partial', 'encoding', 'offload', 'upgrade', 'unscanned', 'async', 'file', 'stream', 'buffer'] as $want) {
+        T::ok(isset($seen[$want]), "the golden has a not_scannable $want row");
+    }
+});
+
 if (class_exists(\Nyholm\Psr7\Factory\Psr17Factory::class) && interface_exists(\Psr\Http\Server\RequestHandlerInterface::class)) {
     T::test('tripwire: every response case through the PSR-15 middleware (no flush: flush cases skipped)', static function (): void {
         $f = new \Nyholm\Psr7\Factory\Psr17Factory();
         $bad = [];
+        $skipped = 0;
         foreach (trip_cases()['responses'] as $c) {
             if (!trip_runs($c, TRIP_CAPS_PSR15)) {
+                $skipped++;
                 continue;
             }
             $events = [];
@@ -464,6 +496,7 @@ if (class_exists(\Nyholm\Psr7\Factory\Psr17Factory::class) && interface_exists(\
             }
         }
         T::eq([], $bad);
+        T::eq(3, $skipped, 'response cases skipped by PSR-15 (exactly the 3 flush cases)');
     });
 }
 
@@ -581,5 +614,43 @@ if (class_exists(\Symfony\Component\HttpKernel\HttpKernel::class) && class_exist
             T::eq([200, ['not_scannable']], [$s, $e], $fw . ' undecodable charset, clean');
         }
         unlink($file);
+    });
+}
+
+if (class_exists(\Symfony\Component\HttpFoundation\StreamedResponse::class)) {
+    // FIX-LIST-XDC 14: a StreamedResponse's headers and status are read when its callback runs, not when the guard
+    // wraps it: a listener or middleware after the guard may still set a charset or an offload header before sending
+    T::test('tripwire: a StreamedResponse is judged by the headers it has when its callback runs (set after the guard)', static function (): void {
+        $mark = 'CANARY_7f3a9b2c4d';
+        $run = static function (string $mode, array $late, string $out) use ($mark): array {
+            $events = [];
+            $g = XDefend::create(['mode' => $mode, 'hints' => false, 'responseTripwire' => ['markers' => [$mark]],
+                'onEvent' => static function (array $e) use (&$events): void {
+                    $events[] = $e['action'] . ':' . ($e['reason'] ?? '');
+                }]);
+            $info = ['method' => 'GET', 'url' => '/export', 'headers' => ['user-agent' => 'ua/1'], 'ip' => '203.0.113.5'];
+            $res = new \Symfony\Component\HttpFoundation\StreamedResponse(static function () use ($out): void {
+                echo $out;
+            }, 200, ['Content-Type' => 'text/plain']);
+            T::ok(!$g->tripwire()->refuseHttpFoundation($info, $res, $mode === 'block'), 'a streamed response is decided while sending');
+            foreach ($late as $k => $v) {
+                $res->headers->set($k, $v); // after the guard, before the response is sent
+            }
+            $level = ob_get_level();
+            ob_start();
+            try {
+                $res->sendContent();
+            } finally {
+                $body = '';
+                while (ob_get_level() > $level) {
+                    $body = ob_get_clean() . $body;
+                }
+            }
+            return [$body, $events];
+        };
+        $utf16 = mb_convert_encoding("a $mark", 'UTF-16LE', 'UTF-8');
+        T::eq(['Forbidden', ['blocked:']], $run('block', ['Content-Type' => 'text/plain; charset=utf-16le'], $utf16), 'a charset set after the guard');
+        T::eq(['', ['not_scannable:offload']], $run('block', ['X-Accel-Redirect' => '/protected/a'], ''), 'an offload header set after the guard');
+        T::eq(['0123', ['not_scannable:partial']], $run('observe', ['Content-Range' => 'bytes 0-3/10'], '0123'), 'a Content-Range set after the guard');
     });
 }

@@ -3083,6 +3083,44 @@
    }
   },
   {
+   "id": "observe-offload-hit",
+   "mode": "observe",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {
+     "x-sendfile": "/srv/files/report.csv"
+    },
+    "chunks": [
+     "see CANARY_7f3a9b2c4d"
+    ]
+   },
+   "requires": [
+    "offload"
+   ],
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [
+     {
+      "action": "not_scannable",
+      "ref": null
+     },
+     {
+      "action": "observed",
+      "ref": "1"
+     }
+    ],
+    "keptHeaders": [
+     "x-sendfile"
+    ]
+   }
+  },
+  {
    "id": "block-offload-empty-value-ignored",
    "mode": "block",
    "tripwire": {
