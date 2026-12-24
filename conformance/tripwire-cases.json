@@ -5,11 +5,11 @@
   "The opt-in RESPONSE TRIPWIRE (createLiveGuard option responseTripwire: { markers, maxScan?, onTimeout? }), recorded from guard.express() over a real socket.",
   "limits: the bounds every port enforces. Marker length is counted in UTF-16 code units (JS String.length), not code points or bytes. At most markerMaxCount DISTINCT usable markers are kept, in list order; iteration stops at the cap.",
   "options[]: `tripwire` is the option value (null = the option is absent). expect is { throws: 'not a string' | 'not an object' | 'no usable marker' | 'onTimeout' } (create time) or { on, count }: count = distinct markers found in a body holding every string marker of the list joined by ' ' (observe mode, the event's ref).",
-  "responses[]: each runs on a FRESH guard (hints off, no other option) with `request` below. The app sets response.status and response.headers, then writes each chunk in order (a chunk is a UTF-8 string, or { pad: N } = N bytes of 'x'), flushing after chunk index `flushAfter` when present, then ends.",
+  "responses[]: each runs on a FRESH guard (hints off, no other option) with `request` below. The app sets response.status and response.headers, then writes each chunk in order (a chunk is a UTF-8 string, { pad: N } = N bytes of 'x', or { hex: '...' } = those raw bytes, used for a body in another charset), flushing after chunk index `flushAfter` when present, then ends.",
   "expect: status the client gets; body 'original' (every byte the app wrote, unchanged) or 'Forbidden' (the 403 refusal, content-type text/plain, every header the app staged removed: absentHeaders); keptHeaders = app headers delivered unchanged on a non-403; events = the response_tripwire events in order as { action, ref } (ref = the count of distinct markers as a string, null for not_scannable). Every event also has type 'response_tripwire', ruleId null, method 'GET', path '/export' (no query), userAgent from the request, and never a marker or body byte.",
-  "Scanning: the first maxScan bytes of the body as sent are decoded as UTF-8 (invalid or cut sequences become U+FFFD) and searched for each marker. Response headers are never scanned. A content-encoding other than identity is never scanned (one not_scannable event per guard). Block mode streams an SSE (text/event-stream) response or a flushed one live, unscanned; observe mode never buffers and records at the end.",
-  "effectiveMaxScan: the cap a maxScan input clamps to (default 65536, clamped to [256, 262144]; a fractional value scans floor(value) bytes). requires: capabilities a port must advertise to run the case (untypedOptions = option values a typed API cannot express; flush = the framework has an explicit flush); a case a port cannot run is SKIPPED, never failed.",
-  "expectStrict (hand-written, not recorded from the JS guard): the answer a port gives when it never lets a response pass unscanned silently. A flush scans what is held first (refuse on a hit, go live only when clean); a response that went live in block mode (SSE, after a clean flush) keeps being counted up to maxScan and a delivered marker is recorded as an 'observed' event; a not_scannable event is emitted for EVERY content-encoded response (only the operator warning is once per guard). Ports run expectStrict when present; the JS guard (capability silentLive) is what `expect` records."
+  "Scanning: the first maxScan bytes of the body as sent are decoded as UTF-8 (invalid or cut sequences become U+FFFD) and, when the response's content-type declares another charset, in that charset too (a BOM-less 'utf-16' both little- and big-endian); a marker found in either reading counts once. Response headers are never scanned. NEVER SILENT: a response that cannot be scanned is delivered with a not_scannable event EVERY time (a content-encoding other than identity; an undecodable charset, or a 206 / Content-Range partial body, when nothing matched); the operator warning (onError) is once per guard per reason. Block mode: a flush scans what is held first (a hit is refused, a clean head goes live); an SSE (text/event-stream) response streams live; a response that went live before maxScan bytes were scanned keeps being counted up to maxScan and a delivered marker is recorded as 'observed'. Observe mode never buffers and records at a full maxScan window, at the end, or when the response closes.",
+  "effectiveMaxScan: the cap a maxScan input clamps to (default 65536, clamped to [256, 262144]; a fractional value scans floor(value) bytes). requires: capabilities a port must advertise to run the case (untypedOptions = option values a typed API cannot express; flush = the framework has an explicit flush; charset = the port scans in the response's declared charset; partial = the port flags a clean 206 / Content-Range body not_scannable); a case a port cannot run is SKIPPED, never failed.",
+  "expectStrict (hand-written, not recorded from the JS guard): the never-silent answer, kept on the cases where older JS releases answered differently. The JS guard now records exactly this answer as `expect` (the generator fails if the two differ), so a port may read either; ports read expectStrict when present."
  ],
  "limits": {
   "markerMinLength": 8,
@@ -2188,7 +2188,12 @@
    "expect": {
     "status": 200,
     "body": "original",
-    "events": [],
+    "events": [
+     {
+      "action": "observed",
+      "ref": "1"
+     }
+    ],
     "keptHeaders": [
      "content-type"
     ]
@@ -2257,10 +2262,16 @@
     "absentHeaders": []
    },
    "expect": {
-    "status": 200,
-    "body": "original",
-    "events": [],
-    "keptHeaders": []
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": []
    }
   },
   {
@@ -2296,10 +2307,16 @@
     "absentHeaders": []
    },
    "expect": {
-    "status": 200,
-    "body": "original",
-    "events": [],
-    "keptHeaders": []
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": []
    }
   },
   {
@@ -2336,8 +2353,320 @@
    "expect": {
     "status": 200,
     "body": "original",
-    "events": [],
+    "events": [
+     {
+      "action": "observed",
+      "ref": "1"
+     }
+    ],
     "keptHeaders": []
+   }
+  },
+  {
+   "id": "block-charset-utf16le-hit",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {
+     "content-type": "text/plain; charset=utf-16le"
+    },
+    "chunks": [
+     {
+      "hex": "6b00650079003d00430041004e004100520059005f003700660033006100390062003200630034006400"
+     }
+    ]
+   },
+   "requires": [
+    "charset"
+   ],
+   "expect": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": []
+   }
+  },
+  {
+   "id": "block-charset-utf16-bomless-be-hit",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {
+     "content-type": "text/plain; charset=utf-16"
+    },
+    "chunks": [
+     {
+      "hex": "006b00650079003d00430041004e004100520059005f0037006600330061003900620032006300340064"
+     }
+    ]
+   },
+   "requires": [
+    "charset"
+   ],
+   "expect": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": []
+   }
+  },
+  {
+   "id": "block-charset-utf16le-clean",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {
+     "content-type": "text/plain; charset=UTF-16LE"
+    },
+    "chunks": [
+     {
+      "hex": "6e006f007400680069006e006700200074006f002000730065006500"
+     }
+    ]
+   },
+   "requires": [
+    "charset"
+   ],
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [],
+    "keptHeaders": [
+     "content-type"
+    ]
+   }
+  },
+  {
+   "id": "observe-charset-utf16le-hit",
+   "mode": "observe",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {
+     "content-type": "application/json; charset=\"utf-16le\""
+    },
+    "chunks": [
+     {
+      "hex": "7b0022006b0022003a002200430041004e004100520059005f00370066003300610039006200320063003400640022007d00"
+     }
+    ]
+   },
+   "requires": [
+    "charset"
+   ],
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [
+     {
+      "action": "observed",
+      "ref": "1"
+     }
+    ],
+    "keptHeaders": [
+     "content-type"
+    ]
+   }
+  },
+  {
+   "id": "block-charset-undecodable-clean",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {
+     "content-type": "text/plain; charset=x-no-such-charset"
+    },
+    "chunks": [
+     "plain bytes"
+    ]
+   },
+   "requires": [
+    "charset"
+   ],
+   "expect": {
+    "status": 200,
+    "body": "original",
+    "events": [
+     {
+      "action": "not_scannable",
+      "ref": null
+     }
+    ],
+    "keptHeaders": [
+     "content-type"
+    ]
+   }
+  },
+  {
+   "id": "block-charset-undecodable-utf8-hit",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 200,
+    "headers": {
+     "content-type": "text/plain; charset=x-no-such-charset"
+    },
+    "chunks": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "requires": [
+    "charset"
+   ],
+   "expect": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": []
+   }
+  },
+  {
+   "id": "block-206-partial-clean",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 206,
+    "headers": {
+     "content-range": "bytes 0-9/100"
+    },
+    "chunks": [
+     "0123456789"
+    ]
+   },
+   "requires": [
+    "partial"
+   ],
+   "expect": {
+    "status": 206,
+    "body": "original",
+    "events": [
+     {
+      "action": "not_scannable",
+      "ref": null
+     }
+    ],
+    "keptHeaders": [
+     "content-range"
+    ]
+   }
+  },
+  {
+   "id": "block-206-partial-hit",
+   "mode": "block",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 206,
+    "headers": {
+     "content-range": "bytes 0-16/100"
+    },
+    "chunks": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "requires": [
+    "partial"
+   ],
+   "expect": {
+    "status": 403,
+    "body": "Forbidden",
+    "events": [
+     {
+      "action": "blocked",
+      "ref": "1"
+     }
+    ],
+    "contentType": "text/plain",
+    "absentHeaders": [
+     "content-range"
+    ]
+   }
+  },
+  {
+   "id": "observe-206-partial-clean",
+   "mode": "observe",
+   "tripwire": {
+    "markers": [
+     "CANARY_7f3a9b2c4d"
+    ]
+   },
+   "response": {
+    "status": 206,
+    "headers": {
+     "content-range": "bytes 0-9/100"
+    },
+    "chunks": [
+     "0123456789"
+    ]
+   },
+   "requires": [
+    "partial"
+   ],
+   "expect": {
+    "status": 206,
+    "body": "original",
+    "events": [
+     {
+      "action": "not_scannable",
+      "ref": null
+     }
+    ],
+    "keptHeaders": [
+     "content-range"
+    ]
    }
   },
   {

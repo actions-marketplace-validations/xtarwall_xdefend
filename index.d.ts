@@ -195,7 +195,15 @@ export interface LiveGuardBaseOptions {
    *  footgun; a non-empty list with no usable marker throws at create time). The scan is bounded by `maxScan` bytes
    *  (default 65536, clamped [256, 262144]); a marker beyond it, in headers, or in a JSON-escaped body is not seen, and
    *  the response is never buffered past `maxScan`. Fail-OPEN: any wrapper error delivers the original response untouched.
-   *  Mount AFTER any compression middleware (it scans the bytes it is given, i.e. plaintext).
+   *  Mount AFTER any compression middleware (it scans the bytes it is given, i.e. plaintext); express() snapshots the
+   *  app's own Content-Encoding just before the head or a byte leaves the guard, so an outer compression() setting its
+   *  own afterwards never switches the scan off. The body is read as UTF-8 and in its declared charset. NEVER SILENT: a response that cannot be scanned gets a `not_scannable` event EVERY
+   *  time; in block mode a flush scans what is held first, and a response that went live early (SSE, a clean flush) keeps
+   *  being counted up to `maxScan`, a delivered marker recorded as `observed`; observe mode records at a full window, at
+   *  end or on close. In block mode the app sees the request without Range / If-Range / Accept-Charset, without a
+   *  charset parameter in Accept (parsed, quoted-string aware; a leftover "charset" becomes `*` + `/*`) and with
+   *  Accept-Encoding: identity (express(): `req.headers` only, restored before anything leaves the guard;
+   *  `req.rawHeaders` and `req.headersDistinct` keep the client's values).
    *  `onTimeout` (Worker block mode only): the Worker scan is time-bounded (1 s); "open" (default) delivers a response
    *  that did not produce `maxScan` bytes in time UNSCANNED, "closed" refuses it with the same 403 as a hit. Either way
    *  EVERY timeout emits a `response_tripwire` event with `reason: "scan_timeout"`. Any other value throws at create
@@ -212,9 +220,9 @@ export interface GuardEvent {
   type: "rule_match" | "decoy_hit" | "slam_blocked" | "identity_denied" | "response_tripwire";
   /** "observed" = recorded, the request / response went through; "blocked" = answered 403 (a decoy and a slam are always
    *  blocked; an identity hit and a response tripwire are blocked in block mode, observed in observe mode). "not_scannable"
-   *  occurs ONLY for a response tripwire: the outgoing body could not be scanned (it was content-encoded / compressed, or a
-   *  Worker stream did not close within the scan window), so it was delivered unchanged (fail-open) and the operator warned
-   *  (also via onError). It is sent to the local onEvent sink only, never to the console reporter. */
+   *  occurs ONLY for a response tripwire: the outgoing body could not be (fully) scanned — see `reason` — so it was
+   *  delivered unchanged (fail-open). Emitted for EVERY such response; the onError warning is once per guard per reason.
+   *  It is sent to the local onEvent sink only, never to the console reporter. */
   action: "observed" | "blocked" | "not_scannable";
   /** the matched rule id (rule_match, or a slammed rule); null for a decoy hit, a path-only slam, an identity hit or a
    *  response tripwire */
@@ -231,9 +239,12 @@ export interface GuardEvent {
   userAgent?: string;
   /** ms since the epoch, from the guard's own clock (now) */
   timestamp: number;
-  /** ONLY on a response_tripwire whose Worker scan hit its time bound: "scan_timeout" (action "not_scannable" = delivered
-   *  with only the buffered part checked, "blocked" = refused because onTimeout is "closed"; ref is null — only the first bytesScanned bytes were checked; a marker in them is a normal hit, not a timeout) */
-  reason?: "scan_timeout";
+  /** ONLY on a response_tripwire `not_scannable` (or a refused timeout): "encoding" = content-encoded body; "charset" =
+   *  a declared charset this runtime cannot decode (nothing matched in its UTF-8 reading); "partial" = a 206 /
+   *  Content-Range body (nothing matched in the part seen); "scan_timeout" = a Worker scan hit its time bound (action
+   *  "not_scannable" = delivered with only the buffered part checked, "blocked" = refused because onTimeout is "closed";
+   *  ref is null — only the first bytesScanned bytes were checked; a marker in them is a normal hit, not a timeout) */
+  reason?: "encoding" | "charset" | "partial" | "scan_timeout";
   /** scan_timeout only: bytes read before the time bound */
   bytesScanned?: number;
   /** scan_timeout only: the maxScan byte limit the scan was reading towards */

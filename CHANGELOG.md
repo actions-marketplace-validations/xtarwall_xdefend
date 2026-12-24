@@ -3,6 +3,33 @@
 ## Unreleased
 
 - **Docs:** install lines point at the registries; all eight runtimes are released.
+- **Response tripwire (JavaScript): review fixes.** (1) With `compression()` mounted OUTSIDE the guard (the README's own
+  setup), `express()` no longer mistakes the outer layer's `Content-Encoding: gzip` for the app's: the app's
+  content-encoding is snapshotted once, just before the head or the first byte leaves the guard, and only that snapshot
+  decides `not_scannable` / `encoding` (an app-set encoding is still flagged). (2) Block mode keeps the last
+  `writeHead(...)` headers for lookups after the response went live, so a content-type (SSE, charset) or content-range
+  declared only via `writeHead` is still read after a flush. (3) Charset parameters are removed from `Accept` by parsing
+  media ranges and parameters (quoted-string aware, one helper for `express()` and `worker()`); a leftover `charset`
+  anywhere gives the app `Accept: */*`. README: Latin-1 / Shift_JIS scanning is now tested (Node), the "headers already
+  sent" case is tested, and `req.rawHeaders` / `req.headersDistinct` are documented as unchanged.
+- **Response tripwire (JavaScript): never silent, matching the ports.** `guard.js` `express()` and `worker()` now give
+  the conformance `expectStrict` answers (the shared vectors' `expect` equals `expectStrict`; the generator fails if they
+  drift). (a) A `not_scannable` event goes to `onEvent` for **every** response that cannot be scanned, with a new
+  `reason` (`encoding` / `charset` / `partial`, beside `scan_timeout`); the `onError` warning stays once per guard per
+  reason. (b) Block mode: `flushHeaders()` scans what is held first (a marker written before the flush is refused, only
+  a clean head goes live); a response that goes live early (SSE, a clean flush) keeps being counted up to `maxScan` and a
+  delivered marker is recorded as `observed`; a marker in a response whose headers were already sent is recorded as
+  `observed`. (c) Block mode: the app sees no `Range` / `If-Range` / `Accept-Charset`, no charset parameter in `Accept`
+  and `Accept-Encoding: identity` (express: the shared `req.headers` is restored before the head, a write, a flush or the
+  end leaves the guard, so an outer `compression()` still sees the client's value; worker: a new `Request`); a clean 206
+  / `Content-Range` body gets a `not_scannable` event (`reason: "partial"`). (d) The body is scanned in its declared
+  charset as well as UTF-8 (a BOM-less `utf-16` both endians); an undecodable charset with a clean body gets a
+  `not_scannable` event (`reason: "charset"`). (e) Observe mode records at a full `maxScan` window, at end, or when the
+  response closes (a client disconnect no longer skips it). Worker: an SSE is no longer skipped — it is returned at once
+  and its clone scanned in `waitUntil` (a delivered marker = `observed`). Fail-open default and the Worker timeout rule
+  (scan the buffered bytes first) unchanged. `feeds.js` describes the new reasons; `index.d.ts` `reason` widened. New
+  shared vectors (`requires: ["charset"]` / `["partial"]`, skipped by ports that do not advertise them) and `{ hex }`
+  chunks for non-UTF-8 bodies.
 - **Response tripwire: a Worker scan timeout now scans the bytes already buffered first.** Previously a slow dump that
   timed out was reported as `scan_timeout` even when its buffered part already carried a honey-marker (security-review
   finding, MEDIUM). Now a marker in the buffered bytes is a normal hit (block mode 403, observe mode `observed`, the usual
