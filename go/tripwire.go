@@ -485,8 +485,8 @@ func (t *tripWriter) WriteHeader(code int) {
 		// guard sees as plaintext, which must not switch the scan off
 		if !informational {
 			t.recoverTo(func() {
-				if !t.explicit {
-					t.status, t.explicit = code, true
+				if t.status == 0 {
+					t.status = code // for the partial (206) check only; the head is never replayed in observe mode
 				}
 				t.firstCheck()
 			})

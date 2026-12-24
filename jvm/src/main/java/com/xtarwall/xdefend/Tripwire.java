@@ -37,7 +37,7 @@ public final class Tripwire {
     private final XDefend guard;
     private final List<String> markers;
     private final int maxScan;
-    private final AtomicBoolean warned = new AtomicBoolean();
+    private final AtomicBoolean warned = new AtomicBoolean(), warnedCharset = new AtomicBoolean(), warnedPartial = new AtomicBoolean();
 
     private Tripwire(XDefend guard, List<String> markers, int maxScan) {
         this.guard = guard;
@@ -140,9 +140,20 @@ public final class Tripwire {
         guard.emit(() -> guard.buildEvent("response_tripwire", action, "", Integer.toString(count), info));
     }
 
-    /** a body that cannot be scanned: one not_scannable event EVERY time (no ref); onError warned once per guard */
+    /** a body that cannot be (fully) scanned: one not_scannable event EVERY time (no ref); onError warned once per guard
+     *  per reason (an undecodable "charset ...", a "partial ..." 206 body, anything else = encoded / not held) */
     public void notScannable(Info info, String why) {
-        if (warned.compareAndSet(false, true)) {
+        if (why.startsWith("charset ")) {
+            if (warnedCharset.compareAndSet(false, true)) {
+                guard.onError(new IllegalStateException("response tripwire: a response declares the " + (why.length() > 60 ? why.substring(0, 60) : why)
+                        + ", which cannot be decoded here; only its UTF-8 reading was scanned (each such response gets a not_scannable event)"));
+            }
+        } else if (why.startsWith("partial")) {
+            if (warnedPartial.compareAndSet(false, true)) {
+                guard.onError(new IllegalStateException("response tripwire: a 206 / Content-Range partial response was delivered with only the part seen scanned"
+                        + " (a marker may be split across ranges; each such response gets a not_scannable event)"));
+            }
+        } else if (warned.compareAndSet(false, true)) {
             guard.onError(new IllegalStateException("response tripwire: a response was not scanned (" + (why.length() > 60 ? why.substring(0, 60) : why)
                     + "); mount compression OUTSIDE the guard so it scans the plaintext body (more such responses each get a not_scannable event)"));
         }
