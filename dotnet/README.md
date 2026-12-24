@@ -104,8 +104,10 @@ builder.Services.AddXDefend(o => o.Mode(Mode.Block).ResponseTripwire(new[] { "CA
   rest is still counted (a delivered marker is recorded as "observed"). A text/event-stream response goes live at once
   and is counted the same way. A serializer that flushes `Response.Body` mid-body (a large JSON written to the stream)
   decides at that flush; `BodyWriter` flushes are not treated as app flushes.
-- In block mode the app sees the request without Range / If-Range / Accept-Charset and with `Accept-Encoding: identity`
-  (the client's own values are put back before the held body is released, so compression OUTSIDE the guard still works).
+- In block mode the app sees the request without Range / If-Range / Accept-Charset and with `Accept-Encoding: identity`.
+  The client's own values are put back when the app returns, so a compression middleware OUTSIDE the guard still
+  compresses a body that was held to the end; a body that went live while the app ran (over `maxScan`, after an explicit
+  flush, an event stream) reaches it while Accept-Encoding still reads identity and goes out uncompressed.
 - Never silent: a response with a Content-Encoding other than identity, a charset .NET cannot decode (windows-1252 and
   other code pages need `CodePagesEncodingProvider` registered), or an upgraded connection (101) is delivered unscanned
   with a `not_scannable` event every time (`OnError` is warned once per guard). Put `UseResponseCompression` OUTSIDE

@@ -364,6 +364,17 @@ async fn a_utf16_body_is_scanned_in_its_charset() {
 }
 
 #[tokio::test]
+async fn an_upgrade_is_not_scannable() {
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let rt = ResponseTripwire { markers: vec!["CANARY_7f3a9b2c4d".into()], ..Default::default() };
+    let app = axum::Router::new().fallback(|| async { axum::response::Response::builder().status(101).header("upgrade", "websocket").body(Body::empty()).unwrap() });
+    let mut svc = XDefendLayer::new(opts(Mode::Block, Some(rt), &seen)).layer(app);
+    let r = tower_service::Service::call(&mut svc, http::Request::builder().uri("/export").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(r.status(), 101);
+    assert_eq!(actions(&seen), vec!["not_scannable:"]);
+}
+
+#[tokio::test]
 async fn an_undecodable_charset_is_delivered_with_a_not_scannable_event() {
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
     let r = call(Mode::Block, &seen, &[("content-type", "text/plain; charset=shift_jis")], vec![data(b"CANARY_7f3a9b2c4d")], &[]).await;

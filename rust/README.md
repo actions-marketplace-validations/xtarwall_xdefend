@@ -166,8 +166,8 @@ let o = xdefend::Options {
   after a held marker is still refused; after a clean head, the head is delivered and then the error.
 - In block mode your handler sees the request without Range / If-Range / Accept-Charset and with
   `Accept-Encoding: identity`, so the body it writes is whole and scannable.
-- Never silent: a response with a Content-Encoding other than identity, or a charset the crate cannot decode (for
-  example Shift_JIS), is delivered unscanned with a `not_scannable` event every time (`on_error` is warned once per
+- Never silent: a response with a Content-Encoding other than identity, a charset the crate cannot decode (for
+  example Shift_JIS), or a 101 upgrade is delivered unscanned with a `not_scannable` event every time (`on_error` is warned once per
   guard). Mount compression OUTSIDE (wrapping) the layer; in observe mode a compression layer inside the guard makes
   every compressed response not_scannable.
 - Observe mode records a delivered marker as soon as `max_scan` bytes passed, else at the end of the body, on a body

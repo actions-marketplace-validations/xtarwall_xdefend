@@ -396,6 +396,11 @@ mod tower_body {
 
     /// The tripwire over one response of the inner service (`info` = the request, for the event).
     pub(crate) async fn respond<R: ResponseBody>(g: Arc<XDefend>, info: Info, block: bool, res: Response<R>) -> Response<R> {
+        if res.status() == StatusCode::SWITCHING_PROTOCOLS {
+            // an upgrade (WebSocket): what follows is the upgraded connection, never this body
+            g.trip_not_scannable(&info, &not_scannable_warning("an upgraded connection"));
+            return res;
+        }
         if let Some(enc) = encoded_as(res.headers().get_all(http::header::CONTENT_ENCODING).iter().map(|v| v.as_bytes())) {
             g.trip_not_scannable(&info, &not_scannable_warning(&format!("{}-encoded", enc)));
             return res;
