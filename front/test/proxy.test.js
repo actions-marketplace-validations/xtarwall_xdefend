@@ -359,7 +359,7 @@ test("traps: every setting parses (env and files), canary keys hashed and never 
   assert.equal(t.guardOptions.blockSeconds, 120);
   assert.deepEqual(t.guardOptions.rateLimit, { matches: 3, perSeconds: 30, holdSeconds: 90 });
   assert.equal(t.guardOptions.strictUploads, true);
-  assert.deepEqual(t.tripwire, { markers: [SECRET_MARKER, "another,marker-with-comma"], maxScan: 4096 });
+  assert.deepEqual(t.tripwire, { markers: [SECRET_MARKER, "another,marker-with-comma"], maxScan: 4096, onTimeout: "open" });
   assert.deepEqual(t.honey, { header: "x-xdefend-honey" });
   assert.equal(await t.guardOptions.decoys.inspect({ url: "/backup.zip", headers: {} }).then((h) => h.decoyId), "backup");
   assert.equal(await t.guardOptions.decoys.inspect({ url: "/wp-admin-old", headers: {} }).then((h) => h.decoyId), "route:/wp-admin-old");
@@ -396,7 +396,8 @@ test("traps: a bad value stops the start with a clear message, never echoing a k
     [{ XDEFEND_TRIPWIRE_MARKERS: SECRET_MARKER, XDEFEND_TRIPWIRE_MAX_SCAN: "255" }, /256 to 262144/],
     [{ XDEFEND_TRIPWIRE_MARKERS: SECRET_MARKER, XDEFEND_TRIPWIRE_MAX_SCAN: "262145" }, /256 to 262144/],
     [{ XDEFEND_TRIPWIRE_MAX_SCAN: "4096" }, /no markers are/],
-    [{ XDEFEND_TRIPWIRE_MARKERS: SECRET_MARKER, XDEFEND_TRIPWIRE_ON_TIMEOUT: "open" }, /XDEFEND_TRIPWIRE_ON_TIMEOUT has nothing to switch/],
+    [{ XDEFEND_TRIPWIRE_MARKERS: SECRET_MARKER, XDEFEND_TRIPWIRE_ON_TIMEOUT: "maybe" }, /XDEFEND_TRIPWIRE_ON_TIMEOUT must be "open" or "closed"/],
+    [{ XDEFEND_TRIPWIRE_ON_TIMEOUT: "closed" }, /XDEFEND_TRIPWIRE_ON_TIMEOUT is set but no markers are/],
   ];
   for (const [env, re] of bad) {
     await assert.rejects(trapOptions(env, "proxy"), (e) => {
@@ -408,7 +409,7 @@ test("traps: a bad value stops the start with a clear message, never echoing a k
 });
 
 test("traps: forward-auth refuses the proxy-only settings (tripwire, honey records, strict uploads)", async () => {
-  for (const env of [{ XDEFEND_TRIPWIRE_MARKERS: SECRET_MARKER }, { XDEFEND_HONEY_RECORDS: "a=b" }, { XDEFEND_STRICT_UPLOADS: "1" }]) {
+  for (const env of [{ XDEFEND_TRIPWIRE_MARKERS: SECRET_MARKER }, { XDEFEND_TRIPWIRE_ON_TIMEOUT: "open" }, { XDEFEND_HONEY_RECORDS: "a=b" }, { XDEFEND_STRICT_UPLOADS: "1" }]) {
     await assert.rejects(trapOptions(env, "auth"), /reverse proxy only/);
   }
   const t = await trapOptions({ XDEFEND_DECOY_ROUTES: "/old-admin", XDEFEND_REPEAT_LIMIT: "2/60/60" }, "auth");
@@ -507,6 +508,123 @@ test("traps e2e: a honey record named by the upstream is stripped from the respo
   assert.equal(logs.find((l) => l.rule === "front.honey-record").decoyId, "vip");
   assert.equal((await send(port, { path: "/" })).status, 403);
   assert.equal(u.seen.length, 1);
+});
+
+/** an upstream whose responses never end on their own: /stall sends 11 clean bytes, /stall-leak the marker first,
+ *  /sse an event-stream line; each then waits (closed at teardown). `closed` counts the upstream sockets that closed. */
+async function stallUpstream() {
+  const st = { closed: 0 };
+  const srv = http.createServer((req, res) => {
+    req.resume();
+    req.socket.on("close", () => { st.closed++; });
+    if (req.url === "/sse") { res.writeHead(200, { "content-type": "text/event-stream" }); res.write("data: x\n\n"); return; }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.write(req.url === "/stall-leak" ? `{"k":"${SECRET_MARKER}"` : "hello-clean");
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  servers.push(() => new Promise((r) => { srv.closeAllConnections(); srv.close(() => r()); }));
+  return { url: `http://127.0.0.1:${srv.address().port}`, st };
+}
+/** GET through the front door; resolves at the first body bytes (or the end): { status, text, ms } */
+const firstBytes = (port, path) => new Promise((resolve, reject) => {
+  const t0 = Date.now();
+  const req = http.get({ host: "127.0.0.1", port, path, agent: false }, (res) => {
+    let b = "";
+    const done = () => { req.destroy(); resolve({ status: res.statusCode, text: b, ms: Date.now() - t0 }); };
+    res.once("data", (c) => { b += c; done(); });
+    res.on("end", done);
+  });
+  req.on("error", reject);
+});
+
+test("traps e2e: block-mode tripwire scan bound: a stalled response is released after ~1 s (open: scanned bytes then live; closed: 403)", async () => {
+  const u = await stallUpstream();
+  const open = await trapOptions({ XDEFEND_TRIPWIRE_MARKERS: SECRET_MARKER });
+  const o = await front({ upstream: u.url, mode: "block", tripwire: open.tripwire });
+  const r = await firstBytes(o.port, "/stall");   // the upstream never ends: the bytes arrive before it does
+  assert.equal(r.status, 200);
+  assert.equal(r.text, "hello-clean");
+  assert.ok(r.ms >= 900 && r.ms < 3000, `released after ${r.ms} ms`);
+  const line = o.logs.find((l) => l.reason === "scan_timeout");
+  assert.deepEqual({ xdefend: line.xdefend, status: line.status, bytesScanned: line.bytesScanned, rule: line.rule }, { xdefend: "not_scannable", status: null, bytesScanned: 11, rule: "response.tripwire" });
+  // closed: refused 403, the held bytes never delivered, the upstream connection dropped
+  const closed = await trapOptions({ XDEFEND_TRIPWIRE_MARKERS: SECRET_MARKER, XDEFEND_TRIPWIRE_ON_TIMEOUT: "closed" });
+  const c = await front({ upstream: u.url, mode: "block", tripwire: closed.tripwire });
+  const before = u.st.closed;
+  const r2 = await send(c.port, { path: "/stall" });
+  assert.equal(r2.status, 403);
+  assert.equal(r2.text, "Forbidden");
+  assert.equal(c.logs.find((l) => l.reason === "scan_timeout")?.xdefend, "blocked");
+  await new Promise((r3) => setTimeout(r3, 100));
+  assert.ok(u.st.closed > before, "upstream socket closed");
+  // a marker in what was held is a normal hit under both settings (the held bytes are scanned first)
+  for (const f of [o, c]) {
+    const h = await send(f.port, { path: "/stall-leak" });
+    assert.equal(h.status, 403);
+    assert.ok(!h.text.includes(SECRET_MARKER));
+    assert.equal(f.logs.filter((l) => l.rule === "response.tripwire" && l.markers === 1 && l.xdefend === "blocked").length, 1);
+  }
+  assert.ok(!JSON.stringify([...o.logs, ...c.logs]).includes(SECRET_MARKER));
+  // an event stream is never held
+  const sse = await firstBytes(c.port, "/sse");
+  assert.equal(sse.status, 200);
+  assert.ok(sse.ms < 800, `sse held ${sse.ms} ms`);
+  // observe mode holds nothing either
+  const ob = await front({ upstream: u.url, mode: "observe", tripwire: closed.tripwire });
+  const r4 = await firstBytes(ob.port, "/stall");
+  assert.equal(r4.text, "hello-clean");
+  assert.ok(r4.ms < 800, `observe held ${r4.ms} ms`);
+});
+
+test("traps e2e: a 206 refused in block mode still reads (and strips) the honey header first", async () => {
+  const srv = http.createServer((_q, res) => { res.writeHead(206, { "content-type": "application/json", "content-range": "bytes 0-1/10", "x-xdefend-honey": "user-4242" }); res.end("{}"); });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  servers.push(() => new Promise((r) => { srv.closeAllConnections(); srv.close(() => r()); }));
+  const t = await trapOptions({ XDEFEND_TRIPWIRE_MARKERS: SECRET_MARKER, XDEFEND_HONEY_RECORDS: "vip=user-4242" });
+  const f = await front({ upstream: `http://127.0.0.1:${srv.address().port}`, mode: "block", guardOptions: t.guardOptions, tripwire: t.tripwire, honey: t.honey });
+  const r = await send(f.port, { path: "/rows" });
+  assert.equal(r.status, 502);
+  assert.equal(r.headers["x-xdefend-honey"], undefined);
+  assert.equal(f.logs.find((l) => l.rule === "front.honey-record")?.decoyId, "vip");
+  assert.equal((await send(f.port, { path: "/" })).status, 403);   // the reader's source is blocked
+});
+
+test("traps e2e: a refused upgrade with an endless body is answered 502 at once and the upstream connection is dropped, never drained", async () => {
+  const st = { closed: 0, writes: 0 };
+  const srv = http.createServer((_q, res) => res.end("no"));
+  srv.on("upgrade", (req, socket) => {
+    socket.on("error", () => {});
+    socket.write("HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ntransfer-encoding: chunked\r\n\r\n");
+    const iv = setInterval(() => { if (socket.writable) { socket.write("4000\r\n" + "z".repeat(0x4000) + "\r\n"); st.writes++; } }, 5);
+    socket.on("close", () => { clearInterval(iv); st.closed++; });
+    if (req.url === "/hang") clearInterval(iv);
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  servers.push(() => new Promise((r) => { srv.closeAllConnections(); srv.close(() => r()); }));
+  const t = await trapOptions({ XDEFEND_TRIPWIRE_MARKERS: SECRET_MARKER });
+  const f = await front({ upstream: `http://127.0.0.1:${srv.address().port}`, mode: "block", tripwire: t.tripwire });
+  const t0 = Date.now();
+  const r = await wsUpgrade(f.port, "/endless");
+  assert.equal(r.status, 502);
+  assert.ok(Date.now() - t0 < 1000);
+  await new Promise((r2) => setTimeout(r2, 150));
+  assert.equal(st.closed, 1, "upstream socket closed");
+  // the client leaving before the upgrade completes drops the upstream request too
+  const srv2 = http.createServer((_q, res) => res.end("no"));
+  const st2 = { closed: 0, opened: 0 };
+  const held = [];
+  srv2.on("upgrade", (_q, socket) => { st2.opened++; held.push(socket); socket.on("error", () => {}); let seen = false; const gone = () => { if (!seen) { seen = true; st2.closed++; } }; socket.on("end", gone); socket.on("close", gone); socket.resume(); });   // never answers (read, so the proxy leaving is seen)
+  await new Promise((r) => srv2.listen(0, "127.0.0.1", r));
+  servers.push(() => new Promise((r) => { for (const k of held) k.destroy(); srv2.closeAllConnections(); srv2.close(() => r()); }));
+  const g = await front({ upstream: `http://127.0.0.1:${srv2.address().port}`, mode: "block" });
+  const req = http.request({ host: "127.0.0.1", port: g.port, path: "/ws", headers: { connection: "Upgrade", upgrade: "websocket" } });
+  req.on("error", () => {});
+  req.end();
+  for (let i = 0; i < 50 && st2.opened === 0; i++) await new Promise((r2) => setTimeout(r2, 10));
+  assert.equal(st2.opened, 1);
+  req.destroy();
+  for (let i = 0; i < 50 && st2.closed === 0; i++) await new Promise((r2) => setTimeout(r2, 10));
+  assert.equal(st2.closed, 1, "upstream request dropped when the client left");
 });
 
 /** a WebSocket handshake through the front door: { status, headers, text } (a 101 is closed at once) */

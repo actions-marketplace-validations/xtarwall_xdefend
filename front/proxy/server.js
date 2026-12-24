@@ -35,6 +35,8 @@
 //   XDEFEND_TRIPWIRE_MARKERS[_FILE] markers (8-512 characters, at most 256) that must never leave in a response: block
 //                               mode answers 403 instead, observe mode logs; never logged themselves
 //   XDEFEND_TRIPWIRE_MAX_SCAN   response bytes scanned (256-262144, default 65536)
+//   XDEFEND_TRIPWIRE_ON_TIMEOUT open (default) | closed: block mode, a response neither at maxScan nor ended 1 s after its
+//                               headers: the held bytes are scanned, then delivered with the rest live (open) or refused 403
 import { createProxy } from "./proxy.js";
 import { trapOptions } from "../traps.js";
 import { parseMode, parseTrust, parseList } from "../shared.js";

@@ -152,15 +152,18 @@ three marked *proxy only* stop a forward-auth server from starting, since it nev
 | `XDEFEND_STRICT_UPLOADS` (*proxy only*) | `0` | `1`: in block mode a body the rules could not fully read is refused `403`, whatever its `Content-Type` says (a zip sent as `application/x-zip-compressed`, an Office file or a body with no `Content-Type` are judged by their bytes): longer than `XDEFEND_MAX_BODY`, still compressed, or bytes that are not clean text in the declared charset (UTF-8 when none is declared; a NUL counts). Only a body that decodes cleanly in its declared, supported charset is exempt (rule `body.unscanned`; observe mode logs it). This wins over `XDEFEND_OVERSIZE_BODY=pass-binary`. Needs body reading (refused with `XDEFEND_INSPECT_BODY=0`) |
 | `XDEFEND_TRIPWIRE_MARKERS` or `XDEFEND_TRIPWIRE_MARKERS_FILE` (*proxy only*) | none | strings that must never leave in a response (a canary key, a secret-file sentinel, a honey row's value), 8-512 characters each, at most 256. Env: comma-separated; file: one per line (use the file for a marker with a comma). Block mode: a response carrying one in its first `XDEFEND_TRIPWIRE_MAX_SCAN` bytes is answered `403` instead and the body is never delivered; observe mode delivers it. Either way one log line (rule `response.tripwire`, the number of markers found; never a marker or the body) |
 | `XDEFEND_TRIPWIRE_MAX_SCAN` (*proxy only*) | `65536` | response bytes scanned, `256`-`262144` |
+| `XDEFEND_TRIPWIRE_ON_TIMEOUT` (*proxy only*) | `open` | what block mode does with a response that has neither reached `XDEFEND_TRIPWIRE_MAX_SCAN` bytes nor ended 1 second after its headers (a long-poll, a slow drip). The bytes held so far are scanned first either way, and a marker in them is refused `403` as usual. Then `open` delivers those scanned bytes and streams the rest live, unscanned; `closed` refuses the response `403` and drops the upstream connection. Either way one log line (rule `response.tripwire`, reason `scan_timeout`, `bytesScanned`). Needs markers |
 
 How the tripwire runs in the proxy: the library's own scan (the same code as `createLiveGuard({ responseTripwire })`
 in Express). With it on, the proxy asks your upstream for an uncompressed response (`Accept-Encoding: identity`) so the
-scan reads plaintext. Block mode holds a response until it has `XDEFEND_TRIPWIRE_MAX_SCAN` bytes or ends, then
-delivers or refuses it; it never delivers unscanned bytes, so a response that trickles slowly waits (a stalled upstream
-ends in `XDEFEND_UPSTREAM_TIMEOUT`, `504`). `text/event-stream` responses stream live, unscanned. A marker past
-`XDEFEND_TRIPWIRE_MAX_SCAN`, in a response header, in a compressed body your upstream sends anyway, or JSON-escaped is
-not seen. `XDEFEND_TRIPWIRE_ON_TIMEOUT` is refused here: it switches the in-app Cloudflare Worker scan's time limit, and
-the proxy has none. WebSocket tunnels are not scanned.
+scan reads plaintext, and drops a client's `Range` / `If-Range` so the whole response is scanned (an upstream `206`
+anyway is refused `502` in block mode). Block mode holds a response until it has `XDEFEND_TRIPWIRE_MAX_SCAN` bytes,
+ends, or 1 second has passed since its headers, then delivers or refuses it; on the time bound the held bytes are
+scanned first and `XDEFEND_TRIPWIRE_ON_TIMEOUT` decides the rest (default `open`: a slow response is delivered, never
+held until the upstream timeout). `text/event-stream` responses stream live, unscanned. A marker past
+`XDEFEND_TRIPWIRE_MAX_SCAN`, after the time bound with `open`, in a response header, in a compressed body your upstream
+sends anyway, or JSON-escaped is not seen. WebSocket tunnels are not scanned; with the tripwire or honey records on, an
+upstream that refuses a WebSocket upgrade is answered a fixed `502` (its answer is never relayed or drained).
 
 **Which adapters take these settings:** the reverse proxy (all of them; also as the Cloud Run, GKE, Container Apps and
 App Service container) and forward-auth (decoy routes, canary keys, block seconds, repeat limits). The Lambda, Cloud
@@ -371,7 +374,8 @@ first 64 KB from a clone; `XDEFEND_INSPECT_BODY=0` turns it off; `XDEFEND_MAX_BO
   a key or marker, the ranges equal to the library's, and through the proxy: a decoy route `404` and never forwarded,
   then `403` for its source; a canary key `401` (observe mode too, blocking nothing); the tripwire refusing a marked
   upstream response `403` in block mode (body never delivered, upstream asked for `identity`) and logging it in observe
-  mode; a honey record header stripped and its reader blocked; strict uploads refusing an opaque binary upload (and one
+  mode, dropping `Range`, refusing a `206`, releasing a stalled response after the scan bound (`open` and `closed`, a
+  marker in the held bytes still refused), a refused WebSocket upgrade answered `502` without draining its body; a honey record header stripped and its reader blocked; strict uploads refusing an opaque binary upload (and one
   passed by `pass-binary`), judged by its bytes whatever its label (a zip, Office types, no `Content-Type`); repeat limit `429`; forward-auth with decoys, canaries and repeat limits, and refusing the
   proxy-only settings;
 - `front/test/regressions.test.js`: one test per finding of the 17 Dec 2026 review (tunnels, forwarding headers,

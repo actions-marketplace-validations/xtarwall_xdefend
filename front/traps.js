@@ -19,7 +19,7 @@ export const LIMITS = Object.freeze({
 });
 
 /** the settings only the reverse proxy can act on: forward-auth never sees a request body or a response */
-export const PROXY_ONLY = Object.freeze(["XDEFEND_TRIPWIRE_MARKERS", "XDEFEND_TRIPWIRE_MARKERS_FILE", "XDEFEND_TRIPWIRE_MAX_SCAN", "XDEFEND_HONEY_RECORDS", "XDEFEND_HONEY_HEADER", "XDEFEND_STRICT_UPLOADS"]);
+export const PROXY_ONLY = Object.freeze(["XDEFEND_TRIPWIRE_MARKERS", "XDEFEND_TRIPWIRE_MARKERS_FILE", "XDEFEND_TRIPWIRE_MAX_SCAN", "XDEFEND_TRIPWIRE_ON_TIMEOUT", "XDEFEND_HONEY_RECORDS", "XDEFEND_HONEY_HEADER", "XDEFEND_STRICT_UPLOADS"]);
 
 export const DEFAULT_HONEY_HEADER = "x-xdefend-honey";
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -83,7 +83,7 @@ function routePath(from, i, p) {
  * Canary keys are hashed here (sha256, as the decoy guard compares them) and the plain values are dropped.
  * @param {Record<string, string | undefined>} env
  * @param {"proxy"|"auth"} [front]
- * @returns {Promise<{ guardOptions: object, tripwire: null | { markers: string[], maxScan: number }, honey: null | { header: string },
+ * @returns {Promise<{ guardOptions: object, tripwire: null | { markers: string[], maxScan: number, onTimeout: "open"|"closed" }, honey: null | { header: string },
  *   summary: { decoyRoutes: number, canaryKeys: number, honeyRecords: number, tripwireMarkers: number, strictUploads: boolean, repeatLimit: string, blockSeconds: number | null } }>}
  */
 export async function trapOptions(env = {}, front = "proxy") {
@@ -91,9 +91,6 @@ export async function trapOptions(env = {}, front = "proxy") {
   if (front === "auth") {
     const set = PROXY_ONLY.filter((n) => given(env[n]));
     if (set.length) fail(`${set.join(", ")} work in the reverse proxy only: forward-auth never sees the request body or the response (run the proxy, XDEFEND_FRONT_MODE=proxy, for these)`);
-  }
-  if (given(env.XDEFEND_TRIPWIRE_ON_TIMEOUT)) {
-    fail("XDEFEND_TRIPWIRE_ON_TIMEOUT has nothing to switch in the front door: the proxy holds a block-mode response until it has XDEFEND_TRIPWIRE_MAX_SCAN bytes or the response ends, and never delivers unscanned bytes (a stalled upstream ends in XDEFEND_UPSTREAM_TIMEOUT, 504). It applies to the in-app Cloudflare Worker guard only");
   }
   const guardOptions = {};
   const summary = { decoyRoutes: 0, canaryKeys: 0, honeyRecords: 0, tripwireMarkers: 0, strictUploads: false, repeatLimit: "default", blockSeconds: null };
@@ -191,7 +188,17 @@ export async function trapOptions(env = {}, front = "proxy") {
       if (!markers.length) fail("XDEFEND_TRIPWIRE_MAX_SCAN is set but no markers are (XDEFEND_TRIPWIRE_MARKERS or XDEFEND_TRIPWIRE_MARKERS_FILE)");
       maxScan = int("XDEFEND_TRIPWIRE_MAX_SCAN", env.XDEFEND_TRIPWIRE_MAX_SCAN, LIMITS.maxScan);
     }
-    if (markers.length) { tripwire = { markers, maxScan }; summary.tripwireMarkers = markers.length; } }
+    // what a block-mode scan does when the response has neither reached maxScan bytes nor ended within the scan bound
+    // (1 s from the response headers): "open" (default) delivers the scanned bytes and streams the rest unscanned,
+    // "closed" refuses it 403. The bytes held so far are scanned first either way (a marker there is a normal hit).
+    let onTimeout = "open";
+    if (given(env.XDEFEND_TRIPWIRE_ON_TIMEOUT)) {
+      if (!markers.length) fail("XDEFEND_TRIPWIRE_ON_TIMEOUT is set but no markers are (XDEFEND_TRIPWIRE_MARKERS or XDEFEND_TRIPWIRE_MARKERS_FILE)");
+      const v = String(env.XDEFEND_TRIPWIRE_ON_TIMEOUT).trim().toLowerCase();
+      if (v !== "open" && v !== "closed") fail(`XDEFEND_TRIPWIRE_ON_TIMEOUT must be "open" or "closed" (got "${String(env.XDEFEND_TRIPWIRE_ON_TIMEOUT).trim().slice(0, 16)}")`);
+      onTimeout = v;
+    }
+    if (markers.length) { tripwire = { markers, maxScan, onTimeout }; summary.tripwireMarkers = markers.length; } }
 
   return { guardOptions, tripwire, honey, summary };
 }

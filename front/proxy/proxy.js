@@ -31,13 +31,31 @@ import { createLiveGuard } from "@xtarwall/xdefend";
 import { stripHopByHop, fromForwardedFor, cleanIp, CLIENT_FORWARDING, logDecision, logPath, jsonLog, bodyPolicy, bodyText, bodyGate, decideViews, isBlocking, safePath, trustedChain, unscannedBody, MAX_BODY } from "../shared.js";
 
 const DEFAULT_HEALTH = "/__xdefend/health";
+const TRIP_MAX_SCAN = 65_536;          // the library's responseTripwire.maxScan default
+const TRIP_SCAN_TIMEOUT_MS = 1000;     // the library's Worker scan bound: a liveness bound, not a per-request budget
+
+/** the library's tripScan (guard.js), on the bytes the proxy held: the first `cap` bytes decoded as UTF-8 (non-fatal),
+ *  one includes() per marker; true on any marker */
+function tripScanHeld(chunks, cap, markers) {
+  try {
+    const dec = new TextDecoder("utf-8", { fatal: false });
+    let total = 0, text = "";
+    for (const c of chunks) {
+      if (total >= cap) break;
+      const b = total + c.length <= cap ? c : c.subarray(0, cap - total);
+      text += dec.decode(b, { stream: true }); total += b.length;
+    }
+    text += dec.decode();
+    return markers.some((m) => text.includes(m));
+  } catch { return false; }
+}
 
 /**
  * @param {{ upstream: string, mode?: "observe"|"block", guard?: any, guardOptions?: object, trustProxy?: null | { hops?: number, header?: string },
  *   preserveHost?: boolean, trustForwardedHost?: boolean, inspectBody?: boolean, maxBody?: number, uninspectable?: "refuse"|"pass",
  *   oversizeBody?: "refuse"|"pass-binary"|"pass", healthPath?: string, timeoutMs?: number, bodyPeekMs?: number, tunnelIdleMs?: number,
  *   maxConnections?: number, log?: false | ((rec: object) => void), onError?: (e: unknown) => void,
- *   tripwire?: null | { markers: string[], maxScan?: number }, honey?: null | { header: string } }} opts
+ *   tripwire?: null | { markers: string[], maxScan?: number, onTimeout?: "open"|"closed", scanTimeoutMs?: number }, honey?: null | { header: string } }} opts
  */
 export function createProxy(opts = {}) {
   const up = parseUpstream(opts.upstream);
@@ -61,8 +79,17 @@ export function createProxy(opts = {}) {
   // has no rules, no rate limit and no decoys, so it never answers a request itself: it only wraps the response. Same
   // mode as the main guard (local mode is fixed at start). Its events are logged as one line each, with the number of
   // markers found and never a marker or a byte of the body.
-  let tripMw = null;
+  let tripMw = null, tripHold = null;
   if (opts.tripwire && Array.isArray(opts.tripwire.markers) && opts.tripwire.markers.length) {
+    // BLOCK-MODE HOLD (forward): the proxy holds the upstream response until it has maxScan bytes, ends, or the scan
+    // time bound passes (default 1000 ms from the response headers, a TOTAL bound like the Worker's, so a trickle cannot
+    // keep resetting it). On the bound the held bytes are scanned first (a marker there is a normal hit, refused by the
+    // library); clean bytes are then delivered and the rest streams unscanned (onTimeout "open", the default) or the
+    // response is refused 403 (onTimeout "closed"). Either way one log line, reason "scan_timeout".
+    const onTimeout = opts.tripwire.onTimeout === "closed" ? "closed" : "open";
+    if (opts.tripwire.onTimeout !== undefined && opts.tripwire.onTimeout !== null && opts.tripwire.onTimeout !== "open" && opts.tripwire.onTimeout !== "closed") throw new Error("xdefend: tripwire.onTimeout must be \"open\" or \"closed\"");
+    tripHold = { markers: [...new Set(opts.tripwire.markers.map(String))], maxScan: Number(opts.tripwire.maxScan) > 0 ? Number(opts.tripwire.maxScan) : TRIP_MAX_SCAN,
+      onTimeout, ms: Number(opts.tripwire.scanTimeoutMs) > 0 ? Number(opts.tripwire.scanTimeoutMs) : TRIP_SCAN_TIMEOUT_MS };
     const tripGuard = createLiveGuard({ mode: isBlocking(guard) ? "block" : "observe", rules: [], rateLimit: false, inspectBody: false, hints: false, onError,
       responseTripwire: { markers: opts.tripwire.markers, ...(opts.tripwire.maxScan ? { maxScan: opts.tripwire.maxScan } : {}) },
       onEvent: (ev) => {
@@ -156,19 +183,24 @@ export function createProxy(opts = {}) {
     upReq.setTimeout(timeoutMs, () => { upReq.destroy(); fail(504, "Gateway Timeout"); });
     upReq.on("error", (e) => { onError(e); fail(502, "Bad Gateway"); });
     upReq.on("response", (ur) => {
-      // the tripwire asked for the whole response (no Range): a 206 slice anyway cannot be scanned as a whole. Block mode
-      // refuses it (502); observe mode delivers it and logs one line.
-      if (tripMw && ur.statusCode === 206) {
-        const blocking = isBlocking(guard);
-        if (log) { try { log({ t: new Date().toISOString(), xdefend: blocking ? "blocked" : "observed", rule: "response.tripwire", reason: "partial_content", status: blocking ? 502 : null, method: String(req.method || "").slice(0, 16), path: logPath(req.url), ip: ip ?? null, markers: 0 }); } catch { /* fail open */ } }
-        if (blocking) { done = true; ur.resume(); upReq.destroy(); answer(res, { status: 502, text: "Bad Gateway" }); return; }
-      }
+      // honey records first: the header is stripped and a named record counts as read whatever happens to the answer
       const outHeaders = stripHopByHop(ur.headers);
       if (honeyHeader) { const v = outHeaders[honeyHeader]; delete outHeaders[honeyHeader]; if (v !== undefined) honeyRead(v, ip, req); }
-      res.writeHead(ur.statusCode || 502, ur.statusMessage, outHeaders);
-      ur.pipe(res);
+      // the tripwire asked for the whole response (no Range): a 206 slice anyway cannot be scanned as a whole. Block mode
+      // refuses it (502, the upstream connection destroyed, never drained); observe mode delivers it and logs one line.
+      if (tripMw && ur.statusCode === 206) {
+        const blocking = isBlocking(guard);
+        tripLog(blocking ? "blocked" : "observed", "partial_content", blocking ? 502 : null, req, ip);
+        if (blocking) { done = true; ur.on("error", () => {}); upReq.destroy(); answer(res, { status: 502, text: "Bad Gateway" }); return; }
+      }
       ur.on("error", (e) => { onError(e); res.destroy(); });
       ur.on("end", () => { done = true; });
+      const ctype = String(outHeaders["content-type"] ?? "");
+      const cenc = String(outHeaders["content-encoding"] ?? "").trim().toLowerCase();
+      // the proxy holds what the library's block-mode wrapper would buffer (not SSE, not content-encoded): see tripHold
+      if (tripHold && isBlocking(guard) && !/^text\/event-stream\b/i.test(ctype) && (!cenc || cenc === "identity")) { hold(req, res, ip, ur, outHeaders, upReq, () => { done = true; }); return; }
+      res.writeHead(ur.statusCode || 502, ur.statusMessage, outHeaders);
+      ur.pipe(res);
     });
     res.on("close", () => { if (!res.writableFinished) upReq.destroy(); });
     req.on("error", () => upReq.destroy());
@@ -176,6 +208,56 @@ export function createProxy(opts = {}) {
       for (const c of peek.chunks) upReq.write(c);
       if (peek.ended) upReq.end(); else req.pipe(upReq);
     } else req.pipe(upReq);
+  }
+
+  /** one log line for a tripwire decision the proxy makes itself (never a marker or a byte of the body) */
+  function tripLog(action, reason, status, req, ip, extra = {}) {
+    if (!log) return;
+    try { log({ t: new Date().toISOString(), xdefend: action, rule: "response.tripwire", reason, status, method: String(req.method || "").slice(0, 16), path: logPath(req.url), ip: ip ?? null, markers: 0, ...extra }); } catch { /* fail open */ }
+  }
+
+  /** block-mode tripwire hold: keep the upstream response until maxScan bytes, its end, or the scan bound (tripHold.ms,
+   *  counted from the response headers). At maxScan or the end the held response goes to the wrapped `res` as it came,
+   *  and the library scans and delivers or refuses it as before. On the bound the held bytes are scanned HERE first
+   *  (the library's tripScan: the first maxScan bytes, UTF-8 non-fatal, one includes() per marker): a marker is a
+   *  normal hit (the bytes and end() go to the wrapped res, which refuses 403 and logs it); clean bytes are delivered
+   *  with flushHeaders() FIRST (the wrapper's only switch to live pass-through, so it never buffers them again) and the
+   *  rest streams unscanned ("open"), or the response is refused 403 ("closed"). Never replays unscanned bytes as
+   *  scanned: what is delivered past the bound was scanned, and what follows is logged as not scanned. */
+  function hold(req, res, ip, ur, outHeaders, upReq, markDone) {
+    const chunks = []; let n = 0, settled = false;
+    const status = ur.statusCode || 502;
+    const head = () => res.writeHead(status, ur.statusMessage, outHeaders);
+    const stop = () => { settled = true; clearTimeout(timer); ur.off("data", onData); ur.off("end", onEnd); };
+    const onData = (c) => {
+      chunks.push(c); n += c.length;
+      if (n >= tripHold.maxScan) { stop(); ur.pause(); head(); for (const x of chunks) res.write(x); ur.pipe(res); ur.resume(); }
+    };
+    const gone = () => res.writableEnded || res.destroyed;   // answered elsewhere (upstream timeout 504, an error) or the client left
+    const onEnd = () => { if (settled) return; stop(); if (gone()) return; head(); for (const x of chunks) res.write(x); res.end(); };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      stop(); ur.pause();
+      if (gone()) return;
+      const hit = tripScanHeld(chunks, tripHold.maxScan, tripHold.markers);
+      if (hit) { ur.on("error", () => {}); upReq.destroy(); markDone(); head(); for (const x of chunks) res.write(x); res.end(); return; }
+      const bytesScanned = Math.min(n, tripHold.maxScan);
+      if (tripHold.onTimeout === "closed") {
+        tripLog("blocked", "scan_timeout", 403, req, ip, { bytesScanned, timeoutMs: tripHold.ms });
+        ur.on("error", () => {}); upReq.destroy(); markDone();
+        answer(res, { status: 403, text: "Forbidden" }, { connection: "close" });
+        return;
+      }
+      tripLog("not_scannable", "scan_timeout", null, req, ip, { bytesScanned, timeoutMs: tripHold.ms });
+      head();
+      if (typeof res.flushHeaders === "function") res.flushHeaders();   // the wrapper goes live: these bytes are not buffered again
+      for (const x of chunks) res.write(x);
+      ur.pipe(res); ur.resume();
+    }, tripHold.ms);
+    timer.unref?.();
+    res.on("close", () => { if (!settled) stop(); });
+    ur.on("close", () => { if (!settled) stop(); });   // aborted before its end: nothing is delivered from here
+    ur.on("data", onData); ur.on("end", onEnd);
   }
 
   /** the upstream served honey record(s) named in the honey header: each known ref blocks the reader's source (block
@@ -209,15 +291,26 @@ export function createProxy(opts = {}) {
       headers.connection = "Upgrade";
       headers.upgrade = "websocket";
       const upReq = mod.request({ protocol: up.protocol, hostname: up.hostname, port: up.port, method: req.method, path: up.base + target, headers, servername: up.servername });
+      let settled = false;   // answered or tunnelled: a destroy-caused upstream error is then not reported or answered again
       upReq.setTimeout(timeoutMs, () => upReq.destroy());
-      upReq.on("error", (e) => { onError(e); rawAnswer(socket, { status: 502, text: "Bad Gateway" }); });
+      upReq.on("error", (e) => { if (settled) return; settled = true; onError(e); rawAnswer(socket, { status: 502, text: "Bad Gateway" }); });
+      // the client leaving before the upgrade completes drops the upstream request (as forward() does). A socket is only
+      // seen to close while it is read, so it is read from here: bytes a client sends before the 101 (at most 64 KB) are
+      // kept and passed on once the tunnel opens, never dropped.
+      const early = []; let earlyN = 0;
+      const onEarly = (c) => { earlyN += c.length; if (earlyN > 65_536) { socket.destroy(); return; } early.push(c); };
+      socket.on("data", onEarly); socket.resume();   // the server hands an upgrade socket over paused
+      pending.add(socket);
+      const left = () => { pending.delete(socket); if (!settled) { settled = true; upReq.destroy(); socket.destroy(); } };
+      socket.on("end", left); socket.on("close", left);   // the server keeps a half-open socket: its end is the client leaving
       upReq.on("response", (ur) => {   // the upstream refused the upgrade
+        settled = true;
         // with the response tripwire or honey records on, a refused upgrade's answer is never relayed raw: this path
         // cannot scan a body or strip a header the way forward() does, so the answer is discarded (a honey record it
         // names still counts as read) and the client gets a fixed 502. With both off, the answer is passed on and closed.
         if (tripMw || honeyHeader) {
           if (honeyHeader && ur.headers[honeyHeader] !== undefined) honeyRead(ur.headers[honeyHeader], ip, req);
-          ur.resume();
+          ur.on("error", () => {}); upReq.destroy();   // never drain the refused body (it may be endless): drop the connection
           rawAnswer(socket, { status: 502, text: "Bad Gateway" });
           return;
         }
@@ -225,6 +318,7 @@ export function createProxy(opts = {}) {
         ur.pipe(socket);
       });
       upReq.on("upgrade", (ur, upSock, upHead) => {
+        settled = true;
         upReq.setTimeout(0);
         // the upstream must switch to the protocol that was checked, nothing else
         if (ur.statusCode !== 101 || String(ur.headers.upgrade ?? "").trim().toLowerCase() !== "websocket") {
@@ -236,6 +330,8 @@ export function createProxy(opts = {}) {
         socket.write(statusLine(ur.statusCode, ur.statusMessage) + headerLines(ur.rawHeaders, false, honeyHeader) + "\r\n");
         if (upHead?.length) socket.write(upHead);
         if (head?.length) upSock.write(head);
+        socket.off("data", onEarly); socket.off("end", left); pending.delete(socket);
+        for (const c of early) upSock.write(c);
         tunnels.add(socket); tunnels.add(upSock);
         const end = () => { socket.destroy(); upSock.destroy(); tunnels.delete(socket); tunnels.delete(upSock); };
         upSock.on("error", end); socket.on("error", end);
@@ -250,6 +346,7 @@ export function createProxy(opts = {}) {
   const server = http.createServer(onRequest);
   if (Number(opts.maxConnections) > 0) server.maxConnections = Number(opts.maxConnections);
   const tunnels = new Set();   // upgraded connections: the server no longer tracks them, so close() ends them itself
+  const pending = new Set();   // upgrade requests still waiting on the upstream's answer: close() ends them too
   server.on("upgrade", onUpgrade);
   server.on("connect", (_req, socket) => { socket.on("error", () => {}); rawAnswer(socket, { status: 400, text: "Bad Request" }); });
   server.on("clientError", (_e, socket) => { if (socket.writable) socket.end("HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"); else socket.destroy(); });
@@ -263,6 +360,8 @@ export function createProxy(opts = {}) {
     server.closeAllConnections?.();
     for (const t of tunnels) t.destroy();
     tunnels.clear();
+    for (const t of pending) t.destroy();
+    pending.clear();
     agent.destroy();
     try { await guard.drain(); } catch (e) { onError(e); }
   }
