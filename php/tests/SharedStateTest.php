@@ -206,53 +206,71 @@ T::test('shared state: two visitors behind one proxy with proxyHops 0 -> no shar
     T::eq(200, xdSharedGet($p, '/', '203.0.113.50')[0], 'nothing was shared for the proxy address');
 });
 
-T::test('shared state: ambiguous sources are never persisted; onError told once', function (): void {
+T::test('shared state: the peer decides; a public peer is persisted whatever forwarding headers say', function (): void {
     XDefend\SharedState::resetToldForTests();
     $msg = 'xdefend: shared block skipped: set proxyHops or ipOf';
+    // a public peer that adds X-Forwarded-For / Forwarded (to dodge the shared block) is still blocked next request
     foreach ([['x-forwarded-for' => '198.51.100.9'], ['Forwarded' => 'for=198.51.100.9']] as $i => $hdr) {
         $dir = xdTmpDir();
         $errs = [];
         $g = xdSharedGuard($dir, $errs);
         T::eq(404, $g->decide(xdReq('/admin-old', '203.0.113.60', $hdr))['respond']['status'] ?? null, "decoy answer unchanged ($i)");
-        T::eq(404, $g->decide(xdReq('/admin-old', '203.0.113.60', $hdr))['respond']['status'] ?? null, "again ($i)");
         $g2 = xdSharedGuard($dir, $errs);
-        T::eq(null, $g2->decide(xdReq('/', '203.0.113.60'))['respond'], "not blocked in the next request ($i)");
-        T::eq($i === 0 ? 1 : 0, count(array_keys($errs, $msg, true)), "told once per process ($i)");
+        T::eq(403, $g2->decide(xdReq('/', '203.0.113.60', $hdr))['respond']['status'] ?? null, "public peer + forged header blocked next request ($i)");
+        T::eq(403, xdSharedGuard($dir, $errs)->decide(xdReq('/', '203.0.113.60'))['respond']['status'] ?? null, "and without the header ($i)");
+        T::eq([], $errs, "nothing reported for a public peer ($i)");
     }
-    // a private / loopback peer (a proxy's own address) with proxyHops 0 is skipped too
+    // a private / loopback / link-local / unique-local / CGNAT peer (a proxy's own address) with proxyHops 0 is
+    // skipped, IPv4-mapped IPv6 (dotted and hex) judged as its IPv4; onError told once for all of them
     XDefend\SharedState::resetToldForTests();
-    foreach (['10.0.0.5', '127.0.0.1', '::1', 'fd00::5', 'fe80::5'] as $ip) {
+    $errs = [];
+    foreach (['10.0.0.5', '127.0.0.1', '100.64.1.2', '::1', 'fd00::5', 'fe80::5', '::ffff:10.0.0.5', '::ffff:127.0.0.1',
+        '::ffff:100.64.1.2', '::ffff:a00:5', '0:0:0:0:0:ffff:7f00:1'] as $ip) {
+        $dir = xdTmpDir();
+        $g = xdSharedGuard($dir, $errs);
+        T::eq(404, $g->decide(xdReq('/admin-old', $ip, ['x-forwarded-for' => '203.0.113.99']))['respond']['status'] ?? null, "decoy 404 for $ip");
+        T::eq(null, xdSharedGuard($dir, $errs)->decide(xdReq('/', $ip))['respond'], "$ip not blocked next request");
+    }
+    T::eq(1, count(array_keys($errs, $msg, true)), 'proxy-peer skip reported once');
+    // IPv4-mapped public peers are shared (dotted and hex forms)
+    foreach (['::ffff:203.0.113.64', '::ffff:cb00:7141'] as $ip) {
         $dir = xdTmpDir();
         $errs = [];
-        $g = xdSharedGuard($dir, $errs);
-        T::eq(404, $g->decide(xdReq('/admin-old', $ip))['respond']['status'] ?? null, "decoy 404 for $ip");
-        T::eq(null, xdSharedGuard($dir, $errs)->decide(xdReq('/', $ip))['respond'], "$ip not blocked next request");
-        if ($ip === '10.0.0.5') {
-            T::ok(in_array($msg, $errs, true), 'private skip reported');
-        }
+        xdSharedGuard($dir, $errs)->decide(xdReq('/admin-old', $ip));
+        T::eq(403, xdSharedGuard($dir, $errs)->decide(xdReq('/', $ip))['respond']['status'] ?? null, "$ip shared");
+        T::eq([], $errs, "$ip nothing to report");
     }
+    // an explicit peer (the Symfony / Laravel adapter sets REMOTE_ADDR there) wins over the client ip
+    $dir = xdTmpDir();
+    $errs = [];
+    $r = xdReq('/admin-old', '203.0.113.65') + ['peer' => '10.0.0.9'];
+    xdSharedGuard($dir, $errs)->decide($r);
+    T::eq(null, xdSharedGuard($dir, $errs)->decide(xdReq('/', '203.0.113.65'))['respond'], 'private framework peer: skipped');
+    $r = xdReq('/admin-old', '203.0.113.66') + ['peer' => '198.51.100.66'];
+    xdSharedGuard($dir, $errs)->decide($r);
+    T::eq(403, xdSharedGuard($dir, $errs)->decide(xdReq('/', '203.0.113.66'))['respond']['status'] ?? null, 'public framework peer: shared');
     // control: with proxyHops set, a private client address taken from X-Forwarded-For (intranet / VPN) IS shared
     $dir = xdTmpDir();
     $errs = [];
     xdSharedGuard($dir, $errs, ['proxyHops' => 1])->decide(xdReq('/admin-old', '10.0.0.6', ['x-forwarded-for' => '10.0.0.6']));
     T::eq(403, xdSharedGuard($dir, $errs, ['proxyHops' => 1])->decide(xdReq('/', '10.0.0.6'))['respond']['status'] ?? null, 'proxyHops 1: private client shared');
     T::eq([], $errs, 'proxyHops 1: nothing to report');
-    // control: a public source with no forwarding header IS shared, and ipOf makes a forwarded one unambiguous
+    // control: a public source with no forwarding header IS shared, and ipOf makes any source unambiguous
     $dir = xdTmpDir();
     $errs = [];
     xdSharedGuard($dir, $errs)->decide(xdReq('/admin-old', '203.0.113.61'));
     T::eq(403, xdSharedGuard($dir, $errs)->decide(xdReq('/', '203.0.113.61'))['respond']['status'] ?? null, 'public direct source shared');
-    $ipOf = static fn ($x) => '203.0.113.62';
-    xdSharedGuard($dir, $errs, ['ipOf' => $ipOf])->decide(xdReq('/admin-old', '203.0.113.62', ['x-forwarded-for' => '203.0.113.62']));
-    T::eq(403, xdSharedGuard($dir, $errs)->decide(xdReq('/', '203.0.113.62'))['respond']['status'] ?? null, 'with ipOf the block is shared');
-    // the repeat-match hold is not persisted for an ambiguous source either
+    $ipOf = static fn ($x) => '10.0.0.62';
+    xdSharedGuard($dir, $errs, ['ipOf' => $ipOf])->decide(xdReq('/admin-old', '10.0.0.62'));
+    T::eq(403, xdSharedGuard($dir, $errs)->decide(xdReq('/', '10.0.0.62'))['respond']['status'] ?? null, 'with ipOf the block is shared');
+    // the repeat-match hold is not persisted for a proxy peer either
     $dir = xdTmpDir();
     $errs = [];
     $rl = ['rateLimit' => ['matches' => 2, 'perSeconds' => 60, 'holdSeconds' => 60]];
     for ($i = 0; $i < 3; $i++) {
-        xdSharedGuard($dir, $errs, $rl)->decide(xdReq('/?file=../../../../etc/passwd', '203.0.113.63', ['x-forwarded-for' => '1.2.3.4']));
+        xdSharedGuard($dir, $errs, $rl)->decide(xdReq('/?file=../../../../etc/passwd', '10.0.0.7', ['x-forwarded-for' => '1.2.3.4']));
     }
-    T::eq(null, xdSharedGuard($dir, $errs, $rl)->decide(xdReq('/', '203.0.113.63'))['respond'], 'no shared 429 hold');
+    T::eq(null, xdSharedGuard($dir, $errs, $rl)->decide(xdReq('/', '10.0.0.7'))['respond'], 'no shared 429 hold');
 });
 
 T::test('shared state: a corrupt store recovers on the next write (file backend)', function (): void {

@@ -12,13 +12,15 @@
   I/O error reaches `onError` and the guard carries on with per-process state (fail open). APCu only by opt-in
   (`backend => 'apcu'` or `XDEFEND_SHARED_STATE=apcu`; safe only with a single-tenant FPM pool): MACed blob, key never in
   APCu, owner-token lock, TTL covering block / hold ends and repeat-match windows. A block or hold is never persisted for
-  an ambiguous source (with `proxyHops` 0 and no `ipOf`: a private / loopback peer, or `X-Forwarded-For` / `Forwarded`):
-  the in-request answer is unchanged and `onError` is told once ("shared block skipped: set proxyHops or ipOf"). On by
+  an ambiguous source (with `proxyHops` 0 and no `ipOf`: the peer, `REMOTE_ADDR`, is private / loopback / link-local /
+  unique-local / CGNAT, IPv4-mapped IPv6 judged as its IPv4; headers are never judged, so a public peer adding
+  `X-Forwarded-For` / `Forwarded` is still blocked next request; Laravel / Symfony judge `REMOTE_ADDR`, not
+  `getClientIp()`): the in-request answer is unchanged and `onError` is told once ("shared block skipped: set proxyHops or ipOf"). On by
   default in those SAPIs, off under plain CLI; option `sharedState` (`false`, `true`, or `backend` / `dir` /
   `namespace`), env `XDEFEND_SHARED_STATE` (`0` / `1` / `file` / `apcu`) / `XDEFEND_SHARED_STATE_DIR` for `prepend.php`.
   Tested under `php -S` (decoy 404 then 403 on the next request, 429 after repeated matches, observe never blocks,
   `false` keeps the old behaviour, two visitors behind one proxy with `proxyHops` 0 are not blocked) and in unit tests
-  (corrupt-store recovery, ambiguous sources, the APCu path against an in-process stand-in: APCu itself is not loaded in
+  (corrupt-store recovery, ambiguous sources, a public peer with a forged `X-Forwarded-For`, IPv4-mapped peers, the APCu path against an in-process stand-in: APCu itself is not loaded in
   the test PHP) in `php/tests/SharedStateTest.php`.
 - **READMEs (from a stranger install of 0.1.6 from every registry):** the npm Express and Worker quick starts lead with
   the local-only form (the console plug-in is a separate install); every port README shows a decoy route and `onEvent`;

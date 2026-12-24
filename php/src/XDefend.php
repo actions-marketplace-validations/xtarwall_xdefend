@@ -229,9 +229,11 @@ final class XDefend
     /**
      * run one table change (a decoy block, a repeat match) as a locked read-modify-write of the shared store. An
      * AMBIGUOUS source is never written to the shared store (the change stays in this request only, reported once):
-     * with proxyHops 0 and no ipOf, a private/loopback peer (a proxy we were not told about) or a request carrying
-     * X-Forwarded-For / Forwarded. Behind such a proxy every visitor shares one IP, so one decoy touch would block
-     * them all. The answer to this request is the same either way.
+     * with proxyHops 0 and no ipOf, a peer (REMOTE_ADDR) that is private, loopback, link-local, unique-local or CGNAT
+     * (a proxy we were not told about). Behind such a proxy every visitor shares one IP, so one decoy touch would
+     * block them all. Only the peer is judged, never headers: a public peer is always persisted, whatever
+     * X-Forwarded-For / Forwarded say (a direct attacker adding them must not dodge the block). The answer to this
+     * request is the same either way.
      */
     private function persist(callable $change, array $info = []): void
     {
@@ -261,26 +263,31 @@ final class XDefend
         }
     }
 
-    /** see persist(): true when the source IP may be shared by many visitors (a proxy we were not told about) */
+    /**
+     * see persist(): true when the source IP may be shared by many visitors (a proxy we were not told about). The
+     * PEER decides ($info['peer'], set by the Symfony / Laravel adapter from REMOTE_ADDR, else $info['ip'], which
+     * with proxyHops 0 and no ipOf is the peer); headers never do.
+     */
     private function ambiguousSource(array $info): bool
     {
         if ($this->ipOf !== null || $this->proxyHops > 0) {
             return false; // the operator told us how to find the client address
         }
-        $ip = $info['ip'] ?? null;
+        $ip = array_key_exists('peer', $info) ? $info['peer'] : ($info['ip'] ?? null);
         if (!is_string($ip) || filter_var($ip, FILTER_VALIDATE_IP) === false) {
             return true;
         }
-        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
-            return true; // the peer is private, loopback, link-local or unique-local: likely a proxy
-        }
-        foreach ((array) ($info['headers'] ?? []) as $name => $v) {
-            $n = strtolower((string) $name);
-            if ($n === 'x-forwarded-for' || $n === 'forwarded') {
-                return true;
+        if (strpos($ip, ':') !== false) {
+            $k = self::sourceKeys($ip);
+            if ($k !== null && strpos($k[0], ':') === false) {
+                $ip = $k[0]; // IPv4-mapped IPv6 (::ffff:a.b.c.d or the hex form) is judged as its IPv4
             }
         }
-        return false;
+        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
+            return true; // the peer is private, loopback, link-local, unique-local or reserved: likely a proxy
+        }
+        $v4 = ip2long($ip);
+        return $v4 !== false && ($v4 & 0xFFC00000) === 0x64400000; // CGNAT 100.64.0.0/10 (not in PHP's ranges)
     }
 
     private function import(?array $t): void

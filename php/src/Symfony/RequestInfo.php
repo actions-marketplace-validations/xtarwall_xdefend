@@ -48,7 +48,13 @@ final class RequestInfo
             }
             return $res;
         };
-        return Globals::build($g, $r->getRealMethod(), Js::latin1($uri), $headers, $ip, $r->request->all(), $files, $open, $raw);
+        $info = Globals::build($g, $r->getRealMethod(), Js::latin1($uri), $headers, $ip, $r->request->all(), $files, $open, $raw);
+        if (!$g->ipOf && $g->proxyHops <= 0) {
+            // the shared-store ambiguity check judges the framework's peer (REMOTE_ADDR), never getClientIp()
+            $peer = $r->server->get('REMOTE_ADDR');
+            $info['peer'] = is_string($peer) ? $peer : null;
+        }
+        return $info;
     }
 
     /** the info for a request whose reading threw (Globals::failInfo with what can still be read safely) */
