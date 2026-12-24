@@ -97,6 +97,7 @@ example puts it in front of a Python app: `docker compose -f front/proxy/docker-
 | `XDEFEND_UPSTREAM_TIMEOUT` | `60` | seconds; then `504` |
 | `XDEFEND_SHUTDOWN_SECONDS` | `10` | on SIGTERM, requests in flight get this long to finish |
 | `XDEFEND_LOG` | `matches` | `off` = no match lines |
+| decoys, canary keys, honey records, strict uploads, repeat limits, response tripwire | off | see [Trap settings](#trap-settings-decoys-canary-keys-honey-records-strict-uploads-repeat-limits-response-tripwire) |
 
 What it does: bodies stream both ways; hop-by-hop headers are dropped both ways; `X-Forwarded-For`, `-Host`, `-Proto`
 and `X-Real-IP` are rebuilt (a client's own copies are always dropped); only a **WebSocket** upgrade (`GET`,
@@ -132,6 +133,41 @@ Every adapter (proxy, Worker, Lambda, Lambda@Edge, Cloud Functions, Azure Functi
   `font/*`, `application/octet-stream`, `application/pdf`, `application/zip` pass with only their first 64 KB read.
   `pass` lets every long body through the same way. `XDEFEND_INSPECT_BODY=0` turns body reading off entirely.
 
+### Trap settings (decoys, canary keys, honey records, strict uploads, repeat limits, response tripwire)
+
+All off unless set. Every value is checked at start: a bad value stops the server (exit `2`) with a message naming the
+variable and the entry number. A message never carries a canary key or a tripwire marker, only its position and
+length. The `listening` line says how many of each are on (counts only). Forward-auth takes the first five rows; the
+three marked *proxy only* stop a forward-auth server from starting, since it never sees a body or a response.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `XDEFEND_DECOY_ROUTES` | none | paths your pages never link to, comma-separated: `/path` or `id=/path`. A request for one gets `404` and is never forwarded (observe mode too); in block mode its source then gets `403` for `XDEFEND_BLOCK_SECONDS` |
+| `XDEFEND_CANARY_KEYS` or `XDEFEND_CANARY_KEYS_FILE` | none | keys you planted (in a fake config, a repo, a bucket): `id=key` (8-4096 characters, no spaces) or `id=sha256:<64 hex>`. Env: comma-separated; file: one per line, `#` comments. Hashed at start, the plain values dropped, never logged. A request presenting one (as `Bearer`, Basic user or password, or the plain header value) gets `401`, is never forwarded, and its source is blocked as above. Set one of the two, not both |
+| `XDEFEND_CANARY_HEADERS` | `authorization,x-api-key` | the headers read for canary keys |
+| `XDEFEND_BLOCK_SECONDS` | `600` | how long a source that touched a decoy route, a canary key or a honey record gets `403` (block mode), `0`-`86400` |
+| `XDEFEND_REPEAT_LIMIT` | `10/60/60` | `matches/perSeconds/holdSeconds`: in block mode a source with that many rule matches in that window gets `429` (with `Retry-After`) for `holdSeconds`. Ranges `2`-`10000` / `1`-`3600` / `1`-`3600`; `off` turns it off |
+| `XDEFEND_HONEY_RECORDS` (*proxy only*) | none | `id=record-ref`, comma-separated: rows your app never returns to a real user. The front door cannot see your database, so your app names the honey record it just served in one response header (below); the proxy strips that header (from responses, and from requests so a client cannot send it upstream), logs the read (rule `front.honey-record`, with the id) and blocks the reader's source. The response itself is delivered |
+| `XDEFEND_HONEY_HEADER` (*proxy only*) | `x-xdefend-honey` | the response header your app sets to the served record's ref (several refs comma-separated) |
+| `XDEFEND_STRICT_UPLOADS` (*proxy only*) | `0` | `1`: in block mode a declared binary upload (`multipart/*`, `image/*`, `application/octet-stream`, ...) that the rules could not read, because its bytes are opaque (a NUL byte, or not UTF-8) or it is longer than `XDEFEND_MAX_BODY`, is refused `403` (rule `body.unscanned`; observe mode logs it). This wins over `XDEFEND_OVERSIZE_BODY=pass-binary`. Needs body reading (refused with `XDEFEND_INSPECT_BODY=0`) |
+| `XDEFEND_TRIPWIRE_MARKERS` or `XDEFEND_TRIPWIRE_MARKERS_FILE` (*proxy only*) | none | strings that must never leave in a response (a canary key, a secret-file sentinel, a honey row's value), 8-512 characters each, at most 256. Env: comma-separated; file: one per line (use the file for a marker with a comma). Block mode: a response carrying one in its first `XDEFEND_TRIPWIRE_MAX_SCAN` bytes is answered `403` instead and the body is never delivered; observe mode delivers it. Either way one log line (rule `response.tripwire`, the number of markers found; never a marker or the body) |
+| `XDEFEND_TRIPWIRE_MAX_SCAN` (*proxy only*) | `65536` | response bytes scanned, `256`-`262144` |
+
+How the tripwire runs in the proxy: the library's own scan (the same code as `createLiveGuard({ responseTripwire })`
+in Express). With it on, the proxy asks your upstream for an uncompressed response (`Accept-Encoding: identity`) so the
+scan reads plaintext. Block mode holds a response until it has `XDEFEND_TRIPWIRE_MAX_SCAN` bytes or ends, then
+delivers or refuses it; it never delivers unscanned bytes, so a response that trickles slowly waits (a stalled upstream
+ends in `XDEFEND_UPSTREAM_TIMEOUT`, `504`). `text/event-stream` responses stream live, unscanned. A marker past
+`XDEFEND_TRIPWIRE_MAX_SCAN`, in a response header, in a compressed body your upstream sends anyway, or JSON-escaped is
+not seen. `XDEFEND_TRIPWIRE_ON_TIMEOUT` is refused here: it switches the in-app Cloudflare Worker scan's time limit, and
+the proxy has none. WebSocket tunnels are not scanned.
+
+**Which adapters take these settings:** the reverse proxy (all of them; also as the Cloud Run, GKE, Container Apps and
+App Service container) and forward-auth (decoy routes, canary keys, block seconds, repeat limits). The Lambda, Cloud
+Functions, Azure Functions and Cloudflare Worker adapters do not read these variables yet: pass `guardOptions` in code
+(`decoys: createDecoyGuard(...)`, `rateLimit`, `blockSeconds`) for the guard-level ones; the tripwire, honey records and
+strict uploads are not wired there.
+
 The image: official Node 24 LTS Alpine, pinned by digest, runs as the `node` user, no `npm install` (no dependencies),
 a `HEALTHCHECK` on the health path.
 
@@ -160,6 +196,7 @@ those, use the [reverse proxy](#reverse-proxy-any-host) or an in-app version.
 | `XDEFEND_AUTH_ENVOY_PREFIX` | Envoy only: the `path_prefix` of your `ext_authz` HTTP service (default `/__xdefend/check`). |
 | `XDEFEND_AUTH_ALLOW_HEADERS` | default none. Headers your app really uses that are otherwise denied in block mode, comma-separated, only from: `x-original-host`, `x-host`, `x-http-method-override`, `x-http-method`, `x-method-override`. Any other name stops the server from starting (a typo never widens it). `X-Original-URL` and `X-Rewrite-URL` cannot be allowed. |
 | `PORT` / `XDEFEND_PORT`, `XDEFEND_HOST`, `XDEFEND_DISABLE`, `XDEFEND_HEALTH_PATH`, `XDEFEND_LOG`, `XDEFEND_SHUTDOWN_SECONDS` | as on the reverse proxy |
+| `XDEFEND_DECOY_ROUTES`, `XDEFEND_CANARY_KEYS` / `_FILE`, `XDEFEND_CANARY_HEADERS`, `XDEFEND_BLOCK_SECONDS`, `XDEFEND_REPEAT_LIMIT` | as on the reverse proxy ([Trap settings](#trap-settings-decoys-canary-keys-honey-records-strict-uploads-repeat-limits-response-tripwire)). A decoy route's `404` and a canary's `401` reach your proxy as the deny status (nginx: `403`, as for every deny). The tripwire, honey records and strict uploads need the body or the response: set here, they stop the server |
 
 Where each proxy puts the original request (tested shapes):
 
@@ -330,6 +367,13 @@ first 64 KB from a clone; `XDEFEND_INSPECT_BODY=0` turns it off; `XDEFEND_MAX_BO
   chunked), 8 MB bodies streamed both ways byte for byte, header handling, client IP trust off by default and on when
   told, absolute-form and `CONNECT` refused, health, `502` / `504`, a WebSocket handshake tunnelled (not a full
   WebSocket client) and `h2c` refused, graceful close, `server.js` from the environment;
+- the trap settings (`front/traps.js`): each one parsed from env and from files, each bad value refused without echoing
+  a key or marker, the ranges equal to the library's, and through the proxy: a decoy route `404` and never forwarded,
+  then `403` for its source; a canary key `401` (observe mode too, blocking nothing); the tripwire refusing a marked
+  upstream response `403` in block mode (body never delivered, upstream asked for `identity`) and logging it in observe
+  mode; a honey record header stripped and its reader blocked; strict uploads refusing an opaque binary upload (and one
+  passed by `pass-binary`); repeat limit `429`; forward-auth with decoys, canaries and repeat limits, and refusing the
+  proxy-only settings;
 - `front/test/regressions.test.js`: one test per finding of the 17 Dec 2026 review (tunnels, forwarding headers,
   charsets, compression labels, missing types, oversize bodies, `GET` bodies, dot-segment paths, duplicated headers,
   request framing);

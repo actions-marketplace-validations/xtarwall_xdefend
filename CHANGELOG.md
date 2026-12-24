@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Front door: trap settings.** The reverse proxy (`front/proxy`) now takes decoy routes (`XDEFEND_DECOY_ROUTES`),
+  canary keys (`XDEFEND_CANARY_KEYS` or `_FILE`, hashed at start, never logged), honey records (`XDEFEND_HONEY_RECORDS`:
+  the app names a served honey record in a response header the proxy strips), strict uploads
+  (`XDEFEND_STRICT_UPLOADS`), the source block length and repeat-source limits (`XDEFEND_BLOCK_SECONDS`,
+  `XDEFEND_REPEAT_LIMIT`) and the response tripwire (`XDEFEND_TRIPWIRE_MARKERS` or `_FILE`, `XDEFEND_TRIPWIRE_MAX_SCAN`;
+  the library's own scan, upstream asked for `identity` encoding). Forward-auth takes decoys, canary keys, block
+  seconds and repeat limits, and refuses the body / response settings. Every value is checked at start; a bad one stops
+  the server with a message that never carries a key or a marker. All off unless set. Lambda, Cloud Functions, Azure
+  Functions and Worker adapters do not read these variables yet.
 - **Docs:** install lines point at the registries; all eight runtimes are released.
 - **Response tripwire: a Worker scan timeout now scans the bytes already buffered first.** Previously a slow dump that
   timed out was reported as `scan_timeout` even when its buffered part already carried a honey-marker (security-review
