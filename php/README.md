@@ -131,16 +131,23 @@ guard object lives across requests there and already keeps the tables.
 - **Behind a proxy, set `proxyHops` or `ipOf` (upgrade note for 0.1.6 users: the shared store is new).** A block or
   429 hold is written to the shared store only when the source is unambiguous. With `proxyHops` at 0 and no `ipOf`, the
   guard judges the PEER (`REMOTE_ADDR`) only, never headers: it never persists one when the peer is private, loopback,
-  link-local, unique-local or CGNAT (`100.64.0.0/10`; IPv4-mapped IPv6 such as `::ffff:10.0.0.5` is judged as its
-  IPv4), because that is a proxy it was not told about and every visitor shares the proxy's address, so one decoy touch
-  would block them all. A public peer is always persisted by its address, whatever `X-Forwarded-For` or `Forwarded`
-  say, so a direct visitor cannot dodge the block by adding them. The answer to a skipped request is unchanged (decoy
+  link-local, unique-local, CGNAT (`100.64.0.0/10`) or in a published CDN edge range (a static list, dated 2026-12-24,
+  in `XDefend::EDGE_V4` / `EDGE_V6`; IPv4-mapped IPv6 such as `::ffff:10.0.0.5` is judged as its IPv4), because that is
+  a proxy it was not told about and every visitor shares the proxy's address, so one decoy touch would block them all.
+  A public peer is always persisted by its address, whatever `X-Forwarded-For` or `Forwarded` say, so a direct visitor
+  cannot dodge the block by adding them; when they are there, `onError` is told once `forwarding headers seen from a
+  public peer: set proxyHops or ipOf`. With `proxyHops` > 0, a request with fewer `X-Forwarded-For` entries than
+  `proxyHops` falls back to the peer, and that is persisted only for a public peer (`onError`: `fewer X-Forwarded-For
+  entries than proxyHops and the peer is not public`); the request info says where the address came from in
+  `ipSource` (`xff`, `peer` or `ipOf`). The answer to a skipped request is unchanged (decoy
   `404`, probe `403`); only the carry-over to the next request is skipped, and `onError` is told `shared block
   skipped: set proxyHops or ipOf` (once per request under FPM / `php -S`, once per process in a long-running CLI
   server). So behind a proxy or load balancer, set `proxyHops` (or `ipOf`), or decoy blocks and 429 holds will not
   carry across requests; behind a CDN or hosted load balancer whose edge addresses are public, set them too, or the
   edge address is the source and is shared by every visitor on that edge. Laravel / Symfony: with `proxyHops` 0 the
-  check reads the framework's peer (`REMOTE_ADDR`), not `getClientIp()`, so set `proxyHops` (or `ipOf`) even when
+  check reads the framework's peer (`REMOTE_ADDR`), not `getClientIp()`, and a public peer is also the address the
+  block is keyed on (with every proxy trusted, `getClientIp()` is whatever `X-Forwarded-For` says, new on each
+  request); a `getClientIp()` that differs is reported once to `onError`. So set `proxyHops` (or `ipOf`) even when
   TrustProxies / trusted proxies is configured.
 - **What is in it:** per source, when its decoy block ends, when its 429 hold ends, and its repeat-match window. Never a
   body, path, header, token or marker. Source keys (the IP and its /24 and /16, or /64 /48 /32) are stored as

@@ -137,3 +137,46 @@ T::test('laravel: Middleware with illuminate/http requests (query, JSON, form, u
     T::eq(200, $res->getStatusCode());
     T::eq('app', $res->getContent());
 });
+
+T::test('symfony / laravel: trust-all proxies + a forged X-Forwarded-For per request: the shared block is keyed on REMOTE_ADDR', static function (): void {
+    if (!fw_need('Symfony\\Component\\HttpFoundation\\Request') || !fw_need('Illuminate\\Http\\Request')) {
+        return;
+    }
+    $Sym = \Symfony\Component\HttpFoundation\Request::class;
+    $prev = [$Sym::getTrustedProxies(), $Sym::getTrustedHeaderSet()];
+    $Sym::setTrustedProxies(['0.0.0.0/0', '::/0'], $Sym::HEADER_X_FORWARDED_FOR);
+    $dir = sys_get_temp_dir() . '/xdefend-fw-' . bin2hex(random_bytes(6));
+    try {
+        $errs = [];
+        $mk = static function (string $ns) use ($dir, &$errs) {
+            return XDefend::create(['mode' => 'block', 'hints' => false,
+                'decoys' => ['routes' => [['decoyId' => 'd1', 'path' => '/admin-old']]],
+                'sharedState' => ['dir' => $dir, 'namespace' => $ns],
+                'onError' => static function (\Throwable $e) use (&$errs): void {
+                    $errs[] = $e->getMessage();
+                }]);
+        };
+        $srv = static fn (int $n, string $peer = '198.51.100.95') => ['REMOTE_ADDR' => $peer, 'HTTP_X_FORWARDED_FOR' => "192.0.2.$n"];
+        // Symfony: each request is a fresh guard (as under FPM), so the block can only come through the store
+        $r1 = $Sym::create('/admin-old', 'GET', [], [], [], $srv(1));
+        T::eq('192.0.2.1', $r1->getClientIp(), 'trust-all: getClientIp() follows the forged header');
+        $g = $mk('sym');
+        T::eq(404, $g->decide(\XDefend\Symfony\RequestInfo::build($g, $r1))['respond']['status'] ?? null, 'symfony decoy 404');
+        $g = $mk('sym');
+        T::eq(403, $g->decide(\XDefend\Symfony\RequestInfo::build($g, $Sym::create('/', 'GET', [], [], [], $srv(2))))['respond']['status'] ?? null,
+            'symfony: a new forged client ip is still blocked');
+        $g = $mk('sym');
+        T::eq(null, $g->decide(\XDefend\Symfony\RequestInfo::build($g, $Sym::create('/', 'GET', [], [], [], $srv(1, '198.51.100.96'))))['respond'],
+            'symfony: another peer forging the first client ip is not blocked');
+        // Laravel: through the middleware
+        $next = static fn ($r) => new \Illuminate\Http\Response('app');
+        $L = \Illuminate\Http\Request::class;
+        T::eq(404, (new \XDefend\Laravel\Middleware($mk('lar')))->handle($L::create('/admin-old', 'GET', [], [], [], $srv(3)), $next)->getStatusCode(), 'laravel decoy 404');
+        T::eq(403, (new \XDefend\Laravel\Middleware($mk('lar')))->handle($L::create('/', 'GET', [], [], [], $srv(4)), $next)->getStatusCode(), 'laravel: a new forged client ip is still blocked');
+        T::eq(200, (new \XDefend\Laravel\Middleware($mk('lar')))->handle($L::create('/', 'GET', [], [], [], $srv(3, '198.51.100.97')), $next)->getStatusCode(), 'laravel: another peer not blocked');
+        T::ok(in_array('xdefend: getClientIp() differs from REMOTE_ADDR; the shared block is keyed on REMOTE_ADDR: set proxyHops or ipOf', $errs, true), 'differing pair reported');
+    } finally {
+        $Sym::setTrustedProxies($prev[0], $prev[1]);
+        exec('rm -rf ' . escapeshellarg($dir));
+    }
+});

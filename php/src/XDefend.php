@@ -28,6 +28,21 @@ final class XDefend
     // identityOf's result is bounded by this many ms in the async ports (guard.js IDENTITY_TIMEOUT_MS). PHP has no
     // async/threads, so identityOf is called synchronously and this is accepted for PARITY only (clamped, never raced).
     private const IDENTITY_TIMEOUT_MS = ['default' => 50, 'min' => 1, 'max' => 5000];
+    /** what onError is told (once) about the shared store's source address */
+    public const MSG_SKIPPED = 'xdefend: shared block skipped: set proxyHops or ipOf';
+    public const MSG_FEW_HOPS = 'xdefend: shared block skipped: fewer X-Forwarded-For entries than proxyHops and the peer is not public';
+    public const MSG_FORWARDED = 'xdefend: forwarding headers seen from a public peer: set proxyHops or ipOf';
+    public const MSG_PEER_DIFFERS = 'xdefend: getClientIp() differs from REMOTE_ADDR; the shared block is keyed on REMOTE_ADDR: set proxyHops or ipOf';
+    /**
+     * Cloudflare's published edge ranges, as served at https://www.cloudflare.com/ips-v4 and /ips-v6 on 2026-12-24.
+     * A static list on purpose (the guard makes no network calls). A peer in these ranges is a CDN edge, shared by
+     * every visitor on it, so with proxyHops 0 and no ipOf a block is never shared for it. Update with the source.
+     */
+    public const EDGE_V4 = ['173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22', '141.101.64.0/18',
+        '108.162.192.0/18', '190.93.240.0/20', '188.114.96.0/20', '197.234.240.0/22', '198.41.128.0/17', '162.158.0.0/15',
+        '104.16.0.0/13', '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22'];
+    public const EDGE_V6 = ['2400:cb00::/32', '2606:4700::/32', '2803:f800::/32', '2405:b500::/32', '2405:8100::/32',
+        '2a06:98c0::/29', '2c0f:f248::/32'];
     private static bool $hinted = false;
 
     private string $localMode;
@@ -241,11 +256,24 @@ final class XDefend
             $change();
             return;
         }
-        if ($this->ambiguousSource($info)) {
-            SharedState::tellOnce($this->userOnError ? fn (\Throwable $e) => $this->onError($e) : null,
-                'xdefend: shared block skipped: set proxyHops or ipOf');
+        $tell = $this->userOnError ? fn (\Throwable $e) => $this->onError($e) : null;
+        $skip = $this->ambiguousSource($info);
+        if ($skip !== null) {
+            SharedState::tellOnce($tell, $skip);
             $change();
             return;
+        }
+        if ($this->ipOf === null && $this->proxyHops <= 0) {
+            foreach (array_keys((array) ($info['headers'] ?? [])) as $h) {
+                $h = Js::lower((string) $h);
+                if ($h === 'x-forwarded-for' || $h === 'forwarded') {
+                    SharedState::tellOnce($tell, self::MSG_FORWARDED); // persisted all the same (see above)
+                    break;
+                }
+            }
+            if (array_key_exists('peer', $info) && $this->srcKey($info['ip'] ?? null) !== $this->srcKey($info['peer'])) {
+                SharedState::tellOnce($tell, self::MSG_PEER_DIFFERS);
+            }
         }
         $ran = false;
         try {
@@ -264,16 +292,42 @@ final class XDefend
     }
 
     /**
-     * see persist(): true when the source IP may be shared by many visitors (a proxy we were not told about). The
-     * PEER decides ($info['peer'], set by the Symfony / Laravel adapter from REMOTE_ADDR, else $info['ip'], which
-     * with proxyHops 0 and no ipOf is the peer); headers never do.
+     * see persist(): the reason to skip the shared store when the source IP may be shared by many visitors, else null.
+     * proxyHops 0 and no ipOf: the PEER decides ($info['peer'], set by the Symfony / Laravel adapter from
+     * REMOTE_ADDR, else $info['ip'], which is then the peer); headers never do. proxyHops > 0: an address taken from
+     * X-Forwarded-For (ipSource 'xff') or ipOf is trusted; a FALLBACK to the peer (ipSource 'peer': fewer
+     * X-Forwarded-For entries than proxyHops) is judged like a peer under proxyHops 0.
      */
-    private function ambiguousSource(array $info): bool
+    private function ambiguousSource(array $info): ?string
     {
-        if ($this->ipOf !== null || $this->proxyHops > 0) {
-            return false; // the operator told us how to find the client address
+        if ($this->ipOf !== null) {
+            return null; // the operator told us how to find the client address
         }
-        $ip = array_key_exists('peer', $info) ? $info['peer'] : ($info['ip'] ?? null);
+        if ($this->proxyHops > 0) {
+            return ($info['ipSource'] ?? null) === 'peer' && self::sharedAddress($info['ip'] ?? null) ? self::MSG_FEW_HOPS : null;
+        }
+        return self::sharedAddress(array_key_exists('peer', $info) ? $info['peer'] : ($info['ip'] ?? null)) ? self::MSG_SKIPPED : null;
+    }
+
+    /**
+     * the address the block tables use: with proxyHops 0 and no ipOf, an adapter's peer (REMOTE_ADDR) when it is
+     * not a shared address, so the block lands on the same address the ambiguity check judged (Symfony / Laravel's
+     * getClientIp() follows X-Forwarded-For under trusted proxies and can be forged per request); else the client ip.
+     */
+    private function blockSource(array $info)
+    {
+        if ($this->ipOf === null && $this->proxyHops <= 0 && array_key_exists('peer', $info) && !self::sharedAddress($info['peer'])) {
+            return $info['peer'];
+        }
+        return $info['ip'] ?? null;
+    }
+
+    /**
+     * true when $ip may stand for many visitors: not an IP, private, loopback, link-local, unique-local, reserved,
+     * CGNAT 100.64.0.0/10, or a published CDN edge range (EDGE_V4 / EDGE_V6). IPv4-mapped IPv6 is judged as its IPv4.
+     */
+    public static function sharedAddress($ip): bool
+    {
         if (!is_string($ip) || filter_var($ip, FILTER_VALIDATE_IP) === false) {
             return true;
         }
@@ -286,8 +340,24 @@ final class XDefend
         if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
             return true; // the peer is private, loopback, link-local, unique-local or reserved: likely a proxy
         }
-        $v4 = ip2long($ip);
-        return $v4 !== false && ($v4 & 0xFFC00000) === 0x64400000; // CGNAT 100.64.0.0/10 (not in PHP's ranges)
+        $bin = inet_pton($ip);
+        if ($bin === false) {
+            return true;
+        }
+        if (strlen($bin) === 4 && (ord($bin[0]) === 100 && (ord($bin[1]) & 0xC0) === 64)) {
+            return true; // CGNAT 100.64.0.0/10 (not in PHP's ranges)
+        }
+        foreach (strlen($bin) === 4 ? self::EDGE_V4 : self::EDGE_V6 as $cidr) {
+            [$net, $bits] = explode('/', $cidr);
+            $n = inet_pton($net);
+            $full = intdiv((int) $bits, 8);
+            $rem = (int) $bits % 8;
+            if (substr($bin, 0, $full) === substr($n, 0, $full)
+                && ($rem === 0 || ((ord($bin[$full]) ^ ord($n[$full])) & (0xFF << (8 - $rem)) & 0xFF) === 0)) {
+                return true; // a CDN edge: every visitor on that edge arrives from it
+            }
+        }
+        return false;
     }
 
     private function import(?array $t): void
@@ -866,7 +936,7 @@ final class XDefend
     {
         try {
             $resp = Rules::$SPEC['guard']['responses'];
-            $ip = $info['ip'] ?? null;
+            $ip = $this->blockSource($info);
             $blocking = $this->mode() === 'block';
             $wait = 0;
             if ($blocking) {
@@ -1045,6 +1115,12 @@ final class XDefend
     /** the source IP: ipOf(...) when given, else the proxyHops-th X-Forwarded-For entry from the RIGHT, else the peer */
     public function ipFrom(?string $peer, ?string $xff): ?string
     {
+        return $this->ipFromXff($xff) ?? $peer;
+    }
+
+    /** the proxyHops-th X-Forwarded-For entry from the RIGHT, or null (proxyHops 0, too few entries, not an address) */
+    public function ipFromXff(?string $xff): ?string
+    {
         if ($this->proxyHops > 0) {
             $parts = array_values(array_filter(array_map('trim', explode(',', (string) $xff)), static fn ($x) => $x !== ''));
             $ip = count($parts) >= $this->proxyHops ? $parts[count($parts) - $this->proxyHops] : null;
@@ -1052,7 +1128,7 @@ final class XDefend
                 return $ip;
             }
         }
-        return $peer;
+        return null;
     }
 
     /** for tests: let the one-time hint line show again */

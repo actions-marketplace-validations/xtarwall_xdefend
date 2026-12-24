@@ -137,9 +137,19 @@ final class Globals
             $uri = ($p === '' ? '/' : $p) . ($qs !== '' ? '?' . $qs : '');
         }
         [$headers, $auth] = self::serverHeaders($server);
-        $ip = self::ip($g, $server, $server['REMOTE_ADDR'] ?? null, $headers['x-forwarded-for'] ?? null);
-        return self::build($g, (string) ($server['REQUEST_METHOD'] ?? 'GET'), Js::latin1($uri), $headers, $ip, $_POST,
+        [$ip, $src] = self::ipAndSource($g, $server, $server['REMOTE_ADDR'] ?? null, $headers['x-forwarded-for'] ?? null);
+        return ['ipSource' => $src] + self::build($g, (string) ($server['REQUEST_METHOD'] ?? 'GET'), Js::latin1($uri), $headers, $ip, $_POST,
             Body::flattenFiles($_FILES), static fn () => @fopen('php://input', 'rb'), count($auth) > 1 ? ['authorization' => $auth] : null);
+    }
+
+    /** [ip(), where it came from: 'ipOf' | 'xff' (the proxyHops-th entry) | 'peer' (proxyHops 0, or too few entries)] */
+    public static function ipAndSource(XDefend $g, $x, $peer, $xff): array
+    {
+        if ($g->ipOf) {
+            return [self::ip($g, $x, $peer, $xff), 'ipOf'];
+        }
+        $v = $g->ipFromXff(is_string($xff) ? $xff : null);
+        return $v !== null ? [$v, 'xff'] : [is_string($peer) ? $peer : null, 'peer'];
     }
 
     /** ipOf(server) when given (an ipOf that throws is reported and the request still checked, with no IP), else

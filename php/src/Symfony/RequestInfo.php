@@ -12,7 +12,8 @@ use XDefend\XDefend;
 
 /**
  * The guard's info from a Symfony HttpFoundation Request (also Laravel's Illuminate\Http\Request, which extends it):
- * REQUEST_URI raw, the headers, the client IP the app reads (getClientIp, which honours your trusted proxies), the
+ * REQUEST_URI raw, the headers, the client IP the app reads (getClientIp, which honours your trusted proxies; with
+ * proxyHops 0 and no ipOf the block is keyed on REMOTE_ADDR, see XDefend::blockSource), the
  * parsed form ($request->request), the uploaded files and the raw content (read through getContent(true), so the app
  * can still read it).
  */
@@ -31,9 +32,10 @@ final class RequestInfo
             $raw[Js::lower((string) $n)] = array_map(static fn ($v) => Js::latin1((string) $v), (array) $vals);
         }
         if ($g->ipOf || $g->proxyHops > 0) {
-            $ip = Globals::ip($g, $r, $r->server->get('REMOTE_ADDR'), $headers['x-forwarded-for'] ?? null);
+            [$ip, $ipSource] = Globals::ipAndSource($g, $r, $r->server->get('REMOTE_ADDR'), $headers['x-forwarded-for'] ?? null);
         } else {
-            $ip = $r->getClientIp();
+            $ip = $r->getClientIp(); // what the app reads (logs, hints); the block itself is keyed on the peer below
+            $ipSource = 'peer';
         }
         $files = [];
         self::flatFiles($r->files->all(), '', $files);
@@ -49,8 +51,11 @@ final class RequestInfo
             return $res;
         };
         $info = Globals::build($g, $r->getRealMethod(), Js::latin1($uri), $headers, $ip, $r->request->all(), $files, $open, $raw);
+        $info['ipSource'] = $ipSource;
         if (!$g->ipOf && $g->proxyHops <= 0) {
-            // the shared-store ambiguity check judges the framework's peer (REMOTE_ADDR), never getClientIp()
+            // the shared-store ambiguity check judges the framework's peer (REMOTE_ADDR), never getClientIp(), and a
+            // public peer is also the address the block is keyed on (getClientIp() can be forged per request when
+            // every proxy is trusted); a getClientIp() that differs is reported once
             $peer = $r->server->get('REMOTE_ADDR');
             $info['peer'] = is_string($peer) ? $peer : null;
         }
