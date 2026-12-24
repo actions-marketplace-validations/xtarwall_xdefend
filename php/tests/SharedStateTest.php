@@ -1106,8 +1106,8 @@ T::test('XD-REVIEW2 1: each record is split by address family: two /48s in two /
     $mk()->decide(xdReq('/', '198.51.100.1')); // makes the store and its key
     $st = XDefend\SharedState::fromOption(['dir' => $dir, 'namespace' => 'fix']);
     // pick, per record, 32 /64s of each flooding /48: under the old shares (half a record per network) that fills
-    // every record; now the first /48 takes free slots up to 3/4 of the IPv6 half (XD018 6: below that the small shares
-    // do not apply), the second then gets only its NET_SHARE, and the rest of the IPv6 half stays free
+    // every record; now the first /48's /32 takes its WIDE_SHARE plus the half's whole WIDE_EXCESS (XD018 12: below 3/4
+    // that is a network's ceiling), the second /32 then only its WIDE_SHARE, and the rest of the IPv6 half stays free
     $per = [];
     foreach (['2001:470:abcd', '2a0e:b107:1234'] as $j => $p48) {
         for ($i = 0, $left = XDefend\SharedState::RECORDS; $left > 0 && $i < 200000; $i++) {
@@ -1134,11 +1134,12 @@ T::test('XD-REVIEW2 1: each record is split by address family: two /48s in two /
     foreach (glob($dir . '/*-r-*.json') ?: [] as $f) {
         $b = json_decode((string) file_get_contents($f), true)['b'] ?? [];
         $v6 = count(array_filter($b, static fn ($e) => strncmp((string) ($e[2] ?? ''), '6.', 2) === 0));
-        T::ok($v6 <= XDefend\SharedState::SHARE_FROM + XDefend\SharedState::NET_SHARE, "record $f: the two /48s hold at most 3/4 of the IPv6 half plus one share ($v6)");
+        $two = 2 * XDefend\SharedState::WIDE_SHARE + XDefend\SharedState::WIDE_EXCESS;
+        T::ok($v6 <= $two, "record $f: the two /32s hold at most two wide shares plus the excess allowance ($v6)");
         T::ok($v6 < XDefend\SharedState::FAMILY_CAP, "record $f: the IPv6 half keeps free slots ($v6)");
-        $full += $v6 === XDefend\SharedState::SHARE_FROM + XDefend\SharedState::NET_SHARE ? 1 : 0;
+        $full += $v6 === $two ? 1 : 0;
     }
-    T::eq(XDefend\SharedState::RECORDS, $full, 'the flood reached 3/4 of the IPv6 half plus one share in every record');
+    T::eq(XDefend\SharedState::RECORDS, $full, 'the flood reached two wide shares plus the excess allowance in every record');
     T::eq(403, $mk()->decide(xdReq('/', $first))['respond']['status'] ?? null, 'the first flooding /64 stays blocked (nothing expired)');
     // 40 fresh IPv4 touchers (one /24) and 40 in a third /32 (one /48 each), each in its own record, so their own
     // network shares (2 per /24, 4 per /32 in a record) never decide the outcome: only the flood could
@@ -1225,36 +1226,139 @@ T::test('XD018 1: both temp default folders refused (one open to others, as if a
     }
 });
 
-T::test('XD018 6: one /48 rotating /64s in an otherwise empty record keeps carrying blocks (the small shares apply only from 3/4 of the family half); from there they do, nothing is evicted, a lone network still gets a block; holds likewise', function (): void {
+T::test('XD018 6 + 12: one /48 rotating /64s in an otherwise empty record carries its first WIDE_SHARE + WIDE_EXCESS (7) blocks (below 3/4 a network\'s ceiling, never the whole half); the next is not carried, nothing is evicted, a lone network still gets a block; holds likewise', function (): void {
     XDefend\SharedState::$forceRecordForTests = '00';
     try {
-        $from = XDefend\SharedState::SHARE_FROM;
-        T::eq(intdiv(3 * XDefend\SharedState::FAMILY_CAP, 4), $from, '3/4 of the family half');
+        T::eq(intdiv(3 * XDefend\SharedState::FAMILY_CAP, 4), XDefend\SharedState::SHARE_FROM, '3/4 of the family half');
+        $ceil = XDefend\SharedState::WIDE_SHARE + XDefend\SharedState::WIDE_EXCESS;
+        T::eq(7, $ceil, 'a lone network carries 7 (with 8 one /32 at 8 + six at 4 would fill a half of 32 with 7 networks)');
         $errs = [];
         $mk = xdCapGuard($errs);
-        for ($i = 0; $i < $from; $i++) {
+        for ($i = 0; $i < $ceil; $i++) {
             $ip = sprintf('2a01:4fc:1:%x::1', $i);
             T::eq(404, $mk()->decide(xdReq('/admin-old', $ip))['respond']['status'] ?? null, "rotating /64 $i answered 404");
             T::eq(403, $mk()->decide(xdReq('/', $ip))['respond']['status'] ?? null, "rotating /64 $i blocked on its next request");
         }
-        T::eq([], $errs, 'below 3/4 nothing is capped');
-        $mk()->decide(xdReq('/admin-old', sprintf('2a01:4fc:1:%x::1', $from)));
-        T::eq(null, $mk()->decide(xdReq('/', sprintf('2a01:4fc:1:%x::1', $from)))['respond'], 'at 3/4 the /48 (far past its share) carries no NEW block');
+        T::eq([], $errs, 'up to the ceiling nothing is capped');
+        $mk()->decide(xdReq('/admin-old', sprintf('2a01:4fc:1:%x::1', $ceil)));
+        T::eq(null, $mk()->decide(xdReq('/', sprintf('2a01:4fc:1:%x::1', $ceil)))['respond'], 'past its ceiling the /48 carries no NEW block');
         T::eq([XDefend\SharedState::CAP], $errs, 'the cap told once');
         T::eq(403, $mk()->decide(xdReq('/', '2a01:4fc:1:0::1'))['respond']['status'] ?? null, 'the first /64 stays blocked (nothing evicted)');
         $mk()->decide(xdReq('/admin-old', '2a01:4fd:1::1'));
         T::eq(403, $mk()->decide(xdReq('/', '2a01:4fd:1::1'))['respond']['status'] ?? null, 'a lone /48 in another /32 still gets a block');
         $mk()->decide(xdReq('/admin-old', '45.82.1.1'));
         T::eq(403, $mk()->decide(xdReq('/', '45.82.1.1'))['respond']['status'] ?? null, 'IPv4 is untouched by the IPv6 flood');
-        // holds: eight sources in one /24 (NET_SHARE 2) in an empty record are all held
+        // holds: seven sources in one /24 (NET_SHARE 2) in an empty record are all held
         $errs = [];
         $mk = xdCapGuard($errs, ['rateLimit' => ['matches' => 2, 'perSeconds' => 60, 'holdSeconds' => 600]]);
-        for ($i = 1; $i <= 8; $i++) {
+        for ($i = 1; $i <= $ceil; $i++) {
             $mk()->decide(xdReq('/?file=../../../../etc/passwd', "45.83.1.$i"));
             $mk()->decide(xdReq('/?file=../../../../etc/passwd', "45.83.1.$i"));
             T::eq(429, $mk()->decide(xdReq('/', "45.83.1.$i"))['respond']['status'] ?? null, "/24 source $i held across requests");
         }
-        T::eq([], $errs, 'holds below 3/4: nothing capped');
+        T::eq([], $errs, 'holds up to the ceiling: nothing capped');
+    } finally {
+        XDefend\SharedState::$forceRecordForTests = null;
+    }
+});
+
+/**
+ * XD018 12: a greedy flood of one family's half of the forced record: network after network, each takes blocks (or
+ * holds) from fresh sources until one is refused; stops when a fresh network's first source is refused (the half is
+ * full). Returns [networks that carried at least one, entries carried].
+ */
+function xdGreedyFill(string $fam, bool $holds): array
+{
+    XDefend\SharedState::resetToldForTests();
+    $dir = xdTmpDir();
+    $errs = [];
+    $t = 1.0e12;
+    $clock = static function () use (&$t): float {
+        return $t += 1;
+    };
+    $extra = ['now' => $clock] + ($holds ? ['rateLimit' => ['matches' => 2, 'perSeconds' => 60, 'holdSeconds' => 600]] : []);
+    // entries of this family stored in the forced record (a refused hold still answers 429 from its own window, so the
+    // record, not the answer, says whether it was carried)
+    $stored = static function () use ($dir, $fam, $holds): int {
+        $n = 0;
+        foreach (glob($dir . '/*-r-*.json') ?: [] as $f) {
+            foreach (json_decode((string) file_get_contents($f), true)[$holds ? 'h' : 'b'] ?? [] as $e) {
+                $n += strncmp((string) ($e[2] ?? ''), "$fam.", 2) === 0 ? 1 : 0;
+            }
+        }
+        return $n;
+    };
+    $nets = 0;
+    $total = 0;
+    for ($n = 0; $n < 40; $n++) {
+        $got = 0;
+        for ($i = 0; $i < 40; $i++) { // a fresh /48 or /24 for every source, so only the wide network's ceiling binds
+            $ip = $fam === '6' ? sprintf('2a01:%x:%x::1', 0x600 + $n, $i) : '46.' . (100 + $n) . ".$i.1";
+            $before = $stored();
+            foreach ($holds ? [1, 2] : [1] as $_) {
+                xdSharedGuard($dir, $errs, $extra)->decide(xdReq($holds ? '/?file=../../../../etc/passwd' : '/admin-old', $ip));
+            }
+            if ($stored() !== $before + 1) {
+                break;
+            }
+            $got++;
+        }
+        if ($got === 0) {
+            break;
+        }
+        $nets++;
+        $total += $got;
+    }
+    return [$nets, $total];
+}
+
+T::test('XD018 12: a greedy flood needs >= 8 distinct /32s (IPv6) or /16s (IPv4) to fill a family half of blocks (the XD-REVIEW2 1 bar), and of holds', function (): void {
+    XDefend\SharedState::$forceRecordForTests = '00';
+    try {
+        foreach (['6' => '/32s', '4' => '/16s'] as $fam => $what) {
+            [$nets, $total] = xdGreedyFill((string) $fam, false);
+            T::eq(XDefend\SharedState::FAMILY_CAP, $total, "IPv$fam: the greedy flood filled the half");
+            T::ok($nets >= 8, "IPv$fam: filling the half took $nets $what (>= 8)");
+        }
+        [$nets, $total] = xdGreedyFill('4', true);
+        T::eq(XDefend\SharedState::FAMILY_CAP, $total, 'holds: the greedy flood filled the IPv4 half');
+        T::ok($nets >= 8, "holds: filling the half took $nets /16s (>= 8)");
+    } finally {
+        XDefend\SharedState::$forceRecordForTests = null;
+    }
+});
+
+T::test('XD018 13: a new source is still counted in a record flooded with threshold windows (refused holds): a /24 whose share is all threshold windows, and a family half of them; across requests', function (): void {
+    XDefend\SharedState::$forceRecordForTests = '00';
+    try {
+        $hit = '/?file=../../../../etc/passwd';
+        $errs = [];
+        $mk = xdCapGuard($errs, ['rateLimit' => ['matches' => 2, 'perSeconds' => 60, 'holdSeconds' => 600]]);
+        $two = static function (string $ip) use ($mk, $hit): void {
+            $mk()->decide(xdReq($hit, $ip));
+            $mk()->decide(xdReq($hit, $ip));
+        };
+        $share = XDefend\SharedState::WIDE_SHARE;
+        for ($n = 0; $n < intdiv(XDefend\SharedState::FAMILY_CAP, $share); $n++) { // the IPv4 hold half full
+            for ($i = 0; $i < $share; $i++) {
+                $two('45.' . (90 + $n) . ".$i.1");
+            }
+        }
+        $two('45.120.0.1');
+        $two('45.120.0.2'); // the /24's window share (NET_SHARE 2) is now all threshold windows
+        T::eq([XDefend\SharedState::CAP], $errs, 'their holds were refused at the cap');
+        $two('45.120.0.3');
+        T::eq(429, $mk()->decide(xdReq('/', '45.120.0.3'))['respond']['status'] ?? null, 'a new source in that /24 is counted (its own window reaches the threshold)');
+        T::eq(429, $mk()->decide(xdReq('/', '45.120.0.1'))['respond']['status'] ?? null, 'the first threshold window stays');
+        for ($n = 0; $n < 8; $n++) { // a whole family half of threshold windows
+            for ($i = 0; $i < $share; $i++) {
+                $two('45.' . (110 + $n) . ".$i.1");
+            }
+        }
+        $two('198.51.100.7');
+        T::eq(429, $mk()->decide(xdReq('/', '198.51.100.7'))['respond']['status'] ?? null, 'a new source in a family half of threshold windows is counted');
+        T::eq(429, $mk()->decide(xdReq('/', '45.110.0.1'))['respond']['status'] ?? null, 'threshold windows are never dropped');
+        T::eq(null, $mk()->decide(xdReq('/', '203.0.113.140'))['respond'], 'an unrelated clean source passes');
     } finally {
         XDefend\SharedState::$forceRecordForTests = null;
     }

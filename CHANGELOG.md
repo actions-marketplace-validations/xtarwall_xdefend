@@ -6,13 +6,16 @@
   local user can pre-create them: their names are guessable), the store uses `~/.cache/xdefend` in the PHP user's own
   home (from `posix_getpwuid()`, else `$HOME`), checked the same way (ours, `0700`, not a symlink). Tested with one
   temp default open to others and the other a symlink (XD-REVIEW2 finding 4).
-- **PHP shared store: small network shares only when a family's half is nearly full.** The per-network block and hold
-  shares (4 per /16 or /32, 2 per /24 or /48 in a record) now apply only once that family's half holds 24 of its 32
-  slots (3/4); below that a network may use free slots, so a rotating /48 in an otherwise quiet record keeps carrying
-  its blocks. Still never evicts a live block or hold and never blocks a network as a whole; the two-network flood test
-  of XD-REVIEW2 finding 1 still passes (fresh IPv4 and third-/32 decoy touchers are 403 on their next request). A
-  repeat-match window already at the threshold (a source whose hold was refused, which gets 429 from it) is never
-  dropped to make room for another source's window.
+- **PHP shared store: small network shares only when a family's half is nearly full, with a ceiling below that.** The
+  per-network block and hold shares (4 per /16 or /32, 2 per /24 or /48 in a record) apply in full once that family's
+  half holds 24 of its 32 slots (3/4). Below that, a wide network may go past its 4 only while the half's wide networks
+  together hold fewer than 3 past theirs, so a rotating /48 in an otherwise quiet record carries up to 7 blocks (was 2)
+  and **filling a family's half still takes 8 or more distinct /16s or /32s** (the XD-REVIEW2 finding 1 bar; tested
+  with a greedy flood of blocks and of holds). Still never evicts a live block or hold and never blocks a network as a
+  whole; the two-network flood test of XD-REVIEW2 finding 1 still passes (fresh IPv4 and third-/32 decoy touchers are
+  403 on their next request). A repeat-match window already at the threshold (a source whose hold was refused, which
+  gets 429 from it) is never dropped to make room for another source's window, and a new source is still counted
+  beside such windows (past its network's share, or in 8 extra window slots per family).
 - **PHP `prepend.php`: decoy routes from the environment.** `XDEFEND_DECOYS=/admin-old,/wp-login.php` (exact paths,
   comma-separated); a bad entry is written to the error log and leaves only the decoy routes off. Tested under
   `php -d auto_prepend_file=prepend.php -S` (404 on the decoy, 403 on that source's next request).

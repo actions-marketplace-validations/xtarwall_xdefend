@@ -31,9 +31,10 @@ namespace XDefend;
  * blocks, holds and repeat-match windows per table in a record (MAX_ENTRIES / 256), split by address family: FAMILY_CAP
  * (half) for IPv4 and FAMILY_CAP for IPv6, so an IPv6 flood never touches IPv4 carry-over (or the reverse). Within a
  * family, once its half holds SHARE_FROM (3/4) live blocks or holds, one wide network (/16, /32) gets no new one past
- * WIDE_SHARE (1/8 of the half) and one /24 or /48 none past NET_SHARE (1/16); below 3/4 a network may use free slots
- * (0.1.8 item 6), so a single network can take at most 3/4 of a half and the last quarter goes to networks under their
- * shares (the network keys carry a '4.' / '6.' family tag outside the HMAC; an untagged older key counts only toward
+ * WIDE_SHARE (1/8 of the half) and one /24 or /48 none past NET_SHARE (1/16); below 3/4 a network may go past its
+ * WIDE_SHARE only while the half's wide networks together hold fewer than WIDE_EXCESS (3) past theirs (0.1.8 items 6 and
+ * 12), so a lone rotating /48 carries up to 7 and filling a half still takes 8 or more distinct /16s or /32s
+ * (the network keys carry a '4.' / '6.' family tag outside the HMAC; an untagged older key counts only toward
  * RECORD_CAP, and a key with no family keeps its shares always). A live block or hold is NEVER evicted to
  * make room and a network is never blocked as a
  * whole: at a cap the NEW block or hold is not carried over (told once, CAP), so a flood can neither unblock itself or
@@ -41,7 +42,8 @@ namespace XDefend;
  * match windows are counts, not blocks (FIX-LIST item 24): a family's full window half drops the oldest window of that
  * family's most crowded network (a network at its share drops its own oldest), so a new source is counted, except that a
  * window at the threshold whose hold was refused is never dropped (0.1.8 item 6): when nothing else can go, the NEW
- * source's window is not carried over (told once, CAP). A source whose hold
+ * source's window still goes in, past the network's share or into its family's WINDOW_EXTRA (0.1.8 item 13); only a
+ * family holding FAMILY_CAP + WINDOW_EXTRA threshold windows refuses it (told once, CAP). A source whose hold
  * is refused at a cap keeps its own repeat-match window and gets 429 while that window is at the threshold (FIX-LIST
  * item 27): no record- or network-wide bucket, so a full table never limits an unrelated source. An 'o' field in an
  * older record is ignored and dropped on the next write. A record over MAX_BYTES, unreadable,
@@ -57,7 +59,7 @@ final class SharedState
     public const RECORD_CAP = 64;
     /** each address family's half of a record's table (XD-REVIEW2 finding 1): an IPv6 flood never fills the IPv4 half */
     public const FAMILY_CAP = 32;
-    /** one wide network (IPv4 /16, IPv6 /32) in a family's half: 1/8 of it (from SHARE_FROM on; filling a half takes 3+ such networks) */
+    /** one wide network (IPv4 /16, IPv6 /32) in a family's half: 1/8 of it (past it below SHARE_FROM only within WIDE_EXCESS; filling a half takes 8+ such networks) */
     public const WIDE_SHARE = 4;
     /** one IPv4 /24 or IPv6 /48 in a family's half: 1/16 of it */
     public const NET_SHARE = 2;
@@ -67,6 +69,18 @@ final class SharedState
      * otherwise empty record keeps carrying blocks. Never by eviction: at a cap the NEW entry is still not carried over.
      */
     public const SHARE_FROM = 24;
+    /**
+     * below SHARE_FROM, the slots that wide networks (/16, /32) together may hold past their WIDE_SHARE in a family's
+     * half (XDefend 0.1.8 item 12): 3, so a lone network carries up to 7 and filling a half still takes 8 or more
+     * distinct /16s or /32s (7 networks hold at most 7 x 4 + 3 = 31 of 32; XD-REVIEW2 finding 1's bar)
+     */
+    public const WIDE_EXCESS = 3;
+    /**
+     * repeat-match windows a family may keep past FAMILY_CAP, used only when every window it could drop is at the
+     * threshold (a refused hold's 429; 0.1.8 item 13): a new source is still counted, and an IPv6 count flood still
+     * never takes IPv4's half (the windows table holds at most RECORD_CAP + 2 x WINDOW_EXTRA)
+     */
+    public const WINDOW_EXTRA = 8;
     /** one record's size limit (a full record is about 24 KB) */
     public const MAX_BYTES = 256 * 1024;
     /** a record's lock was not free within the retry budget: the change is kept in this request only (fail open) */

@@ -201,11 +201,12 @@ guard object lives across requests there and already keeps the tables.
   store does not list visitor addresses. Every write drops expired entries. **Caps never evict a block or a hold:** a
   record holds at most 64 live blocks, 64 live 429 holds and 64 repeat-match windows (16384 / 256), **split by address
   family**: 32 of each for IPv4 and 32 for IPv6, so an IPv6 flood can never use up IPv4 carry-over (or the reverse).
-  Below 3/4 of a family's half (24 of 32) any network may use the free slots, so one rotating /48 in an otherwise quiet
-  record keeps carrying its blocks. From 3/4 on, a wide network (an IPv4 /16, an IPv6 /32) gets no NEW block or hold
-  past 4 (1/8 of the half) and an IPv4 /24 or IPv6 /48 none past 2 (1/16), so one network holds at most 3/4 of a half
-  and the last quarter goes to networks still under their shares (filling a half takes 3 or more distinct /16s or /32s;
-  tested: one /48 floods, a lone /48 in another /32 still gets its block). A live block or hold is never pushed out to make room and a
+  A wide network (an IPv4 /16, an IPv6 /32) gets 4 blocks or holds in a family's half (1/8 of it). Below 3/4 of the
+  half (24 of 32) it may go past 4 only while the half's wide networks together hold fewer than 3 past their 4, so one
+  rotating /48 in an otherwise quiet record carries up to 7 blocks. From 3/4 on, no wide network gets a NEW one past 4
+  and no IPv4 /24 or IPv6 /48 past 2 (1/16). **The bar: filling a family's half always takes 8 or more distinct /16s
+  or /32s** (7 networks hold at most 7 x 4 + 3 = 31 of 32; tested with a greedy flood of blocks and of holds, and: one
+  /48 floods, a lone /48 in another /32 still gets its block). A live block or hold is never pushed out to make room and a
   network is never blocked as a whole: at a cap the NEW block or hold is not carried over (the request is still
   answered; `onError` is told once: `store cap reached for a network`), and a decoy block refused at a cap takes no lock
   and writes nothing. So a flood can neither unblock itself or anyone else nor lock out a shared network (tested: 5000
@@ -216,7 +217,9 @@ guard object lives across requests there and already keeps the tables.
   their next request). Repeat-match windows are only counts, so a family's full window half makes room: a network at
   its share drops its own oldest window, else that family's most crowded network's oldest goes, and a new source is
   counted. The one exception: a window already at the threshold (a source whose hold was refused, below) is never
-  dropped; when nothing else can go, the NEW window is not carried over (`onError`: the cap message, once).
+  dropped; when nothing else can go, the NEW window still goes in, past its network's share or into 8 extra window
+  slots per family, so a new source is counted even in a record flooded with such windows. Only a family already
+  holding 40 of them refuses the NEW window (`onError`: the cap message, once).
   A source whose 429 hold is refused at a cap keeps its own repeat-match window, so that source (and only it) still
   gets 429 while its window is at the `matches` threshold, with `Retry-After` set to when it drops below. There is no
   shared bucket for a record or a network: a full hold table never turns away an unrelated clean visitor.
