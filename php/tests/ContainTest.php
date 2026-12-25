@@ -260,7 +260,12 @@ T::test('contain: with the APCu store dedupe, caps and rotate-once hold across r
             $a->decide(xcReq('198.51.100.60', '/x', ['authorization' => 'Bearer ' . XC_CANARY, 'cookie' => 'a=1']));
             $fly = array_values(array_filter(array_keys($fake->data), static fn ($k) => strpos($k, ':c:rot:') !== false));
             T::ok(count($fly) === 1 && $fake->ttls[$fly[0]] > 0, 'the in-flight claim has a TTL');
-            unset($fake->data[$fly[0]]); // expired; $a never runs its hooks
+            unset($fake->data[$fly[0]]); // expired (ROTATING_TTL is past dedupeSeconds too); $a never runs its hooks
+            foreach (array_keys($fake->data) as $k) {
+                if (strpos($k, ':c:dd:rotate:') !== false) {
+                    unset($fake->data[$k]);
+                }
+            }
             $b = xcGuard(xcTrap($k2, ['keys' => ['d-canary' => 'key-two']]), $errs, ['sharedState' => ['backend' => 'apcu', 'dir' => $dir]]);
             $b->decide(xcReq('198.51.100.61', '/x', ['authorization' => 'Bearer ' . XC_CANARY, 'cookie' => 'a=1']));
             $b->runContain();
