@@ -36,7 +36,12 @@ public sealed class DecoyGuard
         /// <summary>"route" or "canary"</summary>
         public readonly string Kind;
 
-        internal Hit(string id, string kind) { DecoyId = id; Kind = kind; }
+        /// <summary>the canary came in HTTP Basic credentials (a browser caches and resends those on its own, like a cookie)</summary>
+        public readonly bool Basic;
+
+        internal Hit(string id, string kind) : this(id, kind, false) { }
+
+        internal Hit(string id, string kind, bool basic) { DecoyId = id; Kind = kind; Basic = basic; }
     }
 
     /// <summary>Builds a DecoyGuard (start one with <see cref="DecoyGuard.Builder"/>).</summary>
@@ -171,9 +176,21 @@ public sealed class DecoyGuard
         }
         if (canaries.Count != 0)
         {
-            foreach (string c in credentials(info))
+            foreach (string n in cred)
             {
-                if (canaries.TryGetValue(CanarySha256(c), out var id) && id != null) return new Hit(id, "canary");
+                string ln = n.ToLowerInvariant();
+                var vals = new List<string>();
+                if (info.headers.TryGetValue(ln, out var hv) && hv != null) vals.Add(hv);
+                if (info.rawHeaders.TryGetValue(ln, out var raw) && raw != null) vals.AddRange(raw);
+                foreach (string v in vals)
+                {
+                    bool basic = v != null && v.Length <= 4096 && !BEARER.Match(v).Success && BASIC.Match(v).Success;
+                    foreach (string c in credential(v))
+                    {
+                        if (c.Length == 0) continue;
+                        if (canaries.TryGetValue(CanarySha256(c), out var id) && id != null) return new Hit(id, "canary", basic);
+                    }
+                }
             }
         }
         return null;

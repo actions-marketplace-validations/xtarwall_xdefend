@@ -1,0 +1,481 @@
+#nullable disable
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Xtarwall.XDefend;
+
+/// <summary>The contain hooks and the tarpit behind <see cref="Trap"/> (internal; see Trap for the contract).</summary>
+internal static class Contain
+{
+    internal const int SeenMax = 10000; // per hook: the dedupe table never grows past this (oldest key leaves first)
+    /// <summary>per hook: the calls running at once; past it a call is not started (settable so tests can lower it)</summary>
+    internal static int LiveMax = 256;
+    /// <summary>starts one hook task (settable so a test can make a start fail)</summary>
+    internal static Func<Func<Task>, Task> Start = f => Task.Run(f);
+
+    internal static double Clamp(double? v, double def, double lo, double hi)
+    {
+        if (v == null || double.IsNaN(v.Value) || double.IsInfinity(v.Value)) return def;
+        return Math.Max(lo, Math.Min(hi, v.Value));
+    }
+
+    /// <summary>caps s at n code points (never splitting a surrogate pair); null = ""</summary>
+    internal static string Cap(string s, int n)
+    {
+        if (s == null) return "";
+        int count = 0;
+        for (int i = 0; i < s.Length; i++)
+        {
+            if (count == n) return s.Substring(0, i);
+            if (char.IsHighSurrogate(s[i]) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1])) i++;
+            count++;
+        }
+        return s;
+    }
+
+    internal static int Utf8Len(string s) => s == null ? 0 : Encoding.UTF8.GetByteCount(s);
+
+    /// <summary>the evict dedupe key: SHA-256 of the length-prefixed WHOLE values (null is "-"), the same key as Python's</summary>
+    internal static string IdentityKey(string sid, string uid)
+    {
+        var buf = new List<byte>();
+        string[] vs = { sid, uid };
+        for (int i = 0; i < vs.Length; i++)
+        {
+            if (i > 0) buf.Add((byte)'|');
+            if (vs[i] == null) buf.Add((byte)'-');
+            else
+            {
+                byte[] b = Encoding.UTF8.GetBytes(vs[i]);
+                buf.AddRange(Encoding.ASCII.GetBytes(b.Length.ToString(CultureInfo.InvariantCulture) + ":"));
+                buf.AddRange(b);
+            }
+        }
+        byte[] d;
+        using (var sha = SHA256.Create()) d = sha.ComputeHash(buf.ToArray());
+        var sb = new StringBuilder();
+        foreach (byte x in d) sb.Append(x.ToString("x2", CultureInfo.InvariantCulture));
+        return sb.ToString();
+    }
+
+    // ---- request marks ----------------------------------------------------------------------------------------
+
+    internal static string H(Dictionary<string, string> hs, string n)
+    {
+        return hs != null && hs.TryGetValue(n, out var v) && v != null ? v.Trim().ToLowerInvariant() : "";
+    }
+
+    internal static bool Present(Dictionary<string, string> hs, string n) => hs != null && hs.ContainsKey(n);
+
+    /// <summary>host[:port] of an absolute http(s) URL, the scheme's default port dropped; "" when it is not one</summary>
+    internal static string OriginHost(string s)
+    {
+        if (s == null) return "";
+        string l = s.Trim().ToLowerInvariant();
+        string sc;
+        if (l.StartsWith("https://", StringComparison.Ordinal)) sc = "https";
+        else if (l.StartsWith("http://", StringComparison.Ordinal)) sc = "http";
+        else return "";
+        string rest = l.Substring(sc.Length + 3);
+        int end = rest.IndexOfAny(new[] { '/', '?', '#', '\\' });
+        string host = end < 0 ? rest : rest.Substring(0, end);
+        int at = host.LastIndexOf('@');
+        if (at >= 0) host = host.Substring(at + 1);
+        if (host.Length == 0) return "";
+        if ((sc == "https" && host.EndsWith(":443", StringComparison.Ordinal)) || (sc == "http" && host.EndsWith(":80", StringComparison.Ordinal)))
+            host = host.Substring(0, host.LastIndexOf(':'));
+        return host;
+    }
+
+    /// <summary>your own page's script calling your own origin (Sec-Fetch-Site same-origin, mode cors / same-origin,
+    /// dest empty; without Sec-Fetch-* an Origin whose host is the Host header)</summary>
+    internal static bool SameOriginScript(Dictionary<string, string> hs)
+    {
+        string site = H(hs, "sec-fetch-site");
+        if (site.Length != 0)
+        {
+            string m = H(hs, "sec-fetch-mode");
+            return site == "same-origin" && (m == "cors" || m == "same-origin") && H(hs, "sec-fetch-dest") == "empty";
+        }
+        string origin = H(hs, "origin"), host = H(hs, "host");
+        if (origin.Length == 0 || host.Length == 0 || origin == "null") return false;
+        string oh = OriginHost(origin);
+        return oh.Length != 0 && oh == host;
+    }
+
+    /// <summary>the request looks like a browser's: any Sec-Fetch-*, an Origin (also "null"), Upgrade-Insecure-Requests,
+    /// or a Referer that is not this origin (unreadable, or no host to compare with, counts as a mark)</summary>
+    internal static bool BrowserMarked(Dictionary<string, string> hs)
+    {
+        foreach (string n in new[] { "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user", "origin", "upgrade-insecure-requests" })
+            if (Present(hs, n)) return true;
+        if (Present(hs, "referer"))
+        {
+            string host = H(hs, "host");
+            return host.Length == 0 || OriginHost(H(hs, "referer")) != host;
+        }
+        return false;
+    }
+
+    /// <summary>the path of a request target: no query or fragment, printable ASCII only, at most 512 characters</summary>
+    internal static string PathOf(string s)
+    {
+        if (string.IsNullOrEmpty(s)) s = "/";
+        string l = s.ToLowerInvariant();
+        if (l.StartsWith("http://", StringComparison.Ordinal) || l.StartsWith("https://", StringComparison.Ordinal))
+        {
+            string rest = s.Substring(l.StartsWith("https://", StringComparison.Ordinal) ? 8 : 7);
+            int i = rest.IndexOfAny(new[] { '/', '?', '#' });
+            s = i >= 0 && rest[i] == '/' ? rest.Substring(i) : "/";
+        }
+        int q = s.IndexOfAny(new[] { '?', '#' });
+        if (q >= 0) s = s.Substring(0, q);
+        if (!s.StartsWith("/", StringComparison.Ordinal)) s = "/";
+        var b = new StringBuilder();
+        for (int i = 0; i < s.Length && b.Length < 512; i++) if (s[i] >= '!' && s[i] <= '~') b.Append(s[i]);
+        return b.Length == 0 ? "/" : b.ToString();
+    }
+
+    internal static Dictionary<string, string> Table(Dictionary<string, string> m)
+    {
+        var @out = new Dictionary<string, string>();
+        foreach (var e in m)
+        {
+            if (@out.Count >= 1000) break;
+            string v = e.Value;
+            if (e.Key != null && !string.IsNullOrEmpty(v) && Cap(v, 256).Length == v.Length) @out[e.Key] = v;
+        }
+        return @out;
+    }
+
+    // ---- hooks ------------------------------------------------------------------------------------------------
+
+    internal sealed class Call
+    {
+        internal readonly string Kind, Key;
+        internal readonly Func<CancellationToken, Task> Run;
+
+        internal Call(string kind, string key, Func<CancellationToken, Task> run) { Kind = kind; Key = key; Run = run; }
+    }
+
+    internal sealed class Hooks
+    {
+        internal readonly Trap trap;
+        internal readonly Dictionary<string, string> keys, comps;
+        internal readonly HashSet<string> routeIsolate = new HashSet<string>();
+        internal readonly double perMinute, dedupeMs, timeoutMs;
+        private readonly Action<Exception> onErr;
+        private readonly Func<double> now;
+        private readonly object gate = new object();
+        private readonly Dictionary<string, Dictionary<string, double>> seen = new Dictionary<string, Dictionary<string, double>>();
+        private readonly Dictionary<string, LinkedList<string>> order = new Dictionary<string, LinkedList<string>>();
+        private readonly Dictionary<string, double[]> win = new Dictionary<string, double[]>();
+        private readonly HashSet<string> rotated = new HashSet<string>(), rotating = new HashSet<string>();
+        private readonly Dictionary<string, int> live = new Dictionary<string, int>();
+        private int running;
+        internal int called, deduped, dropped, failed;
+
+        internal Hooks(Trap t, Action<Exception> onErr, Func<double> now)
+        {
+            trap = t;
+            keys = Table(t.keys);
+            comps = Table(t.components);
+            perMinute = Clamp(t.maxPerMinute, 30, 1, 1000);
+            dedupeMs = Clamp(t.dedupeSeconds, 300, 10, 86400) * 1000;
+            timeoutMs = Clamp(t.hookTimeoutMs, 30000, 100, 600000);
+            this.onErr = onErr;
+            this.now = now;
+            foreach (string d in t.isolateOnRoute)
+            {
+                if (routeIsolate.Count >= 1000) break;
+                if (d != null) routeIsolate.Add(d);
+            }
+            if (routeIsolate.Count != 0 && t.identify == null)
+                onErr(new InvalidOperationException("live guard: trap.IsolateOnRoute needs trap.Identify (a route isolates only for a verified identity); no route will isolate"));
+            foreach (string k in new[] { "evict", "rotate", "isolate" })
+            {
+                seen[k] = new Dictionary<string, double>();
+                order[k] = new LinkedList<string>();
+                win[k] = new[] { double.NegativeInfinity, 0 };
+                live[k] = 0;
+            }
+        }
+
+        internal bool Has(string kind) => kind switch
+        {
+            "evict" => trap.onEvict != null,
+            "rotate" => trap.onRotate != null,
+            "isolate" => trap.onIsolate != null,
+            _ => false,
+        };
+
+        private void forget(string kind, string key)
+        {
+            if (seen[kind].Remove(key)) order[kind].Remove(key);
+        }
+
+        /// <summary>dedupe and the per-minute cap for one call; true = it goes ahead (counted as called). A rotate is
+        /// marked in flight here, BEFORE Identify runs app code; Run() always starts or releases it.</summary>
+        internal bool Take(string kind, string key)
+        {
+            if (!Has(kind)) return false;
+            double t = now();
+            lock (gate)
+            {
+                if (kind == "rotate" && (rotated.Contains(key) || rotating.Contains(key))) { deduped++; return false; }
+                if (seen[kind].TryGetValue(key, out double last) && t - last < dedupeMs) { deduped++; return false; }
+                double[] w = win[kind];
+                if (t - w[0] >= 60000) { w[0] = t; w[1] = 0; }
+                if (w[1] >= perMinute) dropped++;
+                else
+                {
+                    w[1]++;
+                    forget(kind, key);
+                    if (seen[kind].Count >= SeenMax)
+                    {
+                        string first = order[kind].First.Value;
+                        forget(kind, first);
+                    }
+                    seen[kind][key] = t;
+                    order[kind].AddLast(key);
+                    if (kind == "rotate") rotating.Add(key);
+                    called++;
+                    return true;
+                }
+            }
+            onErr(new InvalidOperationException("live guard: contain " + kind + " cap (" + (long)perMinute + " a minute) reached; hook not called"));
+            return false;
+        }
+
+        private void started(string kind, string key)
+        {
+            double t = now();
+            lock (gate) if (seen[kind].ContainsKey(key)) seen[kind][key] = t;
+        }
+
+        private void done(string kind, string key, bool ok, bool countFail)
+        {
+            lock (gate)
+            {
+                if (kind == "rotate")
+                {
+                    rotating.Remove(key);
+                    if (ok) rotated.Add(key);
+                }
+                if (!ok && countFail) failed++;
+            }
+        }
+
+        private void notStarted(Call c, Exception e)
+        {
+            lock (gate) forget(c.Kind, c.Key);
+            done(c.Kind, c.Key, false, true);
+            onErr(e);
+        }
+
+        /// <summary>Identify on the hit request only; a throw = no identity (OnError told); a value over 4096 UTF-8 bytes
+        /// = refused (OnError told)</summary>
+        internal Trap.Id Identity(Info info)
+        {
+            Trap.Id r;
+            try
+            {
+                r = trap.identify(info);
+            }
+            catch (Exception e)
+            {
+                onErr(e);
+                return null;
+            }
+            if (r == null || (r.UserId == null && r.SessionId == null)) return null;
+            if (Utf8Len(r.UserId) > Trap.Id.MaxBytes || Utf8Len(r.SessionId) > Trap.Id.MaxBytes)
+            {
+                onErr(new InvalidOperationException("live guard: trap.Identify returned a UserId / SessionId over " + Trap.Id.MaxBytes + " bytes; refused (no identity used, nothing evicted or isolated)"));
+                return null;
+            }
+            return r;
+        }
+
+        /// <summary>starts each call on its own task: a stalled hook never holds back a later one. Never throws.</summary>
+        internal void Run(List<Call> calls)
+        {
+            foreach (Call c in calls)
+            {
+                try
+                {
+                    start(c);
+                }
+                catch (Exception e)
+                {
+                    notStarted(c, e);
+                }
+            }
+        }
+
+        private void start(Call c)
+        {
+            lock (gate)
+            {
+                if (live[c.Kind] >= LiveMax)
+                    throw new InvalidOperationException("live guard: " + LiveMax + " contain " + c.Kind + " hooks still running; " + c.Kind + " hook not started");
+                live[c.Kind]++;
+                running++;
+            }
+            var cts = new CancellationTokenSource();
+            Task task;
+            try
+            {
+                task = Start(() =>
+                {
+                    started(c.Kind, c.Key);
+                    return c.Run(cts.Token) ?? Task.CompletedTask;
+                });
+                if (task == null) throw new InvalidOperationException("live guard: contain " + c.Kind + " hook not started: no task");
+            }
+            catch
+            {
+                lock (gate)
+                {
+                    live[c.Kind]--;
+                    running--;
+                    Monitor.PulseAll(gate);
+                }
+                cts.Dispose();
+                throw;
+            }
+            int settled = 0, timedOut = 0;
+            Timer timer = null;
+            try
+            {
+                timer = new Timer(_ =>
+                {
+                    if (Volatile.Read(ref settled) != 0 || Interlocked.Exchange(ref timedOut, 1) != 0) return;
+                    lock (gate) failed++;
+                    onErr(new TimeoutException("live guard: contain " + c.Kind + " hook still running after " + (long)timeoutMs + "ms; counted failed and its token cancelled"));
+                    try { cts.Cancel(); } catch (Exception) { /* disposed: it already ended */ }
+                }, null, (long)timeoutMs, Timeout.Infinite);
+            }
+            catch (Exception e)
+            {
+                onErr(e); // the hook still runs, without a time limit
+            }
+            task.ContinueWith(t =>
+            {
+                Volatile.Write(ref settled, 1);
+                timer?.Dispose();
+                bool ok = t.Status == TaskStatus.RanToCompletion;
+                bool late = Volatile.Read(ref timedOut) != 0;
+                if (t.IsFaulted) onErr(t.Exception?.GetBaseException() ?? new InvalidOperationException("live guard: contain " + c.Kind + " hook failed"));
+                else if (t.IsCanceled && !late) onErr(new OperationCanceledException("live guard: contain " + c.Kind + " hook was cancelled"));
+                done(c.Kind, c.Key, ok, !late); // a timed-out call was already counted failed
+                lock (gate)
+                {
+                    live[c.Kind]--;
+                    running--;
+                    Monitor.PulseAll(gate);
+                }
+                cts.Dispose();
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
+
+        /// <summary>waits up to ms for every hook started so far to end (tests; never the request path)</summary>
+        internal bool Drain(int ms)
+        {
+            DateTime end = DateTime.UtcNow.AddMilliseconds(ms);
+            lock (gate)
+            {
+                while (running > 0)
+                {
+                    int left = (int)(end - DateTime.UtcNow).TotalMilliseconds;
+                    if (left <= 0) return false;
+                    Monitor.Wait(gate, left);
+                }
+                return true;
+            }
+        }
+
+        internal IReadOnlyDictionary<string, object> Stats()
+        {
+            lock (gate)
+                return new Dictionary<string, object> { ["called"] = called, ["deduped"] = deduped, ["dropped"] = dropped, ["failed"] = failed };
+        }
+    }
+
+    // ---- tarpit -----------------------------------------------------------------------------------------------
+
+    /// <summary>one bounded async wait per tarpitted answer: at most MaxConcurrent at once and at most ONE per source key;
+    /// the wait ends when the token is cancelled (the client hung up). No free slot = no wait (fail open).</summary>
+    internal sealed class Tarpit
+    {
+        internal readonly double delayMs;
+        internal readonly int maxConcurrent;
+        private readonly object gate = new object();
+        private readonly HashSet<string> sources = new HashSet<string>();
+        internal int active, applied, skipped, peak;
+
+        internal Tarpit(double? delay, double? max)
+        {
+            delayMs = Clamp(delay, 5000, 0, 30000);
+            maxConcurrent = (int)Clamp(max, 32, 1, 1024);
+        }
+
+        internal static string Key(string source)
+        {
+            if (string.IsNullOrEmpty(source)) return "";
+            string k = XDefend.sourceKey(source);
+            return string.IsNullOrEmpty(k) ? source : k;
+        }
+
+        private bool take(string k)
+        {
+            lock (gate)
+            {
+                if (delayMs <= 0 || active >= maxConcurrent || (k.Length != 0 && sources.Contains(k))) { skipped++; return false; }
+                if (k.Length != 0) sources.Add(k);
+                active++;
+                applied++;
+                if (active > peak) peak = active;
+                return true;
+            }
+        }
+
+        private void release(string k)
+        {
+            lock (gate)
+            {
+                active--;
+                if (k.Length != 0) sources.Remove(k);
+            }
+        }
+
+        internal async Task<bool> HoldAsync(string source, CancellationToken aborted)
+        {
+            string k = Key(source);
+            if (aborted.IsCancellationRequested || !take(k)) return false;
+            try
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(delayMs), aborted).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // the client hung up: the wait ends now and frees its slot
+            }
+            finally
+            {
+                release(k);
+            }
+            return true;
+        }
+
+        internal IReadOnlyDictionary<string, object> Stats()
+        {
+            lock (gate)
+                return new Dictionary<string, object> { ["active"] = active, ["applied"] = applied, ["skipped"] = skipped, ["peak"] = peak, ["delayMs"] = delayMs, ["maxConcurrent"] = maxConcurrent };
+        }
+    }
+}

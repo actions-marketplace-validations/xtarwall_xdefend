@@ -293,6 +293,9 @@ public sealed class XDefendMiddleware
             if (reported != null) ctx.Items[ReportedKey] = reported;
             if (resp != null)
             {
+                // TARPIT (contain on): a decoy route's 404 / an already-blocked source's 403 goes out after one bounded
+                // async wait; a client that hangs up (RequestAborted) ends it and frees its slot
+                if (ins.Tarpit) await guard.TarpitAsync(ins.Source, ctx.RequestAborted).ConfigureAwait(false);
                 await Write(ctx, resp).ConfigureAwait(false);
                 return;
             }
