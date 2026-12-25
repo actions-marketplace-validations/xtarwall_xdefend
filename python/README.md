@@ -187,7 +187,9 @@ Python never lets a response pass unscanned silently (the cases' `expectStrict` 
   the response early. A block-mode `text/event-stream` is delivered live but still counted (a marker = `observed`).
 - Django async: `XDefendMiddleware` is sync and async capable, so under ASGI it runs async and an async
   `StreamingHttpResponse` is held in block mode (up to `max_scan` bytes, never more; a hit is refused with 403) and
-  counted in observe mode or as a `text/event-stream`.
+  counted in observe mode or as a `text/event-stream`. Behaviour change (0.1.9): in block mode such a stream sends no
+  head until `max_scan` bytes arrived or it ended (it used to go out at once with `not_scannable`), so a long-poll,
+  NDJSON progress feed or token stream sent as `application/json` waits; serve such views as `text/event-stream`.
 - Residuals: under WSGI (or a sync middleware chain) a block-mode async streaming response cannot be held and is
   delivered with `not_scannable` (`async`); Python has no response flush, so nothing is ever sent before the scan
   decides; `on_timeout` is validated but has no effect.

@@ -198,12 +198,18 @@ func TestCheckWrapAbortRestoresHeadersAndIsTerminal(t *testing.T) {
 		t.Fatalf("block, late page after a panic: code=%d body=%q events=%s", rec.Code, rec.Body.String(), actions(evs))
 	}
 
-	// observe: the handler staged headers but wrote nothing (the head never left): they are restored too; late chunks
-	// are still scanned, forwarded and a hit recorded once
+	// observe: SUPERSEDED by XD021F (REVIEW-XD-PR78 finding 8): observe mode is transparent, so a panicking handler's
+	// staged headers are KEPT (as on main; block mode alone restores the snapshot); late chunks are still scanned,
+	// forwarded and a hit recorded once
 	evs = nil
 	og := tripGuard(Observe, &evs, &errs, nil)
-	rec, w2 = panicked(og, stage)
-	clean("observe", rec)
+	rec, w2 = panicked(og, func(w http.ResponseWriter) {
+		w.Header().Set("Access-Control-Allow-Origin", "https://app.example")
+		w.Header().Set("Cache-Control", "public, max-age=600")
+	})
+	if rec.Header().Get("Access-Control-Allow-Origin") != "https://app.example" || rec.Header().Get("Cache-Control") != "public, max-age=600" {
+		t.Fatalf("observe: abort must keep the staged headers: %v", rec.Header())
+	}
 	_, _ = io.WriteString(w2, "panic dump: "+gMark)
 	_, _ = io.WriteString(w2, " again "+gMark)
 	if !strings.Contains(rec.Body.String(), gMark) || actions(evs) != "observed/1" {

@@ -384,8 +384,19 @@ async fn respond<B: MessageBody + 'static>(g: Arc<crate::XDefend>, info: Info, b
 }
 
 /// The 403 a refused error rendering becomes (block mode): the guard's own blocked answer, rendered fresh each time.
+/// With the tripwire on, an inner service's `Err` whose rendering carried a marker reaches outer middleware as this
+/// type; the original error stays reachable through [`Blocked::cause`] or [`original_error`].
 #[derive(Debug)]
-struct Blocked;
+pub struct Blocked {
+    cause: actix_web::Error,
+}
+
+impl Blocked {
+    /// The inner service's original error (its rendering was refused; never render it again: that page is unscanned).
+    pub fn cause(&self) -> &actix_web::Error {
+        &self.cause
+    }
+}
 
 impl std::fmt::Display for Blocked {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -405,8 +416,10 @@ impl actix_web::ResponseError for Blocked {
 
 /// The rendering the tripwire scanned, delivered as the error's response (the original error kept as the cause:
 /// Display / Debug). actix asks for it once; any later call gets a bare status with no body, never a fresh,
-/// unscanned rendering of the cause.
-struct Replayed {
+/// unscanned rendering of the cause. With the tripwire on, an inner service's `Err` reaches outer middleware as this
+/// type, so `e.as_error::<MyErr>()` no longer matches directly: use [`original_error`]`(e).as_error::<MyErr>()` or
+/// [`Replayed::cause`].
+pub struct Replayed {
     status: actix_web::http::StatusCode,
     res: std::cell::RefCell<Option<HttpResponse>>,
     cause: actix_web::Error,
@@ -431,6 +444,26 @@ impl actix_web::ResponseError for Replayed {
     fn error_response(&self) -> HttpResponse {
         self.res.borrow_mut().take().unwrap_or_else(|| HttpResponse::new(self.status))
     }
+}
+
+impl Replayed {
+    /// The inner service's original error (to map or log it; never call `error_response()` on it: that page is unscanned).
+    pub fn cause(&self) -> &actix_web::Error {
+        &self.cause
+    }
+}
+
+/// The error an inner service returned, seen through the tripwire's wrappers: for a [`Replayed`] or [`Blocked`] error
+/// its cause, for any other error the error itself. Outer middleware that downcasts writes
+/// `xdefend::actix::original_error(&e).as_error::<MyErr>()` and matches with the tripwire on or off.
+pub fn original_error(e: &actix_web::Error) -> &actix_web::Error {
+    if let Some(r) = e.as_error::<Replayed>() {
+        return &r.cause;
+    }
+    if let Some(b) = e.as_error::<Blocked>() {
+        return &b.cause;
+    }
+    e
 }
 
 fn replayed(cause: actix_web::Error, res: HttpResponse) -> actix_web::Error {
@@ -490,7 +523,7 @@ async fn scan_error(g: Arc<crate::XDefend>, info: Info, block: bool, e: actix_we
     let n = g.trip_count(&buf, cs);
     if n > 0 && block {
         g.trip_event(&info, "blocked", n);
-        return Blocked.into();
+        return Blocked { cause: e }.into();
     }
     if n > 0 {
         g.trip_event(&info, "observed", n); // observe mode: the error page is delivered, the hit recorded

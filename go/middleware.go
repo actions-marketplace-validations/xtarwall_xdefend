@@ -392,6 +392,11 @@ func toString(e any) string {
 
 // Middleware wraps a net/http handler (and so Chi, Gorilla mux, and anything that takes func(http.Handler)
 // http.Handler): the guard checks every request first, and next runs only when the guard lets it through.
+//
+// With the response tripwire on, a panicking handler sends nothing held and its panic propagates; a recovery middleware
+// mounted OUTSIDE the guard then answers on the plain writer, and that page is never scanned (by design: the guard has
+// finished). Mount your recovery middleware INSIDE the guard (its page is then scanned like any response), or make sure
+// an outer one never echoes the panic value (a panic message that carries a decoy value would leave with no event).
 func (g *Guard) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		pass, info := g.check(w, r) // check closes the spool itself when it blocks
@@ -459,17 +464,19 @@ func (g *Guard) tripWrap(w http.ResponseWriter, r *http.Request, info Info) (*tr
 // warned once per guard). Mount a recovery middleware inside the guard so its page is written before done. In observe
 // mode a late write is still scanned, recorded on a hit and forwarded.
 //
+// done must be the deferred function ITSELF (defer done()): wrapped, as in defer func() { done() }(), its recover()
+// returns nil, so a panicking handler is finished like a normal return (its half-written page and staged headers go
+// out under an implicit 200, no 500). On a panic unwind an OUTER recovery (echo's Recover / HTTPErrorHandler mounted
+// outside the guard) keeps writing on w2: its page is refused (one late_write_refused event) and the client keeps the
+// bodyless 500 done committed. Never put the plain writer w back for it: a page written on w is never scanned, and a
+// recovery that prints the panic value (echo Debug, a custom error page) would deliver whatever the panic message
+// carries, a decoy value included, with no event.
+//
 //	w := c.Response().Writer
 //	pass, w2, r2, done := g.CheckWrap(w, c.Request())
 //	if !pass { return nil }
-//	defer done()
-//	defer func() { // on a panic unwind, give an outer Recover the plain writer back (w2 is finished by then)
-//		if e := recover(); e != nil {
-//			c.Response().Writer = w
-//			panic(e)
-//		}
-//	}()
-//	c.Response().Writer = w2 // echo: hand the wrapped pair to the rest of the chain
+//	defer done() // done ITSELF, never wrapped
+//	c.Response().Writer = w2 // echo: hand the wrapped pair to the rest of the chain; never hand w back on a panic
 //	c.SetRequest(r2)
 //	if err := next(c); err != nil {
 //		c.Error(err) // echo writes the error page now, through w2, before done scans it

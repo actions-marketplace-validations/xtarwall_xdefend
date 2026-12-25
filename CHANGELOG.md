@@ -2,6 +2,27 @@
 
 ## Unreleased (0.1.9)
 
+- **Response tripwire, Go `CheckWrap` (new):** the response tripwire on the `Check` path, for echo, hand-rolled routers
+  and any `func(w, r)` chain (`pass, w2, r2, done := g.CheckWrap(w, r)`, `defer done()`). In block mode `w2` is finished
+  after `done` (a later write is refused with `ErrWriteAfterDone` and one `late_write_refused` event); a panicking
+  handler with nothing on the wire gets a bodyless 500. The echo recipe keeps `c.Response().Writer = w2` on a panic: an
+  outer `Recover`'s page is refused and the client keeps the 500 (a page written on the plain writer is never scanned and
+  must never echo the panic value). `done` must be deferred directly (`defer done()`, never wrapped). With `Middleware`,
+  a recovery mounted OUTSIDE the guard answers a panic on the plain writer, unscanned: mount it inside, or never echo the
+  panic value. Observe mode keeps a panicking handler's staged headers (block mode alone restores the wrap-time map). A
+  `Content-Encoding` set after the first Write (block mode defers the head, so it reaches the client) now gets a
+  not_scannable `encoding` event instead of passing silently.
+- **Response tripwire, Rust actix-web (new):** the middleware runs the tripwire (streaming bodies, `max_scan`, the
+  not_scannable reasons) and scans the page actix renders for an inner service's `Err`. **Type change:** with the
+  tripwire on, that `Err` reaches outer middleware as `xdefend::actix::Replayed` or `xdefend::actix::Blocked`; use
+  `xdefend::actix::original_error(&e).as_error::<MyErr>()` (or `cause()`) to reach the original error.
+- **Response tripwire, Django async (new):** under ASGI an async `StreamingHttpResponse` is held in block mode and
+  counted in observe mode (the request half and sync scans run off the event loop).
+- **Streaming-head delay (actix and Django ASGI, block mode):** a streaming body that is not `text/event-stream` is now
+  held until `max_scan` bytes (64 KiB by default) arrived or the stream ended, as the tower, ASGI and WSGI adapters
+  always did; before, it went out at once with a not_scannable event. A long-poll, NDJSON progress feed or token stream
+  sent as `application/json` therefore sends no head until then: serve it as `text/event-stream` or without the
+  tripwire. `on_timeout` still has no effect there (a time-bounded hold is planned).
 - **PHP `prepend.php`: a bad setting is logged once, not on every request.** A bad `XDEFEND_DECOYS` entry (or a bad
   response-tripwire setting) was written to the error log on every request, flooding FPM logs. It is now written once per
   process and, with the shared store, once per 24 h across requests and workers (a marker file in the store folder, as

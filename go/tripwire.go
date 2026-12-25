@@ -399,7 +399,6 @@ type tripWriter struct {
 	upNoted  bool        // the upgrade not_scannable event was emitted (once)
 	upReq    bool        // the request asked for a protocol upgrade (an Upgrade header)
 	finished bool        // finish() or abort() ran: block mode is then TERMINAL (nothing later is delivered); observe keeps counting
-	wrote    bool        // observe: a final head, a body byte or a flush went through (the head left)
 	lateSeen bool        // the late_write_refused event was emitted (once)
 	snap     http.Header // the header map when the writer was wrapped: abort puts it back while the head has not left
 	held     [][]byte
@@ -427,8 +426,8 @@ func (t *tripWriter) terminal() bool {
 	return true
 }
 
-// restoreHeaders puts the wrap-time header map back (a panicking handler's staged Content-Encoding / Length / Range /
-// Type, Set-Cookie and offload headers must not reach a recovery page written on the plain writer)
+// restoreHeaders puts the wrap-time header map back (block mode: a panicking handler's staged Content-Encoding / Length /
+// Range / Type, Set-Cookie and offload headers must not reach a recovery page written on the plain writer)
 func (t *tripWriter) restoreHeaders() {
 	h := t.w.Header()
 	for k := range h {
@@ -597,7 +596,6 @@ func (t *tripWriter) WriteHeader(code int) {
 		// (compression mounted outside, as documented) may set Content-Encoding inside this WriteHeader on bytes the
 		// guard sees as plaintext, which must not switch the scan off
 		if !informational {
-			t.wrote = true
 			t.recoverTo(func() {
 				if t.status == 0 {
 					t.status = code // for the partial (206) check only; the head is never replayed in observe mode
@@ -624,6 +622,14 @@ func (t *tripWriter) live() {
 	}
 	t.state = twPassthrough
 	t.offloadCheck() // the head leaves now: an offload header is reported (a refused response never offloads)
+	if !t.unscan {
+		// a Content-Encoding set after the first Write still reaches the client (the head was deferred): what was held
+		// was scanned as plaintext, so the body is not scannable and says so (never silent)
+		if enc := encodedAs(t.w.Header().Get("Content-Encoding")); enc != "" {
+			t.unscan, t.reported = true, true
+			t.g.tripNotScannable(t.info, tripReasonEncoding, enc)
+		}
+	}
 	if t.explicit {
 		t.w.WriteHeader(t.status)
 	}
@@ -654,7 +660,6 @@ func (t *tripWriter) Write(p []byte) (n int, err error) {
 		return 0, ErrWriteAfterDone
 	}
 	if !t.block {
-		t.wrote = true
 		t.recoverTo(func() {
 			t.firstCheck()
 			t.late(p)
@@ -721,7 +726,6 @@ func (t *tripWriter) Flush() {
 		return
 	}
 	if !t.block {
-		t.wrote = true
 		t.recoverTo(func() { t.firstCheck() }) // observe: the head may leave now (see WriteHeader)
 	}
 	if t.block && t.state == twBuffering {
@@ -793,10 +797,12 @@ func (t *tripWriter) finish() {
 }
 
 // abort runs when the handler panicked (http.ErrAbortHandler on a client disconnect included): nothing held is sent;
-// bytes already delivered (observe mode, or live) are counted, so an early disconnect cannot skip the event. While the
-// head has not left, the header map goes back to its wrap-time snapshot (the handler's staged headers are dropped). In
+// bytes already delivered (observe mode, or live) are counted, so an early disconnect cannot skip the event. In block
+// mode, while the head has not left, the header map goes back to its wrap-time snapshot (the handler's staged headers
+// are dropped); observe mode is transparent and keeps them (CORS, request id ... reach an outer recovery's 500). In
 // block mode the writer is then terminal: a recovery middleware's page written through w2 is never delivered (mount it
-// inside the guard, or have it write on the plain writer); observe mode keeps scanning and forwarding late chunks.
+// inside the guard); a page an OUTER recovery writes on the plain writer is never scanned (it must not echo the panic
+// value). Observe mode keeps scanning and forwarding late chunks.
 //
 // commit500 (CheckWrap's done only, never for http.ErrAbortHandler): in block mode with NOTHING on the wire yet, a
 // bodyless 500 is committed on the underlying writer after the header map is restored, so a crash (whose recovery page
@@ -813,9 +819,6 @@ func (t *tripWriter) abort(commit500 bool) {
 				t.w.WriteHeader(http.StatusInternalServerError)
 			}
 			return
-		}
-		if !t.block && !t.wrote {
-			t.restoreHeaders()
 		}
 		if !t.block || t.state == twPassthrough {
 			t.report()

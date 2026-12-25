@@ -328,3 +328,68 @@ fn actix_tripwire_delivers_the_error_rendering_it_scanned() {
         assert_eq!((summary(&seen).as_str(), renders.load(Ordering::SeqCst)), ("observed/1", 1));
     });
 }
+
+#[derive(Debug)]
+struct OuterErr(bool);
+impl std::fmt::Display for OuterErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("outer err")
+    }
+}
+impl actix_web::ResponseError for OuterErr {
+    fn error_response(&self) -> HttpResponse {
+        // true: the rendering carries the marker (block mode refuses it), false: a clean page
+        HttpResponse::InternalServerError().content_type("text/plain").body(if self.0 { format!("trace: {}", MARK) } else { "oops".to_string() })
+    }
+}
+
+type Found = Arc<Mutex<Option<(bool, bool, &'static str)>>>;
+
+/// REVIEW-XD-PR78 finding 3: with the tripwire on, an inner Err reaches outer middleware as `Replayed` (scanned) or
+/// `Blocked` (refused); `original_error` (and `cause()` on both) still reaches the original error for `as_error::<T>()`.
+#[test]
+fn actix_tripwire_outer_middleware_reaches_the_original_error() {
+    use actix_web::dev::Service;
+    run(async {
+        for (mode, marked, want) in [(Mode::Block, false, "replayed"), (Mode::Block, true, "blocked"), (Mode::Observe, true, "replayed")] {
+            let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+            let found: Found = Arc::new(Mutex::new(None));
+            let f2 = found.clone();
+            let svc = test::init_service(
+                App::new()
+                    .wrap_fn(move |_req, _srv| async move { Err::<actix_web::dev::ServiceResponse, actix_web::Error>(OuterErr(marked).into()) })
+                    .wrap(xdefend::actix::XDefend::new(opts(mode, None, &seen)))
+                    .wrap_fn(move |req, srv| {
+                        let fut = srv.call(req);
+                        let f2 = f2.clone();
+                        async move {
+                            let r = fut.await;
+                            if let Err(e) = &r {
+                                let direct = e.as_error::<OuterErr>().is_some();
+                                let via = xdefend::actix::original_error(e).as_error::<OuterErr>().map(|o| o.0) == Some(marked);
+                                let kind = if let Some(rp) = e.as_error::<xdefend::actix::Replayed>() {
+                                    assert!(rp.cause().as_error::<OuterErr>().is_some());
+                                    "replayed"
+                                } else if let Some(b) = e.as_error::<xdefend::actix::Blocked>() {
+                                    assert!(b.cause().as_error::<OuterErr>().is_some());
+                                    "blocked"
+                                } else {
+                                    "other"
+                                };
+                                *f2.lock().unwrap() = Some((direct, via, kind));
+                            }
+                            r
+                        }
+                    })
+                    .route("/", web::get().to(|| async { "x" })),
+            )
+            .await;
+            let _ = svc.call(test::TestRequest::get().uri("/").to_request()).await;
+            let got = found.lock().unwrap().take();
+            assert_eq!(got, Some((false, true, want)), "{:?} marked={}", mode, marked);
+        }
+        // tripwire off: original_error is the error itself
+        let e: actix_web::Error = OuterErr(false).into();
+        assert!(xdefend::actix::original_error(&e).as_error::<OuterErr>().is_some());
+    });
+}
