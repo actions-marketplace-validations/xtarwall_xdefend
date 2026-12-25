@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased (0.1.9)
+## 0.1.9 (25 December 2026)
+
+The JavaScript package `@xtarwall/xdefend` (npm, JSR) and the Python, JVM, .NET and Ruby packages move to 0.1.9; Go is tagged
+`go/v0.1.9` and the PHP split `v0.1.9`. The Rust crate moves to **0.4.0**, not 0.3.3: with `response_tripwire` set, an
+inner service's `Err` now reaches outer actix-web middleware as `xdefend::actix::Replayed` or `xdefend::actix::Blocked`
+(see the actix entry below), so a `cargo update` under `^0.3` could silently stop an existing `as_error::<MyErr>()` match.
 
 - **PHP shared store, APCu: tested against the real extension, and a replay counter.** The APCu backend had only run
   against a stand-in; it now runs against APCu itself (locally APCu 5.2 on PHP 8.5; a new CI job `php-apcu` on PHP 8.2

@@ -4,7 +4,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>com.xtarwall</groupId>
   <artifactId>xdefend</artifactId>
-  <version>0.1.8</version>
+  <version>0.1.9</version>
   <packaging>jar</packaging>
   <name>XDefend for the JVM</name>
   <description>The XDefend in-app guard for Java and Kotlin servers: local-only, the same rules and answers as the JavaScript, Python and Go guards. Quick start (servlet filter, decoys, response tripwire): https://github.com/xtarwall/xdefend/blob/main/jvm/README.md</description>

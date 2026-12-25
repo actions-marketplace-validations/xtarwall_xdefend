@@ -11,12 +11,12 @@ On Maven Central as `com.xtarwall:xdefend`:
 <dependency>
   <groupId>com.xtarwall</groupId>
   <artifactId>xdefend</artifactId>
-  <version>0.1.8</version>
+  <version>0.1.9</version>
 </dependency>
 ```
 
 ```kotlin
-implementation("com.xtarwall:xdefend:0.1.8") // Gradle
+implementation("com.xtarwall:xdefend:0.1.9") // Gradle
 ```
 
 Or build it from `jvm/` with `mvn install`.
