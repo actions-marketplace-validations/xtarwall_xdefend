@@ -444,20 +444,31 @@ func (g *Guard) tripWrap(w http.ResponseWriter, r *http.Request, info Info) (*tr
 // any func(w, r) chain) and still wants the response tripwire: it decides r like Check and, when the request passes, returns the
 // writer and request your handler must use instead of w and r, and a done func to DEFER right after (defer done()).
 // done finishes the scan (a refused response is answered 403 in block mode, recorded in observe mode); on a panicking
-// handler it sends nothing held and re-raises the panic. With the tripwire off, w2 = w, r2 = r and done does nothing.
-// When pass is false the guard has answered on w (as Check) and done does nothing. Never write to w after CheckWrap
-// passes: bytes written there bypass the scan.
+// handler it sends nothing held and re-raises the panic. ALWAYS defer done when pass is true, even with the tripwire off:
+// it also closes the spooled copy of a large multipart body (over 1 MiB it is a temporary file). With the tripwire off,
+// w2 = w and r2 = r. When pass is false the guard has answered on w (as Check) and done does nothing. Never write to w
+// after CheckWrap passes: bytes written there bypass the scan. Write the whole response (error pages included) before
+// done runs; a write to w2 after done is still scanned and, in block mode, delivered or refused at once.
 //
 //	pass, w2, r2, done := g.CheckWrap(c.Response().Writer, c.Request())
 //	if !pass { return nil }
 //	defer done()
 //	c.Response().Writer = w2 // echo: hand the wrapped pair to the rest of the chain
 //	c.SetRequest(r2)
-//	return next(c)
+//	if err := next(c); err != nil {
+//		c.Error(err) // echo writes the error page now, through w2, before done scans it
+//	}
+//	return nil
 func (g *Guard) CheckWrap(w http.ResponseWriter, r *http.Request) (pass bool, w2 http.ResponseWriter, r2 *http.Request, done func()) {
-	pass, info := g.check(w, r)
+	pass, info := g.check(w, r) // check closes the spool itself when it blocks
 	if !pass {
 		return false, w, r, func() {}
+	}
+	sb, _ := r.Body.(*spooledBody) // saved now: the handler may wrap or replace r.Body
+	closeSpool := func() {
+		if sb != nil {
+			sb.sp.close()
+		}
 	}
 	var tw *tripWriter
 	var cleanup func()
@@ -470,15 +481,22 @@ func (g *Guard) CheckWrap(w http.ResponseWriter, r *http.Request) (pass bool, w2
 		}()
 		tw, r2, cleanup = g.tripWrap(w, r, info)
 	}()
-	if tw == nil {
-		return true, w, r, func() {}
-	}
 	var once bool
+	if tw == nil { // tripwire off, or it failed open: done still closes the spooled body
+		return true, w, r, func() {
+			if once {
+				return
+			}
+			once = true
+			closeSpool()
+		}
+	}
 	return true, tw, r2, func() {
 		if once {
 			return
 		}
 		once = true
+		defer closeSpool()            // every path: clean, refused, and the re-raised panic
 		if e := recover(); e != nil { // done is the deferred function itself, so recover sees the handler's panic
 			tw.abort()
 			cleanup()

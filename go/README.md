@@ -91,8 +91,9 @@ Go 1.27, macOS.)
 `g.Middleware` is a `func(http.Handler) http.Handler`: net/http, Chi and Gorilla mux (`r.Use(g.Middleware)`) take it as
 is. Anything else can call `g.Check(w, r)`, which answers the request and returns false when the guard stops it, or
 `g.Decide(xdefend.Info{...})` with what you know about the request. `Check` cannot see the response: with the response
-tripwire on, use `pass, w2, r2, done := g.CheckWrap(w, r)` instead, `defer done()`, and run your handler on `w2` / `r2`
-(the same scan as `Middleware`). Echo, Gin and Fiber lines, behind-a-proxy settings
+tripwire on, use `pass, w2, r2, done := g.CheckWrap(w, r)` instead, `defer done()` (always: it also closes the spooled
+copy of a large multipart body), and run your handler on `w2` / `r2` (the same scan as `Middleware`); write the whole
+response, error pages included, before `done` runs (echo: `if err := next(c); err != nil { c.Error(err) }; return nil`). Echo, Gin and Fiber lines, behind-a-proxy settings
 (`ProxyHops`, `IPOf`), body limits and every option: the
 [Go section of the main README](https://github.com/xtarwall/xdefend#go) and the doc comments on `Options`.
 

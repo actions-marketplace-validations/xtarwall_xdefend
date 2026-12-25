@@ -1173,8 +1173,10 @@ Each port's own README has the full detail; the residuals below are copied from 
   guard per reason. The content encoding is
   read from the app's headers before the head leaves the guard, so compression mounted outside does not switch the scan
   off. A multipart form the handler parses on the block-mode request is removed when it returns. Any other framework:
-  `pass, w2, r2, done := g.CheckWrap(w, r)`, then `defer done()` and run the handler on `w2` / `r2` (the same scan as
-  `Middleware`). Left: plain `Check` cannot see the response, so with the option set every request it lets through
+  `pass, w2, r2, done := g.CheckWrap(w, r)`, then `defer done()` (always, even with the tripwire off: it also closes
+  the spooled copy of a large multipart body) and run the handler on `w2` / `r2` (the same scan as `Middleware`); write
+  the whole response, error pages included, before `done` runs (echo: `if err := next(c); err != nil { c.Error(err) };
+  return nil`). A write after `done` is still scanned and delivered or refused at once. Left: plain `Check` cannot see the response, so with the option set every request it lets through
   gets a not_scannable event with reason `"unscanned"` (and one `OnError` warning); `OnTimeout` has no effect.
 - **Java / Kotlin (Jakarta Servlet)** — `XDefend.create(new Options().mode(Mode.BLOCK).responseTripwire(List.of(...)))`
   in an `XDefendFilter`. Scans the servlet output stream and writer (the writer encodes straight into the byte path, so a

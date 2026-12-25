@@ -393,6 +393,7 @@ type tripWriter struct {
 	offNoted bool // the offload not_scannable event was emitted (once)
 	upNoted  bool // the upgrade not_scannable event was emitted (once)
 	upReq    bool // the request asked for a protocol upgrade (an Upgrade header)
+	finished bool // finish() ran (CheckWrap's done): a later write is scanned and delivered or refused at once, never held
 	held     [][]byte
 	buf      []byte
 }
@@ -426,16 +427,30 @@ func (t *tripWriter) count(p []byte) {
 	}
 }
 
+// report decides the window once: a marker is recorded as "observed"; a clean window is final only when it is full,
+// so an empty or short window (finish before the handler wrote everything, e.g. a late write after CheckWrap's done)
+// keeps counting and a later marker is still recorded.
 func (t *tripWriter) report() {
 	if t.reported || t.unscan {
 		return
 	}
-	t.reported = true
 	c, unknown := t.scan()
 	if c > 0 {
+		t.reported = true
 		t.g.tripEvent(t.info, "observed", c)
-	} else {
-		t.cleanButPartly(unknown)
+		return
+	}
+	if len(t.buf) >= t.g.trip.maxScan {
+		t.reported = true
+	}
+	t.cleanButPartly(unknown)
+}
+
+// late: a write after finish is counted and the window decided at once (nothing else will run report again)
+func (t *tripWriter) late(p []byte) {
+	t.count(p)
+	if t.finished {
+		t.report()
 	}
 }
 
@@ -559,6 +574,16 @@ func (t *tripWriter) WriteHeader(code int) {
 	if !t.explicit {
 		t.status, t.explicit, t.started = code, true, true
 	}
+	if t.finished { // after CheckWrap's done nothing else would send the head: decide (an empty window goes live) now
+		func() {
+			defer func() {
+				if e := recover(); e != nil {
+					t.failOpen(e)
+				}
+			}()
+			t.decide()
+		}()
+	}
 }
 
 // live replays what is held and streams the rest unscanned.
@@ -597,7 +622,7 @@ func (t *tripWriter) Write(p []byte) (n int, err error) {
 	if !t.block {
 		t.recoverTo(func() {
 			t.firstCheck()
-			t.count(p)
+			t.late(p)
 		})
 		return t.w.Write(p)
 	}
@@ -605,7 +630,7 @@ func (t *tripWriter) Write(p []byte) (n int, err error) {
 	case twBlocked:
 		return len(p), nil // the refusal is complete: the handler's later writes are swallowed
 	case twPassthrough:
-		t.recoverTo(func() { t.count(p) })
+		t.recoverTo(func() { t.late(p) })
 		return t.w.Write(p)
 	}
 	heldN, goLive := 0, false
@@ -622,6 +647,9 @@ func (t *tripWriter) Write(p []byte) (n int, err error) {
 			return
 		}
 		if len(p) == 0 {
+			if t.finished {
+				t.decide()
+			}
 			return
 		}
 		// hold only what fits the window: a write that fills it is decided now, and the rest of it goes live below
@@ -635,7 +663,7 @@ func (t *tripWriter) Write(p []byte) (n int, err error) {
 		t.held = append(t.held, append([]byte(nil), head...))
 		heldN = len(head)
 		t.collect(head)
-		if len(t.buf) >= t.g.trip.maxScan {
+		if len(t.buf) >= t.g.trip.maxScan || t.finished { // after done nothing else decides: never hold a late write
 			t.decide()
 		}
 	}()
@@ -649,7 +677,7 @@ func (t *tripWriter) Write(p []byte) (n int, err error) {
 	if len(tail) == 0 {
 		return len(p), nil
 	}
-	t.recoverTo(func() { t.count(tail) })
+	t.recoverTo(func() { t.late(tail) })
 	n, err = t.w.Write(tail)
 	return heldN + n, err
 }
@@ -705,6 +733,7 @@ func (t *tripWriter) hijacked() bool {
 // finish runs after the handler returned normally: a held response is scanned and refused or delivered; observe mode
 // records a hit. (A panicking handler skips it: nothing held is sent, the panic propagates as without the tripwire.)
 func (t *tripWriter) finish() {
+	t.finished = true
 	defer func() {
 		if e := recover(); e != nil {
 			t.failOpen(e)
