@@ -71,6 +71,20 @@
   app code, so a raise outside `StandardError` / `Exception` or a `throw` (Sinatra `halt`) there never skips the rotate
   or leaves its key marked rotating, and anything taken but not started is freed. JS keeps a timed-out rotate's key
   reserved until the hook settles (a late success marks it rotated; a late failure frees it for a retry).
+- **Contain fix round (REVIEW-XD-PR84).** JS, Ruby and Python: an in-flight rotate holds its key reference for at most
+  600 s (as PHP's `ROTATING_TTL`); after that the next canary starts it again (`onError` told: the earlier call may
+  still be running), and a call frees only its own hold, so the stale call's late end never frees the new one. Ruby
+  and Python take and start the rotate inside the block that frees a taken-but-not-started call. PHP: each guard
+  registers its after-response shutdown function once (a long-running worker calling `runContain()` after every
+  response no longer adds one per contained request); without the APCu store under PHP-FPM / mod_php / CGI /
+  LiteSpeed the tarpit is off even with `maxConcurrent`, and `onRotate` / `onIsolate` are not called unless
+  `trap` `allowUnshared` => true (evict still runs), told once; a tarpit wait tries at most 8 pool slots from a random
+  start (never `maxConcurrent` claims); the dedupe table drops its oldest entry without renumbering numeric keys; an
+  APCu minute cap that cannot be counted is told once. A contain test now runs against real APCu on the `php-apcu`
+  job. Docs: the JS running limit is 256 calls not yet timed out (a timed-out promise keeps running); the PHP
+  `identify` example looks the session up instead of trusting the raw cookie; APCu 5.1.22+ and
+  `apc.use_request_time=0`; Laravel needs the guard bound as a singleton for `terminate()`; `prepend.php` cannot carry
+  hooks.
 ## 0.1.9 (25 December 2026)
 
 The JavaScript package `@xtarwall/xdefend` (npm, JSR) and the Python, JVM, .NET and Ruby packages move to 0.1.9; Go is tagged

@@ -258,7 +258,9 @@ guard.honey_read(params[:id], request.env)
   256 calls of each hook run at once (stalled evicts never block a rotate), and a call that cannot start is counted
   failed, frees its dedupe entry and goes to `on_error`. A Ruby thread cannot be stopped safely, so there is no hook
   time limit: give your hook its own timeout. Dedupe (default 300 s; evict keyed by a SHA-256 of the whole identity),
-  rotate once per process, and at most `max_per_minute` calls of each hook a minute (default 30).
+  rotate once per process, and at most `max_per_minute` calls of each hook a minute (default 30). A rotate thread that
+  has not returned holds its key reference for at most 600 s; after that the next canary starts the rotate again
+  (`on_error` told) and the earlier thread's late end never frees the new call's hold.
 - **The tarpit is a bounded `sleep` on the server thread** before a decoy route's 404 or an already-blocked source's
   403 (default 5,000 ms, at most 30,000). Each wait holds a Puma thread, so at most **1** waits at once unless you set
   `max_concurrent` yourself (at most 1,024); at most one waiting request per source (an IPv6 source by its /64); no

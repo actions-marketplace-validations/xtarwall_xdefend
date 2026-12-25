@@ -987,10 +987,13 @@ app.get("/api/customers/:id", (req, res) => {
   an id that is not a string or number (a UUID object: use `String()`) is not used, and `onError` is told once.
 - **Your hook can fail; the request does not.** Hooks are never awaited on the request path; a throw or a rejection
   goes to `onError` and the request is answered as it would have been. Each hook call runs on its own, so a stalled
-  hook never holds back a later one; at most 256 calls of each hook run at once (stalled evicts never block a rotate;
-  past that a call is not started, counted failed, `onError` told, and its dedupe entry freed so a later hit retries).
-  A hook promise not settled after `trap.hookTimeoutMs` (default 30,000, 10 to 300,000) is counted failed and frees
-  its slot; a promise cannot be cancelled, so give your hook its own timeout too. In a Worker the hook promises are handed to
+  hook never holds back a later one; at most 256 calls of each hook that have not timed out run at once (stalled evicts
+  never block a rotate; past that a call is not started, counted failed, `onError` told, and its dedupe entry freed so
+  a later hit retries). A hook promise not settled after `trap.hookTimeoutMs` (default 30,000, 10 to 300,000) is
+  counted failed and frees its slot, but it keeps running: a promise cannot be cancelled, so hooks that always hang
+  pile up (up to `maxPerMinute` a minute). Give your hook its own timeout too. A rotate still running holds its key
+  reference for at most 600 s; after that the next canary starts the rotate again (`onError` told) while the earlier
+  call may still be running, and the earlier call's late end never frees the new call's hold. In a Worker the hook promises are handed to
   `waitUntil` before any tarpit delay, so a client that hangs up cannot cancel an evict or a rotate.
 - **Rate-limited.** Each (hook, key) fires at most once per `trap.dedupeSeconds` (default 300; evict is keyed by the
   identity: a SHA-256 of the length-prefixed whole values, the same key the other ports use; stamped when the hook

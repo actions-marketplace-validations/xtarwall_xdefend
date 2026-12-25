@@ -65,8 +65,8 @@
 // onIsolate(component, ctx) for a decoy you mapped in trap.components (a route decoy also needs trap.isolateOnRoute). Arguments are frozen, null-prototype, ctx strings capped
 // (the identity is passed whole; over 4,096 bytes = refused); a canary always rotates but evicts or isolates only for a
 // same-origin script request or a request with no browser marks and no Cookie / Basic credentials; hooks are
-// never awaited on the request path and each call runs on its own (at most 256 of each hook at once, a promise not
-// settled after hookTimeoutMs = failed), a throw goes to onError, each (hook, key) fires at most once per dedupeSeconds
+// never awaited on the request path and each call runs on its own (at most 256 of each hook not yet timed out at once,
+// a promise not settled after hookTimeoutMs = failed, though it keeps running), a throw goes to onError, each (hook, key) fires at most once per dedupeSeconds
 // (default 300; evict is keyed by the identity) and each hook at most maxPerMinute times a minute (default 30).
 // trap.tarpit { delayMs (default 5000, at most 30000), maxConcurrent (default 32, at most 1024) } delays the answer to a
 // decoy route and to an already-blocked source by one bounded wait, at most one waiting per source (/64); no free slot = no delay (fail open); a client that

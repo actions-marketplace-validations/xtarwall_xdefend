@@ -316,8 +316,9 @@ export interface TrapOptions {
    *  the component off until you switch it back on. */
   isolateOnRoute?: string[];
   /** a hook promise not settled after this many ms is counted failed and frees its running slot (default 30,000,
-   *  10-300,000); a promise cannot be cancelled, so give your hook its own timeout too. At most 256 calls of each hook
-   *  run at once. */
+   *  10-300,000); a promise cannot be cancelled (it keeps running), so give your hook its own timeout too. At most 256
+   *  calls of each hook that have not timed out run at once. A rotate still running holds its key reference for at most
+   *  600 s, then the next canary starts it again (onError told). */
   hookTimeoutMs?: number;
   /** each hook at most this many calls a minute (default 30, 1-1,000) */
   maxPerMinute?: number;
