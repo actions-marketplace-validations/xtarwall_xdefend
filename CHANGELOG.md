@@ -11,7 +11,7 @@
   `OnError`. The tarpit holds a decoy route's 404 and an already-blocked source's 403 only (default 5,000 ms, at most
   30,000; at most 32 at once, at most 1,024); with every slot taken the answer goes out at once. Python: `contain=True`,
   `trap={...}`, `guard.honey_read`, `guard.tarpit()` / `await guard.tarpit_async()`, `guard.contain()`; WSGI and Django
-  wait on the worker thread (a WSGI server cannot report a hang-up), ASGI sleeps on the event loop and stops on
+  under WSGI wait on the worker thread (a WSGI server cannot report a hang-up; Django's async path awaits on the loop), ASGI sleeps on the event loop and stops on
   `http.disconnect`. Go: `Options.Contain`, `Options.Trap`, `Decision.Tarpit`, `Guard.Tarpit(ctx)`, `Guard.HoneyRead`,
   `Guard.Contain()`; `Check`, `CheckWrap` and `Middleware` hold the answer and stop when `r.Context()` is done.
   JVM, PHP, Ruby, .NET, Rust and the front door do not have contain yet. `conformance/cases.json` is unchanged: contain

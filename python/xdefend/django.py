@@ -194,7 +194,7 @@ class XDefendMiddleware(object):
         answer, go = await run_sync(self._before)(request)
         if go is None:
             if getattr(answer, "_xdefend_tarpit", False):
-                await self.guard.tarpit_async()  # TARPIT: asyncio.sleep on the loop, cancelled with the request
+                await self.guard.tarpit_async()  # TARPIT: asyncio.sleep on the loop
             return answer
         info, trip, token = go
         try:

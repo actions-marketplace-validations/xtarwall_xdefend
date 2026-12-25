@@ -206,10 +206,9 @@ decoys = create_decoy_guard(routes=[{"decoyId": "d-backup", "path": "/admin/back
                             canaries=[{"decoyId": "d-stripe", "sha256": canary_sha256(os.environ["CANARY_STRIPE_KEY"])}],
                             records=[{"decoyId": "d-cust", "ref": "cust_9999"}])
 
-def identify(info):               # server-verified only: a session your app already checked
-    req = info.get("request")     # WSGI environ, ASGI scope, or Django HttpRequest (adapters set it)
-    user = getattr(req, "user", None)
-    return {"user_id": getattr(user, "pk", None), "session_id": getattr(getattr(req, "session", None), "session_key", None)}
+def identify(request):            # Django: the HttpRequest. Server-verified only: a session your app already checked
+    user = getattr(request, "user", None)
+    return {"user_id": getattr(user, "pk", None), "session_id": getattr(getattr(request, "session", None), "session_key", None)}
 
 guard = create_guard(mode="block", contain=True, decoys=decoys, trap={
     "identify": identify,
@@ -220,7 +219,7 @@ guard = create_guard(mode="block", contain=True, decoys=decoys, trap={
     "tarpit": {"delay_ms": 3000, "max_concurrent": 16},
 })
 # a honey record is a row no real user reads: tell the guard when your code reads one
-guard.honey_read(customer_id, {"method": "GET", "url": request.path, "headers": headers, "ip": ip, "request": request})
+guard.honey_read(customer_id, {"method": "GET", "url": request.path, "headers": headers, "ip": ip, "request": request})  # identify(request)
 ```
 
 - **Three switches, all needed:** `contain=True` (the literal `True`), your own `mode="block"` with `allow_block` not
@@ -233,8 +232,10 @@ guard.honey_read(customer_id, {"method": "GET", "url": request.path, "headers": 
   `max_per_minute` (default 30, 1-1000). Option names take snake or camel case.
 - **What each hook gets:** `on_evict(identity, ctx)` with `identity = {"user_id", "session_id"}`, `on_rotate(key_ref, ctx)`,
   `on_isolate(component, ctx)`; `ctx = {"reason", "decoy_id", "source", "method", "path", "at"}` (`path` without its
-  query). Both are read-only mappings, strings capped at 256. `identify(info)` gets the info dict (`info["request"]` is
-  the framework request) and must be synchronous: an awaitable counts as no identity (`on_error` told once).
+  query). Both are read-only mappings, strings capped at 256. `identify(request)` gets the framework request the adapter
+  saw: the Django `HttpRequest`, the WSGI `environ` dict, or the ASGI `scope` dict (read the session your own
+  middleware put there); with `decide()` / `honey_read()` yourself it gets `info["request"]` when you set it, else the
+  info dict. It must be synchronous: an awaitable counts as no identity (`on_error` told once).
 - **Off the request path:** the hooks of one containment run in order as one task when the decision is made on an
   event loop (a sync hook goes to the loop's default executor), else on one daemon thread. There an `async def` hook runs with
   `asyncio.run` when your process has loaded asyncio; in a process that never loaded it, an async hook that awaits
@@ -242,8 +243,8 @@ guard.honey_read(customer_id, {"method": "GET", "url": request.path, "headers": 
 - **Tarpit:** `trap["tarpit"]` (`True` or `{"delay_ms": 5000 (max 30000), "max_concurrent": 32 (max 1024)}`) holds a
   decoy route's 404 and an already-blocked source's 403, never a canary's 401, a rule's 403 or a 429. With every slot
   taken the answer goes out at once. ASGI: `asyncio.sleep` on the server's loop, ended by `http.disconnect` (the
-  package never imports asyncio; it uses the module the server already loaded). WSGI and Django: a bounded wait on the
-  worker thread (a WSGI server cannot report a hang-up, so the thread is held for at most `delay_ms`; keep
+  package never imports asyncio; it uses the module the server already loaded). WSGI and Django under WSGI: a bounded wait on the
+  worker thread (Django's async path awaits it on the loop) (a WSGI server cannot report a hang-up, so the thread is held for at most `delay_ms`; keep
   `max_concurrent` below your worker count). With `decide()` yourself: a decision with `"tarpit": True` means call
   `guard.tarpit(cancel_event)` or `await guard.tarpit_async(disconnected)` before answering.
 - `guard.contain()` returns `{"on", "tarpit", "hooks"}` (counters). No network code and no dependency are added.
