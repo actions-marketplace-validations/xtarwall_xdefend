@@ -576,3 +576,33 @@ test("XD026 item 6: one wait per source key (/64, IPv4-mapped), not per raw addr
   assert.equal(g.contain().tarpit.active, 1);
   await Promise.all(holds);
 });
+
+test("XD026C (REVIEW-XD-PR84 M2): a rotate that never settles holds its key for 600 s at most; the late settle never frees the new call's hold", async (t) => {
+  keepAlive(t);
+  let clock = 0, rotations = 0;
+  const ends = [];
+  const errors = [];
+  const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), now: () => clock, onError: (e) => errors.push(e), trap: {
+    onRotate: () => { rotations++; return new Promise((res, rej) => ends.push({ res, rej })); },
+    keys: { "d-canary": "stripe-live" }, hookTimeoutMs: 30, dedupeSeconds: 10 } });
+  const hit = async (ip) => Promise.all((await g.decide(req(ip, "/x", { authorization: `Bearer ${CANARY}` }))).tasks);
+  await hit("198.51.100.110");
+  assert.equal(rotations, 1);
+  clock = 300_000;
+  await hit("198.51.100.111");
+  assert.equal(rotations, 1, "still held inside the bound");
+  clock = 700_000;  // past 600 s: the hold is stale, a new canary rotates again
+  await hit("198.51.100.112");
+  assert.equal(rotations, 2, "re-armed after 600 s");
+  assert.ok(errors.some((e) => /has not returned after \d+ s; started again/.test(e.message)), "told");
+  ends[0].rej(new Error("late no"));  // the FIRST call fails late: it must not free the second call's hold
+  await new Promise((r) => setTimeout(r, 10));
+  clock = 720_000;  // past dedupeSeconds since the second started
+  await hit("198.51.100.113");
+  assert.equal(rotations, 2, "the second call (still running) keeps the key");
+  ends[1].res();
+  await new Promise((r) => setTimeout(r, 10));
+  clock = 2_000_000;
+  await hit("198.51.100.114");
+  assert.equal(rotations, 2, "rotated once it returned: never again");
+});

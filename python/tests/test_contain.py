@@ -774,3 +774,42 @@ def test_xd026b_identify_raising_a_base_exception_still_rotates_and_frees_rotati
     settle(g)
     assert rec.plain() == [("rotate", "stripe-live")]
     assert not g._contain._rotating
+
+
+def test_xd026c_m2_a_rotate_thread_that_never_returns_holds_its_key_600_s_at_most():
+    clock, errors, n = [0.0], [], [0]
+    gates, started = [threading.Event(), threading.Event()], threading.Semaphore(0)
+    fail_first = [False]
+
+    def stuck(ref, ctx):
+        i = n[0]
+        n[0] += 1
+        started.release()
+        gates[i].wait(10)
+        if i == 0 and fail_first[0]:
+            raise RuntimeError("late no")
+    g = guard(errors=errors, now=lambda: clock[0], trap={"on_rotate": stuck, "keys": {"d-canary": "k"}, "dedupe_seconds": 10})
+
+    def hit(ip):
+        g.decide(req(ip, "/", {"authorization": "Bearer " + CANARY}))
+    hit("198.51.100.130")
+    assert started.acquire(timeout=5)
+    clock[0] = 300000.0
+    hit("198.51.100.131")
+    assert n[0] == 1, "still held inside the bound"
+    clock[0] = 700000.0
+    hit("198.51.100.132")
+    assert started.acquire(timeout=5)
+    assert n[0] == 2, "re-armed after 600 s"
+    assert any("has not returned after" in str(e) and "started again" in str(e) for e in errors)
+    fail_first[0] = True
+    gates[0].set()  # the FIRST call fails late: it must not free the second call's hold
+    time.sleep(0.05)
+    clock[0] = 720000.0
+    hit("198.51.100.133")
+    assert n[0] == 2, "the second call (still running) keeps the key"
+    gates[1].set()
+    settle(g)
+    clock[0] = 2000000.0
+    hit("198.51.100.134")
+    assert n[0] == 2, "rotated once it returned: never again"

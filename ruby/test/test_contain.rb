@@ -296,4 +296,38 @@ class TestContain < Minitest::Test
     assert_equal 404, status
     assert Process.clock_gettime(Process::CLOCK_MONOTONIC) - t1 < 0.1, "single-threaded server: no wait"
   end
+
+  def test_xd026c_m2_a_rotate_thread_that_never_returns_holds_its_key_600_s_at_most
+    clock = 0.0
+    errors = []
+    n = 0
+    gates = [Queue.new, Queue.new]
+    started = Queue.new
+    g = guard({ on_rotate: lambda { |_r, _c|
+      i = (n += 1) - 1
+      started << i
+      raise "late no" if gates[i].pop == :fail
+    }, keys: { "d-canary" => "k" }, dedupe_seconds: 10 }, errors, now: -> { clock })
+    hit = ->(ip) { g.decide(req(ip, "/x", { "authorization" => "Bearer #{CANARY}" })) }
+    hit.call("198.51.100.120")
+    Timeout.timeout(5) { started.pop }
+    clock = 300_000.0
+    hit.call("198.51.100.121")
+    assert_equal 1, n, "still held inside the bound"
+    clock = 700_000.0
+    hit.call("198.51.100.122")
+    Timeout.timeout(5) { started.pop }
+    assert_equal 2, n, "re-armed after 600 s"
+    assert(errors.any? { |e| e.message =~ /has not returned after \d+ s; started again/ })
+    gates[0] << :fail # the FIRST call fails late: it must not free the second call's hold
+    sleep 0.05
+    clock = 720_000.0
+    hit.call("198.51.100.123")
+    assert_equal 2, n, "the second call (still running) keeps the key"
+    gates[1] << :ok
+    assert g.drain_contain
+    clock = 2_000_000.0
+    hit.call("198.51.100.124")
+    assert_equal 2, n, "rotated once it returned: never again"
+  end
 end
