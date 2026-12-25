@@ -62,7 +62,9 @@ final class Middleware implements MiddlewareInterface
             }
             $info = Globals::failInfo($m, $u);
         }
+        $info['request'] = $request; // CONTAIN: what trap.identify gets
         $d = $g->decide($info);
+        unset($info['request']);
         $request = $request->withAttribute('xdefend', $d);
         if (!$d['respond']) {
             $trip = $g->tripwire();
@@ -81,6 +83,9 @@ final class Middleware implements MiddlewareInterface
                 }
             }
             return $this->tripwire($trip, $info, $handler->handle($request), $block);
+        }
+        if (!empty($d['tarpit'])) {
+            $g->tarpit(); // CONTAIN tarpit: one bounded wait before this answer
         }
         $r = $d['respond'];
         $res = $this->responses->createResponse((int) $r['status'])->withHeader('Content-Type', Rules::$SPEC['guard']['responses']['contentType']);

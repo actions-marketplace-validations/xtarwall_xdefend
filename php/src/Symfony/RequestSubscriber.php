@@ -35,6 +35,7 @@ final class RequestSubscriber implements EventSubscriberInterface
             KernelEvents::REQUEST => [['onKernelRequestStart', PHP_INT_MAX], ['onKernelRequest', 256]],
             KernelEvents::RESPONSE => ['onKernelResponse', -1024],
             KernelEvents::FINISH_REQUEST => ['onKernelFinishRequest', -1024],
+            KernelEvents::TERMINATE => ['onKernelTerminate', -1024],
         ];
     }
 
@@ -66,13 +67,18 @@ final class RequestSubscriber implements EventSubscriberInterface
             $this->guard->onError($e);
             $info = RequestInfo::failInfo($r);
         }
+        $info['request'] = $r; // CONTAIN: what trap.identify gets
         try {
             $d = $this->guard->decide($info);
         } finally {
+            unset($info['request']);
             TrustScope::restore($restore);
         }
         $r->attributes->set('xdefend', $d);
         if ($d['respond']) {
+            if (!empty($d['tarpit'])) {
+                $this->guard->tarpit(); // CONTAIN tarpit: one bounded wait before this answer
+            }
             $headers = ['Content-Type' => Rules::$SPEC['guard']['responses']['contentType']] + ($d['respond']['headers'] ?? []);
             $event->setResponse(new Response($d['respond']['text'], (int) $d['respond']['status'], $headers));
         } elseif ($this->guard->tripwire() !== null) {
@@ -81,6 +87,12 @@ final class RequestSubscriber implements EventSubscriberInterface
                 Tripwire::stripHttpFoundation($r);
             }
         }
+    }
+
+    /** CONTAIN: the queued hooks run after the response is sent (kernel.terminate) */
+    public function onKernelTerminate($event): void
+    {
+        $this->guard->runContain(); // CONTAIN: after the response is sent (kernel.terminate)
     }
 
     /**

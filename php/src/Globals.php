@@ -50,6 +50,9 @@ final class Globals
         $_SERVER[self::DECISION_KEY] = $d;
         self::$last = $d;
         if ($d['respond']) {
+            if (!empty($d['tarpit'])) {
+                $g->tarpit(); // CONTAIN tarpit: one bounded wait (the after-response hook runner is already registered)
+            }
             self::respond($d['respond']);
             if ($exit) {
                 exit;

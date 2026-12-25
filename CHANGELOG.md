@@ -24,8 +24,8 @@
   loop, ASGI sleeps on the event loop and stops on `http.disconnect`. Go: `Options.Contain`, `Options.Trap`,
   `Decision.Tarpit`, `Guard.Tarpit(ctx, source)`, `Guard.HoneyRead`,
   `Guard.Contain()`; `Check`, `CheckWrap` and `Middleware` hold the answer and stop when `r.Context()` is done.
-  The JS package now follows the same rules and Ruby has them too (entries below). JVM, PHP, .NET, Rust and the front
-  door do not have contain yet. `conformance/cases.json` is unchanged: contain
+  The JS package now follows the same rules and Ruby and PHP have them too (entries below). JVM, .NET, Rust and the
+  front door do not have contain yet. `conformance/cases.json` is unchanged: contain
   never changes a status.
 
 - **JavaScript: contain catches up with the Python and Go ports (part of #24).** A canary always rotates but evicts or
@@ -51,6 +51,26 @@
   tarpit on the server thread: at most 1 at once unless `max_concurrent` is set, one per source key, none when
   `rack.multithread` is false.
 
+- **PHP: contain hooks and the bounded tarpit (opt-in, off by default; part of #24).** The same three switches
+  (`'contain' => true`, the app's own `'mode' => 'block'` with `allowBlock` not false, the hook under `'trap'`), the
+  same signals, hooks (`identify`, `onEvict`, `onRotate`, `onIsolate`; `keys`, `components`, `isolateOnRoute`, snake
+  case also read), browser gate (the Basic flag now comes from the decoy guard), whole identities (over 4,096 bytes:
+  refused) with the same SHA-256 evict key, dedupe (default 300 s, a key reference rotated once) and per-hook minute
+  caps (default 30). PHP has no threads, so the hooks run AFTER the response, in the order rotate, isolate, evict, each
+  in its own try/catch (`\Throwable` to `onError`): in a shutdown function after `fastcgi_finish_request()` /
+  `litespeed_finish_request()`, in Laravel's `terminate()`, on Symfony's `kernel.terminate`, or when a long-running
+  PSR-15 app calls `$guard->runContain()`. A stalled hook holds the hooks after it and the worker. The rotate is queued
+  (and the after-response run registered) before `identify` runs app code. PHP-FPM builds the guard afresh per request,
+  so with the APCu shared store dedupe, caps and rotate-once hold across requests (names hashed); without it they hold
+  per request only (told once). The tarpit (a decoy route's 404, an already-blocked source's 403) counts its waits and
+  keeps one wait per source key through the APCu store (slots with a TTL, so a killed worker frees its slot): at most 1
+  at once across the pool unless `maxConcurrent` is set; no APCu = no wait unless `maxConcurrent` is set (then per
+  process); never under `php -S`. New: `$guard->tarpit()`, `$guard->runContain()`, `$guard->honeyRead($ref, $info)`,
+  `$guard->contain()`, `DecoyGuard::recordOf()`; `decide()` adds `'tarpit' => true` only when the tarpit is on.
+- **Ruby, Python and JS contain fixes (REVIEW-AUTO-XD026).** Ruby and Python start the rotate before `identify` runs
+  app code, so a raise outside `StandardError` / `Exception` or a `throw` (Sinatra `halt`) there never skips the rotate
+  or leaves its key marked rotating, and anything taken but not started is freed. JS keeps a timed-out rotate's key
+  reserved until the hook settles (a late success marks it rotated; a late failure frees it for a retry).
 ## 0.1.9 (25 December 2026)
 
 The JavaScript package `@xtarwall/xdefend` (npm, JSR) and the Python, JVM, .NET and Ruby packages move to 0.1.9; Go is tagged

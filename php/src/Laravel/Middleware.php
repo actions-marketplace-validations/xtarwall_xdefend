@@ -58,7 +58,9 @@ final class Middleware
         } catch (\Throwable $e) {
             // the decision below still stands
         }
+        $info['request'] = $request; // CONTAIN: what trap.identify gets
         $d = $this->guard->decide($info);
+        unset($info['request']);
         TrustScope::restore($restore); // judged: the app's own trusted-proxy list back before the app runs
         $restore = null;
         $request->attributes->set('xdefend', $d);
@@ -79,8 +81,17 @@ final class Middleware
             }
             return $response;
         }
+        if (!empty($d['tarpit'])) {
+            $this->guard->tarpit(); // CONTAIN tarpit: one bounded wait before this answer
+        }
         $headers = ['Content-Type' => Rules::$SPEC['guard']['responses']['contentType']] + ($d['respond']['headers'] ?? []);
         return new Response($d['respond']['text'], (int) $d['respond']['status'], $headers);
+    }
+
+    /** CONTAIN: Laravel calls this after the response is sent (terminable middleware): the queued hooks run here */
+    public function terminate($request, $response): void
+    {
+        $this->guard->runContain();
     }
 
     /**
