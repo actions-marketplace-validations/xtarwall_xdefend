@@ -7,9 +7,12 @@
 // The event every formatter takes (exactly the PII-light fields the guard already hands `onEvent`, never a body and
 // never a query string):
 //   { type: "rule_match" | "decoy_hit" | "slam_blocked" | "identity_denied" | "response_tripwire",
-//     action: "observed" | "blocked" | "not_scannable",   // not_scannable: ONLY a response_tripwire whose outgoing body
-//                                                          //   could not be (fully) scanned (see reason); delivered
-//                                                          //   unscanned, a warning
+//     action: "observed" | "blocked" | "not_scannable" | "late_write_refused",
+//                              // not_scannable: ONLY a response_tripwire whose outgoing body could not be (fully)
+//                              //   scanned (see reason); delivered unscanned, a warning
+//                              // late_write_refused: ONLY a response_tripwire (the Go guard's CheckWrap / Middleware in
+//                              //   block mode): the app wrote after the guard had finished the response; nothing of it
+//                              //   was sent, Informational
 //     ruleId: string | null,   // the matched rule id (rule_match / a slammed rule); null otherwise
 //     ref: string | null,      // the decoy id (decoy_hit), slam id (slam_blocked) or marker count (response_tripwire); null for a not_scannable tripwire
 //     reason?: "encoding" | "charset" | "partial" | "offload" | "upgrade" | "unscanned" | "async" | "file" | "stream" | "buffer" | "scan_timeout",   // ONLY a not_scannable tripwire (or a refused timeout)
@@ -38,7 +41,8 @@ export function feedSeverity(ev) {
   // never as a timeout; the rest was NOT scanned): delivered = Informational, refused (onTimeout "closed") = Low (an
   // availability event the operator chose, never a detected leak).
   if (ev.type === "response_tripwire" && ev.reason === "scan_timeout") return ev.action === "blocked" ? "low" : "info";
-  if (ev.type === "response_tripwire") return ev.action === "not_scannable" ? "info" : ev.action === "blocked" ? "high" : "medium";
+  // late_write_refused: a write after the response was finished was dropped (nothing left, no marker found): Informational
+  if (ev.type === "response_tripwire") return ev.action === "not_scannable" || ev.action === "late_write_refused" ? "info" : ev.action === "blocked" ? "high" : "medium";
   if (ev.action === "blocked") return "medium";
   return "low";
 }
@@ -55,6 +59,7 @@ export function describeFeedEvent(ev) {
   if (ev.type === "slam_blocked") return `Blocked a request to a path Xtarwall proved for your organisation${ev.ruleId ? ` (rule ${ev.ruleId})` : ""} (${where}).`;
   if (ev.type === "response_tripwire") {
     if (ev.reason === "scan_timeout") return `${ev.action === "blocked" ? "Refused" : "Delivered"} an outgoing response whose tripwire scan timed out${ev.action === "blocked" ? " (onTimeout: closed)" : ""}: only the first ${Number(ev.bytesScanned) || 0} of ${Number(ev.limit) || 0} bytes were checked, the rest was not scanned (${where}).`;
+    if (ev.action === "late_write_refused") return `Refused a write the app made after the guard had finished the response (CheckWrap's done ran first, or the handler had returned); nothing of it was sent \u2014 call done only after the handler has finished writing (${where}).`;
     if (ev.action === "not_scannable") {
       if (ev.reason === "charset") return `Delivered an outgoing response in a charset the guard cannot decode; only its UTF-8 reading was checked (${where}).`;
       if (ev.reason === "partial") return `Delivered a partial (206) outgoing response; only the part sent was checked, a marker split across ranges is not seen (${where}).`;

@@ -797,12 +797,21 @@ func (t *tripWriter) finish() {
 // head has not left, the header map goes back to its wrap-time snapshot (the handler's staged headers are dropped). In
 // block mode the writer is then terminal: a recovery middleware's page written through w2 is never delivered (mount it
 // inside the guard, or have it write on the plain writer); observe mode keeps scanning and forwarding late chunks.
-func (t *tripWriter) abort() {
+//
+// commit500 (CheckWrap's done only, never for http.ErrAbortHandler): in block mode with NOTHING on the wire yet, a
+// bodyless 500 is committed on the underlying writer after the header map is restored, so a crash (whose recovery page
+// through w2 is refused) never ends as an implicit empty 200. Middleware passes false: its outer recovery holds the
+// plain writer and answers there.
+func (t *tripWriter) abort(commit500 bool) {
 	t.finished = true
 	t.recoverTo(func() {
 		if t.block && t.state == twBuffering {
 			t.held, t.buf = nil, nil
 			t.restoreHeaders()
+			if commit500 {
+				t.w.Header().Del("Content-Length") // bodyless: a wrap-time length must not make the client wait
+				t.w.WriteHeader(http.StatusInternalServerError)
+			}
 			return
 		}
 		if !t.block && !t.wrote {

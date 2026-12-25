@@ -193,7 +193,8 @@ func TestCheckWrapAbortRestoresHeadersAndIsTerminal(t *testing.T) {
 	clean("block, held body", rec)
 	rec, w2 = panicked(g, stage)
 	lateAll(t, w2) // a recovery middleware writing through w2 after done: dropped
-	if rec.Body.Len() != 0 || rec.Code == 500 || actions(evs) != "late_write_refused/" {
+	// XD021E: done committed a bodyless 500 (nothing was on the wire); the late page itself is still refused
+	if rec.Body.Len() != 0 || rec.Code != 500 || actions(evs) != "late_write_refused/" {
 		t.Fatalf("block, late page after a panic: code=%d body=%q events=%s", rec.Code, rec.Body.String(), actions(evs))
 	}
 
