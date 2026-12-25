@@ -884,6 +884,154 @@ T::test('shared state: the same APCu checks against the REAL extension (0.1.8 it
     T::eq([], array_values(array_filter($errs, static fn ($m) => strpos($m, 'busy') !== false)), 'no busy report');
 });
 
+/**
+ * CARD-XD024E (REVIEW-AUTO-XD024 7 + the dispatcher's 19:36 note): the APCu read path under real concurrency. One
+ * record holds an active decoy block; 4 writer processes rewrite that record as fast as they can (every write renames
+ * the counter file and stores a new blob) while 4 reader processes (this one included) build a fresh guard per request
+ * and decide() for the blocked source, about 10 000 reads in all. Not one read may come back unblocked, and no false
+ * report (STALE, a failed MAC, COUNTER_BAD) may appear: the writes are all legitimate. Writers fork from this process
+ * so they share its APCu memory (separate php processes would each have their own); 8 PHP processes at most, bounded
+ * at ~20 s. Children end with SIGKILL so they never run this process's shutdown functions (the temp-folder clean-up).
+ */
+function xdApcuStress(): array
+{
+    $dir = xdTmpDir();
+    $nm = 'stress-' . bin2hex(random_bytes(4));
+    $apcu = ['sharedState' => ['dir' => $dir, 'namespace' => $nm, 'backend' => 'apcu']];
+    $errs = [];
+    XDefend\SharedState::resetToldForTests();
+    XDefend\SharedState::$forceRecordForTests = 'aa';
+    $ip = '198.51.100.77';
+    T::eq(404, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/admin-old', $ip))['respond']['status'] ?? null, 'stress: the source touches the decoy');
+    T::eq(403, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', $ip))['respond']['status'] ?? null, 'stress: blocked before the run');
+    $stop = $dir . '/stop';
+    $deadline = microtime(true) + 20.0;
+    $writers = 4;
+    $readers = 4;
+    $readsEach = 2500;
+    $reader = static function () use ($dir, $apcu, $ip, $readsEach, $deadline): array {
+        $out = ['reads' => 0, 'open' => 0, 'reports' => []];
+        XDefend\SharedState::resetToldForTests();
+        for ($i = 0; $i < $readsEach && microtime(true) < $deadline; $i++) {
+            $errs = [];
+            $r = xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', $ip));
+            $out['reads']++;
+            if (($r['respond']['status'] ?? null) !== 403) {
+                $out['open']++;
+            }
+            foreach ($errs as $m) {
+                $out['reports'][$m] = ($out['reports'][$m] ?? 0) + 1;
+            }
+            XDefend\SharedState::resetToldForTests(); // every report shows (the 24 h marker aside)
+        }
+        return $out;
+    };
+    $writer = static function () use ($dir, $nm, $stop, $deadline): array {
+        $out = ['writes' => 0, 'busy' => 0, 'lost' => 0, 'errors' => []];
+        $st = XDefend\SharedState::fromOption(['dir' => $dir, 'namespace' => $nm, 'backend' => 'apcu']);
+        $st->setReporter(static function (\Throwable $e) use (&$out): void {
+            $out['errors'][$e->getMessage()] = ($out['errors'][$e->getMessage()] ?? 0) + 1;
+        });
+        while (!file_exists($stop) && microtime(true) < $deadline) {
+            try {
+                $st->update('aa', static function (?array $t) use (&$out): ?array {
+                    if ($t === null || empty($t['b'])) {
+                        $out['lost']++; // the locked read lost the block: never write that back
+                        return null;
+                    }
+                    $t['w'] = ($t['w'] ?? 0) + 1; // the writers' hit count
+                    return $t;
+                }, XDefend\SharedState::DECOY_LOCK_BUDGET_NS);
+                $out['writes']++;
+            } catch (\RuntimeException $e) {
+                if ($e->getMessage() === XDefend\SharedState::BUSY) {
+                    $out['busy']++;
+                } else {
+                    $out['errors'][$e->getMessage()] = ($out['errors'][$e->getMessage()] ?? 0) + 1;
+                }
+            }
+        }
+        return $out;
+    };
+    $pids = [];
+    $results = [];
+    try {
+        for ($i = 0; $i < $writers + $readers - 1; $i++) {
+            $res = $dir . '/res-' . $i;
+            $pid = pcntl_fork();
+            if ($pid === -1) {
+                throw new \RuntimeException('stress: fork failed');
+            }
+            if ($pid === 0) {
+                try {
+                    $r = $i < $writers ? $writer() : $reader();
+                } catch (\Throwable $e) {
+                    $r = ['crash' => get_class($e) . ': ' . $e->getMessage()];
+                }
+                file_put_contents($res, json_encode($r));
+                posix_kill(posix_getpid(), SIGKILL); // never this process's shutdown functions
+            }
+            $pids[$pid] = $res;
+        }
+        usleep(50000); // the writers get going
+        $results[] = $reader();
+        touch($stop);
+        $until = microtime(true) + 10.0;
+        while ($pids && microtime(true) < $until) {
+            foreach (array_keys($pids) as $pid) {
+                if (pcntl_waitpid($pid, $status, WNOHANG) !== 0) {
+                    $results[] = json_decode((string) @file_get_contents($pids[$pid]), true) ?: ['crash' => 'no result from child'];
+                    unset($pids[$pid]);
+                }
+            }
+            usleep(10000);
+        }
+    } finally {
+        @touch($stop);
+        foreach (array_keys($pids) as $pid) {
+            posix_kill($pid, SIGKILL);
+            pcntl_waitpid($pid, $status);
+            $results[] = ['crash' => 'child did not finish in time'];
+        }
+        XDefend\SharedState::$forceRecordForTests = null;
+    }
+    $sum = ['reads' => 0, 'open' => 0, 'writes' => 0, 'busy' => 0, 'lost' => 0, 'reports' => [], 'crash' => []];
+    foreach ($results as $r) {
+        foreach (['reads', 'open', 'writes', 'busy', 'lost'] as $k) {
+            $sum[$k] += (int) ($r[$k] ?? 0);
+        }
+        foreach (array_merge($r['reports'] ?? [], $r['errors'] ?? []) as $m => $c) {
+            $sum['reports'][$m] = ($sum['reports'][$m] ?? 0) + $c;
+        }
+        if (isset($r['crash'])) {
+            $sum['crash'][] = $r['crash'];
+        }
+    }
+    return $sum;
+}
+
+T::test('shared state: real APCu stress: 4 writers rewrite a blocked record while 4 readers decide ~10k times; the block never reads as open, no false report (CARD-XD024E)', function (): void {
+    if (!xdNeedApcu()) {
+        return;
+    }
+    if (!function_exists('pcntl_fork') || !function_exists('posix_kill')) {
+        if (getenv('XDEFEND_REQUIRE_APCU')) {
+            throw new \RuntimeException('the APCu stress test needs pcntl and posix (XDEFEND_REQUIRE_APCU=1)');
+        }
+        echo "     (skipped: pcntl / posix not loaded)\n";
+        return;
+    }
+    $t0 = microtime(true);
+    $s = xdApcuStress();
+    echo sprintf("     (stress: %d reads, %d writes, %d busy, %.1f s)\n", $s['reads'], $s['writes'], $s['busy'], microtime(true) - $t0);
+    T::eq([], $s['crash'], 'stress: every process finished');
+    T::ok($s['reads'] >= 2000, 'stress: enough reads ran (' . $s['reads'] . ')');
+    T::ok($s['writes'] >= 200, 'stress: the writers really wrote (' . $s['writes'] . ')');
+    T::eq(0, $s['open'], 'stress: an active block never read as open while its record was rewritten (reports: ' . json_encode($s['reports']) . ')');
+    T::eq(0, $s['lost'], 'stress: no writer read its locked record without the block');
+    T::eq([], $s['reports'], 'stress: no false report (STALE, MAC, COUNTER_BAD) on legitimate writes');
+});
+
 T::test('shared state: real APCu under php -S (fresh state per request): decoy 404 then 403, 429 hold (0.1.8 item 3)', function (): void {
     if (!xdNeedApcu()) {
         return;
