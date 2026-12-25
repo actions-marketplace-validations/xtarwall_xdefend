@@ -859,7 +859,7 @@ def asgi_middleware(guard, app):
         r = d["respond"]
         if d.get("tarpit"):
             # TARPIT (contain on): one bounded wait; a client that hangs up (http.disconnect) frees its slot at once
-            await guard.tarpit_async(_disconnected(receive))
+            await guard.tarpit_async(_disconnected(receive), (info or {}).get("ip"))
         hs = [(b"content-type", SPEC["guard"]["responses"]["contentType"].encode("latin-1"))] + [(k.encode("latin-1"), str(v).encode("latin-1")) for k, v in (r.get("headers") or {}).items()]
         await send({"type": "http.response.start", "status": r["status"], "headers": hs})
         await send({"type": "http.response.body", "body": r["text"].encode("utf-8")})
@@ -1117,7 +1117,9 @@ def wsgi_middleware(guard, app):
             return app(environ, start_response)
         r = d["respond"]
         if d.get("tarpit"):
-            guard.tarpit()  # TARPIT (contain on): one bounded wait (WSGI cannot see a client hang-up)
+            # TARPIT (contain on): one bounded wait (WSGI cannot see a client hang-up); a sync wait holds a worker, so
+            # none on a single-threaded server, one per source, and 1 at once unless max_concurrent is set
+            guard.tarpit(None, info.get("ip"), bool(environ.get("wsgi.multithread")))
         ct = SPEC["guard"]["responses"]["contentType"]
         start_response("%d %s" % (r["status"], r["text"]), [("content-type", ct)] + [(k, str(v)) for k, v in (r.get("headers") or {}).items()])
         return [r["text"].encode("utf-8")]

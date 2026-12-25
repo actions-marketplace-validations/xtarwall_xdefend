@@ -777,26 +777,28 @@ class Guard(object):
             self._on_error(e)
             return None
 
-    def tarpit(self, cancel=None):
+    def tarpit(self, cancel=None, source=None, multithread=True):
         """a decision with "tarpit": True (decide() callers on other frameworks, sync): call this before answering.
-        One bounded wait; cancel = a threading.Event that ends it early. False = no wait (contain off, or no free slot)."""
+        One bounded wait; cancel = a threading.Event that ends it early; source = info["ip"] (one wait per source; pass
+        it); multithread = False on a single-threaded server (no wait). A sync wait holds a worker: at most 1 at once
+        unless you set tarpit max_concurrent yourself. False = no wait (contain off, or no free slot)."""
         if self._tarpit is None:
             return False
         try:
-            return self._tarpit.hold(cancel)
+            return self._tarpit.hold(cancel, source, multithread)
         except Exception as e:
             self._on_error(e)
             return False
 
-    async def tarpit_async(self, disconnected=None):
+    async def tarpit_async(self, disconnected=None, source=None):
         """the async form (ASGI): await it before answering; `disconnected` = an awaitable that completes when the
-        client hangs up (the wait ends and the slot is freed at once)."""
+        client hangs up (the wait ends and the slot is freed at once); source = info["ip"] (one wait per source)."""
         if self._tarpit is None:
             if disconnected is not None and hasattr(disconnected, "close"):
                 disconnected.close()
             return False
         try:
-            return await self._tarpit.hold_async(disconnected)
+            return await self._tarpit.hold_async(disconnected, source)
         except Exception as e:  # a cancel (BaseException) still propagates: the request is gone
             self._on_error(e)
             return False

@@ -59,6 +59,11 @@ def guard(rec=None, errors=None, **o):
     return create_guard(**base)
 
 
+def anyorder(calls):
+    """hooks run independently (XD025B item 5): compare without order."""
+    return sorted(calls, key=repr)
+
+
 def settle(g):
     assert g._contain is None or g._contain.drain(5)
 
@@ -100,7 +105,7 @@ def test_decoy_route_isolate_then_evict_with_a_frozen_minimal_ctx():
     d = g.decide(req("203.0.113.5", "/admin/backup.zip?x=secret", WHO))
     assert d["respond"]["status"] == 404
     settle(g)
-    assert rec.plain() == [("isolate", "backups"), ("evict", {"user_id": "u1", "session_id": "s1"})]
+    assert anyorder(rec.plain()) == anyorder([("isolate", "backups"), ("evict", {"user_id": "u1", "session_id": "s1"})])
     ctx = rec.calls[0][2]
     assert dict(ctx) == {"reason": "decoy_route", "decoy_id": "d-route", "source": "203.0.113.5", "method": "GET",
                          "path": "/admin/backup.zip", "at": ctx["at"]}
@@ -114,7 +119,7 @@ def test_canary_rotate_first_never_the_value_then_isolate_and_evict():
     d = g.decide(req("203.0.113.6", "/", {"authorization": "Bearer " + CANARY, "x-user": "u2", "x-session": "s2"}))
     assert d["respond"]["status"] == 401 and "tarpit" not in d
     settle(g)
-    assert rec.plain() == [("rotate", "stripe-live"), ("isolate", "payments"), ("evict", {"user_id": "u2", "session_id": "s2"})]
+    assert anyorder(rec.plain()) == anyorder([("rotate", "stripe-live"), ("isolate", "payments"), ("evict", {"user_id": "u2", "session_id": "s2"})])
     assert CANARY not in repr(rec.calls)
     assert rec.calls[0][2]["reason"] == "canary_key"
 
@@ -126,7 +131,7 @@ def test_honey_read_isolate_and_evict_not_a_record_is_none():
     r = g.honey_read("cust_9999", req("203.0.113.7", "/api/c/cust_9999?q=1", WHO), ip="198.51.100.77")
     assert r == {"decoyId": "d-record"}
     settle(g)
-    assert rec.plain() == [("isolate", "customers-api"), ("evict", {"user_id": "u1", "session_id": "s1"})]
+    assert anyorder(rec.plain()) == anyorder([("isolate", "customers-api"), ("evict", {"user_id": "u1", "session_id": "s1"})])
     assert rec.calls[0][2]["source"] == "198.51.100.77" and rec.calls[0][2]["path"] == "/api/c/cust_9999"
     assert g.is_blocked("198.51.100.77")
 
@@ -153,7 +158,7 @@ def test_cross_site_route_and_anonymous_curl_never_evict_or_isolate():
     assert rec.plain() == []
     g.decide(req("203.0.113.21", "/admin/backup.zip", dict(ident, origin="https://app.example", host="app.example")))
     settle(g)
-    assert [c[0] for c in rec.plain()] == ["isolate", "evict"]
+    assert sorted(c[0] for c in rec.plain()) == ["evict", "isolate"]
     rec2 = Rec()
     g2 = guard(rec2, trap=rec2.trap(isolate_on_route=[]))
     g2.decide(req("203.0.113.22", "/admin/backup.zip", WHO))
@@ -265,7 +270,7 @@ def test_two_concurrent_hits_run_one_rotate():
     assert n[0] == 1
 
 
-def test_hooks_on_a_running_loop_run_as_a_task_in_order():
+def test_hooks_on_a_running_loop_run_as_tasks():
     rec = Rec()
 
     async def aevict(who, ctx):
@@ -277,7 +282,7 @@ def test_hooks_on_a_running_loop_run_as_a_task_in_order():
         g.decide(req("203.0.113.82", "/admin/backup.zip", WHO))
         await g._contain.drain_async(5)
         return rec.plain()
-    assert asyncio.run(main()) == [("isolate", "backups"), ("evict", {"user_id": "u1", "session_id": "s1"})]
+    assert anyorder(asyncio.run(main())) == anyorder([("isolate", "backups"), ("evict", {"user_id": "u1", "session_id": "s1"})])
 
 
 def test_tarpit_bounds_targets_cap_and_cancel():
@@ -368,5 +373,242 @@ def test_asgi_and_wsgi_adapters_hold_the_decoy_404():
     app = g3.wsgi(lambda env, sr: [b"never"])
     t0 = time.monotonic()
     body = app({"REQUEST_METHOD": "GET", "PATH_INFO": "/admin/backup.zip", "REMOTE_ADDR": "203.0.113.97",
-                "wsgi.input": None, "QUERY_STRING": ""}, lambda s, h: status.append(s))
+                "wsgi.input": None, "QUERY_STRING": "", "wsgi.multithread": True}, lambda s, h: status.append(s))
     assert status[0].startswith("404") and time.monotonic() - t0 >= 0.14 and body
+
+
+# ---- XD025B fix round (REVIEW-AUTO-XD025 items 1-5) ------------------------------------------------------------------
+def _wsgi_env(ip, multithread=True):
+    return {"REQUEST_METHOD": "GET", "PATH_INFO": "/admin/backup.zip", "REMOTE_ADDR": ip, "wsgi.input": None,
+            "QUERY_STRING": "", "wsgi.multithread": multithread}
+
+
+def _parallel(fn, n):
+    ths = [threading.Thread(target=fn, args=(i,)) for i in range(n)]
+    for th in ths:
+        th.start()
+    for th in ths:
+        th.join()
+
+
+def test_item1_wsgi_one_blocked_source_never_holds_more_than_one_worker():
+    g = guard(block_seconds=600, trap={"tarpit": {"delay_ms": 300}})  # no max_concurrent: sync default 1
+    assert g.contain()["tarpit"]["max_sync"] == 1 and g.contain()["tarpit"]["max_concurrent"] == 32
+    app = g.wsgi(lambda env, sr: [b"never"])
+    _parallel(lambda i: app(_wsgi_env("203.0.113.120"), lambda s, h: None), 8)
+    st = g.contain()["tarpit"]
+    assert st["peak"] == 1 and st["applied"] == 1 and st["skipped"] == 7, st
+    # the low default bounds every source together: two blocked sources still hold one worker
+    _parallel(lambda i: app(_wsgi_env("203.0.113.%d" % (121 + i)), lambda s, h: None), 4)
+    assert g.contain()["tarpit"]["peak"] == 1
+
+
+def test_item1_explicit_max_concurrent_still_one_wait_per_source():
+    g = guard(block_seconds=600, trap={"tarpit": {"delay_ms": 300, "max_concurrent": 4}})
+    assert g.contain()["tarpit"]["max_sync"] == 4
+    app = g.wsgi(lambda env, sr: [b"never"])
+    _parallel(lambda i: app(_wsgi_env("203.0.113.130"), lambda s, h: None), 6)
+    assert g.contain()["tarpit"]["peak"] == 1
+    _parallel(lambda i: app(_wsgi_env("203.0.113.%d" % (131 + i)), lambda s, h: None), 4)
+    assert g.contain()["tarpit"]["peak"] == 4
+
+
+def test_item1_single_threaded_wsgi_server_never_waits():
+    g = guard(trap={"tarpit": {"delay_ms": 3000, "max_concurrent": 8}})
+    app, status = g.wsgi(lambda env, sr: [b"never"]), []
+    t0 = time.monotonic()
+    app(_wsgi_env("203.0.113.140", multithread=False), lambda s, h: status.append(s))
+    assert status[0].startswith("404") and time.monotonic() - t0 < 0.5
+    assert g.contain()["tarpit"]["applied"] == 0
+
+
+def test_item1_async_one_wait_per_source():
+    g = guard(trap={"tarpit": {"delay_ms": 3000}})
+
+    async def main():
+        t = asyncio.ensure_future(g.tarpit_async(None, "203.0.113.150"))
+        await asyncio.sleep(0.02)
+        assert await g.tarpit_async(None, "203.0.113.150") is False, "same source: no second wait"
+        other = asyncio.ensure_future(g.tarpit_async(None, "203.0.113.151"))
+        await asyncio.sleep(0.02)
+        assert g.contain()["tarpit"]["active"] == 2, "another source still waits (ASGI keeps max_concurrent)"
+        for x in (t, other):
+            x.cancel()
+        await asyncio.gather(t, other, return_exceptions=True)
+        return g.contain()["tarpit"]["active"]
+    assert asyncio.run(main()) == 0
+
+
+def test_item2_thread_start_failure_marks_failed_frees_dedupe_and_retries(monkeypatch):
+    rec, errs = Rec(), []
+    clock = [1000000.0]
+    g = guard(rec, errs, now=lambda: clock[0], trap=rec.trap(components={}, dedupe_seconds=300))
+    real = threading.Thread.start
+
+    def boom(self):
+        if self.name == "xdefend-contain":
+            raise RuntimeError("can't start new thread")
+        return real(self)
+    monkeypatch.setattr(threading.Thread, "start", boom)
+    d = g.decide(req("203.0.113.160", "/admin/backup.zip", WHO))
+    assert d["respond"]["status"] == 404
+    assert any("can't start new thread" in str(e) for e in errs)
+    assert g.contain()["hooks"]["failed"] == 1 and len(g._contain._live) == 0
+    monkeypatch.setattr(threading.Thread, "start", real)
+    clock[0] += 1000  # well inside dedupe_seconds: the failed call left no dedupe entry, so it is retried
+    g.decide(req("203.0.113.161", "/admin/backup.zip", WHO))
+    settle(g)
+    assert rec.plain() == [("evict", {"user_id": "u1", "session_id": "s1"})]
+
+
+def test_item2_create_task_failure_marks_failed_and_clears_the_rotating_mark():
+    errs, n = [], [0]
+
+    async def rot(ref, ctx):
+        n[0] += 1
+
+    async def main():
+        g = guard(errors=errs, trap={"on_rotate": rot, "keys": {"d-canary": "k"}})
+        loop = asyncio.get_running_loop()
+        real = loop.create_task
+
+        def boom(coro, **k):
+            raise RuntimeError("loop is closing")
+        loop.create_task = boom
+        try:
+            g.decide(req("203.0.113.170", "/", {"authorization": "Bearer " + CANARY}))
+        finally:
+            loop.create_task = real
+        assert g.contain()["hooks"]["failed"] == 1 and not g._contain._rotating and not g._contain._live
+        g.decide(req("203.0.113.171", "/", {"authorization": "Bearer " + CANARY}))
+        await g._contain.drain_async(5)
+        return n[0]
+    assert asyncio.run(main()) == 1, "retried at once: neither the in-flight mark nor dedupe was left behind"
+    assert any("loop is closing" in str(e) for e in errs)
+
+
+def test_item3_cross_site_canary_rotates_but_never_evicts_or_isolates():
+    canary = {"authorization": "Bearer " + CANARY, "x-user": "victim", "x-session": "victim-s"}
+    cross = [{"sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document"},
+             {"sec-fetch-site": "cross-site", "sec-fetch-mode": "cors", "sec-fetch-dest": "empty"},
+             {"sec-fetch-site": "same-site", "sec-fetch-mode": "cors", "sec-fetch-dest": "empty"},
+             {"sec-fetch-mode": "no-cors"},
+             {"origin": "https://evil.example", "host": "app.example"}, {"origin": "null", "host": "app.example"}]
+    for i, h in enumerate(cross):
+        rec = Rec()
+        g = guard(rec, trap=rec.trap(components={"d-canary": "payments"}))
+        g.decide(req("203.0.113.%d" % (180 + i), "/", dict(canary, **h)))
+        settle(g)
+        assert rec.plain() == [("rotate", "stripe-live")], h
+    for h in (SAME, {"origin": "https://app.example", "host": "app.example"}, {}):
+        rec = Rec()
+        g = guard(rec, trap=rec.trap(components={"d-canary": "payments"}))
+        g.decide(req("203.0.113.190", "/", dict(canary, **h)))
+        settle(g)
+        assert sorted(c[0] for c in rec.plain()) == ["evict", "isolate", "rotate"], h
+
+
+def test_item4_identifiers_reach_evict_whole_and_never_collide():
+    rec, errs = Rec(), []
+    g = guard(rec, errs, trap=rec.trap(components={}))
+    long1, long2 = "s" * 300 + "-one", "s" * 300 + "-two"
+    for i, (sid, uid) in enumerate([(long1, None), (long2, None), ("a|b", None), ("a", "b")]):
+        h = dict(SAME, **{"x-session": sid})
+        if uid is not None:
+            h["x-user"] = uid
+        g.decide(req("203.0.113.%d" % (200 + i), "/admin/backup.zip", h))
+    settle(g)
+    got = sorted((c[1]["session_id"], c[1]["user_id"]) for c in rec.plain())
+    assert got == sorted([(long1, None), (long2, None), ("a|b", None), ("a", "b")]), "whole values, no shared key"
+    rec2, errs2 = Rec(), []
+    g2 = guard(rec2, errs2, trap=rec2.trap(components={"d-route": "backups"}))
+    g2.decide(req("203.0.113.210", "/admin/backup.zip", dict(SAME, **{"x-session": "x" * 5000})))
+    settle(g2)
+    assert rec2.plain() == [] and any("over 4096 bytes" in str(e) for e in errs2), "refused, never cut short"
+
+
+def test_item5_a_stalled_hook_never_holds_back_a_later_one():
+    release, evicted = threading.Event(), threading.Event()
+    g = guard(trap={"identify": lambda r: {"session_id": "s"}, "on_rotate": lambda ref, ctx: release.wait(5),
+                    "on_evict": lambda who, ctx: evicted.set(), "keys": {"d-canary": "k"}})
+    g.decide(req("203.0.113.220", "/", {"authorization": "Bearer " + CANARY}))
+    try:
+        assert evicted.wait(2), "evict ran while rotate was still stalled"
+    finally:
+        release.set()
+    settle(g)
+
+
+def test_item5_a_stalled_sync_hook_on_a_loop_never_holds_back_a_later_one():
+    release = threading.Event()
+
+    async def main():
+        evicted = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        g = guard(trap={"identify": lambda r: {"session_id": "s"}, "on_rotate": lambda ref, ctx: release.wait(5),
+                        "on_evict": lambda who, ctx: loop.call_soon_threadsafe(evicted.set), "keys": {"d-canary": "k"}})
+        g.decide(req("203.0.113.221", "/", {"authorization": "Bearer " + CANARY}))
+        try:
+            await asyncio.wait_for(evicted.wait(), 2)
+        finally:
+            release.set()
+        await g._contain.drain_async(5)
+    asyncio.run(main())
+
+
+def _django_stub(settings):
+    import sys
+    import types
+
+    class HttpResponse(dict):
+        def __init__(self, text, status=200, content_type=None):
+            super().__init__()
+            self.text, self.status_code, self.content_type = text, status, content_type
+    django, conf, http = (types.ModuleType(n) for n in ("django", "django.conf", "django.http"))
+    conf.settings = types.SimpleNamespace(XDEFEND=settings)
+    http.HttpResponse = HttpResponse
+    saved = {k: sys.modules.get(k) for k in ("django", "django.conf", "django.http")}
+    sys.modules.update({"django": django, "django.conf": conf, "django.http": http})
+
+    def restore():
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+    return restore
+
+
+def test_django_middleware_holds_the_decoy_404_sync_and_async():
+    import types
+    restore = _django_stub({"mode": "block", "hints": False, "rate_limit": False, "contain": True, "decoys": decoys(),
+                            "trap": {"tarpit": {"delay_ms": 150}}})
+    try:
+        from xdefend.django import XDefendMiddleware
+
+        def meta(ip, mt):
+            return {"REQUEST_METHOD": "GET", "PATH_INFO": "/admin/backup.zip", "QUERY_STRING": "", "REMOTE_ADDR": ip,
+                    "wsgi.multithread": mt}
+        mw = XDefendMiddleware(lambda r: "view")
+        t0 = time.monotonic()
+        r = mw(types.SimpleNamespace(META=meta("203.0.113.230", True), body=b""))
+        assert r.status_code == 404 and time.monotonic() - t0 >= 0.14, "sync: held"
+        t0 = time.monotonic()
+        r = mw(types.SimpleNamespace(META=meta("203.0.113.231", False), body=b""))
+        assert r.status_code == 404 and time.monotonic() - t0 < 0.1, "single-threaded server: no wait"
+        _parallel(lambda i: mw(types.SimpleNamespace(META=meta("203.0.113.232", True), body=b"")), 4)
+        assert mw.guard.contain()["tarpit"]["peak"] == 1
+
+        async def view(r):
+            return "view"
+        amw = XDefendMiddleware(view)
+        assert amw._async
+
+        async def go():
+            t0 = time.monotonic()
+            r = await amw(types.SimpleNamespace(META=meta("203.0.113.233", False), body=b""))
+            return r.status_code, time.monotonic() - t0
+        status, took = asyncio.run(go())
+        assert status == 404 and took >= 0.14, "async: asyncio.sleep on the loop (no worker held)"
+    finally:
+        restore()
