@@ -360,3 +360,205 @@ T::test('contain tarpit: without APCu no wait unless maxConcurrent is set (then 
         Contain::$sleeper = null;
     }
 });
+
+/** a fake APCu that counts add() calls by name part and can refuse some (XD026C) */
+final class XcCountingApcu
+{
+    public XdFakeApcu $in;
+    public array $adds = [];
+    public array $refuseAdd = [];
+    public bool $incFails = false;
+
+    public function __construct()
+    {
+        $this->in = new XdFakeApcu();
+    }
+
+    public function fetch(string $k)
+    {
+        return $this->in->fetch($k);
+    }
+
+    public function store(string $k, $v, int $ttl): bool
+    {
+        return $this->in->store($k, $v, $ttl);
+    }
+
+    public function add(string $k, $v, int $ttl): bool
+    {
+        foreach ($this->refuseAdd as $part) {
+            if (strpos($k, $part) !== false) {
+                $this->adds[$part] = ($this->adds[$part] ?? 0) + 1;
+                return false;
+            }
+        }
+        return $this->in->add($k, $v, $ttl);
+    }
+
+    public function delete(string $k): bool
+    {
+        return $this->in->delete($k);
+    }
+
+    public function inc(string $k, int $ttl)
+    {
+        return $this->incFails ? false : $this->in->inc($k, $ttl);
+    }
+}
+
+T::test('XD026C M1: one after-response registration per guard, also after runContain() (long-running workers)', static function (): void {
+    $calls = [];
+    $errs = [];
+    $runs = xcScheduled(static function () use (&$calls, &$errs): void {
+        $g = xcGuard(xcTrap($calls, ['isolateOnRoute' => []]), $errs);
+        for ($i = 0; $i < 3; $i++) { // one worker, three contained requests, runContain() after each response
+            $g->decide(xcReq('203.0.113.8' . $i, '/admin/backup.zip', ['x-user' => 'u' . $i] + XC_SAME));
+            T::eq(1, $g->runContain());
+        }
+    });
+    T::eq(['evict', 'evict', 'evict'], xcKinds($calls));
+    T::eq(1, count($runs), 'one shutdown function for the guard, never one per contained request');
+    $runs[0]();
+    T::eq(3, count($calls), 'the runner at exit finds nothing left');
+});
+
+T::test('XD026C M3/M4: a multi-process SAPI without APCu: no tarpit even with maxConcurrent, no rotate / isolate unless allowUnshared; evict stays', static function (): void {
+    SharedState::resetToldForTests();
+    Contain::$sapiForTests = 'fpm-fcgi';
+    $slept = 0;
+    Contain::$sleeper = static function () use (&$slept): void {
+        $slept++;
+    };
+    try {
+        $calls = [];
+        $errs = [];
+        xcScheduled(static function () use (&$calls, &$errs): void {
+            $g = xcGuard(xcTrap($calls, ['tarpit' => ['delayMs' => 5, 'maxConcurrent' => 4]]), $errs);
+            $d = $g->decide(xcReq('203.0.113.90', '/admin/backup.zip', ['x-user' => 'u1'] + XC_SAME));
+            T::ok(!array_key_exists('tarpit', $d), 'no tarpit');
+            T::eq(false, $g->tarpit('203.0.113.91'));
+            T::eq(null, $g->contain()['tarpit']);
+            $g->decide(xcReq('198.51.100.90', '/x', ['authorization' => 'Bearer ' . XC_CANARY, 'x-user' => 'u2']));
+            $g->runContain();
+            $g2 = xcGuard(xcTrap($calls, ['tarpit' => true]), $errs); // the next request: told once only
+            $g2->runContain();
+        });
+        T::eq(0, $slept, 'never a wait');
+        T::eq(['evict', 'evict'], xcKinds($calls), 'evict stays; rotate and isolate are not called');
+        $told = array_filter($errs, static fn ($e) => strpos($e->getMessage(), 'allowUnshared') !== false);
+        T::eq(1, count($told), 'told once');
+        T::ok(strpos(reset($told)->getMessage(), 'tarpit') !== false, 'the message names the tarpit too');
+        // the app opts in: rotate and isolate run per request (the tarpit stays off)
+        $calls = [];
+        xcScheduled(static function () use (&$calls, &$errs): void {
+            $g = xcGuard(xcTrap($calls, ['allowUnshared' => true, 'tarpit' => ['maxConcurrent' => 2]]), $errs);
+            $g->decide(xcReq('198.51.100.91', '/x', ['authorization' => 'Bearer ' . XC_CANARY, 'x-user' => 'u3']));
+            $g->decide(xcReq('203.0.113.92', '/admin/backup.zip', ['x-user' => 'u4'] + XC_SAME));
+            T::eq(null, $g->contain()['tarpit']);
+            $g->runContain();
+        });
+        T::eq(['rotate', 'evict', 'isolate', 'evict'], xcKinds($calls));
+        // snake_case works too, and a non-multi-process SAPI is unchanged
+        Contain::$sapiForTests = 'cli';
+        $calls = [];
+        xcScheduled(static function () use (&$calls, &$errs): void {
+            $g = xcGuard(xcTrap($calls, ['allow_unshared' => false]), $errs);
+            $g->decide(xcReq('198.51.100.93', '/x', ['authorization' => 'Bearer ' . XC_CANARY]));
+            $g->runContain();
+        });
+        T::eq(['rotate'], xcKinds($calls));
+    } finally {
+        Contain::$sapiForTests = null;
+        Contain::$sleeper = null;
+    }
+});
+
+T::test('XD026C LOW 8: numeric key references keep their dedupe entry when the table is full', static function (): void {
+    $t = 0.0;
+    $c = new Contain(['onEvict' => static function (): void {
+    }, 'maxPerMinute' => 1000, 'dedupeSeconds' => 10], static function (): void {
+    }, static function () use (&$t): float {
+        return $t;
+    }, null);
+    for ($i = 0; $i < Contain::SEEN_MAX; $i++) {
+        if ($i % 1000 === 0) {
+            $t += 60000.0;
+        }
+        T::ok($c->take('evict', (string) (100000 + $i)), 'took ' . $i);
+    }
+    $t += 60000.0;
+    T::ok($c->take('evict', 'x'), 'a new key at the limit');
+    T::eq(false, $c->take('evict', (string) (100000 + Contain::SEEN_MAX - 1)), 'the last numeric key is still deduped');
+});
+
+T::test('XD026C LOW 9/10: a full tarpit pool tries a few slots, never maxConcurrent; an uncountable cap is told once', static function (): void {
+    $dir = sys_get_temp_dir() . '/xdefend-c26c-' . bin2hex(random_bytes(4));
+    mkdir($dir, 0700);
+    $fake = new XcCountingApcu();
+    SharedState::$apcuFake = $fake;
+    SharedState::resetToldForTests();
+    Contain::$sleeper = static function (): void {
+    };
+    try {
+        $calls = [];
+        $errs = [];
+        $g = xcGuard(xcTrap($calls, ['tarpit' => ['delayMs' => 5, 'maxConcurrent' => 1024]]), $errs, ['sharedState' => ['backend' => 'apcu', 'dir' => $dir]]);
+        $fake->refuseAdd = [':c:tpn:'];
+        T::eq(false, $g->tarpit('198.51.100.40'), 'every slot taken: no wait');
+        T::ok(($fake->adds[':c:tpn:'] ?? 0) <= 8, 'at most 8 slot probes, not 1,024 (got ' . ($fake->adds[':c:tpn:'] ?? 0) . ')');
+        $fake->refuseAdd = [];
+        T::eq(true, $g->tarpit('198.51.100.41'), 'a free slot is found');
+        $fake->incFails = true;
+        xcScheduled(static function () use (&$calls, &$errs, $dir): void {
+            for ($i = 0; $i < 2; $i++) {
+                $g = xcGuard(xcTrap($calls, ['isolateOnRoute' => []]), $errs, ['sharedState' => ['backend' => 'apcu', 'dir' => $dir]]);
+                $g->decide(xcReq('203.0.113.6' . $i, '/admin/backup.zip', ['x-user' => 'w' . $i] + XC_SAME));
+                $g->runContain();
+            }
+        });
+        T::eq(2, count($calls), 'the hooks still run (the per-process cap holds)');
+        T::eq(1, count(array_filter($errs, static fn ($e) => strpos($e->getMessage(), 'could not count') !== false)), 'told once');
+    } finally {
+        SharedState::$apcuFake = null;
+        Contain::$sleeper = null;
+        foreach (glob($dir . '/*') ?: [] as $f) {
+            @unlink($f);
+        }
+        @rmdir($dir);
+    }
+});
+
+T::test('XD026C: contain across requests on REAL APCu (the php-apcu CI job): rotate once, evict deduped, a tarpit slot', static function (): void {
+    if (!xdNeedApcu()) {
+        return;
+    }
+    SharedState::$apcuFake = null;
+    $dir = sys_get_temp_dir() . '/xdefend-c26c-real-' . bin2hex(random_bytes(4));
+    mkdir($dir, 0700);
+    $ref = 'real-key-' . bin2hex(random_bytes(4));
+    try {
+        $calls = [];
+        $errs = [];
+        xcScheduled(static function () use (&$calls, &$errs, $dir, $ref): void {
+            for ($i = 0; $i < 3; $i++) { // three requests, three guards (PHP-FPM), one APCu
+                $g = xcGuard(xcTrap($calls, ['isolateOnRoute' => [], 'keys' => ['d-canary' => $ref]]), $errs, ['sharedState' => ['backend' => 'apcu', 'dir' => $dir]]);
+                $g->decide(xcReq('198.51.100.7' . $i, '/x', ['authorization' => 'Bearer ' . XC_CANARY, 'cookie' => 'a=1']));
+                $g->decide(xcReq('203.0.113.7' . $i, '/admin/backup.zip', ['x-user' => 'real-u'] + XC_SAME));
+                $g->runContain();
+            }
+        });
+        T::eq(['rotate', 'evict'], xcKinds($calls), 'one rotate and one evict across three guards on real APCu');
+        T::eq($ref, $calls[0][1]);
+        Contain::$sleeper = static function (): void {
+        };
+        $g = xcGuard(xcTrap($calls, ['tarpit' => ['delayMs' => 5]]), $errs, ['sharedState' => ['backend' => 'apcu', 'dir' => $dir]]);
+        T::eq(true, $g->tarpit('198.51.100.79'), 'a pool slot claimed and freed through real APCu');
+        T::eq(true, $g->tarpit('198.51.100.79'), 'freed after the wait');
+    } finally {
+        Contain::$sleeper = null;
+        foreach (glob($dir . '/*') ?: [] as $f) {
+            @unlink($f);
+        }
+        @rmdir($dir);
+    }
+});
