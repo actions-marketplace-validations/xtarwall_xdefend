@@ -153,3 +153,52 @@ func TestXD021FLateContentEncodingReported(t *testing.T) {
 		t.Fatalf("plain body: body=%q events=%s", rec.Body.String(), actions(evs))
 	}
 }
+
+// XD021G (automatic review on XD021F): an empty first Write runs the first-write check before Content-Encoding is set,
+// and a Flush then sends the head live with an empty buffer. The encoded bytes that follow stream unscanned (block mode
+// fails open once live, as documented), so the response must get a not_scannable "encoding" event, never silence.
+func TestXD021GEmptyWriteThenEncodingThenFlush(t *testing.T) {
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	_, _ = io.WriteString(zw, strings.Repeat("secret "+gMark+" ", 50))
+	_ = zw.Close()
+
+	// block mode only: in observe mode the empty Write already sent the head (net/http commits it), so a later
+	// Content-Encoding never reaches the client and the bytes really are identity bytes (scanned as such)
+	for _, mode := range []Mode{Block} {
+		var evs []Event
+		var errs []error
+		g := tripGuard(mode, &evs, &errs, nil)
+		rec := httptest.NewRecorder()
+		pass, w2, _, done := g.CheckWrap(rec, httptest.NewRequest("GET", "/x", nil))
+		if !pass {
+			t.Fatal("pass")
+		}
+		_, _ = w2.Write(nil)
+		w2.Header().Set("Content-Encoding", "gzip")
+		w2.(http.Flusher).Flush()
+		_, _ = w2.Write(gz.Bytes())
+		done()
+		if len(evs) != 1 || evs[0].Action != "not_scannable" || evs[0].Reason != "encoding" {
+			t.Fatalf("mode %v: empty Write, Content-Encoding, Flush, gzip Write: events=%s", mode, actions(evs))
+		}
+		// the documented behaviour: once live the encoded body is delivered unchanged (fail open, with the event)
+		if rec.Code != 200 || !bytes.Equal(rec.Body.Bytes(), gz.Bytes()) || rec.Header().Get("Content-Encoding") != "gzip" {
+			t.Fatalf("mode %v: code=%d body len=%d enc=%q", mode, rec.Code, rec.Body.Len(), rec.Header().Get("Content-Encoding"))
+		}
+	}
+
+	// quiet twin: empty Write, Content-Encoding, then done with no Flush and no body (HEAD of a precompressed asset, a
+	// 304): the response finished bodyless, nothing was scanned as plaintext or streamed unscanned: silent
+	var evs []Event
+	var errs []error
+	g := tripGuard(Block, &evs, &errs, nil)
+	rec := httptest.NewRecorder()
+	_, w2, _, done := g.CheckWrap(rec, httptest.NewRequest("HEAD", "/x", nil))
+	_, _ = w2.Write(nil)
+	w2.Header().Set("Content-Encoding", "gzip")
+	done()
+	if len(evs) != 0 || rec.Code != 200 {
+		t.Fatalf("bodyless encoded head via done: code=%d events=%s", rec.Code, actions(evs))
+	}
+}
