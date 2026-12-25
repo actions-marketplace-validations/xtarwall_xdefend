@@ -9,11 +9,16 @@ package xdefend
 // Signals: the request that ITSELF hit a decoy route, presented a canary key, or read a honey record (HoneyRead).
 // Never a later request from the now-blocked source (behind a shared IP or NAT that may be another user). Each hook
 // call runs on its own goroutine, never on the request path, so a stalled hook never holds back a later one; a returned
-// error or a panic goes to OnError and never changes the answer. A canary always rotates; it isolates or evicts only for
-// a same-origin script request or a request with no browser marks (no Sec-Fetch-*, no Origin). The tarpit delays a
-// decoy route's 404 and an already-blocked source's 403 by one bounded wait: at most MaxConcurrent at once and at most
-// ONE per source, no free slot = no wait (fail open), and the wait ends when the request's context is done (the client
-// hung up). Go serves each request on its own goroutine (no worker pool), so there is no separate sync cap here.
+// error or a panic goes to OnError and never changes the answer. At most containLiveMax calls of EACH hook run at once
+// (stalled evicts never block a rotate; past it the call is not started: failed, OnError told, retried on a later hit).
+// Go cannot stop a running goroutine: give a hook that talks to a network its own deadline. A canary always rotates; it
+// isolates or evicts only for a same-origin script request or a request with no browser marks (no Sec-Fetch-*, Origin,
+// Upgrade-Insecure-Requests or cross-origin Referer) that also carries no ambient browser credentials (no Cookie, and
+// the canary not in HTTP Basic credentials). The tarpit delays a decoy route's 404 and an already-blocked source's 403
+// by one bounded wait: at most MaxConcurrent at once and at most ONE per source (keyed as the guard keys a source: an
+// IPv6 address by its /64, IPv4-mapped IPv6 as IPv4; an unparsable source by its raw value), no free slot = no wait
+// (fail open), and the wait ends when the request's context is done (the client hung up). Go serves each request on its
+// own goroutine (no worker pool), so there is no separate sync cap here.
 
 import (
 	"context"
@@ -94,6 +99,9 @@ type ContainStats struct {
 
 const containSeenMax = 10000 // per hook: the dedupe table never grows past this (oldest key leaves first)
 
+// containLiveMax: per hook, the calls running at once; past it a call is not started (a var so tests can lower it).
+var containLiveMax = 256
+
 // IdentityMaxBytes: an Identity UserID / SessionID longer than this (bytes) is refused, never cut short.
 const IdentityMaxBytes = 4096
 
@@ -143,6 +151,9 @@ func newTarpit(c *Tarpit) *tarpit {
 func (t *tarpit) hold(ctx context.Context, source string) bool {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if k := sourceKey(source); k != "" {
+		source = k // one wait per source as the guard keys it (same /64, IPv4-mapped as IPv4); else the raw value
 	}
 	t.mu.Lock()
 	if t.delayMs <= 0 || t.st.Active >= t.maxConcurrent || ctx.Err() != nil || (source != "" && t.sources[source]) {
@@ -203,6 +214,7 @@ type containHooks struct {
 	mu                sync.Mutex
 	per               map[string]*hookState
 	rotated, rotating map[string]bool
+	live              map[string]int // per hook: calls running now
 	st                HookStats
 	wg                sync.WaitGroup // running containments (tests wait on it; never the request path)
 }
@@ -228,7 +240,7 @@ func containTable(m map[string]string) map[string]string {
 func newContain(t *Trap, onErr func(error), now func() float64) *containHooks {
 	c := &containHooks{trap: *t, keys: containTable(t.Keys), comps: containTable(t.Components), routeIsolate: map[string]bool{},
 		perMinute: clampF(t.MaxPerMinute, 30, 1, 1000), dedupeMs: clampF(t.DedupeSeconds, 300, 10, 86400) * 1000,
-		onErr: onErr, now: now, per: map[string]*hookState{}, rotated: map[string]bool{}, rotating: map[string]bool{}}
+		onErr: onErr, now: now, per: map[string]*hookState{}, rotated: map[string]bool{}, rotating: map[string]bool{}, live: map[string]int{}}
 	for i, d := range t.IsolateOnRoute {
 		if i >= 1000 {
 			break
@@ -354,13 +366,30 @@ func identityKey(id Identity) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// run starts each hook call of one containment on its own goroutine: a stalled hook never holds back a later one.
-// (A go statement cannot fail, so Go has no start-failure path.)
+// run starts each hook call of one containment on its own goroutine: a stalled hook never holds back a later one. A
+// hook with containLiveMax calls still running is not started: failed, its dedupe entry freed, OnError told.
 func (c *containHooks) run(calls []hookCall) {
 	for _, h := range calls {
+		c.mu.Lock()
+		if c.live[h.kind] >= containLiveMax {
+			if st := c.per[h.kind]; st != nil {
+				st.seen.del(h.key)
+			}
+			c.mu.Unlock()
+			c.done(h.kind, h.key, false)
+			c.onErr(fmt.Errorf("live guard: %d contain %s hooks still running; %s hook not started", containLiveMax, h.kind, h.kind))
+			continue
+		}
+		c.live[h.kind]++
+		c.mu.Unlock()
 		c.wg.Add(1)
 		go func(h hookCall) {
 			defer c.wg.Done()
+			defer func() {
+				c.mu.Lock()
+				c.live[h.kind]--
+				c.mu.Unlock()
+			}()
 			c.started(h.kind, h.key)
 			ok := func() (ok bool) {
 				defer func() {
@@ -402,12 +431,38 @@ func hdrLower(h http.Header, n string) string {
 	return strings.ToLower(strings.TrimSpace(v))
 }
 
-// browserMarked: the request carries a browser's fetch metadata (any Sec-Fetch-* header) or an Origin (also "null").
-func browserMarked(h http.Header) bool {
-	for _, n := range []string{"Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-Dest", "Sec-Fetch-User", "Origin"} {
-		if len(h.Values(n)) > 0 || len(h[strings.ToLower(n)]) > 0 {
+func hdrPresent(h http.Header, n string) bool {
+	return len(h.Values(n)) > 0 || len(h[strings.ToLower(n)]) > 0
+}
+
+// originHost is the host[:port] of an absolute http(s) URL, the scheme's default port dropped; "" when it is not one.
+func originHost(s string) string {
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return ""
+	}
+	oh := u.Host
+	if (u.Scheme == "https" && strings.HasSuffix(oh, ":443")) || (u.Scheme == "http" && strings.HasSuffix(oh, ":80")) {
+		oh = oh[:strings.LastIndexByte(oh, ':')] // URL.host drops the scheme's default port
+	}
+	return oh
+}
+
+// browserMarked: the request looks like a browser's: any Sec-Fetch-* header, an Origin (also "null"),
+// Upgrade-Insecure-Requests, or a Referer that is not this origin (one that cannot be read, or no host to compare
+// with, counts as a mark).
+func browserMarked(h http.Header, host string) bool {
+	for _, n := range []string{"Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-Dest", "Sec-Fetch-User", "Origin", "Upgrade-Insecure-Requests"} {
+		if hdrPresent(h, n) {
 			return true
 		}
+	}
+	if hdrPresent(h, "Referer") {
+		if host == "" {
+			host = hdrLower(h, "host")
+		}
+		host = strings.ToLower(strings.TrimSpace(host))
+		return host == "" || originHost(hdrLower(h, "referer")) != host
 	}
 	return false
 }
@@ -469,8 +524,9 @@ func pathOf(s string) string {
 	return b.String()
 }
 
-// containFor runs the contain hooks for one high-confidence signal (block mode, contain on).
-func (g *Guard) containFor(reason string, info Info, decoyID, kind string) {
+// containFor runs the contain hooks for one high-confidence signal (block mode, contain on). basic: the canary came in
+// HTTP Basic credentials.
+func (g *Guard) containFor(reason string, info Info, decoyID, kind string, basic bool) {
 	c := g.contain
 	if c == nil || g.Mode() != Block || decoyID == "" {
 		return
@@ -493,9 +549,11 @@ func (g *Guard) containFor(reason string, info Info, decoyID, kind string) {
 	if info.Request != nil {
 		host = info.Request.Host
 	}
-	// a canary isolates / evicts only for a same-origin script request or a request with no browser marks: a cross-site
-	// page that makes the victim's browser send the canary never evicts the victim's own session
-	if sameOriginScript(info.Headers, host) || (canary && !browserMarked(info.Headers)) {
+	// a canary isolates / evicts only for a same-origin script request, or a request with no browser marks that carries
+	// no ambient browser credentials (no Cookie; the canary not in Basic credentials, which a browser resends on its
+	// own): a cross-site page that makes the victim's browser send the canary never evicts the victim's own session
+	if sameOriginScript(info.Headers, host) ||
+		(canary && !basic && !hdrPresent(info.Headers, "Cookie") && !browserMarked(info.Headers, host)) {
 		comp := c.comps[decoyID]
 		wantIsolate := comp != "" && (kind != "route" || c.routeIsolate[decoyID])
 		if wantIsolate || c.has("evict") {
@@ -569,7 +627,7 @@ func (g *Guard) HoneyRead(ref string, r *http.Request, ip string) (decoyID strin
 	g.mu.Lock()
 	g.blockIP(info.IP, g.blockMs)
 	g.mu.Unlock()
-	g.containFor("honey_record", info, id, "record")
+	g.containFor("honey_record", info, id, "record", false)
 	return id, true
 }
 

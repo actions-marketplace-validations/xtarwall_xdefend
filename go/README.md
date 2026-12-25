@@ -129,8 +129,10 @@ g.HoneyRead(customerID, r, "")
   never a later request from the blocked source. A route hit or a honey read evicts or isolates only on a same-origin
   script request (`Sec-Fetch-*`, or an `Origin` whose host is the request's `Host`) with an identity; a route isolates
   only when listed in `IsolateOnRoute`. A canary always rotates, but it evicts or isolates only on a same-origin script
-  request or on a request with no browser marks at all (no `Sec-Fetch-*`, no `Origin`: a server-side client), so a
-  cross-site page that makes a victim's browser send the canary never ends the victim's own session. Dedupe per
+  request, or on a request with no browser marks at all (no `Sec-Fetch-*`, `Origin`, `Upgrade-Insecure-Requests` or
+  `Referer` from another origin: a server-side client) that also carries no ambient browser credentials (no `Cookie`
+  header, and the canary not sent as HTTP Basic credentials, which a browser resends on its own), so a cross-site page
+  that makes a victim's browser send the canary never ends the victim's own session. Dedupe per
   (hook, key) for `DedupeSeconds` (default 300, 10-86400; evict keyed on a SHA-256 of the length-prefixed whole session
   and user ids, stamped when the hook starts), rotate once per key per process, each hook at most `MaxPerMinute`
   (default 30, 1-1000).
@@ -141,10 +143,14 @@ g.HoneyRead(customerID, r, "")
   `Info.Request` set by `Check`, `CheckWrap`, `Middleware` and `HoneyRead` (`Info.Headers` uses lower-case names: read
   the session from the request).
 - **Off the request path, each hook on its own:** every hook call runs on its own goroutine, so a stalled hook never
-  holds back a later one; a returned error or a panic goes to `OnError` and never changes the answer.
+  holds back a later one; a returned error or a panic goes to `OnError` and never changes the answer. At most 256 calls
+  of each hook run at once (stalled evicts never block a rotate); past that the call is not started, counted failed,
+  its dedupe entry freed (a later hit retries) and `OnError` told. Go cannot stop a running goroutine: give a hook that
+  calls a network its own deadline.
 - **Tarpit:** `Trap.Tarpit` holds a decoy route's 404 and an already-blocked source's 403 (never a canary's 401, a
   rule's 403 or a 429) for `DelayMs` (default 5000, at most 30000), with at most `MaxConcurrent` waiting (default 32,
-  at most 1024) and at most **one waiting request per source**; with every slot taken the answer goes out at once.
+  at most 1024) and at most **one waiting request per source**, keyed as the guard keys a source (an IPv6 address by
+  its /64, an IPv4-mapped IPv6 address as IPv4); with every slot taken the answer goes out at once.
   `Check`, `CheckWrap` and `Middleware` hold it on a timer that stops when `r.Context()` is done (the client hung up).
   Go serves every request on its own goroutine (no worker pool), so unlike Python's WSGI there is no separate sync
   cap. With `Decide` yourself: when `Decision.Tarpit` is set, call `g.Tarpit(r.Context(), info.IP)` before writing

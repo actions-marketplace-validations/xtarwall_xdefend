@@ -857,7 +857,7 @@ func (g *Guard) Decide(info Info) (d Decision) {
 				if hit.Kind == "route" {
 					reason = "decoy_route"
 				}
-				g.containFor(reason, info, hit.DecoyID, hit.Kind)
+				g.containFor(reason, info, hit.DecoyID, hit.Kind, hit.basic)
 			}
 			if hit.Kind == "route" {
 				// TARPIT: decoy routes only, never a canary's 401

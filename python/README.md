@@ -229,8 +229,10 @@ guard.honey_read(customer_id, {"method": "GET", "url": request.path, "headers": 
   record; never a later request from the blocked source. A route hit or a honey read evicts or isolates only on a
   same-origin script request (`Sec-Fetch-*`, or an `Origin` whose host is `Host`) with an identity; a route isolates
   only when listed in `isolate_on_route`. A canary always rotates, but it evicts or isolates only on a same-origin
-  script request or on a request with no browser marks at all (no `Sec-Fetch-*`, no `Origin`: a server-side client),
-  so a cross-site page that makes a victim's browser send the canary never ends the victim's own session. Dedupe per
+  script request, or on a request with no browser marks at all (no `Sec-Fetch-*`, `Origin`, `Upgrade-Insecure-Requests`
+  or `Referer` from another origin: a server-side client) that also carries no ambient browser credentials (no `Cookie`
+  header, and the canary not sent as HTTP Basic credentials, which a browser resends on its own), so a cross-site page
+  that makes a victim's browser send the canary never ends the victim's own session. Dedupe per
   (hook, key) for `dedupe_seconds` (default 300, 10-86400; evict keyed on a SHA-256 of the length-prefixed whole
   session and user ids, stamped when the hook starts), rotate once per key per process, each hook at most
   `max_per_minute` (default 30, 1-1000). Option names take snake or camel case.
@@ -246,12 +248,16 @@ guard.honey_read(customer_id, {"method": "GET", "url": request.path, "headers": 
   back a later one: a sync hook on its own daemon thread, an `async def` hook as its own task when the decision is made
   on an event loop. With no loop, an `async def` hook runs with `asyncio.run` on its thread when your process has
   loaded asyncio; in a process that never loaded it, an async hook that awaits anything is reported to `on_error` and
-  not run (use a sync hook on WSGI). A raise goes to `on_error`; the answer never changes. A thread or task that cannot
-  be started (or more than 256 hooks still running) marks that call failed, frees its dedupe entry so a later hit
-  retries it, and tells `on_error`.
+  not run (use a sync hook on WSGI). A raise goes to `on_error`; the answer never changes. An `async def` hook gets 30
+  seconds (`HOOK_TIMEOUT_S`), then it is cancelled, counted failed and `on_error` is told; a sync hook cannot be
+  stopped, so give one that calls a network its own timeout. A thread or task that cannot be started, one cancelled
+  before it ran, or one over the limit of 256 running calls of the same hook (`LIVE_MAX`, per hook: stalled evicts
+  never block a rotate) marks that call failed, frees its dedupe entry so a later hit retries it, and tells
+  `on_error` (a cancelled task: counted failed, no `on_error`).
 - **Tarpit:** `trap["tarpit"]` (`True` or `{"delay_ms": 5000 (max 30000), "max_concurrent": 32 (max 1024)}`) holds a
   decoy route's 404 and an already-blocked source's 403, never a canary's 401, a rule's 403 or a 429. At most **one
-  waiting request per source**; with every slot taken the answer goes out at once. ASGI: `asyncio.sleep` on the
+  waiting request per source**, keyed as the guard keys a source (an IPv6 address by its /64, an IPv4-mapped IPv6
+  address as IPv4); with every slot taken the answer goes out at once. ASGI: `asyncio.sleep` on the
   server's loop, ended by `http.disconnect` (the package never imports asyncio; it uses the module the server already
   loaded); Django's async path awaits it on the loop too. WSGI and sync Django: the wait holds a worker thread and a
   WSGI server cannot report a hang-up, so sync waits are capped separately: **at most 1 at once unless you set

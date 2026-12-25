@@ -7,6 +7,7 @@ package xdefend
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -594,4 +595,118 @@ func TestContainAStalledHookNeverHoldsBackALaterOne(t *testing.T) {
 	}
 	close(release)
 	settle(g)
+}
+
+// ---- XD025C: second fix round (REVIEW-AUTO-XD025.md items 6-7, 9 and the 20:50 Go note) ----------------------------
+
+func TestContainTarpitOneWaitPerSourceKey(t *testing.T) {
+	g := ctGuard(&Trap{Tarpit: &Tarpit{DelayMs: Num(3000), MaxConcurrent: Num(8)}}, nil, nil)
+	for _, p := range [][2]string{{"2001:db8:1:2::10", "2001:db8:1:2::20"}, {"203.0.113.5", "::ffff:203.0.113.5"}, {"unix-socket", "unix-socket"}} {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan bool)
+		go func() { done <- g.Tarpit(ctx, p[0]) }()
+		for g.Contain().Tarpit.Active == 0 {
+			time.Sleep(time.Millisecond)
+		}
+		if g.Tarpit(context.Background(), p[1]) {
+			t.Fatalf("%s then %s: one source key, one wait", p[0], p[1])
+		}
+		cancel()
+		<-done
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for _, s := range []string{"sock-a", "sock-b"} {
+		go g.Tarpit(ctx, s)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for g.Contain().Tarpit.Active != 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if a := g.Contain().Tarpit.Active; a != 2 {
+		t.Fatalf("two different unparsable sources each wait (raw fallback): active %d", a)
+	}
+}
+
+func TestContainUnmarkedCanaryWithAmbientCredsRotatesOnly(t *testing.T) {
+	basic := "Basic " + base64.StdEncoding.EncodeToString([]byte("user:"+ctCanary))
+	mk := func(kv ...string) map[string]string {
+		h := map[string]string{"X-User": "victim", "X-Session": "vs", "Authorization": "Bearer " + ctCanary}
+		for i := 0; i+1 < len(kv); i += 2 {
+			h[kv[i]] = kv[i+1]
+		}
+		return h
+	}
+	for i, h := range []map[string]string{mk("Authorization", basic), mk("Cookie", "sid=vs"),
+		mk("Referer", "https://evil.example/x", "Host", "app.example"), mk("Upgrade-Insecure-Requests", "1"),
+		mk("Referer", "not a url", "Host", "app.example"), mk("Referer", "https://app.example/")} {
+		rec := &ctRec{}
+		tr := rec.trap()
+		tr.Components["d-canary"] = "payments"
+		g := ctGuard(tr, nil, nil)
+		g.Decide(ctInfo("203.0.113.23"+string(rune('0'+i)), "/", h))
+		settle(g)
+		if rec.got() != "rotate:stripe-live" {
+			t.Fatalf("ambient case %d %v: %q", i, h, rec.got())
+		}
+	}
+	same := func(kv ...string) map[string]string {
+		h := mk(kv...)
+		for k, v := range ctSame {
+			h[k] = v
+		}
+		return h
+	}
+	for i, h := range []map[string]string{mk("Referer", "https://app.example/p", "Host", "app.example"),
+		same("Authorization", basic), same("Cookie", "sid=1")} {
+		rec := &ctRec{}
+		tr := rec.trap()
+		tr.Components["d-canary"] = "payments"
+		g := ctGuard(tr, nil, nil)
+		g.Decide(ctInfo("203.0.113.24"+string(rune('0'+i)), "/", h))
+		settle(g)
+		if rec.got() != want("rotate:stripe-live,isolate:payments,evict:vs|victim") {
+			t.Fatalf("allowed case %d %v: %q", i, h, rec.got())
+		}
+	}
+	// through the middleware (lower-case node headers, r.Host): a Basic canary from a plain client still only rotates
+	rec := &ctRec{}
+	g := ctGuard(rec.trap(), nil, nil)
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr, r.Host = "203.0.113.250:1", "app.example"
+	r.Header.Set("Authorization", basic)
+	r.Header.Set("X-Session", "vs")
+	g.Middleware(http.NotFoundHandler()).ServeHTTP(httptest.NewRecorder(), r)
+	settle(g)
+	if rec.got() != "rotate:stripe-live" {
+		t.Fatalf("middleware Basic canary: %q", rec.got())
+	}
+}
+
+func TestContainStalledEvictsNeverBlockRotate(t *testing.T) {
+	old := containLiveMax
+	containLiveMax = 2
+	defer func() { containLiveMax = old }()
+	release, rotated := make(chan struct{}), make(chan struct{}, 1)
+	errs := &ctErrs{}
+	g := ctGuard(&Trap{Identify: func(i Info) Identity { return Identity{SessionID: i.Headers.Get("X-Session")} },
+		OnEvict:  func(Identity, ContainContext) error { <-release; return nil },
+		OnRotate: func(string, ContainContext) error { rotated <- struct{}{}; return nil },
+		Keys:     map[string]string{"d-canary": "k"}}, errs, nil)
+	defer func() { close(release); settle(g) }()
+	for i := 0; i < 3; i++ {
+		g.Decide(ctInfo("203.0.113.1"+string(rune('0'+i)), "/admin/backup.zip", ctWho(map[string]string{"X-Session": "s" + string(rune('0'+i))})))
+	}
+	if errs.has("evict hook not started") != 1 {
+		t.Fatalf("the third evict hits the evict cap: %v", errs.l)
+	}
+	if f := g.Contain().Hooks.Failed; f != 1 {
+		t.Fatalf("refused evict counted failed: %d", f)
+	}
+	g.Decide(ctInfo("203.0.113.20", "/", map[string]string{"Authorization": "Bearer " + ctCanary}))
+	select {
+	case <-rotated:
+	case <-time.After(2 * time.Second):
+		t.Fatal("rotate still runs while evicts are stalled")
+	}
 }
