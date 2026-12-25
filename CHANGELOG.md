@@ -11,10 +11,13 @@
   temp folder) and an older
   valid blob copied back over a record is treated as empty and reported once to `onError` (was: trusted again), even
   when the older APCu counter is put back with it; the next write replaces it. Limits: someone who can write APCu can
-  still wipe or lock the records (why APCu is for single-app PHP-FPM masters only); when the counter file cannot be
-  read the APCu copy is the reference for that read; a write APCu refuses after its count is raised, or a worker killed
-  in between, leaves that record empty until the next write; a counter file removed by a temp-folder cleaner restarts
-  the count from the APCu copy (at 1 if that is gone too), after which an older blob can be trusted again. Upgrade: a record's 0.1.8 blob is read against the APCu
+  still wipe or lock the records (why APCu is for single-app PHP-FPM masters only); a counter file that exists but
+  cannot be read fails closed (that record reads as empty and is not written, told once; removing the file resets it);
+  a write APCu refuses after its count is raised, or a worker killed in between, leaves that record empty until the
+  next write; a counter file removed by a temp-folder cleaner restarts the count from the APCu copy (taken only as a
+  whole number below 10^15; at 1 if that is gone too), after which an older blob can be trusted again. While a write
+  is in flight a reader retries for about 1 ms, then reads the last committed blob (one count below), so a blocked
+  caller stays blocked while its own record is rewritten. Upgrade: a record's 0.1.8 blob is read against the APCu
   counter until its first 0.1.9 write (a missing counter file never counts as 0); that write starts the file above
   both counts and switches the record to a new MAC no 0.1.8 blob passes. A write APCu refuses (memory full) is now
   reported once to `onError`

@@ -272,15 +272,18 @@ guard object lives across requests there and already keeps the tables.
   stores the blob, which carries that count inside its MAC, so while its counter file reads no two blobs of a record
   share a count, even when a counter write fails (a full or unwritable temp folder stores nothing). A blob below the file's count (an older valid
   blob written back, even together with an older APCu counter, which is only a copy) is treated as empty, `onError` is
-  told once, as for a failed MAC, and the next write replaces it; a blob below its count while a write holds the lock is
-  that write in flight, read as empty and not reported. **Limits:** someone who can write APCu can still wipe or lock
-  your records (treated as empty / store busy); if the counter file cannot be read (an I/O error, or it does not hold a
-  count), the APCu copy is the reference for that read and the next write counts on from it, both of which such a
-  writer can set back; a write that APCu refuses after its count is raised leaves that record empty until the next
-  write, and a worker killed between the two steps does too (reported once as a replay); and a counter file removed
-  from the folder (a temp-folder cleaner) makes its record's blob fail the MAC check (reported) until the next write,
-  which restarts the count from the APCu copy: if that copy is gone as well (APCu restarted, or deleted by an APCu
-  writer), the count restarts at 1 and an older blob of that record captured before can be trusted again. **Upgrading from 0.1.8:** until a record's first 0.1.9 write (no counter file yet), its 0.1.8 blob is read
+  told once, as for a failed MAC, and the next write replaces it. While a write holds the record's lock (its count
+  raised, its blob, encoded and MACed beforehand, not yet stored), a reader retries for about 1 ms and then reads the
+  blob one count below, the last one committed, so a block stays in force while its own record is being rewritten; an
+  older blob seen during a write reads as empty and is not reported. A counter file that exists but cannot be read (an
+  I/O error, or it does not hold a count of at most 18 digits) fails closed: its record reads as empty, is not written
+  and `onError` is told once; remove the file to reset the record. **Limits:** someone who can write APCu can still
+  wipe or lock your records (treated as empty / store busy); a write that APCu refuses after its count is raised leaves
+  that record empty until the next write, and a worker killed between the two steps does too (reported once as a
+  replay); and a counter file removed from the folder (a temp-folder cleaner, or the reset above) makes its record's
+  blob fail the MAC check (reported) until the next write, which restarts the count from the APCu copy (used only as a
+  whole number below 10^15, else ignored): if that copy is gone as well (APCu restarted, or deleted by an APCu writer),
+  the count restarts at 1 and an older blob of that record captured before can be trusted again. **Upgrading from 0.1.8:** until a record's first 0.1.9 write (no counter file yet), its 0.1.8 blob is read
   against the APCu counter, as 0.1.8 did (a missing file never counts as 0); that write starts the file above both the
   APCu counter and the blob's count, and from then on blobs carry a new MAC (`v3`) that no 0.1.8 blob passes. A record
   written by 0.1.7 or earlier (no count) is read until that first write. If APCu refuses a write (memory full),
