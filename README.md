@@ -1124,7 +1124,7 @@ case marked `requires` runs only in the ports that advertise that capability).
   `X-Lighttpd-Send-File` header: the front server sends a file the guard never sees; every runtime), `upgrade` (a 101
   or hijacked connection; Go, JVM, .NET, Ruby (a Rack hijack), Rust), `unscanned` (Go `Check`, which cannot see the
   response (`CheckWrap` can); Python: a body sent before the head; Rust: the plain tower layer), `async` (JVM after `startAsync()`;
-  Python: a Django async streaming response), `file` (Python: an ASGI pathsend), `stream` (PHP: a non-seekable PSR-15
+  Python: a block-mode Django async streaming response under WSGI), `file` (Python: an ASGI pathsend), `stream` (PHP: a non-seekable PSR-15
   body or an unreadable file response; Ruby: a Rack 3 streaming body), `buffer` (PHP: the app removed the guard's
   output buffer, or output buffering could not start), and `scan_timeout` (JavaScript Worker). The feeds formatters
   (`describeFeedEvent` and every port's copy) give each its own sentence, word for word the same in every runtime
@@ -1162,8 +1162,9 @@ Each port's own README has the full detail; the residuals below are copied from 
   the body: its UTF-8 reading still counts), `partial` (a clean, non-empty 206 / `Content-Range` body; `charset` wins),
   `offload`, and the Python-only `file` (an app that sends a pathsend anyway), `async` and
   `unscanned` (a body sent before the head). Compression: Django lists `GZipMiddleware` ABOVE `XDefendMiddleware` (with
-  the tripwire on, the middleware refuses to start otherwise). Left: a Django async streaming response is delivered
-  unscanned (`not_scannable`); `on_timeout` has no effect.
+  the tripwire on, the middleware refuses to start otherwise). Under ASGI the middleware runs async, so a Django async
+  streaming response is held in block mode (up to `maxScan`) and counted in observe mode. Left: under WSGI a block-mode
+  async streaming response is delivered with `not_scannable` (`async`); `on_timeout` has no effect.
 - **Go** — `xdefend.New(xdefend.Options{ResponseTripwire: &xdefend.ResponseTripwire{Markers: []string{...}}})`, then
   `g.Middleware`. Scans as UTF-8, in the Content-Type charset (ISO-8859-1 / US-ASCII, windows-1252, UTF-16, UTF-32) and
   as UTF-16 after a byte-order mark; any other named charset is read as UTF-8 only. `Flush()` in block mode scans what is

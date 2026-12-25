@@ -61,8 +61,9 @@ _WARN = {
              "that extension but used it anyway). Each such response gets a not_scannable event"),
     "charset": ("response tripwire: a response declares the charset %s, which cannot be decoded; only its UTF-8 "
                 "reading was scanned. Each such response gets a not_scannable event"),
-    "async": ("response tripwire: a %s cannot be read by the synchronous Django middleware and was not scanned. "
-              "Each such response gets a not_scannable event"),
+    "async": ("response tripwire: a %s cannot be held by the synchronous Django middleware (a WSGI server, or a sync "
+              "middleware chain) and was not scanned; serve it under ASGI, where XDefendMiddleware runs async and holds "
+              "it. Each such response gets a not_scannable event"),
     "unscanned": ("response tripwire: %s, so it was not scanned. Each such response gets a not_scannable event"),
     "offload": ("response tripwire: a response carries %s, so the front server (nginx, Apache, LiteSpeed, lighttpd) "
                 "sends a file the guard never sees; only the body the app wrote was scanned. Each such response gets a "
@@ -889,7 +890,104 @@ def django_response(guard, info, response, make_refusal):
     return out
 
 
-def _django_scan(s, guard, response, make_refusal):
+async def _aobserved(s, source, guard):
+    """_observed for an async streaming_content: yielded unchanged, the first max_scan bytes counted; recorded at
+    max_scan, at the end, or when the response is closed early (finally)."""
+    try:
+        async for chunk in source:
+            if not s.reported:
+                try:
+                    s.add(chunk)
+                    if s.full:
+                        s.report()
+                except Exception as e:
+                    guard._on_error(e)
+            yield chunk
+    finally:
+        s.report()
+
+
+async def _achain(held, ait, exc=None):
+    for c in held:
+        yield c
+    if exc is not None:
+        raise exc
+    if ait is None:
+        return
+    while True:
+        try:
+            c = await ait.__anext__()
+        except StopAsyncIteration:
+            return
+        yield c
+
+
+async def _aclose(guard, response, ait):
+    for close in (getattr(ait, "aclose", None), getattr(response, "close", None)):
+        if close is None:
+            continue
+        try:
+            r = close()
+            if hasattr(r, "__await__"):
+                await r
+        except Exception as e:
+            guard._on_error(e)
+
+
+_HOLD_ASYNC = object()   # _django_scan: an async streaming body that the async middleware must hold (block mode)
+
+
+async def django_response_async(guard, info, response, make_refusal):
+    """django_response for the async middleware (ASGI): an async streaming response is held in block mode (up to
+    max_scan bytes, never more) and refused or released, as a sync one."""
+    s = _Scan(guard, info)
+    out = _django_scan(s, guard, response, make_refusal, can_await=True)
+    if out is _HOLD_ASYNC:
+        out = await _django_hold_async(s, guard, response, make_refusal)
+    if out is response:
+        s.offload_release()
+    return out
+
+
+async def _django_hold_async(s, guard, response, make_refusal):
+    try:
+        ait = response.streaming_content.__aiter__()
+    except Exception as e:   # fail open: delivered, and never silent
+        guard._on_error(e)
+        s.not_scannable("async", "async streaming response")
+        return response
+    held = []
+    try:
+        while not s.full:
+            try:
+                chunk = await ait.__anext__()
+            except StopAsyncIteration:
+                ait = None
+                break
+            held.append(chunk)
+            s.add(chunk)
+    except Exception as e:   # the view's own iterator raised: what it gave is decided first
+        n = s.count()
+        if n:
+            s.event("blocked", n)
+            await _aclose(guard, response, None)
+            return make_refusal()
+        response.streaming_content = _achain(held, None, e)   # clean: deliver it, then the view's error
+        return response
+    try:
+        n = s.count()
+    except Exception as e:   # fail open: what is held is delivered
+        guard._on_error(e)
+        n = 0
+    if n:
+        s.event("blocked", n)
+        await _aclose(guard, response, ait)
+        return make_refusal()
+    response.streaming_content = _achain(held, ait)
+    return response
+
+
+def _django_scan(s, guard, response, make_refusal, can_await=False):
     block = guard.mode() == "block"
     try:
         enc = _encoded(response.get("Content-Encoding") if hasattr(response, "get") else "")
@@ -904,7 +1002,13 @@ def _django_scan(s, guard, response, make_refusal):
         s.set_type(ct)
         s.set_head(getattr(response, "status_code", 200), (response.get("Content-Range") if hasattr(response, "get") else "") or "")
         if streaming and getattr(response, "is_async", False):
-            s.not_scannable("async", "async streaming response")
+            if block and not sse:
+                if can_await:
+                    return _HOLD_ASYNC   # the async middleware holds it (django_response_async)
+                s.not_scannable("async", "async streaming response")
+                return response
+            # observe mode, or a block-mode event stream delivered live: counted as it goes out
+            response.streaming_content = _aobserved(s, response.streaming_content, guard)
             return response
         if not streaming:
             s.add(response.content)

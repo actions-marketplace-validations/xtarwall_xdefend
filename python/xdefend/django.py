@@ -4,9 +4,14 @@ in settings.XDEFEND (a dict, e.g. {"mode": "block"}). Django is imported only wh
 With the response tripwire on, any compression middleware (django.middleware.gzip.GZipMiddleware) must be listed
 ABOVE (before) XDefendMiddleware in MIDDLEWARE: Django runs the response through MIDDLEWARE bottom-up, so GZip then
 compresses AFTER the tripwire scanned the plaintext body. Listed below it, every response would reach the tripwire
-already compressed and pass unscanned, so the middleware refuses to start (ImproperlyConfigured)."""
+already compressed and pass unscanned, so the middleware refuses to start (ImproperlyConfigured).
+
+The middleware is sync and async capable: under ASGI it runs async, so the response tripwire also holds an async
+StreamingHttpResponse in block mode (up to max_scan bytes) and counts it in observe mode. Under WSGI (or a sync chain)
+an async streaming response in block mode cannot be held: it is delivered with a not_scannable event (reason async)."""
 
 import re
+import sys
 
 from .adapters import fallback_info_environ, info_from_environ, spool_stream
 from .guard import create_guard
@@ -37,20 +42,55 @@ def _check_order(middleware):
             "XDefendMiddleware: it then compresses after the scan." % late[0])
 
 
+def _loaded(name, attr):
+    """an attribute of a module that is already loaded (Django imports asgiref and inspect itself); this package
+    imports neither (no-network import allowlist)."""
+    m = sys.modules.get(name)
+    return getattr(m, attr, None) if m is not None else None
+
+
+def _is_async(fn):
+    """Django's own test (asgiref.sync.iscoroutinefunction) when loaded, else an async def or a marked callable."""
+    test = _loaded("asgiref.sync", "iscoroutinefunction") or _loaded("inspect", "iscoroutinefunction")
+    if test is not None:
+        try:
+            return bool(test(fn))
+        except Exception:
+            pass
+    code = getattr(fn, "__code__", None)
+    return bool(code is not None and code.co_flags & 0x80)   # CO_COROUTINE
+
+
+def _mark_async(obj):
+    """mark the middleware instance as a coroutine function, as Django's own async-capable middleware does."""
+    for mod in ("asgiref.sync", "inspect"):   # inspect.markcoroutinefunction: Python 3.12+
+        mark = _loaded(mod, "markcoroutinefunction")
+        if mark is not None:
+            try:
+                mark(obj)
+                return
+            except Exception:
+                pass
+
+
 class XDefendMiddleware(object):
     _refusal = staticmethod(_forbidden)
 
     sync_capable = True
-    async_capable = False
+    async_capable = True
 
     def __init__(self, get_response):
         from django.conf import settings  # lazy: the package never needs Django to import
         self.get_response = get_response
+        self._async = _is_async(get_response)
+        if self._async:
+            _mark_async(self)
         self.guard = create_guard(**dict(getattr(settings, "XDEFEND", None) or {}))
         if self.guard._trip is not None:
             _check_order(getattr(settings, "MIDDLEWARE", None))
 
-    def __call__(self, request):
+    def _before(self, request):
+        """the request half: (None, (info, trip, token)) to call the view, or (the guard's answer, None)."""
         info = None   # bound before decide(): a decide() that raises still gets the response tripwire (fail open on
         try:          # the guard, never on the tripwire), as the ASGI / WSGI adapters do
             def read_body(cap):
@@ -100,21 +140,51 @@ class XDefendMiddleware(object):
                     token = django_block_request(request)
                 except Exception as e:  # fail open: the view gets the request unchanged
                     self.guard._on_error(e)
+            return None, (info, trip, token)
+        return self._answer(d), None
+
+    def _restore(self, request, token):
+        if token is not None:
             try:
-                response = self.get_response(request)
-            finally:
-                if token is not None:
-                    try:
-                        from .tripwire import django_restore_request
-                        django_restore_request(request, token)
-                    except Exception as e:
-                        self.guard._on_error(e)
-            if trip:
-                # RESPONSE TRIPWIRE (opt-in): scan the view's response; GZipMiddleware sits ABOVE this middleware in
-                # MIDDLEWARE (checked at start-up), so it compresses after the scan
-                from .tripwire import django_response
-                return django_response(self.guard, info, response, self._refusal)
-            return response
+                from .tripwire import django_restore_request
+                django_restore_request(request, token)
+            except Exception as e:
+                self.guard._on_error(e)
+
+    def __call__(self, request):
+        if self._async:
+            return self._acall(request)
+        answer, go = self._before(request)
+        if go is None:
+            return answer
+        info, trip, token = go
+        try:
+            response = self.get_response(request)
+        finally:
+            self._restore(request, token)
+        if trip:
+            # RESPONSE TRIPWIRE (opt-in): scan the view's response; GZipMiddleware sits ABOVE this middleware in
+            # MIDDLEWARE (checked at start-up), so it compresses after the scan
+            from .tripwire import django_response
+            return django_response(self.guard, info, response, self._refusal)
+        return response
+
+    async def _acall(self, request):
+        answer, go = self._before(request)
+        if go is None:
+            return answer
+        info, trip, token = go
+        try:
+            response = await self.get_response(request)
+        finally:
+            self._restore(request, token)
+        if trip:
+            # the async half: an async StreamingHttpResponse is held here in block mode (never past max_scan)
+            from .tripwire import django_response_async
+            return await django_response_async(self.guard, info, response, self._refusal)
+        return response
+
+    def _answer(self, d):
         from django.http import HttpResponse
         r = d["respond"]
         resp = HttpResponse(r["text"], status=r["status"], content_type=SPEC["guard"]["responses"]["contentType"])

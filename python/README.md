@@ -185,8 +185,12 @@ Python never lets a response pass unscanned silently (the cases' `expectStrict` 
   tripwire).
 - Observe mode records at `max_scan` bytes, else when the body ends, the app returns or raises, or the server closes
   the response early. A block-mode `text/event-stream` is delivered live but still counted (a marker = `observed`).
-- Residuals: a Django async streaming response is delivered unscanned (`not_scannable`); Python has no response flush,
-  so nothing is ever sent before the scan decides; `on_timeout` is validated but has no effect.
+- Django async: `XDefendMiddleware` is sync and async capable, so under ASGI it runs async and an async
+  `StreamingHttpResponse` is held in block mode (up to `max_scan` bytes, never more; a hit is refused with 403) and
+  counted in observe mode or as a `text/event-stream`.
+- Residuals: under WSGI (or a sync middleware chain) a block-mode async streaming response cannot be held and is
+  delivered with `not_scannable` (`async`); Python has no response flush, so nothing is ever sent before the scan
+  decides; `on_timeout` is validated but has no effect.
 
 ## Identity deny-list (opt-in, default OFF)
 
