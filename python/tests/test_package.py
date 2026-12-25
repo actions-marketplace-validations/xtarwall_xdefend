@@ -19,6 +19,12 @@ NETWORK = re.compile(r"^\s*(?:import|from)\s+(?:socket|ssl|http|urllib|urllib3|r
 
 def test_no_network_code_in_the_package():
     assert SOURCES
+    # contain.py's ASGI tarpit sleeps on the asyncio the HOST server already loaded (sys.modules), never importing it;
+    # that lookup is allowed there only, and only for asyncio
+    for p in SOURCES:
+        src = open(p, encoding="utf-8").read()
+        if "asyncio" in re.findall(r"sys\.modules\.get\(([^)]*)\)", src.replace('"', "")):
+            assert os.path.basename(p) == "contain.py", p
     for p in SOURCES:
         src = open(p, encoding="utf-8").read()
         hit = NETWORK.search(src)

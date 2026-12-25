@@ -349,12 +349,13 @@ final class XDefend
         }
     }
 
-    /** a store error: a busy record or refused default folders are told once (not on every request), others each time */
+    /** a store error: a busy record, a full APCu, a record's unusable counter file or refused default folders are told once (not on every request), others each time */
     private function storeError(\Throwable $e): void
     {
         $m = $e->getMessage();
-        if ($m === SharedState::BUSY || $m === SharedState::NO_FOLDER) {
-            SharedState::tellOnce($this->userOnError ? fn (\Throwable $x) => $this->onError($x) : null, $m, $m === SharedState::BUSY ? $this->store : null);
+        if ($m === SharedState::BUSY || $m === SharedState::NO_FOLDER || $m === SharedState::APCU_FULL
+            || $m === SharedState::COUNTER_BAD || $m === SharedState::COUNTER_FULL) {
+            SharedState::tellOnce($this->userOnError ? fn (\Throwable $x) => $this->onError($x) : null, $m, $m === SharedState::NO_FOLDER ? null : $this->store);
             return;
         }
         $this->onError($e);
@@ -425,8 +426,8 @@ final class XDefend
                 return $change() === false ? null : $this->export();
             }, $budgetNs);
         } catch (\Throwable $e) {
-            if ($e->getMessage() === SharedState::BUSY) {
-                $this->storeError($e); // the store stays on: only this change is kept in this request alone
+            if (in_array($e->getMessage(), [SharedState::BUSY, SharedState::APCU_FULL, SharedState::COUNTER_BAD, SharedState::COUNTER_FULL], true)) {
+                $this->storeError($e); // the store stays on: only this change is kept in this request alone (told once)
             } else {
                 $this->storeFailed($e);
             }
@@ -572,6 +573,13 @@ final class XDefend
     /**
      * true when $ip may stand for many visitors: not an IP, private, loopback, link-local, unique-local, reserved,
      * CGNAT 100.64.0.0/10, or a published CDN edge range (EDGE_V4 / EDGE_V6). IPv4-mapped IPv6 is judged as its IPv4.
+     * An IPv6 address is judged in its full hex spelling: PHP's IPv6 parser (fixup_ip in ext/filter, every version)
+     * rewrites the first 96 bits of ANY address written with a dotted IPv4 tail to ::ffff:, which 8.3+ call reserved
+     * and 8.2 does not, so "2a01:600::90.90.90.90" and "2a01:600::5a5a:5a5a" answered differently by PHP build; in hex
+     * the dotted tail never reaches filter_var. Ranges PHP 8.2's FILTER_FLAG_NO_RES_RANGE calls reserved and 8.3+ do
+     * not are pinned as shared: the documentation prefix 2001:db8::/32, ORCHID 2001:10::/28, 5f::/16 and 3ff3::/16
+     * (unallocated, never routed). So is ::/96 (deprecated IPv4-compatible, never routed). With these the answer is
+     * the same on PHP 8.2 and 8.3+ (0.1.9 item 20 and REVIEW-XD-PR77; ext/filter source read for 8.2, 8.3 and 8.5).
      */
     public static function sharedAddress($ip): bool
     {
@@ -582,6 +590,12 @@ final class XDefend
             $k = self::sourceKeys($ip);
             if ($k !== null && strpos($k[0], ':') === false) {
                 $ip = $k[0]; // IPv4-mapped IPv6 (::ffff:a.b.c.d or the hex form) is judged as its IPv4
+            } else {
+                $b6 = inet_pton($ip);
+                if ($b6 === false || strlen($b6) !== 16) {
+                    return true;
+                }
+                $ip = implode(':', str_split(bin2hex($b6), 4)); // full hex: no dotted tail for PHP's parser to rewrite
             }
         }
         if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
@@ -593,6 +607,16 @@ final class XDefend
         }
         if (strlen($bin) === 4 && (ord($bin[0]) === 100 && (ord($bin[1]) & 0xC0) === 64)) {
             return true; // CGNAT 100.64.0.0/10 (not in PHP's ranges)
+        }
+        if (strlen($bin) === 16 && strncmp($bin, "\x20\x01", 2) === 0
+            && (($bin[2] === "\x0d" && $bin[3] === "\xb8") || ($bin[2] === "\x00" && (ord($bin[3]) & 0xF0) === 0x10))) {
+            return true; // 2001:db8::/32 (documentation) and 2001:10::/28 (ORCHID): reserved on PHP 8.2 only, pinned
+        }
+        if (strlen($bin) === 16 && strncmp($bin, str_repeat("\0", 12), 12) === 0) {
+            return true; // ::/96, deprecated IPv4-compatible, never routed
+        }
+        if (strlen($bin) === 16 && (strncmp($bin, "\x00\x5f", 2) === 0 || strncmp($bin, "\x3f\xf3", 2) === 0)) {
+            return true; // 5f::/16 and 3ff3::/16: unallocated; reserved on PHP 8.2 only, pinned
         }
         $idx = self::$edgeIndex ??= self::buildEdgeIndex();
         $fam = strlen($bin) === 4 ? 4 : 6;

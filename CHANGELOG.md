@@ -1,7 +1,111 @@
 # Changelog
 
-## Unreleased (0.1.9)
+## Unreleased
 
+- **Python and Go: contain hooks and the bounded tarpit (opt-in, off by default), ported from the JS package with stricter rules (part of #24).**
+  The same three switches (contain on, the app's own block mode with blocking allowed, the hook supplied), the same
+  signals (the request that itself hit a decoy route, presented a canary key, or read a honey record), the same hooks
+  (identify, evict, rotate, isolate; `keys`, `components`, `isolate_on_route`), the same-origin script gate for routes
+  and honey reads, dedupe (default 300 s, rotate once per process) and per-hook minute caps (default 30). Each hook call
+  runs on its own (thread / task / goroutine), never on the request path, so a stalled hook never holds back a later
+  one; a raise, error or panic goes to `on_error` / `OnError`; at most 256 calls of each hook run at once (stalled evicts
+  never block a rotate), and a Python `async def` hook is cancelled after 30 s. A canary always rotates but evicts or
+  isolates only on a same-origin script request, or on a request with no browser marks (no `Sec-Fetch-*`, `Origin`,
+  `Upgrade-Insecure-Requests` or cross-origin `Referer`) and no ambient browser credentials (no `Cookie`, the canary
+  not in HTTP Basic credentials), so a cross-site page cannot make a victim's browser end the victim's session. Identities reach `on_evict` / `OnEvict` whole (over 4,096
+  bytes: refused, `on_error` told); the evict dedupe key is a SHA-256 of the length-prefixed values, stamped when the
+  hook starts. A call that cannot start (Python: a thread / task that cannot start or a task cancelled before it ran;
+  both: the hook's running limit reached) marks the call failed and frees its dedupe entry. The tarpit
+  holds a decoy route's 404 and an already-blocked source's 403 only (default 5,000 ms, at most 30,000; at most 32 at
+  once, at most 1,024; at most one waiting request per source, an IPv6 source keyed by its /64); with every slot taken the answer goes out at once. Python: `contain=True`,
+  `trap={...}`, `guard.honey_read`, `guard.tarpit(cancel, source, multithread)` / `await guard.tarpit_async(disconnected, source)`, `guard.contain()`;
+  WSGI and Django under WSGI wait on the worker thread, so sync waits are at most 1 at once unless `max_concurrent` is
+  set explicitly, and none on a single-threaded server (`wsgi.multithread` false); Django's async path awaits on the
+  loop, ASGI sleeps on the event loop and stops on `http.disconnect`. Go: `Options.Contain`, `Options.Trap`,
+  `Decision.Tarpit`, `Guard.Tarpit(ctx, source)`, `Guard.HoneyRead`,
+  `Guard.Contain()`; `Check`, `CheckWrap` and `Middleware` hold the answer and stop when `r.Context()` is done.
+  Stricter than the JS package for now (the browser gate on a canary, whole identities, one wait per source, the
+  sync cap); JS gets the same next. JVM, PHP, Ruby, .NET, Rust and the front door do not have contain yet. `conformance/cases.json` is unchanged: contain
+  never changes a status.
+
+## 0.1.9 (25 December 2026)
+
+The JavaScript package `@xtarwall/xdefend` (npm, JSR) and the Python, JVM, .NET and Ruby packages move to 0.1.9; Go is tagged
+`go/v0.1.9` and the PHP split `v0.1.9`. The Rust crate moves to **0.4.0**, not 0.3.3: with `response_tripwire` set, an
+inner service's `Err` now reaches outer actix-web middleware as `xdefend::actix::Replayed` or `xdefend::actix::Blocked`
+(see the actix entry below), so a `cargo update` under `^0.3` could silently stop an existing `as_error::<MyErr>()` match.
+
+- **PHP shared store, APCu: tested against the real extension, and a replay counter.** The APCu backend had only run
+  against a stand-in; it now runs against APCu itself (locally APCu 5.2 on PHP 8.5; a new CI job `php-apcu` on PHP 8.2
+  and the latest PHP), including a `php -S` run where each request starts with fresh PHP state. Each record now has a
+  freshness counter, kept outside APCu (a `0600` file per record in the store folder beside the HMAC key, raised under
+  the record's file lock BEFORE the blob is stored; APCu holds only a copy), and each blob carries its count inside its
+  MAC, so while that file reads no two blobs of a record share a count (also when a counter write fails on a full
+  temp folder) and an older
+  valid blob copied back over a record is treated as empty and reported once to `onError` (was: trusted again), even
+  when the older APCu counter is put back with it; the next write replaces it. Limits: someone who can write APCu can
+  still wipe or lock the records (why APCu is for single-app PHP-FPM masters only); a counter file that exists but
+  cannot be read fails closed (that record reads as empty and is not written, told once; removing the file resets it);
+  a write APCu refuses after its count is raised leaves that record empty until the next write, and a worker killed in
+  between loses that record's blocks and holds for good (a caught replay is reported and reads as empty, like a wipe:
+  consistency and a report, not resistance to unblocking); upgrade with an FPM reload, not by swapping files under a
+  running pool (mixed 0.1.8/0.1.9 workers read each other's records as empty); a counter file removed by a temp-folder cleaner restarts the count from the APCu copy (taken only as a
+  whole number below 10^15; at 1 if that is gone too), after which an older blob can be trusted again. Reads follow
+  one rule: a reader that is not sure (a write in flight, a counter file caught mid-rename) never reads an active
+  block as gone; it settles under the record's lock (shared, non-blocking, ~1 ms of retries), and only there reports
+  a replay or an unreadable counter; with the lock busy the whole time it reads the newest MAC-valid blob at one count
+  below the counter (the last committed), so a blocked caller stays blocked while its own record is rewritten (a
+  real-APCu stress test: 4 writer processes, 4 readers, 10 000 reads, not one open; the head before this failed 534 of
+  them). The limit this leaves: during such a busy spell a copy of exactly the previous blob put back by an APCu writer
+  can be read, so a block added by the latest write can read as not there for that moment (it needs both an APCu
+  co-tenant and a busy lock). Upgrade: a record's 0.1.8 blob is read against the APCu
+  counter until its first 0.1.9 write (a missing counter file never counts as 0; a missing or out-of-range APCu copy
+  is reference 0, so any 0.1.8 blob that passes its MAC is read); that write starts the file above
+  both counts and switches the record to a new MAC no 0.1.8 blob passes. A write APCu refuses (memory full) is now
+  reported once to `onError`
+  and the store stays on (was: lost silently; found while reviewing the real-extension path, not by a failing run).
+- **PHP Laravel / Symfony in long-lived workers (Octane, Swoole, RoadRunner): a trusted-proxy list no longer carries
+  across requests.** A list set during one request after XDefend ran (Laravel's `TrustProxies` with `'*'` trusts that
+  caller's address) stayed in Symfony's process static and was used to judge the next request: a caller that touched a
+  decoy with a forged `X-Forwarded-For` on its second request was not blocked. The adapters now judge the next request
+  with the list they saw before it was set, and put the app's own list back right after; a list set at boot or before
+  XDefend is untouched. A request that ends in an exception with no response no longer leaves its list for the next
+  one either (the Symfony subscriber also closes on `kernel.finish_request`; an error that skips even that, such as a
+  rethrown `TypeError`, leaves the scope open and the next request is judged with the list XDefend saw when the failed
+  one entered). A list a listener before XDefend sets per request (the proxy the request came through) is always that
+  request's list, also after such an error (the Symfony subscriber notes the list at the start of `kernel.request`).
+  Limit: a list changed after XDefend's exit (`kernel.terminate`, Laravel's `terminate()`) still carries over. Tested
+  with several requests in one process, not in a running Octane server.
+- **JVM: the Spring Boot 3 and Ktor 3 examples now run in real apps, in CI.** `examples/jvm/spring-boot/` (embedded
+  Tomcat) wires the README's `FilterRegistrationBean` as written; `examples/jvm/ktor/` (Netty) wires the README's
+  interceptor. Each has a smoke test over real HTTP (no mocks) in block and observe mode: attack probe, clean `200`,
+  multipart within limits, decoy; Spring also the response tripwire on a page, on the `/error` page (ERROR dispatch) and
+  on a `DeferredResult` (ASYNC dispatch: refused with `403`). New workflow `jvm-examples` (JDK 21). README: the Spring
+  snippet is no longer "a sketch"; the Ktor sketch did not compile on Ktor 3 (`call` in an interceptor needs
+  `import io.ktor.server.application.*`) and is replaced by the tested one, which also reads the TCP peer
+  (`request.local`, not `origin`), sends the answer's headers and content type, and says what Ktor does not cover (the
+  guard does not read the body itself; no response tripwire outside the Servlet filter).
+- **Response tripwire, Go `CheckWrap` (new):** the response tripwire on the `Check` path, for echo, hand-rolled routers
+  and any `func(w, r)` chain (`pass, w2, r2, done := g.CheckWrap(w, r)`, `defer done()`). In block mode `w2` is finished
+  after `done` (a later write is refused with `ErrWriteAfterDone` and one `late_write_refused` event); a panicking
+  handler with nothing on the wire gets a bodyless 500. The echo recipe keeps `c.Response().Writer = w2` on a panic: an
+  outer `Recover`'s page is refused and the client keeps the 500 (a page written on the plain writer is never scanned and
+  must never echo the panic value). `done` must be deferred directly (`defer done()`, never wrapped). With `Middleware`,
+  a recovery mounted OUTSIDE the guard answers a panic on the plain writer, unscanned: mount it inside, or never echo the
+  panic value. Observe mode keeps a panicking handler's staged headers (block mode alone restores the wrap-time map). A
+  `Content-Encoding` set after the first Write (block mode defers the head, so it reaches the client) now gets a
+  not_scannable `encoding` event instead of passing silently.
+- **Response tripwire, Rust actix-web (new):** the middleware runs the tripwire (streaming bodies, `max_scan`, the
+  not_scannable reasons) and scans the page actix renders for an inner service's `Err`. **Type change:** with the
+  tripwire on, that `Err` reaches outer middleware as `xdefend::actix::Replayed` or `xdefend::actix::Blocked`; use
+  `xdefend::actix::original_error(&e).as_error::<MyErr>()` (or `cause()`) to reach the original error.
+- **Response tripwire, Django async (new):** under ASGI an async `StreamingHttpResponse` is held in block mode and
+  counted in observe mode (the request half and sync scans run off the event loop).
+- **Streaming-head delay (actix and Django ASGI, block mode):** a streaming body that is not `text/event-stream` is now
+  held until `max_scan` bytes (64 KiB by default) arrived or the stream ended, as the tower, ASGI and WSGI adapters
+  always did; before, it went out at once with a not_scannable event. A long-poll, NDJSON progress feed or token stream
+  sent as `application/json` therefore sends no head until then: serve it as `text/event-stream` or without the
+  tripwire. `on_timeout` still has no effect there (a time-bounded hold is planned).
 - **PHP `prepend.php`: a bad setting is logged once, not on every request.** A bad `XDEFEND_DECOYS` entry (or a bad
   response-tripwire setting) was written to the error log on every request, flooding FPM logs. It is now written once per
   process and, with the shared store, once per 24 h across requests and workers (a marker file in the store folder, as
@@ -20,10 +124,40 @@
   goes while a more crowded one exists, no table grows past its cap, and a new source is always counted. The shared
   store's safety-net trim ranks the same way. So a flood inside a /24 or /16 (or /48, /32) no longer resets a source's
   429 there while a below-threshold window can go, and a lone visitor's count and 429 survive an attacker with 1 to 20
-  /16s or /32s (tested, with the REVIEW-XD-PR72 repro tests still passing). Trade-off: a crowding network's own windows
-  at the threshold can go to make room for another network's new source.
+  /16s or /32s (tested, with the REVIEW-XD-PR72 repro tests still passing). The guarantee holds below `FAMILY_CAP`
+  (32) distinct networks: when a half holds one window in each of 32 /16s or /32s (31 attacker networks plus the
+  visitor's), every network ties and windows go oldest first, as in 0.1.7, so the visitor's count or 429 outlasts 24
+  more attacker requests and is reset within 32 (a regression test at 30, 31 and 32 networks, IPv4 and IPv6;
+  REVIEW-XD-019C's tie case). Trade-off: a crowding network's own windows at the threshold can go to make room for
+  another network's new source.
+- **PHP: `XDefend::sharedAddress()` answers the same on every supported PHP (8.2+).** PHP 8.2's
+  `FILTER_FLAG_NO_RES_RANGE` calls the IPv6 documentation prefix `2001:db8::/32`, ORCHID `2001:10::/28` and the
+  unallocated `5f::/16` and `3ff3::/16` reserved, and PHP 8.3+ do not. And PHP's IPv6 parser (every version) rewrites
+  the first 96 bits of any address written with a dotted IPv4 tail to `::ffff:`, which 8.3+ call reserved and 8.2 does
+  not, so `2a01:600::90.90.90.90` was shared on 8.3+ and public on 8.2 while its hex spelling `2a01:600::5a5a:5a5a`
+  was public on both. `sharedAddress()` now judges every IPv6 address in its full hex spelling, so a dotted tail answers
+  as the same address in hex, and pins all four ranges plus the deprecated IPv4-compatible `::/96` as shared (none is
+  routed on the internet, so no real visitor is affected). Whether a peer is carried over no longer depends on the
+  PHP build (PHP's `ext/filter` source read for 8.2, 8.3 and 8.5; CI runs 8.2 and the latest).
 - **Go README:** `go get github.com/xtarwall/xdefend/go@latest` (no pinned version), and the sample program's output
   re-run against the published `v0.1.8`.
+- **JVM response tripwire: async servlets stay held.** `startAsync()` now returns the guard's `AsyncContext`, so block
+  mode holds the response through the async cycle: `complete()` decides what is held first (a marker is refused with
+  the 403), as do a full window and a flush; a timeout or an I/O error decides what is held, and in block mode the
+  response is then terminal (as Go after `done`): a timeout page written after it is refused with one
+  `late_write_refused` event, never delivered (observe mode records it when the cycle completes) (was: what was held went live at `startAsync()`
+  with a `not_scannable` `async` event). The same holds for a write that lands after `complete()` decided and before the
+  container completes (block: refused with `late_write_refused`; observe: counted until the cycle completes). An async
+  `dispatch()`, non-blocking output and an async context the guard did not hand out still go live with that event, and
+  such a response is never made terminal by a timeout (a timeout page answered by a dispatch is delivered and counted).
+  The response's reset, error, redirect and header methods now run on its monitor (async threads).
+- **PHP PSR-15 response tripwire: non-seekable bodies scanned.** A non-seekable body is scanned without a StreamFactory
+  (was: `not_scannable` `stream`); a non-seekable `text/event-stream` goes live and is counted as it is read (a
+  delivered marker = `observed`); a stream that pauses before `maxScan` is waited on briefly in block mode (at most
+  50 ms), and one still paused gets a `not_scannable` `stream` event in block mode and has the rest of its window
+  counted; a non-readable body or a read that throws is `not_scannable` `stream` (a seekable body is rewound and read
+  once more first), but a marker in the head read before the throw is refused with the 403 in block mode (`observed` in
+  observe mode).
 
 ## 0.1.8 (24 December 2026)
 

@@ -90,9 +90,72 @@ Go 1.27, macOS.)
 
 `g.Middleware` is a `func(http.Handler) http.Handler`: net/http, Chi and Gorilla mux (`r.Use(g.Middleware)`) take it as
 is. Anything else can call `g.Check(w, r)`, which answers the request and returns false when the guard stops it, or
-`g.Decide(xdefend.Info{...})` with what you know about the request. Echo, Gin and Fiber lines, behind-a-proxy settings
+`g.Decide(xdefend.Info{...})` with what you know about the request. `Check` cannot see the response: with the response
+tripwire on, use `pass, w2, r2, done := g.CheckWrap(w, r)` instead, `defer done()` (always: it also closes the spooled
+copy of a large multipart body), and run your handler on `w2` / `r2` (the same scan as `Middleware`); write the whole
+response, error pages included, before `done` runs (echo: `if err := next(c); err != nil { c.Error(err) }; return nil`). Call `done` only after the handler has finished writing: `done` sends any status the handler left deferred, and in block mode `w2` is then finished, so a later `WriteHeader` / `Write` / `Flush` (also after a panicking handler's `done`) is never delivered (`Write` returns `xdefend.ErrWriteAfterDone`, one `late_write_refused` event per response); mount a recovery middleware inside the guard. In block mode a panicking handler's staged headers are dropped (observe mode keeps them, as without the tripwire). In block mode a panicking handler with nothing yet on the wire gets a bodyless 500 committed on `w` (never an implicit empty 200; a client disconnect, `http.ErrAbortHandler`, gets none); echo: keep `c.Response().Writer = w2` on a panic unwind too (never hand the plain `w` back): an outer `Recover`'s page is then refused (one `late_write_refused` event) and the client keeps that bodyless 500, while a page written on the plain writer is never scanned and would deliver a panic message that carries a decoy value with no event (the doc comment on `CheckWrap` has the lines). `done` must be the deferred function itself (`defer done()`, never `defer func() { done() }()`: wrapped, its `recover()` sees no panic and the half-written page goes out under a 200). With `Middleware`, a recovery middleware mounted outside the guard answers a panic on the plain writer, unscanned: mount it inside the guard, or never echo the panic value. Observe mode still scans, records and forwards a late write. Echo, Gin and Fiber lines, behind-a-proxy settings
 (`ProxyHops`, `IPOf`), body limits and every option: the
 [Go section of the main README](https://github.com/xtarwall/xdefend#go) and the doc comments on `Options`.
+
+## Contain hooks and tarpit (opt-in, default OFF)
+
+The same feature as the JS package's [Contain](../README.md#contain-opt-in-off-by-default): the guard only calls your
+own code, on a high-confidence signal, and never ends a session, rotates a key or switches anything off by itself.
+
+```go
+g := xdefend.New(xdefend.Options{
+	Mode: xdefend.Block, Contain: true, Decoys: decoys,
+	Trap: &xdefend.Trap{
+		Identify: func(i xdefend.Info) xdefend.Identity { // server-verified only: a session your app already checked
+			s := sessions.FromRequest(i.Request)
+			return xdefend.Identity{UserID: s.UserID, SessionID: s.ID}
+		},
+		OnEvict:    func(id xdefend.Identity, c xdefend.ContainContext) error { return sessions.Destroy(id.SessionID) },
+		OnRotate:   func(keyRef string, c xdefend.ContainContext) error { return secrets.Rotate(keyRef) }, // never the canary value
+		OnIsolate:  func(component string, c xdefend.ContainContext) error { return flags.Disable(component) },
+		Keys:       map[string]string{"d-stripe": "stripe-live"},
+		Components: map[string]string{"d-cust": "customers-api"},
+		Tarpit:     &xdefend.Tarpit{DelayMs: xdefend.Num(3000), MaxConcurrent: xdefend.Num(16)},
+	},
+})
+// a honey record is a row no real user reads: tell the guard when your code reads one
+g.HoneyRead(customerID, r, "")
+```
+
+- **Three switches, all needed:** `Contain: true`, your own `Mode: Block` with `AllowBlock` not false, and the hook.
+  Hooks configured without the other two call nothing (`OnError` told once, at `New`).
+- **Same signals as JS, three rules stricter** (the canary browser gate, whole identities, one tarpit wait per
+  source; the JS package gets them next): the request that itself hit a decoy route, presented a canary key, or read a honey record;
+  never a later request from the blocked source. A route hit or a honey read evicts or isolates only on a same-origin
+  script request (`Sec-Fetch-*`, or an `Origin` whose host is the request's `Host`) with an identity; a route isolates
+  only when listed in `IsolateOnRoute`. A canary always rotates, but it evicts or isolates only on a same-origin script
+  request, or on a request with no browser marks at all (no `Sec-Fetch-*`, `Origin`, `Upgrade-Insecure-Requests` or
+  `Referer` from another origin: a server-side client) that also carries no ambient browser credentials (no `Cookie`
+  header, and the canary not sent as HTTP Basic credentials, which a browser resends on its own), so a cross-site page
+  that makes a victim's browser send the canary never ends the victim's own session. Dedupe per
+  (hook, key) for `DedupeSeconds` (default 300, 10-86400; evict keyed on a SHA-256 of the length-prefixed whole session
+  and user ids, stamped when the hook starts), rotate once per key per process, each hook at most `MaxPerMinute`
+  (default 30, 1-1000).
+- **What each hook gets:** `Identity{UserID, SessionID}` ("" = unknown) **whole**, never cut short (your revocation
+  gets the real id; a value over `IdentityMaxBytes` = 4096 bytes is refused, nothing is evicted or isolated for it, and
+  `OnError` is told), the key reference or component you mapped, and a `ContainContext{Reason, DecoyID, Source, Method,
+  Path, At}` by value (`Path` without its query and at most 512 characters, `Source` 64, `Method` 16, `DecoyID` 256). `Identify` gets the `Info` with
+  `Info.Request` set by `Check`, `CheckWrap`, `Middleware` and `HoneyRead` (`Info.Headers` uses lower-case names: read
+  the session from the request).
+- **Off the request path, each hook on its own:** every hook call runs on its own goroutine, so a stalled hook never
+  holds back a later one; a returned error or a panic goes to `OnError` and never changes the answer. At most 256 calls
+  of each hook run at once (stalled evicts never block a rotate); past that the call is not started, counted failed,
+  its dedupe entry freed (a later hit retries) and `OnError` told. Go cannot stop a running goroutine: give a hook that
+  calls a network its own deadline.
+- **Tarpit:** `Trap.Tarpit` holds a decoy route's 404 and an already-blocked source's 403 (never a canary's 401, a
+  rule's 403 or a 429) for `DelayMs` (default 5000, at most 30000), with at most `MaxConcurrent` waiting (default 32,
+  at most 1024) and at most **one waiting request per source**, keyed as the guard keys a source (an IPv6 address by
+  its /64, an IPv4-mapped IPv6 address as IPv4); with every slot taken the answer goes out at once.
+  `Check`, `CheckWrap` and `Middleware` hold it on a timer that stops when `r.Context()` is done (the client hung up).
+  Go serves every request on its own goroutine (no worker pool), so unlike Python's WSGI there is no separate sync
+  cap. With `Decide` yourself: when `Decision.Tarpit` is set, call `g.Tarpit(r.Context(), info.IP)` before writing
+  the answer.
+- `g.Contain()` returns whether contain is on and the tarpit's and hooks' counters. No network code, no dependency.
 
 ## Licence
 

@@ -11,12 +11,12 @@ On Maven Central as `com.xtarwall:xdefend`:
 <dependency>
   <groupId>com.xtarwall</groupId>
   <artifactId>xdefend</artifactId>
-  <version>0.1.8</version>
+  <version>0.1.9</version>
 </dependency>
 ```
 
 ```kotlin
-implementation("com.xtarwall:xdefend:0.1.8") // Gradle
+implementation("com.xtarwall:xdefend:0.1.9") // Gradle
 ```
 
 Or build it from `jvm/` with `mvn install`.
@@ -70,7 +70,8 @@ public class Main {
 
 `GET /?file=../../../../etc/passwd` is answered `403`; a page that writes `AKIA_CANARY_7f3a9b2c4d` is refused with
 `403`; a decoy route's first touch is an ordinary `404` and the source that touched it gets `403` on its next requests
-(block mode). Spring Boot 3, the same filter (a sketch, not yet run in a Spring app):
+(block mode). Spring Boot 3, the same filter (run in a real Spring Boot 3.4 app on embedded Tomcat:
+`examples/jvm/spring-boot/` in the repo, whose smoke test runs in CI):
 
 ```java
 @Bean
@@ -85,9 +86,33 @@ FilterRegistrationBean<XDefendFilter> xdefend() {
 }
 ```
 
+The smoke test drives that app over real HTTP in block and observe mode: an attack probe is refused (block) or recorded
+(observe), a clean request is `200`, a multipart upload within the limits reaches the controller as a `MultipartFile`
+(served from the guard's spooled copy) and an attack in one of its fields is refused, a page that writes the marker is
+refused with `403`, so is Spring Boot's `/error` page when it repeats the marker (ERROR dispatch), and a decoy route
+blocks its source. Async: a `DeferredResult` is written on an ASYNC dispatch, which passes the filter again, so a marker
+in it is refused with `403` too (the REQUEST pass first records a `not_scannable` `async` event when the async cycle
+starts). Not covered there: `ResponseBodyEmitter` / `SseEmitter` streams and WebFlux (not a Servlet filter).
+
 Register the filter for `DispatcherType.ERROR` (and `ASYNC`) as well as `REQUEST`, as above (or
 `@WebFilter(dispatcherTypes = {REQUEST, ERROR, ASYNC})`): a container error page runs on an ERROR dispatch, and the
 response tripwire scans it only when the filter sees that dispatch.
+
+Async servlets: `request.startAsync()` (and `startAsync(req, res)` with a response that wraps the guard's) returns the
+guard's `AsyncContext`, so block mode still holds the response: `complete()` decides what is held before the container
+completes (a marker is refused with the 403, a clean body goes out), a full `maxScan` window or a flush decides at once,
+and a timeout or an I/O error decides what is held (in block mode that decision is final once anything went live:
+output that follows, such as a timeout page your listener writes after the guard's, is refused with one
+`late_write_refused` event, never delivered; with nothing held it stays held for `complete()`; observe mode counts it
+and records it when the cycle completes), as does a cycle completed another way. The same holds after `complete()`: a
+write that lands before the container finishes the completion (another thread, or code after `complete()`) is refused
+with one `late_write_refused` event in block mode, and counted until the cycle completes in observe mode. A response
+the guard already let go live (after a `dispatch()`, non-blocking output or a second async cycle) is never made final
+by a timeout, so a timeout page answered by a dispatch is delivered and still counted. What it cannot hold goes live with a
+`not_scannable` event (reason `async`): an async `dispatch()` (what is held is decided first; with the filter
+registered for ASYNC the dispatched response is scanned again by a nested wrapper, not tested on a real container),
+non-blocking output (`setWriteListener`), and an async context the
+guard did not hand out. There is no reactive (WebFlux) adapter.
 
 The filter reads the raw request target (and the path the container routes on: `;params` stripped, decoded, dot
 segments resolved), every header value, the peer address (or the `proxyHops`-th `X-Forwarded-For` entry from the right;
@@ -101,17 +126,39 @@ request arrives (the Content-Type charset, else `defaultCharset`, else ISO-8859-
 reads the body in it too; `setCharacterEncoding` later accepts only that charset or UTF-8. A filter cannot read your
 servlet's multipart config, so pass the same limits to `multipartConfig` (`null` = none: `getParts` throws).
 
-Anything else (Ktor, Vert.x, Micronaut, a gateway) calls `decide` itself; a Ktor sketch (not yet tested in a Ktor app):
+Anything else (Ktor, Vert.x, Micronaut, a gateway) calls `decide` itself. In Ktor 3 (Netty), as run in
+`examples/jvm/ktor/` (this block is its `Readme.kt`, compiled and smoke-tested in CI):
 
 ```kotlin
-val guard = XDefend.create(Options().mode(Mode.BLOCK))
-intercept(ApplicationCallPipeline.Plugins) {
-    val r = call.request
-    val info = Info.of(r.httpMethod.value, r.uri).ip(r.origin.remoteAddress)
-    r.headers.forEach { name, values -> info.headerValues(name, values) }
-    guard.decide(info).respond()?.let { call.respondText(it.text(), status = HttpStatusCode.fromValue(it.status())); finish() }
+import com.xtarwall.xdefend.*
+import io.ktor.http.*
+import io.ktor.server.application.*   // in Ktor 3 `call` inside an interceptor is an extension imported from here
+import io.ktor.server.request.*
+import io.ktor.server.response.*
+
+fun Application.xdefend() {   // call it from your module, before routing
+    val guard = XDefend.create(Options().mode(Mode.BLOCK))
+    intercept(ApplicationCallPipeline.Plugins) {
+        val r = call.request
+        // the TCP peer (r.local), not r.origin: origin trusts X-Forwarded-For once the ForwardedHeaders plugin is installed
+        val info = Info.of(r.httpMethod.value, r.uri).ip(r.local.remoteAddress)
+        r.headers.forEach { name, values -> info.headerValues(name, values) }
+        guard.decide(info).respond()?.let {
+            it.headers().forEach { (name, value) -> call.response.header(name, value) } // Retry-After on a 429
+            call.respondText(it.text(), ContentType.parse(Response.contentType()), HttpStatusCode.fromValue(it.status()))
+            finish()
+        }
+    }
 }
 ```
+
+The smoke test proves, on the real Netty server: an attack probe is refused (block) or recorded (observe), a clean request
+is `200`, a route that suspends and answers on another thread is guarded the same way (the interceptor decides before
+it runs), a decoy route blocks its source, and a handler that reads a JSON body (`.jsonBody(text)`) or the fields of a
+multipart upload it parsed with Ktor (`.parsedBody(fields)`) and asks the guard again refuses an attack in them; an
+upload within limits is `200`. Not covered in Ktor: the guard does not read the request body itself (no shared body
+policy: no `413` / `415`, no strict multipart scan; the app parses the body and hands the guard what it parsed), and the
+response tripwire runs only in the Servlet filter.
 
 `decide` with no body checks the target and headers; pass `.jsonBody(text)` or `.body(text)` when you have the body.
 Options mirror the JavaScript ones (`mode`, `allowBlock`, `disable`, `decoys` (`DecoyGuard.builder().route(id, path)

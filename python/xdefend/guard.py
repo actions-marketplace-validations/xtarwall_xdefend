@@ -136,7 +136,7 @@ def _hint_once(rule_id, action):
         pass  # fail open: a broken stderr never touches the request
 
 
-_CONSOLE_OPTIONS = ("console_url", "consoleUrl", "org_id", "orgId", "trip_key", "tripKey", "fetch", "reporter", "trap")
+_CONSOLE_OPTIONS = ("console_url", "consoleUrl", "org_id", "orgId", "trip_key", "tripKey", "fetch", "reporter")
 
 
 def _opt(o, snake, camel=None):
@@ -228,7 +228,7 @@ class Guard(object):
                  "inspect_body", "inspectBody", "max_body", "maxBody", "max_read", "maxRead", "max_upload", "maxUpload", "ip_of", "ipOf", "proxy_hops", "proxyHops", "max_sources", "maxSources",
                  "strict_uploads", "strictUploads", "hints", "now", "on_error", "onError",
                  "on_event", "onEvent", "deny_list", "denyList", "identity_of", "identityOf", "identity_timeout_ms", "identityTimeoutMs",
-                 "response_tripwire", "responseTripwire"}
+                 "response_tripwire", "responseTripwire", "contain", "trap"}
         unknown = [k for k in o if k not in known]
         if unknown:
             raise TypeError("xdefend: unknown option(s): " + ", ".join(sorted(unknown)))
@@ -329,6 +329,25 @@ class Guard(object):
         self._bucket = {"tokens": 0.0, "at": 0}
         self._lock = threading.RLock()  # the tables above; never held while a rule, a decoy check or ip_of runs
         self.rules = [r.id for r in self._rules]
+        # CONTAIN (opt-in, OFF by default; contain.py): the app's own hooks under `trap`, called only with contain=True
+        # AND the app's OWN mode "block" AND allow_block not False AND the hook supplied
+        from .contain import Contain, Tarpit, HOOKS, _get as _trap_get
+        tp = _opt(o, "trap")
+        if tp is not None and not isinstance(tp, dict):
+            raise ValueError("live guard: trap must be a dict")
+        if tp and (tp.get("slam") is not None or tp.get("case_sensitive_paths", tp.get("caseSensitivePaths")) is not None):
+            raise ValueError("xdefend: trap.slam: the Python guard is local-only (no console reporter yet); only the contain hooks and tarpit go under trap")
+        for h in HOOKS:
+            f = _trap_get(tp, h)
+            if f is not None and not callable(f):
+                raise ValueError("live guard: trap.%s must be a function" % h)
+        tcfg = _trap_get(tp, "tarpit")
+        wants = bool(tp) and (any(_trap_get(tp, h) is not None for h in HOOKS) or (tcfg is not None and tcfg is not False))
+        contain_on = _opt(o, "contain") is True and self._local_mode == "block" and self._allow_block
+        self._contain = Contain(tp, self._on_error, self._now) if contain_on and tp else None
+        self._tarpit = Tarpit(tcfg, source_key) if contain_on and (tcfg is True or isinstance(tcfg, dict)) else None
+        if wants and not contain_on:
+            self._on_error(RuntimeError('live guard: contain hooks / tarpit are configured but off (they need contain=True, mode="block" and allow_block not False); nothing will be called'))
 
     # ---- helpers -------------------------------------------------------------------------------------------------
     def _now(self):
@@ -622,6 +641,9 @@ class Guard(object):
             if blocking:
                 with self._lock:
                     if self._is_blocked(ip):
+                        # TARPIT (contain on): an already-blocked source's 403 goes out after one bounded wait; no hook
+                        if self._tarpit is not None:
+                            return {"respond": dict(R["blocked"]), "rule": None, "tarpit": True}
                         return {"respond": dict(R["blocked"]), "rule": None}
                     wait = self._limited_for(ip)
             else:
@@ -643,7 +665,12 @@ class Guard(object):
                         self._on_error(e)
                     # on_event sink (built lazily, outside the lock): a decoy touch, ref = the decoy id, ruleId None
                     self._emit(lambda: self._ev("decoy_hit", "blocked", info, rule_id=None, ref=hit.get("decoyId")))
-                    return {"respond": dict(R["decoyRoute"] if hit["kind"] == "route" else R["decoyCanary"]), "rule": None}
+                    if blocking:
+                        self._contain_for("decoy_route" if hit["kind"] == "route" else "canary_key", info, hit.get("decoyId"), hit["kind"], hit.get("basic") is True)
+                    d = {"respond": dict(R["decoyRoute"] if hit["kind"] == "route" else R["decoyCanary"]), "rule": None}
+                    if blocking and self._tarpit is not None and hit["kind"] == "route":
+                        d["tarpit"] = True  # TARPIT: decoy routes only, never a canary's 401
+                    return d
             # IDENTITY DENY-LIST (opt-in): an inbound request whose identity token is on the operator's local deny-list
             # is blocked (block mode) or recorded (observe mode), before the body is parsed. It never sees or records the
             # raw token (only action/method/path/ip + the usual PII-light fields), never rate-limit-counts, never
@@ -717,6 +744,69 @@ class Guard(object):
         except Exception as e:
             self._on_error(e)
             return {"respond": None, "rule": None}
+
+    # ---- contain (opt-in, OFF by default) -------------------------------------------------------------------------
+    def _contain_for(self, reason, info, decoy_id, kind, basic=False):
+        """the contain hooks for the request that ITSELF touched a decoy (never a later request from the blocked
+        source). info["request"] (the framework request an adapter puts there), else info, goes to identify()."""
+        if self._contain is None or self.mode() != "block":
+            return
+        try:
+            from .contain import contain_for
+            contain_for(self._contain, self._on_error, self._now, reason, info, decoy_id, kind, info.get("request"), basic)
+        except Exception as e:  # never changes the answer
+            self._on_error(e)
+
+    def honey_read(self, ref, info=None, ip=None):
+        """your code read a row: when `ref` is one of the decoy guard's honey records, the reader's source is blocked
+        (as a decoy hit) and the contain hooks run (when on). info = {"method", "url", "headers", "ip", "request"?};
+        a trusted `ip` you pass wins over info["ip"]. Returns {"decoyId": id} or None (not a honey record). Never raises."""
+        try:
+            rec = getattr(self._decoys, "record_of", None) if self._decoys is not None else None
+            did = rec(ref) if callable(rec) else None
+            if not isinstance(did, str) or not did:
+                return None
+            info = dict(info) if isinstance(info, dict) else {}
+            if isinstance(ip, str) and _IP_RE.match(ip):
+                info["ip"] = ip
+            with self._lock:
+                self._block_ip(info.get("ip"), self._block_ms)
+            self._contain_for("honey_record", info, did, "record")
+            return {"decoyId": did}
+        except Exception as e:
+            self._on_error(e)
+            return None
+
+    def tarpit(self, cancel=None, source=None, multithread=True):
+        """a decision with "tarpit": True (decide() callers on other frameworks, sync): call this before answering.
+        One bounded wait; cancel = a threading.Event that ends it early; source = info["ip"] (one wait per source; pass
+        it); multithread = False on a single-threaded server (no wait). A sync wait holds a worker: at most 1 at once
+        unless you set tarpit max_concurrent yourself. False = no wait (contain off, or no free slot)."""
+        if self._tarpit is None:
+            return False
+        try:
+            return self._tarpit.hold(cancel, source, multithread)
+        except Exception as e:
+            self._on_error(e)
+            return False
+
+    async def tarpit_async(self, disconnected=None, source=None):
+        """the async form (ASGI): await it before answering; `disconnected` = an awaitable that completes when the
+        client hangs up (the wait ends and the slot is freed at once); source = info["ip"] (one wait per source)."""
+        if self._tarpit is None:
+            if disconnected is not None and hasattr(disconnected, "close"):
+                disconnected.close()
+            return False
+        try:
+            return await self._tarpit.hold_async(disconnected, source)
+        except Exception as e:  # a cancel (BaseException) still propagates: the request is gone
+            self._on_error(e)
+            return False
+
+    def contain(self):
+        """{"on", "tarpit", "hooks"}: whether contain is on, the tarpit's counters and the hooks' counters."""
+        return {"on": self._contain is not None, "tarpit": self._tarpit.stats() if self._tarpit else None,
+                "hooks": self._contain.stats() if self._contain else None}
 
     # ---- ready-made adapters --------------------------------------------------------------------------------------
     def asgi(self, app):

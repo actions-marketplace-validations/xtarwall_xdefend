@@ -7,6 +7,7 @@ namespace XDefend\Laravel;
 use Symfony\Component\HttpFoundation\Response;
 use XDefend\Rules;
 use XDefend\Symfony\RequestInfo;
+use XDefend\Symfony\TrustScope;
 use XDefend\Tripwire;
 use XDefend\XDefend;
 
@@ -31,6 +32,20 @@ final class Middleware
     /** @param \Illuminate\Http\Request $request */
     public function handle($request, \Closure $next)
     {
+        // a long-lived worker (Octane, Swoole, RoadRunner): a trusted-proxy list set during the previous request (by
+        // TrustProxies running after this middleware) is put back to the boot list first (XDefend 0.1.8 item 4)
+        $restore = TrustScope::enter();
+        try {
+            return $this->guarded($request, $next, $restore);
+        } finally {
+            TrustScope::restore($restore); // no-op when guarded() already did it
+            TrustScope::leave();
+        }
+    }
+
+    /** @param \Illuminate\Http\Request $request */
+    private function guarded($request, \Closure $next, ?array &$restore)
+    {
         try {
             $info = RequestInfo::build($this->guard, $request);
         } catch (\Throwable $e) {
@@ -44,6 +59,8 @@ final class Middleware
             // the decision below still stands
         }
         $d = $this->guard->decide($info);
+        TrustScope::restore($restore); // judged: the app's own trusted-proxy list back before the app runs
+        $restore = null;
         $request->attributes->set('xdefend', $d);
         if (!$d['respond']) {
             $trip = $this->guard->tripwire();

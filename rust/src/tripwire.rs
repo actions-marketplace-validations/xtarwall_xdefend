@@ -187,7 +187,7 @@ fn count(buf: &[u8], cap: usize, markers: &[String], cs: Charset) -> usize {
 }
 
 /// The response headers that hand the body to the front server (nginx, Apache, LiteSpeed, lighttpd).
-#[cfg_attr(not(feature = "tower"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tower", feature = "actix")), allow(dead_code))]
 pub(crate) const OFFLOAD: [&str; 4] = ["x-accel-redirect", "x-sendfile", "x-litespeed-location", "x-lighttpd-send-file"];
 
 /// An Accept header without any charset parameter (guard.js tripStripAcceptCharset): media ranges and their parameters
@@ -316,7 +316,7 @@ pub(crate) fn partial_warning() -> String {
     "response tripwire: a 206 / Content-Range partial response was delivered with only the part seen scanned (a marker may be split across ranges; each such response gets a not_scannable event)".to_string()
 }
 
-#[cfg_attr(not(feature = "tower"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tower", feature = "actix")), allow(dead_code))]
 pub(crate) fn offload_warning() -> String {
     "response tripwire: a response carried an offload header (X-Accel-Redirect / X-Sendfile / X-LiteSpeed-Location / X-Lighttpd-Send-File): the front server sends a file the guard never sees (each such response gets a not_scannable event)".to_string()
 }

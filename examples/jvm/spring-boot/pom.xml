@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A minimal Spring Boot 3 app (embedded Tomcat) with the XDefend servlet filter wired as jvm/README.md shows it.
+     `mvn verify` starts the real server on a random port and runs the smoke test against it (SmokeTest.java).
+     It uses the XDefend jar built from this repo: run `mvn -B install -DskipTests` in jvm/ first (CI does). -->
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-parent</artifactId>
+    <version>3.4.1</version>
+    <relativePath/>
+  </parent>
+  <groupId>example</groupId>
+  <artifactId>xdefend-spring-boot-example</artifactId>
+  <version>0</version>
+  <name>XDefend Spring Boot example</name>
+
+  <properties>
+    <java.version>17</java.version>
+    <!-- the version in jvm/pom.xml (CI passes -Dxdefend.version from it) -->
+    <xdefend.version>0.1.9</xdefend.version>
+  </properties>
+
+  <dependencies>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-web</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.xtarwall</groupId>
+      <artifactId>xdefend</artifactId>
+      <version>${xdefend.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-test</artifactId>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-maven-plugin</artifactId>
+      </plugin>
+    </plugins>
+  </build>
+</project>

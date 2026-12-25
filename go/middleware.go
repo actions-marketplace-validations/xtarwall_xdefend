@@ -42,6 +42,7 @@ package xdefend
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -163,7 +164,7 @@ func (g *Guard) ipFrom(peer, xff string) string {
 // was read whole or not wanted, "too-large" for a body it could not read whole (past MaxRead, or a multipart body past
 // MaxUpload), "encoding" for one in a content encoding it cannot undo.
 func (g *Guard) InfoFrom(r *http.Request) (info Info, unread string) {
-	info = Info{Method: r.Method, URL: requestTarget(r), Headers: nodeHeaders(r.Header), RawHeaders: r.Header}
+	info = Info{Method: r.Method, URL: requestTarget(r), Headers: nodeHeaders(r.Header), RawHeaders: r.Header, Request: r}
 	if g.ipOf != nil {
 		info.IP = g.callIPOf(r)
 	} else {
@@ -317,7 +318,8 @@ var unsupportedEncoding = &Response{Status: 415, Text: "Unsupported Media Type"}
 // Check decides r. When the guard answers the request it writes the answer to w and returns false; otherwise it
 // returns true (with r.Body put back) and your handler runs. Use it to wire the guard into any framework.
 // Check cannot see the response: with ResponseTripwire set, every request it lets through gets a not_scannable
-// response_tripwire event (Reason "unscanned") and OnError is warned once; use Middleware for the tripwire.
+// response_tripwire event (Reason "unscanned") and OnError is warned once; use CheckWrap (any framework) or
+// Middleware for the tripwire.
 func (g *Guard) Check(w http.ResponseWriter, r *http.Request) (pass bool) {
 	pass, info := g.check(w, r)
 	if pass && g.trip != nil && info.Method != "" {
@@ -368,6 +370,9 @@ func (g *Guard) check(w http.ResponseWriter, r *http.Request) (pass bool, info I
 	if sb, ok := r.Body.(*spooledBody); ok {
 		sb.sp.close() // blocked: the next handler never runs, so the spooled copy goes now
 	}
+	if d.Tarpit && resp == d.Respond {
+		g.Tarpit(r.Context(), info.IP) // TARPIT (contain on): one bounded wait; a client that hangs up ends it and frees its slot
+	}
 	h := w.Header()
 	h.Set("Content-Type", spec.Guard.Responses.ContentType)
 	for k, v := range resp.Headers {
@@ -390,6 +395,11 @@ func toString(e any) string {
 
 // Middleware wraps a net/http handler (and so Chi, Gorilla mux, and anything that takes func(http.Handler)
 // http.Handler): the guard checks every request first, and next runs only when the guard lets it through.
+//
+// With the response tripwire on, a panicking handler sends nothing held and its panic propagates; a recovery middleware
+// mounted OUTSIDE the guard then answers on the plain writer, and that page is never scanned (by design: the guard has
+// finished). Mount your recovery middleware INSIDE the guard (its page is then scanned like any response), or make sure
+// an outer one never echoes the panic value (a panic message that carries a decoy value would leave with no event).
 func (g *Guard) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		pass, info := g.check(w, r) // check closes the spool itself when it blocks
@@ -400,32 +410,128 @@ func (g *Guard) Middleware(next http.Handler) http.Handler {
 		if sb != nil {
 			defer sb.sp.close() // a spooled multipart copy never outlives the request, even if next panics
 		}
-		if g.trip != nil && info.Method != "" { // response tripwire (opt-in): only when the request's Info was built
-			tw := g.newTripWriter(w, info)
-			tw.upReq = r.Header.Get("Upgrade") != ""
-			if tw.block {
-				orig := r
-				r = tripRequest(r) // no Range / If-Range / Accept-Charset, Accept-Encoding: identity (whole, plain bytes)
-				r2 := r
-				defer func() {
-					// net/http removes only the original request's multipart temp files: a form parsed on the clone is
-					// removed here, on the panic path too
-					if f := r2.MultipartForm; f != nil && f != orig.MultipartForm {
-						_ = f.RemoveAll()
-					}
-				}()
-			}
+		if tw, r2, cleanup := g.tripWrap(w, r, info); tw != nil {
 			finished := false
 			defer func() {
 				if !finished {
-					tw.abort() // the handler panicked: nothing held is sent, what was delivered is still counted
+					tw.abort(false) // the handler panicked: nothing held is sent, what was delivered is still counted
 				}
+				cleanup()
 			}()
-			next.ServeHTTP(tw, r)
+			next.ServeHTTP(tw, r2)
 			finished = true
 			tw.finish() // not on the panic path: a panicking handler sends nothing held (leak-safe), its panic propagates
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// tripWrap puts the response tripwire around w (nil when it is off or the request's Info was not built): the writer the
+// handler must use, the request it must see (block mode: no Range / If-Range / Accept-Charset, Accept-Encoding:
+// identity) and a cleanup that removes a multipart form the handler parsed on that clone.
+func (g *Guard) tripWrap(w http.ResponseWriter, r *http.Request, info Info) (*tripWriter, *http.Request, func()) {
+	if g.trip == nil || info.Method == "" { // response tripwire (opt-in): only when the request's Info was built
+		return nil, r, func() {}
+	}
+	tw := g.newTripWriter(w, info)
+	tw.upReq = r.Header.Get("Upgrade") != ""
+	if !tw.block {
+		return tw, r, func() {}
+	}
+	r2 := tripRequest(r) // whole, plain bytes
+	return tw, r2, func() {
+		// net/http removes only the original request's multipart temp files: a form parsed on the clone is removed
+		// here, on the panic path too
+		if f := r2.MultipartForm; f != nil && f != r.MultipartForm {
+			_ = f.RemoveAll()
+		}
+	}
+}
+
+// CheckWrap is Check for a framework that runs your handler on a plain http.ResponseWriter (echo, a hand-rolled router,
+// any func(w, r) chain) and still wants the response tripwire: it decides r like Check and, when the request passes, returns the
+// writer and request your handler must use instead of w and r, and a done func to DEFER right after (defer done()).
+// done finishes the scan (a refused response is answered 403 in block mode, recorded in observe mode); on a panicking
+// handler it sends nothing held, in block mode puts the header map back as it was at CheckWrap (the handler's staged
+// headers are dropped; observe mode keeps them), in block mode commits a bodyless 500 on w when nothing has reached the client yet (so a crash never ends as
+// an implicit empty 200; not for http.ErrAbortHandler, a client disconnect) and re-raises the panic. ALWAYS defer done when pass is true, even with the tripwire off: it also closes the
+// spooled copy of a large multipart body (over 1 MiB it is a temporary file). With the tripwire off, w2 = w and r2 = r.
+// When pass is false the guard has answered on w (as Check) and done does nothing. Never write to w after CheckWrap
+// passes: bytes written there bypass the scan.
+//
+// Call done only after the handler has finished writing, error pages included: done delivers whatever the handler left
+// deferred (a status set with WriteHeader and no body goes out then) and, in block mode, w2 is then FINISHED: a later
+// WriteHeader, Write or Flush on it (also after a panicking handler's done) is never delivered, Write returns
+// ErrWriteAfterDone, and the response gets one response_tripwire event with Action "late_write_refused" (OnError is
+// warned once per guard). Mount a recovery middleware inside the guard so its page is written before done. In observe
+// mode a late write is still scanned, recorded on a hit and forwarded.
+//
+// done must be the deferred function ITSELF (defer done()): wrapped, as in defer func() { done() }(), its recover()
+// returns nil, so a panicking handler is finished like a normal return (its half-written page and staged headers go
+// out under an implicit 200, no 500). On a panic unwind an OUTER recovery (echo's Recover / HTTPErrorHandler mounted
+// outside the guard) keeps writing on w2: its page is refused (one late_write_refused event) and the client keeps the
+// bodyless 500 done committed. Never put the plain writer w back for it: a page written on w is never scanned, and a
+// recovery that prints the panic value (echo Debug, a custom error page) would deliver whatever the panic message
+// carries, a decoy value included, with no event.
+//
+//	w := c.Response().Writer
+//	pass, w2, r2, done := g.CheckWrap(w, c.Request())
+//	if !pass { return nil }
+//	defer done() // done ITSELF, never wrapped
+//	c.Response().Writer = w2 // echo: hand the wrapped pair to the rest of the chain; never hand w back on a panic
+//	c.SetRequest(r2)
+//	if err := next(c); err != nil {
+//		c.Error(err) // echo writes the error page now, through w2, before done scans it
+//	}
+//	return nil
+func (g *Guard) CheckWrap(w http.ResponseWriter, r *http.Request) (pass bool, w2 http.ResponseWriter, r2 *http.Request, done func()) {
+	pass, info := g.check(w, r) // check closes the spool itself when it blocks
+	if !pass {
+		return false, w, r, func() {}
+	}
+	sb, _ := r.Body.(*spooledBody) // saved now: the handler may wrap or replace r.Body
+	closeSpool := func() {
+		if sb != nil {
+			sb.sp.close()
+		}
+	}
+	var tw *tripWriter
+	var cleanup func()
+	func() {
+		defer func() {
+			if e := recover(); e != nil { // fail open: the request passes on the plain writer
+				g.onError(errorString("xdefend: response tripwire: " + strings.TrimSpace(strings.Split(toString(e), "\n")[0])))
+				tw, r2, cleanup = nil, r, func() {}
+			}
+		}()
+		tw, r2, cleanup = g.tripWrap(w, r, info)
+	}()
+	var once bool
+	if tw == nil { // tripwire off, or it failed open: done still closes the spooled body
+		return true, w, r, func() {
+			if once {
+				return
+			}
+			once = true
+			closeSpool()
+		}
+	}
+	return true, tw, r2, func() {
+		if once {
+			return
+		}
+		once = true
+		defer closeSpool()            // every path: clean, refused, and the re-raised panic
+		if e := recover(); e != nil { // done is the deferred function itself, so recover sees the handler's panic
+			// a crash with nothing on the wire answers a bodyless 500 (not an implicit empty 200); a client
+			// disconnect (http.ErrAbortHandler) has no one to answer
+			ae, _ := e.(error)
+			tw.abort(!errors.Is(ae, http.ErrAbortHandler))
+			cleanup()
+			panic(e)
+		}
+		tw.finish()
+		cleanup()
+	}
 }

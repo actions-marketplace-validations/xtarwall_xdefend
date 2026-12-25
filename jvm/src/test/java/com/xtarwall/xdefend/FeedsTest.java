@@ -265,6 +265,10 @@ class FeedsTest {
         assertEquals("medium", Feeds.feedSeverity(new Event("rule_match", "blocked", "", "", "", "", "", 0, "", "", 0)));
         assertEquals("high", Feeds.feedSeverity(new Event("decoy_hit", "blocked", "", "", "", "", "", 0, "", "", 0)));
         assertEquals("high", Feeds.feedSeverity(new Event("slam_blocked", "blocked", "", "", "", "", "", 0, "", "", 0)));
+        // XD022B: a write refused after an async timeout decided the response (block mode): informational, not a leak
+        Event lw = new Event("response_tripwire", "late_write_refused", "", "", "GET", "/late", "", 0, "", "", 0);
+        assertEquals("info", Feeds.feedSeverity(lw));
+        assertTrue(Feeds.describeFeedEvent(lw).startsWith("Refused a write the app made after the guard had finished"));
     }
 
     /** a string field of a golden ev / opts object: the String, or null for a JSON null or a missing key (JS null). */

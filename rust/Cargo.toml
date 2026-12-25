@@ -1,6 +1,6 @@
 [package]
 name = "xdefend"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.80"
 license = "Apache-2.0"
@@ -60,6 +60,10 @@ required-features = ["tower"]
 
 [[test]]
 name = "actix_cases"
+required-features = ["actix"]
+
+[[test]]
+name = "actix_tripwire"
 required-features = ["actix"]
 
 [[test]]

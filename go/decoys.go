@@ -38,7 +38,11 @@ type DecoyOptions struct {
 }
 
 // DecoyHit is a decoy touch: Kind is "route" or "canary".
-type DecoyHit struct{ DecoyID, Kind string }
+type DecoyHit struct {
+	DecoyID, Kind string
+	// basic: the canary came in HTTP Basic credentials (a browser caches and resends those on its own, like a cookie)
+	basic bool
+}
 
 // DecoyGuard holds your decoys. Safe for concurrent use.
 type DecoyGuard struct {
@@ -116,22 +120,28 @@ func pathOnly(url string) string {
 	return p
 }
 
-// credential is the key in one credential header value: a bearer / token value, both halves of basic, or the value.
-func credential(v string) []string {
+// credential is the key in one credential header value: a bearer / token value, both halves of basic, or the value;
+// basic = it came in HTTP Basic credentials.
+func credential(v string) (keys []string, basic bool) {
 	if v == "" || jsLen(v) > 4096 {
-		return nil
+		return nil, false
 	}
 	if m := bearerRe.FindStringSubmatch(v); m != nil {
-		return []string{jsTrim(m[2])}
+		return []string{jsTrim(m[2])}, false
 	}
 	if m := basicRe.FindStringSubmatch(v); m != nil {
 		if t, err := atob(m[1]); err == nil {
 			parts := strings.Split(t, ":")
-			return []string{parts[0], strings.Join(parts[1:], ":")}
+			return []string{parts[0], strings.Join(parts[1:], ":")}, true
 		}
-		return nil
+		return nil, false
 	}
-	return []string{jsTrim(v)}
+	return []string{jsTrim(v)}, false
+}
+
+type cred struct {
+	key   string
+	basic bool
 }
 
 // headerValues is every value of name in h (as given, lower case, or canonical).
@@ -152,21 +162,23 @@ func headerValues(h http.Header, name string) []string {
 
 // credentials: the keys in every credential header, read from the joined value (Headers) and from each raw value
 // (RawHeaders): "X-Api-Key: <canary>" repeated with a second value is still the canary to r.Header.Get.
-func (d *DecoyGuard) credentials(info Info) []string {
-	var out []string
+func (d *DecoyGuard) credentials(info Info) []cred {
+	var out []cred
+	add := func(v string) {
+		keys, basic := credential(v)
+		for _, k := range keys {
+			if k != "" {
+				out = append(out, cred{k, basic})
+			}
+		}
+	}
 	for _, n := range d.cred {
-		out = append(out, credential(headerOf(info.Headers, n))...)
+		add(headerOf(info.Headers, n))
 		for _, v := range headerValues(info.RawHeaders, n) {
-			out = append(out, credential(v)...)
+			add(v)
 		}
 	}
-	kept := out[:0]
-	for _, x := range out {
-		if x != "" {
-			kept = append(kept, x)
-		}
-	}
-	return kept
+	return out
 }
 
 // Inspect reports a decoy touch in one request (a decoy route, or a canary key in a credential header), or nil.
@@ -181,8 +193,8 @@ func (d *DecoyGuard) Inspect(info Info) *DecoyHit {
 	}
 	if len(d.canaries) > 0 {
 		for _, c := range d.credentials(info) {
-			if id, ok := d.canaries[CanarySHA256(c)]; ok {
-				return &DecoyHit{DecoyID: id, Kind: "canary"}
+			if id, ok := d.canaries[CanarySHA256(c.key)]; ok {
+				return &DecoyHit{DecoyID: id, Kind: "canary", basic: c.basic}
 			}
 		}
 	}
@@ -241,6 +253,9 @@ func (d *DecoyGuard) evict(now float64) {
 		delete(d.blocked, soonest)
 	}
 }
+
+// RecordOf returns the decoy id of a honey record ("" when ref is not one); it records nothing (Guard.HoneyRead uses it).
+func (d *DecoyGuard) RecordOf(ref string) string { return d.records[ref] }
 
 // RecordRead: call it when your code reads a row; true (and a touch) when ref is one of your honey records.
 func (d *DecoyGuard) RecordRead(ref string, info Info) bool {
