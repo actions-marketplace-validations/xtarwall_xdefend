@@ -1054,3 +1054,70 @@ def test_django_async_chain_keeps_the_other_responses_and_reasons():
         return r
     status, body, _ = _run_async_django(_settings("block", events), offload)
     assert status == 200 and _trip(events) == [("not_scannable", None, "offload")]
+
+
+# ---- XD021B (REVIEW-AUTO-XD021 items 4-5): under ASGI the sync work never runs on the event loop -------------------
+class _FakeAsgiref(object):
+    """asgiref.sync as Django loads it: sync_to_async(fn, thread_sensitive=True) runs fn in one worker thread."""
+
+    def __init__(self):
+        import concurrent.futures
+        self.pool = concurrent.futures.ThreadPoolExecutor(1)
+        self.flags = []
+
+    def sync_to_async(self, fn, thread_sensitive=True):
+        self.flags.append(thread_sensitive)
+
+        async def call(*a, **k):
+            import functools
+            return await asyncio.get_running_loop().run_in_executor(self.pool, functools.partial(fn, *a, **k))
+        return call
+
+
+def test_django_async_runs_the_request_spool_and_the_sync_stream_scan_off_the_event_loop(monkeypatch):
+    import threading
+    fake = _FakeAsgiref()
+    monkeypatch.setitem(sys.modules, "asgiref.sync", types.SimpleNamespace(sync_to_async=fake.sync_to_async))
+    seen = {"body": [], "gen": []}
+
+    class Req(object):
+        META = {"REQUEST_METHOD": "POST", "PATH_INFO": "/export", "QUERY_STRING": "", "REMOTE_ADDR": "203.0.113.5",
+                "HTTP_USER_AGENT": UA, "CONTENT_TYPE": "text/plain", "CONTENT_LENGTH": "11"}
+
+        @property
+        def body(self):   # item 5: the request half (request.body, the multipart spool, decide()) runs in _before
+            seen["body"].append(threading.get_ident())
+            return b"hello world"
+
+    def gen(chunks):      # item 4: a SYNC StreamingHttpResponse whose generator may run ORM queries
+        for c in chunks:
+            seen["gen"].append(threading.get_ident())
+            yield c
+
+    def go(settings, chunks):
+        async def view(req):
+            return _Resp(streaming=gen(chunks), content_type="text/plain")
+
+        async def run(M):
+            mw = M(view)
+            assert mw._async
+            r = await mw(Req())
+            return threading.get_ident(), r
+        with fake_django(settings) as M:
+            loop_thread, r = asyncio.run(run(M))
+        body = b"".join(r.streaming_content) if r.streaming else r.content
+        return loop_thread, r.status_code, body
+
+    events = []
+    loop_thread, status, body = go(_settings("block", events), [b"row 1, ", MARK.encode(), b" row 3"])
+    assert (status, body) == (403, b"Forbidden") and _trip(events) == [("blocked", "1", None)]
+    assert seen["body"] and loop_thread not in seen["body"], "request.body was read on the event loop"
+    assert seen["gen"] and loop_thread not in seen["gen"], "the sync stream was scanned on the event loop"
+    assert fake.flags and all(fake.flags), "thread_sensitive=True (Django's own thread for ORM work)"
+    # quiet twin: the clean stream is delivered whole; the held head was still pulled off the loop
+    events.clear()
+    seen["body"].clear()
+    seen["gen"].clear()
+    loop_thread, status, body = go(_settings("block", events), [b"row 1, ", b"row 2"])
+    assert (status, body) == (200, b"row 1, row 2") and _trip(events) == []
+    assert loop_thread not in seen["body"] and loop_thread not in seen["gen"]
