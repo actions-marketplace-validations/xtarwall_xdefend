@@ -80,6 +80,14 @@ final class TripResponse extends HttpServletResponseWrapper {
      * writer) and flushes are never delivered; one late_write_refused event per response (lateSeen)
      */
     private boolean terminal, lateSeen;
+    /**
+     * the guard let this async response go live unheld (an async dispatch, non-blocking output, a second async cycle):
+     * a timeout or complete() then never makes it terminal, so a timeout page the dispatched request writes is delivered
+     * (counted, a marker "observed"), as on base (PR #79 review item 2)
+     */
+    private boolean released;
+    /** a listener records the window when the async cycle completes (finishQuietly at onComplete) */
+    private boolean listening;
     private Out out;
     private Chars chars;
     private PrintWriter writer;
@@ -188,11 +196,13 @@ final class TripResponse extends HttpServletResponseWrapper {
         state = BLOCKED;
         held.reset();
         if (chars != null) chars.discard(false);
+        // the event first: when the container already committed its own error page, w.reset() throws and the attempt
+        // is still reported (nothing held leaks: the state is BLOCKED) (PR #79 review item 6)
+        decision("blocked", c);
         w.reset(); // never committed: the app's status, headers and Content-Length are discarded
         w.setStatus(Tripwire.refusalStatus());
         w.setContentType(com.xtarwall.xdefend.Response.contentType());
         w.getOutputStream().write(Tripwire.refusalText().getBytes(StandardCharsets.UTF_8));
-        decision("blocked", c);
         w.flushBuffer(); // committed: a later setStatus or setHeader from the app changes nothing
     }
 
@@ -300,11 +310,18 @@ final class TripResponse extends HttpServletResponseWrapper {
         w.flushBuffer();
     }
 
-    /** the app returned (or closed the stream): what is held is decided; a live response is counted */
+    /**
+     * The app returned (or closed the stream, or called complete()): what is held is decided; a live response is
+     * counted. For a held async response (complete()) the decision is final in block mode (PR #79 review item 1, as Go
+     * after done): a write that lands before the container finishes the completion (another app thread, or code after
+     * complete()) is refused with one late_write_refused event. When a listener records the cycle's end, the window is
+     * recorded there (onComplete), so such a write is still counted in observe mode or after a release.
+     */
     synchronized void finish() throws IOException {
         if (done) return;
         done = true;
         if (chars != null) chars.drain(true); // a dangling half of a surrogate pair is encoded (as the charset's '?')
+        boolean defer = asyncHeld && listening;
         try {
             // a response that only set the header (an empty body) is seen here; block mode too once it went live
             if (!block || state == LIVE) offloadCheck();
@@ -312,13 +329,14 @@ final class TripResponse extends HttpServletResponseWrapper {
                 if (held.size() == 0) {
                     offloadCheck();
                     state = LIVE; // an empty body: nothing to scan
-                    return;
+                } else {
+                    decide();
+                    if (state == LIVE && !defer) report();
                 }
-                decide();
-                if (state == LIVE) report();
-                return;
+            } else if (state == LIVE && n > 0 && !defer) {
+                report();
             }
-            if (state == LIVE && n > 0) report();
+            if (block && asyncHeld && !released && state == LIVE) terminal = true;
         } catch (RuntimeException e) {
             failOpen(e);
         }
@@ -356,9 +374,11 @@ final class TripResponse extends HttpServletResponseWrapper {
                     @Override public void onTimeout(AsyncEvent e) { decideHeld(); }
 
                     @Override public void onStartAsync(AsyncEvent e) {
+                        secondCycle(); // the response is no longer held through this cycle
                         if (e.getAsyncContext() != null) e.getAsyncContext().addListener(this);
                     }
                 });
+                listening = true;
             } catch (RuntimeException e) {
                 failOpen(e);
             }
@@ -378,16 +398,21 @@ final class TripResponse extends HttpServletResponseWrapper {
                     if (e.getAsyncContext() != null) e.getAsyncContext().addListener(this);
                 }
             });
+            listening = true;
         } catch (RuntimeException e) {
             failOpen(e);
         }
     }
+
+    /** a second async cycle (startAsync again after a dispatch): never made terminal by its timeout */
+    private synchronized void secondCycle() { released = true; }
 
     /**
      * What is held is decided now and the rest goes live (a not_scannable "async" event when the window was not scanned
      * in full): an async context this filter did not hand out, an async dispatch, or non-blocking output.
      */
     synchronized void asyncLive(String why) throws IOException {
+        released = true;
         try {
             if (chars != null) chars.drain(false);
             if (state == BUFFERING) {
@@ -410,21 +435,20 @@ final class TripResponse extends HttpServletResponseWrapper {
         }
     }
 
-    /** a timeout, an I/O error or the cycle's end: anything still held is decided (finish runs once) */
+    /** the cycle's end: anything still held is decided (finish runs once), then the window is recorded */
     private synchronized void decideQuietly() {
-        if (done) {
-            finishQuietly();
-            return;
-        }
-        asyncComplete();
+        if (!done) asyncComplete();
+        finishQuietly();
     }
 
     /**
      * A timeout or an I/O error: what is held is decided now (a hit refused, a clean head live). In block mode that
      * decision is final once anything went live (XD022B, as Go after done): the response is terminal, so a timeout page
      * the app's own listener writes afterwards is refused with one late_write_refused event (never delivered, never
-     * silent); with nothing held it stays held and complete() decides it. Observe mode counts and records it when the
-     * cycle completes. The window is not marked reported unless it was full.
+     * silent); with nothing held it stays held and complete() decides it. Only a response the guard was still holding
+     * goes terminal: one it already let go live unheld (released: an async dispatch, non-blocking output, a second
+     * cycle) keeps being counted, so a timeout page answered by a dispatch is delivered (PR #79 review item 2). Observe
+     * mode counts and records it when the cycle completes. The window is not marked reported unless it was full.
      */
     private synchronized void decideHeld() {
         if (done) return;
@@ -434,7 +458,7 @@ final class TripResponse extends HttpServletResponseWrapper {
                 check();
                 if (state == BUFFERING) decide();
             }
-            if (block && state == LIVE) terminal = true;
+            if (block && state == LIVE && !released) terminal = true;
         } catch (IOException e) {
             guard.onError(new IllegalStateException("xdefend: response tripwire: " + e, e)); // fail open
         } catch (RuntimeException e) {
@@ -468,6 +492,9 @@ final class TripResponse extends HttpServletResponseWrapper {
     }
 
     // ---- the HttpServletResponse surface -----------------------------------------------------------------------------
+    // Every entry that reads or changes the state runs on this response's monitor (an async app on its own thread and a
+    // container thread running a timeout can both reach it; PR #79 review item 3). None of them takes the PrintWriter's
+    // lock, so the order stays PrintWriter -> TripResponse.
 
     @Override public ServletOutputStream getOutputStream() {
         if (out == null) out = new Out();
@@ -485,11 +512,11 @@ final class TripResponse extends HttpServletResponseWrapper {
         return writer;
     }
 
-    @Override public boolean isCommitted() { return state == BUFFERING ? false : w.isCommitted(); }
+    @Override public synchronized boolean isCommitted() { return state == BUFFERING ? false : w.isCommitted(); }
 
     @Override public void flushBuffer() throws IOException { flushed(); }
 
-    @Override public void resetBuffer() {
+    @Override public synchronized void resetBuffer() {
         if (state == BLOCKED) return;
         if (chars != null) chars.discard(false); // nothing printed before the reset survives it
         if (state == BUFFERING) {
@@ -501,7 +528,7 @@ final class TripResponse extends HttpServletResponseWrapper {
         if (!reported) n = 0; // the uncommitted bytes were discarded, not delivered: they are not counted
     }
 
-    @Override public void reset() {
+    @Override public synchronized void reset() {
         if (state == BLOCKED) return;
         if (chars != null) chars.discard(true); // the charset may change with the reset Content-Type
         if (state == BUFFERING) {
@@ -521,7 +548,7 @@ final class TripResponse extends HttpServletResponseWrapper {
      * response is committed the container refuses sendError (IllegalStateException), so the message is never sent and
      * is not counted: only bytes already delivered are recorded (dropHeld), keeping one decision event per response.
      */
-    @Override public void sendError(int sc, String msg) throws IOException {
+    @Override public synchronized void sendError(int sc, String msg) throws IOException {
         if (state == BLOCKED) return;
         int c = 0;
         if (!w.isCommitted()) {
@@ -542,14 +569,14 @@ final class TripResponse extends HttpServletResponseWrapper {
         w.sendError(sc, msg);
     }
 
-    @Override public void sendError(int sc) throws IOException {
+    @Override public synchronized void sendError(int sc) throws IOException {
         if (state == BLOCKED) return;
         dropHeld();
         errorSent = true;
         w.sendError(sc);
     }
 
-    @Override public void sendRedirect(String location) throws IOException {
+    @Override public synchronized void sendRedirect(String location) throws IOException {
         if (state == BLOCKED) return;
         dropHeld();
         w.sendRedirect(location);
@@ -581,21 +608,21 @@ final class TripResponse extends HttpServletResponseWrapper {
         reported = true;
     }
 
-    @Override public void setStatus(int sc) {
+    @Override public synchronized void setStatus(int sc) {
         if (state == BLOCKED) return;
         if (sc == 101) upgraded("101 Switching Protocols");
         w.setStatus(sc);
     }
 
-    @Override public void setHeader(String name, String value) { if (state != BLOCKED) w.setHeader(name, value); }
+    @Override public synchronized void setHeader(String name, String value) { if (state != BLOCKED) w.setHeader(name, value); }
 
-    @Override public void addHeader(String name, String value) { if (state != BLOCKED) w.addHeader(name, value); }
+    @Override public synchronized void addHeader(String name, String value) { if (state != BLOCKED) w.addHeader(name, value); }
 
-    @Override public void setContentType(String type) { if (state != BLOCKED) w.setContentType(type); }
+    @Override public synchronized void setContentType(String type) { if (state != BLOCKED) w.setContentType(type); }
 
-    @Override public void setContentLength(int len) { if (state != BLOCKED) w.setContentLength(len); }
+    @Override public synchronized void setContentLength(int len) { if (state != BLOCKED) w.setContentLength(len); }
 
-    @Override public void setContentLengthLong(long len) { if (state != BLOCKED) w.setContentLengthLong(len); }
+    @Override public synchronized void setContentLengthLong(long len) { if (state != BLOCKED) w.setContentLengthLong(len); }
 
     final class Out extends ServletOutputStream {
         @Override public void write(int b) throws IOException { TripResponse.this.write(new byte[] {(byte) b}, 0, 1); }
@@ -606,7 +633,11 @@ final class TripResponse extends HttpServletResponseWrapper {
 
         @Override public void close() throws IOException { finish(); }
 
-        @Override public boolean isReady() { return state == BUFFERING || readyBelow(); }
+        @Override public boolean isReady() {
+            synchronized (TripResponse.this) {
+                return state == BUFFERING || readyBelow();
+            }
+        }
 
         private boolean readyBelow() {
             try {

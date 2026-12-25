@@ -95,7 +95,11 @@ completes (a marker is refused with the 403, a clean body goes out), a full `max
 and a timeout or an I/O error decides what is held (in block mode that decision is final once anything went live:
 output that follows, such as a timeout page your listener writes after the guard's, is refused with one
 `late_write_refused` event, never delivered; with nothing held it stays held for `complete()`; observe mode counts it
-and records it when the cycle completes), as does a cycle completed another way. What it cannot hold goes live with a
+and records it when the cycle completes), as does a cycle completed another way. The same holds after `complete()`: a
+write that lands before the container finishes the completion (another thread, or code after `complete()`) is refused
+with one `late_write_refused` event in block mode, and counted until the cycle completes in observe mode. A response
+the guard already let go live (after a `dispatch()`, non-blocking output or a second async cycle) is never made final
+by a timeout, so a timeout page answered by a dispatch is delivered and still counted. What it cannot hold goes live with a
 `not_scannable` event (reason `async`): an async `dispatch()` (what is held is decided first; with the filter
 registered for ASYNC the dispatched response is scanned again by a nested wrapper, not tested on a real container),
 non-blocking output (`setWriteListener`), and an async context the

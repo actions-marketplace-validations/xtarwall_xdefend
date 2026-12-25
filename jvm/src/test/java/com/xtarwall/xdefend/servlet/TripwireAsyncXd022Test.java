@@ -143,6 +143,10 @@ class TripwireAsyncXd022Test {
         });
         assertEquals(200, status(r));
         assertEquals("a " + MARK + " b", body(r));
+        // PR #79 review item 1: observe mode counts up to the cycle's end (a write after complete() is still seen), so
+        // the window is recorded at onComplete, which the container always fires
+        assertEquals(List.of(), actions(r), "recorded at onComplete, not at complete()");
+        ((Container) r[2]).fire("complete");
         assertEquals(List.of("observed"), actions(r));
     }
 
@@ -291,6 +295,7 @@ class TripwireAsyncXd022Test {
             ac.complete();
         });
         assertEquals("head " + MARK, body(r));
+        ((Container) r[2]).fire("complete"); // recorded at the cycle's end (PR #79 review item 1)
         assertEquals(List.of("not_scannable:async", "observed"), actions(r));
     }
 
@@ -308,5 +313,118 @@ class TripwireAsyncXd022Test {
         });
         assertEquals("head ", res.body.toString(StandardCharsets.UTF_8));
         assertTrue(evs.stream().anyMatch(e -> "async".equals(e.reason())));
+    }
+
+    // ---- PR #79 review (final round): reviewer repros (ReviewXd79Test) as assertions ----------------------------------
+
+    /**
+     * Review item 1: complete() decided a clean held body, then a write lands before the container finishes the
+     * completion (another app thread, or code after complete()). Block mode: terminal (refused, one late_write_refused
+     * event; was delivered with no event at all). Observe mode: counted until onComplete, the marker is "observed".
+     */
+    @Test
+    void aWriteAfterCompleteDecidedIsRefusedInBlockModeCountedInObserveMode() throws Exception {
+        for (Mode mode : new Mode[] {Mode.BLOCK, Mode.OBSERVE}) {
+            Object[] r = run(mode, null, (ac, res) -> {
+                res.getOutputStream().write("clean head ".getBytes(StandardCharsets.UTF_8));
+                ac.complete(); // decision made; the container's completion is still pending
+                res.getOutputStream().write(("late " + MARK).getBytes(StandardCharsets.UTF_8));
+                res.getWriter().print("more " + MARK);
+                res.flushBuffer();
+            });
+            ((Container) r[2]).fire("complete");
+            assertEquals(200, status(r), mode.toString());
+            if (mode == Mode.BLOCK) {
+                assertEquals("clean head ", body(r), "block: the late write never leaves");
+                assertEquals(List.of("late_write_refused"), actions(r), "block: never silent, one event");
+            } else {
+                assertEquals("clean head late " + MARK + "more " + MARK, body(r));
+                assertEquals(List.of("observed"), actions(r), "observe: counted until onComplete");
+            }
+        }
+        // nothing held at complete(): an empty body went live, a later write is refused the same way
+        Object[] r = run(Mode.BLOCK, null, (ac, res) -> {
+            ac.complete();
+            res.getOutputStream().write(MARK.getBytes(StandardCharsets.UTF_8));
+        });
+        ((Container) r[2]).fire("complete");
+        assertEquals("", body(r));
+        assertEquals(List.of("late_write_refused"), actions(r));
+    }
+
+    /**
+     * Review item 2 (main case): the app's timeout listener (added while the servlet ran, so it fires before the
+     * guard's) answers by dispatching; the dispatched request writes the timeout page. The guard already let the
+     * response go live at the dispatch (released), so its timeout never makes it terminal: the page is delivered (was an
+     * empty 200) and still counted (a marker in it is "observed").
+     */
+    @Test
+    void aTimeoutAnsweredByADispatchDeliversTheTimeoutPage() throws Exception {
+        for (String page : new String[] {"timeout page", "timeout " + MARK}) {
+            AsyncContext[] acs = {null};
+            Object[] r = run(Mode.BLOCK, null, (ac, res) -> acs[0] = ac);
+            Container c = (Container) r[2];
+            c.listeners.add(0, new AsyncListener() {
+                @Override public void onTimeout(AsyncEvent e) { acs[0].dispatch(); }
+
+                @Override public void onComplete(AsyncEvent e) {}
+
+                @Override public void onError(AsyncEvent e) {}
+
+                @Override public void onStartAsync(AsyncEvent e) {}
+            });
+            c.fire("timeout");
+            HttpServletResponse res = (HttpServletResponse) c.real.getResponse();
+            res.getOutputStream().write(page.getBytes(StandardCharsets.UTF_8));
+            c.fire("complete");
+            assertEquals(200, status(r));
+            assertEquals(page, body(r), "the timeout page is delivered");
+            assertEquals(page.contains(MARK) ? List.of("not_scannable:async", "observed") : List.of("not_scannable:async"), actions(r));
+        }
+    }
+
+    /**
+     * Review item 2 (second case): hold, dispatch, the dispatched servlet starts async again (the container re-fires
+     * onStartAsync and the guard's listener re-adds itself FIRST), then the app's own listener writes a timeout page.
+     * The guard's timeout on that cycle does not make the response terminal: the page is delivered and counted.
+     */
+    @Test
+    void aSecondAsyncCycleTimeoutPageIsDelivered() throws Exception {
+        for (String page : new String[] {"please retry", "please retry " + MARK}) {
+            Object[] r = run(Mode.BLOCK, null, (ac, res) -> {
+                res.getOutputStream().write("head ".getBytes(StandardCharsets.UTF_8));
+                ac.dispatch();
+            });
+            Container c = (Container) r[2];
+            List<AsyncListener> old = new ArrayList<>(c.listeners);
+            c.listeners.clear();
+            for (AsyncListener l : old) l.onStartAsync(new AsyncEvent(c.real));
+            HttpServletResponse res = (HttpServletResponse) c.real.getResponse();
+            c.listeners.add(new AsyncListener() {
+                @Override public void onTimeout(AsyncEvent e) throws java.io.IOException {
+                    res.getOutputStream().write(page.getBytes(StandardCharsets.UTF_8));
+                }
+
+                @Override public void onComplete(AsyncEvent e) {}
+
+                @Override public void onError(AsyncEvent e) {}
+
+                @Override public void onStartAsync(AsyncEvent e) {}
+            });
+            c.fire("timeout");
+            c.fire("complete");
+            assertEquals("head " + page, body(r));
+            assertEquals(page.contains(MARK) ? List.of("not_scannable:async", "observed") : List.of("not_scannable:async"), actions(r));
+        }
+    }
+
+    /** Review item 6: the blocked event is emitted before the reset, so a reset the container refuses still reports it */
+    @Test
+    void aRefusalWhoseResetFailsIsStillReported() throws Exception {
+        Object[] r = run(Mode.BLOCK, null, (ac, res) -> res.getOutputStream().write(("x " + MARK).getBytes(StandardCharsets.UTF_8)));
+        ((TripwireTest.Res) r[0]).committed = true; // the container committed its own error page (no listener completed)
+        ((Container) r[2]).fire("complete");
+        assertEquals(List.of("blocked"), actions(r), "the attempt is reported");
+        assertTrue(!body(r).contains(MARK), "nothing held leaks");
     }
 }

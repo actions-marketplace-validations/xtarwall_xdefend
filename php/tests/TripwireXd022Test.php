@@ -241,10 +241,130 @@ if (class_exists(\Nyholm\Psr7\Factory\Psr17Factory::class) && interface_exists(\
         $t = ['Content-Type' => 'text/plain'];
         // marker before the pause: refused in block mode
         T::eq([403, 'Forbidden', ['blocked'], ['blocked']], xd022_psr('block', $t, new Xd022Stream(["a $m", null, ' b'])));
-        // marker after the pause: delivered, recorded as "observed" once the emitter read it (never silent)
-        T::eq([200, "a  b $m", [], ['observed']], xd022_psr('block', $t, new Xd022Stream(['a ', null, " b $m"])));
-        T::eq([200, "a $m b", ['observed'], ['observed']], xd022_psr('observe', $t, new Xd022Stream(["a $m", null, ' b'])));
+        // SUPERSEDED (PR #79 review item 4): these two block-mode lines asserted that a marker after a pause is delivered
+        // and only "observed", and that a clean paused body has no event at all (block mode silently live, unheld):
+        //   T::eq([200, "a  b $m", [], ['observed']], xd022_psr('block', $t, new Xd022Stream(['a ', null, " b $m"])));
+        //   T::eq([200, 'a  b', [], []], xd022_psr('block', $t, new Xd022Stream(['a ', null, ' b'])));
+        // Block mode now waits briefly (bounded) on a pause, so a short pause is held and decided whole:
+        T::eq([403, 'Forbidden', ['blocked'], ['blocked']], xd022_psr('block', $t, new Xd022Stream(['a ', null, " b $m"])));
         T::eq([200, 'a  b', [], []], xd022_psr('block', $t, new Xd022Stream(['a ', null, ' b'])));
+        // ...and a stream still paused after the wait says so: not_scannable "stream" at decision time, the rest of the
+        // window counted (a later marker = "observed")
+        $stuck = static fn (string $tail): Xd022Stream => new Xd022Stream(array_merge(['a '], array_fill(0, 40, null), [$tail]));
+        T::eq([200, "a  b $m", ['not_scannable:stream'], ['not_scannable:stream', 'observed']], xd022_psr('block', $t, $stuck(" b $m")));
+        T::eq([200, 'a  b', ['not_scannable:stream'], ['not_scannable:stream']], xd022_psr('block', $t, $stuck(' b')));
+        $t0 = microtime(true);
+        xd022_psr('block', $t, $stuck(' b'));
+        T::ok(microtime(true) - $t0 < 1.0, 'the wait is bounded');
+        // observe mode never holds: no wait, counted as before
+        T::eq([200, "a $m b", ['observed'], ['observed']], xd022_psr('observe', $t, new Xd022Stream(["a $m", null, ' b'])));
+        T::eq([200, "a  b $m", [], ['observed']], xd022_psr('observe', $t, new Xd022Stream(['a ', null, " b $m"])));
+    });
+
+    /** a seekable in-memory body whose read() throws $fails times once $after bytes were read (a transient error) */
+    final class Xd079SeekStream implements \Psr\Http\Message\StreamInterface
+    {
+        private int $pos = 0;
+
+        public function __construct(private string $data, private int $after, private int $fails)
+        {
+        }
+
+        public function __toString(): string
+        {
+            $this->rewind();
+            return $this->getContents();
+        }
+
+        public function close(): void
+        {
+        }
+
+        public function detach()
+        {
+            return null;
+        }
+
+        public function getSize(): ?int
+        {
+            return strlen($this->data);
+        }
+
+        public function tell(): int
+        {
+            return $this->pos;
+        }
+
+        public function eof(): bool
+        {
+            return $this->pos >= strlen($this->data);
+        }
+
+        public function isSeekable(): bool
+        {
+            return true;
+        }
+
+        public function seek($offset, $whence = SEEK_SET): void
+        {
+            $this->pos = (int) $offset;
+        }
+
+        public function rewind(): void
+        {
+            $this->pos = 0;
+        }
+
+        public function isWritable(): bool
+        {
+            return false;
+        }
+
+        public function write($string): int
+        {
+            throw new \RuntimeException('not writable');
+        }
+
+        public function isReadable(): bool
+        {
+            return true;
+        }
+
+        public function read($length): string
+        {
+            if ($this->fails > 0 && $this->pos >= $this->after) {
+                $this->fails--;
+                throw new \RuntimeException('transient read error');
+            }
+            $c = substr($this->data, $this->pos, min((int) $length, max(1, $this->after)));
+            $this->pos += strlen($c);
+            return $c;
+        }
+
+        public function getContents(): string
+        {
+            $o = '';
+            while (!$this->eof()) {
+                $o .= $this->read(8192);
+            }
+            return $o;
+        }
+
+        public function getMetadata($key = null)
+        {
+            return $key === null ? [] : null;
+        }
+    }
+
+    T::test('tripwire XD022C: PSR-15 seekable body whose read throws once: rewound and read again (PR #79 review item 5)', static function (): void {
+        $m = 'CANARY_7f3a9b2c4d';
+        $t = ['Content-Type' => 'text/plain'];
+        // a transient error: the retry reads the whole window, so a marker after the failed point is refused in block mode
+        T::eq([403, 'Forbidden', ['blocked'], ['blocked']], xd022_psr('block', $t, new Xd079SeekStream("a $m b", 2, 1)));
+        T::eq([200, 'a clean b', [], []], xd022_psr('block', $t, new Xd079SeekStream('a clean b', 2, 1)));
+        T::eq([200, "a $m b", ['observed'], ['observed']], xd022_psr('observe', $t, new Xd079SeekStream("a $m b", 2, 1)));
+        // a second failure keeps the existing behaviour: not_scannable "stream", delivered (rewound)
+        T::eq([200, "a $m b", ['not_scannable:stream'], ['not_scannable:stream']], xd022_psr('block', $t, new Xd079SeekStream("a $m b", 2, 2)));
     });
 
     T::test('tripwire XD022: PSR-15 non-readable body or a read that throws: not_scannable "stream", delivered', static function (): void {

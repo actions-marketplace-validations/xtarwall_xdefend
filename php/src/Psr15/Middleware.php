@@ -29,6 +29,10 @@ use XDefend\XDefend;
  */
 final class Middleware implements MiddlewareInterface
 {
+    /** block mode: a body read() that returns '' before eof is retried this many times, PAUSE_US apart (<= 50 ms) */
+    private const PAUSE_WAITS = 10;
+    private const PAUSE_US = 5000;
+
     private XDefend $guard;
     private ResponseFactoryInterface $responses;
     private ?StreamFactoryInterface $streams;
@@ -95,10 +99,11 @@ final class Middleware implements MiddlewareInterface
      * clean body in a charset PHP cannot decode is scanned as UTF-8 and flagged). A text/event-stream is never held in
      * block mode: a seekable one is counted and delivered, a non-seekable one (it may never end) goes live and its first
      * maxScan bytes are counted as the emitter reads them (CountingStream); either way a delivered marker is "observed".
-     * A body whose stream pauses (read() returns '' before eof) is decided on the head read so far and the rest of the
-     * window is counted the same way. A non-readable body, or one whose read throws, is delivered with a not_scannable
-     * event (reason "stream"); a read that throws after a marker was read is refused in block mode (observe mode
-     * records not_scannable and observed). An exception the handler throws is not a response: mount your error middleware INSIDE
+     * A body whose stream pauses (read() returns '' before eof) is waited on briefly in block mode (at most 50 ms); one
+     * still paused is decided on the head read so far with a not_scannable event (reason "stream") in block mode, and the
+     * rest of the window is counted the same way. A non-readable body, or one whose read throws, is delivered with a
+     * not_scannable event (reason "stream"; a seekable body is rewound and read once more first); a read that throws
+     * after a marker was read is refused in block mode (observe mode records not_scannable and observed). An exception the handler throws is not a response: mount your error middleware INSIDE
      * this one so error pages are scanned. Fails open.
      */
     private function tripwire(Tripwire $trip, array $info, ResponseInterface $res, bool $block): ResponseInterface
@@ -151,19 +156,45 @@ final class Middleware implements MiddlewareInterface
             }
             $head = '';
             $short = false;
-            try {
-                while (strlen($head) < $trip->maxScan() && !$body->eof()) {
-                    $piece = $body->read($trip->maxScan() - strlen($head));
-                    if ($piece === '') {
-                        $short = true; // nothing now, not at eof: the rest of the window is counted as it is read
+            $held = $block && !$sse; // block mode holds this body until it is decided
+            // a seekable body whose read throws is rewound and read once more (a transient error); a second failure, or
+            // a non-seekable body, is handled below (PR #79 review item 5)
+            for ($attempt = 1; ; $attempt++) {
+                try {
+                    if ($attempt > 1) {
+                        $body->rewind();
+                        $head = '';
+                        $short = false;
+                    }
+                    $waits = 0;
+                    while (strlen($head) < $trip->maxScan() && !$body->eof()) {
+                        $piece = $body->read($trip->maxScan() - strlen($head));
+                        if ($piece === '') {
+                            // nothing now, not at eof. Block mode waits a little (bounded, PAUSE_WAITS x PAUSE_US) so a
+                            // stream that only paused is still held and decided whole (PR #79 review item 4)
+                            if ($held && $waits < self::PAUSE_WAITS) {
+                                $waits++;
+                                usleep(self::PAUSE_US);
+                                continue;
+                            }
+                            $short = true; // the rest of the window is counted as it is read
+                            break;
+                        }
+                        $head .= $piece;
+                    }
+                    $readError = null;
+                    break;
+                } catch (\Throwable $e) {
+                    $this->guard->onError($e);
+                    $readError = $e;
+                    if (!$seekable || $attempt >= 2) {
                         break;
                     }
-                    $head .= $piece;
                 }
-            } catch (\Throwable $e) {
+            }
+            if ($readError !== null) {
                 // the body could not be read to the window: the head read so far is scanned first, so a marker it holds
                 // is refused in block mode (the same 403 as below); else delivered as it stands, never silently
-                $this->guard->onError($e);
                 $n = 0;
                 try {
                     $n = $trip->count($head, $cs);
@@ -177,12 +208,24 @@ final class Middleware implements MiddlewareInterface
                 if ($n > 0) {
                     $trip->event($info, 'observed', $n);
                 }
-                return $seekable ? $res : $res->withBody(self::joined($head, $body));
+                if ($seekable) {
+                    try {
+                        $body->rewind(); // an emitter that does not rewind still sends the body from its start
+                    } catch (\Throwable $e) {
+                        $this->guard->onError($e);
+                    }
+                    return $res;
+                }
+                return $res->withBody(self::joined($head, $body));
             }
             $n = $trip->count($head, $cs);
-            if ($short && !($n > 0 && $block && !$sse)) {
+            if ($short && !($n > 0 && $held)) {
                 // a body whose stream paused before maxScan: the head is decided now, the rest of the window is counted
-                // while the emitter reads it and recorded once (a later marker = "observed")
+                // while the emitter reads it and recorded once (a later marker = "observed"). Block mode says it could
+                // not hold the body to the window (never live unheld silently, PR #79 review item 4)
+                if ($held) {
+                    $trip->notScannable($info, 'stream', 'the body paused before maxScan');
+                }
                 if ($n > 0) {
                     $settle($head);
                     return $res->withBody(self::joined($head, $body));
