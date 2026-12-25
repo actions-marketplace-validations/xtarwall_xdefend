@@ -5,7 +5,7 @@
 # browser gate on routes, honey reads and canaries; whole identities; dedupe and caps; independent hooks with a running
 # limit per hook; a start failure cleaned up; the tarpit bounded, one wait per source key, none single-threaded.
 require_relative "helper"
-require "base64"
+
 require "timeout"
 require "stringio"
 
@@ -118,7 +118,7 @@ class TestContain < Minitest::Test
       kinds(calls)
     end
     bearer = { "authorization" => "Bearer #{CANARY}", "x-user" => "u1", "x-session" => "s1" }
-    basic = { "authorization" => "Basic #{Base64.strict_encode64("user:#{CANARY}")}", "x-user" => "u1", "x-session" => "s1" }
+    basic = { "authorization" => "Basic #{["user:#{CANARY}"].pack("m0")}", "x-user" => "u1", "x-session" => "s1" }
     assert_equal ["rotate"], run.call(bearer.merge("sec-fetch-site" => "cross-site", "sec-fetch-mode" => "navigate"), "203.0.113.70")
     assert_equal ["rotate"], run.call(bearer.merge("origin" => "https://evil.example", "host" => "shop.example"), "203.0.113.71")
     assert_equal ["rotate"], run.call(bearer.merge("cookie" => "sid=1"), "203.0.113.72")
