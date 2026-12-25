@@ -357,6 +357,7 @@ T::test('octane / long-lived worker (0.1.8 item 4): a trusted-proxy list set DUR
         T::eq(200, $req('/', null, '198.51.100.70'), 'request 1: a public caller, clean (TrustProxies then trusts its address)');
         T::eq(['198.51.100.70'], $Sym::getTrustedProxies(), 'request 1 left its caller in the static list (what Octane carries over)');
         T::eq(404, $req('/admin-old', '192.0.2.70', '198.51.100.70'), 'request 2: the same caller touches the decoy with a forged X-Forwarded-For');
+        T::eq(['198.51.100.70'], $Sym::getTrustedProxies(), 'the app\'s own list is put back once XDefend judged request 2 (XDefend never leaves a list it chose)');
         T::eq(403, $req('/', null, '198.51.100.70'), 'request 3: blocked (request 2 was judged on the boot list, as under FPM, not on request 1\'s list)');
         T::eq(403, $req('/', '192.0.2.72', '198.51.100.70'), 'request 4: and with a forged header');
         T::eq(200, $req('/', null, '198.51.100.71'), 'another caller untouched');

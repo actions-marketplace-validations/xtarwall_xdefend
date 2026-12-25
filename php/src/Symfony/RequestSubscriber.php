@@ -38,7 +38,9 @@ final class RequestSubscriber implements EventSubscriberInterface
         if (method_exists($event, 'isMainRequest') ? !$event->isMainRequest() : !$event->isMasterRequest()) {
             return;
         }
-        TrustScope::enter(); // long-lived workers: a trusted-proxy list set during the previous request is undone (0.1.8 item 4)
+        // long-lived workers: a trusted-proxy list set during the previous request after this subscriber ran is not used
+        // to judge this one (0.1.8 item 4); the app's list is put back once judged
+        $restore = TrustScope::enter();
         $r = $event->getRequest();
         try {
             $info = RequestInfo::build($this->guard, $r);
@@ -47,7 +49,11 @@ final class RequestSubscriber implements EventSubscriberInterface
             $this->guard->onError($e);
             $info = RequestInfo::failInfo($r);
         }
-        $d = $this->guard->decide($info);
+        try {
+            $d = $this->guard->decide($info);
+        } finally {
+            TrustScope::restore($restore);
+        }
         $r->attributes->set('xdefend', $d);
         if ($d['respond']) {
             $headers = ['Content-Type' => Rules::$SPEC['guard']['responses']['contentType']] + ($d['respond']['headers'] ?? []);

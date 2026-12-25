@@ -153,8 +153,14 @@ final class XdFakeApcu
         return $this->data[$k] ?? null;
     }
 
+    /** true: apcu_store() of a record refuses (APCu full) */
+    public bool $refuse = false;
+
     public function store(string $k, $v, int $ttl): bool
     {
+        if ($this->refuse && strpos($k, ':r:') !== false) {
+            return false;
+        }
         $this->data[$k] = $v;
         $this->ttls[$k] = $ttl;
         return true;
@@ -663,6 +669,30 @@ T::test('shared state: APCu freshness counter (0.1.8 item 2): a replayed older b
     XDefend\SharedState::$apcuFake = $fake;
     try {
         xdApcuReplayCase(new XdApcuView($fake), 'fresh');
+    } finally {
+        XDefend\SharedState::$apcuFake = null;
+    }
+});
+
+T::test('shared state: APCu refusing a write (cache full) is told once, the answer is unchanged and the store stays on (fake APCu)', function (): void {
+    $fake = new XdFakeApcu();
+    XDefend\SharedState::$apcuFake = $fake;
+    try {
+        XDefend\SharedState::resetToldForTests();
+        $dir = xdTmpDir();
+        $errs = [];
+        $apcu = ['sharedState' => ['dir' => $dir, 'namespace' => 'full', 'backend' => 'apcu']];
+        $fake->refuse = true;
+        $g = xdSharedGuard($dir, $errs, $apcu);
+        T::eq(404, $g->decide(xdReq('/admin-old', '203.0.113.95'))['respond']['status'] ?? null, 'decoy answer unchanged');
+        T::eq('apcu', $g->sharedState(), 'store stays on');
+        T::eq(1, count(array_keys($errs, XDefend\SharedState::APCU_FULL, true)), 'told');
+        xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/admin-old', '203.0.113.96'));
+        T::eq(1, count(array_keys($errs, XDefend\SharedState::APCU_FULL, true)), 'told once, not on every request');
+        T::eq(200, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '203.0.113.95'))['respond']['status'] ?? 200, 'nothing carried over while refused');
+        $fake->refuse = false;
+        xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/admin-old', '203.0.113.97'));
+        T::eq(403, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '203.0.113.97'))['respond']['status'] ?? null, 'carried over again once APCu has room');
     } finally {
         XDefend\SharedState::$apcuFake = null;
     }

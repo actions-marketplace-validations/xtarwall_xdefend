@@ -349,12 +349,12 @@ final class XDefend
         }
     }
 
-    /** a store error: a busy record or refused default folders are told once (not on every request), others each time */
+    /** a store error: a busy record, a full APCu or refused default folders are told once (not on every request), others each time */
     private function storeError(\Throwable $e): void
     {
         $m = $e->getMessage();
-        if ($m === SharedState::BUSY || $m === SharedState::NO_FOLDER) {
-            SharedState::tellOnce($this->userOnError ? fn (\Throwable $x) => $this->onError($x) : null, $m, $m === SharedState::BUSY ? $this->store : null);
+        if ($m === SharedState::BUSY || $m === SharedState::NO_FOLDER || $m === SharedState::APCU_FULL) {
+            SharedState::tellOnce($this->userOnError ? fn (\Throwable $x) => $this->onError($x) : null, $m, $m === SharedState::NO_FOLDER ? null : $this->store);
             return;
         }
         $this->onError($e);
@@ -425,8 +425,8 @@ final class XDefend
                 return $change() === false ? null : $this->export();
             }, $budgetNs);
         } catch (\Throwable $e) {
-            if ($e->getMessage() === SharedState::BUSY) {
-                $this->storeError($e); // the store stays on: only this change is kept in this request alone
+            if ($e->getMessage() === SharedState::BUSY || $e->getMessage() === SharedState::APCU_FULL) {
+                $this->storeError($e); // the store stays on: only this change is kept in this request alone (told once)
             } else {
                 $this->storeFailed($e);
             }

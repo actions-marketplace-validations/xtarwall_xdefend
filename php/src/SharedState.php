@@ -544,8 +544,8 @@ final class SharedState
      * raised on every write, no TTL) is an OLDER blob written back (replay): not trusted, treated as empty and reported
      * once (STALE), as a failed MAC is; the next write supersedes it. A counted blob with its counter key gone (deleted to
      * make a replay pass) is refused the same way. A blob with no count (written by 0.1.7) is read only while no counter
-     * exists. Anyone who can write APCu can still wipe the state (treated as empty); what this stops is an older valid
-     * blob being TRUSTED again.
+     * exists. Limit: the counter is in the same APCu, so whoever can write APCu can also set it back and replay unnoticed,
+     * or wipe the state (treated as empty); this catches an older blob copied back with the counter left alone.
      */
     private function fresh(?array $t, string $rid): ?array
     {
