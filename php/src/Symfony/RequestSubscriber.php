@@ -6,6 +6,7 @@ namespace XDefend\Symfony;
 
 use Symfony\Component\EventDispatcher\EventSubscriberInterface;
 use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\HttpKernel\Event\FinishRequestEvent;
 use Symfony\Component\HttpKernel\Event\RequestEvent;
 use Symfony\Component\HttpKernel\Event\ResponseEvent;
 use Symfony\Component\HttpKernel\KernelEvents;
@@ -30,7 +31,23 @@ final class RequestSubscriber implements EventSubscriberInterface
 
     public static function getSubscribedEvents(): array
     {
-        return [KernelEvents::REQUEST => ['onKernelRequest', 256], KernelEvents::RESPONSE => ['onKernelResponse', -1024]];
+        return [
+            KernelEvents::REQUEST => [['onKernelRequestStart', PHP_INT_MAX], ['onKernelRequest', 256]],
+            KernelEvents::RESPONSE => ['onKernelResponse', -1024],
+            KernelEvents::FINISH_REQUEST => ['onKernelFinishRequest', -1024],
+        ];
+    }
+
+    /**
+     * first listener of the main request: notes the trusted-proxy list before any app listener runs, so a list set per
+     * request by a listener before XDefend is told apart from one the previous request left (REVIEW-AUTO-XD024 4)
+     */
+    public function onKernelRequestStart(RequestEvent $event): void
+    {
+        if (method_exists($event, 'isMainRequest') ? !$event->isMainRequest() : !$event->isMasterRequest()) {
+            return;
+        }
+        TrustScope::mark();
     }
 
     public function onKernelRequest(RequestEvent $event): void
@@ -38,6 +55,9 @@ final class RequestSubscriber implements EventSubscriberInterface
         if (method_exists($event, 'isMainRequest') ? !$event->isMainRequest() : !$event->isMasterRequest()) {
             return;
         }
+        // long-lived workers: a trusted-proxy list set during the previous request after this subscriber ran is not used
+        // to judge this one (0.1.8 item 4); the app's list is put back once judged
+        $restore = TrustScope::enter();
         $r = $event->getRequest();
         try {
             $info = RequestInfo::build($this->guard, $r);
@@ -46,7 +66,11 @@ final class RequestSubscriber implements EventSubscriberInterface
             $this->guard->onError($e);
             $info = RequestInfo::failInfo($r);
         }
-        $d = $this->guard->decide($info);
+        try {
+            $d = $this->guard->decide($info);
+        } finally {
+            TrustScope::restore($restore);
+        }
         $r->attributes->set('xdefend', $d);
         if ($d['respond']) {
             $headers = ['Content-Type' => Rules::$SPEC['guard']['responses']['contentType']] + ($d['respond']['headers'] ?? []);
@@ -60,6 +84,18 @@ final class RequestSubscriber implements EventSubscriberInterface
     }
 
     /**
+     * the main request is done, with or without a response (the kernel dispatches it before rethrowing an exception that
+     * no kernel.exception listener answered): the trusted-proxy scope closes here too (REVIEW-AUTO-XD024 2)
+     */
+    public function onKernelFinishRequest(FinishRequestEvent $event): void
+    {
+        if (method_exists($event, 'isMainRequest') ? !$event->isMainRequest() : !$event->isMasterRequest()) {
+            return;
+        }
+        TrustScope::leave();
+    }
+
+    /**
      * RESPONSE TRIPWIRE (opt-in): the main response is checked last (priority -1024, after other listeners changed it,
      * error pages from kernel.exception included) before it is sent (Tripwire::refuseHttpFoundation). A StreamedResponse
      * is not_scannable (its body is produced while sending: a residual).
@@ -69,6 +105,7 @@ final class RequestSubscriber implements EventSubscriberInterface
         if (method_exists($event, 'isMainRequest') ? !$event->isMainRequest() : !$event->isMasterRequest()) {
             return;
         }
+        TrustScope::leave();
         $trip = $this->guard->tripwire();
         $info = $event->getRequest()->attributes->get('_xdefend_trip');
         if ($trip === null || !is_array($info)) {

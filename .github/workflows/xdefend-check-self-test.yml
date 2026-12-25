@@ -128,6 +128,34 @@ jobs:
       - name: The PHP IDNA table is the JVM one (generated from go/idna_table.go)
         run: cmp php/resources/idna.txt jvm/src/main/resources/com/xtarwall/xdefend/idna.txt
 
+  # the APCu store against the REAL extension (XDefend 0.1.8 item 3): the store tests, the replay counter and a php -S
+  # run (one process, so APCu carries state across its fresh-per-request PHP states). XDEFEND_REQUIRE_APCU=1 makes a
+  # missing or CLI-disabled APCu a failure, never a silent skip.
+  php-apcu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ["8.2", "latest"]
+    name: php-apcu (${{ matrix.php }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: ${{ matrix.php }}
+          coverage: none
+          extensions: apcu, pcntl, posix
+          ini-values: apc.enable_cli=1
+      - name: PHP store and shared-state tests against real APCu
+        working-directory: php
+        run: |
+          php -r 'echo "apcu ", phpversion("apcu"), " enabled=", var_export(function_exists("apcu_enabled") && apcu_enabled(), true), PHP_EOL;'
+          XDEFEND_REQUIRE_APCU=1 php tests/run.php "shared state"
+          XDEFEND_REQUIRE_APCU=1 php tests/run.php
+
 
   ruby:
     runs-on: ubuntu-latest
