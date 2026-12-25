@@ -345,7 +345,7 @@ class Guard(object):
         wants = bool(tp) and (any(_trap_get(tp, h) is not None for h in HOOKS) or (tcfg is not None and tcfg is not False))
         contain_on = _opt(o, "contain") is True and self._local_mode == "block" and self._allow_block
         self._contain = Contain(tp, self._on_error, self._now) if contain_on and tp else None
-        self._tarpit = Tarpit(tcfg) if contain_on and (tcfg is True or isinstance(tcfg, dict)) else None
+        self._tarpit = Tarpit(tcfg, source_key) if contain_on and (tcfg is True or isinstance(tcfg, dict)) else None
         if wants and not contain_on:
             self._on_error(RuntimeError('live guard: contain hooks / tarpit are configured but off (they need contain=True, mode="block" and allow_block not False); nothing will be called'))
 
@@ -666,7 +666,7 @@ class Guard(object):
                     # on_event sink (built lazily, outside the lock): a decoy touch, ref = the decoy id, ruleId None
                     self._emit(lambda: self._ev("decoy_hit", "blocked", info, rule_id=None, ref=hit.get("decoyId")))
                     if blocking:
-                        self._contain_for("decoy_route" if hit["kind"] == "route" else "canary_key", info, hit.get("decoyId"), hit["kind"])
+                        self._contain_for("decoy_route" if hit["kind"] == "route" else "canary_key", info, hit.get("decoyId"), hit["kind"], hit.get("basic") is True)
                     d = {"respond": dict(R["decoyRoute"] if hit["kind"] == "route" else R["decoyCanary"]), "rule": None}
                     if blocking and self._tarpit is not None and hit["kind"] == "route":
                         d["tarpit"] = True  # TARPIT: decoy routes only, never a canary's 401
@@ -746,14 +746,14 @@ class Guard(object):
             return {"respond": None, "rule": None}
 
     # ---- contain (opt-in, OFF by default) -------------------------------------------------------------------------
-    def _contain_for(self, reason, info, decoy_id, kind):
+    def _contain_for(self, reason, info, decoy_id, kind, basic=False):
         """the contain hooks for the request that ITSELF touched a decoy (never a later request from the blocked
         source). info["request"] (the framework request an adapter puts there), else info, goes to identify()."""
         if self._contain is None or self.mode() != "block":
             return
         try:
             from .contain import contain_for
-            contain_for(self._contain, self._on_error, self._now, reason, info, decoy_id, kind, info.get("request"))
+            contain_for(self._contain, self._on_error, self._now, reason, info, decoy_id, kind, info.get("request"), basic)
         except Exception as e:  # never changes the answer
             self._on_error(e)
 

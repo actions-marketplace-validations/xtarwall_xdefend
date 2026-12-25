@@ -612,3 +612,119 @@ def test_django_middleware_holds_the_decoy_404_sync_and_async():
         assert status == 404 and took >= 0.14, "async: asyncio.sleep on the loop (no worker held)"
     finally:
         restore()
+
+
+# ---- XD025C: second fix round (REVIEW-AUTO-XD025.md items 6-9) -------------------------------------------------------
+def test_item6_one_wait_per_source_key_not_per_raw_address():
+    g = guard(trap={"tarpit": {"delay_ms": 3000, "max_concurrent": 8}})
+
+    async def main():
+        out = []
+        for first, second in (("2001:db8:1:2::10", "2001:db8:1:2::20"), ("203.0.113.5", "::ffff:203.0.113.5"),
+                              ("unix-socket", "unix-socket")):
+            t = asyncio.ensure_future(g.tarpit_async(None, first))
+            await asyncio.sleep(0.02)
+            out.append(await g.tarpit_async(None, second))
+            t.cancel()
+            await asyncio.gather(t, return_exceptions=True)
+        # unparsable sources keep their raw value: two different ones each get a wait
+        a = asyncio.ensure_future(g.tarpit_async(None, "sock-a"))
+        b = asyncio.ensure_future(g.tarpit_async(None, "sock-b"))
+        await asyncio.sleep(0.02)
+        out.append(g.contain()["tarpit"]["active"])
+        for x in (a, b):
+            x.cancel()
+        await asyncio.gather(a, b, return_exceptions=True)
+        return out
+    assert asyncio.run(main()) == [False, False, False, 2]
+    # sync (WSGI) with an explicit max_concurrent: same /64 = one worker
+    g2 = guard(block_seconds=600, trap={"tarpit": {"delay_ms": 300, "max_concurrent": 4}})
+    _parallel(lambda i: g2.tarpit(None, "2001:db8:9:9::%x" % (i + 1)), 4)
+    assert g2.contain()["tarpit"]["peak"] == 1
+
+
+def test_item7_unmarked_canary_with_ambient_browser_creds_rotates_only():
+    who = {"x-user": "victim", "x-session": "victim-s"}
+    basic = __import__("base64").b64encode(("user:" + CANARY).encode()).decode()
+    ambient = [dict(who, authorization="Basic " + basic),
+               dict(who, authorization="Bearer " + CANARY, cookie="sid=victim-s"),
+               dict(who, authorization="Bearer " + CANARY, referer="https://evil.example/x", host="app.example"),
+               dict(who, authorization="Bearer " + CANARY, **{"upgrade-insecure-requests": "1"}),
+               dict(who, authorization="Bearer " + CANARY, referer="not a url", host="app.example")]
+    for i, h in enumerate(ambient):
+        rec = Rec()
+        g = guard(rec, trap=rec.trap(components={"d-canary": "payments"}))
+        g.decide(req("203.0.113.%d" % (230 + i), "/", h))
+        settle(g)
+        assert rec.plain() == [("rotate", "stripe-live")], h
+    # a same-origin Referer is not a browser mark; a same-origin script may evict even with Basic or a Cookie
+    for h in (dict(who, authorization="Bearer " + CANARY, referer="https://app.example/p", host="app.example"),
+              dict(who, authorization="Basic " + basic, **SAME), dict(who, authorization="Bearer " + CANARY, cookie="sid=1", **SAME)):
+        rec = Rec()
+        g = guard(rec, trap=rec.trap(components={"d-canary": "payments"}))
+        g.decide(req("203.0.113.240", "/", h))
+        settle(g)
+        assert sorted(c[0] for c in rec.plain()) == ["evict", "isolate", "rotate"], h
+
+
+def test_item8_async_hook_cancelled_before_it_starts_frees_its_marks():
+    n, errs = [0], []
+
+    async def rot(ref, ctx):
+        n[0] += 1
+
+    async def main():
+        g = guard(errors=errs, trap={"on_rotate": rot, "keys": {"d-canary": "k"}})
+        g.decide(req("203.0.113.250", "/", {"authorization": "Bearer " + CANARY}))
+        for t in list(g._contain._live):
+            t.cancel()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        c = g._contain
+        assert c.stats()["failed"] == 1 and not c._rotating and not c._live and "k" not in c._per["rotate"]["seen"]
+        g.decide(req("203.0.113.251", "/", {"authorization": "Bearer " + CANARY}))
+        await c.drain_async(5)
+        return n[0]
+    assert asyncio.run(main()) == 1
+
+
+def test_item9_stalled_evicts_never_block_rotate(monkeypatch):
+    from xdefend import contain as cm
+    monkeypatch.setattr(cm, "LIVE_MAX", 2)
+    release, rotated, errs = threading.Event(), threading.Event(), []
+    g = guard(errors=errs, trap={"identify": lambda r: {"session_id": r["headers"].get("x-session")},
+                                 "on_evict": lambda who, ctx: release.wait(5), "on_rotate": lambda ref, ctx: rotated.set(),
+                                 "keys": {"d-canary": "k"}})
+    try:
+        for i in range(3):
+            g.decide(req("203.0.113.%d" % (10 + i), "/admin/backup.zip", dict(SAME, **{"x-session": "s%d" % i})))
+        assert any("evict hook not started" in str(e) for e in errs), "the third evict hits the evict cap"
+        g.decide(req("203.0.113.20", "/", {"authorization": "Bearer " + CANARY}))
+        assert rotated.wait(2), "rotate still runs while evicts are stalled"
+    finally:
+        release.set()
+    settle(g)
+
+
+def test_item9_async_hooks_have_a_time_limit(monkeypatch):
+    from xdefend import contain as cm
+    monkeypatch.setattr(cm, "HOOK_TIMEOUT_S", 0.1)
+    n, errs = [0], []
+
+    async def rot(ref, ctx):
+        n[0] += 1
+        if n[0] == 1:
+            await asyncio.sleep(60)
+
+    async def main():
+        clock = [1000000.0]
+        g = guard(errors=errs, now=lambda: clock[0], trap={"on_rotate": rot, "keys": {"d-canary": "k"}})
+        g.decide(req("203.0.113.30", "/", {"authorization": "Bearer " + CANARY}))
+        await g._contain.drain_async(5)
+        c = g._contain
+        assert c.stats()["failed"] == 1 and not c._rotating and not c._live
+        clock[0] += 301000  # a timed-out rotate is a failed one: retried after the dedupe window, like a raise
+        g.decide(req("203.0.113.31", "/", {"authorization": "Bearer " + CANARY}))
+        await c.drain_async(5)
+    asyncio.run(main())
+    assert n[0] == 2 and any("timed out" in str(e) for e in errs)

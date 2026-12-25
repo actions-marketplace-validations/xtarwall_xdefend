@@ -36,7 +36,8 @@ def _path_only(url):
 def _credentials_of(headers, names, raw=None):
     """the credentials in each named header: the value the guard was given (Node-style, repeats joined with ", ") AND
     every raw value of a repeated header (info["raw_headers"], kept by the ASGI adapter): Starlette's headers.get()
-    hands the app the FIRST value, so "x-api-key: <canary>" sent twice is still the canary."""
+    hands the app the FIRST value, so "x-api-key: <canary>" sent twice is still the canary. Each is (value, basic):
+    basic = it came in HTTP Basic credentials (a browser caches and resends those on its own, like a cookie)."""
     out = []
     values = []
     for n in names:
@@ -49,18 +50,18 @@ def _credentials_of(headers, names, raw=None):
             continue
         m = _BEARER.match(v)
         if m:
-            out.append(js_trim(m.group(2)))
+            out.append((js_trim(m.group(2)), False))
             continue
         b = _BASIC.match(v)
         if b:
             try:
                 parts = atob(b.group(1)).split(":")
-                out.extend([parts[0], ":".join(parts[1:])])
+                out.extend([(parts[0], True), (":".join(parts[1:]), True)])
             except ValueError:
                 pass
             continue
-        out.append(js_trim(v))
-    return [x for x in out if len(x) > 0]
+        out.append((js_trim(v), False))
+    return [x for x in out if len(x[0]) > 0]
 
 
 class DecoyGuard(object):
@@ -91,7 +92,8 @@ class DecoyGuard(object):
         return time.time() * 1000
 
     def inspect(self, info):
-        """{"decoyId", "kind": "route"|"canary"} or None."""
+        """{"decoyId", "kind": "route"|"canary"} or None; a canary that came in HTTP Basic credentials also has
+        "basic": True (contain then never evicts or isolates for it unless the request is a same-origin script)."""
         p = _path_only(info.get("path") if info.get("path") is not None else info.get("url"))
         r = self._routes.get(p)
         if r is None and len(p) > 1 and p.endswith("/"):
@@ -99,10 +101,10 @@ class DecoyGuard(object):
         if r is not None:
             return {"decoyId": r, "kind": "route"}
         if self._canaries:
-            for c in _credentials_of(info.get("headers"), self._cred_headers, info.get("raw_headers")):
+            for c, basic in _credentials_of(info.get("headers"), self._cred_headers, info.get("raw_headers")):
                 d = self._canaries.get(canary_sha256(c))
                 if d:
-                    return {"decoyId": d, "kind": "canary"}
+                    return {"decoyId": d, "kind": "canary", "basic": True} if basic else {"decoyId": d, "kind": "canary"}
         return None
 
     def is_blocked(self, ip):

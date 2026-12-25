@@ -13,10 +13,13 @@ itself. No network code and no dependency.
 
 Hooks never run on the request path and run independently of each other: each hook call gets its own daemon thread (a
 coroutine hook on a running event loop gets its own task there; with no loop it is run with asyncio.run on its thread),
-so a stalled hook never holds back a later one. A raise goes to on_error and never changes the answer; a thread / task
-that cannot be started marks the call failed, frees its dedupe entry (so a later hit retries) and goes to on_error.
-The tarpit: one bounded wait per tarpitted answer (a decoy route's 404, an already-blocked source's 403), at most
-max_concurrent waiting at once, at most ONE waiting per source, and a sync wait (WSGI / sync Django: it occupies a
+so a stalled hook never holds back a later one. At most LIVE_MAX calls of EACH hook run at once (stalled evicts never
+block a rotate); a coroutine hook gets HOOK_TIMEOUT_S seconds, then it is cancelled and counted failed (a sync hook
+cannot be stopped: give it your own timeout). A raise goes to on_error and never changes the answer; a thread / task
+that cannot be started, or one cancelled before it ran, marks the call failed, frees its dedupe entry (so a later hit
+retries) and goes to on_error. The tarpit: one bounded wait per tarpitted answer (a decoy route's 404, an
+already-blocked source's 403), at most max_concurrent waiting at once, at most ONE waiting per source (keyed as the
+guard keys a source: an IPv6 address by its /64, IPv4-mapped IPv6 as IPv4), and a sync wait (WSGI / sync Django: it occupies a
 worker) at most 1 at once unless you set max_concurrent yourself; no free slot = no wait (fail open); a cancelled wait
 (client hang-up) frees its slot.
 """
@@ -53,7 +56,7 @@ def _drive(aw):
     aio = _aio()
     if aio is not None:
         async def _w():
-            return await aw
+            return await aio.wait_for(aw, HOOK_TIMEOUT_S)
         return aio.run(_w())
     it = aw.__await__()
     try:
@@ -68,7 +71,8 @@ def _drive(aw):
 
 SEEN_MAX = 10000  # per hook: the dedupe table never grows past this (oldest key leaves first)
 IDENTITY_MAX_BYTES = 4096  # a user_id / session_id longer than this (UTF-8 bytes) is refused, never cut short
-LIVE_MAX = 256  # hook threads / tasks running at once; past this a call is not started (failed, retried later)
+LIVE_MAX = 256  # per hook: its threads / tasks running at once; past this a call is not started (failed, retried later)
+HOOK_TIMEOUT_S = 30.0  # a coroutine hook running longer is cancelled (failed, on_error told)
 _NONPRINT = re.compile(r"[^!-~]")
 
 
@@ -142,14 +146,37 @@ def same_origin_script(h):
     return oh == host
 
 
+def _present(h, n):
+    try:
+        return h is not None and h.get(n) is not None
+    except Exception:
+        return True  # unreadable headers: assume a browser (never evict on doubt)
+
+
+def _host_of(u):
+    """the host[:port] of an absolute http(s) URL (default port dropped), lower case; None when it is not one."""
+    m = re.match(r"^(https?)://([^/?#@]*@)?([^/?#]*)", u)
+    if not m or not m.group(3):
+        return None
+    oh = m.group(3)
+    if m.group(1) == "https" and oh.endswith(":443"):
+        oh = oh[:-4]
+    elif m.group(1) == "http" and oh.endswith(":80"):
+        oh = oh[:-3]
+    return oh
+
+
 def browser_marked(h):
-    """the request carries a browser's fetch metadata (any Sec-Fetch-* header) or an Origin (also "null")."""
+    """the request looks like a browser's: any Sec-Fetch-* header, an Origin (also "null"), Upgrade-Insecure-Requests,
+    or a Referer that is not this origin (one that cannot be read, or no Host to compare with, counts as a mark)."""
     if any(_hdr(h, n) for n in ("sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user")):
         return True
-    try:
-        return h is not None and h.get("origin") is not None
-    except Exception:
-        return False
+    if _present(h, "origin") or _present(h, "upgrade-insecure-requests"):
+        return True
+    if _present(h, "referer"):
+        ref, host = _hdr(h, "referer"), _hdr(h, "host")
+        return not host or _host_of(ref) != host
+    return False
 
 
 class Tarpit(object):
@@ -158,8 +185,9 @@ class Tarpit(object):
     (hold: WSGI / sync Django) occupies a worker thread, so sync waits are capped separately: at most 1 at once unless
     max_concurrent was set explicitly (then max_concurrent). The slot is released in finally."""
 
-    def __init__(self, cfg):
+    def __init__(self, cfg, key_of=None):
         c = cfg if isinstance(cfg, dict) else {}
+        self._key_of = key_of if callable(key_of) else (lambda s: None)
         self.delay_ms = _clamp(_get(c, "delay_ms"), 5000, 0, 30000)
         explicit = _clamp(_get(c, "max_concurrent"), None, 1, 1024)
         self.max_concurrent = int(32 if explicit is None else explicit)
@@ -167,6 +195,16 @@ class Tarpit(object):
         self._lock = threading.Lock()
         self._sources = set()  # sources with a wait in progress (at most one each)
         self.active = self.active_sync = self.applied = self.skipped = self.peak = 0
+
+    def _key(self, source):
+        """the per-source key: the guard's source key (same /64, IPv4-mapped as IPv4), else the raw value; None = none."""
+        if not isinstance(source, str) or not source:
+            return None
+        try:
+            k = self._key_of(source)
+        except Exception:
+            k = None
+        return k if isinstance(k, str) and k else source
 
     def _take(self, source, sync):
         with self._lock:
@@ -195,7 +233,7 @@ class Tarpit(object):
         """sync (WSGI / Django): wait delay_ms or until `cancel` (a threading.Event) is set. source = the client
         address (one wait per source; None = not checked). multithread False (a single-threaded WSGI server) = no
         wait. True = a slot was used."""
-        source = source if isinstance(source, str) and source else None
+        source = self._key(source)
         if not multithread or (cancel is not None and cancel.is_set()):
             with self._lock:
                 self.skipped += 1
@@ -212,7 +250,7 @@ class Tarpit(object):
         """async (ASGI): asyncio.sleep(delay_ms), cut short when the awaitable `disconnected` completes (the client hung
         up) or when the task is cancelled; the slot is freed either way. True = a slot was used."""
         aio = _aio()
-        source = source if isinstance(source, str) and source else None
+        source = self._key(source)
         if aio is None or not self._take(source, False):
             if aio is None:
                 with self._lock:
@@ -281,7 +319,8 @@ class Contain(object):
         self._rotated, self._rotating = set(), set()
         self._async_warned = False
         self._lock = threading.Lock()
-        self._live = set()      # running threads / tasks (strong refs; drain() waits on them in tests)
+        self._live = {}         # running thread / task -> its hook kind (strong refs; drain() waits on them in tests)
+        self._live_n = {k: 0 for k in self.hooks}
         self.called = self.deduped = self.dropped = self.failed = 0
 
     @property
@@ -391,25 +430,32 @@ class Contain(object):
             except BaseException as e:  # a start failure never escapes the guard and never leaves the call pending
                 self._not_started(kind, key, e if isinstance(e, Exception) else RuntimeError("live guard: contain %s hook not started: %r" % (kind, e)))
 
+    def _full(self, kind):
+        return RuntimeError("live guard: %d contain %s hooks still running; %s hook not started" % (LIVE_MAX, kind, kind))
+
     def _start(self, loop, kind, key, args):
-        with self._lock:
-            if len(self._live) >= LIVE_MAX:
-                raise RuntimeError("live guard: %d contain hooks still running; %s hook not started" % (LIVE_MAX, kind))
         f = self.hooks[kind]
         if loop is not None and _is_coroutine_fn(f):
+            with self._lock:  # checked first, so a refused call never creates a coroutine
+                if self._live_n[kind] >= LIVE_MAX:
+                    raise self._full(kind)
             coro = self._run_async(kind, key, args)
             try:
                 task = loop.create_task(coro)
             except BaseException:
                 coro.close()
                 raise
-            with self._lock:
-                self._live.add(task)
-            task.add_done_callback(self._forget)
+            with self._lock:  # the task has not run yet (nothing awaited since create_task)
+                self._live_n[kind] += 1
+                self._live[task] = kind
+            task.add_done_callback(lambda t, kind=kind, key=key: self._task_done(kind, key, t))
             return
         th = threading.Thread(target=self._run_thread, args=(kind, key, args), name="xdefend-contain", daemon=True)
-        with self._lock:
-            self._live.add(th)
+        with self._lock:  # check and take one of this hook's LIVE_MAX slots under one lock
+            if self._live_n[kind] >= LIVE_MAX:
+                raise self._full(kind)
+            self._live_n[kind] += 1
+            self._live[th] = kind
         try:
             th.start()
         except BaseException:
@@ -418,7 +464,24 @@ class Contain(object):
 
     def _forget(self, x):
         with self._lock:
-            self._live.discard(x)
+            kind = self._live.pop(x, None)
+            if kind is not None:
+                self._live_n[kind] -= 1
+
+    def _task_done(self, kind, key, task):
+        """a hook task finished, raised, timed out or was cancelled (also before it ever ran): all bookkeeping here."""
+        self._forget(task)
+        if task.cancelled():
+            with self._lock:
+                self._per[kind]["seen"].pop(key, None)
+            self._done(kind, key, False)
+            return
+        try:
+            ok = task.result() is True
+        except BaseException as e:
+            self._on_error(e)
+            ok = False
+        self._done(kind, key, ok)
 
     def _run_thread(self, kind, key, args):
         try:
@@ -436,17 +499,17 @@ class Contain(object):
             self._forget(threading.current_thread())
 
     async def _run_async(self, kind, key, args):
+        """True = the hook returned; the bookkeeping is done in _task_done (a cancelled task included)."""
         self._started(kind, key)
-        ok = False
+        aio = _aio()
         try:
-            await self.hooks[kind](*args)
-            ok = True
-        except BaseException as e:
-            if isinstance(e, _aio().CancelledError):
-                self._done(kind, key, False)
-                raise
+            await aio.wait_for(self.hooks[kind](*args), HOOK_TIMEOUT_S)
+            return True
+        except aio.TimeoutError:
+            self._on_error(RuntimeError("live guard: contain %s hook timed out after %ss; cancelled" % (kind, HOOK_TIMEOUT_S)))
+        except Exception as e:
             self._on_error(e)
-        self._done(kind, key, ok)
+        return False
 
     def drain(self, timeout=5.0):
         """wait (up to timeout seconds) until every hook started so far has returned (tests; never on the request path).
@@ -482,13 +545,15 @@ def identity_key(sid, uid):
     return hashlib.sha256(b"|".join(parts)).hexdigest()
 
 
-def contain_for(c, on_error, now, reason, info, decoy_id, kind, req):
+def contain_for(c, on_error, now, reason, info, decoy_id, kind, req, basic=False):
     """CONTAIN, on a high-confidence signal only: the request that ITSELF hit a decoy route, presented a canary key, or
     read a honey record. rotate (a mapped canary), isolate (a mapped decoy), evict (a verified identity); each runs on
     its own. A route hit or a honey read acts only on a same-origin script request carrying a verified identity. A
     canary always rotates; it isolates or evicts only for a same-origin script request, or for a request with no
-    browser marks at all (no Sec-Fetch-*, no Origin: a server-side client): a cross-site page that makes the victim's
-    browser send the canary never evicts the victim's own session."""
+    browser marks at all (no Sec-Fetch-*, Origin, Upgrade-Insecure-Requests or cross-origin Referer: a server-side
+    client) that also carries no ambient browser credentials (no Cookie header, and the canary not in HTTP Basic
+    credentials, which a browser resends on its own): a cross-site page that makes the victim's browser send the canary
+    never evicts the victim's own session."""
     if not isinstance(decoy_id, str):
         return
     try:
@@ -505,7 +570,7 @@ def contain_for(c, on_error, now, reason, info, decoy_id, kind, req):
         if ref and c.take("rotate", ref):
             calls.append(("rotate", ref, (ref, ctx)))
     h = info.get("headers")
-    if same_origin_script(h) or (canary and not browser_marked(h)):
+    if same_origin_script(h) or (canary and not basic and not _present(h, "cookie") and not browser_marked(h)):
         comp = c.components.get(decoy_id)
         want_isolate = bool(comp) and (kind != "route" or decoy_id in c.route_isolate)
         if want_isolate or c.has_evict:
