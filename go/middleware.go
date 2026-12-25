@@ -448,7 +448,9 @@ func (g *Guard) tripWrap(w http.ResponseWriter, r *http.Request, info Info) (*tr
 // it also closes the spooled copy of a large multipart body (over 1 MiB it is a temporary file). With the tripwire off,
 // w2 = w and r2 = r. When pass is false the guard has answered on w (as Check) and done does nothing. Never write to w
 // after CheckWrap passes: bytes written there bypass the scan. Write the whole response (error pages included) before
-// done runs; a write to w2 after done is still scanned and, in block mode, delivered or refused at once.
+// done runs; a write to w2 after done (also after a panicking handler's done, whose held bytes are dropped) is still
+// scanned and, in block mode, delivered or refused at once. A late WriteHeader is held until the next Write or Flush
+// (Write(nil) sends a bodyless page), except a 204, 304 or Content-Length: 0 head, which goes at once.
 //
 //	pass, w2, r2, done := g.CheckWrap(c.Response().Writer, c.Request())
 //	if !pass { return nil }

@@ -393,7 +393,7 @@ type tripWriter struct {
 	offNoted bool // the offload not_scannable event was emitted (once)
 	upNoted  bool // the upgrade not_scannable event was emitted (once)
 	upReq    bool // the request asked for a protocol upgrade (an Upgrade header)
-	finished bool // finish() ran (CheckWrap's done): a later write is scanned and delivered or refused at once, never held
+	finished bool // finish() or abort() ran (CheckWrap's done): a later write is scanned and delivered or refused at once, never held
 	held     [][]byte
 	buf      []byte
 }
@@ -574,16 +574,30 @@ func (t *tripWriter) WriteHeader(code int) {
 	if !t.explicit {
 		t.status, t.explicit, t.started = code, true, true
 	}
-	if t.finished { // after CheckWrap's done nothing else would send the head: decide (an empty window goes live) now
+	if t.finished {
+		// after CheckWrap's done: the status stays deferred and the next Write / Flush decides the head and its first
+		// chunk together (sending it now on an empty window would let a later Write(marker) stream live). Only a head
+		// that carries no body goes at once (204, 304, Content-Length: 0); an encoded or event-stream head goes live.
 		func() {
 			defer func() {
 				if e := recover(); e != nil {
 					t.failOpen(e)
 				}
 			}()
-			t.decide()
+			if t.firstCheck() {
+				t.live()
+				return
+			}
+			if bodyless(t.status, t.w.Header()) {
+				t.decide()
+			}
 		}()
 	}
+}
+
+// bodyless: a head that can carry no body (a late one is sent at once; nothing written after it can leave)
+func bodyless(status int, h http.Header) bool {
+	return status == http.StatusNoContent || status == http.StatusNotModified || strings.TrimSpace(h.Get("Content-Length")) == "0"
 }
 
 // live replays what is held and streams the rest unscanned.
@@ -759,9 +773,18 @@ func (t *tripWriter) finish() {
 }
 
 // abort runs when the handler panicked (http.ErrAbortHandler on a client disconnect included): nothing held is sent;
-// bytes already delivered (observe mode, or live) are counted, so an early disconnect cannot skip the event.
+// bytes already delivered (observe mode, or live) are counted, so an early disconnect cannot skip the event. It marks
+// the writer finished, so a late write (a recovery middleware's error page through w2) is decided at once, never held;
+// in block mode the panicking handler's held bytes, deferred status and flags are dropped first, so that page is
+// scanned and sent on its own.
 func (t *tripWriter) abort() {
+	t.finished = true
 	t.recoverTo(func() {
+		if t.block && t.state == twBuffering {
+			t.held, t.buf = nil, nil
+			t.status, t.explicit, t.started, t.checked = 0, false, false, false
+			return
+		}
 		if !t.block || t.state == twPassthrough {
 			t.report()
 		}

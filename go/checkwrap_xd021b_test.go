@@ -40,11 +40,16 @@ func TestCheckWrapWriteAfterDone(t *testing.T) {
 	if rec.Body.String() != "Internal Server Error" || len(evs) != 0 {
 		t.Fatalf("block, late clean write: code=%d body=%q events=%s", rec.Code, rec.Body.String(), actions(evs))
 	}
-	// block: a late WriteHeader alone sends its head now
+	// block: a late WriteHeader stays deferred (SUPERSEDED by XD021C item 6: sending it on an empty window let a later
+	// Write(marker) stream live); the next Write, even an empty one, decides and sends it
 	rec, w2 = start(g)
 	w2.WriteHeader(500)
+	if rec.Code == 500 {
+		t.Fatalf("block, late WriteHeader: the head left before anything decided it")
+	}
+	_, _ = w2.Write(nil)
 	if rec.Code != 500 {
-		t.Fatalf("block, late WriteHeader: code=%d", rec.Code)
+		t.Fatalf("block, late WriteHeader + empty Write: code=%d", rec.Code)
 	}
 	// block: a response that went live short of the window, then a late marker: delivered (the head left), recorded
 	evs = nil
