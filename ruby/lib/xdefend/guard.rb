@@ -682,12 +682,22 @@ module XDefend
     public
 
     # your code read a row: when ref is one of the decoy guard's honey records, the reader's source is blocked (as a
-    # decoy hit) and the contain hooks run (when on). info = {"method", "url", "headers", "ip"}; request = the Rack env
-    # (handed only to identify). nil = not a honey record. Never raises.
+    # decoy hit) and the contain hooks run (when on). info = the Rack env (request.env in Rails / Sinatra: read the
+    # same way XDefend::Rack reads it, the source by the guard's own proxy_hops / ip_of, never the body) or an info
+    # Hash {"method", "url", "headers", "ip"}; request = handed only to identify (the env by default). nil = not a
+    # honey record. Never raises.
     def honey_read(ref, info, request: nil)
       return nil if @decoys.nil? || !@decoys.respond_to?(:record_of)
       id = @decoys.record_of(ref)
       return nil unless id.is_a?(String) && !id.empty?
+      if info.is_a?(Hash) && info.key?("REQUEST_METHOD") && !info.key?("headers")
+        require_relative "rack"
+        env = info
+        hs = XDefend::Rack::Adapter.headers(env)
+        info = { "method" => env["REQUEST_METHOD"], "url" => XDefend::Rack::Adapter.target(env), "headers" => hs,
+                 "ip" => XDefend::Rack::Adapter.source_ip(self, env, hs) }
+        request ||= env
+      end
       info = (info || {}).each_with_object({}) { |(k, v), h| h[k.to_s] = v }
       @lock.synchronize { block_ip(info["ip"], @block_ms) }
       @decoys.report(id, info)

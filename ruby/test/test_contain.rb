@@ -222,16 +222,34 @@ class TestContain < Minitest::Test
     assert_nil g.decide(req("198.51.100.2", "/"))["tarpit"]
     refute g.tarpit(source: "203.0.113.62", multithread: false), "single-threaded server: never waits"
     ths = ["2001:db8:1:2::1", "2001:db8:1:3::1", "198.51.100.7"].map { |s| Thread.new { g.tarpit(source: s) } }
-    sleep 0.03
+    wait_active = ->(n) { 200.times { break if g.contain["tarpit"]["active"] == n; sleep 0.005 } }
+    wait_active.call(3)
     refute g.tarpit(source: "2001:db8:1:2::ffff"), "same /64"
     refute g.tarpit(source: "::ffff:198.51.100.7"), "IPv4-mapped is the IPv4 source"
     assert_equal [true, true, true], ths.map(&:value)
     # many requests from one blocked source never hold more than one thread
     t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-    res = Array.new(5) { Thread.new { g.tarpit(source: "203.0.113.99") } }.map(&:value)
-    assert_equal 1, res.count(true)
+    first = Thread.new { g.tarpit(source: "203.0.113.99") }
+    wait_active.call(1)
+    assert_equal [false] * 4, Array.new(4) { g.tarpit(source: "203.0.113.99") }
+    assert_equal true, first.value
     assert Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 < 1.0
     assert_equal 0, g.contain["tarpit"]["active"]
+  end
+
+  def test_honey_read_with_the_rack_env_as_the_readme_shows
+    calls, trap = recorder
+    trap[:identify] = ->(env) { { session_id: env["HTTP_X_SESSION"] } }
+    g = guard(trap, proxy_hops: 1)
+    env = { "REQUEST_METHOD" => "GET", "PATH_INFO" => "/api/customers/cust_9999", "REQUEST_URI" => "/api/customers/cust_9999",
+            "QUERY_STRING" => "", "REMOTE_ADDR" => "10.0.0.1", "HTTP_X_FORWARDED_FOR" => "203.0.113.120",
+            "HTTP_X_SESSION" => "s7", "HTTP_SEC_FETCH_SITE" => "same-origin", "HTTP_SEC_FETCH_MODE" => "cors",
+            "HTTP_SEC_FETCH_DEST" => "empty", "rack.input" => StringIO.new("") }
+    assert_equal({ "decoyId" => "d-record" }, g.honey_read("cust_9999", env))
+    g.drain_contain
+    assert_equal %w[evict isolate], kinds(calls)
+    assert_equal "203.0.113.120", calls.first[2]["source"], "the guard's own source resolver (proxy_hops)"
+    assert g.blocked?("203.0.113.120")
   end
 
   def test_rack_holds_the_decoy_404_and_identify_gets_the_env

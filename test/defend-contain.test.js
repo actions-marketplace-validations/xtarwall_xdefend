@@ -524,6 +524,16 @@ test("XD026 item 9: a hook promise that never settles is counted failed after th
   await Promise.all(d.tasks);
   assert.equal(g.contain().hooks.failed, 1);
   assert.ok(errors.some((e) => /timed out after 50 ms/.test(e.message)));
+  // a rotate that settles after its limit still counts as done: a leaked canary never rotates the real key again
+  let clock = 0, rotations = 0;
+  const g2 = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), now: () => clock, onError: () => {}, trap: {
+    onRotate: () => { rotations++; return new Promise((r) => setTimeout(r, 120)); }, keys: { "d-canary": "stripe-live" }, hookTimeoutMs: 30, dedupeSeconds: 10 } });
+  await Promise.all((await g2.decide(req("198.51.100.95", "/x", { authorization: `Bearer ${CANARY}` }))).tasks);
+  assert.equal(g2.contain().hooks.failed, 1, "timed out");
+  await new Promise((r) => setTimeout(r, 150));  // the hook resolves late
+  clock = 60_000;
+  await Promise.all((await g2.decide(req("198.51.100.96", "/x", { authorization: `Bearer ${CANARY}` }))).tasks);
+  assert.equal(rotations, 1);
 });
 
 test("XD026 item 6: one wait per source key (/64, IPv4-mapped), not per raw address; guard.tarpit(signal, source)", async (t) => {

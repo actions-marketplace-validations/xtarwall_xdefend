@@ -50,7 +50,9 @@ export declare function requestContext(info: RequestInfo, opts?: { inspectBody?:
 /** the first rule the request matches, or null */
 export declare function matchRules(ctx: RequestContext, rules?: Rule[]): Rule | null;
 
-export interface DecoyHit { decoyId: string; kind: "route" | "canary" }
+/** basic: true = a canary that came in HTTP Basic credentials (contain then evicts or isolates only for a same-origin
+ *  script request) */
+export interface DecoyHit { decoyId: string; kind: "route" | "canary"; basic?: true }
 
 /** what a decoy guard hands a touch to: createDecoyReporter(...) from @xtarwall/xdefend-console */
 export interface DecoyReporter {

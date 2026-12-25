@@ -624,7 +624,10 @@ function makeContain(c, onError, now) {
     live[kind]++;
     let settled = false, timer = null;
     const finish = (ok, e) => {
-      if (settled) return; settled = true;
+      // a rotate that succeeds after its time limit still marks the key rotated (a promise keeps running after the
+      // limit, so the real key WAS rotated; once per process means no second rotate); the counters stay as they are
+      if (settled) { if (ok && kind === "rotate") rotated.add(k); return; }
+      settled = true;
       if (timer !== null) clearTimeout(timer);
       live[kind]--;
       if (ok) { if (kind === "rotate") { rotating.delete(k); rotated.add(k); } } else fail(e);

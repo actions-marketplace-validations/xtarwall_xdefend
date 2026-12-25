@@ -242,9 +242,8 @@ guard = XDefend.create(
 use XDefend::Rack, guard     # Rails: config.middleware.insert_before 0, XDefend::Rack, guard
 
 # a honey record is a row no real user ever reads: tell the guard when your code reads one
-guard.honey_read(params[:id], { "ip" => request.remote_ip, "method" => request.request_method,
-                                "url" => request.fullpath, "headers" => { "sec-fetch-site" => request.headers["Sec-Fetch-Site"] } },
-                 request: request.env)
+# (pass the Rack env: it is read as XDefend::Rack reads it, the source by the guard's own proxy_hops / ip_of)
+guard.honey_read(params[:id], request.env)
 ```
 
 - **Signals and gate, as everywhere.** A decoy route hit or a honey read evicts or isolates only on a same-origin script
