@@ -1123,9 +1123,10 @@ case marked `requires` runs only in the ports that advertise that capability).
   `partial` (a 206 / `Content-Range` body), `offload` (an `X-Accel-Redirect` / `X-Sendfile` / `X-LiteSpeed-Location` /
   `X-Lighttpd-Send-File` header: the front server sends a file the guard never sees; every runtime), `upgrade` (a 101
   or hijacked connection; Go, JVM, .NET, Ruby (a Rack hijack), Rust), `unscanned` (Go `Check`, which cannot see the
-  response (`CheckWrap` can); Python: a body sent before the head; Rust: the plain tower layer), `async` (JVM after `startAsync()`;
-  Python: a block-mode Django async streaming response under WSGI), `file` (Python: an ASGI pathsend), `stream` (PHP: a non-seekable PSR-15
-  body or an unreadable file response; Ruby: a Rack 3 streaming body), `buffer` (PHP: the app removed the guard's
+  response (`CheckWrap` can); Python: a body sent before the head; Rust: the plain tower layer), `async` (JVM: an async dispatch, non-blocking
+  output or an async context the guard did not hand out;
+  Python: a block-mode Django async streaming response under WSGI), `file` (Python: an ASGI pathsend), `stream` (PHP: a non-readable
+  or throwing PSR-15 body or an unreadable file response; Ruby: a Rack 3 streaming body), `buffer` (PHP: the app removed the guard's
   output buffer, or output buffering could not start), and `scan_timeout` (JavaScript Worker). The feeds formatters
   (`describeFeedEvent` and every port's copy) give each its own sentence, word for word the same in every runtime
   (checked against `python/tests/fixtures/tripwire_feed_golden.json`). With an offload header in observe mode, a marker
@@ -1133,8 +1134,8 @@ case marked `requires` runs only in the ports that advertise that capability).
 - **A byte-order mark wins.** A body that starts with a BOM is also read in the encoding the mark names, whatever the
   declared charset: UTF-16 LE / BE and UTF-32 LE / BE in every runtime (`FF FE 00 00` is read both as UTF-32LE and as
   UTF-16LE in JavaScript, Python, the JVM, .NET and PHP). A block-mode `text/event-stream` goes
-  live at once and is still counted up to `maxScan` (a delivered marker = `observed`), except in PHP's PSR-15 adapter (a
-  non-seekable event stream), where it is `not_scannable`. In JavaScript, Python, Go, the
+  live at once and is still counted up to `maxScan` (a delivered marker = `observed`; in PHP's PSR-15 adapter a
+  non-seekable one is counted as the emitter reads it). In JavaScript, Python, Go, the
   JVM, Ruby and Rust, observe mode records at a full `maxScan` window, else at the end of the body or when the response
   closes, so a client that disconnects early cannot skip the event.
 - **Mount compression OUTSIDE the guard** (wrapping it, so it compresses after the scan). A body with a
@@ -1190,9 +1191,14 @@ Each port's own README has the full detail; the residuals below are copied from 
   first time a request that ended in `sendError` or an exception is followed on its thread by the next REQUEST with no
   ERROR dispatch in between; that check is a heuristic and can misfire (no warning when that thread never serves
   another request, or once any ERROR dispatch was seen; a container that runs error pages on another thread can warn
-  although the filter is registered); after `startAsync()` block mode cannot hold the response to the end (what is held
-  is scanned, the rest goes live with `not_scannable` reason `async`, and a delivered marker is recorded when the async
-  cycle completes).
+  although the filter is registered). After `startAsync()` the guard's `AsyncContext` keeps the response held:
+  `complete()` decides what is held first (a hit is refused), as do a full window and a flush; a timeout or an I/O
+  error decides what is held; in block mode, once anything went live that decision is final, so a timeout page the
+  app writes after the guard's listener ran is refused (one `late_write_refused` event; write it before, or in a
+  listener added before `doFilter` returns), and observe mode counts and records it when the cycle completes;
+  an async `dispatch()`, non-blocking output (`setWriteListener`) and an async context the guard did not hand out go
+  live with `not_scannable` reason `async` (what is held is decided first, and a delivered marker is recorded when the
+  cycle completes). No reactive (WebFlux) adapter exists.
 - **PHP** — `XDefend::create(['responseTripwire' => ['markers' => [...]]])`; plain PHP via `Globals::guard([...])` first
   in `index.php`, or the PSR-15 / Laravel / Symfony adapters. Scans an output buffer (plain PHP), the handler's response
   body (PSR-15) or the Response before it is sent (Laravel, Symfony), as UTF-8 and in the declared charset. Compression:
@@ -1201,8 +1207,9 @@ Each port's own README has the full detail; the residuals below are copied from 
   rules). Left: `getallheaders()` still shows the client's `Range` / `Accept-Encoding`; a plain `flush()` without
   `ob_flush()` does not release held bytes in block mode; an app that removes the guard's buffer
   (`while (ob_get_level()) ob_end_clean(); readfile($f);`) sends what follows unscanned, with a `not_scannable` event
-  (use PSR-15 / Laravel / Symfony for download routes); a non-seekable PSR-15 body without a StreamFactory is
-  `not_scannable` (`stream`); mount error middleware INSIDE the guard so error pages are scanned. A Symfony / Laravel
+  (use PSR-15 / Laravel / Symfony for download routes); a non-readable PSR-15 body, or one whose read throws, is
+  `not_scannable` (`stream`) (a marker in the head read before the throw is refused in block mode; a non-seekable one is scanned with no StreamFactory, a non-seekable event stream counted as
+  it is read; what an app writes through `php://output` or its own `ob_start` callback passes the guard's buffer); mount error middleware INSIDE the guard so error pages are scanned. A Symfony / Laravel
   `StreamedResponse` is scanned: its callback runs inside the guard's buffer (block mode holds the first `maxScan` bytes
   and refuses before anything is sent), judged by the headers and status it has when the callback runs. After a
   refusal, output the app writes later is discarded (the body is exactly `Forbidden`). A charset, `Content-Encoding` or

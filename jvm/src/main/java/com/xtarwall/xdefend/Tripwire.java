@@ -168,6 +168,17 @@ public final class Tripwire {
         guard.emit(() -> guard.buildEvent("response_tripwire", action, "", Integer.toString(count), info));
     }
 
+    /**
+     * block mode: a write or flush after the guard's final decision was refused (nothing of it was sent): one
+     * {@code late_write_refused} event per response (no ref), onError warned once per guard (as Go)
+     */
+    public void lateWriteRefused(Info info) {
+        if (warned.computeIfAbsent("late_write_refused", k -> new AtomicBoolean()).compareAndSet(false, true)) {
+            guard.onError(new IllegalStateException("response tripwire: a write or flush after an async timeout / I/O error decided the response was refused in block mode; write the timeout page before the guard's listener runs, or call complete() (each such response gets a late_write_refused event)"));
+        }
+        guard.emit(() -> guard.buildEvent("response_tripwire", "late_write_refused", "", "", info));
+    }
+
     /** a body that cannot be (fully) scanned: one not_scannable event EVERY time (no ref); onError warned once per guard
      *  per reason (an undecodable "charset ...", a "partial ..." 206 body, anything else = encoded / not held) */
     public void notScannable(Info info, String why) {

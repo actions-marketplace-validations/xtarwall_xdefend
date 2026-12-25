@@ -69,6 +69,16 @@ $extra = [
     'x-blocked-idiom' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
     'x-late-charset' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
     'x-late-encoding' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
+    // XD022: php://output and an app's own ob_start callback run through the guard's buffer (hit, clean twin, over-budget)
+    'x-phpout' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
+    'x-phpout-observe' => ['mode' => 'observe', 'tripwire' => ['markers' => [$mark]]],
+    'x-phpout-clean' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
+    'x-phpout-over' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark], 'maxScan' => 256]],
+    'x-obcb' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
+    'x-obcb-observe' => ['mode' => 'observe', 'tripwire' => ['markers' => [$mark]]],
+    'x-obcb-clean' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
+    'x-obcb-over' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark], 'maxScan' => 256]],
+    'x-obcb-flush' => ['mode' => 'block', 'tripwire' => ['markers' => [$mark]]],
 ];
 $offloadHeaders = ['x-offload-clean' => 'X-Accel-Redirect: /protected/report.csv', 'x-offload-late' => 'X-LiteSpeed-Location: /f',
     'x-offload-hit' => 'X-Sendfile: /srv/secret.txt', 'x-offload-observe-hit' => 'X-Lighttpd-Send-File: /srv/a',
@@ -89,6 +99,39 @@ if ($case['tripwire'] !== null) {
 }
 \XDefend\Globals::guard($opts);
 switch ($id) {
+    case 'x-phpout':
+    case 'x-phpout-observe':
+        $o = fopen('php://output', 'wb');
+        fwrite($o, 'rows ');
+        fwrite($o, "secret $mark end");
+        fclose($o);
+        return;
+    case 'x-phpout-clean':
+        $o = fopen('php://output', 'wb');
+        fwrite($o, 'rows ');
+        fwrite($o, 'nothing here');
+        return;
+    case 'x-phpout-over':
+        $o = fopen('php://output', 'wb');
+        fwrite($o, str_repeat('x', 300));
+        fwrite($o, " $mark");
+        return;
+    // the app's own buffer callback rewrites its output: the guard (outside it) scans what the callback hands on
+    case 'x-obcb':
+    case 'x-obcb-observe':
+    case 'x-obcb-clean':
+    case 'x-obcb-over':
+    case 'x-obcb-flush':
+        ob_start(static fn (string $s): string => str_replace('{{TOKEN}}', $id === 'x-obcb-clean' ? 'none' : $mark, $s));
+        if ($id === 'x-obcb-over') {
+            echo str_repeat('x', 300);
+        }
+        echo 'value: {{TOKEN}}';
+        if ($id === 'x-obcb-flush') {
+            ob_end_flush(); // the app ends ITS buffer (not the guard's): no removal, still held and scanned
+            echo ' more';
+        }
+        return;
     case 'x-clean':
         echo "leak $mark";
         ob_clean();

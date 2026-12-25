@@ -58,6 +58,23 @@
   PHP build (PHP's `ext/filter` source read for 8.2, 8.3 and 8.5; CI runs 8.2 and the latest).
 - **Go README:** `go get github.com/xtarwall/xdefend/go@latest` (no pinned version), and the sample program's output
   re-run against the published `v0.1.8`.
+- **JVM response tripwire: async servlets stay held.** `startAsync()` now returns the guard's `AsyncContext`, so block
+  mode holds the response through the async cycle: `complete()` decides what is held first (a marker is refused with
+  the 403), as do a full window and a flush; a timeout or an I/O error decides what is held, and in block mode the
+  response is then terminal (as Go after `done`): a timeout page written after it is refused with one
+  `late_write_refused` event, never delivered (observe mode records it when the cycle completes) (was: what was held went live at `startAsync()`
+  with a `not_scannable` `async` event). The same holds for a write that lands after `complete()` decided and before the
+  container completes (block: refused with `late_write_refused`; observe: counted until the cycle completes). An async
+  `dispatch()`, non-blocking output and an async context the guard did not hand out still go live with that event, and
+  such a response is never made terminal by a timeout (a timeout page answered by a dispatch is delivered and counted).
+  The response's reset, error, redirect and header methods now run on its monitor (async threads).
+- **PHP PSR-15 response tripwire: non-seekable bodies scanned.** A non-seekable body is scanned without a StreamFactory
+  (was: `not_scannable` `stream`); a non-seekable `text/event-stream` goes live and is counted as it is read (a
+  delivered marker = `observed`); a stream that pauses before `maxScan` is waited on briefly in block mode (at most
+  50 ms), and one still paused gets a `not_scannable` `stream` event in block mode and has the rest of its window
+  counted; a non-readable body or a read that throws is `not_scannable` `stream` (a seekable body is rewound and read
+  once more first), but a marker in the head read before the throw is refused with the 403 in block mode (`observed` in
+  observe mode).
 
 ## 0.1.8 (24 December 2026)
 
