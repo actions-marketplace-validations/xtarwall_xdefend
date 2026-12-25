@@ -75,6 +75,11 @@ final class TripResponse extends HttpServletResponseWrapper {
     private boolean asyncHeld;
     /** the app set a WriteListener (non-blocking output): held bytes cannot be written later, so it went live */
     private boolean nonBlocking;
+    /**
+     * block mode after a timeout / I/O error decided the async response (XD022B, as Go after done): later bytes (stream,
+     * writer) and flushes are never delivered; one late_write_refused event per response (lateSeen)
+     */
+    private boolean terminal, lateSeen;
     private Out out;
     private Chars chars;
     private PrintWriter writer;
@@ -225,8 +230,22 @@ final class TripResponse extends HttpServletResponseWrapper {
         live();
     }
 
+    /** block mode after the final async decision: refuse (one late_write_refused event per response) */
+    private boolean late() {
+        if (!terminal) return false;
+        if (!lateSeen) {
+            lateSeen = true;
+            try {
+                tw.lateWriteRefused(info);
+            } catch (RuntimeException e) {
+                guard.onError(e);
+            }
+        }
+        return true;
+    }
+
     synchronized void write(byte[] b, int off, int len) throws IOException {
-        if (len <= 0 || state == BLOCKED) return;
+        if (len <= 0 || state == BLOCKED || late()) return;
         int heldNow = 0;
         try {
             check();
@@ -260,7 +279,7 @@ final class TripResponse extends HttpServletResponseWrapper {
     synchronized void flushed() throws IOException {
         if (state == BLOCKED) return;
         if (chars != null) chars.drain(false);
-        if (state == BLOCKED) return;
+        if (state == BLOCKED || terminal) return; // terminal: what the drain wrote was refused, nothing more leaves
         if (state == BUFFERING) {
             try {
                 check();
@@ -401,9 +420,11 @@ final class TripResponse extends HttpServletResponseWrapper {
     }
 
     /**
-     * A timeout or an I/O error: what is held is decided now (a hit refused, a clean head live) but the response is not
-     * finished, so a timeout page the app's own listener writes afterwards is still counted and recorded when the cycle
-     * completes (never silent).
+     * A timeout or an I/O error: what is held is decided now (a hit refused, a clean head live). In block mode that
+     * decision is final once anything went live (XD022B, as Go after done): the response is terminal, so a timeout page
+     * the app's own listener writes afterwards is refused with one late_write_refused event (never delivered, never
+     * silent); with nothing held it stays held and complete() decides it. Observe mode counts and records it when the
+     * cycle completes. The window is not marked reported unless it was full.
      */
     private synchronized void decideHeld() {
         if (done) return;
@@ -413,6 +434,7 @@ final class TripResponse extends HttpServletResponseWrapper {
                 check();
                 if (state == BUFFERING) decide();
             }
+            if (block && state == LIVE) terminal = true;
         } catch (IOException e) {
             guard.onError(new IllegalStateException("xdefend: response tripwire: " + e, e)); // fail open
         } catch (RuntimeException e) {

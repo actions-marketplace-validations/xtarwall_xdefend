@@ -178,8 +178,13 @@ class TripwireAsyncXd022Test {
         assertEquals(List.of("blocked"), actions(r));
     }
 
+    /**
+     * XD022B (automatic review item 2): a timeout page the app writes AFTER the guard's timeout decision. Block mode: the
+     * decision was final, so the response is terminal (as Go after done): the late bytes are refused (never delivered)
+     * with one late_write_refused event; observe mode records the marker as before.
+     */
     @Test
-    void aTimeoutPageWrittenAfterTheGuardsListenerIsStillRecorded() throws Exception {
+    void aTimeoutPageWrittenAfterTheGuardsListenerIsRefusedInBlockModeRecordedInObserveMode() throws Exception {
         for (Mode mode : new Mode[] {Mode.BLOCK, Mode.OBSERVE}) {
             HttpServletResponse[] out = {null};
             Object[] r = run(mode, null, (ac, res) -> {
@@ -200,9 +205,51 @@ class TripwireAsyncXd022Test {
             });
             ((Container) r[2]).fire("timeout");
             ((Container) r[2]).fire("complete");
-            assertEquals("rows error " + MARK, body(r), mode.toString());
-            assertEquals(List.of("observed"), actions(r), mode + ": never silent");
+            if (mode == Mode.BLOCK) {
+                assertEquals("rows ", body(r), "block: the late timeout page never leaves");
+                assertEquals(List.of("late_write_refused"), actions(r), "block: never silent");
+            } else {
+                assertEquals("rows error " + MARK, body(r), mode.toString());
+                assertEquals(List.of("observed"), actions(r), mode + ": never silent");
+            }
         }
+    }
+
+    @Test
+    void afterATimeoutDecisionBlockModeIsTerminalForStreamWriterAndFlush() throws Exception {
+        HttpServletResponse[] out = {null};
+        AsyncContext[] ctx = {null};
+        Object[] r = run(Mode.BLOCK, null, (ac, res) -> {
+            res.getOutputStream().write("rows ".getBytes(StandardCharsets.UTF_8));
+            out[0] = res;
+            ctx[0] = ac;
+        });
+        ((Container) r[2]).fire("timeout"); // the guard's listener decides: the clean head goes out
+        out[0].getOutputStream().write(("a " + MARK).getBytes(StandardCharsets.UTF_8));
+        out[0].getWriter().print("b " + MARK);
+        out[0].getWriter().flush();
+        out[0].flushBuffer();
+        ctx[0].complete();
+        assertEquals(200, status(r));
+        assertEquals("rows ", body(r));
+        assertEquals(List.of("late_write_refused"), actions(r), "one event per response");
+        assertEquals(List.of("complete"), ((Container) r[2]).calls);
+    }
+
+    @Test
+    void aTimeoutWithNothingHeldKeepsHoldingSoALaterMarkerIsStillRefused() throws Exception {
+        HttpServletResponse[] out = {null};
+        AsyncContext[] ctx = {null};
+        Object[] r = run(Mode.BLOCK, null, (ac, res) -> {
+            out[0] = res;
+            ctx[0] = ac;
+        });
+        ((Container) r[2]).fire("timeout"); // nothing held: nothing decided, nothing left
+        out[0].getWriter().print("error " + MARK);
+        ctx[0].complete();
+        assertEquals(403, status(r));
+        assertEquals("Forbidden", body(r));
+        assertEquals(List.of("blocked"), actions(r));
     }
 
     @Test

@@ -10,8 +10,9 @@
 //     action: "observed" | "blocked" | "not_scannable" | "late_write_refused",
 //                              // not_scannable: ONLY a response_tripwire whose outgoing body could not be (fully)
 //                              //   scanned (see reason); delivered unscanned, a warning
-//                              // late_write_refused: ONLY a response_tripwire (the Go guard's CheckWrap / Middleware in
-//                              //   block mode): the app wrote after the guard had finished the response; nothing of it
+//                              // late_write_refused: ONLY a response_tripwire (the Go guard's CheckWrap / Middleware, or
+//                              //   the JVM filter after an async timeout / I/O error, block mode): the app wrote after
+//                              //   the guard had finished the response; nothing of it
 //                              //   was sent, Informational
 //     ruleId: string | null,   // the matched rule id (rule_match / a slammed rule); null otherwise
 //     ref: string | null,      // the decoy id (decoy_hit), slam id (slam_blocked) or marker count (response_tripwire); null for a not_scannable tripwire

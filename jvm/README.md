@@ -92,8 +92,10 @@ response tripwire scans it only when the filter sees that dispatch.
 Async servlets: `request.startAsync()` (and `startAsync(req, res)` with a response that wraps the guard's) returns the
 guard's `AsyncContext`, so block mode still holds the response: `complete()` decides what is held before the container
 completes (a marker is refused with the 403, a clean body goes out), a full `maxScan` window or a flush decides at once,
-and a timeout or an I/O error decides what is held (output that follows, such as a timeout page, is counted and
-recorded when the cycle completes), as does a cycle completed another way. What it cannot hold goes live with a
+and a timeout or an I/O error decides what is held (in block mode that decision is final once anything went live:
+output that follows, such as a timeout page your listener writes after the guard's, is refused with one
+`late_write_refused` event, never delivered; with nothing held it stays held for `complete()`; observe mode counts it
+and records it when the cycle completes), as does a cycle completed another way. What it cannot hold goes live with a
 `not_scannable` event (reason `async`): an async `dispatch()` (what is held is decided first; with the filter
 registered for ASYNC the dispatched response is scanned again by a nested wrapper, not tested on a real container),
 non-blocking output (`setWriteListener`), and an async context the

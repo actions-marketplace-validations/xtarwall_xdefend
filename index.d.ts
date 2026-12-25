@@ -225,7 +225,8 @@ export interface GuardEvent {
    *  occurs ONLY for a response tripwire: the outgoing body could not be (fully) scanned — see `reason` — so it was
    *  delivered unchanged (fail-open). Emitted for EVERY such response; the onError warning is once per guard per reason.
    *  It is sent to the local onEvent sink only, never to the console reporter. "late_write_refused" occurs ONLY for a
-   *  response tripwire from the Go guard (CheckWrap / Middleware, block mode): the app wrote after the guard had finished
+   *  response tripwire from the Go guard (CheckWrap / Middleware, block mode) or the JVM filter (after an async timeout
+   *  or I/O error decided the response, block mode): the app wrote after the guard had finished
    *  the response, and nothing of that write was sent; Informational (the feeds rate it "info"), once per response. */
   action: "observed" | "blocked" | "not_scannable" | "late_write_refused";
   /** the matched rule id (rule_match, or a slammed rule); null for a decoy hit, a path-only slam, an identity hit or a

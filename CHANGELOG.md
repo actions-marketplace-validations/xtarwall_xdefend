@@ -47,8 +47,9 @@
   re-run against the published `v0.1.8`.
 - **JVM response tripwire: async servlets stay held.** `startAsync()` now returns the guard's `AsyncContext`, so block
   mode holds the response through the async cycle: `complete()` decides what is held first (a marker is refused with
-  the 403), as do a full window and a flush; a timeout or an I/O error decides what is held, and a timeout page
-  written after it is counted and recorded when the cycle completes (was: what was held went live at `startAsync()`
+  the 403), as do a full window and a flush; a timeout or an I/O error decides what is held, and in block mode the
+  response is then terminal (as Go after `done`): a timeout page written after it is refused with one
+  `late_write_refused` event, never delivered (observe mode records it when the cycle completes) (was: what was held went live at `startAsync()`
   with a `not_scannable` `async` event). An async `dispatch()`, non-blocking output and an async context the guard did not
   hand out still go live with that event.
 - **PHP PSR-15 response tripwire: non-seekable bodies scanned.** A non-seekable body is scanned without a StreamFactory

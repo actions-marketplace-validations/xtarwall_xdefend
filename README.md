@@ -1193,7 +1193,9 @@ Each port's own README has the full detail; the residuals below are copied from 
   another request, or once any ERROR dispatch was seen; a container that runs error pages on another thread can warn
   although the filter is registered). After `startAsync()` the guard's `AsyncContext` keeps the response held:
   `complete()` decides what is held first (a hit is refused), as do a full window and a flush; a timeout or an I/O
-  error decides what is held and what follows (a timeout page) is counted and recorded when the cycle completes;
+  error decides what is held; in block mode, once anything went live that decision is final, so a timeout page the
+  app writes after the guard's listener ran is refused (one `late_write_refused` event; write it before, or in a
+  listener added before `doFilter` returns), and observe mode counts and records it when the cycle completes;
   an async `dispatch()`, non-blocking output (`setWriteListener`) and an async context the guard did not hand out go
   live with `not_scannable` reason `async` (what is held is decided first, and a delivered marker is recorded when the
   cycle completes). No reactive (WebFlux) adapter exists.
