@@ -188,7 +188,8 @@ itself. Same rules as the JS / Python / Go guards:
   SHA-256 of the length-prefixed values, the same key as Python's.
 - **Limits:** each (hook, key) at most once per `dedupeSeconds` (300); each hook at most `maxPerMinute` (30) calls a
   minute; at most 256 calls of EACH hook running at once (stalled evicts never block a rotate); a hook that cannot be
-  started is counted failed, its dedupe entry freed and `onError` told. Every hook runs on its own, never on the request
+  started is counted failed, its dedupe entry freed and `onError` told. A rotate still in flight after 600 s no longer
+  holds its key (`onError` told): a new canary may rotate it again. Every hook runs on its own, never on the request
   path; an error goes to `onError` and never changes the answer.
 - **Tarpit:** a decoy route's 404 and an already-blocked source's 403 wait `delayMs` (5000, 0..30000) first, at most
   `maxConcurrent` (32) at once and at most ONE per source (an IPv6 address by its /64, IPv4-mapped as IPv4); no free
@@ -207,10 +208,10 @@ String decoy = guard.honeyRead(rowRef, info);   // your data layer read a row
 
 Java specifics: each hook runs on its own daemon thread; after `hookTimeoutMs` (30000) a still-running hook is counted
 failed, `onError` told and the thread interrupted (Java cannot stop a thread that ignores interrupts: give a network
-hook its own deadline; a slow rotate keeps its once-only mark until it really ends). `Info.request()` is the
+hook its own deadline; a slow rotate keeps its once-only mark until it really ends, or for at most 600 s). `Info.request()` is the
 `HttpServletRequest` under the filter. **Servlet (and Spring Boot, which registers the same `Filter`)**: the filter
-holds the tarpitted answer with a SYNC wait that occupies a container thread, so at most 1 waits at once unless you set
-`tarpit(delayMs, maxConcurrent)` yourself; an interrupt ends it. **Ktor / coroutines / reactive**: call
+holds the tarpitted answer with a SYNC wait that occupies a container thread, so at most `tarpitSyncMax` wait at once
+(default 1, at most 8; `maxConcurrent` sizes the async waits only and never raises it); an interrupt ends it. **Ktor / coroutines / reactive**: call
 `guard.tarpitAsync(source)` (a `CompletableFuture<Boolean>`; `await()` it from kotlinx-coroutines-jdk8, cancelling the
 coroutine cancels the future and frees the slot) when `Decision.tarpit()` is true. `guard.contain()` returns the
 counters.

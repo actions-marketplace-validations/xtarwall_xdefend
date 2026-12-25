@@ -202,6 +202,45 @@ fn a_failed_rotate_is_retried_and_concurrent_hits_run_one() {
 }
 
 #[test]
+fn a_hung_rotate_frees_its_key_after_the_ttl_and_its_late_end_keeps_the_new_mark() {
+    let t = T::new();
+    let n = Arc::new(AtomicUsize::new(0));
+    let open = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let mut tr = t.trap();
+    let (n2, o2) = (n.clone(), open.clone());
+    tr.on_rotate = Some(Arc::new(move |_: &str, _: &xdefend::ContainContext| {
+        let i = n2.fetch_add(1, Ordering::SeqCst).min(1);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while o2[i].load(Ordering::SeqCst) == 0 && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(10)); // hung
+        }
+        Err("rotate down".into())
+    }));
+    let g = t.guard(tr);
+    g.decide(&canary("198.51.100.9"));
+    t.advance(400_000);
+    g.decide(&canary("198.51.100.40")); // in flight, under the 600 s TTL: no second rotate
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(n.load(Ordering::SeqCst), 1);
+    t.advance(201_000);
+    g.decide(&canary("198.51.100.41")); // past the TTL: a new canary rotates again
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while n.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(n.load(Ordering::SeqCst), 2);
+    assert!(t.err("still in flight after 600s"));
+    open[0].store(1, Ordering::SeqCst); // the hung one ends late: it must not clear the second's mark
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    t.advance(1_000);
+    g.decide(&canary("198.51.100.42"));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(n.load(Ordering::SeqCst), 2);
+    open[1].store(1, Ordering::SeqCst);
+    assert!(g.drain_contain(5000));
+}
+
+#[test]
 fn dedupe_per_identity_and_per_minute_cap() {
     let t = T::new();
     let mut tr = t.trap();

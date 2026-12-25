@@ -100,7 +100,8 @@ itself. Same rules as the JS / Python / Go guards:
   SHA-256 of the length-prefixed values, the same key as Python's.
 - **Limits:** each (hook, key) at most once per `dedupeSeconds` (300); each hook at most `maxPerMinute` (30) calls a
   minute; at most 256 calls of EACH hook running at once (stalled evicts never block a rotate); a hook that cannot be
-  started is counted failed, its dedupe entry freed and `onError` told. Every hook runs on its own, never on the request
+  started is counted failed, its dedupe entry freed and `onError` told. A rotate still in flight after 600 s no longer
+  holds its key (`onError` told): a new canary may rotate it again. Every hook runs on its own, never on the request
   path; an error goes to `onError` and never changes the answer.
 - **Tarpit:** a decoy route's 404 and an already-blocked source's 403 wait `delayMs` (5000, 0..30000) first, at most
   `maxConcurrent` (32) at once and at most ONE per source (an IPv6 address by its /64, IPv4-mapped as IPv4); no free
@@ -117,9 +118,12 @@ var guard = XDefend.Create(new Options().Mode(Mode.Block).Decoys(decoys).Contain
 string decoy = guard.HoneyRead(rowRef, info);   // your data layer read a row
 ```
 
-.NET specifics: each hook runs on `Task.Run` with a `CancellationToken` that is cancelled after `HookTimeoutMs`
+.NET specifics: each async hook runs on `Task.Run` with a `CancellationToken` that is cancelled after `HookTimeoutMs`
 (30000); the call is then counted failed and `OnError` told (a slow rotate keeps its once-only mark until its task
-really ends). Sync `Action` overloads exist for every hook. `Info.FrameworkRequest` is the `HttpContext` under the
+really ends, or for at most 600 s). Sync `Action` overloads exist for every hook; they cannot see the token, so they
+cannot be cancelled: each runs on its own dedicated thread (never the shared ThreadPool) and at most 32 sync hooks (all
+kinds) run at once per guard, past which a call is counted failed, its dedupe entry freed and `OnError` told. Prefer the
+async overloads for anything that can hang. `Info.FrameworkRequest` is the `HttpContext` under the
 middleware. The ASP.NET Core middleware awaits the tarpit itself; `HttpContext.RequestAborted` ends the wait and frees
 its slot. Other hosts: `await guard.TarpitAsync(source, aborted)` when `Decision.Tarpit` is true. `guard.ContainStats()`
 returns the counters.

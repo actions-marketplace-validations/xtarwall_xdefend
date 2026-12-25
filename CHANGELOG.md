@@ -12,13 +12,21 @@
   run independently (a JVM daemon thread with a timeout + interrupt, a .NET `Task.Run` whose `CancellationToken` is
   cancelled at the timeout, a Rust `std::thread`), and a start failure is counted failed with its dedupe entry freed.
   `honeyRead` / `HoneyRead` / `honey_read` on each guard. Tarpit: one wait per source key (/64, IPv4-mapped); the
-  Servlet filter (Spring Boot too) waits sync at most 1 at once unless `maxConcurrent` is set, Ktor / coroutines use
+  Servlet filter (Spring Boot too) waits sync at most `tarpitSyncMax` at once (default 1, hard max 8; `maxConcurrent`
+  sizes async waits only and never raises it), Ktor / coroutines use
   `tarpitAsync` (a cancellable `CompletableFuture`), the ASP.NET Core middleware awaits it with `RequestAborted`, the
   Rust tower / actix adapters with tokio's timer (a dropped future frees the slot). **Rust public API change:** new
   fields `Decision::tarpit`, `Options::contain` / `Options::trap`, `DecoyHit::basic` (breaking for struct literals;
   the next crate release should be 0.5.0) and an optional `tokio` dependency (time) enabled by the `tower` / `actix`
   features. JVM: `Decision.tarpit()`, `DecoyGuard.Hit.basic`, `Info.request()`; .NET: `Decision.Tarpit`,
   `DecoyGuard.Hit.Basic`, `Info.FrameworkRequest` (all additive).
+  Review fixes (PR #85): .NET sync `Action` hooks run on their own dedicated thread (never the shared ThreadPool, so a
+  hung revocation call cannot starve request processing) with at most 32 sync hooks running at once per guard (over =
+  counted failed, dedupe entry freed, `OnError` told); JVM `Trap.tarpitSyncMax(n)` is the sync Servlet cap, separate
+  from `maxConcurrent`; in all three ports a rotate's in-flight mark expires after 600 s (as PHP's `ROTATING_TTL`), so a
+  hung rotate no longer blocks its key for the life of the process (`onError` told; its late end never clears the newer
+  mark). Rust: a panicking `Options::now` clock no longer unwinds out of `contain_for`; `Inspection::finish` has its
+  rustdoc back.
 
 - **Python and Go: contain hooks and the bounded tarpit (opt-in, off by default), ported from the JS package with stricter rules (part of #24).**
   The same three switches (contain on, the app's own block mode with blocking allowed, the hook supplied), the same
