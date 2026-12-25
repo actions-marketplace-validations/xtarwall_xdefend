@@ -622,9 +622,10 @@ func (t *tripWriter) live() {
 	}
 	t.state = twPassthrough
 	t.offloadCheck() // the head leaves now: an offload header is reported (a refused response never offloads)
-	if !t.unscan {
+	if !t.unscan && len(t.buf) > 0 {
 		// a Content-Encoding set after the first Write still reaches the client (the head was deferred): what was held
-		// was scanned as plaintext, so the body is not scannable and says so (never silent)
+		// was scanned as plaintext, so the body is not scannable and says so (never silent; a bodyless head scanned
+		// nothing and stays quiet)
 		if enc := encodedAs(t.w.Header().Get("Content-Encoding")); enc != "" {
 			t.unscan, t.reported = true, true
 			t.g.tripNotScannable(t.info, tripReasonEncoding, enc)

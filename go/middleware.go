@@ -450,8 +450,8 @@ func (g *Guard) tripWrap(w http.ResponseWriter, r *http.Request, info Info) (*tr
 // any func(w, r) chain) and still wants the response tripwire: it decides r like Check and, when the request passes, returns the
 // writer and request your handler must use instead of w and r, and a done func to DEFER right after (defer done()).
 // done finishes the scan (a refused response is answered 403 in block mode, recorded in observe mode); on a panicking
-// handler it sends nothing held, puts the header map back as it was at CheckWrap (the handler's staged headers are
-// dropped), in block mode commits a bodyless 500 on w when nothing has reached the client yet (so a crash never ends as
+// handler it sends nothing held, in block mode puts the header map back as it was at CheckWrap (the handler's staged
+// headers are dropped; observe mode keeps them), in block mode commits a bodyless 500 on w when nothing has reached the client yet (so a crash never ends as
 // an implicit empty 200; not for http.ErrAbortHandler, a client disconnect) and re-raises the panic. ALWAYS defer done when pass is true, even with the tripwire off: it also closes the
 // spooled copy of a large multipart body (over 1 MiB it is a temporary file). With the tripwire off, w2 = w and r2 = r.
 // When pass is false the guard has answered on w (as Check) and done does nothing. Never write to w after CheckWrap

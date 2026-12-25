@@ -126,6 +126,20 @@ func TestXD021FLateContentEncodingReported(t *testing.T) {
 		t.Fatalf("late Content-Encoding via Flush: events=%v", evs)
 	}
 
+	// quiet twin: a bodyless encoded head (HEAD of a precompressed asset, a 304) scanned nothing as plaintext: silent
+	evs = nil
+	rec = httptest.NewRecorder()
+	pass, w2, _, done = g.CheckWrap(rec, httptest.NewRequest("GET", "/x", nil))
+	if !pass {
+		t.Fatal("pass")
+	}
+	w2.Header().Set("Content-Encoding", "gzip")
+	w2.WriteHeader(200)
+	done()
+	if len(evs) != 0 || rec.Code != 200 {
+		t.Fatalf("bodyless encoded head: code=%d events=%v", rec.Code, evs)
+	}
+
 	// a plain body with no Content-Encoding stays silent
 	evs = nil
 	rec = httptest.NewRecorder()
