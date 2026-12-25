@@ -21,7 +21,8 @@ public sealed class ContainTests : IDisposable
     public void Dispose()
     {
         Contain.LiveMax = 256;
-        Contain.Start = f => Task.Run(f);
+        Contain.SyncMax = 32;
+        Contain.Start = Contain.DefaultStart;
     }
 
     static DecoyGuard Decoys() => DecoyGuard.Builder().Route("r1", "/admin-old").Canary("c1", DecoyGuard.CanarySha256(CANARY)).Record("h1", "row-77").Build();
@@ -202,13 +203,93 @@ public sealed class ContainTests : IDisposable
     }
 
     [Fact]
+    public void ASyncHookRunsOnItsOwnThreadNeverThePool()
+    {
+        var onPool = new ConcurrentQueue<bool>();
+        var g = Guard(FullTrap().OnEvict((Trap.Id id, Trap.Context ctx) => onPool.Enqueue(Thread.CurrentThread.IsThreadPoolThread)));
+        g.Decide(SameOrigin("/admin-old"));
+        Drain(g);
+        Assert.Equal(new[] { false }, onPool.ToArray());
+        var asyncOnPool = new ConcurrentQueue<bool>();
+        var g2 = Guard(FullTrap().OnEvict((Trap.Id id, Trap.Context ctx, CancellationToken ct) =>
+        {
+            asyncOnPool.Enqueue(Thread.CurrentThread.IsThreadPoolThread);
+            return Task.CompletedTask;
+        }));
+        g2.Decide(SameOrigin("/admin-old", "203.0.113.6", "sid=S2"));
+        Drain(g2);
+        Assert.Equal(new[] { true }, asyncOnPool.ToArray());
+    }
+
+    [Fact]
+    public void SyncHooksAreCappedAcrossAllKindsAndAnOverflowFailsFreesDedupeAndRetries()
+    {
+        Contain.SyncMax = 2;
+        var stall = new ManualResetEventSlim();
+        int evicts = 0;
+        var g = Guard(FullTrap().OnEvict((Trap.Id id, Trap.Context ctx) => { Interlocked.Increment(ref evicts); stall.Wait(3000); })
+            .OnIsolate((string comp, Trap.Context ctx) => stall.Wait(3000)));
+        g.Decide(SameOrigin("/admin-old")); // isolate:admin + evict:S1 = 2 sync hooks running
+        g.Decide(SameOrigin("/admin-old", "203.0.113.61", "sid=S7")); // evict:S7 is the third
+        Assert.True(Err("2 synchronous contain hooks still running"));
+        Assert.Equal(1, ((IReadOnlyDictionary<string, object>)g.ContainStats()["hooks"])["failed"]);
+        var asyncRan = new ManualResetEventSlim();
+        var g2 = Guard(FullTrap().OnEvict((Trap.Id id, Trap.Context ctx) => stall.Wait(3000))
+            .OnIsolate((string comp, Trap.Context ctx, CancellationToken ct) => Task.CompletedTask)
+            .OnRotate((string r, Trap.Context ctx, CancellationToken ct) => { asyncRan.Set(); return Task.CompletedTask; }));
+        g2.Decide(SameOrigin("/admin-old", "203.0.113.62", "sid=S8"));
+        g2.Decide(SameOrigin("/admin-old", "203.0.113.63", "sid=S9")); // 2 sync evicts hold the cap
+        g2.Decide(CanaryReq()); // its sync evict is refused; the async rotate still runs
+        Assert.True(asyncRan.Wait(2000));
+        stall.Set();
+        Drain(g);
+        Drain(g2);
+        g.Decide(SameOrigin("/admin-old", "203.0.113.65", "sid=S7")); // the refused call's dedupe entry was freed
+        Drain(g);
+        Assert.Equal(2, evicts); // S1, then S7 on the retry
+    }
+
+    [Fact]
+    public void AHungRotateFreesItsKeyAfterTheTtlAndItsLateEndKeepsTheNewMark()
+    {
+        int n = 0;
+        var first = new ManualResetEventSlim();
+        var second = new ManualResetEventSlim();
+        var g = Guard(FullTrap().HookTimeoutMs(100).OnRotate((string r, Trap.Context ctx) =>
+        {
+            if (Interlocked.Increment(ref n) == 1) first.Wait(5000); // hung: ignores everything, then fails
+            else second.Wait(5000);
+            throw new InvalidOperationException("rotate down");
+        }));
+        g.Decide(CanaryReq());
+        clock += 400_000;
+        g.Decide(CanaryReq("198.51.100.40")); // in flight, under the 600 s TTL: no second rotate
+        Thread.Sleep(50);
+        Assert.Equal(1, Volatile.Read(ref n));
+        clock += 201_000;
+        g.Decide(CanaryReq("198.51.100.41")); // past the TTL: a new canary rotates again
+        var end = DateTime.UtcNow.AddSeconds(2);
+        while (Volatile.Read(ref n) < 2 && DateTime.UtcNow < end) Thread.Sleep(10);
+        Assert.Equal(2, Volatile.Read(ref n));
+        Assert.True(Err("still in flight after 600s"));
+        first.Set(); // the hung one ends late: it must not clear the second's mark
+        Thread.Sleep(100);
+        clock += 1_000;
+        g.Decide(CanaryReq("198.51.100.42"));
+        Thread.Sleep(50);
+        Assert.Equal(2, Volatile.Read(ref n));
+        second.Set();
+        Drain(g);
+    }
+
+    [Fact]
     public void ATaskStartFailureMarksFailedFreesDedupeAndRetries()
     {
-        Contain.Start = f => throw new OutOfMemoryException("no thread pool");
+        Contain.Start = (f, sync) => throw new OutOfMemoryException("no thread pool");
         var g = Guard(FullTrap());
         g.Decide(CanaryReq());
         Assert.Equal(3, ((IReadOnlyDictionary<string, object>)g.ContainStats()["hooks"])["failed"]);
-        Contain.Start = f => Task.Run(f);
+        Contain.Start = Contain.DefaultStart;
         g.Decide(CanaryReq("198.51.100.70"));
         Drain(g);
         Assert.Contains("rotate:stripe-live", Calls);

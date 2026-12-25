@@ -81,6 +81,7 @@ public sealed class Trap
     internal Func<Info, Id> identify;
     internal Func<Id, Context, CancellationToken, Task> onEvict;
     internal Func<string, Context, CancellationToken, Task> onRotate, onIsolate;
+    internal bool evictSync, rotateSync, isolateSync; // a synchronous Action hook: run on its own thread, never the shared pool
     internal readonly Dictionary<string, string> keys = new Dictionary<string, string>(), components = new Dictionary<string, string>();
     internal readonly List<string> isolateOnRoute = new List<string>();
     internal double? dedupeSeconds, maxPerMinute, hookTimeoutMs;
@@ -93,22 +94,26 @@ public sealed class Trap
     public Trap Identify(Func<Info, Id> f) { identify = f; return this; }
 
     /// <summary>Ends that identity's session (decoy route and honey read: only on a same-origin script request).</summary>
-    public Trap OnEvict(Func<Id, Context, CancellationToken, Task> h) { onEvict = h; return this; }
+    public Trap OnEvict(Func<Id, Context, CancellationToken, Task> h) { onEvict = h; evictSync = false; return this; }
 
-    /// <summary><see cref="OnEvict(Func{Id, Context, CancellationToken, Task})"/>, synchronous.</summary>
-    public Trap OnEvict(Action<Id, Context> h) { onEvict = h == null ? null : (id, c, _) => { h(id, c); return Task.CompletedTask; }; return this; }
+    /// <summary><see cref="OnEvict(Func{Id, Context, CancellationToken, Task})"/>, synchronous. A synchronous hook cannot see
+    /// the token, so it cannot be cancelled: each runs on its own dedicated thread (never the shared ThreadPool), and at
+    /// most 32 synchronous hooks (all kinds) run at once per guard; past that a call is counted failed (OnError told).</summary>
+    public Trap OnEvict(Action<Id, Context> h) { onEvict = h == null ? null : (id, c, _) => { h(id, c); return Task.CompletedTask; }; evictSync = h != null; return this; }
 
     /// <summary>Rotates the key you mapped in <see cref="Keys"/> for the canary presented (once per key reference per process).</summary>
-    public Trap OnRotate(Func<string, Context, CancellationToken, Task> h) { onRotate = h; return this; }
+    public Trap OnRotate(Func<string, Context, CancellationToken, Task> h) { onRotate = h; rotateSync = false; return this; }
 
-    /// <summary><see cref="OnRotate(Func{string, Context, CancellationToken, Task})"/>, synchronous.</summary>
-    public Trap OnRotate(Action<string, Context> h) { onRotate = h == null ? null : (k, c, _) => { h(k, c); return Task.CompletedTask; }; return this; }
+    /// <summary><see cref="OnRotate(Func{string, Context, CancellationToken, Task})"/>, synchronous (cannot be cancelled; its own
+    /// thread, at most 32 synchronous hooks at once: see OnEvict).</summary>
+    public Trap OnRotate(Action<string, Context> h) { onRotate = h == null ? null : (k, c, _) => { h(k, c); return Task.CompletedTask; }; rotateSync = h != null; return this; }
 
     /// <summary>Fences off the component you mapped in <see cref="Components"/> (a route decoy also needs IsolateOnRoute).</summary>
-    public Trap OnIsolate(Func<string, Context, CancellationToken, Task> h) { onIsolate = h; return this; }
+    public Trap OnIsolate(Func<string, Context, CancellationToken, Task> h) { onIsolate = h; isolateSync = false; return this; }
 
-    /// <summary><see cref="OnIsolate(Func{string, Context, CancellationToken, Task})"/>, synchronous.</summary>
-    public Trap OnIsolate(Action<string, Context> h) { onIsolate = h == null ? null : (k, c, _) => { h(k, c); return Task.CompletedTask; }; return this; }
+    /// <summary><see cref="OnIsolate(Func{string, Context, CancellationToken, Task})"/>, synchronous (cannot be cancelled; its own
+    /// thread, at most 32 synchronous hooks at once: see OnEvict).</summary>
+    public Trap OnIsolate(Action<string, Context> h) { onIsolate = h == null ? null : (k, c, _) => { h(k, c); return Task.CompletedTask; }; isolateSync = h != null; return this; }
 
     /// <summary>canary decoy id -> your own key reference (at most 1,000; values 1..256 characters).</summary>
     public Trap Keys(IDictionary<string, string> m) { foreach (var e in m) keys[e.Key] = e.Value; return this; }
