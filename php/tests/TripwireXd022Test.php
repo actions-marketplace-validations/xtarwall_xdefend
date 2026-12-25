@@ -266,7 +266,8 @@ if (class_exists(\Nyholm\Psr7\Factory\Psr17Factory::class) && interface_exists(\
     {
         private int $pos = 0;
 
-        public function __construct(private string $data, private int $after, private int $fails)
+        /** $againAt0: after the first failure every later failure comes at once, from offset 0 (the retry reads nothing) */
+        public function __construct(private string $data, private int $after, private int $fails, private bool $againAt0 = false)
         {
         }
 
@@ -334,6 +335,9 @@ if (class_exists(\Nyholm\Psr7\Factory\Psr17Factory::class) && interface_exists(\
         {
             if ($this->fails > 0 && $this->pos >= $this->after) {
                 $this->fails--;
+                if ($this->againAt0) {
+                    $this->after = 0;
+                }
                 throw new \RuntimeException('transient read error');
             }
             $c = substr($this->data, $this->pos, min((int) $length, max(1, $this->after)));
@@ -365,6 +369,19 @@ if (class_exists(\Nyholm\Psr7\Factory\Psr17Factory::class) && interface_exists(\
         T::eq([200, "a $m b", ['observed'], ['observed']], xd022_psr('observe', $t, new Xd079SeekStream("a $m b", 2, 1)));
         // a second failure keeps the existing behaviour: not_scannable "stream", delivered (rewound)
         T::eq([200, "a $m b", ['not_scannable:stream'], ['not_scannable:stream']], xd022_psr('block', $t, new Xd079SeekStream("a $m b", 2, 2)));
+    });
+
+    T::test('tripwire XD022D: PSR-15 retry: a marker the first attempt read is never discarded (automatic review on XD022C, item 1)', static function (): void {
+        $m = 'CANARY_7f3a9b2c4d';
+        $t = ['Content-Type' => 'text/plain'];
+        $first = strlen("a $m"); // the first read yields the marker, the next read throws, the retry throws at offset 0
+        T::eq([403, 'Forbidden', ['blocked'], ['blocked']], xd022_psr('block', $t, new Xd079SeekStream("a $m b", $first, 2, true)));
+        // observe mode: delivered whole (rewound), the unread rest not_scannable and the marker seen recorded as observed
+        T::eq([200, "a $m b", ['not_scannable:stream', 'observed'], ['not_scannable:stream', 'observed']],
+            xd022_psr('observe', $t, new Xd079SeekStream("a $m b", $first, 2, true)));
+        // the clean twin keeps the existing behaviour: not_scannable "stream", delivered
+        T::eq([200, 'a clean b', ['not_scannable:stream'], ['not_scannable:stream']],
+            xd022_psr('block', $t, new Xd079SeekStream('a clean b', strlen('a clean'), 2, true)));
     });
 
     T::test('tripwire XD022: PSR-15 non-readable body or a read that throws: not_scannable "stream", delivered', static function (): void {

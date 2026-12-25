@@ -418,6 +418,30 @@ class TripwireAsyncXd022Test {
         }
     }
 
+    /**
+     * Automatic review on XD022C, item 2: the app dispatches through the container's own context (as
+     * AsyncEvent.getAsyncContext() hands it out), so the guard never saw a dispatch and still holds the response. A
+     * second async cycle must not mark it released: the guard's timeout decides the held head, the decision is final in
+     * block mode, and a marker written afterwards is refused with one late_write_refused event (was delivered).
+     */
+    @Test
+    void aSecondCycleAfterADispatchTheGuardDidNotSeeKeepsHolding() throws Exception {
+        Object[] r = run(Mode.BLOCK, null, (ac, res) -> res.getOutputStream().write("rows ".getBytes(StandardCharsets.UTF_8)));
+        Container c = (Container) r[2];
+        new AsyncEvent(c.real).getAsyncContext().dispatch(); // not through the guard's context
+        List<AsyncListener> old = new ArrayList<>(c.listeners);
+        c.listeners.clear();
+        for (AsyncListener l : old) l.onStartAsync(new AsyncEvent(c.real)); // the dispatched servlet starts async again
+        HttpServletResponse res = (HttpServletResponse) c.real.getResponse();
+        c.fire("timeout"); // the guard decides what it still holds: the clean head goes out
+        res.getOutputStream().write(("late " + MARK).getBytes(StandardCharsets.UTF_8));
+        res.getWriter().print("more " + MARK);
+        c.fire("complete");
+        assertEquals(200, status(r));
+        assertEquals("rows ", body(r), "block: the late marker never leaves");
+        assertEquals(List.of("late_write_refused"), actions(r), "block: never silent, one event");
+    }
+
     /** Review item 6: the blocked event is emitted before the reset, so a reset the container refuses still reports it */
     @Test
     void aRefusalWhoseResetFailsIsStillReported() throws Exception {

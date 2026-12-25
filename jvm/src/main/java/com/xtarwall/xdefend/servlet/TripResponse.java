@@ -404,8 +404,15 @@ final class TripResponse extends HttpServletResponseWrapper {
         }
     }
 
-    /** a second async cycle (startAsync again after a dispatch): never made terminal by its timeout */
-    private synchronized void secondCycle() { released = true; }
+    /**
+     * a second async cycle (startAsync again after a dispatch): never made terminal by its timeout, but only when the
+     * response really went live unheld. A dispatch the guard did not see (through the container's own context, as
+     * AsyncEvent.getAsyncContext() hands it out) leaves it held, so its timeout decision stays final in block mode
+     * (automatic review on XD022C, item 2)
+     */
+    private synchronized void secondCycle() {
+        if (state != BUFFERING) released = true;
+    }
 
     /**
      * What is held is decided now and the rest goes live (a not_scannable "async" event when the window was not scanned

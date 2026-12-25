@@ -126,9 +126,9 @@ final class Middleware implements MiddlewareInterface
             $partial = Tripwire::partial($res->getStatusCode(), $res->getHeaderLine('Content-Range') ?: null);
             // what a window seen while the emitter reads records: guard.js order (offload first, then observed), else the
             // clean-scan flags
-            $settle = static function (string $window) use ($trip, $info, $cs, $bad, $offload, $partial): void {
+            $settle = static function (string $window, int $floor = 0) use ($trip, $info, $cs, $bad, $offload, $partial): void {
                 try {
-                    $c = $trip->count($window, $cs);
+                    $c = max($floor, $trip->count($window, $cs));
                     if ($offload) {
                         $trip->notScannable($info, 'offload', 'an offloaded file');
                     }
@@ -157,6 +157,7 @@ final class Middleware implements MiddlewareInterface
             $head = '';
             $short = false;
             $held = $block && !$sse; // block mode holds this body until it is decided
+            $seen = 0; // markers a failed attempt read before its retry rewound the body
             // a seekable body whose read throws is rewound and read once more (a transient error); a second failure, or
             // a non-seekable body, is handled below (PR #79 review item 5)
             for ($attempt = 1; ; $attempt++) {
@@ -190,14 +191,25 @@ final class Middleware implements MiddlewareInterface
                     if (!$seekable || $attempt >= 2) {
                         break;
                     }
+                    // the retry starts from offset 0 and would discard this head: scan it first, so a marker it holds is
+                    // refused at once in block mode and never lost if the retry reads less (automatic review on XD022C,
+                    // item 1); the decision below uses the larger of both counts
+                    try {
+                        $seen = max($seen, $trip->count($head, $cs));
+                    } catch (\Throwable $e2) {
+                        $this->guard->onError($e2);
+                    }
+                    if ($seen > 0 && $held) {
+                        return $this->refuse($trip, $info, $seen);
+                    }
                 }
             }
             if ($readError !== null) {
                 // the body could not be read to the window: the head read so far is scanned first, so a marker it holds
                 // is refused in block mode (the same 403 as below); else delivered as it stands, never silently
-                $n = 0;
+                $n = $seen;
                 try {
-                    $n = $trip->count($head, $cs);
+                    $n = max($n, $trip->count($head, $cs));
                 } catch (\Throwable $e2) {
                     $this->guard->onError($e2);
                 }
@@ -218,7 +230,7 @@ final class Middleware implements MiddlewareInterface
                 }
                 return $res->withBody(self::joined($head, $body));
             }
-            $n = $trip->count($head, $cs);
+            $n = max($seen, $trip->count($head, $cs));
             if ($short && !($n > 0 && $held)) {
                 // a body whose stream paused before maxScan: the head is decided now, the rest of the window is counted
                 // while the emitter reads it and recorded once (a later marker = "observed"). Block mode says it could
@@ -227,7 +239,7 @@ final class Middleware implements MiddlewareInterface
                     $trip->notScannable($info, 'stream', 'the body paused before maxScan');
                 }
                 if ($n > 0) {
-                    $settle($head);
+                    $settle($head, $seen);
                     return $res->withBody(self::joined($head, $body));
                 }
                 return $res->withBody(self::joined($head, new CountingStream($body, $head, $trip->maxScan(), $settle)));
