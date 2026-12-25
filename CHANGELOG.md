@@ -2,6 +2,21 @@
 
 ## Unreleased (0.1.9)
 
+- **Python and Go: contain hooks and the bounded tarpit (opt-in, off by default), as in the JS package (part of #24).**
+  The same three switches (contain on, the app's own block mode with blocking allowed, the hook supplied), the same
+  signals (the request that itself hit a decoy route, presented a canary key, or read a honey record), the same hooks
+  (identify, evict, rotate, isolate; `keys`, `components`, `isolate_on_route`), order (rotate, isolate, evict), the
+  same-origin script gate for routes and honey reads, dedupe (default 300 s, rotate once per process) and per-hook
+  minute caps (default 30). Hooks never run on the request path and a raise, error or panic goes to `on_error` /
+  `OnError`. The tarpit holds a decoy route's 404 and an already-blocked source's 403 only (default 5,000 ms, at most
+  30,000; at most 32 at once, at most 1,024); with every slot taken the answer goes out at once. Python: `contain=True`,
+  `trap={...}`, `guard.honey_read`, `guard.tarpit()` / `await guard.tarpit_async()`, `guard.contain()`; WSGI and Django
+  wait on the worker thread (a WSGI server cannot report a hang-up), ASGI sleeps on the event loop and stops on
+  `http.disconnect`. Go: `Options.Contain`, `Options.Trap`, `Decision.Tarpit`, `Guard.Tarpit(ctx)`, `Guard.HoneyRead`,
+  `Guard.Contain()`; `Check`, `CheckWrap` and `Middleware` hold the answer and stop when `r.Context()` is done.
+  JVM, PHP, Ruby, .NET, Rust and the front door do not have contain yet. `conformance/cases.json` is unchanged: contain
+  never changes a status.
+
 - **JVM: the Spring Boot 3 and Ktor 3 examples now run in real apps, in CI.** `examples/jvm/spring-boot/` (embedded
   Tomcat) wires the README's `FilterRegistrationBean` as written; `examples/jvm/ktor/` (Netty) wires the README's
   interceptor. Each has a smoke test over real HTTP (no mocks) in block and observe mode: attack probe, clean `200`,

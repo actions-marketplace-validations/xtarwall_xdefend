@@ -194,6 +194,60 @@ Python never lets a response pass unscanned silently (the cases' `expectStrict` 
   delivered with `not_scannable` (`async`); Python has no response flush, so nothing is ever sent before the scan
   decides; `on_timeout` is validated but has no effect.
 
+## Contain hooks and tarpit (opt-in, default OFF)
+
+The same feature as the JS package's [Contain](../README.md#contain-opt-in-off-by-default): the guard only CALLS your
+own code, on a high-confidence signal, and never ends a session, rotates a key or switches anything off by itself.
+
+```python
+from xdefend import create_guard, create_decoy_guard, canary_sha256
+
+decoys = create_decoy_guard(routes=[{"decoyId": "d-backup", "path": "/admin/backup.zip"}],
+                            canaries=[{"decoyId": "d-stripe", "sha256": canary_sha256(os.environ["CANARY_STRIPE_KEY"])}],
+                            records=[{"decoyId": "d-cust", "ref": "cust_9999"}])
+
+def identify(info):               # server-verified only: a session your app already checked
+    req = info.get("request")     # WSGI environ, ASGI scope, or Django HttpRequest (adapters set it)
+    user = getattr(req, "user", None)
+    return {"user_id": getattr(user, "pk", None), "session_id": getattr(getattr(req, "session", None), "session_key", None)}
+
+guard = create_guard(mode="block", contain=True, decoys=decoys, trap={
+    "identify": identify,
+    "on_evict": lambda who, ctx: sessions.destroy(who["session_id"]),
+    "on_rotate": lambda key_ref, ctx: secrets.rotate(key_ref),     # "stripe-live", never the canary value
+    "on_isolate": lambda component, ctx: flags.disable(component),
+    "keys": {"d-stripe": "stripe-live"}, "components": {"d-cust": "customers-api"},
+    "tarpit": {"delay_ms": 3000, "max_concurrent": 16},
+})
+# a honey record is a row no real user reads: tell the guard when your code reads one
+guard.honey_read(customer_id, {"method": "GET", "url": request.path, "headers": headers, "ip": ip, "request": request})
+```
+
+- **Three switches, all needed:** `contain=True` (the literal `True`), your own `mode="block"` with `allow_block` not
+  `False`, and the hook under `trap`. Hooks configured without the other two call nothing (`on_error` told once).
+- **Same rules as JS:** signals are the request that itself hit a decoy route, presented a canary key, or read a honey
+  record; never a later request from the blocked source. A route hit or a honey read evicts or isolates only on a
+  same-origin script request (`Sec-Fetch-*`, or an `Origin` whose host is `Host`) with an identity; a route isolates
+  only when listed in `isolate_on_route`. Order: rotate, isolate, evict. Dedupe per (hook, key) for `dedupe_seconds`
+  (default 300, 10-86400; evict keyed `session|user`), rotate once per key per process, each hook at most
+  `max_per_minute` (default 30, 1-1000). Option names take snake or camel case.
+- **What each hook gets:** `on_evict(identity, ctx)` with `identity = {"user_id", "session_id"}`, `on_rotate(key_ref, ctx)`,
+  `on_isolate(component, ctx)`; `ctx = {"reason", "decoy_id", "source", "method", "path", "at"}` (`path` without its
+  query). Both are read-only mappings, strings capped at 256. `identify(info)` gets the info dict (`info["request"]` is
+  the framework request) and must be synchronous: an awaitable counts as no identity (`on_error` told once).
+- **Off the request path:** the hooks of one containment run in order as one task when the decision is made on an
+  event loop (a sync hook goes to the loop's default executor), else on one daemon thread. There an `async def` hook runs with
+  `asyncio.run` when your process has loaded asyncio; in a process that never loaded it, an async hook that awaits
+  anything is reported to `on_error` and not run (use a sync hook on WSGI). A raise goes to `on_error`; the answer never changes.
+- **Tarpit:** `trap["tarpit"]` (`True` or `{"delay_ms": 5000 (max 30000), "max_concurrent": 32 (max 1024)}`) holds a
+  decoy route's 404 and an already-blocked source's 403, never a canary's 401, a rule's 403 or a 429. With every slot
+  taken the answer goes out at once. ASGI: `asyncio.sleep` on the server's loop, ended by `http.disconnect` (the
+  package never imports asyncio; it uses the module the server already loaded). WSGI and Django: a bounded wait on the
+  worker thread (a WSGI server cannot report a hang-up, so the thread is held for at most `delay_ms`; keep
+  `max_concurrent` below your worker count). With `decide()` yourself: a decision with `"tarpit": True` means call
+  `guard.tarpit(cancel_event)` or `await guard.tarpit_async(disconnected)` before answering.
+- `guard.contain()` returns `{"on", "tarpit", "hooks"}` (counters). No network code and no dependency are added.
+
 ## Identity deny-list (opt-in, default OFF)
 
 Block a request whose opaque identity token is on your own local deny-list — a revoked session, a leaked API key.
