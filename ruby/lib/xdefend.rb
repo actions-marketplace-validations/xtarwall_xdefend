@@ -16,6 +16,7 @@ require_relative "xdefend/body"
 require_relative "xdefend/feeds"
 require_relative "xdefend/tripwire"
 require_relative "xdefend/identity"
+require_relative "xdefend/contain"
 
 module XDefend
   autoload :Rack, File.expand_path("xdefend/rack", __dir__)

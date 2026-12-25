@@ -242,7 +242,9 @@ guard.honey_read(customer_id, {"method": "GET", "url": request.path, "headers": 
   that makes a victim's browser send the canary never ends the victim's own session. Dedupe per
   (hook, key) for `dedupe_seconds` (default 300, 10-86400; evict keyed on a SHA-256 of the length-prefixed whole
   session and user ids, stamped when the hook starts), rotate once per key per process, each hook at most
-  `max_per_minute` (default 30, 1-1000). Option names take snake or camel case.
+  `max_per_minute` (default 30, 1-1000). A rotate that has not returned (a hung sync hook keeps its thread) holds its key
+  reference for at most 600 s; after that the next canary starts the rotate again (`on_error` told) and the earlier
+  call's late end never frees the new call's hold. Option names take snake or camel case.
 - **What each hook gets:** `on_evict(identity, ctx)` with `identity = {"user_id", "session_id"}`, `on_rotate(key_ref, ctx)`,
   `on_isolate(component, ctx)`; `ctx = {"reason", "decoy_id", "source", "method", "path", "at"}` (`path` without its
   query). Both are read-only mappings; `ctx` strings are capped (`path` 512 characters, `source` 64, `method` 16,

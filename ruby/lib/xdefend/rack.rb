@@ -45,7 +45,7 @@ module XDefend
       info = nil
       begin
         info = Adapter.info(@guard, env)
-        d = @guard.decide(info)
+        d = @guard.decide(info, request: env)
         d = @guard.uninspectable_answer(info["ip"]) if info[Adapter::QUERY_DEEP] && d && d["rule"].nil? && d["respond"].nil?
       rescue Rules::TIMEOUT_ERROR => e # a global Regexp.timeout fired inside the guard: never a silent pass
         @guard.on_error(e)
@@ -91,6 +91,9 @@ module XDefend
         return res
       end
       Rack.reap(env[SPOOLS])
+      # TARPIT (contain on): one bounded sleep before a decoy route's 404 or an already-blocked source's 403; one per
+      # source, none on a single-threaded server, at most 1 at once unless tarpit max_concurrent is set
+      @guard.tarpit(source: info && info["ip"], multithread: env["rack.multithread"] != false) if d["tarpit"]
       r = d["respond"]
       headers = { "content-type" => R["contentType"] }
       (r["headers"] || {}).each { |k, v| headers[k.to_s.downcase] = v.to_s }

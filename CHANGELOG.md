@@ -50,10 +50,67 @@
   loop, ASGI sleeps on the event loop and stops on `http.disconnect`. Go: `Options.Contain`, `Options.Trap`,
   `Decision.Tarpit`, `Guard.Tarpit(ctx, source)`, `Guard.HoneyRead`,
   `Guard.Contain()`; `Check`, `CheckWrap` and `Middleware` hold the answer and stop when `r.Context()` is done.
-  Stricter than the JS package for now (the browser gate on a canary, whole identities, one wait per source, the
-  sync cap); JS gets the same next. JVM, PHP, Ruby, .NET, Rust and the front door do not have contain yet. `conformance/cases.json` is unchanged: contain
+  The JS package now follows the same rules and Ruby and PHP have them too (entries below). JVM, .NET, Rust and the
+  front door do not have contain yet. `conformance/cases.json` is unchanged: contain
   never changes a status.
 
+- **JavaScript: contain catches up with the Python and Go ports (part of #24).** A canary always rotates but evicts or
+  isolates only for a same-origin script request, or a request with no browser marks (no `Sec-Fetch-*`, `Origin`,
+  `Upgrade-Insecure-Requests` or cross-origin `Referer`) and no ambient browser credentials (no `Cookie`, the canary
+  not in HTTP Basic credentials); `createDecoyGuard().inspect()` now answers `basic: true` for a canary that came in
+  Basic credentials. The identity reaches `onEvict` whole (it was cut at 256 characters; over 4,096 UTF-8 bytes:
+  refused, `onError` told; an id that is not a string or number: reported once), and the evict dedupe key is the same
+  SHA-256 of the length-prefixed values as the other ports, stamped when the hook starts. At most 256 calls of each
+  hook run at once (stalled evicts never block a rotate; a call past that is not started, counted failed and frees its
+  dedupe entry), and a hook promise not settled after `trap.hookTimeoutMs` (default 30,000) is counted failed and frees
+  its slot. The tarpit holds at most one request per source (an IPv6 source by its /64); `guard.tarpit(signal, source)`
+  takes the source (`express()` and `worker()` pass it).
+- **Ruby: contain hooks and the bounded tarpit (opt-in, off by default; part of #24).** The same switches
+  (`contain: true`, your own `mode: :block`, the hook under `trap:`), signals, browser gate, whole identities with the
+  same SHA-256 evict key, dedupe, rotate once per process and per-hook minute caps as the other ports.
+  `XDefend.create(trap:)` is accepted now (it was refused as a console option; `trap: { slam: }` still is). Each hook
+  call runs on its own thread (at most 256 of each hook at once; a call that cannot start is counted failed and frees
+  its dedupe entry); a Ruby thread cannot be stopped safely, so there is no hook time limit. `guard.honey_read(ref,
+  info, request:)`, `guard.tarpit(source:, multithread:)`, `guard.contain`, `guard.drain_contain`;
+  `DecoyGuard#inspect_request` answers `"basic" => true` for a canary in HTTP Basic credentials and `record_of(ref)`
+  names a honey record. `XDefend::Rack` (Rails and Sinatra ride on it) hands `identify` the Rack env and sleeps the
+  tarpit on the server thread: at most 1 at once unless `max_concurrent` is set, one per source key, none when
+  `rack.multithread` is false.
+
+- **PHP: contain hooks and the bounded tarpit (opt-in, off by default; part of #24).** The same three switches
+  (`'contain' => true`, the app's own `'mode' => 'block'` with `allowBlock` not false, the hook under `'trap'`), the
+  same signals, hooks (`identify`, `onEvict`, `onRotate`, `onIsolate`; `keys`, `components`, `isolateOnRoute`, snake
+  case also read), browser gate (the Basic flag now comes from the decoy guard), whole identities (over 4,096 bytes:
+  refused) with the same SHA-256 evict key, dedupe (default 300 s, a key reference rotated once) and per-hook minute
+  caps (default 30). PHP has no threads, so the hooks run AFTER the response, in the order rotate, isolate, evict, each
+  in its own try/catch (`\Throwable` to `onError`): in a shutdown function after `fastcgi_finish_request()` /
+  `litespeed_finish_request()`, in Laravel's `terminate()`, on Symfony's `kernel.terminate`, or when a long-running
+  PSR-15 app calls `$guard->runContain()`. A stalled hook holds the hooks after it and the worker. The rotate is queued
+  (and the after-response run registered) before `identify` runs app code. PHP-FPM builds the guard afresh per request,
+  so with the APCu shared store dedupe, caps and rotate-once hold across requests (names hashed); without it they hold
+  per request only (told once). The tarpit (a decoy route's 404, an already-blocked source's 403) counts its waits and
+  keeps one wait per source key through the APCu store (slots with a TTL, so a killed worker frees its slot): at most 1
+  at once across the pool unless `maxConcurrent` is set; no APCu = no wait unless `maxConcurrent` is set (then per
+  process); never under `php -S`. New: `$guard->tarpit()`, `$guard->runContain()`, `$guard->honeyRead($ref, $info)`,
+  `$guard->contain()`, `DecoyGuard::recordOf()`; `decide()` adds `'tarpit' => true` only when the tarpit is on.
+- **Ruby, Python and JS contain fixes (REVIEW-AUTO-XD026).** Ruby and Python start the rotate before `identify` runs
+  app code, so a raise outside `StandardError` / `Exception` or a `throw` (Sinatra `halt`) there never skips the rotate
+  or leaves its key marked rotating, and anything taken but not started is freed. JS keeps a timed-out rotate's key
+  reserved until the hook settles (a late success marks it rotated; a late failure frees it for a retry).
+- **Contain fix round (REVIEW-XD-PR84).** JS, Ruby and Python: an in-flight rotate holds its key reference for at most
+  600 s (as PHP's `ROTATING_TTL`); after that the next canary starts it again (`onError` told: the earlier call may
+  still be running), and a call frees only its own hold, so the stale call's late end never frees the new one. Ruby
+  and Python take and start the rotate inside the block that frees a taken-but-not-started call. PHP: each guard
+  registers its after-response shutdown function once (a long-running worker calling `runContain()` after every
+  response no longer adds one per contained request); without the APCu store under PHP-FPM / mod_php / CGI /
+  LiteSpeed the tarpit is off even with `maxConcurrent`, and `onRotate` / `onIsolate` are not called unless
+  `trap` `allowUnshared` => true (evict still runs), told once; a tarpit wait tries at most 8 pool slots from a random
+  start (never `maxConcurrent` claims); the dedupe table drops its oldest entry without renumbering numeric keys; an
+  APCu minute cap that cannot be counted is told once. A contain test now runs against real APCu on the `php-apcu`
+  job. Docs: the JS running limit is 256 calls not yet timed out (a timed-out promise keeps running); the PHP
+  `identify` example looks the session up instead of trusting the raw cookie; APCu 5.1.22+ and
+  `apc.use_request_time=0`; Laravel needs the guard bound as a singleton for `terminate()`; `prepend.php` cannot carry
+  hooks.
 ## 0.1.9 (25 December 2026)
 
 The JavaScript package `@xtarwall/xdefend` (npm, JSR) and the Python, JVM, .NET and Ruby packages move to 0.1.9; Go is tagged
