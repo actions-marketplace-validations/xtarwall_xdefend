@@ -62,11 +62,14 @@
 // onEvict(identity, ctx) with identity = your identify(req) -> { userId, sessionId } (on a decoy ROUTE only for a
 // same-origin script request: a cross-site link, image, prefetch or form never logs a real user out); onRotate(keyRef,
 // ctx) for a canary you mapped in trap.keys (decoyId -> your own key reference; the canary value is never passed);
-// onIsolate(component, ctx) for a decoy you mapped in trap.components (a route decoy also needs trap.isolateOnRoute). Arguments are frozen, null-prototype, strings capped at 256; hooks are
-// never awaited on the request path, a throw goes to onError, each (hook, key) fires at most once per dedupeSeconds
+// onIsolate(component, ctx) for a decoy you mapped in trap.components (a route decoy also needs trap.isolateOnRoute). Arguments are frozen, null-prototype, ctx strings capped
+// (the identity is passed whole; over 4,096 bytes = refused); a canary always rotates but evicts or isolates only for a
+// same-origin script request or a request with no browser marks and no Cookie / Basic credentials; hooks are
+// never awaited on the request path and each call runs on its own (at most 256 of each hook at once, a promise not
+// settled after hookTimeoutMs = failed), a throw goes to onError, each (hook, key) fires at most once per dedupeSeconds
 // (default 300; evict is keyed by the identity) and each hook at most maxPerMinute times a minute (default 30).
 // trap.tarpit { delayMs (default 5000, at most 30000), maxConcurrent (default 32, at most 1024) } delays the answer to a
-// decoy route and to an already-blocked source by one bounded wait; no free slot = no delay (fail open); a client that
+// decoy route and to an already-blocked source by one bounded wait, at most one waiting per source (/64); no free slot = no delay (fail open); a client that
 // hangs up frees its slot. The guard itself never ends a session, rotates a key or switches anything off.
 // HINT (local-only mode, on unless hints: false): the first rule match this process records (observe) or the first
 // request it blocks (block mode) logs ONE line through console.info: what happened, and what XShield from xtarwall.com
@@ -472,6 +475,43 @@ function parseSlams(list, t, caseSensitive) {
 // supplies the hook. The guard never ends a session, rotates a key or turns anything off on its own: your hook does.
 const CONTAIN_HOOKS = ["identify", "onEvict", "onRotate", "onIsolate"];
 const CONTAIN_SEEN_MAX = 10_000;   // per hook: the dedupe table never grows past this (oldest key leaves first)
+const CONTAIN_IDENTITY_MAX_BYTES = 4096;  // a userId / sessionId longer than this (UTF-8 bytes) is refused, never cut short
+const CONTAIN_LIVE_MAX = 256;      // per hook: its calls still running; past this a call is not started (failed, retried later)
+const utf8 = new TextEncoder();
+/** SHA-256 of bytes as lower-case hex, synchronous (the evict dedupe key is taken on the request path, and this file
+ *  imports nothing from node: so it runs unchanged in a Worker). */
+const SHA_K = new Uint32Array([0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]);
+function sha256Hex(bytes) {
+  const n = bytes.length, padded = new Uint8Array(((n + 9 + 63) >> 6) << 6);
+  padded.set(bytes); padded[n] = 0x80;
+  const dv = new DataView(padded.buffer);
+  dv.setUint32(padded.length - 8, Math.floor(n / 0x20000000)); dv.setUint32(padded.length - 4, (n << 3) >>> 0);
+  const H = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+  const W = new Uint32Array(64), rotr = (x, r) => (x >>> r) | (x << (32 - r));
+  for (let off = 0; off < padded.length; off += 64) {
+    for (let i = 0; i < 16; i++) W[i] = dv.getUint32(off + i * 4);
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(W[i - 15], 7) ^ rotr(W[i - 15], 18) ^ (W[i - 15] >>> 3), s1 = rotr(W[i - 2], 17) ^ rotr(W[i - 2], 19) ^ (W[i - 2] >>> 10);
+      W[i] = (W[i - 16] + s0 + W[i - 7] + s1) | 0;
+    }
+    let [a, b, c, d, e, f, g, h] = H;
+    for (let i = 0; i < 64; i++) {
+      const t1 = (h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + SHA_K[i] + W[i]) | 0;
+      const t2 = ((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+      h = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
+    }
+    H[0] += a; H[1] += b; H[2] += c; H[3] += d; H[4] += e; H[5] += f; H[6] += g; H[7] += h;
+  }
+  return Array.from(H, (x) => x.toString(16).padStart(8, "0")).join("");
+}
+/** the evict dedupe key: SHA-256 of the length-prefixed WHOLE values (no two identities share one; null is "-"); the
+ *  same key the Python and Go ports use. */
+function identityKey(sid, uid) {
+  const parts = [sid, uid].map((v) => (v === null ? utf8.encode("-") : (() => { const b = utf8.encode(v); const p = utf8.encode(`${b.length}:`); const o = new Uint8Array(p.length + b.length); o.set(p); o.set(b, p.length); return o; })()));
+  const out = new Uint8Array(parts[0].length + 1 + parts[1].length);
+  out.set(parts[0]); out[parts[0].length] = 0x7c; out.set(parts[1], parts[0].length + 1);
+  return sha256Hex(out);
+}
 /** a string (or a finite number, as text) capped at n characters; anything else is null. */
 const capStr = (v, n) => (typeof v === "string" && v.length ? v.slice(0, n) : typeof v === "number" && Number.isFinite(v) ? String(v).slice(0, n) : null);
 /** the path of a request target, no query or fragment, printable ASCII only, at most 512 characters. */
@@ -483,6 +523,18 @@ const pathOf = (u) => {
 };
 /** a header value from a plain or a Fetch Headers object, lower-cased ("" when absent). */
 const hdr = (h, n) => { const v = typeof h?.get === "function" ? h.get(n) : h?.[n]; return String((Array.isArray(v) ? v[0] : v) ?? "").trim().toLowerCase(); };
+/** a header is there at all (an empty value counts); a header object that cannot be read counts as a browser. */
+const present = (h, n) => { try { if (!h) return false; if (typeof h.get === "function") return h.get(n) !== null && h.get(n) !== undefined; return h[n] !== undefined && h[n] !== null; } catch { return true; } };
+/** the host[:port] of an absolute http(s) URL (default port dropped), lower case; null when it is not one. */
+const hostOf = (u) => { if (!/^https?:\/\//i.test(u)) return null; try { const x = new URL(u); return x.host.toLowerCase() || null; } catch { return null; } };
+/** the request looks like a browser's: any Sec-Fetch-* header, an Origin (also "null" or empty),
+ *  Upgrade-Insecure-Requests, or a Referer that is not this origin (one that cannot be read, or no Host, is a mark). */
+function browserMarked(h) {
+  if (["sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user"].some((n) => hdr(h, n))) return true;
+  if (present(h, "origin") || present(h, "upgrade-insecure-requests")) return true;
+  if (present(h, "referer")) { const host = hdr(h, "host"); return !host || hostOf(hdr(h, "referer")) !== host; }
+  return false;
+}
 /** a decoy-ROUTE hit or a honey-record read may end a session or isolate only when the request is your own page's
  *  script calling your own origin: a link, an <img>, a prefetch or a form from another site can make a real user's
  *  browser send it (cookies included), and that must never log them out or switch anything off. Sec-Fetch-Site same-origin with mode cors / same-origin and dest empty (fetch / XHR); a
@@ -494,16 +546,22 @@ function sameOriginScript(h) {
   if (!origin || !host || origin === "null") return false;
   try { return new URL(origin).host === host; } catch { return false; }
 }
-/** one bounded delay per tarpitted answer: at most maxConcurrent waiting at once, each at most delayMs; no free slot =
- *  no delay (fail open). The slot is released in finally, and at once when `signal` aborts (the client hung up). */
+/** one bounded delay per tarpitted answer: at most maxConcurrent waiting at once, at most ONE waiting per source (keyed
+ *  as the guard keys a source: an IPv6 address by its /64, IPv4-mapped IPv6 as IPv4; an unparsable value as itself),
+ *  each at most delayMs; no free slot = no delay (fail open). The slot is released in finally, and at once when
+ *  `signal` aborts (the client hung up). */
 function makeTarpit(cfg) {
   const c = Object.assign(Object.create(null), cfg === true ? {} : cfg);
   const delayMs = clamp(c.delayMs, 5000, 0, 30_000);
   const maxConcurrent = clamp(c.maxConcurrent, 32, 1, 1024);
+  const sources = new Set();  // source keys with a wait in progress (at most one each)
   let active = 0, applied = 0, skipped = 0, peak = 0;
-  async function hold(signal) {
-    if (delayMs <= 0 || active >= maxConcurrent || signal?.aborted) { skipped++; return false; }
+  async function hold(signal, source) {
+    let key = null;
+    if (typeof source === "string" && source) { try { key = sourceKey(source) || source; } catch { key = source; } }
+    if (delayMs <= 0 || active >= maxConcurrent || signal?.aborted || (key !== null && sources.has(key))) { skipped++; return false; }
     active++; applied++; if (active > peak) peak = active;
+    if (key !== null) sources.add(key);
     try {
       await new Promise((resolve) => {
         let done = false, h = null;
@@ -512,14 +570,15 @@ function makeTarpit(cfg) {
         if (h && typeof h === "object" && typeof h.unref === "function") h.unref();
         if (signal && typeof signal.addEventListener === "function") signal.addEventListener("abort", finish, { once: true });
       });
-    } finally { active--; }
+    } finally { active--; if (key !== null) sources.delete(key); }
     return true;
   }
   return { hold, stats: () => ({ active, applied, skipped, peak, delayMs, maxConcurrent }) };
 }
-/** the app's contain hooks: each called with frozen, null-prototype arguments of documented fields only (strings capped
- *  at 256), never awaited on the request path, deduped per (hook, key) for dedupeSeconds and capped per hook per minute
- *  (one hook's flood never uses up another's room). A throw or a rejection goes to onError; the request is unaffected. */
+/** the app's contain hooks: each called with frozen, null-prototype arguments of documented fields only (ctx strings
+ *  capped; the identity whole), never awaited on the request path, deduped per (hook, key) for dedupeSeconds and
+ *  capped per hook per minute (one hook's flood never uses up another's room); at most CONTAIN_LIVE_MAX calls of each
+ *  hook running at once. A throw, a rejection or a timeout goes to onError; the request is unaffected. */
 function makeContain(c, onError, now) {
   const hooks = Object.assign(Object.create(null), { evict: c.onEvict || null, rotate: c.onRotate || null, isolate: c.onIsolate || null });
   const identify = c.identify || null;
@@ -534,7 +593,12 @@ function makeContain(c, onError, now) {
   // `rotated` is marked only after the hook resolves; a FAILED rotate may run again (after dedupeSeconds), and
   // `rotating` stops two concurrent hits from running the same rotate twice
   const rotated = new Set(), rotating = new Set();
-  let asyncWarned = false;
+  let asyncWarned = false, typeWarned = false;
+  // a hook promise that has not settled after hookTimeoutMs (default 30 s) is counted failed and frees its running slot
+  // (a promise cannot be cancelled: give your hook its own timeout too)
+  const hookTimeoutMs = clamp(c.hookTimeoutMs, 30_000, 10, 300_000);
+  const live = Object.create(null);
+  for (const kind of Object.keys(hooks)) live[kind] = 0;
   const perMinute = clamp(c.maxPerMinute, 30, 1, 1000), dedupeMs = clamp(c.dedupeSeconds, 300, 10, 86_400) * 1000;
   const per = Object.create(null);
   for (const kind of Object.keys(hooks)) per[kind] = { seen: new Map(), winAt: -Infinity, winN: 0 };
@@ -554,9 +618,24 @@ function makeContain(c, onError, now) {
     st.seen.set(k, t);
     if (kind === "rotate") rotating.add(k);
     called++;
-    return Promise.resolve().then(() => f(...args)).then(
-      () => { if (kind === "rotate") { rotating.delete(k); rotated.add(k); } },
-      (e) => { if (kind === "rotate") rotating.delete(k); failed++; onError(e); });
+    const fail = (e) => { if (kind === "rotate") rotating.delete(k); failed++; onError(e); };
+    // this hook's running limit: stalled evicts never block a rotate; a call not started frees its dedupe entry
+    if (live[kind] >= CONTAIN_LIVE_MAX) { st.seen.delete(k); fail(new Error(`live guard: ${CONTAIN_LIVE_MAX} contain ${kind} hooks still running; ${kind} hook not started`)); return null; }
+    live[kind]++;
+    let settled = false, timer = null;
+    const finish = (ok, e) => {
+      if (settled) return; settled = true;
+      if (timer !== null) clearTimeout(timer);
+      live[kind]--;
+      if (ok) { if (kind === "rotate") { rotating.delete(k); rotated.add(k); } } else fail(e);
+    };
+    return new Promise((resolve) => {
+      timer = setTimeout(() => { finish(false, new Error(`live guard: contain ${kind} hook timed out after ${hookTimeoutMs} ms; counted failed`)); resolve(); }, hookTimeoutMs);
+      if (timer && typeof timer === "object" && typeof timer.unref === "function") timer.unref();
+      // each call runs on its own (a stalled hook never holds back another); its dedupe time is stamped when it starts
+      Promise.resolve().then(() => { if (st.seen.has(k)) st.seen.set(k, now()); return f(...args); })
+        .then(() => finish(true), (e) => finish(false, e)).then(resolve, resolve);
+    });
   }
   /** the app's identify(req), read on the hit request only; a throw = no identity (logged). It must return a
    *  SERVER-VERIFIED identity (a session your app already checked, a JWT whose signature you verified), never a raw
@@ -571,8 +650,19 @@ function makeContain(c, onError, now) {
       r = null;
     }
     const id = Object.create(null);
-    id.userId = capStr(r?.userId, 256);
-    id.sessionId = capStr(r?.sessionId, 256);
+    id.userId = null; id.sessionId = null;
+    if (r && typeof r === "object") {
+      try {
+        const raw = [r.userId, r.sessionId], got = raw.map((v) => capStr(v, Infinity));
+        if (raw.some((v, i) => v !== null && v !== undefined && v !== "" && got[i] === null) && !typeWarned) {
+          typeWarned = true; onError(new Error("live guard: trap.identify returned a userId / sessionId that is not a string or number (a UUID object? use String()); that value is not used"));
+        }
+        // passed WHOLE (a cut-short id would end the wrong session or none); one over the limit is refused
+        if (got.some((v) => v !== null && utf8.encode(v).length > CONTAIN_IDENTITY_MAX_BYTES)) {
+          onError(new Error(`live guard: trap.identify returned a userId / sessionId over ${CONTAIN_IDENTITY_MAX_BYTES} bytes; refused (no identity used, nothing evicted or isolated)`));
+        } else { id.userId = got[0]; id.sessionId = got[1]; }
+      } catch (e) { onError(e); }
+    }
     return Object.freeze(id);
   }
   return { call, identity, hasEvict: !!hooks.evict, hasIdentify: !!identify, routeIsolates: (d) => routeIsolate.has(d), keyFor: (d) => keys.get(d) ?? null, componentFor: (d) => comps.get(d) ?? null,
@@ -889,7 +979,7 @@ export function createLiveGuard(opts = {}) {
    *  evicts or isolates only on a same-origin script request carrying a verified identity (another site can make a
    *  real user's browser send either; any client can send a route hit). Hook promises go into `tasks` (a Worker keeps
    *  them alive with waitUntil); they never reject and are never awaited on the request path. */
-  function containFor(reason, info, decoyId, kind, tasks, raw) {
+  function containFor(reason, info, decoyId, kind, tasks, raw, basic = false) {
     if (!contain || mode() !== "block" || typeof decoyId !== "string") return;
     const push = (q) => { if (q) tasks.push(q); };
     const c = Object.create(null);
@@ -899,8 +989,13 @@ export function createLiveGuard(opts = {}) {
     const canary = kind === "canary";
     if (canary) { const ref = contain.keyFor(decoyId); if (ref) push(contain.call("rotate", ref, [ref, ctx])); }
     // a route hit or a honey read acts only for a same-origin script request (never a cross-site link, image,
-    // prefetch or form, which carries a real user's cookies); a canary needs the planted secret, so it is not gated
-    if (!canary && !sameOriginScript(info.headers)) return;
+    // prefetch or form, which carries a real user's cookies). A canary always rotates (above); it isolates or evicts
+    // only for a same-origin script request, or for a request with no browser marks at all (no Sec-Fetch-*, Origin,
+    // Upgrade-Insecure-Requests or cross-origin Referer: a server-side client) that also carries no ambient browser
+    // credentials (no Cookie header, the canary not in HTTP Basic credentials, which a browser resends on its own):
+    // a cross-site page that makes the victim's browser send the canary never evicts the victim's own session
+    const h = info.headers;
+    if (!sameOriginScript(h) && !(canary && !basic && !present(h, "cookie") && !browserMarked(h))) return;
     const comp = contain.componentFor(decoyId);
     const wantIsolate = !!comp && (kind !== "route" || contain.routeIsolates(decoyId));
     if (!wantIsolate && !contain.hasEvict) return;
@@ -911,12 +1006,12 @@ export function createLiveGuard(opts = {}) {
     // same-origin check alone would let an anonymous client switch a component off
     if (wantIsolate && (canary || known)) push(contain.call("isolate", comp, [comp, ctx]));
     // nothing to end without a session or a user; one evict per identity per dedupeSeconds
-    if (contain.hasEvict && known) push(contain.call("evict", `${id.sessionId ?? ""}|${id.userId ?? ""}`, [id, ctx]));
+    if (contain.hasEvict && known) push(contain.call("evict", identityKey(id.sessionId, id.userId), [id, ctx]));
   }
   /** one tarpit delay (block mode, contain on): fails open, an error = no delay. */
-  async function pause(signal) {
+  async function pause(signal, source) {
     if (!tarpit) return false;
-    try { return await tarpit.hold(signal); } catch (e) { onError(e); return false; }
+    try { return await tarpit.hold(signal, source); } catch (e) { onError(e); return false; }
   }
   /** the RequestInfo of an Express / node:http request or a Worker Request (or an info object you built). */
   /** ONE source-IP resolver for every request shape (honeyRead): a trusted ip you pass wins, then your ipOf(req);
@@ -975,7 +1070,7 @@ export function createLiveGuard(opts = {}) {
             return { type: "decoy_hit", action: "blocked", ruleId: null, ref: hit.decoyId, method: dctx ? dctx.method : String(info.method || "").toUpperCase(), path: dpath, ip: info.ip, asn: info.asn, country: info.country, userAgent: dctx ? dctx.header("user-agent").slice(0, 512) : uaOf(info.headers), timestamp: now() };
           }, tasks);
           if (reporter) { const t = fire(() => decoys.report(hit.decoyId, info)); if (t) tasks.push(t); }  // local-only mode: nothing is reported
-          if (blocking) containFor(hit.kind === "route" ? "decoy_route" : "canary_key", info, hit.decoyId, hit.kind, tasks, raw);
+          if (blocking) containFor(hit.kind === "route" ? "decoy_route" : "canary_key", info, hit.decoyId, hit.kind, tasks, raw, hit.basic === true);
           const d = { respond: respond(hit.kind === "route" ? R.decoyRoute : R.decoyCanary), tasks, rule: null };
           if (blocking && tarpit && hit.kind === "route") d.tarpit = true;  // TARPIT: decoy routes only, never a canary's 401
           return d;
@@ -1475,7 +1570,7 @@ export function createLiveGuard(opts = {}) {
             const ac = typeof AbortController === "function" ? new AbortController() : null;
             const stop = () => { try { ac?.abort(); } catch { /* ignore */ } };
             res.once?.("close", stop);
-            try { await pause(ac?.signal); } finally { res.off?.("close", stop); }
+            try { await pause(ac?.signal, info.ip); } finally { res.off?.("close", stop); }
             if (res.writableEnded || res.destroyed) return;
           }
           res.statusCode = d.respond.status;
@@ -1500,7 +1595,7 @@ export function createLiveGuard(opts = {}) {
         // hook and report tasks are handed to waitUntil BEFORE the tarpit: a client that hangs up during the delay
         // must not let the runtime cancel an evict or a rotate
         if (d.tasks.length && ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(Promise.all(d.tasks));
-        if (d.tarpit) await pause(request.signal);  // TARPIT: one bounded delay; a client that hangs up frees its slot
+        if (d.tarpit) await pause(request.signal, info.ip);  // TARPIT: one bounded delay; a client that hangs up frees its slot
       } catch (e) { onError(e); d = null; }
       if (d && d.respond) return new Response(d.respond.text, { status: d.respond.status, headers: { "content-type": R.contentType, ...(d.respond.headers || {}) } });
       // the handler runs OUTSIDE the tripwire try/catch: an app exception propagates exactly as it does today.
@@ -1517,7 +1612,7 @@ export function createLiveGuard(opts = {}) {
   async function drain() { if (reporter) { try { await reporter.drain(); } catch (e) { onError(e); } } }
   return { local, strictUploads, decide, express, worker, mode, isBlocked, honeyRead,
     /** a decision with tarpit: true (decide() callers on other frameworks): await this before answering. */
-    tarpit: (signal) => pause(signal),
+    tarpit: (signal, source) => pause(signal, source),
     contain: () => ({ on: !!contain, tarpit: tarpit ? tarpit.stats() : null, hooks: contain ? contain.stats() : null }), consoleDisabled: () => [...consoleOff], pull: () => (reporter ? fire(() => reporter.pull()) : null), drain,
     sources: () => ({ blocked: blocked.size, held: holds.size, counting: counts.size, networks: nets.size, heapNodes: blockHeap.size, overflowTokens: bucket.tokens }),
     isHeld: (ip) => { const k = sourceKey(ip); const h = k ? holds.get(k) : undefined; return h !== undefined && h > now(); },

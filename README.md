@@ -959,8 +959,13 @@ app.get("/api/customers/:id", (req, res) => {
   same-origin script request (`Sec-Fetch-Site: same-origin`, mode `cors` / `same-origin`, dest `empty`; a browser
   without `Sec-Fetch-*` must send an `Origin` whose host is the `Host` header) that carries an identity from your
   `identify(req)`. Any other route hit or honey read (a cross-site link, `curl`, an old browser) is still blocked by
-  source and reported, but ends no session and isolates nothing. A canary key is not gated: it needs the planted
-  secret.
+  source and reported, but ends no session and isolates nothing.
+- **A canary always rotates; it evicts or isolates only when no browser could have sent it for a victim.** That is a
+  same-origin script request, or a request with no browser marks at all (no `Sec-Fetch-*`, no `Origin` (also `null`
+  or empty), no `Upgrade-Insecure-Requests`, no `Referer` from another origin) that also carries no ambient browser
+  credentials (no `Cookie` header, and the canary not in HTTP Basic credentials, which a browser caches and resends
+  on its own). A cross-site page that makes a victim's browser send the canary rotates your key but never ends the
+  victim's session. A server-side client (curl, a script with the leaked key) still evicts and isolates.
 - **`identify(req)` must return a server-verified identity only:** a session your app already checked, or a JWT whose
   signature your app verified, never a raw header, a cookie value you did not check, or an unverified token. Return
   the session id so evict ends that one session. With that rule, a non-browser client that forges `Sec-Fetch-*` can
@@ -975,22 +980,32 @@ app.get("/api/customers/:id", (req, res) => {
   read on the hit request (no identity, no evict). `onRotate(keyRef, ctx)`: the key reference you mapped in `keys`
   for the canary that was presented. `onIsolate(component, ctx)`: the component you mapped in `components` for the
   decoy that was touched. `ctx` is `{ reason, decoyId, source, method, path, at }` (`reason` is `decoy_route`,
-  `canary_key` or `honey_record`; `path` has no query string). Every argument is frozen, strings are capped at 256
-  characters, and nothing from headers or bodies is passed, never the canary value.
+  `canary_key` or `honey_record`; `path` has no query string, at most 512 characters; `source` 64, `method` 16,
+  `decoyId` 256). Every argument is frozen and nothing from headers or bodies is passed, never the canary value. The
+  identity is passed **whole**, never cut short (a cut id would end the wrong session or none): one whose `userId` or
+  `sessionId` is over 4,096 UTF-8 bytes is refused (no identity: nothing evicted or isolated) and `onError` is told;
+  an id that is not a string or number (a UUID object: use `String()`) is not used, and `onError` is told once.
 - **Your hook can fail; the request does not.** Hooks are never awaited on the request path; a throw or a rejection
-  goes to `onError` and the request is answered as it would have been. In a Worker the hook promises are handed to
+  goes to `onError` and the request is answered as it would have been. Each hook call runs on its own, so a stalled
+  hook never holds back a later one; at most 256 calls of each hook run at once (stalled evicts never block a rotate;
+  past that a call is not started, counted failed, `onError` told, and its dedupe entry freed so a later hit retries).
+  A hook promise not settled after `trap.hookTimeoutMs` (default 30,000, 10 to 300,000) is counted failed and frees
+  its slot; a promise cannot be cancelled, so give your hook its own timeout too. In a Worker the hook promises are handed to
   `waitUntil` before any tarpit delay, so a client that hangs up cannot cancel an evict or a rotate.
 - **Rate-limited.** Each (hook, key) fires at most once per `trap.dedupeSeconds` (default 300; evict is keyed by the
-  identity, isolate by the component), and each hook at most `trap.maxPerMinute` times a minute (default 30; one
+  identity: a SHA-256 of the length-prefixed whole values, the same key the other ports use; stamped when the hook
+  starts; isolate by the component), and each hook at most `trap.maxPerMinute` times a minute (default 30; one
   hook's flood never uses up another's room). `onRotate` fires at most once per key reference per process: a leaked
   canary that keeps being presented does not rotate your real key over and over (restart the process, or rotate
   again yourself, to re-arm it).
 - **Bounded tarpit.** With `trap.tarpit`, the answer to a decoy route and to an already-blocked source goes out after
   one wait of `delayMs` (default 5,000, at most 30,000), with at most `maxConcurrent` waiting at once (default 32, at
-  most 1,024). With every slot taken the answer goes out at once (fail open), and a client that hangs up frees its
+  most 1,024) and at most ONE waiting request per source (keyed as the guard keys a source: an IPv6 address by its
+  /64, IPv4-mapped IPv6 as the IPv4 address). With every slot taken the answer goes out at once (fail open), and a client that hangs up frees its
   slot. A canary's 401, an ordinary rule match and the rate limit's 429 are never delayed. With `decide()` on another
   framework, a decision with `tarpit: true` means: hand `decision.tasks` to your runtime's `waitUntil` (if it has one)
-  first, then `await guard.tarpit(signal)` before answering.
+  first, then `await guard.tarpit(signal, info.ip)` before answering (`express()` and `worker()` pass the source for
+  you).
 - **The reader's source IP in `honeyRead`.** Pass one you trust as `honeyRead(ref, req, { ip })`; else your `ipOf`;
   a Fetch `Request`'s `cf-connecting-ip` is read only on a guard whose `worker()` you called (off Cloudflare anyone
   can send that header); else the Node rules (`req.ip`, `proxyHops`, the socket peer).
@@ -999,7 +1014,9 @@ app.get("/api/customers/:id", (req, res) => {
 `guard.contain()` returns `{ on, tarpit, hooks }`: whether contain is on, the tarpit's counters and the hooks'
 counters (called, deduped, dropped, failed).
 
-Where contain is available (tracked in issue #24):
+Where contain is available (tracked in issue #24). Every runtime marked yes follows the same rules: the three
+switches, the same signals and browser gate, whole identities with the same SHA-256 evict key, dedupe and per-hook
+minute caps, a running limit per hook, and one tarpit wait per source; the notes say where a runtime has to differ.
 
 | Runtime | Contain hooks | Tarpit | Notes |
 |---|---|---|---|

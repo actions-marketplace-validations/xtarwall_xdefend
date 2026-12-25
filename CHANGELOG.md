@@ -24,9 +24,20 @@
   loop, ASGI sleeps on the event loop and stops on `http.disconnect`. Go: `Options.Contain`, `Options.Trap`,
   `Decision.Tarpit`, `Guard.Tarpit(ctx, source)`, `Guard.HoneyRead`,
   `Guard.Contain()`; `Check`, `CheckWrap` and `Middleware` hold the answer and stop when `r.Context()` is done.
-  Stricter than the JS package for now (the browser gate on a canary, whole identities, one wait per source, the
-  sync cap); JS gets the same next. JVM, PHP, Ruby, .NET, Rust and the front door do not have contain yet. `conformance/cases.json` is unchanged: contain
+  The JS package now follows the same rules (entry below). JVM, .NET, Rust and the front door do not have contain yet. `conformance/cases.json` is unchanged: contain
   never changes a status.
+
+- **JavaScript: contain catches up with the Python and Go ports (part of #24).** A canary always rotates but evicts or
+  isolates only for a same-origin script request, or a request with no browser marks (no `Sec-Fetch-*`, `Origin`,
+  `Upgrade-Insecure-Requests` or cross-origin `Referer`) and no ambient browser credentials (no `Cookie`, the canary
+  not in HTTP Basic credentials); `createDecoyGuard().inspect()` now answers `basic: true` for a canary that came in
+  Basic credentials. The identity reaches `onEvict` whole (it was cut at 256 characters; over 4,096 UTF-8 bytes:
+  refused, `onError` told; an id that is not a string or number: reported once), and the evict dedupe key is the same
+  SHA-256 of the length-prefixed values as the other ports, stamped when the hook starts. At most 256 calls of each
+  hook run at once (stalled evicts never block a rotate; a call past that is not started, counted failed and frees its
+  dedupe entry), and a hook promise not settled after `trap.hookTimeoutMs` (default 30,000) is counted failed and frees
+  its slot. The tarpit holds at most one request per source (an IPv6 source by its /64); `guard.tarpit(signal, source)`
+  takes the source (`express()` and `worker()` pass it).
 
 ## 0.1.9 (25 December 2026)
 

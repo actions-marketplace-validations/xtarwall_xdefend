@@ -427,3 +427,118 @@ test("honeyRead source IP: cf-connecting-ip is trusted only on a Worker guard; a
   cf.honeyRead("cust_9999", fetchReq("203.0.113.93"));
   assert.equal(cf.isBlocked("203.0.113.93"), true, "a Worker guard reads Cloudflare's own header");
 });
+
+// ---- XD026: the JS package catches up with the Python / Go ports (REVIEW-AUTO-XD025 items 3-9) ---------------------
+const basicOf = (u, p) => `Basic ${Buffer.from(`${u}:${p}`).toString("base64")}`;
+const ids = { "x-user": "u1", "x-session": "s1" };
+
+test("XD026 item 3/7: a cross-site or browser-carried canary rotates but never evicts or isolates; a server client or same-origin script does", async () => {
+  const run = async (headers, ip) => {
+    const rec = recorder();
+    rec.trap.components["d-canary"] = "payments";
+    const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), trap: rec.trap });
+    const d = await g.decide(req(ip, "/api/charge", headers));
+    await Promise.all(d.tasks);
+    return plain(rec.calls).map((c) => c[0]);
+  };
+  const bearer = { authorization: `Bearer ${CANARY}`, ...ids };
+  // cross-site navigation, a form post, a browser without Sec-Fetch but with an Origin from elsewhere
+  assert.deepEqual(await run({ ...bearer, "sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" }, "203.0.113.70"), ["rotate"]);
+  assert.deepEqual(await run({ ...bearer, origin: "https://evil.example", host: "shop.example" }, "203.0.113.71"), ["rotate"]);
+  // unmarked but carrying ambient browser credentials: a Cookie header, or the canary in HTTP Basic credentials
+  assert.deepEqual(await run({ ...bearer, cookie: "sid=1" }, "203.0.113.72"), ["rotate"]);
+  assert.deepEqual(await run({ authorization: basicOf("user", CANARY), ...ids }, "203.0.113.73"), ["rotate"]);
+  // browser marks: Upgrade-Insecure-Requests, a cross-origin Referer (an empty header still counts as present)
+  assert.deepEqual(await run({ ...bearer, "upgrade-insecure-requests": "1" }, "203.0.113.74"), ["rotate"]);
+  assert.deepEqual(await run({ ...bearer, referer: "https://evil.example/x", host: "shop.example" }, "203.0.113.75"), ["rotate"]);
+  assert.deepEqual(await run({ ...bearer, origin: "" }, "203.0.113.76"), ["rotate"]);
+  // a same-origin Referer is not a mark; a server-side client with none of them evicts and isolates
+  assert.deepEqual(await run({ ...bearer, referer: "https://shop.example/a", host: "shop.example" }, "203.0.113.77"), ["rotate", "isolate", "evict"]);
+  assert.deepEqual(await run(bearer, "203.0.113.78"), ["rotate", "isolate", "evict"]);
+  // a Basic canary from your own page's script still qualifies
+  assert.deepEqual(await run({ authorization: basicOf("user", CANARY), ...who }, "203.0.113.79"), ["rotate", "isolate", "evict"]);
+});
+
+test("XD026 item 3: the decoy guard says when a canary came in HTTP Basic credentials", async () => {
+  const dg = await decoys();
+  assert.deepEqual(await dg.inspect({ url: "/x", headers: { authorization: basicOf("user", CANARY) } }), { decoyId: "d-canary", kind: "canary", basic: true });
+  assert.deepEqual(await dg.inspect({ url: "/x", headers: { authorization: `Bearer ${CANARY}` } }), { decoyId: "d-canary", kind: "canary" });
+});
+
+test("XD026 item 4: identities reach onEvict whole, never collide, and one over 4,096 bytes is refused (onError told)", async () => {
+  const rec = recorder(), errors = [];
+  const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), trap: rec.trap, onError: (e) => errors.push(e) });
+  const long = "s".repeat(300) + "-A", long2 = "s".repeat(300) + "-B";
+  for (const [i, s] of [long, long2].entries()) await Promise.all((await g.decide(req(`203.0.113.${80 + i}`, "/admin/backup.zip", { ...sameSite, "x-session": s }))).tasks);
+  const ev = rec.calls.filter((c) => c[0] === "evict").map((c) => c[1].sessionId);
+  assert.deepEqual(ev, [long, long2], "passed whole; two ids sharing a 256-character prefix are two evicts");
+  // "a|b" + "" and "a" + "b|" never share a dedupe key
+  for (const [i, [s, u]] of [["a|b", "c"], ["a", "b|c"]].entries()) await Promise.all((await g.decide(req(`203.0.113.${82 + i}`, "/admin/backup.zip", { ...sameSite, "x-session": s, "x-user": u }))).tasks);
+  assert.equal(rec.calls.filter((c) => c[0] === "evict").length, 4);
+  const huge = "é".repeat(2049);  // 4,098 UTF-8 bytes
+  await Promise.all((await g.decide(req("203.0.113.84", "/admin/backup.zip", { ...sameSite, "x-session": huge }))).tasks);
+  assert.equal(rec.calls.filter((c) => c[0] === "evict").length, 4, "refused, never cut short");
+  assert.ok(errors.some((e) => /over 4096 bytes/.test(e.message)));
+  // an id that is not a string or number is reported once
+  const rec2 = recorder(), errs2 = [];
+  rec2.trap.identify = () => ({ userId: { uuid: 1 }, sessionId: null });
+  const g2 = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), trap: rec2.trap, onError: (e) => errs2.push(e) });
+  for (const ip of ["203.0.113.85", "203.0.113.86"]) await Promise.all((await g2.decide(req(ip, "/admin/backup.zip", sameSite))).tasks);
+  assert.equal(errs2.filter((e) => /not a string or number/.test(e.message)).length, 1);
+  assert.ok(!rec2.calls.some((c) => c[0] === "evict"));
+});
+
+test("XD026 item 5/9: a stalled hook never holds back a later one; each hook has its own running limit; start failure frees the call", async () => {
+  const errors = [], calls = [];
+  const never = new Promise(() => {});
+  let i = 0;
+  const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), onError: (e) => errors.push(e), trap: {
+    identify: (r) => ({ userId: r.headers["x-session"] ?? null, sessionId: r.headers["x-session"] ?? null }), onEvict: () => never, onRotate: (k) => { calls.push(k); },
+    keys: { "d-canary": "stripe-live" }, maxPerMinute: 1000 } });
+  for (; i < 257; i++) g.decide(req(`203.0.${113 + (i >> 8)}.${i & 255}`, "/admin/backup.zip", { ...sameSite, "x-session": `s${i}` }));
+  await tick(); await tick();
+  assert.equal(g.contain().hooks.failed, 1, "the 257th evict is not started while 256 are still running");
+  assert.ok(errors.some((e) => /256 contain evict hooks still running/.test(e.message)));
+  // stalled evicts never block a rotate
+  const d = await g.decide(req("198.51.100.90", "/x", { authorization: `Bearer ${CANARY}` }));
+  await Promise.all(d.tasks.slice(0, 1));
+  assert.deepEqual(calls, ["stripe-live"]);
+});
+
+test("XD026 item 5: a hook that throws is counted failed and reported; the request is unaffected", async () => {
+  const errors = [];
+  let n = 0;
+  const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), onError: (e) => errors.push(e), trap: {
+    onRotate: () => { n++; if (n === 1) throw new Error("boom"); }, keys: { "d-canary": "stripe-live" }, dedupeSeconds: 10 } });
+  await Promise.all((await g.decide(req("198.51.100.91", "/x", { authorization: `Bearer ${CANARY}` }))).tasks);
+  assert.equal(g.contain().hooks.failed, 1);
+  assert.ok(errors.some((e) => e.message === "boom"));
+});
+
+test("XD026 item 9: a hook promise that never settles is counted failed after the time limit and frees its slot", async (t) => {
+  keepAlive(t);
+  const errors = [];
+  const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), onError: (e) => errors.push(e), trap: {
+    identify: () => ({ userId: "u", sessionId: "s" }), onEvict: () => new Promise(() => {}), hookTimeoutMs: 50 } });
+  const d = await g.decide(req("203.0.113.95", "/admin/backup.zip", sameSite));
+  await Promise.all(d.tasks);
+  assert.equal(g.contain().hooks.failed, 1);
+  assert.ok(errors.some((e) => /timed out after 50 ms/.test(e.message)));
+});
+
+test("XD026 item 6: one wait per source key (/64, IPv4-mapped), not per raw address; guard.tarpit(signal, source)", async (t) => {
+  keepAlive(t);
+  const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), trap: { tarpit: { delayMs: 150, maxConcurrent: 8 } } });
+  const a = g.tarpit(undefined, "2001:db8:1:2::1");
+  assert.equal(await g.tarpit(undefined, "2001:db8:1:2::ffff"), false, "same /64: no second wait");
+  const b = g.tarpit(undefined, "2001:db8:1:3::1");
+  const c = g.tarpit(undefined, "198.51.100.7");
+  assert.equal(await g.tarpit(undefined, "::ffff:198.51.100.7"), false, "IPv4-mapped is the IPv4 source");
+  assert.deepEqual(await Promise.all([a, b, c]), [true, true, true]);
+  // through decide + Express: many requests from one blocked source never hold more than one at once
+  assert.equal(g.contain().tarpit.active, 0);
+  const holds = [];
+  for (let i = 0; i < 5; i++) holds.push(g.tarpit(undefined, "203.0.113.99"));
+  assert.equal(g.contain().tarpit.active, 1);
+  await Promise.all(holds);
+});
