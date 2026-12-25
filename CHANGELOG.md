@@ -24,7 +24,8 @@
   loop, ASGI sleeps on the event loop and stops on `http.disconnect`. Go: `Options.Contain`, `Options.Trap`,
   `Decision.Tarpit`, `Guard.Tarpit(ctx, source)`, `Guard.HoneyRead`,
   `Guard.Contain()`; `Check`, `CheckWrap` and `Middleware` hold the answer and stop when `r.Context()` is done.
-  The JS package now follows the same rules (entry below). JVM, .NET, Rust and the front door do not have contain yet. `conformance/cases.json` is unchanged: contain
+  The JS package now follows the same rules and Ruby has them too (entries below). JVM, PHP, .NET, Rust and the front
+  door do not have contain yet. `conformance/cases.json` is unchanged: contain
   never changes a status.
 
 - **JavaScript: contain catches up with the Python and Go ports (part of #24).** A canary always rotates but evicts or
@@ -38,6 +39,17 @@
   dedupe entry), and a hook promise not settled after `trap.hookTimeoutMs` (default 30,000) is counted failed and frees
   its slot. The tarpit holds at most one request per source (an IPv6 source by its /64); `guard.tarpit(signal, source)`
   takes the source (`express()` and `worker()` pass it).
+- **Ruby: contain hooks and the bounded tarpit (opt-in, off by default; part of #24).** The same switches
+  (`contain: true`, your own `mode: :block`, the hook under `trap:`), signals, browser gate, whole identities with the
+  same SHA-256 evict key, dedupe, rotate once per process and per-hook minute caps as the other ports.
+  `XDefend.create(trap:)` is accepted now (it was refused as a console option; `trap: { slam: }` still is). Each hook
+  call runs on its own thread (at most 256 of each hook at once; a call that cannot start is counted failed and frees
+  its dedupe entry); a Ruby thread cannot be stopped safely, so there is no hook time limit. `guard.honey_read(ref,
+  info, request:)`, `guard.tarpit(source:, multithread:)`, `guard.contain`, `guard.drain_contain`;
+  `DecoyGuard#inspect_request` answers `"basic" => true` for a canary in HTTP Basic credentials and `record_of(ref)`
+  names a honey record. `XDefend::Rack` (Rails and Sinatra ride on it) hands `identify` the Rack env and sleeps the
+  tarpit on the server thread: at most 1 at once unless `max_concurrent` is set, one per source key, none when
+  `rack.multithread` is false.
 
 ## 0.1.9 (25 December 2026)
 

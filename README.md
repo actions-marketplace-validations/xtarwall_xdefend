@@ -1020,10 +1020,11 @@ minute caps, a running limit per hook, and one tarpit wait per source; the notes
 
 | Runtime | Contain hooks | Tarpit | Notes |
 |---|---|---|---|
-| JavaScript / TypeScript | yes | yes | the reference (`guard.js`) |
+| JavaScript / TypeScript | yes | yes | the reference (`guard.js`); a hook promise not settled after `trap.hookTimeoutMs` (default 30 s) is counted failed |
 | Python | yes | yes | `contain=True`, `trap={...}` (snake or camel case); see [python/README.md](python/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
 | Go | yes | yes | `Contain: true`, `Trap: &xdefend.Trap{...}`; see [go/README.md](go/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
-| Java / Kotlin, PHP, Ruby, .NET, Rust | not yet | not yet | |
+| Ruby (Rack, Rails, Sinatra) | yes | yes | `contain: true`, `trap: {...}`; hooks on their own threads (no time limit: a Ruby thread cannot be stopped safely); the tarpit sleeps a server thread, 1 at once unless `max_concurrent` is set, none when `rack.multithread` is false; see [ruby/README.md](ruby/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
+| Java / Kotlin, PHP, .NET, Rust | not yet | not yet | PHP next (hooks after the response: no background threads) |
 | Front door (proxy, forward-auth) | not yet | not yet | |
 
 ## Options
