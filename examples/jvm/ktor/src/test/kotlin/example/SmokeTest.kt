@@ -141,12 +141,14 @@ class SmokeTest {
     }
 
     @Test @Order(9) fun readmeBlockIsReadmeKt() {
-        val readmeMd = File("../../../jvm/README.md").readText()
-        val start = readmeMd.indexOf("```kotlin\nimport com.xtarwall")
-        assertTrue(start >= 0, "jvm/README.md has no Ktor block")
-        val block = readmeMd.substring(start + "```kotlin\n".length, readmeMd.indexOf("```", start + 5))
         val kt = File("src/main/kotlin/example/Readme.kt").readText()
-        assertTrue(kt.endsWith(block), "Readme.kt differs from jvm/README.md's Ktor block: copy the block over")
+        for (path in listOf("../../../jvm/README.md", "../../../README.md")) { // the jvm README and the repo's main guide
+            val md = File(path).readText()
+            val start = md.indexOf("```kotlin\nimport com.xtarwall")
+            assertTrue(start >= 0, "$path has no Ktor block")
+            val block = md.substring(start + "```kotlin\n".length, md.indexOf("```", start + 5))
+            assertTrue(kt.endsWith(block), "Readme.kt differs from $path's Ktor block: keep them the same")
+        }
     }
 
     @Test @Order(99) fun decoyFirstTouchIs404ThenTheSourceIsBlocked() {
