@@ -223,10 +223,11 @@ public sealed class ContainTests : IDisposable
         {
             Interlocked.Increment(ref n);
             seen = ct;
-            await Task.Delay(400).ConfigureAwait(false); // ignores the token, then succeeds
+            await Task.Delay(2000).ConfigureAwait(false); // ignores the token, then succeeds
         }));
         g.Decide(CanaryReq());
-        await Task.Delay(250);
+        var until = DateTime.UtcNow.AddMilliseconds(1800); // a busy CI thread pool can fire the 100 ms timer late
+        while (!(seen.IsCancellationRequested && Err("still running after 100ms")) && DateTime.UtcNow < until) await Task.Delay(20);
         Assert.True(seen.IsCancellationRequested, "the hook's token is cancelled at the timeout");
         Assert.True(Err("still running after 100ms"));
         clock += 400_000;
