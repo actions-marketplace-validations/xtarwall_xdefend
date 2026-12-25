@@ -7,19 +7,24 @@ package xdefend
 // anything off itself. No network code and no dependency.
 //
 // Signals: the request that ITSELF hit a decoy route, presented a canary key, or read a honey record (HoneyRead).
-// Never a later request from the now-blocked source (behind a shared IP or NAT that may be another user). The hooks of
-// one containment run in order (rotate, isolate, evict) on one goroutine, never on the request path; a returned error
-// or a panic goes to OnError and never changes the answer. The tarpit delays a decoy route's 404 and an already-blocked
-// source's 403 by one bounded wait: at most MaxConcurrent at once, no free slot = no wait (fail open), and the wait ends
-// when the request's context is done (the client hung up).
+// Never a later request from the now-blocked source (behind a shared IP or NAT that may be another user). Each hook
+// call runs on its own goroutine, never on the request path, so a stalled hook never holds back a later one; a returned
+// error or a panic goes to OnError and never changes the answer. A canary always rotates; it isolates or evicts only for
+// a same-origin script request or a request with no browser marks (no Sec-Fetch-*, no Origin). The tarpit delays a
+// decoy route's 404 and an already-blocked source's 403 by one bounded wait: at most MaxConcurrent at once and at most
+// ONE per source, no free slot = no wait (fail open), and the wait ends when the request's context is done (the client
+// hung up). Go serves each request on its own goroutine (no worker pool), so there is no separate sync cap here.
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,7 +32,9 @@ import (
 )
 
 // Identity is what Trap.Identify returns: a SERVER-VERIFIED identity only (a session your app already checked, a JWT
-// whose signature you verified), never a raw header or an unverified token. "" = unknown.
+// whose signature you verified), never a raw header or an unverified token. "" = unknown. OnEvict gets both values
+// WHOLE (never cut short); an identity with a value over IdentityMaxBytes bytes is refused (no identity: nothing evicted
+// or isolated for it) and reported to OnError.
 type Identity struct {
 	UserID, SessionID string
 }
@@ -87,6 +94,9 @@ type ContainStats struct {
 
 const containSeenMax = 10000 // per hook: the dedupe table never grows past this (oldest key leaves first)
 
+// IdentityMaxBytes: an Identity UserID / SessionID longer than this (bytes) is refused, never cut short.
+const IdentityMaxBytes = 4096
+
 func clampF(v *float64, def, lo, hi float64) float64 {
 	if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) {
 		return def
@@ -116,27 +126,32 @@ type tarpit struct {
 	maxConcurrent int
 	mu            sync.Mutex
 	st            TarpitStats
+	sources       map[string]bool // sources with a wait in progress (at most one each)
 }
 
 func newTarpit(c *Tarpit) *tarpit {
 	if c == nil {
 		c = &Tarpit{}
 	}
-	t := &tarpit{delayMs: clampF(c.DelayMs, 5000, 0, 30000), maxConcurrent: int(clampF(c.MaxConcurrent, 32, 1, 1024))}
+	t := &tarpit{delayMs: clampF(c.DelayMs, 5000, 0, 30000), maxConcurrent: int(clampF(c.MaxConcurrent, 32, 1, 1024)), sources: map[string]bool{}}
 	t.st.DelayMs, t.st.MaxConcurrent = t.delayMs, t.maxConcurrent
 	return t
 }
 
-// hold waits delayMs or until ctx is done; true = a slot was used. No free slot (or a done ctx) = no wait.
-func (t *tarpit) hold(ctx context.Context) bool {
+// hold waits delayMs or until ctx is done; true = a slot was used. No free slot, a source already waiting (source ""
+// = not checked) or a done ctx = no wait.
+func (t *tarpit) hold(ctx context.Context, source string) bool {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	t.mu.Lock()
-	if t.delayMs <= 0 || t.st.Active >= t.maxConcurrent || ctx.Err() != nil {
+	if t.delayMs <= 0 || t.st.Active >= t.maxConcurrent || ctx.Err() != nil || (source != "" && t.sources[source]) {
 		t.st.Skipped++
 		t.mu.Unlock()
 		return false
+	}
+	if source != "" {
+		t.sources[source] = true
 	}
 	t.st.Active++
 	t.st.Applied++
@@ -147,6 +162,9 @@ func (t *tarpit) hold(ctx context.Context) bool {
 	defer func() {
 		t.mu.Lock()
 		t.st.Active--
+		if source != "" {
+			delete(t.sources, source)
+		}
 		t.mu.Unlock()
 	}()
 	tm := time.NewTimer(time.Duration(t.delayMs * float64(time.Millisecond)))
@@ -281,6 +299,18 @@ func (c *containHooks) take(kind, key string) bool {
 	return true
 }
 
+// started stamps a call's dedupe time when its hook actually starts (not when it was queued).
+func (c *containHooks) started(kind, key string) {
+	t := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if st := c.per[kind]; st != nil {
+		if _, ok := st.seen.get(key); ok {
+			st.seen.set(key, t)
+		}
+	}
+}
+
 func (c *containHooks) done(kind, key string, ok bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -295,7 +325,8 @@ func (c *containHooks) done(kind, key string, ok bool) {
 	}
 }
 
-// identity calls Identify on the hit request only; a panic = no identity (OnError told).
+// identity calls Identify on the hit request only; a panic = no identity (OnError told). Values are kept WHOLE; one
+// over IdentityMaxBytes = no identity (OnError told), never a cut-short id.
 func (c *containHooks) identity(info Info) (id Identity) {
 	defer func() {
 		if e := recover(); e != nil {
@@ -304,18 +335,33 @@ func (c *containHooks) identity(info Info) (id Identity) {
 		}
 	}()
 	r := c.trap.Identify(info)
-	return Identity{UserID: capRunes(r.UserID, 256), SessionID: capRunes(r.SessionID, 256)}
+	if len(r.UserID) > IdentityMaxBytes || len(r.SessionID) > IdentityMaxBytes {
+		c.onErr(fmt.Errorf("live guard: trap.Identify returned a UserID / SessionID over %d bytes; refused (no identity used, nothing evicted or isolated)", IdentityMaxBytes))
+		return Identity{}
+	}
+	return Identity{UserID: r.UserID, SessionID: r.SessionID}
 }
 
-// run runs the hooks of one containment in order on one goroutine.
-func (c *containHooks) run(calls []hookCall) {
-	if len(calls) == 0 {
-		return
+// identityKey is the evict dedupe key: SHA-256 of the length-prefixed WHOLE values (no two identities share one).
+func identityKey(id Identity) string {
+	h := sha256.New()
+	for i, v := range []string{id.SessionID, id.UserID} {
+		if i > 0 {
+			h.Write([]byte{'|'})
+		}
+		h.Write([]byte(strconv.Itoa(len(v)) + ":" + v))
 	}
-	c.wg.Add(1)
-	go func() {
-		defer c.wg.Done()
-		for _, h := range calls {
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// run starts each hook call of one containment on its own goroutine: a stalled hook never holds back a later one.
+// (A go statement cannot fail, so Go has no start-failure path.)
+func (c *containHooks) run(calls []hookCall) {
+	for _, h := range calls {
+		c.wg.Add(1)
+		go func(h hookCall) {
+			defer c.wg.Done()
+			c.started(h.kind, h.key)
 			ok := func() (ok bool) {
 				defer func() {
 					if e := recover(); e != nil {
@@ -330,8 +376,8 @@ func (c *containHooks) run(calls []hookCall) {
 				return true
 			}()
 			c.done(h.kind, h.key, ok)
-		}
-	}()
+		}(h)
+	}
 }
 
 func (c *containHooks) stats() *HookStats {
@@ -354,6 +400,16 @@ func hdrLower(h http.Header, n string) string {
 		}
 	}
 	return strings.ToLower(strings.TrimSpace(v))
+}
+
+// browserMarked: the request carries a browser's fetch metadata (any Sec-Fetch-* header) or an Origin (also "null").
+func browserMarked(h http.Header) bool {
+	for _, n := range []string{"Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-Dest", "Sec-Fetch-User", "Origin"} {
+		if len(h.Values(n)) > 0 || len(h[strings.ToLower(n)]) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // sameOriginScript: a decoy-ROUTE hit or a honey read may evict or isolate only for your own page's script calling
@@ -437,7 +493,9 @@ func (g *Guard) containFor(reason string, info Info, decoyID, kind string) {
 	if info.Request != nil {
 		host = info.Request.Host
 	}
-	if canary || sameOriginScript(info.Headers, host) {
+	// a canary isolates / evicts only for a same-origin script request or a request with no browser marks: a cross-site
+	// page that makes the victim's browser send the canary never evicts the victim's own session
+	if sameOriginScript(info.Headers, host) || (canary && !browserMarked(info.Headers)) {
 		comp := c.comps[decoyID]
 		wantIsolate := comp != "" && (kind != "route" || c.routeIsolate[decoyID])
 		if wantIsolate || c.has("evict") {
@@ -452,7 +510,7 @@ func (g *Guard) containFor(reason string, info Info, decoyID, kind string) {
 					calls = append(calls, hookCall{"isolate", comp, func() error { return c.trap.OnIsolate(comp, ctx) }})
 				}
 				if known {
-					if k := id.SessionID + "|" + id.UserID; c.take("evict", k) {
+					if k := identityKey(id); c.take("evict", k) {
 						calls = append(calls, hookCall{"evict", k, func() error { return c.trap.OnEvict(id, ctx) }})
 					}
 				}
@@ -463,9 +521,10 @@ func (g *Guard) containFor(reason string, info Info, decoyID, kind string) {
 }
 
 // Tarpit holds the answer of a Decision with Tarpit set (Decide callers on other frameworks): call it before
-// answering. One bounded wait that ends early when ctx is done (pass r.Context()). false = no wait (contain off, or
-// no free slot). Check, CheckWrap and Middleware call it themselves.
-func (g *Guard) Tarpit(ctx context.Context) (held bool) {
+// answering. One bounded wait that ends early when ctx is done (pass r.Context()); source = info.IP (at most one wait
+// per source; "" = not checked). false = no wait (contain off, no free slot, or that source already waiting). Check,
+// CheckWrap and Middleware call it themselves.
+func (g *Guard) Tarpit(ctx context.Context, source string) (held bool) {
 	if g.tarpit == nil {
 		return false
 	}
@@ -475,7 +534,7 @@ func (g *Guard) Tarpit(ctx context.Context) (held bool) {
 			held = false
 		}
 	}()
-	return g.tarpit.hold(ctx)
+	return g.tarpit.hold(ctx, source)
 }
 
 // HoneyRead: your code read a row; when ref is one of the decoy guard's honey records, the reader's source is blocked

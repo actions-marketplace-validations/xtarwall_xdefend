@@ -73,7 +73,7 @@ type Response struct {
 type Decision struct {
 	Respond *Response
 	Rule    string
-	// Tarpit (contain on): hold the answer with Guard.Tarpit(r.Context()) before writing it (Check does it itself).
+	// Tarpit (contain on): hold the answer with Guard.Tarpit(r.Context(), info.IP) before writing it (Check does it itself).
 	Tarpit bool
 }
 

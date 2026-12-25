@@ -371,7 +371,7 @@ func (g *Guard) check(w http.ResponseWriter, r *http.Request) (pass bool, info I
 		sb.sp.close() // blocked: the next handler never runs, so the spooled copy goes now
 	}
 	if d.Tarpit && resp == d.Respond {
-		g.Tarpit(r.Context()) // TARPIT (contain on): one bounded wait; a client that hangs up ends it and frees its slot
+		g.Tarpit(r.Context(), info.IP) // TARPIT (contain on): one bounded wait; a client that hangs up ends it and frees its slot
 	}
 	h := w.Header()
 	h.Set("Content-Type", spec.Guard.Responses.ContentType)

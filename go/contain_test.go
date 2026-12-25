@@ -1,7 +1,7 @@
 package xdefend
 
 // Contain hooks + tarpit (opt-in, off by default), mirroring test/defend-contain.test.js: off by default; every switch
-// needed; each hook gets the right identity / key reference / component and nothing else; order rotate, isolate, evict;
+// needed; each hook gets the right identity / key reference / component and nothing else; hooks run independently;
 // hook errors and panics never touch the request; dedupe and per-minute caps; rotate once per process; no hook on a
 // later request from the blocked source; the tarpit is bounded, fails open, and a cancelled context frees the slot.
 
@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -32,10 +33,23 @@ func (r *ctRec) add(s string, c ContainContext) error {
 	return nil
 }
 
+// got is the calls made, sorted: hooks run independently (XD025B item 5), so their order is not fixed.
 func (r *ctRec) got() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return strings.Join(r.calls, ",")
+	c := append([]string(nil), r.calls...)
+	sort.Strings(c)
+	return strings.Join(c, ",")
+}
+
+// want sorts an expected comma list the way got does.
+func want(s string) string {
+	if s == "" {
+		return ""
+	}
+	c := strings.Split(s, ",")
+	sort.Strings(c)
+	return strings.Join(c, ",")
 }
 
 func (r *ctRec) trap() *Trap {
@@ -160,7 +174,7 @@ func TestContainRouteIsolateThenEvictMinimalCtx(t *testing.T) {
 		t.Fatalf("%+v", d)
 	}
 	settle(g)
-	if got := rec.got(); got != "isolate:backups,evict:s1|u1" {
+	if got := rec.got(); got != want("isolate:backups,evict:s1|u1") {
 		t.Fatalf("calls %q", got)
 	}
 	c := rec.ctxs[0]
@@ -179,7 +193,7 @@ func TestContainCanaryRotateFirstNeverTheValue(t *testing.T) {
 		t.Fatalf("%+v", d)
 	}
 	settle(g)
-	if got := rec.got(); got != "rotate:stripe-live,isolate:payments,evict:s2|u2" || strings.Contains(got, ctCanary) {
+	if got := rec.got(); got != want("rotate:stripe-live,isolate:payments,evict:s2|u2") || strings.Contains(got, ctCanary) {
 		t.Fatalf("calls %q", got)
 	}
 	if rec.ctxs[0].Reason != "canary_key" {
@@ -200,7 +214,7 @@ func TestContainHoneyRead(t *testing.T) {
 	}
 	id, ok := g.HoneyRead("cust_9999", r, "198.51.100.77")
 	settle(g)
-	if !ok || id != "d-record" || rec.got() != "isolate:customers-api,evict:s1|u1" {
+	if !ok || id != "d-record" || rec.got() != want("isolate:customers-api,evict:s1|u1") {
 		t.Fatalf("%v %q %q", ok, id, rec.got())
 	}
 	if rec.ctxs[0].Source != "198.51.100.77" || rec.ctxs[0].Path != "/api/c/cust_9999" || !g.IsBlocked("198.51.100.77") {
@@ -235,7 +249,7 @@ func TestContainCrossSiteAndAnonymousNeverEvictOrIsolate(t *testing.T) {
 	}
 	g.Middleware(http.NotFoundHandler()).ServeHTTP(httptest.NewRecorder(), r)
 	settle(g)
-	if rec.got() != "isolate:backups,evict:s1|u1" {
+	if rec.got() != want("isolate:backups,evict:s1|u1") {
 		t.Fatalf("calls %q", rec.got())
 	}
 	rec2 := &ctRec{}
@@ -244,7 +258,7 @@ func TestContainCrossSiteAndAnonymousNeverEvictOrIsolate(t *testing.T) {
 	g2 := ctGuard(tr, nil, nil)
 	g2.Decide(ctInfo("203.0.113.22", "/admin/backup.zip", ctWho(nil)))
 	settle(g2)
-	if rec2.got() != "evict:s1|u1" {
+	if rec2.got() != want("evict:s1|u1") {
 		t.Fatalf("a route isolates only when listed: %q", rec2.got())
 	}
 }
@@ -258,7 +272,7 @@ func TestContainHookErrorsAndPanicsAreIsolated(t *testing.T) {
 	g := ctGuard(tr, errs, nil)
 	d := g.Decide(ctInfo("203.0.113.26", "/", ctWho(map[string]string{"Authorization": "Bearer " + ctCanary})))
 	settle(g)
-	if d.Respond.Status != 401 || rec.got() != "evict:s1|u1" || errs.has("rotate failed") != 1 || errs.has("isolate boom") != 1 {
+	if d.Respond.Status != 401 || rec.got() != want("evict:s1|u1") || errs.has("rotate failed") != 1 || errs.has("isolate boom") != 1 {
 		t.Fatalf("%+v %q", d, rec.got())
 	}
 	if g.Contain().Hooks.Failed != 2 {
@@ -332,7 +346,7 @@ func TestContainRotateOncePerProcessFailedRetriesConcurrentOnce(t *testing.T) {
 		g.Decide(ctInfo("203.0.113.6"+string(rune('0'+i)), "/", canary))
 		settle(g)
 	}
-	if rec.got() != "rotate:stripe-live" {
+	if rec.got() != want("rotate:stripe-live") {
 		t.Fatalf("once per process: %q", rec.got())
 	}
 	var n int
@@ -401,13 +415,13 @@ func TestContainTarpitBoundsTargetsCapAndCancel(t *testing.T) {
 	res := make([]bool, 2)
 	for i := range res {
 		wg.Add(1)
-		go func(i int) { defer wg.Done(); res[i] = g.Tarpit(context.Background()) }(i)
+		go func(i int) { defer wg.Done(); res[i] = g.Tarpit(context.Background(), "") }(i)
 	}
 	for g.Contain().Tarpit.Active < 2 {
 		time.Sleep(time.Millisecond)
 	}
 	t1 := time.Now()
-	if g.Tarpit(context.Background()) || time.Since(t1) > 50*time.Millisecond {
+	if g.Tarpit(context.Background(), "") || time.Since(t1) > 50*time.Millisecond {
 		t.Fatal("no free slot = no wait")
 	}
 	wg.Wait()
@@ -417,7 +431,7 @@ func TestContainTarpitBoundsTargetsCapAndCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(20*time.Millisecond, cancel)
 	t2 := time.Now()
-	if !g.Tarpit(ctx) || time.Since(t2) > 150*time.Millisecond || g.Contain().Tarpit.Active != 0 {
+	if !g.Tarpit(ctx, "") || time.Since(t2) > 150*time.Millisecond || g.Contain().Tarpit.Active != 0 {
 		t.Fatal("a cancelled context frees the slot at once")
 	}
 }
@@ -443,4 +457,141 @@ func TestContainTarpitThroughMiddlewareAndCheckWrap(t *testing.T) {
 	if pass || time.Since(t1) > time.Second || g2.Contain().Tarpit.Active != 0 {
 		t.Fatal("a hung-up client ends the wait")
 	}
+}
+
+// ---- XD025B fix round (REVIEW-AUTO-XD025 items 1, 3-5; item 2 has no Go path: a go statement cannot fail) ----------
+
+func TestContainTarpitOneWaitPerSource(t *testing.T) {
+	g := ctGuard(&Trap{Tarpit: &Tarpit{DelayMs: Num(300), MaxConcurrent: Num(8)}}, nil, func(o *Options) { o.BlockSeconds = Num(600) })
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := httptest.NewRequest("GET", "/admin/backup.zip", nil)
+			r.RemoteAddr = "203.0.113.120:1"
+			g.Middleware(http.NotFoundHandler()).ServeHTTP(httptest.NewRecorder(), r)
+		}()
+	}
+	wg.Wait()
+	if s := g.Contain().Tarpit; s.Peak != 1 || s.Applied != 1 || s.Skipped != 5 {
+		t.Fatalf("one blocked source holds at most one wait: %+v", s)
+	}
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			r := httptest.NewRequest("GET", "/admin/backup.zip", nil)
+			r.RemoteAddr = "203.0.113.13" + string(rune('0'+i)) + ":1"
+			g.Middleware(http.NotFoundHandler()).ServeHTTP(httptest.NewRecorder(), r)
+		}(i)
+	}
+	wg.Wait()
+	if s := g.Contain().Tarpit; s.Peak != 4 || s.Active != 0 {
+		t.Fatalf("distinct sources still wait: %+v", s)
+	}
+}
+
+func TestContainCrossSiteCanaryRotatesButNeverEvictsOrIsolates(t *testing.T) {
+	canary := map[string]string{"Authorization": "Bearer " + ctCanary, "X-User": "victim", "X-Session": "vs"}
+	cross := []map[string]string{{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"},
+		{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty"},
+		{"Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty"}, {"Sec-Fetch-Mode": "no-cors"},
+		{"Origin": "https://evil.example", "Host": "app.example"}, {"Origin": "null", "Host": "app.example"}}
+	mk := func(extra map[string]string) map[string]string {
+		h := map[string]string{}
+		for k, v := range canary {
+			h[k] = v
+		}
+		for k, v := range extra {
+			h[k] = v
+		}
+		return h
+	}
+	for i, h := range cross {
+		rec := &ctRec{}
+		tr := rec.trap()
+		tr.Components["d-canary"] = "payments"
+		g := ctGuard(tr, nil, nil)
+		g.Decide(ctInfo("203.0.113.18"+string(rune('0'+i)), "/", mk(h)))
+		settle(g)
+		if rec.got() != "rotate:stripe-live" {
+			t.Fatalf("case %d %v: %q", i, h, rec.got())
+		}
+	}
+	for i, h := range []map[string]string{ctSame, {"Origin": "https://app.example", "Host": "app.example"}, {}} {
+		rec := &ctRec{}
+		tr := rec.trap()
+		tr.Components["d-canary"] = "payments"
+		g := ctGuard(tr, nil, nil)
+		g.Decide(ctInfo("203.0.113.19"+string(rune('0'+i)), "/", mk(h)))
+		settle(g)
+		if rec.got() != want("rotate:stripe-live,isolate:payments,evict:vs|victim") {
+			t.Fatalf("allowed case %d: %q", i, rec.got())
+		}
+	}
+}
+
+func TestContainIdentifiersReachEvictWholeAndNeverCollide(t *testing.T) {
+	var mu sync.Mutex
+	var got []Identity
+	errs := &ctErrs{}
+	tr := &Trap{
+		Identify: func(i Info) Identity {
+			return Identity{UserID: i.Headers.Get("X-User"), SessionID: i.Headers.Get("X-Session")}
+		},
+		OnEvict: func(id Identity, _ ContainContext) error { mu.Lock(); got = append(got, id); mu.Unlock(); return nil },
+	}
+	g := ctGuard(tr, errs, nil)
+	long1, long2 := strings.Repeat("s", 300)+"-one", strings.Repeat("s", 300)+"-two"
+	ids := []Identity{{SessionID: long1}, {SessionID: long2}, {SessionID: "a|b"}, {SessionID: "a", UserID: "b"}}
+	for i, id := range ids {
+		h := map[string]string{"X-Session": id.SessionID}
+		for k, v := range ctSame {
+			h[k] = v
+		}
+		if id.UserID != "" {
+			h["X-User"] = id.UserID
+		}
+		g.Decide(ctInfo("203.0.113.20"+string(rune('0'+i)), "/admin/backup.zip", h))
+	}
+	settle(g)
+	seen := map[Identity]bool{}
+	for _, id := range got {
+		seen[id] = true
+	}
+	for _, id := range ids {
+		if !seen[id] {
+			t.Fatalf("evict did not get %q|%q whole (got %d calls)", id.SessionID, id.UserID, len(got))
+		}
+	}
+	got = nil
+	h := map[string]string{"X-Session": strings.Repeat("x", 5000)}
+	for k, v := range ctSame {
+		h[k] = v
+	}
+	g.Decide(ctInfo("203.0.113.210", "/admin/backup.zip", h))
+	settle(g)
+	if len(got) != 0 || errs.has("over 4096 bytes") != 1 {
+		t.Fatalf("an over-long identity is refused, never cut short: %d %v", len(got), errs.l)
+	}
+}
+
+func TestContainAStalledHookNeverHoldsBackALaterOne(t *testing.T) {
+	release, evicted := make(chan struct{}), make(chan struct{})
+	g := ctGuard(&Trap{
+		Identify: func(Info) Identity { return Identity{SessionID: "s"} },
+		OnRotate: func(string, ContainContext) error { <-release; return nil },
+		OnEvict:  func(Identity, ContainContext) error { close(evicted); return nil },
+		Keys:     map[string]string{"d-canary": "k"},
+	}, nil, nil)
+	g.Decide(ctInfo("203.0.113.220", "/", map[string]string{"Authorization": "Bearer " + ctCanary}))
+	select {
+	case <-evicted:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("evict was held back by a stalled rotate")
+	}
+	close(release)
+	settle(g)
 }
