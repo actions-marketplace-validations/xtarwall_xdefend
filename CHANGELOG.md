@@ -25,6 +25,47 @@
   sync cap); JS gets the same next. JVM, PHP, Ruby, .NET, Rust and the front door do not have contain yet. `conformance/cases.json` is unchanged: contain
   never changes a status.
 
+- **PHP shared store, APCu: tested against the real extension, and a replay counter.** The APCu backend had only run
+  against a stand-in; it now runs against APCu itself (locally APCu 5.2 on PHP 8.5; a new CI job `php-apcu` on PHP 8.2
+  and the latest PHP), including a `php -S` run where each request starts with fresh PHP state. Each record now has a
+  freshness counter, kept outside APCu (a `0600` file per record in the store folder beside the HMAC key, raised under
+  the record's file lock BEFORE the blob is stored; APCu holds only a copy), and each blob carries its count inside its
+  MAC, so while that file reads no two blobs of a record share a count (also when a counter write fails on a full
+  temp folder) and an older
+  valid blob copied back over a record is treated as empty and reported once to `onError` (was: trusted again), even
+  when the older APCu counter is put back with it; the next write replaces it. Limits: someone who can write APCu can
+  still wipe or lock the records (why APCu is for single-app PHP-FPM masters only); a counter file that exists but
+  cannot be read fails closed (that record reads as empty and is not written, told once; removing the file resets it);
+  a write APCu refuses after its count is raised leaves that record empty until the next write, and a worker killed in
+  between loses that record's blocks and holds for good (a caught replay is reported and reads as empty, like a wipe:
+  consistency and a report, not resistance to unblocking); upgrade with an FPM reload, not by swapping files under a
+  running pool (mixed 0.1.8/0.1.9 workers read each other's records as empty); a counter file removed by a temp-folder cleaner restarts the count from the APCu copy (taken only as a
+  whole number below 10^15; at 1 if that is gone too), after which an older blob can be trusted again. Reads follow
+  one rule: a reader that is not sure (a write in flight, a counter file caught mid-rename) never reads an active
+  block as gone; it settles under the record's lock (shared, non-blocking, ~1 ms of retries), and only there reports
+  a replay or an unreadable counter; with the lock busy the whole time it reads the newest MAC-valid blob at one count
+  below the counter (the last committed), so a blocked caller stays blocked while its own record is rewritten (a
+  real-APCu stress test: 4 writer processes, 4 readers, 10 000 reads, not one open; the head before this failed 534 of
+  them). The limit this leaves: during such a busy spell a copy of exactly the previous blob put back by an APCu writer
+  can be read, so a block added by the latest write can read as not there for that moment (it needs both an APCu
+  co-tenant and a busy lock). Upgrade: a record's 0.1.8 blob is read against the APCu
+  counter until its first 0.1.9 write (a missing counter file never counts as 0; a missing or out-of-range APCu copy
+  is reference 0, so any 0.1.8 blob that passes its MAC is read); that write starts the file above
+  both counts and switches the record to a new MAC no 0.1.8 blob passes. A write APCu refuses (memory full) is now
+  reported once to `onError`
+  and the store stays on (was: lost silently; found while reviewing the real-extension path, not by a failing run).
+- **PHP Laravel / Symfony in long-lived workers (Octane, Swoole, RoadRunner): a trusted-proxy list no longer carries
+  across requests.** A list set during one request after XDefend ran (Laravel's `TrustProxies` with `'*'` trusts that
+  caller's address) stayed in Symfony's process static and was used to judge the next request: a caller that touched a
+  decoy with a forged `X-Forwarded-For` on its second request was not blocked. The adapters now judge the next request
+  with the list they saw before it was set, and put the app's own list back right after; a list set at boot or before
+  XDefend is untouched. A request that ends in an exception with no response no longer leaves its list for the next
+  one either (the Symfony subscriber also closes on `kernel.finish_request`; an error that skips even that, such as a
+  rethrown `TypeError`, leaves the scope open and the next request is judged with the list XDefend saw when the failed
+  one entered). A list a listener before XDefend sets per request (the proxy the request came through) is always that
+  request's list, also after such an error (the Symfony subscriber notes the list at the start of `kernel.request`).
+  Limit: a list changed after XDefend's exit (`kernel.terminate`, Laravel's `terminate()`) still carries over. Tested
+  with several requests in one process, not in a running Octane server.
 - **JVM: the Spring Boot 3 and Ktor 3 examples now run in real apps, in CI.** `examples/jvm/spring-boot/` (embedded
   Tomcat) wires the README's `FilterRegistrationBean` as written; `examples/jvm/ktor/` (Netty) wires the README's
   interceptor. Each has a smoke test over real HTTP (no mocks) in block and observe mode: attack probe, clean `200`,

@@ -101,7 +101,24 @@ Options (as in JS, camelCase): `mode`, `allowBlock`, `disable`, `decoys` (a `Dec
 | Symfony `RequestSubscriber` | a real `HttpKernel` + `EventDispatcher` handling `Request::create(...)` |
 | Laravel `Middleware` | `Illuminate\Http\Request` objects through `handle()` (illuminate/http); a full Laravel app kernel is not booted in CI |
 
-Not tested, so a **sketch**: Laravel Octane, RoadRunner, Swoole, FrankenPHP worker mode.
+Not tested in a real worker runtime, so a **sketch**: Laravel Octane, RoadRunner, Swoole, FrankenPHP worker mode.
+
+**Trusted proxies in a worker:** Symfony keeps the trusted-proxy list in a process static, so in a long-lived worker a
+list set during one request (Laravel's `TrustProxies` running after XDefend; with `'*'` it trusts that caller's own
+address) would still be there for the next request. The Laravel middleware and the Symfony subscriber judge the next request with the list they saw before
+it was set, so every request is judged as a fresh
+PHP-FPM request would be; the app's own list is put back as soon as XDefend has judged the request, so the app never
+sees a list XDefend chose. A list set at boot (Symfony's `framework.trusted_proxies`) or by `TrustProxies` running
+before XDefend is never changed. The same holds when a request ends in an exception with no response (the Symfony
+subscriber also closes its scope on `kernel.finish_request`; after an error that skips even that, such as a `TypeError`
+the kernel rethrows, the next request is judged with the list XDefend saw when the failed one entered). A list that a
+listener running BEFORE XDefend sets for each request (say, the proxy the request came through) is always taken as that
+request's list: the Symfony subscriber notes the list at the very start of `kernel.request` (priority `PHP_INT_MAX`), so
+a list set in between is never mistaken for a leftover, also after such an error. **Limit:** a list changed after
+XDefend's exit (in `kernel.terminate`, a response listener below priority -1024, or Laravel's `terminate()`) is not
+seen and still carries over to the next request; set it in `kernel.request` or in middleware instead. Tested with
+several requests in one process (`tests/FrameworkTest.php`, "octane"),
+not in a running Octane or RoadRunner server. Register XDefend after `TrustProxies` either way (see Laravel below).
 
 **Worker runtimes (one PHP process serves many requests):** use the PSR-15, Symfony or Laravel adapter, which decide on
 the request object they are handed. `prepend.php` runs once per worker boot, not per request, so it guards nothing
@@ -244,13 +261,57 @@ guard object lives across requests there and already keeps the tables.
   `prepend.php`). APCu memory belongs to the PHP-FPM master and is shared by **every pool** that master forks, pools
   running as other users included, so **use APCu only when the whole PHP-FPM master (every pool) serves this one app**.
   A co-tenant in another pool cannot forge a blob or get anyone blocked (the MAC key is in your `0600` file), but it can
-  delete, replay or lock your records and so turn carry-over off. One APCu key per record (256 at most, picked as for the files), each with its own TTL and its own lock. Each
+  delete or lock your records and so turn carry-over off (an older blob it puts back is not trusted: see the freshness counter and its limits). One APCu key per record (256 at most, picked as for the files), each with its own TTL and its own lock. Each
   blob is MACed (HMAC-SHA-256, bound to its record) with the key from the `0600` file (the key is never put in APCu),
   so a tampered entry is treated as empty; it is written only while this request holds the lock (a random owner token,
   released only by its owner, tried for about 1 ms after a match and about 25 ms after a decoy touch; if it stays busy the change is kept for this request only and
   `onError` is told once);
-  its TTL covers every block and hold end and every repeat-match window (window start + 2 x `perSeconds`). APCu is not
-  loaded in the test PHP: this path is run against an in-process stand-in for APCu in `tests/SharedStateTest.php`.
+  its TTL covers every block and hold end and every repeat-match window (window start + 2 x `perSeconds`). Each record
+  also has a **freshness counter**, kept OUTSIDE APCu: a small `0600` file per record in the store folder beside the
+  key. Every write first raises it (under the record's file lock, which an APCu writer cannot take) and only then
+  stores the blob, which carries that count inside its MAC, so while its counter file reads no two blobs of a record
+  share a count, even when a counter write fails (a full or unwritable temp folder stores nothing). A blob below the file's count (an older valid
+  blob written back, even together with an older APCu counter, which is only a copy) is treated as empty, `onError` is
+  told once, as for a failed MAC, and the next write replaces it. **How a read decides (one rule):** a reader that is
+  not sure never reads an active block as gone. A blob at or above its counter, or no blob at all, is read at once.
+  Anything else (a blob below its counter, a failed MAC, a counter file caught mid-rename) may be a write in flight,
+  which holds the record's lock from raising the count to storing the blob (encoded and MACed beforehand), so the
+  reader tries for that lock (shared, non-blocking) and reloads for about 1 ms. With the lock taken no write is in
+  flight and the load under it is the answer: a blob below the counter is reported as a replay and read as empty, a
+  counter file that still does not read (an I/O error, or not a count of at most 18 digits) fails closed (that record
+  reads as empty, is not written and `onError` is told once; remove the file to reset it). With the lock busy the
+  whole time, the reader takes the newest blob that passed its MAC at one count below the counter (the last committed
+  one), or any such blob while the counter file would not read, so a block stays in force while its own record is
+  rewritten; nothing is reported then. Tested by a stress run against real APCu: 4 writer processes rewrite one
+  blocked record (about 1 000 writes) while 4 readers decide 10 000 times; not one read finds the block gone and no
+  replay or counter report appears. **Limits:** someone who can write APCu can still wipe or lock your records
+  (treated as empty / store busy); while a record's lock stays busy for a reader's whole ~1 ms, a copy of exactly the
+  previous blob put back by an APCu writer can be read during that spell, so a block or hold added by the latest
+  write can read as not there for that moment (it needs both an APCu co-tenant and a busy lock; no live block the
+  current blob lacks comes back, since blocks and holds end only by their time); a write that APCu refuses after its count is
+  raised leaves that record empty until the next write, and a worker killed between the two steps loses that record's
+  state for good (its blocks and holds: reported once as a replay, and the next write starts from an empty record). A
+  replay that a reader catches is reported and the record reads as empty: the same result as a wipe, which an APCu
+  writer can always cause, so the counter gives consistency and a report, not resistance to unblocking; and a counter file removed from the folder (a temp-folder cleaner, or the reset above) makes its
+  record's blob fail the MAC check (reported) until the next write, which restarts the count from the APCu copy (used
+  only as a whole number below 10^15, else ignored): if that copy is gone as well (APCu restarted, or deleted by an
+  APCu writer),
+  the count restarts at 1 and an older blob of that record captured before can be trusted again. **Upgrading from 0.1.8:** until a record's first 0.1.9 write (no counter file yet), its 0.1.8 blob is read
+  against the APCu counter, as 0.1.8 did (a missing file never counts as 0; the copy is used only as a whole number
+  below 10^15; a missing or out-of-range copy is reference 0, so any 0.1.8 blob that passes its MAC is read, as an
+  APCu writer could get by setting the copy anyway; never below a blob count the same read has already verified); during
+  that one first write a reader that finds the lock busy for its whole ~1 ms reads the record as empty (its 0.1.8 blob
+  no longer passes once the counter file exists); that write starts the file above both the
+  APCu counter and the blob's count, and from then on blobs carry a new MAC (`v3`) that no 0.1.8 blob passes. A record
+  written by 0.1.7 or earlier (no count) is read until that first write. Upgrade with a PHP-FPM reload (or restart), not
+  by swapping files under a running pool: 0.1.8 and 0.1.9 workers sharing APCu read each other's records as empty, and
+  the next write drops their blocks. APCu itself clears its memory on every FPM reload and when it runs full (with the
+  default `apc.ttl=0`, the whole cache), which drops all records: blocks and holds then start again from nothing. If APCu refuses a write (memory full),
+  `onError` is told once, the store stays on and the change is kept for that request only.
+  Tested against the real extension (APCu 5.2 locally; CI job `php-apcu` on PHP 8.2 and the latest PHP with
+  `apc.enable_cli=1`): the store tests, the replay counter, the concurrent stress run above, an expired lock left by a killed worker, and a `php -S` run
+  where every request starts with fresh PHP state (decoy 404 then 403, the 429 hold). The rest of
+  `tests/SharedStateTest.php` also runs against an in-process stand-in for APCu.
   Asking for APCu when the extension is not loaded is refused at start.
 - **Options:** `'sharedState' => false` turns it off (per-process state only, the old behaviour); `true` turns it on
   under CLI too; `['backend' => 'auto'|'file'|'apcu', 'dir' => '/path', 'namespace' => 'my-app']` picks the backend
