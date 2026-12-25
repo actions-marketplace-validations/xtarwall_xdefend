@@ -91,6 +91,11 @@ HttpServer::new(move || App::new().wrap(guard.clone()).service(index)).bind(("0.
 
 The payload is replayed with `set_payload`; multipart file-vs-field follows actix-web's own ContentDisposition parser.
 Whether a request has a body is read from the payload (an HTTP/2 body has no Content-Length and no Transfer-Encoding).
+With `Options::response_tripwire` set, the same middleware scans every response it wraps, streaming bodies included
+(`HttpResponse::streaming`, `body(..)`, any `MessageBody`), with the rules below: block mode holds chunks until
+`max_scan` bytes or the end (never more; a clean sized body keeps its Content-Length), observe mode and a
+`text/event-stream` are counted as they go. Mount `Compress` OUTSIDE it: `.wrap(guard.clone()).wrap(Compress::default())`
+(actix runs the last `wrap` first).
 
 ## Anything else
 
@@ -201,7 +206,7 @@ let guarded = xdefend::tower::XDefendLayer::new(o).tripwire().layer(app);
   in Accept, and with `Accept-Encoding: identity`, so the body it writes is whole and scannable.
 - Never silent: a response with a Content-Encoding other than identity, or a 101 upgrade, is delivered unscanned with a
   `not_scannable` event every time. Every not_scannable event carries `Event::reason`: `encoding`, `charset`,
-  `partial`, `offload`, `upgrade` or `unscanned` (the plain layer, the actix adapter); `on_error` is warned once per
+  `partial`, `offload`, `upgrade` or `unscanned` (the plain tower layer); `on_error` is warned once per
   guard per reason. A response with a non-empty `X-Accel-Redirect`, `X-Sendfile`, `X-LiteSpeed-Location` or
   `X-Lighttpd-Send-File` header hands a file to the front server that the guard never sees: it gets one not_scannable
   event (reason `offload`), and the body the layer holds is still scanned (a block-mode hit is refused, which drops the
@@ -213,9 +218,9 @@ let guarded = xdefend::tower::XDefendLayer::new(o).tripwire().layer(app);
 - Observe mode records a delivered marker as soon as `max_scan` bytes passed, else at the end of the body, on a body
   error, or when the body is dropped (a client that disconnects early cannot skip it).
 - FAIL OPEN: an error inside the tripwire delivers the original response (`on_error` told).
-- Residual: the actix-web adapter cannot scan responses yet. With the option set, every response it serves gets a
-  `not_scannable` event (and `on_error` one warning); use the tower layer for the tripwire. The `on_timeout` option has
-  no effect (the crate never waits on a timer).
+- The actix-web middleware runs the same tripwire (the tower `.tripwire()` rules above: holding, event streams, reasons,
+  hidden request headers), and also scans the page actix renders for an inner service's `Err` (`e.error_response()`:
+  rendered once, and exactly the scanned rendering is delivered: a marker is refused 403 with a blocked event, observe mode records it, a clean error keeps its page). **Error type change:** with the tripwire on, that `Err` reaches middleware outside the guard as `xdefend::actix::Replayed` (the scanned page) or `xdefend::actix::Blocked` (refused), so `e.as_error::<MyErr>()` no longer matches directly; use `xdefend::actix::original_error(&e).as_error::<MyErr>()` (works with the tripwire on or off) or `cause()` on either type, and never render the cause again (that page is unscanned). **Streaming in block mode:** a streaming body that is not `text/event-stream` is held until `max_scan` bytes arrived or the stream ended, so a long-poll, NDJSON progress feed or token stream sent as `application/json` sends no head until then (as the tower layer always did); serve such routes as `text/event-stream`, or without the tripwire. Residual: the `on_timeout` option has no effect (the crate never waits on a timer).
 
 ## Tests
 

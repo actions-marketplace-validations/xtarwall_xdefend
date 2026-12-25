@@ -390,6 +390,7 @@ type Guard struct {
 	identityTimeoutMs float64
 	trip              *tripConfig                  // response tripwire; nil = off
 	tripWarned        [tripReasonCount]atomic.Bool // the one not_scannable warning per guard per reason (tripReasonNames)
+	lateWarned        atomic.Bool                  // the one late_write_refused warning per guard (a write after done, block mode)
 
 	mu       sync.Mutex
 	lastNow  float64

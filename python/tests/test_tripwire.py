@@ -720,7 +720,8 @@ def test_python_only_not_scannable_reasons_are_named():
         r = _Resp(streaming=[b"x"])
         r.is_async = True
         return r
-    with fake_django({"mode": "observe", "hints": False, "on_event": events.append, "response_tripwire": {"markers": [MARK]}}) as M:
+    # block mode under a SYNC chain (WSGI): an async stream cannot be held (XD021: the async chain holds it)
+    with fake_django({"mode": "block", "hints": False, "on_event": events.append, "response_tripwire": {"markers": [MARK]}}) as M:
         M(view)(django_request())
     assert _trip(events) == [("not_scannable", None, "async")]
 
@@ -941,3 +942,182 @@ def test_an_alt_charset_that_raises_on_the_body_keeps_the_utf8_hit_and_flags_cha
     events.clear()
     status, hs, body = run_wsgi(g, 200, {"content-type": "text/plain; charset=xdf_picky"}, [b"a clean page"])
     assert status == 200 and _trip(events) == [("not_scannable", None, "charset")], events
+
+
+# ---- XD021: Django async (ASGI) streaming responses are held / counted, never passed unscanned ----------------------
+async def _agen(chunks, fail=None):
+    for c in chunks:
+        yield c
+    if fail is not None:
+        raise fail
+
+
+def _async_stream_resp(chunks, content_type="text/plain", fail=None):
+    r = _Resp(streaming=[])
+    r.streaming_content = _agen(chunks, fail)
+    r.is_async = True
+    if content_type:
+        r["Content-Type"] = content_type
+    return r
+
+
+def _run_async_django(settings, make_resp):
+    """the middleware under an ASYNC chain (as Django runs it under ASGI): (status, body, response)."""
+    async def view(req):
+        return make_resp()
+
+    async def go(M):
+        mw = M(view)
+        assert mw._async, "an async get_response must put the middleware in async mode"
+        r = await mw(django_request())
+        if r.streaming:
+            body = b""
+            async for c in r.streaming_content:
+                body += c
+        else:
+            body = r.content
+        return r.status_code, body, r
+    with fake_django(settings) as M:
+        return asyncio.run(go(M))
+
+
+def _settings(mode, events, max_scan=None):
+    rt = {"markers": [MARK]}
+    if max_scan:
+        rt["max_scan"] = max_scan
+    return {"mode": mode, "hints": False, "on_event": events.append, "response_tripwire": rt}
+
+
+def test_django_async_stream_block_positive_quiet_and_over_budget():
+    events = []
+    # positive: the marker split across chunks is held and refused (403, the stream closed)
+    status, body, _ = _run_async_django(_settings("block", events), lambda: _async_stream_resp([b"row 1, CANARY", MARK[6:].encode(), b" row 3"]))
+    assert (status, body) == (403, b"Forbidden") and _trip(events) == [("blocked", "1", None)]
+    # quiet twin: a clean async stream is delivered whole, no event
+    events.clear()
+    status, body, _ = _run_async_django(_settings("block", events), lambda: _async_stream_resp([b"row 1, ", b"row 2"]))
+    assert (status, body) == (200, b"row 1, row 2") and _trip(events) == []
+    # over budget: only max_scan bytes are held; a marker past them streams through (never buffered past the budget)
+    events.clear()
+    status, body, _ = _run_async_django(_settings("block", events, 256), lambda: _async_stream_resp([b"a" * 300, MARK.encode()]))
+    assert status == 200 and body == b"a" * 300 + MARK.encode() and _trip(events) == []
+
+
+def test_django_async_stream_observe_and_block_sse_record_a_delivered_marker():
+    events = []
+    status, body, _ = _run_async_django(_settings("observe", events), lambda: _async_stream_resp([b"x ", MARK.encode()]))
+    assert status == 200 and MARK.encode() in body and _trip(events) == [("observed", "1", None)]
+    events.clear()
+    status, body, _ = _run_async_django(_settings("block", events), lambda: _async_stream_resp([b"data: " + MARK.encode() + b"\n\n"], "text/event-stream"))
+    assert status == 200 and MARK.encode() in body and _trip(events) == [("observed", "1", None)]
+    events.clear()
+    status, body, _ = _run_async_django(_settings("observe", events), lambda: _async_stream_resp([b"clean"]))
+    assert (status, body) == (200, b"clean") and _trip(events) == []
+
+
+def test_django_async_stream_that_raises_after_the_marker_is_still_refused_and_clean_error_is_delivered():
+    events = []
+    status, body, _ = _run_async_django(_settings("block", events), lambda: _async_stream_resp([MARK.encode()], fail=RuntimeError("db timeout")))
+    assert (status, body) == (403, b"Forbidden") and _trip(events) == [("blocked", "1", None)]
+    events.clear()
+    with pytest.raises(RuntimeError):
+        _run_async_django(_settings("block", events), lambda: _async_stream_resp([b"clean"], fail=RuntimeError("db timeout")))
+    assert _trip(events) == []
+
+
+def test_django_async_chain_keeps_the_other_responses_and_reasons():
+    events = []
+    # a plain (non-streaming) response under the async chain: the sync rules, unchanged
+    status, body, _ = _run_async_django(_settings("block", events), lambda: _Resp("dump " + MARK, content_type="text/plain"))
+    assert (status, body) == (403, b"Forbidden") and _trip(events) == [("blocked", "1", None)]
+    events.clear()
+
+    def enc():
+        r = _async_stream_resp([MARK.encode()])
+        r["Content-Encoding"] = "gzip"
+        return r
+    status, body, _ = _run_async_django(_settings("block", events), enc)
+    assert status == 200 and _trip(events) == [("not_scannable", None, "encoding")]
+    events.clear()
+
+    def partial():
+        r = _async_stream_resp([b"01234"])
+        r.status_code = 206
+        return r
+    status, body, _ = _run_async_django(_settings("block", events), partial)
+    assert (status, body) == (206, b"01234") and _trip(events) == [("not_scannable", None, "partial")]
+    events.clear()
+
+    def offload():
+        r = _async_stream_resp([b"x"])
+        r["X-Accel-Redirect"] = "/protected/file"
+        return r
+    status, body, _ = _run_async_django(_settings("block", events), offload)
+    assert status == 200 and _trip(events) == [("not_scannable", None, "offload")]
+
+
+# ---- XD021B (REVIEW-AUTO-XD021 items 4-5): under ASGI the sync work never runs on the event loop -------------------
+class _FakeAsgiref(object):
+    """asgiref.sync as Django loads it: sync_to_async(fn, thread_sensitive=True) runs fn in one worker thread."""
+
+    def __init__(self):
+        import concurrent.futures
+        self.pool = concurrent.futures.ThreadPoolExecutor(1)
+        self.flags = []
+
+    def sync_to_async(self, fn, thread_sensitive=True):
+        self.flags.append(thread_sensitive)
+
+        async def call(*a, **k):
+            import functools
+            return await asyncio.get_running_loop().run_in_executor(self.pool, functools.partial(fn, *a, **k))
+        return call
+
+
+def test_django_async_runs_the_request_spool_and_the_sync_stream_scan_off_the_event_loop(monkeypatch):
+    import threading
+    fake = _FakeAsgiref()
+    monkeypatch.setitem(sys.modules, "asgiref.sync", types.SimpleNamespace(sync_to_async=fake.sync_to_async))
+    seen = {"body": [], "gen": []}
+
+    class Req(object):
+        META = {"REQUEST_METHOD": "POST", "PATH_INFO": "/export", "QUERY_STRING": "", "REMOTE_ADDR": "203.0.113.5",
+                "HTTP_USER_AGENT": UA, "CONTENT_TYPE": "text/plain", "CONTENT_LENGTH": "11"}
+
+        @property
+        def body(self):   # item 5: the request half (request.body, the multipart spool, decide()) runs in _before
+            seen["body"].append(threading.get_ident())
+            return b"hello world"
+
+    def gen(chunks):      # item 4: a SYNC StreamingHttpResponse whose generator may run ORM queries
+        for c in chunks:
+            seen["gen"].append(threading.get_ident())
+            yield c
+
+    def go(settings, chunks):
+        async def view(req):
+            return _Resp(streaming=gen(chunks), content_type="text/plain")
+
+        async def run(M):
+            mw = M(view)
+            assert mw._async
+            r = await mw(Req())
+            return threading.get_ident(), r
+        with fake_django(settings) as M:
+            loop_thread, r = asyncio.run(run(M))
+        body = b"".join(r.streaming_content) if r.streaming else r.content
+        return loop_thread, r.status_code, body
+
+    events = []
+    loop_thread, status, body = go(_settings("block", events), [b"row 1, ", MARK.encode(), b" row 3"])
+    assert (status, body) == (403, b"Forbidden") and _trip(events) == [("blocked", "1", None)]
+    assert seen["body"] and loop_thread not in seen["body"], "request.body was read on the event loop"
+    assert seen["gen"] and loop_thread not in seen["gen"], "the sync stream was scanned on the event loop"
+    assert fake.flags and all(fake.flags), "thread_sensitive=True (Django's own thread for ORM work)"
+    # quiet twin: the clean stream is delivered whole; the held head was still pulled off the loop
+    events.clear()
+    seen["body"].clear()
+    seen["gen"].clear()
+    loop_thread, status, body = go(_settings("block", events), [b"row 1, ", b"row 2"])
+    assert (status, body) == (200, b"row 1, row 2") and _trip(events) == []
+    assert loop_thread not in seen["body"] and loop_thread not in seen["gen"]
