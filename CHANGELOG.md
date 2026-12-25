@@ -13,8 +13,10 @@
   when the older APCu counter is put back with it; the next write replaces it. Limits: someone who can write APCu can
   still wipe or lock the records (why APCu is for single-app PHP-FPM masters only); a counter file that exists but
   cannot be read fails closed (that record reads as empty and is not written, told once; removing the file resets it);
-  a write APCu refuses after its count is raised, or a worker killed in between, leaves that record empty until the
-  next write; a counter file removed by a temp-folder cleaner restarts the count from the APCu copy (taken only as a
+  a write APCu refuses after its count is raised leaves that record empty until the next write, and a worker killed in
+  between loses that record's blocks and holds for good (a caught replay is reported and reads as empty, like a wipe:
+  consistency and a report, not resistance to unblocking); upgrade with an FPM reload, not by swapping files under a
+  running pool (mixed 0.1.8/0.1.9 workers read each other's records as empty); a counter file removed by a temp-folder cleaner restarts the count from the APCu copy (taken only as a
   whole number below 10^15; at 1 if that is gone too), after which an older blob can be trusted again. Reads follow
   one rule: a reader that is not sure (a write in flight, a counter file caught mid-rename) never reads an active
   block as gone; it settles under the record's lock (shared, non-blocking, ~1 ms of retries), and only there reports

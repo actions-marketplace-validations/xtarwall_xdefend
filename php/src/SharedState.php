@@ -758,8 +758,9 @@ final class SharedState
      * either a write in flight or an OLDER blob written back (replay); apcuRead() tells them apart under that lock (a
      * replay is not trusted, treated as empty and reported once, STALE, as a failed MAC is; the next write supersedes
      * it). Because the counter is outside APCu and a count is reserved before any blob carries it, no two blobs of a
-     * record share a count while the file reads, and an APCu writer that puts an old blob back (with or without an old
-     * APCu counter) is refused whenever a reader can take the lock. Limit (CARD-XD024E): while the record's lock stays
+     * record share a count while the file reads, and an old blob an APCu writer puts back (with or without an old APCu
+     * counter) is reported (STALE) and read as empty whenever a reader can take the lock: the same result as a wipe, which
+     * an APCu writer can always cause (consistency and a report, not resistance to unblocking). Limit (CARD-XD024E): while the record's lock stays
      * busy for a reader's whole budget (~1 ms), the reader takes the MAC-valid blob at counter - 1 as the last committed
      * one, so a replay of exactly the previous blob can be read during that busy spell: a block or hold added by the
      * latest write can then read as not there for that moment (it needs an APCu co-tenant AND a busy lock; blocks and
@@ -770,8 +771,8 @@ final class SharedState
      * counter file that exists but still cannot be read or holds no count with the lock held fails closed
      * (REVIEW-AUTO-XD024 5): its record is empty and not written (COUNTER_BAD, told once) until the file is removed (a
      * rename caught between open and check is retried, never reported); a write that dies between the reserve and the
-     * blob store (reported once as STALE when a reader next takes the lock), or that APCu refuses, leaves the record
-     * empty until the next write; a counter file REMOVED (a temp-folder cleaner, or to reset an unreadable one) fails the
+     * blob store (reported once as STALE when a reader next takes the lock) loses that record's state for good (the next
+     * write starts empty); a store APCu refuses leaves the record empty until the next write; a counter file REMOVED (a temp-folder cleaner, or to reset an unreadable one) fails the
      * record's v3 blob (reported as a MAC failure) and the next write restarts the count from the APCu copy (taken only
      * below 10**15), at 1 when that is gone too, after which an older v3 blob captured before can verify again (0.1.9
      * list: a random epoch per counter file bound into the MAC closes this). The first write of a record after the

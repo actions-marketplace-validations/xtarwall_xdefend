@@ -289,8 +289,10 @@ guard object lives across requests there and already keeps the tables.
   previous blob put back by an APCu writer can be read during that spell, so a block or hold added by the latest
   write can read as not there for that moment (it needs both an APCu co-tenant and a busy lock; no live block the
   current blob lacks comes back, since blocks and holds end only by their time); a write that APCu refuses after its count is
-  raised leaves that record empty until the next write, and a worker killed between the two steps does too (reported
-  once as a replay); and a counter file removed from the folder (a temp-folder cleaner, or the reset above) makes its
+  raised leaves that record empty until the next write, and a worker killed between the two steps loses that record's
+  state for good (its blocks and holds: reported once as a replay, and the next write starts from an empty record). A
+  replay that a reader catches is reported and the record reads as empty: the same result as a wipe, which an APCu
+  writer can always cause, so the counter gives consistency and a report, not resistance to unblocking; and a counter file removed from the folder (a temp-folder cleaner, or the reset above) makes its
   record's blob fail the MAC check (reported) until the next write, which restarts the count from the APCu copy (used
   only as a whole number below 10^15, else ignored): if that copy is gone as well (APCu restarted, or deleted by an
   APCu writer),
@@ -301,7 +303,10 @@ guard object lives across requests there and already keeps the tables.
   that one first write a reader that finds the lock busy for its whole ~1 ms reads the record as empty (its 0.1.8 blob
   no longer passes once the counter file exists); that write starts the file above both the
   APCu counter and the blob's count, and from then on blobs carry a new MAC (`v3`) that no 0.1.8 blob passes. A record
-  written by 0.1.7 or earlier (no count) is read until that first write. If APCu refuses a write (memory full),
+  written by 0.1.7 or earlier (no count) is read until that first write. Upgrade with a PHP-FPM reload (or restart), not
+  by swapping files under a running pool: 0.1.8 and 0.1.9 workers sharing APCu read each other's records as empty, and
+  the next write drops their blocks. APCu itself clears its memory on every FPM reload and when it runs full (with the
+  default `apc.ttl=0`, the whole cache), which drops all records: blocks and holds then start again from nothing. If APCu refuses a write (memory full),
   `onError` is told once, the store stays on and the change is kept for that request only.
   Tested against the real extension (APCu 5.2 locally; CI job `php-apcu` on PHP 8.2 and the latest PHP with
   `apc.enable_cli=1`): the store tests, the replay counter, the concurrent stress run above, an expired lock left by a killed worker, and a `php -S` run
