@@ -269,7 +269,7 @@ fn actix_tripwire_delivers_the_error_rendering_it_scanned() {
     use actix_web::dev::Service;
     use std::sync::atomic::{AtomicUsize, Ordering};
     #[derive(Debug)]
-    struct Shifty(Arc<AtomicUsize>);
+    struct Shifty(Arc<AtomicUsize>, usize);
     impl std::fmt::Display for Shifty {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("shifty")
@@ -278,16 +278,17 @@ fn actix_tripwire_delivers_the_error_rendering_it_scanned() {
     impl actix_web::ResponseError for Shifty {
         fn error_response(&self) -> HttpResponse {
             let k = self.0.fetch_add(1, Ordering::SeqCst) + 1;
-            let tail = if k == 1 { "x".repeat(MARK.len()) } else { MARK.to_string() };
+            // the marker from render `self.1` on (renders before it the same status and size, clean)
+            let tail = if k >= self.1 { MARK.to_string() } else { "x".repeat(MARK.len()) };
             HttpResponse::InternalServerError().content_type("text/plain").body(format!("page {}: {}", k, tail))
         }
     }
-    async fn call_err(o: Options, renders: Arc<AtomicUsize>) -> (u16, Bytes) {
+    async fn call_err(o: Options, renders: Arc<AtomicUsize>, marked_from: usize) -> (u16, Bytes) {
         let svc = test::init_service(
             App::new()
                 .wrap_fn(move |_req, _srv| {
                     let renders = renders.clone();
-                    async move { Err::<actix_web::dev::ServiceResponse, actix_web::Error>(Shifty(renders).into()) }
+                    async move { Err::<actix_web::dev::ServiceResponse, actix_web::Error>(Shifty(renders, marked_from).into()) }
                 })
                 .wrap(xdefend::actix::XDefend::new(o))
                 .default_service(web::to(app)),
@@ -301,14 +302,29 @@ fn actix_tripwire_delivers_the_error_rendering_it_scanned() {
         (st, to_bytes(res.into_body()).await.unwrap_or_default())
     }
     run(async {
-        for mode in [Mode::Block, Mode::Observe] {
-            let seen: Seen = Default::default();
-            let renders = Arc::new(AtomicUsize::new(0));
-            let (st, body) = call_err(opts(mode, None, &seen), renders.clone()).await;
-            let scanned = format!("page 1: {}", "x".repeat(MARK.len()));
-            assert_eq!((st, String::from_utf8_lossy(&body).into_owned()), (500, scanned), "{:?}: the scanned rendering is delivered", mode);
-            assert_eq!(summary(&seen), "", "{:?}", mode);
-            assert_eq!(renders.load(Ordering::SeqCst), 1, "{:?}: rendered once", mode);
+        let clean = format!("page 1: {}", "x".repeat(MARK.len()));
+        // renders 1-2 clean, 3+ marked (a render-twice heuristic delivered render 3: the marker left unscanned), and
+        // 2+ marked (it refused a clean page): the single scanned rendering is delivered in both modes
+        for marked_from in [3, 2] {
+            for mode in [Mode::Block, Mode::Observe] {
+                let seen: Seen = Default::default();
+                let renders = Arc::new(AtomicUsize::new(0));
+                let (st, body) = call_err(opts(mode, None, &seen), renders.clone(), marked_from).await;
+                assert_eq!((st, String::from_utf8_lossy(&body).into_owned()), (500, clean.clone()), "{:?} marked from {}: the scanned rendering is delivered", mode, marked_from);
+                assert_eq!(summary(&seen), "", "{:?} marked from {}", mode, marked_from);
+                assert_eq!(renders.load(Ordering::SeqCst), 1, "{:?} marked from {}: rendered once", mode, marked_from);
+            }
         }
+        // render 1 carries the marker: block refuses it, observe delivers exactly it and records it
+        let seen: Seen = Default::default();
+        let renders = Arc::new(AtomicUsize::new(0));
+        let (st, body) = call_err(opts(Mode::Block, None, &seen), renders.clone(), 1).await;
+        assert_eq!((st, &body[..]), (403, &b"Forbidden"[..]));
+        assert_eq!((summary(&seen).as_str(), renders.load(Ordering::SeqCst)), ("blocked/1", 1));
+        let seen: Seen = Default::default();
+        let renders = Arc::new(AtomicUsize::new(0));
+        let (st, body) = call_err(opts(Mode::Observe, None, &seen), renders.clone(), 1).await;
+        assert_eq!((st, String::from_utf8_lossy(&body).into_owned()), (500, format!("page 1: {}", MARK)));
+        assert_eq!((summary(&seen).as_str(), renders.load(Ordering::SeqCst)), ("observed/1", 1));
     });
 }

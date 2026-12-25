@@ -93,7 +93,7 @@ is. Anything else can call `g.Check(w, r)`, which answers the request and return
 `g.Decide(xdefend.Info{...})` with what you know about the request. `Check` cannot see the response: with the response
 tripwire on, use `pass, w2, r2, done := g.CheckWrap(w, r)` instead, `defer done()` (always: it also closes the spooled
 copy of a large multipart body), and run your handler on `w2` / `r2` (the same scan as `Middleware`); write the whole
-response, error pages included, before `done` runs (echo: `if err := next(c); err != nil { c.Error(err) }; return nil`). Echo, Gin and Fiber lines, behind-a-proxy settings
+response, error pages included, before `done` runs (echo: `if err := next(c); err != nil { c.Error(err) }; return nil`). A write after `done` is still scanned and delivered or refused at once; a late `WriteHeader` waits for the next `Write` / `Flush` (`Write(nil)` for a bodyless page; a 204, 304 or `Content-Length: 0` head goes at once). Echo, Gin and Fiber lines, behind-a-proxy settings
 (`ProxyHops`, `IPOf`), body limits and every option: the
 [Go section of the main README](https://github.com/xtarwall/xdefend#go) and the doc comments on `Options`.
 
