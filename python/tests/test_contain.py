@@ -728,3 +728,29 @@ def test_item9_async_hooks_have_a_time_limit(monkeypatch):
         await c.drain_async(5)
     asyncio.run(main())
     assert n[0] == 2 and any("timed out" in str(e) for e in errs)
+
+
+def test_review_non_string_ids_are_reported_not_silently_dropped():
+    import uuid
+    errs, evicted = [], []
+    g = guard(errors=errs, trap={"identify": lambda r: {"user_id": uuid.uuid4(), "session_id": None},
+                                 "on_evict": lambda who, ctx: evicted.append(who)})
+    for i in range(2):
+        g.decide(req("203.0.113.%d" % (40 + i), "/admin/backup.zip", SAME))
+    settle(g)
+    assert evicted == [] and sum("not a string or number" in str(e) for e in errs) == 1
+
+
+def test_review_async_hook_systemexit_never_leaves_the_loop():
+    errs = []
+
+    async def rot(ref, ctx):
+        raise SystemExit(3)
+
+    async def main():
+        g = guard(errors=errs, trap={"on_rotate": rot, "keys": {"d-canary": "k"}})
+        g.decide(req("203.0.113.50", "/", {"authorization": "Bearer " + CANARY}))
+        await g._contain.drain_async(5)
+        await asyncio.sleep(0)
+        return g.contain()["hooks"]["failed"]
+    assert asyncio.run(main()) == 1 and any("SystemExit" in str(e) for e in errs)

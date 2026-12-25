@@ -7,8 +7,8 @@ itself. No network code and no dependency.
   on_evict(identity, ctx)    identity = your identify(info) -> {"user_id", "session_id"} (server-verified only)
   on_rotate(key_ref, ctx)    key_ref = trap["keys"][canary decoyId] (your own reference, never the canary value)
   on_isolate(component, ctx) component = trap["components"][decoyId] (a route decoy also needs isolate_on_route)
-  ctx = {"reason", "decoy_id", "source", "method", "path" (no query), "at"}: read-only mappings, ctx strings capped at
-  256. The identity is passed WHOLE (never cut short); one whose user_id or session_id is over IDENTITY_MAX_BYTES UTF-8
+  ctx = {"reason", "decoy_id", "source", "method", "path" (no query), "at"}: read-only mappings; path at most 512
+  characters, source 64, method 16, decoy_id 256. The identity is passed WHOLE (never cut short); one whose user_id or session_id is over IDENTITY_MAX_BYTES UTF-8
   bytes is refused (no identity: nothing evicted or isolated for it) and reported to on_error.
 
 Hooks never run on the request path and run independently of each other: each hook call gets its own daemon thread (a
@@ -317,7 +317,7 @@ class Contain(object):
         # a key reference is rotated at most ONCE per process (marked only after the hook returns cleanly); `rotating`
         # stops two concurrent hits from running the same rotate twice
         self._rotated, self._rotating = set(), set()
-        self._async_warned = False
+        self._async_warned = self._type_warned = False
         self._lock = threading.Lock()
         self._live = {}         # running thread / task -> its hook kind (strong refs; drain() waits on them in tests)
         self._live_n = {k: 0 for k in self.hooks}
@@ -392,7 +392,11 @@ class Contain(object):
         uid = sid = None
         if r is not None:
             try:
-                uid, sid = cap_str(get("user_id"), None), cap_str(get("session_id"), None)
+                raw = (get("user_id"), get("session_id"))
+                uid, sid = cap_str(raw[0], None), cap_str(raw[1], None)
+                if any(v is not None and v != "" and c is None for v, c in zip(raw, (uid, sid))) and not self._type_warned:
+                    self._type_warned = True
+                    self._on_error(RuntimeError("live guard: trap.identify returned a user_id / session_id that is not a string or number (a UUID? use str()); that value is not used"))
             except Exception as e:
                 self._on_error(e)
             if any(v is not None and len(v.encode("utf-8", "surrogatepass")) > IDENTITY_MAX_BYTES for v in (uid, sid)):
@@ -509,6 +513,8 @@ class Contain(object):
             self._on_error(RuntimeError("live guard: contain %s hook timed out after %ss; cancelled" % (kind, HOOK_TIMEOUT_S)))
         except Exception as e:
             self._on_error(e)
+        except (SystemExit, KeyboardInterrupt) as e:  # never out of the event loop (a cancel still propagates)
+            self._on_error(RuntimeError("live guard: contain %s hook raised %r" % (kind, e)))
         return False
 
     def drain(self, timeout=5.0):

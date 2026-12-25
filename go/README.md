@@ -139,7 +139,7 @@ g.HoneyRead(customerID, r, "")
 - **What each hook gets:** `Identity{UserID, SessionID}` ("" = unknown) **whole**, never cut short (your revocation
   gets the real id; a value over `IdentityMaxBytes` = 4096 bytes is refused, nothing is evicted or isolated for it, and
   `OnError` is told), the key reference or component you mapped, and a `ContainContext{Reason, DecoyID, Source, Method,
-  Path, At}` by value (`Path` without its query, context strings capped at 256). `Identify` gets the `Info` with
+  Path, At}` by value (`Path` without its query and at most 512 characters, `Source` 64, `Method` 16, `DecoyID` 256). `Identify` gets the `Info` with
   `Info.Request` set by `Check`, `CheckWrap`, `Middleware` and `HoneyRead` (`Info.Headers` uses lower-case names: read
   the session from the request).
 - **Off the request path, each hook on its own:** every hook call runs on its own goroutine, so a stalled hook never

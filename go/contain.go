@@ -45,8 +45,9 @@ type Identity struct {
 }
 
 // ContainContext is passed (by value: the hook cannot change the guard's copy) to every contain hook. Reason is
-// "decoy_route", "canary_key" or "honey_record"; Path has no query string; At is the guard's clock in ms. Strings are
-// capped at 256 characters; nothing from headers or bodies is passed, never the canary value.
+// "decoy_route", "canary_key" or "honey_record"; Path has no query string; At is the guard's clock in ms. Path is at
+// most 512 characters, Source 64, Method 16, DecoyID 256; nothing from headers or bodies is passed, never the canary
+// value.
 type ContainContext struct {
 	Reason, DecoyID, Source, Method, Path string
 	At                                    float64

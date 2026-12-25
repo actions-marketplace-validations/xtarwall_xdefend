@@ -200,6 +200,8 @@ The same feature as the JS package's [Contain](../README.md#contain-opt-in-off-b
 own code, on a high-confidence signal, and never ends a session, rotates a key or switches anything off by itself.
 
 ```python
+from importlib import import_module
+from django.conf import settings
 from xdefend import create_guard, create_decoy_guard, canary_sha256
 
 decoys = create_decoy_guard(routes=[{"decoyId": "d-backup", "path": "/admin/backup.zip"}],
@@ -207,8 +209,13 @@ decoys = create_decoy_guard(routes=[{"decoyId": "d-backup", "path": "/admin/back
                             records=[{"decoyId": "d-cust", "ref": "cust_9999"}])
 
 def identify(request):            # Django: the HttpRequest. Server-verified only: a session your app already checked
-    user = getattr(request, "user", None)
-    return {"user_id": getattr(user, "pk", None), "session_id": getattr(getattr(request, "session", None), "session_key", None)}
+    # XDefendMiddleware sits near the top of MIDDLEWARE, BEFORE SessionMiddleware / AuthenticationMiddleware, so
+    # request.user and request.session are not there yet: load the session from its cookie yourself
+    key = request.COOKIES.get(settings.SESSION_COOKIE_NAME)
+    if not key:
+        return None
+    uid = import_module(settings.SESSION_ENGINE).SessionStore(session_key=key).get("_auth_user_id")  # a forged key loads nothing
+    return {"user_id": uid, "session_id": key if uid is not None else None}   # ids as strings (str() a UUID)
 
 guard = create_guard(mode="block", contain=True, decoys=decoys, trap={
     "identify": identify,
@@ -238,11 +245,14 @@ guard.honey_read(customer_id, {"method": "GET", "url": request.path, "headers": 
   `max_per_minute` (default 30, 1-1000). Option names take snake or camel case.
 - **What each hook gets:** `on_evict(identity, ctx)` with `identity = {"user_id", "session_id"}`, `on_rotate(key_ref, ctx)`,
   `on_isolate(component, ctx)`; `ctx = {"reason", "decoy_id", "source", "method", "path", "at"}` (`path` without its
-  query). Both are read-only mappings; `ctx` strings are capped at 256, but the identity is passed **whole**, never cut
+  query). Both are read-only mappings; `ctx` strings are capped (`path` 512 characters, `source` 64, `method` 16,
+  `decoy_id` 256), but the identity is passed **whole**, never cut
   short (your revocation gets the real id): a `user_id` or `session_id` over 4096 UTF-8 bytes (`IDENTITY_MAX_BYTES`) is
   refused, nothing is evicted or isolated for it, and `on_error` is told. `identify(request)` gets the framework request the adapter
-  saw: the Django `HttpRequest`, the WSGI `environ` dict, or the ASGI `scope` dict (read the session your own
-  middleware put there); with `decide()` / `honey_read()` yourself it gets `info["request"]` when you set it, else the
+  saw: the Django `HttpRequest`, the WSGI `environ` dict, or the ASGI `scope` dict. The guard runs before the app's
+  own session and auth middleware (it is the outermost layer), so read the session cookie or token from the request
+  and check it against your store yourself; ids must be strings or numbers (a UUID or other object is not used, and
+  `on_error` is told once); with `decide()` / `honey_read()` yourself it gets `info["request"]` when you set it, else the
   info dict. It must be synchronous: an awaitable counts as no identity (`on_error` told once).
 - **Off the request path, each hook on its own:** every hook call runs independently, so a stalled hook never holds
   back a later one: a sync hook on its own daemon thread, an `async def` hook as its own task when the decision is made
