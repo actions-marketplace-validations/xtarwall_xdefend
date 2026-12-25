@@ -1006,8 +1006,8 @@ Where contain is available (tracked in issue #24):
 | JavaScript / TypeScript | yes | yes | the reference (`guard.js`) |
 | Python | yes | yes | `contain=True`, `trap={...}` (snake or camel case); see [python/README.md](python/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
 | Go | yes | yes | `Contain: true`, `Trap: &xdefend.Trap{...}`; see [go/README.md](go/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
-| Java / Kotlin | yes | yes | `contain(true)`, `trap(new Trap()...)`; the Servlet filter (Spring Boot too) waits sync (1 at once unless `maxConcurrent`), Ktor / coroutines use `tarpitAsync`; see [jvm/README.md](jvm/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
-| .NET | yes | yes | `Contain(true)`, `Trap(new Trap()...)`; async tarpit in the ASP.NET Core middleware (`RequestAborted` ends it); see [dotnet/README.md](dotnet/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
+| Java / Kotlin | yes | yes | `contain(true)`, `trap(new Trap()...)`; the Servlet filter (Spring Boot too) waits sync (`tarpitSyncMax`: 1 at once by default, at most 8), Ktor / coroutines use `tarpitAsync`; see [jvm/README.md](jvm/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
+| .NET | yes | yes | `Contain(true)`, `Trap(new Trap()...)`; async tarpit in the ASP.NET Core middleware (`RequestAborted` ends it); sync `Action` hooks on their own threads (at most 32 at once); see [dotnet/README.md](dotnet/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
 | Rust | yes | yes (`tower` / `actix`) | `contain: true`, `trap: Some(Trap {..})`; see [rust/README.md](rust/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
 | PHP, Ruby | not yet | not yet | |
 | Front door (proxy, forward-auth) | not yet | not yet | |
