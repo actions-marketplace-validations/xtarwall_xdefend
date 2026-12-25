@@ -759,6 +759,13 @@ function xdApcuReplayCase(XdApcuView $v, string $name): void
             // CARD-XD024E: the read reference in the upgrade window is bounded too: an out-of-range copy is no reference
             T::eq(403, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '198.51.100.32'))['respond']['status'] ?? null, 'upgrade read: APCu copy ' . var_export($bad, true) . ' ignored, the 0.1.8 blob is read');
             T::eq(0, $stale($errs), 'upgrade read: no STALE from an out-of-range copy');
+            if ($i === 0) {
+                // the copy deleted (APCu restarted, or an APCu writer): reference 0, the counted 0.1.8 blob is read
+                $v->del($pre . 'n:aa');
+                T::eq(403, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '198.51.100.32'))['respond']['status'] ?? null, 'upgrade read: APCu copy deleted, the counted 0.1.8 blob is read (reference 0)');
+                T::eq(0, $stale($errs), 'upgrade read: copy deleted, no STALE');
+                $v->put($pre . 'n:aa', $bad);
+            }
             xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/admin-old', '198.51.100.37'));
             T::eq('3', @file_get_contents($nfile($dir, $pre)), 'seed: APCu copy ' . var_export($bad, true) . ' ignored, the file starts at blob n 2 + 1');
             T::eq(403, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '198.51.100.37'))['respond']['status'] ?? null, 'seed ' . $i . ': the store reads on');

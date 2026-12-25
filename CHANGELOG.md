@@ -22,8 +22,10 @@
   below the counter (the last committed), so a blocked caller stays blocked while its own record is rewritten (a
   real-APCu stress test: 4 writer processes, 4 readers, 10 000 reads, not one open; the head before this failed 534 of
   them). The limit this leaves: during such a busy spell a copy of exactly the previous blob put back by an APCu writer
-  can be read (it undoes that one write; blocks and holds end only by their time, so it brings none back). Upgrade: a record's 0.1.8 blob is read against the APCu
-  counter until its first 0.1.9 write (a missing counter file never counts as 0); that write starts the file above
+  can be read, so a block added by the latest write can read as not there for that moment (it needs both an APCu
+  co-tenant and a busy lock). Upgrade: a record's 0.1.8 blob is read against the APCu
+  counter until its first 0.1.9 write (a missing counter file never counts as 0; a missing or out-of-range APCu copy
+  is reference 0, so any 0.1.8 blob that passes its MAC is read); that write starts the file above
   both counts and switches the record to a new MAC no 0.1.8 blob passes. A write APCu refuses (memory full) is now
   reported once to `onError`
   and the store stays on (was: lost silently; found while reviewing the real-extension path, not by a failing run).

@@ -286,8 +286,9 @@ guard object lives across requests there and already keeps the tables.
   blocked record (about 1 000 writes) while 4 readers decide 10 000 times; not one read finds the block gone and no
   replay or counter report appears. **Limits:** someone who can write APCu can still wipe or lock your records
   (treated as empty / store busy); while a record's lock stays busy for a reader's whole ~1 ms, a copy of exactly the
-  previous blob put back by an APCu writer can be read during that spell (it undoes that one write; it holds no live
-  block or hold the current blob lacks, since those end only by their time, at most older repeat-match counts); a write that APCu refuses after its count is
+  previous blob put back by an APCu writer can be read during that spell, so a block or hold added by the latest
+  write can read as not there for that moment (it needs both an APCu co-tenant and a busy lock; no live block the
+  current blob lacks comes back, since blocks and holds end only by their time); a write that APCu refuses after its count is
   raised leaves that record empty until the next write, and a worker killed between the two steps does too (reported
   once as a replay); and a counter file removed from the folder (a temp-folder cleaner, or the reset above) makes its
   record's blob fail the MAC check (reported) until the next write, which restarts the count from the APCu copy (used
@@ -295,7 +296,8 @@ guard object lives across requests there and already keeps the tables.
   APCu writer),
   the count restarts at 1 and an older blob of that record captured before can be trusted again. **Upgrading from 0.1.8:** until a record's first 0.1.9 write (no counter file yet), its 0.1.8 blob is read
   against the APCu counter, as 0.1.8 did (a missing file never counts as 0; the copy is used only as a whole number
-  below 10^15, else there is no reference, and never below a blob count the same read has already verified); during
+  below 10^15; a missing or out-of-range copy is reference 0, so any 0.1.8 blob that passes its MAC is read, as an
+  APCu writer could get by setting the copy anyway; never below a blob count the same read has already verified); during
   that one first write a reader that finds the lock busy for its whole ~1 ms reads the record as empty (its 0.1.8 blob
   no longer passes once the counter file exists); that write starts the file above both the
   APCu counter and the blob's count, and from then on blobs carry a new MAC (`v3`) that no 0.1.8 blob passes. A record

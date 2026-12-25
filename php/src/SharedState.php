@@ -761,10 +761,12 @@ final class SharedState
      * record share a count while the file reads, and an APCu writer that puts an old blob back (with or without an old
      * APCu counter) is refused whenever a reader can take the lock. Limit (CARD-XD024E): while the record's lock stays
      * busy for a reader's whole budget (~1 ms), the reader takes the MAC-valid blob at counter - 1 as the last committed
-     * one, so a replay of exactly the previous blob can be read during that busy spell: it undoes that one write
-     * (blocks and holds end only by their time, so it brings no live one back; at most older repeat-match counts). A blob with no count (0.1.7) is read only while no counter exists; a 0.1.8 blob (the old MAC) only
-     * while no counter FILE exists, against the APCu counter as 0.1.8 did, taken only as an int 0 < x < 10**15 (else no
-     * reference). Limits: whoever can write APCu can still wipe or lock the records (treated as empty / store busy); a
+     * one, so a replay of exactly the previous blob can be read during that busy spell: a block or hold added by the
+     * latest write can then read as not there for that moment (it needs an APCu co-tenant AND a busy lock; blocks and
+     * holds end only by their time, so no live one the current blob lacks comes back). A blob with no count (0.1.7) is read only while no counter exists; a 0.1.8 blob (the old MAC) only
+     * while no counter FILE exists, against the APCu counter as 0.1.8 did, taken only as an int 0 < x < 10**15; a
+     * missing or out-of-range copy is reference 0 (any 0.1.8 blob that passes its MAC is read, as an APCu writer could
+     * get by setting the copy anyway). Limits: whoever can write APCu can still wipe or lock the records (treated as empty / store busy); a
      * counter file that exists but still cannot be read or holds no count with the lock held fails closed
      * (REVIEW-AUTO-XD024 5): its record is empty and not written (COUNTER_BAD, told once) until the file is removed (a
      * rename caught between open and check is retried, never reported); a write that dies between the reserve and the
