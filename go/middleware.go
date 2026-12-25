@@ -444,13 +444,18 @@ func (g *Guard) tripWrap(w http.ResponseWriter, r *http.Request, info Info) (*tr
 // any func(w, r) chain) and still wants the response tripwire: it decides r like Check and, when the request passes, returns the
 // writer and request your handler must use instead of w and r, and a done func to DEFER right after (defer done()).
 // done finishes the scan (a refused response is answered 403 in block mode, recorded in observe mode); on a panicking
-// handler it sends nothing held and re-raises the panic. ALWAYS defer done when pass is true, even with the tripwire off:
-// it also closes the spooled copy of a large multipart body (over 1 MiB it is a temporary file). With the tripwire off,
-// w2 = w and r2 = r. When pass is false the guard has answered on w (as Check) and done does nothing. Never write to w
-// after CheckWrap passes: bytes written there bypass the scan. Write the whole response (error pages included) before
-// done runs; a write to w2 after done (also after a panicking handler's done, whose held bytes are dropped) is still
-// scanned and, in block mode, delivered or refused at once. A late WriteHeader is held until the next Write or Flush
-// (Write(nil) sends a bodyless page), except a 204, 304 or Content-Length: 0 head, which goes at once.
+// handler it sends nothing held, puts the header map back as it was at CheckWrap (the handler's staged headers are
+// dropped) and re-raises the panic. ALWAYS defer done when pass is true, even with the tripwire off: it also closes the
+// spooled copy of a large multipart body (over 1 MiB it is a temporary file). With the tripwire off, w2 = w and r2 = r.
+// When pass is false the guard has answered on w (as Check) and done does nothing. Never write to w after CheckWrap
+// passes: bytes written there bypass the scan.
+//
+// Call done only after the handler has finished writing, error pages included: done delivers whatever the handler left
+// deferred (a status set with WriteHeader and no body goes out then) and, in block mode, w2 is then FINISHED: a later
+// WriteHeader, Write or Flush on it (also after a panicking handler's done) is never delivered, Write returns
+// ErrWriteAfterDone, and the response gets one response_tripwire event with Action "late_write_refused" (OnError is
+// warned once per guard). Mount a recovery middleware inside the guard so its page is written before done. In observe
+// mode a late write is still scanned, recorded on a hit and forwarded.
 //
 //	pass, w2, r2, done := g.CheckWrap(c.Response().Writer, c.Request())
 //	if !pass { return nil }

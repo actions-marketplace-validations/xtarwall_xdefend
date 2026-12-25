@@ -4,81 +4,14 @@ package xdefend
 
 import (
 	"io"
-	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 )
 
-// item 1: a write to w2 after done() is scanned and, in block mode, refused or delivered at once (never held); in observe
-// mode an empty window at done does not stop the count.
-func TestCheckWrapWriteAfterDone(t *testing.T) {
-	var evs []Event
-	var errs []error
-	start := func(g *Guard) (*httptest.ResponseRecorder, http.ResponseWriter) {
-		rec := httptest.NewRecorder()
-		pass, w2, _, done := g.CheckWrap(rec, httptest.NewRequest("GET", "/late", nil))
-		if !pass {
-			t.Fatalf("the request must pass")
-		}
-		done() // the handler returned without writing (echo before the example fix: the error page comes after done)
-		return rec, w2
-	}
-	g := tripGuard(Block, &evs, &errs, nil)
-
-	// block: a late marker is refused now
-	rec, w2 := start(g)
-	_, _ = io.WriteString(w2, "error page: "+gMark)
-	if rec.Code != 403 || strings.Contains(rec.Body.String(), gMark) || actions(evs) != "blocked/1" {
-		t.Fatalf("block, late marker: code=%d body=%q events=%s", rec.Code, rec.Body.String(), actions(evs))
-	}
-	// block: a late clean write is delivered now (not held forever)
-	evs = nil
-	rec, w2 = start(g)
-	w2.Header().Set("Content-Type", "text/plain")
-	_, _ = io.WriteString(w2, "Internal Server Error")
-	if rec.Body.String() != "Internal Server Error" || len(evs) != 0 {
-		t.Fatalf("block, late clean write: code=%d body=%q events=%s", rec.Code, rec.Body.String(), actions(evs))
-	}
-	// block: a late WriteHeader stays deferred (SUPERSEDED by XD021C item 6: sending it on an empty window let a later
-	// Write(marker) stream live); the next Write, even an empty one, decides and sends it
-	rec, w2 = start(g)
-	w2.WriteHeader(500)
-	if rec.Code == 500 {
-		t.Fatalf("block, late WriteHeader: the head left before anything decided it")
-	}
-	_, _ = w2.Write(nil)
-	if rec.Code != 500 {
-		t.Fatalf("block, late WriteHeader + empty Write: code=%d", rec.Code)
-	}
-	// block: a response that went live short of the window, then a late marker: delivered (the head left), recorded
-	evs = nil
-	rec = httptest.NewRecorder()
-	_, w2, _, done := g.CheckWrap(rec, httptest.NewRequest("GET", "/late", nil))
-	_, _ = io.WriteString(w2, "part one ")
-	done()
-	_, _ = io.WriteString(w2, gMark)
-	if actions(evs) != "observed/1" {
-		t.Fatalf("block, live then late marker: body=%q events=%s", rec.Body.String(), actions(evs))
-	}
-
-	// observe: an empty window at done keeps counting; the late marker is recorded once
-	evs = nil
-	og := tripGuard(Observe, &evs, &errs, nil)
-	rec, w2 = start(og)
-	_, _ = io.WriteString(w2, "dump "+gMark)
-	_, _ = io.WriteString(w2, " again "+gMark)
-	if rec.Body.String() != "dump "+gMark+" again "+gMark || actions(evs) != "observed/1" {
-		t.Fatalf("observe, late marker: body=%q events=%s", rec.Body.String(), actions(evs))
-	}
-	// observe: a late clean write is not an event
-	evs = nil
-	_, w2 = start(og)
-	_, _ = io.WriteString(w2, "all quiet")
-	if len(evs) != 0 {
-		t.Fatalf("observe, late clean write: events=%s", actions(evs))
-	}
-}
+// item 1 (TestCheckWrapWriteAfterDone: a late write delivered or refused at once) is SUPERSEDED by XD021D (the 13:34
+// dispatcher decision): the block-mode writer is terminal after done, so a late write is never delivered. Its
+// replacement: checkwrap_xd021d_test.go (TestCheckWrapBlockWriterTerminalAfterDone, TestCheckWrapObserveLateWritesForwarded).
 
 // item 2: a multipart body over 1 MiB is spooled to a temporary file; done closes it on every pass path
 func TestCheckWrapClosesSpooledBody(t *testing.T) {

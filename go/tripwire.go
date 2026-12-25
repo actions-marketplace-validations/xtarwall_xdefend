@@ -370,6 +370,11 @@ func acceptWithoutCharset(v string) string {
 	return strings.Join(ranges, ",")
 }
 
+// ErrWriteAfterDone is what a block-mode tripwire writer's Write returns once the response is over: after CheckWrap's
+// done ran (a panicking handler's done included), or after Middleware's handler returned. Nothing of such a write is
+// sent; write the whole response (error pages included) before done runs.
+var ErrWriteAfterDone = errors.New("xdefend: response tripwire: write after the response was finished (CheckWrap's done ran first): refused")
+
 const (
 	twBuffering = iota
 	twPassthrough
@@ -387,19 +392,51 @@ type tripWriter struct {
 	explicit bool // the handler called WriteHeader (a final, non-1xx status)
 	started  bool // WriteHeader or a Write happened
 	checked  bool
-	reported bool // the first MaxScan bytes were decided or recorded (once)
-	unscan   bool // a Content-Encoding body: never scanned
-	csNoted  bool // a not_scannable event for an undecodable charset or a partial body was emitted (once)
-	offNoted bool // the offload not_scannable event was emitted (once)
-	upNoted  bool // the upgrade not_scannable event was emitted (once)
-	upReq    bool // the request asked for a protocol upgrade (an Upgrade header)
-	finished bool // finish() or abort() ran (CheckWrap's done): a later write is scanned and delivered or refused at once, never held
+	reported bool        // the first MaxScan bytes were decided or recorded (once)
+	unscan   bool        // a Content-Encoding body: never scanned
+	csNoted  bool        // a not_scannable event for an undecodable charset or a partial body was emitted (once)
+	offNoted bool        // the offload not_scannable event was emitted (once)
+	upNoted  bool        // the upgrade not_scannable event was emitted (once)
+	upReq    bool        // the request asked for a protocol upgrade (an Upgrade header)
+	finished bool        // finish() or abort() ran: block mode is then TERMINAL (nothing later is delivered); observe keeps counting
+	wrote    bool        // observe: a final head, a body byte or a flush went through (the head left)
+	lateSeen bool        // the late_write_refused event was emitted (once)
+	snap     http.Header // the header map when the writer was wrapped: abort puts it back while the head has not left
 	held     [][]byte
 	buf      []byte
 }
 
 func (g *Guard) newTripWriter(w http.ResponseWriter, info Info) *tripWriter {
-	return &tripWriter{w: w, g: g, info: info, block: g.Mode() == Block}
+	return &tripWriter{w: w, g: g, info: info, block: g.Mode() == Block, snap: w.Header().Clone()}
+}
+
+// terminal: block mode after finish / abort. A later WriteHeader, Write or Flush is never delivered (fail closed: a write
+// after done could carry anything, and nothing would scan what follows it); one late_write_refused event per response and
+// one OnError warning per guard.
+func (t *tripWriter) terminal() bool {
+	if !t.block || !t.finished {
+		return false
+	}
+	if !t.lateSeen {
+		t.lateSeen = true
+		if t.g.lateWarned.CompareAndSwap(false, true) {
+			t.g.onError(errors.New("response tripwire: a WriteHeader / Write / Flush after CheckWrap's done (or after the handler returned) was refused in block mode; call done only after the handler has finished writing, error pages included (each such response gets a late_write_refused event)"))
+		}
+		t.g.emit(func() Event { return t.g.buildEvent("response_tripwire", "late_write_refused", "", "", t.info) })
+	}
+	return true
+}
+
+// restoreHeaders puts the wrap-time header map back (a panicking handler's staged Content-Encoding / Length / Range /
+// Type, Set-Cookie and offload headers must not reach a recovery page written on the plain writer)
+func (t *tripWriter) restoreHeaders() {
+	h := t.w.Header()
+	for k := range h {
+		delete(h, k)
+	}
+	for k, v := range t.snap {
+		h[k] = append([]string(nil), v...)
+	}
 }
 
 func (t *tripWriter) Header() http.Header { return t.w.Header() }
@@ -428,7 +465,7 @@ func (t *tripWriter) count(p []byte) {
 }
 
 // report decides the window once: a marker is recorded as "observed"; a clean window is final only when it is full,
-// so an empty or short window (finish before the handler wrote everything, e.g. a late write after CheckWrap's done)
+// so an empty or short window (finish before the handler wrote everything, e.g. an observe-mode write after done)
 // keeps counting and a later marker is still recorded.
 func (t *tripWriter) report() {
 	if t.reported || t.unscan {
@@ -548,6 +585,9 @@ func (t *tripWriter) failOpen(e any) {
 }
 
 func (t *tripWriter) WriteHeader(code int) {
+	if t.terminal() {
+		return
+	}
 	informational := code >= 100 && code < 200
 	if code == http.StatusSwitchingProtocols {
 		t.recoverTo(func() { t.upgraded("101 Switching Protocols") })
@@ -557,6 +597,7 @@ func (t *tripWriter) WriteHeader(code int) {
 		// (compression mounted outside, as documented) may set Content-Encoding inside this WriteHeader on bytes the
 		// guard sees as plaintext, which must not switch the scan off
 		if !informational {
+			t.wrote = true
 			t.recoverTo(func() {
 				if t.status == 0 {
 					t.status = code // for the partial (206) check only; the head is never replayed in observe mode
@@ -574,30 +615,6 @@ func (t *tripWriter) WriteHeader(code int) {
 	if !t.explicit {
 		t.status, t.explicit, t.started = code, true, true
 	}
-	if t.finished {
-		// after CheckWrap's done: the status stays deferred and the next Write / Flush decides the head and its first
-		// chunk together (sending it now on an empty window would let a later Write(marker) stream live). Only a head
-		// that carries no body goes at once (204, 304, Content-Length: 0); an encoded or event-stream head goes live.
-		func() {
-			defer func() {
-				if e := recover(); e != nil {
-					t.failOpen(e)
-				}
-			}()
-			if t.firstCheck() {
-				t.live()
-				return
-			}
-			if bodyless(t.status, t.w.Header()) {
-				t.decide()
-			}
-		}()
-	}
-}
-
-// bodyless: a head that can carry no body (a late one is sent at once; nothing written after it can leave)
-func bodyless(status int, h http.Header) bool {
-	return status == http.StatusNoContent || status == http.StatusNotModified || strings.TrimSpace(h.Get("Content-Length")) == "0"
 }
 
 // live replays what is held and streams the rest unscanned.
@@ -633,7 +650,11 @@ func (t *tripWriter) refuse(n int) {
 }
 
 func (t *tripWriter) Write(p []byte) (n int, err error) {
+	if t.terminal() {
+		return 0, ErrWriteAfterDone
+	}
 	if !t.block {
+		t.wrote = true
 		t.recoverTo(func() {
 			t.firstCheck()
 			t.late(p)
@@ -661,9 +682,6 @@ func (t *tripWriter) Write(p []byte) (n int, err error) {
 			return
 		}
 		if len(p) == 0 {
-			if t.finished {
-				t.decide()
-			}
 			return
 		}
 		// hold only what fits the window: a write that fills it is decided now, and the rest of it goes live below
@@ -677,7 +695,7 @@ func (t *tripWriter) Write(p []byte) (n int, err error) {
 		t.held = append(t.held, append([]byte(nil), head...))
 		heldN = len(head)
 		t.collect(head)
-		if len(t.buf) >= t.g.trip.maxScan || t.finished { // after done nothing else decides: never hold a late write
+		if len(t.buf) >= t.g.trip.maxScan {
 			t.decide()
 		}
 	}()
@@ -699,10 +717,11 @@ func (t *tripWriter) Write(p []byte) (n int, err error) {
 // Flush scans what is held first: a marker is refused (403), only a clean head goes live (and is still counted up to
 // MaxScan, so a marker written after the flush is recorded as "observed"). Stricter than the JS flushHeaders rule.
 func (t *tripWriter) Flush() {
-	if t.state == twBlocked {
+	if t.terminal() || t.state == twBlocked {
 		return
 	}
 	if !t.block {
+		t.wrote = true
 		t.recoverTo(func() { t.firstCheck() }) // observe: the head may leave now (see WriteHeader)
 	}
 	if t.block && t.state == twBuffering {
@@ -744,8 +763,9 @@ func (t *tripWriter) hijacked() bool {
 	return errors.Is(err, http.ErrHijacked)
 }
 
-// finish runs after the handler returned normally: a held response is scanned and refused or delivered; observe mode
-// records a hit. (A panicking handler skips it: nothing held is sent, the panic propagates as without the tripwire.)
+// finish runs after the handler returned normally: a held response (a deferred status with or without a body) is scanned
+// and refused or delivered now; observe mode records a hit. Then block mode is terminal (see terminal). (A panicking
+// handler skips it: abort runs instead, nothing held is sent, the panic propagates as without the tripwire.)
 func (t *tripWriter) finish() {
 	t.finished = true
 	defer func() {
@@ -773,17 +793,20 @@ func (t *tripWriter) finish() {
 }
 
 // abort runs when the handler panicked (http.ErrAbortHandler on a client disconnect included): nothing held is sent;
-// bytes already delivered (observe mode, or live) are counted, so an early disconnect cannot skip the event. It marks
-// the writer finished, so a late write (a recovery middleware's error page through w2) is decided at once, never held;
-// in block mode the panicking handler's held bytes, deferred status and flags are dropped first, so that page is
-// scanned and sent on its own.
+// bytes already delivered (observe mode, or live) are counted, so an early disconnect cannot skip the event. While the
+// head has not left, the header map goes back to its wrap-time snapshot (the handler's staged headers are dropped). In
+// block mode the writer is then terminal: a recovery middleware's page written through w2 is never delivered (mount it
+// inside the guard, or have it write on the plain writer); observe mode keeps scanning and forwarding late chunks.
 func (t *tripWriter) abort() {
 	t.finished = true
 	t.recoverTo(func() {
 		if t.block && t.state == twBuffering {
 			t.held, t.buf = nil, nil
-			t.status, t.explicit, t.started, t.checked = 0, false, false, false
+			t.restoreHeaders()
 			return
+		}
+		if !t.block && !t.wrote {
+			t.restoreHeaders()
 		}
 		if !t.block || t.state == twPassthrough {
 			t.report()

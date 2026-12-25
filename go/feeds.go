@@ -26,7 +26,8 @@ import (
 //   - Type: "rule_match" | "decoy_hit" | "slam_blocked" | "identity_denied" | "response_tripwire" (the Go guard never emits slam_blocked: it
 //     has no console/reporter; the formatters still shape one, so a shared pipeline reads every kind the same way).
 //   - Action: "observed" (observe mode, or a response_tripwire marker that was delivered) or "blocked" (block mode);
-//     "not_scannable" only for a response_tripwire whose outgoing body could not be (fully) scanned (see Reason).
+//     "not_scannable" only for a response_tripwire whose outgoing body could not be (fully) scanned (see Reason);
+//     "late_write_refused" for a response_tripwire write after the response was finished (block mode: not delivered).
 //   - RuleID: the matched rule id (a rule_match / a slammed rule); "" otherwise.
 //   - Ref: the decoy id (decoy_hit), the slam id (slam_blocked) or the count of planted markers found
 //     (response_tripwire; "" for a not_scannable one); "" otherwise.
@@ -125,7 +126,7 @@ var (
 func FeedSeverity(ev Event) string {
 	if ev.Type == "response_tripwire" { // a refused leak is high, a delivered one medium, an unscannable body info (feeds.js)
 		switch ev.Action {
-		case "not_scannable":
+		case "not_scannable", "late_write_refused": // late_write_refused: a write after done was dropped, nothing left
 			return "info"
 		case "blocked":
 			return "high"
@@ -167,6 +168,9 @@ func DescribeFeedEvent(ev Event) string {
 		}
 		return "Blocked a request to a path Xtarwall proved for your organisation" + rule + " (" + where + ")."
 	case "response_tripwire":
+		if ev.Action == "late_write_refused" {
+			return "Refused a write the app made after the guard had finished the response (CheckWrap's done ran first, or the handler had returned); nothing of it was sent \u2014 call done only after the handler has finished writing (" + where + ")."
+		}
 		if ev.Action == "not_scannable" {
 			switch ev.Reason {
 			case "charset":
