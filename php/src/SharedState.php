@@ -670,12 +670,15 @@ final class SharedState
      * record's counter (a 0600 file beside the HMAC key, raised BEFORE every blob store under the record's file lock) is
      * an OLDER blob written back (replay): not trusted, treated as empty and reported once (STALE), as a failed MAC is;
      * the next write supersedes it. Because the counter is outside APCu and a count is reserved before any blob carries
-     * it, no two blobs of a record share a count, and an APCu writer that puts an old blob back (with or without an old
+     * it, no two blobs of a record share a count while the file reads, and an APCu writer that puts an old blob back (with or without an old
      * APCu counter) is refused. A blob with no count (0.1.7) is read only while no counter exists; a 0.1.8 blob (the old
      * MAC) only while no counter FILE exists, against the APCu counter as 0.1.8 did. Limits: whoever can write APCu can
      * still wipe or lock the records (treated as empty / store busy); when the counter file cannot be read, the APCu copy
-     * is the reference (as in 0.1.8), which such a writer can set back; a write that dies between the reserve and the
-     * blob store, or that APCu refuses, leaves the record empty until the next write.
+     * is the reference and the next count (as in 0.1.8), which such a writer can set back; a write that dies between the
+     * reserve and the blob store (reported once as STALE), or that APCu refuses, leaves the record empty until the next
+     * write; a counter file REMOVED (a temp-folder cleaner) fails the record's v3 blob (reported as a MAC failure) and
+     * the next write restarts the count from the APCu copy, at 1 when that is gone too, after which an older v3 blob
+     * captured before can verify again (0.1.9 list: a random epoch per counter file bound into the MAC closes this).
      * @param mixed $n the blob's count
      * @param mixed $c the reference (read BEFORE the blob)
      */

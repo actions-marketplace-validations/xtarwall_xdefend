@@ -7,12 +7,14 @@
   and the latest PHP), including a `php -S` run where each request starts with fresh PHP state. Each record now has a
   freshness counter, kept outside APCu (a `0600` file per record in the store folder beside the HMAC key, raised under
   the record's file lock BEFORE the blob is stored; APCu holds only a copy), and each blob carries its count inside its
-  MAC, so no two blobs of a record share a count (also when a counter write fails on a full temp folder) and an older
+  MAC, so while that file reads no two blobs of a record share a count (also when a counter write fails on a full
+  temp folder) and an older
   valid blob copied back over a record is treated as empty and reported once to `onError` (was: trusted again), even
   when the older APCu counter is put back with it; the next write replaces it. Limits: someone who can write APCu can
   still wipe or lock the records (why APCu is for single-app PHP-FPM masters only); when the counter file cannot be
   read the APCu copy is the reference for that read; a write APCu refuses after its count is raised, or a worker killed
-  in between, leaves that record empty until the next write. Upgrade: a record's 0.1.8 blob is read against the APCu
+  in between, leaves that record empty until the next write; a counter file removed by a temp-folder cleaner restarts
+  the count from the APCu copy (at 1 if that is gone too), after which an older blob can be trusted again. Upgrade: a record's 0.1.8 blob is read against the APCu
   counter until its first 0.1.9 write (a missing counter file never counts as 0); that write starts the file above
   both counts and switches the record to a new MAC no 0.1.8 blob passes. A write APCu refuses (memory full) is now
   reported once to `onError`
