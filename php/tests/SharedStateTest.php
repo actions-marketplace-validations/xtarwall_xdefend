@@ -1836,15 +1836,21 @@ T::test('XD020 19: the 31/32-network tie (REVIEW-XD-019C probe76c): the hold hal
                     } else {
                         $mk()->decide(xdReq($hit, $victim)); // 1 match: below the threshold
                     }
+                    $cnt = new \ReflectionProperty(XDefend\XDefend::class, 'counts'); // readable without setAccessible since PHP 8.1
+                    $peak = 0;
                     for ($j = 0; $j < $reuse; $j++) { // reuse only: fresh sources in the attacker's own networks
-                        $mk()->decide(xdReq($hit, $ip($j % $nets, 10 + $j)));
+                        $g = $mk();
+                        $g->decide(xdReq($hit, $ip($j % $nets, 10 + $j)));
+                        // noteMatch()'s own cap, read in memory before export()'s safety-net trim could hide an off-by-one
+                        $peak = max($peak, count(array_filter($cnt->getValue($g), static fn (array $cw): bool => strncmp((string) ($cw[3][1] ?? ''), $fam . '.', 2) === 0)));
                     }
+                    T::eq(XDefend\SharedState::FAMILY_CAP, $peak, "IPv$fam $state M=$nets: a new source in a full half drops one window first (noteMatch keeps FAMILY_CAP in memory)");
                     if ($state === 'below') {
                         $mk()->decide(xdReq($hit, $victim)); // its 2nd match
                     }
                     T::eq(429, $mk()->decide(xdReq('/', $victim))['respond']['status'] ?? null, "IPv$fam $state M=$nets after $reuse requests: the victim is limited");
                     $w = xdFamWindows($dir, $fam);
-                    T::ok($w <= XDefend\SharedState::FAMILY_CAP, "IPv$fam $state M=$nets: the half holds $w windows, within FAMILY_CAP");
+                    T::ok($w <= XDefend\SharedState::FAMILY_CAP, "IPv$fam $state M=$nets: the stored half holds $w windows, within FAMILY_CAP");
                 }
             }
         }
@@ -1853,16 +1859,26 @@ T::test('XD020 19: the 31/32-network tie (REVIEW-XD-019C probe76c): the hold hal
     }
 });
 
-T::test('XD020 20: sharedAddress() answers the same on every supported PHP: 2001:db8::/32 (documentation), 2001:10::/28 (ORCHID) and ::/96 (IPv4-compatible, either spelling) are pinned shared (PHP 8.1/8.2 or 8.3+ alone called them reserved); their neighbours stay public', function (): void {
+T::test('XD020 20: sharedAddress() answers the same on every supported PHP (8.2+): 2001:db8::/32 (documentation), 2001:10::/28 (ORCHID), 5f::/16, 3ff3::/16 and ::/96 (IPv4-compatible) are pinned shared (PHP 8.2 or 8.3+ alone called them reserved); their neighbours stay public; a dotted IPv4 tail answers as its hex spelling (REVIEW-XD-PR77)', function (): void {
     foreach (['2001:db8::', '2001:db8::1', '2001:db8:ffff:ffff:ffff:ffff:ffff:ffff', '2001:DB8::1', '2001:0db8:0000::7',
         '2001:10::', '2001:1a::1', '2001:1f:ffff:ffff:ffff:ffff:ffff:ffff', '2001:1F::1',
-        '::90.90.90.90', '::5a5a:5a5a', '::0.0.0.2', '::2'] as $a) {
+        '::90.90.90.90', '::5a5a:5a5a', '::0.0.0.2', '::2',
+        '5f::', '5f::1', '5f:ffff:ffff:ffff:ffff:ffff:ffff:ffff', '005F::1', '3ff3::', '3ff3::1', '3FF3:ffff::1',
+        '2001:db8::1.2.3.4', '5f::1.2.3.4'] as $a) {
         T::ok(XDefend\XDefend::sharedAddress($a), "$a is shared");
     }
     foreach (['2001:db7:ffff:ffff:ffff:ffff:ffff:ffff', '2001:db9::', '2001:db9:1::7', '2001:f:ffff:ffff:ffff:ffff:ffff:ffff',
         '2001:20::', '2001:20::1', '2001:2::1', '3fff::1', '2002:5a5a:5a5a::1', '::1:0:0:0', '::ffff:0:5a5a:5a5a',
-        '::ffff:198.51.100.7', '2a01:600::1'] as $a) {
+        '::ffff:198.51.100.7', '2a01:600::1', '5e:ffff:ffff:ffff:ffff:ffff:ffff:ffff', '60::1', '3ff2:ffff::1', '3ff4::1',
+        // a dotted IPv4 tail is judged as the same address in hex (PHP's parser rewrote its first 96 bits to ::ffff:,
+        // which 8.3+ call reserved and 8.2 does not)
+        '2a01:600::90.90.90.90', '2a01:600::5a5a:5a5a', '64:ff9b::1.2.3.4', '64:ff9b::102:304', '::ffff:0:90.90.90.90',
+        '2001:db9::1.2.3.4', '2001:db9::102:304'] as $a) {
         T::ok(!XDefend\XDefend::sharedAddress($a), "$a is public");
+    }
+    foreach ([['2a01:600::90.90.90.90', '2a01:600::5a5a:5a5a'], ['64:ff9b::1.2.3.4', '64:ff9b::102:304'],
+        ['::ffff:0:90.90.90.90', '::ffff:0:5a5a:5a5a'], ['2001:db8::1.2.3.4', '2001:db8::102:304'], ['::1.2.3.4', '::102:304']] as [$d, $h]) {
+        T::eq(XDefend\XDefend::sharedAddress($h), XDefend\XDefend::sharedAddress($d), "$d answers as its hex spelling $h");
     }
     T::ok(XDefend\XDefend::sharedAddress('::ffff:10.0.0.1') && XDefend\XDefend::sharedAddress('::ffff:a00:1'),
         'IPv4-mapped private stays shared in both spellings');

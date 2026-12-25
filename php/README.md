@@ -152,8 +152,9 @@ guard object lives across requests there and already keeps the tables.
   link-local, unique-local, CGNAT (`100.64.0.0/10`) or in a published CDN edge range (Cloudflare, Amazon CloudFront
   and Fastly, from each vendor's published list: a static list, dated 2026-12-24, in `XDefend::EDGE_V4` / `EDGE_V6`;
   IPv4-mapped IPv6 such as `::ffff:10.0.0.5` is judged as its IPv4; the IPv6 documentation prefix `2001:db8::/32`, ORCHID
-  `2001:10::/28` and the old IPv4-compatible `::/96` count as shared on every PHP 8.1+, where PHP's own reserved list
-  changed at 8.3), because that is
+  `2001:10::/28`, the unallocated `5f::/16` and `3ff3::/16` and the old IPv4-compatible `::/96` count as shared on every
+  PHP 8.2+, where PHP's own reserved list changed at 8.3, and an IPv6 address written with a dotted IPv4 tail is judged
+  as the same address in hex), because that is
   a proxy it was not told about and every visitor shares the proxy's address, so one decoy touch would block them all.
   A public peer is always persisted by its address, whatever `X-Forwarded-For` or `Forwarded` say, so a direct visitor
   cannot dodge the block by adding them; when they are there, `onError` is told once `forwarding headers seen from a
