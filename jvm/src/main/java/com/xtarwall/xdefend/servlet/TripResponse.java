@@ -41,7 +41,7 @@ import java.util.List;
  *       clean head goes live;</li>
  *   <li>the body is scanned as UTF-8 and in the response's charset (a charset this JVM cannot decode gets a
  *       not_scannable event when the UTF-8 scan is clean);</li>
- *   <li>a response that went live in block mode (text/event-stream, after a clean flush, an async servlet) keeps being
+ *   <li>a response that went live in block mode (text/event-stream, after a clean flush, an async dispatch) keeps being
  *       counted up to maxScan, and a delivered marker is recorded as "observed";</li>
  *   <li>observe mode records as soon as maxScan bytes are seen, else when the app returns or throws (a client that
  *       disconnects early cannot skip the event);</li>
@@ -71,6 +71,10 @@ final class TripResponse extends HttpServletResponseWrapper {
     /** one observed / blocked decision event per response (guard.js): set by the first one, later ones are dropped */
     private boolean decided;
     private boolean offloadNoted, upgradeNoted, errorSent;
+    /** startAsync went through {@link TripRequest} with this response: complete() decides what is held (XD022) */
+    private boolean asyncHeld;
+    /** the app set a WriteListener (non-blocking output): held bytes cannot be written later, so it went live */
+    private boolean nonBlocking;
     private Out out;
     private Chars chars;
     private PrintWriter writer;
@@ -221,7 +225,7 @@ final class TripResponse extends HttpServletResponseWrapper {
         live();
     }
 
-    void write(byte[] b, int off, int len) throws IOException {
+    synchronized void write(byte[] b, int off, int len) throws IOException {
         if (len <= 0 || state == BLOCKED) return;
         int heldNow = 0;
         try {
@@ -253,7 +257,7 @@ final class TripResponse extends HttpServletResponseWrapper {
     }
 
     /** a flush scans what is held first (the writer's characters included): refuse on a hit, go live only when clean */
-    void flushed() throws IOException {
+    synchronized void flushed() throws IOException {
         if (state == BLOCKED) return;
         if (chars != null) chars.drain(false);
         if (state == BLOCKED) return;
@@ -278,7 +282,7 @@ final class TripResponse extends HttpServletResponseWrapper {
     }
 
     /** the app returned (or closed the stream): what is held is decided; a live response is counted */
-    void finish() throws IOException {
+    synchronized void finish() throws IOException {
         if (done) return;
         done = true;
         if (chars != null) chars.drain(true); // a dangling half of a surrogate pair is encoded (as the charset's '?')
@@ -302,7 +306,7 @@ final class TripResponse extends HttpServletResponseWrapper {
     }
 
     /** the app threw: nothing held is sent (the container answers the error); what already went out is counted */
-    void abort() {
+    synchronized void abort() {
         if (done) return;
         done = true;
         try {
@@ -313,20 +317,37 @@ final class TripResponse extends HttpServletResponseWrapper {
     }
 
     /**
-     * The app went async (startAsync): it writes after doFilter returns, so the response cannot be held to the end. In
-     * block mode a refusal can no longer be guaranteed: what is held is scanned now (a hit is still refused), the rest
-     * goes live with a not_scannable event; either mode counts what is delivered and records a marker when the async
-     * cycle completes.
+     * The app went async (startAsync) and doFilter returned. When startAsync went through {@link TripRequest} with this
+     * response (XD022), the response is still held as on a synchronous request: a full window or a flush decides, and
+     * {@link TripAsync#complete()} decides what is held before the container completes (a hit is refused, a clean body
+     * goes out); a timeout or an I/O error decides it too (after the app's own listeners), and so does the cycle's end if
+     * it was completed some other way. Otherwise (an async context this filter did not hand out) the response cannot be
+     * held to the end: what is held is scanned now (a hit is still refused), the rest goes live with a not_scannable
+     * event (reason "async"); either mode counts what is delivered and records a marker when the async cycle completes.
      */
-    void async(HttpServletRequest r) throws IOException {
-        try {
-            if (chars != null) chars.drain(false);
-            if (state == BUFFERING) {
-                if (held.size() > 0) decide();
-                if (state == BLOCKED) return;
-                live(); // the head can leave from now on: an offload header is reported
-                if (!reported && !unscannable) tw.notScannable(info, "async", "async response, cannot be held");
+    synchronized void async(HttpServletRequest r) throws IOException {
+        if (asyncHeld && !nonBlocking) {
+            if (done) return; // completed inside doFilter
+            try {
+                r.getAsyncContext().addListener(new AsyncListener() {
+                    @Override public void onComplete(AsyncEvent e) { decideQuietly(); }
+
+                    @Override public void onError(AsyncEvent e) { decideQuietly(); }
+
+                    @Override public void onTimeout(AsyncEvent e) { decideQuietly(); }
+
+                    @Override public void onStartAsync(AsyncEvent e) {
+                        if (e.getAsyncContext() != null) e.getAsyncContext().addListener(this);
+                    }
+                });
+            } catch (RuntimeException e) {
+                failOpen(e);
             }
+            return;
+        }
+        asyncLive("async response, cannot be held");
+        try {
+            if (state == BLOCKED) return;
             r.getAsyncContext().addListener(new AsyncListener() {
                 @Override public void onComplete(AsyncEvent e) { finishQuietly(); }
 
@@ -343,7 +364,54 @@ final class TripResponse extends HttpServletResponseWrapper {
         }
     }
 
-    private void finishQuietly() {
+    /**
+     * What is held is decided now and the rest goes live (a not_scannable "async" event when the window was not scanned
+     * in full): an async context this filter did not hand out, an async dispatch, or non-blocking output.
+     */
+    synchronized void asyncLive(String why) throws IOException {
+        try {
+            if (chars != null) chars.drain(false);
+            if (state == BUFFERING) {
+                if (held.size() > 0) decide();
+                if (state == BLOCKED) return;
+                live(); // the head can leave from now on: an offload header is reported
+                if (!reported && !unscannable) tw.notScannable(info, "async", why);
+            }
+        } catch (RuntimeException e) {
+            failOpen(e);
+        }
+    }
+
+    /** the guard's async context completes: what is held is decided (refused on a hit) before the container completes */
+    synchronized void asyncComplete() {
+        try {
+            finish();
+        } catch (IOException | RuntimeException e) {
+            guard.onError(new IllegalStateException("xdefend: response tripwire: " + e, e)); // fail open
+        }
+    }
+
+    /** a timeout, an I/O error or the cycle's end: anything still held is decided (finish runs once) */
+    private synchronized void decideQuietly() {
+        if (done) {
+            finishQuietly();
+            return;
+        }
+        asyncComplete();
+    }
+
+    /** startAsync went through the guard's request with this response */
+    synchronized void asyncWrapped() { asyncHeld = true; }
+
+    /** non-blocking output: held bytes are decided while blocking writes are still allowed, then it goes live */
+    synchronized void writeListener() throws IOException {
+        if (state == BUFFERING && asyncHeld) {
+            nonBlocking = true;
+            asyncLive("non-blocking output (WriteListener), cannot be held");
+        }
+    }
+
+    private synchronized void finishQuietly() {
         try {
             if (state == LIVE) offloadCheck(); // an offload header set after doFilter returned (async)
             if (state == LIVE && n > 0) report();
@@ -504,6 +572,7 @@ final class TripResponse extends HttpServletResponseWrapper {
 
         @Override public void setWriteListener(WriteListener l) {
             try {
+                writeListener();
                 w.getOutputStream().setWriteListener(l);
             } catch (IOException e) {
                 throw new IllegalStateException(e);
@@ -601,6 +670,63 @@ final class TripResponse extends HttpServletResponseWrapper {
     }
 
     /**
+     * The async context the app gets from {@link TripRequest#startAsync()} (XD022): complete() first decides what the
+     * response holds (a hit is refused with the 403, a clean body goes out), then completes; dispatch() first decides
+     * what is held and lets the rest go live (a not_scannable "async" event when the window was not scanned in full;
+     * register the filter for ASYNC so the dispatched response is held by it). Everything else is the container's.
+     */
+    static final class TripAsync implements AsyncContext {
+        final AsyncContext d;
+        private final TripResponse t;
+
+        TripAsync(AsyncContext d, TripResponse t) {
+            this.d = d;
+            this.t = t;
+        }
+
+        private void beforeDispatch() {
+            try {
+                t.asyncLive("async dispatch, cannot be held");
+            } catch (IOException | RuntimeException e) {
+                t.guard.onError(new IllegalStateException("xdefend: response tripwire: " + e, e)); // fail open
+            }
+        }
+
+        @Override public jakarta.servlet.ServletRequest getRequest() { return d.getRequest(); }
+
+        @Override public jakarta.servlet.ServletResponse getResponse() { return d.getResponse(); }
+
+        @Override public boolean hasOriginalRequestAndResponse() { return d.hasOriginalRequestAndResponse(); }
+
+        @Override public void dispatch() { beforeDispatch(); d.dispatch(); }
+
+        @Override public void dispatch(String path) { beforeDispatch(); d.dispatch(path); }
+
+        @Override public void dispatch(jakarta.servlet.ServletContext context, String path) { beforeDispatch(); d.dispatch(context, path); }
+
+        @Override public void complete() {
+            t.asyncComplete();
+            d.complete();
+        }
+
+        @Override public void start(Runnable run) { d.start(run); }
+
+        @Override public void addListener(AsyncListener listener) { d.addListener(listener); }
+
+        @Override public void addListener(AsyncListener listener, jakarta.servlet.ServletRequest rq, jakarta.servlet.ServletResponse rs) {
+            d.addListener(listener, rq, rs);
+        }
+
+        @Override public <L extends AsyncListener> L createListener(Class<L> clazz) throws jakarta.servlet.ServletException {
+            return d.createListener(clazz);
+        }
+
+        @Override public void setTimeout(long timeout) { d.setTimeout(timeout); }
+
+        @Override public long getTimeout() { return d.getTimeout(); }
+    }
+
+    /**
      * The request the app sees. Both modes: startAsync() keeps the wrapped response (an async servlet writing through
      * AsyncContext.getResponse() is still scanned). Block mode also hides Range / If-Range (a partial response could
      * split a marker across two requests), Accept-Charset and the charset parameter of Accept (the body should come in
@@ -618,8 +744,30 @@ final class TripResponse extends HttpServletResponseWrapper {
             this.strip = strip;
         }
 
+        private TripAsync ctx;
+
         /** the default context hands the async servlet the container's raw response: hand it the wrapped one */
-        @Override public AsyncContext startAsync() { return super.startAsync(this, t); }
+        @Override public AsyncContext startAsync() { return wrap(super.startAsync(this, t), t); }
+
+        /** a framework's own wrappers: the guard's context when the response passes through this one */
+        @Override public AsyncContext startAsync(jakarta.servlet.ServletRequest rq, jakarta.servlet.ServletResponse rs) {
+            return wrap(super.startAsync(rq, rs), rs);
+        }
+
+        @Override public AsyncContext getAsyncContext() {
+            AsyncContext real = super.getAsyncContext();
+            return ctx != null && ctx.d == real ? ctx : real;
+        }
+
+        private AsyncContext wrap(AsyncContext real, jakarta.servlet.ServletResponse rs) {
+            if (real == null) return null;
+            if (!(rs == t || rs instanceof jakarta.servlet.ServletResponseWrapper && ((jakarta.servlet.ServletResponseWrapper) rs).isWrapperFor(t))) {
+                return real; // the app writes past this response: the filter flags it (not_scannable "async")
+            }
+            if (ctx == null || ctx.d != real) ctx = new TripAsync(real, t);
+            t.asyncWrapped();
+            return ctx;
+        }
 
         /** an upgraded connection writes to the socket directly: flagged not_scannable "upgrade", then upgraded as asked */
         @Override public <T extends jakarta.servlet.http.HttpUpgradeHandler> T upgrade(Class<T> handlerClass) throws IOException, jakarta.servlet.ServletException {
