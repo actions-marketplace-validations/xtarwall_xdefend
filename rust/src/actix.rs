@@ -22,7 +22,7 @@
 //! `Accept`, and asks for `identity`. Not_scannable events (`Event::reason`): `encoding`, `charset`, `partial`,
 //! `offload` (the body it holds still scanned) and `upgrade` (a 101). An inner service's `Err` (a middleware's
 //! `ErrorInternalServerError(..)`) is rendered by actix after this middleware, so its `error_response()` is scanned here
-//! too: a marker is refused (403, blocked event) or recorded (observe); a clean error goes on unchanged. Mount `Compress` OUTSIDE this middleware
+//! too (rendered once; exactly the scanned rendering is delivered): a marker is refused (403, blocked event) or recorded (observe); a clean error goes on with that rendering. Mount `Compress` OUTSIDE this middleware
 //! (`.wrap(xdefend)` first, then `.wrap(Compress::default())`: actix runs the last wrap first).
 
 use crate::inspect::{Inspection, Replay, Report, RequestHead};
@@ -403,8 +403,9 @@ impl actix_web::ResponseError for Blocked {
     }
 }
 
-/// A clean rendering of a single-use error (InternalError::from_response gives its response once, a bare 500 after):
-/// the scanned rendering itself is answered, the original error kept as the cause (Display / Debug).
+/// The rendering the tripwire scanned, delivered as the error's response (the original error kept as the cause:
+/// Display / Debug). actix asks for it once; any later call gets a bare status with no body, never a fresh,
+/// unscanned rendering of the cause.
 struct Replayed {
     status: actix_web::http::StatusCode,
     res: std::cell::RefCell<Option<HttpResponse>>,
@@ -428,36 +429,25 @@ impl actix_web::ResponseError for Replayed {
         self.status
     }
     fn error_response(&self) -> HttpResponse {
-        self.res.borrow_mut().take().unwrap_or_else(|| self.cause.error_response())
+        self.res.borrow_mut().take().unwrap_or_else(|| HttpResponse::new(self.status))
     }
 }
 
-fn keep(e: actix_web::Error, replayable: bool, res: HttpResponse) -> actix_web::Error {
-    if replayable {
-        return e;
-    }
-    Replayed { status: res.status(), res: std::cell::RefCell::new(Some(res)), cause: e }.into()
+fn replayed(cause: actix_web::Error, res: HttpResponse) -> actix_web::Error {
+    Replayed { status: res.status(), res: std::cell::RefCell::new(Some(res)), cause }.into()
 }
 
 /// The tripwire over an inner service's Err (a middleware's `ErrorInternalServerError(..)`): actix renders it with
 /// `e.error_response()` after this middleware, so that rendering is scanned here like `respond` (block mode: a marker =
-/// 403 + a blocked event; observe mode: recorded; the not_scannable reasons as for a response). Clean: the original error.
+/// 403 + a blocked event; observe mode: recorded; the not_scannable reasons as for a response). The error is rendered
+/// ONCE and exactly that rendering is delivered (a rendering may differ per call: a counter, a timestamp, a single-use
+/// InternalError::from_response), the original error kept only as its cause.
 async fn scan_error(g: Arc<crate::XDefend>, info: Info, block: bool, e: actix_web::Error) -> actix_web::Error {
     use actix_web::http::{header, StatusCode};
-    let first = e.error_response();
-    let second = e.error_response();
-    // a single-use error renders differently the second time: then the first rendering is scanned and answered
-    let replayable = first.status() == second.status() && first.body().size() == second.body().size();
-    let res = if replayable {
-        drop(first);
-        second
-    } else {
-        drop(second);
-        first
-    };
+    let res = e.error_response();
     if let Some(enc) = encoded_as(res.headers().get_all(header::CONTENT_ENCODING).map(|v| v.as_bytes())) {
         g.trip_not_scannable(&info, "encoding", &not_scannable_warning(&format!("{}-encoded", enc)));
-        return keep(e, replayable, res);
+        return replayed(e, res);
     }
     let offload = OFFLOAD.iter().any(|h| res.headers().get_all(*h).any(|v| !String::from_utf8_lossy(v.as_bytes()).trim().is_empty()));
     let size = res.body().size();
@@ -465,7 +455,7 @@ async fn scan_error(g: Arc<crate::XDefend>, info: Info, block: bool, e: actix_we
         if offload {
             g.trip_not_scannable(&info, "offload", &offload_warning());
         }
-        return keep(e, replayable, res);
+        return replayed(e, res);
     }
     let ct = header_text(res.headers(), header::CONTENT_TYPE);
     let (cs, flag) = match charset_of(&ct) {
@@ -511,10 +501,7 @@ async fn scan_error(g: Arc<crate::XDefend>, info: Info, block: bool, e: actix_we
             g.trip_not_scannable(&info, r, &w);
         }
     }
-    if replayable {
-        return e;
-    }
     let rest = if ended { None } else { Some(body) };
     let t = TripBody { held, err, rest, size, sent: 0, counter: None };
-    keep(e, false, head.set_body(BoxBody::new(t)))
+    replayed(e, head.set_body(BoxBody::new(t)))
 }

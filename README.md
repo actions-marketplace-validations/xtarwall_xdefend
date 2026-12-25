@@ -1232,8 +1232,8 @@ Each port's own README has the full detail; the residuals below are copied from 
   still scanned). `Event::reason` names why. Block mode hides `Range` / `If-Range` / `Accept-Charset`, removes charset
   parameters from `Accept` and asks for `identity`. The actix-web middleware (`xdefend::actix::XDefend`) runs the same
   scan on any `MessageBody`, streaming bodies included (held up to `max_scan`, never more), and on the page actix
-  renders for an inner service's `Err` (`e.error_response()`: a marker is refused 403, a clean error is returned
-  unchanged). Left: `on_timeout` has no effect.
+  renders for an inner service's `Err` (`e.error_response()`, called once: a marker is refused 403, a clean
+  error is answered with exactly the rendering that was scanned). Left: `on_timeout` has no effect.
 - **.NET (ASP.NET Core)** — `builder.Services.AddXDefend(o => o.Mode(Mode.Block).ResponseTripwire(new[] { ... }))`.
   Scans `Response.Body`, `Response.BodyWriter`, `SendFileAsync` and `CompleteAsync` (and error pages written by an
   exception handler inside the guard), as UTF-8 and in a charset .NET decodes (UTF-16, UTF-32, ISO-8859-1); an explicit

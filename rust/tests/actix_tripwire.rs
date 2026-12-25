@@ -260,3 +260,55 @@ fn actix_tripwire_scans_a_single_use_error_response() {
         assert_eq!(summary(&seen), "");
     });
 }
+
+/// XD021C item 8: an error whose rendering changes per call (a counter in the body; only the later renderings carry the
+/// marker, each the same status and size, so a "render twice and compare" heuristic calls it replayable). The middleware
+/// renders it ONCE, scans that rendering and delivers exactly it: delivered bytes == scanned bytes.
+#[test]
+fn actix_tripwire_delivers_the_error_rendering_it_scanned() {
+    use actix_web::dev::Service;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Debug)]
+    struct Shifty(Arc<AtomicUsize>);
+    impl std::fmt::Display for Shifty {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("shifty")
+        }
+    }
+    impl actix_web::ResponseError for Shifty {
+        fn error_response(&self) -> HttpResponse {
+            let k = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            let tail = if k == 1 { "x".repeat(MARK.len()) } else { MARK.to_string() };
+            HttpResponse::InternalServerError().content_type("text/plain").body(format!("page {}: {}", k, tail))
+        }
+    }
+    async fn call_err(o: Options, renders: Arc<AtomicUsize>) -> (u16, Bytes) {
+        let svc = test::init_service(
+            App::new()
+                .wrap_fn(move |_req, _srv| {
+                    let renders = renders.clone();
+                    async move { Err::<actix_web::dev::ServiceResponse, actix_web::Error>(Shifty(renders).into()) }
+                })
+                .wrap(xdefend::actix::XDefend::new(o))
+                .default_service(web::to(app)),
+        )
+        .await;
+        let res = match svc.call(test::TestRequest::get().uri("/x").to_request()).await {
+            Ok(res) => res.into_parts().1.map_into_boxed_body(),
+            Err(e) => e.error_response(),
+        };
+        let st = res.status().as_u16();
+        (st, to_bytes(res.into_body()).await.unwrap_or_default())
+    }
+    run(async {
+        for mode in [Mode::Block, Mode::Observe] {
+            let seen: Seen = Default::default();
+            let renders = Arc::new(AtomicUsize::new(0));
+            let (st, body) = call_err(opts(mode, None, &seen), renders.clone()).await;
+            let scanned = format!("page 1: {}", "x".repeat(MARK.len()));
+            assert_eq!((st, String::from_utf8_lossy(&body).into_owned()), (500, scanned), "{:?}: the scanned rendering is delivered", mode);
+            assert_eq!(summary(&seen), "", "{:?}", mode);
+            assert_eq!(renders.load(Ordering::SeqCst), 1, "{:?}: rendered once", mode);
+        }
+    });
+}
