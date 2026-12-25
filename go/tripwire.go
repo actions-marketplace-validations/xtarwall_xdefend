@@ -30,8 +30,8 @@ package xdefend
 // If-Range / Accept-Charset (and no charset parameter in Accept) and with Accept-Encoding: identity, so the body it
 // writes is whole, plain and in the server's default charset; a multipart form it parses on that request is removed
 // when it returns (net/http only cleans up the original request's form). The tripwire runs in
-// Middleware only; Check cannot see the response: with ResponseTripwire set, every request Check lets through gets a
-// not_scannable event (Reason "unscanned") and OnError is warned once.
+// Middleware and CheckWrap; Check cannot see the response: with ResponseTripwire set, every request Check lets through
+// gets a not_scannable event (Reason "unscanned") and OnError is warned once.
 
 import (
 	"errors"
@@ -315,7 +315,7 @@ func (g *Guard) tripNotScannable(info Info, reason int, arg string) {
 		case tripReasonUpgrade:
 			msg = "response tripwire: an upgraded / hijacked connection (" + arg + ") writes to the socket directly and is not scanned (each such response gets a not_scannable event)"
 		case tripReasonUnscanned:
-			msg = "response tripwire: Check cannot see the response, so nothing it lets through is scanned; wrap the handler with Middleware instead (each such request gets a not_scannable event)"
+			msg = "response tripwire: Check cannot see the response, so nothing it lets through is scanned; use CheckWrap or wrap the handler with Middleware instead (each such request gets a not_scannable event)"
 		default:
 			msg = "response tripwire: a 206 / Content-Range partial response was delivered with only the part seen scanned (a marker may be split across ranges; each such response gets a not_scannable event)"
 		}

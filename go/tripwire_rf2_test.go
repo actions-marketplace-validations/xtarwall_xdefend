@@ -4,6 +4,7 @@ package xdefend
 // connections and Check with ResponseTripwire set are never silent (not_scannable with a Reason).
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -191,5 +192,86 @@ func TestTripwireCheckIsNeverSilent(t *testing.T) {
 	g2.Check(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
 	if len(evs2) != 0 {
 		t.Fatalf("tripwire off: %q", reasons(evs2))
+	}
+}
+
+// XD021: CheckWrap is the Check path with the response tripwire: positive (block refuses), quiet twin (clean body, no
+// event), over-budget (a marker past maxScan is delivered unseen, never held), observe, panic and Check-only.
+func TestTripwireCheckWrap(t *testing.T) {
+	run := func(g *Guard, body string, path string) (*httptest.ResponseRecorder, bool) {
+		rec := httptest.NewRecorder()
+		pass, w2, r2, done := g.CheckWrap(rec, httptest.NewRequest("GET", path, nil))
+		if !pass {
+			return rec, false
+		}
+		func() {
+			defer done()
+			if r2.Header.Get("Accept-Encoding") == "" && g.Mode() == Block {
+				t.Fatalf("block mode: the handler must see Accept-Encoding: identity")
+			}
+			w2.Header().Set("Content-Type", "text/plain")
+			_, _ = io.WriteString(w2, body)
+		}()
+		return rec, true
+	}
+	var evs []Event
+	var errs []error
+	g := tripGuard(Block, &evs, &errs, nil)
+	rec, pass := run(g, "dump: "+gMark+" end", "/x")
+	if !pass || rec.Code != 403 || strings.Contains(rec.Body.String(), gMark) || actions(evs) != "blocked/1" {
+		t.Fatalf("positive: pass=%v code=%d body=%q events=%s", pass, rec.Code, rec.Body.String(), actions(evs))
+	}
+	evs = nil
+	rec, _ = run(g, "all quiet here", "/x")
+	if rec.Code != 200 || rec.Body.String() != "all quiet here" || len(evs) != 0 {
+		t.Fatalf("quiet twin: code=%d body=%q events=%s", rec.Code, rec.Body.String(), actions(evs))
+	}
+	evs = nil
+	g2 := tripGuard(Block, &evs, &errs, Num(256))
+	long := strings.Repeat("a", 300) + gMark
+	rec, _ = run(g2, long, "/x")
+	if rec.Code != 200 || rec.Body.String() != long || len(evs) != 0 {
+		t.Fatalf("over budget: code=%d len=%d events=%s", rec.Code, rec.Body.Len(), actions(evs))
+	}
+	evs = nil
+	g3 := tripGuard(Observe, &evs, &errs, nil)
+	rec, _ = run(g3, gMark, "/x")
+	if rec.Code != 200 || rec.Body.String() != gMark || actions(evs) != "observed/1" {
+		t.Fatalf("observe: code=%d events=%s", rec.Code, actions(evs))
+	}
+	for _, e := range evs {
+		if e.Reason == "unscanned" {
+			t.Fatalf("CheckWrap must not report unscanned")
+		}
+	}
+	// a request the guard answers: pass false, done is a no-op
+	evs = nil
+	rec, pass = run(g, "x", "/.env")
+	if pass || rec.Code == 200 {
+		t.Fatalf("decoy path should be answered by the guard: pass=%v code=%d", pass, rec.Code)
+	}
+	// panic: nothing held is sent and the panic propagates
+	rec = httptest.NewRecorder()
+	_, w2, _, done := g.CheckWrap(rec, httptest.NewRequest("GET", "/y", nil))
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatalf("the handler's panic must propagate through done")
+			}
+		}()
+		defer done()
+		_, _ = io.WriteString(w2, "held "+gMark)
+		panic("boom")
+	}()
+	if strings.Contains(rec.Body.String(), gMark) {
+		t.Fatalf("panic path leaked held bytes")
+	}
+	// tripwire off: the same pair comes back
+	plain := New(Options{Mode: Block, Hints: Bool(false)})
+	rec = httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/z", nil)
+	_, w3, r3, _ := plain.CheckWrap(rec, req)
+	if w3 != http.ResponseWriter(rec) || r3 != req {
+		t.Fatalf("tripwire off: CheckWrap must hand back w and r unchanged")
 	}
 }
