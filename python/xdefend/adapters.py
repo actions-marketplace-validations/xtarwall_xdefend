@@ -764,6 +764,14 @@ async def _asgi_multipart(scan, replay, receive):
     return scan.result() if total else (None, None)
 
 
+async def _disconnected(receive):
+    """completes when the ASGI server reports the client gone (the request body still unread is drained)."""
+    while True:
+        msg = await receive()
+        if msg.get("type") == "http.disconnect":
+            return
+
+
 def asgi_middleware(guard, app):
     async def middleware(scope, receive, send):
         if scope.get("type") != "http":
@@ -780,6 +788,7 @@ def asgi_middleware(guard, app):
                     "raw_headers": _raw_headers_from_asgi(scope)}
             peer = (scope.get("client") or [None])[0]
             info["ip"] = source_ip(guard, scope, peer, headers.get("x-forwarded-for"))
+            info["request"] = scope  # handed only to a contain trap's identify()
             kind, enc, unread = body_plan(guard, headers)
             views = None
             scan = start_multipart(headers.get("content-type"), guard._max_read, guard._max_upload) if kind == "multipart" and not unread else None
@@ -848,6 +857,9 @@ def asgi_middleware(guard, app):
         if replay.spool is not None:
             replay.spool.close()
         r = d["respond"]
+        if d.get("tarpit"):
+            # TARPIT (contain on): one bounded wait; a client that hangs up (http.disconnect) frees its slot at once
+            await guard.tarpit_async(_disconnected(receive))
         hs = [(b"content-type", SPEC["guard"]["responses"]["contentType"].encode("latin-1"))] + [(k.encode("latin-1"), str(v).encode("latin-1")) for k, v in (r.get("headers") or {}).items()]
         await send({"type": "http.response.start", "status": r["status"], "headers": hs})
         await send({"type": "http.response.body", "body": r["text"].encode("utf-8")})
@@ -1091,6 +1103,7 @@ def wsgi_middleware(guard, app):
         try:
             info = info_from_environ(guard, environ, lambda cap: _read_wsgi_body(environ, cap),
                                      lambda scan: _read_wsgi_all(environ, scan))
+            info["request"] = environ  # handed only to a contain trap's identify()
             d = guard.decide(info)
         except Exception as e:  # fail open
             guard._on_error(e)
@@ -1103,6 +1116,8 @@ def wsgi_middleware(guard, app):
                 return wsgi_call(guard, info, app, environ, start_response)
             return app(environ, start_response)
         r = d["respond"]
+        if d.get("tarpit"):
+            guard.tarpit()  # TARPIT (contain on): one bounded wait (WSGI cannot see a client hang-up)
         ct = SPEC["guard"]["responses"]["contentType"]
         start_response("%d %s" % (r["status"], r["text"]), [("content-type", ct)] + [(k, str(v)) for k, v in (r.get("headers") or {}).items()])
         return [r["text"].encode("utf-8")]

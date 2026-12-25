@@ -129,6 +129,10 @@ class DecoyGuard(object):
                 self._blocked[ip] = self._t() + self._block_ms
         return 0
 
+    def record_of(self, ref):
+        """the decoy id of a honey record (None when ref is not one); records nothing (Guard.honey_read uses it)."""
+        return self._records.get(str(ref)) or None
+
     def record_read(self, ref, info=None):
         """call when your code reads a row; True (and a touch) when ref is one of your honey records."""
         d = self._records.get(str(ref))

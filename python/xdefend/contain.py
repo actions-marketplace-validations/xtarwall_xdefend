@@ -1,0 +1,443 @@
+"""CONTAIN (opt-in, OFF by default): ported from guard.js (makeContain, makeTarpit, containFor, sameOriginScript).
+
+Nothing here runs unless the app sets contain=True AND its OWN mode="block" (allow_block not False) AND supplies the hook
+under `trap`. The guard only CALLS the app's own hooks; it never ends a session, rotates a key or switches anything off
+itself. No network code and no dependency.
+
+  on_evict(identity, ctx)    identity = your identify(info) -> {"user_id", "session_id"} (server-verified only)
+  on_rotate(key_ref, ctx)    key_ref = trap["keys"][canary decoyId] (your own reference, never the canary value)
+  on_isolate(component, ctx) component = trap["components"][decoyId] (a route decoy also needs isolate_on_route)
+  ctx = {"reason", "decoy_id", "source", "method", "path" (no query), "at"}: read-only mappings, strings capped at 256.
+
+Hooks never run on the request path: the hooks of one containment run in order (rotate, isolate, evict) as one asyncio
+task when decide() runs on an event loop (a sync hook goes to the loop's default executor), else on one daemon thread (a
+coroutine hook is run with asyncio.run there). A raise goes to on_error and never changes the answer.
+The tarpit: one bounded wait per tarpitted answer (a decoy route's 404, an already-blocked source's 403), at most
+max_concurrent waiting at once; no free slot = no wait (fail open); a cancelled wait (client hang-up) frees its slot.
+"""
+import re
+import sys
+import threading
+import time
+MappingProxyType = type(type.__dict__)  # types.MappingProxyType, a read-only view (no new import)
+
+
+def _awaitable(x):
+    return hasattr(x, "__await__")
+
+
+def _is_coroutine_fn(f):
+    return bool(getattr(getattr(f, "__code__", None), "co_flags", 0) & 0x80)  # CO_COROUTINE: an async def
+
+HOOKS = ("identify", "on_evict", "on_rotate", "on_isolate")
+_CAMEL = {"identify": "identify", "on_evict": "onEvict", "on_rotate": "onRotate", "on_isolate": "onIsolate",
+          "keys": "keys", "components": "components", "isolate_on_route": "isolateOnRoute",
+          "dedupe_seconds": "dedupeSeconds", "max_per_minute": "maxPerMinute", "tarpit": "tarpit",
+          "delay_ms": "delayMs", "max_concurrent": "maxConcurrent"}
+def _aio():
+    """the asyncio module the HOST already loaded (an ASGI server, Django's async path), or None. This package never
+    imports asyncio (it is on test_package.py's no-network blocklist); contain only uses its sleep, task, wait and
+    executor calls, and only from code that is already running on that host's event loop."""
+    return sys.modules.get("asyncio")
+
+
+def _drive(aw):
+    """run a coroutine hook on a thread with no event loop: asyncio.run when the host loaded asyncio, else one send()
+    (a coroutine that never suspends); one that suspends with no loop to run it is closed and reported."""
+    aio = _aio()
+    if aio is not None:
+        async def _w():
+            return await aw
+        return aio.run(_w())
+    it = aw.__await__()
+    try:
+        it.send(None)
+    except StopIteration as e:
+        return e.value
+    close = getattr(aw, "close", None)
+    if callable(close):
+        close()
+    raise RuntimeError("live guard: an async contain hook suspended with no event loop to run it; use a sync hook")
+
+
+SEEN_MAX = 10000  # per hook: the dedupe table never grows past this (oldest key leaves first)
+_NONPRINT = re.compile(r"[^!-~]")
+
+
+def _get(o, snake):
+    """an option by its snake_case or camelCase name (snake wins), from a dict; None when absent."""
+    if not isinstance(o, dict):
+        return None
+    v = o.get(snake)
+    return o.get(_CAMEL.get(snake, snake)) if v is None else v
+
+
+def _clamp(v, default, lo, hi):
+    """guard.js clamp(): a finite number (bool is not one) clamped to [lo, hi], else the default."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or v in (float("inf"), float("-inf")):
+        return default
+    return max(lo, min(hi, v))
+
+
+def cap_str(v, n):
+    """a non-empty string (or a finite number, as text) capped at n characters; anything else is None."""
+    if isinstance(v, str) and v:
+        return v[:n]
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and v not in (float("inf"), float("-inf")):
+        s = str(int(v)) if float(v).is_integer() else repr(float(v))
+        return s[:n]
+    return None
+
+
+def path_of(u):
+    """the path of a request target: no query or fragment, printable ASCII only, at most 512 characters."""
+    s = "/" if u is None else str(u)
+    if re.match(r"^https?://", s, re.I):
+        m = re.match(r"^https?://[^/?#]*(/[^?#]*)?", s, re.I)
+        s = (m.group(1) if m else None) or "/"
+    s = re.split(r"[?#]", s, maxsplit=1)[0]
+    return _NONPRINT.sub("", s if s.startswith("/") else "/")[:512] or "/"
+
+
+def _hdr(h, n):
+    """a header value (lower-cased, trimmed; "" when absent) from a dict of lower-case names (a list = its first)."""
+    try:
+        v = h.get(n) if h is not None else None
+    except Exception:
+        v = None
+    if isinstance(v, (list, tuple)):
+        v = v[0] if v else None
+    if isinstance(v, bytes):
+        v = v.decode("latin-1")
+    return ("" if v is None else str(v)).strip().lower()
+
+
+def same_origin_script(h):
+    """a decoy-ROUTE hit or a honey read may evict or isolate only for your own page's script calling your own origin:
+    Sec-Fetch-Site same-origin with mode cors / same-origin and dest empty; a browser without Sec-Fetch-* must send an
+    Origin whose host is the Host header. A link, an <img>, a prefetch or a form from another site never qualifies."""
+    site = _hdr(h, "sec-fetch-site")
+    if site:
+        return site == "same-origin" and _hdr(h, "sec-fetch-mode") in ("cors", "same-origin") and _hdr(h, "sec-fetch-dest") == "empty"
+    origin, host = _hdr(h, "origin"), _hdr(h, "host")
+    if not origin or not host or origin == "null":
+        return False
+    m = re.match(r"^[a-z][a-z0-9+.-]*://([^/?#@]*@)?([^/?#]*)", origin)
+    if not m or not m.group(2):
+        return False
+    oh = m.group(2)
+    # URL.host drops the scheme's default port; Host keeps what the client sent
+    if origin.startswith("https://") and oh.endswith(":443"):
+        oh = oh[:-4]
+    elif origin.startswith("http://") and oh.endswith(":80"):
+        oh = oh[:-3]
+    return oh == host
+
+
+class Tarpit(object):
+    """one bounded wait per tarpitted answer: at most max_concurrent waiting at once (WSGI threads and ASGI tasks share
+    the count), each at most delay_ms; no free slot = no wait (fail open). The slot is released in finally."""
+
+    def __init__(self, cfg):
+        c = cfg if isinstance(cfg, dict) else {}
+        self.delay_ms = _clamp(_get(c, "delay_ms"), 5000, 0, 30000)
+        self.max_concurrent = int(_clamp(_get(c, "max_concurrent"), 32, 1, 1024))
+        self._lock = threading.Lock()
+        self.active = self.applied = self.skipped = self.peak = 0
+
+    def _take(self):
+        with self._lock:
+            if self.delay_ms <= 0 or self.active >= self.max_concurrent:
+                self.skipped += 1
+                return False
+            self.active += 1
+            self.applied += 1
+            self.peak = max(self.peak, self.active)
+            return True
+
+    def _give(self):
+        with self._lock:
+            self.active -= 1
+
+    def hold(self, cancel=None):
+        """sync (WSGI / Django): wait delay_ms or until `cancel` (a threading.Event) is set. True = a slot was used."""
+        if cancel is not None and cancel.is_set():
+            with self._lock:
+                self.skipped += 1
+            return False
+        if not self._take():
+            return False
+        try:
+            (cancel or threading.Event()).wait(self.delay_ms / 1000.0)
+        finally:
+            self._give()
+        return True
+
+    async def hold_async(self, disconnected=None):
+        """async (ASGI): asyncio.sleep(delay_ms), cut short when the awaitable `disconnected` completes (the client hung
+        up) or when the task is cancelled; the slot is freed either way. True = a slot was used."""
+        aio = _aio()
+        if aio is None or not self._take():
+            if aio is None:
+                with self._lock:
+                    self.skipped += 1
+            if disconnected is not None and hasattr(disconnected, "close"):
+                disconnected.close()
+            return False
+        asyncio = aio
+        try:
+            if disconnected is None:
+                await asyncio.sleep(self.delay_ms / 1000.0)
+            else:
+                sleep = asyncio.ensure_future(asyncio.sleep(self.delay_ms / 1000.0))
+                gone = asyncio.ensure_future(disconnected)
+                try:
+                    await asyncio.wait({sleep, gone}, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    for f in (sleep, gone):
+                        if not f.done():
+                            f.cancel()
+                    for f in (sleep, gone):
+                        try:
+                            await f
+                        except BaseException:
+                            pass
+        finally:
+            self._give()
+        return True
+
+    def stats(self):
+        with self._lock:
+            return {"active": self.active, "applied": self.applied, "skipped": self.skipped, "peak": self.peak,
+                    "delay_ms": self.delay_ms, "max_concurrent": self.max_concurrent}
+
+
+def _table(v):
+    if not isinstance(v, dict):
+        return {}
+    out = {}
+    for k, x in v.items():
+        if isinstance(k, str) and isinstance(x, str) and 0 < len(x) <= 256:
+            out[k] = x
+            if len(out) >= 1000:
+                break
+    return out
+
+
+class Contain(object):
+    """the app's contain hooks: deduped per (hook, key) for dedupe_seconds, capped per hook per minute (one hook's flood
+    never uses up another's room), never run on the request path; a raise goes to on_error."""
+
+    def __init__(self, trap, on_error, now):
+        self._on_error, self._now = on_error, now
+        self.hooks = {"evict": _get(trap, "on_evict"), "rotate": _get(trap, "on_rotate"), "isolate": _get(trap, "on_isolate")}
+        self.identify = _get(trap, "identify")
+        self.keys, self.components = _table(_get(trap, "keys")), _table(_get(trap, "components"))
+        r = _get(trap, "isolate_on_route")
+        self.route_isolate = set([x for x in r if isinstance(x, str)][:1000]) if isinstance(r, (list, tuple, set, frozenset)) else set()
+        if self.route_isolate and not self.identify:
+            on_error(RuntimeError("live guard: trap.isolate_on_route needs trap.identify (a route isolates only for a verified identity); no route will isolate"))
+        self.per_minute = _clamp(_get(trap, "max_per_minute"), 30, 1, 1000)
+        self.dedupe_ms = _clamp(_get(trap, "dedupe_seconds"), 300, 10, 86400) * 1000
+        self._per = {k: {"seen": {}, "win_at": float("-inf"), "win_n": 0} for k in self.hooks}
+        # a key reference is rotated at most ONCE per process (marked only after the hook returns cleanly); `rotating`
+        # stops two concurrent hits from running the same rotate twice
+        self._rotated, self._rotating = set(), set()
+        self._async_warned = False
+        self._lock = threading.Lock()
+        self._live = set()      # running threads / tasks (strong refs; drain() waits on them in tests)
+        self.called = self.deduped = self.dropped = self.failed = 0
+
+    @property
+    def has_evict(self):
+        return self.hooks["evict"] is not None
+
+    def take(self, kind, key):
+        """dedupe + cap for one hook call; True = the call goes ahead (it is counted as called)."""
+        if self.hooks.get(kind) is None:
+            return False
+        t, k = self._now(), str(key)
+        with self._lock:
+            st = self._per[kind]
+            last = st["seen"].get(k)
+            if kind == "rotate" and (k in self._rotated or k in self._rotating):
+                self.deduped += 1
+                return False
+            if last is not None and t - last < self.dedupe_ms:
+                self.deduped += 1
+                return False
+            if t - st["win_at"] >= 60000:
+                st["win_at"], st["win_n"] = t, 0
+            full = st["win_n"] >= self.per_minute
+            if not full:
+                st["win_n"] += 1
+                st["seen"].pop(k, None)
+                if len(st["seen"]) >= SEEN_MAX:
+                    st["seen"].pop(next(iter(st["seen"])))
+                st["seen"][k] = t
+                if kind == "rotate":
+                    self._rotating.add(k)
+                self.called += 1
+            else:
+                self.dropped += 1
+        if full:
+            self._on_error(RuntimeError("live guard: contain %s cap (%d a minute) reached; hook not called" % (kind, self.per_minute)))
+            return False
+        return True
+
+    def _done(self, kind, key, ok):
+        with self._lock:
+            if kind == "rotate":
+                self._rotating.discard(key)
+                if ok:
+                    self._rotated.add(key)
+            if not ok:
+                self.failed += 1
+
+    def identity(self, req):
+        """identify(req) on the hit request only; a raise = no identity (logged). It must return a SERVER-VERIFIED
+        identity and be synchronous: a coroutine = no identity, on_error told once."""
+        r = None
+        if self.identify is not None:
+            try:
+                r = self.identify(req)
+            except Exception as e:
+                self._on_error(e)
+                r = None
+        if _awaitable(r):
+            close = getattr(r, "close", None)
+            if callable(close):
+                close()
+            if not self._async_warned:
+                self._async_warned = True
+                self._on_error(RuntimeError("live guard: trap.identify returned an awaitable; it must return {user_id, session_id} synchronously (no identity used, nothing evicted or isolated)"))
+            r = None
+        get = (lambda n: _get(r, n) if _get(r, n) is not None else r.get({"user_id": "userId", "session_id": "sessionId"}[n])) if isinstance(r, dict) else (lambda n: getattr(r, n, None))
+        uid = sid = None
+        if r is not None:
+            try:
+                uid, sid = cap_str(get("user_id"), 256), cap_str(get("session_id"), 256)
+            except Exception as e:
+                self._on_error(e)
+        return MappingProxyType({"user_id": uid, "session_id": sid})
+
+    def run(self, calls):
+        """run the hooks of one containment in order, off the request path; calls = [(kind, key, args)]."""
+        if not calls:
+            return
+        loop, aio = None, _aio()
+        if aio is not None:
+            try:
+                loop = aio.get_running_loop()
+            except RuntimeError:
+                loop = None
+        if loop is not None:
+            task = loop.create_task(self._run_async(loop, calls))
+            with self._lock:
+                self._live.add(task)
+            task.add_done_callback(self._forget)
+            return
+        th = threading.Thread(target=self._run_thread, args=(calls,), name="xdefend-contain", daemon=True)
+        with self._lock:
+            self._live.add(th)
+        th.start()
+
+    def _forget(self, x):
+        with self._lock:
+            self._live.discard(x)
+
+    def _run_thread(self, calls):
+        try:
+            for kind, key, args in calls:
+                ok = False
+                try:
+                    r = self.hooks[kind](*args)
+                    if _awaitable(r):
+                        _drive(r)
+                    ok = True
+                except BaseException as e:  # a hook's raise (SystemExit included) never escapes the guard
+                    self._on_error(e)
+                self._done(kind, key, ok)
+        finally:
+            self._forget(threading.current_thread())
+
+    async def _run_async(self, loop, calls):
+        for kind, key, args in calls:
+            ok = False
+            try:
+                f = self.hooks[kind]
+                if _is_coroutine_fn(f):
+                    await f(*args)
+                else:
+                    r = await loop.run_in_executor(None, lambda f=f, a=args: f(*a))
+                    if _awaitable(r):
+                        await r
+                ok = True
+            except BaseException as e:
+                if isinstance(e, _aio().CancelledError):
+                    self._done(kind, key, False)
+                    raise
+                self._on_error(e)
+            self._done(kind, key, ok)
+
+    def drain(self, timeout=5.0):
+        """wait (up to timeout seconds) until every hook started so far has returned (tests; never on the request path).
+        Hook tasks on a running event loop are not waited for here: await them with drain_async()."""
+        end = time.time() + timeout
+        while time.time() < end:
+            with self._lock:
+                ths = [x for x in self._live if isinstance(x, threading.Thread)]
+            if not ths:
+                return True
+            for th in ths:
+                th.join(max(0.0, end - time.time()))
+        return False
+
+    async def drain_async(self, timeout=5.0):
+        with self._lock:
+            tasks = [x for x in self._live if not isinstance(x, threading.Thread)]
+        if tasks:
+            await _aio().wait(tasks, timeout=timeout)
+        return self.drain(timeout)
+
+    def stats(self):
+        with self._lock:
+            return {"called": self.called, "deduped": self.deduped, "dropped": self.dropped, "failed": self.failed}
+
+
+def contain_for(c, on_error, now, reason, info, decoy_id, kind, req):
+    """CONTAIN, on a high-confidence signal only: the request that ITSELF hit a decoy route, presented a canary key, or
+    read a honey record. rotate (a mapped canary), then isolate (a mapped decoy), then evict (a verified identity). A
+    route hit or a honey read acts only on a same-origin script request carrying a verified identity."""
+    if not isinstance(decoy_id, str):
+        return
+    try:
+        t = now()
+        at = int(t) if isinstance(t, float) and t.is_integer() else t
+    except Exception:
+        at = None
+    ctx = MappingProxyType({"reason": reason, "decoy_id": decoy_id[:256], "source": cap_str(info.get("ip"), 64),
+                            "method": cap_str(info.get("method"), 16), "path": path_of(info.get("url")), "at": at})
+    canary = kind == "canary"
+    calls = []
+    if canary:
+        ref = c.keys.get(decoy_id)
+        if ref and c.take("rotate", ref):
+            calls.append(("rotate", ref, (ref, ctx)))
+    if canary or same_origin_script(info.get("headers")):
+        comp = c.components.get(decoy_id)
+        want_isolate = bool(comp) and (kind != "route" or decoy_id in c.route_isolate)
+        if want_isolate or c.has_evict:
+            if c.identify is None:
+                if canary and want_isolate and c.take("isolate", comp):
+                    calls.append(("isolate", comp, (comp, ctx)))
+            else:
+                ident = c.identity(req if req is not None else info)
+                known = ident["session_id"] is not None or ident["user_id"] is not None
+                if want_isolate and (canary or known) and c.take("isolate", comp):
+                    calls.append(("isolate", comp, (comp, ctx)))
+                if c.has_evict and known:
+                    k = "%s|%s" % (ident["session_id"] or "", ident["user_id"] or "")
+                    if c.take("evict", k):
+                        calls.append(("evict", k, (ident, ctx)))
+    c.run(calls)

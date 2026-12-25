@@ -136,6 +136,7 @@ class XDefendMiddleware(object):
                 request._stream = spool_stream(request._stream, cl, scan)
                 return True
             info = info_from_environ(self.guard, request.META, read_body, read_all)
+            info["request"] = request  # handed only to a contain trap's identify()
             d = self.guard.decide(info)
         except Exception as e:  # fail open
             self.guard._on_error(e)
@@ -170,6 +171,8 @@ class XDefendMiddleware(object):
             return self._acall(request)
         answer, go = self._before(request)
         if go is None:
+            if getattr(answer, "_xdefend_tarpit", False):
+                self.guard.tarpit()  # TARPIT (contain on): one bounded wait before the 404 / 403
             return answer
         info, trip, token = go
         try:
@@ -190,6 +193,8 @@ class XDefendMiddleware(object):
         run_sync = _sync_runner()
         answer, go = await run_sync(self._before)(request)
         if go is None:
+            if getattr(answer, "_xdefend_tarpit", False):
+                await self.guard.tarpit_async()  # TARPIT: asyncio.sleep on the loop, cancelled with the request
             return answer
         info, trip, token = go
         try:
@@ -207,4 +212,6 @@ class XDefendMiddleware(object):
         resp = HttpResponse(r["text"], status=r["status"], content_type=SPEC["guard"]["responses"]["contentType"])
         for k, v in (r.get("headers") or {}).items():
             resp[k] = str(v)
+        if d.get("tarpit"):
+            resp._xdefend_tarpit = True
         return resp
