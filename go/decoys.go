@@ -242,6 +242,9 @@ func (d *DecoyGuard) evict(now float64) {
 	}
 }
 
+// RecordOf returns the decoy id of a honey record ("" when ref is not one); it records nothing (Guard.HoneyRead uses it).
+func (d *DecoyGuard) RecordOf(ref string) string { return d.records[ref] }
+
 // RecordRead: call it when your code reads a row; true (and a touch) when ref is one of your honey records.
 func (d *DecoyGuard) RecordRead(ref string, info Info) bool {
 	id, ok := d.records[ref]

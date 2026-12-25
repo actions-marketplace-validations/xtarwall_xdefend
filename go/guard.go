@@ -57,6 +57,8 @@ type Info struct {
 	// or array is walked whole by the SSRF rule, as a body your app already parsed), or any other Go value (encoded
 	// as encoding/json would, then read the same way). nil = no body.
 	Body any
+	// Request (optional): the framework's own request, handed only to a contain Trap.Identify (InfoFrom fills it).
+	Request *http.Request
 }
 
 // Response is the answer the guard gives instead of your handler.
@@ -71,6 +73,8 @@ type Response struct {
 type Decision struct {
 	Respond *Response
 	Rule    string
+	// Tarpit (contain on): hold the answer with Guard.Tarpit(r.Context()) before writing it (Check does it itself).
+	Tarpit bool
 }
 
 // RateLimit: a source that matches Matches rules within PerSeconds is held (429) for HoldSeconds. nil fields take
@@ -143,6 +147,11 @@ type Options struct {
 	// ResponseTripwire (opt-in, default nil = off): Middleware scans the OUTGOING response for your planted
 	// honey-markers; block mode refuses a response carrying one (403), observe mode records it (see tripwire.go).
 	ResponseTripwire *ResponseTripwire
+	// Contain (opt-in, default false): with your OWN Mode: Block (AllowBlock not false), the guard calls the hooks you
+	// supply in Trap on a high-confidence signal (a decoy route, a canary key, a honey read), and holds the decoy
+	// route's 404 and a blocked source's 403 in the Trap.Tarpit (see contain.go).
+	Contain bool
+	Trap    *Trap
 }
 
 // Bool returns a pointer to b, for the optional switches of Options (Hints: xdefend.Bool(false)).
@@ -391,6 +400,8 @@ type Guard struct {
 	trip              *tripConfig                  // response tripwire; nil = off
 	tripWarned        [tripReasonCount]atomic.Bool // the one not_scannable warning per guard per reason (tripReasonNames)
 	lateWarned        atomic.Bool                  // the one late_write_refused warning per guard (a write after done, block mode)
+	contain           *containHooks                // contain hooks; nil = off
+	tarpit            *tarpit                      // contain tarpit; nil = off
 
 	mu       sync.Mutex
 	lastNow  float64
@@ -485,6 +496,7 @@ func New(o Options) *Guard {
 	g.identityOf = o.IdentityOf
 	g.identityDeny = o.IdentityOf != nil && len(g.denySet) > 0
 	g.identityTimeoutMs = clampOpt(o.IdentityTimeoutMs, identityTimeout)
+	g.setupContain(o)
 	return g
 }
 
@@ -822,7 +834,8 @@ func (g *Guard) Decide(info Info) (d Decision) {
 	g.mu.Lock()
 	if blocking && g.isBlocked(info.IP) {
 		g.mu.Unlock()
-		return Decision{Respond: respond(R.Blocked)}
+		// TARPIT (contain on): an already-blocked source's 403 goes out after one bounded wait; no hook fires here
+		return Decision{Respond: respond(R.Blocked), Tarpit: g.tarpit != nil}
 	}
 	wait := 0.0
 	if blocking {
@@ -839,8 +852,16 @@ func (g *Guard) Decide(info Info) (d Decision) {
 			g.blockIP(info.IP, g.blockMs)
 			g.mu.Unlock()
 			g.emit(func() Event { return g.buildEvent("decoy_hit", "blocked", "", hit.DecoyID, info) })
+			if blocking {
+				reason := "canary_key"
+				if hit.Kind == "route" {
+					reason = "decoy_route"
+				}
+				g.containFor(reason, info, hit.DecoyID, hit.Kind)
+			}
 			if hit.Kind == "route" {
-				return Decision{Respond: respond(R.DecoyRoute)}
+				// TARPIT: decoy routes only, never a canary's 401
+				return Decision{Respond: respond(R.DecoyRoute), Tarpit: blocking && g.tarpit != nil}
 			}
 			return Decision{Respond: respond(R.DecoyCanary)}
 		}

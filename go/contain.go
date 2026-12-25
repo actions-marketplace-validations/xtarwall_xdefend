@@ -1,0 +1,548 @@
+package xdefend
+
+// CONTAIN (opt-in, OFF by default), ported from guard.js (makeContain, makeTarpit, containFor, sameOriginScript).
+//
+// Nothing here runs unless the app sets Options.Contain AND its OWN Mode: Block (AllowBlock not false) AND supplies the
+// hook under Options.Trap. The guard only CALLS the app's own hooks; it never ends a session, rotates a key or switches
+// anything off itself. No network code and no dependency.
+//
+// Signals: the request that ITSELF hit a decoy route, presented a canary key, or read a honey record (HoneyRead).
+// Never a later request from the now-blocked source (behind a shared IP or NAT that may be another user). The hooks of
+// one containment run in order (rotate, isolate, evict) on one goroutine, never on the request path; a returned error
+// or a panic goes to OnError and never changes the answer. The tarpit delays a decoy route's 404 and an already-blocked
+// source's 403 by one bounded wait: at most MaxConcurrent at once, no free slot = no wait (fail open), and the wait ends
+// when the request's context is done (the client hung up).
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+// Identity is what Trap.Identify returns: a SERVER-VERIFIED identity only (a session your app already checked, a JWT
+// whose signature you verified), never a raw header or an unverified token. "" = unknown.
+type Identity struct {
+	UserID, SessionID string
+}
+
+// ContainContext is passed (by value: the hook cannot change the guard's copy) to every contain hook. Reason is
+// "decoy_route", "canary_key" or "honey_record"; Path has no query string; At is the guard's clock in ms. Strings are
+// capped at 256 characters; nothing from headers or bodies is passed, never the canary value.
+type ContainContext struct {
+	Reason, DecoyID, Source, Method, Path string
+	At                                    float64
+}
+
+// Tarpit: DelayMs (default 5000, 0..30000) and MaxConcurrent (default 32, 1..1024). nil fields take the defaults.
+type Tarpit struct {
+	DelayMs, MaxConcurrent *float64
+}
+
+// Trap holds the contain hooks (Options.Trap). Leave a hook nil and it is never called.
+type Trap struct {
+	// Identify reads the hit request's identity: use info.Request (the *http.Request; Check, CheckWrap, Middleware and
+	// HoneyRead fill it; info.Headers holds lower-case names, so read your session from the request). It must be fast
+	// and synchronous; a panic = no identity (OnError told).
+	Identify func(info Info) Identity
+	// OnEvict ends that identity's session (decoy route and honey read: only on a same-origin script request).
+	OnEvict func(id Identity, ctx ContainContext) error
+	// OnRotate rotates the key you mapped in Keys for the canary presented (once per key reference per process).
+	OnRotate func(keyRef string, ctx ContainContext) error
+	// OnIsolate fences off the component you mapped in Components (a route decoy also needs IsolateOnRoute).
+	OnIsolate func(component string, ctx ContainContext) error
+	// Keys: canary decoy id -> your own key reference. Components: decoy id -> your component. At most 1,000 each,
+	// values 1..256 characters.
+	Keys, Components map[string]string
+	// IsolateOnRoute: route decoy ids that may isolate (needs Identify; a same-origin script request with an identity).
+	IsolateOnRoute []string
+	// DedupeSeconds: each (hook, key) at most once per this (default 300, 10..86400). MaxPerMinute: each hook at most
+	// this many calls a minute (default 30, 1..1000).
+	DedupeSeconds, MaxPerMinute *float64
+	// Tarpit (optional): the bounded wait on a decoy route's 404 and an already-blocked source's 403.
+	Tarpit *Tarpit
+}
+
+// TarpitStats and HookStats are the counters Contain reports.
+type TarpitStats struct {
+	Active, Applied, Skipped, Peak int
+	DelayMs                        float64
+	MaxConcurrent                  int
+}
+
+type HookStats struct{ Called, Deduped, Dropped, Failed int }
+
+// ContainStats is Guard.Contain(): whether contain is on, and the tarpit's and the hooks' counters (nil when off).
+type ContainStats struct {
+	On     bool
+	Tarpit *TarpitStats
+	Hooks  *HookStats
+}
+
+const containSeenMax = 10000 // per hook: the dedupe table never grows past this (oldest key leaves first)
+
+func clampF(v *float64, def, lo, hi float64) float64 {
+	if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) {
+		return def
+	}
+	return math.Max(lo, math.Min(hi, *v))
+}
+
+// capRunes caps s at n characters (never splitting a UTF-8 sequence).
+func capRunes(s string, n int) string {
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	i := 0
+	for j := range s {
+		if i == n {
+			return s[:j]
+		}
+		i++
+	}
+	return s
+}
+
+// ---- tarpit -----------------------------------------------------------------------------------------------------
+
+type tarpit struct {
+	delayMs       float64
+	maxConcurrent int
+	mu            sync.Mutex
+	st            TarpitStats
+}
+
+func newTarpit(c *Tarpit) *tarpit {
+	if c == nil {
+		c = &Tarpit{}
+	}
+	t := &tarpit{delayMs: clampF(c.DelayMs, 5000, 0, 30000), maxConcurrent: int(clampF(c.MaxConcurrent, 32, 1, 1024))}
+	t.st.DelayMs, t.st.MaxConcurrent = t.delayMs, t.maxConcurrent
+	return t
+}
+
+// hold waits delayMs or until ctx is done; true = a slot was used. No free slot (or a done ctx) = no wait.
+func (t *tarpit) hold(ctx context.Context) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	t.mu.Lock()
+	if t.delayMs <= 0 || t.st.Active >= t.maxConcurrent || ctx.Err() != nil {
+		t.st.Skipped++
+		t.mu.Unlock()
+		return false
+	}
+	t.st.Active++
+	t.st.Applied++
+	if t.st.Active > t.st.Peak {
+		t.st.Peak = t.st.Active
+	}
+	t.mu.Unlock()
+	defer func() {
+		t.mu.Lock()
+		t.st.Active--
+		t.mu.Unlock()
+	}()
+	tm := time.NewTimer(time.Duration(t.delayMs * float64(time.Millisecond)))
+	defer tm.Stop()
+	select {
+	case <-tm.C:
+	case <-ctx.Done():
+	}
+	return true
+}
+
+func (t *tarpit) stats() *TarpitStats {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	s := t.st
+	return &s
+}
+
+// ---- hooks ------------------------------------------------------------------------------------------------------
+
+type hookState struct {
+	seen  *omap[float64]
+	winAt float64
+	winN  float64
+}
+
+type containHooks struct {
+	trap         Trap
+	keys, comps  map[string]string
+	routeIsolate map[string]bool
+	perMinute    float64
+	dedupeMs     float64
+	onErr        func(error)
+	now          func() float64
+
+	mu                sync.Mutex
+	per               map[string]*hookState
+	rotated, rotating map[string]bool
+	st                HookStats
+	wg                sync.WaitGroup // running containments (tests wait on it; never the request path)
+}
+
+type hookCall struct {
+	kind, key string
+	run       func() error
+}
+
+func containTable(m map[string]string) map[string]string {
+	out := map[string]string{}
+	for k, v := range m {
+		if len(out) >= 1000 {
+			break
+		}
+		if n := utf8.RuneCountInString(v); n > 0 && n <= 256 {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func newContain(t *Trap, onErr func(error), now func() float64) *containHooks {
+	c := &containHooks{trap: *t, keys: containTable(t.Keys), comps: containTable(t.Components), routeIsolate: map[string]bool{},
+		perMinute: clampF(t.MaxPerMinute, 30, 1, 1000), dedupeMs: clampF(t.DedupeSeconds, 300, 10, 86400) * 1000,
+		onErr: onErr, now: now, per: map[string]*hookState{}, rotated: map[string]bool{}, rotating: map[string]bool{}}
+	for i, d := range t.IsolateOnRoute {
+		if i >= 1000 {
+			break
+		}
+		c.routeIsolate[d] = true
+	}
+	if len(c.routeIsolate) > 0 && t.Identify == nil {
+		onErr(errors.New("live guard: trap.IsolateOnRoute needs trap.Identify (a route isolates only for a verified identity); no route will isolate"))
+	}
+	for _, k := range []string{"evict", "rotate", "isolate"} {
+		c.per[k] = &hookState{seen: newOmap[float64](), winAt: math.Inf(-1)}
+	}
+	return c
+}
+
+func (c *containHooks) has(kind string) bool {
+	switch kind {
+	case "evict":
+		return c.trap.OnEvict != nil
+	case "rotate":
+		return c.trap.OnRotate != nil
+	case "isolate":
+		return c.trap.OnIsolate != nil
+	}
+	return false
+}
+
+// take applies dedupe and the per-minute cap to one hook call; true = it goes ahead (counted as called).
+func (c *containHooks) take(kind, key string) bool {
+	if !c.has(kind) {
+		return false
+	}
+	t := c.now()
+	c.mu.Lock()
+	st := c.per[kind]
+	if kind == "rotate" && (c.rotated[key] || c.rotating[key]) {
+		c.st.Deduped++
+		c.mu.Unlock()
+		return false
+	}
+	if last, ok := st.seen.get(key); ok && t-last < c.dedupeMs {
+		c.st.Deduped++
+		c.mu.Unlock()
+		return false
+	}
+	if t-st.winAt >= 60000 {
+		st.winAt, st.winN = t, 0
+	}
+	if st.winN >= c.perMinute {
+		c.st.Dropped++
+		c.mu.Unlock()
+		c.onErr(fmt.Errorf("live guard: contain %s cap (%d a minute) reached; hook not called", kind, int(c.perMinute)))
+		return false
+	}
+	st.winN++
+	st.seen.del(key)
+	if st.seen.size() >= containSeenMax {
+		if k, _, ok := st.seen.first(); ok {
+			st.seen.del(k)
+		}
+	}
+	st.seen.set(key, t)
+	if kind == "rotate" {
+		c.rotating[key] = true
+	}
+	c.st.Called++
+	c.mu.Unlock()
+	return true
+}
+
+func (c *containHooks) done(kind, key string, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if kind == "rotate" {
+		delete(c.rotating, key)
+		if ok {
+			c.rotated[key] = true
+		}
+	}
+	if !ok {
+		c.st.Failed++
+	}
+}
+
+// identity calls Identify on the hit request only; a panic = no identity (OnError told).
+func (c *containHooks) identity(info Info) (id Identity) {
+	defer func() {
+		if e := recover(); e != nil {
+			c.onErr(fmt.Errorf("live guard: trap.Identify: %v", e))
+			id = Identity{}
+		}
+	}()
+	r := c.trap.Identify(info)
+	return Identity{UserID: capRunes(r.UserID, 256), SessionID: capRunes(r.SessionID, 256)}
+}
+
+// run runs the hooks of one containment in order on one goroutine.
+func (c *containHooks) run(calls []hookCall) {
+	if len(calls) == 0 {
+		return
+	}
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		for _, h := range calls {
+			ok := func() (ok bool) {
+				defer func() {
+					if e := recover(); e != nil {
+						c.onErr(fmt.Errorf("live guard: contain %s hook panicked: %v", h.kind, e))
+						ok = false
+					}
+				}()
+				if err := h.run(); err != nil {
+					c.onErr(err)
+					return false
+				}
+				return true
+			}()
+			c.done(h.kind, h.key, ok)
+		}
+	}()
+}
+
+func (c *containHooks) stats() *HookStats {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := c.st
+	return &s
+}
+
+// ---- the signal path --------------------------------------------------------------------------------------------
+
+func hdrLower(h http.Header, n string) string {
+	if h == nil {
+		return ""
+	}
+	v := h.Get(n)
+	if v == "" {
+		if vs := h[strings.ToLower(n)]; len(vs) > 0 {
+			v = vs[0]
+		}
+	}
+	return strings.ToLower(strings.TrimSpace(v))
+}
+
+// sameOriginScript: a decoy-ROUTE hit or a honey read may evict or isolate only for your own page's script calling
+// your own origin (Sec-Fetch-Site same-origin, mode cors / same-origin, dest empty; without Sec-Fetch-* an Origin whose
+// host is the Host header). A link, an <img>, a prefetch or a form from another site never qualifies.
+func sameOriginScript(h http.Header, host string) bool {
+	if site := hdrLower(h, "sec-fetch-site"); site != "" {
+		m := hdrLower(h, "sec-fetch-mode")
+		return site == "same-origin" && (m == "cors" || m == "same-origin") && hdrLower(h, "sec-fetch-dest") == "empty"
+	}
+	origin := hdrLower(h, "origin")
+	if host == "" {
+		host = hdrLower(h, "host")
+	}
+	host = strings.ToLower(strings.TrimSpace(host))
+	if origin == "" || host == "" || origin == "null" {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	oh := u.Host
+	if (u.Scheme == "https" && strings.HasSuffix(oh, ":443")) || (u.Scheme == "http" && strings.HasSuffix(oh, ":80")) {
+		oh = oh[:strings.LastIndexByte(oh, ':')] // URL.host drops the scheme's default port
+	}
+	return oh == host
+}
+
+// pathOf is the path of a request target: no query or fragment, printable ASCII only, at most 512 characters.
+func pathOf(s string) string {
+	if s == "" {
+		s = "/"
+	}
+	if l := strings.ToLower(s); strings.HasPrefix(l, "http://") || strings.HasPrefix(l, "https://") {
+		if u, err := url.Parse(s); err == nil {
+			s = u.EscapedPath()
+		} else {
+			s = "/"
+		}
+	}
+	if i := strings.IndexAny(s, "?#"); i >= 0 {
+		s = s[:i]
+	}
+	if !strings.HasPrefix(s, "/") {
+		s = "/"
+	}
+	var b strings.Builder
+	for i := 0; i < len(s) && b.Len() < 512; i++ {
+		if s[i] >= '!' && s[i] <= '~' {
+			b.WriteByte(s[i])
+		}
+	}
+	if b.Len() == 0 {
+		return "/"
+	}
+	return b.String()
+}
+
+// containFor runs the contain hooks for one high-confidence signal (block mode, contain on).
+func (g *Guard) containFor(reason string, info Info, decoyID, kind string) {
+	c := g.contain
+	if c == nil || g.Mode() != Block || decoyID == "" {
+		return
+	}
+	defer func() {
+		if e := recover(); e != nil { // never changes the answer
+			g.onError(fmt.Errorf("xdefend: contain: %v", e))
+		}
+	}()
+	ctx := ContainContext{Reason: reason, DecoyID: capRunes(decoyID, 256), Source: capRunes(info.IP, 64),
+		Method: capRunes(info.Method, 16), Path: pathOf(info.URL), At: g.stamp()}
+	canary := kind == "canary"
+	var calls []hookCall
+	if canary {
+		if ref := c.keys[decoyID]; ref != "" && c.take("rotate", ref) {
+			calls = append(calls, hookCall{"rotate", ref, func() error { return c.trap.OnRotate(ref, ctx) }})
+		}
+	}
+	host := ""
+	if info.Request != nil {
+		host = info.Request.Host
+	}
+	if canary || sameOriginScript(info.Headers, host) {
+		comp := c.comps[decoyID]
+		wantIsolate := comp != "" && (kind != "route" || c.routeIsolate[decoyID])
+		if wantIsolate || c.has("evict") {
+			if c.trap.Identify == nil {
+				if canary && wantIsolate && c.take("isolate", comp) {
+					calls = append(calls, hookCall{"isolate", comp, func() error { return c.trap.OnIsolate(comp, ctx) }})
+				}
+			} else {
+				id := c.identity(info)
+				known := id.SessionID != "" || id.UserID != ""
+				if wantIsolate && (canary || known) && c.take("isolate", comp) {
+					calls = append(calls, hookCall{"isolate", comp, func() error { return c.trap.OnIsolate(comp, ctx) }})
+				}
+				if known {
+					if k := id.SessionID + "|" + id.UserID; c.take("evict", k) {
+						calls = append(calls, hookCall{"evict", k, func() error { return c.trap.OnEvict(id, ctx) }})
+					}
+				}
+			}
+		}
+	}
+	c.run(calls)
+}
+
+// Tarpit holds the answer of a Decision with Tarpit set (Decide callers on other frameworks): call it before
+// answering. One bounded wait that ends early when ctx is done (pass r.Context()). false = no wait (contain off, or
+// no free slot). Check, CheckWrap and Middleware call it themselves.
+func (g *Guard) Tarpit(ctx context.Context) (held bool) {
+	if g.tarpit == nil {
+		return false
+	}
+	defer func() {
+		if e := recover(); e != nil {
+			g.onError(fmt.Errorf("xdefend: tarpit: %v", e))
+			held = false
+		}
+	}()
+	return g.tarpit.hold(ctx)
+}
+
+// HoneyRead: your code read a row; when ref is one of the decoy guard's honey records, the reader's source is blocked
+// (as a decoy hit) and the contain hooks run (when on). ip: a source address you trust ("" = the guard's own rules:
+// IPOf, ProxyHops, the peer). Returns the decoy id and true, or "", false (not a honey record). Never panics.
+func (g *Guard) HoneyRead(ref string, r *http.Request, ip string) (decoyID string, ok bool) {
+	defer func() {
+		if e := recover(); e != nil {
+			g.onError(fmt.Errorf("xdefend: HoneyRead: %v", e))
+			decoyID, ok = "", false
+		}
+	}()
+	if g.decoys == nil {
+		return "", false
+	}
+	id := g.decoys.RecordOf(ref)
+	if id == "" {
+		return "", false
+	}
+	info := Info{URL: "/"}
+	if r != nil {
+		info = Info{Method: r.Method, URL: requestTarget(r), Headers: nodeHeaders(r.Header), RawHeaders: r.Header, Request: r}
+		if g.ipOf != nil {
+			info.IP = g.callIPOf(r)
+		} else {
+			info.IP = g.ipFrom(splitHostPort(r.RemoteAddr), strings.Join(r.Header.Values("X-Forwarded-For"), ", "))
+		}
+	}
+	if ip != "" && ipRe.MatchString(ip) {
+		info.IP = ip
+	}
+	g.mu.Lock()
+	g.blockIP(info.IP, g.blockMs)
+	g.mu.Unlock()
+	g.containFor("honey_record", info, id, "record")
+	return id, true
+}
+
+// Contain reports whether contain is on, and the tarpit's and the hooks' counters.
+func (g *Guard) Contain() ContainStats {
+	s := ContainStats{On: g.contain != nil}
+	if g.tarpit != nil {
+		s.Tarpit = g.tarpit.stats()
+	}
+	if g.contain != nil {
+		s.Hooks = g.contain.stats()
+	}
+	return s
+}
+
+// setupContain wires Options.Contain / Options.Trap at New.
+func (g *Guard) setupContain(o Options) {
+	t := o.Trap
+	if t == nil {
+		return
+	}
+	wants := t.Identify != nil || t.OnEvict != nil || t.OnRotate != nil || t.OnIsolate != nil || t.Tarpit != nil
+	on := o.Contain && g.localMode == Block && g.allowBlock
+	if wants && !on {
+		g.onError(errors.New(`live guard: contain hooks / tarpit are configured but off (they need Contain: true, Mode: Block and AllowBlock not false); nothing will be called`))
+		return
+	}
+	if !on {
+		return
+	}
+	g.contain = newContain(t, g.onError, g.stamp)
+	if t.Tarpit != nil {
+		g.tarpit = newTarpit(t.Tarpit)
+	}
+}
