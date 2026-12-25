@@ -83,6 +83,10 @@ final class SharedState
     public const CAP = 'xdefend shared state: store cap reached for a network; this new block / hold is not carried over (existing ones stay)';
     /** none of the default folders is usable (another local user owns it, or it is open to others or a symlink; the home one also when it is, holds or sits under the document root) */
     public const NO_FOLDER = 'xdefend shared state: the default store folders are refused (owned by another user, open to others or a symlink; ~/.cache/xdefend also when the home folder is, holds or sits under the document root); set XDEFEND_SHARED_STATE_DIR (or the sharedState dir option) to a 0700 folder of yours';
+    /** an APCu blob older than its record's freshness counter (a replayed blob), or counted with the counter gone */
+    public const STALE = 'xdefend shared state: APCu store older than its freshness counter (replayed?); treated as empty';
+    /** apcu_store() refused the record (APCu memory full or the entry too big) */
+    public const APCU_FULL = 'xdefend shared state: APCu refused the write (cache full?); this change kept in this request only';
     private const VERSION = 2;
     /** the bounded lock wait (FIX-LIST item 23): a rule match waits about 1 ms in all, a decoy block about 25 ms */
     public const LOCK_BUDGET_NS = 1000000;
@@ -209,6 +213,9 @@ final class SharedState
                 return apcu_add($a[0], $a[1], $a[2]);
             case 'delete':
                 return apcu_delete($a[0]);
+            case 'inc':
+                $v = apcu_inc($a[0], 1, $ok, $a[1]);
+                return $ok && is_int($v) ? $v : false;
         }
         throw new \LogicException('xdefend shared state: unknown APCu op');
     }
@@ -364,7 +371,7 @@ final class SharedState
     {
         if ($this->backend === 'apcu') {
             $v = self::apcu('fetch', $this->apcuName('r:' . $rid));
-            return is_string($v) ? $this->unmac($v, $rid) : null;
+            return is_string($v) ? $this->fresh($this->unmac($v, $rid), $rid) : null;
         }
         $path = $this->file('r-' . $rid . '.json');
         clearstatcache(true, $path);
@@ -511,13 +518,49 @@ final class SharedState
             if ($out === null) {
                 return; // nothing changed: no rewrite
             }
-            self::apcu('store', $this->apcuName('r:' . $rid), $this->mac(self::encode($out), $rid), self::ttl($out));
+            // the freshness counter (0.1.8 item 2): the blob carries the record's next count inside its MAC; the blob is
+            // stored FIRST and the counter raised after, so an unlocked reader in between sees blob >= counter (fresh),
+            // never a false replay. A counter raised by someone else (or not a number) is superseded by this write.
+            $ctr = $this->apcuName('n:' . $rid);
+            $c = self::apcu('fetch', $ctr);
+            $n = (is_int($c) && $c > 0 ? $c : 0) + 1;
+            $out['n'] = $n;
+            if (!self::apcu('store', $this->apcuName('r:' . $rid), $this->mac(self::encode($out), $rid), self::ttl($out))) {
+                throw new \RuntimeException(self::APCU_FULL);
+            }
+            if (self::apcu('inc', $ctr, 0) !== $n) {
+                self::apcu('store', $ctr, $n, 0);
+            }
         } finally {
             $cur = self::apcu('fetch', $lock);
             if (is_string($cur) && hash_equals($token, $cur)) {
                 self::apcu('delete', $lock);
             }
         }
+    }
+
+    /**
+     * APCu freshness (0.1.8 item 2): a MACed blob whose count 'n' is below the record's counter (a separate APCu key
+     * raised on every write, no TTL) is an OLDER blob written back (replay): not trusted, treated as empty and reported
+     * once (STALE), as a failed MAC is; the next write supersedes it. A counted blob with its counter key gone (deleted to
+     * make a replay pass) is refused the same way. A blob with no count (written by 0.1.7) is read only while no counter
+     * exists. Anyone who can write APCu can still wipe the state (treated as empty); what this stops is an older valid
+     * blob being TRUSTED again.
+     */
+    private function fresh(?array $t, string $rid): ?array
+    {
+        if ($t === null) {
+            return null;
+        }
+        $n = $t['n'] ?? 0;
+        unset($t['n']);
+        $c = self::apcu('fetch', $this->apcuName('n:' . $rid));
+        $ok = is_int($n) && $n >= 0 && ($c === null ? $n === 0 : (is_int($c) && $n >= $c));
+        if (!$ok) {
+            $this->unusable(self::STALE);
+            return null;
+        }
+        return $t;
     }
 
     /** the MAC binds the blob to its record (a blob copied to another record's key fails it) */

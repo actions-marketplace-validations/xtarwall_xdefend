@@ -101,7 +101,15 @@ Options (as in JS, camelCase): `mode`, `allowBlock`, `disable`, `decoys` (a `Dec
 | Symfony `RequestSubscriber` | a real `HttpKernel` + `EventDispatcher` handling `Request::create(...)` |
 | Laravel `Middleware` | `Illuminate\Http\Request` objects through `handle()` (illuminate/http); a full Laravel app kernel is not booted in CI |
 
-Not tested, so a **sketch**: Laravel Octane, RoadRunner, Swoole, FrankenPHP worker mode.
+Not tested in a real worker runtime, so a **sketch**: Laravel Octane, RoadRunner, Swoole, FrankenPHP worker mode.
+
+**Trusted proxies in a worker:** Symfony keeps the trusted-proxy list in a process static, so in a long-lived worker a
+list set during one request (Laravel's `TrustProxies` running after XDefend; with `'*'` it trusts that caller's own
+address) would still be there for the next request. The Laravel middleware and the Symfony subscriber put such a list
+back to what they saw before it was set, when the next request reaches them, so every request is judged as a fresh
+PHP-FPM request would be. A list set at boot (Symfony's `framework.trusted_proxies`) or by `TrustProxies` running
+before XDefend is never changed. Tested with several requests in one process (`tests/FrameworkTest.php`, "octane"),
+not in a running Octane or RoadRunner server. Register XDefend after `TrustProxies` either way (see Laravel below).
 
 **Worker runtimes (one PHP process serves many requests):** use the PSR-15, Symfony or Laravel adapter, which decide on
 the request object they are handed. `prepend.php` runs once per worker boot, not per request, so it guards nothing
@@ -239,13 +247,23 @@ guard object lives across requests there and already keeps the tables.
   `prepend.php`). APCu memory belongs to the PHP-FPM master and is shared by **every pool** that master forks, pools
   running as other users included, so **use APCu only when the whole PHP-FPM master (every pool) serves this one app**.
   A co-tenant in another pool cannot forge a blob or get anyone blocked (the MAC key is in your `0600` file), but it can
-  delete, replay or lock your records and so turn carry-over off. One APCu key per record (256 at most, picked as for the files), each with its own TTL and its own lock. Each
+  delete or lock your records, or put an older one back, and so turn carry-over off (it cannot get an older record
+  trusted again: see the freshness counter below). One APCu key per record (256 at most, picked as for the files), each with its own TTL and its own lock. Each
   blob is MACed (HMAC-SHA-256, bound to its record) with the key from the `0600` file (the key is never put in APCu),
   so a tampered entry is treated as empty; it is written only while this request holds the lock (a random owner token,
   released only by its owner, tried for about 1 ms after a match and about 25 ms after a decoy touch; if it stays busy the change is kept for this request only and
   `onError` is told once);
-  its TTL covers every block and hold end and every repeat-match window (window start + 2 x `perSeconds`). APCu is not
-  loaded in the test PHP: this path is run against an in-process stand-in for APCu in `tests/SharedStateTest.php`.
+  its TTL covers every block and hold end and every repeat-match window (window start + 2 x `perSeconds`). Each record
+  also has a **freshness counter** (a second APCu key, no TTL, raised on every write) and each blob carries its count
+  inside the MAC: an older valid blob written back (a replay) is below the counter, so it is treated as empty and
+  `onError` is told once, as for a failed MAC, and the next write replaces it. Anyone who can write APCu can still wipe
+  your records (treated as empty); the counter stops an older record being trusted again, not that. A record written by
+  0.1.8 or earlier (no count) is still read until the first write after the upgrade. If APCu refuses a write (memory
+  full), `onError` is told and the change is kept for that request only.
+  Tested against the real extension (APCu 5.2 locally; CI job `php-apcu` on PHP 8.2 and the latest PHP with
+  `apc.enable_cli=1`): the store tests, the replay counter, an expired lock left by a killed worker, and a `php -S` run
+  where every request starts with fresh PHP state (decoy 404 then 403, the 429 hold). The rest of
+  `tests/SharedStateTest.php` also runs against an in-process stand-in for APCu.
   Asking for APCu when the extension is not loaded is refused at start.
 - **Options:** `'sharedState' => false` turns it off (per-process state only, the old behaviour); `true` turns it on
   under CLI too; `['backend' => 'auto'|'file'|'apcu', 'dir' => '/path', 'namespace' => 'my-app']` picks the backend

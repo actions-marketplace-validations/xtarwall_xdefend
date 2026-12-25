@@ -7,6 +7,7 @@ namespace XDefend\Laravel;
 use Symfony\Component\HttpFoundation\Response;
 use XDefend\Rules;
 use XDefend\Symfony\RequestInfo;
+use XDefend\Symfony\TrustScope;
 use XDefend\Tripwire;
 use XDefend\XDefend;
 
@@ -30,6 +31,19 @@ final class Middleware
 
     /** @param \Illuminate\Http\Request $request */
     public function handle($request, \Closure $next)
+    {
+        // a long-lived worker (Octane, Swoole, RoadRunner): a trusted-proxy list set during the previous request (by
+        // TrustProxies running after this middleware) is put back to the boot list first (XDefend 0.1.8 item 4)
+        TrustScope::enter();
+        try {
+            return $this->guarded($request, $next);
+        } finally {
+            TrustScope::leave();
+        }
+    }
+
+    /** @param \Illuminate\Http\Request $request */
+    private function guarded($request, \Closure $next)
     {
         try {
             $info = RequestInfo::build($this->guard, $request);

@@ -331,6 +331,67 @@ if (class_exists('Illuminate\\Http\\Middleware\\TrustProxies')) {
     }
 }
 
+// Laravel's TrustProxies with '*': it trusts the caller's own address (REMOTE_ADDR) at request time
+if (class_exists('Illuminate\\Http\\Middleware\\TrustProxies')) {
+    final class FwTrustAll extends \Illuminate\Http\Middleware\TrustProxies
+    {
+        protected $proxies = '*';
+    }
+}
+
+T::test('octane / long-lived worker (0.1.8 item 4): a trusted-proxy list set DURING request 1 never applies to request 2; a boot list still does', static function (): void {
+    if (!fw_need('Illuminate\\Http\\Request') || !fw_need('Illuminate\\Http\\Middleware\\TrustProxies') || !fw_need('Symfony\\Component\\HttpKernel\\HttpKernel')) {
+        return;
+    }
+    $Sym = \Symfony\Component\HttpFoundation\Request::class;
+    $L = \Illuminate\Http\Request::class;
+    $app = static fn ($r) => new \Illuminate\Http\Response('app');
+    // ONE process, no reset between requests (as Octane): XDefend registered before TrustProxies('*')
+    fw_trust([], static function (callable $mk, array &$errs) use ($Sym, $L, $app): void {
+        \XDefend\Symfony\TrustScope::resetForTests();
+        $g = $mk('octane'); // the container singleton: one guard for the worker's life
+        $req = static function (string $url, ?string $xff, string $peer) use ($g, $L, $app): int {
+            $xd = new \XDefend\Laravel\Middleware($g);
+            return $xd->handle($L::create($url, 'GET', [], [], [], fw_srv($xff, $peer)), static fn ($r) => (new FwTrustAll())->handle($r, $app))->getStatusCode();
+        };
+        T::eq(200, $req('/', null, '198.51.100.70'), 'request 1: a public caller, clean (TrustProxies then trusts its address)');
+        T::eq(['198.51.100.70'], $Sym::getTrustedProxies(), 'request 1 left its caller in the static list (what Octane carries over)');
+        T::eq(404, $req('/admin-old', '192.0.2.70', '198.51.100.70'), 'request 2: the same caller touches the decoy with a forged X-Forwarded-For');
+        T::eq(403, $req('/', null, '198.51.100.70'), 'request 3: blocked (request 2 was judged on the boot list, as under FPM, not on request 1\'s list)');
+        T::eq(403, $req('/', '192.0.2.72', '198.51.100.70'), 'request 4: and with a forged header');
+        T::eq(200, $req('/', null, '198.51.100.71'), 'another caller untouched');
+        T::ok(!in_array(XDefend::MSG_CATCH_ALL, $errs, true), 'no catch-all report from a list the previous request left');
+    });
+    // a list set at boot (Symfony framework.trusted_proxies, RoadRunner): kept for every request in the worker
+    fw_trust(['198.51.100.0/24'], static function (callable $mk, array &$errs) use ($Sym, $L, $app): void {
+        \XDefend\Symfony\TrustScope::resetForTests();
+        $g = $mk('boot');
+        $lar = static fn (string $url, string $xff) => (new \XDefend\Laravel\Middleware($g))->handle($L::create($url, 'GET', [], [], [], fw_srv($xff)), $app)->getStatusCode();
+        T::eq(404, $lar('/admin-old', '192.0.2.80'), 'boot list: A touches the decoy');
+        T::eq(403, $lar('/', '192.0.2.80'), 'boot list: A blocked on request 2 (keyed on the client behind the boot-trusted proxy)');
+        T::eq(200, $lar('/', '192.0.2.81'), 'boot list: B behind the same proxy not blocked');
+        T::eq(['198.51.100.0/24'], $Sym::getTrustedProxies(), 'boot list untouched');
+        // Symfony's kernel: a listener after XDefend's (priority 256) that sets a list per request does not carry over
+        \XDefend\Symfony\TrustScope::resetForTests();
+        $d = new \Symfony\Component\EventDispatcher\EventDispatcher();
+        $d->addSubscriber(new \XDefend\Symfony\RequestSubscriber($mk('symboot')));
+        $d->addListener(\Symfony\Component\HttpKernel\KernelEvents::REQUEST, static function ($e) use ($Sym): void {
+            $Sym::setTrustedProxies([$e->getRequest()->server->get('REMOTE_ADDR')], $Sym::HEADER_X_FORWARDED_FOR);
+        }, 0);
+        $k = new \Symfony\Component\HttpKernel\HttpKernel($d, new class() implements \Symfony\Component\HttpKernel\Controller\ControllerResolverInterface {
+            public function getController(\Symfony\Component\HttpFoundation\Request $request): callable|false
+            {
+                return static fn () => new \Symfony\Component\HttpFoundation\Response('app');
+            }
+        }, null, new \Symfony\Component\HttpKernel\Controller\ArgumentResolver());
+        $sym = static fn (string $url, ?string $xff, string $peer) => $k->handle($Sym::create($url, 'GET', [], [], [], fw_srv($xff, $peer)))->getStatusCode();
+        $Sym::setTrustedProxies([], -1);
+        T::eq(200, $sym('/', null, '203.0.113.70'), 'symfony request 1: clean (a later listener then trusts the caller)');
+        T::eq(404, $sym('/admin-old', '192.0.2.71', '203.0.113.70'), 'symfony request 2: decoy with a forged X-Forwarded-For');
+        T::eq(403, $sym('/', null, '203.0.113.70'), 'symfony request 3: blocked');
+    });
+});
+
 T::test('laravel: XDefend registered AFTER TrustProxies keys on the client behind the LB; BEFORE it (FPM: nothing trusted yet) is reported once', static function (): void {
     if (!fw_need('Illuminate\\Http\\Request') || !fw_need('Illuminate\\Http\\Middleware\\TrustProxies')) {
         return;

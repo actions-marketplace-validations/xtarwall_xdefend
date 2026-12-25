@@ -173,6 +173,19 @@ final class XdFakeApcu
         unset($this->data[$k]);
         return true;
     }
+
+    /** apcu_inc: a missing key starts at 0; a value that is not an int fails (false), as the extension does */
+    public function inc(string $k, int $ttl)
+    {
+        if (!array_key_exists($k, $this->data)) {
+            $this->store($k, 1, $ttl);
+            return 1;
+        }
+        if (!is_int($this->data[$k])) {
+            return false;
+        }
+        return ++$this->data[$k];
+    }
 }
 
 /** a block-mode guard on a shared store in $dir, decoy /admin-old, errors into $errs */
@@ -398,9 +411,234 @@ T::test('shared state: a corrupt store recovers on the next write (file backend)
     T::eq('file', $g->sharedState(), 'oversized: store still on');
 });
 
-T::test('shared state: APCu only by opt-in; MACed blob, key never in APCu, owned lock, TTL covers rate windows', function (): void {
-    $apcuReal = function_exists('apcu_fetch') && function_exists('apcu_enabled') && apcu_enabled();
-    if (!$apcuReal) {
+/** what an APCu test reads and writes: the fake's arrays, or the real extension (APCu loaded with apc.enable_cli=1) */
+final class XdApcuView
+{
+    private ?XdFakeApcu $fake;
+
+    public function __construct(?XdFakeApcu $fake)
+    {
+        $this->fake = $fake;
+    }
+
+    public function real(): bool
+    {
+        return $this->fake === null;
+    }
+
+    public function get(string $k)
+    {
+        if ($this->fake) {
+            return $this->fake->data[$k] ?? null;
+        }
+        $v = apcu_fetch($k, $ok);
+        return $ok ? $v : null;
+    }
+
+    public function put(string $k, $v, int $ttl = 0): void
+    {
+        $this->fake ? $this->fake->store($k, $v, $ttl) : apcu_store($k, $v, $ttl);
+    }
+
+    public function del(string $k): void
+    {
+        $this->fake ? $this->fake->delete($k) : apcu_delete($k);
+    }
+
+    /** every entry whose key starts with $prefix */
+    public function all(string $prefix): array
+    {
+        if ($this->fake) {
+            return array_filter($this->fake->data, static fn ($k) => strpos((string) $k, $prefix) === 0, ARRAY_FILTER_USE_KEY);
+        }
+        $out = [];
+        foreach (new \APCUIterator('/^' . preg_quote($prefix, '/') . '/', APC_ITER_KEY | APC_ITER_VALUE) as $k => $e) {
+            $out[$k] = $e['value'];
+        }
+        return $out;
+    }
+
+    public function ttl(string $k): ?int
+    {
+        if ($this->fake) {
+            return $this->fake->ttls[$k] ?? null;
+        }
+        $i = apcu_key_info($k);
+        return is_array($i) ? (int) $i['ttl'] : null;
+    }
+}
+
+function xdApcuReal(): bool
+{
+    return function_exists('apcu_fetch') && function_exists('apcu_enabled') && apcu_enabled();
+}
+
+/** CI's APCu job sets XDEFEND_REQUIRE_APCU=1: a real-APCu test then fails instead of skipping when APCu is not loaded */
+function xdNeedApcu(): bool
+{
+    if (xdApcuReal()) {
+        return true;
+    }
+    if (getenv('XDEFEND_REQUIRE_APCU')) {
+        throw new \RuntimeException('APCu is not loaded or apc.enable_cli is off (XDEFEND_REQUIRE_APCU=1)');
+    }
+    echo "     (skipped: APCu not loaded with apc.enable_cli=1)\n";
+    return false;
+}
+
+/** the APCu opt-in checks, against the fake (always) and the real extension (when loaded) */
+function xdApcuCase(XdApcuView $v, string $name): void
+{
+    XDefend\SharedState::resetToldForTests();
+    $dir = xdTmpDir();
+    $errs = [];
+    T::eq('file', xdSharedGuard($dir, $errs)->sharedState(), 'APCu loaded but not asked: file');
+    T::eq('file', XDefend\XDefend::create(['sharedState' => true])->sharedState(), 'true = file');
+    putenv('XDEFEND_SHARED_STATE=apcu');
+    putenv('XDEFEND_SHARED_STATE_DIR=' . $dir);
+    try {
+        $env = XDefend\Globals::optionsFromEnv();
+        T::eq(['backend' => 'apcu', 'dir' => $dir], $env['sharedState'] ?? null, 'XDEFEND_SHARED_STATE=apcu opts in (prepend.php)');
+        T::eq('apcu', XDefend\XDefend::create($env)->sharedState(), 'and the guard uses APCu');
+        putenv('XDEFEND_SHARED_STATE=0');
+        T::eq(false, XDefend\Globals::optionsFromEnv()['sharedState'] ?? null, '0 still turns it off');
+    } finally {
+        putenv('XDEFEND_SHARED_STATE');
+        putenv('XDEFEND_SHARED_STATE_DIR');
+    }
+    $apcu = ['sharedState' => ['dir' => $dir, 'namespace' => $name, 'backend' => 'apcu']];
+    $g = xdSharedGuard($dir, $errs, $apcu);
+    T::eq('apcu', $g->sharedState(), 'backend apcu opts in');
+    T::eq(404, $g->decide(xdReq('/admin-old', '203.0.113.80'))['respond']['status'] ?? null, 'decoy');
+    T::eq(403, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '203.0.113.80'))['respond']['status'] ?? null, 'blocked next request via APCu');
+    $ns = substr(hash('sha256', $name), 0, 24);
+    $pre = 'xdefend:' . $ns . ':';
+    $rid = xdRecord($dir, $name, '203.0.113.80', true);
+    $stateKey = $pre . 'r:' . $rid;
+    T::eq(2, strlen($rid), 'APCu: 256 record keys at most (first HMAC byte of the address key)');
+    $key = trim((string) file_get_contents($dir . '/xdefend-' . $ns . '-key'));
+    T::eq(64, strlen($key), 'HMAC key in the 0600 file');
+    T::eq(0600, fileperms($dir . '/xdefend-' . $ns . '-key') & 0777, 'key file 0600');
+    foreach ($v->all($pre) as $k => $val) {
+        T::ok(strpos((string) $k, ':key') === false && strpos((string) $val, $key) === false, 'key never in APCu: ' . $k);
+    }
+    T::eq(null, $v->get($pre . 'lock:' . $rid), 'lock released');
+    T::ok((bool) preg_match('/^[0-9a-f]{64}\./', (string) $v->get($stateKey)), 'blob carries a MAC');
+    T::ok(strpos((string) $v->get($stateKey), '203.0.113') === false, 'no IP in APCu');
+    // the freshness counter: the blob's count (inside the MAC) equals the record's counter key, which has no TTL
+    T::eq(1, $v->get($pre . 'n:' . $rid), 'freshness counter 1 after one write');
+    T::ok(strpos((string) $v->get($stateKey), '"n":1') !== false, 'the blob carries its count inside the MACed JSON');
+    T::eq(0, $v->ttl($pre . 'n:' . $rid), 'the counter key never expires');
+    // a tampered blob fails its MAC: treated as empty, reported, never turns the store off
+    $blob = (string) $v->get($stateKey);
+    $v->put($stateKey, substr($blob, 0, 65) . str_replace('"b":{"', '"b":{"0', substr($blob, 65)), 600);
+    $errs = [];
+    $g = xdSharedGuard($dir, $errs, $apcu);
+    T::eq(null, $g->decide(xdReq('/', '203.0.113.80'))['respond'], 'tampered store not trusted');
+    T::ok(count(array_filter($errs, static fn ($m) => strpos($m, 'MAC') !== false)) === 1, 'MAC failure reported');
+    T::eq('apcu', $g->sharedState(), 'store still on');
+    // someone else holds the lock: no whole-blob write, the answer is unchanged, their lock is left alone
+    $rid81 = xdRecord($dir, $name, '203.0.113.81', true); // the record of the next toucher (address-keyed)
+    $v->put($pre . 'lock:' . $rid81, 'someone-else', 60);
+    $before = $v->get($pre . 'r:' . $rid81);
+    $errs = [];
+    T::eq(404, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/admin-old', '203.0.113.81'))['respond']['status'] ?? null, 'decoy while locked');
+    T::eq($before, $v->get($pre . 'r:' . $rid81), 'no write without the lock');
+    T::eq('someone-else', $v->get($pre . 'lock:' . $rid81), 'foreign lock not deleted');
+    T::ok(count(array_filter($errs, static fn ($m) => strpos($m, 'busy') !== false)) === 1, 'busy reported');
+    $v->del($pre . 'lock:' . $rid81);
+    // TTL covers the repeat-match window (window start + 2 * perMs), not only block / hold ends
+    xdSharedGuard($dir, $errs, $apcu + ['rateLimit' => ['matches' => 5, 'perSeconds' => 600, 'holdSeconds' => 10]])
+        ->decide(xdReq('/?file=../../../../etc/passwd', '203.0.113.82'));
+    $k82 = $pre . 'r:' . xdRecord($dir, $name, '203.0.113.82', true);
+    T::ok(($v->ttl($k82) ?? 0) >= 1200, 'TTL >= 2 * perSeconds: ' . ($v->ttl($k82) ?? 'none'));
+}
+
+/** 0.1.8 item 2: every source in one record; A then B touch the decoy (two writes); returns [dir, apcu option, blob after A] */
+function xdApcuTwoWrites(XdApcuView $v, string $name, array &$errs): array
+{
+    XDefend\SharedState::resetToldForTests();
+    $dir = xdTmpDir();
+    $apcu = ['sharedState' => ['dir' => $dir, 'namespace' => $name, 'backend' => 'apcu']];
+    $pre = 'xdefend:' . substr(hash('sha256', $name), 0, 24) . ':';
+    T::eq(404, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/admin-old', '198.51.100.31'))['respond']['status'] ?? null, 'A touches the decoy');
+    $old = $v->get($pre . 'r:aa');
+    T::eq(404, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/admin-old', '198.51.100.32'))['respond']['status'] ?? null, 'B touches the decoy');
+    T::eq(2, $v->get($pre . 'n:aa'), 'two writes: counter 2');
+    return [$dir, $apcu, $old, $pre];
+}
+
+function xdApcuReplayCase(XdApcuView $v, string $name): void
+{
+    $stale = static fn (array $errs): int => count(array_keys($errs, XDefend\SharedState::STALE, true));
+    XDefend\SharedState::$forceRecordForTests = 'aa';
+    try {
+        // an attacker who can write APCu puts the OLDER valid blob (MAC intact, A only) back: it is not trusted
+        $errs = [];
+        [$dir, $apcu, $old, $pre] = xdApcuTwoWrites($v, $name . '-replay', $errs);
+        T::eq([], $errs, 'no report on legitimate writes');
+        $v->put($pre . 'r:aa', $old, 600);
+        $g = xdSharedGuard($dir, $errs, $apcu);
+        T::eq(null, $g->decide(xdReq('/', '198.51.100.31'))['respond'], 'a replayed older blob is not trusted (treated as empty, as a failed MAC)');
+        T::eq(1, $stale($errs), 'the replay is reported (STALE)');
+        T::eq('apcu', $g->sharedState(), 'store still on');
+        // the next write supersedes it: C is blocked, no more reports
+        T::eq(404, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/admin-old', '198.51.100.33'))['respond']['status'] ?? null, 'C touches the decoy');
+        T::eq(3, $v->get($pre . 'n:aa'), 'counter 3');
+        T::eq(403, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '198.51.100.33'))['respond']['status'] ?? null, 'C blocked: the store heals on the next write');
+        T::eq(1, $stale($errs), 'reported once');
+
+        // a reader between the blob store and the counter raise sees blob n >= counter: fresh, never a false replay
+        $errs = [];
+        [$dir, $apcu, , $pre] = xdApcuTwoWrites($v, $name . '-window', $errs);
+        $v->put($pre . 'n:aa', 1);
+        T::eq(403, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '198.51.100.32'))['respond']['status'] ?? null, 'blob ahead of its counter is read (write in progress)');
+        T::eq(0, $stale($errs), 'no false replay report');
+
+        // the counter key deleted (to make a replay pass) while a counted blob is there: refused, reseeded by the next write
+        $errs = [];
+        [$dir, $apcu, $old, $pre] = xdApcuTwoWrites($v, $name . '-gone', $errs);
+        $v->del($pre . 'n:aa');
+        $v->put($pre . 'r:aa', $old, 600);
+        T::eq(null, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '198.51.100.31'))['respond'], 'counted blob with no counter: not trusted');
+        T::eq(1, $stale($errs), 'reported');
+        xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/admin-old', '198.51.100.34'));
+        T::eq(1, $v->get($pre . 'n:aa'), 'reseeded at 1 by the next write');
+        T::eq(403, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '198.51.100.34'))['respond']['status'] ?? null, 'and read again');
+
+        // a counter that is not a number, or bumped far ahead: the current blob is refused, the next write supersedes it
+        foreach (['junk', 100] as $bad) {
+            XDefend\SharedState::resetToldForTests();
+            $errs = [];
+            [$dir, $apcu, , $pre] = xdApcuTwoWrites($v, $name . '-bump-' . $bad, $errs);
+            $v->put($pre . 'n:aa', $bad);
+            T::eq(null, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '198.51.100.32'))['respond'], "counter $bad: blob not trusted");
+            xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/admin-old', '198.51.100.35'));
+            T::eq(is_int($bad) ? $bad + 1 : 1, $v->get($pre . 'n:aa'), "counter $bad: superseded by the next write");
+            T::eq(403, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '198.51.100.35'))['respond']['status'] ?? null, "counter $bad: store usable again");
+        }
+
+        // a 0.1.7 blob (no count) is read while no counter exists; once a counter exists, a count-less blob is a replay
+        XDefend\SharedState::resetToldForTests();
+        $errs = [];
+        [$dir, $apcu, , $pre] = xdApcuTwoWrites($v, $name . '-old', $errs);
+        $key = trim((string) file_get_contents($dir . '/xdefend-' . substr(hash('sha256', $name . '-old'), 0, 24) . '-key'));
+        $blob = (string) $v->get($pre . 'r:aa');
+        $json = (string) preg_replace('/,?"n":\d+/', '', substr($blob, 65));
+        $json = str_replace('{,', '{', $json);
+        $v->put($pre . 'r:aa', hash_hmac('sha256', 'xdefend-state:aa:' . $json, $key) . '.' . $json, 600);
+        T::eq(null, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '198.51.100.32'))['respond'], 'count-less blob with a counter present: refused');
+        T::eq(1, $stale($errs), 'reported');
+        $v->put($pre . 'r:aa', hash_hmac('sha256', 'xdefend-state:aa:' . $json, $key) . '.' . $json, 600);
+        $v->del($pre . 'n:aa');
+        T::eq(403, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '198.51.100.32'))['respond']['status'] ?? null, 'a 0.1.7 blob (no count, no counter) is still read after the upgrade');
+    } finally {
+        XDefend\SharedState::$forceRecordForTests = null;
+    }
+}
+
+T::test('shared state: APCu only by opt-in; MACed blob, key never in APCu, owned lock, TTL covers rate windows (fake APCu)', function (): void {
+    if (!xdApcuReal()) {
         $threw = false;
         try {
             XDefend\XDefend::create(['sharedState' => ['backend' => 'apcu']]);
@@ -412,70 +650,66 @@ T::test('shared state: APCu only by opt-in; MACed blob, key never in APCu, owned
     $fake = new XdFakeApcu();
     XDefend\SharedState::$apcuFake = $fake;
     try {
-        XDefend\SharedState::resetToldForTests();
-        $dir = xdTmpDir();
-        $errs = [];
-        T::eq('file', xdSharedGuard($dir, $errs)->sharedState(), 'APCu loaded but not asked: file');
-        T::eq('file', XDefend\XDefend::create(['sharedState' => true])->sharedState(), 'true = file');
-        putenv('XDEFEND_SHARED_STATE=apcu');
-        putenv('XDEFEND_SHARED_STATE_DIR=' . $dir);
-        try {
-            $env = XDefend\Globals::optionsFromEnv();
-            T::eq(['backend' => 'apcu', 'dir' => $dir], $env['sharedState'] ?? null, 'XDEFEND_SHARED_STATE=apcu opts in (prepend.php)');
-            T::eq('apcu', XDefend\XDefend::create($env)->sharedState(), 'and the guard uses APCu');
-            putenv('XDEFEND_SHARED_STATE=0');
-            T::eq(false, XDefend\Globals::optionsFromEnv()['sharedState'] ?? null, '0 still turns it off');
-        } finally {
-            putenv('XDEFEND_SHARED_STATE');
-            putenv('XDEFEND_SHARED_STATE_DIR');
-        }
-        $apcu = ['sharedState' => ['dir' => $dir, 'namespace' => 'fix', 'backend' => 'apcu']];
-        $g = xdSharedGuard($dir, $errs, $apcu);
-        T::eq('apcu', $g->sharedState(), 'backend apcu opts in');
-        T::eq(404, $g->decide(xdReq('/admin-old', '203.0.113.80'))['respond']['status'] ?? null, 'decoy');
-        T::eq(403, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '203.0.113.80'))['respond']['status'] ?? null, 'blocked next request via APCu');
-        $ns = substr(hash('sha256', 'fix'), 0, 24);
-        $rid = xdRecord($dir, 'fix', '203.0.113.80', true);
-        $stateKey = 'xdefend:' . $ns . ':r:' . $rid;
-        T::eq(2, strlen($rid), 'APCu: 256 record keys at most (first HMAC byte of the address key)');
-        $key = trim((string) file_get_contents($dir . '/xdefend-' . $ns . '-key'));
-        T::eq(64, strlen($key), 'HMAC key in the 0600 file');
-        T::eq(0600, fileperms($dir . '/xdefend-' . $ns . '-key') & 0777, 'key file 0600');
-        foreach ($fake->data as $k => $v) {
-            T::ok(strpos((string) $k, ':key') === false && strpos((string) $v, $key) === false, 'key never in APCu: ' . $k);
-        }
-        T::ok(!isset($fake->data['xdefend:' . $ns . ':lock:' . $rid]), 'lock released');
-        T::ok((bool) preg_match('/^[0-9a-f]{64}\./', (string) $fake->data[$stateKey]), 'blob carries a MAC');
-        T::ok(strpos((string) $fake->data[$stateKey], '203.0.113') === false, 'no IP in APCu');
-        // a tampered blob fails its MAC: treated as empty, reported, never turns the store off
-        $blob = (string) $fake->data[$stateKey];
-        $fake->data[$stateKey] = substr($blob, 0, 65) . str_replace('"b":{"', '"b":{"0', substr($blob, 65));
-        $errs = [];
-        $g = xdSharedGuard($dir, $errs, $apcu);
-        T::eq(null, $g->decide(xdReq('/', '203.0.113.80'))['respond'], 'tampered store not trusted');
-        T::ok(count(array_filter($errs, static fn ($m) => strpos($m, 'MAC') !== false)) === 1, 'MAC failure reported');
-        T::eq('apcu', $g->sharedState(), 'store still on');
-        // someone else holds the lock: no whole-blob write, the answer is unchanged, their lock is left alone
-        $rid81 = xdRecord($dir, 'fix', '203.0.113.81', true); // the record of the next toucher (address-keyed)
-        $fake->data['xdefend:' . $ns . ':lock:' . $rid81] = 'someone-else';
-        $before = $fake->data['xdefend:' . $ns . ':r:' . $rid81] ?? null;
-        $errs = [];
-        T::eq(404, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/admin-old', '203.0.113.81'))['respond']['status'] ?? null, 'decoy while locked');
-        T::eq($before, $fake->data['xdefend:' . $ns . ':r:' . $rid81] ?? null, 'no write without the lock');
-        T::eq('someone-else', $fake->data['xdefend:' . $ns . ':lock:' . $rid81], 'foreign lock not deleted');
-        T::ok(count(array_filter($errs, static fn ($m) => strpos($m, 'busy') !== false)) === 1, 'busy reported');
-        unset($fake->data['xdefend:' . $ns . ':lock:' . $rid81]);
-        // TTL covers the repeat-match window (window start + 2 * perMs), not only block / hold ends
-        $fake->ttls = [];
-        xdSharedGuard($dir, $errs, $apcu + ['rateLimit' => ['matches' => 5, 'perSeconds' => 600, 'holdSeconds' => 10]])
-            ->decide(xdReq('/?file=../../../../etc/passwd', '203.0.113.82'));
-        $k82 = 'xdefend:' . $ns . ':r:' . xdRecord($dir, 'fix', '203.0.113.82', true);
-        T::ok(($fake->ttls[$k82] ?? 0) >= 1200, 'TTL >= 2 * perSeconds: ' . ($fake->ttls[$k82] ?? 'none'));
+        xdApcuCase(new XdApcuView($fake), 'fix');
     } finally {
         XDefend\SharedState::$apcuFake = null;
     }
     T::eq(3600 + 60, XDefend\SharedState::ttl(['x' => 3600]), 'ttl = life + 60 s');
     T::eq(60, XDefend\SharedState::ttl([]), 'ttl floor 60 s');
+});
+
+T::test('shared state: APCu freshness counter (0.1.8 item 2): a replayed older blob is refused and reported; the store heals (fake APCu)', function (): void {
+    $fake = new XdFakeApcu();
+    XDefend\SharedState::$apcuFake = $fake;
+    try {
+        xdApcuReplayCase(new XdApcuView($fake), 'fresh');
+    } finally {
+        XDefend\SharedState::$apcuFake = null;
+    }
+});
+
+T::test('shared state: the same APCu checks against the REAL extension (0.1.8 item 3; CI job php-apcu)', function (): void {
+    if (!xdNeedApcu()) {
+        return;
+    }
+    T::eq(null, XDefend\SharedState::$apcuFake, 'no fake: apcu_* functions run');
+    T::eq('0', (string) ini_get('apc.use_request_time'), 'apc.use_request_time off (TTLs count from now, not request start)');
+    $run = bin2hex(random_bytes(4));
+    $v = new XdApcuView(null);
+    xdApcuCase($v, 'real-' . $run);
+    xdApcuReplayCase($v, 'real-' . $run);
+    // a lock left by a killed worker expires (its 2 s TTL) and the next write goes through
+    XDefend\SharedState::resetToldForTests();
+    $dir = xdTmpDir();
+    $errs = [];
+    $name = 'real-lock-' . $run;
+    $apcu = ['sharedState' => ['dir' => $dir, 'namespace' => $name, 'backend' => 'apcu']];
+    xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '203.0.113.90')); // makes the key file
+    $pre = 'xdefend:' . substr(hash('sha256', $name), 0, 24) . ':';
+    $rid = xdRecord($dir, $name, '203.0.113.90', true);
+    apcu_store($pre . 'lock:' . $rid, 'killed-worker', 1);
+    sleep(2);
+    T::eq(404, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/admin-old', '203.0.113.90'))['respond']['status'] ?? null, 'decoy');
+    T::eq(403, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '203.0.113.90'))['respond']['status'] ?? null, 'expired lock taken over: blocked next request');
+    T::eq([], array_values(array_filter($errs, static fn ($m) => strpos($m, 'busy') !== false)), 'no busy report');
+});
+
+T::test('shared state: real APCu under php -S (fresh state per request): decoy 404 then 403, 429 hold (0.1.8 item 3)', function (): void {
+    if (!xdNeedApcu()) {
+        return;
+    }
+    $p = xdSharedServer('shared-apcu', ['XDEFEND_TEST_STATE_DIR' => xdSharedDir(), 'XDEFEND_TEST_BACKEND' => 'apcu']);
+    $r = xdSharedGet($p, '/', '203.0.113.91');
+    T::eq(200, $r[0], 'before');
+    T::eq('apcu', $r[1]['x-xdefend-store'] ?? null, 'APCu store in use in the php -S child');
+    T::eq(404, xdSharedGet($p, '/admin-old', '203.0.113.91')[0], 'decoy first touch');
+    T::eq(403, xdSharedGet($p, '/', '203.0.113.91')[0], 'toucher blocked on its next request (via real APCu)');
+    T::eq(200, xdSharedGet($p, '/', '203.0.113.92')[0], 'another source untouched');
+    for ($i = 0; $i < 3; $i++) {
+        T::eq(403, xdSharedGet($p, '/?file=../../../../etc/passwd', '203.0.113.93')[0], "match $i");
+    }
+    T::eq(429, xdSharedGet($p, '/', '203.0.113.93')[0], 'held after 3 matches (via real APCu)');
+    T::eq([], glob(xdSharedDir() . '/xdefend-' . substr(hash('sha256', 'shared-test-apcu'), 0, 24) . '-r-*.json') ?: [], 'no record files: the state is in APCu');
 });
 
 // ---- review fix round of PR #68 (24 Dec): findings 3 and 4, FIX-LIST item 18 ----

@@ -2,6 +2,21 @@
 
 ## Unreleased (0.1.9)
 
+- **PHP shared store, APCu: tested against the real extension, and a replay counter.** The APCu backend had only run
+  against a stand-in; it now runs against APCu itself (locally APCu 5.2 on PHP 8.5; a new CI job `php-apcu` on PHP 8.2
+  and the latest PHP), including a `php -S` run where each request starts with fresh PHP state. Each record now has a
+  freshness counter (a second APCu key with no TTL) and each blob carries its count inside its MAC, so an older valid
+  blob written back by someone who can write APCu is treated as empty and reported once to `onError` (was: trusted
+  again); the next write replaces it. Wiping the records is still possible for anyone who can write APCu (why APCu is
+  for single-app PHP-FPM masters only). Records written by 0.1.8 are read until the first write after the upgrade. A
+  write APCu refuses (memory full) is now reported to `onError` (was: lost silently).
+- **PHP Laravel / Symfony in long-lived workers (Octane, Swoole, RoadRunner): a trusted-proxy list no longer carries
+  across requests.** A list set during one request after XDefend ran (Laravel's `TrustProxies` with `'*'` trusts that
+  caller's address) stayed in Symfony's process static and was used to judge the next request: a caller that touched a
+  decoy with a forged `X-Forwarded-For` on its second request was not blocked. The adapters now put such a list back
+  before judging the next request; a list set at boot or before XDefend is untouched. Tested with several requests in
+  one process, not in a running Octane server.
+
 - **PHP `prepend.php`: a bad setting is logged once, not on every request.** A bad `XDEFEND_DECOYS` entry (or a bad
   response-tripwire setting) was written to the error log on every request, flooding FPM logs. It is now written once per
   process and, with the shared store, once per 24 h across requests and workers (a marker file in the store folder, as

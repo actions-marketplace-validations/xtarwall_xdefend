@@ -38,6 +38,7 @@ final class RequestSubscriber implements EventSubscriberInterface
         if (method_exists($event, 'isMainRequest') ? !$event->isMainRequest() : !$event->isMasterRequest()) {
             return;
         }
+        TrustScope::enter(); // long-lived workers: a trusted-proxy list set during the previous request is undone (0.1.8 item 4)
         $r = $event->getRequest();
         try {
             $info = RequestInfo::build($this->guard, $r);
@@ -69,6 +70,7 @@ final class RequestSubscriber implements EventSubscriberInterface
         if (method_exists($event, 'isMainRequest') ? !$event->isMainRequest() : !$event->isMasterRequest()) {
             return;
         }
+        TrustScope::leave();
         $trip = $this->guard->tripwire();
         $info = $event->getRequest()->attributes->get('_xdefend_trip');
         if ($trip === null || !is_array($info)) {
