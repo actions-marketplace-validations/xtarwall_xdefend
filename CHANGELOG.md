@@ -20,8 +20,21 @@
   goes while a more crowded one exists, no table grows past its cap, and a new source is always counted. The shared
   store's safety-net trim ranks the same way. So a flood inside a /24 or /16 (or /48, /32) no longer resets a source's
   429 there while a below-threshold window can go, and a lone visitor's count and 429 survive an attacker with 1 to 20
-  /16s or /32s (tested, with the REVIEW-XD-PR72 repro tests still passing). Trade-off: a crowding network's own windows
-  at the threshold can go to make room for another network's new source.
+  /16s or /32s (tested, with the REVIEW-XD-PR72 repro tests still passing). The guarantee holds below `FAMILY_CAP`
+  (32) distinct networks: when a half holds one window in each of 32 /16s or /32s (31 attacker networks plus the
+  visitor's), every network ties and windows go oldest first, as in 0.1.7, so the visitor's count or 429 outlasts 24
+  more attacker requests and is reset within 32 (a regression test at 30, 31 and 32 networks, IPv4 and IPv6;
+  REVIEW-XD-019C's tie case). Trade-off: a crowding network's own windows at the threshold can go to make room for
+  another network's new source.
+- **PHP: `XDefend::sharedAddress()` answers the same on every supported PHP (8.2+).** PHP 8.2's
+  `FILTER_FLAG_NO_RES_RANGE` calls the IPv6 documentation prefix `2001:db8::/32`, ORCHID `2001:10::/28` and the
+  unallocated `5f::/16` and `3ff3::/16` reserved, and PHP 8.3+ do not. And PHP's IPv6 parser (every version) rewrites
+  the first 96 bits of any address written with a dotted IPv4 tail to `::ffff:`, which 8.3+ call reserved and 8.2 does
+  not, so `2a01:600::90.90.90.90` was shared on 8.3+ and public on 8.2 while its hex spelling `2a01:600::5a5a:5a5a`
+  was public on both. `sharedAddress()` now judges every IPv6 address in its full hex spelling, so a dotted tail answers
+  as the same address in hex, and pins all four ranges plus the deprecated IPv4-compatible `::/96` as shared (none is
+  routed on the internet, so no real visitor is affected). Whether a peer is carried over no longer depends on the
+  PHP build (PHP's `ext/filter` source read for 8.2, 8.3 and 8.5; CI runs 8.2 and the latest).
 - **Go README:** `go get github.com/xtarwall/xdefend/go@latest` (no pinned version), and the sample program's output
   re-run against the published `v0.1.8`.
 

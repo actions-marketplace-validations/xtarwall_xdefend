@@ -151,7 +151,10 @@ guard object lives across requests there and already keeps the tables.
   guard judges the PEER (`REMOTE_ADDR`) only, never headers: it never persists one when the peer is private, loopback,
   link-local, unique-local, CGNAT (`100.64.0.0/10`) or in a published CDN edge range (Cloudflare, Amazon CloudFront
   and Fastly, from each vendor's published list: a static list, dated 2026-12-24, in `XDefend::EDGE_V4` / `EDGE_V6`;
-  IPv4-mapped IPv6 such as `::ffff:10.0.0.5` is judged as its IPv4), because that is
+  IPv4-mapped IPv6 such as `::ffff:10.0.0.5` is judged as its IPv4; the IPv6 documentation prefix `2001:db8::/32`, ORCHID
+  `2001:10::/28`, the unallocated `5f::/16` and `3ff3::/16` and the old IPv4-compatible `::/96` count as shared on every
+  PHP 8.2+, where PHP's own reserved list changed at 8.3, and an IPv6 address written with a dotted IPv4 tail is judged
+  as the same address in hex), because that is
   a proxy it was not told about and every visitor shares the proxy's address, so one decoy touch would block them all.
   A public peer is always persisted by its address, whatever `X-Forwarded-For` or `Forwarded` say, so a direct visitor
   cannot dodge the block by adding them; when they are there, `onError` is told once `forwarding headers seen from a
@@ -219,8 +222,10 @@ guard object lives across requests there and already keeps the tables.
   threshold, else its window at the threshold closest to falling below it), and a full half drops from that family's
   most crowded network, windows at the threshold counted, the same way inside it. A less crowded network's window never
   goes while a more crowded one exists, so a lone visitor's count (or its 429) survives an attacker flooding from up
-  to 20 /16s or /32s (tested with 1 to 20). That holds until a half holds windows from 32 different /16s or /32s,
-  one each: then every network is as crowded as the visitor's and the oldest window goes.
+  to 20 /16s or /32s (tested with 1 to 20). The guarantee holds below `FAMILY_CAP` (32) distinct networks: once a
+  half holds one window in each of 32 different /16s or /32s (31 attacker networks plus the visitor's), every
+  network is as crowded as the visitor's and windows go oldest first, as in 0.1.7, so the visitor's count or 429
+  outlasts 24 more attacker requests and is reset within 32 (tested at 30, 31 and 32 networks, IPv4 and IPv6).
   A source whose 429 hold is refused at a cap keeps its own repeat-match window, so that source (and only it) still
   gets 429 while its window is at the `matches` threshold, with `Retry-After` set to when it drops below. There is no
   shared bucket for a record or a network: a full hold table never turns away an unrelated clean visitor.
