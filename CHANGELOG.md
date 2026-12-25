@@ -5,20 +5,23 @@
 - **PHP shared store, APCu: tested against the real extension, and a replay counter.** The APCu backend had only run
   against a stand-in; it now runs against APCu itself (locally APCu 5.2 on PHP 8.5; a new CI job `php-apcu` on PHP 8.2
   and the latest PHP), including a `php -S` run where each request starts with fresh PHP state. Each record now has a
-  freshness counter (a second APCu key with no TTL) and each blob carries its count inside its MAC, so an older valid
-  blob copied back over a record is treated as empty and reported once to `onError` (was: trusted again); the next
-  write replaces it. Limit: the counter is in the same APCu, so someone who can write APCu can set it back too and
-  replay unnoticed, or wipe the records (why APCu is for single-app PHP-FPM masters only). Records written by 0.1.8 are
-  read until the first write after the upgrade. A write APCu refuses (memory full) is now reported once to `onError`
+  freshness counter, kept outside APCu (a `0600` file per record in the store folder beside the HMAC key, raised under
+  the record's file lock; APCu holds only a copy), and each blob carries its count inside its MAC, so an older valid
+  blob copied back over a record is treated as empty and reported once to `onError` (was: trusted again), even when
+  the older APCu counter is put back with it; the next write replaces it. Limits: someone who can write APCu can still
+  wipe or lock the records (why APCu is for single-app PHP-FPM masters only), and when the counter file cannot be read
+  the APCu copy is the reference for that read. Records written by 0.1.8 are read until the first write after the
+  upgrade. A write APCu refuses (memory full) is now reported once to `onError`
   and the store stays on (was: lost silently; found while reviewing the real-extension path, not by a failing run).
 - **PHP Laravel / Symfony in long-lived workers (Octane, Swoole, RoadRunner): a trusted-proxy list no longer carries
   across requests.** A list set during one request after XDefend ran (Laravel's `TrustProxies` with `'*'` trusts that
   caller's address) stayed in Symfony's process static and was used to judge the next request: a caller that touched a
   decoy with a forged `X-Forwarded-For` on its second request was not blocked. The adapters now judge the next request
   with the list they saw before it was set, and put the app's own list back right after; a list set at boot or before
-  XDefend is untouched. Tested with several requests in
-  one process, not in a running Octane server.
-
+  XDefend is untouched. A request that ends in an exception with no response no longer leaves its list for the next
+  one either (the Symfony subscriber also closes on `kernel.finish_request`; an error that skips even that, such as a
+  rethrown `TypeError`, leaves the scope open and the next request is judged with the list XDefend saw when the failed
+  one entered). Tested with several requests in one process, not in a running Octane server.
 - **JVM: the Spring Boot 3 and Ktor 3 examples now run in real apps, in CI.** `examples/jvm/spring-boot/` (embedded
   Tomcat) wires the README's `FilterRegistrationBean` as written; `examples/jvm/ktor/` (Netty) wires the README's
   interceptor. Each has a smoke test over real HTTP (no mocks) in block and observe mode: attack probe, clean `200`,

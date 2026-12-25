@@ -6,6 +6,7 @@ namespace XDefend\Symfony;
 
 use Symfony\Component\EventDispatcher\EventSubscriberInterface;
 use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\HttpKernel\Event\FinishRequestEvent;
 use Symfony\Component\HttpKernel\Event\RequestEvent;
 use Symfony\Component\HttpKernel\Event\ResponseEvent;
 use Symfony\Component\HttpKernel\KernelEvents;
@@ -30,7 +31,11 @@ final class RequestSubscriber implements EventSubscriberInterface
 
     public static function getSubscribedEvents(): array
     {
-        return [KernelEvents::REQUEST => ['onKernelRequest', 256], KernelEvents::RESPONSE => ['onKernelResponse', -1024]];
+        return [
+            KernelEvents::REQUEST => ['onKernelRequest', 256],
+            KernelEvents::RESPONSE => ['onKernelResponse', -1024],
+            KernelEvents::FINISH_REQUEST => ['onKernelFinishRequest', -1024],
+        ];
     }
 
     public function onKernelRequest(RequestEvent $event): void
@@ -64,6 +69,18 @@ final class RequestSubscriber implements EventSubscriberInterface
                 Tripwire::stripHttpFoundation($r);
             }
         }
+    }
+
+    /**
+     * the main request is done, with or without a response (the kernel dispatches it before rethrowing an exception that
+     * no kernel.exception listener answered): the trusted-proxy scope closes here too (REVIEW-AUTO-XD024 2)
+     */
+    public function onKernelFinishRequest(FinishRequestEvent $event): void
+    {
+        if (method_exists($event, 'isMainRequest') ? !$event->isMainRequest() : !$event->isMasterRequest()) {
+            return;
+        }
+        TrustScope::leave();
     }
 
     /**

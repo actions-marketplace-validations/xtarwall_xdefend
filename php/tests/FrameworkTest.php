@@ -393,6 +393,76 @@ T::test('octane / long-lived worker (0.1.8 item 4): a trusted-proxy list set DUR
     });
 });
 
+T::test('octane / long-lived worker (REVIEW-AUTO-XD024 2): request 1 throws without a response; request 2 does not inherit request 1\'s trusted-proxy list (Laravel + Symfony)', static function (): void {
+    if (!fw_need('Illuminate\\Http\\Request') || !fw_need('Illuminate\\Http\\Middleware\\TrustProxies') || !fw_need('Symfony\\Component\\HttpKernel\\HttpKernel')) {
+        return;
+    }
+    $Sym = \Symfony\Component\HttpFoundation\Request::class;
+    $L = \Illuminate\Http\Request::class;
+    // Laravel: TrustProxies('*') after XDefend trusts the caller, then the app throws (no response)
+    fw_trust([], static function (callable $mk, array &$errs) use ($Sym, $L): void {
+        \XDefend\Symfony\TrustScope::resetForTests();
+        $g = $mk('octane-throw');
+        $req = static function (string $url, ?string $xff, string $peer, bool $throw = false) use ($g, $L): ?int {
+            $xd = new \XDefend\Laravel\Middleware($g);
+            $app = static function ($r) use ($throw) {
+                if ($throw) {
+                    throw new \TypeError('app failed');
+                }
+                return new \Illuminate\Http\Response('app');
+            };
+            try {
+                return $xd->handle($L::create($url, 'GET', [], [], [], fw_srv($xff, $peer)), static fn ($r) => (new FwTrustAll())->handle($r, $app))->getStatusCode();
+            } catch (\Throwable $e) {
+                return null;
+            }
+        };
+        T::eq(null, $req('/', null, '198.51.100.75', true), 'laravel request 1: the app throws, no response');
+        T::eq(['198.51.100.75'], $Sym::getTrustedProxies(), 'request 1 left its caller in the static list');
+        T::eq(404, $req('/admin-old', '192.0.2.75', '198.51.100.75'), 'laravel request 2: the same caller touches the decoy with a forged X-Forwarded-For');
+        T::eq(403, $req('/', null, '198.51.100.75'), 'laravel request 3: blocked (request 2 judged on the boot list, not request 1\'s)');
+    });
+    // Symfony's kernel: a listener after XDefend's sets the list per request; the controller throws, no exception listener
+    foreach (['RuntimeException (kernel.finish_request fires)' => \RuntimeException::class, 'TypeError (rethrown before finish_request: the open scope)' => \TypeError::class] as $what => $cls) {
+        fw_trust([], static function (callable $mk, array &$errs) use ($Sym, $what, $cls): void {
+            \XDefend\Symfony\TrustScope::resetForTests();
+            $d = new \Symfony\Component\EventDispatcher\EventDispatcher();
+            $d->addSubscriber(new \XDefend\Symfony\RequestSubscriber($mk('symthrow')));
+            $d->addListener(\Symfony\Component\HttpKernel\KernelEvents::REQUEST, static function ($e) use ($Sym): void {
+                $Sym::setTrustedProxies([$e->getRequest()->server->get('REMOTE_ADDR')], $Sym::HEADER_X_FORWARDED_FOR);
+            }, 0);
+            $k = new \Symfony\Component\HttpKernel\HttpKernel($d, new class($cls) implements \Symfony\Component\HttpKernel\Controller\ControllerResolverInterface {
+                public function __construct(private string $cls)
+                {
+                }
+
+                public function getController(\Symfony\Component\HttpFoundation\Request $request): callable|false
+                {
+                    $cls = $this->cls;
+                    return static function () use ($request, $cls) {
+                        if ($request->query->has('throw')) {
+                            throw new $cls('controller failed');
+                        }
+                        return new \Symfony\Component\HttpFoundation\Response('app');
+                    };
+                }
+            }, null, new \Symfony\Component\HttpKernel\Controller\ArgumentResolver());
+            $sym = static function (string $url, ?string $xff, string $peer) use ($k, $Sym): ?int {
+                try {
+                    return $k->handle($Sym::create($url, 'GET', [], [], [], fw_srv($xff, $peer)))->getStatusCode();
+                } catch (\Throwable $e) {
+                    return null;
+                }
+            };
+            $Sym::setTrustedProxies([], -1);
+            T::eq(null, $sym('/?throw=1', null, '203.0.113.75'), "symfony $what: request 1 throws, no response");
+            T::eq(['203.0.113.75'], $Sym::getTrustedProxies(), "symfony $what: request 1 left its caller in the static list");
+            T::eq(404, $sym('/admin-old', '192.0.2.76', '203.0.113.75'), "symfony $what: request 2 decoy with a forged X-Forwarded-For");
+            T::eq(403, $sym('/', null, '203.0.113.75'), "symfony $what: request 3 blocked (request 2 not judged on request 1's list)");
+        });
+    }
+});
+
 T::test('laravel: XDefend registered AFTER TrustProxies keys on the client behind the LB; BEFORE it (FPM: nothing trusted yet) is reported once', static function (): void {
     if (!fw_need('Illuminate\\Http\\Request') || !fw_need('Illuminate\\Http\\Middleware\\TrustProxies')) {
         return;

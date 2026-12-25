@@ -22,7 +22,8 @@ namespace XDefend;
  *   most), with its own TTL. APCu memory belongs to the PHP-FPM master and is shared by ALL pools it forks (other users'
  *   pools included), so use APCu only when the whole PHP-FPM master (every pool) serves this one app; each
  *   blob is MACed with the key from the 0600 file (the key itself is never put in APCu) and written only under an
- *   owned lock (same bounded retry).
+ *   owned lock (same bounded retry) plus the record's file lock; its freshness counter is a 0600 file beside the key
+ *   (see fresh()), so an APCu writer cannot replay an older blob.
  *
  * What a record holds: per source key, the time a decoy block ends, the time a 429 hold ends and the repeat-match window,
  * with the source's two network keys. Never a body, a path, a header or a secret: source keys (the IP, its /24 and
@@ -83,7 +84,7 @@ final class SharedState
     public const CAP = 'xdefend shared state: store cap reached for a network; this new block / hold is not carried over (existing ones stay)';
     /** none of the default folders is usable (another local user owns it, or it is open to others or a symlink; the home one also when it is, holds or sits under the document root) */
     public const NO_FOLDER = 'xdefend shared state: the default store folders are refused (owned by another user, open to others or a symlink; ~/.cache/xdefend also when the home folder is, holds or sits under the document root); set XDEFEND_SHARED_STATE_DIR (or the sharedState dir option) to a 0700 folder of yours';
-    /** an APCu blob older than its record's freshness counter (a replayed blob), or counted with the counter gone */
+    /** an APCu blob older than its record's freshness counter (a replayed blob; the counter is a file, 0.1.9) */
     public const STALE = 'xdefend shared state: APCu store older than its freshness counter (replayed?); treated as empty';
     /** apcu_store() refused the record (APCu memory full or the entry too big) */
     public const APCU_FULL = 'xdefend shared state: APCu refused the write (cache full?); this change kept in this request only';
@@ -213,9 +214,6 @@ final class SharedState
                 return apcu_add($a[0], $a[1], $a[2]);
             case 'delete':
                 return apcu_delete($a[0]);
-            case 'inc':
-                $v = apcu_inc($a[0], 1, $ok, $a[1]);
-                return $ok && is_int($v) ? $v : false;
         }
         throw new \LogicException('xdefend shared state: unknown APCu op');
     }
@@ -370,8 +368,11 @@ final class SharedState
     public function read(string $rid): ?array
     {
         if ($this->backend === 'apcu') {
+            // the freshness reference FIRST, then the blob: a writer stores the blob before raising the counter, so a
+            // blob fetched after the counter is never below it (reading the blob first gave a false replay in a race)
+            $c = $this->counterRef($rid);
             $v = self::apcu('fetch', $this->apcuName('r:' . $rid));
-            return is_string($v) ? $this->fresh($this->unmac($v, $rid), $rid) : null;
+            return is_string($v) ? $this->fresh($this->unmac($v, $rid), $c) : null;
         }
         $path = $this->file('r-' . $rid . '.json');
         clearstatcache(true, $path);
@@ -513,25 +514,45 @@ final class SharedState
         if (!self::retry(static fn (): bool => (bool) self::apcu('add', $lock, $token, 2), $budgetNs)) {
             throw new \RuntimeException(self::BUSY);
         }
+        $flock = null;
+        $got = false;
         try {
+            // the record's file lock too (the 0700 store folder): an APCu writer can forge or delete the APCu lock, never
+            // this one, so the authoritative counter file below only ever moves forward under it
+            $flock = $this->open($this->file('r-' . $rid . '.lock'));
+            $got = self::retry(static fn (): bool => flock($flock, LOCK_EX | LOCK_NB), $budgetNs);
+            if (!$got) {
+                throw new \RuntimeException(self::BUSY);
+            }
             $out = $fn($this->read($rid));
             if ($out === null) {
                 return; // nothing changed: no rewrite
             }
-            // the freshness counter (0.1.8 item 2): the blob carries the record's next count inside its MAC; the blob is
-            // stored FIRST and the counter raised after, so an unlocked reader in between sees blob >= counter (fresh),
-            // never a false replay. A counter raised by someone else (or not a number) is superseded by this write.
-            $ctr = $this->apcuName('n:' . $rid);
-            $c = self::apcu('fetch', $ctr);
-            $n = (is_int($c) && $c > 0 ? $c : 0) + 1;
+            // the freshness counter (0.1.8 item 2, 0.1.9: kept in a file): the blob carries the record's next count
+            // inside its MAC; the blob is stored FIRST and the counter file raised after (temp file + rename, 0600), so a
+            // reader, which reads the counter before the blob, never sees blob < counter in a race. The count comes from
+            // the file alone (an APCu copy set back or bumped by an APCu writer changes nothing); an unreadable file
+            // restarts from the APCu copy (today's behaviour, the README limit).
+            $fc = $this->fileCount($rid);
+            if ($fc === null) {
+                $c = self::apcu('fetch', $this->apcuName('n:' . $rid));
+                $fc = is_int($c) && $c > 0 ? $c : 0;
+            }
+            $n = $fc + 1;
             $out['n'] = $n;
             if (!self::apcu('store', $this->apcuName('r:' . $rid), $this->mac(self::encode($out), $rid), self::ttl($out))) {
                 throw new \RuntimeException(self::APCU_FULL);
             }
-            if (self::apcu('inc', $ctr, 0) !== $n) {
-                self::apcu('store', $ctr, $n, 0);
-            }
+            $this->replace($this->file('n-' . $rid), (string) $n);
+            // the APCu copy (no TTL): a mirror for the fallback above, never the reference while the file reads
+            self::apcu('store', $this->apcuName('n:' . $rid), $n, 0);
         } finally {
+            if ($got) {
+                flock($flock, LOCK_UN);
+            }
+            if ($flock !== null) {
+                fclose($flock);
+            }
             $cur = self::apcu('fetch', $lock);
             if (is_string($cur) && hash_equals($token, $cur)) {
                 self::apcu('delete', $lock);
@@ -540,21 +561,59 @@ final class SharedState
     }
 
     /**
-     * APCu freshness (0.1.8 item 2): a MACed blob whose count 'n' is below the record's counter (a separate APCu key
-     * raised on every write, no TTL) is an OLDER blob written back (replay): not trusted, treated as empty and reported
-     * once (STALE), as a failed MAC is; the next write supersedes it. A counted blob with its counter key gone (deleted to
-     * make a replay pass) is refused the same way. A blob with no count (written by 0.1.7) is read only while no counter
-     * exists. Limit: the counter is in the same APCu, so whoever can write APCu can also set it back and replay unnoticed,
-     * or wipe the state (treated as empty); this catches an older blob copied back with the counter left alone.
+     * the record's counter file (0.1.9): 0 when there is none yet (no write since the upgrade; an APCu writer cannot
+     * delete a file in the 0700 folder), null when it cannot be read or does not hold a count (the caller falls back to
+     * the APCu copy). Written only by temp file + rename under the record's file lock, so a read sees a whole count.
      */
-    private function fresh(?array $t, string $rid): ?array
+    private function fileCount(string $rid): ?int
+    {
+        $path = $this->file('n-' . $rid);
+        clearstatcache(true, $path);
+        if (is_link($path)) {
+            return null;
+        }
+        if (!file_exists($path)) {
+            return 0;
+        }
+        $h = @fopen($path, 'rb');
+        if ($h === false) {
+            return file_exists($path) ? null : 0;
+        }
+        try {
+            $this->checkHandle($h, $path);
+            $s = self::slurp($h, 32);
+        } catch (\RuntimeException $e) {
+            return null;
+        } finally {
+            fclose($h);
+        }
+        return preg_match('/^[0-9]{1,18}$/D', $s) === 1 ? (int) $s : null;
+    }
+
+    /** the freshness reference for a read: the counter file; only when it cannot be read, the APCu copy (raw) */
+    private function counterRef(string $rid)
+    {
+        return $this->fileCount($rid) ?? self::apcu('fetch', $this->apcuName('n:' . $rid));
+    }
+
+    /**
+     * APCu freshness (0.1.8 item 2; 0.1.9: the reference is a counter FILE): a MACed blob whose count 'n' is below the
+     * record's counter (a 0600 file beside the HMAC key, raised on every write under the record's file lock) is an OLDER
+     * blob written back (replay): not trusted, treated as empty and reported once (STALE), as a failed MAC is; the next
+     * write supersedes it. Because the counter is outside APCu, an APCu writer that puts an old blob AND an old APCu
+     * counter back together is still refused. A blob with no count (written by 0.1.8 or earlier) is read only while no
+     * counter exists. Limits: whoever can write APCu can still wipe or lock the records (treated as empty / store busy);
+     * and when the counter file cannot be read, the APCu copy is the reference (as before 0.1.9), which such a writer can
+     * set back.
+     * @param mixed $c the reference from counterRef() (read BEFORE the blob)
+     */
+    private function fresh(?array $t, $c): ?array
     {
         if ($t === null) {
             return null;
         }
         $n = $t['n'] ?? 0;
         unset($t['n']);
-        $c = self::apcu('fetch', $this->apcuName('n:' . $rid));
         $ok = is_int($n) && $n >= 0 && ($c === null ? $n === 0 : (is_int($c) && $n >= $c));
         if (!$ok) {
             $this->unusable(self::STALE);

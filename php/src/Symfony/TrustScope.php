@@ -17,6 +17,14 @@ use Symfony\Component\HttpFoundation\Request;
  * (the boot list, as a fresh FPM request has), and restore() puts the app's list back before the app runs, so the app
  * never sees a list XDefend chose. A list the app sets at boot (Symfony's framework.trusted_proxies) or that
  * TrustProxies sets BEFORE XDefend on every request is never touched.
+ *
+ * A request that never reached leave() (REVIEW-AUTO-XD024 2: an error that skipped the adapter's exit, e.g. a TypeError
+ * from a controller, which Symfony's kernel rethrows without kernel.response or kernel.finish_request) leaves its scope
+ * OPEN: the list it left behind is unknown, so the next enter() judges with the list XDefend saw when that request
+ * entered (restore() puts the app's list back as usual). The Symfony subscriber calls leave() on kernel.response and
+ * kernel.finish_request (main request; finish_request also fires when the kernel rethrows an exception); the Laravel
+ * middleware calls it in a finally. Trade-off: after such a request, a list that a listener BEFORE XDefend sets per
+ * request (it differs per caller) is replaced for XDefend's own reading of the next request only.
  */
 final class TrustScope
 {
@@ -24,6 +32,8 @@ final class TrustScope
     private static ?array $before = null;
     /** @var array{0:array,1:int}|null the list when that request left XDefend */
     private static ?array $after = null;
+    /** enter() ran and leave() has not since (the previous request may have left any list behind) */
+    private static bool $open = false;
 
     private static function now(): array
     {
@@ -39,13 +49,19 @@ final class TrustScope
     {
         $now = self::now();
         $restore = null;
-        if (self::$before !== null && self::$after !== null && self::$after !== self::$before && $now === self::$after) {
-            Request::setTrustedProxies(self::$before[0], self::$before[1]);
+        $prev = self::$before;
+        $reset = $prev !== null && $now !== $prev && (
+            self::$open // the previous request never left: whatever it set is unknown, so not trusted
+            || (self::$after !== null && self::$after !== $prev && $now === self::$after)
+        );
+        if ($reset) {
+            Request::setTrustedProxies($prev[0], $prev[1]);
             $restore = $now;
-            $now = self::$before;
+            $now = $prev;
         }
         self::$before = $now;
         self::$after = null;
+        self::$open = true;
         return $restore;
     }
 
@@ -57,12 +73,13 @@ final class TrustScope
         }
     }
 
-    /** call when the request leaves the adapter (after the app ran) */
+    /** call when the request leaves the adapter (after the app ran); may run more than once (the latest list wins) */
     public static function leave(): void
     {
         if (self::$before !== null) {
             self::$after = self::now();
         }
+        self::$open = false;
     }
 
     /** tests only */
@@ -70,5 +87,6 @@ final class TrustScope
     {
         self::$before = null;
         self::$after = null;
+        self::$open = false;
     }
 }

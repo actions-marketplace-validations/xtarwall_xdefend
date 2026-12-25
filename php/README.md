@@ -109,7 +109,10 @@ address) would still be there for the next request. The Laravel middleware and t
 it was set, so every request is judged as a fresh
 PHP-FPM request would be; the app's own list is put back as soon as XDefend has judged the request, so the app never
 sees a list XDefend chose. A list set at boot (Symfony's `framework.trusted_proxies`) or by `TrustProxies` running
-before XDefend is never changed. Tested with several requests in one process (`tests/FrameworkTest.php`, "octane"),
+before XDefend is never changed. The same holds when a request ends in an exception with no response (the Symfony
+subscriber also closes its scope on `kernel.finish_request`; after an error that skips even that, such as a `TypeError`
+the kernel rethrows, the next request is judged with the list XDefend saw when the failed one entered). Tested with
+several requests in one process (`tests/FrameworkTest.php`, "octane"),
 not in a running Octane or RoadRunner server. Register XDefend after `TrustProxies` either way (see Laravel below).
 
 **Worker runtimes (one PHP process serves many requests):** use the PSR-15, Symfony or Laravel adapter, which decide on
@@ -253,19 +256,20 @@ guard object lives across requests there and already keeps the tables.
   `prepend.php`). APCu memory belongs to the PHP-FPM master and is shared by **every pool** that master forks, pools
   running as other users included, so **use APCu only when the whole PHP-FPM master (every pool) serves this one app**.
   A co-tenant in another pool cannot forge a blob or get anyone blocked (the MAC key is in your `0600` file), but it can
-  delete, replay or lock your records and so turn carry-over off. One APCu key per record (256 at most, picked as for the files), each with its own TTL and its own lock. Each
+  delete or lock your records and so turn carry-over off (it cannot replay an older one: see the freshness counter). One APCu key per record (256 at most, picked as for the files), each with its own TTL and its own lock. Each
   blob is MACed (HMAC-SHA-256, bound to its record) with the key from the `0600` file (the key is never put in APCu),
   so a tampered entry is treated as empty; it is written only while this request holds the lock (a random owner token,
   released only by its owner, tried for about 1 ms after a match and about 25 ms after a decoy touch; if it stays busy the change is kept for this request only and
   `onError` is told once);
   its TTL covers every block and hold end and every repeat-match window (window start + 2 x `perSeconds`). Each record
-  also has a **freshness counter** (a second APCu key, no TTL, raised on every write) and each blob carries its count
-  inside the MAC: an older valid blob written back (a replay) is below the counter, so it is treated as empty and
-  `onError` is told once, as for a failed MAC, and the next write replaces it. **Limit:** the counter lives in the same
-  APCu, so someone who can write APCu can also set the counter back and replay an older blob unnoticed, or wipe your
-  records (treated as empty); the counter catches a replay that leaves the counter alone (an older blob copied back),
-  not a co-tenant who writes APCu at will. A record written by 0.1.8 or earlier (no count) is still read until the
-  first write after the upgrade. If APCu refuses a write (memory full), `onError` is told once, the store stays on and
+  also has a **freshness counter**, kept OUTSIDE APCu: a small `0600` file per record in the store folder beside the
+  key, raised on every write under the record's file lock (a copy goes to APCu, which decides nothing). Each blob
+  carries its count inside the MAC, and a blob below the file's count (an older valid blob written back, even together
+  with an older APCu counter) is treated as empty, `onError` is told once, as for a failed MAC, and the next write
+  replaces it. **Limits:** someone who can write APCu can still wipe or lock your records (treated as empty / store
+  busy); and if the counter file cannot be read (an I/O error, or it does not hold a count), the APCu copy is the
+  reference for that read, which such a writer can set back. A record written by 0.1.8 or earlier (no count) is still
+  read until the first write after the upgrade. If APCu refuses a write (memory full), `onError` is told once, the store stays on and
   the change is kept for that request only.
   Tested against the real extension (APCu 5.2 locally; CI job `php-apcu` on PHP 8.2 and the latest PHP with
   `apc.enable_cli=1`): the store tests, the replay counter, an expired lock left by a killed worker, and a `php -S` run
