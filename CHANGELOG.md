@@ -54,7 +54,8 @@
 - **PHP PSR-15 response tripwire: non-seekable bodies scanned.** A non-seekable body is scanned without a StreamFactory
   (was: `not_scannable` `stream`); a non-seekable `text/event-stream` goes live and is counted as it is read (a
   delivered marker = `observed`); a stream that pauses before `maxScan` has the rest of its window counted; a
-  non-readable body or a read that throws is `not_scannable` `stream`.
+  non-readable body or a read that throws is `not_scannable` `stream`, but a marker in the head read before the throw is
+  refused with the 403 in block mode (`observed` in observe mode).
 
 ## 0.1.8 (24 December 2026)
 

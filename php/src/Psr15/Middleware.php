@@ -97,7 +97,8 @@ final class Middleware implements MiddlewareInterface
      * maxScan bytes are counted as the emitter reads them (CountingStream); either way a delivered marker is "observed".
      * A body whose stream pauses (read() returns '' before eof) is decided on the head read so far and the rest of the
      * window is counted the same way. A non-readable body, or one whose read throws, is delivered with a not_scannable
-     * event (reason "stream"). An exception the handler throws is not a response: mount your error middleware INSIDE
+     * event (reason "stream"); a read that throws after a marker was read is refused in block mode (observe mode
+     * records not_scannable and observed). An exception the handler throws is not a response: mount your error middleware INSIDE
      * this one so error pages are scanned. Fails open.
      */
     private function tripwire(Tripwire $trip, array $info, ResponseInterface $res, bool $block): ResponseInterface
@@ -160,9 +161,22 @@ final class Middleware implements MiddlewareInterface
                     $head .= $piece;
                 }
             } catch (\Throwable $e) {
-                // the body could not be read to the window: delivered as it stands, never silently
+                // the body could not be read to the window: the head read so far is scanned first, so a marker it holds
+                // is refused in block mode (the same 403 as below); else delivered as it stands, never silently
                 $this->guard->onError($e);
+                $n = 0;
+                try {
+                    $n = $trip->count($head, $cs);
+                } catch (\Throwable $e2) {
+                    $this->guard->onError($e2);
+                }
+                if ($n > 0 && $block && !$sse) {
+                    return $this->refuse($trip, $info, $n);
+                }
                 $trip->notScannable($info, 'stream', 'the body could not be read');
+                if ($n > 0) {
+                    $trip->event($info, 'observed', $n);
+                }
                 return $seekable ? $res : $res->withBody(self::joined($head, $body));
             }
             $n = $trip->count($head, $cs);
@@ -190,10 +204,7 @@ final class Middleware implements MiddlewareInterface
                 return $res;
             }
             if ($block && !$sse) {
-                $trip->event($info, 'blocked', $n);
-                $out = $this->responses->createResponse(Tripwire::refusalStatus())->withHeader('Content-Type', Tripwire::contentType());
-                $out->getBody()->write(Tripwire::refusalText());
-                return $out;
+                return $this->refuse($trip, $info, $n);
             }
             // guard.js order: a delivered offloaded response's not_scannable event first, then the observed one
             if ($offload) {
@@ -205,6 +216,15 @@ final class Middleware implements MiddlewareInterface
             $this->guard->onError($e);
             return $res;
         }
+    }
+
+    /** a tripwire hit in block mode: one blocked event and a fresh 403 (none of the app's headers) */
+    private function refuse(Tripwire $trip, array $info, int $n): ResponseInterface
+    {
+        $trip->event($info, 'blocked', $n);
+        $out = $this->responses->createResponse(Tripwire::refusalStatus())->withHeader('Content-Type', Tripwire::contentType());
+        $out->getBody()->write(Tripwire::refusalText());
+        return $out;
     }
 
     /** what the app wrote, from its first byte: the head the guard read (in php://temp) joined to the unread rest */

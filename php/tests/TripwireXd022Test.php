@@ -254,4 +254,16 @@ if (class_exists(\Nyholm\Psr7\Factory\Psr17Factory::class) && interface_exists(\
         [$s, $b, $before] = xd022_psr('block', $t, new Xd022Stream(['head ', 'THROW', 'tail']));
         T::eq([200, 'head tail', ['not_scannable:stream']], [$s, $b, $before]);
     });
+
+    T::test('tripwire XD022B: PSR-15 a read that throws after a marker chunk: the partial head is scanned first', static function (): void {
+        $m = 'CANARY_7f3a9b2c4d';
+        $t = ['Content-Type' => 'text/plain'];
+        // block mode: the marker already read is refused with the same 403 as the normal path (never delivered unscanned)
+        T::eq([403, 'Forbidden', ['blocked'], ['blocked']], xd022_psr('block', $t, new Xd022Stream(["a $m", 'THROW', ' b'])));
+        // observe mode: delivered, not_scannable for the unread rest and the marker seen recorded as observed
+        T::eq([200, "a $m b", ['not_scannable:stream', 'observed'], ['not_scannable:stream', 'observed']],
+            xd022_psr('observe', $t, new Xd022Stream(["a $m", 'THROW', ' b'])));
+        // a clean partial head: not_scannable only, delivered whole (the existing twin)
+        T::eq([200, 'a b', ['not_scannable:stream'], ['not_scannable:stream']], xd022_psr('block', $t, new Xd022Stream(['a ', 'THROW', 'b'])));
+    });
 }

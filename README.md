@@ -1206,7 +1206,7 @@ Each port's own README has the full detail; the residuals below are copied from 
   `ob_flush()` does not release held bytes in block mode; an app that removes the guard's buffer
   (`while (ob_get_level()) ob_end_clean(); readfile($f);`) sends what follows unscanned, with a `not_scannable` event
   (use PSR-15 / Laravel / Symfony for download routes); a non-readable PSR-15 body, or one whose read throws, is
-  `not_scannable` (`stream`) (a non-seekable one is scanned with no StreamFactory, a non-seekable event stream counted as
+  `not_scannable` (`stream`) (a marker in the head read before the throw is refused in block mode; a non-seekable one is scanned with no StreamFactory, a non-seekable event stream counted as
   it is read; what an app writes through `php://output` or its own `ob_start` callback passes the guard's buffer); mount error middleware INSIDE the guard so error pages are scanned. A Symfony / Laravel
   `StreamedResponse` is scanned: its callback runs inside the guard's buffer (block mode holds the first `maxScan` bytes
   and refuses before anything is sent), judged by the headers and status it has when the callback runs. After a
