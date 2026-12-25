@@ -22,8 +22,9 @@ namespace XDefend;
  *   most), with its own TTL. APCu memory belongs to the PHP-FPM master and is shared by ALL pools it forks (other users'
  *   pools included), so use APCu only when the whole PHP-FPM master (every pool) serves this one app; each
  *   blob is MACed with the key from the 0600 file (the key itself is never put in APCu) and written only under an
- *   owned lock (same bounded retry) plus the record's file lock; its freshness counter is a 0600 file beside the key
- *   (see fresh()), so an APCu writer cannot replay an older blob.
+ *   owned lock (same bounded retry) plus the record's file lock; its freshness counter is a 0600 file beside the key,
+ *   raised BEFORE the blob is stored (see fresh()), so an APCu writer cannot get an older blob of a record trusted again
+ *   (limits in fresh()).
  *
  * What a record holds: per source key, the time a decoy block ends, the time a 429 hold ends and the repeat-match window,
  * with the source's two network keys. Never a body, a path, a header or a secret: source keys (the IP, its /24 and
@@ -368,11 +369,7 @@ final class SharedState
     public function read(string $rid): ?array
     {
         if ($this->backend === 'apcu') {
-            // the freshness reference FIRST, then the blob: a writer stores the blob before raising the counter, so a
-            // blob fetched after the counter is never below it (reading the blob first gave a false replay in a race)
-            $c = $this->counterRef($rid);
-            $v = self::apcu('fetch', $this->apcuName('r:' . $rid));
-            return is_string($v) ? $this->fresh($this->unmac($v, $rid), $c) : null;
+            return $this->apcuRead($rid);
         }
         $path = $this->file('r-' . $rid . '.json');
         clearstatcache(true, $path);
@@ -524,27 +521,35 @@ final class SharedState
             if (!$got) {
                 throw new \RuntimeException(self::BUSY);
             }
-            $out = $fn($this->read($rid));
+            $l = $this->apcuLoad($rid);
+            $out = $fn($this->settle($l));
             if ($out === null) {
                 return; // nothing changed: no rewrite
             }
-            // the freshness counter (0.1.8 item 2, 0.1.9: kept in a file): the blob carries the record's next count
-            // inside its MAC; the blob is stored FIRST and the counter file raised after (temp file + rename, 0600), so a
-            // reader, which reads the counter before the blob, never sees blob < counter in a race. The count comes from
-            // the file alone (an APCu copy set back or bumped by an APCu writer changes nothing); an unreadable file
-            // restarts from the APCu copy (today's behaviour, the README limit).
-            $fc = $this->fileCount($rid);
-            if ($fc === null) {
-                $c = self::apcu('fetch', $this->apcuName('n:' . $rid));
-                $fc = is_int($c) && $c > 0 ? $c : 0;
+            // the freshness counter (0.1.8 item 2; 0.1.9: kept in a file, REVIEW-XD-PR81 1): the next count is RESERVED in
+            // the counter file first (temp file + rename, 0600) and only then is the blob, carrying that count inside its
+            // MAC, stored. A counter write that fails (a full or unwritable tmp) stores nothing, so a count is never
+            // given to two blobs; a blob store that fails after the reserve drops the record (empty, never a replay).
+            // While the counter is raised and the blob not yet stored, a reader sees blob < counter and the record lock
+            // held: empty for that read, nothing reported (see apcuRead()). The count comes from the file alone (an APCu
+            // copy set back or bumped by an APCu writer changes nothing), except:
+            // - no counter file yet (the first write after the upgrade from 0.1.8, REVIEW-AUTO-XD024 3): a one-time seed
+            //   from the higher of the APCu copy and the count of the blob that passed its MAC, + 1, so no 0.1.8 count
+            //   is given out again; from then on blobs carry the v3 MAC, which an earlier blob cannot pass;
+            // - a counter file that cannot be read: the APCu copy + 1 (the README limit).
+            if (is_int($l['f'])) {
+                $n = $l['f'] + 1;
+            } else {
+                $a = self::apcu('fetch', $this->apcuName('n:' . $rid));
+                $n = max(is_int($a) && $a > 0 ? $a : 0, $l['f'] === false && is_int($l['n']) ? $l['n'] : 0) + 1;
             }
-            $n = $fc + 1;
             $out['n'] = $n;
+            $this->replace($this->file('n-' . $rid), (string) $n);
             if (!self::apcu('store', $this->apcuName('r:' . $rid), $this->mac(self::encode($out), $rid), self::ttl($out))) {
+                self::apcu('delete', $this->apcuName('r:' . $rid)); // the old blob is below the reserved count now
                 throw new \RuntimeException(self::APCU_FULL);
             }
-            $this->replace($this->file('n-' . $rid), (string) $n);
-            // the APCu copy (no TTL): a mirror for the fallback above, never the reference while the file reads
+            // the APCu copy (no TTL): a mirror for the fallbacks above, never the reference while the file reads
             self::apcu('store', $this->apcuName('n:' . $rid), $n, 0);
         } finally {
             if ($got) {
@@ -561,11 +566,13 @@ final class SharedState
     }
 
     /**
-     * the record's counter file (0.1.9): 0 when there is none yet (no write since the upgrade; an APCu writer cannot
-     * delete a file in the 0700 folder), null when it cannot be read or does not hold a count (the caller falls back to
-     * the APCu copy). Written only by temp file + rename under the record's file lock, so a read sees a whole count.
+     * the record's counter file (0.1.9): its count; false when there is none (no 0.1.9 write yet: never read as 0, an
+     * upgrade from 0.1.8 has counted blobs; an APCu writer cannot delete a file in the 0700 folder); null when it cannot
+     * be read or does not hold a count. Written only by temp file + rename under the record's file lock, so a read sees
+     * a whole count.
+     * @return int|false|null
      */
-    private function fileCount(string $rid): ?int
+    private function fileCount(string $rid)
     {
         $path = $this->file('n-' . $rid);
         clearstatcache(true, $path);
@@ -573,11 +580,11 @@ final class SharedState
             return null;
         }
         if (!file_exists($path)) {
-            return 0;
+            return false;
         }
         $h = @fopen($path, 'rb');
         if ($h === false) {
-            return file_exists($path) ? null : 0;
+            return file_exists($path) ? null : false;
         }
         try {
             $this->checkHandle($h, $path);
@@ -590,51 +597,114 @@ final class SharedState
         return preg_match('/^[0-9]{1,18}$/D', $s) === 1 ? (int) $s : null;
     }
 
-    /** the freshness reference for a read: the counter file; only when it cannot be read, the APCu copy (raw) */
-    private function counterRef(string $rid)
+    /**
+     * the reference and the blob, read in that order, checked but not reported: 'st' = none (no blob) | ok | mac (failed
+     * its MAC) | stale (below the reference); 't' = the tables when ok (or null when unreadable: decode() told it); 'f' =
+     * fileCount(); 'n' = the count of a blob that passed its MAC (null otherwise)
+     * @return array{st:string,t:?array,f:int|false|null,n:?int}
+     */
+    private function apcuLoad(string $rid): array
     {
-        return $this->fileCount($rid) ?? self::apcu('fetch', $this->apcuName('n:' . $rid));
+        $f = $this->fileCount($rid);
+        // the reference: the counter file; when there is none (0.1.8's state) or it cannot be read, the APCu copy (raw)
+        $c = is_int($f) ? $f : self::apcu('fetch', $this->apcuName('n:' . $rid));
+        $v = self::apcu('fetch', $this->apcuName('r:' . $rid));
+        if (!is_string($v)) {
+            return ['st' => 'none', 't' => null, 'f' => $f, 'n' => null];
+        }
+        // the MAC of 0.1.8 and earlier only while no counter file exists; from the first 0.1.9 write on, the v3 one
+        $t = $this->unmac($v, $rid, $f === false);
+        if ($t === false) {
+            return ['st' => 'mac', 't' => null, 'f' => $f, 'n' => null];
+        }
+        if ($t === null) {
+            return ['st' => 'none', 't' => null, 'f' => $f, 'n' => null];
+        }
+        $n = $t['n'] ?? 0;
+        unset($t['n']);
+        $cn = is_int($n) ? $n : null;
+        return ['st' => self::fresh($n, $c) ? 'ok' : 'stale', 't' => $t, 'f' => $f, 'n' => $cn];
+    }
+
+    /**
+     * APCu read: the counter is raised BEFORE the blob is stored (apcuUpdate), so a blob below its counter is either a
+     * write in flight or a replay. Told apart under the record's file lock, which an APCu writer cannot take: held
+     * (LOCK_SH | LOCK_NB refused) = a write in flight: empty for this read, nothing reported; free = counter and blob read
+     * again under it, and a blob still below the counter (or failing its MAC) is reported and treated as empty.
+     */
+    private function apcuRead(string $rid): ?array
+    {
+        $l = $this->apcuLoad($rid);
+        if ($l['st'] === 'ok' || $l['st'] === 'none') {
+            return $l['t'];
+        }
+        // NB: this process may hold LOCK_EX on another handle (apcuUpdate); a blocking LOCK_SH would wait on itself
+        $h = $this->open($this->file('r-' . $rid . '.lock'));
+        try {
+            if (!flock($h, LOCK_SH | LOCK_NB)) {
+                return null; // a write is in flight
+            }
+            try {
+                $l = $this->apcuLoad($rid);
+            } finally {
+                flock($h, LOCK_UN);
+            }
+        } finally {
+            fclose($h);
+        }
+        return $this->settle($l);
+    }
+
+    /** the tables of a load, or null; a failed MAC or a stale blob is reported (once) and treated as empty */
+    private function settle(array $l): ?array
+    {
+        if ($l['st'] === 'ok' || $l['st'] === 'none') {
+            return $l['t'];
+        }
+        $this->unusable($l['st'] === 'mac' ? 'xdefend shared state: APCu store failed its MAC check; treated as empty' : self::STALE);
+        return null;
     }
 
     /**
      * APCu freshness (0.1.8 item 2; 0.1.9: the reference is a counter FILE): a MACed blob whose count 'n' is below the
-     * record's counter (a 0600 file beside the HMAC key, raised on every write under the record's file lock) is an OLDER
-     * blob written back (replay): not trusted, treated as empty and reported once (STALE), as a failed MAC is; the next
-     * write supersedes it. Because the counter is outside APCu, an APCu writer that puts an old blob AND an old APCu
-     * counter back together is still refused. A blob with no count (written by 0.1.8 or earlier) is read only while no
-     * counter exists. Limits: whoever can write APCu can still wipe or lock the records (treated as empty / store busy);
-     * and when the counter file cannot be read, the APCu copy is the reference (as before 0.1.9), which such a writer can
-     * set back.
-     * @param mixed $c the reference from counterRef() (read BEFORE the blob)
+     * record's counter (a 0600 file beside the HMAC key, raised BEFORE every blob store under the record's file lock) is
+     * an OLDER blob written back (replay): not trusted, treated as empty and reported once (STALE), as a failed MAC is;
+     * the next write supersedes it. Because the counter is outside APCu and a count is reserved before any blob carries
+     * it, no two blobs of a record share a count, and an APCu writer that puts an old blob back (with or without an old
+     * APCu counter) is refused. A blob with no count (0.1.7) is read only while no counter exists; a 0.1.8 blob (the old
+     * MAC) only while no counter FILE exists, against the APCu counter as 0.1.8 did. Limits: whoever can write APCu can
+     * still wipe or lock the records (treated as empty / store busy); when the counter file cannot be read, the APCu copy
+     * is the reference (as in 0.1.8), which such a writer can set back; a write that dies between the reserve and the
+     * blob store, or that APCu refuses, leaves the record empty until the next write.
+     * @param mixed $n the blob's count
+     * @param mixed $c the reference (read BEFORE the blob)
      */
-    private function fresh(?array $t, $c): ?array
+    private static function fresh($n, $c): bool
     {
-        if ($t === null) {
-            return null;
-        }
-        $n = $t['n'] ?? 0;
-        unset($t['n']);
-        $ok = is_int($n) && $n >= 0 && ($c === null ? $n === 0 : (is_int($c) && $n >= $c));
-        if (!$ok) {
-            $this->unusable(self::STALE);
-            return null;
-        }
-        return $t;
+        return is_int($n) && $n >= 0 && ($c === null ? $n === 0 : (is_int($c) && $n >= $c));
     }
 
-    /** the MAC binds the blob to its record (a blob copied to another record's key fails it) */
+    /**
+     * the MAC binds the blob to its record (a blob copied to another record's key fails it) and to the counter-file era
+     * ('v3', 0.1.9; REVIEW-AUTO-XD024 3): a blob MACed by 0.1.8 or earlier never verifies once a counter file exists
+     */
     private function mac(string $json, string $rid): string
     {
-        return hash_hmac('sha256', 'xdefend-state:' . $rid . ':' . $json, $this->secret()) . '.' . $json;
+        return hash_hmac('sha256', 'xdefend-state:v3:' . $rid . ':' . $json, $this->secret()) . '.' . $json;
     }
 
-    private function unmac(string $v, string $rid): ?array
+    /**
+     * the tables of a MACed blob; false when the MAC fails (not reported here); $legacy: the MAC of 0.1.8 and earlier
+     * instead of the v3 one
+     * @return array|false|null
+     */
+    private function unmac(string $v, string $rid, bool $legacy)
     {
         $mac = substr($v, 0, 64);
         $json = (string) substr($v, 65);
-        if (strlen($v) < 66 || $v[64] !== '.' || !hash_equals(hash_hmac('sha256', 'xdefend-state:' . $rid . ':' . $json, $this->secret()), $mac)) {
-            $this->unusable('xdefend shared state: APCu store failed its MAC check; treated as empty');
-            return null;
+        $tag = $legacy ? 'xdefend-state:' : 'xdefend-state:v3:';
+        if (strlen($v) < 66 || $v[64] !== '.' || !hash_equals(hash_hmac('sha256', $tag . $rid . ':' . $json, $this->secret()), $mac)) {
+            return false;
         }
         return $this->decode($json);
     }

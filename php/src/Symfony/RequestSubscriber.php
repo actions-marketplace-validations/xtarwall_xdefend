@@ -32,10 +32,22 @@ final class RequestSubscriber implements EventSubscriberInterface
     public static function getSubscribedEvents(): array
     {
         return [
-            KernelEvents::REQUEST => ['onKernelRequest', 256],
+            KernelEvents::REQUEST => [['onKernelRequestStart', PHP_INT_MAX], ['onKernelRequest', 256]],
             KernelEvents::RESPONSE => ['onKernelResponse', -1024],
             KernelEvents::FINISH_REQUEST => ['onKernelFinishRequest', -1024],
         ];
+    }
+
+    /**
+     * first listener of the main request: notes the trusted-proxy list before any app listener runs, so a list set per
+     * request by a listener before XDefend is told apart from one the previous request left (REVIEW-AUTO-XD024 4)
+     */
+    public function onKernelRequestStart(RequestEvent $event): void
+    {
+        if (method_exists($event, 'isMainRequest') ? !$event->isMainRequest() : !$event->isMasterRequest()) {
+            return;
+        }
+        TrustScope::mark();
     }
 
     public function onKernelRequest(RequestEvent $event): void

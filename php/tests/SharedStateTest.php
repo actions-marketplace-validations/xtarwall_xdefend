@@ -624,7 +624,7 @@ function xdApcuReplayCase(XdApcuView $v, string $name): void
         xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/admin-old', '198.51.100.34'));
         T::eq('3', file_get_contents($nfile($dir, $pre)), 'the next write rewrites the counter file (APCu copy 2 + 1)');
 
-        // a reader between the blob store and the counter raise sees blob n >= counter: fresh, never a false replay
+        // a reader that read the counter just before a write finished sees blob n > counter: fresh, never a false replay
         XDefend\SharedState::resetToldForTests();
         $errs = [];
         [$dir, $apcu, , $pre] = xdApcuTwoWrites($v, $name . '-window', $errs);
@@ -664,13 +664,94 @@ function xdApcuReplayCase(XdApcuView $v, string $name): void
         $blob = (string) $v->get($pre . 'r:aa');
         $json = (string) preg_replace('/,?"n":\d+/', '', substr($blob, 65));
         $json = str_replace('{,', '{', $json);
-        $v->put($pre . 'r:aa', hash_hmac('sha256', 'xdefend-state:aa:' . $json, $key) . '.' . $json, 600);
+        $v->put($pre . 'r:aa', hash_hmac('sha256', 'xdefend-state:v3:aa:' . $json, $key) . '.' . $json, 600);
         T::eq(null, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '198.51.100.32'))['respond'], 'count-less blob with a counter present: refused');
         T::eq(1, $stale($errs), 'reported');
+        $mac = static fn (array $e): int => count(array_filter($e, static fn ($m) => strpos($m, 'MAC') !== false));
         $v->put($pre . 'r:aa', hash_hmac('sha256', 'xdefend-state:aa:' . $json, $key) . '.' . $json, 600);
+        T::eq(null, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '198.51.100.32'))['respond'], 'a blob with the 0.1.8 MAC while the counter file exists: refused');
+        T::eq(1, $mac($errs), 'reported as a failed MAC');
         $v->del($pre . 'n:aa');
         unlink($nfile($dir, $pre)); // as before any 0.1.9 write: no counter file, no APCu counter
         T::eq(403, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '198.51.100.32'))['respond']['status'] ?? null, 'a 0.1.7 blob (no count, no counter) is still read after the upgrade');
+
+        // REVIEW-AUTO-XD024 3: the upgrade window. A counted 0.1.8 blob (0.1.8 MAC, n 2) under a HIGHER APCu counter (3)
+        // and no counter file: a missing file is not count 0, the APCu counter is the reference, so it is refused
+        XDefend\SharedState::resetToldForTests();
+        $errs = [];
+        [$dir, $apcu, , $pre] = xdApcuTwoWrites($v, $name . '-upg', $errs);
+        $key = trim((string) file_get_contents($dir . '/xdefend-' . substr($pre, 8, 24) . '-key'));
+        $json = substr((string) $v->get($pre . 'r:aa'), 65); // A + B, "n":2
+        $legacy = static fn (string $j): string => hash_hmac('sha256', 'xdefend-state:aa:' . $j, $key) . '.' . $j;
+        unlink($nfile($dir, $pre));
+        $v->put($pre . 'r:aa', $legacy($json), 600);
+        $v->put($pre . 'n:aa', 3);
+        T::eq(null, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '198.51.100.32'))['respond'], 'upgrade: 0.1.8 blob n 2 below the APCu counter 3, no counter file: refused (a missing file is not 0)');
+        T::eq(1, $stale($errs), 'upgrade: reported (STALE)');
+        // a 0.1.8 blob at the APCu counter is carried over, and the first write seeds the file past it
+        $v->put($pre . 'n:aa', 2);
+        T::eq(403, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '198.51.100.32'))['respond']['status'] ?? null, 'upgrade: 0.1.8 blob at its APCu counter is read (state carried over)');
+        $v->put($pre . 'r:aa', $legacy($json), 600);
+        $v->put($pre . 'n:aa', 3);
+        xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/admin-old', '198.51.100.36'));
+        T::eq('4', file_get_contents($nfile($dir, $pre)), 'upgrade: the first write seeds the counter file from max(APCu 3, blob 2) + 1 = 4');
+        T::eq(4, $v->get($pre . 'n:aa'), 'upgrade: APCu copy follows');
+        // the epoch: a 0.1.8-MACed blob with a count far ahead no longer verifies once the counter file exists
+        $v->put($pre . 'r:aa', $legacy((string) preg_replace('/"n":\d+/', '"n":50', $json)), 600);
+        T::eq(null, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '198.51.100.32'))['respond'], 'upgrade: a 0.1.8-MACed blob (n 50) after the seed: refused (v3 MAC only)');
+        T::eq(1, $mac($errs), 'upgrade: reported as a failed MAC');
+
+        // REVIEW-XD-PR81 1: the count is reserved in the counter file BEFORE the blob is stored. A blob below the
+        // counter while the record's file lock is held is a write in flight: empty, nothing reported; once the lock
+        // is free, the same state is a replay (STALE)
+        XDefend\SharedState::resetToldForTests();
+        $errs = [];
+        [$dir, $apcu, , $pre] = xdApcuTwoWrites($v, $name . '-inflight', $errs);
+        file_put_contents($nfile($dir, $pre), '3'); // reserved, blob (n 2) not yet stored
+        $lk = fopen($dir . '/xdefend-' . substr($pre, 8, 24) . '-r-aa.lock', 'c+');
+        T::ok(flock($lk, LOCK_EX), 'the test holds the record lock (a writer between reserve and store)');
+        try {
+            T::eq(null, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '198.51.100.32'))['respond'], 'write in flight: blob below the reserved count read as empty');
+            T::eq(0, $stale($errs), 'write in flight: no replay report');
+        } finally {
+            flock($lk, LOCK_UN);
+            fclose($lk);
+        }
+        T::eq(null, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '198.51.100.32'))['respond'], 'lock free, blob still below the counter: refused');
+        T::eq(1, $stale($errs), 'lock free: reported (STALE)');
+
+        // REVIEW-XD-PR81 1 + 3 (the reviewer's probe1): the counter-file write fails (an unwritable / full store folder)
+        // on write 2; write 3 succeeds; the blob captured after write 2 is put back: refused. Before the fix write 2
+        // stored its blob (n 2) and then failed to raise the counter, so write 3 reused n 2 and the replay was trusted.
+        XDefend\SharedState::resetToldForTests();
+        $errs = [];
+        $dir = xdTmpDir();
+        $nm = $name . '-probe1';
+        $apcu = ['sharedState' => ['dir' => $dir, 'namespace' => $nm, 'backend' => 'apcu']];
+        $pre = 'xdefend:' . substr(hash('sha256', $nm), 0, 24) . ':';
+        T::eq(404, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/admin-old', '198.51.100.41'))['respond']['status'] ?? null, 'probe1: write 1 (A)');
+        chmod($dir, 0500);
+        clearstatcache();
+        if (is_writable($dir)) {
+            chmod($dir, 0700);
+            echo "     (probe1 part skipped: running as a user that writes into a 0500 folder)\n";
+        } else {
+            try {
+                T::eq(404, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/admin-old', '198.51.100.42'))['respond']['status'] ?? null, 'probe1: write 2 (B) fails, the answer is unchanged');
+            } finally {
+                chmod($dir, 0700);
+            }
+            T::ok(count(array_filter($errs, static fn ($m) => strpos($m, 'temp file') !== false)) >= 1, 'probe1: the failed counter write reached onError');
+            T::eq('1', file_get_contents($nfile($dir, $pre)), 'probe1: counter still 1');
+            $captured = $v->get($pre . 'r:aa');
+            T::ok(strpos((string) $captured, '"n":1') !== false, 'probe1: nothing stored by the failed write (the blob is still write 1)');
+            T::eq(404, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/admin-old', '198.51.100.43'))['respond']['status'] ?? null, 'probe1: write 3 (C)');
+            T::eq('2', file_get_contents($nfile($dir, $pre)), 'probe1: write 3 counts 2');
+            $errs = [];
+            $v->put($pre . 'r:aa', $captured, 600); // the co-tenant replays the older blob
+            T::eq(null, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '198.51.100.41'))['respond'], 'probe1: the replayed older blob is refused');
+            T::eq(1, $stale($errs), 'probe1: reported (STALE)');
+        }
     } finally {
         XDefend\SharedState::$forceRecordForTests = null;
     }
@@ -723,6 +804,7 @@ T::test('shared state: APCu refusing a write (cache full) is told once, the answ
         xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/admin-old', '203.0.113.96'));
         T::eq(1, count(array_keys($errs, XDefend\SharedState::APCU_FULL, true)), 'told once, not on every request');
         T::eq(200, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '203.0.113.95'))['respond']['status'] ?? 200, 'nothing carried over while refused');
+        T::eq(0, count(array_keys($errs, XDefend\SharedState::STALE, true)), 'a refused store after the count is reserved reads as empty, never as a replay (REVIEW-XD-PR81 1)');
         $fake->refuse = false;
         xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/admin-old', '203.0.113.97'));
         T::eq(403, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '203.0.113.97'))['respond']['status'] ?? null, 'carried over again once APCu has room');

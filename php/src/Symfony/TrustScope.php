@@ -23,8 +23,16 @@ use Symfony\Component\HttpFoundation\Request;
  * OPEN: the list it left behind is unknown, so the next enter() judges with the list XDefend saw when that request
  * entered (restore() puts the app's list back as usual). The Symfony subscriber calls leave() on kernel.response and
  * kernel.finish_request (main request; finish_request also fires when the kernel rethrows an exception); the Laravel
- * middleware calls it in a finally. Trade-off: after such a request, a list that a listener BEFORE XDefend sets per
- * request (it differs per caller) is replaced for XDefend's own reading of the next request only.
+ * middleware calls it in a finally.
+ *
+ * A list that a listener BEFORE XDefend sets per request (it differs per caller, e.g. the proxy's own address) is the
+ * app's list for that request, never a leftover (REVIEW-AUTO-XD024 4): the Symfony subscriber marks the list at the very
+ * start of kernel.request (mark(), priority PHP_INT_MAX) and, when it changed before XDefend's own listener ran, enter()
+ * takes it as this request's baseline and resets nothing, so an open-scope recovery never substitutes an earlier
+ * caller's list, not for this request and not as the baseline of the next ones. A value cannot show WHO set it: a
+ * listener that sets the same list again as the one left behind looks unchanged, and the open-scope recovery then
+ * applies (judged with the list XDefend saw when the failed request entered). Limit: a list changed AFTER leave()
+ * (kernel.terminate, a response listener below -1024, Laravel's terminate()) is not seen and still carries over.
  */
 final class TrustScope
 {
@@ -34,6 +42,8 @@ final class TrustScope
     private static ?array $after = null;
     /** enter() ran and leave() has not since (the previous request may have left any list behind) */
     private static bool $open = false;
+    /** @var array{0:array,1:int}|null the list at the very start of this request (mark()); null = not marked (Laravel) */
+    private static ?array $marked = null;
 
     private static function now(): array
     {
@@ -50,7 +60,10 @@ final class TrustScope
         $now = self::now();
         $restore = null;
         $prev = self::$before;
-        $reset = $prev !== null && $now !== $prev && (
+        // a listener before XDefend set this request's list (it changed since mark()): the app's own, never a leftover
+        $setBefore = self::$marked !== null && $now !== self::$marked;
+        self::$marked = null;
+        $reset = !$setBefore && $prev !== null && $now !== $prev && (
             self::$open // the previous request never left: whatever it set is unknown, so not trusted
             || (self::$after !== null && self::$after !== $prev && $now === self::$after)
         );
@@ -63,6 +76,15 @@ final class TrustScope
         self::$after = null;
         self::$open = true;
         return $restore;
+    }
+
+    /**
+     * call at the very start of each main request, before any listener of the app (the Symfony subscriber does, at
+     * kernel.request priority PHP_INT_MAX): what enter() compares with to see a list set before XDefend in this request
+     */
+    public static function mark(): void
+    {
+        self::$marked = self::now();
     }
 
     /** after XDefend judged the request: the app's own list back (what enter() returned) */
@@ -88,5 +110,6 @@ final class TrustScope
         self::$before = null;
         self::$after = null;
         self::$open = false;
+        self::$marked = null;
     }
 }
