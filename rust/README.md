@@ -219,7 +219,8 @@ let guarded = xdefend::tower::XDefendLayer::new(o).tripwire().layer(app);
   error, or when the body is dropped (a client that disconnects early cannot skip it).
 - FAIL OPEN: an error inside the tripwire delivers the original response (`on_error` told).
 - The actix-web middleware runs the same tripwire (the tower `.tripwire()` rules above: holding, event streams, reasons,
-  hidden request headers). Residual: the `on_timeout` option has no effect (the crate never waits on a timer).
+  hidden request headers), and also scans the page actix renders for an inner service's `Err` (`e.error_response()`:
+  a marker is refused 403 with a blocked event, observe mode records it, a clean error is returned unchanged). Residual: the `on_timeout` option has no effect (the crate never waits on a timer).
 
 ## Tests
 

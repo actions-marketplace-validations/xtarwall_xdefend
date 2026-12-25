@@ -185,3 +185,78 @@ fn actix_tripwire_keeps_a_sized_body_sized() {
         assert_eq!(res.response().body().size(), BodySize::Sized(14));
     });
 }
+
+/// XD021B item 3: an inner service that returns Err (a middleware's ErrorInternalServerError) is rendered by actix from
+/// e.error_response() AFTER this middleware: the tripwire scans that rendering too. Clean: the original error, unchanged.
+#[test]
+fn actix_tripwire_scans_an_inner_service_error() {
+    use actix_web::dev::Service;
+    use actix_web::error::ErrorInternalServerError;
+    async fn call_err(o: Options, what: &'static str) -> (u16, Bytes) {
+        let svc = test::init_service(
+            App::new()
+                .wrap_fn(move |_req, _srv| async move { Err::<actix_web::dev::ServiceResponse, _>(ErrorInternalServerError(what)) })
+                .wrap(xdefend::actix::XDefend::new(o))
+                .default_service(web::to(app)),
+        )
+        .await;
+        // as actix's dispatcher does: an Err becomes e.error_response()
+        let res = match svc.call(test::TestRequest::get().uri("/x").to_request()).await {
+            Ok(res) => res.into_parts().1.map_into_boxed_body(),
+            Err(e) => e.error_response(),
+        };
+        let st = res.status().as_u16();
+        (st, to_bytes(res.into_body()).await.unwrap_or_default())
+    }
+    run(async {
+        let seen: Seen = Default::default();
+        let (st, body) = call_err(opts(Mode::Block, None, &seen), "dump: CANARY_7f3a9b2c4d end").await;
+        assert_eq!((st, &body[..]), (403, &b"Forbidden"[..]));
+        assert_eq!(summary(&seen), "blocked/1");
+
+        let seen: Seen = Default::default();
+        let (st, body) = call_err(opts(Mode::Block, None, &seen), "database unavailable").await;
+        assert_eq!((st, &body[..]), (500, &b"database unavailable"[..]), "a clean error is the original one");
+        assert_eq!(summary(&seen), "");
+
+        let seen: Seen = Default::default();
+        let (st, body) = call_err(opts(Mode::Observe, None, &seen), "dump: CANARY_7f3a9b2c4d end").await;
+        assert_eq!(st, 500);
+        assert!(String::from_utf8_lossy(&body).contains(MARK));
+        assert_eq!(summary(&seen), "observed/1");
+    });
+}
+
+/// item 3, a single-use error: InternalError::from_response hands its response out once (a bare 500 after), so the
+/// scanned rendering is what is answered, clean or refused
+#[test]
+fn actix_tripwire_scans_a_single_use_error_response() {
+    use actix_web::dev::Service;
+    use actix_web::error::InternalError;
+    async fn call_err(o: Options, body: &'static str) -> (u16, Bytes) {
+        let svc = test::init_service(
+            App::new()
+                .wrap_fn(move |_req, _srv| async move { Err::<actix_web::dev::ServiceResponse, actix_web::Error>(InternalError::from_response("bad input", HttpResponse::BadRequest().content_type("text/plain").body(body)).into()) })
+                .wrap(xdefend::actix::XDefend::new(o))
+                .default_service(web::to(app)),
+        )
+        .await;
+        let res = match svc.call(test::TestRequest::get().uri("/x").to_request()).await {
+            Ok(res) => res.into_parts().1.map_into_boxed_body(),
+            Err(e) => e.error_response(),
+        };
+        let st = res.status().as_u16();
+        (st, to_bytes(res.into_body()).await.unwrap_or_default())
+    }
+    run(async {
+        let seen: Seen = Default::default();
+        let (st, body) = call_err(opts(Mode::Block, None, &seen), "rejected: CANARY_7f3a9b2c4d").await;
+        assert_eq!((st, &body[..]), (403, &b"Forbidden"[..]));
+        assert_eq!(summary(&seen), "blocked/1");
+
+        let seen: Seen = Default::default();
+        let (st, body) = call_err(opts(Mode::Block, None, &seen), "rejected: field missing").await;
+        assert_eq!((st, &body[..]), (400, &b"rejected: field missing"[..]), "the clean rendering is answered whole");
+        assert_eq!(summary(&seen), "");
+    });
+}
