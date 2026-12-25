@@ -232,6 +232,10 @@ public class XDefendFilter implements Filter {
         Response resp = guard.answer(ins);
         if (resp != null) {
             ins.close();
+            // TARPIT (contain on): a decoy route's 404 / an already-blocked source's 403 goes out after one bounded wait.
+            // A sync servlet wait holds a container thread: at most 1 at once unless the tarpit's maxConcurrent is set,
+            // at most one per source; an interrupt ends it.
+            if (ins.tarpit()) guard.tarpit(ins.source());
             w.setStatus(resp.status());
             w.setContentType(Response.contentType());
             for (Map.Entry<String, String> h : resp.headers().entrySet()) w.setHeader(h.getKey(), h.getValue());

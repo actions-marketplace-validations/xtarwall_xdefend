@@ -1,0 +1,513 @@
+package com.xtarwall.xdefend;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+import java.util.function.DoubleSupplier;
+
+/** The contain hooks and the tarpit behind {@link Trap} (package-private; see Trap for the contract). */
+final class Contain {
+    private Contain() {}
+
+    static final int SEEN_MAX = 10000; // per hook: the dedupe table never grows past this (oldest key leaves first)
+    /** per hook: the calls running at once; past it a call is not started (non-final so tests can lower it) */
+    static volatile int liveMax = 256;
+    /** makes each hook thread (non-final so a test can make a start fail) */
+    static volatile ThreadFactory threads = r -> {
+        Thread t = new Thread(r, "xdefend-contain");
+        t.setDaemon(true);
+        return t;
+    };
+
+    private static volatile ScheduledThreadPoolExecutor timer;
+
+    /** one shared daemon timer for hook timeouts and async tarpit waits (created on first use) */
+    static ScheduledThreadPoolExecutor timer() {
+        ScheduledThreadPoolExecutor t = timer;
+        if (t == null) {
+            synchronized (Contain.class) {
+                if (timer == null) {
+                    ScheduledThreadPoolExecutor x = new ScheduledThreadPoolExecutor(1, r -> {
+                        Thread th = new Thread(r, "xdefend-contain-timer");
+                        th.setDaemon(true);
+                        return th;
+                    });
+                    x.setRemoveOnCancelPolicy(true);
+                    timer = x;
+                }
+                t = timer;
+            }
+        }
+        return t;
+    }
+
+    static double clamp(Double v, double def, double lo, double hi) {
+        if (v == null || v.isNaN() || v.isInfinite()) return def;
+        return Math.max(lo, Math.min(hi, v));
+    }
+
+    /** caps s at n code points (never splitting a surrogate pair); null = "" */
+    static String cap(String s, int n) {
+        if (s == null) return "";
+        if (s.codePointCount(0, s.length()) <= n) return s;
+        return s.substring(0, s.offsetByCodePoints(0, n));
+    }
+
+    static int utf8Len(String s) { return s == null ? 0 : s.getBytes(StandardCharsets.UTF_8).length; }
+
+    /** the evict dedupe key: SHA-256 of the length-prefixed WHOLE values (null is "-"), the same key as Python's */
+    static String identityKey(String sid, String uid) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            String[] vs = {sid, uid};
+            for (int i = 0; i < vs.length; i++) {
+                if (i > 0) md.update((byte) '|');
+                if (vs[i] == null) md.update((byte) '-');
+                else {
+                    byte[] b = vs[i].getBytes(StandardCharsets.UTF_8);
+                    md.update((b.length + ":").getBytes(StandardCharsets.US_ASCII));
+                    md.update(b);
+                }
+            }
+            StringBuilder out = new StringBuilder();
+            for (byte x : md.digest()) out.append(String.format("%02x", x & 0xFF));
+            return out.toString();
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    // ---- request marks ----------------------------------------------------------------------------------------
+
+    static String h(Map<String, String> hs, String n) {
+        String v = hs == null ? null : hs.get(n);
+        return v == null ? "" : v.trim().toLowerCase(Locale.ROOT);
+    }
+
+    static boolean present(Map<String, String> hs, String n) { return hs != null && hs.containsKey(n); }
+
+    /** host[:port] of an absolute http(s) URL, the scheme's default port dropped; "" when it is not one (parsed by
+     *  hand: the library has no network code at all) */
+    static String originHost(String s) {
+        if (s == null) return "";
+        String l = s.trim().toLowerCase(Locale.ROOT);
+        String sc;
+        if (l.startsWith("https://")) sc = "https";
+        else if (l.startsWith("http://")) sc = "http";
+        else return "";
+        String rest = l.substring(sc.length() + 3);
+        int end = rest.length();
+        for (int i = 0; i < rest.length(); i++) {
+            char c = rest.charAt(i);
+            if (c == '/' || c == '?' || c == '#' || c == '\\') { end = i; break; }
+        }
+        String host = rest.substring(0, end);
+        int at = host.lastIndexOf('@');
+        if (at >= 0) host = host.substring(at + 1);
+        if (host.isEmpty()) return "";
+        if ((sc.equals("https") && host.endsWith(":443")) || (sc.equals("http") && host.endsWith(":80"))) host = host.substring(0, host.lastIndexOf(':'));
+        return host;
+    }
+
+    /** your own page's script calling your own origin (Sec-Fetch-Site same-origin, mode cors / same-origin, dest empty;
+     *  without Sec-Fetch-* an Origin whose host is the Host header) */
+    static boolean sameOriginScript(Map<String, String> hs) {
+        String site = h(hs, "sec-fetch-site");
+        if (!site.isEmpty()) {
+            String m = h(hs, "sec-fetch-mode");
+            return site.equals("same-origin") && (m.equals("cors") || m.equals("same-origin")) && h(hs, "sec-fetch-dest").equals("empty");
+        }
+        String origin = h(hs, "origin"), host = h(hs, "host");
+        if (origin.isEmpty() || host.isEmpty() || origin.equals("null")) return false;
+        String oh = originHost(origin);
+        return !oh.isEmpty() && oh.equals(host);
+    }
+
+    /** the request looks like a browser's: any Sec-Fetch-*, an Origin (also "null"), Upgrade-Insecure-Requests, or a
+     *  Referer that is not this origin (unreadable, or no host to compare with, counts as a mark) */
+    static boolean browserMarked(Map<String, String> hs) {
+        for (String n : new String[] {"sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user", "origin", "upgrade-insecure-requests"}) {
+            if (present(hs, n)) return true;
+        }
+        if (present(hs, "referer")) {
+            String host = h(hs, "host");
+            return host.isEmpty() || !originHost(h(hs, "referer")).equals(host);
+        }
+        return false;
+    }
+
+    /** the path of a request target: no query or fragment, printable ASCII only, at most 512 characters */
+    static String pathOf(String s) {
+        if (s == null || s.isEmpty()) s = "/";
+        String l = s.toLowerCase(Locale.ROOT);
+        if (l.startsWith("http://") || l.startsWith("https://")) {
+            String rest = s.substring(l.startsWith("https://") ? 8 : 7);
+            int i = 0;
+            while (i < rest.length() && "/?#".indexOf(rest.charAt(i)) < 0) i++;
+            s = i < rest.length() && rest.charAt(i) == '/' ? rest.substring(i) : "/";
+        }
+        int q = -1;
+        for (int i = 0; i < s.length(); i++) if (s.charAt(i) == '?' || s.charAt(i) == '#') { q = i; break; }
+        if (q >= 0) s = s.substring(0, q);
+        if (!s.startsWith("/")) s = "/";
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < s.length() && b.length() < 512; i++) {
+            char c = s.charAt(i);
+            if (c >= '!' && c <= '~') b.append(c);
+        }
+        return b.length() == 0 ? "/" : b.toString();
+    }
+
+    static Map<String, String> table(Map<String, String> m) {
+        Map<String, String> out = new HashMap<>();
+        for (Map.Entry<String, String> e : m.entrySet()) {
+            if (out.size() >= 1000) break;
+            String v = e.getValue();
+            if (e.getKey() != null && v != null && !v.isEmpty() && v.codePointCount(0, v.length()) <= 256) out.put(e.getKey(), v);
+        }
+        return out;
+    }
+
+    // ---- hooks ------------------------------------------------------------------------------------------------
+
+    static final class Call {
+        final String kind, key;
+        final Runnable0 run;
+
+        Call(String kind, String key, Runnable0 run) { this.kind = kind; this.key = key; this.run = run; }
+    }
+
+    @FunctionalInterface
+    interface Runnable0 { void run() throws Exception; }
+
+    static final class Hooks {
+        final Trap trap;
+        final Map<String, String> keys, comps;
+        final Set<String> routeIsolate = new HashSet<>();
+        final double perMinute, dedupeMs, timeoutMs;
+        final Consumer<Throwable> onErr;
+        final DoubleSupplier now;
+
+        private final Map<String, LinkedHashMap<String, Double>> seen = new HashMap<>();
+        private final Map<String, double[]> win = new HashMap<>(); // kind -> {windowStart, count}
+        private final Set<String> rotated = new HashSet<>(), rotating = new HashSet<>();
+        private final Map<String, Integer> live = new HashMap<>();
+        private final Set<Thread> running = new HashSet<>();
+        int called, deduped, dropped, failed;
+
+        Hooks(Trap t, Consumer<Throwable> onErr, DoubleSupplier now) {
+            trap = t;
+            keys = table(t.keys);
+            comps = table(t.components);
+            perMinute = clamp(t.maxPerMinute, 30, 1, 1000);
+            dedupeMs = clamp(t.dedupeSeconds, 300, 10, 86400) * 1000;
+            timeoutMs = clamp(t.hookTimeoutMs, 30000, 100, 600000);
+            this.onErr = onErr;
+            this.now = now;
+            for (String d : t.isolateOnRoute) {
+                if (routeIsolate.size() >= 1000) break;
+                if (d != null) routeIsolate.add(d);
+            }
+            if (!routeIsolate.isEmpty() && t.identify == null) {
+                onErr.accept(new IllegalStateException("live guard: trap.isolateOnRoute needs trap.identify (a route isolates only for a verified identity); no route will isolate"));
+            }
+            for (String k : new String[] {"evict", "rotate", "isolate"}) {
+                seen.put(k, new LinkedHashMap<>());
+                win.put(k, new double[] {Double.NEGATIVE_INFINITY, 0});
+                live.put(k, 0);
+            }
+        }
+
+        boolean has(String kind) {
+            switch (kind) {
+                case "evict": return trap.onEvict != null;
+                case "rotate": return trap.onRotate != null;
+                case "isolate": return trap.onIsolate != null;
+                default: return false;
+            }
+        }
+
+        /** dedupe and the per-minute cap for one hook call; true = it goes ahead (counted as called). A rotate is marked
+         *  in flight here, BEFORE identify runs any app code; run() always starts or releases it. */
+        boolean take(String kind, String key) {
+            if (!has(kind)) return false;
+            double t = now.getAsDouble();
+            boolean capped;
+            synchronized (this) {
+                if (kind.equals("rotate") && (rotated.contains(key) || rotating.contains(key))) {
+                    deduped++;
+                    return false;
+                }
+                LinkedHashMap<String, Double> s = seen.get(kind);
+                Double last = s.get(key);
+                if (last != null && t - last < dedupeMs) {
+                    deduped++;
+                    return false;
+                }
+                double[] w = win.get(kind);
+                if (t - w[0] >= 60000) {
+                    w[0] = t;
+                    w[1] = 0;
+                }
+                capped = w[1] >= perMinute;
+                if (capped) dropped++;
+                else {
+                    w[1]++;
+                    s.remove(key);
+                    if (s.size() >= SEEN_MAX) {
+                        Iterator<String> it = s.keySet().iterator();
+                        it.next();
+                        it.remove();
+                    }
+                    s.put(key, t);
+                    if (kind.equals("rotate")) rotating.add(key);
+                    called++;
+                }
+            }
+            if (capped) {
+                onErr.accept(new IllegalStateException("live guard: contain " + kind + " cap (" + (long) perMinute + " a minute) reached; hook not called"));
+                return false;
+            }
+            return true;
+        }
+
+        private void started(String kind, String key) {
+            double t = now.getAsDouble();
+            synchronized (this) {
+                LinkedHashMap<String, Double> s = seen.get(kind);
+                if (s.containsKey(key)) s.put(key, t);
+            }
+        }
+
+        /** a call ended: a rotate's in-flight mark goes (ok = rotated for good); failed counted unless already counted */
+        private synchronized void done(String kind, String key, boolean ok, boolean countFail) {
+            if (kind.equals("rotate")) {
+                rotating.remove(key);
+                if (ok) rotated.add(key);
+            }
+            if (!ok && countFail) failed++;
+        }
+
+        /** a call that never started: failed, its dedupe entry freed (a later hit retries), onError told */
+        private void notStarted(Call c, Throwable e) {
+            synchronized (this) {
+                seen.get(c.kind).remove(c.key);
+            }
+            done(c.kind, c.key, false, true);
+            onErr.accept(e instanceof RuntimeException ? e : new IllegalStateException("live guard: contain " + c.kind + " hook not started: " + e, e));
+        }
+
+        /** identify on the hit request only; a throw = no identity (onError told); a value over 4096 bytes = refused */
+        Trap.Id identity(Info info) {
+            Trap.Id r;
+            try {
+                r = trap.identify.apply(info);
+            } catch (Throwable e) {
+                onErr.accept(e instanceof RuntimeException ? e : new IllegalStateException("live guard: trap.identify failed: " + e, e));
+                return null;
+            }
+            if (r == null || (r.userId() == null && r.sessionId() == null)) return null;
+            if (utf8Len(r.userId()) > Trap.Id.MAX_BYTES || utf8Len(r.sessionId()) > Trap.Id.MAX_BYTES) {
+                onErr.accept(new IllegalStateException("live guard: trap.identify returned a userId / sessionId over " + Trap.Id.MAX_BYTES + " bytes; refused (no identity used, nothing evicted or isolated)"));
+                return null;
+            }
+            return r;
+        }
+
+        /** starts each call on its own thread: a stalled hook never holds back a later one. Never throws. */
+        void run(List<Call> calls) {
+            for (Call c : calls) {
+                try {
+                    start(c);
+                } catch (Throwable e) {
+                    notStarted(c, e);
+                }
+            }
+        }
+
+        private void start(Call c) {
+            final AtomicBoolean settled = new AtomicBoolean(false), timedOut = new AtomicBoolean(false);
+            final Thread[] self = new Thread[1];
+            Runnable body = () -> {
+                boolean ok = false;
+                try {
+                    started(c.kind, c.key);
+                    c.run.run();
+                    ok = true;
+                } catch (Throwable e) {
+                    onErr.accept(e instanceof RuntimeException ? e : new IllegalStateException("live guard: contain " + c.kind + " hook failed: " + e, e));
+                } finally {
+                    settled.set(true);
+                    done(c.kind, c.key, ok, !timedOut.get()); // a timed-out call was already counted failed
+                    synchronized (this) {
+                        live.put(c.kind, live.get(c.kind) - 1);
+                        running.remove(self[0]);
+                        notifyAll();
+                    }
+                }
+            };
+            Thread th;
+            synchronized (this) {
+                if (live.get(c.kind) >= liveMax) {
+                    throw new IllegalStateException("live guard: " + liveMax + " contain " + c.kind + " hooks still running; " + c.kind + " hook not started");
+                }
+                th = threads.newThread(body);
+                if (th == null) throw new IllegalStateException("live guard: contain " + c.kind + " hook not started: no thread");
+                self[0] = th;
+                live.put(c.kind, live.get(c.kind) + 1);
+                running.add(th);
+            }
+            try {
+                th.start();
+            } catch (Throwable e) {
+                synchronized (this) {
+                    live.put(c.kind, live.get(c.kind) - 1);
+                    running.remove(th);
+                }
+                throw e;
+            }
+            try {
+                timer().schedule(() -> {
+                    if (settled.get()) return;
+                    timedOut.set(true);
+                    synchronized (this) {
+                        failed++;
+                    }
+                    th.interrupt();
+                    onErr.accept(new IllegalStateException("live guard: contain " + c.kind + " hook still running after " + (long) timeoutMs + "ms; counted failed and interrupted"));
+                }, (long) timeoutMs, TimeUnit.MILLISECONDS);
+            } catch (Throwable e) {
+                onErr.accept(new IllegalStateException("live guard: contain hook timer not started: " + e, e)); // the hook still runs
+            }
+        }
+
+        /** waits up to ms for every hook started so far to return (tests; never the request path) */
+        synchronized boolean drain(long ms) throws InterruptedException {
+            long end = System.currentTimeMillis() + ms;
+            while (!running.isEmpty()) {
+                long left = end - System.currentTimeMillis();
+                if (left <= 0) return false;
+                wait(left);
+            }
+            return true;
+        }
+
+        synchronized Map<String, Object> stats() {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("called", called);
+            m.put("deduped", deduped);
+            m.put("dropped", dropped);
+            m.put("failed", failed);
+            return m;
+        }
+    }
+
+    // ---- tarpit -----------------------------------------------------------------------------------------------
+
+    /** one bounded wait per tarpitted answer: at most maxConcurrent at once, a sync (thread-holding) wait at most maxSync
+     *  at once (1 unless maxConcurrent was set), at most ONE per source key. No free slot = no wait (fail open). */
+    static final class Tarpit {
+        final double delayMs;
+        final int maxConcurrent, maxSync;
+        private final Set<String> sources = new HashSet<>();
+        int active, activeSync, applied, skipped, peak;
+
+        Tarpit(Double delay, Double max) {
+            delayMs = clamp(delay, 5000, 0, 30000);
+            maxConcurrent = (int) clamp(max, 32, 1, 1024);
+            maxSync = max == null || max.isNaN() || max.isInfinite() ? 1 : maxConcurrent;
+        }
+
+        static String key(String source) {
+            if (source == null || source.isEmpty()) return "";
+            String k = XDefend.sourceKey(source);
+            return k == null || k.isEmpty() ? source : k;
+        }
+
+        private synchronized boolean take(String k, boolean sync) {
+            if (delayMs <= 0 || active >= maxConcurrent || (sync && activeSync >= maxSync) || (!k.isEmpty() && sources.contains(k))) {
+                skipped++;
+                return false;
+            }
+            if (!k.isEmpty()) sources.add(k);
+            active++;
+            if (sync) activeSync++;
+            applied++;
+            if (active > peak) peak = active;
+            return true;
+        }
+
+        private synchronized void release(String k, boolean sync) {
+            active--;
+            if (sync) activeSync--;
+            if (!k.isEmpty()) sources.remove(k);
+        }
+
+        /** a SYNC wait (holds the calling thread): ends early when the thread is interrupted. true = a slot was used. */
+        boolean hold(String source) {
+            String k = key(source);
+            if (Thread.currentThread().isInterrupted() || !take(k, true)) return false;
+            try {
+                Thread.sleep((long) delayMs);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                release(k, true);
+            }
+            return true;
+        }
+
+        /** an ASYNC wait: completes with true after delayMs; cancelling the future (a coroutine cancelled, the client
+         *  hung up) ends it and frees the slot at once. Completes false at once when no slot is free. */
+        CompletableFuture<Boolean> holdAsync(String source) {
+            String k = key(source);
+            if (!take(k, false)) return CompletableFuture.completedFuture(false);
+            CompletableFuture<Boolean> f = new CompletableFuture<>();
+            AtomicBoolean freed = new AtomicBoolean(false);
+            ScheduledFuture<?> sf;
+            try {
+                sf = timer().schedule(() -> { f.complete(true); }, (long) delayMs, TimeUnit.MILLISECONDS);
+            } catch (Throwable e) {
+                release(k, false);
+                return CompletableFuture.completedFuture(false);
+            }
+            f.whenComplete((v, e) -> {
+                if (freed.compareAndSet(false, true)) {
+                    sf.cancel(false);
+                    release(k, false);
+                }
+            });
+            return f;
+        }
+
+        synchronized Map<String, Object> stats() {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("active", active);
+            m.put("applied", applied);
+            m.put("skipped", skipped);
+            m.put("peak", peak);
+            m.put("delayMs", delayMs);
+            m.put("maxConcurrent", maxConcurrent);
+            m.put("maxSync", maxSync);
+            return m;
+        }
+    }
+
+    /** the hook calls for one signal (package helper for XDefend.containFor) */
+    static List<Call> newCalls() { return new ArrayList<>(); }
+}
