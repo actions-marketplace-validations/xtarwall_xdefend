@@ -81,6 +81,49 @@ address: without `ProxyHops` / `IpOf` nothing is blocked or rate-limited by sour
 Regexes run on .NET's linear-time `RegexOptions.NonBacktracking` engine; the patterns it cannot read are small code checks,
 as in the Go port. Tests: `dotnet test` in `dotnet/`.
 
+## Contain hooks and tarpit (opt-in, default off)
+
+Opt-in, off by default: nothing runs unless contain is on, the guard's OWN mode is block (allow-block not false) and
+you supply the hook. The guard only CALLS your code; it never ends a session, rotates a key or switches anything off
+itself. Same rules as the JS / Python / Go guards:
+
+- **Signals:** only the request that itself hit a decoy route, presented a canary key, or read a honey record
+  (`honeyRead`). Never a later request from the blocked source (behind NAT that may be someone else).
+- **Hooks:** `identify` (a SERVER-VERIFIED identity only; read your session cookie, the guard runs before your session
+  layer), `onEvict`, `onRotate` (the key you mapped in `keys` for that canary; once per key per process, a failed
+  rotate is retried later), `onIsolate` (the component you mapped in `components`; a route decoy also needs
+  `isolateOnRoute`). A route hit or a honey read evicts / isolates only for your own page's same-origin script. A
+  canary always rotates; it evicts / isolates only for a same-origin script or a request with no browser marks
+  (Sec-Fetch-*, Origin, Upgrade-Insecure-Requests, a cross-origin Referer) and no ambient browser credentials (Cookie,
+  the canary in HTTP Basic), so a cross-site page cannot make a victim's browser evict the victim.
+- **Identities** reach `onEvict` whole; a value over 4096 UTF-8 bytes is refused (reported). The evict dedupe key is
+  SHA-256 of the length-prefixed values, the same key as Python's.
+- **Limits:** each (hook, key) at most once per `dedupeSeconds` (300); each hook at most `maxPerMinute` (30) calls a
+  minute; at most 256 calls of EACH hook running at once (stalled evicts never block a rotate); a hook that cannot be
+  started is counted failed, its dedupe entry freed and `onError` told. Every hook runs on its own, never on the request
+  path; an error goes to `onError` and never changes the answer.
+- **Tarpit:** a decoy route's 404 and an already-blocked source's 403 wait `delayMs` (5000, 0..30000) first, at most
+  `maxConcurrent` (32) at once and at most ONE per source (an IPv6 address by its /64, IPv4-mapped as IPv4); no free
+  slot = no wait (fail open). A canary's 401 is never delayed.
+
+```csharp
+var guard = XDefend.Create(new Options().Mode(Mode.Block).Decoys(decoys).Contain(true)
+    .Trap(new Trap()
+        .Identify(info => sessions.Verify(info.Headers.TryGetValue("cookie", out var c) ? c : null)) // Trap.Id or null
+        .OnEvict(async (id, ctx, ct) => await sessions.RevokeAsync(id.SessionId, ct))
+        .OnRotate(async (keyRef, ctx, ct) => await vault.RotateAsync(keyRef, ct))
+        .Keys(new Dictionary<string, string> { ["stripe-canary"] = "stripe-live" })
+        .Tarpit()));
+string decoy = guard.HoneyRead(rowRef, info);   // your data layer read a row
+```
+
+.NET specifics: each hook runs on `Task.Run` with a `CancellationToken` that is cancelled after `HookTimeoutMs`
+(30000); the call is then counted failed and `OnError` told (a slow rotate keeps its once-only mark until its task
+really ends). Sync `Action` overloads exist for every hook. `Info.FrameworkRequest` is the `HttpContext` under the
+middleware. The ASP.NET Core middleware awaits the tarpit itself; `HttpContext.RequestAborted` ends the wait and frees
+its slot. Other hosts: `await guard.TarpitAsync(source, aborted)` when `Decision.Tarpit` is true. `guard.ContainStats()`
+returns the counters.
+
 ## Response tripwire (opt-in, default off)
 
 Plant a marker that must never leave the app (a canary API key in a config row, a sentinel line in a secret file) and

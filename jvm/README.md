@@ -168,3 +168,49 @@ guard is safe to share between threads. Tests: `mvn verify` in `jvm/`.
 
 Full guide (front door, response tripwire per runtime, decoys, feeds): https://github.com/xtarwall/xdefend#java--kotlin
 Licence: Apache-2.0.
+
+## Contain hooks and tarpit (opt-in, default off)
+
+Opt-in, off by default: nothing runs unless contain is on, the guard's OWN mode is block (allow-block not false) and
+you supply the hook. The guard only CALLS your code; it never ends a session, rotates a key or switches anything off
+itself. Same rules as the JS / Python / Go guards:
+
+- **Signals:** only the request that itself hit a decoy route, presented a canary key, or read a honey record
+  (`honeyRead`). Never a later request from the blocked source (behind NAT that may be someone else).
+- **Hooks:** `identify` (a SERVER-VERIFIED identity only; read your session cookie, the guard runs before your session
+  layer), `onEvict`, `onRotate` (the key you mapped in `keys` for that canary; once per key per process, a failed
+  rotate is retried later), `onIsolate` (the component you mapped in `components`; a route decoy also needs
+  `isolateOnRoute`). A route hit or a honey read evicts / isolates only for your own page's same-origin script. A
+  canary always rotates; it evicts / isolates only for a same-origin script or a request with no browser marks
+  (Sec-Fetch-*, Origin, Upgrade-Insecure-Requests, a cross-origin Referer) and no ambient browser credentials (Cookie,
+  the canary in HTTP Basic), so a cross-site page cannot make a victim's browser evict the victim.
+- **Identities** reach `onEvict` whole; a value over 4096 UTF-8 bytes is refused (reported). The evict dedupe key is
+  SHA-256 of the length-prefixed values, the same key as Python's.
+- **Limits:** each (hook, key) at most once per `dedupeSeconds` (300); each hook at most `maxPerMinute` (30) calls a
+  minute; at most 256 calls of EACH hook running at once (stalled evicts never block a rotate); a hook that cannot be
+  started is counted failed, its dedupe entry freed and `onError` told. Every hook runs on its own, never on the request
+  path; an error goes to `onError` and never changes the answer.
+- **Tarpit:** a decoy route's 404 and an already-blocked source's 403 wait `delayMs` (5000, 0..30000) first, at most
+  `maxConcurrent` (32) at once and at most ONE per source (an IPv6 address by its /64, IPv4-mapped as IPv4); no free
+  slot = no wait (fail open). A canary's 401 is never delayed.
+
+```java
+XDefend guard = XDefend.create(new Options().mode(Mode.BLOCK).decoys(decoys).contain(true)
+    .trap(new Trap()
+        .identify(info -> sessions.verify(info.headers().get("cookie")))   // -> Trap.Id or null
+        .onEvict((id, ctx) -> sessions.revoke(id.sessionId()))
+        .onRotate((keyRef, ctx) -> vault.rotate(keyRef))
+        .keys(Map.of("stripe-canary", "stripe-live"))
+        .tarpit()));
+String decoy = guard.honeyRead(rowRef, info);   // your data layer read a row
+```
+
+Java specifics: each hook runs on its own daemon thread; after `hookTimeoutMs` (30000) a still-running hook is counted
+failed, `onError` told and the thread interrupted (Java cannot stop a thread that ignores interrupts: give a network
+hook its own deadline; a slow rotate keeps its once-only mark until it really ends). `Info.request()` is the
+`HttpServletRequest` under the filter. **Servlet (and Spring Boot, which registers the same `Filter`)**: the filter
+holds the tarpitted answer with a SYNC wait that occupies a container thread, so at most 1 waits at once unless you set
+`tarpit(delayMs, maxConcurrent)` yourself; an interrupt ends it. **Ktor / coroutines / reactive**: call
+`guard.tarpitAsync(source)` (a `CompletableFuture<Boolean>`; `await()` it from kotlinx-coroutines-jdk8, cancelling the
+coroutine cancels the future and frees the slot) when `Decision.tarpit()` is true. `guard.contain()` returns the
+counters.

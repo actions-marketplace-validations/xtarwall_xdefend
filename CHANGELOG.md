@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- **Java / Kotlin, .NET and Rust: contain hooks and the bounded tarpit (opt-in, off by default), ported from the Python
+  and Go guards with every contain review rule (#24 part 3).** The same three switches, signals, hooks (identify,
+  evict, rotate, isolate; keys, components, isolate-on-route), same-origin script gate, canary browser gate (a canary
+  always rotates; evict / isolate only for a same-origin script or an unmarked request with no Cookie and the canary
+  not in Basic credentials), whole identities (4096 UTF-8 bytes, refused not cut; the evict dedupe key is the Python
+  SHA-256 of the length-prefixed values, pinned by the same test vectors in all three suites), dedupe 300 s, a rotate
+  marked in flight before identify runs app code and always started or released, per-kind running caps of 256, hooks
+  run independently (a JVM daemon thread with a timeout + interrupt, a .NET `Task.Run` whose `CancellationToken` is
+  cancelled at the timeout, a Rust `std::thread`), and a start failure is counted failed with its dedupe entry freed.
+  `honeyRead` / `HoneyRead` / `honey_read` on each guard. Tarpit: one wait per source key (/64, IPv4-mapped); the
+  Servlet filter (Spring Boot too) waits sync at most 1 at once unless `maxConcurrent` is set, Ktor / coroutines use
+  `tarpitAsync` (a cancellable `CompletableFuture`), the ASP.NET Core middleware awaits it with `RequestAborted`, the
+  Rust tower / actix adapters with tokio's timer (a dropped future frees the slot). **Rust public API change:** new
+  fields `Decision::tarpit`, `Options::contain` / `Options::trap`, `DecoyHit::basic` (breaking for struct literals;
+  the next crate release should be 0.5.0) and an optional `tokio` dependency (time) enabled by the `tower` / `actix`
+  features. JVM: `Decision.tarpit()`, `DecoyGuard.Hit.basic`, `Info.request()`; .NET: `Decision.Tarpit`,
+  `DecoyGuard.Hit.Basic`, `Info.FrameworkRequest` (all additive).
+
 - **Python and Go: contain hooks and the bounded tarpit (opt-in, off by default), ported from the JS package with stricter rules (part of #24).**
   The same three switches (contain on, the app's own block mode with blocking allowed, the hook supplied), the same
   signals (the request that itself hit a decoy route, presented a canary key, or read a honey record), the same hooks
