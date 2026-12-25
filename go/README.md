@@ -97,6 +97,66 @@ response, error pages included, before `done` runs (echo: `if err := next(c); er
 (`ProxyHops`, `IPOf`), body limits and every option: the
 [Go section of the main README](https://github.com/xtarwall/xdefend#go) and the doc comments on `Options`.
 
+## Contain hooks and tarpit (opt-in, default OFF)
+
+The same feature as the JS package's [Contain](../README.md#contain-opt-in-off-by-default): the guard only calls your
+own code, on a high-confidence signal, and never ends a session, rotates a key or switches anything off by itself.
+
+```go
+g := xdefend.New(xdefend.Options{
+	Mode: xdefend.Block, Contain: true, Decoys: decoys,
+	Trap: &xdefend.Trap{
+		Identify: func(i xdefend.Info) xdefend.Identity { // server-verified only: a session your app already checked
+			s := sessions.FromRequest(i.Request)
+			return xdefend.Identity{UserID: s.UserID, SessionID: s.ID}
+		},
+		OnEvict:    func(id xdefend.Identity, c xdefend.ContainContext) error { return sessions.Destroy(id.SessionID) },
+		OnRotate:   func(keyRef string, c xdefend.ContainContext) error { return secrets.Rotate(keyRef) }, // never the canary value
+		OnIsolate:  func(component string, c xdefend.ContainContext) error { return flags.Disable(component) },
+		Keys:       map[string]string{"d-stripe": "stripe-live"},
+		Components: map[string]string{"d-cust": "customers-api"},
+		Tarpit:     &xdefend.Tarpit{DelayMs: xdefend.Num(3000), MaxConcurrent: xdefend.Num(16)},
+	},
+})
+// a honey record is a row no real user reads: tell the guard when your code reads one
+g.HoneyRead(customerID, r, "")
+```
+
+- **Three switches, all needed:** `Contain: true`, your own `Mode: Block` with `AllowBlock` not false, and the hook.
+  Hooks configured without the other two call nothing (`OnError` told once, at `New`).
+- **Same signals as JS, three rules stricter** (the canary browser gate, whole identities, one tarpit wait per
+  source; the JS package gets them next): the request that itself hit a decoy route, presented a canary key, or read a honey record;
+  never a later request from the blocked source. A route hit or a honey read evicts or isolates only on a same-origin
+  script request (`Sec-Fetch-*`, or an `Origin` whose host is the request's `Host`) with an identity; a route isolates
+  only when listed in `IsolateOnRoute`. A canary always rotates, but it evicts or isolates only on a same-origin script
+  request, or on a request with no browser marks at all (no `Sec-Fetch-*`, `Origin`, `Upgrade-Insecure-Requests` or
+  `Referer` from another origin: a server-side client) that also carries no ambient browser credentials (no `Cookie`
+  header, and the canary not sent as HTTP Basic credentials, which a browser resends on its own), so a cross-site page
+  that makes a victim's browser send the canary never ends the victim's own session. Dedupe per
+  (hook, key) for `DedupeSeconds` (default 300, 10-86400; evict keyed on a SHA-256 of the length-prefixed whole session
+  and user ids, stamped when the hook starts), rotate once per key per process, each hook at most `MaxPerMinute`
+  (default 30, 1-1000).
+- **What each hook gets:** `Identity{UserID, SessionID}` ("" = unknown) **whole**, never cut short (your revocation
+  gets the real id; a value over `IdentityMaxBytes` = 4096 bytes is refused, nothing is evicted or isolated for it, and
+  `OnError` is told), the key reference or component you mapped, and a `ContainContext{Reason, DecoyID, Source, Method,
+  Path, At}` by value (`Path` without its query and at most 512 characters, `Source` 64, `Method` 16, `DecoyID` 256). `Identify` gets the `Info` with
+  `Info.Request` set by `Check`, `CheckWrap`, `Middleware` and `HoneyRead` (`Info.Headers` uses lower-case names: read
+  the session from the request).
+- **Off the request path, each hook on its own:** every hook call runs on its own goroutine, so a stalled hook never
+  holds back a later one; a returned error or a panic goes to `OnError` and never changes the answer. At most 256 calls
+  of each hook run at once (stalled evicts never block a rotate); past that the call is not started, counted failed,
+  its dedupe entry freed (a later hit retries) and `OnError` told. Go cannot stop a running goroutine: give a hook that
+  calls a network its own deadline.
+- **Tarpit:** `Trap.Tarpit` holds a decoy route's 404 and an already-blocked source's 403 (never a canary's 401, a
+  rule's 403 or a 429) for `DelayMs` (default 5000, at most 30000), with at most `MaxConcurrent` waiting (default 32,
+  at most 1024) and at most **one waiting request per source**, keyed as the guard keys a source (an IPv6 address by
+  its /64, an IPv4-mapped IPv6 address as IPv4); with every slot taken the answer goes out at once.
+  `Check`, `CheckWrap` and `Middleware` hold it on a timer that stops when `r.Context()` is done (the client hung up).
+  Go serves every request on its own goroutine (no worker pool), so unlike Python's WSGI there is no separate sync
+  cap. With `Decide` yourself: when `Decision.Tarpit` is set, call `g.Tarpit(r.Context(), info.IP)` before writing
+  the answer.
+- `g.Contain()` returns whether contain is on and the tarpit's and hooks' counters. No network code, no dependency.
+
 ## Licence
 
 See `LICENSE` and `NOTICE` in this folder.

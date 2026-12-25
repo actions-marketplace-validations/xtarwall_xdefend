@@ -164,7 +164,7 @@ func (g *Guard) ipFrom(peer, xff string) string {
 // was read whole or not wanted, "too-large" for a body it could not read whole (past MaxRead, or a multipart body past
 // MaxUpload), "encoding" for one in a content encoding it cannot undo.
 func (g *Guard) InfoFrom(r *http.Request) (info Info, unread string) {
-	info = Info{Method: r.Method, URL: requestTarget(r), Headers: nodeHeaders(r.Header), RawHeaders: r.Header}
+	info = Info{Method: r.Method, URL: requestTarget(r), Headers: nodeHeaders(r.Header), RawHeaders: r.Header, Request: r}
 	if g.ipOf != nil {
 		info.IP = g.callIPOf(r)
 	} else {
@@ -369,6 +369,9 @@ func (g *Guard) check(w http.ResponseWriter, r *http.Request) (pass bool, info I
 	}
 	if sb, ok := r.Body.(*spooledBody); ok {
 		sb.sp.close() // blocked: the next handler never runs, so the spooled copy goes now
+	}
+	if d.Tarpit && resp == d.Respond {
+		g.Tarpit(r.Context(), info.IP) // TARPIT (contain on): one bounded wait; a client that hangs up ends it and frees its slot
 	}
 	h := w.Header()
 	h.Set("Content-Type", spec.Guard.Responses.ContentType)

@@ -136,6 +136,7 @@ class XDefendMiddleware(object):
                 request._stream = spool_stream(request._stream, cl, scan)
                 return True
             info = info_from_environ(self.guard, request.META, read_body, read_all)
+            info["request"] = request  # handed only to a contain trap's identify()
             d = self.guard.decide(info)
         except Exception as e:  # fail open
             self.guard._on_error(e)
@@ -155,7 +156,7 @@ class XDefendMiddleware(object):
                 except Exception as e:  # fail open: the view gets the request unchanged
                     self.guard._on_error(e)
             return None, (info, trip, token)
-        return self._answer(d), None
+        return self._answer(d, info), None
 
     def _restore(self, request, token):
         if token is not None:
@@ -170,6 +171,11 @@ class XDefendMiddleware(object):
             return self._acall(request)
         answer, go = self._before(request)
         if go is None:
+            tp = getattr(answer, "_xdefend_tarpit", None)
+            if tp:
+                # TARPIT (contain on): one bounded wait before the 404 / 403; it holds a worker, so none on a
+                # single-threaded server, one per source, and 1 at once unless max_concurrent is set
+                self.guard.tarpit(None, tp[0], tp[1])
             return answer
         info, trip, token = go
         try:
@@ -190,6 +196,9 @@ class XDefendMiddleware(object):
         run_sync = _sync_runner()
         answer, go = await run_sync(self._before)(request)
         if go is None:
+            tp = getattr(answer, "_xdefend_tarpit", None)
+            if tp:
+                await self.guard.tarpit_async(None, tp[0])  # TARPIT: asyncio.sleep on the loop, one per source
             return answer
         info, trip, token = go
         try:
@@ -201,10 +210,15 @@ class XDefendMiddleware(object):
             return await django_response_async(self.guard, info, response, self._refusal, run_sync)
         return response
 
-    def _answer(self, d):
+    def _answer(self, d, info=None):
         from django.http import HttpResponse
         r = d["respond"]
         resp = HttpResponse(r["text"], status=r["status"], content_type=SPEC["guard"]["responses"]["contentType"])
         for k, v in (r.get("headers") or {}).items():
             resp[k] = str(v)
+        if d.get("tarpit"):
+            # (source, multithread) for the sync wait; wsgi.multithread absent or False = no sync wait (PEP 3333 sets it)
+            info = info if isinstance(info, dict) else {}
+            meta = getattr(info.get("request"), "META", None) or {}
+            resp._xdefend_tarpit = (info.get("ip"), bool(meta.get("wsgi.multithread")))
         return resp

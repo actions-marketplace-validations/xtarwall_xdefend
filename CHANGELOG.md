@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+- **Python and Go: contain hooks and the bounded tarpit (opt-in, off by default), ported from the JS package with stricter rules (part of #24).**
+  The same three switches (contain on, the app's own block mode with blocking allowed, the hook supplied), the same
+  signals (the request that itself hit a decoy route, presented a canary key, or read a honey record), the same hooks
+  (identify, evict, rotate, isolate; `keys`, `components`, `isolate_on_route`), the same-origin script gate for routes
+  and honey reads, dedupe (default 300 s, rotate once per process) and per-hook minute caps (default 30). Each hook call
+  runs on its own (thread / task / goroutine), never on the request path, so a stalled hook never holds back a later
+  one; a raise, error or panic goes to `on_error` / `OnError`; at most 256 calls of each hook run at once (stalled evicts
+  never block a rotate), and a Python `async def` hook is cancelled after 30 s. A canary always rotates but evicts or
+  isolates only on a same-origin script request, or on a request with no browser marks (no `Sec-Fetch-*`, `Origin`,
+  `Upgrade-Insecure-Requests` or cross-origin `Referer`) and no ambient browser credentials (no `Cookie`, the canary
+  not in HTTP Basic credentials), so a cross-site page cannot make a victim's browser end the victim's session. Identities reach `on_evict` / `OnEvict` whole (over 4,096
+  bytes: refused, `on_error` told); the evict dedupe key is a SHA-256 of the length-prefixed values, stamped when the
+  hook starts. A call that cannot start (Python: a thread / task that cannot start or a task cancelled before it ran;
+  both: the hook's running limit reached) marks the call failed and frees its dedupe entry. The tarpit
+  holds a decoy route's 404 and an already-blocked source's 403 only (default 5,000 ms, at most 30,000; at most 32 at
+  once, at most 1,024; at most one waiting request per source, an IPv6 source keyed by its /64); with every slot taken the answer goes out at once. Python: `contain=True`,
+  `trap={...}`, `guard.honey_read`, `guard.tarpit(cancel, source, multithread)` / `await guard.tarpit_async(disconnected, source)`, `guard.contain()`;
+  WSGI and Django under WSGI wait on the worker thread, so sync waits are at most 1 at once unless `max_concurrent` is
+  set explicitly, and none on a single-threaded server (`wsgi.multithread` false); Django's async path awaits on the
+  loop, ASGI sleeps on the event loop and stops on `http.disconnect`. Go: `Options.Contain`, `Options.Trap`,
+  `Decision.Tarpit`, `Guard.Tarpit(ctx, source)`, `Guard.HoneyRead`,
+  `Guard.Contain()`; `Check`, `CheckWrap` and `Middleware` hold the answer and stop when `r.Context()` is done.
+  Stricter than the JS package for now (the browser gate on a canary, whole identities, one wait per source, the
+  sync cap); JS gets the same next. JVM, PHP, Ruby, .NET, Rust and the front door do not have contain yet. `conformance/cases.json` is unchanged: contain
+  never changes a status.
+
 ## 0.1.9 (25 December 2026)
 
 The JavaScript package `@xtarwall/xdefend` (npm, JSR) and the Python, JVM, .NET and Ruby packages move to 0.1.9; Go is tagged

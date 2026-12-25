@@ -997,7 +997,17 @@ app.get("/api/customers/:id", (req, res) => {
 - No network code and no dependency are added: the guard calls the functions you hand it, inside your process.
 
 `guard.contain()` returns `{ on, tarpit, hooks }`: whether contain is on, the tarpit's counters and the hooks'
-counters (called, deduped, dropped, failed). Contain is in the JavaScript package; the language ports follow later.
+counters (called, deduped, dropped, failed).
+
+Where contain is available (tracked in issue #24):
+
+| Runtime | Contain hooks | Tarpit | Notes |
+|---|---|---|---|
+| JavaScript / TypeScript | yes | yes | the reference (`guard.js`) |
+| Python | yes | yes | `contain=True`, `trap={...}` (snake or camel case); see [python/README.md](python/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
+| Go | yes | yes | `Contain: true`, `Trap: &xdefend.Trap{...}`; see [go/README.md](go/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
+| Java / Kotlin, PHP, Ruby, .NET, Rust | not yet | not yet | |
+| Front door (proxy, forward-auth) | not yet | not yet | |
 
 ## Options
 
