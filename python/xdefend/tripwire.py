@@ -937,11 +937,15 @@ async def _aclose(guard, response, ait):
 _HOLD_ASYNC = object()   # _django_scan: an async streaming body that the async middleware must hold (block mode)
 
 
-async def django_response_async(guard, info, response, make_refusal):
+async def django_response_async(guard, info, response, make_refusal, run_sync=None):
     """django_response for the async middleware (ASGI): an async streaming response is held in block mode (up to
-    max_scan bytes, never more) and refused or released, as a sync one."""
+    max_scan bytes, never more) and refused or released, as a sync one. ``run_sync`` runs the sync scan (which may
+    pull a sync generator's first chunks, ORM queries included) off the event loop."""
     s = _Scan(guard, info)
-    out = _django_scan(s, guard, response, make_refusal, can_await=True)
+    if run_sync is not None:
+        out = await run_sync(_django_scan)(s, guard, response, make_refusal, True)
+    else:
+        out = _django_scan(s, guard, response, make_refusal, can_await=True)
     if out is _HOLD_ASYNC:
         out = await _django_hold_async(s, guard, response, make_refusal)
     if out is response:

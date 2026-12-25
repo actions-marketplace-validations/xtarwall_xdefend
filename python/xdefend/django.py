@@ -73,6 +73,20 @@ def _mark_async(obj):
                 pass
 
 
+def _sync_runner():
+    """asgiref's sync_to_async(fn, thread_sensitive=True) (Django's own way to run sync code from async), or a plain
+    awaitable call when asgiref is not loaded (never the case under Django's ASGI handler)."""
+    s2a = _loaded("asgiref.sync", "sync_to_async")
+    if s2a is not None:
+        return lambda fn: s2a(fn, thread_sensitive=True)
+
+    def run(fn):
+        async def call(*a, **k):
+            return fn(*a, **k)
+        return call
+    return run
+
+
 class XDefendMiddleware(object):
     _refusal = staticmethod(_forbidden)
 
@@ -170,7 +184,11 @@ class XDefendMiddleware(object):
         return response
 
     async def _acall(self, request):
-        answer, go = self._before(request)
+        # the sync work (decide(), a sync identity_of, holding a sync StreamingHttpResponse whose generator may run
+        # ORM queries) runs where Django ran this middleware before it was async capable: in sync_to_async's thread,
+        # never on the event loop. Only the hold of an async stream runs on the loop.
+        run_sync = _sync_runner()
+        answer, go = await run_sync(self._before)(request)
         if go is None:
             return answer
         info, trip, token = go
@@ -179,9 +197,8 @@ class XDefendMiddleware(object):
         finally:
             self._restore(request, token)
         if trip:
-            # the async half: an async StreamingHttpResponse is held here in block mode (never past max_scan)
             from .tripwire import django_response_async
-            return await django_response_async(self.guard, info, response, self._refusal)
+            return await django_response_async(self.guard, info, response, self._refusal, run_sync)
         return response
 
     def _answer(self, d):
