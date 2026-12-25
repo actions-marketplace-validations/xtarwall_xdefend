@@ -1,0 +1,49 @@
+# jvm-examples: builds the JVM guard from jvm/ and runs the two example apps in examples/jvm/ against it, each on its
+# REAL server (Spring Boot 3 on embedded Tomcat, Ktor 3 on Netty, random ports, real HTTP, no mocks): attack probe
+# refused (block) or recorded (observe), clean 200, multipart within limits, response tripwire (Spring: a leaking page,
+# the /error page, a DeferredResult), decoy. JDK 21. pull_request only, never pull_request_target; read-only token,
+# no secrets.
+name: jvm-examples
+on:
+  pull_request:
+    paths: ['jvm/**', 'examples/jvm/**', '.github/workflows/jvm-examples.yml']
+  push:
+    branches: [main]
+    paths: ['jvm/**', 'examples/jvm/**', '.github/workflows/jvm-examples.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: jvm-examples-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    name: Spring Boot + Ktor smoke (Java 21)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+          cache-dependency-path: |
+            jvm/pom.xml
+            examples/jvm/spring-boot/pom.xml
+            examples/jvm/ktor/pom.xml
+      - name: Install the guard from jvm/ (the examples use this build, not the published jar)
+        working-directory: jvm
+        run: |
+          # Maven Central sometimes refuses a download for a moment: one retry, -U so a failed download is asked again
+          mvn -B -ntp -q install -DskipTests || { sleep 15; mvn -B -ntp -q -U install -DskipTests; }
+          v=$(sed -n 's:^  <version>\(.*\)</version>$:\1:p' pom.xml | head -1)
+          test -n "$v" && echo "XDEFEND_VERSION=$v" >> "$GITHUB_ENV" && echo "xdefend $v"
+      - name: Spring Boot 3 (embedded Tomcat) smoke
+        working-directory: examples/jvm/spring-boot
+        run: mvn -B -ntp verify -Dxdefend.version="$XDEFEND_VERSION" || { sleep 15; mvn -B -ntp -U verify -Dxdefend.version="$XDEFEND_VERSION"; }
+      - name: Ktor 3 (Netty) smoke
+        working-directory: examples/jvm/ktor
+        run: mvn -B -ntp verify -Dxdefend.version="$XDEFEND_VERSION" || { sleep 15; mvn -B -ntp -U verify -Dxdefend.version="$XDEFEND_VERSION"; }

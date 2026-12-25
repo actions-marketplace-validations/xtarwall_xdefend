@@ -2,6 +2,16 @@
 
 ## Unreleased (0.1.9)
 
+- **JVM: the Spring Boot 3 and Ktor 3 examples now run in real apps, in CI.** `examples/jvm/spring-boot/` (embedded
+  Tomcat) wires the README's `FilterRegistrationBean` as written; `examples/jvm/ktor/` (Netty) wires the README's
+  interceptor. Each has a smoke test over real HTTP (no mocks) in block and observe mode: attack probe, clean `200`,
+  multipart within limits, decoy; Spring also the response tripwire on a page, on the `/error` page (ERROR dispatch) and
+  on a `DeferredResult` (ASYNC dispatch: refused with `403`). New workflow `jvm-examples` (JDK 21). README: the Spring
+  snippet is no longer "a sketch"; the Ktor sketch did not compile on Ktor 3 (`call` in an interceptor needs
+  `import io.ktor.server.application.*`) and is replaced by the tested one, which also reads the TCP peer
+  (`request.local`, not `origin`), sends the answer's headers and content type, and says what Ktor does not cover (the
+  guard does not read the body itself; no response tripwire outside the Servlet filter).
+
 - **PHP `prepend.php`: a bad setting is logged once, not on every request.** A bad `XDEFEND_DECOYS` entry (or a bad
   response-tripwire setting) was written to the error log on every request, flooding FPM logs. It is now written once per
   process and, with the shared store, once per 24 h across requests and workers (a marker file in the store folder, as
