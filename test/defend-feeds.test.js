@@ -174,6 +174,22 @@ test("feeds: a not_scannable response tripwire is Informational and never render
   assert.ok("Message" in toSiemEvent(ns));
 });
 
+test("feeds: a late_write_refused response tripwire (Go CheckWrap / Middleware) is Informational, not an alert, not a leak", () => {
+  const lw = { type: "response_tripwire", action: "late_write_refused", ruleId: null, ref: null, method: "GET", path: "/late", ip: "203.0.113.1", timestamp: 1 };
+  assert.equal(feedSeverity(lw), "info", "a refused late write is a mounting warning, not a detection");
+  const msg = describeFeedEvent(lw);
+  assert.doesNotMatch(msg, /carrying|planted marker/i, "it must NOT read as an outgoing marker leak");
+  assert.match(msg, /after the guard had finished the response/);
+  assert.match(msg, /nothing of it was sent/);
+  assert.match(msg, /\(GET \/late\)\.$/);
+  // the same sentence the Go feeds give (go/feeds.go DescribeFeedEvent)
+  assert.equal(msg, "Refused a write the app made after the guard had finished the response (CheckWrap's done ran first, or the handler had returned); nothing of it was sent \u2014 call done only after the handler has finished writing (GET /late).");
+  assert.equal(toEcs(lw).event.kind, "event");
+  assert.equal(toOcsf(lw).is_alert, false);
+  assert.equal(toOcsf(lw).severity, "Informational");
+  assert.equal(toSiemEvent(lw).Severity, "Informational");
+});
+
 test("toOcsf: a Detection Finding with the required fields, the XWatch product envelope and the request details", () => {
   const o = toOcsf(sample, { productVersion: "0.1.4", repoId: "my-app" });
   for (const k of OCSF_REQUIRED) assert.ok(k in o, `OCSF missing required ${k}`);

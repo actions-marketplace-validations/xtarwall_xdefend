@@ -657,8 +657,10 @@ class TripwireTest {
             assertTrue(pair[1] instanceof TripResponse, mode + ": the async context holds the wrapped response");
             got[0].getResponse().getOutputStream().write(("late " + MARK).getBytes(StandardCharsets.UTF_8));
             for (AsyncListener l : new ArrayList<>(listeners)) l.onComplete(new AsyncEvent(ac));
-            assertEquals("late " + MARK, res.body.toString(StandardCharsets.UTF_8));
-            List<String> want = mode == Mode.BLOCK ? List.of("not_scannable", "observed") : List.of("observed");
+            // XD022 supersedes the old block-mode "not_scannable, observed": the response is held through the async cycle,
+            // so the marker written after startAsync is refused when the cycle ends (TripwireAsyncXd022Test has the rest)
+            assertEquals(mode == Mode.BLOCK ? "Forbidden" : "late " + MARK, res.body.toString(StandardCharsets.UTF_8));
+            List<String> want = mode == Mode.BLOCK ? List.of("blocked") : List.of("observed");
             assertEquals(want, actions(evs), mode.toString());
         }
     }

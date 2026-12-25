@@ -98,6 +98,22 @@ Register the filter for `DispatcherType.ERROR` (and `ASYNC`) as well as `REQUEST
 `@WebFilter(dispatcherTypes = {REQUEST, ERROR, ASYNC})`): a container error page runs on an ERROR dispatch, and the
 response tripwire scans it only when the filter sees that dispatch.
 
+Async servlets: `request.startAsync()` (and `startAsync(req, res)` with a response that wraps the guard's) returns the
+guard's `AsyncContext`, so block mode still holds the response: `complete()` decides what is held before the container
+completes (a marker is refused with the 403, a clean body goes out), a full `maxScan` window or a flush decides at once,
+and a timeout or an I/O error decides what is held (in block mode that decision is final once anything went live:
+output that follows, such as a timeout page your listener writes after the guard's, is refused with one
+`late_write_refused` event, never delivered; with nothing held it stays held for `complete()`; observe mode counts it
+and records it when the cycle completes), as does a cycle completed another way. The same holds after `complete()`: a
+write that lands before the container finishes the completion (another thread, or code after `complete()`) is refused
+with one `late_write_refused` event in block mode, and counted until the cycle completes in observe mode. A response
+the guard already let go live (after a `dispatch()`, non-blocking output or a second async cycle) is never made final
+by a timeout, so a timeout page answered by a dispatch is delivered and still counted. What it cannot hold goes live with a
+`not_scannable` event (reason `async`): an async `dispatch()` (what is held is decided first; with the filter
+registered for ASYNC the dispatched response is scanned again by a nested wrapper, not tested on a real container),
+non-blocking output (`setWriteListener`), and an async context the
+guard did not hand out. There is no reactive (WebFlux) adapter.
+
 The filter reads the raw request target (and the path the container routes on: `;params` stripped, decoded, dot
 segments resolved), every header value, the peer address (or the `proxyHops`-th `X-Forwarded-For` entry from the right;
 or your own `ipOf`) and the body under the shared body policy (every view an app may read, each checked whole; 413 past

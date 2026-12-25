@@ -11,7 +11,27 @@
   `import io.ktor.server.application.*`) and is replaced by the tested one, which also reads the TCP peer
   (`request.local`, not `origin`), sends the answer's headers and content type, and says what Ktor does not cover (the
   guard does not read the body itself; no response tripwire outside the Servlet filter).
-
+- **Response tripwire, Go `CheckWrap` (new):** the response tripwire on the `Check` path, for echo, hand-rolled routers
+  and any `func(w, r)` chain (`pass, w2, r2, done := g.CheckWrap(w, r)`, `defer done()`). In block mode `w2` is finished
+  after `done` (a later write is refused with `ErrWriteAfterDone` and one `late_write_refused` event); a panicking
+  handler with nothing on the wire gets a bodyless 500. The echo recipe keeps `c.Response().Writer = w2` on a panic: an
+  outer `Recover`'s page is refused and the client keeps the 500 (a page written on the plain writer is never scanned and
+  must never echo the panic value). `done` must be deferred directly (`defer done()`, never wrapped). With `Middleware`,
+  a recovery mounted OUTSIDE the guard answers a panic on the plain writer, unscanned: mount it inside, or never echo the
+  panic value. Observe mode keeps a panicking handler's staged headers (block mode alone restores the wrap-time map). A
+  `Content-Encoding` set after the first Write (block mode defers the head, so it reaches the client) now gets a
+  not_scannable `encoding` event instead of passing silently.
+- **Response tripwire, Rust actix-web (new):** the middleware runs the tripwire (streaming bodies, `max_scan`, the
+  not_scannable reasons) and scans the page actix renders for an inner service's `Err`. **Type change:** with the
+  tripwire on, that `Err` reaches outer middleware as `xdefend::actix::Replayed` or `xdefend::actix::Blocked`; use
+  `xdefend::actix::original_error(&e).as_error::<MyErr>()` (or `cause()`) to reach the original error.
+- **Response tripwire, Django async (new):** under ASGI an async `StreamingHttpResponse` is held in block mode and
+  counted in observe mode (the request half and sync scans run off the event loop).
+- **Streaming-head delay (actix and Django ASGI, block mode):** a streaming body that is not `text/event-stream` is now
+  held until `max_scan` bytes (64 KiB by default) arrived or the stream ended, as the tower, ASGI and WSGI adapters
+  always did; before, it went out at once with a not_scannable event. A long-poll, NDJSON progress feed or token stream
+  sent as `application/json` therefore sends no head until then: serve it as `text/event-stream` or without the
+  tripwire. `on_timeout` still has no effect there (a time-bounded hold is planned).
 - **PHP `prepend.php`: a bad setting is logged once, not on every request.** A bad `XDEFEND_DECOYS` entry (or a bad
   response-tripwire setting) was written to the error log on every request, flooding FPM logs. It is now written once per
   process and, with the shared store, once per 24 h across requests and workers (a marker file in the store folder, as
@@ -30,10 +50,40 @@
   goes while a more crowded one exists, no table grows past its cap, and a new source is always counted. The shared
   store's safety-net trim ranks the same way. So a flood inside a /24 or /16 (or /48, /32) no longer resets a source's
   429 there while a below-threshold window can go, and a lone visitor's count and 429 survive an attacker with 1 to 20
-  /16s or /32s (tested, with the REVIEW-XD-PR72 repro tests still passing). Trade-off: a crowding network's own windows
-  at the threshold can go to make room for another network's new source.
+  /16s or /32s (tested, with the REVIEW-XD-PR72 repro tests still passing). The guarantee holds below `FAMILY_CAP`
+  (32) distinct networks: when a half holds one window in each of 32 /16s or /32s (31 attacker networks plus the
+  visitor's), every network ties and windows go oldest first, as in 0.1.7, so the visitor's count or 429 outlasts 24
+  more attacker requests and is reset within 32 (a regression test at 30, 31 and 32 networks, IPv4 and IPv6;
+  REVIEW-XD-019C's tie case). Trade-off: a crowding network's own windows at the threshold can go to make room for
+  another network's new source.
+- **PHP: `XDefend::sharedAddress()` answers the same on every supported PHP (8.2+).** PHP 8.2's
+  `FILTER_FLAG_NO_RES_RANGE` calls the IPv6 documentation prefix `2001:db8::/32`, ORCHID `2001:10::/28` and the
+  unallocated `5f::/16` and `3ff3::/16` reserved, and PHP 8.3+ do not. And PHP's IPv6 parser (every version) rewrites
+  the first 96 bits of any address written with a dotted IPv4 tail to `::ffff:`, which 8.3+ call reserved and 8.2 does
+  not, so `2a01:600::90.90.90.90` was shared on 8.3+ and public on 8.2 while its hex spelling `2a01:600::5a5a:5a5a`
+  was public on both. `sharedAddress()` now judges every IPv6 address in its full hex spelling, so a dotted tail answers
+  as the same address in hex, and pins all four ranges plus the deprecated IPv4-compatible `::/96` as shared (none is
+  routed on the internet, so no real visitor is affected). Whether a peer is carried over no longer depends on the
+  PHP build (PHP's `ext/filter` source read for 8.2, 8.3 and 8.5; CI runs 8.2 and the latest).
 - **Go README:** `go get github.com/xtarwall/xdefend/go@latest` (no pinned version), and the sample program's output
   re-run against the published `v0.1.8`.
+- **JVM response tripwire: async servlets stay held.** `startAsync()` now returns the guard's `AsyncContext`, so block
+  mode holds the response through the async cycle: `complete()` decides what is held first (a marker is refused with
+  the 403), as do a full window and a flush; a timeout or an I/O error decides what is held, and in block mode the
+  response is then terminal (as Go after `done`): a timeout page written after it is refused with one
+  `late_write_refused` event, never delivered (observe mode records it when the cycle completes) (was: what was held went live at `startAsync()`
+  with a `not_scannable` `async` event). The same holds for a write that lands after `complete()` decided and before the
+  container completes (block: refused with `late_write_refused`; observe: counted until the cycle completes). An async
+  `dispatch()`, non-blocking output and an async context the guard did not hand out still go live with that event, and
+  such a response is never made terminal by a timeout (a timeout page answered by a dispatch is delivered and counted).
+  The response's reset, error, redirect and header methods now run on its monitor (async threads).
+- **PHP PSR-15 response tripwire: non-seekable bodies scanned.** A non-seekable body is scanned without a StreamFactory
+  (was: `not_scannable` `stream`); a non-seekable `text/event-stream` goes live and is counted as it is read (a
+  delivered marker = `observed`); a stream that pauses before `maxScan` is waited on briefly in block mode (at most
+  50 ms), and one still paused gets a `not_scannable` `stream` event in block mode and has the rest of its window
+  counted; a non-readable body or a read that throws is `not_scannable` `stream` (a seekable body is rewound and read
+  once more first), but a marker in the head read before the throw is refused with the 403 in block mode (`observed` in
+  observe mode).
 
 ## 0.1.8 (24 December 2026)
 

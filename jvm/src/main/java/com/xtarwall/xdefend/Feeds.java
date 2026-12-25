@@ -91,7 +91,7 @@ public final class Feeds {
     public static String feedSeverity(Event ev) {
         // a response tripwire: a refused leak is high, a recorded (delivered) one medium, a body that could not be scanned
         // (compressed) is informational: no marker was found, the operator's mounting needs a look (feeds.js)
-        if (ev.type().equals("response_tripwire")) return ev.action().equals("not_scannable") ? "info" : ev.action().equals("blocked") ? "high" : "medium";
+        if (ev.type().equals("response_tripwire")) return ev.action().equals("not_scannable") || ev.action().equals("late_write_refused") ? "info" : ev.action().equals("blocked") ? "high" : "medium";
         if (ev.type().equals("decoy_hit") || ev.type().equals("slam_blocked")) return "high";
         if (ev.action().equals("blocked")) return "medium";
         return "low";
@@ -111,6 +111,9 @@ public final class Feeds {
             return "Blocked a request to a path Xtarwall proved for your organisation" + rule + " (" + where + ").";
         }
         if (ev.type().equals("response_tripwire")) {
+            if (ev.action().equals("late_write_refused")) {
+                return "Refused a write the app made after the guard had finished the response (an async timeout or I/O error decided it first); nothing of it was sent \u2014 write the timeout page before the guard's listener runs (" + where + ").";
+            }
             if (ev.action().equals("not_scannable")) {
                 if (ev.reason().equals("charset")) return "Delivered an outgoing response in a charset the guard cannot decode; only its UTF-8 reading was checked (" + where + ").";
                 if (ev.reason().equals("partial")) return "Delivered a partial (206) outgoing response; only the part sent was checked, a marker split across ranges is not seen (" + where + ").";

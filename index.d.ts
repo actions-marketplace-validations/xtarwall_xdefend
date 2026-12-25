@@ -224,8 +224,11 @@ export interface GuardEvent {
    *  blocked; an identity hit and a response tripwire are blocked in block mode, observed in observe mode). "not_scannable"
    *  occurs ONLY for a response tripwire: the outgoing body could not be (fully) scanned — see `reason` — so it was
    *  delivered unchanged (fail-open). Emitted for EVERY such response; the onError warning is once per guard per reason.
-   *  It is sent to the local onEvent sink only, never to the console reporter. */
-  action: "observed" | "blocked" | "not_scannable";
+   *  It is sent to the local onEvent sink only, never to the console reporter. "late_write_refused" occurs ONLY for a
+   *  response tripwire from the Go guard (CheckWrap / Middleware, block mode) or the JVM filter (after an async timeout
+   *  or I/O error decided the response, block mode): the app wrote after the guard had finished
+   *  the response, and nothing of that write was sent; Informational (the feeds rate it "info"), once per response. */
+  action: "observed" | "blocked" | "not_scannable" | "late_write_refused";
   /** the matched rule id (rule_match, or a slammed rule); null for a decoy hit, a path-only slam, an identity hit or a
    *  response tripwire */
   ruleId: string | null;
@@ -377,8 +380,9 @@ export interface FeedOptions {
 }
 
 /** the severity level a formatter gives an event: "high" for a decoy or slam hit, "medium" for a block, "low" for an
- *  observed match (never "proven"; XDefend does not claim a match is real). */
-export declare function feedSeverity(event: GuardEvent): "low" | "medium" | "high";
+ *  observed match (never "proven"; XDefend does not claim a match is real); "info" for a response tripwire that is a
+ *  warning, not a detection (not_scannable, late_write_refused, a delivered scan timeout). */
+export declare function feedSeverity(event: GuardEvent): "info" | "low" | "medium" | "high";
 /** a short, body-free sentence describing the event (the OCSF / ECS message and the SIEM row's Message) */
 export declare function describeFeedEvent(event: GuardEvent): string;
 /** map one GuardEvent to an OCSF 1.10.0 Detection Finding (class_uid 2004), matched to @xtarwall/xwatch's envelope */
