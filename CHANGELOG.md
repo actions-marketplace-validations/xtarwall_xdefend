@@ -2,6 +2,15 @@
 
 ## Unreleased (0.1.9)
 
+- **JVM: the Spring Boot 3 and Ktor 3 examples now run in real apps, in CI.** `examples/jvm/spring-boot/` (embedded
+  Tomcat) wires the README's `FilterRegistrationBean` as written; `examples/jvm/ktor/` (Netty) wires the README's
+  interceptor. Each has a smoke test over real HTTP (no mocks) in block and observe mode: attack probe, clean `200`,
+  multipart within limits, decoy; Spring also the response tripwire on a page, on the `/error` page (ERROR dispatch) and
+  on a `DeferredResult` (ASYNC dispatch: refused with `403`). New workflow `jvm-examples` (JDK 21). README: the Spring
+  snippet is no longer "a sketch"; the Ktor sketch did not compile on Ktor 3 (`call` in an interceptor needs
+  `import io.ktor.server.application.*`) and is replaced by the tested one, which also reads the TCP peer
+  (`request.local`, not `origin`), sends the answer's headers and content type, and says what Ktor does not cover (the
+  guard does not read the body itself; no response tripwire outside the Servlet filter).
 - **Response tripwire, Go `CheckWrap` (new):** the response tripwire on the `Check` path, for echo, hand-rolled routers
   and any `func(w, r)` chain (`pass, w2, r2, done := g.CheckWrap(w, r)`, `defer done()`). In block mode `w2` is finished
   after `done` (a later write is refused with `ErrWriteAfterDone` and one `late_write_refused` event); a panicking

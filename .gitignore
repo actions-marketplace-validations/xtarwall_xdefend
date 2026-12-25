@@ -9,3 +9,4 @@ python/build/
 python/dist/
 php/vendor/
 php/composer.lock
+jvm/target/
