@@ -214,6 +214,62 @@ goes out early in block mode except an event stream; an exception the app raises
 e.g. `ActionDispatch::ShowExceptions`, INSIDE the guard so they are scanned); what a hijacked socket carries is never
 seen (only flagged).
 
+## Contain hooks and tarpit (opt-in, default off)
+
+The guard only calls your code; it never ends a session, rotates a key or switches anything off by itself. The same
+rules as the JavaScript, Python and Go packages ([root README, Contain](../README.md#contain-opt-in-off-by-default));
+what follows is how they look in Ruby and where Ruby differs.
+
+```ruby
+guard = XDefend.create(
+  mode: :block,          # switch 1: your own block mode
+  contain: true,         # switch 2: contain on (the literal true)
+  decoys: XDefend.decoys(routes: [{ "decoyId" => "d-backup", "path" => "/admin/backup.zip" }],
+                         canaries: [{ "decoyId" => "d-stripe", "sha256" => ENV.fetch("CANARY_STRIPE_SHA256") }],
+                         records: [{ "decoyId" => "d-cust", "ref" => "cust_9999" }]),
+  trap: {                # switch 3: the hooks you supply (snake or camel case, String or Symbol keys)
+    # the guard runs before Rails' session middleware: read and verify the session cookie yourself (server-verified only)
+    identify: ->(env) { { user_id: nil, session_id: MySessions.verified_id(env["HTTP_COOKIE"]) } },
+    on_evict: ->(identity, _ctx) { MySessions.destroy(identity["session_id"]) if identity["session_id"] },
+    on_rotate: ->(key_ref, _ctx) { Secrets.rotate(key_ref) },        # "stripe-live", never the canary value
+    on_isolate: ->(component, _ctx) { Flags.disable(component) },    # "customers-api"
+    keys: { "d-stripe" => "stripe-live" },
+    components: { "d-cust" => "customers-api" },
+    tarpit: { delay_ms: 3000 }
+  },
+  on_error: ->(e) { Rails.logger.warn(e) }
+)
+use XDefend::Rack, guard     # Rails: config.middleware.insert_before 0, XDefend::Rack, guard
+
+# a honey record is a row no real user ever reads: tell the guard when your code reads one
+# (pass the Rack env: it is read as XDefend::Rack reads it, the source by the guard's own proxy_hops / ip_of)
+guard.honey_read(params[:id], request.env)
+```
+
+- **Signals and gate, as everywhere.** A decoy route hit or a honey read evicts or isolates only on a same-origin script
+  request that carries an identity from `identify`. A canary always rotates; it evicts or isolates only for a
+  same-origin script request, or for a request with no browser marks (no `Sec-Fetch-*`, `Origin`,
+  `Upgrade-Insecure-Requests` or cross-origin `Referer`) and no ambient browser credentials (no `Cookie`, the canary
+  not in HTTP Basic credentials).
+- **What each hook gets.** `on_evict(identity, ctx)`: `{"user_id", "session_id"}` passed whole (over 4,096 bytes:
+  refused, `on_error` told). `ctx` is a frozen `{"reason", "decoy_id", "source", "method", "path", "at"}`. `identify`
+  gets the Rack env (`XDefend::Rack`) or the `request:` you pass to `decide` / `honey_read`.
+- **Hooks run on their own threads**, never on the request path: a stalled hook never holds back a later one, at most
+  256 calls of each hook run at once (stalled evicts never block a rotate), and a call that cannot start is counted
+  failed, frees its dedupe entry and goes to `on_error`. A Ruby thread cannot be stopped safely, so there is no hook
+  time limit: give your hook its own timeout. Dedupe (default 300 s; evict keyed by a SHA-256 of the whole identity),
+  rotate once per process, and at most `max_per_minute` calls of each hook a minute (default 30). A rotate thread that
+  has not returned holds its key reference for at most 600 s; after that the next canary starts the rotate again
+  (`on_error` told) and the earlier thread's late end never frees the new call's hold.
+- **The tarpit is a bounded `sleep` on the server thread** before a decoy route's 404 or an already-blocked source's
+  403 (default 5,000 ms, at most 30,000). Each wait holds a Puma thread, so at most **1** waits at once unless you set
+  `max_concurrent` yourself (at most 1,024); at most one waiting request per source (an IPv6 source by its /64); no
+  wait on a single-threaded server (`rack.multithread` false); with every slot taken the answer goes out at once. Rack
+  gives no hang-up signal, so a wait always runs its full `delay_ms`. Outside Rack: a decision with `"tarpit" => true`
+  means `guard.tarpit(source: ip, multithread: true)` before answering.
+- `guard.contain` returns `{"on", "tarpit", "hooks"}` with the counters; `guard.drain_contain` waits for running hooks
+  (tests, a graceful shutdown).
+
 ## Tests
 
 ```sh

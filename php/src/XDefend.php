@@ -21,10 +21,10 @@ final class XDefend
 {
     public const MAX_READ_LIMIT = 64 * 1024 * 1024;
     public const MAX_UPLOAD = 25 * 1024 * 1024;
-    private const CONSOLE_OPTIONS = ['consoleUrl', 'orgId', 'tripKey', 'fetch', 'reporter', 'trap'];
+    private const CONSOLE_OPTIONS = ['consoleUrl', 'orgId', 'tripKey', 'fetch', 'reporter'];
     private const KNOWN = ['mode', 'allowBlock', 'disable', 'decoys', 'blockSeconds', 'rateLimit', 'inspectBody', 'maxBody', 'maxRead',
         'maxUpload', 'ipOf', 'proxyHops', 'maxSources', 'strictUploads', 'hints', 'now', 'onError',
-        'onEvent', 'denyList', 'identityOf', 'identityTimeoutMs', 'responseTripwire', 'sharedState'];
+        'onEvent', 'denyList', 'identityOf', 'identityTimeoutMs', 'responseTripwire', 'sharedState', 'trap', 'contain'];
     // identityOf's result is bounded by this many ms in the async ports (guard.js IDENTITY_TIMEOUT_MS). PHP has no
     // async/threads, so identityOf is called synchronously and this is accepted for PARITY only (clamped, never raced).
     private const IDENTITY_TIMEOUT_MS = ['default' => 50, 'min' => 1, 'max' => 5000];
@@ -172,6 +172,9 @@ final class XDefend
     private $onEvent = null;
     private ?Tripwire $trip = null;
     private ?SharedState $store = null;
+    /** CONTAIN (opt-in, off by default): the app's own hooks and the tarpit (Contain) */
+    private ?Contain $contain = null;
+    private $tarpitSource = null;
     /** @var array<string,true>|null the opaque deny-list as a set (null = feature off) */
     private ?array $denySet = null;
     /** @var callable|null returns the request's opaque identity token(s) (null = feature off) */
@@ -282,6 +285,105 @@ final class XDefend
         $this->store = SharedState::fromOption($o['sharedState'] ?? null);
         if ($this->store !== null) {
             $this->store->setReporter(fn (\Throwable $e) => $this->onError($e));
+        }
+        // CONTAIN (opt-in, OFF by default; Contain.php): the app's own hooks under 'trap', called only with
+        // 'contain' => true (the literal true) AND its own block mode (allowBlock not false)
+        $trap = $o['trap'] ?? null;
+        Contain::check($trap);
+        $containOn = ($o['contain'] ?? null) === true && $this->localMode === 'block' && $this->allowBlock;
+        if ($containOn && is_array($trap) && Contain::wanted($trap)) {
+            $this->contain = new Contain($trap, fn (\Throwable $e) => $this->onError($e), fn (): float => $this->now(), $this->store);
+            $tc = Contain::get($trap, 'tarpit');
+            // a multi-process SAPI without APCu: no tarpit (a cap per process caps nothing: every parallel decoy hit
+            // would hold its own worker), no rotate / isolate unless allowUnshared (Contain::take)
+            if (($tc === true || is_array($tc)) && !$this->contain->unshared()) {
+                $this->contain->setTarpit($tc);
+            }
+            if ($this->contain->unshared()) {
+                $this->reportOnce(self::MSG_CONTAIN_PER_REQUEST);
+            }
+        } elseif (Contain::wanted($trap)) {
+            $this->onError(new \RuntimeException('live guard: contain hooks / tarpit are configured but off (they need contain: true, mode: block and allowBlock not false); nothing will be called'));
+        }
+    }
+
+    public const MSG_CONTAIN_PER_REQUEST = 'xdefend: contain without the APCu shared store under PHP-FPM / mod_php / CGI (the guard is built afresh per request): the tarpit is off (even with maxConcurrent), onRotate and onIsolate are not called (a leaked canary sent in a loop would call them on every request; trap allowUnshared => true calls them anyway) and evict dedupe and caps hold per request only: use sharedState backend apcu';
+
+    /** CONTAIN: run the queued hook calls now (after the response; the adapters and a shutdown function call it). */
+    public function runContain(): int
+    {
+        return $this->contain !== null ? $this->contain->run() : 0;
+    }
+
+    /**
+     * TARPIT: after decide() returned 'tarpit' => true, wait (bounded) before sending that answer. $source = the client
+     * address (null = the one decide() just used). false = no wait (see Contain). Never throws.
+     */
+    public function tarpit($source = null): bool
+    {
+        if ($this->contain === null || !$this->contain->tarpitOn()) {
+            return false;
+        }
+        try {
+            return $this->contain->hold($source ?? $this->tarpitSource);
+        } catch (\Throwable $e) {
+            $this->onError($e);
+            return false;
+        }
+    }
+
+    /** ['on', 'tarpit', 'hooks']: whether contain is on, the tarpit's counters and the hooks' counters */
+    public function contain(): array
+    {
+        return ['on' => $this->contain !== null, 'tarpit' => $this->contain ? $this->contain->tarpitStats() : null,
+            'hooks' => $this->contain ? $this->contain->stats() : null];
+    }
+
+    /**
+     * HONEY READ: your code read a row; when $ref is one of the decoy guard's honey records the reader's source is
+     * blocked (as a decoy hit, resolved as decide() resolves it: ipOf / proxyHops) and the contain hooks run (when on).
+     * $info = the request info (Globals::info(), or what an adapter builds; 'request' => your framework request goes to
+     * identify). Returns ['decoyId' => id] or null (not a honey record). Never throws.
+     */
+    public function honeyRead($ref, array $info = []): ?array
+    {
+        try {
+            $id = $this->decoys !== null ? $this->decoys->recordOf($ref) : null;
+            if ($id === null) {
+                return null;
+            }
+            $ip = $this->blockSource($info);
+            $blocking = $this->mode() === 'block';
+            try {
+                if ($blocking && $this->blockMs > 0 && !$this->blockCovered($ip, $this->now() + $this->blockMs)) {
+                    $this->persist(fn () => $this->blockIp($ip, $this->blockMs), $info, $ip, SharedState::DECOY_LOCK_BUDGET_NS,
+                        fn (): bool => $this->decoyCapped($ip));
+                } elseif (!$blocking) {
+                    $this->blockIp($ip, $this->blockMs);
+                }
+            } catch (\Throwable $e) {
+                $this->onError($e);
+            }
+            $this->emit(fn () => $this->ev('decoy_hit', $blocking ? 'blocked' : 'observed', $info, null, $id));
+            if ($blocking) {
+                $this->containFor('honey_record', $info, $ip, $id, 'record', false);
+            }
+            return ['decoyId' => $id];
+        } catch (\Throwable $e) {
+            $this->onError($e);
+            return null;
+        }
+    }
+
+    private function containFor(string $reason, array $info, $ip, $decoyId, string $kind, bool $basic): void
+    {
+        if ($this->contain === null || $this->mode() !== 'block' || !is_string($decoyId)) {
+            return;
+        }
+        try {
+            $this->contain->containFor($reason, $info, $ip, $decoyId, $kind, $info['request'] ?? null, $basic);
+        } catch (\Throwable $e) {
+            $this->onError($e); // never changes the answer
         }
     }
 
@@ -1602,7 +1704,13 @@ final class XDefend
             if ($blocking) {
                 $this->pull($ip);
                 if ($this->isBlocked($ip)) {
-                    return ['respond' => self::resp($resp['blocked']), 'rule' => null];
+                    $out = ['respond' => self::resp($resp['blocked']), 'rule' => null];
+                    if ($this->contain !== null && $this->contain->tarpitOn()) {
+                        // TARPIT: an already-blocked source's 403 goes out after one bounded wait; no hook fires here
+                        $this->tarpitSource = $ip;
+                        $out['tarpit'] = true;
+                    }
+                    return $out;
                 }
                 $wait = $this->limitedFor($ip);
             }
@@ -1638,7 +1746,16 @@ final class XDefend
                     // emit on the decoy path, so an early decoy answer never also emits a phantom body.unscanned below.
                     $decoyId = $hit['decoyId'] ?? null;
                     $this->emit(fn () => $this->ev('decoy_hit', 'blocked', $info, null, is_string($decoyId) ? $decoyId : null));
-                    return ['respond' => self::resp($hit['kind'] === 'route' ? $resp['decoyRoute'] : $resp['decoyCanary']), 'rule' => null];
+                    $out = ['respond' => self::resp($hit['kind'] === 'route' ? $resp['decoyRoute'] : $resp['decoyCanary']), 'rule' => null];
+                    if ($blocking && $this->contain !== null) {
+                        // CONTAIN: the request that ITSELF touched the decoy; hooks run after the response
+                        $this->containFor($hit['kind'] === 'route' ? 'decoy_route' : 'canary_key', $info, $ip, $decoyId, (string) $hit['kind'], ($hit['basic'] ?? false) === true);
+                        if ($hit['kind'] === 'route' && $this->contain->tarpitOn()) { // TARPIT: decoy routes only, never a canary's 401
+                            $this->tarpitSource = $ip;
+                            $out['tarpit'] = true;
+                        }
+                    }
+                    return $out;
                 }
             }
             // IDENTITY DENY-LIST (opt-in): an inbound request whose identity token is on the operator's local deny-list

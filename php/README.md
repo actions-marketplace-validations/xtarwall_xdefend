@@ -418,6 +418,88 @@ that the guard never sees: it gets a not_scannable event (reason `offload`); any
 and a block-mode hit is refused (the 403 drops the offload header). Fails open: an error inside the tripwire delivers
 the response.
 
+## Contain hooks and tarpit (opt-in, default off)
+
+The guard only calls your code; it never ends a session, rotates a key or switches anything off by itself. The same
+rules as the other packages ([root README, Contain](../README.md#contain-opt-in-off-by-default)); all three switches
+are needed: `'contain' => true` (the literal `true`), your own `'mode' => 'block'` (with `allowBlock` not false), and
+the hook under `'trap'`.
+
+```php
+$guard = XDefend\XDefend::create([
+    'mode' => 'block',
+    'contain' => true,
+    'decoys' => ['routes' => [['decoyId' => 'd-route', 'path' => '/admin/backup.zip']],
+                 'canaries' => [['decoyId' => 'd-canary', 'sha256' => XDefend\DecoyGuard::canarySha256('sk_live_canary...')]],
+                 'records' => [['decoyId' => 'd-record', 'ref' => 'cust_9999']]],
+    'sharedState' => ['backend' => 'apcu'],   // PHP-FPM / mod_php: needed for rotate, isolate and the tarpit (below)
+    'trap' => [
+        // a SERVER-VERIFIED identity only, never a raw cookie value: the guard runs before your session middleware, so
+        // look the cookie up in your own session store and return the id only for a session that exists and is valid
+        'identify' => function ($request): array {
+            $s = MySessions::findValid($_COOKIE['app_session'] ?? null); // null unless the store knows it and it is live
+            return ['userId' => $s?->userId, 'sessionId' => $s?->id];
+        },
+        'onEvict' => fn (array $who, array $ctx) => Sessions::revoke($who['sessionId']),
+        'onRotate' => fn (string $keyRef, array $ctx) => Keys::rotate($keyRef),
+        'onIsolate' => fn (string $component, array $ctx) => Flags::off($component),
+        'keys' => ['d-canary' => 'stripe-live'],        // canary decoy id -> your own key reference
+        'components' => ['d-record' => 'customers-api'], // decoy id -> your own component name
+        'tarpit' => ['delayMs' => 5000],
+    ],
+]);
+```
+
+- **When hooks run.** PHP has no threads, so every hook runs AFTER the response: in a shutdown function after
+  `fastcgi_finish_request()` (PHP-FPM) or `litespeed_finish_request()`, in Laravel's `terminate()` (the middleware is
+  terminable), on Symfony's `kernel.terminate`. In the order rotate, isolate, evict, each in its own
+  `try/catch (\Throwable)` (a throw goes to `onError`, never to the visitor). **A stalled hook holds the hooks after it
+  and the PHP worker**: give each hook its own short timeout. Under a long-running PSR-15 runtime (RoadRunner, Swoole,
+  FrankenPHP worker mode) a shutdown function runs only when the worker exits: call `$guard->runContain()` after
+  sending each response. Each guard object registers its shutdown function once (never once per contained request),
+  so build the guard once per worker (a singleton), not once per request, in a long-running runtime.
+- **Laravel: bind the guard as a singleton** (as in the Laravel setup above). Laravel resolves a terminable middleware
+  again from the container to call `terminate()`; with the guard bound as a singleton that second middleware holds the
+  same guard and runs its queued hooks. Without the binding there is no contain configuration at all (the container
+  builds a default observe-mode guard). Octane: the singleton lives for the worker, which is what you want.
+- **`prepend.php` cannot carry hooks.** Hooks are PHP callables, which the `XDEFEND_*` environment variables cannot
+  hold: build the guard in code (`Globals::guard([... 'contain' => true, 'trap' => [...]])` first in index.php, or a
+  framework adapter).
+- **What `identify` gets.** The framework request (PSR-7, Laravel or Symfony request); plain PHP gets the guard's
+  request info (`$_COOKIE` / `$_SESSION` are yours to read).
+- **Signals and the gate.** Only the request that itself hit a decoy route, presented a canary key, or read a honey
+  record (`$guard->honeyRead($ref, $info)`; the reader's source is resolved as `decide()` resolves it). A canary always
+  rotates; it isolates or evicts only for a same-origin script request, or a request with no browser marks and no
+  ambient browser credentials (no `Cookie`, the canary not in HTTP Basic credentials). A route hit or a honey read acts
+  only on a same-origin script request carrying a verified identity.
+- **Identities** reach `onEvict` whole; a `userId` / `sessionId` over 4,096 bytes is refused (`onError` told). The
+  evict dedupe key is a SHA-256 of the length-prefixed values. Dedupe per hook and key (`dedupeSeconds`, default 300),
+  a key reference is rotated once (a failed rotate may run again), at most `maxPerMinute` (default 30) calls per hook a
+  minute. PHP-FPM / mod_php build the guard afresh per request, so these hold across requests only with the APCu shared
+  store (names hashed, never your references or identities). An in-flight rotate holds its key across the pool for at
+  most 600 s (a worker killed mid-hook never blocks rotation for good); "rotated" is recorded only when the hook returned.
+- **Without APCu under PHP-FPM / mod_php / CGI / LiteSpeed** (many processes, a fresh guard per request), rotate-once,
+  dedupe and the caps cannot hold, so a leaked canary sent in a loop would rotate your real key on every request:
+  `onRotate` and `onIsolate` are **not called** there unless you set `'allowUnshared' => true` under `'trap'` (you accept
+  that they may run on every such request); `onEvict` still runs (ending a session twice is harmless), with dedupe
+  per request only. The tarpit is off there (next item). `onError` is told once. A single long-running process
+  (RoadRunner, Swoole, FrankenPHP worker mode, a CLI worker) keeps the rules in the guard object and is not affected.
+- **APCu version and settings.** APCu 5.1.22 or later (the first release for PHP 8.2, this package's minimum; the
+  `$ttl` argument of `apcu_inc()` the minute cap relies on came in 5.1.12) and `apc.use_request_time=0` (the default):
+  with `1`, APCu judges every TTL by the request's start time, which in a long-running worker is the worker's start, so
+  the in-flight, dedupe and tarpit claims would look like they never expire. If APCu cannot count the minute cap,
+  `onError` is told once and the cap holds per process.
+- **Tarpit.** `decide()` adds `'tarpit' => true` (only when the tarpit is on) to a decoy route's 404 and an
+  already-blocked source's 403; the adapters then wait once (`$guard->tarpit()`) before sending it. Every wait occupies a
+  PHP worker and a cap per process caps nothing under FPM, so the wait count and one wait per source key (an IPv6
+  address by its /64, IPv4-mapped as IPv4) go through the APCu store: at most 1 at once across the pool unless you set
+  `maxConcurrent` (at most 1,024); a slot carries a TTL, so a worker killed mid-wait frees it, and a wait tries at most
+  8 slots (from a random start) before it gives up. Without APCu under PHP-FPM / mod_php / CGI / LiteSpeed the tarpit
+  is **off**, even with `maxConcurrent` (a cap per process caps nothing there: every parallel decoy hit would hold its
+  own worker); in a single long-running process without APCu there is no wait unless you set `maxConcurrent` (then it
+  caps that process). Never under `php -S`. No free slot = no wait.
+- `$guard->contain()` returns `['on', 'tarpit', 'hooks']` (counters). No network code is added.
+
 ## How it reads the body
 
 The one rule: the guard inspects exactly what your app will read. Verified under `php -S` (PHP 8.5; the CI runs 8.2 and

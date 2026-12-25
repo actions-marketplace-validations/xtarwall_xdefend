@@ -1,0 +1,471 @@
+# frozen_string_literal: true
+
+require "digest"
+
+# CONTAIN (opt-in, OFF by default): ported from guard.js / python/xdefend/contain.py (the same rules).
+#
+# Nothing here runs unless the app sets contain: true AND its OWN mode: :block (allow_block not false) AND supplies the
+# hook under `trap`. The guard only CALLS the app's own hooks; it never ends a session, rotates a key or switches
+# anything off itself. No network code and no dependency.
+#
+#   on_evict.call(identity, ctx)    identity = your identify.call(env) -> {user_id:, session_id:} (server-verified only)
+#   on_rotate.call(key_ref, ctx)    key_ref = trap[:keys][canary decoy id] (your own reference, never the canary value)
+#   on_isolate.call(component, ctx) component = trap[:components][decoy id] (a route decoy also needs isolate_on_route)
+#   ctx = {"reason", "decoy_id", "source", "method", "path" (no query), "at"}, frozen; path at most 512 characters,
+#   source 64, method 16, decoy_id 256. The identity is passed WHOLE (never cut short); one whose user_id or session_id
+#   is over IDENTITY_MAX_BYTES bytes is refused (no identity: nothing evicted or isolated) and reported to on_error.
+#
+# Hooks never run on the request path and run independently: each hook call gets its own Thread, so a stalled hook
+# never holds back a later one. At most LIVE_MAX calls of EACH hook run at once (stalled evicts never block a rotate);
+# a thread cannot be stopped safely in Ruby (Timeout raises into arbitrary code), so give your hook its own timeout. A
+# raise goes to on_error and never changes the answer; a call that cannot start (its running limit reached, or
+# Thread.new raising) is counted failed, frees its dedupe entry (a later hit retries) and goes to on_error.
+# The tarpit: one bounded sleep per tarpitted answer (a decoy route's 404, an already-blocked source's 403). Every Rack
+# wait occupies a server thread, so at most 1 waits at once unless you set max_concurrent yourself; at most ONE waiting
+# request per source (keyed as the guard keys a source: an IPv6 address by its /64, IPv4-mapped IPv6 as IPv4); none on
+# a single-threaded server (rack.multithread false); no free slot = no wait (fail open).
+module XDefend
+  module Contain
+    SEEN_MAX = 10_000          # per hook: the dedupe table never grows past this (oldest key leaves first)
+    IDENTITY_MAX_BYTES = 4096  # a user_id / session_id longer than this (UTF-8 bytes) is refused, never cut short
+    ROTATING_MS = 600_000      # an in-flight rotate holds its key at most this long (as PHP's ROTATING_TTL); then stale
+    LIVE_MAX = 256             # per hook: its threads running at once; past this a call is not started (failed)
+    HOOKS = %w[identify on_evict on_rotate on_isolate].freeze
+    CAMEL = { "identify" => "identify", "on_evict" => "onEvict", "on_rotate" => "onRotate", "on_isolate" => "onIsolate",
+              "keys" => "keys", "components" => "components", "isolate_on_route" => "isolateOnRoute",
+              "dedupe_seconds" => "dedupeSeconds", "max_per_minute" => "maxPerMinute", "tarpit" => "tarpit",
+              "delay_ms" => "delayMs", "max_concurrent" => "maxConcurrent", "slam" => "slam" }.freeze
+    NONPRINT = /[^!-~]/.freeze
+
+    # an option by its snake_case or camelCase name, as a String or a Symbol key (snake wins); nil when absent
+    def self.get(o, snake)
+      return nil unless o.is_a?(Hash)
+      [snake, CAMEL.fetch(snake, snake)].each do |n|
+        v = o[n]
+        v = o[n.to_sym] if v.nil?
+        return v unless v.nil?
+      end
+      nil
+    end
+
+    # a finite number (true/false are not) clamped to [lo, hi], else the default
+    def self.clamp(v, default, lo, hi)
+      return default unless v.is_a?(Numeric) && v.real? && (!v.is_a?(Float) || v.finite?)
+      [lo, [hi, v].min].max
+    end
+
+    # a non-empty String (or a finite number, as text) capped at n characters (nil = whole); anything else is nil
+    def self.cap_str(v, n)
+      s = if v.is_a?(String) && !v.empty? then v
+          elsif v.is_a?(Integer) then v.to_s
+          elsif v.is_a?(Float) && v.finite? then (v == v.floor ? v.to_i.to_s : v.to_s)
+          end
+      return nil if s.nil?
+      n.nil? ? s : s[0, n]
+    end
+
+    # the path of a request target: no query or fragment, printable ASCII only, at most 512 characters
+    def self.path_of(u)
+      s = u.nil? ? "/" : u.to_s.dup.force_encoding(Encoding::BINARY)
+      if s.match?(%r{\Ahttps?://}i)
+        m = s.match(%r{\Ahttps?://[^/?#]*(/[^?#]*)?}i)
+        s = (m && m[1]) || "/"
+      end
+      s = s.split(/[?#]/, 2)[0].to_s
+      out = (s.start_with?("/") ? s : "/").gsub(NONPRINT, "")[0, 512]
+      out.empty? ? "/" : out.force_encoding(Encoding::UTF_8)
+    end
+
+    # a header value (lower-cased, trimmed; "" when absent) from the guard's lower-case header Hash
+    def self.hdr(h, n)
+      Rules.header_of(h, n).to_s.strip.downcase
+    rescue StandardError
+      ""
+    end
+
+    # a header is there at all (an empty value counts); headers that cannot be read count as a browser
+    def self.present?(h, n)
+      return false if h.nil?
+      !(h[n].nil? && h[n.to_sym].nil?)
+    rescue StandardError
+      true
+    end
+
+    def self.host_of(u)
+      m = u.match(%r{\A(https?)://([^/?#@]*@)?([^/?#]*)})
+      return nil if m.nil? || m[3].empty?
+      oh = m[3]
+      oh = oh[0..-5] if m[1] == "https" && oh.end_with?(":443")
+      oh = oh[0..-4] if m[1] == "http" && oh.end_with?(":80")
+      oh
+    end
+
+    # a decoy-ROUTE hit or a honey read may evict or isolate only for your own page's script calling your own origin:
+    # Sec-Fetch-Site same-origin with mode cors / same-origin and dest empty; a browser without Sec-Fetch-* must send
+    # an Origin whose host is the Host header. A link, an <img>, a prefetch or a form from another site never qualifies.
+    def self.same_origin_script?(h)
+      site = hdr(h, "sec-fetch-site")
+      return site == "same-origin" && %w[cors same-origin].include?(hdr(h, "sec-fetch-mode")) && hdr(h, "sec-fetch-dest") == "empty" unless site.empty?
+      origin = hdr(h, "origin")
+      host = hdr(h, "host")
+      return false if origin.empty? || host.empty? || origin == "null"
+      m = origin.match(%r{\A[a-z][a-z0-9+.-]*://([^/?#@]*@)?([^/?#]*)})
+      return false if m.nil? || m[2].empty?
+      oh = m[2]
+      oh = oh[0..-5] if origin.start_with?("https://") && oh.end_with?(":443")
+      oh = oh[0..-4] if origin.start_with?("http://") && oh.end_with?(":80")
+      oh == host
+    end
+
+    # the request looks like a browser's: any Sec-Fetch-* header, an Origin (also "null" or empty),
+    # Upgrade-Insecure-Requests, or a Referer that is not this origin (unreadable, or no Host to compare: a mark)
+    def self.browser_marked?(h)
+      return true if %w[sec-fetch-site sec-fetch-mode sec-fetch-dest sec-fetch-user].any? { |n| !hdr(h, n).empty? }
+      return true if present?(h, "origin") || present?(h, "upgrade-insecure-requests")
+      if present?(h, "referer")
+        host = hdr(h, "host")
+        return host.empty? || host_of(hdr(h, "referer")) != host
+      end
+      false
+    end
+
+    # the evict dedupe key: SHA-256 of the length-prefixed WHOLE values (nil is "-"); the same key every port uses
+    def self.identity_key(sid, uid)
+      parts = [sid, uid].map do |v|
+        if v.nil? then "-".b
+        else
+          b = v.dup.force_encoding(Encoding::BINARY)
+          "#{b.bytesize}:".b + b
+        end
+      end
+      Digest::SHA256.hexdigest(parts.join("|".b))
+    end
+
+    def self.table(v)
+      return {} unless v.is_a?(Hash)
+      out = {}
+      v.each do |k, x|
+        next unless (k.is_a?(String) || k.is_a?(Symbol)) && x.is_a?(String) && !x.empty? && x.length <= 256
+        out[k.to_s] = x
+        break if out.size >= 1000
+      end
+      out
+    end
+
+    # one bounded wait per tarpitted answer (see the module comment)
+    class Tarpit
+      attr_reader :delay_ms, :max_concurrent
+
+      def initialize(cfg, key_of = nil)
+        c = cfg.is_a?(Hash) ? cfg : {}
+        @key_of = key_of.respond_to?(:call) ? key_of : ->(_s) { nil }
+        @delay_ms = Contain.clamp(Contain.get(c, "delay_ms"), 5000, 0, 30_000)
+        explicit = Contain.clamp(Contain.get(c, "max_concurrent"), nil, 1, 1024)
+        # a Rack wait always occupies a server thread: 1 at once unless the app chose a number itself
+        @max_concurrent = (explicit.nil? ? 1 : explicit).to_i
+        @lock = Mutex.new
+        @sources = {}
+        @active = @applied = @skipped = @peak = 0
+      end
+
+      # the per-source key: the guard's source key (same /64, IPv4-mapped as IPv4), else the raw value; nil = none
+      def key(source)
+        return nil unless source.is_a?(String) && !source.empty?
+        k = begin
+          @key_of.call(source)
+        rescue StandardError
+          nil
+        end
+        k.is_a?(String) && !k.empty? ? k : source
+      end
+
+      # sleep delay_ms (at most), unless single-threaded, no slot is free or this source already waits.
+      # true = a slot was used
+      def hold(source: nil, multithread: true)
+        k = key(source)
+        took = @lock.synchronize do
+          if !multithread || @delay_ms <= 0 || @active >= @max_concurrent || (!k.nil? && @sources.key?(k))
+            @skipped += 1
+            false
+          else
+            @active += 1
+            @applied += 1
+            @sources[k] = true unless k.nil?
+            @peak = @active if @active > @peak
+            true
+          end
+        end
+        return false unless took
+        begin
+          sleep(@delay_ms / 1000.0)
+        ensure
+          @lock.synchronize do
+            @active -= 1
+            @sources.delete(k) unless k.nil?
+          end
+        end
+        true
+      end
+
+      def stats
+        @lock.synchronize do
+          { "active" => @active, "applied" => @applied, "skipped" => @skipped, "peak" => @peak,
+            "delay_ms" => @delay_ms, "max_concurrent" => @max_concurrent }
+        end
+      end
+    end
+
+    # the app's contain hooks: deduped per (hook, key) for dedupe_seconds, capped per hook per minute (one hook's flood
+    # never uses up another's room), each call on its own thread, at most LIVE_MAX of each hook running at once
+    class Hooks
+      attr_reader :identify, :keys, :components, :route_isolate
+
+      def initialize(trap, on_error, now)
+        @on_error = on_error
+        @now = now
+        @hooks = { "evict" => Contain.get(trap, "on_evict"), "rotate" => Contain.get(trap, "on_rotate"),
+                   "isolate" => Contain.get(trap, "on_isolate") }
+        @identify = Contain.get(trap, "identify")
+        @keys = Contain.table(Contain.get(trap, "keys"))
+        @components = Contain.table(Contain.get(trap, "components"))
+        r = Contain.get(trap, "isolate_on_route")
+        @route_isolate = r.is_a?(Array) ? r.select { |x| x.is_a?(String) || x.is_a?(Symbol) }.first(1000).map(&:to_s) : []
+        if !@route_isolate.empty? && @identify.nil?
+          on_error.call(RuntimeError.new("live guard: trap.isolate_on_route needs trap.identify (a route isolates only for a verified identity); no route will isolate"))
+        end
+        @per_minute = Contain.clamp(Contain.get(trap, "max_per_minute"), 30, 1, 1000)
+        @dedupe_ms = Contain.clamp(Contain.get(trap, "dedupe_seconds"), 300, 10, 86_400) * 1000
+        @per = @hooks.keys.to_h { |k| [k, { seen: {}, win_at: -Float::INFINITY, win_n: 0 }] }
+        @rotated = {}
+        @rotating = {}
+        @type_warned = false
+        @lock = Mutex.new
+        @live = {} # thread -> kind
+        @live_n = @hooks.keys.to_h { |k| [k, 0] }
+        @called = @deduped = @dropped = @failed = 0
+        @spawn = ->(&blk) { Thread.new(&blk) } # replaced in tests to prove a start failure is cleaned up
+      end
+
+      attr_writer :spawn
+
+      def evict?
+        !@hooks["evict"].nil?
+      end
+
+      # dedupe + cap for one hook call; true = the call goes ahead (counted as called)
+      def take(kind, key)
+        return false if @hooks[kind].nil?
+        t = @now.call
+        k = key.to_s
+        full = false
+        stale = nil
+        @lock.synchronize do
+          st = @per[kind]
+          last = st[:seen][k]
+          # a thread that never returns must not block rotation for good: a hold older than ROTATING_MS is stale
+          held = kind == "rotate" ? @rotating[k] : nil
+          if kind == "rotate" && (@rotated.key?(k) || (held && t - held[:at] < ROTATING_MS))
+            @deduped += 1
+            return false
+          end
+          if !last.nil? && t - last < @dedupe_ms
+            @deduped += 1
+            return false
+          end
+          st[:win_at], st[:win_n] = t, 0 if t - st[:win_at] >= 60_000
+          full = st[:win_n] >= @per_minute
+          if full
+            @dropped += 1
+          else
+            st[:win_n] += 1
+            st[:seen].delete(k)
+            st[:seen].delete(st[:seen].first[0]) if st[:seen].size >= SEEN_MAX
+            st[:seen][k] = t
+            if kind == "rotate"
+              stale = held
+              @rotating[k] = { at: t } # this call's own hold: only it frees it (done compares identity)
+            end
+            @called += 1
+          end
+        end
+        if stale
+          @on_error.call(RuntimeError.new("live guard: a contain rotate of this key reference has not returned after #{((t - stale[:at]) / 1000).round} s; started again (the earlier call may still be running)"))
+        end
+        if full
+          @on_error.call(RuntimeError.new("live guard: contain #{kind} cap (#{@per_minute} a minute) reached; hook not called"))
+          return false
+        end
+        true
+      end
+
+      # identify.call(request) on the hit request only; a raise = no identity (logged). Values are passed whole; one
+      # over IDENTITY_MAX_BYTES bytes = no identity (on_error told), never a cut-short id
+      def identity(req)
+        r = nil
+        unless @identify.nil?
+          begin
+            r = @identify.call(req)
+          rescue StandardError => e
+            @on_error.call(e)
+            r = nil
+          end
+        end
+        uid = sid = nil
+        if r.is_a?(Hash)
+          begin
+            raw = [Contain.get(r, "user_id") || r["userId"] || r[:userId], Contain.get(r, "session_id") || r["sessionId"] || r[:sessionId]]
+            uid, sid = raw.map { |v| Contain.cap_str(v, nil) }
+            if raw.zip([uid, sid]).any? { |v, c| !v.nil? && v != "" && c.nil? } && !@type_warned
+              @type_warned = true
+              @on_error.call(RuntimeError.new("live guard: trap.identify returned a user_id / session_id that is not a string or number; that value is not used"))
+            end
+          rescue StandardError => e
+            @on_error.call(e)
+          end
+          if [uid, sid].any? { |v| !v.nil? && v.bytesize > IDENTITY_MAX_BYTES }
+            @on_error.call(RuntimeError.new("live guard: trap.identify returned a user_id / session_id over #{IDENTITY_MAX_BYTES} bytes; refused (no identity used, nothing evicted or isolated)"))
+            uid = sid = nil
+          end
+        end
+        { "user_id" => uid&.dup&.freeze, "session_id" => sid&.dup&.freeze }.freeze
+      end
+
+      # run each hook call of one containment on its own thread; calls = [[kind, key, args]]
+      def run(calls)
+        calls.each do |kind, key, args|
+          start(kind, key, args)
+        rescue Exception => e # rubocop:disable Lint/RescueException -- a start failure never escapes the guard
+          not_started(kind, key, e.is_a?(StandardError) ? e : RuntimeError.new("live guard: contain #{kind} hook not started: #{e.inspect}"))
+        end
+      end
+
+      def start(kind, key, args)
+        @lock.synchronize do
+          raise RuntimeError, "live guard: #{LIVE_MAX} contain #{kind} hooks still running; #{kind} hook not started" if @live_n[kind] >= LIVE_MAX
+          @live_n[kind] += 1
+        end
+        hold = kind == "rotate" ? @lock.synchronize { @rotating[key.to_s] } : nil # taken just now, on this thread
+        th = nil
+        begin
+          gate = Queue.new
+          th = @spawn.call do
+            gate.pop # registered in @live first
+            run_one(kind, key, args, hold)
+          end
+          raise RuntimeError, "live guard: contain #{kind} hook not started" unless th.is_a?(Thread)
+          @lock.synchronize { @live[th] = kind }
+          gate << true
+        rescue Exception # rubocop:disable Lint/RescueException
+          @lock.synchronize { @live_n[kind] -= 1 }
+          raise
+        end
+      end
+
+      def run_one(kind, key, args, hold = nil)
+        @lock.synchronize { (s = @per[kind][:seen]).key?(key) && (s[key] = @now.call) } # stamped when it starts
+        ok = false
+        begin
+          @hooks[kind].call(*args)
+          ok = true
+        rescue Exception => e # rubocop:disable Lint/RescueException -- a hook's raise never escapes the guard
+          begin
+            @on_error.call(e)
+          rescue StandardError
+            nil
+          end
+        end
+        done(kind, key, ok, hold)
+      ensure
+        @lock.synchronize do
+          @live_n[kind] -= 1 if @live.delete(Thread.current)
+        end
+      end
+
+      def not_started(kind, key, err)
+        @lock.synchronize { @per[kind][:seen].delete(key.to_s) }
+        done(kind, key.to_s, false)
+        @on_error.call(err)
+      end
+
+      # hold = the call's own rotate hold (nil = taken but never started: freed as is); a call that outlived
+      # ROTATING_MS and was started again never frees the newer call's hold
+      def done(kind, key, ok, hold = nil)
+        @lock.synchronize do
+          if kind == "rotate"
+            @rotating.delete(key) if hold.nil? || @rotating[key].equal?(hold)
+            @rotated[key] = true if ok
+          end
+          @failed += 1 unless ok
+        end
+      end
+
+      # wait (up to timeout seconds) until every hook started so far has returned (tests; never on the request path)
+      def drain(timeout = 5.0)
+        stop = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
+        loop do
+          ths = @lock.synchronize { @live.keys }
+          return true if ths.empty?
+          ths.each { |t| t.join([0, stop - Process.clock_gettime(Process::CLOCK_MONOTONIC)].max) }
+          return false if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= stop
+        end
+      end
+
+      def stats
+        @lock.synchronize { { "called" => @called, "deduped" => @deduped, "dropped" => @dropped, "failed" => @failed } }
+      end
+    end
+
+    # CONTAIN, on a high-confidence signal only: the request that ITSELF hit a decoy route, presented a canary key, or
+    # read a honey record. A canary always rotates; it isolates or evicts only for a same-origin script request, or a
+    # request with no browser marks that carries no ambient browser credentials (no Cookie, not HTTP Basic). A route hit
+    # or a honey read acts only on a same-origin script request carrying a verified identity.
+    def self.contain_for(c, now_v, reason, info, decoy_id, kind, req, basic = false)
+      return unless decoy_id.is_a?(String)
+      at = now_v.is_a?(Float) && now_v.finite? && now_v == now_v.floor ? now_v.to_i : now_v
+      ctx = { "reason" => reason, "decoy_id" => decoy_id[0, 256], "source" => cap_str(info["ip"], 64),
+              "method" => cap_str(info["method"], 16), "path" => path_of(info["url"]), "at" => at }.freeze
+      canary = kind == "canary"
+      calls = []
+      begin
+        if canary
+          ref = c.keys[decoy_id]
+          # started at once, BEFORE identify runs app code: a raise, a throw or a kill there never skips the rotate or
+          # leaves its key marked rotating (REVIEW-AUTO-XD026 item 2); inside the begin, so one landing between take
+          # and run frees it too (REVIEW-XD-PR84 item 11; a stale hold also expires after ROTATING_MS)
+          if ref && c.take("rotate", ref)
+            calls << ["rotate", ref, [ref, ctx]]
+            run, calls = calls, []
+            c.run(run)
+          end
+        end
+        h = info["headers"]
+        if same_origin_script?(h) || (canary && !basic && !present?(h, "cookie") && !browser_marked?(h))
+          comp = c.components[decoy_id]
+          want_isolate = !comp.nil? && (kind != "route" || c.route_isolate.include?(decoy_id))
+          if want_isolate || c.evict?
+            if c.identify.nil?
+              calls << ["isolate", comp, [comp, ctx]] if canary && want_isolate && c.take("isolate", comp)
+            else
+              ident = c.identity(req.nil? ? info : req)
+              known = !ident["session_id"].nil? || !ident["user_id"].nil?
+              calls << ["isolate", comp, [comp, ctx]] if want_isolate && (canary || known) && c.take("isolate", comp)
+              if c.evict? && known
+                k = identity_key(ident["session_id"], ident["user_id"])
+                calls << ["evict", k, [ident, ctx]] if c.take("evict", k)
+              end
+            end
+          end
+        end
+        run, calls = calls, []
+        c.run(run)
+      ensure
+        # taken but never started (a raise or throw between take and run): free its dedupe entry, count it failed
+        calls.each do |kind_, key_, _|
+          c.not_started(kind_, key_, RuntimeError.new("live guard: contain #{kind_} hook not started (interrupted)"))
+        rescue Exception # rubocop:disable Lint/RescueException
+          nil
+        end
+      end
+    end
+  end
+end

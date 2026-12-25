@@ -54,19 +54,20 @@ function canonicalPath(p, ignoreCase) {
   if (trailing && c.length > 1) c += "/";
   return ignoreCase ? c.toLowerCase() : c;
 }
-/** the credential strings a request presents in the configured headers (Bearer value, Basic user and password). */
+/** the credential strings a request presents in the configured headers (Bearer value, Basic user and password); each
+ *  [value, basic]: basic = it came in HTTP Basic credentials (a browser caches and resends those on its own). */
 function credentialsOf(headers, names) {
   const out = [];
   for (const n of names) {
     const v = headerOf(headers, n);
     if (typeof v !== "string" || v.length === 0 || v.length > 4096) continue;
     const m = /^(Bearer|Token)\s+(.+)$/i.exec(v);
-    if (m) { out.push(m[2].trim()); continue; }
+    if (m) { out.push([m[2].trim(), false]); continue; }
     const b = /^Basic\s+([A-Za-z0-9+/=]+)$/i.exec(v);
-    if (b) { try { const [u, ...rest] = atob(b[1]).split(":"); out.push(u, rest.join(":")); } catch { /* not base64 */ } continue; }
-    out.push(v.trim());
+    if (b) { try { const [u, ...rest] = atob(b[1]).split(":"); out.push([u, true], [rest.join(":"), true]); } catch { /* not base64 */ } continue; }
+    out.push([v.trim(), false]);
   }
-  return out.filter((x) => x.length > 0);
+  return out.filter((x) => x[0].length > 0);
 }
 
 /**
@@ -110,15 +111,16 @@ export function createDecoyGuard(opts = {}) {
   const onError = typeof opts.onError === "function" ? opts.onError : () => {};
   const blocked = new Map(); // ip -> until (ms)
 
-  /** @returns {Promise<{decoyId: string, kind: "route"|"canary"} | null>} */
+  /** basic: true = the canary came in HTTP Basic credentials (contain then never evicts or isolates for it unless the
+   *  request is a same-origin script). @returns {Promise<{decoyId: string, kind: "route"|"canary", basic?: true} | null>} */
   async function inspect(req) {
     const p = pathOnly(req.path ?? req.url);
     const r = routeOf(routes, p) ?? (canonRoutes.size ? routeOf(canonRoutes, canonicalPath(p, ignoreCase)) : undefined);
     if (r) return { decoyId: r, kind: "route" };
     if (canaries.size) {
-      for (const c of credentialsOf(req.headers, credHeaders)) {
+      for (const [c, basic] of credentialsOf(req.headers, credHeaders)) {
         const id = canaries.get(await canarySha256(c));
-        if (id) return { decoyId: id, kind: "canary" };
+        if (id) return basic ? { decoyId: id, kind: "canary", basic: true } : { decoyId: id, kind: "canary" };
       }
     }
     return null;
