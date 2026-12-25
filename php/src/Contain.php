@@ -41,7 +41,8 @@ final class Contain
 {
     public const SEEN_MAX = 10000;          // per hook: the in-process dedupe table never grows past this
     public const IDENTITY_MAX_BYTES = 4096; // a userId / sessionId longer than this (bytes) is refused, never cut short
-    public const PENDING_MAX = 256;         // hook calls waiting for the after-response run (a long-running worker)
+    public const PENDING_MAX = 256;
+    public const ROTATING_TTL = 600;        // seconds an in-flight rotate holds its key across the pool (APCu)         // hook calls waiting for the after-response run (a long-running worker)
     public const HOOKS = ['identify', 'onEvict', 'onRotate', 'onIsolate'];
     public const TRAP_KEYS = ['identify', 'onEvict', 'onRotate', 'onIsolate', 'keys', 'components', 'isolateOnRoute',
         'dedupeSeconds', 'maxPerMinute', 'tarpit'];
@@ -359,10 +360,12 @@ final class Contain
         $claims = [];
         if ($this->store !== null) {
             try {
-                // a key reference rotated once stays rotated while APCu lives (a failed rotate frees it again)
-                foreach ($kind === 'rotate' ? [['rot', 0]] : [] as [$w, $ttl]) {
-                    $n = $this->shared($w, $kind, $key);
-                    if (!$this->store->claim($n, $ttl)) {
+                // a key reference rotated once stays rotated while APCu lives ('rotd', written only when the hook
+                // returned); one in flight is claimed for a FINITE time ('rot'), so a worker killed mid-hook, an exit
+                // or a runner that never ran never blocks rotation for the whole pool for good
+                if ($kind === 'rotate') {
+                    $n = $this->shared('rot', $kind, $key);
+                    if ($this->store->has($this->shared('rotd', $kind, $key)) || !$this->store->claim($n, self::ROTATING_TTL)) {
                         $this->deduped++;
                         return false;
                     }
@@ -545,8 +548,16 @@ final class Contain
             unset($this->rotating[$key]);
             if ($ok) {
                 $this->rotated[$key] = true;
-            } elseif ($this->store !== null) {
-                $this->release([$this->shared('rot', $kind, $key)]); // a failed rotate may run again
+                if ($this->store !== null) {
+                    try {
+                        $this->store->claim($this->shared('rotd', $kind, $key), 0);
+                    } catch (\Throwable $e) {
+                        $this->err($e);
+                    }
+                }
+            }
+            if ($this->store !== null) {
+                $this->release([$this->shared('rot', $kind, $key)]); // done: a failed rotate may run again
             }
         }
         if (!$ok) {

@@ -250,6 +250,22 @@ T::test('contain: with the APCu store dedupe, caps and rotate-once hold across r
             }
         });
         T::eq(['rotate', 'evict'], xcKinds($calls), 'one rotate and one evict across three requests');
+        $rot = array_values(array_filter(array_keys($fake->data), static fn ($k) => strpos($k, ':c:rot:') !== false));
+        $rotd = array_values(array_filter(array_keys($fake->data), static fn ($k) => strpos($k, ':c:rotd:') !== false));
+        T::eq([0, 1], [count($rot), count($rotd)], 'after a good rotate: the rotated marker only');
+        // a rotate taken but never run (worker killed): its in-flight claim is finite; once it expires another worker rotates
+        $k2 = [];
+        xcScheduled(static function () use (&$k2, &$errs, $dir, $fake): void {
+            $a = xcGuard(xcTrap($k2, ['keys' => ['d-canary' => 'key-two']]), $errs, ['sharedState' => ['backend' => 'apcu', 'dir' => $dir]]);
+            $a->decide(xcReq('198.51.100.60', '/x', ['authorization' => 'Bearer ' . XC_CANARY, 'cookie' => 'a=1']));
+            $fly = array_values(array_filter(array_keys($fake->data), static fn ($k) => strpos($k, ':c:rot:') !== false));
+            T::ok(count($fly) === 1 && $fake->ttls[$fly[0]] > 0, 'the in-flight claim has a TTL');
+            unset($fake->data[$fly[0]]); // expired; $a never runs its hooks
+            $b = xcGuard(xcTrap($k2, ['keys' => ['d-canary' => 'key-two']]), $errs, ['sharedState' => ['backend' => 'apcu', 'dir' => $dir]]);
+            $b->decide(xcReq('198.51.100.61', '/x', ['authorization' => 'Bearer ' . XC_CANARY, 'cookie' => 'a=1']));
+            $b->runContain();
+        });
+        T::eq(['rotate'], xcKinds($k2), 'rotation is not blocked for good');
         T::ok(!array_filter(array_keys($fake->data), static fn ($k) => strpos($k, 'stripe-live') !== false || strpos($k, 'u1') !== false), 'APCu names are hashed');
         // a failed rotate frees its APCu claim
         $bad = xcTrap($calls, ['onRotate' => static function (): void {
@@ -260,7 +276,7 @@ T::test('contain: with the APCu store dedupe, caps and rotate-once hold across r
             $g->decide(xcReq('198.51.100.30', '/x', ['authorization' => 'Bearer ' . XC_CANARY, 'cookie' => 'a=1']));
             $g->runContain();
         });
-        T::eq(0, count(array_filter(array_keys($fake->data), static fn ($k) => strpos($k, ':c:rot:') !== false)) - 1, 'only the good rotate stays claimed');
+        T::eq(0, count(array_filter(array_keys($fake->data), static fn ($k) => strpos($k, ':c:rot:') !== false)), 'a failed rotate frees its claim');
     } finally {
         SharedState::$apcuFake = null;
         foreach (glob($dir . '/*') ?: [] as $f) {

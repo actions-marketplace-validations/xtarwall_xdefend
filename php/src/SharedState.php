@@ -526,6 +526,12 @@ final class SharedState
         return (bool) self::apcu('add', $this->apcuName('c:' . $name), 1, max(0, $ttl));
     }
 
+    /** contain: whether a named entry is held now */
+    public function has(string $name): bool
+    {
+        return $this->backend === 'apcu' && self::apcu('fetch', $this->apcuName('c:' . $name)) !== null;
+    }
+
     /** contain: give a claimed entry back */
     public function release(string $name): void
     {
