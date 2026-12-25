@@ -228,6 +228,9 @@ final class SharedState
                 return apcu_add($a[0], $a[1], $a[2]);
             case 'delete':
                 return apcu_delete($a[0]);
+            case 'inc':
+                $v = apcu_inc($a[0], 1, $ok, $a[1]);
+                return $ok ? $v : false;
         }
         throw new \LogicException('xdefend shared state: unknown APCu op');
     }
@@ -509,6 +512,36 @@ final class SharedState
                 @unlink($tmp);
             }
         }
+    }
+
+    /**
+     * contain (APCu backend only): take a named entry for $ttl seconds (0 = while APCu lives); false = someone holds it.
+     * The name is the caller's (hashed with hashKey() where it holds a key); it lives under this store's namespace.
+     */
+    public function claim(string $name, int $ttl): bool
+    {
+        if ($this->backend !== 'apcu') {
+            throw new \LogicException('xdefend shared state: claim() needs the APCu backend');
+        }
+        return (bool) self::apcu('add', $this->apcuName('c:' . $name), 1, max(0, $ttl));
+    }
+
+    /** contain: give a claimed entry back */
+    public function release(string $name): void
+    {
+        if ($this->backend === 'apcu') {
+            self::apcu('delete', $this->apcuName('c:' . $name));
+        }
+    }
+
+    /** contain: raise a named counter (created at 1 with $ttl seconds); null when APCu cannot count it */
+    public function count(string $name, int $ttl): ?int
+    {
+        if ($this->backend !== 'apcu') {
+            return null;
+        }
+        $v = self::apcu('inc', $this->apcuName('c:' . $name), max(1, $ttl));
+        return is_int($v) ? $v : null;
     }
 
     private function apcuName(string $what): string
