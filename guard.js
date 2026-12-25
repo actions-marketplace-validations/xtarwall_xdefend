@@ -476,6 +476,7 @@ function parseSlams(list, t, caseSensitive) {
 const CONTAIN_HOOKS = ["identify", "onEvict", "onRotate", "onIsolate"];
 const CONTAIN_SEEN_MAX = 10_000;   // per hook: the dedupe table never grows past this (oldest key leaves first)
 const CONTAIN_IDENTITY_MAX_BYTES = 4096;  // a userId / sessionId longer than this (UTF-8 bytes) is refused, never cut short
+const CONTAIN_ROTATING_MS = 600_000; // an in-flight rotate holds its key at most this long (as PHP's ROTATING_TTL)
 const CONTAIN_LIVE_MAX = 256;      // per hook: its calls still running; past this a call is not started (failed, retried later)
 const utf8 = new TextEncoder();
 /** SHA-256 of bytes as lower-case hex, synchronous (the evict dedupe key is taken on the request path, and this file
@@ -591,8 +592,10 @@ function makeContain(c, onError, now) {
   // a key reference is rotated at most ONCE per process: a leaked canary that keeps being presented must not rotate
   // your real key every dedupeSeconds (keyRefs come only from the <= 1,000-entry `keys` table, so this stays bounded)
   // `rotated` is marked only after the hook resolves; a FAILED rotate may run again (after dedupeSeconds), and
-  // `rotating` stops two concurrent hits from running the same rotate twice
-  const rotated = new Set(), rotating = new Set();
+  // `rotating` (key -> this call's own hold { at }) stops two concurrent hits from running the same rotate twice. A hold
+  // older than CONTAIN_ROTATING_MS is stale (a promise that never settles must not block rotation for good): the next
+  // canary starts the rotate again (onError told). A call frees only its OWN hold, never a newer call's.
+  const rotated = new Set(), rotating = new Map();
   let asyncWarned = false, typeWarned = false;
   // a hook promise that has not settled after hookTimeoutMs (default 30 s) is counted failed and frees its running slot
   // (a promise cannot be cancelled: give your hook its own timeout too)
@@ -608,7 +611,8 @@ function makeContain(c, onError, now) {
     const f = hooks[kind];
     if (!f) return null;
     const st = per[kind], t = now(), k = String(key), last = st.seen.get(k);
-    if (kind === "rotate" && (rotated.has(k) || rotating.has(k))) { deduped++; return null; }
+    const held = kind === "rotate" ? rotating.get(k) : undefined;
+    if (kind === "rotate" && (rotated.has(k) || (held !== undefined && t - held.at < CONTAIN_ROTATING_MS))) { deduped++; return null; }
     if (last !== undefined && t - last < dedupeMs) { deduped++; return null; }
     if (t - st.winAt >= 60_000) { st.winAt = t; st.winN = 0; }
     if (st.winN >= perMinute) { dropped++; onError(new Error(`live guard: contain ${kind} cap (${perMinute} a minute) reached; hook not called`)); return null; }
@@ -616,9 +620,14 @@ function makeContain(c, onError, now) {
     st.seen.delete(k);
     if (st.seen.size >= CONTAIN_SEEN_MAX) st.seen.delete(st.seen.keys().next().value);
     st.seen.set(k, t);
-    if (kind === "rotate") rotating.add(k);
+    const mine = { at: t };
+    if (kind === "rotate") {
+      if (held !== undefined) onError(new Error(`live guard: a contain rotate of this key reference has not returned after ${Math.round((t - held.at) / 1000)} s; started again (the earlier call may still be running)`));
+      rotating.set(k, mine);
+    }
     called++;
-    const fail = (e, keep = false) => { if (kind === "rotate" && !keep) rotating.delete(k); failed++; onError(e); };
+    const free = () => { if (rotating.get(k) === mine) rotating.delete(k); };
+    const fail = (e, keep = false) => { if (kind === "rotate" && !keep) free(); failed++; onError(e); };
     // this hook's running limit: stalled evicts never block a rotate; a call not started frees its dedupe entry
     if (live[kind] >= CONTAIN_LIVE_MAX) { st.seen.delete(k); fail(new Error(`live guard: ${CONTAIN_LIVE_MAX} contain ${kind} hooks still running; ${kind} hook not started`)); return null; }
     live[kind]++;
@@ -627,11 +636,11 @@ function makeContain(c, onError, now) {
       // a timed-out rotate keeps its key in `rotating` until the promise settles (it keeps running: no second rotate
       // meanwhile); a late success marks the key rotated (once per process), a late failure frees it for a retry; the
       // counters stay as they are
-      if (settled) { if (kind === "rotate") { rotating.delete(k); if (ok) rotated.add(k); } return; }
+      if (settled) { if (kind === "rotate") { free(); if (ok) rotated.add(k); } return; }
       settled = true;
       if (timer !== null) clearTimeout(timer);
       live[kind]--;
-      if (ok) { if (kind === "rotate") { rotating.delete(k); rotated.add(k); } } else fail(e, timedOut);
+      if (ok) { if (kind === "rotate") { free(); rotated.add(k); } } else fail(e, timedOut);
     };
     let timedOut = false;
     return new Promise((resolve) => {

@@ -28,6 +28,7 @@ module XDefend
   module Contain
     SEEN_MAX = 10_000          # per hook: the dedupe table never grows past this (oldest key leaves first)
     IDENTITY_MAX_BYTES = 4096  # a user_id / session_id longer than this (UTF-8 bytes) is refused, never cut short
+    ROTATING_MS = 600_000      # an in-flight rotate holds its key at most this long (as PHP's ROTATING_TTL); then stale
     LIVE_MAX = 256             # per hook: its threads running at once; past this a call is not started (failed)
     HOOKS = %w[identify on_evict on_rotate on_isolate].freeze
     CAMEL = { "identify" => "identify", "on_evict" => "onEvict", "on_rotate" => "onRotate", "on_isolate" => "onIsolate",
@@ -257,10 +258,13 @@ module XDefend
         t = @now.call
         k = key.to_s
         full = false
+        stale = nil
         @lock.synchronize do
           st = @per[kind]
           last = st[:seen][k]
-          if kind == "rotate" && (@rotated.key?(k) || @rotating.key?(k))
+          # a thread that never returns must not block rotation for good: a hold older than ROTATING_MS is stale
+          held = kind == "rotate" ? @rotating[k] : nil
+          if kind == "rotate" && (@rotated.key?(k) || (held && t - held[:at] < ROTATING_MS))
             @deduped += 1
             return false
           end
@@ -277,9 +281,15 @@ module XDefend
             st[:seen].delete(k)
             st[:seen].delete(st[:seen].first[0]) if st[:seen].size >= SEEN_MAX
             st[:seen][k] = t
-            @rotating[k] = true if kind == "rotate"
+            if kind == "rotate"
+              stale = held
+              @rotating[k] = { at: t } # this call's own hold: only it frees it (done compares identity)
+            end
             @called += 1
           end
+        end
+        if stale
+          @on_error.call(RuntimeError.new("live guard: a contain rotate of this key reference has not returned after #{((t - stale[:at]) / 1000).round} s; started again (the earlier call may still be running)"))
         end
         if full
           @on_error.call(RuntimeError.new("live guard: contain #{kind} cap (#{@per_minute} a minute) reached; hook not called"))
@@ -334,12 +344,13 @@ module XDefend
           raise RuntimeError, "live guard: #{LIVE_MAX} contain #{kind} hooks still running; #{kind} hook not started" if @live_n[kind] >= LIVE_MAX
           @live_n[kind] += 1
         end
+        hold = kind == "rotate" ? @lock.synchronize { @rotating[key.to_s] } : nil # taken just now, on this thread
         th = nil
         begin
           gate = Queue.new
           th = @spawn.call do
             gate.pop # registered in @live first
-            run_one(kind, key, args)
+            run_one(kind, key, args, hold)
           end
           raise RuntimeError, "live guard: contain #{kind} hook not started" unless th.is_a?(Thread)
           @lock.synchronize { @live[th] = kind }
@@ -350,7 +361,7 @@ module XDefend
         end
       end
 
-      def run_one(kind, key, args)
+      def run_one(kind, key, args, hold = nil)
         @lock.synchronize { (s = @per[kind][:seen]).key?(key) && (s[key] = @now.call) } # stamped when it starts
         ok = false
         begin
@@ -363,7 +374,7 @@ module XDefend
             nil
           end
         end
-        done(kind, key, ok)
+        done(kind, key, ok, hold)
       ensure
         @lock.synchronize do
           @live_n[kind] -= 1 if @live.delete(Thread.current)
@@ -376,10 +387,12 @@ module XDefend
         @on_error.call(err)
       end
 
-      def done(kind, key, ok)
+      # hold = the call's own rotate hold (nil = taken but never started: freed as is); a call that outlived
+      # ROTATING_MS and was started again never frees the newer call's hold
+      def done(kind, key, ok, hold = nil)
         @lock.synchronize do
           if kind == "rotate"
-            @rotating.delete(key)
+            @rotating.delete(key) if hold.nil? || @rotating[key].equal?(hold)
             @rotated[key] = true if ok
           end
           @failed += 1 unless ok
@@ -412,14 +425,19 @@ module XDefend
       ctx = { "reason" => reason, "decoy_id" => decoy_id[0, 256], "source" => cap_str(info["ip"], 64),
               "method" => cap_str(info["method"], 16), "path" => path_of(info["url"]), "at" => at }.freeze
       canary = kind == "canary"
-      if canary
-        ref = c.keys[decoy_id]
-        # started at once, BEFORE identify runs app code: a raise, a throw or a kill there never skips the rotate or
-        # leaves its key marked rotating (REVIEW-AUTO-XD026 item 2)
-        c.run([["rotate", ref, [ref, ctx]]]) if ref && c.take("rotate", ref)
-      end
       calls = []
       begin
+        if canary
+          ref = c.keys[decoy_id]
+          # started at once, BEFORE identify runs app code: a raise, a throw or a kill there never skips the rotate or
+          # leaves its key marked rotating (REVIEW-AUTO-XD026 item 2); inside the begin, so one landing between take
+          # and run frees it too (REVIEW-XD-PR84 item 11; a stale hold also expires after ROTATING_MS)
+          if ref && c.take("rotate", ref)
+            calls << ["rotate", ref, [ref, ctx]]
+            run, calls = calls, []
+            c.run(run)
+          end
+        end
         h = info["headers"]
         if same_origin_script?(h) || (canary && !basic && !present?(h, "cookie") && !browser_marked?(h))
           comp = c.components[decoy_id]

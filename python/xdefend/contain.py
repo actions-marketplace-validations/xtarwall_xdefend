@@ -71,6 +71,7 @@ def _drive(aw):
 
 SEEN_MAX = 10000  # per hook: the dedupe table never grows past this (oldest key leaves first)
 IDENTITY_MAX_BYTES = 4096  # a user_id / session_id longer than this (UTF-8 bytes) is refused, never cut short
+ROTATING_MS = 600000  # an in-flight rotate holds its key at most this long (as PHP's ROTATING_TTL); then it is stale
 LIVE_MAX = 256  # per hook: its threads / tasks running at once; past this a call is not started (failed, retried later)
 HOOK_TIMEOUT_S = 30.0  # a coroutine hook running longer is cancelled (failed, on_error told)
 _NONPRINT = re.compile(r"[^!-~]")
@@ -316,7 +317,9 @@ class Contain(object):
         self._per = {k: {"seen": {}, "win_at": float("-inf"), "win_n": 0} for k in self.hooks}
         # a key reference is rotated at most ONCE per process (marked only after the hook returns cleanly); `rotating`
         # stops two concurrent hits from running the same rotate twice
-        self._rotated, self._rotating = set(), set()
+        # (key -> this call's own hold {"at"}; a hold older than ROTATING_MS is stale: a hung sync hook must not block
+        # rotation for good; a call frees only its OWN hold)
+        self._rotated, self._rotating = set(), {}
         self._async_warned = self._type_warned = False
         self._lock = threading.Lock()
         self._live = {}         # running thread / task -> its hook kind (strong refs; drain() waits on them in tests)
@@ -332,10 +335,12 @@ class Contain(object):
         if self.hooks.get(kind) is None:
             return False
         t, k = self._now(), str(key)
+        stale = None
         with self._lock:
             st = self._per[kind]
             last = st["seen"].get(k)
-            if kind == "rotate" and (k in self._rotated or k in self._rotating):
+            held = self._rotating.get(k) if kind == "rotate" else None
+            if kind == "rotate" and (k in self._rotated or (held is not None and t - held["at"] < ROTATING_MS)):
                 self.deduped += 1
                 return False
             if last is not None and t - last < self.dedupe_ms:
@@ -351,19 +356,25 @@ class Contain(object):
                     st["seen"].pop(next(iter(st["seen"])))
                 st["seen"][k] = t
                 if kind == "rotate":
-                    self._rotating.add(k)
+                    stale = held
+                    self._rotating[k] = {"at": t}
                 self.called += 1
             else:
                 self.dropped += 1
+        if stale is not None:
+            self._on_error(RuntimeError("live guard: a contain rotate of this key reference has not returned after %d s; started again (the earlier call may still be running)" % round((t - stale["at"]) / 1000.0)))
         if full:
             self._on_error(RuntimeError("live guard: contain %s cap (%d a minute) reached; hook not called" % (kind, self.per_minute)))
             return False
         return True
 
-    def _done(self, kind, key, ok):
+    def _done(self, kind, key, ok, hold=None):
+        """hold = the call's own rotate hold (None = taken but never started: freed as is); a call started again after
+        ROTATING_MS never frees the newer call's hold."""
         with self._lock:
             if kind == "rotate":
-                self._rotating.discard(key)
+                if hold is None or self._rotating.get(key) is hold:
+                    self._rotating.pop(key, None)
                 if ok:
                     self._rotated.add(key)
             if not ok:
@@ -439,6 +450,8 @@ class Contain(object):
 
     def _start(self, loop, kind, key, args):
         f = self.hooks[kind]
+        with self._lock:  # the hold take() made just now, on this thread
+            hold = self._rotating.get(str(key)) if kind == "rotate" else None
         if loop is not None and _is_coroutine_fn(f):
             with self._lock:  # checked first, so a refused call never creates a coroutine
                 if self._live_n[kind] >= LIVE_MAX:
@@ -452,9 +465,9 @@ class Contain(object):
             with self._lock:  # the task has not run yet (nothing awaited since create_task)
                 self._live_n[kind] += 1
                 self._live[task] = kind
-            task.add_done_callback(lambda t, kind=kind, key=key: self._task_done(kind, key, t))
+            task.add_done_callback(lambda t, kind=kind, key=key, hold=hold: self._task_done(kind, key, t, hold))
             return
-        th = threading.Thread(target=self._run_thread, args=(kind, key, args), name="xdefend-contain", daemon=True)
+        th = threading.Thread(target=self._run_thread, args=(kind, key, args, hold), name="xdefend-contain", daemon=True)
         with self._lock:  # check and take one of this hook's LIVE_MAX slots under one lock
             if self._live_n[kind] >= LIVE_MAX:
                 raise self._full(kind)
@@ -472,22 +485,22 @@ class Contain(object):
             if kind is not None:
                 self._live_n[kind] -= 1
 
-    def _task_done(self, kind, key, task):
+    def _task_done(self, kind, key, task, hold=None):
         """a hook task finished, raised, timed out or was cancelled (also before it ever ran): all bookkeeping here."""
         self._forget(task)
         if task.cancelled():
             with self._lock:
                 self._per[kind]["seen"].pop(key, None)
-            self._done(kind, key, False)
+            self._done(kind, key, False, hold)
             return
         try:
             ok = task.result() is True
         except BaseException as e:
             self._on_error(e)
             ok = False
-        self._done(kind, key, ok)
+        self._done(kind, key, ok, hold)
 
-    def _run_thread(self, kind, key, args):
+    def _run_thread(self, kind, key, args, hold=None):
         try:
             self._started(kind, key)
             ok = False
@@ -498,7 +511,7 @@ class Contain(object):
                 ok = True
             except BaseException as e:  # a hook's raise (SystemExit included) never escapes the guard
                 self._on_error(e)
-            self._done(kind, key, ok)
+            self._done(kind, key, ok, hold)
         finally:
             self._forget(threading.current_thread())
 
@@ -570,14 +583,17 @@ def contain_for(c, on_error, now, reason, info, decoy_id, kind, req, basic=False
     ctx = MappingProxyType({"reason": reason, "decoy_id": decoy_id[:256], "source": cap_str(info.get("ip"), 64),
                             "method": cap_str(info.get("method"), 16), "path": path_of(info.get("url")), "at": at})
     canary = kind == "canary"
-    if canary:
-        ref = c.keys.get(decoy_id)
-        # started at once, BEFORE identify runs app code: a BaseException there never skips the rotate or leaves its
-        # key marked rotating (REVIEW-AUTO-XD026 item 2)
-        if ref and c.take("rotate", ref):
-            c.run([("rotate", ref, (ref, ctx))])
     calls = []
     try:
+        if canary:
+            ref = c.keys.get(decoy_id)
+            # started at once, BEFORE identify runs app code: a BaseException there never skips the rotate or leaves its
+            # key marked rotating (REVIEW-AUTO-XD026 item 2); inside the try, so one landing between take and run frees
+            # it too (REVIEW-XD-PR84 item 11; a stale hold also expires after ROTATING_MS)
+            if ref and c.take("rotate", ref):
+                calls.append(("rotate", ref, (ref, ctx)))
+                run, calls = calls, []
+                c.run(run)
         h = info.get("headers")
         if same_origin_script(h) or (canary and not basic and not _present(h, "cookie") and not browser_marked(h)):
             comp = c.components.get(decoy_id)
