@@ -16,6 +16,7 @@
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments, clippy::type_complexity, clippy::manual_range_contains, clippy::collapsible_else_if, clippy::comparison_chain)]
 
 mod body;
+mod contain;
 mod decoys;
 mod feeds;
 mod host;
@@ -43,6 +44,7 @@ pub use json::JsValue;
 pub use feeds::{describe_feed_event, feed_severity, to_ecs, to_ocsf, to_siem_event, Event, FeedOptions, Product, SIEM_COLUMNS};
 pub use identity::{hash_identity, IdentityError, IdentityKey, IDENTITY_SCAN_CAP};
 pub use tripwire::ResponseTripwire;
+pub use contain::{identity_key, ContainContext, ContainStats, HookResult, HookStats, Identity, Tarpit, TarpitPermit, TarpitStats, Trap, IDENTITY_MAX_BYTES};
 
 use rules::{match_rules, new_ctx, set_view, Rule};
 use spec::{pat, spec, Clamp};
@@ -148,6 +150,9 @@ pub struct Response {
 pub struct Decision {
     pub respond: Option<Response>,
     pub rule: Option<String>,
+    /// true = contain's tarpit is on and this answer (a decoy route's 404, an already-blocked source's 403) should go
+    /// out after one bounded wait: hold `XDefend::tarpit_permit` for its delay first. The tower / actix adapters do it.
+    pub tarpit: bool,
 }
 
 /// A source that matches `matches` rules within `per_seconds` is held (429) for `hold_seconds`.
@@ -173,6 +178,11 @@ pub struct Options {
     pub disable: Vec<String>,
     /// your decoy routes and canary keys: a touch answers 404 / 401 and, in block mode, blocks the source
     pub decoys: Option<Arc<DecoyGuard>>,
+    /// CONTAIN (opt-in, default false): with `Mode::Block` (`allow_block` not false) and `trap`, the guard calls your
+    /// own contain hooks on a high-confidence signal (see `Trap`).
+    pub contain: bool,
+    /// your contain hooks and the tarpit (used only with `contain: true` and `Mode::Block`)
+    pub trap: Option<Trap>,
     /// how long a decoy toucher is blocked (default 600, 0..86400)
     pub block_seconds: Option<f64>,
     pub rate_limit: RateLimit,
@@ -236,6 +246,8 @@ impl Default for Options {
             allow_block: true,
             disable: Vec::new(),
             decoys: None,
+            contain: false,
+            trap: None,
             block_seconds: None,
             rate_limit: RateLimit::default(),
             inspect_body: true,
@@ -462,6 +474,8 @@ pub struct XDefend {
     hints: bool,
     rules: Vec<&'static Rule>,
     decoys: Option<Arc<DecoyGuard>>,
+    contain: Option<contain::Hooks>,
+    tarpit: Option<contain::TarpitGate>,
     block_ms: f64,
     rl_on: bool,
     rl_matches: f64,
@@ -518,6 +532,26 @@ impl XDefend {
             panic!("live guard: deny_list must hold non-empty strings (received a non-empty list with no valid token)");
         }
         let trip = tripwire::parse(o.response_tripwire.as_ref());
+        // CONTAIN (opt-in): needs contain: true, Mode::Block and allow_block not false; else configured hooks are reported off
+        let report = |e: &str| {
+            if let Some(f) = &o.on_error {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(e)));
+            }
+        };
+        let (contain, tarpit) = match &o.trap {
+            Some(t) => {
+                let on = o.contain && o.mode == Mode::Block && o.allow_block;
+                if t.wants() && !on {
+                    report("live guard: contain hooks / tarpit are configured but off (they need contain: true, Mode::Block and allow_block not false); nothing will be called");
+                    (None, None)
+                } else if on {
+                    (Some(contain::Hooks::new(t, &report)), t.tarpit.as_ref().map(contain::TarpitGate::new))
+                } else {
+                    (None, None)
+                }
+            }
+            None => (None, None),
+        };
         let max_read = if o.max_read == 0 { g.body_read_cap } else { o.max_read }.min(64 << 20);
         XDefend {
             local_mode: o.mode,
@@ -525,6 +559,8 @@ impl XDefend {
             hints: o.hints,
             rules: all.iter().filter(|r| !off(&r.id)).collect(),
             decoys: o.decoys.clone(),
+            contain,
+            tarpit,
             block_ms: clamp_opt(o.block_seconds, g.block_seconds) * 1000.0,
             rl_on,
             rl_matches,
@@ -924,6 +960,114 @@ impl XDefend {
         }
     }
 
+    /// CONTAIN for one high-confidence signal (block mode, contain on): rotate (a mapped canary), isolate (a mapped
+    /// decoy), evict (a verified identity); each on its own thread. Never panics, never changes the answer.
+    fn contain_for(&self, reason: &'static str, info: &Info, decoy_id: &str, kind: &str, basic: bool) {
+        let c = match &self.contain {
+            Some(c) if self.mode() == Mode::Block && !decoy_id.is_empty() => c,
+            _ => return,
+        };
+        let now = || {
+            let mut st = self.lock();
+            self.now(&mut st)
+        };
+        let err = |e: &str| self.on_error(e);
+        let mut calls: Vec<contain::Call> = Vec::new();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let ctx = ContainContext { reason, decoy_id: contain::cap(decoy_id, 256), source: contain::cap(&info.ip, 64), method: contain::cap(&info.method, 16), path: contain::path_of(&info.url), at: now() };
+            let canary = kind == "canary";
+            if canary {
+                if let Some(r) = c.keys.get(decoy_id) {
+                    // the rotate is marked in flight HERE, before identify runs app code; run() below always starts it
+                    if c.take("rotate", r, now(), &err) {
+                        let (f, r2, cx) = (c.trap.on_rotate.clone().expect("rotate"), r.clone(), ctx.clone());
+                        calls.push(contain::Call { kind: "rotate", key: r.clone(), run: Box::new(move || f(&r2, &cx)) });
+                    }
+                }
+            }
+            if contain::same_origin_script(info) || (canary && !basic && !contain::has_cookie(info) && !contain::browser_marked(info)) {
+                let comp = c.comps.get(decoy_id).cloned();
+                let want_isolate = comp.is_some() && (kind != "route" || c.route_isolate.contains(decoy_id));
+                if want_isolate || c.has("evict") {
+                    let id = if c.trap.identify.is_some() { c.identity(info, &err) } else { None };
+                    let known = id.is_some();
+                    if let Some(comp) = comp.filter(|_| want_isolate && (canary || known)) {
+                        if c.take("isolate", &comp, now(), &err) {
+                            let (f, cx, k) = (c.trap.on_isolate.clone().expect("isolate"), ctx.clone(), comp.clone());
+                            calls.push(contain::Call { kind: "isolate", key: comp, run: Box::new(move || f(&k, &cx)) });
+                        }
+                    }
+                    if let Some(id) = id {
+                        let k = contain::identity_key(&id);
+                        if c.take("evict", &k, now(), &err) {
+                            let (f, cx) = (c.trap.on_evict.clone().expect("evict"), ctx.clone());
+                            calls.push(contain::Call { kind: "evict", key: k, run: Box::new(move || f(&id, &cx)) });
+                        }
+                    }
+                }
+            }
+        }));
+        if r.is_err() {
+            self.on_error("xdefend: contain: panic"); // never changes the answer
+        }
+        let e = self.on_err.clone();
+        let sink: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |m: &str| {
+            if let Some(f) = &e {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(m)));
+            }
+        });
+        c.run(calls, &now, sink); // every call taken (a rotate's in-flight mark included) is started or released
+    }
+
+    /// Your code read a row: when `reference` is one of the decoy guard's honey records, the reader's source is blocked
+    /// (as a decoy hit) and the contain hooks run (when on). Returns the decoy id, or None (not a honey record).
+    pub fn honey_read(&self, reference: &str, info: &Info) -> Option<String> {
+        let d = self.decoys.as_ref()?;
+        let id = d.record_of(reference)?;
+        {
+            let mut st = self.lock();
+            self.block_ip(&mut st, &info.ip, self.block_ms);
+        }
+        self.emit(|| self.build_event("decoy_hit", "blocked", None, Some(&id), info));
+        if self.mode() == Mode::Block {
+            self.contain_for("honey_record", info, &id, "record", false);
+        }
+        Some(id)
+    }
+
+    /// TARPIT: one wait slot for a `Decision::tarpit` answer from `source` (at most `max_concurrent` at once, at most one
+    /// per source). Wait `permit.delay` while holding it (dropping it frees the slot). None = no wait.
+    pub fn tarpit_permit(&self, source: &str) -> Option<TarpitPermit> {
+        self.tarpit.as_ref().and_then(|t| t.take(source))
+    }
+
+    /// TARPIT, async (features `tower` / `actix`, on a tokio runtime): one bounded wait before a `Decision::tarpit`
+    /// answer; false = no wait (no slot, or not on a tokio runtime: fail open). Drop the future to end it early.
+    #[cfg(any(feature = "tower", feature = "actix"))]
+    pub async fn tarpit(&self, source: &str) -> bool {
+        match self.tarpit_permit(source) {
+            Some(p) => crate::contain_sleep(p).await,
+            None => false,
+        }
+    }
+
+    /// Whether contain is on, and the hooks' and the tarpit's counters.
+    pub fn contain(&self) -> ContainStats {
+        ContainStats { on: self.contain.is_some(), hooks: self.contain.as_ref().map(|c| c.stats()), tarpit: self.tarpit.as_ref().map(|t| t.stats()) }
+    }
+
+    #[doc(hidden)]
+    pub fn drain_contain(&self, ms: u64) -> bool {
+        self.contain.as_ref().map_or(true, |c| c.drain(ms))
+    }
+
+    #[doc(hidden)]
+    pub fn set_contain_live_max(&mut self, n: usize) {
+        if let Some(c) = &mut self.contain {
+            c.live_max = n;
+        }
+    }
+
     fn decide_inner(&self, info: &Info) -> Decision {
         let s = spec();
         let resp = |r: &spec::RespSpec| Response { status: r.status, text: r.text.clone(), headers: Vec::new() };
@@ -931,7 +1075,8 @@ impl XDefend {
         let wait = {
             let mut st = self.lock();
             if blocking && self.is_blocked_in(&mut st, &info.ip) {
-                return Decision { respond: Some(resp(&s.blocked)), rule: None };
+                // TARPIT (contain on): an already-blocked source's 403 goes out after one bounded wait; no hook fires here
+                return Decision { respond: Some(resp(&s.blocked)), rule: None, tarpit: self.tarpit.is_some() };
             }
             if blocking {
                 self.limited_for(&mut st, &info.ip)
@@ -942,7 +1087,7 @@ impl XDefend {
         if wait > 0.0 {
             let mut r = resp(&s.limited);
             r.headers.push((s.limited.retry_after_header.clone(), format!("{}", (wait / 1000.0).ceil() as i64)));
-            return Decision { respond: Some(r), rule: None };
+            return Decision { respond: Some(r), rule: None, tarpit: false };
         }
         if let Some(d) = &self.decoys {
             let hit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.inspect(info))).unwrap_or_else(|_| {
@@ -955,7 +1100,14 @@ impl XDefend {
                     self.block_ip(&mut st, &info.ip, self.block_ms);
                 }
                 self.emit(|| self.build_event("decoy_hit", "blocked", None, Some(&hit.decoy_id), info));
-                return Decision { respond: Some(resp(if hit.kind == "route" { &s.decoy_route } else { &s.decoy_canary })), rule: None };
+                if blocking {
+                    self.contain_for(if hit.kind == "route" { "decoy_route" } else { "canary_key" }, info, &hit.decoy_id, hit.kind, hit.basic);
+                }
+                if hit.kind == "route" {
+                    // TARPIT: decoy routes only, never a canary's 401
+                    return Decision { respond: Some(resp(&s.decoy_route)), rule: None, tarpit: blocking && self.tarpit.is_some() };
+                }
+                return Decision { respond: Some(resp(&s.decoy_canary)), rule: None, tarpit: false };
             }
         }
         // IDENTITY DENY-LIST (opt-in): after the decoys, before the body rules. Never rate-limit-counted, never blocks
@@ -963,7 +1115,7 @@ impl XDefend {
         if self.identity_of.is_some() && self.identity_denied(info) {
             self.emit(|| self.build_event("identity_denied", if blocking { "blocked" } else { "observed" }, None, None, info));
             if blocking {
-                return Decision { respond: Some(resp(&s.blocked)), rule: Some("identity.denied".into()) };
+                return Decision { respond: Some(resp(&s.blocked)), rule: Some("identity.denied".into()), tarpit: false };
             }
             // observe mode: fall through to the ordinary rule checks
         }
@@ -1007,7 +1159,7 @@ impl XDefend {
             self.emit(|| self.build_event("rule_match", if blocking { "blocked" } else { "observed" }, Some(&r.id), None, info));
         }
         if !blocking {
-            return Decision { respond: None, rule: Some(r.id.clone()) };
+            return Decision { respond: None, rule: Some(r.id.clone()), tarpit: false };
         }
         {
             let mut st = self.lock();
@@ -1017,7 +1169,7 @@ impl XDefend {
                 self.on_error("xdefend: rate limit: panic");
             }
         }
-        Decision { respond: Some(resp(&s.blocked)), rule: Some(r.id.clone()) }
+        Decision { respond: Some(resp(&s.blocked)), rule: Some(r.id.clone()), tarpit: false }
     }
 }
 
@@ -1066,4 +1218,15 @@ pub mod __internals {
         let c = new_ctx(info, true, 0);
         rules::all_rules().iter().filter(|r| (r.test)(&c)).map(|r| r.id.clone()).collect()
     }
+}
+
+/// Waits one tarpit delay holding the permit (tokio's timer; not on a tokio runtime = no wait, fail open).
+#[cfg(any(feature = "tower", feature = "actix"))]
+pub(crate) async fn contain_sleep(p: TarpitPermit) -> bool {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return false;
+    }
+    tokio::time::sleep(p.delay).await;
+    drop(p);
+    true
 }
