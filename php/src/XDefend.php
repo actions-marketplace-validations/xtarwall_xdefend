@@ -294,11 +294,12 @@ final class XDefend
         if ($containOn && is_array($trap) && Contain::wanted($trap)) {
             $this->contain = new Contain($trap, fn (\Throwable $e) => $this->onError($e), fn (): float => $this->now(), $this->store);
             $tc = Contain::get($trap, 'tarpit');
-            if ($tc === true || is_array($tc)) {
+            // a multi-process SAPI without APCu: no tarpit (a cap per process caps nothing: every parallel decoy hit
+            // would hold its own worker), no rotate / isolate unless allowUnshared (Contain::take)
+            if (($tc === true || is_array($tc)) && !$this->contain->unshared()) {
                 $this->contain->setTarpit($tc);
             }
-            if (in_array(PHP_SAPI, ['fpm-fcgi', 'apache2handler', 'cgi-fcgi', 'cgi', 'litespeed', 'apache2filter'], true)
-                && ($this->store === null || $this->store->backend() !== 'apcu')) {
+            if ($this->contain->unshared()) {
                 $this->reportOnce(self::MSG_CONTAIN_PER_REQUEST);
             }
         } elseif (Contain::wanted($trap)) {
@@ -306,7 +307,7 @@ final class XDefend
         }
     }
 
-    public const MSG_CONTAIN_PER_REQUEST = 'xdefend: contain dedupe, caps and rotate-once hold per request only here (this PHP builds the guard afresh per request) and the tarpit waits only with maxConcurrent set: use sharedState backend apcu';
+    public const MSG_CONTAIN_PER_REQUEST = 'xdefend: contain without the APCu shared store under PHP-FPM / mod_php / CGI (the guard is built afresh per request): the tarpit is off (even with maxConcurrent), onRotate and onIsolate are not called (a leaked canary sent in a loop would call them on every request; trap allowUnshared => true calls them anyway) and evict dedupe and caps hold per request only: use sharedState backend apcu';
 
     /** CONTAIN: run the queued hook calls now (after the response; the adapters and a shutdown function call it). */
     public function runContain(): int

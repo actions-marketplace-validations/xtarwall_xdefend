@@ -27,28 +27,39 @@ namespace XDefend;
  *
  * Dedupe (per hook and key, dedupeSeconds), the per-hook per-minute cap and "a key reference is rotated at most once"
  * live in the guard object, which PHP-FPM / mod_php build afresh per request: with the APCu shared store
- * ('sharedState' => ['backend' => 'apcu']) they hold across requests; without it they hold per request only (told
- * once to onError).
+ * ('sharedState' => ['backend' => 'apcu'], APCu 5.1.22 or later, apc.use_request_time=0) they hold across requests;
+ * without it they hold per request only (told once to onError; see the tarpit and allowUnshared below). The
+ * after-response runner is registered once per guard object: bind the guard once per worker (a singleton) in a
+ * long-running runtime.
  *
  * The tarpit: one bounded usleep per tarpitted answer (a decoy route's 404, an already-blocked source's 403). Every
  * wait occupies a PHP worker, and a cap per process caps nothing under FPM, so the wait count and the one-wait-per-
  * source rule go through the APCu shared store: at most 1 waits at once across the pool unless you set maxConcurrent,
  * at most ONE waiting request per source (keyed as the guard keys a source: an IPv6 address by its /64, IPv4-mapped
- * IPv6 as IPv4). Without APCu there is no wait unless you set maxConcurrent yourself (then it caps per process only);
- * never under `php -S` (one request at a time). No free slot = no wait (fail open).
+ * IPv6 as IPv4). A wait tries at most PROBES pool slots. Without APCu: under PHP-FPM / mod_php / CGI / LiteSpeed (many
+ * processes) the tarpit is OFF, even with maxConcurrent (a cap per process caps nothing there); in a single long-running
+ * process there is no wait unless you set maxConcurrent (then it caps that process). Never under `php -S` (one request
+ * at a time). No free slot = no wait (fail open).
+ *
+ * Without APCu under PHP-FPM / mod_php / CGI / LiteSpeed, onRotate and onIsolate are NOT called (rotate-once and the
+ * caps cannot hold there, so a leaked canary sent in a loop would rotate your real key on every request) unless the app
+ * sets trap 'allowUnshared' => true; onEvict still runs. Told once to onError.
  */
 final class Contain
 {
     public const SEEN_MAX = 10000;          // per hook: the in-process dedupe table never grows past this
     public const IDENTITY_MAX_BYTES = 4096; // a userId / sessionId longer than this (bytes) is refused, never cut short
-    public const PENDING_MAX = 256;
-    public const ROTATING_TTL = 600;        // seconds an in-flight rotate holds its key across the pool (APCu)         // hook calls waiting for the after-response run (a long-running worker)
+    public const PENDING_MAX = 256;         // hook calls waiting for the after-response run (a long-running worker)
+    public const ROTATING_TTL = 600;        // seconds an in-flight rotate holds its key across the pool (APCu)
+    public const PROBES = 8;                // tarpit pool slots tried per wait (from a random start), never maxConcurrent
+    /** PHP SAPIs that run many processes, each building the guard afresh per request */
+    public const MULTI_PROCESS_SAPIS = ['fpm-fcgi', 'apache2handler', 'cgi-fcgi', 'cgi', 'litespeed', 'apache2filter'];
     public const HOOKS = ['identify', 'onEvict', 'onRotate', 'onIsolate'];
     public const TRAP_KEYS = ['identify', 'onEvict', 'onRotate', 'onIsolate', 'keys', 'components', 'isolateOnRoute',
-        'dedupeSeconds', 'maxPerMinute', 'tarpit'];
+        'dedupeSeconds', 'maxPerMinute', 'tarpit', 'allowUnshared'];
     private const SNAKE = ['on_evict' => 'onEvict', 'on_rotate' => 'onRotate', 'on_isolate' => 'onIsolate',
         'isolate_on_route' => 'isolateOnRoute', 'dedupe_seconds' => 'dedupeSeconds', 'max_per_minute' => 'maxPerMinute',
-        'delay_ms' => 'delayMs', 'max_concurrent' => 'maxConcurrent'];
+        'delay_ms' => 'delayMs', 'max_concurrent' => 'maxConcurrent', 'allow_unshared' => 'allowUnshared'];
 
     /** for tests: replaces register_shutdown_function (called with the after-response runner) */
     public static $scheduler = null;
@@ -68,7 +79,9 @@ final class Contain
     private array $rotated = [];
     private array $rotating = [];
     private array $pending = [];
-    private bool $scheduled = false;
+    private bool $scheduled = false; // the after-response runner is registered (once per guard; run() never resets it)
+    private bool $unshared = false;  // a multi-process SAPI with no APCu store
+    private bool $allowUnshared = false;
     private bool $typeWarned = false;
     private int $called = 0;
     private int $deduped = 0;
@@ -131,6 +144,18 @@ final class Contain
         }
         $t = self::get($trap, 'tarpit');
         return $t !== null && $t !== false;
+    }
+
+    /** the SAPI name (tests may set $sapiForTests) */
+    public static function sapi(): string
+    {
+        return self::$sapiForTests ?? PHP_SAPI;
+    }
+
+    /** PHP-FPM, mod_php, CGI, LiteSpeed: many processes, a fresh guard per request */
+    public static function multiProcess(): bool
+    {
+        return in_array(self::sapi(), self::MULTI_PROCESS_SAPIS, true);
     }
 
     /** a finite number (bools are not) clamped to [lo, hi], else the default */
@@ -298,6 +323,11 @@ final class Contain
         $this->onError = $onError;
         $this->now = $now;
         $this->store = $store !== null && $store->backend() === 'apcu' ? $store : null;
+        // no APCu under PHP-FPM / mod_php: every request starts from nothing, so "rotate once", dedupe and the caps
+        // cannot hold and a leaked canary sent in a loop would call onRotate / onIsolate on EVERY request; they are not
+        // called unless the app opts in with allowUnshared (evict stays: ending a session twice is harmless)
+        $this->unshared = $this->store === null && self::multiProcess();
+        $this->allowUnshared = self::get($trap, 'allowUnshared') === true;
         $this->hooks = ['rotate' => self::get($trap, 'onRotate'), 'isolate' => self::get($trap, 'onIsolate'),
             'evict' => self::get($trap, 'onEvict')];
         $this->identify = self::get($trap, 'identify');
@@ -313,6 +343,12 @@ final class Contain
         foreach (array_keys($this->hooks) as $k) {
             $this->per[$k] = ['seen' => [], 'winAt' => -INF, 'winN' => 0];
         }
+    }
+
+    /** a multi-process SAPI with no APCu store (the tarpit is off there and rotate / isolate need allowUnshared) */
+    public function unshared(): bool
+    {
+        return $this->unshared;
     }
 
     public function hasEvict(): bool
@@ -344,6 +380,10 @@ final class Contain
     public function take(string $kind, string $key): bool
     {
         if (($this->hooks[$kind] ?? null) === null) {
+            return false;
+        }
+        if ($this->unshared && !$this->allowUnshared && ($kind === 'rotate' || $kind === 'isolate')) {
+            $this->dropped++; // told once at start-up (XDefend::MSG_CONTAIN_PER_REQUEST)
             return false;
         }
         $t = (float) ($this->now)();
@@ -379,7 +419,9 @@ final class Contain
                 }
                 $claims[] = $n;
                 $c = $this->store->count('cap:' . $kind . ':' . (int) floor($t / 60000), 120);
-                if ($c !== null && $c > $this->perMinute) {
+                if ($c === null) {
+                    SharedState::tellOnce(fn (\Throwable $e) => $this->err($e), 'xdefend: contain could not count the per-minute cap in APCu (apcu_inc failed); the cap holds per process only', $this->store);
+                } elseif ($c > $this->perMinute) {
                     $this->release($claims);
                     $this->dropped++;
                     $this->err(new \RuntimeException("live guard: contain $kind cap ({$this->perMinute} a minute) reached; hook not called"));
@@ -402,7 +444,7 @@ final class Contain
         $st['winN']++;
         unset($st['seen'][$key]);
         if (count($st['seen']) >= self::SEEN_MAX) {
-            array_shift($st['seen']);
+            unset($st['seen'][array_key_first($st['seen'])]); // never array_shift: it renumbers numeric keys
         }
         $st['seen'][$key] = $t;
         if ($kind === 'rotate') {
@@ -506,7 +548,8 @@ final class Contain
     /** run every queued hook call now, rotate -> isolate -> evict; returns how many ran. Never throws. */
     public function run(): int
     {
-        $this->scheduled = false;
+        // $this->scheduled stays true: the runner registered once keeps serving this guard, so a long-running worker
+        // calling run() after every response never piles up shutdown functions
         $order = ['rotate' => 0, 'isolate' => 1, 'evict' => 2];
         $n = 0;
         while ($this->pending) {
@@ -662,7 +705,7 @@ final class Contain
                 $key = $source;
             }
         }
-        $sapi = self::$sapiForTests ?? PHP_SAPI;
+        $sapi = self::sapi();
         $d = $this->tp['delayMs'];
         $claims = [];
         $took = false;
@@ -681,8 +724,11 @@ final class Contain
                         }
                     }
                     if ($ok) {
+                        // a few slots from a random start: a full pool costs PROBES claims, never maxConcurrent
                         $max = $this->tp['max'] ?? 1;
-                        for ($i = 0; $i < $max; $i++) {
+                        $start = $max > self::PROBES ? random_int(0, $max - 1) : 0;
+                        for ($j = 0, $tries = min($max, self::PROBES); $j < $tries; $j++) {
+                            $i = ($start + $j) % $max;
                             if ($this->store->claim('tpn:' . $i, $ttl)) {
                                 $claims[] = 'tpn:' . $i;
                                 $took = true;
@@ -690,8 +736,8 @@ final class Contain
                             }
                         }
                     }
-                } elseif ($this->tp['max'] !== null) {
-                    // no APCu: your own maxConcurrent, per process only
+                } elseif ($this->tp['max'] !== null && !$this->unshared) {
+                    // no APCu, one process (php-cli workers, Swoole, RoadRunner): your own maxConcurrent, per process
                     $took = $this->tp['active'] < $this->tp['max'] && ($key === null || !isset($this->tpSources[$key]));
                 }
             }

@@ -457,7 +457,7 @@ T::test('XD026C M3/M4: a multi-process SAPI without APCu: no tarpit even with ma
             T::eq(null, $g->contain()['tarpit']);
             $g->runContain();
         });
-        T::eq(['rotate', 'evict', 'isolate', 'evict'], xcKinds($calls));
+        T::eq(['rotate', 'isolate', 'evict', 'evict'], xcKinds($calls), 'rotate -> isolate -> evict');
         // snake_case works too, and a non-multi-process SAPI is unchanged
         Contain::$sapiForTests = 'cli';
         $calls = [];
@@ -481,13 +481,12 @@ T::test('XD026C LOW 8: numeric key references keep their dedupe entry when the t
         return $t;
     }, null);
     for ($i = 0; $i < Contain::SEEN_MAX; $i++) {
-        if ($i % 1000 === 0) {
-            $t += 60000.0;
+        if ($i % 500 === 0) {
+            $t += 60000.0; // under the per-minute cap
         }
         T::ok($c->take('evict', (string) (100000 + $i)), 'took ' . $i);
     }
-    $t += 60000.0;
-    T::ok($c->take('evict', 'x'), 'a new key at the limit');
+    T::ok($c->take('evict', 'x'), 'a new key at the limit (the oldest entry goes)');
     T::eq(false, $c->take('evict', (string) (100000 + Contain::SEEN_MAX - 1)), 'the last numeric key is still deduped');
 });
 
