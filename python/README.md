@@ -224,7 +224,8 @@ guard.honey_read(customer_id, {"method": "GET", "url": request.path, "headers": 
 
 - **Three switches, all needed:** `contain=True` (the literal `True`), your own `mode="block"` with `allow_block` not
   `False`, and the hook under `trap`. Hooks configured without the other two call nothing (`on_error` told once).
-- **Same rules as JS:** signals are the request that itself hit a decoy route, presented a canary key, or read a honey
+- **Same signals as JS, four rules stricter** (the canary browser gate, whole identities, one tarpit wait per
+  source, and the sync wait cap below; the JS package gets them next): signals are the request that itself hit a decoy route, presented a canary key, or read a honey
   record; never a later request from the blocked source. A route hit or a honey read evicts or isolates only on a
   same-origin script request (`Sec-Fetch-*`, or an `Origin` whose host is `Host`) with an identity; a route isolates
   only when listed in `isolate_on_route`. A canary always rotates, but it evicts or isolates only on a same-origin

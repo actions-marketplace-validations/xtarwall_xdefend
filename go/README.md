@@ -124,7 +124,8 @@ g.HoneyRead(customerID, r, "")
 
 - **Three switches, all needed:** `Contain: true`, your own `Mode: Block` with `AllowBlock` not false, and the hook.
   Hooks configured without the other two call nothing (`OnError` told once, at `New`).
-- **Same rules as JS:** the request that itself hit a decoy route, presented a canary key, or read a honey record;
+- **Same signals as JS, three rules stricter** (the canary browser gate, whole identities, one tarpit wait per
+  source; the JS package gets them next): the request that itself hit a decoy route, presented a canary key, or read a honey record;
   never a later request from the blocked source. A route hit or a honey read evicts or isolates only on a same-origin
   script request (`Sec-Fetch-*`, or an `Origin` whose host is the request's `Host`) with an identity; a route isolates
   only when listed in `IsolateOnRoute`. A canary always rotates, but it evicts or isolates only on a same-origin script

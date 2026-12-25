@@ -2,7 +2,7 @@
 
 ## Unreleased (0.1.9)
 
-- **Python and Go: contain hooks and the bounded tarpit (opt-in, off by default), as in the JS package (part of #24).**
+- **Python and Go: contain hooks and the bounded tarpit (opt-in, off by default), ported from the JS package with stricter rules (part of #24).**
   The same three switches (contain on, the app's own block mode with blocking allowed, the hook supplied), the same
   signals (the request that itself hit a decoy route, presented a canary key, or read a honey record), the same hooks
   (identify, evict, rotate, isolate; `keys`, `components`, `isolate_on_route`), the same-origin script gate for routes
@@ -21,7 +21,8 @@
   loop, ASGI sleeps on the event loop and stops on `http.disconnect`. Go: `Options.Contain`, `Options.Trap`,
   `Decision.Tarpit`, `Guard.Tarpit(ctx, source)`, `Guard.HoneyRead`,
   `Guard.Contain()`; `Check`, `CheckWrap` and `Middleware` hold the answer and stop when `r.Context()` is done.
-  JVM, PHP, Ruby, .NET, Rust and the front door do not have contain yet. `conformance/cases.json` is unchanged: contain
+  Stricter than the JS package for now (the browser gate on a canary, whole identities, one wait per source, the
+  sync cap); JS gets the same next. JVM, PHP, Ruby, .NET, Rust and the front door do not have contain yet. `conformance/cases.json` is unchanged: contain
   never changes a status.
 
 - **JVM: the Spring Boot 3 and Ktor 3 examples now run in real apps, in CI.** `examples/jvm/spring-boot/` (embedded
