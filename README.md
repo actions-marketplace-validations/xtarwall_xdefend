@@ -1192,7 +1192,8 @@ Each port's own README has the full detail; the residuals below are copied from 
   ERROR dispatch in between; that check is a heuristic and can misfire (no warning when that thread never serves
   another request, or once any ERROR dispatch was seen; a container that runs error pages on another thread can warn
   although the filter is registered). After `startAsync()` the guard's `AsyncContext` keeps the response held:
-  `complete()` decides what is held first (a hit is refused), as do a full window, a flush, a timeout or an I/O error;
+  `complete()` decides what is held first (a hit is refused), as do a full window and a flush; a timeout or an I/O
+  error decides what is held and what follows (a timeout page) is counted and recorded when the cycle completes;
   an async `dispatch()`, non-blocking output (`setWriteListener`) and an async context the guard did not hand out go
   live with `not_scannable` reason `async` (what is held is decided first, and a delivered marker is recorded when the
   cycle completes). No reactive (WebFlux) adapter exists.

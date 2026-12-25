@@ -92,9 +92,11 @@ response tripwire scans it only when the filter sees that dispatch.
 Async servlets: `request.startAsync()` (and `startAsync(req, res)` with a response that wraps the guard's) returns the
 guard's `AsyncContext`, so block mode still holds the response: `complete()` decides what is held before the container
 completes (a marker is refused with the 403, a clean body goes out), a full `maxScan` window or a flush decides at once,
-and a timeout, an I/O error or a cycle completed another way decides too. What it cannot hold goes live with a
-`not_scannable` event (reason `async`): an async `dispatch()` (what is held is decided first; register the filter for
-ASYNC so the dispatched response is held by it), non-blocking output (`setWriteListener`), and an async context the
+and a timeout or an I/O error decides what is held (output that follows, such as a timeout page, is counted and
+recorded when the cycle completes), as does a cycle completed another way. What it cannot hold goes live with a
+`not_scannable` event (reason `async`): an async `dispatch()` (what is held is decided first; with the filter
+registered for ASYNC the dispatched response is scanned again by a nested wrapper, not tested on a real container),
+non-blocking output (`setWriteListener`), and an async context the
 guard did not hand out. There is no reactive (WebFlux) adapter.
 
 The filter reads the raw request target (and the path the container routes on: `;params` stripped, decoded, dot

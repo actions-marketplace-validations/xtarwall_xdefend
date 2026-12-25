@@ -179,6 +179,33 @@ class TripwireAsyncXd022Test {
     }
 
     @Test
+    void aTimeoutPageWrittenAfterTheGuardsListenerIsStillRecorded() throws Exception {
+        for (Mode mode : new Mode[] {Mode.BLOCK, Mode.OBSERVE}) {
+            HttpServletResponse[] out = {null};
+            Object[] r = run(mode, null, (ac, res) -> {
+                res.getOutputStream().write("rows ".getBytes(StandardCharsets.UTF_8));
+                out[0] = res;
+            });
+            // the app's own timeout listener, added after the guard's (as when it registers on the real context later)
+            ((Container) r[2]).listeners.add(new AsyncListener() {
+                @Override public void onTimeout(AsyncEvent e) throws java.io.IOException {
+                    out[0].getWriter().print("error " + MARK);
+                }
+
+                @Override public void onComplete(AsyncEvent e) {}
+
+                @Override public void onError(AsyncEvent e) {}
+
+                @Override public void onStartAsync(AsyncEvent e) {}
+            });
+            ((Container) r[2]).fire("timeout");
+            ((Container) r[2]).fire("complete");
+            assertEquals("rows error " + MARK, body(r), mode.toString());
+            assertEquals(List.of("observed"), actions(r), mode + ": never silent");
+        }
+    }
+
+    @Test
     void aCycleCompletedOutsideTheGuardsContextStillDecides() throws Exception {
         Object[] r = run(Mode.BLOCK, null, (ac, res) -> res.getOutputStream().write("rows".getBytes(StandardCharsets.UTF_8)));
         ((Container) r[2]).fire("complete");

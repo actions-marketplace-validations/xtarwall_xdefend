@@ -332,9 +332,9 @@ final class TripResponse extends HttpServletResponseWrapper {
                 r.getAsyncContext().addListener(new AsyncListener() {
                     @Override public void onComplete(AsyncEvent e) { decideQuietly(); }
 
-                    @Override public void onError(AsyncEvent e) { decideQuietly(); }
+                    @Override public void onError(AsyncEvent e) { decideHeld(); }
 
-                    @Override public void onTimeout(AsyncEvent e) { decideQuietly(); }
+                    @Override public void onTimeout(AsyncEvent e) { decideHeld(); }
 
                     @Override public void onStartAsync(AsyncEvent e) {
                         if (e.getAsyncContext() != null) e.getAsyncContext().addListener(this);
@@ -398,6 +398,30 @@ final class TripResponse extends HttpServletResponseWrapper {
             return;
         }
         asyncComplete();
+    }
+
+    /**
+     * A timeout or an I/O error: what is held is decided now (a hit refused, a clean head live) but the response is not
+     * finished, so a timeout page the app's own listener writes afterwards is still counted and recorded when the cycle
+     * completes (never silent).
+     */
+    private synchronized void decideHeld() {
+        if (done) return;
+        try {
+            if (chars != null) chars.drain(false);
+            if (state == BUFFERING && held.size() > 0) {
+                check();
+                if (state == BUFFERING) decide();
+            }
+        } catch (IOException e) {
+            guard.onError(new IllegalStateException("xdefend: response tripwire: " + e, e)); // fail open
+        } catch (RuntimeException e) {
+            try {
+                failOpen(e);
+            } catch (IOException e2) {
+                guard.onError(e2);
+            }
+        }
     }
 
     /** startAsync went through the guard's request with this response */
@@ -594,24 +618,38 @@ final class TripResponse extends HttpServletResponseWrapper {
 
         Chars(String cs) { this.cs = cs; }
 
+        // every entry runs on the response's monitor (an async app prints on its thread while a container thread decides);
+        // the PrintWriter's own lock (this object) is always taken first, so the order is Chars -> TripResponse
         @Override public void write(char[] c, int off, int len) throws IOException {
             if (len <= 0) return;
-            pending.append(c, off, len);
-            drain(false);
+            synchronized (TripResponse.this) {
+                pending.append(c, off, len);
+                drain(false);
+            }
         }
 
         @Override public void write(String s, int off, int len) throws IOException {
             if (len <= 0) return;
-            pending.append(s, off, off + len);
-            drain(false);
+            synchronized (TripResponse.this) {
+                pending.append(s, off, off + len);
+                drain(false);
+            }
         }
 
         @Override public void write(int c) throws IOException {
-            pending.append((char) c);
-            drain(false);
+            synchronized (TripResponse.this) {
+                pending.append((char) c);
+                drain(false);
+            }
         }
 
         void drain(boolean end) throws IOException {
+            synchronized (TripResponse.this) {
+                drainLocked(end);
+            }
+        }
+
+        private void drainLocked(boolean end) throws IOException {
             if (pending.length() == 0 && (!end || enc == null)) return;
             if (enc == null) {
                 enc = Charset.forName(cs).newEncoder().onMalformedInput(CodingErrorAction.REPLACE).onUnmappableCharacter(CodingErrorAction.REPLACE);
@@ -650,6 +688,12 @@ final class TripResponse extends HttpServletResponseWrapper {
 
         /** a reset: what is pending is dropped; a full reset re-reads the charset at the next print */
         void discard(boolean charsetToo) {
+            synchronized (TripResponse.this) {
+                discardLocked(charsetToo);
+            }
+        }
+
+        private void discardLocked(boolean charsetToo) {
             gen++;
             pending.setLength(0);
             bytes.clear();
