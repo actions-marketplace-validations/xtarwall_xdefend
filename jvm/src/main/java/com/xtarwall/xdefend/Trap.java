@@ -82,7 +82,7 @@ public final class Trap {
     final List<String> isolateOnRoute = new ArrayList<>();
     Double dedupeSeconds, maxPerMinute, hookTimeoutMs;
     boolean tarpit;
-    Double tarpitDelayMs, tarpitMaxConcurrent;
+    Double tarpitDelayMs, tarpitMaxConcurrent, tarpitSyncMax;
 
     /**
      * Reads the hit request's identity (read your session cookie from {@link Info#headers()}, or the framework request
@@ -120,13 +120,14 @@ public final class Trap {
 
     /**
      * The TARPIT with its defaults: a decoy route's 404 and an already-blocked source's 403 wait delayMs (default 5000,
-     * 0..30000) first, at most maxConcurrent at once (default 32, 1..1024; a SYNC servlet wait holds a container
-     * thread, so the filter waits at most 1 at once unless you set maxConcurrent yourself) and at most ONE per source
-     * (an IPv6 address by its /64, IPv4-mapped IPv6 as IPv4). No free slot = no wait (fail open).
+     * 0..30000) first, at most maxConcurrent at once (default 32, 1..1024; that sizes the ASYNC waits) and at most ONE
+     * per source (an IPv6 address by its /64, IPv4-mapped IPv6 as IPv4). A SYNC servlet wait holds a container thread,
+     * so the filter waits at most {@link #tarpitSyncMax} at once (default 1, at most 8; maxConcurrent never raises it).
+     * No free slot = no wait (fail open).
      */
     public Trap tarpit() { tarpit = true; return this; }
 
-    /** The TARPIT with your delay (ms) and your max concurrent waits. */
+    /** The TARPIT with your delay (ms) and your max concurrent ASYNC waits (the sync servlet cap stays tarpitSyncMax). */
     public Trap tarpit(double delayMs, double maxConcurrent) {
         tarpit = true;
         tarpitDelayMs = delayMs;
@@ -138,6 +139,17 @@ public final class Trap {
     public Trap tarpitDelay(double delayMs) {
         tarpit = true;
         tarpitDelayMs = delayMs;
+        return this;
+    }
+
+    /**
+     * The sync (thread-holding) tarpit cap: how many Servlet-filter waits may hold a container thread at once (default 1,
+     * 1..8, never above maxConcurrent). Turns the tarpit on. Each one holds a request thread for delayMs, so keep it
+     * small; async waits (tarpitAsync, CompletableFuture) are sized by maxConcurrent instead.
+     */
+    public Trap tarpitSyncMax(double n) {
+        tarpit = true;
+        tarpitSyncMax = n;
         return this;
     }
 

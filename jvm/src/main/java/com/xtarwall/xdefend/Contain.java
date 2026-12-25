@@ -25,6 +25,10 @@ final class Contain {
     private Contain() {}
 
     static final int SEEN_MAX = 10000; // per hook: the dedupe table never grows past this (oldest key leaves first)
+    /** a rotate still in flight after this long no longer holds its key: a new canary may rotate it again */
+    static final double ROTATING_TTL_MS = 600_000;
+    /** the sync (thread-holding) tarpit cap: default 1, never above this */
+    static final int SYNC_MAX_HARD = 8;
     /** per hook: the calls running at once; past it a call is not started (non-final so tests can lower it) */
     static volatile int liveMax = 256;
     /** makes each hook thread (non-final so a test can make a start fail) */
@@ -195,6 +199,13 @@ final class Contain {
     @FunctionalInterface
     interface Runnable0 { void run() throws Exception; }
 
+    /** a rotate's in-flight mark */
+    static final class Fly {
+        final double at;
+
+        Fly(double at) { this.at = at; }
+    }
+
     static final class Hooks {
         final Trap trap;
         final Map<String, String> keys, comps;
@@ -205,7 +216,9 @@ final class Contain {
 
         private final Map<String, LinkedHashMap<String, Double>> seen = new HashMap<>();
         private final Map<String, double[]> win = new HashMap<>(); // kind -> {windowStart, count}
-        private final Set<String> rotated = new HashSet<>(), rotating = new HashSet<>();
+        private final Set<String> rotated = new HashSet<>();
+        /** key -> its in-flight mark (the object is the mark's identity; at = when it was taken) */
+        private final Map<String, Fly> rotating = new HashMap<>();
         private final Map<String, Integer> live = new HashMap<>();
         private final Set<Thread> running = new HashSet<>();
         int called, deduped, dropped, failed;
@@ -247,11 +260,15 @@ final class Contain {
         boolean take(String kind, String key) {
             if (!has(kind)) return false;
             double t = now.getAsDouble();
-            boolean capped;
+            boolean capped, stale = false;
             synchronized (this) {
-                if (kind.equals("rotate") && (rotated.contains(key) || rotating.contains(key))) {
-                    deduped++;
-                    return false;
+                if (kind.equals("rotate")) {
+                    Fly f = rotating.get(key);
+                    if (rotated.contains(key) || (f != null && t - f.at < ROTATING_TTL_MS)) {
+                        deduped++;
+                        return false;
+                    }
+                    stale = f != null; // a hung rotate: its mark expired; replaced below only if this call goes ahead
                 }
                 LinkedHashMap<String, Double> s = seen.get(kind);
                 Double last = s.get(key);
@@ -275,9 +292,12 @@ final class Contain {
                         it.remove();
                     }
                     s.put(key, t);
-                    if (kind.equals("rotate")) rotating.add(key);
+                    if (kind.equals("rotate")) rotating.put(key, new Fly(t));
                     called++;
                 }
+            }
+            if (stale && !capped) {
+                onErr.accept(new IllegalStateException("live guard: contain rotate for " + key + " still in flight after " + (long) (ROTATING_TTL_MS / 1000) + "s; its mark expired, so a new canary may rotate it again"));
             }
             if (capped) {
                 onErr.accept(new IllegalStateException("live guard: contain " + kind + " cap (" + (long) perMinute + " a minute) reached; hook not called"));
@@ -294,10 +314,11 @@ final class Contain {
             }
         }
 
-        /** a call ended: a rotate's in-flight mark goes (ok = rotated for good); failed counted unless already counted */
-        private synchronized void done(String kind, String key, boolean ok, boolean countFail) {
+        /** a call ended: its own rotate mark goes (fly null = whatever mark the key has; a newer mark taken after this one
+         *  expired stays); ok = rotated for good; failed counted unless already counted */
+        private synchronized void done(String kind, String key, Fly fly, boolean ok, boolean countFail) {
             if (kind.equals("rotate")) {
-                rotating.remove(key);
+                if (fly == null || rotating.get(key) == fly) rotating.remove(key);
                 if (ok) rotated.add(key);
             }
             if (!ok && countFail) failed++;
@@ -308,7 +329,7 @@ final class Contain {
             synchronized (this) {
                 seen.get(c.kind).remove(c.key);
             }
-            done(c.kind, c.key, false, true);
+            done(c.kind, c.key, null, false, true);
             onErr.accept(e instanceof RuntimeException ? e : new IllegalStateException("live guard: contain " + c.kind + " hook not started: " + e, e));
         }
 
@@ -343,6 +364,7 @@ final class Contain {
         private void start(Call c) {
             final AtomicBoolean settled = new AtomicBoolean(false), timedOut = new AtomicBoolean(false);
             final Thread[] self = new Thread[1];
+            final Fly[] fly = new Fly[1];
             Runnable body = () -> {
                 boolean ok = false;
                 try {
@@ -353,7 +375,7 @@ final class Contain {
                     onErr.accept(e instanceof RuntimeException ? e : new IllegalStateException("live guard: contain " + c.kind + " hook failed: " + e, e));
                 } finally {
                     settled.set(true);
-                    done(c.kind, c.key, ok, !timedOut.get()); // a timed-out call was already counted failed
+                    done(c.kind, c.key, fly[0], ok, !timedOut.get()); // a timed-out call was already counted failed
                     synchronized (this) {
                         live.put(c.kind, live.get(c.kind) - 1);
                         running.remove(self[0]);
@@ -369,6 +391,7 @@ final class Contain {
                 th = threads.newThread(body);
                 if (th == null) throw new IllegalStateException("live guard: contain " + c.kind + " hook not started: no thread");
                 self[0] = th;
+                if (c.kind.equals("rotate")) fly[0] = rotating.get(c.key);
                 live.put(c.kind, live.get(c.kind) + 1);
                 running.add(th);
             }
@@ -420,17 +443,18 @@ final class Contain {
     // ---- tarpit -----------------------------------------------------------------------------------------------
 
     /** one bounded wait per tarpitted answer: at most maxConcurrent at once, a sync (thread-holding) wait at most maxSync
-     *  at once (1 unless maxConcurrent was set), at most ONE per source key. No free slot = no wait (fail open). */
+     *  at once (its own knob, Trap.tarpitSyncMax: default 1, at most 8, never above maxConcurrent), at most ONE per source
+     *  key. No free slot = no wait (fail open). */
     static final class Tarpit {
         final double delayMs;
         final int maxConcurrent, maxSync;
         private final Set<String> sources = new HashSet<>();
         int active, activeSync, applied, skipped, peak;
 
-        Tarpit(Double delay, Double max) {
+        Tarpit(Double delay, Double max, Double syncMax) {
             delayMs = clamp(delay, 5000, 0, 30000);
             maxConcurrent = (int) clamp(max, 32, 1, 1024);
-            maxSync = max == null || max.isNaN() || max.isInfinite() ? 1 : maxConcurrent;
+            maxSync = Math.min(maxConcurrent, (int) clamp(syncMax, 1, 1, SYNC_MAX_HARD)); // never coupled to maxConcurrent
         }
 
         static String key(String source) {

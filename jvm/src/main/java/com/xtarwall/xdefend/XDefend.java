@@ -180,7 +180,7 @@ public final class XDefend {
                 onError(new IllegalStateException("live guard: contain hooks / tarpit are configured but off (they need contain(true), mode BLOCK and allowBlock not false); nothing will be called"));
             } else if (on) {
                 ch = new Contain.Hooks(o.trap, this::onError, this::stamp);
-                if (o.trap.tarpit) tp = new Contain.Tarpit(o.trap.tarpitDelayMs, o.trap.tarpitMaxConcurrent);
+                if (o.trap.tarpit) tp = new Contain.Tarpit(o.trap.tarpitDelayMs, o.trap.tarpitMaxConcurrent, o.trap.tarpitSyncMax);
             }
         }
         contain = ch;

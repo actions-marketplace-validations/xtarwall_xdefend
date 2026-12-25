@@ -223,6 +223,44 @@ class ContainTest {
     }
 
     @Test
+    void aHungRotateFreesItsKeyAfterTheTtlAndItsLateEndKeepsTheNewMark() throws Exception {
+        AtomicInteger n = new AtomicInteger();
+        CountDownLatch first = new CountDownLatch(1), second = new CountDownLatch(1);
+        Trap t = fullTrap().hookTimeoutMs(100).onRotate((ref, ctx) -> {
+            boolean one = n.incrementAndGet() == 1;
+            long end = System.currentTimeMillis() + 5000;
+            while ((one ? first : second).getCount() > 0 && System.currentTimeMillis() < end) {
+                try {
+                    Thread.sleep(10);
+                } catch (InterruptedException e) {
+                    // a hung hook that ignores interrupts
+                }
+            }
+            throw new RuntimeException("rotate down");
+        });
+        XDefend g = guard(t);
+        g.decide(canaryReq());
+        clock[0] += 400_000;
+        g.decide(canaryReq().ip("198.51.100.40")); // in flight, under the 600 s TTL: no second rotate
+        Thread.sleep(50);
+        assertEquals(1, n.get());
+        clock[0] += 201_000;
+        g.decide(canaryReq().ip("198.51.100.41")); // past the TTL: a new canary rotates again
+        long until = System.currentTimeMillis() + 2000;
+        while (n.get() < 2 && System.currentTimeMillis() < until) Thread.sleep(10);
+        assertEquals(2, n.get());
+        assertTrue(errors.stream().anyMatch(e -> e.getMessage().contains("still in flight after 600s")), errors.toString());
+        first.countDown(); // the hung one ends late: it must not clear the second's mark
+        Thread.sleep(100);
+        clock[0] += 1_000;
+        g.decide(canaryReq().ip("198.51.100.42"));
+        Thread.sleep(50);
+        assertEquals(2, n.get());
+        second.countDown();
+        drain(g);
+    }
+
+    @Test
     void aSlowRotateThatTimesOutKeepsItsOnceOnlyMark() throws Exception {
         AtomicInteger n = new AtomicInteger();
         Trap t = fullTrap().hookTimeoutMs(100).onRotate((ref, ctx) -> {
@@ -282,7 +320,7 @@ class ContainTest {
     }
 
     @Test
-    void syncTarpitIsOneAtOnceUnlessMaxConcurrentIsSet() throws Exception {
+    void syncTarpitIsOneAtOnceUnlessTarpitSyncMaxIsSetAndMaxConcurrentNeverRaisesIt() throws Exception {
         XDefend g = guard(fullTrap().tarpitDelay(300));
         CountDownLatch in = new CountDownLatch(1);
         Thread a = new Thread(() -> { in.countDown(); g.tarpit("192.0.2.1"); });
@@ -291,14 +329,26 @@ class ContainTest {
         Thread.sleep(50);
         assertFalse(g.tarpit("192.0.2.2"), "a sync wait holds a container thread: cap 1 by default");
         a.join();
-        XDefend g2 = guard(fullTrap().tarpit(300, 4));
+        XDefend big = guard(fullTrap().tarpit(300, 256));
+        Thread c = new Thread(() -> big.tarpit("192.0.2.1"));
+        c.start();
+        Thread.sleep(50);
+        assertFalse(big.tarpit("192.0.2.2"), "maxConcurrent sizes async waits only: the sync cap stays 1");
+        CompletableFuture<Boolean> f = big.tarpitAsync("192.0.2.3");
+        assertFalse(f.isDone(), "async waits are sized by maxConcurrent");
+        f.cancel(true);
+        c.join();
+        XDefend g2 = guard(fullTrap().tarpit(300, 4).tarpitSyncMax(2));
         Thread b = new Thread(() -> g2.tarpit("192.0.2.1"));
         b.start();
         Thread.sleep(50);
         long t0 = System.nanoTime();
-        assertTrue(g2.tarpit("192.0.2.2"), "explicit maxConcurrent: more than one");
+        assertTrue(g2.tarpit("192.0.2.2"), "tarpitSyncMax(2): two at once");
         assertTrue(System.nanoTime() - t0 >= 250_000_000L);
         b.join();
+        assertEquals(8, ((Map<?, ?>) guard(fullTrap().tarpit(300, 256).tarpitSyncMax(100)).contain().get("tarpit")).get("maxSync"), "hard max 8");
+        assertEquals(2, ((Map<?, ?>) guard(fullTrap().tarpit(300, 2).tarpitSyncMax(8)).contain().get("tarpit")).get("maxSync"), "never above maxConcurrent");
+        assertEquals(1, ((Map<?, ?>) guard(fullTrap().tarpitSyncMax(Double.NaN)).contain().get("tarpit")).get("maxSync"));
     }
 
     @Test
