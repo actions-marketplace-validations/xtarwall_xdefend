@@ -412,30 +412,42 @@ module XDefend
       ctx = { "reason" => reason, "decoy_id" => decoy_id[0, 256], "source" => cap_str(info["ip"], 64),
               "method" => cap_str(info["method"], 16), "path" => path_of(info["url"]), "at" => at }.freeze
       canary = kind == "canary"
-      calls = []
       if canary
         ref = c.keys[decoy_id]
-        calls << ["rotate", ref, [ref, ctx]] if ref && c.take("rotate", ref)
+        # started at once, BEFORE identify runs app code: a raise, a throw or a kill there never skips the rotate or
+        # leaves its key marked rotating (REVIEW-AUTO-XD026 item 2)
+        c.run([["rotate", ref, [ref, ctx]]]) if ref && c.take("rotate", ref)
       end
-      h = info["headers"]
-      if same_origin_script?(h) || (canary && !basic && !present?(h, "cookie") && !browser_marked?(h))
-        comp = c.components[decoy_id]
-        want_isolate = !comp.nil? && (kind != "route" || c.route_isolate.include?(decoy_id))
-        if want_isolate || c.evict?
-          if c.identify.nil?
-            calls << ["isolate", comp, [comp, ctx]] if canary && want_isolate && c.take("isolate", comp)
-          else
-            ident = c.identity(req.nil? ? info : req)
-            known = !ident["session_id"].nil? || !ident["user_id"].nil?
-            calls << ["isolate", comp, [comp, ctx]] if want_isolate && (canary || known) && c.take("isolate", comp)
-            if c.evict? && known
-              k = identity_key(ident["session_id"], ident["user_id"])
-              calls << ["evict", k, [ident, ctx]] if c.take("evict", k)
+      calls = []
+      begin
+        h = info["headers"]
+        if same_origin_script?(h) || (canary && !basic && !present?(h, "cookie") && !browser_marked?(h))
+          comp = c.components[decoy_id]
+          want_isolate = !comp.nil? && (kind != "route" || c.route_isolate.include?(decoy_id))
+          if want_isolate || c.evict?
+            if c.identify.nil?
+              calls << ["isolate", comp, [comp, ctx]] if canary && want_isolate && c.take("isolate", comp)
+            else
+              ident = c.identity(req.nil? ? info : req)
+              known = !ident["session_id"].nil? || !ident["user_id"].nil?
+              calls << ["isolate", comp, [comp, ctx]] if want_isolate && (canary || known) && c.take("isolate", comp)
+              if c.evict? && known
+                k = identity_key(ident["session_id"], ident["user_id"])
+                calls << ["evict", k, [ident, ctx]] if c.take("evict", k)
+              end
             end
           end
         end
+        run, calls = calls, []
+        c.run(run)
+      ensure
+        # taken but never started (a raise or throw between take and run): free its dedupe entry, count it failed
+        calls.each do |kind_, key_, _|
+          c.not_started(kind_, key_, RuntimeError.new("live guard: contain #{kind_} hook not started (interrupted)"))
+        rescue Exception # rubocop:disable Lint/RescueException
+          nil
+        end
       end
-      c.run(calls)
     end
   end
 end

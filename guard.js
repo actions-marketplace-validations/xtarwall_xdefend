@@ -618,22 +618,24 @@ function makeContain(c, onError, now) {
     st.seen.set(k, t);
     if (kind === "rotate") rotating.add(k);
     called++;
-    const fail = (e) => { if (kind === "rotate") rotating.delete(k); failed++; onError(e); };
+    const fail = (e, keep = false) => { if (kind === "rotate" && !keep) rotating.delete(k); failed++; onError(e); };
     // this hook's running limit: stalled evicts never block a rotate; a call not started frees its dedupe entry
     if (live[kind] >= CONTAIN_LIVE_MAX) { st.seen.delete(k); fail(new Error(`live guard: ${CONTAIN_LIVE_MAX} contain ${kind} hooks still running; ${kind} hook not started`)); return null; }
     live[kind]++;
     let settled = false, timer = null;
     const finish = (ok, e) => {
-      // a rotate that succeeds after its time limit still marks the key rotated (a promise keeps running after the
-      // limit, so the real key WAS rotated; once per process means no second rotate); the counters stay as they are
-      if (settled) { if (ok && kind === "rotate") rotated.add(k); return; }
+      // a timed-out rotate keeps its key in `rotating` until the promise settles (it keeps running: no second rotate
+      // meanwhile); a late success marks the key rotated (once per process), a late failure frees it for a retry; the
+      // counters stay as they are
+      if (settled) { if (kind === "rotate") { rotating.delete(k); if (ok) rotated.add(k); } return; }
       settled = true;
       if (timer !== null) clearTimeout(timer);
       live[kind]--;
-      if (ok) { if (kind === "rotate") { rotating.delete(k); rotated.add(k); } } else fail(e);
+      if (ok) { if (kind === "rotate") { rotating.delete(k); rotated.add(k); } } else fail(e, timedOut);
     };
+    let timedOut = false;
     return new Promise((resolve) => {
-      timer = setTimeout(() => { finish(false, new Error(`live guard: contain ${kind} hook timed out after ${hookTimeoutMs} ms; counted failed`)); resolve(); }, hookTimeoutMs);
+      timer = setTimeout(() => { timedOut = true; finish(false, new Error(`live guard: contain ${kind} hook timed out after ${hookTimeoutMs} ms; counted failed`)); resolve(); }, hookTimeoutMs);
       if (timer && typeof timer === "object" && typeof timer.unref === "function") timer.unref();
       // each call runs on its own (a stalled hook never holds back another); its dedupe time is stamped when it starts
       Promise.resolve().then(() => { if (st.seen.has(k)) st.seen.set(k, now()); return f(...args); })

@@ -754,3 +754,23 @@ def test_review_async_hook_systemexit_never_leaves_the_loop():
         await asyncio.sleep(0)
         return g.contain()["hooks"]["failed"]
     assert asyncio.run(main()) == 1 and any("SystemExit" in str(e) for e in errs)
+
+
+class _NotAnException(BaseException):
+    pass
+
+
+def test_xd026b_identify_raising_a_base_exception_still_rotates_and_frees_rotating():
+    """REVIEW-AUTO-XD026 item 2: the rotate is reserved before identify runs app code; a BaseException there (not an
+    Exception) must neither skip the rotate nor leave the key marked rotating forever."""
+    rec = Rec()
+
+    def bad(_info):
+        raise _NotAnException("not an Exception")
+
+    g = guard(rec, trap=rec.trap(identify=bad, dedupe_seconds=10))
+    with pytest.raises(_NotAnException):
+        g.decide(req("198.51.100.40", "/x", {"authorization": "Bearer " + CANARY}))
+    settle(g)
+    assert rec.plain() == [("rotate", "stripe-live")]
+    assert not g._contain._rotating

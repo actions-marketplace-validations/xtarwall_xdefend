@@ -570,26 +570,37 @@ def contain_for(c, on_error, now, reason, info, decoy_id, kind, req, basic=False
     ctx = MappingProxyType({"reason": reason, "decoy_id": decoy_id[:256], "source": cap_str(info.get("ip"), 64),
                             "method": cap_str(info.get("method"), 16), "path": path_of(info.get("url")), "at": at})
     canary = kind == "canary"
-    calls = []
     if canary:
         ref = c.keys.get(decoy_id)
+        # started at once, BEFORE identify runs app code: a BaseException there never skips the rotate or leaves its
+        # key marked rotating (REVIEW-AUTO-XD026 item 2)
         if ref and c.take("rotate", ref):
-            calls.append(("rotate", ref, (ref, ctx)))
-    h = info.get("headers")
-    if same_origin_script(h) or (canary and not basic and not _present(h, "cookie") and not browser_marked(h)):
-        comp = c.components.get(decoy_id)
-        want_isolate = bool(comp) and (kind != "route" or decoy_id in c.route_isolate)
-        if want_isolate or c.has_evict:
-            if c.identify is None:
-                if canary and want_isolate and c.take("isolate", comp):
-                    calls.append(("isolate", comp, (comp, ctx)))
-            else:
-                ident = c.identity(req if req is not None else info)
-                known = ident["session_id"] is not None or ident["user_id"] is not None
-                if want_isolate and (canary or known) and c.take("isolate", comp):
-                    calls.append(("isolate", comp, (comp, ctx)))
-                if c.has_evict and known:
-                    k = identity_key(ident["session_id"], ident["user_id"])
-                    if c.take("evict", k):
-                        calls.append(("evict", k, (ident, ctx)))
-    c.run(calls)
+            c.run([("rotate", ref, (ref, ctx))])
+    calls = []
+    try:
+        h = info.get("headers")
+        if same_origin_script(h) or (canary and not basic and not _present(h, "cookie") and not browser_marked(h)):
+            comp = c.components.get(decoy_id)
+            want_isolate = bool(comp) and (kind != "route" or decoy_id in c.route_isolate)
+            if want_isolate or c.has_evict:
+                if c.identify is None:
+                    if canary and want_isolate and c.take("isolate", comp):
+                        calls.append(("isolate", comp, (comp, ctx)))
+                else:
+                    ident = c.identity(req if req is not None else info)
+                    known = ident["session_id"] is not None or ident["user_id"] is not None
+                    if want_isolate and (canary or known) and c.take("isolate", comp):
+                        calls.append(("isolate", comp, (comp, ctx)))
+                    if c.has_evict and known:
+                        k = identity_key(ident["session_id"], ident["user_id"])
+                        if c.take("evict", k):
+                            calls.append(("evict", k, (ident, ctx)))
+        run, calls = calls, []
+        c.run(run)
+    finally:
+        # taken but never started (a BaseException between take and run): free its dedupe entry, count it failed
+        for kind_, key_, _ in calls:
+            try:
+                c._not_started(kind_, key_, RuntimeError("live guard: contain %s hook not started (interrupted)" % kind_))
+            except Exception:
+                pass

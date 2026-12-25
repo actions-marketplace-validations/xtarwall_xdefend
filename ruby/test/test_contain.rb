@@ -207,6 +207,29 @@ class TestContain < Minitest::Test
     assert_equal ["k"], got, "the rotating mark and the dedupe entry were freed: a later hit retries"
   end
 
+  # REVIEW-AUTO-XD026 item 2: identify runs app code AFTER the rotate is reserved; a raise that is not a StandardError,
+  # or a throw (Sinatra halt), must neither skip the rotate nor leave the key marked rotating forever
+  def test_xd026b_identify_that_raises_exception_or_throws_still_rotates_and_frees_rotating
+    clock = [0]
+    [->(_r) { raise Exception, "not a StandardError" }, ->(_r) { throw :halt }].each do |bad|
+      calls, trap = recorder
+      trap[:identify] = bad
+      trap[:dedupe_seconds] = 10
+      errors = []
+      g = guard(trap, errors, now: -> { clock[0] })
+      h = { "authorization" => "Bearer #{CANARY}" }
+      begin
+        catch(:halt) { g.decide(req("198.51.100.40", "/x", h)) }
+      rescue Exception # rubocop:disable Lint/RescueException
+        nil
+      end
+      g.drain_contain
+      assert_equal ["rotate"], kinds(calls), "the rotate ran although identify raised / threw"
+      hooks = g.contain_hooks
+      assert_empty hooks.instance_variable_get(:@rotating), "no key left marked rotating"
+    end
+  end
+
   def test_tarpit_bounded_one_per_source_key_sync_cap_and_single_threaded
     off = XDefend.create(mode: :block, decoys: decoys, trap: { tarpit: { delay_ms: 50 } }, hints: false, on_error: ->(_e) {})
     assert_nil off.decide(req("203.0.113.60", "/admin/backup.zip"))["tarpit"]

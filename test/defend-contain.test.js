@@ -536,6 +536,30 @@ test("XD026 item 9: a hook promise that never settles is counted failed after th
   assert.equal(rotations, 1);
 });
 
+test("XD026B (REVIEW-AUTO-XD026 item 1): a timed-out rotate still running keeps its key reserved; a late reject frees it", async (t) => {
+  keepAlive(t);
+  let clock = 0, rotations = 0, rejectFirst = false;
+  const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), now: () => clock, onError: () => {}, trap: {
+    onRotate: () => { rotations++; const bad = rejectFirst && rotations === 1; return new Promise((r, j) => setTimeout(() => (bad ? j(new Error("late no")) : r()), 200)); },
+    keys: { "d-canary": "stripe-live" }, hookTimeoutMs: 30, dedupeSeconds: 10 } });
+  await Promise.all((await g.decide(req("198.51.100.97", "/x", { authorization: `Bearer ${CANARY}` }))).tasks);
+  assert.equal(g.contain().hooks.failed, 1, "timed out");
+  clock = 60_000;  // past dedupeSeconds, the first rotate still running
+  await Promise.all((await g.decide(req("198.51.100.98", "/x", { authorization: `Bearer ${CANARY}` }))).tasks);
+  assert.equal(rotations, 1, "no second rotate while the first is still running");
+  await new Promise((r) => setTimeout(r, 250));
+  // a late REJECT frees the key: a later hit may retry
+  rotations = 0; rejectFirst = true; clock = 0;
+  const g2 = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), now: () => clock, onError: () => {}, trap: {
+    onRotate: () => { rotations++; const bad = rotations === 1; return new Promise((r, j) => setTimeout(() => (bad ? j(new Error("late no")) : r()), 60)); },
+    keys: { "d-canary": "stripe-live" }, hookTimeoutMs: 30, dedupeSeconds: 10 } });
+  await Promise.all((await g2.decide(req("198.51.100.99", "/x", { authorization: `Bearer ${CANARY}` }))).tasks);
+  await new Promise((r) => setTimeout(r, 100));  // rejected late
+  clock = 60_000;
+  await Promise.all((await g2.decide(req("198.51.100.100", "/x", { authorization: `Bearer ${CANARY}` }))).tasks);
+  assert.equal(rotations, 2, "a rotate that failed late may run again");
+});
+
 test("XD026 item 6: one wait per source key (/64, IPv4-mapped), not per raw address; guard.tarpit(signal, source)", async (t) => {
   keepAlive(t);
   const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), trap: { tarpit: { delayMs: 150, maxConcurrent: 8 } } });
