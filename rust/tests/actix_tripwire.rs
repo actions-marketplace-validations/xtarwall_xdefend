@@ -1,0 +1,187 @@
+//! The RESPONSE TRIPWIRE through the actix-web middleware (XD021): positive (a marker is refused), the quiet twin (a
+//! clean body passes with no event), over-budget (a marker past max_scan is delivered, never held), streaming bodies,
+//! observe mode, an event stream, and the never-silent not_scannable reasons.
+use actix_web::body::{to_bytes, BodySize, MessageBody};
+use actix_web::{test, web, App, HttpRequest, HttpResponse};
+use bytes::Bytes;
+use futures_util::stream;
+use std::sync::{Arc, Mutex};
+use xdefend::{Event, Mode, Options, RateLimit, ResponseTripwire};
+
+const MARK: &str = "CANARY_7f3a9b2c4d";
+
+type Seen = Arc<Mutex<Vec<Event>>>;
+
+fn opts(mode: Mode, max_scan: Option<f64>, seen: &Seen) -> Options {
+    let seen = seen.clone();
+    Options {
+        mode,
+        hints: false,
+        rate_limit: RateLimit::Off,
+        response_tripwire: Some(ResponseTripwire { markers: vec![MARK.into()], max_scan, ..Default::default() }),
+        on_event: Some(Arc::new(move |e: &Event| seen.lock().unwrap().push(e.clone()))),
+        ..Default::default()
+    }
+}
+
+fn summary(seen: &Seen) -> String {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == "response_tripwire")
+        .map(|e| match &e.reason {
+            Some(r) => format!("{}:{}", e.action, r),
+            None => format!("{}/{}", e.action, e.ref_id.clone().unwrap_or_default()),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+async fn app(req: HttpRequest) -> HttpResponse {
+    let q = req.query_string().to_string();
+    let ae = req.headers().get("accept-encoding").map(|v| v.to_str().unwrap_or("").to_string()).unwrap_or_default();
+    let range = req.headers().contains_key("range");
+    match req.path() {
+        "/hit" => HttpResponse::Ok().content_type("text/plain").body(format!("dump: {} end", MARK)),
+        "/clean" => HttpResponse::Ok().content_type("text/plain").body("all quiet here"),
+        "/stream-hit" => {
+            let parts: Vec<Result<Bytes, actix_web::Error>> = vec![Ok(Bytes::from_static(b"row 1, ")), Ok(Bytes::from("CANARY_7f3a")), Ok(Bytes::from("9b2c4d, row 3"))];
+            HttpResponse::Ok().content_type("text/plain").streaming(stream::iter(parts))
+        }
+        "/stream-clean" => {
+            let parts: Vec<Result<Bytes, actix_web::Error>> = vec![Ok(Bytes::from_static(b"row 1, ")), Ok(Bytes::from_static(b"row 2"))];
+            HttpResponse::Ok().content_type("text/plain").streaming(stream::iter(parts))
+        }
+        "/long" => {
+            // 300 clean bytes, then the marker: past a 256-byte budget
+            let parts: Vec<Result<Bytes, actix_web::Error>> = vec![Ok(Bytes::from(vec![b'a'; 300])), Ok(Bytes::from(MARK))];
+            HttpResponse::Ok().content_type("text/plain").streaming(stream::iter(parts))
+        }
+        "/sse" => HttpResponse::Ok().content_type("text/event-stream").body(format!("data: {}\n\n", MARK)),
+        "/gzip" => HttpResponse::Ok().content_type("text/plain").insert_header(("content-encoding", "gzip")).body(vec![0x1f, 0x8b, 0, 0]),
+        "/sjis" => HttpResponse::Ok().content_type("text/plain; charset=shift_jis").body("plain"),
+        "/partial" => HttpResponse::PartialContent().content_type("text/plain").insert_header(("content-range", "bytes 0-4/10")).body("hello"),
+        "/offload" => HttpResponse::Ok().insert_header(("x-accel-redirect", "/protected/f")).finish(),
+        "/empty" => HttpResponse::NoContent().finish(),
+        _ => HttpResponse::Ok().insert_header(("x-ae", ae)).insert_header(("x-range", range.to_string())).body(q),
+    }
+}
+
+async fn call(o: Options, path: &str, headers: &[(&str, &str)]) -> (u16, Vec<(String, String)>, Bytes) {
+    let svc = test::init_service(App::new().wrap(xdefend::actix::XDefend::new(o)).default_service(web::to(app))).await;
+    let mut r = test::TestRequest::get().uri(path);
+    for (k, v) in headers {
+        r = r.insert_header((*k, *v));
+    }
+    let res = test::call_service(&svc, r.to_request()).await;
+    let status = res.status().as_u16();
+    let hs = res.headers().iter().map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string())).collect();
+    let body = to_bytes(res.into_body()).await.unwrap_or_default();
+    (status, hs, body)
+}
+
+fn run<F: std::future::Future>(f: F) -> F::Output {
+    actix_web::rt::System::new().block_on(f)
+}
+
+#[test]
+fn actix_tripwire_block_positive_quiet_and_over_budget() {
+    run(async {
+        let seen: Seen = Default::default();
+        let (st, hs, body) = call(opts(Mode::Block, None, &seen), "/hit", &[]).await;
+        assert_eq!(st, 403);
+        assert_eq!(&body[..], b"Forbidden");
+        assert!(hs.iter().any(|(k, v)| k == "content-type" && v.starts_with("text/plain")));
+        assert_eq!(summary(&seen), "blocked/1");
+
+        let seen: Seen = Default::default();
+        let (st, _, body) = call(opts(Mode::Block, None, &seen), "/clean", &[]).await;
+        assert_eq!((st, &body[..]), (200, &b"all quiet here"[..]));
+        assert_eq!(summary(&seen), "");
+
+        // a streaming body with the marker split across chunks is held and refused
+        let seen: Seen = Default::default();
+        let (st, _, body) = call(opts(Mode::Block, None, &seen), "/stream-hit", &[]).await;
+        assert_eq!((st, &body[..]), (403, &b"Forbidden"[..]));
+        assert_eq!(summary(&seen), "blocked/1");
+
+        let seen: Seen = Default::default();
+        let (st, _, body) = call(opts(Mode::Block, None, &seen), "/stream-clean", &[]).await;
+        assert_eq!((st, &body[..]), (200, &b"row 1, row 2"[..]));
+        assert_eq!(summary(&seen), "");
+
+        // over budget: only the first max_scan bytes are judged; the rest streams through, never held
+        let seen: Seen = Default::default();
+        let (st, _, body) = call(opts(Mode::Block, Some(256.0), &seen), "/long", &[]).await;
+        assert_eq!(st, 200);
+        assert_eq!(body.len(), 300 + MARK.len());
+        assert_eq!(summary(&seen), "");
+    });
+}
+
+#[test]
+fn actix_tripwire_observe_and_event_stream_record_a_delivered_marker() {
+    run(async {
+        let seen: Seen = Default::default();
+        let (st, _, body) = call(opts(Mode::Observe, None, &seen), "/stream-hit", &[]).await;
+        assert_eq!(st, 200);
+        assert!(String::from_utf8_lossy(&body).contains(MARK));
+        assert_eq!(summary(&seen), "observed/1");
+
+        let seen: Seen = Default::default();
+        let (st, _, body) = call(opts(Mode::Block, None, &seen), "/sse", &[]).await;
+        assert_eq!(st, 200, "a block-mode event stream goes live");
+        assert!(String::from_utf8_lossy(&body).contains(MARK));
+        assert_eq!(summary(&seen), "observed/1");
+
+        let seen: Seen = Default::default();
+        let (st, _, _) = call(opts(Mode::Observe, None, &seen), "/clean", &[]).await;
+        assert_eq!(st, 200);
+        assert_eq!(summary(&seen), "");
+    });
+}
+
+#[test]
+fn actix_tripwire_is_never_silent() {
+    run(async {
+        for (path, want) in [("/gzip", "not_scannable:encoding"), ("/sjis", "not_scannable:charset"), ("/partial", "not_scannable:partial"), ("/offload", "not_scannable:offload")] {
+            for mode in [Mode::Block, Mode::Observe] {
+                let seen: Seen = Default::default();
+                let (st, _, _) = call(opts(mode, None, &seen), path, &[]).await;
+                assert!(st == 200 || st == 206, "{} {:?}: {}", path, mode, st);
+                assert_eq!(summary(&seen), want, "{} {:?}", path, mode);
+            }
+        }
+        // no body: nothing can leave, no event
+        let seen: Seen = Default::default();
+        let (st, _, _) = call(opts(Mode::Block, None, &seen), "/empty", &[]).await;
+        assert_eq!(st, 204);
+        assert_eq!(summary(&seen), "");
+    });
+}
+
+#[test]
+fn actix_tripwire_block_mode_hides_range_and_asks_for_identity() {
+    run(async {
+        let seen: Seen = Default::default();
+        let (_, hs, _) = call(opts(Mode::Block, None, &seen), "/echo", &[("range", "bytes=0-1"), ("accept-encoding", "gzip")]).await;
+        let h = |n: &str| hs.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone()).unwrap_or_default();
+        assert_eq!(h("x-ae"), "identity");
+        assert_eq!(h("x-range"), "false");
+        let (_, hs, _) = call(opts(Mode::Observe, None, &seen), "/echo", &[("range", "bytes=0-1"), ("accept-encoding", "gzip")]).await;
+        let h = |n: &str| hs.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone()).unwrap_or_default();
+        assert_eq!(h("x-ae"), "gzip", "observe mode never changes the request");
+        assert_eq!(h("x-range"), "true");
+    });
+}
+
+#[test]
+fn actix_tripwire_keeps_a_sized_body_sized() {
+    // the released body keeps its Content-Length (BodySize::Sized), so a clean response is not switched to chunked
+    run(async {
+        let seen: Seen = Default::default();
+        let svc = test::init_service(App::new().wrap(xdefend::actix::XDefend::new(opts(Mode::Block, None, &seen))).default_service(web::to(app))).await;
+        let res = test::call_service(&svc, test::TestRequest::get().uri("/clean").to_request()).await;
+        assert_eq!(res.response().body().size(), BodySize::Sized(14));
+    });
+}

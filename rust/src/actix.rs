@@ -12,9 +12,21 @@
 //! extensions as `xdefend::Report`. A blocked request's unread payload is drained (only what has already arrived, at
 //! most 4 MiB and 1024 chunks) before the answer, which then closes the connection. Whether a request has a body is
 //! read from the payload itself, never from Content-Length / Transfer-Encoding alone (an HTTP/2 body has neither).
+//!
+//! The RESPONSE TRIPWIRE (`Options::response_tripwire`) scans every response body this middleware wraps, streaming
+//! bodies included: block mode holds the body's chunks until `max_scan` bytes or its end (a chunk that crosses
+//! `max_scan` is held whole, the rest of the stream is never held), then refuses (403) or releases them; observe mode
+//! and a block-mode `text/event-stream` are delivered as they come, their first `max_scan` bytes counted (a delivered
+//! marker = `observed`, also when the client disconnects). A body past `max_scan` is never buffered: only its first
+//! `max_scan` bytes are judged. Block mode hides `Range` / `If-Range` / `Accept-Charset` and charset parameters in
+//! `Accept`, and asks for `identity`. Not_scannable events (`Event::reason`): `encoding`, `charset`, `partial`,
+//! `offload` (the body it holds still scanned) and `upgrade` (a 101). Mount `Compress` OUTSIDE this middleware
+//! (`.wrap(xdefend)` first, then `.wrap(Compress::default())`: actix runs the last wrap first).
 
 use crate::inspect::{Inspection, Replay, Report, RequestHead};
-use actix_web::body::EitherBody;
+use crate::tripwire::{charset_of, charset_warning, encoded_as, event_stream, not_scannable_warning, offload_warning, partial_warning, Counter, OFFLOAD};
+use crate::Info;
+use actix_web::body::{BodySize, BoxBody, EitherBody, MessageBody};
 use actix_web::dev::{forward_ready, Payload, Service, ServiceRequest, ServiceResponse, Transform};
 use actix_web::error::PayloadError;
 use actix_web::http::header::{ContentDisposition, HeaderValue};
@@ -22,7 +34,10 @@ use actix_web::{HttpMessage, HttpResponse};
 use bytes::Bytes;
 use futures_util::future::{ready, FutureExt, LocalBoxFuture, Ready};
 use futures_util::stream::{self, StreamExt};
+use std::collections::VecDeque;
+use std::pin::Pin;
 use std::rc::Rc;
+use std::task::{Context, Poll};
 use std::sync::Arc;
 
 const DRAIN_MAX: usize = 4 << 20;
@@ -56,7 +71,7 @@ impl XDefend {
 impl<S, B> Transform<S, ServiceRequest> for XDefend
 where
     S: Service<ServiceRequest, Response = ServiceResponse<B>, Error = actix_web::Error> + 'static,
-    B: 'static,
+    B: MessageBody + 'static,
 {
     type Response = ServiceResponse<EitherBody<B>>;
     type Error = actix_web::Error;
@@ -82,7 +97,7 @@ fn replay_stream(mut replay: Replay) -> impl futures_util::Stream<Item = Result<
 impl<S, B> Service<ServiceRequest> for XDefendMiddleware<S>
 where
     S: Service<ServiceRequest, Response = ServiceResponse<B>, Error = actix_web::Error> + 'static,
-    B: 'static,
+    B: MessageBody + 'static,
 {
     type Response = ServiceResponse<EitherBody<B>>;
     type Error = actix_web::Error;
@@ -158,9 +173,9 @@ where
                 }
                 return Ok(req.into_response(res.body(r.text)).map_into_right_body());
             }
-            // the response tripwire is not built into the actix adapter yet: never silent, each response gets a
-            // not_scannable event (on_error told once)
+            // the response tripwire (opt-in): the request as its events read it
             let trip = guard.trip.as_ref().map(|_| ins.event_info());
+            let block = trip.is_some() && guard.mode() == crate::Mode::Block;
             let replayed = replay_stream(ins.into_replay());
             let tail: futures_util::stream::LocalBoxStream<'static, Result<Bytes, PayloadError>> = match err {
                 Some(e) => Box::pin(stream::once(async move { Err(e) })),
@@ -170,11 +185,189 @@ where
             let all: futures_util::stream::LocalBoxStream<'static, Result<Bytes, PayloadError>> = Box::pin(replayed.chain(tail));
             req.set_payload(Payload::from(all));
             req.extensions_mut().insert::<Report>(report);
-            let res = service.call(req).await?;
-            if let Some(info) = trip {
-                guard.trip_not_scannable(&info, "unscanned", "response tripwire: the actix-web adapter cannot scan responses yet, so every response is delivered unscanned (each gets a not_scannable event); use the tower layer (axum, hyper) for the tripwire");
+            if block {
+                hide_for_scan(req.headers_mut());
             }
-            Ok(res.map_into_left_body())
+            let res = service.call(req).await?;
+            match trip {
+                Some(info) => Ok(respond(guard, info, block, res).await),
+                None => Ok(res.map_into_left_body()),
+            }
         })
     }
+}
+
+/// block mode: the app sees no Range / If-Range / Accept-Charset, no charset parameter in Accept, and
+/// Accept-Encoding: identity, so the body it writes is whole, plain and in a charset the scan reads
+fn hide_for_scan(h: &mut actix_web::http::header::HeaderMap) {
+    use actix_web::http::header;
+    h.remove(header::RANGE);
+    h.remove(header::IF_RANGE);
+    h.remove(header::ACCEPT_CHARSET);
+    h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+    let acc: Vec<String> = h.get_all(header::ACCEPT).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).collect();
+    if acc.iter().any(|a| a.to_ascii_lowercase().contains("charset")) {
+        if let Ok(v) = HeaderValue::from_str(&crate::tripwire::strip_accept_charset(&acc.join(", "))) {
+            h.insert(header::ACCEPT, v);
+        }
+    }
+}
+
+fn header_text(h: &actix_web::http::header::HeaderMap, name: actix_web::http::header::HeaderName) -> String {
+    h.get_all(name).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).collect::<Vec<_>>().join(", ")
+}
+
+type BoxErr = Box<dyn std::error::Error>;
+
+/// The app's body under the tripwire: the chunks held for the scan first (block mode), then the rest of the stream,
+/// its first max_scan bytes counted where a delivered marker must still be recorded (observe, event stream).
+struct TripBody<B> {
+    held: VecDeque<Bytes>,
+    err: Option<BoxErr>,
+    rest: Option<Pin<Box<B>>>,
+    /// the app body's size before any chunk was read (a Sized body keeps its Content-Length)
+    size: BodySize,
+    sent: u64,
+    counter: Option<Counter>,
+}
+
+impl<B> Unpin for TripBody<B> {}
+
+impl<B: MessageBody> MessageBody for TripBody<B> {
+    type Error = BoxErr;
+
+    fn size(&self) -> BodySize {
+        match self.size {
+            BodySize::Sized(n) => BodySize::Sized(n.saturating_sub(self.sent)),
+            s => s,
+        }
+    }
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, BoxErr>>> {
+        let this = self.get_mut();
+        if let Some(b) = this.held.pop_front() {
+            this.sent += b.len() as u64;
+            return Poll::Ready(Some(Ok(b)));
+        }
+        if let Some(e) = this.err.take() {
+            return Poll::Ready(Some(Err(e)));
+        }
+        let r = match this.rest.as_mut() {
+            Some(r) => r,
+            None => {
+                if let Some(c) = this.counter.as_mut() {
+                    c.report();
+                }
+                return Poll::Ready(None);
+            }
+        };
+        match r.as_mut().poll_next(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(Ok(b))) => {
+                this.sent += b.len() as u64;
+                if let Some(c) = this.counter.as_mut() {
+                    c.note(&b);
+                }
+                Poll::Ready(Some(Ok(b)))
+            }
+            Poll::Ready(Some(Err(e))) => {
+                this.rest = None;
+                if let Some(c) = this.counter.as_mut() {
+                    c.report();
+                }
+                Poll::Ready(Some(Err(e.into())))
+            }
+            Poll::Ready(None) => {
+                this.rest = None;
+                if let Some(c) = this.counter.as_mut() {
+                    c.report();
+                }
+                Poll::Ready(None)
+            }
+        }
+    }
+}
+
+/// The tripwire over one response of the inner service (`info` = the request, for the event). FAIL OPEN: scanning
+/// panics count 0 (trip_count); a body error while holding still scans what is held first.
+async fn respond<B: MessageBody + 'static>(g: Arc<crate::XDefend>, info: Info, block: bool, res: ServiceResponse<B>) -> ServiceResponse<EitherBody<B>> {
+    use actix_web::http::{header, StatusCode};
+    if res.status() == StatusCode::SWITCHING_PROTOCOLS {
+        g.trip_not_scannable(&info, "upgrade", &not_scannable_warning("an upgraded connection"));
+        return res.map_into_left_body();
+    }
+    if let Some(enc) = encoded_as(res.headers().get_all(header::CONTENT_ENCODING).map(|v| v.as_bytes())) {
+        g.trip_not_scannable(&info, "encoding", &not_scannable_warning(&format!("{}-encoded", enc)));
+        return res.map_into_left_body();
+    }
+    let offload = OFFLOAD.iter().any(|h| res.headers().get_all(*h).any(|v| !String::from_utf8_lossy(v.as_bytes()).trim().is_empty()));
+    let size = res.response().body().size();
+    if matches!(size, BodySize::None) || size == BodySize::Sized(0) {
+        // no body of its own (204 / 304 / HEAD / empty): nothing the guard sees can leave, but an offloaded file can
+        if offload {
+            g.trip_not_scannable(&info, "offload", &offload_warning());
+        }
+        return res.map_into_left_body();
+    }
+    let ct = header_text(res.headers(), header::CONTENT_TYPE);
+    let (cs, flag) = match charset_of(&ct) {
+        Ok(cs) => (cs, None),
+        Err(name) => (crate::tripwire::Charset::Utf8, Some(("charset", charset_warning(&name)))),
+    };
+    let partial = res.status() == StatusCode::PARTIAL_CONTENT || res.headers().contains_key(header::CONTENT_RANGE);
+    let flag = flag.or_else(|| partial.then(|| ("partial", partial_warning())));
+    let (req, res) = res.into_parts();
+    let (head, body) = res.into_parts();
+    let mut body = Box::pin(body);
+    if !block || event_stream(&ct) {
+        let flag = if offload {
+            g.trip_not_scannable(&info, "offload", &offload_warning());
+            None
+        } else {
+            flag
+        };
+        let t = TripBody { held: VecDeque::new(), err: None, rest: Some(body), size, sent: 0, counter: Some(Counter::new(g, info, cs, flag)) };
+        return ServiceResponse::new(req, head.set_body(BoxBody::new(t))).map_into_right_body();
+    }
+    // block mode: hold the chunks until max_scan bytes or the end, then refuse or release them
+    let cap = g.trip_cap();
+    let (mut held, mut buf, mut err): (VecDeque<Bytes>, Vec<u8>, Option<BoxErr>) = (VecDeque::new(), Vec::new(), None);
+    let mut ended = false;
+    while buf.len() < cap {
+        match futures_util::future::poll_fn(|cx| body.as_mut().poll_next(cx)).await {
+            None => {
+                ended = true;
+                break;
+            }
+            Some(Ok(b)) => {
+                let room = cap - buf.len();
+                buf.extend_from_slice(&b[..b.len().min(room)]);
+                held.push_back(b);
+            }
+            Some(Err(e)) => {
+                err = Some(e.into());
+                ended = true;
+                break;
+            }
+        }
+    }
+    let n = g.trip_count(&buf, cs);
+    if n > 0 {
+        drop(body);
+        drop(held);
+        g.trip_event(&info, "blocked", n);
+        let sp = crate::spec::spec();
+        let r = HttpResponse::build(StatusCode::from_u16(sp.blocked.status).unwrap_or(StatusCode::FORBIDDEN)).insert_header((header::CONTENT_TYPE, sp.content_type.clone())).body(sp.blocked.text.clone());
+        return ServiceResponse::new(req, r).map_into_right_body();
+    }
+    if offload {
+        g.trip_not_scannable(&info, "offload", &offload_warning());
+    } else if let Some((r, w)) = flag {
+        if !buf.is_empty() {
+            g.trip_not_scannable(&info, r, &w);
+        }
+    }
+    let rest = if ended { None } else { Some(body) };
+    let t = TripBody { held, err, rest, size, sent: 0, counter: None };
+    ServiceResponse::new(req, head.set_body(BoxBody::new(t))).map_into_right_body()
 }

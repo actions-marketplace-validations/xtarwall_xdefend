@@ -63,5 +63,9 @@ name = "actix_cases"
 required-features = ["actix"]
 
 [[test]]
+name = "actix_tripwire"
+required-features = ["actix"]
+
+[[test]]
 name = "axum_ip"
 required-features = ["axum"]

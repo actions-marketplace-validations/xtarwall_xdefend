@@ -1123,7 +1123,7 @@ case marked `requires` runs only in the ports that advertise that capability).
   `partial` (a 206 / `Content-Range` body), `offload` (an `X-Accel-Redirect` / `X-Sendfile` / `X-LiteSpeed-Location` /
   `X-Lighttpd-Send-File` header: the front server sends a file the guard never sees; every runtime), `upgrade` (a 101
   or hijacked connection; Go, JVM, .NET, Ruby (a Rack hijack), Rust), `unscanned` (Go `Check`, which cannot see the
-  response; Python: a body sent before the head; Rust: the actix-web adapter), `async` (JVM after `startAsync()`;
+  response (`CheckWrap` can); Python: a body sent before the head; Rust: the plain tower layer), `async` (JVM after `startAsync()`;
   Python: a Django async streaming response), `file` (Python: an ASGI pathsend), `stream` (PHP: a non-seekable PSR-15
   body or an unreadable file response; Ruby: a Rack 3 streaming body), `buffer` (PHP: the app removed the guard's
   output buffer, or output buffering could not start), and `scan_timeout` (JavaScript Worker). The feeds formatters
@@ -1171,9 +1171,10 @@ Each port's own README has the full detail; the residuals below are copied from 
   `"partial"`, `"offload"`, `"upgrade"` or `"unscanned"` on a not_scannable tripwire event; `OnError` is warned once per
   guard per reason. The content encoding is
   read from the app's headers before the head leaves the guard, so compression mounted outside does not switch the scan
-  off. A multipart form the handler parses on the block-mode request is removed when it returns. Left: the tripwire runs
-  in `Middleware` only: `Check` cannot see the response, so with the option set every request it lets through gets a
-  not_scannable event with reason `"unscanned"` (and one `OnError` warning); `OnTimeout` has no effect.
+  off. A multipart form the handler parses on the block-mode request is removed when it returns. Any other framework:
+  `pass, w2, r2, done := g.CheckWrap(w, r)`, then `defer done()` and run the handler on `w2` / `r2` (the same scan as
+  `Middleware`). Left: plain `Check` cannot see the response, so with the option set every request it lets through
+  gets a not_scannable event with reason `"unscanned"` (and one `OnError` warning); `OnTimeout` has no effect.
 - **Java / Kotlin (Jakarta Servlet)** — `XDefend.create(new Options().mode(Mode.BLOCK).responseTripwire(List.of(...)))`
   in an `XDefendFilter`. Scans the servlet output stream and writer (the writer encodes straight into the byte path, so a
   flush, a reset or the end sees exactly what was printed), as UTF-8 and in the response's charset; a flush
@@ -1226,8 +1227,9 @@ Each port's own README has the full detail; the residuals below are copied from 
   Shift_JIS) is still searched as UTF-8 and a clean, non-empty body is then `not_scannable`; so are a clean 206 /
   `Content-Range` body (`partial`), a 101 upgrade (`upgrade`) and an offloaded response (`offload`, the body it holds
   still scanned). `Event::reason` names why. Block mode hides `Range` / `If-Range` / `Accept-Charset`, removes charset
-  parameters from `Accept` and asks for `identity`. Left: the actix-web adapter cannot scan responses yet (with the option set
-  every response it serves gets `not_scannable`); `on_timeout` has no effect.
+  parameters from `Accept` and asks for `identity`. The actix-web middleware (`xdefend::actix::XDefend`) runs the same
+  scan on any `MessageBody`, streaming bodies included (held up to `max_scan`, never more). Left: `on_timeout` has no
+  effect.
 - **.NET (ASP.NET Core)** — `builder.Services.AddXDefend(o => o.Mode(Mode.Block).ResponseTripwire(new[] { ... }))`.
   Scans `Response.Body`, `Response.BodyWriter`, `SendFileAsync` and `CompleteAsync` (and error pages written by an
   exception handler inside the guard), as UTF-8 and in a charset .NET decodes (UTF-16, UTF-32, ISO-8859-1); an explicit
