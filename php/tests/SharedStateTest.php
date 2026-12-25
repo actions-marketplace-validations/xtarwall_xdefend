@@ -732,6 +732,11 @@ function xdApcuReplayCase(XdApcuView $v, string $name): void
             file_put_contents($nfile($dir, $pre), '4'); // blob n 2 is two below: not the last committed one
             T::eq(null, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '198.51.100.32'))['respond'], 'write in flight, blob older than counter - 1: empty');
             T::eq(0, $stale($errs), 'write in flight, older blob: not reported while the lock is held');
+            // CARD-XD024E: a counter file that will not read while the lock is held (as in a rename caught mid-way) is
+            // not settled at once: the MAC-valid blob holds the block, nothing reported (COUNTER_BAD needs the lock)
+            file_put_contents($nfile($dir, $pre), 'junk');
+            T::eq(403, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '198.51.100.32'))['respond']['status'] ?? null, 'counter unreadable while the lock is held: the MAC-valid blob is read, the block holds');
+            T::eq(0, count(array_keys($errs, XDefend\SharedState::COUNTER_BAD, true)), 'counter unreadable while the lock is held: not reported');
             file_put_contents($nfile($dir, $pre), '3');
         } finally {
             flock($lk, LOCK_UN);
@@ -751,6 +756,9 @@ function xdApcuReplayCase(XdApcuView $v, string $name): void
             unlink($nfile($dir, $pre));
             $v->put($pre . 'r:aa', hash_hmac('sha256', 'xdefend-state:aa:' . $json, $key) . '.' . $json, 600);
             $v->put($pre . 'n:aa', $bad);
+            // CARD-XD024E: the read reference in the upgrade window is bounded too: an out-of-range copy is no reference
+            T::eq(403, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '198.51.100.32'))['respond']['status'] ?? null, 'upgrade read: APCu copy ' . var_export($bad, true) . ' ignored, the 0.1.8 blob is read');
+            T::eq(0, $stale($errs), 'upgrade read: no STALE from an out-of-range copy');
             xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/admin-old', '198.51.100.37'));
             T::eq('3', @file_get_contents($nfile($dir, $pre)), 'seed: APCu copy ' . var_export($bad, true) . ' ignored, the file starts at blob n 2 + 1');
             T::eq(403, xdSharedGuard($dir, $errs, $apcu)->decide(xdReq('/', '198.51.100.37'))['respond']['status'] ?? null, 'seed ' . $i . ': the store reads on');
@@ -1023,7 +1031,7 @@ T::test('shared state: real APCu stress: 4 writers rewrite a blocked record whil
     }
     $t0 = microtime(true);
     $s = xdApcuStress();
-    echo sprintf("     (stress: %d reads, %d writes, %d busy, %.1f s)\n", $s['reads'], $s['writes'], $s['busy'], microtime(true) - $t0);
+    echo sprintf("     (stress: %d reads, %d open, %d writes, %d busy, %d lost, reports %s, %.1f s)\n", $s['reads'], $s['open'], $s['writes'], $s['busy'], $s['lost'], json_encode($s['reports']), microtime(true) - $t0);
     T::eq([], $s['crash'], 'stress: every process finished');
     T::ok($s['reads'] >= 2000, 'stress: enough reads ran (' . $s['reads'] . ')');
     T::ok($s['writes'] >= 200, 'stress: the writers really wrote (' . $s['writes'] . ')');

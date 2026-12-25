@@ -15,9 +15,14 @@
   cannot be read fails closed (that record reads as empty and is not written, told once; removing the file resets it);
   a write APCu refuses after its count is raised, or a worker killed in between, leaves that record empty until the
   next write; a counter file removed by a temp-folder cleaner restarts the count from the APCu copy (taken only as a
-  whole number below 10^15; at 1 if that is gone too), after which an older blob can be trusted again. While a write
-  is in flight a reader retries for about 1 ms, then reads the last committed blob (one count below), so a blocked
-  caller stays blocked while its own record is rewritten. Upgrade: a record's 0.1.8 blob is read against the APCu
+  whole number below 10^15; at 1 if that is gone too), after which an older blob can be trusted again. Reads follow
+  one rule: a reader that is not sure (a write in flight, a counter file caught mid-rename) never reads an active
+  block as gone; it settles under the record's lock (shared, non-blocking, ~1 ms of retries), and only there reports
+  a replay or an unreadable counter; with the lock busy the whole time it reads the newest MAC-valid blob at one count
+  below the counter (the last committed), so a blocked caller stays blocked while its own record is rewritten (a
+  real-APCu stress test: 4 writer processes, 4 readers, 10 000 reads, not one open; the head before this failed 534 of
+  them). The limit this leaves: during such a busy spell a copy of exactly the previous blob put back by an APCu writer
+  can be read (it undoes that one write; blocks and holds end only by their time, so it brings none back). Upgrade: a record's 0.1.8 blob is read against the APCu
   counter until its first 0.1.9 write (a missing counter file never counts as 0); that write starts the file above
   both counts and switches the record to a new MAC no 0.1.8 blob passes. A write APCu refuses (memory full) is now
   reported once to `onError`

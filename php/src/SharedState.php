@@ -24,9 +24,10 @@ namespace XDefend;
  *   blob is MACed with the key from the 0600 file (the key itself is never put in APCu) and written only under an
  *   owned lock (same bounded retry) plus the record's file lock; its freshness counter is a 0600 file beside the key,
  *   raised BEFORE the blob is stored (see fresh()), so an APCu writer cannot get an older blob of a record trusted again
- *   (limits in fresh()); while a write is in flight a reader retries briefly, then reads the last committed blob
- *   (counter - 1), so a block is not forgotten during its own record's rewrite; a counter file that cannot be read
- *   fails closed (that record empty and not written).
+ *   (limits in fresh()); a reader that is not sure (a write in flight, a counter file caught mid-rename) never reads
+ *   an active block as gone: it settles under the record's lock, else reads the newest MAC-valid blob it saw (the
+ *   one rule, see apcuRead()); a counter file that still cannot be read with the lock held fails closed (that record
+ *   empty and not written).
  *
  * What a record holds: per source key, the time a decoy block ends, the time a 429 hold ends and the repeat-match window,
  * with the source's two network keys. Never a body, a path, a header or a secret: source keys (the IP, its /24 and
@@ -97,6 +98,8 @@ final class SharedState
     private const COUNT_MAX = 999999999999999999;
     /** a seed part (the APCu copy, a blob's count) is taken only below this (REVIEW-AUTO-XD024 5) */
     private const SEED_MAX = 1000000000000000;
+    /** fileCount(): the open + inode check is tried this many times (a rename between them is a write, not a fault) */
+    private const COUNT_TRIES = 4;
     /** apcu_store() refused the record (APCu memory full or the entry too big) */
     public const APCU_FULL = 'xdefend shared state: APCu refused the write (cache full?); this change kept in this request only';
     private const VERSION = 2;
@@ -597,26 +600,35 @@ final class SharedState
     private function fileCount(string $rid)
     {
         $path = $this->file('n-' . $rid);
-        clearstatcache(true, $path);
-        if (is_link($path)) {
-            return null;
+        // a writer replaces the file by rename(), so an open can land on the old inode while the path already names the
+        // new one (checkHandle() then sees two inodes): that is a timing matter, so the open and the check are tried
+        // again (REVIEW-AUTO-XD024 7). Content that is not a count is never a timing matter (every write is whole).
+        for ($try = 0; $try < self::COUNT_TRIES; $try++) {
+            clearstatcache(true, $path);
+            if (is_link($path)) {
+                return null;
+            }
+            if (!file_exists($path)) {
+                return false;
+            }
+            $h = @fopen($path, 'rb');
+            if ($h === false) {
+                continue;
+            }
+            $s = null;
+            try {
+                $this->checkHandle($h, $path);
+                $s = self::slurp($h, 32);
+            } catch (\RuntimeException $e) {
+                // swapped between the open and the check (or not a plain file of ours: still so on the last try)
+            } finally {
+                fclose($h);
+            }
+            if ($s !== null) {
+                return preg_match('/^[0-9]{1,18}$/D', $s) === 1 ? (int) $s : null;
+            }
         }
-        if (!file_exists($path)) {
-            return false;
-        }
-        $h = @fopen($path, 'rb');
-        if ($h === false) {
-            return file_exists($path) ? null : false;
-        }
-        try {
-            $this->checkHandle($h, $path);
-            $s = self::slurp($h, 32);
-        } catch (\RuntimeException $e) {
-            return null;
-        } finally {
-            fclose($h);
-        }
-        return preg_match('/^[0-9]{1,18}$/D', $s) === 1 ? (int) $s : null;
+        return null;
     }
 
     /** a seed part (REVIEW-AUTO-XD024 5): an int 0 < x < SEED_MAX, else 0 (ignored) @param mixed $x */
@@ -627,47 +639,54 @@ final class SharedState
 
     /**
      * the reference and the blob, read in that order, checked but not reported: 'st' = none (no blob) | ok | mac (failed
-     * its MAC) | stale (below the reference) | counter (the counter file exists but cannot be read: fail closed, the
-     * blob is not read); 't' = the tables when ok or stale (or null when unreadable: decode() told it); 'f' =
-     * fileCount(); 'c' = the reference compared against; 'n' = the count of a blob that passed its MAC (null otherwise)
-     * @return array{st:string,t:?array,f:int|false|null,c:mixed,n:?int}
+     * its MAC) | stale (below the reference) | counter (the counter file exists but cannot be read; the blob is still
+     * read and checked against the v3 MAC, so 't' / 'n' say whether it is a MAC-valid one); 't' = the tables when the
+     * MAC passed (or null when unreadable: decode() told it); 'f' = fileCount(); 'c' = the reference compared against;
+     * 'n' = the count of a blob that passed its MAC (null otherwise). With no counter file (the upgrade window from
+     * 0.1.8) the reference is the APCu copy only as an int 0 < x < 10**15 (else 0), and never below $floor, the newest
+     * MAC-verified count this read has already seen (handoff gap 2: a reference set back cannot let an older blob win).
+     * @return array{st:string,t:?array,f:int|false|null,c:?int,n:?int}
      */
-    private function apcuLoad(string $rid): array
+    private function apcuLoad(string $rid, int $floor = 0): array
     {
         $f = $this->fileCount($rid);
-        if ($f === null) {
-            return ['st' => 'counter', 't' => null, 'f' => null, 'c' => null, 'n' => null];
-        }
-        // the reference: the counter file; when there is none yet (0.1.8's state), the APCu copy (raw)
-        $c = is_int($f) ? $f : self::apcu('fetch', $this->apcuName('n:' . $rid));
+        $c = is_int($f) ? $f : ($f === false ? max(self::seedPart(self::apcu('fetch', $this->apcuName('n:' . $rid))), $floor) : null);
         $v = self::apcu('fetch', $this->apcuName('r:' . $rid));
+        $st = $f === null ? 'counter' : null;
         if (!is_string($v)) {
-            return ['st' => 'none', 't' => null, 'f' => $f, 'c' => $c, 'n' => null];
+            return ['st' => $st ?? 'none', 't' => null, 'f' => $f, 'c' => $c, 'n' => null];
         }
         // the MAC of 0.1.8 and earlier only while no counter file exists; from the first 0.1.9 write on, the v3 one
         $t = $this->unmac($v, $rid, $f === false);
         if ($t === false) {
-            return ['st' => 'mac', 't' => null, 'f' => $f, 'c' => $c, 'n' => null];
+            return ['st' => $st ?? 'mac', 't' => null, 'f' => $f, 'c' => $c, 'n' => null];
         }
         if ($t === null) {
-            return ['st' => 'none', 't' => null, 'f' => $f, 'c' => $c, 'n' => null];
+            return ['st' => $st ?? 'none', 't' => null, 'f' => $f, 'c' => $c, 'n' => null];
         }
-        $n = $t['n'] ?? 0;
+        // a 0.1.7 blob has no count (0 while no counter file exists); every v3 blob carries one
+        $n = $t['n'] ?? ($f === false ? 0 : null);
         unset($t['n']);
         $cn = is_int($n) ? $n : null;
-        return ['st' => self::fresh($n, $c) ? 'ok' : 'stale', 't' => $t, 'f' => $f, 'c' => $c, 'n' => $cn];
+        return ['st' => $st ?? (self::fresh($cn, $c, is_int($f)) ? 'ok' : 'stale'), 't' => $t, 'f' => $f, 'c' => $c, 'n' => $cn];
     }
 
     /**
-     * APCu read: the counter is raised BEFORE the blob is stored (apcuUpdate), so a blob below its counter is either a
-     * write in flight or a replay. Told apart under the record's file lock, which an APCu writer cannot take: free =
-     * counter and blob read again under it, and a blob still below the counter (or failing its MAC) is reported and
-     * treated as empty. Held (LOCK_SH | LOCK_NB refused) = a write in flight (REVIEW-AUTO-XD024 6): the lock and the load
-     * are tried again for up to LOCK_BUDGET_NS (~1 ms, the writers' retry()), until the writer's blob is there or the
-     * lock is free; still in flight after that, the MAC-valid blob whose count is exactly counter - 1 is read: the last
-     * committed record (only one count is reserved at a time, under that lock), so a block it holds still holds while
-     * the source's own record is being rewritten. Anything else in flight (an older blob, a failed MAC) reads as empty,
-     * not reported (the next read with the lock free reports it).
+     * APCu read, ONE rule (CARD-XD024E): a reader that is not sure never reads an active block as gone. Sure means a
+     * load that is 'ok' (blob at or above its reference) or 'none' (no blob at all): returned at once. Anything else
+     * (a blob below its counter, a failed MAC, a counter file that would not read, as during a rename) is either a write
+     * in flight or a real fault, told apart only under the record's file lock, which every writer holds from reserving
+     * the count to storing the blob and which an APCu writer cannot take. So the reader tries LOCK_SH | LOCK_NB and
+     * reloads for up to LOCK_BUDGET_NS (~1 ms, the writers' own retry()):
+     * - lock taken: no write is in flight, so the load under it is the truth: 'ok' / 'none' returned; a blob below the
+     *   counter (STALE: a replay, or a write killed between reserve and store), a failed MAC, or a counter file still
+     *   unreadable (COUNTER_BAD) is reported once and that record is empty. Only here is anything reported.
+     * - lock busy: each reload that is 'ok' / 'none' ends it; a MAC-valid blob at counter - 1 (the last committed record:
+     *   one count is reserved at a time, under that lock) or, while the counter file would not read, any MAC-valid v3
+     *   blob, is remembered, the newest count kept;
+     * - still busy when the budget ends: one more reload, then the newest remembered MAC-valid blob. Empty only when no
+     *   MAC-valid candidate was ever seen (a blob two or more below the counter in flight: no write leaves that).
+     * The answer is never a blob older than one this read already verified (the newest wins).
      */
     private function apcuRead(string $rid): ?array
     {
@@ -675,23 +694,35 @@ final class SharedState
         if ($l['st'] === 'ok' || $l['st'] === 'none') {
             return $l['t'];
         }
-        if ($l['st'] === 'counter') {
-            return $this->settle($l); // the counter file is not a timing matter: fail closed now
-        }
+        $best = null;
+        $floor = 0;
+        $keep = static function (array $l) use (&$best, &$floor): void {
+            if (!is_array($l['t']) || !is_int($l['n'])) {
+                return; // nothing MAC-valid to fall back on
+            }
+            $floor = max($floor, $l['n']);
+            $usable = $l['st'] === 'ok' || $l['st'] === 'counter'
+                || ($l['st'] === 'stale' && is_int($l['f']) && $l['n'] === $l['f'] - 1);
+            if ($usable && ($best === null || $l['n'] > $best['n'])) {
+                $best = ['t' => $l['t'], 'n' => $l['n']];
+            }
+        };
+        $keep($l);
         // NB: this process may hold LOCK_EX on another handle (apcuUpdate); a blocking LOCK_SH would wait on itself
         $h = $this->open($this->file('r-' . $rid . '.lock'));
         $locked = false;
         try {
-            $done = self::retry(function () use ($h, $rid, &$l, &$locked): bool {
+            self::retry(function () use ($h, $rid, &$l, &$locked, &$floor, $keep): bool {
                 if (flock($h, LOCK_SH | LOCK_NB)) {
                     $locked = true;
                     return true;
                 }
-                $l = $this->apcuLoad($rid);
+                $l = $this->apcuLoad($rid, $floor);
+                $keep($l);
                 return $l['st'] === 'ok' || $l['st'] === 'none';
             }, self::LOCK_BUDGET_NS);
             if ($locked) {
-                $l = $this->apcuLoad($rid);
+                return $this->settle($this->apcuLoad($rid, $floor)); // no write in flight: the truth, reported
             }
         } finally {
             if ($locked) {
@@ -699,12 +730,15 @@ final class SharedState
             }
             fclose($h);
         }
-        if ($locked || $l['st'] === 'ok' || $l['st'] === 'none' || $l['st'] === 'counter') {
-            return $this->settle($l);
+        if ($l['st'] !== 'ok' && $l['st'] !== 'none') {
+            $l = $this->apcuLoad($rid, $floor); // the budget is spent: one last look
+            $keep($l);
         }
-        // still in flight after the budget: the last committed blob (count == counter - 1), else empty
-        $last = $done === false && $l['st'] === 'stale' && is_int($l['f']) && is_int($l['n']) && $l['n'] === $l['f'] - 1;
-        return $last ? $l['t'] : null;
+        if ($l['st'] === 'ok' || $l['st'] === 'none') {
+            // a 'none' after a remembered blob (the writer's store refused) or an older 'ok': the newest MAC-valid one
+            return $best !== null && ($l['st'] === 'none' || $best['n'] > $l['n']) ? $best['t'] : $l['t'];
+        }
+        return $best !== null ? $best['t'] : null; // unsure to the end: the newest MAC-valid blob, never a forgotten block
     }
 
     /** the tables of a load, or null; a failed MAC, a stale blob or an unreadable counter file is reported (once) and treated as empty */
@@ -721,27 +755,33 @@ final class SharedState
     /**
      * APCu freshness (0.1.8 item 2; 0.1.9: the reference is a counter FILE): a MACed blob whose count 'n' is below the
      * record's counter (a 0600 file beside the HMAC key, raised BEFORE every blob store under the record's file lock) is
-     * an OLDER blob written back (replay): not trusted, treated as empty and reported once (STALE), as a failed MAC is;
-     * the next write supersedes it. Because the counter is outside APCu and a count is reserved before any blob carries
-     * it, no two blobs of a record share a count while the file reads, and an APCu writer that puts an old blob back (with or without an old
-     * APCu counter) is refused. A blob with no count (0.1.7) is read only while no counter exists; a 0.1.8 blob (the old
-     * MAC) only while no counter FILE exists, against the APCu counter as 0.1.8 did. Limits: whoever can write APCu can
-     * still wipe or lock the records (treated as empty / store busy); a counter file that exists but cannot be read or
-     * holds no count fails closed (REVIEW-AUTO-XD024 5): its record is empty and not written (COUNTER_BAD, told once)
-     * until the file is removed; a write that dies between the
-     * reserve and the blob store (reported once as STALE), or that APCu refuses, leaves the record empty until the next
-     * write; a counter file REMOVED (a temp-folder cleaner, or to reset an unreadable one) fails the record's v3 blob
-     * (reported as a MAC failure) and the next write restarts the count from the APCu copy (taken only below 10**15),
-     * at 1 when that is gone too, after which an older v3 blob captured before can verify again (0.1.9 list: a random
-     * epoch per counter file bound into the MAC closes this). While a write is in flight, the blob at counter - 1 is
-     * read (see apcuRead()); the first write of a record after the upgrade from 0.1.8 is the exception: its 0.1.8 blob
-     * fails the v3 MAC once the file exists, so that one read in flight is empty.
-     * @param mixed $n the blob's count
-     * @param mixed $c the reference (read BEFORE the blob)
+     * either a write in flight or an OLDER blob written back (replay); apcuRead() tells them apart under that lock (a
+     * replay is not trusted, treated as empty and reported once, STALE, as a failed MAC is; the next write supersedes
+     * it). Because the counter is outside APCu and a count is reserved before any blob carries it, no two blobs of a
+     * record share a count while the file reads, and an APCu writer that puts an old blob back (with or without an old
+     * APCu counter) is refused whenever a reader can take the lock. Limit (CARD-XD024E): while the record's lock stays
+     * busy for a reader's whole budget (~1 ms), the reader takes the MAC-valid blob at counter - 1 as the last committed
+     * one, so a replay of exactly the previous blob can be read during that busy spell: it undoes that one write
+     * (blocks and holds end only by their time, so it brings no live one back; at most older repeat-match counts). A blob with no count (0.1.7) is read only while no counter exists; a 0.1.8 blob (the old MAC) only
+     * while no counter FILE exists, against the APCu counter as 0.1.8 did, taken only as an int 0 < x < 10**15 (else no
+     * reference). Limits: whoever can write APCu can still wipe or lock the records (treated as empty / store busy); a
+     * counter file that exists but still cannot be read or holds no count with the lock held fails closed
+     * (REVIEW-AUTO-XD024 5): its record is empty and not written (COUNTER_BAD, told once) until the file is removed (a
+     * rename caught between open and check is retried, never reported); a write that dies between the reserve and the
+     * blob store (reported once as STALE when a reader next takes the lock), or that APCu refuses, leaves the record
+     * empty until the next write; a counter file REMOVED (a temp-folder cleaner, or to reset an unreadable one) fails the
+     * record's v3 blob (reported as a MAC failure) and the next write restarts the count from the APCu copy (taken only
+     * below 10**15), at 1 when that is gone too, after which an older v3 blob captured before can verify again (0.1.9
+     * list: a random epoch per counter file bound into the MAC closes this). The first write of a record after the
+     * upgrade from 0.1.8 is the one in-flight gap: its 0.1.8 blob fails the v3 MAC once the file exists, so a reader
+     * that finds the lock busy for its whole budget in that one write reads the record as empty.
+     * @param ?int $n the blob's count
+     * @param ?int $c the reference (read BEFORE the blob)
+     * @param bool $file the reference is the counter file (every blob then carries a count of 1 or more)
      */
-    private static function fresh($n, $c): bool
+    private static function fresh(?int $n, ?int $c, bool $file): bool
     {
-        return is_int($n) && $n >= 0 && ($c === null ? $n === 0 : (is_int($c) && $n >= $c));
+        return $n !== null && $c !== null && $n >= ($file ? 1 : 0) && $n >= $c;
     }
 
     /**

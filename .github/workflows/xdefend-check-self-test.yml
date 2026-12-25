@@ -147,7 +147,7 @@ jobs:
         with:
           php-version: ${{ matrix.php }}
           coverage: none
-          extensions: apcu
+          extensions: apcu, pcntl, posix
           ini-values: apc.enable_cli=1
       - name: PHP store and shared-state tests against real APCu
         working-directory: php

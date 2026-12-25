@@ -272,24 +272,37 @@ guard object lives across requests there and already keeps the tables.
   stores the blob, which carries that count inside its MAC, so while its counter file reads no two blobs of a record
   share a count, even when a counter write fails (a full or unwritable temp folder stores nothing). A blob below the file's count (an older valid
   blob written back, even together with an older APCu counter, which is only a copy) is treated as empty, `onError` is
-  told once, as for a failed MAC, and the next write replaces it. While a write holds the record's lock (its count
-  raised, its blob, encoded and MACed beforehand, not yet stored), a reader retries for about 1 ms and then reads the
-  blob one count below, the last one committed, so a block stays in force while its own record is being rewritten; an
-  older blob seen during a write reads as empty and is not reported. A counter file that exists but cannot be read (an
-  I/O error, or it does not hold a count of at most 18 digits) fails closed: its record reads as empty, is not written
-  and `onError` is told once; remove the file to reset the record. **Limits:** someone who can write APCu can still
-  wipe or lock your records (treated as empty / store busy); a write that APCu refuses after its count is raised leaves
-  that record empty until the next write, and a worker killed between the two steps does too (reported once as a
-  replay); and a counter file removed from the folder (a temp-folder cleaner, or the reset above) makes its record's
-  blob fail the MAC check (reported) until the next write, which restarts the count from the APCu copy (used only as a
-  whole number below 10^15, else ignored): if that copy is gone as well (APCu restarted, or deleted by an APCu writer),
+  told once, as for a failed MAC, and the next write replaces it. **How a read decides (one rule):** a reader that is
+  not sure never reads an active block as gone. A blob at or above its counter, or no blob at all, is read at once.
+  Anything else (a blob below its counter, a failed MAC, a counter file caught mid-rename) may be a write in flight,
+  which holds the record's lock from raising the count to storing the blob (encoded and MACed beforehand), so the
+  reader tries for that lock (shared, non-blocking) and reloads for about 1 ms. With the lock taken no write is in
+  flight and the load under it is the answer: a blob below the counter is reported as a replay and read as empty, a
+  counter file that still does not read (an I/O error, or not a count of at most 18 digits) fails closed (that record
+  reads as empty, is not written and `onError` is told once; remove the file to reset it). With the lock busy the
+  whole time, the reader takes the newest blob that passed its MAC at one count below the counter (the last committed
+  one), or any such blob while the counter file would not read, so a block stays in force while its own record is
+  rewritten; nothing is reported then. Tested by a stress run against real APCu: 4 writer processes rewrite one
+  blocked record (about 1 000 writes) while 4 readers decide 10 000 times; not one read finds the block gone and no
+  replay or counter report appears. **Limits:** someone who can write APCu can still wipe or lock your records
+  (treated as empty / store busy); while a record's lock stays busy for a reader's whole ~1 ms, a copy of exactly the
+  previous blob put back by an APCu writer can be read during that spell (it undoes that one write; it holds no live
+  block or hold the current blob lacks, since those end only by their time, at most older repeat-match counts); a write that APCu refuses after its count is
+  raised leaves that record empty until the next write, and a worker killed between the two steps does too (reported
+  once as a replay); and a counter file removed from the folder (a temp-folder cleaner, or the reset above) makes its
+  record's blob fail the MAC check (reported) until the next write, which restarts the count from the APCu copy (used
+  only as a whole number below 10^15, else ignored): if that copy is gone as well (APCu restarted, or deleted by an
+  APCu writer),
   the count restarts at 1 and an older blob of that record captured before can be trusted again. **Upgrading from 0.1.8:** until a record's first 0.1.9 write (no counter file yet), its 0.1.8 blob is read
-  against the APCu counter, as 0.1.8 did (a missing file never counts as 0); that write starts the file above both the
+  against the APCu counter, as 0.1.8 did (a missing file never counts as 0; the copy is used only as a whole number
+  below 10^15, else there is no reference, and never below a blob count the same read has already verified); during
+  that one first write a reader that finds the lock busy for its whole ~1 ms reads the record as empty (its 0.1.8 blob
+  no longer passes once the counter file exists); that write starts the file above both the
   APCu counter and the blob's count, and from then on blobs carry a new MAC (`v3`) that no 0.1.8 blob passes. A record
   written by 0.1.7 or earlier (no count) is read until that first write. If APCu refuses a write (memory full),
   `onError` is told once, the store stays on and the change is kept for that request only.
   Tested against the real extension (APCu 5.2 locally; CI job `php-apcu` on PHP 8.2 and the latest PHP with
-  `apc.enable_cli=1`): the store tests, the replay counter, an expired lock left by a killed worker, and a `php -S` run
+  `apc.enable_cli=1`): the store tests, the replay counter, the concurrent stress run above, an expired lock left by a killed worker, and a `php -S` run
   where every request starts with fresh PHP state (decoy 404 then 403, the 429 hold). The rest of
   `tests/SharedStateTest.php` also runs against an in-process stand-in for APCu.
   Asking for APCu when the extension is not loaded is refused at start.
