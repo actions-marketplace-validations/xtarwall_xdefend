@@ -90,11 +90,15 @@ final class Middleware implements MiddlewareInterface
     /**
      * RESPONSE TRIPWIRE (opt-in): the handler's response is whole here, so its body's first maxScan bytes are read
      * (a seekable body is rewound; a non-seekable one is replaced by the read prefix joined to the unread rest) and
-     * scanned. Block mode answers a hit with a fresh 403 (none of the app's headers); observe mode records it. A
-     * Content-Encoding body (a clean body in a charset PHP cannot decode is scanned as UTF-8 and flagged), or a non-seekable text/event-stream (it may never end) is
-     * delivered unscanned with a not_scannable event. A block-mode event stream that is seekable is counted and
-     * delivered (a hit = "observed"). An exception the handler throws is not a response: mount your error middleware
-     * INSIDE this one so error pages are scanned. Fails open.
+     * scanned; no StreamFactory is needed for that. Block mode answers a hit with a fresh 403 (none of the app's
+     * headers); observe mode records it. A Content-Encoding body is delivered unscanned with a not_scannable event (a
+     * clean body in a charset PHP cannot decode is scanned as UTF-8 and flagged). A text/event-stream is never held in
+     * block mode: a seekable one is counted and delivered, a non-seekable one (it may never end) goes live and its first
+     * maxScan bytes are counted as the emitter reads them (CountingStream); either way a delivered marker is "observed".
+     * A body whose stream pauses (read() returns '' before eof) is decided on the head read so far and the rest of the
+     * window is counted the same way. A non-readable body, or one whose read throws, is delivered with a not_scannable
+     * event (reason "stream"). An exception the handler throws is not a response: mount your error middleware INSIDE
+     * this one so error pages are scanned. Fails open.
      */
     private function tripwire(Tripwire $trip, array $info, ResponseInterface $res, bool $block): ResponseInterface
     {
@@ -108,41 +112,80 @@ final class Middleware implements MiddlewareInterface
             [$cs, $bad] = Tripwire::scanCharset(Tripwire::charset($ct));
             $sse = Tripwire::eventStream($ct);
             $body = $res->getBody();
-            $seekable = $body->isSeekable();
-            if (!$seekable && ($sse || $this->streams === null)) {
-                $trip->notScannable($info, 'stream', $sse ? 'a non-seekable event stream' : 'a non-seekable body (no StreamFactory)');
-                return $res;
-            }
-            if ($seekable) {
-                $body->rewind();
-            }
-            $head = '';
-            while (strlen($head) < $trip->maxScan() && !$body->eof()) {
-                $piece = $body->read($trip->maxScan() - strlen($head));
-                if ($piece === '') {
-                    break;
-                }
-                $head .= $piece;
-            }
-            if ($seekable) {
-                $body->rewind();
-            } else {
-                $tmp = fopen('php://temp', 'w+b');
-                fwrite($tmp, $head);
-                rewind($tmp);
-                $res = $res->withBody(new JoinedStream($tmp, $body));
-            }
-            $n = $trip->count($head, $cs);
             $hdrs = [];
             foreach (Tripwire::OFFLOAD as $o) {
                 $hdrs[$o] = $res->getHeaderLine($o);
             }
             $offload = Tripwire::offloaded($hdrs);
+            $partial = Tripwire::partial($res->getStatusCode(), $res->getHeaderLine('Content-Range') ?: null);
+            // what a window seen while the emitter reads records: guard.js order (offload first, then observed), else the
+            // clean-scan flags
+            $settle = static function (string $window) use ($trip, $info, $cs, $bad, $offload, $partial): void {
+                try {
+                    $c = $trip->count($window, $cs);
+                    if ($offload) {
+                        $trip->notScannable($info, 'offload', 'an offloaded file');
+                    }
+                    if ($c > 0) {
+                        $trip->event($info, 'observed', $c);
+                    } elseif (!$offload) {
+                        $trip->cleanScan($info, $window, $bad, $partial);
+                    }
+                } catch (\Throwable $e) {
+                    $trip->guard()->onError($e);
+                }
+            };
+            if (!$body->isReadable()) {
+                $trip->notScannable($info, 'stream', 'a non-readable body');
+                return $res;
+            }
+            $seekable = $body->isSeekable();
+            if (!$seekable && $sse) {
+                // a non-seekable event stream may never end, so it is never held: it goes live (block mode too, as every
+                // other port does) and its first maxScan bytes are counted as the emitter reads them
+                return $res->withBody(new CountingStream($body, '', $trip->maxScan(), $settle));
+            }
+            if ($seekable) {
+                $body->rewind();
+            }
+            $head = '';
+            $short = false;
+            try {
+                while (strlen($head) < $trip->maxScan() && !$body->eof()) {
+                    $piece = $body->read($trip->maxScan() - strlen($head));
+                    if ($piece === '') {
+                        $short = true; // nothing now, not at eof: the rest of the window is counted as it is read
+                        break;
+                    }
+                    $head .= $piece;
+                }
+            } catch (\Throwable $e) {
+                // the body could not be read to the window: delivered as it stands, never silently
+                $this->guard->onError($e);
+                $trip->notScannable($info, 'stream', 'the body could not be read');
+                return $seekable ? $res : $res->withBody(self::joined($head, $body));
+            }
+            $n = $trip->count($head, $cs);
+            if ($short && !($n > 0 && $block && !$sse)) {
+                // a body whose stream paused before maxScan: the head is decided now, the rest of the window is counted
+                // while the emitter reads it and recorded once (a later marker = "observed")
+                if ($n > 0) {
+                    $settle($head);
+                    return $res->withBody(self::joined($head, $body));
+                }
+                return $res->withBody(self::joined($head, new CountingStream($body, $head, $trip->maxScan(), $settle)));
+            }
+            if ($seekable) {
+                $body->rewind();
+            } elseif (!($n > 0 && $block && !$sse)) {
+                // a non-seekable body (no StreamFactory needed): the read head joined to the unread rest
+                $res = $res->withBody(self::joined($head, $body));
+            }
             if ($n === 0) {
                 if ($offload) {
                     $trip->notScannable($info, 'offload', 'an offloaded file');
                 } else {
-                    $trip->cleanScan($info, $head, $bad, Tripwire::partial($res->getStatusCode(), $res->getHeaderLine('Content-Range') ?: null));
+                    $trip->cleanScan($info, $head, $bad, $partial);
                 }
                 return $res;
             }
@@ -162,6 +205,15 @@ final class Middleware implements MiddlewareInterface
             $this->guard->onError($e);
             return $res;
         }
+    }
+
+    /** what the app wrote, from its first byte: the head the guard read (in php://temp) joined to the unread rest */
+    private static function joined(string $head, StreamInterface $rest): JoinedStream
+    {
+        $tmp = fopen('php://temp', 'w+b');
+        fwrite($tmp, $head);
+        rewind($tmp);
+        return new JoinedStream($tmp, $rest);
     }
 
     /** [info, the request the app gets (its body replaced only when it was copied)] */
