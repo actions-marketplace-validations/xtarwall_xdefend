@@ -227,26 +227,37 @@ guard.honey_read(customer_id, {"method": "GET", "url": request.path, "headers": 
 - **Same rules as JS:** signals are the request that itself hit a decoy route, presented a canary key, or read a honey
   record; never a later request from the blocked source. A route hit or a honey read evicts or isolates only on a
   same-origin script request (`Sec-Fetch-*`, or an `Origin` whose host is `Host`) with an identity; a route isolates
-  only when listed in `isolate_on_route`. Order: rotate, isolate, evict. Dedupe per (hook, key) for `dedupe_seconds`
-  (default 300, 10-86400; evict keyed `session|user`), rotate once per key per process, each hook at most
+  only when listed in `isolate_on_route`. A canary always rotates, but it evicts or isolates only on a same-origin
+  script request or on a request with no browser marks at all (no `Sec-Fetch-*`, no `Origin`: a server-side client),
+  so a cross-site page that makes a victim's browser send the canary never ends the victim's own session. Dedupe per
+  (hook, key) for `dedupe_seconds` (default 300, 10-86400; evict keyed on a SHA-256 of the length-prefixed whole
+  session and user ids, stamped when the hook starts), rotate once per key per process, each hook at most
   `max_per_minute` (default 30, 1-1000). Option names take snake or camel case.
 - **What each hook gets:** `on_evict(identity, ctx)` with `identity = {"user_id", "session_id"}`, `on_rotate(key_ref, ctx)`,
   `on_isolate(component, ctx)`; `ctx = {"reason", "decoy_id", "source", "method", "path", "at"}` (`path` without its
-  query). Both are read-only mappings, strings capped at 256. `identify(request)` gets the framework request the adapter
+  query). Both are read-only mappings; `ctx` strings are capped at 256, but the identity is passed **whole**, never cut
+  short (your revocation gets the real id): a `user_id` or `session_id` over 4096 UTF-8 bytes (`IDENTITY_MAX_BYTES`) is
+  refused, nothing is evicted or isolated for it, and `on_error` is told. `identify(request)` gets the framework request the adapter
   saw: the Django `HttpRequest`, the WSGI `environ` dict, or the ASGI `scope` dict (read the session your own
   middleware put there); with `decide()` / `honey_read()` yourself it gets `info["request"]` when you set it, else the
   info dict. It must be synchronous: an awaitable counts as no identity (`on_error` told once).
-- **Off the request path:** the hooks of one containment run in order as one task when the decision is made on an
-  event loop (a sync hook goes to the loop's default executor), else on one daemon thread. There an `async def` hook runs with
-  `asyncio.run` when your process has loaded asyncio; in a process that never loaded it, an async hook that awaits
-  anything is reported to `on_error` and not run (use a sync hook on WSGI). A raise goes to `on_error`; the answer never changes.
+- **Off the request path, each hook on its own:** every hook call runs independently, so a stalled hook never holds
+  back a later one: a sync hook on its own daemon thread, an `async def` hook as its own task when the decision is made
+  on an event loop. With no loop, an `async def` hook runs with `asyncio.run` on its thread when your process has
+  loaded asyncio; in a process that never loaded it, an async hook that awaits anything is reported to `on_error` and
+  not run (use a sync hook on WSGI). A raise goes to `on_error`; the answer never changes. A thread or task that cannot
+  be started (or more than 256 hooks still running) marks that call failed, frees its dedupe entry so a later hit
+  retries it, and tells `on_error`.
 - **Tarpit:** `trap["tarpit"]` (`True` or `{"delay_ms": 5000 (max 30000), "max_concurrent": 32 (max 1024)}`) holds a
-  decoy route's 404 and an already-blocked source's 403, never a canary's 401, a rule's 403 or a 429. With every slot
-  taken the answer goes out at once. ASGI: `asyncio.sleep` on the server's loop, ended by `http.disconnect` (the
-  package never imports asyncio; it uses the module the server already loaded). WSGI and Django under WSGI: a bounded wait on the
-  worker thread (Django's async path awaits it on the loop) (a WSGI server cannot report a hang-up, so the thread is held for at most `delay_ms`; keep
-  `max_concurrent` below your worker count). With `decide()` yourself: a decision with `"tarpit": True` means call
-  `guard.tarpit(cancel_event)` or `await guard.tarpit_async(disconnected)` before answering.
+  decoy route's 404 and an already-blocked source's 403, never a canary's 401, a rule's 403 or a 429. At most **one
+  waiting request per source**; with every slot taken the answer goes out at once. ASGI: `asyncio.sleep` on the
+  server's loop, ended by `http.disconnect` (the package never imports asyncio; it uses the module the server already
+  loaded); Django's async path awaits it on the loop too. WSGI and sync Django: the wait holds a worker thread and a
+  WSGI server cannot report a hang-up, so sync waits are capped separately: **at most 1 at once unless you set
+  `max_concurrent` yourself** (then at most `max_concurrent`; keep it well below your worker count), and none at all on
+  a single-threaded server (`wsgi.multithread` false or absent). With `decide()` yourself: a decision with
+  `"tarpit": True` means call `guard.tarpit(cancel_event, source=info["ip"], multithread=...)` or
+  `await guard.tarpit_async(disconnected, source=info["ip"])` before answering.
 - `guard.contain()` returns `{"on", "tarpit", "hooks"}` (counters). No network code and no dependency are added.
 
 ## Identity deny-list (opt-in, default OFF)
