@@ -352,12 +352,17 @@ func TestSlowConsoleNeverBlocksARequest(t *testing.T) {
 	}))
 	defer slow.Close()
 	defer close(release)
-	rep := newRep(t, slow.URL, func(o *Options) { o.TimeoutMs = num(300); o.PullSeconds = num(1); o.OnError = func(error) {} })
+	rep := newRep(t, slow.URL, func(o *Options) {
+		o.TimeoutMs = num(300)
+		o.PullSeconds = num(1)
+		o.MaxInFlight = 256
+		o.OnError = func(error) {}
+	})
 	rep.delayScale = 0.001
 	g := xdefend.New(xdefend.Options{Reporter: rep, Mode: xdefend.Block, Hints: xdefend.Bool(false), RateLimit: &xdefend.RateLimit{Off: true}})
 	start := time.Now()
 	for i := 0; i < 200; i++ {
-		d := g.Decide(xdefend.Info{Method: "GET", URL: "/.env", IP: "198.51.100." + strconv.Itoa(i%3+1)})
+		d := g.Decide(xdefend.Info{Method: "GET", URL: "/.env", IP: "198.51.100." + strconv.Itoa(i%250+1)})
 		if d.Respond == nil || d.Respond.Status != 403 {
 			t.Fatalf("decision changed: %+v", d)
 		}
@@ -522,4 +527,33 @@ func TestNilSinkAndErrorsNeverPanic(t *testing.T) {
 		t.Fatal("drain")
 	}
 	_ = errors.New
+}
+
+func TestRuleSlammedWithoutPathOrSource(t *testing.T) {
+	slam := `{"orgId":"` + org + `","slam":[{"id":"6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b","seconds":600,"ruleId":"probe.secret-file","method":"GET"}]}`
+	fc := newConsole(t, func(p string) (int, string, []byte) {
+		if p == "/api/defend/pull" {
+			return signedAnswer(nowS(), slam)
+		}
+		return 200, "", []byte(`{}`)
+	})
+	rep := newRep(t, fc.srv.URL, func(o *Options) { o.PullSeconds = num(30) })
+	g := xdefend.New(xdefend.Options{Reporter: rep, Trap: &xdefend.Trap{Slam: true}, Hints: xdefend.Bool(false)})
+	g.Pull()
+	if !g.Drain(3 * time.Second) {
+		t.Fatal("drain")
+	}
+	tr := fc.calls("/api/defend/trap")
+	if len(tr) != 1 {
+		t.Fatalf("traps %d", len(tr))
+	}
+	var b map[string]any
+	_ = json.Unmarshal(tr[0].body, &b)
+	src := b["source"].(map[string]any)
+	if _, ok := src["path"]; ok {
+		t.Fatalf("an empty path is left out (JS undefined): %s", tr[0].body)
+	}
+	if _, ok := src["ip"]; ok || b["kind"] != "rule_slammed" {
+		t.Fatalf("rule_slammed has no source ip: %s", tr[0].body)
+	}
 }

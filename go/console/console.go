@@ -406,15 +406,25 @@ type pullBody struct {
 	Kind  string `json:"kind"`
 }
 
+// trapSource: as source, but an empty path is left out too (a rule-only slam's rule_slammed has none).
+type trapSource struct {
+	IP        string `json:"ip,omitempty"`
+	ASN       int    `json:"asn,omitempty"`
+	Country   string `json:"country,omitempty"`
+	UserAgent string `json:"userAgent,omitempty"`
+	Method    string `json:"method,omitempty"`
+	Path      string `json:"path,omitempty"`
+}
+
 type trapBody struct {
-	V          int     `json:"v"`
-	OrgID      string  `json:"orgId"`
-	EventID    string  `json:"eventId"`
-	Kind       string  `json:"kind"`
-	Ref        *string `json:"ref"`
-	Count      int     `json:"count"`
-	ObservedAt string  `json:"observedAt"`
-	Source     source  `json:"source"`
+	V          int        `json:"v"`
+	OrgID      string     `json:"orgId"`
+	EventID    string     `json:"eventId"`
+	Kind       string     `json:"kind"`
+	Ref        *string    `json:"ref"`
+	Count      int        `json:"count"`
+	ObservedAt string     `json:"observedAt"`
+	Source     trapSource `json:"source"`
 }
 
 // ---- answers --------------------------------------------------------------------------------------------------------
@@ -711,7 +721,7 @@ func (r *Reporter) Trap(kind string, info xdefend.TrapInfo) {
 		count = trapCountLimit
 	}
 	body := trapBody{V: 1, OrgID: r.org, EventID: uuid4(), Kind: kind, Ref: ref, Count: count, ObservedAt: iso(t),
-		Source: source{IP: cut(info.IP, ipMax), ASN: info.ASN, Country: cut(info.Country, countryMax), UserAgent: cut(info.UserAgent, userAgentMax),
+		Source: trapSource{IP: cut(info.IP, ipMax), ASN: info.ASN, Country: cut(info.Country, countryMax), UserAgent: cut(info.UserAgent, userAgentMax),
 			Method: cut(info.Method, methodMax), Path: cut(info.Path, pathMax)}}
 	var attempt func(i int)
 	attempt = func(i int) {
