@@ -113,3 +113,32 @@ func TestSlamForcedBodyRefusalWithOtherRuleMatched(t *testing.T) {
 		}
 	}
 }
+
+// XD031C: a body Decide cannot write as JSON text (a channel, a func, a cycle) counts as unread: a slammed body-reading
+// rule refuses it (403, body.unscanned); without the slam it goes on (observe mode)
+func TestSlamUnserialisableBodyRefused(t *testing.T) {
+	cyc := map[string]any{"amount": -5}
+	cyc["self"] = cyc
+	bodies := map[string]any{"chan": map[string]any{"c": make(chan int)}, "func": map[string]any{"f": func() {}}, "cycle": cyc}
+	for _, rule := range []string{"money.negative-amount", "ssrf.metadata-host", ""} {
+		for name, b := range bodies {
+			rep := &fakeReporter{}
+			g := New(Options{Reporter: rep, Trap: &Trap{Slam: true}, Hints: Bool(false)})
+			if rule != "" {
+				rep.apply(map[string]any{"slam": []any{map[string]any{"id": slamID, "seconds": 60.0, "ruleId": rule, "method": "POST"}}})
+			}
+			d := g.Decide(Info{Method: "POST", URL: "/pay", IP: "203.0.113.50", Body: b})
+			want, wantRule := 403, unscannedID
+			if rule == "" {
+				want, wantRule = 200, ""
+			}
+			got := 200
+			if d.Respond != nil {
+				got = d.Respond.Status
+			}
+			if got != want || d.Rule != wantRule {
+				t.Errorf("%q %s: %d %q, want %d %q", rule, name, got, d.Rule, want, wantRule)
+			}
+		}
+	}
+}

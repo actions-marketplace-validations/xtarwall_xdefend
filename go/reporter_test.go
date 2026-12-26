@@ -104,6 +104,7 @@ func TestSlamConformance(t *testing.T) {
 				Method, URL string
 				Body        json.RawMessage
 				Unscanned   bool
+				BodyShape   string
 			}
 			Expect struct {
 				Status int
@@ -144,6 +145,9 @@ func TestSlamConformance(t *testing.T) {
 			} else {
 				info.Body = b
 			}
+		}
+		if d.Request.BodyShape != "" {
+			info.Body = bodyOfShape(d.Request.BodyShape) // a parsed body JSON cannot hold (gen-slam-cases.mjs bodyOfShape)
 		}
 		if d.Request.Unscanned {
 			// a body the adapter could not read: in Go the middleware's views marked uninspectable (Decide's own marker;
@@ -487,4 +491,19 @@ func TestTrapSourceDropsToldOncePerSecond(t *testing.T) {
 	if n, all := count(); n != 2 || !strings.Contains(all, "; 501 trap events dropped") {
 		t.Fatalf("the next second's report carries the count: %d: %s", n, all)
 	}
+}
+
+// bodyOfShape builds request.bodyShape: "cycle" = {amount: 5, self: <itself>}; "deep" = {a: {a: ... {amount: -5}}},
+// 20000 levels (gen-slam-cases.mjs bodyOfShape)
+func bodyOfShape(shape string) any {
+	if shape == "cycle" {
+		o := map[string]any{"amount": 5}
+		o["self"] = o
+		return o
+	}
+	var o any = map[string]any{"amount": -5}
+	for i := 0; i < 20000; i++ {
+		o = map[string]any{"a": o}
+	}
+	return o
 }

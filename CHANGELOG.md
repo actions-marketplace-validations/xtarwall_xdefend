@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- **Slam fix round 3 (XD031 review items 5-9), in JavaScript, Python and Go, with new `conformance/slam-cases.json`
+  cases.** (HIGH) A body the guard cannot read as text now counts as unread, so a slammed body-reading rule refuses it
+  (403, rule `body.unscanned`) instead of reading an empty body: a parsed body that cannot be written as JSON (a cycle,
+  nesting deeper than the stack, a `BigInt`, a throwing `toJSON`; in Python a cycle or a value with no JSON form, whole
+  adapter views included; in Go a value `encoding/json` refuses: a cycle, a channel, a func) and, in JavaScript and
+  Python, raw bytes (`Buffer`, any typed array, `DataView`, `ArrayBuffer`; `bytes`, `bytearray`, `memoryview`). Go reads
+  `[]byte` as text, as before. Python's `js_number` writes an integer past the double range as `null`, as JSON.stringify
+  writes Infinity. (HIGH) front/: every adapter now passes `info.bodyTruncated` to the guard (set by `bodyGate`, which
+  every adapter calls before `decideViews`) when the rules will not read the body whole: past `maxBody` (its own flag,
+  `bodyText(...).cut`, so a duplicate header recorded first cannot mask it), still content-encoded, a charset the
+  runtime cannot decode, or two Content-Type values. Under a slammed body-reading rule the guard refuses such a body in
+  any mode (403; the front door's own 413 / 415 still answer it in block mode unless the operator opted out), so a
+  gzip or UTF-7 body no longer passes a slam in observe mode. (HIGH) front/: `decideViews` no longer stops at an
+  observe-only match of another rule while slammed rules cover the request: the views not read yet are tried against
+  the slammed rules only (403 if one matches; the observe match is not decided or reported again). Python and Go try
+  the slammed rules on every view first already. A slammed RULE now also refuses an absolute-form target read two ways
+  (empty authority, `\` in the authority, WHATWG and raw paths differ), as a path slam does
+  (`abs-empty-authority-rule-slam` is now 403). The built-in Worker (`guard.worker`, `workerInspectBody` on) marks a
+  body it did not read whole (not JSON, a Content-Length past `maxBody`, text past `maxBody`, a broken stream), so a
+  slammed body-reading rule refuses it rather than wave it on.
 - **Slam fix round (XD031 review items 1-4), in JavaScript, Python and Go, with new `conformance/slam-cases.json`
   cases.** (HIGH) A slammed body-reading rule's forced body refusal in observe mode now applies even when another,
   observe-only rule matched the same request (for example a query or path hitting an unrelated rule): the request gets

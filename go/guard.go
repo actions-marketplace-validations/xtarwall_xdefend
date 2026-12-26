@@ -959,8 +959,9 @@ func (g *Guard) Decide(info Info) (d Decision) {
 	var forcedRules []Rule
 	if len(sl) > 0 {
 		sr := g.slamRulesFor(ctx0, sl, slamForms)
-		if len(sr) > 0 && slamQueryLong(info.URL) {
-			// a slammed rule never reads a cut query: a raw query past the query cap is refused (any mode)
+		if len(sr) > 0 && (slamQueryLong(info.URL) || slamAbsoluteSplit(info.URL)) {
+			// a slammed rule never reads a cut query: a raw query past the query cap is refused (any mode); nor an
+			// absolute-form target read two ways (empty authority, '\' in the authority, WHATWG and raw paths differ)
 			g.emit(func() Event { return g.buildEvent("slam_blocked", "blocked", "", "", info) })
 			g.trapEvent("slam_blocked", info, eventPath(ctx0.path), "")
 			return Decision{Respond: respond(R.Blocked)}

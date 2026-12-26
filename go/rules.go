@@ -740,7 +740,7 @@ type requestContext struct {
 	headers             http.Header
 	body                string
 	bodyObj             any  // a parsed JSON object or array, walked whole by the SSRF rule
-	truncated           bool // the body text was cut at maxBody (rules.js requestContext truncated)
+	truncated           bool // the body text was cut at maxBody, or not read as text at all (rules.js requestContext truncated)
 }
 
 // headerOf is headers[name] (as given, lower case, or canonical); a list's first value; "" when missing.
@@ -764,27 +764,37 @@ func (c *requestContext) header(name string) string { return headerOf(c.headers,
 // normalizeBody turns Info.Body into the body text and, for a parsed object or array, the value the SSRF rule walks.
 // maxBody < 0: the whole text (newRequestContext cuts it and records whether it cut).
 func normalizeBody(b any, maxBody int) (string, any) {
+	text, obj, _ := normalizeBodyRead(b, maxBody)
+	return text, obj
+}
+
+// normalizeBodyRead is normalizeBody that also says whether the body could not be read as text at all (unread): a
+// value encoding/json cannot write (a cycle, a channel, a func, NaN), as JSON.stringify throwing in rules.js.
+func normalizeBodyRead(b any, maxBody int) (string, any, bool) {
 	switch x := b.(type) {
 	case nil:
-		return "", nil
+		return "", nil, false
 	case string:
-		return cutBody(x, maxBody), nil
+		return cutBody(x, maxBody), nil, false
 	case []byte:
-		return cutBody(utf8Text(x), maxBody), nil
+		return cutBody(utf8Text(x), maxBody), nil, false
 	case parsedJSON:
-		return parsedBody(x.v, maxBody)
+		t, o := parsedBody(x.v, maxBody)
+		return t, o, false
 	case json.RawMessage:
 		v, err := jsonParse(string(x))
 		if err != nil {
-			return cutBody(utf8Text(x), maxBody), nil
+			return cutBody(utf8Text(x), maxBody), nil, false
 		}
-		return parsedBody(v, maxBody)
+		t, o := parsedBody(v, maxBody)
+		return t, o, false
 	default:
 		v, ok := toJSValue(x)
 		if !ok {
-			return "", nil
+			return "", nil, true
 		}
-		return parsedBody(v, maxBody)
+		t, o := parsedBody(v, maxBody)
+		return t, o, false
 	}
 }
 
@@ -869,8 +879,8 @@ func newRequestContext(info *Info, inspectBody bool, maxBody int) *requestContex
 	rawQuery = jsSlice(rawQuery, spec.Constants.QueryMax)
 	c := &requestContext{headers: info.Headers}
 	if inspectBody {
-		full, obj := normalizeBody(info.Body, -1)
-		c.body, c.bodyObj, c.truncated = jsSlice(full, maxBody), obj, jsLen(full) > maxBody
+		full, obj, unread := normalizeBodyRead(info.Body, -1)
+		c.body, c.bodyObj, c.truncated = jsSlice(full, maxBody), obj, unread || jsLen(full) > maxBody
 	}
 	var rawParts []string
 	if rawQuery != "" {
