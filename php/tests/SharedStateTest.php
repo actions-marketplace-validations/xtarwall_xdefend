@@ -909,7 +909,7 @@ T::test('shared state: the same APCu checks against the REAL extension (0.1.8 it
  * at ~20 s. Children end with SIGKILL so they never run this process's shutdown functions (the temp-folder clean-up).
  * XD029P: every process waits at a start barrier (an APCu go flag set once all are forked), and the run ends on
  * progress, not on a fixed read count: each reader keeps reading until it has done its share AND the writers have
- * written at least STRESS_WRITES times between them (a shared APCu counter), or the 20 s deadline. On a runner where a
+ * written at least XD_STRESS_WRITES times between them (a shared APCu counter), or the 20 s deadline. On a runner where a
  * write costs ~9 ms, the readers' 10 000 reads used to end in 0.4 s, before the writers had written 50 times.
  */
 const XD_STRESS_WRITES = 200;
@@ -1230,15 +1230,6 @@ function xdHostileTiming(array &$errs, int $net): array
         });
     }
     T::eq(XDefend\SharedState::RECORDS, count(glob($dir . '/*-r-*.json') ?: []), 'every record written, full');
-    if (!getenv('XD029P_NOSYNC')) { // XD029P experiment switch: TEMPORARY
-    // the fill above just wrote 256 records (~6 MB) the disk has not written yet; flush them now, so the timed decoy
-    // writes below measure the library, not this setup's own write-back still in flight (XD029P)
-    foreach (glob($dir . '/*-r-*.json') ?: [] as $f) {
-        $h = fopen($f, 'r+b');
-        fsync($h);
-        fclose($h);
-    }
-    }
     // the untimed warm-up: one clean request and one decoy hit through fresh guards
     T::eq(null, xdSharedGuard($dir, $errs)->decide(xdReq('/', $net . '.200.1.7'))['respond'], 'warm-up clean passes');
     T::eq(404, xdSharedGuard($dir, $errs)->decide(xdReq('/admin-old', $net . '.200.1.8'))['respond']['status'] ?? null, 'warm-up decoy');
@@ -1269,11 +1260,13 @@ T::test('shared state: hostile timing: every record full (blocks 5 short of the 
     $s = xdHostileTiming($errs, 45);
     if ($med($s['clean']) >= 2.0 || $med($s['decoy']) >= 2.0) {
         // at most ONE retry of the whole scenario (a fresh store), the first try's numbers printed; the bar is the same
+        // (XD029P: on GitHub's NVMe-disk runners a decoy's write, a rename over the existing record file, sometimes stalls
+        // 7-9 ms in ext4's flush-on-replace while the runner's disk is busy; clean reads never do. The bar stays.)
         echo sprintf("     (first try: clean median %.3f ms, decoy median %.3f ms; decoys sorted: %s; clean sorted: %s; retrying once)\n",
             $med($s['clean']), $med($s['decoy']), $ms($s['decoy']), $ms($s['clean']));
         $s = xdHostileTiming($errs, 46);
     }
-    if ($med($s['clean']) >= 2.0 || $med($s['decoy']) >= 2.0 || getenv('XD029P_SAMPLES')) { // XD029P_SAMPLES: TEMPORARY
+    if ($med($s['clean']) >= 2.0 || $med($s['decoy']) >= 2.0) {
         echo sprintf("     (decoys sorted: %s; clean sorted: %s)\n", $ms($s['decoy']), $ms($s['clean']));
     }
     T::ok($med($s['clean']) < 2.0, sprintf('clean request on a full store: median %.3f ms', $med($s['clean'])));
