@@ -1,8 +1,9 @@
-// Package xdefend is the XDefend in-app guard for Go, ported from guard.js: local-only (no reporter, no console, no
-// network code). Every request is checked in your own process against the rules of rules.json. In Observe mode (the
+// Package xdefend is the XDefend in-app guard for Go, ported from guard.js. It has no network code: local-only by
+// default; with Options.Reporter (console.New from the separate sub-package github.com/xtarwall/xdefend/go/console,
+// the only code that talks to the network) matches are reported and the console's VERIFIED answers applied. Every request is checked in your own process against the rules of rules.json. In Observe mode (the
 // default) a match lets the request through and records the rule; in Block mode it is answered 403, a source that keeps
 // matching gets 429 for a while, and a source that touched one of your decoys gets 403 for BlockSeconds. Any error
-// inside the guard lets the request through (fail open; OnError is told). Nothing ever leaves the process.
+// inside the guard lets the request through (fail open; OnError is told). Without a Reporter nothing ever leaves the process.
 //
 //	g := xdefend.New(xdefend.Options{Mode: xdefend.Block})
 //	http.ListenAndServe(":8080", g.Middleware(mux))
@@ -152,6 +153,12 @@ type Options struct {
 	// route's 404 and a blocked source's 403 in the Trap.Tarpit (see contain.go).
 	Contain bool
 	Trap    *Trap
+	// Reporter (optional, default nil = local-only): console.New(...) from the sub-package
+	// github.com/xtarwall/xdefend/go/console, the ONLY code of XDefend for Go that talks to the network. Each rule
+	// match (and response tripwire hit) is handed to it as a minimal event; it applies the console's VERIFIED answers
+	// (mode, the console toggles, blocks, and the slam list when Trap.Slam is on). Its calls never sit in the request
+	// path. One reporter per guard (New panics when it is already attached to another).
+	Reporter Reporter
 }
 
 // Bool returns a pointer to b, for the optional switches of Options (Hints: xdefend.Bool(false)).
@@ -402,6 +409,7 @@ type Guard struct {
 	lateWarned        atomic.Bool                  // the one late_write_refused warning per guard (a write after done, block mode)
 	contain           *containHooks                // contain hooks; nil = off
 	tarpit            *tarpit                      // contain tarpit; nil = off
+	console           consoleSide                  // reporter, verified console answers, slam (reporter.go)
 
 	mu       sync.Mutex
 	lastNow  float64
@@ -414,7 +422,8 @@ type Guard struct {
 	bucketAt float64
 }
 
-// New returns a guard. It never contacts anything: there is no network code in this package.
+// New returns a guard. It never contacts anything itself: there is no network code in this package (a Reporter you
+// pass is the only part that may).
 func New(o Options) *Guard {
 	G := spec.Guard
 	g := &Guard{
@@ -497,13 +506,18 @@ func New(o Options) *Guard {
 	g.identityDeny = o.IdentityOf != nil && len(g.denySet) > 0
 	g.identityTimeoutMs = clampOpt(o.IdentityTimeoutMs, identityTimeout)
 	g.setupContain(o)
+	g.setupConsole(o)
 	return g
 }
 
-// Mode is the mode in force: Observe when AllowBlock is false, else the Mode option.
+// Mode is the mode in force: Observe when AllowBlock is false, else the mode of the last verified console answer (with
+// a Reporter), else the Mode option.
 func (g *Guard) Mode() Mode {
 	if !g.allowBlock {
 		return Observe
+	}
+	if st := g.console.state.Load(); st != nil && st.mode != "" {
+		return st.mode
 	}
 	return g.localMode
 }
@@ -608,18 +622,21 @@ func (g *Guard) blockRoom(k string, until float64) bool {
 	return false
 }
 
-func (g *Guard) blockIP(ip string, ms float64) {
+var errBlockTableFull = fmt.Errorf("live guard: block table full of longer blocks; block not added")
+
+// blockIP adds a block (under g.mu); false when the table is full of longer blocks and it was refused. The caller
+// reports a refusal (errBlockTableFull) AFTER g.mu.Unlock(): the user's OnError never runs under the guard lock.
+func (g *Guard) blockIP(ip string, ms float64) bool {
 	k := sourceKey(ip)
 	if k == "" || ms <= 0 {
-		return
+		return true
 	}
 	until := g.now() + ms
 	if u, ok := g.blocked[k]; ok && u >= until {
-		return
+		return true
 	}
 	if !g.blockRoom(k, until) {
-		g.onError(fmt.Errorf("live guard: block table full of longer blocks; block not added"))
-		return
+		return false
 	}
 	g.blocked[k] = until
 	heap.Push(&g.bheap, blockItem{until, k})
@@ -630,6 +647,7 @@ func (g *Guard) blockIP(ip string, ms float64) {
 		}
 		heap.Init(&g.bheap)
 	}
+	return true
 }
 
 func (g *Guard) isBlocked(ip string) bool {
@@ -830,6 +848,9 @@ func (g *Guard) Decide(info Info) (d Decision) {
 		}
 	}()
 	R := spec.Guard.Responses
+	if rep := g.console.reporter; rep != nil {
+		g.fire(rep.Tick) // queues a pull when one is due; never waits for it
+	}
 	blocking := g.Mode() == Block
 	g.mu.Lock()
 	if blocking && g.isBlocked(info.IP) {
@@ -849,8 +870,11 @@ func (g *Guard) Decide(info Info) (d Decision) {
 	if g.decoys != nil {
 		if hit := g.inspectDecoys(info); hit != nil {
 			g.mu.Lock()
-			g.blockIP(info.IP, g.blockMs)
+			added := g.blockIP(info.IP, g.blockMs)
 			g.mu.Unlock()
+			if !added {
+				g.onError(errBlockTableFull)
+			}
 			g.emit(func() Event { return g.buildEvent("decoy_hit", "blocked", "", hit.DecoyID, info) })
 			if blocking {
 				reason := "canary_key"
@@ -870,8 +894,8 @@ func (g *Guard) Decide(info Info) (d Decision) {
 	// blocked (block mode) or recorded (observe mode), after the decoy block, before the body is parsed. It never sees
 	// or records the raw token (only action/method/path + the usual PII-light fields), is never rate-limit-counted,
 	// never blocks the source IP, and fails OPEN: any error / timeout in IdentityOf lets the request fall through to the
-	// ordinary rule checks. An identity deny stays LOCAL — it reaches only the OnEvent sink (privacy gate G2), never a
-	// network path (the Go port has none anyway).
+	// ordinary rule checks. An identity deny stays LOCAL — it reaches only the OnEvent sink (privacy gate G2), never the
+	// Reporter.
 	if g.identityDeny && g.identityDeniedToken(info) {
 		action := "observed"
 		if blocking {
@@ -883,44 +907,113 @@ func (g *Guard) Decide(info Info) (d Decision) {
 		}
 		// observe mode: do NOT block; fall through to the ordinary rule checks
 	}
-	var r *Rule
-	if bv, ok := info.Body.(bodyViews); ok && g.inspectBody {
-		// the middleware's body views: each runs through the rules whole and on its own, never joined to another and
-		// cut; the first view that matches decides (one block, never counted twice)
+	// SLAM (with a Reporter and Trap.Slam): a path Xtarwall proved for your org is denied (any mode); a slammed rule
+	// blocks even in observe mode. Checked after the decoys and the identity deny, before the rules.
+	st := g.console.state.Load()
+	sl := g.activeSlams(st)
+	var ctx0 *requestContext
+	if len(sl) > 0 || g.console.reporter != nil {
 		one := info
 		one.Body = nil
-		c := newRequestContext(&one, false, g.maxBody)
-		if len(bv.views) == 0 {
-			r = matchRules(c, g.rules)
+		ctx0 = newRequestContext(&one, false, g.maxBody)
+	}
+	if len(sl) > 0 {
+		if sp := g.slamPathHit(ctx0, sl); sp != nil {
+			hit := *sp
+			g.emit(func() Event { return g.buildEvent("slam_blocked", "blocked", hit.RuleID, hit.ID, info) })
+			g.trapEvent("slam_blocked", info, eventPath(ctx0.path), hit.ID)
+			return Decision{Respond: respond(R.Blocked)}
 		}
-		for _, v := range bv.views {
-			c.body, c.bodyObj = wholeView(v)
-			if r = matchRules(c, g.rules); r != nil {
-				break
+	}
+	rules := g.rules
+	var forcedRules []Rule
+	if len(sl) > 0 {
+		sr := map[string]bool{}
+		for _, s := range sl {
+			if s.RuleID != "" {
+				sr[s.RuleID] = true
 			}
 		}
-		if r == nil && bv.uninspectable && g.uninspectOn {
+		if len(sr) > 0 {
+			for _, x := range g.rules {
+				if sr[x.ID] {
+					forcedRules = append(forcedRules, x)
+				}
+			}
+		}
+		if len(st.off) > 0 {
+			rules = nil
+			for _, x := range g.rules {
+				if !st.off[x.ID] || sr[x.ID] {
+					rules = append(rules, x)
+				}
+			}
+		}
+	} else if len(st.off) > 0 {
+		rules = nil
+		for _, x := range g.rules {
+			if !st.off[x.ID] {
+				rules = append(rules, x)
+			}
+		}
+	}
+	bv, isViews := info.Body.(bodyViews)
+	isViews = isViews && g.inspectBody
+	match := func(rs []Rule) *Rule {
+		if isViews {
+			// the middleware's body views: each runs through the rules whole and on its own, never joined to another
+			// and cut; the first view that matches decides (one block, never counted twice)
+			one := info
+			one.Body = nil
+			c := newRequestContext(&one, false, g.maxBody)
+			if len(bv.views) == 0 {
+				return matchRules(c, rs)
+			}
+			for _, v := range bv.views {
+				c.body, c.bodyObj = wholeView(v)
+				if r := matchRules(c, rs); r != nil {
+					return r
+				}
+			}
+			return nil
+		}
+		return matchRules(newRequestContext(&info, g.inspectBody, g.maxBody), rs)
+	}
+	var r *Rule
+	forced := false
+	if !blocking && len(forcedRules) > 0 {
+		r = match(forcedRules)
+		forced = r != nil
+	}
+	if r == nil {
+		r = match(rules)
+		if r == nil && isViews && bv.uninspectable && g.uninspectOn {
 			r = &uninspectableRule // after every rule: a body read the wrong way
 		}
-	} else {
-		r = matchRules(newRequestContext(&info, g.inspectBody, g.maxBody), g.rules)
 	}
 	if r == nil {
 		return Decision{}
 	}
 	action := "observed"
-	if blocking {
+	if blocking || forced {
 		action = "blocked"
 	}
-	if g.hints && !hinted.Load() {
+	if g.console.reporter == nil && g.hints && !hinted.Load() {
 		hintOnce(r.ID, action)
 	}
 	// OnEvent: a rule match (Ref absent, RuleID = the rule id). The synthetic body.uninspectable rule does NOT emit
 	// (matching the JS oracle and the Python/JVM/PHP/.NET/Ruby/Rust ports, where among the body.* rules only
-	// body.unscanned reaches OnEvent, emitted by the middleware). The decision below is unchanged.
+	// body.unscanned reaches OnEvent, emitted by the middleware). The decision below is unchanged. The Reporter gets
+	// the same matches.
 	if r != &uninspectableRule {
 		rid := r.ID
 		g.emit(func() Event { return g.buildEvent("rule_match", action, rid, "", info) })
+		if ctx0 != nil {
+			g.report(rid, action, info, ctx0)
+		}
+	}
+	if forced {
+		return Decision{Respond: respond(R.Blocked), Rule: r.ID}
 	}
 	if !blocking {
 		return Decision{Rule: r.ID}

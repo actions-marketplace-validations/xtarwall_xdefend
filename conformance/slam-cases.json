@@ -298,6 +298,186 @@
    "input": "/A/B",
    "caseSensitive": true,
    "expect": "/A/B"
+  },
+  {
+   "input": "/adm%C4%B0n",
+   "caseSensitive": false,
+   "expect": "/admi̇n"
+  },
+  {
+   "input": "/adm%C4%B0n",
+   "caseSensitive": true,
+   "expect": "/admİn"
+  },
+  {
+   "input": "/%C4%B0",
+   "caseSensitive": false,
+   "expect": "/i̇"
+  },
+  {
+   "input": "/%C4%B0",
+   "caseSensitive": true,
+   "expect": "/İ"
+  },
+  {
+   "input": "/ADM%C4%B0N",
+   "caseSensitive": false,
+   "expect": "/admi̇n"
+  },
+  {
+   "input": "/ADM%C4%B0N",
+   "caseSensitive": true,
+   "expect": "/ADMİN"
+  },
+  {
+   "input": "/x%CE%A3",
+   "caseSensitive": false,
+   "expect": "/xς"
+  },
+  {
+   "input": "/x%CE%A3",
+   "caseSensitive": true,
+   "expect": "/xΣ"
+  },
+  {
+   "input": "/%CE%A3",
+   "caseSensitive": false,
+   "expect": "/σ"
+  },
+  {
+   "input": "/%CE%A3",
+   "caseSensitive": true,
+   "expect": "/Σ"
+  },
+  {
+   "input": "/X%CE%A3",
+   "caseSensitive": false,
+   "expect": "/xς"
+  },
+  {
+   "input": "/X%CE%A3",
+   "caseSensitive": true,
+   "expect": "/XΣ"
+  },
+  {
+   "input": "/x%CE%A3y",
+   "caseSensitive": false,
+   "expect": "/xσy"
+  },
+  {
+   "input": "/x%CE%A3y",
+   "caseSensitive": true,
+   "expect": "/xΣy"
+  },
+  {
+   "input": "/x%CE%A3%CE%A3",
+   "caseSensitive": false,
+   "expect": "/xσς"
+  },
+  {
+   "input": "/x%CE%A3%CE%A3",
+   "caseSensitive": true,
+   "expect": "/xΣΣ"
+  },
+  {
+   "input": "/x%CE%A3.",
+   "caseSensitive": false,
+   "expect": "/xς."
+  },
+  {
+   "input": "/x%CE%A3.",
+   "caseSensitive": true,
+   "expect": "/xΣ."
+  },
+  {
+   "input": "/x%CE%A3.y",
+   "caseSensitive": false,
+   "expect": "/xσ.y"
+  },
+  {
+   "input": "/x%CE%A3.y",
+   "caseSensitive": true,
+   "expect": "/xΣ.y"
+  },
+  {
+   "input": "/x%CE%A3'",
+   "caseSensitive": false,
+   "expect": "/xς'"
+  },
+  {
+   "input": "/x%CE%A3'",
+   "caseSensitive": true,
+   "expect": "/xΣ'"
+  },
+  {
+   "input": "/x.%CE%A3",
+   "caseSensitive": false,
+   "expect": "/x.ς"
+  },
+  {
+   "input": "/x.%CE%A3",
+   "caseSensitive": true,
+   "expect": "/x.Σ"
+  },
+  {
+   "input": "/x%CC%81%CE%A3",
+   "caseSensitive": false,
+   "expect": "/x́ς"
+  },
+  {
+   "input": "/x%CC%81%CE%A3",
+   "caseSensitive": true,
+   "expect": "/x́Σ"
+  },
+  {
+   "input": "/1%CE%A3",
+   "caseSensitive": false,
+   "expect": "/1σ"
+  },
+  {
+   "input": "/1%CE%A3",
+   "caseSensitive": true,
+   "expect": "/1Σ"
+  },
+  {
+   "input": "/x%CE%A3/y",
+   "caseSensitive": false,
+   "expect": "/xς/y"
+  },
+  {
+   "input": "/x%CE%A3/y",
+   "caseSensitive": true,
+   "expect": "/xΣ/y"
+  },
+  {
+   "input": "/x%CE%A31",
+   "caseSensitive": false,
+   "expect": "/xς1"
+  },
+  {
+   "input": "/x%CE%A31",
+   "caseSensitive": true,
+   "expect": "/xΣ1"
+  },
+  {
+   "input": "/%CE%91%CE%A3%CE%91%CE%A3",
+   "caseSensitive": false,
+   "expect": "/ασας"
+  },
+  {
+   "input": "/%CE%91%CE%A3%CE%91%CE%A3",
+   "caseSensitive": true,
+   "expect": "/ΑΣΑΣ"
+  },
+  {
+   "input": "/%E2%84%AAey",
+   "caseSensitive": false,
+   "expect": "/key"
+  },
+  {
+   "input": "/%E2%84%AAey",
+   "caseSensitive": true,
+   "expect": "/Key"
   }
  ],
  "decisions": [
@@ -901,6 +1081,206 @@
    },
    "expect": {
     "status": 200,
+    "rule": null
+   }
+  },
+  {
+   "id": "dotted-i-request",
+   "options": {},
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "path": "/admin",
+     "method": "GET"
+    }
+   ],
+   "request": {
+    "method": "GET",
+    "url": "/adm%C4%B0n"
+   },
+   "expect": {
+    "status": 200,
+    "rule": null
+   }
+  },
+  {
+   "id": "dotted-i-slam",
+   "options": {},
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "path": "/adm%C4%B0n",
+     "method": "GET"
+    }
+   ],
+   "request": {
+    "method": "GET",
+    "url": "/admin"
+   },
+   "expect": {
+    "status": 200,
+    "rule": null
+   }
+  },
+  {
+   "id": "dotted-i-slam-same",
+   "options": {},
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "path": "/adm%C4%B0n",
+     "method": "GET"
+    }
+   ],
+   "request": {
+    "method": "GET",
+    "url": "/ADM%C4%B0N"
+   },
+   "expect": {
+    "status": 403,
+    "rule": null
+   }
+  },
+  {
+   "id": "dotted-i-slam-combining",
+   "options": {},
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "path": "/adm%C4%B0n",
+     "method": "GET"
+    }
+   ],
+   "request": {
+    "method": "GET",
+    "url": "/admi%CC%87n"
+   },
+   "expect": {
+    "status": 403,
+    "rule": null
+   }
+  },
+  {
+   "id": "final-sigma-slam",
+   "options": {},
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "path": "/x%CE%A3",
+     "method": "GET"
+    }
+   ],
+   "request": {
+    "method": "GET",
+    "url": "/x%CF%82"
+   },
+   "expect": {
+    "status": 403,
+    "rule": null
+   }
+  },
+  {
+   "id": "final-sigma-not-medial",
+   "options": {},
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "path": "/x%CE%A3",
+     "method": "GET"
+    }
+   ],
+   "request": {
+    "method": "GET",
+    "url": "/x%CF%83"
+   },
+   "expect": {
+    "status": 200,
+    "rule": null
+   }
+  },
+  {
+   "id": "medial-sigma-slam",
+   "options": {},
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "path": "/x%CE%A3y",
+     "method": "GET"
+    }
+   ],
+   "request": {
+    "method": "GET",
+    "url": "/X%CF%83Y"
+   },
+   "expect": {
+    "status": 403,
+    "rule": null
+   }
+  },
+  {
+   "id": "medial-sigma-not-final",
+   "options": {},
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "path": "/x%CE%A3y",
+     "method": "GET"
+    }
+   ],
+   "request": {
+    "method": "GET",
+    "url": "/x%CF%82y"
+   },
+   "expect": {
+    "status": 200,
+    "rule": null
+   }
+  },
+  {
+   "id": "sigma-alone",
+   "options": {},
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "path": "/%CF%83",
+     "method": "GET"
+    }
+   ],
+   "request": {
+    "method": "GET",
+    "url": "/%CE%A3"
+   },
+   "expect": {
+    "status": 403,
+    "rule": null
+   }
+  },
+  {
+   "id": "kelvin-sign",
+   "options": {},
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "path": "/key",
+     "method": "GET"
+    }
+   ],
+   "request": {
+    "method": "GET",
+    "url": "/%E2%84%AAEY"
+   },
+   "expect": {
+    "status": 403,
     "rule": null
    }
   },

@@ -80,6 +80,12 @@ type Trap struct {
 	DedupeSeconds, MaxPerMinute *float64
 	// Tarpit (optional): the bounded wait on a decoy route's 404 and an already-blocked source's 403.
 	Tarpit *Tarpit
+	// Slam (optional, OFF by default; needs a Reporter and AllowBlock not false): a VERIFIED console answer may deny an
+	// exact path + method Xtarwall proved for your org (403 in any mode), or force a rule's 403 in observe mode. Every
+	// answer carrying a slam list replaces the old one ([] clears it). Needs neither Contain nor Mode: Block.
+	Slam bool
+	// CaseSensitivePaths: slam paths match in any case unless true.
+	CaseSensitivePaths bool
 }
 
 // TarpitStats and HookStats are the counters Contain reports.
@@ -626,8 +632,11 @@ func (g *Guard) HoneyRead(ref string, r *http.Request, ip string) (decoyID strin
 		info.IP = ip
 	}
 	g.mu.Lock()
-	g.blockIP(info.IP, g.blockMs)
+	added := g.blockIP(info.IP, g.blockMs)
 	g.mu.Unlock()
+	if !added {
+		g.onError(errBlockTableFull)
+	}
 	g.containFor("honey_record", info, id, "record", false)
 	return id, true
 }

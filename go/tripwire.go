@@ -281,6 +281,15 @@ func (g *Guard) tripEvent(info Info, action string, count int) {
 		ev.HasRef = true
 		return ev
 	})
+	// as guard.js emitTripTasks: the Reporter gets it too, with the minimal rule-match fields (never a marker or body);
+	// not_scannable and late_write_refused stay local
+	if g.console.reporter != nil {
+		g.fire(func() {
+			one := info
+			one.Body = nil
+			g.report("response.tripwire", action, info, newRequestContext(&one, false, g.maxBody))
+		})
+	}
 }
 
 // not_scannable reasons (as guard.js): a content-encoded body, a charset this package cannot decode (scanned as UTF-8
