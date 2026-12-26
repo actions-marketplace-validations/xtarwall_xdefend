@@ -202,7 +202,7 @@ module XDefend
     "denyList" => :deny_list, "identity_of" => :identity_of, "identityOf" => :identity_of,
     "identity_timeout_ms" => :identity_timeout_ms, "identityTimeoutMs" => :identity_timeout_ms,
     "response_tripwire" => :response_tripwire, "responseTripwire" => :response_tripwire, "contain" => :contain,
-    "trap" => :trap
+    "trap" => :trap, "reporter" => :reporter
   }.freeze
   # deny-set membership is tested during the scan (XDefend.identity_hit), short-circuiting on the first hit, bounded by
   # this many EXAMINED values (guard.js IDENTITY_SCAN_CAP): an intentional DoS bound, a silent short-circuit, never
@@ -249,7 +249,7 @@ module XDefend
     s = s[0, max] if max && s.length > max
     s
   end
-  CONSOLE_OPTIONS = %w[console_url consoleUrl org_id orgId trip_key tripKey fetch reporter].freeze
+  CONSOLE_OPTIONS = %w[console_url consoleUrl org_id orgId trip_key tripKey fetch].freeze
 
   # XDefend.create(...) returns one. decide(info) -> {"respond" => nil | {"status", "text", "headers"?}, "rule" => id | nil}
   class Guard
@@ -259,7 +259,7 @@ module XDefend
       o = {}
       given.each do |k, v|
         k = k.to_s
-        raise ArgumentError, "xdefend: #{k}: the Ruby guard is local-only (no console reporter yet); leave it out" if CONSOLE_OPTIONS.include?(k) && !v.nil?
+        raise ArgumentError, "xdefend: #{k}: belongs to the console plug-in (gem xdefend-console: reporter: XDefend::Console::Reporter.new(...)); leave it out" if CONSOLE_OPTIONS.include?(k) && !v.nil?
         name = OPTION_NAMES[k]
         raise ArgumentError, "xdefend: unknown option: #{k}" unless name
         o[name] = v
@@ -343,13 +343,14 @@ module XDefend
         v = Contain.get(tp, h)
         raise ArgumentError, "xdefend: trap.#{h} must be callable" if !v.nil? && !v.respond_to?(:call)
       end
-      raise ArgumentError, "xdefend: trap.slam: the Ruby guard is local-only (no console reporter yet); only the contain hooks and tarpit go under trap" unless Contain.get(tp, "slam").nil?
       tcfg = Contain.get(tp, "tarpit")
       wants = !tp.nil? && (Contain::HOOKS.any? { |h| !Contain.get(tp, h).nil? } || (!tcfg.nil? && tcfg != false))
       contain_on = o[:contain] == true && @local_mode == "block" && @allow_block
       @contain = contain_on && tp ? Contain::Hooks.new(tp, method(:on_error), method(:now)) : nil
       @tarpit = contain_on && (tcfg == true || tcfg.is_a?(Hash)) ? Contain::Tarpit.new(tcfg, XDefend.method(:source_key)) : nil
       on_error(RuntimeError.new('live guard: contain hooks / tarpit are configured but off (they need contain: true, mode: :block and allow_block not false); nothing will be called')) if wants && !contain_on
+      # CONSOLE (opt-in): reporter: from the xdefend-console gem, trap: { slam: true } for slams (reporter.rb)
+      setup_console(o[:reporter], tp)
     end
 
     # never shows the callables (identity_of / on_event / on_error may capture the HMAC secret) or the deny tokens
@@ -357,7 +358,7 @@ module XDefend
       cb = ->(x) { x.nil? ? "nil" : "[callable]" }
       "#<XDefend::Guard mode=#{mode} rules=#{@rules.size} decoys=#{!@decoys.nil?} on_event=#{cb.call(@on_event)} " \
         "identity_of=#{cb.call(@identity_of)} deny_list=#{@deny_set.nil? ? 'nil' : "[#{@deny_set.size} tokens]"} " \
-        "on_error=#{cb.call(@user_on_error)}>"
+        "on_error=#{cb.call(@user_on_error)} reporter=#{cb.call(@reporter)}>"
     end
     alias to_s inspect
 
@@ -384,10 +385,6 @@ module XDefend
       @strict_uploads
     end
 
-    def local
-      true
-    end
-
     def now
       v = begin
         Float(@clock.call)
@@ -405,8 +402,11 @@ module XDefend
       nil
     end
 
+    # observe when allow_block is false, else the mode of the last verified console answer (with a reporter), else
+    # the mode option
     def mode
-      @allow_block ? @local_mode : "observe"
+      return "observe" unless @allow_block
+      @console_state.mode || @local_mode
     end
 
     def blocked?(ip)
@@ -444,6 +444,7 @@ module XDefend
     # request: the framework's own request (the Rack env), handed only to your trap identify.
     def decide(info, inspect_body: nil, request: nil)
       info = info.each_with_object({}) { |(k, v), h| h[k.to_s] = v }
+      fire { @reporter.tick } if @reporter # queues a pull when one is due; never waits for it
       ip = info["ip"]
       blocking = mode == "block"
       wait = 0
@@ -488,8 +489,8 @@ module XDefend
       # IDENTITY DENY-LIST (opt-in): a request whose identity token is on the operator's local deny-list is blocked
       # (block mode) or recorded (observe mode), before the body is read. It never records the token, never counts
       # toward the rate limit, never blocks the source, and fails OPEN: a raise in identity_of reaches on_error and the
-      # request goes on to the ordinary checks. The deny is delivered ONLY to the local on_event sink: the Ruby guard
-      # has no reporter or network path at all, so it stays local by construction.
+      # request goes on to the ordinary checks. The deny is delivered ONLY to the local on_event sink, never the
+      # reporter (privacy gate G2).
       if @identity_deny
         found = begin
           XDefend.identity_hit(@identity_of.call(info), @deny_set)
@@ -505,31 +506,53 @@ module XDefend
         end
       end
       ib = inspect_body.nil? ? @inspect_body : inspect_body
-      r = begin
-        match_info(info, ib)
+      # SLAM (with a reporter and trap slam: true): a path Xtarwall proved for your org is denied (any mode); a slammed
+      # rule blocks even in observe mode; a slammed body-reading rule applies the block-mode body refusals in observe
+      # mode too. Checked after the decoys and the identity deny, before the rules.
+      sa, rules, forced_rules, slam_body = slam_stage(info, blocking, ib)
+      return sa if sa
+      forced_body = !blocking && slam_body
+      body_cut = slam_body && ib && (body_cut?(info) || body_unread?(info))
+      r = nil
+      forced = false
+      begin
+        unless forced_rules.empty?
+          r = match_info(info, ib, forced_rules)
+          forced = !r.nil?
+        end
+        r ||= match_info(info, ib, rules)
       rescue Rules::TIMEOUT_ERROR => e
         on_error(e)
-        @uninspectable_on ? UNINSPECTABLE_RULE : nil # a rule that ran too long on this input: never a silent pass
+        r = @uninspectable_on ? UNINSPECTABLE_RULE : nil # a rule that ran too long on this input: never a silent pass
+        forced = forced_body && !r.nil?
       end
-      if r.nil? && ib
-        unread = info["unread"]
-        if @uninspectable_on && info["body"].equal?(UNINSPECTABLE)
-          r = UNINSPECTABLE_RULE
-        elsif unread == "too-large" && @too_large_on
-          r = TOO_LARGE_RULE
-        elsif unread == "encoding" && @encoding_on
-          r = ENCODING_RULE
-        elsif unread == "unscanned" && @strict_uploads && @unscanned_on
-          r = UNSCANNED_RULE # strict uploads: a part the guard could not fully inspect (403 in block mode)
-        end
+      ur = ib ? unread_rule(info) : nil
+      if r.nil? && ur
+        r = ur
+        forced = forced_body # a slammed body-reading rule refuses it in observe mode too
+      end
+      if r.nil? && body_cut
+        # the body a slammed body-reading rule cannot read whole: 403, rule body.unscanned (any mode)
+        emit { ev("rule_match", "blocked", info, UNSCANNED_ID, nil) }
+        report(UNSCANNED_ID, "blocked", info)
+        return { "respond" => R["blocked"].dup, "rule" => UNSCANNED_ID }
       end
       return { "respond" => nil, "rule" => nil } if r.nil?
-      XDefend.hint_once(r.id, blocking ? "blocked" : "observed") if @hints && !XDefend.hinted
+      # an observe-only match of another rule never skips the body refusal a slammed body-reading rule forces
+      body_refused = forced_body && !forced && !r.equal?(ur) && (!ur.nil? || body_cut)
+      action = blocking || forced ? "blocked" : "observed"
+      XDefend.hint_once(r.id, action) if @hints && @reporter.nil? && !XDefend.hinted
       # on_event (built lazily): a rule match. Among the synthetic body.* rules ONLY body.unscanned reaches on_event
-      # (body.too-large / body.encoding / body.uninspectable do not), as in guard.js and every port.
+      # (body.too-large / body.encoding / body.uninspectable do not), as in guard.js and every port. The reporter gets
+      # the same matches.
       unless [TOO_LARGE_ID, ENCODING_ID, UNINSPECTABLE_ID].include?(r.id)
         rid = r.id
-        emit { ev("rule_match", blocking ? "blocked" : "observed", info, rid, nil) }
+        emit { ev("rule_match", action, info, rid, nil) }
+        report(rid, action, info)
+      end
+      if forced || body_refused
+        refusal = ur && (body_refused || r.equal?(ur)) ? UNREAD_RESPONSES[ur.id] : nil
+        return { "respond" => (refusal || R["blocked"]).dup, "rule" => r.id }
       end
       return { "respond" => nil, "rule" => r.id } unless blocking
       return { "respond" => UNREAD_RESPONSES[r.id].dup, "rule" => r.id } if UNREAD_RESPONSES.key?(r.id)
@@ -577,6 +600,9 @@ module XDefend
         e = e.to_a.insert(4, ["reason", reason]).to_h unless reason.nil?
         e
       end
+      # as guard.js emitTripTasks: a hit reaches the reporter too (rule response.tripwire, never a marker or body);
+      # not_scannable stays local
+      report("response.tripwire", action, info) if reason.nil? && %w[blocked observed].include?(action)
     end
     public :tripwire, :trip_event
 
@@ -619,7 +645,17 @@ module XDefend
         "country" => XDefend.ev_text(info["country"], EV_MAX), "userAgent" => ua, "timestamp" => ts }
     end
 
-    def match_info(info, ib)
+    # the adapter's unread answer for this request (body.uninspectable / too-large / encoding / unscanned), or nil
+    def unread_rule(info)
+      unread = info["unread"]
+      if @uninspectable_on && info["body"].equal?(UNINSPECTABLE) then UNINSPECTABLE_RULE
+      elsif unread == "too-large" && @too_large_on then TOO_LARGE_RULE
+      elsif unread == "encoding" && @encoding_on then ENCODING_RULE
+      elsif unread == "unscanned" && @strict_uploads && @unscanned_on then UNSCANNED_RULE # strict uploads (403 in block mode)
+      end
+    end
+
+    def match_info(info, ib, rules = @rule_list)
       views = ib ? info["views"] : nil
       urls = [info["url"]] + Array(info["alt_urls"])
       urls.each_with_index do |url, n|
@@ -627,12 +663,12 @@ module XDefend
         if n.zero? && views.is_a?(Array) && !views.empty?
           # each view runs through the rules whole and on its own, never joined to another and cut
           views.each do |v|
-            r = Rules.match_rules(Rules.request_context(one.merge("body" => v), inspect_body: true, max_body: @max_body, whole: true), @rule_list)
+            r = Rules.match_rules(Rules.request_context(one.merge("body" => v), inspect_body: true, max_body: @max_body, whole: true), rules)
             return r if r
           end
         else
           one = one.merge("body" => nil) if n > 0
-          r = Rules.match_rules(Rules.request_context(one, inspect_body: ib, max_body: @max_body), @rule_list)
+          r = Rules.match_rules(Rules.request_context(one, inspect_body: ib, max_body: @max_body), rules)
           return r if r
         end
       end
@@ -736,12 +772,14 @@ module XDefend
 
     private
 
-    def block_ip(ip, ms)
+    # quiet: a refusal returns false instead of telling on_error (console blocks are told once, after the lock)
+    def block_ip(ip, ms, quiet = false)
       k = XDefend.source_key(ip)
       return if !k || ms <= 0
       until_t = now + ms
       return if (@blocked[k] || 0) >= until_t
       unless block_room(k, until_t)
+        return false if quiet
         on_error(RuntimeError.new("live guard: block table full of longer blocks; block not added"))
         return
       end

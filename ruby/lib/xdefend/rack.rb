@@ -404,6 +404,10 @@ module XDefend
         q = url.index("?")
         path = q ? url[0, q] : url
         info = { "method" => env["REQUEST_METHOD"] || "GET", "url" => url, "headers" => headers }
+        # no REQUEST_URI: the target was rebuilt from the DECODED PATH_INFO, so a reported path cuts everything from the
+        # first ';' (an encoded '/' inside a path parameter is already a '/')
+        ru = env["REQUEST_URI"]
+        info["url_decoded"] = true unless ru.is_a?(String) && !ru.empty?
         info["ip"] = source_ip(guard, env, headers)
         qs = Rules.latin1(env["QUERY_STRING"].to_s)
         qs = q ? url[(q + 1)..-1] : "" if qs.empty?
@@ -420,9 +424,14 @@ module XDefend
       def self.read_body(guard, env, headers, info)
         input = env["rack.input"]
         kind, enc, unread = Body.plan(guard, headers)
-        return if kind.nil? || input.nil?
-        ct = headers["content-type"]
+        return if kind.nil?
         cl = Body.int(env["CONTENT_LENGTH"])
+        declared = (cl && cl.positive?) || !headers["transfer-encoding"].to_s.empty?
+        if input.nil?
+          info["body_unread"] = true if declared # a declared body with no input: never read (a slammed body rule refuses it)
+          return
+        end
+        ct = headers["content-type"]
         views = nil
         if kind == "multipart" && unread.nil?
           scan = Body.start_multipart(ct, guard.max_read, guard.max_upload)
@@ -437,6 +446,7 @@ module XDefend
             unread = guard.strict_uploads? && !guard.too_large_on? && guard.unscanned_on? ? "unscanned" : "too-large"
           elsif scan
             views, unread = read_multipart(env, input, scan, ct)
+            info["body_unread"] = true if scan.unscanned? # an opaque part: unread for a slammed body rule
             # strict uploads, enabled-aware so the downstream gate cannot drop the block (F5). A part the guard could
             # not fully inspect - an opaque binary part (scan.unscanned?) OR a scanned field past the read budget
             # (unread "too-large", within max_upload) - fails closed as body.unscanned (403) when that rule is on; when
@@ -451,13 +461,13 @@ module XDefend
               end
             end
           else
-            views, unread = read_plain(guard, env, input, "any", enc, ct)
+            views, unread = read_plain(guard, env, input, "any", enc, ct, info, cl, declared)
           end
         elsif unread.nil?
           if Body.skip_read?(guard, kind, cl)
             unread = "too-large" # block mode answers 413 without reading
           else
-            views, unread = read_plain(guard, env, input, kind, enc, ct)
+            views, unread = read_plain(guard, env, input, kind, enc, ct, info, cl, declared)
           end
         end
         if views.equal?(UNINSPECTABLE)
@@ -468,13 +478,21 @@ module XDefend
         info["unread"] = unread if unread
       end
 
-      def self.read_plain(guard, env, input, kind, enc, ct)
+      # info / cl / declared: an opaque binary body, a read error, a declared body that gave no bytes (consumed by an
+      # earlier reader) or fewer than its Content-Length (short) are marked body_unread (a slammed body rule refuses it)
+      def self.read_plain(guard, env, input, kind, enc, ct, info = {}, cl = nil, declared = false)
         spool = Spool.new
         cap = guard.max_read
         rest = input
         data = nil
         begin
-          data = read_into(input, spool, cap + 1)
+          data = begin
+            read_into(input, spool, cap + 1)
+          rescue StandardError
+            info["body_unread"] = true
+            raise
+          end
+          info["body_unread"] = true if (declared && data.empty?) || (cl && data.bytesize < [cl, cap + 1].min)
           # past the cap nothing more is read or spooled: block mode answers 413, observe mode hands the app the rest
           rest = nil if data.bytesize <= cap
         ensure
@@ -483,6 +501,7 @@ module XDefend
         end
         whole = data.bytesize <= cap
         views, unread = Body.info(kind, enc, data, whole, ct, cap)
+        info["body_unread"] = true if kind == "binary" && !data.empty? && Body.sniff(data.byteslice(0, cap)).nil?
         if views.is_a?(Array) && whole && unread.nil?
           extra = []
           text = Rules.utf8_text(enc ? (Body.inflate(data, enc, cap, true)[0] || "") : data)
