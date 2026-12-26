@@ -159,7 +159,11 @@ guard = create_guard(mode="observe", decoys=decoys, reporter=create_console_repo
   body-reading rule (`ssrf.metadata-host`, `money.negative-amount`) answers a body read too large, in an unknown
   encoding, uninspectable or unscanned (strict uploads) with block mode's 413 / 415 / 403 in observe mode too, even when another rule matched observe-only (that rule stays the
   decision's `rule`); a body handed to `decide` and cut at `max_body` under such a slam is refused in any mode (403,
-  `body.unscanned`), and a raw query past 8,192 characters is refused while a slammed rule covers the request. Each slam applied (`rule_slammed`) and each request it blocked (`slam_blocked`) goes to the console
+  `body.unscanned`), and a raw query past 8,192 characters is refused while a slammed rule covers the request. A body the
+  adapter did not read whole stays unread for such a slam even when a `disable` toggle (`body.too-large`,
+  `body.encoding`, `body.unscanned`, `body.uninspectable`) turned off its own answer: 403 in any mode. With
+  `inspect_body=False` a slammed body-reading rule cannot see request bodies (only its path and query half applies);
+  the guard never refuses every body for that, it tells `on_error` once per slam: `slam_ineffective: body inspection off ...`. Each slam applied (`rule_slammed`) and each request it blocked (`slam_blocked`) goes to the console
   as a minimal trap event (one a minute per source and slam, with a count). `guard.trap()` returns `{"slam", "slams"}`.
   The decisions are checked against `conformance/slam-cases.json`, recorded from the JavaScript guard.
 - An identity deny-list hit is never reported (on_event only).

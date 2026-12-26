@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- **Slam fix round 4 (review of PR #89), in JavaScript, Python and Go.** The built-in Worker (`workerInspectBody` on)
+  now marks a body still content-encoded (anything but `identity`), in a charset other than UTF-8 / ASCII, with two
+  charset parameters or with two Content-Type values as unread, so a slammed body-reading rule refuses a gzip or
+  UTF-16 JSON body (403) instead of reading it as junk UTF-8; it reads at most `maxBody` + 1 bytes and drops NULs as
+  front/shared.js `bodyText` does. The checks are front/shared.js `bodyText`'s (front/ is not in the published package,
+  so the library keeps its own copy; a test holds the two in step). Express: a request with a body (Content-Length > 0
+  or Transfer-Encoding) that no parser consumed (`req.body` undefined, as in Express 5 or with the guard mounted
+  before the parser, or Express 4's empty `{}` with no `req._body` and the stream not ended) is marked unread, so a
+  slammed body-reading rule refuses it. Python and Go: a body the adapter did not read whole (past the read cap, a
+  content encoding, an unscanned part, or read the wrong way) is refused (403) under a slammed body-reading rule even
+  when the operator disabled `body.too-large`, `body.encoding`, `body.unscanned` or `body.uninspectable`, as the JS
+  front door does. All three: with body inspection off (the built-in Worker's default, `inspectBody: false`,
+  `inspect_body=False`, `InspectBody: Bool(false)`, a front adapter with its inspection off) a slam on a body-reading
+  rule cannot see request bodies; the guard now tells `onError` / `on_error` / `OnError` once per slam
+  (`slam_ineffective: body inspection off ...`) when such a slam covers a request that carries a body, and never
+  refuses every body for it. front/shared.js `decideViews`' slammed-rules-only pass no longer runs the reporter tick,
+  the decoy check or the identity deny-list again (one `identity_denied` event per request).
+
 - **Slam fix round 3 (XD031 review items 5-9), in JavaScript, Python and Go, with new `conformance/slam-cases.json`
   cases.** (HIGH) A body the guard cannot read as text now counts as unread, so a slammed body-reading rule refuses it
   (403, rule `body.unscanned`) instead of reading an empty body: a parsed body that cannot be written as JSON (a cycle,

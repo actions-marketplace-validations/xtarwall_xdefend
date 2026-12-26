@@ -201,7 +201,11 @@ g := xdefend.New(xdefend.Options{Reporter: rep, Trap: &xdefend.Trap{Slam: true}}
   body too large, in an unknown encoding, uninspectable or unscanned (strict uploads) with block mode's 413 / 415 / 403
   in observe mode too, even when another rule matched observe-only (that rule stays `Decision.Rule`); a body handed to
   `Decide` and cut at `MaxBody` under such a slam is refused in any mode (403, `body.unscanned`), and a raw query past
-  8,192 characters is refused while a slammed rule covers the request. Every answer carrying a slam list replaces the old
+  8,192 characters is refused while a slammed rule covers the request. A body the middleware did not read whole stays
+  unread for such a slam even when a `Disable` toggle (`body.too-large`, `body.encoding`, `body.unscanned`,
+  `body.uninspectable`) turned off its own answer: 403 in any mode. With `InspectBody: Bool(false)` a slammed
+  body-reading rule cannot see request bodies (only its path and query half applies); the guard never refuses every body
+  for that, it tells `OnError` once per slam: `slam_ineffective: body inspection off ...`. Every answer carrying a slam list replaces the old
   one (`[]` clears it). Each slam applied (`rule_slammed`) and each request a slam blocked (`slam_blocked`, also an
   `OnEvent` event) is sent to `<console>/api/defend/trap`, at most one a minute per (kind, source, slam) with a count.
   `g.Slam()` lists the slams in force; `conformance/slam-cases.json` (recorded from the JavaScript guard) is replayed

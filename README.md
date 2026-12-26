@@ -910,7 +910,16 @@ never applied, whatever the console sends; in local-only mode there is no consol
   would, in observe mode (with `strictUploads`, an upload the adapter marked unscanned is refused), even when another
   rule matched the same request observe-only (403; that rule stays the decision's rule, reported as observed). A body
   cut at `maxBody` under such a slam is refused in any mode (403, rule `body.unscanned`), and while any slammed rule
-  covers a request a raw query past 8,192 characters is refused (403) rather than read cut.
+  covers a request a raw query past 8,192 characters is refused (403) rather than read cut. A body the guard was not
+  handed whole is unread too: in Express, a request with a body (Content-Length > 0 or Transfer-Encoding) that no
+  parser consumed (`req.body` undefined, or Express 4's empty `{}` for a type its parser skips); in the built-in Worker
+  with `workerInspectBody`, a body that is not JSON, past `maxBody`, content-encoded, in a charset other than UTF-8 /
+  ASCII (or two charsets), or with two Content-Type values.
+- **Body inspection off = the body half of a body rule is not enforced.** With body inspection off (the built-in
+  Worker's default, `inspectBody: false`, a front door with `XDEFEND_INSPECT_BODY=0`, forward auth) a slammed
+  body-reading rule cannot see request bodies; only its path and query half applies. The guard does not refuse every
+  body for the slam's lifetime; it tells `onError` once per slam: `slam_ineffective: body inspection off ...`. Turn body
+  inspection on where you want such slams enforced on bodies.
 - **At most a day each time it is collected.** Each slam lasts the seconds the console gives it, capped at one day per
   answer; it stays on only while it stays on your console's list and is collected again. At most 100 at once. Every
   answer that carries a slam list replaces the whole list; an empty list (`slam: []`) clears every slam.
