@@ -140,6 +140,12 @@ final class XDefend
     private array $consoleOff = [];
     /** @var list<array> the slam list of the last verified answer that carried one */
     private array $slams = [];
+    /**
+     * @var array<string,array{0:float,1:string,2:string}> console blocks [until, net1, net2] by source key: their own
+     * table, re-applied after every import() of a shared-store record (AUTO-SEC-XD039 item 1: a record load replaces
+     * the block table and would wipe a console block kept in memory only) and carried in the shared `console` record
+     */
+    private array $consoleBlocks = [];
     private bool $slamOn = false;
     private bool $slamCase = false;
     /** @var array<string,true> */
@@ -819,6 +825,23 @@ final class XDefend
                 foreach ($this->counts[$k][3] as $p) {
                     $this->nets[$p][$k] = true;
                 }
+            }
+        }
+        $this->reapplyConsoleBlocks();
+    }
+
+    /** console blocks still running, back into the block table (after a record replaced it) */
+    private function reapplyConsoleBlocks(): void
+    {
+        if (!$this->consoleBlocks) {
+            return;
+        }
+        $t = $this->now();
+        foreach ($this->consoleBlocks as $k => [$until, $n1, $n2]) {
+            if ($until <= $t) {
+                unset($this->consoleBlocks[$k]);
+            } elseif (($this->blocked[$k] ?? 0) < $until) {
+                $this->setBlock((string) $k, $until, $n1, $n2);
             }
         }
     }
@@ -1784,33 +1807,84 @@ final class XDefend
             if (!is_array($s) || !is_string($s['id'] ?? null) || !is_string($s['method'] ?? null) || !is_numeric($s['until'] ?? null)) {
                 continue;
             }
-            $path = isset($s['path']) ? Slam::slamPath($s['path'], $this->slamCase) : null;
+            // path and folds re-derived from the RAW answer path (AUTO-SEC-XD039 item 5: the stored canonical path run
+            // through slamPath() again would be decoded twice: %25xx, %3F, %23 change meaning); no raw = entry skipped
+            $raw = $s['raw'] ?? null;
+            $path = is_string($raw) ? Slam::slamPath($raw, $this->slamCase) : null;
             $rule = isset($s['ruleId']) && in_array($s['ruleId'], Rules::$IDS, true) ? $s['ruleId'] : null;
-            if (($path === null && $rule === null) || (isset($s['path']) && $path === null) || preg_match('/^[A-Z]{3,7}$/D', $s['method']) !== 1) {
+            if (($path === null && $rule === null) || ($raw !== null && $path === null) || preg_match('/^[A-Z]{3,7}$/D', $s['method']) !== 1) {
                 continue;
             }
-            $slams[] = ['id' => $s['id'], 'path' => $path, 'method' => $s['method'], 'ruleId' => $rule, 'until' => (float) $s['until'],
-                'folds' => $path !== null ? Slam::folds((string) Slam::slamPath($s['path'], true), $this->slamCase) : null];
+            $slams[] = ['id' => $s['id'], 'path' => $path, 'raw' => $path !== null ? $raw : null, 'method' => $s['method'], 'ruleId' => $rule,
+                'until' => (float) $s['until'], 'folds' => $path !== null ? Slam::folds((string) Slam::slamPath($raw, true), $this->slamCase) : null];
             $this->slamSeen[$s['id']] = true; // never a second rule_slammed for a slam another request announced
         }
         $this->slams = $slams;
+        $t = $this->now();
+        $blocks = [];
+        foreach ((array) ($c['blk'] ?? []) as $k => $e) {
+            if (is_array($e) && count($e) === 3 && is_numeric($e[0] ?? null) && (float) $e[0] > $t
+                && (float) $e[0] <= $t + 86400000 && is_string($e[1] ?? null) && is_string($e[2] ?? null) && count($blocks) < self::CONSOLE_BLOCKS) {
+                $blocks[(string) $k] = [(float) $e[0], $e[1], $e[2]];
+            }
+        }
+        $this->consoleBlocks = $blocks;
+        $this->reapplyConsoleBlocks();
     }
 
     /** the console state after a verified answer, for every later request (one locked record in the shared store) */
-    private function saveConsole(): void
+    /**
+     * $carried: the fields the applied answer carried (mode / off / slams / blk). Merged INSIDE the locked update with
+     * what the record holds now (AUTO-SEC-XD039 item 6: two workers applying answers to different fields both stay; the
+     * console reporter's per-field watermarks, checked under its own shared-store lock around this apply, keep an older
+     * answer from overwriting a newer one). Stored with a lifetime ('x', AUTO-SEC-XD039 item 4: APCu would drop a
+     * record without one after 60 s), refreshed by every applied answer.
+     */
+    private function saveConsole(array $carried): void
     {
-        if ($this->store === null) {
+        if ($this->store === null || !$carried) {
             return;
         }
-        $c = ['mode' => $this->consoleMode, 'off' => array_keys($this->consoleOff),
-            'slams' => array_map(static fn ($s) => ['id' => $s['id'], 'path' => $s['path'], 'method' => $s['method'],
-                'ruleId' => $s['ruleId'], 'until' => $s['until']], $this->slams)];
+        $mine = ['mode' => $this->consoleMode, 'off' => array_keys($this->consoleOff),
+            'slams' => array_map(static fn ($s) => ['id' => $s['id'], 'raw' => $s['raw'] ?? null, 'method' => $s['method'],
+                'ruleId' => $s['ruleId'], 'until' => $s['until']], $this->slams),
+            'blk' => $this->consoleBlocks];
+        $t = $this->now();
         try {
-            $this->store->update(self::CONSOLE_RECORD, static fn (?array $cur): array => ['c' => $c], SharedState::DECOY_LOCK_BUDGET_NS);
+            $this->store->update(self::CONSOLE_RECORD, static function (?array $cur) use ($mine, $carried, $t): array {
+                $c = is_array($cur['c'] ?? null) ? $cur['c'] : [];
+                foreach (['mode', 'off', 'slams'] as $f) {
+                    if (isset($carried[$f])) {
+                        $c[$f] = $mine[$f];
+                    }
+                }
+                if (isset($carried['blk'])) {
+                    $b = [];
+                    foreach ((array) ($c['blk'] ?? []) as $k => $e) {
+                        if (is_array($e) && count($e) === 3 && is_numeric($e[0] ?? null) && (float) $e[0] > $t) {
+                            $b[(string) $k] = $e;
+                        }
+                    }
+                    foreach ($mine['blk'] as $k => $e) {
+                        if ((float) ($b[$k][0] ?? 0) < $e[0]) {
+                            $b[$k] = $e;
+                        }
+                    }
+                    if (count($b) > self::CONSOLE_BLOCKS) {
+                        uasort($b, static fn ($x, $y) => $y[0] <=> $x[0]); // keep the longest-running 1,000
+                        $b = array_slice($b, 0, self::CONSOLE_BLOCKS, true);
+                    }
+                    $c['blk'] = $b;
+                }
+                return ['c' => $c, 'x' => self::CONSOLE_RECORD_LIFE];
+            }, SharedState::DECOY_LOCK_BUDGET_NS);
         } catch (\Throwable $e) {
             $this->storeError($e);
         }
     }
+
+    /** seconds the shared `console` record lives without a new answer (the store's longest, 7 days) */
+    private const CONSOLE_RECORD_LIFE = 7 * 86400;
 
     /** local-only: no reporter */
     public function local(): bool
@@ -1873,12 +1947,15 @@ final class XDefend
             return;
         }
         $g = Rules::$SPEC['guard'];
+        $carried = [];
         $m = $j['mode'] ?? null;
         if ($m === 'observe' || $m === 'block') {
             $this->consoleMode = $m;
+            $carried['mode'] = true;
         }
         $dis = self::jsonList($j['disable'] ?? null);
         if ($dis !== null) {
+            $carried['off'] = true;
             $off = [];
             foreach ($dis as $x) {
                 if (is_string($x) && in_array($x, Rules::$C['consoleToggles'], true)) {
@@ -1890,10 +1967,21 @@ final class XDefend
         $bl = self::jsonList($j['block'] ?? null);
         if ($bl !== null) {
             $ms = Slam::jsClamp($j['blockSeconds'] ?? null, array_key_exists('blockSeconds', $j), $g['consoleBlockSeconds']) * 1000;
+            $carried['blk'] = true;
             foreach (array_slice($bl, 0, self::CONSOLE_BLOCKS) as $ip) {
-                if (is_string($ip)) {
-                    // carried to later requests through the shared store like a decoy block (per request without one)
-                    $this->persist(fn () => $this->blockIp($ip, $ms), ['ip' => $ip], $ip);
+                if (!is_string($ip)) {
+                    continue;
+                }
+                // in the block table (bounded by blockIp's caps) AND in the console's own table, carried to later
+                // requests through the shared `console` record and re-applied after every record import
+                $keys = $this->srcKeys($ip);
+                if ($keys && $ms > 0) {
+                    $this->blockIp($ip, $ms);
+                    $until = $this->blocked[$keys[0]] ?? 0;
+                    if ($until > $this->now() && ($this->consoleBlocks[$keys[0]][0] ?? 0) < $until
+                        && (isset($this->consoleBlocks[$keys[0]]) || count($this->consoleBlocks) < self::CONSOLE_BLOCKS)) {
+                        $this->consoleBlocks[$keys[0]] = [(float) $until, $keys[1], $keys[2]];
+                    }
                 }
             }
         }
@@ -1913,8 +2001,9 @@ final class XDefend
                 $fresh[] = $s;
             }
             $this->slams = $lst;
+            $carried['slams'] = true;
         }
-        $this->saveConsole();
+        $this->saveConsole($carried);
         foreach ($fresh as $s) {
             $this->slamTrap('rule_slammed', [], $s['path'], $s['id']);
         }
@@ -2043,6 +2132,11 @@ final class XDefend
         $formOf = function () use (&$forms, $ctx, $info, $url): array {
             if ($forms === null) {
                 $paths = [$ctx->path];
+                // a front controller (Symfony / Laravel getPathInfo(), plain PHP PATH_INFO): /index.php/admin routes
+                // as /admin, so the path after the first *.php segment is read too (AUTO-SEC-XD039 item 3)
+                if (preg_match('~^/(?:[^/]*/)*?[^/]*\.php(/.*)$~is', $ctx->path, $fc) === 1) {
+                    $paths[] = $fc[1];
+                }
                 foreach ((array) ($info['altUrls'] ?? []) as $a) {
                     if (is_string($a)) {
                         try {

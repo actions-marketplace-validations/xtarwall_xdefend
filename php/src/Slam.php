@@ -471,7 +471,7 @@ final class Slam
                 $m = 'GET';
             }
             $folds = $path !== null ? self::folds((string) self::slamPath($pv, true), $caseSensitive) : null;
-            $out[] = ['id' => $id, 'path' => $path, 'method' => $m, 'ruleId' => $ruleId, 'until' => $t + $ms, 'folds' => $folds];
+            $out[] = ['id' => $id, 'path' => $path, 'raw' => $path !== null ? $pv : null, 'method' => $m, 'ruleId' => $ruleId, 'until' => $t + $ms, 'folds' => $folds];
         }
         return $out;
     }

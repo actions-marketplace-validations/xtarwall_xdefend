@@ -405,3 +405,96 @@ T::test('reporter: console state reaches the next request through the shared sto
         @rmdir($dir);
     }
 });
+
+// AUTO-SEC-XD039 items 1, 3, 4, 5(+5b), 6 (scanner on the XD039 WIP commits), each with the probe that showed it
+function xdConsoleDir(callable $fn): void
+{
+    $dir = sys_get_temp_dir() . '/xd-console-' . bin2hex(random_bytes(4));
+    mkdir($dir, 0700);
+    try {
+        $fn(['sharedState' => ['backend' => 'file', 'dir' => $dir]], $dir);
+    } finally {
+        array_map('unlink', glob($dir . '/*') ?: []);
+        @rmdir($dir);
+    }
+}
+
+T::test('reporter: a console block survives the shared-store record loads of later decisions (AUTO-SEC-XD039 item 1)', static function (): void {
+    xdConsoleDir(static function (array $o): void {
+        [$g, $rep] = RT::guard($o + ['mode' => 'block']);
+        $rep->apply(['block' => ['198.51.100.7', '10.1.2.3']]);
+        foreach (['198.51.100.7', '10.1.2.3'] as $ip) {
+            T::eq(403, RT::status($g->decide(RT::req('GET', '/', ['ip' => $ip]))), "same guard $ip");
+            T::eq(403, RT::status($g->decide(RT::req('GET', '/', ['ip' => $ip]))), "same guard again $ip (after a record import)");
+            [$g2] = RT::guard($o + ['mode' => 'block']);
+            T::eq(403, RT::status($g2->decide(RT::req('GET', '/', ['ip' => $ip]))), "next request $ip");
+        }
+        T::eq(200, RT::status($g->decide(RT::req('GET', '/', ['ip' => '198.51.100.8']))));
+    });
+});
+
+T::test('reporter: a path slam on /admin also holds for the front controller /index.php/admin (AUTO-SEC-XD039 item 3)', static function (): void {
+    [$g, $rep] = RT::guard();
+    $rep->apply(['slam' => [RT::slam('/admin')]]);
+    foreach (['/admin', '/index.php/admin', '/INDEX.PHP/Admin', '/sub/index.php/admin', '/index.php/admin?x=1'] as $p) {
+        T::eq(403, RT::status($g->decide(RT::req('GET', $p))), $p);
+    }
+    foreach (['/index.php', '/index.php/other', '/adminx', '/index.phpx/admin'] as $p) {
+        T::eq(200, RT::status($g->decide(RT::req('GET', $p))), $p);
+    }
+});
+
+T::test('reporter: the shared console record has a lifetime (7 days), also in real APCu (AUTO-SEC-XD039 item 4)', static function (): void {
+    xdConsoleDir(static function (array $o, string $dir): void {
+        [, $rep] = RT::guard($o);
+        $rep->apply(['mode' => 'block']);
+        $f = glob($dir . '/*console*.json') ?: [];
+        T::eq(1, count($f));
+        T::eq(7 * 86400, json_decode((string) file_get_contents($f[0]), true)['x'] ?? null);
+    });
+    if (!xdApcuReal()) {
+        return; // the php-apcu CI job runs this with the real extension
+    }
+    $ns = 'xd-console-ttl-' . bin2hex(random_bytes(4));
+    [, $rep] = RT::guard(['sharedState' => ['backend' => 'apcu', 'namespace' => $ns]]);
+    $rep->apply(['mode' => 'block']);
+    $hit = null;
+    foreach (new \APCUIterator('/:r:console$/', APC_ITER_KEY) as $k => $e) {
+        $i = apcu_key_info($k);
+        if (is_array($i) && (int) $i['ttl'] >= 6 * 86400) {
+            $hit = (int) $i['ttl'];
+        }
+    }
+    T::ok($hit !== null, 'an APCu console record lives for days, not the store default of 60 s');
+});
+
+T::test('reporter: a slam path round-trips through the shared store unchanged (AUTO-SEC-XD039 item 5 / 5b)', static function (): void {
+    foreach (['/a%3Fb' => '/a?b', '/a%23b' => '/a#b', '/a%2541' => '/a%41', '/a%253Bb' => '/a%3bb', '/Caf%C3%A9' => null] as $raw => $want) {
+        xdConsoleDir(static function (array $o) use ($raw, $want): void {
+            [$g, $rep] = RT::guard($o);
+            $rep->apply(['slam' => [RT::slam($raw)]]);
+            $p = $g->slam()['slams'][0]['path'] ?? null;
+            T::ok($p !== null, "$raw applied");
+            if ($want !== null) {
+                T::eq($want, $p, $raw);
+            }
+            [$g2] = RT::guard($o);
+            T::eq($p, $g2->slam()['slams'][0]['path'] ?? null, "$raw reloaded");
+            T::eq(403, RT::status($g2->decide(RT::req('GET', $raw))), "$raw denied in the next request");
+        });
+    }
+});
+
+T::test('reporter: two workers applying answers to different fields both reach the store (AUTO-SEC-XD039 item 6)', static function (): void {
+    xdConsoleDir(static function (array $o): void {
+        [$g1, $r1] = RT::guard($o);
+        [$g2, $r2] = RT::guard($o); // both loaded the (empty) record before either saved
+        $r1->apply(['mode' => 'block', 'block' => ['198.51.100.7']]);
+        $r2->apply(['slam' => [RT::slam('/admin')], 'block' => ['198.51.100.9']]);
+        [$g3] = RT::guard($o);
+        T::eq('block', $g3->mode(), 'worker 1 mode kept');
+        T::eq(1, count($g3->slam()['slams']), 'worker 2 slam kept');
+        T::eq(403, RT::status($g3->decide(RT::req('GET', '/', ['ip' => '198.51.100.7']))));
+        T::eq(403, RT::status($g3->decide(RT::req('GET', '/', ['ip' => '198.51.100.9']))));
+    });
+});
