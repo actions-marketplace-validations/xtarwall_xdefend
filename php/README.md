@@ -511,7 +511,7 @@ applies only answers the reporter verified and handed back through its `XDefend\
 (`observe` / `block`; never block with `allowBlock => false`), the console toggles in `disable`, at most 1,000
 `block` addresses for 1 s .. a day, and, only with `'trap' => ['slam' => true]`, the slam list. `consoleUrl`,
 `orgId`, `tripKey` and `fetch` on the guard are refused: they belong to the network plug-in
-`xtarwall/xdefend-console` (php/console, not published yet). New methods: `pull()`, `drain($seconds)`, `slam()`,
+`xtarwall/xdefend-console` (php/console, not on Packagist yet; see below). New methods: `pull()`, `drain($seconds)`, `slam()`,
 `consoleDisabled()`, `local()`.
 
 - **Slam** (as guard.js and the Go / JVM / Rust / Ruby ports; `conformance/slam-cases.json` is replayed whole): a
@@ -530,8 +530,39 @@ applies only answers the reporter verified and handed back through its `XDefend\
   is never a refusal; `onError` is told once per slam. Without a slam nothing changes.
 - **Per-request PHP:** under PHP-FPM / mod_php / CGI the guard is built afresh per request, so console state (mode,
   toggles, slams; blocks like decoy blocks) is carried to later requests through the shared store (`sharedState`,
-  APCu or a folder: one locked `console` record). Without a store there, `onError` is told once that console answers
+  APCu or a folder: one locked `console` record, merged per field, kept 7 days). Without a store there, `onError` is told once that console answers
   hold for the request that pulled them only.
+- **Front controllers:** a path slam on `/admin` also covers `/index.php/admin` (the path after the first `*.php`
+  segment is read too, as Symfony / Laravel `getPathInfo()` and plain `PATH_INFO` route it).
+
+### xtarwall/xdefend-console (php/console): the network plug-in
+
+```php
+$reporter = new XDefend\Console\Reporter(['consoleUrl' => 'https://<your console>', 'orgId' => '<uuid>', 'tripKey' => '<base64url>']);
+$guard = XDefend\XDefend::create(['reporter' => $reporter, 'trap' => ['slam' => true], 'sharedState' => true]);
+$decoys = new XDefend\Console\DecoyReporter(['reportUrl' => 'https://<your console>/...', 'orgId' => '<uuid>', 'tripKey' => '<base64url>']);
+$decoys->trip('decoy-id', ['ip' => $ip, 'headers' => $headers, 'method' => 'GET', 'url' => $_SERVER['REQUEST_URI']]);
+```
+
+Requires `xtarwall/xdefend` >= 0.1.11 and ext-curl. The guard's calls only queue; the reporter sends at **shutdown,
+after the response** (`fastcgi_finish_request()` first under PHP-FPM, `litespeed_finish_request()` under LiteSpeed;
+`'finishRequest' => false` turns that off), within ONE deadline (`timeoutMs`, default 3 s, over connect, TLS and the
+whole answer). curl never uses a proxy (http_proxy / https_proxy / ALL_PROXY ignored), never follows a redirect, speaks
+http / https only, asks for identity encoding and cuts an answer past 1 MB. The pull has its own slot: a stalled event
+POST never delays it. Answers apply only when the signature verifies over the exact bytes, inside +-300 s, for your org,
+and each field only when it is not older than the newest answer that carried it.
+
+Under PHP-FPM / mod_php / CGI the shared store (`sharedState`, the same folder or APCu as the guard) carries the pull
+gate (one pull per `pullSeconds` for the whole app), the answer watermarks, the coalescing windows (the first event of
+a rule, action and source is sent, repeats inside `coalesceMs` are counted there and sent later as one batch), the retry
+queue (same event id) and the drop counts, each under its record lock with no network call inside it. Caps: 5,000
+sources waiting, 312 per /24 | /48 and 500 per /16 | /32, 256 trap events, 256 retries; decoys: 256 outstanding (16 per
+/24 | /48, 25 per /16 | /32, the last 16 for quiet networks), 5,000 coalescing windows, windowless touches 2/s per
+network (burst 4), 50/s in all, 10/s quiet reserve.
+
+**Long-running servers** (RoadRunner, Swoole / OpenSwoole, FrankenPHP worker mode, ReactPHP, AMPHP): one guard and
+reporter live for many requests and shutdown runs only when the worker exits, so call `$guard->drain(0.5)` (or a
+timer) after each response; `sharedState` may stay off there (state lives in the object).
 
 ## How it reads the body
 

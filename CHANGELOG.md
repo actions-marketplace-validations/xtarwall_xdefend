@@ -18,7 +18,14 @@
     `bodyUnread`), and when an operator toggle dropped that answer. body.unscanned and response tripwire hits reach
     the reporter too; an identity deny never does.
   - Console state is carried across requests (PHP-FPM / mod_php / CGI) through the shared store (one `console`
-    record); console blocks are persisted like decoy blocks. Without a store there `onError` is told once.
+    record, merged per field under its lock, with a 7-day life); console blocks have their own table, re-applied after
+    every record load, and a slam keeps its raw path so a reload never decodes it twice. A path slam also covers the
+    front controller (`/index.php/admin`). Without a store there `onError` is told once.
+  - New Composer package **`xtarwall/xdefend-console` 0.1.0** (php/console, needs `xtarwall/xdefend` >= 0.1.11 and
+    ext-curl; not on Packagist yet): `XDefend\Console\Reporter` and `DecoyReporter`, sent at shutdown after the
+    response within one deadline; no proxy, no redirect, http/https only, identity encoding, 1 MB cut; reserved pull
+    slot; pull gate, watermarks, coalescing windows, retries (same event id) and drop counts in the shared store under
+    its lock, so PHP-FPM never pulls or POSTs on every request. CI checks the console's declared core floor.
 
 - **Console reporting + slam in the Ruby core (XD038; gem `xdefend`, needs 0.1.11).** Still no network code in the gem
   (a test scans `lib/` and what `require "xdefend"` loads).

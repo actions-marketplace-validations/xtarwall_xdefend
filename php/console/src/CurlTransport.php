@@ -22,7 +22,8 @@ final class CurlTransport implements Transport
         if (!$calls) {
             return $out;
         }
-        $stop = hrtime(true) + (int) (max(0.0, $budgetS) * 1e9);
+        $t0 = hrtime(true);
+        $stop = $t0 + (int) (max(0.0, $budgetS) * 1e9);
         $mh = curl_multi_init();
         $live = [];     // handle id => [call index, handle, state]
         $fifo = [];
@@ -61,7 +62,7 @@ final class CurlTransport implements Transport
                     $ok = $m['result'] === CURLE_OK;
                     $status = $code > 0 && ($ok || $st->cut) ? $code : 0;
                     $body = $ok && $status === 200 && !$st->cut ? $st->body : null;
-                    $out[$i] = [$status, $st->headers, $body];
+                    $out[$i] = [$status, $st->headers, $body, (hrtime(true) - $t0) / 1e9];
                     curl_multi_remove_handle($mh, $h);
                     unset($live[$id]);
                     if (empty($calls[$i]['reserved'])) {

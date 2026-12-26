@@ -14,7 +14,7 @@ $answer = static function (array $j): void {
     echo $b;
 };
 if ($p === '/stall/api/defend/event') {
-    sleep(20); // never answers within any deadline
+    sleep(8); // never answers within any deadline used here
     exit;
 }
 if ($p === '/stall/api/defend/pull' || $p === '/ok/api/defend/pull' || $p === '/ok/api/defend/event') {
@@ -33,7 +33,7 @@ if ($p === '/trickle/api/defend/pull') {
     header('content-type: application/json');
     echo str_repeat(' ', 10);
     flush();
-    sleep(20);
+    sleep(8);
     exit;
 }
 http_response_code(404);
