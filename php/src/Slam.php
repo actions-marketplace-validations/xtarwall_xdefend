@@ -321,8 +321,9 @@ final class Slam
     }
 
     /** @return list<list<string>> every reading of a request under every fold */
-    public static function requestForms(array $paths, string $url, bool $caseSensitive): array
+    public static function requestForms(array $paths, string $url, bool $caseSensitive, bool &$phpOverflow = false): array
     {
+        $phpOverflow = false;
         $rd = [];
         foreach ($paths as $p) {
             foreach (self::readings($p) as $r) {
@@ -340,6 +341,9 @@ final class Slam
         // /a.php/../index.php/admin and /x.php/index.php/admin all route as /admin, so each reading (dots already
         // resolved, ;params already cut) also gives the rest after EVERY *.php segment (AUTO-SEC-XD039 item 3, XD039C M1)
         foreach (array_keys($rd) as $r) {
+            // counted on the SAME canonical reading afterPhp() splits: more *.php segments than it reads = the caller
+            // refuses (a slam cannot read this target whole)
+            $phpOverflow = $phpOverflow || self::phpOverflow((string) $r);
             foreach (self::afterPhp((string) $r) as $x) {
                 $rd[$x] = true;
             }
@@ -348,6 +352,18 @@ final class Slam
     }
 
     /** @return list<string> the path after each *.php segment of a resolved reading (nothing after the last one) */
+    /** more than PHP_SPLIT_MAX non-final *.php segments in this reading (the afterPhp() split would be cut short) */
+    public static function phpOverflow(string $r): bool
+    {
+        $c = 0;
+        foreach (array_slice(explode('/', ltrim($r, '/')), 0, -1) as $seg) {
+            if (strlen($seg) >= 4 && strcasecmp(substr($seg, -4), '.php') === 0 && ++$c > self::PHP_SPLIT_MAX) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public static function afterPhp(string $r): array
     {
         $segs = explode('/', ltrim($r, '/'));

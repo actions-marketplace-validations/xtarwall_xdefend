@@ -2138,7 +2138,8 @@ final class XDefend
         $ctx = Rules::requestContext($one, false);
         $m = $ctx->method;
         $forms = null;
-        $formOf = function () use (&$forms, $ctx, $info, $url): array {
+        $phpOver = false;
+        $formOf = function () use (&$forms, &$phpOver, $ctx, $info, $url): array {
             if ($forms === null) {
                 // the front-controller readings (/index.php/admin routes as /admin) are added by requestForms(), after
                 // dot segments are resolved and ;params cut, for every *.php segment of every reading (XD039C M1)
@@ -2151,7 +2152,7 @@ final class XDefend
                         }
                     }
                 }
-                $forms = Slam::requestForms($paths, $url, $this->slamCase);
+                $forms = Slam::requestForms($paths, $url, $this->slamCase, $phpOver);
             }
             return $forms;
         };
@@ -2162,6 +2163,10 @@ final class XDefend
         // a target a slam cannot read whole (a raw '#', a raw path past the cap) is refused while any slam is active;
         // an absolute-form target read two ways while a path slam is active
         $cut = Slam::unreadable($url) || ($anyPath && Slam::absoluteSplit($url));
+        if (!$cut && $anyPath) {
+            $formOf();
+            $cut = $phpOver; // more *.php segments in a reading than the front-controller split reads (AUTO-SEC-XD039C 1)
+        }
         $sp = null;
         if (!$cut) {
             foreach ($sl as $s) {

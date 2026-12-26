@@ -598,6 +598,10 @@ T::test('AUTO-SEC-XD039C 1: the front-controller split is bounded; more *.php se
     $rep->apply(['slam' => [RT::slam('/admin')]]);
     T::eq(403, RT::status($g->decide(RT::req('GET', $many))), 'too many *.php segments: unreadable, refused');
     T::eq(403, RT::status($g->decide(RT::req('GET', str_repeat('/a.php', 3) . '/admin'))), 'a few: read, slammed');
+    foreach (['/a.php;x', '/a.php%3bx', '/a.php%5c', '/A.PHP'] as $seg) {
+        $p = str_repeat($seg, \XDefend\Slam::PHP_SPLIT_MAX + 1) . '/index.php/admin';
+        T::eq(403, RT::status($g->decide(RT::req('GET', $p))), 'overflow counted on the canonical reading: ' . $seg);
+    }
     [$g2] = RT::guard();
     T::eq(200, RT::status($g2->decide(RT::req('GET', $many))), 'no slam: unchanged');
 });
