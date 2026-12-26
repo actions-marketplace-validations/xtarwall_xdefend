@@ -115,6 +115,10 @@ jobs:
           php-version: ${{ matrix.php }}
           coverage: none
           tools: composer
+      - name: TEMPORARY XD029P diag (removed before merge)
+        continue-on-error: true
+        working-directory: php
+        run: php -n tests/diag-replace.php; php -n tests/diag-replace.php /dev/shm
       - name: PHP port against the shared conformance suite, no Composer and no php.ini extensions
         working-directory: php
         run: |
@@ -149,6 +153,10 @@ jobs:
           coverage: none
           extensions: apcu, pcntl, posix
           ini-values: apc.enable_cli=1
+      - name: TEMPORARY XD029P diag (removed before merge)
+        continue-on-error: true
+        working-directory: php
+        run: php tests/diag-replace.php; php tests/diag-replace.php /dev/shm
       - name: PHP store and shared-state tests against real APCu
         working-directory: php
         run: |
