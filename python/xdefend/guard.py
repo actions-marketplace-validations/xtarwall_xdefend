@@ -1090,8 +1090,9 @@ class Guard(object):
                     self._trap_event("slam_blocked", info, path, ref)
                     return {"respond": dict(R["blocked"]), "rule": None}
             sr = self._slam_rules_for(ctx0, sl, forms) if sl else frozenset()
-            if sr and slam_query_long(info.get("url")):
-                # a slammed rule never reads a cut query: a raw query past the query cap is refused (any mode)
+            if sr and (slam_query_long(info.get("url")) or slam_absolute_split(info.get("url"))):
+                # a slammed rule never reads a cut query: a raw query past the query cap is refused (any mode); nor an
+                # absolute-form target read two ways (empty authority, '\' in the authority, WHATWG and raw paths differ)
                 self._emit(lambda: self._ev("slam_blocked", "blocked", info, rule_id=None, ref=None))
                 self._trap_event("slam_blocked", info, path, None)
                 return {"respond": dict(R["blocked"]), "rule": None}
@@ -1121,8 +1122,18 @@ class Guard(object):
                     forced = pass_rules is not rules
                     break
             body_cut = False
-            if slam_body and ib and not (isinstance(views, (list, tuple)) and views) and info.get("body") is not None:
-                body_cut = request_context(info, True, self._max_body).truncated  # views are read whole, never cut
+            if slam_body and ib:
+                if isinstance(views, (list, tuple)) and views:
+                    # views are read whole, never cut; a view the guard could not write as text (or raw bytes) is unread.
+                    # Every view is checked, apart from the match loop (it stops at the first match)
+                    for v in views:
+                        one = dict(info)
+                        one["body"] = v
+                        if request_context(one, True, self._max_body, whole=True).truncated:
+                            body_cut = True
+                            break
+                elif info.get("body") is not None:
+                    body_cut = request_context(info, True, self._max_body).truncated
             refusal = None
             if ib:
                 # after every rule, as Express's body parser answers before the JS guard: a body read the wrong way

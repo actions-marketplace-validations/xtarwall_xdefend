@@ -332,6 +332,18 @@ class _Sink(object):
         pass
 
 
+def _body_of_shape(shape):
+    """request.bodyShape: "cycle" = {amount: 5, self: <itself>}; "deep" = {a: {a: ... {amount: -5}}}, 20000 levels"""
+    if shape == "cycle":
+        o = {"amount": 5}
+        o["self"] = o
+        return o
+    o = {"amount": -5}
+    for _ in range(20000):
+        o = {"a": o}
+    return o
+
+
 @pytest.mark.parametrize("c", CASES["decisions"], ids=lambda c: c["id"])
 def test_slam_decision_conformance(c):
     o = c["options"]
@@ -344,6 +356,8 @@ def test_slam_decision_conformance(c):
     info = {"method": req["method"], "url": req["url"], "headers": {"user-agent": "slam-conformance/1"}, "ip": CASES["defaults"]["ip"]}
     if "body" in req:
         info["body"] = req["body"]  # a string = raw text, an object = a parsed body (cut at max_body)
+    if req.get("bodyShape"):
+        info["body"] = _body_of_shape(req["bodyShape"])  # a parsed body JSON cannot hold (gen-slam-cases.mjs bodyOfShape)
     if req.get("unscanned"):
         info["unread"] = "unscanned"  # a body the adapter could not fully inspect (strict uploads)
     d = g.decide(info)
@@ -662,3 +676,34 @@ def test_forced_body_refusal_applies_when_another_rule_matched():
     g = _slam_guard([{"ruleId": "money.negative-amount", "method": "POST"}])
     d = g.decide({"method": "POST", "url": "/.env", "headers": {"user-agent": "t"}, "ip": "203.0.113.32", "unread": "too-large"})
     assert d["respond"]["status"] == 413 and d["rule"] == "probe.secret-file"
+
+
+# ---- XD031C: a body the guard cannot read as text counts as unread under a slammed body-reading rule ------------------
+def test_xd031c_unread_bodies_refused_under_slammed_body_rule():
+    from xdefend.rules import js_number
+    assert js_number(10 ** 400) == "null" and js_number(-(10 ** 400)) == "null" and js_number(10 ** 21) == "1e+21"
+    for rule in ("money.negative-amount", "ssrf.metadata-host"):
+        for name, body in (("bytes", b'{"amount":-5}'), ("bytearray", bytearray(b"x")), ("memoryview", memoryview(b"x")),
+                           ("cycle", _body_of_shape("cycle")),
+                           ("deep", _body_of_shape("deep"))):
+            g = _slam_guard([{"ruleId": rule, "method": "POST"}])
+            d = g.decide({"method": "POST", "url": "/pay", "headers": {}, "ip": "203.0.113.30", "body": body})
+            assert d["respond"] and d["respond"]["status"] == 403, (rule, name)
+            assert d["rule"] == "body.unscanned", (rule, name)
+            # an adapter's views (read whole): an unread view is refused as well, even after another view (a deep view
+            # is written whole by the iterative js_stringify: read, not unread)
+            if name == "deep":
+                continue
+            g = _slam_guard([{"ruleId": rule, "method": "POST"}])
+            d = g.decide({"method": "POST", "url": "/pay", "headers": {}, "ip": "203.0.113.31", "body": "x", "views": ["x", body]})
+            assert d["respond"] and d["respond"]["status"] == 403, ("views", rule, name)
+    # an observe-only match of another rule on the first view never skips an unread later view
+    g = _slam_guard([{"ruleId": "money.negative-amount", "method": "POST"}])
+    d = g.decide({"method": "POST", "url": "/.env", "headers": {}, "ip": "203.0.113.32", "body": "x", "views": ["x", _body_of_shape("cycle")]})
+    assert d["respond"]["status"] == 403 and d["rule"] == "probe.secret-file"
+    # a huge integer the guard can write (as null, like JS) is read: a clean body goes on
+    g = _slam_guard([{"ruleId": "money.negative-amount", "method": "POST"}])
+    assert g.decide({"method": "POST", "url": "/pay", "headers": {}, "ip": "203.0.113.33", "body": {"n": 10 ** 400, "amount": 5}})["respond"] is None
+    # no slam: nothing refused
+    g = _slam_guard([])
+    assert g.decide({"method": "POST", "url": "/pay", "headers": {}, "ip": "203.0.113.34", "body": _body_of_shape("cycle")})["respond"] is None

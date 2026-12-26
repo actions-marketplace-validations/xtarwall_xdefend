@@ -124,7 +124,10 @@ def js_number(x):
     if isinstance(x, int):
         if abs(x) < 10 ** 21:
             return str(x)
-        x = float(x)
+        try:
+            x = float(x)
+        except OverflowError:  # past the largest double: JS reads it as Infinity, which JSON.stringify writes null
+            return "null"
     if not math.isfinite(x):
         return "null"
     if x == 0:
@@ -1119,6 +1122,10 @@ def request_context(info, inspect_body=False, max_body=None, whole=False):
         if isinstance(b, str):
             body = b if whole else js_slice(b, max_body)
             truncated = not whole and js_len(b) > max_body
+        elif isinstance(b, (bytes, bytearray, memoryview)):
+            # raw bytes are not read as text: the body counts as unread (truncated), so a slammed body-reading rule
+            # refuses it rather than wave it through unread (rules.js: a Buffer / typed array)
+            truncated = True
         elif isinstance(b, (dict, list, tuple)):
             body_obj = b
             try:
@@ -1126,7 +1133,10 @@ def request_context(info, inspect_body=False, max_body=None, whole=False):
                 body = t if whole else js_slice(t, max_body)
                 truncated = not whole and js_len(t) > max_body
             except Exception:
+                # a body that cannot be written as JSON text (a cycle, nesting past the recursion limit, a value with no
+                # JSON form) was never read as text: unread, whole view or not (rules.js: JSON.stringify threw)
                 body = ""
+                truncated = True
 
     def dec(x):
         return lenient_decode(x.replace("+", " "))
@@ -1147,7 +1157,7 @@ def request_context(info, inspect_body=False, max_body=None, whole=False):
     c.headers = info.get("headers")
     c.body = body
     c.body_obj = body_obj
-    c.truncated = truncated  # the body text was cut at max_body (rules.js requestContext truncated)
+    c.truncated = truncated  # the body text was cut at max_body, or not read as text at all (rules.js truncated)
     return c
 
 
