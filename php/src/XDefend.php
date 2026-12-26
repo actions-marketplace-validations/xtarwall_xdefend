@@ -1970,6 +1970,23 @@ final class XDefend
                 $keys = $this->srcKeys($ip);
                 if ($keys && $ms > 0) {
                     $until = $this->now() + $ms;
+                    if (!isset($this->consoleBlocks[$keys[0]]) && count($this->consoleBlocks) >= self::CONSOLE_BLOCKS) {
+                        // a full table: drop expired entries first, then the soonest-ending one if this block runs longer
+                        // (AUTO-SEC-XD039C item 2: expired blocks never crowd out live ones)
+                        $t = $this->now();
+                        $this->consoleBlocks = array_filter($this->consoleBlocks, static fn ($e) => $e[0] > $t);
+                        if (count($this->consoleBlocks) >= self::CONSOLE_BLOCKS) {
+                            $soon = null;
+                            foreach ($this->consoleBlocks as $k => $e) {
+                                if ($soon === null || $e[0] < $this->consoleBlocks[$soon][0]) {
+                                    $soon = $k;
+                                }
+                            }
+                            if ($soon !== null && $this->consoleBlocks[$soon][0] < $until) {
+                                unset($this->consoleBlocks[$soon]);
+                            }
+                        }
+                    }
                     if (($this->consoleBlocks[$keys[0]][0] ?? 0) < $until
                         && (isset($this->consoleBlocks[$keys[0]]) || count($this->consoleBlocks) < self::CONSOLE_BLOCKS)) {
                         $this->consoleBlocks[$keys[0]] = [(float) $until, $keys[1], $keys[2]];

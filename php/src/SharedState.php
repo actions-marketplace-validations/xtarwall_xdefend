@@ -877,7 +877,10 @@ final class SharedState
     private static function encode(array $t): string
     {
         $t['v'] = self::VERSION;
-        $s = (string) json_encode($t, JSON_PRESERVE_ZERO_FRACTION);
+        $s = json_encode($t, JSON_PRESERVE_ZERO_FRACTION);
+        if ($s === false) {
+            throw new \RuntimeException('shared state record cannot be encoded'); // never write an empty record
+        }
         if (strlen($s) > self::MAX_BYTES) {
             throw new \RuntimeException(self::OVERSIZE);
         }

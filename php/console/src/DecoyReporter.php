@@ -104,7 +104,7 @@ final class DecoyReporter
         } else {
             try {
                 [$sk, $net, $wide] = Wire::keys($req['ip'] ?? null);
-                $decoyId = $decoyId === null ? null : (string) Js::slice((string) $decoyId, self::DECOY_ID_MAX);
+                $decoyId = $decoyId === null ? null : (string) Js::slice(Js::scrub((string) $decoyId), self::DECOY_ID_MAX); // scrubbed first: invalid UTF-8 would make json_encode fail (AUTO-SEC-XD039C item 5)
                 $did = (string) $decoyId;
                 $ua = is_array($req['headers'] ?? null) ? Rules::headerOf($req['headers'], 'user-agent') : '';
                 $this->local[] = [
@@ -380,7 +380,11 @@ final class DecoyReporter
             // (XD039C M2: a record over the store's cap would read back empty and reset every cap and window)
             $bytes = strlen((string) json_encode($c));
             $room = function (array $s) use (&$bytes): bool {
-                $n = strlen((string) json_encode($s)) + 1;
+                $js = json_encode($s);
+                if ($js === false) {
+                    return false; // cannot be stored: no room, counted as a drop
+                }
+                $n = strlen($js) + 1;
                 if ($this->store->shared() && $bytes + $n > self::RECORD_BYTES) {
                     return false;
                 }

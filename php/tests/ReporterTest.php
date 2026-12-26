@@ -591,6 +591,17 @@ T::test('XD039C M1: a path slam on /admin holds for every front-controller form 
     }
 });
 
+T::test('AUTO-SEC-XD039C 1: the front-controller split is bounded; more *.php segments than it reads are refused under a slam', static function (): void {
+    $many = str_repeat('/a.php', \XDefend\Slam::PHP_SPLIT_MAX + 1) . '/admin';
+    T::eq(\XDefend\Slam::PHP_SPLIT_MAX, count(\XDefend\Slam::afterPhp($many)), 'at most PHP_SPLIT_MAX readings');
+    [$g, $rep] = RT::guard();
+    $rep->apply(['slam' => [RT::slam('/admin')]]);
+    T::eq(403, RT::status($g->decide(RT::req('GET', $many))), 'too many *.php segments: unreadable, refused');
+    T::eq(403, RT::status($g->decide(RT::req('GET', str_repeat('/a.php', 3) . '/admin'))), 'a few: read, slammed');
+    [$g2] = RT::guard();
+    T::eq(200, RT::status($g2->decide(RT::req('GET', $many))), 'no slam: unchanged');
+});
+
 T::test('XD039C M2: the shared store refuses a record over its byte cap instead of storing one that reads back empty', static function (): void {
     xdConsoleDir(static function (array $o, string $dir): void {
         $st = \XDefend\SharedState::fromOption(['backend' => 'file', 'dir' => $dir]);

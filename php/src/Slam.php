@@ -11,6 +11,9 @@ namespace XDefend;
  */
 final class Slam
 {
+    /** at most this many front-controller (*.php/...) readings per reading; more = unreadable under a slam */
+    public const PHP_SPLIT_MAX = 16;
+
     public const MAX = 100;
     public const BODY_RULES = ['ssrf.metadata-host', 'money.negative-amount'];
     public const DEPTH_MAX = 10000; // JSON.stringify throws on a deeper body in JS: unreadable, never matched on a cut text
@@ -350,12 +353,12 @@ final class Slam
         $segs = explode('/', ltrim($r, '/'));
         $out = [];
         $n = count($segs);
-        for ($i = 0; $i < $n - 1; $i++) {
+        for ($i = 0; $i < $n - 1 && count($out) < self::PHP_SPLIT_MAX; $i++) {
             if (strlen($segs[$i]) >= 4 && strcasecmp(substr($segs[$i], -4), '.php') === 0) {
                 $out[] = '/' . implode('/', array_slice($segs, $i + 1));
             }
         }
-        return $out;
+        return $out; // bounded (AUTO-SEC-XD039C item 1); a target with more *.php segments is unreadable(), refused under a slam
     }
 
     public static function foldHit(array $forms, array $slam): bool
@@ -382,7 +385,12 @@ final class Slam
             return true;
         }
         $raw = Rules::isAbsoluteTarget($url) ? Rules::absolutePathSearch($url) : $url;
-        return Js::len(self::cutAt($raw, '?')) > Rules::$C['pathMax'];
+        $path = self::cutAt($raw, '?');
+        // more *.php segments than the front-controller split reads (afterPhp) = a target a slam cannot read whole
+        if (preg_match_all('~\.php/~i', rawurldecode(rawurldecode($path))) > self::PHP_SPLIT_MAX) {
+            return true;
+        }
+        return Js::len($path) > Rules::$C['pathMax'];
     }
 
     /** a raw query past the query cap the rules read (refused while a slammed RULE covers the request) */
