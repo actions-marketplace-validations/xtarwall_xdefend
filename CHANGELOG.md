@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- **The front door is publishable: an npm command and a container image (W8A).** Nothing is published until the next
+  tagged release.
+  - npm: `@xtarwall/xdefend` now carries the reverse proxy and forward-auth as the `xdefend-front` command
+    (`npx -p @xtarwall/xdefend xdefend-front`, `XDEFEND_FRONT_MODE=proxy|auth`, settings by environment variables as
+    before). The `files` list adds the eight front-door files it runs and front/README.md; tests, the cloud adapters and
+    the Dockerfile stay out. `import "@xtarwall/xdefend"` never loads them, so the library still has no network code.
+    New `front/test/package.test.js`: `npm pack`, an offline install of the tarball into an empty folder, then the
+    command in block mode in front of a 127.0.0.1 app (health 200, an ordinary request passes, `/.env` and a SQL
+    injection probe 403 and never reach the app, clean stop on SIGTERM). Runs in the Front door workflow on Node 20/22/24.
+  - Image: front/proxy/Dockerfile moves to `node:24-slim` pinned by its multi-arch digest, removes npm / npx / corepack
+    from the image, and adds OCI labels. `scripts/front-image-smoke.sh` is the one smoke test for pull requests and
+    releases: user `node`, no package manager, `--read-only --cap-drop ALL --security-opt no-new-privileges`, the
+    HEALTHCHECK reports healthy, block-mode answers, blocked requests never reach the app, clean stop.
+  - New workflow `release-front-image.yml` (the XWatch image pattern): on a pull request it builds and smokes linux/amd64
+    and linux/arm64 on native runners; only on a `vX.Y.Z` tag that matches package.json (never the moving `v1` tag) it
+    pushes each platform by digest, smokes that digest, joins them into `ghcr.io/xtarwall/xdefend-front:<version>` and
+    `:0`, attests it, and never overwrites a released version.
+
 - **Console reporting + slam in the Ruby core (XD038; gem `xdefend`, needs 0.1.11).** Still no network code in the gem
   (a test scans `lib/` and what `require "xdefend"` loads).
   - `reporter:` takes an object with attach / event / tick / pull / drain (optional trap): it gets each rule match as a

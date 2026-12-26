@@ -862,6 +862,13 @@ cannot change), with no change to the app:
   [front/README.md](front/README.md#when-xdefend-is-down-or-slow).
 
 ```sh
+# npm (Node 20+): the xdefend-front command, in @xtarwall/xdefend from the next tagged release after 0.1.10
+XDEFEND_UPSTREAM=http://127.0.0.1:8000 npx -p @xtarwall/xdefend xdefend-front
+
+# container image: ghcr.io/xtarwall/xdefend-front appears from the next tagged release (linux/amd64 and linux/arm64)
+docker run -p 8080:8080 -e XDEFEND_UPSTREAM=http://your-app:8000 -e XDEFEND_MODE=observe ghcr.io/xtarwall/xdefend-front:0
+
+# or build the image from a checkout today
 docker build -f front/proxy/Dockerfile -t xdefend-front .
 docker run -p 8080:8080 -e XDEFEND_UPSTREAM=http://your-app:8000 -e XDEFEND_MODE=observe xdefend-front
 ```
@@ -872,8 +879,9 @@ refuses a body it cannot fully read (over 64 KB, compressed, an unknown charset:
 set `XDEFEND_OVERSIZE_BODY=pass-binary` first if your app takes uploads ([front/README.md](front/README.md#bodies-what-the-rules-read-and-what-block-mode-refuses)).
 
 The guard still has no network code. **The front-door pieces are proxies and do forward traffic**, to the one upstream
-you configure and nothing else; they live in [`front/`](front/), apart from the library files, and are not in the npm
-package yet. They complement a cloud WAF (AWS WAF, Google Cloud Armor, Azure WAF, Cloudflare WAF); they do not replace
+you configure and nothing else; they live in [`front/`](front/), apart from the library files. The npm package carries
+the reverse proxy and forward-auth only as the `xdefend-front` command: `import "@xtarwall/xdefend"` never loads them,
+so the library you import still has no network code. They complement a cloud WAF (AWS WAF, Google Cloud Armor, Azure WAF, Cloudflare WAF); they do not replace
 one. Setup for each platform, the client-IP setting to make before block mode, and what is and is not tested:
 [front/README.md](front/README.md). The deploy examples have not been run against real cloud accounts.
 
