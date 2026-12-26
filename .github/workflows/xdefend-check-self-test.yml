@@ -32,8 +32,8 @@ jobs:
       - run: npm test
       - name: conformance/http-cases.json is what scripts/gen-http-cases.mjs writes
         run: node scripts/gen-http-cases.mjs --check
-      - name: conformance/slam-cases.json is what scripts/gen-slam-cases.mjs writes
-        run: node scripts/gen-slam-cases.mjs --check
+      - name: conformance/slam-cases.json is what conformance/test/gen-slam-cases.mjs writes
+        run: node conformance/test/gen-slam-cases.mjs --check
 
   python:
     runs-on: ubuntu-latest

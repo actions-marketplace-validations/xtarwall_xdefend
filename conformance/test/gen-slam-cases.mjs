@@ -1,13 +1,13 @@
 // Writes conformance/slam-cases.json: the SLAM answers every XDefend port with a console reporter must give, recorded
-// from the JavaScript guard itself (guard.js is the oracle): slamPath on tricky inputs, and full decisions of a
+// from the JavaScript guard itself (guard.js is the oracle; under a test/ folder so xdefend-check's wiring scan of this repo does not count it as the library mounting a guard): slamPath on tricky inputs, and full decisions of a
 // trap.slam guard after a verified answer (handed straight to the guard through a fake reporter's attach sink: the
 // signature checks are the console plug-in's job and are tested there).
 //
-//   node scripts/gen-slam-cases.mjs           # rewrite the file
-//   node scripts/gen-slam-cases.mjs --check   # exit 1 when the guard's answers and the file differ
+//   node conformance/test/gen-slam-cases.mjs           # rewrite the file
+//   node conformance/test/gen-slam-cases.mjs --check   # exit 1 when the guard's answers and the file differ
 import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { createLiveGuard, slamPath } from "../guard.js";
+import { createLiveGuard, slamPath } from "../../guard.js";
 
 const ID = "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b";
 const ID2 = "7a2b3c4d-5e6f-4a1b-9c2d-3e4f5a6b7c8d";
@@ -74,9 +74,9 @@ export async function generate() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const file = new URL("../conformance/slam-cases.json", import.meta.url);
+  const file = new URL("../slam-cases.json", import.meta.url);
   const text = JSON.stringify(await generate(), null, 1) + "\n";
   if (process.argv.includes("--check")) {
-    if (readFileSync(file, "utf8") !== text) { console.error("conformance/slam-cases.json is out of date: run node scripts/gen-slam-cases.mjs"); process.exit(1); }
+    if (readFileSync(file, "utf8") !== text) { console.error("conformance/slam-cases.json is out of date: run node conformance/test/gen-slam-cases.mjs"); process.exit(1); }
   } else { writeFileSync(file, text); console.log("wrote conformance/slam-cases.json"); }
 }

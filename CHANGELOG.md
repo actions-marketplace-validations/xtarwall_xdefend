@@ -14,7 +14,7 @@
   `GET`), a slammed rule forces its 403 in observe mode, never with `allow_block=False`, `[]` clears, `rule_slammed` /
   `slam_blocked` trap events (one a minute per source and slam), `guard.trap()`, `guard.pull()`, `guard.drain()`. An
   identity deny is never reported. `console_url`, `org_id`, `trip_key` and `fetch` on the guard are still refused.
-- **`conformance/slam-cases.json`** (new, `scripts/gen-slam-cases.mjs`, checked in CI): slamPath on tricky inputs and
+- **`conformance/slam-cases.json`** (new, `conformance/test/gen-slam-cases.mjs`, checked in CI): slamPath on tricky inputs and
   trap.slam decisions recorded from the JavaScript guard; the Python port replays it.
 
 - **Python and Go: contain hooks and the bounded tarpit (opt-in, off by default), ported from the JS package with stricter rules (part of #24).**
