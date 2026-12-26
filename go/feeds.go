@@ -23,8 +23,8 @@ import (
 
 // Event is one security-relevant event the guard hands OnEvent (and the input to every feed formatter). It mirrors the
 // JS event object, with the empty string / 0 standing in for JS null/undefined:
-//   - Type: "rule_match" | "decoy_hit" | "slam_blocked" | "identity_denied" | "response_tripwire" (the Go guard never emits slam_blocked: it
-//     has no console/reporter; the formatters still shape one, so a shared pipeline reads every kind the same way).
+//   - Type: "rule_match" | "decoy_hit" | "slam_blocked" | "identity_denied" | "response_tripwire" (slam_blocked only with a Reporter and
+//     Trap.Slam on: a request a verified console slam denied).
 //   - Action: "observed" (observe mode, or a response_tripwire marker that was delivered) or "blocked" (block mode);
 //     "not_scannable" only for a response_tripwire whose outgoing body could not be (fully) scanned (see Reason);
 //     "late_write_refused" for a response_tripwire write after the response was finished (block mode: not delivered).

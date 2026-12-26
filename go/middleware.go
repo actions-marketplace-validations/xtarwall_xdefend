@@ -353,6 +353,11 @@ func (g *Guard) check(w http.ResponseWriter, r *http.Request) (pass bool, info I
 			action = "blocked"
 		}
 		g.emit(func() Event { return g.buildEvent("rule_match", action, "body.unscanned", "", info) })
+		if g.console.reporter != nil {
+			one := info
+			one.Body = nil
+			g.report(unscannedID, action, info, newRequestContext(&one, false, g.maxBody))
+		}
 	}
 	if resp == nil && unread != "" && g.Mode() == Block { // after every rule and view (InfoFrom drops a disabled one)
 		switch unread {
