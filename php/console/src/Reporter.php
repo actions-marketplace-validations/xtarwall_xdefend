@@ -42,6 +42,10 @@ final class Reporter implements \XDefend\Reporter
     public const PULL_RECORD = 'xdcp';
     public const EVENT_RECORD = 'xdce';
     private const RECORD_BYTES = 200000;
+    // each network's share of the record in BYTES as well as rows (XD039C M3: one /48 or /24 sending fat rows must
+    // never fill the record and crowd out every other network): a /24 or /48 1/16, a /16 or /32 1/10, like the row shares
+    public const NET_BYTES = self::RECORD_BYTES / 16;
+    public const WIDE_BYTES = self::RECORD_BYTES / 10;
     private const PULL_LIFE = 7 * 86400;
     private const EVENT_LIFE = 3600;
     public const FRESH_SAPIS = ['cli-server', 'fpm-fcgi', 'apache2handler', 'cgi-fcgi', 'cgi', 'litespeed', 'apache2filter'];
@@ -269,7 +273,9 @@ final class Reporter implements \XDefend\Reporter
 
     private function pullDue(float $t): bool
     {
-        if ($this->pullMs <= 0) {
+        // a shared store that failed in this process: no pull (its answer could not be recorded against the watermarks,
+        // and every FPM request would pull; XD039C M4). Each new request tries the store again.
+        if ($this->pullMs <= 0 || $this->store->degraded()) {
             return false;
         }
         if ($this->pullAsked) {
@@ -279,6 +285,9 @@ final class Reporter implements \XDefend\Reporter
             return false;
         }
         $lp = $this->store->read(self::PULL_RECORD)['lp'] ?? null;
+        if ($this->store->degraded()) {
+            return false;
+        }
         return !is_numeric($lp) || $t - (float) $lp >= $this->pullMs;
     }
 
@@ -336,7 +345,12 @@ final class Reporter implements \XDefend\Reporter
         $pull = false;
         if ($this->pullDue($t)) {
             $force = $this->pullAsked;
-            $ok = $this->store->update(self::PULL_RECORD, function (?array $c) use ($t, $force, &$pull): ?array {
+            $ok = $this->store->update(self::PULL_RECORD, function (?array $c, bool $unusable = false) use ($t, $force, &$pull): ?array {
+                if ($unusable) {
+                    // the watermarks were lost with the unreadable record: the next answer is recorded, not applied
+                    // (answer() reads 'uw'), so an older answer can never roll the guard back (XD039C M4)
+                    $c = ['uw' => true];
+                }
                 $c ??= [];
                 $lp = $c['lp'] ?? null;
                 if (!$force && is_numeric($lp) && $t - (float) $lp < $this->pullMs) {
@@ -354,6 +368,10 @@ final class Reporter implements \XDefend\Reporter
             });
             if ($ok) {
                 $this->pullAsked = false;
+            }
+            if (!$ok || $this->store->degraded()) {
+                // the gate was not recorded in the shared store (busy, or the store failed): no pull (XD039C M4)
+                $pull = false;
             }
         }
         $this->tickDue = false;
@@ -386,9 +404,15 @@ final class Reporter implements \XDefend\Reporter
                 }
                 $nets = [];
                 $wides = [];
-                foreach ($e as $x) {
+                $netB = [];
+                $wideB = [];
+                $sh = $this->store->shared(); // the byte budget and its shares bound the shared record only
+                foreach ($e as $k => $x) {
                     $nets[$x[2]] = ($nets[$x[2]] ?? 0) + 1;
                     $wides[$x[3]] = ($wides[$x[3]] ?? 0) + 1;
+                    $sz = strlen((string) json_encode([(string) $k => $x]));
+                    $netB[$x[2]] = ($netB[$x[2]] ?? 0) + $sz;
+                    $wideB[$x[3]] = ($wideB[$x[3]] ?? 0) + $sz;
                 }
                 $bytes = strlen((string) json_encode([$e, $q]));
                 foreach ($local as $k => $l) {
@@ -400,13 +424,16 @@ final class Reporter implements \XDefend\Reporter
                     $row = [$t, 0, $l['net'], $l['wide'], $l['rule'], $l['action'], $l['src']];
                     $size = strlen((string) json_encode([$k => $row]));
                     $why = count($e) >= Wire::MAX_SOURCES || ($this->store->shared() && $bytes + $size > self::RECORD_BYTES) ? 0
-                        : (($nets[$l['net']] ?? 0) >= Wire::NET_SHARE ? 1 : (($wides[$l['wide']] ?? 0) >= Wire::WIDE_SHARE ? 2 : -1));
+                        : (($nets[$l['net']] ?? 0) >= Wire::NET_SHARE || ($sh && ($netB[$l['net']] ?? 0) + $size > self::NET_BYTES) ? 1
+                        : (($wides[$l['wide']] ?? 0) >= Wire::WIDE_SHARE || ($sh && ($wideB[$l['wide']] ?? 0) + $size > self::WIDE_BYTES) ? 2 : -1));
                     if ($why >= 0) {
                         $drops[$why] = ($drops[$why] ?? 0) + $l['n'];
                         continue;
                     }
                     $e[$k] = $row;
                     $bytes += $size;
+                    $netB[$l['net']] = ($netB[$l['net']] ?? 0) + $size;
+                    $wideB[$l['wide']] = ($wideB[$l['wide']] ?? 0) + $size;
                     $nets[$l['net']] = ($nets[$l['net']] ?? 0) + 1;
                     $wides[$l['wide']] = ($wides[$l['wide']] ?? 0) + 1;
                     $items[] = $this->eventItem($l['rule'], $l['action'], $l['src'], $l['n'], $l['first']);
@@ -554,7 +581,22 @@ final class Reporter implements \XDefend\Reporter
         }
         [$t, $j] = $v;
         $now = $this->now();
-        $ok = $this->store->update(self::PULL_RECORD, function (?array $c) use ($t, $j, $isPull, $now): ?array {
+        if ($this->store->degraded()) {
+            // never apply an answer whose watermark cannot be recorded (XD039C M4)
+            $this->onError(new \RuntimeException('console reporter: the shared store is not usable; a console answer was not applied'));
+            return;
+        }
+        $ok = $this->store->update(self::PULL_RECORD, function (?array $c, bool $unusable = false) use ($t, $j, $isPull, $now): ?array {
+            if ($unusable || !empty($c['uw'])) {
+                // the stored watermarks cannot be read: this answer is NOT applied (it may be older than one already
+                // applied); its time becomes the floor for every field so an older answer in flight is refused too,
+                // and the record is rewritten readable (XD039C M4)
+                $wm = [];
+                foreach (['mode', 'disable', 'block', 'slam'] as $f) {
+                    $wm[$f] = $t;
+                }
+                return ['wm' => $wm, 'lp' => $now, 'x' => self::PULL_LIFE];
+            }
             $c ??= [];
             $wm = is_array($c['wm'] ?? null) ? $c['wm'] : [];
             $out = [];

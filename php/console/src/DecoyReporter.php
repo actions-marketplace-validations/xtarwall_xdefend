@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace XDefend\Console;
 
+use XDefend\Js;
 use XDefend\Rules;
 use XDefend\Slam;
 
@@ -37,6 +38,7 @@ final class DecoyReporter
     private const UNCOALESCED_NETS = 1024;
     public const RECORD = 'xddc';
     private const RECORD_BYTES = 200000;
+    public const DECOY_ID_MAX = 128; // a longer decoyId is cut (XD039C M2: a queued retry carries it)
     private const DROP_WHY = ['too many reports outstanding', 'too many reports outstanding from one network',
         'too many reports outstanding from one wide network', 'too many reports waiting to retry',
         'too many uncoalesced reports from one network', 'too many uncoalesced reports'];
@@ -102,6 +104,7 @@ final class DecoyReporter
         } else {
             try {
                 [$sk, $net, $wide] = Wire::keys($req['ip'] ?? null);
+                $decoyId = $decoyId === null ? null : (string) Js::slice((string) $decoyId, self::DECOY_ID_MAX);
                 $did = (string) $decoyId;
                 $ua = is_array($req['headers'] ?? null) ? Rules::headerOf($req['headers'], 'user-agent') : '';
                 $this->local[] = [
@@ -373,13 +376,32 @@ final class DecoyReporter
             $w = is_array($c['w'] ?? null) ? $c['w'] : [];
             $q = is_array($c['q'] ?? null) ? array_values($c['q']) : [];
             $d = is_array($c['d'] ?? null) ? $c['d'] : [];
+            // both re-queue branches keep the record under its byte budget, counting each queued item's real size
+            // (XD039C M2: a record over the store's cap would read back empty and reset every cap and window)
+            $bytes = strlen((string) json_encode($c));
+            $room = function (array $s) use (&$bytes): bool {
+                $n = strlen((string) json_encode($s)) + 1;
+                if ($this->store->shared() && $bytes + $n > self::RECORD_BYTES) {
+                    return false;
+                }
+                $bytes += $n;
+                return true;
+            };
             foreach ($send as $i => $s) {
                 [$status, $headers] = ($res[$i] ?? null) ?: [0, []];
                 $status = (int) $status;
                 if ($status === -1) {
                     $s['nb'] = $now; // never started: next round, not counted as a try
-                    $q[] = $s;
-                    $o[$s['id']] = [$now + $lease, $s['net'], $s['wide']];
+                    if (count($q) < self::MAX_WAITING && $room($s)) {
+                        $q[] = $s;
+                        $o[$s['id']] = [$now + $lease, $s['net'], $s['wide']];
+                        continue;
+                    }
+                    $d[3] = ($d[3] ?? 0) + 1; // no room to wait: a drop, told with the others
+                    unset($o[$s['id']]);
+                    if ($s['k'] !== null) {
+                        unset($w[$s['k']]);
+                    }
                     continue;
                 }
                 if (!Wire::retryable($status)) {
@@ -391,7 +413,7 @@ final class DecoyReporter
                     $raMs = preg_match('/^\d+(\.\d+)?$/D', $ra) === 1 ? (float) $ra * 1000 : 0.0;
                     $wait = min(max($raMs, (float) min(1000 * (2 ** $s['i']), self::RETRY_MAX_WAIT_MS)) + random_int(0, 249), self::RETRY_MAX_WAIT_MS + 250);
                     if ($s['s'] + $wait <= self::RETRY_BUDGET_MS) {
-                        if (count($q) < self::MAX_WAITING) {
+                        if (count($q) < self::MAX_WAITING && $room($s)) {
                             $s['i']++;
                             $s['s'] += $wait;
                             $s['nb'] = $now + $wait * Wire::$delayScale;

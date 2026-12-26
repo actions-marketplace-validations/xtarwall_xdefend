@@ -352,3 +352,106 @@ T::test('console decoy: 16 outstanding per /24; past 312 windows per /24 a touch
     T::eq(312 + 4, count($ok->calls), 'windows per network, then the uncoalesced burst');
     CT::$now -= 1000;
 });
+
+// XD039C (the fix round on PR #98): each test fails on 0a0b316 and passes after
+function xdcRecord(array $st, string $rid): ?array
+{
+    $f = (glob($st['dir'] . '/*r-' . $rid . '.json') ?: [''])[0];
+    return is_file($f) ? json_decode((string) file_get_contents($f), true) : null;
+}
+
+T::test('XD039C M2: the decoy record never passes its byte cap (console down, fat touches from many /16s); decoyId capped', static function (): void {
+    CT::dir(static function (array $st): void {
+        $net = new FakeNet(static fn () => [503, [], null]);
+        CT::$errors = [];
+        $prev = 0;
+        for ($i = 0; $i < 90; $i++) {
+            $d = new DecoyReporter(['reportUrl' => 'https://c.example/d', 'orgId' => CT::ORG, 'tripKey' => CT::trip(), 'transport' => $net,
+                'now' => static fn () => CT::$now, 'sharedState' => $st, 'onError' => static function (\Throwable $e): void {
+                    CT::$errors[] = $e->getMessage();
+                }]);
+            $d->trip(str_repeat('d', 3000) . $i, ['ip' => sprintf('10.%d.1.1', $i), 'headers' => ['user-agent' => str_repeat("\u{20ac}", 600)],
+                'method' => 'GET', 'url' => '/' . str_repeat('p', 900)]);
+            $d->drain(0.01);
+            $f = (glob($st['dir'] . '/*r-xddc.json') ?: [''])[0];
+            T::ok(filesize($f) <= 200000 + 4096, "record within its budget at round $i (" . filesize($f) . ')');
+            $q = count((array) (xdcRecord($st, 'xddc')['q'] ?? []));
+            T::ok($q >= $prev || $q >= 1 && $prev - $q <= 1, "the queue never resets ($prev -> $q at round $i)");
+            $prev = max($prev, $q);
+        }
+        T::ok($prev > 10, 'retries were queued');
+        T::eq(DecoyReporter::DECOY_ID_MAX, strlen($net->calls[0]['json']['decoyId']), 'decoyId capped');
+    });
+});
+
+T::test('XD039C M3: one /48 sending fat events never fills the event record; another network is still sent', static function (): void {
+    CT::dir(static function (array $st): void {
+        $net = new FakeNet();
+        for ($i = 0; $i < 120; $i++) {
+            $r = CT::rep($net, ['sharedState' => $st, 'pullSeconds' => 0]);
+            $r->event('xss.script', 'observed', ['userAgent' => str_repeat("\u{20ac}", 600)] + CT::info(sprintf('2001:db8:1:%x::1', $i)));
+            $r->drain(0.01);
+        }
+        $r = CT::rep($net, ['sharedState' => $st, 'pullSeconds' => 0]);
+        $r->event('xss.script', 'observed', CT::info('192.0.2.5'));
+        $r->drain(0.01);
+        $ips = array_map(static fn ($c) => $c['json']['source']['ip'] ?? ($c['json']['events'][0]['source']['ip'] ?? null), $net->calls);
+        T::ok(in_array('192.0.2.5', $ips, true), 'the other network\'s event was sent');
+        T::ok(count($net->calls) < 60, 'the /48 is held to its byte share (' . count($net->calls) . ' sent)');
+    });
+});
+
+T::test('XD039C M4: an unreadable pull record never lets an older answer apply, and never means a pull per request; a failed store neither pulls nor applies', static function (): void {
+    CT::dir(static function (array $st): void {
+        $queue = [];
+        $net = new FakeNet(static function () use (&$queue) {
+            return array_shift($queue) ?? [200, [], ''];
+        });
+        $mk = static function () use ($net, $st): array {
+            $r = CT::rep($net, ['sharedState' => $st]);
+            return [$r, XDefend::create(['reporter' => $r, 'hints' => false, 'sharedState' => $st])];
+        };
+        $t = (int) floor(CT::$now / 1000);
+        [$r, $g] = $mk();
+        $queue = [CT::answer(['mode' => 'block'], $t)];
+        $r->pull();
+        $r->drain(0.01);
+        T::eq('block', $g->mode());
+        CT::$now += 60000;
+        $pf = (glob($st['dir'] . '/*r-xdcp.json') ?: [''])[0];
+        T::ok($pf !== '', 'the pull record exists');
+        file_put_contents($pf, '{not json');
+        $n = count($net->calls);
+        $queue = [CT::answer(['mode' => 'observe'], $t - 60)];
+        for ($i = 0; $i < 5; $i++) {
+            [$r] = $mk();
+            $r->tick();
+            $r->drain(0.01);
+        }
+        T::eq($n + 1, count($net->calls), 'one pull for five requests');
+        [, $g2] = $mk();
+        T::eq('block', $g2->mode(), 'the older answer was not applied');
+        CT::$now += 31000;
+        $queue = [CT::answer(['mode' => 'observe'], $t + 91)];
+        [$r] = $mk();
+        $r->tick();
+        $r->drain(0.01);
+        [, $g3] = $mk();
+        T::eq('observe', $g3->mode(), 'a newer answer applies once the record is readable again');
+        // a store that fails (the pull record is not a plain file): no pull at all, no apply
+        unlink($pf);
+        mkdir($pf);
+        try {
+            CT::$now += 31000;
+            $n = count($net->calls);
+            for ($i = 0; $i < 3; $i++) {
+                [$r] = $mk();
+                $r->tick();
+                $r->drain(0.01);
+            }
+            T::eq($n, count($net->calls), 'no pull while the store cannot hold the watermarks');
+        } finally {
+            rmdir($pf);
+        }
+    });
+});

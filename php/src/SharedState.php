@@ -903,8 +903,23 @@ final class SharedState
         return $t;
     }
 
+    private bool $unusableSeen = false;
+
+    /** whether a record read since the last clearUnusable() was unusable (over MAX_BYTES or unreadable) and read as
+     *  empty: the console reporter never treats such a record as "no watermark yet" (XD039C M4) */
+    public function unusableSeen(): bool
+    {
+        return $this->unusableSeen;
+    }
+
+    public function clearUnusable(): void
+    {
+        $this->unusableSeen = false;
+    }
+
     private function unusable(string $msg): void
     {
+        $this->unusableSeen = true;
         self::tellOnce($this->reporter, $msg, $this);
     }
 

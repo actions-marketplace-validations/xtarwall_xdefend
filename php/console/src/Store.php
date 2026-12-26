@@ -19,6 +19,7 @@ final class Store
     private ?SharedState $shared;
     private \Closure $tell;
     private array $mem = [];
+    private bool $degraded = false;
 
     public function __construct(?SharedState $shared, \Closure $tell)
     {
@@ -29,6 +30,12 @@ final class Store
     public function shared(): bool
     {
         return $this->shared !== null;
+    }
+
+    /** a shared store was configured and failed in this process: the records it holds are not readable here */
+    public function degraded(): bool
+    {
+        return $this->degraded;
     }
 
     public function read(string $rid): ?array
@@ -45,23 +52,34 @@ final class Store
     }
 
     /**
-     * $fn(?array): ?array under the record's lock (null = unchanged). False when the lock was busy past the budget
-     * (nothing ran: the caller keeps its work for a later request).
+     * $fn(?array $record, bool $unusable): ?array under the record's lock (null = unchanged; $unusable: the stored
+     * record could not be read and reads as empty). False when the lock was busy past the budget (nothing ran: the
+     * caller keeps its work for a later request), and when the store failed AFTER $fn ran (XD039C M4: a closure is
+     * never run twice, so a side effect inside it never happens again on empty memory).
      */
     public function update(string $rid, callable $fn): bool
     {
         if ($this->shared !== null) {
+            $ran = false;
+            $st = $this->shared;
             try {
-                $this->shared->update($rid, $fn, self::BUDGET_NS);
+                $st->clearUnusable();
+                $st->update($rid, static function (?array $c) use ($fn, $st, &$ran): ?array {
+                    $ran = true;
+                    return $fn($c, $st->unusableSeen());
+                }, self::BUDGET_NS);
                 return true;
             } catch (\Throwable $e) {
-                if ($e->getMessage() === SharedState::BUSY) {
+                if ($e->getMessage() === SharedState::BUSY && !$ran) {
                     return false;
                 }
                 $this->failed($e);
+                if ($ran) {
+                    return false;
+                }
             }
         }
-        $out = $fn($this->mem[$rid] ?? null);
+        $out = $fn($this->mem[$rid] ?? null, false);
         if ($out !== null) {
             $this->mem[$rid] = $out;
         }
@@ -71,6 +89,7 @@ final class Store
     private function failed(\Throwable $e): void
     {
         $this->shared = null;
+        $this->degraded = true;
         ($this->tell)(new \RuntimeException('xdefend console: shared store not usable (' . $e->getMessage() . '); state kept in this process only'));
     }
 }
