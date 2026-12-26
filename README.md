@@ -19,7 +19,7 @@
   <a href="https://xtarwall.com/">xtarwall.com</a>
 </p>
 
-**XDefend (`@xtarwall/xdefend`) is a free, open-source guard that checks every request inside your own app, with no network code and no dependencies.**
+**XDefend (`@xtarwall/xdefend`) is a free, open-source guard that checks every request inside your own app. The library you import has no network code, and the package has no dependencies.**
 It matches each request against a short list of known attack signatures **inside that same request**. In observe mode,
 the default, a match is only recorded and the request goes through untouched (one exception: a request to one of your
 decoy routes is still answered `404` by the guard); in block mode the match is answered `403` before your handler runs. It also carries the client side of decoys: decoy routes, canary keys and honey records. On
@@ -1545,7 +1545,8 @@ npm test
 ```
 
 Runs the rule fixtures (every rule fires on its fixtures and on nothing in the ordinary corpus, and no rule
-backtracks badly on 50 KB inputs), the no-network checks (the shipped files carry no network code; every fixture,
+backtracks badly on 50 KB inputs), the no-network checks (the library files, everything `require('@xtarwall/xdefend')` loads, carry no network code; the
+front door in `front/` is a separate server and is not loaded by the import; every fixture,
 decoy, rate limit and pull runs with the global network function set to fail if called) and the export checks. The
 guard tests with a console (signed and unsigned answers, the rate-limit invariants under floods, the console being down
 or hanging) ship with `@xtarwall/xdefend-console`.

@@ -93,7 +93,8 @@ docker run -p 8080:8080 -e XDEFEND_UPSTREAM=http://your-app:8000 xdefend-front
 Or straight from a checkout: `XDEFEND_UPSTREAM=http://127.0.0.1:8000 node front/proxy/server.js`. The compose
 example puts it in front of a Python app: `docker compose -f front/proxy/docker-compose.example.yml up --build`.
 
-The image runs as the non-root user `node`, carries no package manager, takes its settings from environment variables
+The image runs as the non-root user `node`, carries no Node package manager (npm, npx and corepack are removed; the Debian
+base keeps its own apt/dpkg), takes its settings from environment variables
 only (nothing secret is built in), works with a read-only root file system, and has a `HEALTHCHECK` on
 `XDEFEND_HEALTH_PATH`. Each release image is built for both platforms, smoke-tested by its pushed digest, and has a
 build provenance attestation: `gh attestation verify oci://ghcr.io/xtarwall/xdefend-front:<version> --repo xtarwall/xdefend`.
@@ -213,7 +214,7 @@ in the same process: they never see the response as it is sent, and the platform
 proxy container for those. The Node wrappers also take `opts.env` (an object with the same names) in place of
 `process.env`; `guardOptions` passed in code still win over the environment.
 
-The image: official Node 24 LTS Alpine, pinned by digest, runs as the `node` user, no `npm install` (no dependencies),
+The image: official Node 24 LTS slim (Debian), pinned by digest, runs as the `node` user, no `npm install` (no dependencies),
 a `HEALTHCHECK` on the health path.
 
 ## Forward-auth: the proxy you already run asks
