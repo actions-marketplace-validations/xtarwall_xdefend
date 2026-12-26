@@ -84,7 +84,7 @@
 // provider is the host app's own job, done with the host app's own network client (see feeds.js for pure OCSF / ECS /
 // SIEM formatters and examples/feeds for a shipping recipe). No onEvent (the default) = nothing happens.
 
-import { RULES, RULE_IDS, CONSOLE_TOGGLES, CONSTANTS, requestContext, matchRules } from "./rules.js";
+import { RULES, RULE_IDS, CONSOLE_TOGGLES, CONSTANTS, requestContext, matchRules, absolutePathSearch, lenientDecode } from "./rules.js";
 
 const IP_RE = /^[0-9a-fA-F:.]{2,45}$/;
 /** the key a source is blocked and counted by: IPv4 as is; IPv4-mapped IPv6 as its IPv4; other IPv6 as its /64. */
@@ -450,6 +450,133 @@ export function slamPath(p, caseSensitive) {
   const c = canonPath(n, caseSensitive);
   return c.length >= 2 && c.startsWith("/") && !/[*\s]/.test(c) ? c : null;
 }
+// ---- the slam DENY comparison: a superset of the one canonical form (XD031) ----------------------------------------
+// canonPath / slamPath stay the ONE form every port reports. The deny check is wider on purpose, so an app that routes
+// a path another plausible way can never reach a slammed route by that reading (a slam only ever denies more; "fail
+// closed beats exact"). A request is denied when ANY of its readings, under ANY of the folds, equals the slam's path
+// under the same fold (each fold applied to both sides; case-sensitive slams compare the case-preserved forms only).
+// Readings (case preserved): R1 = canonPath (';params' stripped BEFORE dots resolve, as Tomcat / Jetty read them), R2 =
+// dots resolved with ';params' KEPT as part of the segment, then params stripped from the surviving segments and
+// empty ones dropped (an app that never treats ';' specially): '/a/..;/../b' and '/a/;/../b' are '/b' in R1, '/a/b' in R2.
+// Folds: F1 = JS toLowerCase (the canonical form); F2 = each code point lowercased on its own (no Final_Sigma, U+0130
+// -> 'i': Go's strings.ToLower, a per-character lower()); F3 = each code point upper- then lowercased on its own, a
+// multi-character uppercase (ß -> SS) left as is (equal for every pair a simple case fold such as Go's EqualFold
+// equates: ſ / s, ς / σ, K-sign / k, ϑ / θ). Full case folding (ß = ss) is not compared: JS and Go have none built in.
+const ASCII_ONLY = /^[\x00-\x7f]*$/;
+const lowerCp = (ch) => String.fromCodePoint(ch.toLowerCase().codePointAt(0));
+function foldLowerEach(s) { let o = ""; for (const ch of s) o += lowerCp(ch); return o; }
+function foldUpperLowerEach(s) { let o = ""; for (const ch of s) { const u = ch.toUpperCase(); o += lowerCp([...u].length === 1 ? u : ch); } return o; }
+/** the folded forms of a case-preserved canonical path: [F1, F2, F3] (case-insensitive) or [the path] (case-sensitive) */
+export function slamFolds(p, caseSensitive) {
+  if (caseSensitive) return [p];
+  const l = p.toLowerCase();
+  return ASCII_ONLY.test(p) ? [l, l, l] : [l, foldLowerEach(p), foldUpperLowerEach(p)];
+}
+/** the case-preserved readings (R1, R2) of an already percent-decoded request path */
+export function slamReadings(p) {
+  const r1 = canonPath(p, true), kept = [];
+  for (const seg of String(p).replace(/\\/g, "/").split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") { kept.pop(); continue; }
+    kept.push(seg);
+  }
+  const r2 = "/" + kept.map((s) => s.split(";", 1)[0]).filter((s) => s !== "").join("/");
+  return r1 === r2 ? [r1] : [r1, r2];
+}
+/** every reading of a request path under every fold, computed ONCE per request (then compared with each slam) */
+const slamRequestForms = (p, caseSensitive) => slamReadings(p).map((r) => slamFolds(r, caseSensitive));
+/** whether a request (its readings x folds) reaches a slam's path under the same fold */
+function slamFoldHit(forms, s) {
+  for (const f of forms) for (let i = 0; i < f.length; i++) if (f[i] === s.folds[i]) return true;
+  return false;
+}
+/** a raw request target a slam cannot read whole: a raw '#' anywhere (servers differ on where the path ends), or a raw
+ *  path (absolute form handled, query removed, before decoding) longer than the path cap the rules read. While any
+ *  slam is active such a request is refused (403), never matched on a cut path. */
+export function slamUnreadable(url) {
+  let raw = String(url ?? "/");
+  if (raw.includes("#")) return true;
+  if (/^https?:\/\//i.test(raw)) raw = absolutePathSearch(raw);
+  const q = raw.indexOf("?");
+  return (q >= 0 ? raw.slice(0, q) : raw).length > CONSTANTS.pathMax;
+}
+/** a raw query (absolute form handled, before decoding) longer than the query cap the rules read: while a slammed RULE
+ *  covers the request it is refused (403), never matched on a cut query (XD031 fix round, item 1). */
+export function slamQueryLong(url) {
+  let raw = String(url ?? "/");
+  if (/^https?:\/\//i.test(raw)) raw = absolutePathSearch(raw);
+  const h = raw.indexOf("#");
+  if (h >= 0) raw = raw.slice(0, h);
+  const q = raw.indexOf("?");
+  return q >= 0 && raw.length - q - 1 > CONSTANTS.queryMax;
+}
+/** an absolute-form target ("GET http://host/p") a path slam cannot read one way: an empty authority ("http:///admin":
+ *  the WHATWG parser takes "admin" as the host and "/" as the path, a url.parse / net/http router "/admin"), a '\' in
+ *  the authority, or a WHATWG path that differs from the raw text after the authority (each read as the slam reads a
+ *  path: percent-decoded once, then canonPath with case kept). A target the WHATWG parser rejects is read by its raw
+ *  text alone (absolutePathSearch), so it cannot disagree. While a path slam is active such a target is refused. */
+export function slamAbsoluteSplit(url) {
+  const raw = String(url ?? "/");
+  if (!/^https?:\/\//i.test(raw)) return false;
+  const rest = raw.replace(/^https?:\/\//i, "");
+  const ai = rest.search(/[/?#]/);
+  const auth = ai < 0 ? rest : rest.slice(0, ai);
+  if (auth === "" || auth.includes("\\")) return true;
+  const after = ai < 0 ? "/" : rest[ai] === "/" ? rest.slice(ai) : "/" + rest.slice(ai);
+  let w;
+  try { w = new URL(raw).pathname; } catch { return false; }
+  const read = (s) => { const q = s.search(/[?#]/); return canonPath(lenientDecode(q >= 0 ? s.slice(0, q) : s), true); };
+  return read(w) !== read(after);
+}
+/** the rules that read the request body (rules.json "procedure" names the body): a slam on one of them applies the
+ *  block-mode body refusals in observe mode too (a body it could not read whole is refused, never waved through). */
+export const SLAM_BODY_RULES = Object.freeze(["ssrf.metadata-host", "money.negative-amount"]);
+
+// ---- request bodies the built-in Worker / Express middleware did not read whole (a slammed body rule refuses them) ----
+// The same checks as front/shared.js bodyText (two Content-Type values, any Content-Encoding but identity, a charset
+// given twice) plus a charset outside UTF-8 / ASCII, since the Worker keeps one UTF-8 view only. front/ is not part of
+// the published package, so the library cannot import it: test/defend-slam.test.js holds the two in step.
+/** set by worker() on a request whose body stream exists (fetch Request headers may carry no Content-Length for it) */
+const BODY_PRESENT = Symbol("xdefend.bodyPresent");
+const WORKER_UTF8 = new Set(["", "utf-8", "utf8", "unicode-1-1-utf-8", "us-ascii", "ascii"]);
+/** true when a Worker request's headers say its body cannot be read faithfully as UTF-8 text. Never throws. */
+function workerBodyProblem(headers) {
+  try {
+    const ct = String(headers.get("content-type") ?? "").trim();
+    if (ct.split(";")[0].includes(",")) return true;   // fetch Headers joins two Content-Type values with ", "
+    if (String(headers.get("content-encoding") ?? "").toLowerCase().split(",").some((x) => { const c = x.trim(); return c && c !== "identity"; })) return true;
+    const m = [...ct.matchAll(/;\s*charset\s*=\s*"?([^";,\s]*)"?/gi)];
+    return m.length > 1 || (m.length === 1 && !WORKER_UTF8.has(m[0][1].toLowerCase()));
+  } catch { return true; }
+}
+/** the first max+1 bytes of a ReadableStream (the rest is never read: the reader is cancelled) */
+async function workerReadPrefix(stream, max) {
+  const reader = stream.getReader();
+  const parts = [];
+  let n = 0;
+  try {
+    while (n <= max) { const { done, value } = await reader.read(); if (done) break; if (value && value.byteLength) { parts.push(value); n += value.byteLength; } }
+  } finally { try { reader.cancel().catch(() => {}); } catch { /* ignore */ } }
+  const all = new Uint8Array(n);
+  let o = 0;
+  for (const x of parts) { all.set(x, o); o += x.byteLength; }
+  return { bytes: all, more: n > max };
+}
+/** Express / node:http: true when the request carries a body (Content-Length > 0, or a Transfer-Encoding) that no body
+ *  parser consumed: req.body undefined (Express 5, or no parser before the guard), or an empty {} the parser left
+ *  without reading the stream (Express 4's body-parser for a type it does not take: no req._body, stream not ended). */
+function expressBodyUnread(req) {
+  try {
+    const h = req.headers || {};
+    const cl = Number(String(h["content-length"] ?? "").trim() || "0");
+    const te = String(h["transfer-encoding"] ?? "").trim();
+    if (!((Number.isFinite(cl) && cl > 0) || te)) return false;
+    const b = req.body;
+    if (b === undefined || b === null) return true;
+    if (req._body === true || req.readableEnded === true) return false;
+    return typeof b === "object" && !Array.isArray(b) && !ArrayBuffer.isView(b) && Object.keys(b).length === 0;
+  } catch { return true; }
+}
 /** the slam list of a verified console answer, bounded again here: at most SLAM_MAX, uuid ids, a known rule id and/or
  *  a refused-if-broad path, each for 1 s to a day. An entry with anything wrong is dropped whole. */
 function parseSlams(list, t, caseSensitive) {
@@ -465,7 +592,10 @@ function parseSlams(list, t, caseSensitive) {
     // every slam carries the one method Xtarwall proved (HEAD read as GET); an entry without one is dropped, never "every method"
     if (typeof s.method !== "string" || !/^[A-Z]{3,7}$/.test(s.method)) continue;
     const method = s.method === "HEAD" ? "GET" : s.method;
-    out.push(Object.freeze({ id: s.id, path, method, ruleId, until: t + ms }));
+    const e = { id: s.id, path, method, ruleId, until: t + ms };
+    // the deny comparison's folded forms of the case-preserved path (not enumerable: never reported)
+    if (path) Object.defineProperty(e, "folds", { value: Object.freeze(slamFolds(slamPath(s.path, true), caseSensitive)) });
+    out.push(Object.freeze(e));
   }
   return out;
 }
@@ -964,12 +1094,36 @@ export function createLiveGuard(opts = {}) {
   let slams = [];                  // the active slam list (last verified answer carrying `slam`)
   const slamSeen = new Set();      // slam ids already reported as applied
   const activeSlams = () => { if (!slamOn || !allowBlock || !slams.length) return []; const t = now(); return slams.filter((s) => s.until > t); };
+  const slamMethodHit = (s, m) => s.method === m || (s.method === "GET" && m === "HEAD");
   function slamPathHit(ctx, list) {
-    // the request's path in the same canonical form as the slam's; HEAD is GET (servers answer it with GET's handler).
-    // EXACT match only: a slam never covers the paths below its own, and only its one method is denied.
-    const p = canonPath(ctx.path, slamCase), m = String(ctx.method || "").toUpperCase();
-    for (const s of list) if (s.path && (s.method === m || (s.method === "GET" && m === "HEAD")) && p === s.path) return s;
+    // a PATH-ONLY slam: the request's path under any reading and fold (slamReadings / slamFolds) equals the slam's;
+    // HEAD is GET (servers answer it with GET's handler). EXACT match only: a slam never covers the paths below its own,
+    // and only its one method is denied. An entry with a rule too denies only through that rule (slamRulesFor).
+    const m = String(ctx.method || "").toUpperCase();
+    for (const s of list) if (s.path && !s.ruleId && slamMethodHit(s, m) && slamFoldHit(ctx.slamForms(), s)) return s;
     return null;
+  }
+  /** the rule ids slammed for THIS request: a rule-only entry for its one method; an entry with a path and a rule only
+   *  when the path and the method match too (never a wider slam than the one Xtarwall proved). */
+  function slamRulesFor(ctx, list) {
+    const m = String(ctx.method || "").toUpperCase(), out = new Set();
+    for (const s of list) if (s.ruleId && slamMethodHit(s, m) && (!s.path || slamFoldHit(ctx.slamForms(), s))) out.add(s.ruleId);
+    return out;
+  }
+  const slamWarned = new Set();    // slam ids already warned as unenforceable on the body (slam_ineffective)
+  /** a slammed body-reading rule covers a request that carries a body (Content-Length > 0 or Transfer-Encoding) while
+   *  body inspection is off for the call: the rule never sees that body. ONE onError warning per slam (by id, as
+   *  rule_slammed is reported once), never a refusal. Never throws. */
+  function slamIneffective(ctx, list, sr, info) {
+    try {
+      const cl = Number(String(ctx.header("content-length") || "").trim() || "0");
+      if (!(info[BODY_PRESENT] === true || (Number.isFinite(cl) && cl > 0) || String(ctx.header("transfer-encoding") || "").trim())) return;
+      const ids = list.filter((s) => s.ruleId && SLAM_BODY_RULES.includes(s.ruleId) && sr.has(s.ruleId) && !slamWarned.has(s.id)).map((s) => s.id);
+      if (!ids.length) return;
+      if (slamWarned.size >= 1000) slamWarned.clear();
+      for (const id of ids) slamWarned.add(id);
+      onError(new Error(`slam_ineffective: body inspection off: a slam on a body-reading rule (${[...new Set(list.filter((s) => ids.includes(s.id)).map((s) => s.ruleId))].join(", ")}) cannot see request bodies on this guard; only the rest of the rule (path, query) is enforced. Turn body inspection on (inspectBody / workerInspectBody / the front door's XDEFEND_INSPECT_BODY) to enforce it on bodies`));
+    } catch { /* fail open: a warning only */ }
   }
   const trapSeen = new Map();      // action|source|ref -> { at, n }: one event a minute, repeats ride along as a count
   /** report one slam action through the reporter's optional trap(); minimal fields only. Never throws. */
@@ -1063,14 +1217,18 @@ export function createLiveGuard(opts = {}) {
   /** raw = the framework's own request (Express req, Worker Request), handed only to your identify(). */
   async function decideRaw(info, bodyOpt, raw) {
     const tasks = [];
+    // front/shared.js decideViews re-decides the views it has not read yet with slamRulesOnly, after a first decide of
+    // the same request: the pre-rule stages (reporter tick, decoys, identity deny-list) already ran once and must not
+    // run (and emit) again
+    const slamOnly = !!(bodyOpt && bodyOpt.slamRulesOnly === true);
     try {
-      const p = reporter ? fire(() => reporter.tick()) : null; if (p) tasks.push(p);
+      const p = reporter && !slamOnly ? fire(() => reporter.tick()) : null; if (p) tasks.push(p);
       const blocking = mode() === "block";
       // TARPIT (contain on): an already-blocked source's 403 goes out after one bounded delay; no hook fires here
       if (blocking && isBlocked(info.ip)) return tarpit ? { respond: respond(R.blocked), tasks, rule: null, tarpit: true } : { respond: respond(R.blocked), tasks, rule: null };
       const wait = blocking ? limitedFor(info.ip) : 0;
       if (wait > 0) return { respond: respond(R.limited, { [R.limited.retryAfterHeader]: String(Math.ceil(wait / 1000)) }), tasks, rule: null };
-      if (decoys) {
+      if (decoys && !slamOnly) {
         let hit = null;
         try { hit = await decoys.inspect(info); } catch (e) { onError(e); }
         if (hit) {
@@ -1095,7 +1253,7 @@ export function createLiveGuard(opts = {}) {
       // sees or records the raw token (only action/method/path/ip + the usual PII-light fields), never rate-limit-
       // counts, never blockIp()s, and fails OPEN: a throw or rejection in identityOf reaches onError and the request
       // falls through to the ordinary rule checks, so decide's response is never flipped shut by an identity error.
-      if (identityDeny) {
+      if (identityDeny && !slamOnly) {
         let hit = false;
         try {
           const raw = await raceIdentity(identityOf(info), identityTimeoutMs);
@@ -1124,31 +1282,62 @@ export function createLiveGuard(opts = {}) {
       const path = (ctx.path.startsWith("/") ? ctx.path : "/").replace(/[^!-~]/g, "").slice(0, 512) || "/";
       // SLAM: a path Xtarwall proved for your org is denied (any mode); a slammed rule blocks even in observe mode
       const sl = activeSlams();
-      const sp = sl.length ? slamPathHit(ctx, sl) : null;
-      if (sp) {
-        emitEvent(() => ({ type: "slam_blocked", action: "blocked", ruleId: sp.ruleId ?? null, ref: sp.id, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
-        const q = trapEvent("slam_blocked", info, path, sp.id); if (q) tasks.push(q); return { respond: respond(R.blocked), tasks, rule: null };
-      }
-      const sr = new Set(sl.filter((s) => s.ruleId).map((s) => s.ruleId));
+      let sf = null;
+      ctx.slamForms = () => (sf ??= slamRequestForms(ctx.path, slamCase));  // once per request, only when a slam needs it
+      // a target a slam cannot read whole (a raw '#', or a raw path past the cap the rules read) is refused while any
+      // slam is active: never matched on a cut path, by a path slam or a forced rule (ref null: no one slam proved it)
+      // an absolute-form target read two ways (empty authority, '\' in the authority, WHATWG and raw paths differ) is
+      // refused while a path slam is active
+      const cut = sl.length > 0 && (slamUnreadable(info.url) || (sl.some((s) => s.path) && slamAbsoluteSplit(info.url)));
+      const sp = cut ? null : sl.length ? slamPathHit(ctx, sl) : null;
+      const slamRefuse = (ref) => {
+        emitEvent(() => ({ type: "slam_blocked", action: "blocked", ruleId: null, ref, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
+        const q = trapEvent("slam_blocked", info, path, ref); if (q) tasks.push(q); return { respond: respond(R.blocked), tasks, rule: null };
+      };
+      if (cut || sp) return slamRefuse(sp ? sp.id : null);
+      const sr = sl.length ? slamRulesFor(ctx, sl) : new Set();
+      // a slammed rule never reads a cut query either: a raw query past the query cap is refused (any mode); nor an
+      // absolute-form target read two ways (empty authority, '\' in the authority, WHATWG and raw paths differ)
+      if (sr.size && (slamQueryLong(info.url) || slamAbsoluteSplit(info.url))) return slamRefuse(null);
+      // a slammed body-reading rule: a body cut at maxBody is refused in any mode (the rule would read only its head),
+      // and the block-mode body refusals (info.unscanned) apply in observe mode too, even when another rule matched
+      const slamBody = SLAM_BODY_RULES.some((id) => sr.has(id));
+      // body inspection off for this call (the built-in Worker's default, inspectBody: false, a front/ adapter with its
+      // inspection off, forward auth): the slammed body rule cannot see a body this request carries. Never refused for
+      // that (it would refuse every body for the slam's lifetime); onError is told once per slam. A body the caller looked
+      // at and marked unread (info.bodyTruncated: a front/ adapter's gzip body) is refused below, never warned about
+      if (slamBody && !(bodyOpt && bodyOpt.inspectBody) && info.bodyTruncated !== true) slamIneffective(ctx, sl, sr, info);
+      const forcedBody = !blocking && slamBody;
+      // cut = the guard cut the body at maxBody or could not read it as text (ctx.truncated), or the caller did not read
+      // it whole: info.bodyTruncated (front/ adapters: past maxBody, still content-encoded, a charset it cannot decode,
+      // two Content-Type values; the built-in Worker: past maxBody or not read)
+      const bodyCut = slamBody && (ctx.truncated === true || info.bodyTruncated === true);
+      const unscannedHit = !!(strictUploads && info.unscanned);
       let r = null, forced = false;
       if (!blocking && sr.size) { r = matchRules(ctx, rules.filter((x) => sr.has(x.id))); forced = !!r; }
+      // front/shared.js decideViews, after an observe-only match of an earlier body view: only the slammed rules are
+      // tried on this view (nothing else is matched or reported again)
+      if (bodyOpt && bodyOpt.slamRulesOnly === true && !r) return { respond: null, tasks, rule: null };
       if (!r) r = matchRules(ctx, consoleOff.size ? rules.filter((x) => !consoleOff.has(x.id) || sr.has(x.id)) : rules);
       if (!r) {
         // strict uploads (after every rule, as the ports answer an unread body): an adapter that parsed a raw
         // multipart body (python/, go/) marks info.unscanned when a part could not be fully inspected
         // (opaque binary). The JS core takes an already-parsed body, so a plain Express app never sets this.
-        if (strictUploads && info.unscanned) {
-          const action = blocking ? "blocked" : "observed";
+        if (unscannedHit || bodyCut) {
+          const action = blocking || forcedBody || bodyCut ? "blocked" : "observed";
           if (local && hints && !hinted) hintOnce("body.unscanned", action);
           emitEvent(() => ({ type: "rule_match", action, ruleId: "body.unscanned", ref: null, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
           if (reporter) {
             const q = fire(() => reporter.event("body.unscanned", action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), method: ctx.method, path }));
             if (q) tasks.push(q);
           }
-          return { respond: blocking ? respond(R.blocked) : null, tasks, rule: "body.unscanned" };
+          return { respond: action === "blocked" ? respond(R.blocked) : null, tasks, rule: "body.unscanned" };
         }
         return { respond: null, tasks, rule: null };
       }
+      // an observe-only match of another rule never skips the body refusal a slammed body-reading rule forces: 403,
+      // the matched rule kept as the decision's rule and reported as observed (it did not block on its own)
+      const bodyRefused = !blocking && !forced && ((forcedBody && unscannedHit) || bodyCut);
       const action = blocking || forced ? "blocked" : "observed";
       if (local && hints && !hinted) hintOnce(r.id, action);
       emitEvent(() => ({ type: "rule_match", action, ruleId: r.id, ref: null, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
@@ -1156,7 +1345,16 @@ export function createLiveGuard(opts = {}) {
         const q = fire(() => reporter.event(r.id, action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), method: ctx.method, path }));
         if (q) tasks.push(q);
       }
-      if (!blocking && !forced) return { respond: null, tasks, rule: r.id };
+      if (bodyRefused) return { respond: respond(R.blocked), tasks, rule: r.id };
+      if (!blocking && !forced) {
+        const d = { respond: null, tasks, rule: r.id };
+        // (not enumerable) a slammed body-reading rule covers this request: front/shared.js decideViews refuses an
+        // unscanned body it held back from the view loop, without deciding (and reporting the match) again
+        if (forcedBody) Object.defineProperty(d, "forcedBody", { value: true });
+        // (not enumerable) slammed rules cover this request: decideViews tries them on the views it has not read yet
+        if (sr.size) Object.defineProperty(d, "slamRules", { value: true });
+        return d;
+      }
       if (blocking) noteMatch(info.ip);
       return { respond: respond(R.blocked), tasks, rule: r.id };
     } catch (e) { onError(e); return { respond: null, tasks, rule: null }; }
@@ -1566,6 +1764,9 @@ export function createLiveGuard(opts = {}) {
   function express() {
     return (req, res, next) => {
       const info = { method: req.method, url: req.originalUrl || req.url, headers: req.headers, ip: ipOf(req), body: req.body };
+      // a body no parser consumed (the guard mounted before express.json(), a route-level parser, a type the parser
+      // skips, Express 4's {} for a type it does not take) is unread: a slammed body-reading rule refuses it (403)
+      if (bodyOpts.inspectBody && expressBodyUnread(req)) info.bodyTruncated = true;
       decideRaw(info, bodyOpts, req).then(async (d) => {
         if (!d.respond) {
           // the guard's own 403 / 429 below skip the wrapper; only a let-through response is scanned, and only when the
@@ -1602,8 +1803,22 @@ export function createLiveGuard(opts = {}) {
       let d = null, info = null;
       try {
         info = { method: request.method, url: request.url, headers: request.headers, ip: request.headers.get("cf-connecting-ip") || undefined, asn: request.cf?.asn, country: request.cf?.country };
-        if (workerBodyOpts.inspectBody && /^application\/json\b/i.test(request.headers.get("content-type") || "") && Number(request.headers.get("content-length") || "0") <= (workerBodyOpts.maxBody || CONSTANTS.maxBodyDefault)) {
-          try { info.body = (await request.clone().text()).slice(0, workerBodyOpts.maxBody || CONSTANTS.maxBodyDefault); } catch (e) { onError(e); }
+        if (request.body) Object.defineProperty(info, BODY_PRESENT, { value: true });
+        if (workerBodyOpts.inspectBody && request.body) {
+          // a body this Worker does not read whole (not JSON, a Content-Length past maxBody, bytes past maxBody, a broken
+          // stream, still content-encoded, a charset other than UTF-8 / ASCII or two of them, two Content-Type values)
+          // is marked info.bodyTruncated: a slammed body-reading rule refuses it (403) rather than wave it on
+          const max = workerBodyOpts.maxBody || CONSTANTS.maxBodyDefault;
+          if (/^application\/json\b/i.test(request.headers.get("content-type") || "") && Number(request.headers.get("content-length") || "0") <= max) {
+            try {
+              const { bytes, more } = await workerReadPrefix(request.clone().body, max);
+              // NULs removed, as front/shared.js bodyText's UTF-8 view: the ASCII inside a UTF-16 body is still read.
+              // A header problem (encoding, charset, two Content-Types) still reads this UTF-8 view, as main always did
+              // (no slam: the rules keep seeing it); it only adds the unread mark for a slammed body-reading rule
+              info.body = new TextDecoder().decode(bytes.length > max ? bytes.subarray(0, max) : bytes).replace(/\0/g, "");
+              if (more || workerBodyProblem(request.headers)) info.bodyTruncated = true;
+            } catch (e) { onError(e); info.bodyTruncated = true; }
+          } else info.bodyTruncated = true;
         }
         d = await decideRaw(info, workerBodyOpts, request);
         // hook and report tasks are handed to waitUntil BEFORE the tarpit: a client that hangs up during the delay

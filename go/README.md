@@ -193,7 +193,19 @@ g := xdefend.New(xdefend.Options{Reporter: rep, Trap: &xdefend.Trap{Slam: true}}
 - **Slam** (`Trap.Slam: true`, off by default; never with `AllowBlock` false): a verified answer may deny the EXACT
   canonical path and the one method Xtarwall proved for your org (`HEAD` counts as `GET`; never the paths below it;
   `/`, wildcards, queries and fragments are refused) with a 403 in any mode, or force a slammed rule's 403 in observe
-  mode. Paths match in any case unless `Trap.CaseSensitivePaths`. Every answer carrying a slam list replaces the old
+  mode. Paths match in any case unless `Trap.CaseSensitivePaths`; the deny also takes the other plausible readings
+  (`;params` kept while dots resolve; `strings.ToLower` and `EqualFold`-style case beside JS `toLowerCase`; a raw `#` or
+  a raw path past 4,096 characters is refused while any slam is active; an absolute-form target read two ways, such as
+  `http:///admin`, while a path slam is). A rule slam holds only for its method (and
+  its path, when it names one); a slammed body-reading rule (`ssrf.metadata-host`, `money.negative-amount`) answers a
+  body too large, in an unknown encoding, uninspectable or unscanned (strict uploads) with block mode's 413 / 415 / 403
+  in observe mode too, even when another rule matched observe-only (that rule stays `Decision.Rule`); a body handed to
+  `Decide` and cut at `MaxBody` under such a slam is refused in any mode (403, `body.unscanned`), and a raw query past
+  8,192 characters is refused while a slammed rule covers the request. A body the middleware did not read whole stays
+  unread for such a slam even when a `Disable` toggle (`body.too-large`, `body.encoding`, `body.unscanned`,
+  `body.uninspectable`) turned off its own answer: 403 in any mode. With `InspectBody: Bool(false)` a slammed
+  body-reading rule cannot see request bodies (only its path and query half applies); the guard never refuses every body
+  for that, it tells `OnError` once per slam: `slam_ineffective: body inspection off ...`. Every answer carrying a slam list replaces the old
   one (`[]` clears it). Each slam applied (`rule_slammed`) and each request a slam blocked (`slam_blocked`, also an
   `OnEvent` event) is sent to `<console>/api/defend/trap`, at most one a minute per (kind, source, slam) with a count.
   `g.Slam()` lists the slams in force; `conformance/slam-cases.json` (recorded from the JavaScript guard) is replayed

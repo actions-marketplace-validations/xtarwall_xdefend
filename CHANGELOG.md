@@ -2,6 +2,74 @@
 
 ## Unreleased
 
+- **Slam fix round 4 (review of PR #89), in JavaScript, Python and Go.** The built-in Worker (`workerInspectBody` on)
+  now marks a body still content-encoded (anything but `identity`), in a charset other than UTF-8 / ASCII, with two
+  charset parameters or with two Content-Type values as unread, so a slammed body-reading rule refuses a gzip or
+  UTF-16 JSON body (403) instead of reading it as junk UTF-8; it reads at most `maxBody` + 1 bytes and drops NULs as
+  front/shared.js `bodyText` does. The checks are front/shared.js `bodyText`'s (front/ is not in the published package,
+  so the library keeps its own copy; a test holds the two in step). Express: a request with a body (Content-Length > 0
+  or Transfer-Encoding) that no parser consumed (`req.body` undefined, as in Express 5 or with the guard mounted
+  before the parser, or Express 4's empty `{}` with no `req._body` and the stream not ended) is marked unread, so a
+  slammed body-reading rule refuses it. Python and Go: a body the adapter did not read whole (past the read cap, a
+  content encoding, an unscanned part, or read the wrong way) is refused (403) under a slammed body-reading rule even
+  when the operator disabled `body.too-large`, `body.encoding`, `body.unscanned` or `body.uninspectable`, as the JS
+  front door does. All three: with body inspection off (the built-in Worker's default, `inspectBody: false`,
+  `inspect_body=False`, `InspectBody: Bool(false)`, a front adapter with its inspection off) a slam on a body-reading
+  rule cannot see request bodies; the guard now tells `onError` / `on_error` / `OnError` once per slam
+  (`slam_ineffective: body inspection off ...`) when such a slam covers a request that carries a body, and never
+  refuses every body for it. front/shared.js `decideViews`' slammed-rules-only pass no longer runs the reporter tick,
+  the decoy check or the identity deny-list again (one `identity_denied` event per request).
+
+- **Slam fix round 3 (XD031 review items 5-9), in JavaScript, Python and Go, with new `conformance/slam-cases.json`
+  cases.** (HIGH) A body the guard cannot read as text now counts as unread, so a slammed body-reading rule refuses it
+  (403, rule `body.unscanned`) instead of reading an empty body: a parsed body that cannot be written as JSON (a cycle,
+  nesting deeper than the stack, a `BigInt`, a throwing `toJSON`; in Python a cycle, whole adapter views
+  included; in Go a value `encoding/json` refuses: a cycle, a channel, a func) and, in JavaScript and
+  Python, raw bytes (`Buffer`, any typed array, `DataView`, `ArrayBuffer`; `bytes`, `bytearray`, `memoryview`). Go reads
+  `[]byte` as text, as before. Python's `js_number` writes an integer past the double range as `null`, as JSON.stringify
+  writes Infinity. (HIGH) front/: every adapter now passes `info.bodyTruncated` to the guard (set by `bodyGate`, which
+  every adapter calls before `decideViews`) when the rules will not read the body whole: past `maxBody` (its own flag,
+  `bodyText(...).cut`, so a duplicate header recorded first cannot mask it), still content-encoded, a charset the
+  runtime cannot decode, or two Content-Type values. Under a slammed body-reading rule the guard refuses such a body in
+  any mode (403; the front door's own 413 / 415 still answer it in block mode unless the operator opted out), so a
+  gzip or UTF-7 body no longer passes a slam in observe mode. (HIGH) front/: `decideViews` no longer stops at an
+  observe-only match of another rule while slammed rules cover the request: the views not read yet are tried against
+  the slammed rules only (403 if one matches; the observe match is not decided or reported again). Python and Go try
+  the slammed rules on every view first already. A slammed RULE now also refuses an absolute-form target read two ways
+  (empty authority, `\` in the authority, WHATWG and raw paths differ), as a path slam does
+  (`abs-empty-authority-rule-slam` is now 403). The built-in Worker (`guard.worker`, `workerInspectBody` on) marks a
+  body it did not read whole (not JSON, a Content-Length past `maxBody`, text past `maxBody`, a broken stream), so a
+  slammed body-reading rule refuses it rather than wave it on.
+- **Slam fix round (XD031 review items 1-4), in JavaScript, Python and Go, with new `conformance/slam-cases.json`
+  cases.** (HIGH) A slammed body-reading rule's forced body refusal in observe mode now applies even when another,
+  observe-only rule matched the same request (for example a query or path hitting an unrelated rule): the request gets
+  the refusal (403 for an unscanned / uninspectable body; Python and Go keep 413 / 415 for too large / encoding), the
+  matched rule stays the decision's rule and is reported once, as observed. A body cut at `maxBody` (16,384 UTF-16
+  units by default; a body handed to `decide` whole, never an adapter's views, which are read whole) under a slammed
+  body-reading rule is refused in any mode, strict uploads or not (403, rule `body.unscanned`, or the other rule that
+  matched); `requestContext` now reports `truncated`. A slammed rule never reads a cut query: while one covers the
+  request, a raw query past the 8,192-character cap is refused (403, `slam_blocked`, `ref` null). While a path slam is
+  active, an absolute-form target read two ways is refused the same way: an empty authority (`http:///admin`, which the
+  WHATWG parser reads as host `admin`, path `/`), a `\` in the authority, or a WHATWG path that differs from the raw
+  text after the authority (both read percent-decoded and canonicalised, so `http://h/x/../admin` still matches
+  normally). front/: `decideViews` refuses an unscanned body held back from the view loop when a view matched another
+  rule observe-only under a slammed body-reading rule (front reaches slam only through `guardOptions` with a reporter
+  and `trap`), deciding and reporting the match once.
+- **Slam hardening in every port with slam (JavaScript, Python, Go), recorded in `conformance/slam-cases.json`.** The
+  reported canonical form (`slamPath` / `slam_path` / `SlamPath`) is unchanged; the DENY comparison is now a superset,
+  so an app that routes a path another plausible way cannot slip past a slam: a request is denied when any of its
+  readings (`;params` stripped before dots resolve, as before, or kept while they resolve: `/a/..;/../b` and `/a/;/../b`
+  now reach a slam on `/a/b`) equals the slam's path under any fold (JS `toLowerCase`; each character lowercased on its
+  own, as Go's `strings.ToLower`; each character upper- then lowercased, as `EqualFold` equates). Four old decision
+  cases now deny (`dotted-i-request`, `dotted-i-slam`, `final-sigma-not-medial`, `medial-sigma-not-final`); none that
+  denied lets through. While any slam is active, a raw `#` in the target or a raw path past the 4,096-character
+  cap is refused (403, a `slam_blocked` trap event with `ref` null) instead of being matched on a cut path. An entry's
+  method now holds for its rule (a rule slam forces the rule only for that method; an entry with a path and a rule
+  denies only when path, method and rule all match, no longer as two wider slams). A slammed body-reading rule
+  (`ssrf.metadata-host`, `money.negative-amount`) applies block mode's body refusals in observe mode (too large 413,
+  encoding 415, uninspectable 403, strict-uploads unscanned 403; each only when that refusal is switched on). Python's
+  `slam_path` now refuses exactly JS `\s` (U+FEFF too; no longer U+001C..U+001F or U+0085) and counts UTF-16 units;
+  Go's slam regexps use the JS whitespace class (RE2 `\s` is ASCII only).
 - **Go: console reporting and slam (opt-in), as in JavaScript and Python (roadmap p23, part 2).** A new sub-package
   `github.com/xtarwall/xdefend/go/console` in the same module (standard library only) is the only Go code that talks to
   the network: `console.New` (signed events to `/api/defend/event`, signed pulls to `/api/defend/pull`, slam trap events

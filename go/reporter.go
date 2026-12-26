@@ -75,7 +75,8 @@ type TrapReporter interface {
 // SlamEntry is one slam in force (Guard.Slam). Path "" = a rule slam only; RuleID "" = a path slam only.
 type SlamEntry struct {
 	ID, Path, Method, RuleID string
-	Until                    float64 // the guard's clock, in milliseconds
+	Until                    float64  // the guard's clock, in milliseconds
+	folds                    []string // the deny comparison's folded forms of the case-preserved path (never reported)
 }
 
 // SlamState is Guard.Slam(): whether slams are switched on (Trap.Slam), and the slams in force now.
@@ -95,8 +96,8 @@ const (
 var (
 	uuidRe        = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	slamMethodRe  = regexp.MustCompile(`^[A-Z]{3,7}$`)
-	slamBadRe     = regexp.MustCompile(`[?#*\s]`)
-	slamBadCanon  = regexp.MustCompile(`[*\s]`)
+	slamBadRe     = regexp.MustCompile(`[?#*` + jsSpace + `]`)
+	slamBadCanon  = regexp.MustCompile(`[*` + jsSpace + `]`)
 	consoleBlockC = clampSpec{Default: 600, Min: 1, Max: 86400} // rules.json guard.consoleBlockSeconds
 )
 
@@ -122,6 +123,7 @@ type consoleSide struct {
 	state        atomic.Pointer[consoleState]
 	applyMu      sync.Mutex      // serialises answers (each one replaces the state built from the last)
 	slamSeen     map[string]bool // under g.mu
+	slamWarned   map[string]bool // slam IDs already warned as unenforceable on the body (slam_ineffective), under g.mu
 	trapSeenTab  *omap[*trapSeen]
 	trapDrops    int     // trap events dropped since the last report (under g.mu)
 	trapDropAt   float64 // when that report went to OnError (under g.mu)
@@ -286,7 +288,11 @@ func parseSlams(list []any, t float64, caseSensitive bool) []SlamEntry {
 		if m == "HEAD" {
 			m = "GET"
 		}
-		out = append(out, SlamEntry{ID: id, Path: path, Method: m, RuleID: ruleID, Until: t + ms})
+		e := SlamEntry{ID: id, Path: path, Method: m, RuleID: ruleID, Until: t + ms}
+		if path != "" {
+			e.folds = slamFolds(SlamPath(pv.(string), true), caseSensitive)
+		}
+		out = append(out, e)
 	}
 	return out
 }
@@ -308,6 +314,7 @@ func (g *Guard) setupConsole(o Options) {
 		c.consoleToggl[id] = true
 	}
 	c.slamSeen = map[string]bool{}
+	c.slamWarned = map[string]bool{}
 	c.trapSeenTab = newOmap[*trapSeen]()
 	c.state.Store(&consoleState{})
 	if o.Trap != nil {
@@ -412,17 +419,42 @@ func (g *Guard) activeSlams(st *consoleState) []SlamEntry {
 	return out
 }
 
-// slamPathHit: the EXACT canonical path and the slam's one method (HEAD hits a GET slam); never the paths below it.
-func (g *Guard) slamPathHit(ctx *requestContext, lst []SlamEntry) *SlamEntry {
-	p := CanonPath(ctx.path, g.console.slamCase)
+func slamMethodHit(s *SlamEntry, m string) bool {
+	return s.Method == m || (s.Method == "GET" && m == "HEAD")
+}
+
+// slamPathHit: a PATH-ONLY slam whose path the request reaches under any reading and fold (slamReadings / slamFolds)
+// with the slam's one method (HEAD hits a GET slam); EXACT, never the paths below it. An entry with a rule too denies
+// only through that rule (slamRulesFor).
+func (g *Guard) slamPathHit(ctx *requestContext, lst []SlamEntry, forms func() [][]string) *SlamEntry {
 	m := strings.ToUpper(ctx.method)
 	for i := range lst {
 		s := &lst[i]
-		if s.Path != "" && (s.Method == m || (s.Method == "GET" && m == "HEAD")) && p == s.Path {
-			return s
+		if s.Path != "" && s.RuleID == "" && slamMethodHit(s, m) {
+			if slamFoldHit(forms(), s) {
+				return s
+			}
 		}
 	}
 	return nil
+}
+
+// slamRulesFor: the rule ids slammed for THIS request: a rule-only entry for its one method; an entry with a path and a
+// rule only when the path and the method match too (never a wider slam than the one Xtarwall proved).
+func (g *Guard) slamRulesFor(ctx *requestContext, lst []SlamEntry, forms func() [][]string) map[string]bool {
+	m := strings.ToUpper(ctx.method)
+	out := map[string]bool{}
+	for i := range lst {
+		s := &lst[i]
+		if s.RuleID == "" || !slamMethodHit(s, m) {
+			continue
+		}
+		if s.Path != "" && !slamFoldHit(forms(), s) {
+			continue
+		}
+		out[s.RuleID] = true
+	}
+	return out
 }
 
 // trapEvent reports one slam action through the reporter's optional Trap: one per (kind, source, slam) a minute,
@@ -526,6 +558,9 @@ func (g *Guard) Slam() SlamState {
 	act := g.activeSlams(st)
 	out := make([]SlamEntry, len(act))
 	copy(out, act)
+	for i := range out {
+		out[i].folds = nil
+	}
 	return SlamState{On: g.console.slamOn, Slams: out}
 }
 

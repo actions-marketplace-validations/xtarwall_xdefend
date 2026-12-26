@@ -896,7 +896,30 @@ never applied, whatever the console sends; in local-only mode there is no consol
   refused, as are unknown rule ids and malformed entries.
 - **One canonical form on both sides.** The slam's path and the request's path are compared after one percent-decode,
   `\` read as `/`, repeated slashes collapsed, `;params` stripped and `.` / `..` resolved, in any case unless you set
-  `trap.caseSensitivePaths: true`.
+  `trap.caseSensitivePaths: true`. The deny is deliberately a little wider than that one form, so an app that reads a
+  path another plausible way cannot be reached around a slam: the request is also read with `;params` kept while `.` /
+  `..` resolve (`/a/..;/../b` reaches a slam on `/a/b` as well as one on `/b`), and "any case" also means each character
+  lowercased on its own and each character upper- then lowercased on its own (so `ſ` matches `s`, `ς` matches `σ`).
+  While any slam is active, a request whose raw target holds a `#` or whose raw path is longer than 4,096 characters
+  is refused (403) rather than matched on a cut path; so is an absolute-form target (`GET http://host/p`) read two ways
+  while a path slam is active (an empty authority such as `http:///admin`, a `\` in the authority, or a WHATWG path
+  that differs from the raw text after the authority).
+- **A rule slam keeps its method.** A slammed rule is forced only for the method the slam carries; a slam that names a
+  path and a rule forces that rule only on that path and method. A slammed rule that reads the body
+  (`ssrf.metadata-host`, `money.negative-amount`) also answers a body the guard could not read whole as block mode
+  would, in observe mode (with `strictUploads`, an upload the adapter marked unscanned is refused), even when another
+  rule matched the same request observe-only (403; that rule stays the decision's rule, reported as observed). A body
+  cut at `maxBody` under such a slam is refused in any mode (403, rule `body.unscanned`), and while any slammed rule
+  covers a request a raw query past 8,192 characters is refused (403) rather than read cut. A body the guard was not
+  handed whole is unread too: in Express, a request with a body (Content-Length > 0 or Transfer-Encoding) that no
+  parser consumed (`req.body` undefined, or Express 4's empty `{}` for a type its parser skips); in the built-in Worker
+  with `workerInspectBody`, a body that is not JSON, past `maxBody`, content-encoded, in a charset other than UTF-8 /
+  ASCII (or two charsets), or with two Content-Type values.
+- **Body inspection off = the body half of a body rule is not enforced.** With body inspection off (the built-in
+  Worker's default, `inspectBody: false`, a front door with `XDEFEND_INSPECT_BODY=0`, forward auth) a slammed
+  body-reading rule cannot see request bodies; only its path and query half applies. The guard does not refuse every
+  body for the slam's lifetime; it tells `onError` once per slam: `slam_ineffective: body inspection off ...`. Turn body
+  inspection on where you want such slams enforced on bodies.
 - **At most a day each time it is collected.** Each slam lasts the seconds the console gives it, capped at one day per
   answer; it stays on only while it stays on your console's list and is collected again. At most 100 at once. Every
   answer that carries a slam list replaces the whole list; an empty list (`slam: []`) clears every slam.

@@ -60,6 +60,9 @@ type Info struct {
 	Body any
 	// Request (optional): the framework's own request, handed only to a contain Trap.Identify (InfoFrom fills it).
 	Request *http.Request
+	// bodyUnread (InfoFrom): the body was not read whole (past MaxRead, a content encoding, an unscanned part) or was
+	// read the wrong way, and an operator Disable toggle dropped that mark: a slammed body-reading rule still refuses it
+	bodyUnread bool
 }
 
 // Response is the answer the guard gives instead of your handler.
@@ -76,6 +79,9 @@ type Decision struct {
 	Rule    string
 	// Tarpit (contain on): hold the answer with Guard.Tarpit(r.Context(), info.IP) before writing it (Check does it itself).
 	Tarpit bool
+	// forcedBody: a slammed body-reading rule covers this request, so the middleware applies the block-mode body
+	// refusals (too large, encoding, unscanned) in observe mode too.
+	forcedBody bool
 }
 
 // RateLimit: a source that matches Matches rules within PerSeconds is held (429) for HoldSeconds. nil fields take
@@ -917,22 +923,60 @@ func (g *Guard) Decide(info Info) (d Decision) {
 		one.Body = nil
 		ctx0 = newRequestContext(&one, false, g.maxBody)
 	}
+	forcedBody, slamBody := false, false
+	var sf [][]string
+	slamForms := func() [][]string { // once per request, only when a slam needs it
+		if sf == nil {
+			sf = slamRequestForms(ctx0.path, g.console.slamCase)
+		}
+		return sf
+	}
 	if len(sl) > 0 {
-		if sp := g.slamPathHit(ctx0, sl); sp != nil {
-			hit := *sp
-			g.emit(func() Event { return g.buildEvent("slam_blocked", "blocked", hit.RuleID, hit.ID, info) })
-			g.trapEvent("slam_blocked", info, eventPath(ctx0.path), hit.ID)
+		// a target a slam cannot read whole (a raw '#', or a raw path past the path cap) is refused while any slam is
+		// active: never matched on a cut path, by a path slam or a forced rule (ref "": no one slam proved it)
+		cut := slamUnreadable(info.URL)
+		if !cut && slamAbsoluteSplit(info.URL) {
+			// an absolute-form target read two ways is refused while a path slam is active
+			for i := range sl {
+				if sl[i].Path != "" {
+					cut = true
+					break
+				}
+			}
+		}
+		var sp *SlamEntry
+		if !cut {
+			sp = g.slamPathHit(ctx0, sl, slamForms)
+		}
+		if cut || sp != nil {
+			ref := ""
+			if sp != nil {
+				ref = sp.ID
+			}
+			g.emit(func() Event { return g.buildEvent("slam_blocked", "blocked", "", ref, info) })
+			g.trapEvent("slam_blocked", info, eventPath(ctx0.path), ref)
 			return Decision{Respond: respond(R.Blocked)}
 		}
 	}
 	rules := g.rules
 	var forcedRules []Rule
 	if len(sl) > 0 {
-		sr := map[string]bool{}
-		for _, s := range sl {
-			if s.RuleID != "" {
-				sr[s.RuleID] = true
-			}
+		sr := g.slamRulesFor(ctx0, sl, slamForms)
+		if len(sr) > 0 && (slamQueryLong(info.URL) || slamAbsoluteSplit(info.URL)) {
+			// a slammed rule never reads a cut query: a raw query past the query cap is refused (any mode); nor an
+			// absolute-form target read two ways (empty authority, '\' in the authority, WHATWG and raw paths differ)
+			g.emit(func() Event { return g.buildEvent("slam_blocked", "blocked", "", "", info) })
+			g.trapEvent("slam_blocked", info, eventPath(ctx0.path), "")
+			return Decision{Respond: respond(R.Blocked)}
+		}
+		for _, id := range slamBodyRules {
+			slamBody = slamBody || sr[id]
+		}
+		forcedBody = !blocking && slamBody
+		if slamBody && !g.inspectBody {
+			// body inspection off: the slammed body rule cannot see a body this request carries (warned once per slam,
+			// never refused: that would refuse every body for the slam's lifetime)
+			g.slamIneffective(info, ctx0, sl, sr)
 		}
 		if len(sr) > 0 {
 			for _, x := range g.rules {
@@ -959,6 +1003,17 @@ func (g *Guard) Decide(info Info) (d Decision) {
 	}
 	bv, isViews := info.Body.(bodyViews)
 	isViews = isViews && g.inspectBody
+	// a slammed body-reading rule: a body cut at maxBody (a body handed to Decide whole, not the middleware's views,
+	// which are read whole) is refused in any mode; the rule would read only its head
+	bodyCut := false
+	if slamBody && g.inspectBody && !isViews && info.Body != nil {
+		bodyCut = newRequestContext(&info, true, g.maxBody).truncated
+	}
+	// InfoFrom's unread mark dropped by a Disable toggle (body.too-large off keeps large uploads working): still unread
+	// for a slammed body-reading rule, refused in any mode as guard.js bodyCut does
+	if slamBody && g.inspectBody && info.bodyUnread {
+		bodyCut = true
+	}
 	match := func(rs []Rule) *Rule {
 		if isViews {
 			// the middleware's body views: each runs through the rules whole and on its own, never joined to another
@@ -989,11 +1044,25 @@ func (g *Guard) Decide(info Info) (d Decision) {
 		r = match(rules)
 		if r == nil && isViews && bv.uninspectable && g.uninspectOn {
 			r = &uninspectableRule // after every rule: a body read the wrong way
+			forced = forcedBody    // a slammed body-reading rule refuses it in observe mode too
 		}
 	}
-	if r == nil {
-		return Decision{}
+	if r == nil && bodyCut {
+		// the cut body under a slammed body-reading rule: 403, rule body.unscanned (as guard.js answers it)
+		g.emit(func() Event { return g.buildEvent("rule_match", "blocked", unscannedID, "", info) })
+		if ctx0 != nil {
+			g.report(unscannedID, "blocked", info, ctx0)
+		}
+		return Decision{Respond: respond(R.Blocked), Rule: unscannedID, forcedBody: forcedBody}
 	}
+	if r == nil {
+		return Decision{forcedBody: forcedBody}
+	}
+	// an observe-only match of another rule never skips the body refusal a slammed body-reading rule forces (a body
+	// read the wrong way, or cut at maxBody): 403, the matched rule kept and reported as observed. The middleware's
+	// unread refusals (too large, encoding, unscanned) already apply whatever rule matched (check).
+	bodyRefused := !blocking && !forced && r != &uninspectableRule &&
+		(forcedBody && isViews && bv.uninspectable && g.uninspectOn || bodyCut)
 	action := "observed"
 	if blocking || forced {
 		action = "blocked"
@@ -1012,11 +1081,11 @@ func (g *Guard) Decide(info Info) (d Decision) {
 			g.report(rid, action, info, ctx0)
 		}
 	}
-	if forced {
-		return Decision{Respond: respond(R.Blocked), Rule: r.ID}
+	if forced || bodyRefused {
+		return Decision{Respond: respond(R.Blocked), Rule: r.ID, forcedBody: forcedBody}
 	}
 	if !blocking {
-		return Decision{Rule: r.ID}
+		return Decision{Rule: r.ID, forcedBody: forcedBody}
 	}
 	g.note(info.IP)
 	return Decision{Respond: respond(R.Blocked), Rule: r.ID}
@@ -1063,4 +1132,47 @@ func (g *Guard) inspectDecoys(info Info) (hit *DecoyHit) {
 		}
 	}()
 	return g.decoys.Inspect(info)
+}
+
+// slamIneffective: a slammed body-reading rule covers a request carrying a body (Content-Length > 0 or
+// Transfer-Encoding) while body inspection is off. ONE OnError warning per slam (by ID), never a refusal.
+func (g *Guard) slamIneffective(info Info, ctx *requestContext, sl []SlamEntry, sr map[string]bool) {
+	defer func() { _ = recover() }() // a warning only: never changes the answer
+	if ctx == nil {
+		return
+	}
+	has := info.Request != nil && (info.Request.ContentLength > 0 || len(info.Request.TransferEncoding) > 0)
+	if !has {
+		cl, err := strconv.ParseInt(strings.TrimSpace(ctx.header("content-length")), 10, 64)
+		has = err == nil && cl > 0 || strings.TrimSpace(ctx.header("transfer-encoding")) != ""
+	}
+	if !has {
+		return
+	}
+	c := &g.console
+	var names []string
+	g.mu.Lock()
+	for _, s := range sl {
+		if s.RuleID == "" || !sr[s.RuleID] || c.slamWarned[s.ID] {
+			continue
+		}
+		body := false
+		for _, id := range slamBodyRules {
+			body = body || id == s.RuleID
+		}
+		if !body {
+			continue
+		}
+		if len(c.slamWarned) >= slamSeenMax {
+			c.slamWarned = map[string]bool{}
+		}
+		c.slamWarned[s.ID] = true
+		names = append(names, s.RuleID)
+	}
+	g.mu.Unlock()
+	if len(names) == 0 {
+		return
+	}
+	g.onError(errorString("slam_ineffective: body inspection off: a slam on a body-reading rule (" + strings.Join(names, ", ") +
+		") cannot see request bodies on this guard; only the rest of the rule (path, query) is enforced. Turn body inspection on (InspectBody) to enforce it on bodies"))
 }

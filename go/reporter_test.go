@@ -97,10 +97,16 @@ func TestSlamConformance(t *testing.T) {
 				CaseSensitivePaths bool
 				AllowBlock         *bool
 				Slam               *bool
+				StrictUploads      bool
 			}
 			Slams   []map[string]any
-			Request struct{ Method, URL string }
-			Expect  struct {
+			Request struct {
+				Method, URL string
+				Body        json.RawMessage
+				Unscanned   bool
+				BodyShape   string
+			}
+			Expect struct {
 				Status int
 				Rule   *string
 			}
@@ -124,13 +130,31 @@ func TestSlamConformance(t *testing.T) {
 	for _, d := range c.Decisions {
 		rep := &fakeReporter{}
 		trap := &Trap{Slam: d.Options.Slam == nil || *d.Options.Slam, CaseSensitivePaths: d.Options.CaseSensitivePaths}
-		g := New(Options{Reporter: rep, Trap: trap, Hints: Bool(false), RateLimit: &RateLimit{Off: true}, AllowBlock: d.Options.AllowBlock})
+		g := New(Options{Reporter: rep, Trap: trap, Hints: Bool(false), RateLimit: &RateLimit{Off: true}, AllowBlock: d.Options.AllowBlock, StrictUploads: d.Options.StrictUploads})
 		sl := make([]any, len(d.Slams))
 		for i, s := range d.Slams {
 			sl[i] = s
 		}
 		rep.apply(map[string]any{"slam": sl})
-		dec := g.Decide(Info{Method: d.Request.Method, URL: d.Request.URL, Headers: http.Header{"user-agent": {"slam-conformance/1"}}, IP: "203.0.113.9"})
+		info := Info{Method: d.Request.Method, URL: d.Request.URL, Headers: http.Header{"user-agent": {"slam-conformance/1"}}, IP: "203.0.113.9"}
+		if b := d.Request.Body; len(b) > 0 {
+			// a string = raw text; an object = a body the app parsed (json.RawMessage keeps its key order, as JS does)
+			var str string
+			if b[0] == '"' && json.Unmarshal(b, &str) == nil {
+				info.Body = str
+			} else {
+				info.Body = b
+			}
+		}
+		if d.Request.BodyShape != "" {
+			info.Body = bodyOfShape(d.Request.BodyShape) // a parsed body JSON cannot hold (gen-slam-cases.mjs bodyOfShape)
+		}
+		if d.Request.Unscanned {
+			// a body the adapter could not read: in Go the middleware's views marked uninspectable (Decide's own marker;
+			// too large / encoding / unscanned are the middleware's answers, tested in slamdeny_test.go)
+			info.Body = bodyViews{uninspectable: true}
+		}
+		dec := g.Decide(info)
 		status := 200
 		if dec.Respond != nil {
 			status = dec.Respond.Status
@@ -138,6 +162,9 @@ func TestSlamConformance(t *testing.T) {
 		wantRule := ""
 		if d.Expect.Rule != nil {
 			wantRule = *d.Expect.Rule
+		}
+		if d.Request.Unscanned && wantRule == unscannedID && dec.Rule == uninspectableID {
+			wantRule = uninspectableID // the same refusal under Go's Decide marker
 		}
 		if status != d.Expect.Status || dec.Rule != wantRule {
 			t.Errorf("%s: got %d %q, want %d %q", d.ID, status, dec.Rule, d.Expect.Status, wantRule)
@@ -464,4 +491,19 @@ func TestTrapSourceDropsToldOncePerSecond(t *testing.T) {
 	if n, all := count(); n != 2 || !strings.Contains(all, "; 501 trap events dropped") {
 		t.Fatalf("the next second's report carries the count: %d: %s", n, all)
 	}
+}
+
+// bodyOfShape builds request.bodyShape: "cycle" = {amount: 5, self: <itself>}; "deep" = {a: {a: ... {amount: -5}}},
+// 20000 levels (gen-slam-cases.mjs bodyOfShape)
+func bodyOfShape(shape string) any {
+	if shape == "cycle" {
+		o := map[string]any{"amount": 5}
+		o["self"] = o
+		return o
+	}
+	var o any = map[string]any{"amount": -5}
+	for i := 0; i < 20000; i++ {
+		o = map[string]any{"a": o}
+	}
+	return o
 }

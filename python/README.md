@@ -153,7 +153,17 @@ guard = create_guard(mode="observe", decoys=decoys, reporter=create_console_repo
   answer's slam list denies the EXACT path and the one method Xtarwall proved (`HEAD` counts as `GET`), or forces a
   shipped rule's 403, **even in observe mode**, for at most a day per answer; `"/"`, wildcards and queries are refused;
   `slam: []` clears; paths compare in one canonical form (`case_sensitive_paths=True` under `trap` if your routes are
-  case-sensitive). Each slam applied (`rule_slammed`) and each request it blocked (`slam_blocked`) goes to the console
+  case-sensitive), and the deny also takes the other plausible readings (`;params` kept while dots resolve, each
+  character lowercased or upper- then lowercased on its own; a raw `#` or a raw path past 4,096 characters is refused
+  while any slam is active; an absolute-form target read two ways, such as `http:///admin`, while a path slam is). A rule slam holds only for its method (and its path, when it names one); a slammed
+  body-reading rule (`ssrf.metadata-host`, `money.negative-amount`) answers a body read too large, in an unknown
+  encoding, uninspectable or unscanned (strict uploads) with block mode's 413 / 415 / 403 in observe mode too, even when another rule matched observe-only (that rule stays the
+  decision's `rule`); a body handed to `decide` and cut at `max_body` under such a slam is refused in any mode (403,
+  `body.unscanned`), and a raw query past 8,192 characters is refused while a slammed rule covers the request. A body the
+  adapter did not read whole stays unread for such a slam even when a `disable` toggle (`body.too-large`,
+  `body.encoding`, `body.unscanned`, `body.uninspectable`) turned off its own answer: 403 in any mode. With
+  `inspect_body=False` a slammed body-reading rule cannot see request bodies (only its path and query half applies);
+  the guard never refuses every body for that, it tells `on_error` once per slam: `slam_ineffective: body inspection off ...`. Each slam applied (`rule_slammed`) and each request it blocked (`slam_blocked`) goes to the console
   as a minimal trap event (one a minute per source and slam, with a count). `guard.trap()` returns `{"slam", "slams"}`.
   The decisions are checked against `conformance/slam-cases.json`, recorded from the JavaScript guard.
 - An identity deny-list hit is never reported (on_event only).
