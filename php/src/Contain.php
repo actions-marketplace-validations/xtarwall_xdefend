@@ -115,10 +115,8 @@ final class Contain
         if (!is_array($trap)) {
             throw new \InvalidArgumentException('xdefend: trap must be an array');
         }
-        if (array_key_exists('slam', $trap)) {
-            throw new \InvalidArgumentException('xdefend: trap.slam: the PHP guard is local-only (no console reporter); only the contain hooks and tarpit go under trap');
-        }
-        $known = array_merge(self::TRAP_KEYS, array_keys(self::SNAKE));
+        // slam / caseSensitivePaths: the console side (XDefend::setupConsole), not contain
+        $known = array_merge(self::TRAP_KEYS, array_keys(self::SNAKE), ['slam', 'caseSensitivePaths', 'case_sensitive_paths']);
         $unknown = array_diff(array_keys($trap), $known);
         if ($unknown) {
             throw new \InvalidArgumentException('xdefend: unknown trap option(s): ' . implode(', ', $unknown));

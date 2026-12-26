@@ -607,7 +607,7 @@ final class Body
         return preg_match(self::CTL, $d) ? null : 'text';
     }
 
-    /** [views or null, unread or null, uninspectable] for the first bytes of a non-multipart body (at most cap + 1) */
+    /** [views or null, unread or null, uninspectable, opaque?] for the first bytes of a non-multipart body (at most cap + 1) */
     public static function info(string $kind, ?string $enc, string $data, bool $complete, $contentType, int $cap): array
     {
         if ($enc !== null) {
@@ -625,7 +625,7 @@ final class Body
         }
         if ($kind === 'binary') {
             if (self::sniff($data) === null) {
-                return [null, null, false]; // real binary bytes: never inspected, never size-limited
+                return [null, null, false, true]; // real binary bytes: never inspected, never size-limited (4th: opaque)
             }
             $kind = 'any';
         }

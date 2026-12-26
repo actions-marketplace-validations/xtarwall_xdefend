@@ -1,0 +1,381 @@
+<?php
+
+declare(strict_types=1);
+
+// The console side of the core package (Reporter.php / Sink.php / Slam.php): the reporter interface, verified answers
+// applied and bounded again, slam (conformance/slam-cases.json replayed whole), trap events coalesced, reported paths
+// without ;params, the observe-mode body refusals under a slammed body rule, and the core holding no network code.
+
+use XDefend\Reporter;
+use XDefend\Sink;
+use XDefend\Slam;
+use XDefend\XDefend;
+
+final class FakeReporter implements Reporter
+{
+    public ?Sink $sink = null;
+    public array $events = [];
+    public array $traps = [];
+    public int $ticks = 0;
+    public int $pulls = 0;
+
+    public function attach(Sink $sink): void
+    {
+        if ($this->sink !== null) {
+            throw new \RuntimeException('attached twice');
+        }
+        $this->sink = $sink;
+    }
+
+    public function event(string $ruleId, string $action, array $info): void
+    {
+        $this->events[] = [$ruleId, $action, $info];
+    }
+
+    public function trap(string $kind, array $info): void
+    {
+        $this->traps[] = [$kind, $info];
+    }
+
+    public function tick(): void
+    {
+        $this->ticks++;
+    }
+
+    public function pull(): void
+    {
+        $this->pulls++;
+    }
+
+    public function drain(float $seconds): bool
+    {
+        return true;
+    }
+
+    public function apply($answer): void
+    {
+        $this->sink->apply($answer);
+    }
+}
+
+final class RT
+{
+    public const SLAM_ID = '6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b';
+
+    /** @return array{0:XDefend,1:FakeReporter} */
+    public static function guard(array $o = [], ?FakeReporter $rep = null): array
+    {
+        $rep ??= new FakeReporter();
+        $trap = ['slam' => ($o['slam'] ?? true) !== false, 'caseSensitivePaths' => ($o['caseSensitivePaths'] ?? false) === true];
+        unset($o['slam'], $o['caseSensitivePaths']);
+        $g = XDefend::create($o + ['reporter' => $rep, 'trap' => $trap, 'hints' => false, 'rateLimit' => false]);
+        return [$g, $rep];
+    }
+
+    public static function req(string $method, string $url, array $extra = []): array
+    {
+        return $extra + ['method' => $method, 'url' => $url, 'headers' => ['user-agent' => 'slam-conformance/1'], 'ip' => '203.0.113.9'];
+    }
+
+    public static function slam(?string $path = null, ?string $rule = null, string $method = 'GET', $seconds = 3600, string $id = self::SLAM_ID): array
+    {
+        $s = ['id' => $id, 'seconds' => $seconds, 'method' => $method];
+        if ($path !== null) {
+            $s['path'] = $path;
+        }
+        if ($rule !== null) {
+            $s['ruleId'] = $rule;
+        }
+        return $s;
+    }
+
+    public static function status(array $d): int
+    {
+        return $d['respond'] ? (int) $d['respond']['status'] : 200;
+    }
+
+    public static function shape(string $name)
+    {
+        if ($name === 'cycle') {
+            $o = new \stdClass();
+            $o->amount = 5;
+            $o->self = $o;
+            return $o;
+        }
+        $o = ['amount' => -5];
+        for ($i = 0; $i < 20000; $i++) {
+            $o = ['a' => $o];
+        }
+        return $o;
+    }
+}
+
+T::test('reporter: conformance/slam-cases.json replayed whole (slamPath and decisions)', static function (): void {
+    $c = json_decode((string) file_get_contents(XDEFEND_REPO . '/conformance/slam-cases.json'), true);
+    T::eq('xdefend-slam-conformance', $c['format']);
+    T::ok(count($c['slamPath']) >= 50 && count($c['decisions']) >= 30, 'case counts');
+    $bad = [];
+    foreach ($c['slamPath'] as $k) {
+        $got = Slam::slamPath($k['input'], $k['caseSensitive']);
+        if ($got !== $k['expect']) {
+            $bad[] = 'slamPath(' . json_encode($k['input'], JSON_UNESCAPED_UNICODE) . ', ' . var_export($k['caseSensitive'], true) . ') = ' . json_encode($got, JSON_UNESCAPED_UNICODE) . ', want ' . json_encode($k['expect'], JSON_UNESCAPED_UNICODE);
+        }
+    }
+    foreach ($c['decisions'] as $k) {
+        $o = $k['options'];
+        [$g, $rep] = RT::guard(['slam' => ($o['slam'] ?? null) !== false, 'caseSensitivePaths' => ($o['caseSensitivePaths'] ?? null) === true,
+            'allowBlock' => ($o['allowBlock'] ?? null) !== false, 'strictUploads' => ($o['strictUploads'] ?? null) === true]);
+        $rep->apply(['slam' => $k['slams']]);
+        $r = $k['request'];
+        $info = RT::req($r['method'], $r['url']);
+        if (array_key_exists('body', $r)) {
+            $info['body'] = $r['body'];
+        }
+        if (isset($r['bodyShape'])) {
+            $info['body'] = RT::shape($r['bodyShape']);
+        }
+        if (!empty($r['unscanned'])) {
+            $info['unread'] = 'unscanned'; // the adapter's mark for a part it could not read
+        }
+        $d = $g->decide($info);
+        $want = $k['expect'];
+        if (RT::status($d) !== $want['status'] || $d['rule'] !== $want['rule']) {
+            $bad[] = "{$k['id']}: got " . RT::status($d) . ' ' . json_encode($d['rule']) . ", want {$want['status']} " . json_encode($want['rule']);
+        }
+    }
+    T::ok(!$bad, implode("\n", $bad));
+});
+
+T::test('reporter: folds equal guard.js slamFolds on hard strings (İ, final sigma, ß, ſ, K-sign, ᾀ, ﬀ, ǅ, 𐐀)', static function (): void {
+    // expected values computed with Node: [p.toLowerCase(), foldLowerEach(p), foldUpperLowerEach(p)] (guard.js)
+    $cases = [
+        '/ΑΣ' => ['/ας', '/ασ', '/ασ'],
+        '/ΑΣΑ' => ['/ασα', '/ασα', '/ασα'],
+        '/Σ' => ['/σ', '/σ', '/σ'],
+        '/İX' => ["/i\u{307}x", '/ix', '/ix'],
+        '/ſ' => ['/ſ', '/ſ', '/s'],
+        "/\u{212a}" => ['/k', '/k', '/k'],
+        '/ß' => ['/ß', '/ß', '/ß'],
+        '/ᾀ' => ['/ᾀ', '/ᾀ', '/ᾀ'],
+        '/ﬀ' => ['/ﬀ', '/ﬀ', '/ﬀ'],
+        '/ǅ' => ['/ǆ', '/ǆ', '/ǆ'],
+        '/𐐀' => ['/𐐨', '/𐐨', '/𐐨'],
+        '/ϑ' => ['/ϑ', '/ϑ', '/θ'],
+        '/ı' => ['/ı', '/ı', '/i'],
+        "/A\u{0301}Σ." => ["/a\u{0301}ς.", "/a\u{0301}σ.", "/a\u{0301}σ."],
+    ];
+    foreach ($cases as $p => $want) {
+        T::eq($want, Slam::folds($p, false), 'folds ' . $p);
+    }
+    T::eq(['/ΑΣ'], Slam::folds('/ΑΣ', true));
+});
+
+T::test('reporter: an answer sets mode, toggles and blocks, bounded again; events carry only the minimal fields', static function (): void {
+    $errors = [];
+    [$g, $rep] = RT::guard(['onError' => static function ($e) use (&$errors) { $errors[] = $e; }]);
+    T::ok(!$g->local());
+    T::eq('observe', $g->mode());
+    T::eq('probe.secret-file', $g->decide(RT::req('GET', '/.env'))['rule']);
+    $rep->apply(json_decode('{"mode":"block","disable":["money.negative-amount","probe.secret-file",3],"block":["198.51.100.7",5,"nope"],"blockSeconds":60}'));
+    T::eq('block', $g->mode());
+    T::eq(['money.negative-amount'], $g->consoleDisabled());
+    T::eq(403, RT::status($g->decide(RT::req('GET', '/.env'))));
+    T::ok($g->isBlocked('198.51.100.7'), 'console block applied');
+    T::ok($g->decide(RT::req('GET', '/pay?amount=-5'))['rule'] !== 'money.negative-amount', 'console toggle off');
+    $rep->apply(['mode' => 'weird']);
+    T::eq('block', $g->mode());
+    T::eq([['probe.secret-file', 'observed'], ['probe.secret-file', 'blocked']], array_map(static fn ($e) => [$e[0], $e[1]], array_slice($rep->events, 0, 2)));
+    T::eq(['ip' => '203.0.113.9', 'asn' => null, 'country' => null, 'userAgent' => 'slam-conformance/1', 'method' => 'GET', 'path' => '/.env'], $rep->events[0][2]);
+    T::ok($rep->ticks >= 3, 'tick on every request');
+    $g->pull();
+    T::eq(1, $rep->pulls);
+    T::ok($g->drain(1.0));
+    [$g2, $rep2] = RT::guard(['allowBlock' => false]);
+    $rep2->apply(['mode' => 'block']);
+    T::eq('observe', $g2->mode(), 'allowBlock false: the console never turns blocking on');
+    T::eq([], $errors);
+});
+
+T::test('reporter: refused options, a reporter of the wrong type, a second guard, trap slam without a reporter', static function (): void {
+    foreach (['consoleUrl' => 'https://x', 'orgId' => 'x', 'tripKey' => 'x', 'fetch' => 'x'] as $k => $v) {
+        $threw = false;
+        try {
+            XDefend::create([$k => $v]);
+        } catch (\InvalidArgumentException $e) {
+            $threw = str_contains($e->getMessage(), 'xdefend-console');
+        }
+        T::ok($threw, "$k refused, pointing at the console package");
+    }
+    $threw = false;
+    try {
+        XDefend::create(['reporter' => new \stdClass()]);
+    } catch (\InvalidArgumentException $e) {
+        $threw = true;
+    }
+    T::ok($threw, 'not a Reporter');
+    $rep = new FakeReporter();
+    XDefend::create(['reporter' => $rep]);
+    $threw = false;
+    try {
+        XDefend::create(['reporter' => $rep]);
+    } catch (\InvalidArgumentException $e) {
+        $threw = str_contains($e->getMessage(), 'attached twice');
+    }
+    T::ok($threw, 'one reporter per guard');
+    $g = XDefend::create(['trap' => ['slam' => true], 'hints' => false]);
+    T::ok($g->local() && $g->slam()['slams'] === [] && $g->drain() === true, 'local-only: no slams, drain true');
+});
+
+T::test('reporter: slam parse bounds (uuid, 1 s..1 day, known rule, broad paths refused, one method, HEAD as GET, 100 max)', static function (): void {
+    [$g, $rep] = RT::guard();
+    $list = [RT::slam('/'), RT::slam('/a*'), RT::slam('/x?y'), RT::slam('/ok', null, 'get'), RT::slam(null, 'nope.rule'),
+        RT::slam('/ok', null, 'GET', 0), RT::slam('/ok', null, 'GET', 3600, 'not-a-uuid'), ['id' => RT::SLAM_ID, 'path' => '/a', 'method' => 'GET'],
+        RT::slam('/Admin', null, 'HEAD', [90])];
+    $rep->apply(['slam' => $list]);
+    $s = $g->slam();
+    T::ok($s['on']);
+    T::eq(1, count($s['slams']));
+    T::eq(['/admin', 'GET', null], [$s['slams'][0]['path'], $s['slams'][0]['method'], $s['slams'][0]['ruleId']]);
+    T::eq(403, RT::status($g->decide(RT::req('HEAD', '/ADMIN/'))));
+    T::eq(200, RT::status($g->decide(RT::req('POST', '/admin'))), 'another method passes');
+    $many = [];
+    for ($i = 0; $i < 150; $i++) {
+        $many[] = RT::slam('/p' . $i, null, 'GET', 60, sprintf('6f1c2a7e-3b4d-4e5f-8a9b-%012x', $i));
+    }
+    $rep->apply(['slam' => $many]);
+    T::eq(100, count($g->slam()['slams']));
+    $rep->apply(['slam' => []]);
+    T::eq(0, count($g->slam()['slams']), '[] clears');
+    [$g2, $rep2] = RT::guard(['slam' => false]);
+    $rep2->apply(['slam' => [RT::slam('/admin')]]);
+    T::eq(200, RT::status($g2->decide(RT::req('GET', '/admin'))), 'trap slam off: ignored');
+});
+
+T::test('reporter: trap events: rule_slammed once per id, slam_blocked coalesced per source a minute with a count', static function (): void {
+    $t = 1000000.0;
+    [$g, $rep] = RT::guard(['now' => static function () use (&$t) { return $t; }]);
+    $rep->apply(['slam' => [RT::slam('/admin')]]);
+    $rep->apply(['slam' => [RT::slam('/admin')]]);
+    T::eq(1, count($rep->traps));
+    T::eq('rule_slammed', $rep->traps[0][0]);
+    T::eq(['ip' => null, 'asn' => null, 'country' => null, 'userAgent' => null, 'method' => null, 'path' => '/admin', 'ref' => RT::SLAM_ID, 'count' => 1], $rep->traps[0][1]);
+    for ($i = 0; $i < 3; $i++) {
+        T::eq(403, RT::status($g->decide(RT::req('GET', '/admin;jsessionid=S3CR3T?q=1'))));
+    }
+    T::eq(2, count($rep->traps));
+    T::eq('slam_blocked', $rep->traps[1][0]);
+    T::eq('/admin', $rep->traps[1][1]['path'], 'reported path without ;params or query');
+    $t += 60001;
+    $g->decide(RT::req('GET', '/admin'));
+    T::eq(3, count($rep->traps));
+    T::eq(3, $rep->traps[2][1]['count'], 'the two coalesced repeats ride along');
+});
+
+T::test('reporter: reported paths are built from the raw target with ;params cut (raw and encoded), never decoded across', static function (): void {
+    T::eq('/a/.env', Slam::reportPath('/a;token=x%2FS3CR3T/.env?x=1'));
+    T::eq('/admin', Slam::reportPath('/admin%3Bjsessionid=abc'));
+    T::eq('/a/b', Slam::reportPath('http://h/a/b;x'));
+    T::eq('/a', Slam::reportPath('/a;x/S3CR3T', true));
+    [$g, $rep] = RT::guard();
+    $g->decide(RT::req('GET', '/x;sid=S3CR3T/.env'));
+    T::eq('/x/.env', $rep->events[0][2]['path']);
+});
+
+T::test('reporter: observe-mode body refusals under a slammed body rule (too-large 413, encoding 415, cut / deep / unread 403)', static function (): void {
+    $mk = static function (array $o = []): XDefend {
+        [$g, $rep] = RT::guard($o);
+        $rep->apply(['slam' => [RT::slam(null, 'money.negative-amount', 'POST')]]);
+        return $g;
+    };
+    $post = static fn (array $x) => RT::req('POST', '/pay', $x);
+    T::eq([413, 'body.too-large'], [RT::status($d = $mk()->decide($post(['unread' => 'too-large']))), $d['rule']]);
+    T::eq([415, 'body.encoding'], [RT::status($d = $mk()->decide($post(['unread' => 'encoding']))), $d['rule']]);
+    T::eq([403, 'body.unscanned'], [RT::status($d = $mk()->decide($post(['body' => str_repeat('a', 20000)]))), $d['rule']], 'cut at maxBody');
+    T::eq([403, 'body.unscanned'], [RT::status($d = $mk()->decide($post(['bodyUnread' => true]))), $d['rule']], 'opaque / short / no input');
+    T::eq([403, 'body.unscanned'], [RT::status($d = $mk(['disable' => ['body.too-large']])->decide($post(['unread' => 'too-large']))), $d['rule']], 'toggle dropped');
+    T::eq([403, 'body.unscanned'], [RT::status($d = $mk(['disable' => ['body.uninspectable']])->decide($post(['uninspectable' => true]))), $d['rule']]);
+    T::eq([403, 'body.uninspectable'], [RT::status($d = $mk()->decide($post(['uninspectable' => true]))), $d['rule']]);
+    T::eq(403, RT::status($mk()->decide($post(['body' => '{"amount":-5}']))), 'the slammed rule itself blocks in observe');
+    // another rule matched observe-only: the refusal stands, that rule kept
+    $d = $mk()->decide(RT::req('POST', '/.env', ['unread' => 'too-large']));
+    T::eq([413, 'probe.secret-file'], [RT::status($d), $d['rule']]);
+    // no slam: unchanged (observe passes)
+    [$g] = RT::guard();
+    T::eq(200, RT::status($g->decide($post(['bodyUnread' => true, 'body' => str_repeat('a', 20000)]))));
+    // body inspection off: one warning per slam, never a refusal
+    $errs = [];
+    [$g, $rep] = RT::guard(['inspectBody' => false, 'onError' => static function ($e) use (&$errs) { $errs[] = $e->getMessage(); }]);
+    $rep->apply(['slam' => [RT::slam(null, 'money.negative-amount', 'POST')]]);
+    $h = ['user-agent' => 'x', 'content-length' => '20'];
+    T::eq(200, RT::status($g->decide($post(['headers' => $h, 'body' => '{"amount":-5}']))));
+    $g->decide($post(['headers' => $h]));
+    T::eq(1, count(array_filter($errs, static fn ($m) => str_starts_with($m, 'slam_ineffective'))));
+});
+
+T::test('reporter: an engine error or an unreadable request under a slammed rule is a 403 whatever the toggles and mode', static function (): void {
+    foreach ([['mode' => 'observe'], ['mode' => 'observe', 'disable' => ['body.uninspectable']], ['mode' => 'block', 'disable' => ['body.uninspectable']]] as $o) {
+        [$g, $rep] = RT::guard($o);
+        $rep->apply(['slam' => [RT::slam(null, 'probe.secret-file')]]);
+        // a raw invalid UTF-8 byte in the target: the /u rule patterns fail on it (an engine error, RegexError)
+        T::eq([403, 'body.uninspectable'], [RT::status($d = $g->decide(RT::req('GET', "/x\xff"))), $d['rule']], 'engine error ' . json_encode($o));
+        [$g, $rep] = RT::guard($o);
+        $rep->apply(['slam' => [RT::slam(null, 'probe.secret-file')]]);
+        T::eq(403, RT::status($g->decide(RT::req('GET', '/x', ['uninspectable' => true]))), 'unreadable request ' . json_encode($o));
+        T::eq(403, RT::status($g->decide(RT::req('GET', '/x?' . str_repeat('a', 9000)))), 'query past the cap');
+    }
+    // no slam: an engine error in observe mode with the toggle off passes, as before
+    [$g] = RT::guard(['disable' => ['body.uninspectable']]);
+    T::eq(200, RT::status($g->decide(RT::req('GET', "/x\xff"))));
+});
+
+T::test('reporter: the method limits a slam; a path slam denies in block and observe; unreadable targets refused', static function (): void {
+    [$g, $rep] = RT::guard(['mode' => 'block']);
+    $rep->apply(['slam' => [RT::slam('/admin', null, 'POST')]]);
+    T::eq(200, RT::status($g->decide(RT::req('GET', '/admin'))));
+    T::eq(403, RT::status($g->decide(RT::req('POST', '/a/../ADMIN;x'))));
+    T::eq(403, RT::status($g->decide(RT::req('GET', '/other#frag'))), 'a raw # while a slam is active');
+    T::eq(403, RT::status($g->decide(RT::req('GET', '/' . str_repeat('a', 5000)))), 'a path past the cap');
+});
+
+T::test('reporter: a response tripwire hit reaches the reporter (rule response.tripwire, path from the raw target)', static function (): void {
+    [$g, $rep] = RT::guard();
+    $g->tripEvent('blocked', RT::req('GET', '/r;s=1/x?q'), '1');
+    $g->tripEvent('not_scannable', RT::req('GET', '/r'), null, 'too-large');
+    T::eq(1, count($rep->events));
+    T::eq(['response.tripwire', 'blocked', '/r/x'], [$rep->events[0][0], $rep->events[0][1], $rep->events[0][2]['path']]);
+});
+
+T::test('reporter: the core never references the console package or a network function', static function (): void {
+    foreach (glob(__DIR__ . '/../src/{,*/}*.php', GLOB_BRACE) as $f) {
+        $src = (string) file_get_contents($f);
+        T::ok(!preg_match('/\\buse\\s+\\\\?XDefend\\\\Console|\\bnew\\s+\\\\?XDefend\\\\Console|XDefend\\\\Console\\\\\\w+::/', $src), basename($f) . ' uses the console package');
+        T::ok(!preg_match('/\b(curl_\w+|fsockopen|pfsockopen|stream_socket_\w+|socket_\w+|stream_context_create)\s*\(/i', $src), basename($f) . ' has a network call');
+        T::ok(!preg_match('/file_get_contents\s*\(\s*[\'"]https?:/i', $src), basename($f) . ' reads a URL');
+    }
+});
+
+T::test('reporter: the adapter marks an opaque binary body and a short body unread (403 under a slammed body rule only)', static function (): void {
+    $open = static function (string $bytes): callable {
+        return static function () use ($bytes) {
+            $fh = fopen('php://memory', 'w+');
+            fwrite($fh, $bytes);
+            rewind($fh);
+            return $fh;
+        };
+    };
+    $cases = [
+        'opaque' => [['content-type' => 'application/octet-stream', 'content-length' => '6'], "\x00\x01\x02\xff\xfe\x00"],
+        'short' => [['content-type' => 'application/json', 'content-length' => '100'], '{"a":1}'],
+    ];
+    foreach ($cases as $name => [$h, $bytes]) {
+        [$g, $rep] = RT::guard();
+        $info = \XDefend\Globals::build($g, 'POST', '/pay', $h + ['user-agent' => 'x'], '203.0.113.9', null, [], $open($bytes), null);
+        T::ok(($info['bodyUnread'] ?? null) === true, "$name marked unread");
+        T::eq(200, RT::status($g->decide($info)), "$name: no slam, unchanged");
+        $rep->apply(['slam' => [RT::slam(null, 'money.negative-amount', 'POST')]]);
+        T::eq([403, 'body.unscanned'], [RT::status($d = $g->decide($info)), $d['rule']], "$name under the slam");
+    }
+    [$g] = RT::guard();
+    $info = \XDefend\Globals::build($g, 'POST', '/pay', ['content-type' => 'application/json', 'content-length' => '7'], null, null, [], $open('{"a":1}'), null);
+    T::ok(!isset($info['bodyUnread']), 'a whole JSON body is not unread');
+});

@@ -21,10 +21,10 @@ final class XDefend
 {
     public const MAX_READ_LIMIT = 64 * 1024 * 1024;
     public const MAX_UPLOAD = 25 * 1024 * 1024;
-    private const CONSOLE_OPTIONS = ['consoleUrl', 'orgId', 'tripKey', 'fetch', 'reporter'];
+    private const CONSOLE_OPTIONS = ['consoleUrl', 'orgId', 'tripKey', 'fetch'];
     private const KNOWN = ['mode', 'allowBlock', 'disable', 'decoys', 'blockSeconds', 'rateLimit', 'inspectBody', 'maxBody', 'maxRead',
         'maxUpload', 'ipOf', 'proxyHops', 'maxSources', 'strictUploads', 'hints', 'now', 'onError',
-        'onEvent', 'denyList', 'identityOf', 'identityTimeoutMs', 'responseTripwire', 'sharedState', 'trap', 'contain'];
+        'onEvent', 'denyList', 'identityOf', 'identityTimeoutMs', 'responseTripwire', 'sharedState', 'trap', 'contain', 'reporter'];
     // identityOf's result is bounded by this many ms in the async ports (guard.js IDENTITY_TIMEOUT_MS). PHP has no
     // async/threads, so identityOf is called synchronously and this is accepted for PARITY only (clamped, never raced).
     private const IDENTITY_TIMEOUT_MS = ['default' => 50, 'min' => 1, 'max' => 5000];
@@ -133,6 +133,31 @@ final class XDefend
 
     private string $localMode;
     private bool $allowBlock;
+    // ---- the console side (Reporter.php / Slam.php): still no network code here ----
+    private ?Reporter $reporter = null;
+    private ?string $consoleMode = null;
+    /** @var array<string,true> console toggles switched off by the last verified answer */
+    private array $consoleOff = [];
+    /** @var list<array> the slam list of the last verified answer that carried one */
+    private array $slams = [];
+    private bool $slamOn = false;
+    private bool $slamCase = false;
+    /** @var array<string,true> */
+    private array $slamSeen = [];
+    /** @var array<string,true> */
+    private array $slamWarned = [];
+    /** @var array<string,array{0:float,1:int}> */
+    private array $trapSeen = [];
+    private int $trapDrops = 0;
+    private float $trapDropAt = 0;
+    private bool $applying = false;
+    private bool $slamCovered = false;
+    public const TRAP_COALESCE_MS = 60000;
+    public const TRAP_SOURCES = 5000;
+    public const CONSOLE_BLOCKS = 1000;
+    public const SLAM_SEEN_MAX = 1000;
+    private const UNREAD_RESPONSES = ['body.too-large' => ['status' => 413, 'text' => 'Payload Too Large'],
+        'body.encoding' => ['status' => 415, 'text' => 'Unsupported Media Type']];
     private bool $hints;
     /** @var list<string> */
     private array $rules;
@@ -193,7 +218,7 @@ final class XDefend
         $g = Rules::$SPEC['guard'];
         $given = array_values(array_intersect(array_keys(array_filter($o, static fn ($v) => $v !== null)), self::CONSOLE_OPTIONS));
         if ($given) {
-            throw new \InvalidArgumentException('xdefend: ' . implode(', ', $given) . ': the PHP guard is local-only (no console reporter); leave them out');
+            throw new \InvalidArgumentException('xdefend: ' . implode(', ', $given) . ": belong to the console package (XDefend\\Console\\Reporter from xtarwall/xdefend-console): pass 'reporter' => that reporter");
         }
         $unknown = array_diff(array_keys($o), self::KNOWN);
         if ($unknown) {
@@ -305,6 +330,7 @@ final class XDefend
         } elseif (Contain::wanted($trap)) {
             $this->onError(new \RuntimeException('live guard: contain hooks / tarpit are configured but off (they need contain: true, mode: block and allowBlock not false); nothing will be called'));
         }
+        $this->setupConsole($o['reporter'] ?? null, $trap);
     }
 
     public const MSG_CONTAIN_PER_REQUEST = 'xdefend: contain without the APCu shared store under PHP-FPM / mod_php / CGI (the guard is built afresh per request): the tarpit is off (even with maxConcurrent), onRotate and onIsolate are not called (a leaked canary sent in a loop would call them on every request; trap allowUnshared => true calls them anyway) and evict dedupe and caps hold per request only: use sharedState backend apcu';
@@ -435,7 +461,7 @@ final class XDefend
     }
 
     /** load this source's record before a block-mode decision (no lock; any failure = per-process state) */
-    private function pull($ip): void
+    private function pullShared($ip): void
     {
         if ($this->store === null) {
             return;
@@ -1048,7 +1074,7 @@ final class XDefend
 
     public function mode(): string
     {
-        return !$this->allowBlock ? 'observe' : $this->localMode;
+        return !$this->allowBlock ? 'observe' : ($this->consoleMode ?? $this->localMode);
     }
 
     /** @return list<string> the rule ids in use, in match order */
@@ -1649,6 +1675,10 @@ final class XDefend
             }
             return $e;
         });
+        // as guard.js emitTripTasks: a hit reaches the reporter too (rule response.tripwire, never a marker or body)
+        if ($reason === null && ($action === 'blocked' || $action === 'observed')) {
+            $this->report('response.tripwire', $action, $info);
+        }
     }
 
     /** one event array with exactly the minimal, PII-light fields (the same keys as guard.js / the other ports). */
@@ -1685,6 +1715,433 @@ final class XDefend
             'denyList' => $this->denySet !== null ? count($this->denySet) . ' token(s)' : null];
     }
 
+    // ---- the console side (guard.js applyConsole / slam / trapEvent; the Go, Rust and Ruby ports) -----------------
+    // Still NO network code: a Reporter (XDefend\Console\Reporter from xtarwall/xdefend-console) gets each rule match
+    // and hands a VERIFIED console answer back through the Sink; the guard bounds every field again here.
+
+    private function setupConsole($reporter, $trap): void
+    {
+        $this->slamOn = is_array($trap) && ($trap['slam'] ?? null) === true;
+        $cs = is_array($trap) ? ($trap['caseSensitivePaths'] ?? $trap['case_sensitive_paths'] ?? null) : null;
+        $this->slamCase = $cs === true;
+        if ($reporter === null) {
+            return;
+        }
+        if (!$reporter instanceof Reporter) {
+            throw new \InvalidArgumentException('xdefend: reporter must implement XDefend\Reporter (XDefend\Console\Reporter from xtarwall/xdefend-console)');
+        }
+        try {
+            $reporter->attach(new Sink(function ($answer): void {
+                try {
+                    $this->applyConsole($answer);
+                } catch (\Throwable $e) {
+                    $this->onError(new \RuntimeException('live guard: applying a console answer: ' . $e->getMessage()));
+                }
+            }, function (\Throwable $e): void {
+                $this->onError($e);
+            }));
+        } catch (\Throwable $e) {
+            throw new \InvalidArgumentException('live guard: ' . $e->getMessage());
+        }
+        $this->reporter = $reporter;
+    }
+
+    /** local-only: no reporter */
+    public function local(): bool
+    {
+        return $this->reporter === null;
+    }
+
+    /** ask the console for its answer (with a reporter; sent off the request path); nothing in local-only mode */
+    public function pull(): void
+    {
+        if ($this->reporter !== null) {
+            $this->fire(fn () => $this->reporter->pull());
+        }
+    }
+
+    /** send what the reporter still holds, at most $seconds; true when nothing is left (local-only: always) */
+    public function drain(float $seconds = 5.0): bool
+    {
+        if ($this->reporter === null) {
+            return true;
+        }
+        $ok = false;
+        $this->fire(function () use (&$ok, $seconds): void {
+            $ok = $this->reporter->drain($seconds) === true;
+        });
+        return $ok;
+    }
+
+    /** ['on' => trap slam on?, 'slams' => the slams in force now] */
+    public function slam(): array
+    {
+        return ['on' => $this->slamOn, 'slams' => array_map(static fn ($s) => ['id' => $s['id'], 'path' => $s['path'],
+            'method' => $s['method'], 'ruleId' => $s['ruleId'], 'until' => $s['until']], $this->activeSlams())];
+    }
+
+    /** @return list<string> the rules the org switched off in its console (console toggles only) */
+    public function consoleDisabled(): array
+    {
+        return array_values(array_filter(Rules::$IDS, fn ($id) => isset($this->consoleOff[$id])));
+    }
+
+    private static function jsonObject($v): ?array
+    {
+        if ($v instanceof \stdClass) {
+            return get_object_vars($v);
+        }
+        return is_array($v) && ($v === [] || !array_is_list($v)) ? $v : null;
+    }
+
+    private static function jsonList($v): ?array
+    {
+        return is_array($v) && array_is_list($v) ? $v : null;
+    }
+
+    /** a verified answer; only {mode, disable, block, blockSeconds, slam} are read, each bounded again */
+    private function applyConsole($answer): void
+    {
+        $j = self::jsonObject($answer);
+        if ($j === null) {
+            return;
+        }
+        $g = Rules::$SPEC['guard'];
+        $m = $j['mode'] ?? null;
+        if ($m === 'observe' || $m === 'block') {
+            $this->consoleMode = $m;
+        }
+        $dis = self::jsonList($j['disable'] ?? null);
+        if ($dis !== null) {
+            $off = [];
+            foreach ($dis as $x) {
+                if (is_string($x) && in_array($x, Rules::$C['consoleToggles'], true)) {
+                    $off[$x] = true;
+                }
+            }
+            $this->consoleOff = $off;
+        }
+        $bl = self::jsonList($j['block'] ?? null);
+        if ($bl !== null) {
+            $ms = Slam::jsClamp($j['blockSeconds'] ?? null, array_key_exists('blockSeconds', $j), $g['consoleBlockSeconds']) * 1000;
+            foreach (array_slice($bl, 0, self::CONSOLE_BLOCKS) as $ip) {
+                if (is_string($ip)) {
+                    $this->blockIp($ip, $ms);
+                }
+            }
+        }
+        $fresh = [];
+        $sl = self::jsonList($j['slam'] ?? null);
+        // SLAM: only when the app opted in (trap slam => true) and blocking is allowed; the list replaces the old one
+        if ($sl !== null && $this->slamOn && $this->allowBlock) {
+            $lst = Slam::parse($sl, $this->now(), $this->slamCase);
+            foreach ($lst as $s) {
+                if (isset($this->slamSeen[$s['id']])) {
+                    continue;
+                }
+                if (count($this->slamSeen) >= self::SLAM_SEEN_MAX) {
+                    $this->slamSeen = [];
+                }
+                $this->slamSeen[$s['id']] = true;
+                $fresh[] = $s;
+            }
+            $this->slams = $lst;
+        }
+        foreach ($fresh as $s) {
+            $this->slamTrap('rule_slammed', [], $s['path'], $s['id']);
+        }
+    }
+
+    private function activeSlams(): array
+    {
+        if (!$this->slamOn || !$this->allowBlock || !$this->slams) {
+            return [];
+        }
+        $t = $this->now();
+        return array_values(array_filter($this->slams, static fn ($s) => $s['until'] > $t));
+    }
+
+    /** one reporter call: a throw never reaches the request (onError is told) */
+    private function fire(callable $f): void
+    {
+        try {
+            $f();
+        } catch (\Throwable $e) {
+            $this->onError(new \RuntimeException('live guard: reporter: ' . $e->getMessage()));
+        }
+    }
+
+    private function reportInfo(array $info): array
+    {
+        $c = null;
+        try {
+            $one = $info;
+            unset($one['body'], $one['views']);
+            $c = Rules::requestContext($one, false);
+        } catch (\Throwable $e) {
+            $c = null;
+        }
+        $t = static fn ($v) => is_string($v) ? self::evText($v) : $v;
+        return ['ip' => $t($info['ip'] ?? null), 'asn' => $info['asn'] ?? null, 'country' => $t($info['country'] ?? null),
+            'userAgent' => self::evText(Js::slice($c !== null ? $c->header('user-agent') : '', 512), 512),
+            'method' => self::evText($c !== null ? $c->method : 'GET'),
+            'path' => Slam::reportPath($info['url'] ?? null, ($info['urlDecoded'] ?? null) === true)];
+    }
+
+    /** one rule match to the reporter (when one is plugged in); its path is reportPath of the raw target */
+    private function report(string $ruleId, string $action, array $info): void
+    {
+        if ($this->reporter === null) {
+            return;
+        }
+        try {
+            $ri = $this->reportInfo($info);
+        } catch (\Throwable $e) {
+            $this->onError($e);
+            return;
+        }
+        $this->fire(fn () => $this->reporter->event($ruleId, $action, $ri));
+    }
+
+    /** one slam action through the reporter's trap: one per (kind, source, slam) a minute, repeats ride along as a count */
+    private function slamTrap(string $kind, array $info, ?string $path, ?string $ref): void
+    {
+        if ($this->reporter === null) {
+            return;
+        }
+        $sk = self::sourceKey($info['ip'] ?? null) ?? '-';
+        $k = $kind . '|' . $sk . '|' . ($ref ?? '-');
+        $t = $this->now();
+        $s = $this->trapSeen[$k] ?? null;
+        if ($s !== null && $t - $s[0] < self::TRAP_COALESCE_MS) {
+            $this->trapSeen[$k][1]++;
+            return;
+        }
+        if ($s === null && count($this->trapSeen) >= self::TRAP_SOURCES) {
+            $fk = array_key_first($this->trapSeen);
+            if ($t - $this->trapSeen[$fk][0] < self::TRAP_COALESCE_MS) {
+                // counted, and told at most once a second: never one onError per dropped event on the request path
+                $this->trapDrops++;
+                if ($t - $this->trapDropAt >= 1000 || $t < $this->trapDropAt) {
+                    $drop = $this->trapDrops;
+                    $this->trapDrops = 0;
+                    $this->trapDropAt = $t;
+                    $this->onError(new \RuntimeException("live guard: too many trap sources this minute; $drop trap events dropped"));
+                }
+                return;
+            }
+            unset($this->trapSeen[$fk]);
+        }
+        $count = $s !== null ? $s[1] + 1 : 1;
+        unset($this->trapSeen[$k]);
+        $this->trapSeen[$k] = [$t, 0];
+        try {
+            $ti = $info === [] ? ['ip' => null, 'asn' => null, 'country' => null, 'userAgent' => null, 'method' => null] : $this->reportInfo($info);
+        } catch (\Throwable $e) {
+            $this->onError($e);
+            return;
+        }
+        $ti['path'] = $path;
+        $ti['ref'] = $ref;
+        $ti['count'] = $count;
+        $this->fire(fn () => $this->reporter->trap($kind, $ti));
+    }
+
+    /**
+     * the slam work for one request, after the decoys and the identity deny, before the rules
+     * @return array{0:?array,1:list<string>,2:list<string>,3:bool} [answer or null, rules, forced rules, slam body]
+     */
+    private function slamStage(array $info, bool $blocking, bool $ib): array
+    {
+        $sl = $this->activeSlams();
+        $off = $this->consoleOff;
+        $rules = $this->rules;
+        if (!$sl) {
+            if ($off) {
+                $rules = array_values(array_filter($rules, static fn ($id) => !isset($off[$id])));
+            }
+            return [null, $rules, [], false];
+        }
+        $u = $info['url'] ?? null;
+        $url = is_string($u) && $u !== '' ? Js::scrub($u) : '/';
+        $one = $info;
+        unset($one['body'], $one['views']);
+        $one['url'] = $url;
+        $ctx = Rules::requestContext($one, false);
+        $m = $ctx->method;
+        $forms = null;
+        $formOf = function () use (&$forms, $ctx, $info, $url): array {
+            if ($forms === null) {
+                $paths = [$ctx->path];
+                foreach ((array) ($info['altUrls'] ?? []) as $a) {
+                    if (is_string($a)) {
+                        try {
+                            $paths[] = Rules::requestContext(['method' => 'GET', 'url' => Js::scrub($a)])->path;
+                        } catch (\Throwable $e) {
+                        }
+                    }
+                }
+                $forms = Slam::requestForms($paths, $url, $this->slamCase);
+            }
+            return $forms;
+        };
+        $anyPath = false;
+        foreach ($sl as $s) {
+            $anyPath = $anyPath || $s['path'] !== null;
+        }
+        // a target a slam cannot read whole (a raw '#', a raw path past the cap) is refused while any slam is active;
+        // an absolute-form target read two ways while a path slam is active
+        $cut = Slam::unreadable($url) || ($anyPath && Slam::absoluteSplit($url));
+        $sp = null;
+        if (!$cut) {
+            foreach ($sl as $s) {
+                if ($s['path'] !== null && $s['ruleId'] === null && Slam::methodHit($s, $m) && Slam::foldHit($formOf(), $s)) {
+                    $sp = $s;
+                    break;
+                }
+            }
+        }
+        if ($cut || $sp !== null) {
+            return [$this->slamBlocked($info, $url, $sp['id'] ?? null), [], [], false];
+        }
+        $sr = [];
+        foreach ($sl as $s) {
+            if ($s['ruleId'] === null || !Slam::methodHit($s, $m)) {
+                continue;
+            }
+            if ($s['path'] !== null && !Slam::foldHit($formOf(), $s)) {
+                continue;
+            }
+            $sr[$s['ruleId']] = true;
+        }
+        if (!$sr) {
+            if ($off) {
+                $rules = array_values(array_filter($rules, static fn ($id) => !isset($off[$id])));
+            }
+            return [null, $rules, [], false];
+        }
+        $this->slamCovered = true;
+        // a slammed rule never reads a cut query, nor an absolute-form target read two ways
+        if (Slam::queryLong($url) || Slam::absoluteSplit($url)) {
+            return [$this->slamBlocked($info, $url, null), [], [], false];
+        }
+        $slamBody = false;
+        foreach (Slam::BODY_RULES as $id) {
+            $slamBody = $slamBody || isset($sr[$id]);
+        }
+        // a request the adapter could not read (a broken body, a request it could not build) while a slammed rule that
+        // does not read bodies covers it: refused (a slammed body rule refuses it below, as body.uninspectable / unread)
+        if (!$slamBody && !empty($info['uninspectable'])) {
+            return [$this->slamBlocked($info, $url, null), [], [], false];
+        }
+        if ($slamBody && !$ib) {
+            $this->slamIneffective($info, $sl, $sr);
+        }
+        $forced = array_values(array_filter($this->rules, static fn ($id) => isset($sr[$id])));
+        if ($off) {
+            $rules = array_values(array_filter($rules, static fn ($id) => !isset($off[$id]) || isset($sr[$id])));
+        }
+        return [null, $rules, $blocking ? [] : $forced, $slamBody];
+    }
+
+    private function slamBlocked(array $info, string $url, ?string $ref): array
+    {
+        $this->emit(fn () => $this->ev('slam_blocked', 'blocked', $info, null, $ref));
+        $this->slamTrap('slam_blocked', $info, Slam::reportPath($url, ($info['urlDecoded'] ?? null) === true), $ref);
+        return ['respond' => self::resp(Rules::$SPEC['guard']['responses']['blocked']), 'rule' => null];
+    }
+
+    /** a slammed body-reading rule while body inspection is off: ONE onError warning per slam, never a refusal */
+    private function slamIneffective(array $info, array $sl, array $sr): void
+    {
+        $h = is_array($info['headers'] ?? null) ? $info['headers'] : null;
+        $cl = Body::contentLength(Rules::headerOf($h, 'content-length'));
+        if (!(($cl !== null && $cl > 0) || Rules::headerOf($h, 'transfer-encoding') !== '')) {
+            return;
+        }
+        $names = [];
+        foreach ($sl as $s) {
+            if ($s['ruleId'] === null || !isset($sr[$s['ruleId']]) || isset($this->slamWarned[$s['id']]) || !in_array($s['ruleId'], Slam::BODY_RULES, true)) {
+                continue;
+            }
+            if (count($this->slamWarned) >= self::SLAM_SEEN_MAX) {
+                $this->slamWarned = [];
+            }
+            $this->slamWarned[$s['id']] = true;
+            $names[$s['ruleId']] = true;
+        }
+        if ($names) {
+            $this->onError(new \RuntimeException('slam_ineffective: body inspection off: a slam on a body-reading rule (' . implode(', ', array_keys($names)) . ') cannot see request bodies; turn inspectBody on'));
+        }
+    }
+
+    /** a body handed to decide that the slammed body rule cannot read whole: cut at maxBody (no adapter views) */
+    private function bodyCut(array $info): bool
+    {
+        if (is_array($info['views'] ?? null) && $info['views']) {
+            return false;
+        }
+        $b = $info['body'] ?? null;
+        $mb = is_int($this->maxBody) || is_float($this->maxBody) ? (float) $this->maxBody : (is_numeric($this->maxBody) ? (float) $this->maxBody : NAN);
+        $mb = (is_nan($mb) || $mb == 0.0) ? (float) Rules::$C['maxBodyDefault'] : $mb;
+        $mb = (int) max(0, min($mb, (float) Rules::$C['maxBodyCap']));
+        if (is_string($b)) {
+            return Js::len($b) > $mb;
+        }
+        if (Js::isContainer($b)) {
+            try {
+                return Js::len(Js::stringify($b)) > $mb;
+            } catch (\Throwable $e) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** the adapter's unread marks an operator toggle dropped, or a body it could not read at all (opaque binary, a read
+     *  error, a body shorter than its Content-Length, no input): still unread for a slammed body rule */
+    private function bodyUnread(array $info): bool
+    {
+        if (($info['bodyUnread'] ?? null) === true) {
+            return true;
+        }
+        if (!empty($info['uninspectable']) && !$this->uninspectableOn) {
+            return true;
+        }
+        switch ($info['unread'] ?? null) {
+            case 'too-large':
+                return !$this->tooLargeOn;
+            case 'encoding':
+                return !$this->encodingOn;
+            case 'unscanned':
+                return !($this->strictUploads && $this->unscannedOn);
+        }
+        return false;
+    }
+
+    /** the first rule of $ids the request matches: each adapter body view whole and on its own, then the rest */
+    private function matchInfo(array $info, bool $ib, array $ids): ?string
+    {
+        if (!$ids) {
+            return null;
+        }
+        $views = $ib ? ($info['views'] ?? null) : null;
+        if (is_array($views) && $views) {
+            foreach ($views as $v) {
+                $one = $info;
+                $one['body'] = $v;
+                $r = Rules::match(Rules::requestContext($one, true, $this->maxBody, true), $ids);
+                if ($r) {
+                    return $r;
+                }
+            }
+            $one = $info;
+            unset($one['body']);
+            return Rules::match(Rules::requestContext($one, false, $this->maxBody), $ids);
+        }
+        return Rules::match(Rules::requestContext($info, $ib, $this->maxBody), $ids);
+    }
+
     // ---- the decision ------------------------------------------------------------------------------------------
 
     /**
@@ -1693,6 +2150,10 @@ final class XDefend
      */
     public function decide(array $info): array
     {
+        $this->slamCovered = false;
+        if ($this->reporter !== null) {
+            $this->fire(fn () => $this->reporter->tick()); // notes a pull when one is due; never sends it here
+        }
         try {
             $resp = Rules::$SPEC['guard']['responses'];
             $ip = $this->blockSource($info);
@@ -1702,7 +2163,7 @@ final class XDefend
             $blocking = $this->mode() === 'block';
             $wait = 0;
             if ($blocking) {
-                $this->pull($ip);
+                $this->pullShared($ip);
                 if ($this->isBlocked($ip)) {
                     $out = ['respond' => self::resp($resp['blocked']), 'rule' => null];
                     if ($this->contain !== null && $this->contain->tarpitOn()) {
@@ -1784,73 +2245,101 @@ final class XDefend
                 }
             }
             $ib = $this->inspectBody;
+            // SLAM (with a reporter and trap slam => true): a path Xtarwall proved for your org is denied (any mode); a
+            // slammed rule blocks even in observe mode; a slammed body-reading rule applies the block-mode body refusals
+            // in observe mode too. Checked after the decoys and the identity deny, before the rules.
+            [$sa, $rules, $forcedRules, $slamBody] = $this->slamStage($info, $blocking, $ib);
+            if ($sa !== null) {
+                return $sa;
+            }
+            $forcedBody = !$blocking && $slamBody;
+            $mi = $info;
+            $bodyCut = false;
+            if ($ib && ($info['body'] ?? null) instanceof \stdClass && Slam::tooDeep($info['body'], PHP_INT_MAX)) {
+                unset($mi['body']); // an object cycle cannot be written out (JS JSON.stringify throws): never matched
+            }
+            if ($slamBody && $ib) {
+                $deep = !(is_array($info['views'] ?? null) && $info['views']) && Slam::tooDeep($info['body'] ?? null);
+                if ($deep) {
+                    unset($mi['body']); // never stringified (JS throws): the rest of the request is still matched
+                }
+                $bodyCut = $deep || $this->bodyCut($info) || $this->bodyUnread($info);
+            }
             $r = null;
+            $forced = false;
             try {
-                $views = $ib ? ($info['views'] ?? null) : null;
-                if (is_array($views) && $views) {
-                    // an adapter's body views: each runs through the rules whole and on its own, never joined to another
-                    // and cut; the first view that matches decides
-                    foreach ($views as $v) {
-                        $one = $info;
-                        $one['body'] = $v;
-                        $r = Rules::match(Rules::requestContext($one, true, $this->maxBody, true), $this->rules);
-                        if ($r) {
-                            break;
-                        }
-                    }
-                    if (!$r) {
-                        // the request line and headers are checked even when no view fires (a view-less pass of them)
-                        $one = $info;
-                        unset($one['body']);
-                        $r = Rules::match(Rules::requestContext($one, false, $this->maxBody), $this->rules);
-                    }
-                } else {
-                    $r = Rules::match(Rules::requestContext($info, $ib, $this->maxBody), $this->rules);
+                if ($forcedRules) {
+                    $r = $this->matchInfo($mi, $ib, $forcedRules);
+                    $forced = $r !== null;
+                }
+                if (!$r) {
+                    $r = $this->matchInfo($mi, $ib, $rules);
                 }
             } catch (\Throwable $e) {
                 // any engine error on request input (PCRE limit, a key PHP cannot hold, a TypeError): never a pass
                 $this->onError($e);
+                if ($this->slamCovered) {
+                    // a slammed rule covers this request: 403 whatever the toggles and the mode (a slam only denies more)
+                    $this->report(Rules::UNINSPECTABLE, 'blocked', $info);
+                    return ['respond' => self::resp($resp['blocked']), 'rule' => Rules::UNINSPECTABLE];
+                }
                 $r = $this->uninspectableOn ? Rules::UNINSPECTABLE : null;
+                $forced = $forcedBody && $r !== null;
             }
             if (!$r && $decoyFailed && $this->uninspectableOn) {
                 $r = Rules::UNINSPECTABLE;
             }
-            if (!$r && $ib) {
+            $ur = null;
+            if ($ib) {
                 $unread = $info['unread'] ?? null;
                 if ($this->uninspectableOn && !empty($info['uninspectable'])) {
-                    $r = Rules::UNINSPECTABLE;
+                    $ur = Rules::UNINSPECTABLE;
                 } elseif ($unread === 'too-large' && $this->tooLargeOn) {
-                    $r = Rules::TOO_LARGE;
+                    $ur = Rules::TOO_LARGE;
                 } elseif ($unread === 'encoding' && $this->encodingOn) {
-                    $r = Rules::ENCODING;
+                    $ur = Rules::ENCODING;
                 } elseif ($unread === 'unscanned' && $this->strictUploads && $this->unscannedOn) {
-                    $r = Rules::UNSCANNED; // strict uploads: a part the guard could not fully inspect (403 in block mode)
+                    $ur = Rules::UNSCANNED; // strict uploads: a part the guard could not fully inspect (403 in block mode)
                 }
+            }
+            if (!$r && $ur !== null) {
+                $r = $ur;
+                $forced = $forcedBody; // a slammed body-reading rule refuses it in observe mode too
+            }
+            if (!$r && $bodyCut) {
+                // the body a slammed body-reading rule cannot read whole: 403, rule body.unscanned (any mode)
+                $this->emit(fn () => $this->ev('rule_match', 'blocked', $info, Rules::UNSCANNED, null));
+                $this->report(Rules::UNSCANNED, 'blocked', $info);
+                return ['respond' => self::resp($resp['blocked']), 'rule' => Rules::UNSCANNED];
             }
             if (!$r) {
                 return ['respond' => null, 'rule' => null];
             }
-            if ($this->hints && !self::$hinted) {
-                self::hintOnce($r, $blocking ? 'blocked' : 'observed');
+            // an observe-only match of another rule never skips the body refusal a slammed body-reading rule forces
+            $bodyRefused = $forcedBody && !$forced && $r !== $ur && ($ur !== null || $bodyCut);
+            $action = ($blocking || $forced) ? 'blocked' : 'observed';
+            if ($this->hints && $this->reporter === null && !self::$hinted) {
+                self::hintOnce($r, $action);
             }
             // onEvent sink (built lazily): a rule match (synthetic body.* rules included), ref null, ruleId = the rule
             // id, fired in BOTH modes. Match the JS oracle + Go + Python: among the synthetic body.* rules ONLY
             // body.unscanned reaches onEvent (body.too-large / body.encoding / body.uninspectable do NOT); every real
             // rule still emits. This sits after all early returns (blocked IP, rate limit, decoy), so one request =
-            // one event — an early answer never also emits a phantom body.unscanned here.
-            $action = $blocking ? 'blocked' : 'observed';
+            // one event — an early answer never also emits a phantom body.unscanned here. The reporter gets the same.
             if ($r !== Rules::TOO_LARGE && $r !== Rules::ENCODING && $r !== Rules::UNINSPECTABLE) {
                 $rid = $r;
                 $this->emit(fn () => $this->ev('rule_match', $action, $info, $rid, null));
+                $this->report($rid, $action, $info);
+            }
+            if ($forced || $bodyRefused) {
+                $refusal = ($ur !== null && ($bodyRefused || $r === $ur)) ? (self::UNREAD_RESPONSES[$ur] ?? null) : null;
+                return ['respond' => $refusal ?? self::resp($resp['blocked']), 'rule' => $r];
             }
             if (!$blocking) {
                 return ['respond' => null, 'rule' => $r];
             }
-            if ($r === Rules::TOO_LARGE) {
-                return ['respond' => ['status' => 413, 'text' => 'Payload Too Large'], 'rule' => $r];
-            }
-            if ($r === Rules::ENCODING) {
-                return ['respond' => ['status' => 415, 'text' => 'Unsupported Media Type'], 'rule' => $r];
+            if (isset(self::UNREAD_RESPONSES[$r])) {
+                return ['respond' => self::UNREAD_RESPONSES[$r], 'rule' => $r];
             }
             if ($r === Rules::UNSCANNED) {
                 // 403 Forbidden, matching body.uninspectable (an un-inspectable part); never rate-limit-counted
@@ -1877,6 +2366,9 @@ final class XDefend
     /** an error inside decide() itself: body.uninspectable (403 in block mode, reported in observe), never a pass */
     private function failClosed(): array
     {
+        if ($this->slamCovered) {
+            return ['respond' => ['status' => 403, 'text' => 'Forbidden'], 'rule' => Rules::UNINSPECTABLE];
+        }
         if (!$this->uninspectableOn) {
             return ['respond' => null, 'rule' => null];
         }

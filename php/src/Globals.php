@@ -223,6 +223,7 @@ final class Globals
         $bad = false;
         $tooLarge = false;
         $unscanned = false; // a part the guard could not fully inspect (opaque binary): strict uploads turns it into body.unscanned
+        $short = false; // no input, or fewer bytes than Content-Length: unread for a slammed body rule (bodyUnread)
         $ct = $headers['content-type'] ?? '';
         $cl = Body::contentLength($headers['content-length'] ?? null);
         if ($unread === null) {
@@ -240,10 +241,12 @@ final class Globals
                         if ($scan === null) {
                             [$data, $complete] = self::readUpTo($fh, $g->maxRead + 1);
                             if ($data !== '') {
-                                [$v, $u, $b] = Body::info('any', null, $data, $complete, $ct, $g->maxRead);
+                                $bi = Body::info('any', null, $data, $complete, $ct, $g->maxRead);
+                                [$v, $u, $b] = $bi;
                                 $views = $v ?? [];
                                 $unread = $u;
                                 $bad = $b;
+                                $unscanned = $unscanned || ($bi[3] ?? false);
                             }
                         } else {
                             while (!feof($fh)) {
@@ -282,12 +285,17 @@ final class Globals
                 $fh = $openInput ? $openInput() : null;
                 if (is_resource($fh)) {
                     [$data, $complete] = self::readUpTo($fh, $g->maxRead + 1);
+                    $short = $complete && $cl !== null && strlen($data) < $cl && !$post;
                     if ($data !== '' || !$complete) {
-                        [$v, $u, $b] = Body::info($kind, $enc, $data, $complete, $ct, $g->maxRead);
+                        $bi = Body::info($kind, $enc, $data, $complete, $ct, $g->maxRead);
+                        [$v, $u, $b] = $bi;
                         $views = $v ?? [];
                         $unread = $u;
                         $bad = $b;
+                        $unscanned = $unscanned || ($bi[3] ?? false);
                     }
+                } else {
+                    $short = $cl !== null && $cl > 0 && !$post; // a body was declared and there is no input to read
                 }
             }
         }
@@ -327,6 +335,7 @@ final class Globals
         // too-large / unscanned checks below (an oversized $_POST stays 413, never an uninspected pass)
         if ($unread === 'encoding' && !$g->encodingOn()) {
             $unread = null;
+            $info['bodyUnread'] = true; // still unread for a slammed body rule (XDefend::bodyUnread)
         }
         if ($unread !== null) {
             $info['unread'] = $unread;
@@ -334,6 +343,11 @@ final class Globals
             $info['unread'] = 'unscanned';
         } elseif ($tooLarge) {
             $info['unread'] = 'too-large';
+        }
+        // an opaque binary body or part, or a body shorter than declared / with no input: no rule read it; a slammed
+        // body-reading rule refuses it (403 body.unscanned, any mode); nothing changes without a slam
+        if (($unscanned && ($info['unread'] ?? null) !== 'unscanned') || $short) {
+            $info['bodyUnread'] = true;
         }
         return $info;
     }
