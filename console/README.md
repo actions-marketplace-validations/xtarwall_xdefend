@@ -55,8 +55,11 @@ events, pulls, answers and decoy reports carry signed telemetry that must not cr
   Worker), the user agent and the time. No body, no query string, no cookies, no other headers.
 - **Pull**: every `pullSeconds` (default 30; `0` = never), a signed request to `<consoleUrl>/api/defend/pull`.
 - **Answers**: applied only if the `x-xtarwall-defend-signature` header verifies (HMAC-SHA256 over the exact body,
-  within 5 minutes, with the key `HMAC-SHA256(trip key, "dh-defend-v1")`) and the answer names your organization.
-  Anything else is ignored, so nobody else can use your console URL to switch your guard to block mode or get a user
+  within 5 minutes, with the key `HMAC-SHA256(trip key, "dh-defend-v1")`), the answer names your organization, and then
+  each field it carries (mode, toggles, block list with its seconds, slam list) applies only when its signed time is
+  not older than the newest answer that carried that field (a replayed or reordered older answer never rolls a field
+  back; the same signed second re-applies; a pull answer with an older field asks for one early re-pull in 1 s, never
+  chained). Anything else is ignored, so nobody else can use your console URL to switch your guard to block mode or get a user
   blocked. The guard bounds what it applies even then (a mode of `observe` or `block`, only the console-switchable
   rules, at most 1,000 blocks per answer, each at most a day).
 - **Slams**: an answer's `slam` list is passed to the guard untouched; this plug-in never creates one. Slam is off
@@ -68,12 +71,39 @@ events, pulls, answers and decoy reports carry signed telemetry that must not cr
   reference. At most 256 waiting, each retried at most 3 times with the same event id. Other kinds are ignored.
 - **Decoy touches** (`createDecoyReporter`): ids, time and the request's IP / ASN / country / user agent / method /
   path, POSTed to `reportUrl` with an `x-xtarwall-signature` HMAC; retried with backoff on `429`/`5xx` (at most 4
-  retries within about 20 seconds, at most 100 waiting, re-signed with the same trip id), then dropped with `onError`.
+  retries within about 20 seconds, at most 100 waiting to retry and 256 outstanding: queued, in flight or retrying,
+  re-signed with the same trip id), then dropped with `onError`. Repeats of one (decoy, source) within `coalesceMs`
+  (default 5000, 0 = every touch) are not sent again: the console already has that source's touch of that decoy (an
+  IPv6 source by its /64). At most 5,000 (decoy, source) pairs are held in that window, at most 312 from one IPv4 /24 or
+  IPv6 /48 and 500 from one /16 or /32 (past that a touch is sent without coalescing, so a flood of sources cannot hide
+  a new source's first touch; such touches are rate-bounded: 2 a second per /24 | /48 with a burst of 4, 50 a second in
+  all with a burst of 50, plus 10 a second kept for a quiet network's first touch, and dropped past that); at most 16
+  reports outstanding from one /24 | /48 and 25 from one /16 | /32 (also with `coalesceMs` 0), and the last 16 of the
+  256 slots only for a network with none open. A source that is not an IP is never coalesced with another. Touches dropped at a cap
+  reach `onError` at most once a second with a count, never from inside `trip()`. The path is built from the raw
+  request target with each segment's `;params` (raw `;` or encoded `%3B` / `%253B`) cut before decoding, so a
+  `jsessionid` or a token in a parameter never leaves your server (`/a;token=x%2FS3CR3T/.env` is sent as `/a/.env`).
 
-It never sits in the request path: every call has a timeout (`timeoutMs`, default 3 s), at most `maxInFlight` (16)
-run at once, at most 5,000 sources wait to be sent, an event the console refuses with `429`/`5xx` is retried at most
-3 times, and any failure is reported to `onError` (the guard's, unless you pass one). It never contacts the source of
-a request or anyone else.
+Every source string is cut before it is sent, in events, trap events and decoy touches: ip 64, country 8, user agent
+512, method 16, path 512 characters.
+
+It never sits in the request path: every call has a timeout (`timeoutMs`, default 3 s); at most `maxInFlight` (16)
+POSTs run at once, events, trap events and pulls together: events and trap events share `maxInFlight - 1` slots in one
+queue (a finishing POST hands its slot to the next; no timer spins while the console is slow) and the pull keeps the
+last one, so a flood of events never delays a policy update (with `maxInFlight: 1` the pull goes to the head of the
+queue). Repeats of one (rule, action, source) within `coalesceMs` ride along as one event with a count, keyed as the
+guard keys a source (an IPv6 address by its /64, IPv4-mapped IPv6 as IPv4); at most 5,000 sources wait, at most 312 of
+them from one IPv4 /24 or IPv6 /48 and 500 from one IPv4 /16 or IPv6 /32. An event the console refuses with
+`429`/`5xx` is retried at most 3 times with the same event id (a send that timed out but landed is counted once), and
+any failure is reported to `onError` (the guard's, unless you pass one); events dropped at a cap reach `onError` once a
+second with a count. It never contacts the source of a request or anyone else.
+
+On Cloudflare Workers, `event()`, `trap()` and `tick()` return the work they started, so `ctx.waitUntil` holds it
+(a pull or event answer that applies a slam also holds its `rule_slammed` trap events). A timer armed in a request that
+ended may never fire; the reporter keeps no promise of its own timers and keeps their due times as data, so the next
+event, trap event, `tick()` or full-table check sends what a dead timer would have sent (an entry's batch or close, a
+trap event's retry, the drop report). `drain(timeoutMs = 5000)` (tests, a graceful shutdown) resolves `true` when
+nothing is left, `false` at its deadline.
 
 ## Tests
 

@@ -519,6 +519,8 @@ final class Rules {
         boolean malformed;
         Map<String, String> headers = Collections.emptyMap();
         Object bodyObj; // a parsed JSON object or array, walked whole by the SSRF rule
+        /** the body text was cut at maxBody, or could not be read as text at all (rules.js requestContext truncated) */
+        boolean truncated;
 
         String header(String name) {
             String v = headers.get(name);
@@ -535,7 +537,10 @@ final class Rules {
 
     static String decParam(String x) { return Js.lenientDecode(x.replace('+', ' ')); }
 
-    /** the body text and, for a parsed object or array, the value the SSRF rule walks */
+    /**
+     * the body text and, for a parsed object or array, the value the SSRF rule walks; [2] = Boolean.TRUE when a parsed
+     * value could not be read as JSON text at all (a cycle, nesting past Js.MAX_DEPTH or the stack, an unsupported type)
+     */
     static Object[] normalizeBody(Object b, int maxBody) {
         if (b == null) return new Object[] {"", null};
         if (b instanceof String) return new Object[] {slice((String) b, maxBody), null};
@@ -548,8 +553,13 @@ final class Rules {
                 return new Object[] {slice(t, maxBody), null};
             }
         }
-        Object v = Js.fromJava(b, 0);
-        if (v == null) return new Object[] {"", null};
+        Object v;
+        try {
+            v = Js.fromJava(b, 0);
+        } catch (StackOverflowError e) {
+            v = null;
+        }
+        if (v == null) return new Object[] {"", null, Boolean.TRUE};
         return parsedBody(v, maxBody);
     }
 
@@ -574,9 +584,13 @@ final class Rules {
         Ctx c = new Ctx();
         c.headers = info.headers;
         if (inspectBody) {
-            Object[] nb = normalizeBody(info.body, maxBody);
-            c.body = (String) nb[0];
+            Object[] nb = normalizeBody(info.body, Integer.MAX_VALUE);
+            String full = (String) nb[0];
+            c.body = slice(full, maxBody);
             c.bodyObj = nb[1];
+            // a parsed value this port cannot read as JSON text was never read: unread, as a cut body is (rules.js:
+            // JSON.stringify threw); a slammed body-reading rule refuses it
+            c.truncated = nb.length > 2 || full.length() > maxBody;
         }
         List<String> qs = new ArrayList<>();
         if (!rawQuery.isEmpty()) {
@@ -601,6 +615,12 @@ final class Rules {
         c.query = String.join("&", qs);
         c.malformed = find(pat.overlong, rawPath) || find(pat.overlong, rawQuery);
         return c;
+    }
+
+    /** whether id is a rule this version knows */
+    static boolean isKnown(String id) {
+        for (Rule r : ALL) if (r.id.equals(id)) return true;
+        return false;
     }
 
     static Rule match(Ctx c, List<Rule> rules) {

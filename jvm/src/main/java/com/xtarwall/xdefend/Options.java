@@ -34,6 +34,7 @@ public final class Options {
     Function<Info, List<String>> identityOf;
     boolean contain;
     Trap trap;
+    Reporter reporter;
     Iterable<String> denyList;
     Double identityTimeoutMs;
     boolean tripSet;
@@ -149,6 +150,15 @@ public final class Options {
     /** CONTAIN (opt-in, default false): with mode BLOCK (allowBlock not false) and {@link #trap}, the guard calls your
      *  own contain hooks on a high-confidence signal (see {@link Trap}). */
     public Options contain(boolean b) { contain = b; return this; }
+
+    /**
+     * The console plug-in (optional, default null = local-only): {@code new com.xtarwall.xdefend.console.Console(...)}
+     * from the separate artifact {@code com.xtarwall:xdefend-console}, the ONLY code of XDefend for the JVM that talks to
+     * the network. Each rule match is handed to it as a minimal {@link ReportInfo}; it applies the console's VERIFIED
+     * answers (mode, the console toggles, blocks, and the slam list when {@link Trap#slam(boolean)} is on). Its calls
+     * never sit in the request path. One reporter per guard ({@link XDefend#create} throws when it is already attached).
+     */
+    public Options reporter(Reporter r) { reporter = r; return this; }
 
     /** Your contain hooks and the tarpit (used only with contain(true) and mode BLOCK). */
     public Options trap(Trap t) { trap = t; return this; }

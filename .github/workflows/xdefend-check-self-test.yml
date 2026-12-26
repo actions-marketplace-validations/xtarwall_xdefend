@@ -30,6 +30,11 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - run: npm test
+      - name: console plug-in (console/) against this checkout's guard
+        run: |
+          mkdir -p console/node_modules/@xtarwall
+          ln -sfn ../../.. console/node_modules/@xtarwall/xdefend
+          cd console && npm test
       - name: conformance/http-cases.json is what scripts/gen-http-cases.mjs writes
         run: node scripts/gen-http-cases.mjs --check
       - name: conformance/slam-cases.json is what conformance/test/gen-slam-cases.mjs writes
@@ -96,7 +101,35 @@ jobs:
           # Maven Central sometimes refuses a download for a moment: fetch the plugins first, with one retry
           G=org.apache.maven.plugins:maven-dependency-plugin:3.8.1:go-offline  # full coordinates: the "dependency:" prefix lookup failed on Central metadata (19 Dec)
           mvn -B -ntp -q $G || { sleep 15; mvn -B -ntp -q -U $G; } || { sleep 30; mvn -B -ntp -q -U $G; }  # -U: Maven caches a failed download as "absent"; without it a retry never re-asks Central
-          mvn -B -ntp verify
+          mvn -B -ntp install  # verify, then install this build: the console plug-in below compiles and tests against it
+      - name: jvm/console's xdefend.version is not older than the core in jvm/pom.xml
+        run: |
+          # the console artifact's published POM names this core; an older one (0.1.10 and before on Central) has no Reporter
+          python3 - <<'PY'
+          import re, sys
+          core = re.search(r"<artifactId>xdefend</artifactId>\s*<version>([^<]+)</version>", open("jvm/pom.xml").read())
+          dep = re.search(r"<xdefend\.version>([^<]+)</xdefend\.version>", open("jvm/console/pom.xml").read())
+          if not core or not dep:
+              sys.exit("could not read the core version or jvm/console's xdefend.version")
+          def key(v):
+              m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", v.strip())
+              if not m:
+                  sys.exit("not a plain x.y.z version: " + v)
+              return tuple(int(x) for x in m.groups())
+          c, d = core.group(1), dep.group(1)
+          print("core", c, "console xdefend.version", d)
+          if key(d) < key(c):
+              sys.exit("jvm/console/pom.xml xdefend.version " + d + " is older than the core " + c + " in jvm/pom.xml")
+          PY
+      - name: JVM console plug-in (jvm/console, com.xtarwall:xdefend-console) against this guard build
+        working-directory: jvm/console
+        run: |
+          # always against the guard built above, whatever version jvm/pom.xml carries (the pom's xdefend.version names
+          # the published core it releases against; a Central core without Reporter must never be picked up here)
+          V=$(sed -n '1,12s:^  <version>\([^<]*\)</version>.*:\1:p' ../pom.xml | head -1)
+          test -n "$V"
+          echo "guard version: $V"
+          mvn -B -ntp verify -Dxdefend.version="$V" || { sleep 15; mvn -B -ntp -U verify -Dxdefend.version="$V"; }
       - name: The JVM IDNA table is what scripts/gen-jvm-idna.py writes
         run: python3 scripts/gen-jvm-idna.py --check
 
@@ -311,6 +344,34 @@ jobs:
           cargo +"$TOOLCHAIN" test --message-format=short
           if [ "$TOOLCHAIN" = stable ]; then cargo +stable clippy --all-features --all-targets --message-format=short -- -D warnings; fi
           cargo +"$TOOLCHAIN" test --all-features --no-fail-fast --message-format=short
+          cargo +stable package --list --allow-dirty > /dev/null
+      - name: rust/console's xdefend dependency is not older than the core in rust/Cargo.toml
+        run: |
+          python3 - <<'PY'
+          import re, sys
+          # the console crate's published manifest names this core; an older one (0.5.0 and before on crates.io) has
+          # no Reporter
+          core = re.search(r'(?m)^version = "([^"]+)"', open("rust/Cargo.toml").read())
+          dep = re.search(r'(?m)^xdefend = \{[^}]*version = "([^"]+)"', open("rust/console/Cargo.toml").read())
+          if not core or not dep:
+              sys.exit("could not read the core version or rust/console's xdefend dependency version")
+          v = lambda s: tuple(int(x) for x in re.findall(r"\d+", s)[:3])
+          c, d = core.group(1), dep.group(1).lstrip("=^~")
+          print("core", c, "console xdefend dependency", d)
+          if v(d) < v(c):
+              sys.exit("rust/console/Cargo.toml xdefend version " + d + " is older than the core " + c + " in rust/Cargo.toml")
+          PY
+      - name: Rust console plug-in (rust/console, crate xdefend-console) against this core
+        working-directory: rust/console
+        env:
+          TOOLCHAIN: ${{ matrix.toolchain }}
+          CARGO_TERM_COLOR: never
+        run: |
+          if [ "$TOOLCHAIN" != stable ]; then
+            CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +stable generate-lockfile
+          fi
+          cargo +"$TOOLCHAIN" test --no-fail-fast --message-format=short
+          if [ "$TOOLCHAIN" = stable ]; then cargo +stable clippy --all-targets --message-format=short -- -D warnings; fi
           cargo +stable package --list --allow-dirty > /dev/null
       - name: The Rust IDNA table is what scripts/gen-rust-idna.py writes
         run: python3 scripts/gen-rust-idna.py --check

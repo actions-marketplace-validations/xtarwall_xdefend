@@ -487,8 +487,17 @@ final class Body {
         final List<Object> views;
         final boolean ok;
         final String unread;
+        /** real binary bytes (the sniff found no text): never inspected (a slammed body-reading rule refuses them) */
+        final boolean opaque;
 
-        Info(List<Object> v, boolean ok, String unread) { views = v; this.ok = ok; this.unread = unread; }
+        Info(List<Object> v, boolean ok, String unread) { this(v, ok, unread, false); }
+
+        Info(List<Object> v, boolean ok, String unread, boolean opaque) {
+            views = v;
+            this.ok = ok;
+            this.unread = unread;
+            this.opaque = opaque;
+        }
     }
 
     /** the views (ok false = uninspectable) and the unread mark for the first bytes (at most max + 1) of a non-multipart body */
@@ -504,7 +513,7 @@ final class Body {
         String unread = complete ? "" : "too-large";
         if (data.length == 0) return new Info(null, true, unread);
         if (kind.equals("binary")) {
-            if (sniff(data).isEmpty()) return new Info(null, true, ""); // real binary bytes: never inspected nor size-limited
+            if (sniff(data).isEmpty()) return new Info(null, true, "", true); // real binary bytes: never inspected nor size-limited
             kind = "any";
         }
         if (kind.equals("multipart")) kind = "any";

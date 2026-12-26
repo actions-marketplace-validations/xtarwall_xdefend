@@ -2,6 +2,205 @@
 
 ## Unreleased
 
+- **Console reporting + slam in the Rust core (XD037; crate `xdefend`, needs 0.6.0: new public fields on `Options` and
+  `Trap`).** Still no network code in the crate (a test scans `src/` and the dependencies).
+  - `Options::reporter` takes a `Reporter` (attach / event / tick / pull / drain, optional trap): it gets each rule
+    match as a PII-light `ReportInfo` (path from the raw target, every `;params` cut) and applies only answers it
+    verified through its `Sink` (mode, console toggles, at most 1,000 blocks for 1 s .. a day, and with `Trap::slam`
+    the slam list). New: `XDefend::pull`, `drain`, `slam`, `console_disabled`, `local`; `canon_path`, `slam_path`.
+  - Slam as guard.js and the Go / JVM / .NET ports: readings R1/R2 of the decoded path plus both raw `;params`
+    readings, folds F1 (JS toLowerCase, İ and final sigma) / F2 / F3, EXACT path + method (HEAD hits a GET slam), a
+    slammed rule forced in observe mode, unreadable targets (raw `#`, path or query past the cap, absolute form read
+    two ways) refused while a slam is active; `rule_slammed` once per id; trap events one per (kind, source, slam) a
+    minute with a count, drops told once a second. `conformance/slam-cases.json` is replayed whole.
+  - Under a slammed body rule (money.negative-amount, ssrf.metadata-host) observe mode applies the block-mode body
+    refusals: a body cut at max_body or too deep to stringify (403 body.unscanned), too large (413), an encoding
+    (415), and an opaque binary body, a read error, a declared body that gave no bytes or one shorter than its
+    Content-Length, also when an operator toggle dropped that answer. body.unscanned (strict uploads) and response
+    tripwire hits (rule `response.tripwire`) reach the reporter too; an identity deny never does.
+  - Also public for the console plug-in: `JsValue::parse` / `JsValue::stringify` (JS JSON.parse / JSON.stringify) and
+    `report_path` (the reported path from a raw target).
+- **New crate `xdefend-console` 0.1.0 (rust/console, XD037B): the console plug-in for the Rust guard, the only XDefend
+  for Rust code that talks to the network.** Depends on the core with the `Reporter` API (publish `xdefend` 0.6.0
+  first; CI checks the console's core dependency is not older than rust/Cargo.toml).
+  - `ConsoleReporter` (`Options::reporter`): signed events / pulls / trap events (HMAC-SHA256 with the key derived from
+    the trip key), answers applied only when the one signature header verifies over the exact body, inside +-300 s,
+    at most 1 MB declared and actual, for our org; per-field watermarks (mode, disable, block + blockSeconds, slam) and
+    one early re-pull after a stale pull answer; coalescing per (rule, action, guard source key) with the two-tier
+    share (5,000 / 312 per /24|/48 / 500 per /16|/32); max_in_flight - 1 slots for events and trap events in one FIFO
+    with slot hand-off and the last slot kept for the pull; one batch per entry in flight; retries (2/4/8 s; traps
+    1/2/4 s) keep the event id; drops told to on_error once a second off the request thread.
+  - `DecoyReporter`: one signed touch report (raw trip key, path from the raw target without query or `;params`) per
+    (decoy, source key) window; outstanding 256 / 16 per /24|/48 / 25 per /16|/32 with the last 16 slots for a quiet
+    network; uncoalesced touches rate-bounded (2/s burst 4 per network, 50/s in all, 10/s quiet reserve); at most 4
+    retries within 20 s (Retry-After honoured, jitter), at most 100 waiting.
+  - `HttpTransport` (ureq + rustls, builds on Rust 1.80): no environment proxy, no redirect followed, one deadline over
+    the whole exchange including the answer body (a trickling body is cut off; loopback test), at most 1 MB + 1 byte
+    read. Your own `Transport` can replace it.
+
+- **Path parameters read from the raw target (XD035; JavaScript, Python and Go, parity with the JVM fixes of PR #92).**
+  - Slam: a request is also read from its RAW path with each segment's `;params` cut before percent-decoding (a raw
+    `;` or an encoded `%3B` / `%3b`, also nested `%253B`; only a raw `/` ends a segment), so `/admin;%2Fx` reaches a
+    slam on `/admin` as a servlet container routes it (it used to read `/admin/x`). A slam only ever denies more.
+    New conformance case `raw-params-encoded-slash` in `conformance/slam-cases.json`.
+  - Reported paths (reporter events, trap events, response tripwire events, decoy touches) are built from the raw
+    target: query and fragment cut, capped, `;params` cut per raw segment (incl. encoded `;`), decoded, decoded `;`
+    cut. A `jsessionid` or a token inside a parameter is never sent: `/a;token=x%2FS3CR3T/.env` is reported as
+    `/a/.env`. The local `onEvent` / `on_event` feed is unchanged (the decoded request path).
+  - Slam, a second raw reading (XD035B): each raw segment cut at a literal `;` only (an encoded `%3B` stays in the
+    segment), decoded once, then read with dots resolved while a decoded `;` is kept, and unioned with the other
+    readings. `/api/x/..%3B/../../admin;%2Fx` now reaches a slam on `/api/admin`, and `/a%3Bb%2F..%2Fadmin;%2Fx` one on
+    `/admin` (JavaScript, Python, Go; conformance cases `raw-params-literal-dots`, `raw-params-literal-encoded-dots`).
+    Reported paths keep the broader cut.
+  - Python: when the server gives no raw target (WSGI without `RAW_URI` / `REQUEST_URI`, ASGI without `raw_path`, the
+    tripwire's fallback info, Django under such a server) the adapter rebuilds the url from the already-decoded path
+    and marks it (`info["url_decoded"]`); reported paths and decoy touch paths then cut everything from the first `;`
+    (an encoded `/` inside a parameter is already a `/` there), so `/a;token=x%2FS3CR3T/.env` is reported as `/a`, never
+    `/a/S3CR3T/.env`. gunicorn (`RAW_URI`) and uvicorn (`raw_path`) give the raw target, as before.
+- **Opaque plain bodies under a slammed body rule (Go, Python).** A declared binary body of opaque bytes (for example
+  `application/octet-stream` with control bytes, which sniffs as neither JSON nor text) counts as unread under a slammed
+  body-reading rule (403), as an opaque multipart part already did and as the JVM does. Without a slam nothing changes
+  (still never inspected, never size-limited, and never a strict-uploads refusal).
+- **A plain body that could not be read counts as unread under a slammed body rule (Python WSGI and Django).** A body
+  read that raised, or a reader that got nothing while the request declares a body (`Content-Length` over 0 or any
+  `Transfer-Encoding`, for example a chunked body without `wsgi.input_terminated`, or a POST an earlier Django
+  middleware already read), is marked unscanned, so a slammed body-reading rule refuses it (403). Without a slam
+  nothing changes.
+- **A declared multipart body that gives no bytes counts as unread under a slammed body rule (XD035C; Python, Go).**
+  When an earlier layer already consumed the stream (a Django middleware above XDefend that read `request.POST`, a WSGI
+  layer that drained `wsgi.input`, an outer ASGI middleware that hands on an empty final message, a Go handler that ran
+  `r.ParseMultipartForm` or `io.ReadAll(r.Body)` before `g.Middleware`), the guard scans zero bytes of a body the
+  request declares (`Content-Length` over 0, any `Transfer-Encoding`; in Go a `ContentLength` other than 0, so HTTP/2's
+  unknown length too, or `r.MultipartForm` already set); it is now marked unscanned (plain bodies too, in ASGI and Go), so a slammed body-reading rule refuses it (403) instead of
+  passing the view the cached parse. Django: when `request.POST` / `FILES` (or the raw stream) was read first the body
+  is not re-read; when `request.body` was read first, the bytes Django kept are scanned. Without a slam nothing
+  changes. The JavaScript Express guard already marks a body no parser consumed (`req.body` undefined) as unread, and
+  the front adapters read the raw request themselves.
+- **A form parsed before the guard, or a body shorter than its declared length, counts as unread under a slammed body
+  rule (XD035D; Go, Python).** Go: when an outer handler already parsed the form the app reads (`r.MultipartForm` set,
+  or `r.PostForm` set on an `application/x-www-form-urlencoded` body) the guard would scan only the bytes left behind
+  (a trailing second multipart past the parser's buffer), so the body is now marked unscanned; also when a body read
+  to its end gives fewer bytes than a known `ContentLength` (an outer handler read the first part). An outer
+  `r.ParseForm` on any body that is not urlencoded, or `r.FormValue` on one that is neither urlencoded nor multipart
+  (a JSON body behind a method-override middleware, say), reads nothing and only sets an empty `PostForm`, so such a
+  body is still scanned as before. Python WSGI / Django: a multipart stream that ends before its `CONTENT_LENGTH` is
+  unscanned too (plain bodies already counted a short read as not whole). Without a slam nothing changes,
+  `StrictUploads` alone included.
+- **Decoy touches sent without a window are rate-bounded, and the last outstanding slots wait for quiet networks
+  (XD035D; console.js, `xdefend-console`).** A touch sent uncoalesced because the window table (or its network's share)
+  is full now takes a token: 2 a second per IPv4 /24 | IPv6 /48 (burst 4) and 50 a second in all (burst 50); once the
+  global bucket is empty, 10 a second (burst 10) are kept for a quiet network's first touch (no window, none open, no
+  recent uncoalesced touch). Past that it is dropped and counted (`onError` once a second: "too many uncoalesced
+  reports [from one network]"). The last 16 of the 256 outstanding slots take only a touch from a network with none
+  open, so a flood of /32s cannot take every slot from a quiet network.
+- **Decoy reporters coalesce and share (console.js, `xdefend-console` for Python).** Repeats of one (decoy, source key)
+  within `coalesceMs` / `coalesce_ms` (default 5000, 0 = every touch) are not sent again; at most 5,000 pairs in that
+  window, 312 per IPv4 /24 or IPv6 /48 and 500 per /16 or /32 (XD035C: past that the touch is sent without coalescing,
+  so a flood of sources cannot hide a new source's first touch; XD035D bounds the rate of such touches, see above); at most 16 reports outstanding per /24 | /48 and 25 per
+  /16 | /32 within the 256 total (also with coalescing off); a non-IP source is never coalesced with another; a report
+  that got no answer frees its pair. **Suppression is by design:** a repeated touch of the same decoy by the same source
+  inside the window is not reported again (the console already has it, and the source is blocked locally either way).
+  Touches dropped at a cap reach `onError` at most once a second with a count, never from inside `trip()` (the request
+  path); the old per-touch `onError` on the outstanding and retry-wait caps is gone.
+- **JVM: console reporting and slam in the core (XD034, part 1).** `com.xtarwall:xdefend` gains the `Reporter` interface
+  (`attach` / `event` / `tick` / `pull` / `drain`, optional `TrapReporter.trap`), `Options.reporter`, `Trap.slam` and
+  `Trap.caseSensitivePaths`, and applies verified console answers exactly as guard.js / go/reporter.go do: mode (never
+  block with allowBlock false), console toggles only, at most 1,000 blocks for consoleBlockSeconds, and the slam list
+  (parse bounds, every reading and fold with JS-identical lower case incl. İ and final sigma, unreadable-target
+  refusals, a slam method limits its rule, observe-mode body refusals under a slammed body-reading rule incl. a body
+  the adapter left unread or an opaque multipart part, `slam_ineffective` once per slam, trap events coalesced with
+  drops told once a second). Still no network code: a test asserts the core never imports the console plug-in and
+  opens no sockets. `conformance/slam-cases.json` is replayed whole (116 slam paths, 104 decisions). A slam also reads
+  every decoded path view and the raw path with `;params` cut before decoding (`/admin;%2Fx` hits a `/admin` slam);
+  paths sent to the reporter drop `;params`; an opaque binary body is unread under a slammed body-reading rule. A slam
+  also reads the raw path with each raw segment cut at a raw or encoded `;` (`%3B` in any case, nested `%253B`) before
+  decoding (`/admin%3B%2Fx` hits a `/admin` slam, as guard.js), and the paths sent to the reporter are cut the same way
+  (`/a%3Btoken=x%2FS3CR3T/.env` is sent as `/a/.env`).
+- **JVM: the `xdefend-console` artifact (XD034, part 2).** New Maven artifact `com.xtarwall:xdefend-console`
+  (`jvm/console/`, depends on `com.xtarwall:xdefend`; JDK `java.net.http` only, no proxy, no redirects): signed events,
+  pulls and trap events; answers verified exactly as console.js / go/console (one signature header, ±300 s, 1 MB declared
+  and actual, HMAC over the exact body in constant time, own bounded JSON, org check) with per-field watermarks and one
+  early re-pull; coalescing on the guard source key with the two-tier network share (312 per /24 or /48, 500 per /16
+  or /32), maxInFlight-1 event slots plus a reserved pull slot, FIFO slot hand-off, one batch per entry in flight,
+  retries keep the event id, drops told once a second; one deadline over the whole exchange incl. the body (a console
+  that stalls the body after its headers fails the POST at the timeout and frees the slot); `DecoyReporter` for decoy
+  touches (repeats of one decoy and source coalesce within `coalesceMs`, the same two-tier network share, one IPv4 /24 or
+  IPv6 /48 holds at most 1/16 of the 256 outstanding and 100 waiting-to-retry reports and one /16 or /32 at most 1/10, at
+  any `coalesceMs`; a non-IP source is keyed on its own fields, never coalesced with another; drops counted under the
+  lock and told once a second from its own thread; the touch's path is cut at the first `;`). Paths sent to the console are built from the RAW
+  target: `;params` are cut per raw segment before decoding, so an encoded `/` inside a param never leaks. Tests with a
+  fake transport and one loopback server; built and tested in the CI jvm job. **Publish order:** the core `xdefend` release that
+  carries the `Reporter` interface (0.1.11; 0.1.10 on Maven Central has none) first, then `xdefend-console`, whose pom
+  names that core (`xdefend.version` 0.1.11; CI fails when it is older than `jvm/pom.xml`'s version).
+
+## 0.1.10 (26 December 2026)
+
+The JavaScript package `@xtarwall/xdefend` (npm, JSR) and the Python, JVM, .NET and Ruby packages move to 0.1.10; Go is
+tagged `go/v0.1.10` (the `go/console` package is in the same module) and the PHP split `v0.1.10`. The Rust crate moves to
+**0.5.0**: the contain hooks and tarpit added public fields (`Decision::tarpit`, `Options::contain` / `Options::trap`,
+`DecoyHit::basic`), so code that builds these structs with a struct literal or destructures them exhaustively must add
+them. New on PyPI: `xdefend-console` 0.1.0, the Python console plug-in, which needs `xdefend>=0.1.10` (published after the
+core). The JavaScript console plug-in `@xtarwall/xdefend-console` stays 0.1.2 on npm in this release: its console.js
+changes below ship with its next version.
+
+- **Console reporters: caps, pull priority and parity (XD032), in JavaScript, Python and Go.**
+  - Two-tier network share in every port: at most 312 waiting sources per IPv4 /24 or IPv6 /48 AND 500 per IPv4 /16
+    or IPv6 /32 (both counts kept on the entry), so many /48s of one /32 cannot fill the 5,000-source table; every
+    non-IP source is one bucket (Go now counts it like Python).
+  - Pull priority in every port: the one pull keeps its own slot (events and trap events share `maxInFlight - 1`), so
+    a queue full of events or trap events on a slow console never delays a policy update; with `maxInFlight` 1 the
+    pull takes the head of the queue. Total POSTs in flight stay within `maxInFlight`.
+  - Event retries keep their event id, count and time (a send that timed out but landed is counted once; matches that
+    came in meanwhile go in the next event), and the retry count resets after the console answers, in every port.
+  - console.js and Python now match Go's queue: one FIFO with a slot hand-off when the in-flight cap is full (in
+    console.js no timer re-arm: with `coalesceMs` 0 and a slow console the old console.js re-armed a zero timer without
+    pause; Python never busy-looped there and moved to the same FIFO for parity), trap events and
+    pulls inside the cap and started off the request path, and events dropped at a cap reported to `onError` at most
+    once a second with a count (never on the request path). The guards' trap-source table (guard.js, Python guard.py)
+    reports its drops at most once a second with a count too, as Go's does.
+  - console.js follow-ups from the Python port: coalescing on the guard's source key (IPv6 by /64, IPv4-mapped as
+    IPv4; `sourceKeys` copied so the plug-in keeps no runtime dependency, a test holds it equal to the core's), newest
+    answer only (the compare, the record and the apply run in one synchronous step after the async signature check, so
+    an older answer that finishes later is ignored), source strings cut in events and decoy touches (64/8/512/16/512),
+    and at most 256 decoy touches outstanding (queued, in flight or retrying, counted from the call).
+  - CI now runs the console plug-in's tests (`console/`, against this checkout's guard) on Node 20, 22 and 24.
+  - (XD032B) One batch of an entry in flight at a time, in every port: with `coalesceMs` shorter than the console's
+    answer time two batches of one source could be in flight, and when both failed the second overwrote the first's
+    retry, losing its count silently. Now flush and schedule wait for the batch in flight (claimed in the step that took
+    it, ended with its retry bookkeeping in one locked step in Go and Python), and its completion schedules again.
+  - (XD032B) Newest answer only is now per field, in every port: mode, toggles, the block list (with its seconds) and
+    the slam list each keep the signed time of the newest answer that carried them, so an event answer carrying only a
+    block list never makes a later-arriving, earlier-signed pull lose its mode or slam list. A pull answer with a field
+    dropped as older asks for one early re-pull (1 s; once per pull cycle, never chained).
+  - (XD032B, console.js on Cloudflare Workers) `event()`, `trap()` and `tick()` return the work they started, the slot
+    hand-off to the next queued report included, so `waitUntil` holds it; a queued report's promise settles when it is
+    sent or dropped (it resolved at once before). Each in-flight slot is a lease: a POST whose promise never settles (a
+    request context that ended, a fetch that ignores its signal) loses its slot after `timeoutMs` + 1 s, the slot goes
+    to the head of the queue and the lost send is retried with its event id. A coalescing timer overdue by more than
+    that never fired (a frozen isolate): the next event of that source flushes it within its own call, and `tick()` and
+    a full source table sweep such entries (at most once a second), so they cannot hold their place forever.
+  - (XD032C, console.js on Cloudflare Workers, REVIEW-XD-PR90 findings 1-4) A timer armed in a request that ended may
+    never fire; the reporter no longer leaks or stalls on one:
+    - it keeps no promise of its own timers (the old background set held one never-settling promise per closed source,
+      about 370 B each, until the isolate hit its memory limit); a dead entry timer is cleared and its promise settled,
+      and a closed entry drops its timer and promises;
+    - `drain(timeoutMs = 5000)` watches the reporter's state instead of awaiting promises, runs the sweep while it
+      waits, and resolves `true` when idle or `false` at its deadline (it could hang forever on a dead timer or a POST
+      that never settles), as Python's and Go's `drain` take a timeout;
+    - a trap event's retry is kept as data with its due time: a live timer sends it, and when that timer died the next
+      `trap()`, `tick()` or full-table sweep does, so 256 dead retries no longer hold the trap cap (every later trap
+      event was dropped); a full trap cap sweeps first;
+    - the drop report's due time is kept and each drop re-arms its timer for that time from its own call; a drop or
+      sweep at or past the due time reports the count (drops after one dead timer never reached `onError` again);
+    - a pull or event answer that applies a slam returns the `rule_slammed` trap events it started (guard.js
+      `applyConsole`), and the call's promise holds them, so `waitUntil` keeps them;
+    - a fractional `maxInFlight` rounds down (1.5 = 1, the pull shares the one slot), as Python does.
+- **Unread bodies, REVIEW-AUTO-XD031 items 13-15.** Express: an HTTP/2 request (no Content-Length or Transfer-Encoding)
+  whose stream did not end with its headers carries a body, so one no parser consumed is unread under a slammed body
+  rule. Python and Go: a multipart part the scanner could not inspect (opaque binary; in Python also a body read that
+  failed part way, in Go a read error) is kept apart from `strict_uploads` / `StrictUploads` and the `body.unscanned`
+  toggle, so a slammed body-reading rule refuses it (403) with strict uploads off or `body.unscanned` disabled, also
+  when it is the only part; without a slam nothing changes. Go: the unreachable `"unscanned"` toggle check is removed.
 - **Contain fixes before 0.1.10 (XDefend 0.1.10 list items 1, 9 MEDIUM and 12), in .NET, PHP and Python.** .NET:
   `XDefendMiddleware` no longer holds the inspection (the multipart body spool, a temporary file past 1 MiB, and the
   head / replay views) during a tarpit wait; it takes the tarpit flag and the source, releases the inspection, then

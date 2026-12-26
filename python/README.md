@@ -141,8 +141,8 @@ guard = create_guard(mode="observe", decoys=decoys, reporter=create_console_repo
   touches to `report_url`; the same fields (no body, no query string, no cookie), the same HMAC headers, bounds,
   coalescing and retries (see `console/README.md` for the contract).
 - **Only a verified answer is applied**: signature over the exact body with `HMAC-SHA256(trip key, "dh-defend-v1")`,
-  within 5 minutes, naming your org, and never older than the newest answer already applied; anything else is
-  ignored. The guard bounds it again (a mode of `observe` or
+  within 5 minutes, naming your org, and each field it carries never older than the newest answer that carried
+  that field; anything else is ignored. The guard bounds it again (a mode of `observe` or
   `block`, only the console-switchable rules, at most 1,000 blocks, each at most a day). `allow_block=False` = never
   block, whatever the console says.
 - **Never in the request path**: each call only queues work for a background sender (started on first use, and again
@@ -153,9 +153,13 @@ guard = create_guard(mode="observe", decoys=decoys, reporter=create_console_repo
   answer's slam list denies the EXACT path and the one method Xtarwall proved (`HEAD` counts as `GET`), or forces a
   shipped rule's 403, **even in observe mode**, for at most a day per answer; `"/"`, wildcards and queries are refused;
   `slam: []` clears; paths compare in one canonical form (`case_sensitive_paths=True` under `trap` if your routes are
-  case-sensitive), and the deny also takes the other plausible readings (`;params` kept while dots resolve, each
+  case-sensitive), and the deny also takes the other plausible readings (`;params` kept while dots resolve, the raw path
+  with each segment's `;params`, raw or encoded `%3B` / `%253B`, cut before decoding so `/admin;%2Fx` reaches `/admin`, each
   character lowercased or upper- then lowercased on its own; a raw `#` or a raw path past 4,096 characters is refused
-  while any slam is active; an absolute-form target read two ways, such as `http:///admin`, while a path slam is). A rule slam holds only for its method (and its path, when it names one); a slammed
+  while any slam is active; an absolute-form target read two ways, such as `http:///admin`, while a path slam is). The
+  path a reporter gets (events, trap events) is built from the raw target with `;params` cut before decoding
+  (`/a;token=x%2FS3CR3T/.env` is `/a/.env`); `on_event` keeps the decoded path. A declared binary body of opaque bytes
+  counts as unread under a slammed body-reading rule (403), as an opaque multipart part does. A rule slam holds only for its method (and its path, when it names one); a slammed
   body-reading rule (`ssrf.metadata-host`, `money.negative-amount`) answers a body read too large, in an unknown
   encoding, uninspectable or unscanned (strict uploads) with block mode's 413 / 415 / 403 in observe mode too, even when another rule matched observe-only (that rule stays the
   decision's `rule`); a body handed to `decide` and cut at `max_body` under such a slam is refused in any mode (403,

@@ -509,6 +509,17 @@ impl JsValue {
     pub fn to_json(&self) -> String {
         json_stringify(self)
     }
+
+    /// JSON.parse: the value, or None where JavaScript's JSON.parse throws (JS key order, a repeated key keeps its first
+    /// place and its last value, numbers as f64). Iterative: a deep document never grows the stack.
+    pub fn parse(text: &str) -> Option<JsValue> {
+        json_parse(text)
+    }
+
+    /// JSON.stringify (no spaces, JS number output); the same as `to_json`.
+    pub fn stringify(&self) -> String {
+        json_stringify(self)
+    }
 }
 
 /// JSON.stringify(v) (no spaces). Iterative.

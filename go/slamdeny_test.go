@@ -232,3 +232,38 @@ func TestSlamIneffectiveWarnedOncePerSlam(t *testing.T) {
 		t.Fatalf("a request with no body is not warned: %v", errs)
 	}
 }
+
+// REVIEW-AUTO-XD031 item 15 (XD032 E): an opaque binary multipart part is unread for a slammed body rule whether or not
+// StrictUploads is on and body.unscanned enabled, also when it is the only part (no views); without a slam it passes
+// (StrictUploads off, or body.unscanned disabled).
+func TestSlamUnscannedPartRefusedWhateverTheToggles(t *testing.T) {
+	bin := "\x00\x01\x02\x03\xff\xfe binary {\"amount\":-5}"
+	only := "--XB\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n" + bin + "\r\n--XB--\r\n"
+	withField := "--XB\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhello\r\n" + only
+	for _, body := range []string{only, withField} {
+		for _, o := range []struct {
+			strict  bool
+			disable []string
+		}{{false, nil}, {true, []string{"body.unscanned"}}, {false, []string{"body.unscanned"}}} {
+			for _, slam := range []bool{true, false} {
+				rep := &fakeReporter{}
+				g := New(Options{Reporter: rep, Trap: &Trap{Slam: true}, Hints: Bool(false), StrictUploads: o.strict, Disable: o.disable})
+				if slam {
+					rep.apply(map[string]any{"slam": []any{map[string]any{"id": slamID, "seconds": 60.0, "ruleId": "money.negative-amount", "method": "POST"}}})
+				}
+				h := g.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) }))
+				r := httptest.NewRequest("POST", "/pay", strings.NewReader(body))
+				r.Header.Set("Content-Type", "multipart/form-data; boundary=XB")
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, r)
+				want := 200
+				if slam {
+					want = 403
+				}
+				if w.Code != want {
+					t.Errorf("parts %d / strict %v / disable %v / slam %v: %d, want %d", strings.Count(body, "--XB\r\n"), o.strict, o.disable, slam, w.Code, want)
+				}
+			}
+		}
+	}
+}

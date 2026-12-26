@@ -28,7 +28,8 @@ export interface ConsoleReporter {
   event(ruleId: string, action: string, source: { ip?: string; asn?: number; country?: string; userAgent?: string; method?: string; path: string }): Promise<unknown> | undefined;
   tick(): Promise<unknown> | undefined;
   pull(): Promise<unknown> | null;
-  drain(): Promise<void>;
+  /** wait at most timeoutMs (default 5000) for queued, retrying and in-flight reports; true when idle, false at the deadline. */
+  drain(timeoutMs?: number): Promise<boolean>;
   /** a slam action the guard hands over ("rule_slammed" or "slam_blocked"), sent as a minimal signed event to
    *  <console>/api/defend/trap; any other kind is ignored */
   trap(kind: "rule_slammed" | "slam_blocked", info: { ip?: string; asn?: number; country?: string; userAgent?: string; method?: string; path?: string | null; ref?: string | null; count?: number }): Promise<number> | undefined;
@@ -47,6 +48,8 @@ export interface DecoyReporterOptions {
   /** retries of a report the console answers 429 / 5xx or cannot be reached (default 4, max 4) */
   maxRetries?: number;
   sleep?: (ms: number) => Promise<void>;
+  /** repeats of one (decoy, source key) within this window are not sent again (default 5000, 0..60000; 0 = every touch) */
+  coalesceMs?: number;
 }
 
 export interface DecoyReporter {

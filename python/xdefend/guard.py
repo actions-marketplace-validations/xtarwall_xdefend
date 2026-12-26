@@ -19,7 +19,7 @@ import threading
 import time
 import weakref
 
-from .rules import SPEC, RULES, RULE_IDS, CONSOLE_TOGGLES, match_rules, request_context, js_len, is_absolute_target, absolute_path_search, whatwg_path_search, lenient_decode
+from .rules import SPEC, RULES, RULE_IDS, CONSOLE_TOGGLES, match_rules, request_context, js_len, js_slice, is_absolute_target, absolute_path_search, whatwg_path_search, lenient_decode
 from .adapters import UNINSPECTABLE
 
 G = SPEC["guard"]
@@ -253,9 +253,79 @@ def slam_readings(p):
     return [r1] if r1 == r2 else [r1, r2]
 
 
-def slam_request_forms(p, case_sensitive=False):
-    """every reading of a request path under every fold, computed ONCE per request (then compared with each slam)"""
-    return [slam_folds(r, case_sensitive) for r in slam_readings(p)]
+# ---- path parameters read from the RAW target (XD035; guard.js cutRawParams / slamRawReading / reportPath) -----------
+# a ';' that starts a path parameter in a RAW segment: a raw ';' or an encoded one (%3B any case, nested %253B, ...);
+# only a raw '/' ends a segment
+_RAW_PARAM = re.compile(r";|%(?:25)*3b", re.I)
+
+
+def cut_raw_params(raw):
+    """each RAW path segment cut at its first raw or encoded ';' (before any percent-decoding, so an encoded '/' inside a
+    parameter, '/admin;%2Fx' or '/a;token=x%2FS3CR3T/.env', never reads as a segment boundary)"""
+    s = str(raw)
+    if not _RAW_PARAM.search(s):
+        return s
+    out = []
+    for seg in s.split("/"):
+        m = _RAW_PARAM.search(seg)
+        out.append(seg[:m.start()] if m else seg)
+    return "/".join(out)
+
+
+def _raw_path_of(url):
+    """the raw path of a request target: absolute form resolved, query and fragment cut, never decoded"""
+    raw = url if isinstance(url, str) and url != "" else ("/" if not url else str(url))
+    if is_absolute_target(raw):
+        raw = absolute_path_search(raw)
+    m = re.search(r"[?#]", raw)
+    return raw[:m.start()] if m else raw
+
+
+def slam_raw_reading(url):
+    """the extra reading an app that reads ';params' before decoding routes on (a servlet container): the raw path with
+    each segment's parameters cut BEFORE percent-decoding, then decoded once ('/admin;%2Fx' reads '/admin'). None when the
+    raw path carries no raw or encoded ';'."""
+    raw = _raw_path_of(url)
+    return lenient_decode(cut_raw_params(raw)) if _RAW_PARAM.search(raw) else None
+
+
+def slam_literal_reading(url):
+    """the second raw reading (REVIEW-AUTO-XD035 1, 2): each RAW segment cut ONLY at a literal ';' (an encoded %3B stays
+    part of the segment), then decoded once, so R2 resolves dots with a decoded ';' kept ('/api/x/..%3B/../../admin;%2Fx'
+    reads '/api/admin'). None when the raw path carries no literal ';' (R2 of the decoded path already covers it)."""
+    raw = _raw_path_of(url)
+    if ";" not in raw:
+        return None
+    return lenient_decode("/".join(seg.split(";", 1)[0] for seg in raw.split("/")))
+
+
+def report_path(url, decoded=False):
+    """the path a reporter (events, trap events) sends to the console, built from the RAW target: absolute form resolved,
+    query and fragment cut, capped at the path cap the rules read, each raw segment cut at its first raw or encoded ';',
+    decoded, any decoded ';' cut too, then the event path shape. A jsessionid or other path parameter never leaves the
+    server ('/a;token=x%2FS3CR3T/.env' is '/a/.env'); the local on_event feed keeps the decoded request path.
+    decoded=True (info["url_decoded"]: an adapter rebuilt the url from the already-decoded path, WSGI without RAW_URI /
+    REQUEST_URI, ASGI without raw_path, fallback_info): an encoded '/' inside a parameter is already a '/', so
+    everything from the first ';' on is cut ('/a;token=x/S3CR3T/.env' is '/a')."""
+    if decoded and isinstance(url, str) and ";" in url:
+        url = url.split(";", 1)[0]
+    d = lenient_decode(cut_raw_params(js_slice(_raw_path_of(url), SPEC["constants"]["pathMax"])))
+    d = "/".join(seg.split(";", 1)[0] for seg in d.split("/"))
+    return _NONPRINT.sub("", d if d.startswith("/") else "/")[:512] or "/"
+
+
+def slam_request_forms(p, case_sensitive=False, url=None):
+    """every reading of a request under every fold, computed ONCE per request (then compared with each slam): the rules'
+    decoded path and, when the raw target carries a path parameter, the raw ';params' readings (cut at a raw or encoded
+    ';', and cut at a literal ';' only; the union is compared)"""
+    rs = slam_readings(p)
+    if url is not None:
+        for rr in (slam_raw_reading(url), slam_literal_reading(url)):
+            if rr is not None:
+                for r in slam_readings(rr):
+                    if r not in rs:
+                        rs.append(r)
+    return [slam_folds(r, case_sensitive) for r in rs]
 
 
 def _slam_fold_hit(forms, s):
@@ -455,6 +525,7 @@ class Guard(object):
         self._slam_seen = set()        # slam ids already reported as applied
         self._slam_warned = set()      # slam ids already warned as unenforceable on the body (slam_ineffective)
         self._trap_seen = {}           # kind|source|ref -> [at, n], insertion order = oldest first
+        self._trap_drops, self._trap_drop_at = 0, float("-inf")  # trap sources dropped at the cap: on_error once a second
         self._local_mode = "block" if _opt(o, "mode") == "block" else "observe"
         self._allow_block = _opt(o, "allow_block", "allowBlock") is not False
         self._hints = _opt(o, "hints") is not False
@@ -688,7 +759,14 @@ class Guard(object):
             if s is None and len(self._trap_seen) >= TRAP_SOURCES:
                 ok = next(iter(self._trap_seen))
                 if t - self._trap_seen[ok][0] < TRAP_COALESCE_MS:
-                    self._on_error(RuntimeError("live guard: too many trap sources this minute; event dropped"))
+                    # counted, and told at most once a second with the count: never one on_error per dropped event
+                    self._trap_drops += 1
+                    if t - self._trap_drop_at >= 1000 or t < self._trap_drop_at:
+                        n, self._trap_drops, self._trap_drop_at = self._trap_drops, 0, t
+                    else:
+                        n = 0
+                    if n:
+                        self._on_error(RuntimeError("live guard: too many trap sources this minute; %d trap events dropped" % n))
                     return
                 del self._trap_seen[ok]
             count = s[1] + 1 if s is not None else 1
@@ -702,8 +780,10 @@ class Guard(object):
         rep = self._reporter
         if rep is None:
             return
+        # the path from the RAW target, ';params' cut (report_path), never the decoded path the local feed shows
         self._fire(lambda: rep.event(rule_id, action, {"ip": info.get("ip"), "asn": info.get("asn"), "country": info.get("country"),
-                                                       "userAgent": (ctx.header("user-agent") or "")[:512], "method": ctx.method, "path": path}))
+                                                       "userAgent": (ctx.header("user-agent") or "")[:512], "method": ctx.method,
+                                                       "path": report_path(info.get("url"), info.get("url_decoded") is True)}))
 
     def pull(self):
         """pull the console's answer now (with a reporter); None in local-only mode."""
@@ -804,9 +884,9 @@ class Guard(object):
         rep = self._reporter
         if rep is not None:
             def send():
-                method, path, ua = self._ev_request(info)
+                method, _path, ua = self._ev_request(info)
                 rep.event("response.tripwire", action, {"ip": info.get("ip"), "asn": info.get("asn"), "country": info.get("country"),
-                                                        "userAgent": ua, "method": method, "path": path})
+                                                        "userAgent": ua, "method": method, "path": report_path(info.get("url"), info.get("url_decoded") is True)})
             self._fire(send)
 
     def _trip_not_scannable(self, info, reason, message):
@@ -1100,7 +1180,7 @@ class Guard(object):
 
             def forms():  # once per request, only when a slam needs it
                 if not sf:
-                    sf.append(slam_request_forms(ctx0.path, self._slam_case))
+                    sf.append(slam_request_forms(ctx0.path, self._slam_case, info.get("url")))
                 return sf[0]
             if sl:
                 # a target a slam cannot read whole (a raw '#', or a raw path past the path cap) is refused while any
@@ -1114,14 +1194,14 @@ class Guard(object):
                 if cut or sp is not None:
                     ref = sp["id"] if sp is not None else None
                     self._emit(lambda: self._ev("slam_blocked", "blocked", info, rule_id=None, ref=ref))
-                    self._trap_event("slam_blocked", info, path, ref)
+                    self._trap_event("slam_blocked", info, report_path(info.get("url"), info.get("url_decoded") is True), ref)
                     return {"respond": dict(R["blocked"]), "rule": None}
             sr = self._slam_rules_for(ctx0, sl, forms) if sl else frozenset()
             if sr and (slam_query_long(info.get("url")) or slam_absolute_split(info.get("url"))):
                 # a slammed rule never reads a cut query: a raw query past the query cap is refused (any mode); nor an
                 # absolute-form target read two ways (empty authority, '\' in the authority, WHATWG and raw paths differ)
                 self._emit(lambda: self._ev("slam_blocked", "blocked", info, rule_id=None, ref=None))
-                self._trap_event("slam_blocked", info, path, None)
+                self._trap_event("slam_blocked", info, report_path(info.get("url"), info.get("url_decoded") is True), None)
                 return {"respond": dict(R["blocked"]), "rule": None}
             # a slammed body-reading rule: a body cut at max_body is refused in any mode (the rule would read only its
             # head); the block-mode body refusals apply in observe mode too, even when another rule matched
@@ -1164,8 +1244,8 @@ class Guard(object):
                 # an adapter's unread mark (past max_read, a content encoding, an unscanned part) or a body read the wrong
                 # way is unread whatever the operator's disable toggles say (body.too-large off keeps large uploads
                 # working, never a slammed body rule's bypass): refused as guard.js bodyCut does
-                if not body_cut and (info.get("unread") or info.get("body") is UNINSPECTABLE):
-                    body_cut = True
+                if not body_cut and (info.get("unread") or info.get("body") is UNINSPECTABLE or info.get("body_unscanned") is True):
+                    body_cut = True  # body_unscanned: a part the scanner could not inspect, with or without strict uploads / views
             if slam_body and not ib:
                 # body inspection off: the slammed body rule cannot see a body this request carries (warned once per slam)
                 self._slam_ineffective(ctx0, sl, sr)

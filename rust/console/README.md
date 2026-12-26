@@ -1,0 +1,98 @@
+# xdefend-console
+
+The Xtarwall console plug-in for the [XDefend](https://crates.io/crates/xdefend) Rust guard. It is the ONLY part of
+XDefend for Rust that talks to the network; the guard crate itself has no network code.
+
+```toml
+[dependencies]
+xdefend = "0.6"
+xdefend-console = "0.1"
+```
+
+```rust,no_run
+use std::sync::Arc;
+let rep = xdefend_console::ConsoleReporter::new(xdefend_console::ConsoleOptions {
+    console_url: "https://console.example".into(),          // https; plain http only to localhost / 127.0.0.1 / [::1]
+    org_id: "00000000-0000-4000-8000-000000000000".into(),  // your org's UUID
+    trip_key: std::env::var("XTARWALL_TRIP_KEY").unwrap(),   // base64url, at least 32 bytes; stays on your server
+    ..Default::default()
+})
+.unwrap();
+let guard = xdefend::XDefend::new(xdefend::Options {
+    reporter: Some(Arc::new(rep)),
+    trap: Some(xdefend::Trap { slam: true, ..Default::default() }), // optional: apply the console's slam list
+    ..Default::default()
+});
+# let _ = guard;
+```
+
+## What it sends, and what it accepts
+
+- Each rule match: a signed event to `<console>/api/defend/event` with only `v, orgId, eventId, ruleId, action, count,
+  observedAt, source{ip, asn, country, userAgent, method, path}`. The path comes from the raw target with the query and
+  every `;params` cut. Never a body, query, cookie, session or other header. Every string is cut to its cap (ip 64,
+  country 8, userAgent 512, method 16, path 512).
+- Every `pull_seconds` (default 30; 0 = never): a signed pull to `<console>/api/defend/pull`.
+- Each slam action (`rule_slammed` / `slam_blocked`): a signed event to `<console>/api/defend/trap`.
+- Signature: header `x-xtarwall-defend-signature: t=<unix s>,v1=<hex HMAC-SHA256(K, "<t>.<body>")>`, with
+  K = HMAC-SHA256(trip key, `"dh-defend-v1"`).
+- Answers: any 200 may carry one. It is applied only when there is exactly one signature header, it is signed within
+  300 s of now, the declared and actual length are at most 1,000,000 bytes, the HMAC over the exact bytes verifies
+  (constant time), the JSON parses, and `orgId` is yours. Each field (mode, disable, block with blockSeconds, slam)
+  applies only when its signed time is not older than the newest answer that carried that field. A pull answer with an
+  older field asks for one early re-pull in 1 s, once per cycle. The guard bounds every field again.
+
+## Bounds
+
+- It never runs in the request path: the guard's calls only queue work for the reporter's own threads.
+- Each POST has one deadline (`timeout_ms`, default 3000, 100..30000) over connecting, TLS, sending, the response head
+  and the answer body. The only exception is host name resolution, which the system resolver does not let anything
+  interrupt.
+- No environment proxy is used, no redirect is followed, and at most 1 MB + 1 byte of an answer is read.
+- At most `max_in_flight` POSTs at once (default 16, 1..256). Events and trap events share `max_in_flight - 1` slots in
+  one FIFO; a finishing POST hands its slot to the oldest waiting work. The last slot is kept for the pull (with 1, the
+  pull goes to the head of the FIFO).
+- Repeats of one (rule, action, source key) within `coalesce_ms` (default 5000, 0..60000) ride along as one event with
+  a count. The source key is the guard's: IPv4 as is, IPv6 by its /64, IPv4-mapped as IPv4, every non-IP source `-`.
+- At most 5,000 sources waiting, at most 312 of them from one IPv4 /24 or IPv6 /48 and 500 from one /16 or /32. Each
+  entry has one batch in flight at a time.
+- A 429, 5xx or unreachable console is retried at most 3 times (2, 4, 8 s) with the SAME event id, then dropped
+  (`on_error`).
+- Trap events: at most 256 outstanding, retried 3 times (1, 2, 4 s) with the same id.
+- Drops at a cap reach `on_error` at most once a second, with a count, never on the request thread.
+
+## Decoy touches
+
+`DecoyReporter` sends one signed report per decoy touch to the report URL from your decoy mint response. It signs with
+header `x-xtarwall-signature` and the RAW trip key. The body is `v, orgId, decoyId, tripId, observedAt, source`.
+
+```rust,no_run
+# let info = xdefend::Info::default();
+let decoys = xdefend_console::DecoyReporter::new(xdefend_console::DecoyOptions {
+    report_url: "https://console.example/api/decoys/report".into(),
+    org_id: "00000000-0000-4000-8000-000000000000".into(),
+    trip_key: std::env::var("XTARWALL_TRIP_KEY").unwrap(),
+    ..Default::default()
+})
+.unwrap();
+// where your decoy guard reports a hit:
+decoys.trip("decoy-id", &xdefend_console::DecoyTouch::from_info(&info));
+```
+
+Caps:
+
+- Repeats of one (decoy, source key) within `coalesce_ms` (default 5000) are not sent again. At most 5,000 such pairs
+  are held, 312 per /24 or /48 and 500 per /16 or /32.
+- At most 256 reports outstanding, 16 per /24 or /48 and 25 per /16 or /32. The last 16 slots go only to a network with
+  none open.
+- A touch past a full window table is sent uncoalesced, rate-bounded: 2/s (burst 4) per network, 50/s in all, plus a
+  10/s reserve for a quiet network.
+- At most 4 retries within 20 s, honouring Retry-After, with the same trip id. At most 100 reports wait to retry.
+
+## Tests
+
+`cargo test` runs the reporter against a fake transport (no socket) and the default transport against loopback servers
+on 127.0.0.1: a trickling body cut off at the deadline, a redirect not followed, the environment proxy ignored, the 1 MB
+cap. Nothing ever contacts a real console.
+
+Licence: Apache-2.0.

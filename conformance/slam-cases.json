@@ -874,6 +874,66 @@
    }
   },
   {
+   "id": "raw-params-encoded-slash",
+   "options": {},
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "path": "/admin",
+     "method": "GET"
+    }
+   ],
+   "request": {
+    "method": "GET",
+    "url": "/admin;%2Fx"
+   },
+   "expect": {
+    "status": 403,
+    "rule": null
+   }
+  },
+  {
+   "id": "raw-params-literal-dots",
+   "options": {},
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "path": "/api/admin",
+     "method": "GET"
+    }
+   ],
+   "request": {
+    "method": "GET",
+    "url": "/api/x/..%3B/../../admin;%2Fx"
+   },
+   "expect": {
+    "status": 403,
+    "rule": null
+   }
+  },
+  {
+   "id": "raw-params-literal-encoded-dots",
+   "options": {},
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "path": "/admin",
+     "method": "GET"
+    }
+   ],
+   "request": {
+    "method": "GET",
+    "url": "/a%3Bb%2F..%2Fadmin;%2Fx"
+   },
+   "expect": {
+    "status": 403,
+    "rule": null
+   }
+  },
+  {
    "id": "backslash",
    "options": {},
    "slams": [

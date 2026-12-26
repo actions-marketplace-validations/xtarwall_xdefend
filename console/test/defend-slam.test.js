@@ -25,6 +25,7 @@ function fakeConsole(o = {}) {
     const m = /^t=(\d+),v1=([0-9a-f]{64})$/.exec(init.headers[DEFEND_SIGNATURE_HEADER] ?? "");
     assert.ok(m, "every call is signed");
     assert.equal(m[2], createHmac("sha256", DKEY).update(`${m[1]}.`).update(init.body).digest("hex"));
+    if (o.trapDelay && url.endsWith("/trap")) await new Promise((r) => setTimeout(r, o.trapDelay));
     sent.push({ url, body: JSON.parse(init.body) });
     const ans = JSON.stringify({ orgId: ORG, mode: o.mode ?? "observe", ...(url.endsWith("/pull") ? { block: [], blockSeconds: 600, ...(state.slam !== undefined ? { slam: state.slam } : {}) } : {}) });
     return new Response(ans, { status: 200, headers: { [DEFEND_SIGNATURE_HEADER]: signAnswer(o.sign === "bad" ? randomBytes(32) : DKEY, Date.now(), ans) } });
@@ -243,4 +244,12 @@ test("a slam with no method is refused; a well-formed one in the same answer sti
   assert.equal((await g.decide(req("203.0.113.103", "/api/report"))).respond?.status, 403, "the sibling slam blocks");
   await g.drain();
   assert.deepEqual(trapsOf(c).filter((t) => t.kind === "rule_slammed").map((t) => t.ref), [OK], "only the kept slam is reported as applied");
+});
+
+test("Workers: the pull's promise holds the rule_slammed trap events its answer started (waitUntil keeps them)", async () => {
+  const c = fakeConsole({ trapDelay: 50, slam: [{ id: randomUUID(), path: "/api/export", method: "GET", seconds: 600 }, { id: randomUUID(), path: "/api/import", method: "POST", seconds: 600 }] });
+  const g = createLiveGuard({ reporter: c.reporter(), trap: { slam: true } });
+  await g.pull();  // no drain: only what the returned promise holds
+  assert.equal(trapsOf(c).filter((t) => t.kind === "rule_slammed").length, 2, "both trap events sent before the pull's promise settles");
+  await g.drain();
 });

@@ -361,22 +361,29 @@ def sniff(data):
 
 def body_info(kind, enc, data, complete, content_type, cap):
     """(views or UNINSPECTABLE or None, unread or None) for the first bytes of a non-multipart body (at most cap + 1)."""
+    views, unread, _opaque = body_info_opaque(kind, enc, data, complete, content_type, cap)
+    return views, unread
+
+
+def body_info_opaque(kind, enc, data, complete, content_type, cap):
+    """body_info plus whether the body was opaque binary bytes (a declared binary type that sniffs as neither JSON nor
+    text): never inspected, so a slammed body-reading rule counts it unread (body_unscanned), as the JVM and Go do."""
     if enc:
         out, ok = _inflate(data, enc, cap, complete)
         if out is None:
-            return None, "encoding"
+            return None, "encoding", False
         data, complete = out, ok
     complete = complete and len(data) <= cap
     data = data[:cap]
     if not data:
-        return None, (None if complete else "too-large")
+        return None, (None if complete else "too-large"), False
     if kind == "binary":
         if sniff(data) is None:
-            return None, None  # real binary bytes: never inspected, never size-limited
+            return None, None, True  # real binary bytes: never inspected, never size-limited (unread for a slammed body rule)
         kind = "any"
     if kind == "multipart":
         kind = "any"  # no boundary: read like any body
-    return body_views(kind, data, complete, content_type), (None if complete else "too-large")
+    return body_views(kind, data, complete, content_type), (None if complete else "too-large"), False
 
 
 # ---- multipart: one strict streaming parser ---------------------------------------------------------------------
@@ -464,6 +471,7 @@ class MultipartScan(object):
         self.seen = 0
         self.unscanned = False  # a part the guard could not fully inspect (opaque binary): the strict-uploads switch
         # (guard._strict_uploads) turns this into the rule body.unscanned; by default it is only recorded, never acted on
+        self.short = False  # the stream ended before its declared length (an earlier layer read the first bytes)
 
     def over_limit(self):
         return self.limit is not None and self.seen > self.limit
@@ -678,13 +686,24 @@ def source_ip(guard, x, peer, xff):
     return guard.ip_from(peer, xff)
 
 
-def _set_body(info, views, unread):
+def _body_declared(headers):
+    """whether the request declares a body: a Content-Length over 0, or any Transfer-Encoding"""
+    n = _int(headers.get("content-length"))
+    te = headers.get("transfer-encoding")
+    return (n is not None and n > 0) or bool(isinstance(te, str) and te.strip())
+
+
+def _set_body(info, views, unread, unscanned=False):
     if views is UNINSPECTABLE:
         info["body"] = UNINSPECTABLE
     elif views:
         info["views"] = views
     if unread:
         info["unread"] = unread
+    if unscanned:
+        # a multipart part the scanner could not fully inspect (opaque binary) or a read that failed part way, kept
+        # apart from strict_uploads and the body.unscanned toggle: a slammed body-reading rule refuses it either way
+        info["body_unscanned"] = True
 
 
 def _headers_from_asgi(scope):
@@ -786,11 +805,13 @@ def asgi_middleware(guard, app):
             qs = (scope.get("query_string") or b"").decode("latin-1")
             info = {"method": scope.get("method", "GET"), "url": path + ("?" + qs if qs else ""), "headers": headers,
                     "raw_headers": _raw_headers_from_asgi(scope)}
+            if not raw:
+                info["url_decoded"] = True  # rebuilt from the decoded path: reporters cut it at its first ';'
             peer = (scope.get("client") or [None])[0]
             info["ip"] = source_ip(guard, scope, peer, headers.get("x-forwarded-for"))
             info["request"] = scope  # handed only to a contain trap's identify()
             kind, enc, unread = body_plan(guard, headers)
-            views = None
+            views, unscanned = None, False
             scan = start_multipart(headers.get("content-type"), guard._max_read, guard._max_upload) if kind == "multipart" and not unread else None
             if scan is UNINSPECTABLE:
                 views = UNINSPECTABLE
@@ -801,6 +822,9 @@ def asgi_middleware(guard, app):
                     unread = "unscanned"
             elif scan is not None:
                 views, unread = await _asgi_multipart(scan, replay, receive)
+                unscanned = bool(scan.unscanned)
+                if not scan.seen and _body_declared(headers):
+                    unscanned = True  # a declared body that gave no bytes (an outer middleware took it): never scanned
                 # strict uploads, enabled-aware so the downstream gate cannot drop the block (F5). A part the guard could
                 # not fully inspect — an opaque binary part (scan.unscanned) OR a scanned field past the read budget
                 # (unread "too-large", within max_upload) — fails closed as body.unscanned (403) when that rule is on;
@@ -828,8 +852,10 @@ def asgi_middleware(guard, app):
                         body += msg.get("body", b"")
                         ended = not msg.get("more_body", False)
                         more = not ended and len(body) <= cap
-                    views, unread = body_info(kind, enc, body, ended, headers.get("content-type"), cap)
-            _set_body(info, views, unread)
+                    views, unread, unscanned = body_info_opaque(kind, enc, body, ended, headers.get("content-type"), cap)
+                    if not body and _body_declared(headers):
+                        unscanned = True  # as above: a declared body that gave no bytes was never scanned
+            _set_body(info, views, unread, unscanned)
             d = guard.decide(info)
         except Exception as e:  # fail open
             guard._on_error(e)
@@ -892,7 +918,9 @@ def fallback_info(method, path, ip, headers=None):
         h = dict(headers()) if headers else {}
     except Exception:
         h = {}
-    return {"method": str(method or "GET"), "url": p, "headers": h, "ip": ip if isinstance(ip, str) else None}
+    # the path is always the decoded one (PATH_INFO, scope["path"]): reporters cut it at its first ';'
+    return {"method": str(method or "GET"), "url": p, "headers": h, "ip": ip if isinstance(ip, str) else None,
+            "url_decoded": True}
 
 
 def fallback_info_environ(env):
@@ -912,15 +940,18 @@ def info_from_environ(guard, env, read_body=None, read_all=None):
     info["views"] holds the body views, info["unread"] marks a body not read whole ("too-large" / "encoding")."""
     headers = _headers_from_environ(env)
     raw = env.get("RAW_URI") or env.get("REQUEST_URI")
-    if not raw:
+    rebuilt = not raw
+    if rebuilt:
         p = (env.get("SCRIPT_NAME", "") + env.get("PATH_INFO", "")) or "/"
         qs = env.get("QUERY_STRING", "")
         raw = encode_path(p.encode("latin-1", "replace")) + ("?" + qs if qs else "")
     info = {"method": env.get("REQUEST_METHOD", "GET"), "url": raw, "headers": headers}
+    if rebuilt:
+        info["url_decoded"] = True  # rebuilt from the decoded PATH_INFO: reporters cut it at its first ';'
     peer = env.get("REMOTE_ADDR")
     info["ip"] = source_ip(guard, env, peer, headers.get("x-forwarded-for"))
     kind, enc, unread = body_plan(guard, headers)
-    views = None
+    views, unscanned = None, False
     scan = start_multipart(headers.get("content-type"), guard._max_read, guard._max_upload) if kind == "multipart" and not unread else None
     if scan is UNINSPECTABLE:
         views = UNINSPECTABLE
@@ -932,12 +963,17 @@ def info_from_environ(guard, env, read_body=None, read_all=None):
     elif scan is not None:
         try:
             whole = bool(read_all and read_all(scan))
+            if (not whole or not scan.seen) and _body_declared(headers):
+                # the body could not be read (no length, no wsgi.input_terminated), or a declared body gave no bytes
+                # (an earlier layer already read the stream, e.g. Django request.POST): never scanned
+                unscanned = True
         except Exception as e:
             # the body read failed (a reset client, a broken stream): reported to on_error and the body left
             # uninspected (fail open), except under strict uploads, which fail an upload they could not scan closed
             # as body.unscanned; the request info built above is kept, so the response tripwire still runs
             guard._on_error(e)
             whole = False
+            unscanned = True  # never scanned whole: unread for a slammed body rule whatever the toggles
             if guard._strict_uploads and guard._unscanned_on:
                 unread = "unscanned"
         if whole:
@@ -949,6 +985,9 @@ def info_from_environ(guard, env, read_body=None, read_all=None):
                     unread = "unscanned"
             elif scan.seen:
                 views, unread = scan.result()
+                # a stream shorter than its declared length (an earlier layer read the first bytes): the guard saw
+                # only the rest, never scanned whole (as Go's shortOfLength)
+                unscanned = bool(scan.unscanned) or bool(getattr(scan, "short", False))
                 # strict uploads, enabled-aware (F5): a scanned part the guard could not fully inspect fails closed as
                 # body.unscanned (403) when that rule is on; when off, the too-large signal keeps its own answer so a
                 # disabled body.unscanned loses no too-large block.
@@ -963,10 +1002,14 @@ def info_from_environ(guard, env, read_body=None, read_all=None):
             except Exception as e:  # as above: reported, the body left uninspected (fail open), the request info kept
                 guard._on_error(e)
                 got = None
+                unscanned = True  # never scanned: unread for a slammed body rule (nothing changes with no slam)
+            if not got and _body_declared(headers):
+                unscanned = True  # None / False with a declared body (chunked without wsgi.input_terminated, POST
+                # already read by an earlier middleware): never scanned, so a slammed body rule refuses it
             if got:
                 data, whole = got
-                views, unread = body_info(kind, enc, data, whole, headers.get("content-type"), guard._max_read)
-    _set_body(info, views, unread)
+                views, unread, unscanned = body_info_opaque(kind, enc, data, whole, headers.get("content-type"), guard._max_read)
+    _set_body(info, views, unread, unscanned)
     return info
 
 
@@ -1083,6 +1126,8 @@ def spool_stream(stream, cl, scan):
             break
     if not scan.over_limit():
         scan.feed(b"", True)
+        if left is not None and left > 0:
+            scan.short = True  # fewer bytes than CONTENT_LENGTH: the guard scanned only what was left (unscanned)
     spool.seek(0)
     if left == 0 or not scan.over_limit():
         return spool

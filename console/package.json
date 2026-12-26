@@ -45,7 +45,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test test/defend-guard.test.js test/defend-slam.test.js test/exports.test.js"
+    "test": "node --test --test-timeout=60000 test/defend-guard.test.js test/defend-slam.test.js test/exports.test.js test/console-queue.test.js test/console-workers.test.js"
   },
   "devDependencies": {
     "@xtarwall/xdefend": "^0.1.2"

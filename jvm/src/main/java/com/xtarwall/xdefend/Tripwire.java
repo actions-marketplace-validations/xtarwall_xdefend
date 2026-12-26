@@ -166,6 +166,9 @@ public final class Tripwire {
     /** a {@code response_tripwire} event: action "blocked" or "observed", ref = the count as a string */
     public void event(Info info, String action, int count) {
         guard.emit(() -> guard.buildEvent("response_tripwire", action, "", Integer.toString(count), info));
+        // as guard.js emitTripTasks: the reporter gets it too, with the minimal rule-match fields (never a marker or
+        // body); not_scannable and late_write_refused stay local
+        guard.reportTrip(action, info);
     }
 
     /**

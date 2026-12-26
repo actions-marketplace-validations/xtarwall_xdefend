@@ -927,7 +927,7 @@ func (g *Guard) Decide(info Info) (d Decision) {
 	var sf [][]string
 	slamForms := func() [][]string { // once per request, only when a slam needs it
 		if sf == nil {
-			sf = slamRequestForms(ctx0.path, g.console.slamCase)
+			sf = slamRequestFormsURL(ctx0.path, info.URL, g.console.slamCase)
 		}
 		return sf
 	}
@@ -954,7 +954,7 @@ func (g *Guard) Decide(info Info) (d Decision) {
 				ref = sp.ID
 			}
 			g.emit(func() Event { return g.buildEvent("slam_blocked", "blocked", "", ref, info) })
-			g.trapEvent("slam_blocked", info, eventPath(ctx0.path), ref)
+			g.trapEvent("slam_blocked", info, reportPath(info.URL), ref)
 			return Decision{Respond: respond(R.Blocked)}
 		}
 	}
@@ -966,7 +966,7 @@ func (g *Guard) Decide(info Info) (d Decision) {
 			// a slammed rule never reads a cut query: a raw query past the query cap is refused (any mode); nor an
 			// absolute-form target read two ways (empty authority, '\' in the authority, WHATWG and raw paths differ)
 			g.emit(func() Event { return g.buildEvent("slam_blocked", "blocked", "", "", info) })
-			g.trapEvent("slam_blocked", info, eventPath(ctx0.path), "")
+			g.trapEvent("slam_blocked", info, reportPath(info.URL), "")
 			return Decision{Respond: respond(R.Blocked)}
 		}
 		for _, id := range slamBodyRules {

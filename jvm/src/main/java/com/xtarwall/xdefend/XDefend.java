@@ -26,11 +26,14 @@ import java.util.function.DoubleSupplier;
 import java.util.function.Supplier;
 
 /**
- * The XDefend in-app guard for the JVM, ported from guard.js: local-only (no reporter, no console, no network code).
- * Every request is checked in your own process against the rules of rules.json. In observe mode (the default) a match
- * lets the request through and records the rule; in block mode it is answered 403, a source that keeps matching gets
- * 429 for a while, and a source that touched one of your decoys gets 403 for blockSeconds. Any error inside the guard
- * lets the request through (fail open; onError is told). Nothing ever leaves the process. Safe for concurrent use.
+ * The XDefend in-app guard for the JVM, ported from guard.js. This library has NO network code: it is local-only by
+ * default; with {@link Options#reporter} (the console plug-in from the separate artifact
+ * {@code com.xtarwall:xdefend-console}, the only code that talks to the network) matches are reported and the console's
+ * VERIFIED answers applied (mode, console toggles, blocks, slams). Every request is checked in your own process against
+ * the rules of rules.json. In observe mode (the default) a match lets the request through and records the rule; in block
+ * mode it is answered 403, a source that keeps matching gets 429 for a while, and a source that touched one of your
+ * decoys gets 403 for blockSeconds. Any error inside the guard lets the request through (fail open; onError is told).
+ * Without a reporter nothing ever leaves the process. Safe for concurrent use.
  *
  * <p>Two opt-in, default-OFF extras (both local, no network): {@link Options#onEvent} is a sink called once per
  * security event with a minimal, PII-light {@link Event} (shape it for a SIEM/SOAR with the pure {@link Feeds}
@@ -49,6 +52,8 @@ public final class XDefend {
     static final int LIMITED_STATUS;
     static final String LIMITED_TEXT, RETRY_AFTER;
     static final int NET_CAP, WIDE_CAP, BODY_READ_CAP;
+    static final double[] CONSOLE_BLOCK_SECONDS;
+    static final Set<String> CONSOLE_TOGGLES;
     static final double[] BLOCK_SECONDS, RL_MATCHES, RL_PER, RL_HOLD, PROXY_HOPS, MAX_SOURCES;
     static final String HINT_LINE, HINT_OBSERVED, HINT_BLOCKED;
     static final int DEFAULT_MAX_UPLOAD = 25 << 20;
@@ -76,6 +81,8 @@ public final class XDefend {
         RL_HOLD = Spec.clamp(rl, "holdSeconds");
         PROXY_HOPS = Spec.clamp(g, "proxyHops");
         MAX_SOURCES = Spec.clamp(g, "maxSources");
+        CONSOLE_BLOCK_SECONDS = Spec.clamp(g, "consoleBlockSeconds");
+        CONSOLE_TOGGLES = Collections.unmodifiableSet(new HashSet<>(Spec.strings(Spec.at("constants").get("consoleToggles"))));
         Js.JsObject h = Spec.at("hint");
         HINT_LINE = Spec.str(h.get("line"));
         HINT_OBSERVED = Spec.str(h.get("observed"));
@@ -128,6 +135,19 @@ public final class XDefend {
     final double identityTimeoutMs;
     final Semaphore identitySlots;
     final Tripwire trip; // the response tripwire; null = off
+
+    // ---- the console side (Options.reporter; Slam.java, Console.java): still no network code -------------------------
+
+    final Reporter reporter;      // null = local-only
+    final TrapReporter trapper;   // the reporter's optional trap side; null = none
+    final boolean slamOn, slamCase;
+    private volatile Console.State cstate = Console.State.EMPTY;
+    private final Object applyLock = new Object(); // serialises answers (each one replaces the state built from the last)
+    private final Set<String> slamSeen = new HashSet<>();   // under this
+    private final Set<String> slamWarned = new HashSet<>(); // slam ids warned as unenforceable on the body, under this
+    private final LinkedHashMap<String, double[]> trapSeen = new LinkedHashMap<>(); // kind|source|ref -> {at, n}, under this
+    private int trapDrops;        // trap events dropped since the last report (under this)
+    private double trapDropAt = Double.NEGATIVE_INFINITY;
 
     // ---- tables (guarded by this) ------------------------------------------------------------------------------------
 
@@ -211,12 +231,18 @@ public final class XDefend {
         identityTimeoutMs = clamp(o.identityTimeoutMs, IDENTITY_TIMEOUT);
         identitySlots = identityDeny ? new Semaphore(IDENTITY_THREAD_SLOTS) : null;
         trip = Tripwire.parse(this, o);
+        slamOn = o.trap != null && o.trap.slam;
+        slamCase = o.trap != null && o.trap.caseSensitivePaths;
+        reporter = o.reporter;
+        trapper = o.reporter instanceof TrapReporter ? (TrapReporter) o.reporter : null;
+        // the reporter gets the only way to apply an answer, once, here; it is never exposed on the guard
+        if (reporter != null) reporter.attach(new Reporter.Sink(this::applySafely, this::onError));
     }
 
     /** The response tripwire (opt-in, Options.responseTripwire), or null when it is off. */
     public Tripwire tripwire() { return trip; }
 
-    /** A guard. It never contacts anything: there is no network code in this library. */
+    /** A guard. It never contacts anything itself: there is no network code in this library (a reporter may). */
     public static XDefend create(Options o) { return new XDefend(o == null ? new Options() : o); }
 
     /** An observe-mode guard with every default. */
@@ -229,8 +255,13 @@ public final class XDefend {
 
     private static double clampInt(int v, double[] c) { return v == 0 ? c[0] : Math.max(c[1], Math.min(v, c[2])); }
 
-    /** The mode in force: OBSERVE when allowBlock is false, else the mode option. */
-    public Mode mode() { return allowBlock ? localMode : Mode.OBSERVE; }
+    /** The mode in force: OBSERVE when allowBlock is false, else the mode of the last verified console answer (with a
+     *  reporter), else the mode option. */
+    public Mode mode() {
+        if (!allowBlock) return Mode.OBSERVE;
+        Mode m = cstate.mode;
+        return m != null ? m : localMode;
+    }
 
     /** The ids of the rules in force, in match order. */
     public List<String> rules() {
@@ -282,6 +313,19 @@ public final class XDefend {
         p = EVENT_NONPRINT.matcher(p).replaceAll("");
         if (p.length() > 512) p = p.substring(0, 512);
         return p.isEmpty() ? "/" : p;
+    }
+
+    /**
+     * The path a reporter / trap event sends to the console, built from the RAW request target (REVIEW-AUTO-XD034 2, 4):
+     * absolute form resolved, query and fragment cut, capped at the path cap the rules read, each raw segment cut at its
+     * first raw OR encoded ';' ({@code %3B} any case, nested {@code %253B}; REVIEW-AUTO-XD034 8) BEFORE percent-decoding
+     * (so an encoded '/' inside a param, {@code /a;token=x%2FS3CR3T/.env} or {@code /a%3Btoken=x%2F..}, never leaks), then
+     * decoded, then any decoded ';' cut too, then {@link #eventPath}. A jsessionid or other path parameter never leaves the
+     * server. The local onEvent feed keeps eventPath of the decoded path, as the other ports do.
+     */
+    static String reportPath(String target) {
+        String raw = Rules.slice(Slam.rawPath(target), Rules.PATH_MAX);
+        return eventPath(Slam.stripParams(Js.lenientDecode(Slam.cutRawParams(raw))));
     }
 
     /**
@@ -520,21 +564,24 @@ public final class XDefend {
     }
 
     private void blockIp(String ip, double ms) {
+        if (!addBlock(ip, ms)) onError(new IllegalStateException("live guard: block table full of longer blocks; block not added"));
+    }
+
+    /** false = refused (the table is full of longer blocks); not an address or no time = nothing to do (true) */
+    private boolean addBlock(String ip, double ms) {
         String k = sourceKey(ip);
-        if (k.isEmpty() || ms <= 0) return;
+        if (k.isEmpty() || ms <= 0) return true;
         double until = now() + ms;
         Double u = blocked.get(k);
-        if (u != null && u >= until) return;
-        if (!blockRoom(k, until)) {
-            onError(new IllegalStateException("live guard: block table full of longer blocks; block not added"));
-            return;
-        }
+        if (u != null && u >= until) return true;
+        if (!blockRoom(k, until)) return false;
         blocked.put(k, until);
         bheap.add(new Object[] {until, k});
         if (bheap.size() > 4 * blocked.size() + 1024) {
             bheap.clear();
             for (Map.Entry<String, Double> e : blocked.entrySet()) bheap.add(new Object[] {e.getValue(), e.getKey()});
         }
+        return true;
     }
 
     private boolean isBlockedLocked(String ip) {
@@ -690,6 +737,238 @@ public final class XDefend {
         return m;
     }
 
+    // ---- the console side: verified answers, slam, reports (no network code here) -----------------------------------
+
+    private void applySafely(Map<String, ?> answer) {
+        try {
+            applyConsole(answer);
+        } catch (RuntimeException | StackOverflowError e) {
+            onError(new IllegalStateException("live guard: applying a console answer: " + e, e));
+        }
+    }
+
+    /** applies an answer the reporter verified (guard.js applyConsole); the guard still bounds every field */
+    void applyConsole(Map<String, ?> j) {
+        if (j == null) return;
+        List<Slam.Entry> fresh = new ArrayList<>();
+        int refused = 0;
+        synchronized (applyLock) {
+            Console.State old = cstate;
+            Mode mode = old.mode;
+            Set<String> off = old.off;
+            List<Slam.Entry> slams = old.slams;
+            Object m = j.get("mode");
+            if ("observe".equals(m)) mode = Mode.OBSERVE;
+            else if ("block".equals(m)) mode = Mode.BLOCK;
+            if (j.get("disable") instanceof List) {
+                Set<String> o = new HashSet<>();
+                for (Object x : (List<?>) j.get("disable")) if (x instanceof String && CONSOLE_TOGGLES.contains(x)) o.add((String) x);
+                off = Collections.unmodifiableSet(o);
+            }
+            if (j.get("block") instanceof List) {
+                List<?> b = (List<?>) j.get("block");
+                double ms = Console.clamp(j.get("blockSeconds"), j.containsKey("blockSeconds"), CONSOLE_BLOCK_SECONDS[0],
+                        CONSOLE_BLOCK_SECONDS[1], CONSOLE_BLOCK_SECONDS[2]) * 1000;
+                int n = Math.min(b.size(), Console.BLOCKS);
+                synchronized (this) {
+                    for (int i = 0; i < n; i++) {
+                        Object x = b.get(i);
+                        if (x instanceof String && !addBlock((String) x, ms)) refused++;
+                    }
+                }
+            }
+            // SLAM: only when the app opted in (Trap.slam) and blocking is allowed; the list replaces the old one ([] clears)
+            if (j.get("slam") instanceof List && slamOn && allowBlock) {
+                List<Slam.Entry> lst = Slam.parse((List<?>) j.get("slam"), stamp(), slamCase);
+                synchronized (this) {
+                    for (Slam.Entry e : lst) {
+                        if (!slamSeen.contains(e.id)) {
+                            if (slamSeen.size() >= Slam.SEEN_MAX) slamSeen.clear();
+                            slamSeen.add(e.id);
+                            fresh.add(e);
+                        }
+                    }
+                }
+                slams = Collections.unmodifiableList(lst);
+            }
+            cstate = new Console.State(mode, off, slams);
+        }
+        // reported after the locks: a slow or re-entrant onError never stalls or deadlocks requests
+        if (refused > 0) onError(new IllegalStateException("live guard: block table full of longer blocks; " + refused + " console blocks not added"));
+        for (Slam.Entry e : fresh) trapEvent("rule_slammed", null, e.path, e.id);
+    }
+
+    private List<Slam.Entry> activeSlams(Console.State st) {
+        if (!slamOn || !allowBlock || st.slams.isEmpty()) return Collections.emptyList();
+        double t = stamp();
+        List<Slam.Entry> out = new ArrayList<>();
+        for (Slam.Entry e : st.slams) if (e.until > t) out.add(e);
+        return out;
+    }
+
+    /** a PATH-ONLY slam the request reaches (any reading and fold, its one method); an entry with a rule too denies only
+     *  through that rule (slamRulesFor) */
+    private static Slam.Entry slamPathHit(String method, List<Slam.Entry> lst, Supplier<List<String[]>> forms) {
+        String m = method.toUpperCase(java.util.Locale.ROOT);
+        for (Slam.Entry e : lst) {
+            if (!e.path.isEmpty() && e.ruleId.isEmpty() && Slam.methodHit(e, m) && Slam.foldHit(forms.get(), e)) return e;
+        }
+        return null;
+    }
+
+    /** the rule ids slammed for THIS request: a rule-only entry for its one method; an entry with a path and a rule only
+     *  when the path and the method match too */
+    private static Set<String> slamRulesFor(String method, List<Slam.Entry> lst, Supplier<List<String[]>> forms) {
+        String m = method.toUpperCase(java.util.Locale.ROOT);
+        Set<String> out = new HashSet<>();
+        for (Slam.Entry e : lst) {
+            if (e.ruleId.isEmpty() || !Slam.methodHit(e, m)) continue;
+            if (!e.path.isEmpty() && !Slam.foldHit(forms.get(), e)) continue;
+            out.add(e.ruleId);
+        }
+        return out;
+    }
+
+    /**
+     * Reports one slam action through the reporter's optional trap side: one per (kind, source, slam) a minute, repeats
+     * ride along as a count; at most 5,000 sources a minute (drops told to onError at most once a second). Never throws;
+     * the reporter is called outside the guard's lock.
+     */
+    void trapEvent(String kind, Info info, String path, String ref) {
+        TrapReporter tr = trapper;
+        if (tr == null) return;
+        String ip = info == null ? "" : info.ip;
+        String sk = sourceKey(ip);
+        if (sk.isEmpty()) sk = "-";
+        String rk = ref == null || ref.isEmpty() ? "-" : ref;
+        String k = kind + "|" + sk + "|" + rk;
+        int count, dropped = 0;
+        synchronized (this) {
+            double t = now();
+            double[] seen = trapSeen.get(k);
+            if (seen != null && t - seen[0] < Console.TRAP_COALESCE_MS) {
+                seen[1]++;
+                return;
+            }
+            if (seen == null && trapSeen.size() >= Console.TRAP_SOURCES) {
+                String f = first(trapSeen);
+                if (t - trapSeen.get(f)[0] < Console.TRAP_COALESCE_MS) {
+                    trapDrops++;
+                    if (t - trapDropAt >= 1000 || t < trapDropAt) {
+                        dropped = trapDrops;
+                        trapDrops = 0;
+                        trapDropAt = t;
+                    }
+                    count = -1;
+                } else {
+                    trapSeen.remove(f);
+                    count = 1;
+                }
+            } else count = seen == null ? 1 : (int) seen[1] + 1;
+            if (count > 0) {
+                trapSeen.remove(k);
+                trapSeen.put(k, new double[] {t, 0});
+            }
+        }
+        if (count < 0) {
+            if (dropped > 0) onError(new IllegalStateException("live guard: too many trap sources this minute; " + dropped + " trap events dropped"));
+            return;
+        }
+        String ua = "";
+        if (info != null) {
+            String h = info.headers.get("user-agent");
+            ua = h == null ? "" : Rules.slice(h, 512);
+        }
+        final TrapInfo ti = info == null ? new TrapInfo("", 0, "", "", "", path, rk.equals("-") ? "" : rk, count)
+                : new TrapInfo(info.ip, info.asn, info.country, ua, info.method, path, rk.equals("-") ? "" : rk, count);
+        fire(() -> tr.trap(kind, ti));
+    }
+
+    /** runs one reporter call: a throw never reaches the request (onError is told) */
+    private void fire(Runnable f) {
+        try {
+            f.run();
+        } catch (RuntimeException | StackOverflowError e) {
+            onError(new IllegalStateException("live guard: reporter: " + e, e));
+        }
+    }
+
+    /** hands one rule match to the reporter (when one is plugged in) */
+    private void report(String ruleId, String action, Info info, Rules.Ctx ctx) {
+        Reporter rep = reporter;
+        if (rep == null || ctx == null) return;
+        final ReportInfo ri = new ReportInfo(info.ip, info.asn, info.country, Rules.slice(ctx.header("user-agent"), 512),
+                ctx.method, reportPath(info.url));
+        fire(() -> rep.event(ruleId, action, ri));
+    }
+
+    /** a response tripwire hit for the reporter (rule "response.tripwire"); never throws */
+    void reportTrip(String action, Info info) {
+        if (reporter == null) return;
+        try {
+            report("response.tripwire", action, info, Rules.context(info, false, maxBody));
+        } catch (RuntimeException e) {
+            onError(e);
+        }
+    }
+
+    /** Asks the console for its answer now (with a reporter); nothing in local-only mode. */
+    public void pull() {
+        Reporter rep = reporter;
+        if (rep != null) fire(rep::pull);
+    }
+
+    /** Waits at most timeoutMs for every report the reporter still has queued or in flight (tests; a graceful shutdown).
+     *  true when nothing is left (local-only: always). */
+    public boolean drain(long timeoutMs) {
+        Reporter rep = reporter;
+        if (rep == null) return true;
+        boolean[] ok = {false};
+        fire(() -> ok[0] = rep.drain(timeoutMs));
+        return ok[0];
+    }
+
+    /** Whether slams are switched on (Trap.slam) and the slams in force now. */
+    public Slam.State slam() { return new Slam.State(slamOn, activeSlams(cstate)); }
+
+    /** The rules the org switched off in its console (console toggles only), from the last verified answer. */
+    public List<String> consoleDisabled() {
+        Set<String> off = cstate.off;
+        List<String> out = new ArrayList<>();
+        for (Rules.Rule r : Rules.ALL) if (off.contains(r.id)) out.add(r.id);
+        return out;
+    }
+
+    /** Whether the guard is local-only (no reporter). */
+    public boolean local() { return reporter == null; }
+
+    /**
+     * A slammed body-reading rule covers a request carrying a body (Content-Length > 0 or Transfer-Encoding) while body
+     * inspection is off: ONE onError warning per slam (by id), never a refusal.
+     */
+    private void slamIneffective(Rules.Ctx ctx, List<Slam.Entry> sl, Set<String> sr) {
+        try {
+            String cl = Js.jsTrim(ctx.header("content-length"));
+            boolean has = !Js.jsTrim(ctx.header("transfer-encoding")).isEmpty();
+            if (!has && !cl.isEmpty() && cl.length() < 19 && Js.allIn(cl, "0123456789")) has = Long.parseLong(cl) > 0;
+            if (!has) return;
+            List<String> names = new ArrayList<>();
+            synchronized (this) {
+                for (Slam.Entry e : sl) {
+                    if (e.ruleId.isEmpty() || !sr.contains(e.ruleId) || slamWarned.contains(e.id) || !Slam.BODY_RULES.contains(e.ruleId)) continue;
+                    if (slamWarned.size() >= Slam.SEEN_MAX) slamWarned.clear();
+                    slamWarned.add(e.id);
+                    names.add(e.ruleId);
+                }
+            }
+            if (names.isEmpty()) return;
+            onError(new IllegalStateException("slam_ineffective: body inspection off: a slam on a body-reading rule (" + String.join(", ", names)
+                    + ") cannot see request bodies on this guard; only the rest of the rule (path, query) is enforced. Turn body inspection on (inspectBody) to enforce it on bodies"));
+        } catch (RuntimeException e) {
+            // a warning only: never changes the answer
+        }
+    }
+
     // ---- decide ------------------------------------------------------------------------------------------------------
 
     /** the body views an adapter hands decide: each checked whole and on its own; uninspectable = read the wrong way */
@@ -828,6 +1107,8 @@ public final class XDefend {
     }
 
     private Decision decideOrThrow(Info info) {
+        Reporter rep = reporter;
+        if (rep != null) fire(rep::tick); // queues a pull when one is due; never waits for it
         boolean blocking = mode() == Mode.BLOCK;
         double wait = 0;
         synchronized (this) {
@@ -871,36 +1152,91 @@ public final class XDefend {
             if (blocking) return new Decision(BLOCKED, "identity.denied");
             // observe mode: do NOT block; fall through to the ordinary rule checks
         }
-        Rules.Rule r = null;
-        if (info.body instanceof BodyViews && inspectBody) {
-            BodyViews bv = (BodyViews) info.body;
-            Rules.Ctx c = Rules.context(info, false, maxBody);
-            if (bv.views.isEmpty()) r = Rules.match(c, rules);
-            for (Object v : bv.views) {
-                if (v instanceof String) {
-                    c.body = (String) v;
-                    c.bodyObj = null;
-                } else {
-                    c.body = Js.jsonStringify(v);
-                    c.bodyObj = v;
-                }
-                if ((r = Rules.match(c, rules)) != null) break;
+        // SLAM (with a reporter and Trap.slam): a path Xtarwall proved for your org is denied (any mode); a slammed rule
+        // blocks even in observe mode. Checked after the decoys and the identity deny, before the rules.
+        final Console.State st = cstate;
+        final List<Slam.Entry> sl = activeSlams(st);
+        final Rules.Ctx ctx0 = !sl.isEmpty() || reporter != null ? Rules.context(info, false, maxBody) : null;
+        final String url = info.url == null ? "" : info.url;
+        final java.util.concurrent.atomic.AtomicReference<List<String[]>> sfBox = new java.util.concurrent.atomic.AtomicReference<>();
+        Supplier<List<String[]>> slamForms = () -> { // once per request, only when a slam needs it
+            if (sfBox.get() == null) sfBox.set(Slam.requestForms(ctx0.path, info.pathViews, url, slamCase));
+            return sfBox.get();
+        };
+        Set<String> sr = Collections.emptySet();
+        if (!sl.isEmpty()) {
+            // a target a slam cannot read whole (a raw '#', or a raw path past the path cap) is refused while any slam is
+            // active: never matched on a cut path, by a path slam or a forced rule (ref "": no one slam proved it)
+            boolean cut = Slam.unreadable(url);
+            if (!cut && Slam.absoluteSplit(url)) {
+                // an absolute-form target read two ways is refused while a path slam is active
+                for (Slam.Entry e : sl) if (!e.path.isEmpty()) cut = true;
             }
-            if (r == null && bv.uninspectable && uninspectOn) r = UNINSPECTABLE_RULE;
-        } else {
-            r = Rules.match(Rules.context(info, inspectBody && !(info.body instanceof BodyViews), maxBody), rules);
+            Slam.Entry sp = cut ? null : slamPathHit(ctx0.method, sl, slamForms);
+            if (cut || sp != null) return slamRefuse(info, ctx0, sp == null ? "" : sp.id);
+            sr = slamRulesFor(ctx0.method, sl, slamForms);
+            // a slammed rule never reads a cut query: a raw query past the query cap is refused (any mode); nor an
+            // absolute-form target read two ways (empty authority, '\' in the authority, WHATWG and raw paths differ)
+            if (!sr.isEmpty() && (Slam.queryLong(url) || Slam.absoluteSplit(url))) return slamRefuse(info, ctx0, "");
         }
-        if (r == null) return Decision.PASS;
-        if (hints && !HINTED.get()) hintOnce(r.id, blocking);
+        boolean slamBody = false;
+        for (String id : Slam.BODY_RULES) slamBody |= sr.contains(id);
+        final boolean forcedBody = !blocking && slamBody;
+        // body inspection off: the slammed body rule cannot see a body this request carries (warned once per slam, never
+        // refused: that would refuse every body for the slam's lifetime)
+        if (slamBody && !inspectBody) slamIneffective(ctx0, sl, sr);
+        List<Rules.Rule> forcedRules = new ArrayList<>();
+        for (Rules.Rule x : rules) if (sr.contains(x.id)) forcedRules.add(x);
+        List<Rules.Rule> active = rules;
+        if (!st.off.isEmpty()) {
+            active = new ArrayList<>();
+            for (Rules.Rule x : rules) if (!st.off.contains(x.id) || sr.contains(x.id)) active.add(x);
+        }
+        final boolean isViews = info.body instanceof BodyViews && inspectBody;
+        final BodyViews bv = isViews ? (BodyViews) info.body : null;
+        // a slammed body-reading rule: a body cut at maxBody or not readable as text (a body handed to decide whole, not
+        // the adapter's views, which are read whole) is refused in any mode; the rule would read only its head. So is a
+        // body the adapter did not read whole when an operator disable toggle dropped its unread mark (info.bodyUnread)
+        boolean bodyCut = false;
+        if (slamBody && inspectBody && !isViews && info.body != null) bodyCut = Rules.context(info, true, maxBody).truncated;
+        if (slamBody && inspectBody && info.bodyUnread) bodyCut = true;
+        Rules.Rule r = null;
+        boolean forced = false;
+        if (!blocking && !forcedRules.isEmpty()) {
+            r = matchBody(info, bv, forcedRules);
+            forced = r != null;
+        }
+        if (r == null) {
+            r = matchBody(info, bv, active);
+            if (r == null && isViews && bv.uninspectable && uninspectOn) {
+                r = UNINSPECTABLE_RULE; // after every rule: a body read the wrong way
+                forced = forcedBody;    // a slammed body-reading rule refuses it in observe mode too
+            }
+        }
+        if (r == null && bodyCut) {
+            // the cut body under a slammed body-reading rule: 403, rule body.unscanned (as guard.js answers it)
+            emit(() -> buildEvent("rule_match", "blocked", UNSCANNED, "", info));
+            report(UNSCANNED, "blocked", info, ctx0);
+            return new Decision(BLOCKED, UNSCANNED, false, forcedBody);
+        }
+        if (r == null) return forcedBody ? new Decision(null, null, false, true) : Decision.PASS;
+        // an observe-only match of another rule never skips the body refusal a slammed body-reading rule forces (a body
+        // read the wrong way, or cut): 403, the matched rule kept and reported as observed
+        boolean bodyRefused = !blocking && !forced && r != UNINSPECTABLE_RULE
+                && (forcedBody && isViews && bv.uninspectable && uninspectOn || bodyCut);
+        final String action = blocking || forced ? "blocked" : "observed";
+        if (reporter == null && hints && !HINTED.get()) hintOnce(r.id, blocking || forced);
         // onEvent sink: a rule match (ref null, ruleId = the rule id). The synthetic body.uninspectable rule does NOT
         // emit (matching the JS oracle + Go/Python, where among the body.* rules only body.unscanned reaches onEvent;
-        // body.unscanned is emitted at the adapter level in answer()). Every real rule emits, in BOTH modes.
+        // body.unscanned is emitted at the adapter level in answer()). Every real rule emits, in BOTH modes. The reporter
+        // gets the same matches.
         if (r != UNINSPECTABLE_RULE) {
-            final String action = blocking ? "blocked" : "observed";
             final String rid = r.id;
             emit(() -> buildEvent("rule_match", action, rid, "", info));
+            report(rid, action, info, ctx0);
         }
-        if (!blocking) return new Decision(null, r.id);
+        if (forced || bodyRefused) return new Decision(BLOCKED, r.id, false, forcedBody);
+        if (!blocking) return new Decision(null, r.id, false, forcedBody);
         synchronized (this) {
             try {
                 noteMatch(info.ip);
@@ -909,6 +1245,32 @@ public final class XDefend {
             }
         }
         return new Decision(BLOCKED, r.id);
+    }
+
+    private Decision slamRefuse(Info info, Rules.Ctx ctx0, String ref) {
+        emit(() -> buildEvent("slam_blocked", "blocked", "", ref, info));
+        trapEvent("slam_blocked", info, reportPath(info.url), ref);
+        return new Decision(BLOCKED, null);
+    }
+
+    /** the rules over the body as decide reads it: the adapter's views each whole and on their own (the first that
+     *  matches decides), else the body handed to decide */
+    private Rules.Rule matchBody(Info info, BodyViews bv, List<Rules.Rule> rs) {
+        if (bv == null) return Rules.match(Rules.context(info, inspectBody && !(info.body instanceof BodyViews), maxBody), rs);
+        Rules.Ctx c = Rules.context(info, false, maxBody);
+        if (bv.views.isEmpty()) return Rules.match(c, rs);
+        for (Object v : bv.views) {
+            if (v instanceof String) {
+                c.body = (String) v;
+                c.bodyObj = null;
+            } else {
+                c.body = Js.jsonStringify(v);
+                c.bodyObj = v;
+            }
+            Rules.Rule r = Rules.match(c, rs);
+            if (r != null) return r;
+        }
+        return null;
     }
 
     // ---- adapters: read a request the way the app will, put the body back --------------------------------------------
@@ -984,6 +1346,7 @@ public final class XDefend {
         boolean read, uninspectable;
         List<BodyPart> parts;
         boolean tarpit;
+        boolean partUnscanned; // a multipart part the scanner could not fully inspect, or a read that failed part way
 
         /** true = the answer from {@link XDefend#answer} should go out after one tarpit wait (see Decision#tarpit) */
         public boolean tarpit() { return tarpit; }
@@ -1170,7 +1533,14 @@ public final class XDefend {
         ins.uninspectable = bv != null && bv.uninspectable;
         if (bv != null && (!bv.views.isEmpty() || bv.uninspectable)) info.body = bv;
         if (unread.equals("too-large") && !tooLargeOn || unread.equals("encoding") && !encodingOn
-                || unread.equals("unscanned") && !unscannedOn) unread = "";
+                || unread.equals("unscanned") && !unscannedOn) {
+            unread = "";
+            info.bodyUnread = true; // a slammed body-reading rule still refuses it (decide)
+        }
+        // also with strictUploads off or body.unscanned disabled: a part the guard could not inspect (opaque binary, a
+        // read that failed part way) is unread for a slammed body-reading rule; so is a body read the wrong way with
+        // body.uninspectable disabled
+        if (ins.partUnscanned || bv != null && bv.uninspectable && !uninspectOn) info.bodyUnread = true;
         ins.unread = unread;
         return ins;
     }
@@ -1213,6 +1583,8 @@ public final class XDefend {
         ins.whole = whole;
         ins.replay = new SequenceInputStream(new ByteArrayInputStream(data), rest);
         Body.Info bi = Body.bodyInfo(kind, enc, data, whole, ct, maxRead);
+        // opaque binary bytes were never inspected: unread for a slammed body-reading rule (REVIEW-AUTO-XD034 3)
+        if (bi.opaque) ins.partUnscanned = true;
         return new Object[] {new BodyViews(bi.views, !bi.ok), bi.unread};
     }
 
@@ -1237,12 +1609,14 @@ public final class XDefend {
         } catch (IOException e) {
             onError(e);
             rest = failing(e);
+            ins.partUnscanned = true;
         }
         ins.replay = new SequenceInputStream(sp.reader(), rest);
         if (over) return new Object[] {new BodyViews(null, false), (strictUploads && !tooLargeOn && unscannedOn) ? "unscanned" : "too-large"}; // stopped at maxUpload: strict + body.too-large off still fails closed (F5 sibling)
         scan.feed(buf, 0, true);
         if (scan.seen == 0) return new Object[] {new BodyViews(null, false), ""};
         Multipart.Result res = scan.result();
+        if (scan.unscanned) ins.partUnscanned = true;
         if (!res.bad && !res.tooLarge && scan.complete()) ins.parts = Collections.unmodifiableList(new ArrayList<>(scan.slices));
         // strict uploads, enabled-aware so the downstream gate cannot drop the block (F5). A part the guard could not
         // fully inspect — an opaque binary part (scan.unscanned) OR a scanned field past the read budget (res.tooLarge,
@@ -1270,10 +1644,13 @@ public final class XDefend {
             // event). unread=="unscanned" already implies strictUploads + body.unscanned enabled (inspect drops it
             // otherwise). Only body.unscanned reaches onEvent — never body.too-large / body.encoding / body.uninspectable.
             if (resp == null && d.rule() == null && ins.unread.equals("unscanned")) {
-                final String action = mode() == Mode.BLOCK ? "blocked" : "observed";
+                final String action = mode() == Mode.BLOCK || d.forcedBody ? "blocked" : "observed";
                 emit(() -> buildEvent("rule_match", action, UNSCANNED, null, ins.info));
+                if (reporter != null) report(UNSCANNED, action, ins.info, Rules.context(ins.info, false, maxBody));
             }
-            if (resp == null && !ins.unread.isEmpty() && mode() == Mode.BLOCK) {
+            // after every rule and view; a slammed body-reading rule (d.forcedBody) answers as block mode does in observe
+            // mode too
+            if (resp == null && !ins.unread.isEmpty() && (mode() == Mode.BLOCK || d.forcedBody)) {
                 // body.unscanned -> 403 Forbidden (matching body.uninspectable), encoding -> 415, else 413
                 resp = ins.unread.equals("encoding") ? UNSUPPORTED_ENCODING
                         : ins.unread.equals("unscanned") ? BLOCKED : PAYLOAD_TOO_LARGE;

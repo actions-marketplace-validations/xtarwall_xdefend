@@ -483,8 +483,55 @@ export function slamReadings(p) {
   const r2 = "/" + kept.map((s) => s.split(";", 1)[0]).filter((s) => s !== "").join("/");
   return r1 === r2 ? [r1] : [r1, r2];
 }
-/** every reading of a request path under every fold, computed ONCE per request (then compared with each slam) */
-const slamRequestForms = (p, caseSensitive) => slamReadings(p).map((r) => slamFolds(r, caseSensitive));
+// ---- path parameters read from the RAW target (XD035, the JVM's REVIEW-AUTO-XD034 1, 2, 4, 8) ---------------------------
+/** a ';' that starts a path parameter in a RAW segment: a raw ';', or an encoded one (%3B, any case, also nested:
+ *  %253B, %25253B, ...); only a raw '/' ends a segment */
+const RAW_PARAM = /;|%(?:25)*3b/i;
+/** each RAW path segment cut at its first raw or encoded ';' (before any percent-decoding, so an encoded '/' inside a
+ *  parameter, '/admin;%2Fx' or '/a;token=x%2FS3CR3T/.env', can never read as a segment boundary) */
+export function cutRawParams(raw) {
+  const s = String(raw);
+  if (!RAW_PARAM.test(s)) return s;
+  return s.split("/").map((seg) => { const m = RAW_PARAM.exec(seg); return m ? seg.slice(0, m.index) : seg; }).join("/");
+}
+/** the raw path of a request target: absolute form resolved, query and fragment cut, never decoded */
+function rawPathOf(url) {
+  let raw = String(url ?? "") || "/";
+  if (/^https?:\/\//i.test(raw)) raw = absolutePathSearch(raw);
+  const q = raw.search(/[?#]/);
+  return q >= 0 ? raw.slice(0, q) : raw;
+}
+/** the extra reading a servlet container (or any app that reads ';params' before decoding) routes on: the raw path with
+ *  each segment's parameters cut BEFORE percent-decoding, then decoded once ('/admin;%2Fx' reads '/admin'; decoding
+ *  first makes it '/admin;/x' -> '/admin/x'). null when the raw path carries no raw or encoded ';'. */
+export function slamRawReading(url) {
+  const raw = rawPathOf(url);
+  return RAW_PARAM.test(raw) ? lenientDecode(cutRawParams(raw)) : null;
+}
+/** the second raw reading (REVIEW-AUTO-XD035 1): each RAW segment cut ONLY at a literal ';' (an encoded %3B stays part of
+ *  the segment), then decoded once, so R2 resolves dots with a decoded ';' kept ('/api/x/..%3B/../../admin;%2Fx' reads
+ *  '/api/admin'). null when the raw path carries no literal ';' (R2 of the decoded path already covers it). */
+export function slamLiteralReading(url) {
+  const raw = rawPathOf(url);
+  return raw.includes(";") ? lenientDecode(raw.split("/").map((seg) => seg.split(";", 1)[0]).join("/")) : null;
+}
+/** the path a reporter (events, trap events) sends to the console, built from the RAW target: absolute form resolved,
+ *  query and fragment cut, capped at the path cap the rules read, each raw segment cut at its first raw or encoded ';',
+ *  decoded, any decoded ';' cut too, then the event path shape (leading '/', printable ASCII, 512). A jsessionid or any
+ *  other path parameter never leaves the server ('/a;token=x%2FS3CR3T/.env' is '/a/.env'). The local onEvent feed keeps
+ *  the decoded request path, as before. */
+export function reportPath(url) {
+  const d = lenientDecode(cutRawParams(rawPathOf(url).slice(0, CONSTANTS.pathMax))).split("/").map((seg) => seg.split(";", 1)[0]).join("/");
+  return (d.startsWith("/") ? d : "/").replace(/[^!-~]/g, "").slice(0, 512) || "/";
+}
+/** every reading of a request under every fold, computed ONCE per request (then compared with each slam): the rules'
+ *  decoded path and, when the raw target carries a path parameter, the raw ';params' readings (cut at a raw or encoded
+ *  ';', and cut at a literal ';' only; a slam only ever denies more, so the union is compared) */
+function slamRequestForms(p, caseSensitive, url) {
+  const rs = slamReadings(p);
+  if (url !== undefined) for (const rr of [slamRawReading(url), slamLiteralReading(url)]) if (rr !== null) for (const r of slamReadings(rr)) if (!rs.includes(r)) rs.push(r);
+  return rs.map((r) => slamFolds(r, caseSensitive));
+}
 /** whether a request (its readings x folds) reaches a slam's path under the same fold */
 function slamFoldHit(forms, s) {
   for (const f of forms) for (let i = 0; i < f.length; i++) if (f[i] === s.folds[i]) return true;
@@ -562,15 +609,17 @@ async function workerReadPrefix(stream, max) {
   for (const x of parts) { all.set(x, o); o += x.byteLength; }
   return { bytes: all, more: n > max };
 }
-/** Express / node:http: true when the request carries a body (Content-Length > 0, or a Transfer-Encoding) that no body
- *  parser consumed: req.body undefined (Express 5, or no parser before the guard), or an empty {} the parser left
- *  without reading the stream (Express 4's body-parser for a type it does not take: no req._body, stream not ended). */
+/** Express / node:http: true when the request carries a body (Content-Length > 0, or a Transfer-Encoding; on HTTP/2,
+ *  which needs neither, any request whose stream did not end with its headers) that no body parser consumed: req.body
+ *  undefined (Express 5, or no parser before the guard), or an empty {} the parser left without reading the stream
+ *  (Express 4's body-parser for a type it does not take: no req._body, stream not ended). */
 function expressBodyUnread(req) {
   try {
     const h = req.headers || {};
     const cl = Number(String(h["content-length"] ?? "").trim() || "0");
     const te = String(h["transfer-encoding"] ?? "").trim();
-    if (!((Number.isFinite(cl) && cl > 0) || te)) return false;
+    const h2 = Number(req.httpVersionMajor) >= 2 && req.stream?.endAfterHeaders !== true;
+    if (!((Number.isFinite(cl) && cl > 0) || te || h2)) return false;
     const b = req.body;
     if (b === undefined || b === null) return true;
     if (req._body === true || req.readableEnded === true) return false;
@@ -1071,9 +1120,11 @@ export function createLiveGuard(opts = {}) {
   }
 
   /** apply a console answer the reporter verified (signature, time window, org). The guard still bounds it: only
-   *  "observe" or "block" as a mode, only CONSOLE_TOGGLES switched off, at most 1,000 blocks, each at most a day. */
+   *  "observe" or "block" as a mode, only CONSOLE_TOGGLES switched off, at most 1,000 blocks, each at most a day.
+   *  Returns the trap events it started (rule_slammed), so the reporter's promise (a Worker's waitUntil) holds them. */
   function applyConsole(j) {
-    if (!j || typeof j !== "object") return;
+    const work = [];
+    if (!j || typeof j !== "object") return work;
     if (j.mode === "observe" || j.mode === "block") consoleMode = j.mode;
     if (Array.isArray(j.disable)) consoleOff = new Set(j.disable.filter((id) => CONSOLE_TOGGLES.includes(id)));
     if (Array.isArray(j.block)) {
@@ -1086,10 +1137,12 @@ export function createLiveGuard(opts = {}) {
       for (const s of list) if (!slamSeen.has(s.id)) {
         if (slamSeen.size >= 1000) slamSeen.clear();
         slamSeen.add(s.id);
-        trapEvent("rule_slammed", {}, s.path, s.id);
+        const w = trapEvent("rule_slammed", {}, s.path, s.id);
+        if (w) work.push(w);
       }
       slams = list;
     }
+    return work;
   }
   let slams = [];                  // the active slam list (last verified answer carrying `slam`)
   const slamSeen = new Set();      // slam ids already reported as applied
@@ -1126,6 +1179,7 @@ export function createLiveGuard(opts = {}) {
     } catch { /* fail open: a warning only */ }
   }
   const trapSeen = new Map();      // action|source|ref -> { at, n }: one event a minute, repeats ride along as a count
+  let trapDrops = 0, trapDropAt = -Infinity;  // trap sources dropped at the cap: onError once a second with the count
   /** report one slam action through the reporter's optional trap(); minimal fields only. Never throws. */
   function trapEvent(kind, info, path, ref) {
     if (!reporter || typeof reporter.trap !== "function") return null;
@@ -1133,7 +1187,12 @@ export function createLiveGuard(opts = {}) {
     if (s && t - s.at < TRAP_COALESCE_MS) { s.n++; return null; }
     if (!s && trapSeen.size >= TRAP_SOURCES) {
       const [ok, ov] = trapSeen.entries().next().value;
-      if (t - ov.at < TRAP_COALESCE_MS) { onError(new Error("live guard: too many trap sources this minute; event dropped")); return null; }
+      if (t - ov.at < TRAP_COALESCE_MS) {
+        // counted, and told at most once a second with the count: never one onError per dropped event
+        trapDrops++;
+        if (t - trapDropAt >= 1000 || t < trapDropAt) { const n = trapDrops; trapDrops = 0; trapDropAt = t; onError(new Error(`live guard: too many trap sources this minute; ${n} trap events dropped`)); }
+        return null;
+      }
       trapSeen.delete(ok);
     }
     const count = s ? s.n + 1 : 1;
@@ -1209,7 +1268,7 @@ export function createLiveGuard(opts = {}) {
     } catch (e) { onError(e); return null; }
   }
   // the reporter gets the only way to apply an answer, once, here; it is never exposed on the guard
-  if (reporter) reporter.attach(Object.freeze({ apply: (j) => { try { applyConsole(j); } catch (e) { onError(e); } }, onError }));
+  if (reporter) reporter.attach(Object.freeze({ apply: (j) => { try { return applyConsole(j); } catch (e) { onError(e); return []; } }, onError }));
 
   /** decide one request. info = { method, url, headers, ip, asn?, country?, body? }. Never throws.
    *  @returns {Promise<{ respond: null | { status: number, text: string, headers?: object }, tasks: Promise<unknown>[], rule: string | null }>} */
@@ -1283,7 +1342,10 @@ export function createLiveGuard(opts = {}) {
       // SLAM: a path Xtarwall proved for your org is denied (any mode); a slammed rule blocks even in observe mode
       const sl = activeSlams();
       let sf = null;
-      ctx.slamForms = () => (sf ??= slamRequestForms(ctx.path, slamCase));  // once per request, only when a slam needs it
+      // the path reporters send (raw target, ';params' cut): built at most once, only when something is reported
+      let rp;
+      const rpath = () => (rp ??= reportPath(info.url));
+      ctx.slamForms = () => (sf ??= slamRequestForms(ctx.path, slamCase, info.url));  // once per request, only when a slam needs it
       // a target a slam cannot read whole (a raw '#', or a raw path past the cap the rules read) is refused while any
       // slam is active: never matched on a cut path, by a path slam or a forced rule (ref null: no one slam proved it)
       // an absolute-form target read two ways (empty authority, '\' in the authority, WHATWG and raw paths differ) is
@@ -1292,7 +1354,7 @@ export function createLiveGuard(opts = {}) {
       const sp = cut ? null : sl.length ? slamPathHit(ctx, sl) : null;
       const slamRefuse = (ref) => {
         emitEvent(() => ({ type: "slam_blocked", action: "blocked", ruleId: null, ref, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
-        const q = trapEvent("slam_blocked", info, path, ref); if (q) tasks.push(q); return { respond: respond(R.blocked), tasks, rule: null };
+        const q = trapEvent("slam_blocked", info, rpath(), ref); if (q) tasks.push(q); return { respond: respond(R.blocked), tasks, rule: null };
       };
       if (cut || sp) return slamRefuse(sp ? sp.id : null);
       const sr = sl.length ? slamRulesFor(ctx, sl) : new Set();
@@ -1328,7 +1390,7 @@ export function createLiveGuard(opts = {}) {
           if (local && hints && !hinted) hintOnce("body.unscanned", action);
           emitEvent(() => ({ type: "rule_match", action, ruleId: "body.unscanned", ref: null, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
           if (reporter) {
-            const q = fire(() => reporter.event("body.unscanned", action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), method: ctx.method, path }));
+            const q = fire(() => reporter.event("body.unscanned", action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), method: ctx.method, path: rpath() }));
             if (q) tasks.push(q);
           }
           return { respond: action === "blocked" ? respond(R.blocked) : null, tasks, rule: "body.unscanned" };
@@ -1342,7 +1404,7 @@ export function createLiveGuard(opts = {}) {
       if (local && hints && !hinted) hintOnce(r.id, action);
       emitEvent(() => ({ type: "rule_match", action, ruleId: r.id, ref: null, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
       if (reporter) {
-        const q = fire(() => reporter.event(r.id, action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), method: ctx.method, path }));
+        const q = fire(() => reporter.event(r.id, action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), method: ctx.method, path: rpath() }));
         if (q) tasks.push(q);
       }
       if (bodyRefused) return { respond: respond(R.blocked), tasks, rule: r.id };
@@ -1379,7 +1441,7 @@ export function createLiveGuard(opts = {}) {
     if (!onEvent && !reporter) return out;
     const f = tripFields(info);
     if (onEvent) { const q = fire(() => onEvent(Object.freeze({ type: "response_tripwire", action, ruleId: null, ref: String(count), method: f.method, path: f.path, ip: info.ip, asn: info.asn, country: info.country, userAgent: f.userAgent, timestamp: now() }))); if (q) out.push(q); }
-    if (reporter) { const q = fire(() => reporter.event("response.tripwire", action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: f.userAgent, method: f.method, path: f.path })); if (q) out.push(q); }
+    if (reporter) { const q = fire(() => reporter.event("response.tripwire", action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: f.userAgent, method: f.method, path: reportPath(info.url) })); if (q) out.push(q); }
     return out;
   }
   /** a response the tripwire could NOT (fully) scan: a content-encoded body ("encoding"), a declared charset this runtime

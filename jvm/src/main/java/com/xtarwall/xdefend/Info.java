@@ -30,6 +30,9 @@ public final class Info {
     final List<String> pathViews = new ArrayList<>();
     /** the framework's own request object (the servlet filter sets the HttpServletRequest), or null */
     Object request;
+    /** the adapter did not read the body whole (past maxRead, a content encoding, a part it could not inspect) or read it
+     *  the wrong way, and an operator disable toggle dropped that mark: a slammed body-reading rule still refuses it */
+    boolean bodyUnread;
 
     private Info() {}
 

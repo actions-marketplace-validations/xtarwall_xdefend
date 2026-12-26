@@ -133,6 +133,16 @@ class XDefendMiddleware(object):
                     cl = int(request.META.get("CONTENT_LENGTH") or "")
                 except ValueError:
                     cl = None
+                if hasattr(request, "_body"):
+                    # an earlier middleware read request.body: Django kept every byte and reset the stream to them,
+                    # so those bytes are scanned (and the view's own parse reads the same copy)
+                    import io
+                    request._stream = spool_stream(io.BytesIO(request._body), len(request._body), scan)
+                    return True
+                if getattr(request, "_read_started", False) or hasattr(request, "_post") or hasattr(request, "_files"):
+                    # an earlier middleware read request.POST / FILES (or the raw stream): the view gets that cached
+                    # parse and the stream is spent, so the body was never scanned (unscanned under a slammed body rule)
+                    return False
                 request._stream = spool_stream(request._stream, cl, scan)
                 return True
             info = info_from_environ(self.guard, request.META, read_body, read_all)

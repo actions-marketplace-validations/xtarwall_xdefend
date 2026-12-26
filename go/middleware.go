@@ -44,6 +44,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"strings"
 )
@@ -201,11 +202,14 @@ func (g *Guard) InfoFrom(r *http.Request) (info Info, unread string) {
 	if bv.views != nil || bv.uninspectable {
 		info.Body = bv
 	}
-	if unread == "too-large" && !g.tooLargeOn || unread == "encoding" && !g.encodingOn || unread == "unscanned" && !g.unscannedOn {
+	// ("unscanned" is only ever set with body.unscanned on, so it needs no toggle check here)
+	if unread == "too-large" && !g.tooLargeOn || unread == "encoding" && !g.encodingOn {
 		unread = ""
 		info.bodyUnread = true // a slammed body-reading rule still refuses it (Decide)
 	}
-	if bv.uninspectable && !g.uninspectOn {
+	if bv.uninspectable && !g.uninspectOn || bv.unscanned {
+		// also with StrictUploads off or body.unscanned disabled, and with no views at all: a part the guard could not
+		// inspect is unread for a slammed body-reading rule
 		info.bodyUnread = true
 	}
 	return info, unread
@@ -213,25 +217,64 @@ func (g *Guard) InfoFrom(r *http.Request) (info Info, unread string) {
 
 // readPlain reads up to MaxRead+1 bytes of a body that is not multipart (put back for the next handler).
 func (g *Guard) readPlain(kind, enc string, r *http.Request, ct string) (bodyViews, string) {
+	preParsed := formParsedBefore(r, ct)
 	raw, whole, err := readBody(r, g.maxRead)
 	if err != nil {
 		g.onError(err)
 	}
-	views, ok, unread := bodyInfo(kind, enc, raw, whole, ct, g.maxRead)
-	return bodyViews{views: views, uninspectable: !ok}, unread
+	views, ok, unread, opaque := bodyInfo(kind, enc, raw, whole, ct, g.maxRead)
+	// an opaque binary plain body is unscanned (InfoFrom marks it unread for a slammed body rule); never a strict-uploads
+	// refusal, which covers multipart parts only
+	// a declared body that gave no bytes (an outer handler already read r.Body), a read error, a form an outer handler
+	// already parsed, or a body read whole that is shorter than its known length was never (fully) scanned
+	unscanned := opaque || err != nil || len(raw) == 0 && bodyDeclared(r) || preParsed || whole && shortOfLength(r, int64(len(raw)))
+	return bodyViews{views: views, uninspectable: !ok, unscanned: unscanned}, unread
+}
+
+// formParsedBefore: an outer handler already parsed the form the app reads, so the bytes left in r.Body are not what
+// the app acts on: a multipart form (r.MultipartForm), or an urlencoded one (r.PostForm; ParseForm reads the body only
+// for that media type and sets PostForm to an empty map for every other type without reading anything, so a JSON body
+// behind an r.FormValue call, or a multipart body behind a bare r.ParseForm, is still scanned as before; r.FormValue
+// on a multipart body parses it and sets r.MultipartForm, which counts).
+func formParsedBefore(r *http.Request, ct string) bool {
+	if r.MultipartForm != nil {
+		return true
+	}
+	if r.PostForm == nil {
+		return false
+	}
+	mt, _, err := mime.ParseMediaType(ct)
+	return err == nil && mt == "application/x-www-form-urlencoded"
+}
+
+// shortOfLength: a body read to its end gave fewer bytes than its known Content-Length (an outer handler read the rest
+// first; net/http itself fails a short body with io.ErrUnexpectedEOF).
+func shortOfLength(r *http.Request, n int64) bool {
+	return r.ContentLength > 0 && n < r.ContentLength
+}
+
+// bodyDeclared: the request says it carries a body: a Content-Length other than 0 (-1 = unknown, HTTP/2 or chunked),
+// a Transfer-Encoding, or a multipart form an outer handler already parsed.
+func bodyDeclared(r *http.Request) bool {
+	return r.ContentLength != 0 || len(r.TransferEncoding) > 0 || r.MultipartForm != nil
 }
 
 // readMultipart feeds the whole body (up to MaxUpload) to the scanner and a spooled copy the next handler reads,
 // followed by whatever the guard left unread.
 func (g *Guard) readMultipart(scan *multipartScan, r *http.Request) (bodyViews, string) {
+	// recorded first: a form an outer handler already parsed is what the app reads, whatever the guard scans after it
+	// (OR-ed into unscanned on every return; never into the "unscanned" marker, so StrictUploads alone is unchanged)
+	preParsed := formParsedBefore(r, r.Header.Get("Content-Type"))
 	orig := r.Body
 	sp := &spool{}
 	buf := make([]byte, 32<<10)
 	var rest io.Reader = orig
-	over := false
+	over, readErr := false, false
+	var total int64
 	for {
 		n, err := orig.Read(buf)
 		if n > 0 {
+			total += int64(n)
 			sp.write(buf[:n])
 			scan.feed(buf[:n], false)
 			if scan.overLimit() {
@@ -245,6 +288,7 @@ func (g *Guard) readMultipart(scan *multipartScan, r *http.Request) (bodyViews, 
 		if err != nil {
 			g.onError(err)
 			rest = errReader{err}
+			readErr = true
 			break
 		}
 	}
@@ -252,15 +296,20 @@ func (g *Guard) readMultipart(scan *multipartScan, r *http.Request) (bodyViews, 
 	if over {
 		// the guard stopped at MaxUpload; the rest goes to the handler uninspected
 		if g.strictUploads && !g.tooLargeOn && g.unscannedOn {
-			return bodyViews{}, "unscanned" // strict + body.too-large off: fail closed, don't release the un-scanned remainder (F5 sibling)
+			return bodyViews{unscanned: preParsed}, "unscanned" // strict + body.too-large off: fail closed, don't release the un-scanned remainder (F5 sibling)
 		}
-		return bodyViews{}, "too-large"
+		return bodyViews{unscanned: preParsed}, "too-large"
 	}
 	scan.feed(nil, true)
 	if scan.seen == 0 {
-		return bodyViews{}, ""
+		// a declared body that gave no bytes (an outer handler already ran r.ParseMultipartForm / read r.Body) was
+		// never scanned: unscanned, so a slammed body rule refuses it (nothing changes with no slam)
+		return bodyViews{unscanned: readErr || bodyDeclared(r) || preParsed}, ""
 	}
 	views, bad, tooLarge := scan.result()
+	// a pre-parsed form, or a body read to its end shorter than its known length (an outer handler read the first part):
+	// the guard scanned only trailing bytes, so a slammed body rule refuses it
+	unscanned := scan.unscanned || readErr || preParsed || !readErr && shortOfLength(r, total)
 	// strict uploads: ANY part the guard could not fully inspect — an opaque binary part (scan.unscanned) OR bytes past
 	// the read budget (tooLarge) — fails closed, decided here INDEPENDENTLY of body.too-large. The marker is chosen by
 	// which rule is ENABLED, so the downstream enabled-state gate cannot drop the block: with body.unscanned on it is
@@ -268,14 +317,14 @@ func (g *Guard) readMultipart(scan *multipartScan, r *http.Request) (bodyViews, 
 	// body.unscanned does not lose a too-large block (F5 inverse). Outside strict mode the too-large outcome is unchanged.
 	if g.strictUploads && !bad && (scan.unscanned || tooLarge) {
 		if g.unscannedOn {
-			return bodyViews{views: views, uninspectable: bad}, "unscanned"
+			return bodyViews{views: views, uninspectable: bad, unscanned: unscanned}, "unscanned"
 		}
 		// body.unscanned disabled: fall through so a too-large keeps "too-large" (and an opaque-only part releases)
 	}
 	if tooLarge {
-		return bodyViews{views: views, uninspectable: bad}, "too-large"
+		return bodyViews{views: views, uninspectable: bad, unscanned: unscanned}, "too-large"
 	}
-	return bodyViews{views: views, uninspectable: bad}, ""
+	return bodyViews{views: views, uninspectable: bad, unscanned: unscanned}, ""
 }
 
 // requestTarget is the raw target the server read (never a decoded path). An absolute-form target ("GET

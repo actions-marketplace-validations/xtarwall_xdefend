@@ -1,0 +1,93 @@
+# XDefend console plug-in for the JVM (`com.xtarwall:xdefend-console`)
+
+The optional plug-in that connects the XDefend JVM guard (`com.xtarwall:xdefend`) to your Xtarwall console. It is the
+ONLY XDefend JVM code that talks to the network; the guard itself has none. JDK only (`java.net.http`), Java 17+.
+**It needs `com.xtarwall:xdefend` 0.1.11 or later** (the first core release with the `Reporter` interface; 0.1.10 and
+older have none, so pin the core at 0.1.11+ if you declare it yourself).
+
+```xml
+<dependency>
+  <groupId>com.xtarwall</groupId>
+  <artifactId>xdefend-console</artifactId>
+  <version>0.1.9</version>
+</dependency>
+```
+
+```java
+import com.xtarwall.xdefend.*;
+import com.xtarwall.xdefend.console.Console;
+
+Console console = new Console(new Console.Settings()
+        .consoleUrl(System.getenv("XTARWALL_CONSOLE_URL"))
+        .orgId(System.getenv("XTARWALL_ORG_ID"))
+        .tripKey(System.getenv("XTARWALL_TRIP_KEY")));   // keep the trip key on your server
+XDefend guard = XDefend.create(new Options().reporter(console).trap(new Trap().slam(true)));
+```
+
+One `Console` per guard (a second guard is refused). Settings: `consoleUrl` (https; plain http only to localhost,
+127.0.0.1 or [::1]; no user-info, query or fragment), `orgId` (UUID), `tripKey` (base64url, at least 32 bytes),
+`pullSeconds` (30; 0 = never; max 3600), `timeoutMs` (3000; 100..30000), `maxInFlight` (16; 1..256), `coalesceMs`
+(5000; 0..60000), `onError` (default: the guard's onError), `transport` (your own HTTP stack, or a fake in tests), `now`.
+
+## What it sends, and nothing else
+
+| Call | URL | Body |
+|---|---|---|
+| event | `<console>/api/defend/event` | `v, orgId, eventId, ruleId, action, count, observedAt, source{ip, asn, country, userAgent, method, path}` |
+| pull | `<console>/api/defend/pull` | `v, orgId, kind:"pull"` |
+| trap | `<console>/api/defend/trap` | `v, orgId, eventId, kind (rule_slammed / slam_blocked), ref, count, observedAt, source{...}` |
+
+Each is signed: `x-xtarwall-defend-signature: t=<unix s>,v1=<hex HMAC-SHA256(K, "<t>.<body>")>` with
+K = HMAC-SHA256(trip key, `"dh-defend-v1"`). The path never carries a query or `;params`; never a body, cookie, session
+or other header. Strings are cut before sending (ip 64, country 8, user agent 512, method 16, path 512). No system or
+environment proxy, no redirect followed: the signed telemetry goes only to the console URL you configured.
+
+## What it accepts
+
+Any 200 (event, pull or trap) may carry an answer. It reaches the guard ONLY when exactly one signature header matches
+`t=<1..12 digits>,v1=<64 hex>`, `|now - t| <= 300 s`, the declared and actual length is at most 1,000,000 bytes (a larger
+declared body is never read), the HMAC over the EXACT body bytes verifies (constant time), the JSON parses (the
+plug-in's own bounded parser: at most 64 levels) and `orgId` is yours. Per field (`mode`, `disable`, `block` with
+`blockSeconds`, `slam`) the newest signed `t` of an answer that carried it wins: an older field is dropped, the others
+apply, checked and applied under one lock; the same `t` re-applies. A pull answer with a dropped field makes the next
+pull due in 1 s, once per pull cycle. The guard then bounds every field again.
+
+## Never in the request path
+
+Every guard call only queues work for the plug-in's daemon threads. At most `maxInFlight` POSTs run at once, one slot
+kept for the pull (events and trap events share the rest in one FIFO, a finishing POST hands its slot to the head; with
+`maxInFlight(1)` the pull goes to the head of the queue). Repeats of one (rule, action, source key: IPv4, IPv6 /64,
+IPv4-mapped as IPv4) within `coalesceMs` ride along as one event with a count; at most 5,000 sources wait, at most 312
+from one IPv4 /24 or IPv6 /48 and 500 from one IPv4 /16 or IPv6 /32 (all non-IP sources one bucket). One batch of an
+entry is in flight at a time; a 429 / 5xx / unreachable console is retried at most 3 times (2, 4, 8 s) with the SAME
+event id and count, then dropped. Trap events: at most 256 outstanding, 3 retries (1, 2, 4 s), same event id. Drops at a
+cap reach onError at most once a second with a count. `guard.drain(ms)` waits for what is queued (graceful shutdown).
+The default transport puts ONE deadline (`timeoutMs`) over the whole exchange, the body included: a console that sends
+its headers and then stalls the body fails that POST at the timeout (retryable), so it never holds a slot or the next
+pull. A body that is not wanted (not a 200, or a declared length past the cap) is never read.
+
+## Decoy touches
+
+The JVM decoy guard answers a touch locally and emits a `decoy_hit` event; `DecoyReporter` reports it to the
+`reportUrl` the console gave you (signed with the raw trip key, `x-xtarwall-signature`), retried at most 4 times within
+20 s (Retry-After honoured), the same trip id each attempt, at most 256 outstanding and 100 waiting to retry; one IPv4
+/24 or IPv6 /48 holds at most 1/16 of each (16 outstanding, 6 waiting) and one IPv4 /16 or IPv6 /32 at most 1/10 (25,
+10), at any `coalesceMs`, so one network on a slow console never crowds out the others. Repeats of one (decoy, source key)
+within `coalesceMs` (5000; 0..60000; 0 = every touch) are not sent again; at most 5,000 (decoy, source) pairs are held in
+that window, at most 312 from one IPv4 /24 or IPv6 /48 and 500 from one IPv4 /16 or IPv6 /32. A source that is not an
+IP address is keyed on its own ip, ASN, country and user agent (different ones are never coalesced together) and counts
+as one network in every share. The path is cut at the query and at the first `;` (the event's path is decoded, so
+nothing of a param is sent). Drops at any cap reach onError once a second with a count, from the reporter's own
+thread (never the request thread):
+
+```java
+DecoyReporter decoys = new DecoyReporter(new DecoyReporter.Settings().reportUrl(url).orgId(org).tripKey(key));
+new Options().decoys(DecoyGuard.builder().route("old-admin", "/old-admin").build()).onEvent(decoys::trip);
+```
+
+## Build and test
+
+`mvn install` in `jvm/` first (the guard), then `mvn verify -Dxdefend.version=<the version in jvm/pom.xml>` here (as
+CI does, so the build always uses the guard you just installed). The pom's `xdefend.version` names the core release
+this artifact is published against; CI fails when it is older than `jvm/pom.xml`'s version. Tests use a fake transport (no socket) and one
+loopback server (real timeout, a body that stalls after the headers, no redirect, no proxy, the 1 MB cap). Licence: Apache-2.0.

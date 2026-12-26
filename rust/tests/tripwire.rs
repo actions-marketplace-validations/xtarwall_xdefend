@@ -536,3 +536,76 @@ fn feeds_describe_tripwire_events() {
     let row = xdefend::to_siem_event(&ev("not_scannable", None), &Default::default()).to_json();
     assert!(row.contains("\"Severity\":\"Informational\""), "{}", row);
 }
+
+/// Records what the guard hands its console reporter (the console crate's signing and sending are tested there).
+#[derive(Default)]
+struct RecReporter {
+    events: Mutex<Vec<(String, String, xdefend::ReportInfo)>>,
+}
+
+impl xdefend::Reporter for RecReporter {
+    fn attach(&self, _sink: xdefend::Sink) -> Result<(), String> {
+        Ok(())
+    }
+    fn event(&self, rule_id: &str, action: &str, info: xdefend::ReportInfo) {
+        self.events.lock().unwrap().push((rule_id.into(), action.into(), info));
+    }
+    fn tick(&self) {}
+    fn pull(&self) {}
+    fn drain(&self, _: Duration) -> bool {
+        true
+    }
+}
+
+/// A planted marker in a response through a REAL axum server reaches the console reporter as rule
+/// response.tripwire (blocked in block mode, observed in observe mode) with the minimal fields: the path from the raw
+/// target without query or ;params, never the marker or the body.
+#[test]
+fn a_tripwire_hit_reaches_the_reporter_through_axum() {
+    for (mode, action) in [(Mode::Block, "blocked"), (Mode::Observe, "observed")] {
+        let rt = runtime();
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let rec = Arc::new(RecReporter::default());
+        let mut o = opts(
+            mode,
+            Some(ResponseTripwire {
+                markers: vec!["CANARY_7f3a9b2c4d".into()],
+                ..Default::default()
+            }),
+            &seen,
+        );
+        o.reporter = Some(rec.clone());
+        let addr = serve(
+            &rt,
+            o,
+            Spec {
+                status: 200,
+                headers: vec![("content-type".into(), "text/plain".into())],
+                chunks: vec![b"row CANARY_7f3a9b2c4d end".to_vec()],
+            },
+        );
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(
+            c,
+            "GET /export;jsessionid=S3CR3T?token=SECRET HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: tripwire-conformance/1\r\n\r\n"
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        let _ = c.read_to_end(&mut buf);
+        let head = String::from_utf8_lossy(&buf);
+        assert!(!head.contains("CANARY_7f3a9b2c4d") || mode == Mode::Observe, "block mode never delivers the marker");
+        for _ in 0..200 {
+            if !rec.events.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let evs = rec.events.lock().unwrap().clone();
+        let trip: Vec<_> = evs.iter().filter(|(r, _, _)| r == "response.tripwire").collect();
+        assert_eq!(trip.len(), 1, "{:?}: one response.tripwire event, got {:?}", mode, evs);
+        let (_, a, info) = trip[0];
+        assert_eq!(a, action);
+        assert_eq!((info.method.as_str(), info.path.as_str(), info.user_agent.as_str()), ("GET", "/export", "tripwire-conformance/1"));
+    }
+}

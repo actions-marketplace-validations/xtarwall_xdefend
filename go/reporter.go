@@ -522,14 +522,14 @@ func (g *Guard) fire(f func()) {
 	f()
 }
 
-// report hands one rule match to the reporter (when one is plugged in).
+// report hands one rule match to the reporter (when one is plugged in); its path is reportPath of the raw target.
 func (g *Guard) report(ruleID, action string, info Info, ctx *requestContext) {
 	rep := g.console.reporter
 	if rep == nil {
 		return
 	}
 	ri := ReportInfo{IP: info.IP, ASN: info.ASN, Country: info.Country, UserAgent: jsSlice(ctx.header("user-agent"), 512),
-		Method: ctx.method, Path: eventPath(ctx.path)}
+		Method: ctx.method, Path: reportPath(info.URL)} // the raw target, ';params' cut (never the decoded path OnEvent shows)
 	g.fire(func() { rep.Event(ruleID, action, ri) })
 }
 

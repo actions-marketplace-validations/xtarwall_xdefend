@@ -8,8 +8,8 @@ package com.xtarwall.xdefend;
  *
  * <ul>
  *   <li>{@link #type()}: {@code "rule_match"}, {@code "decoy_hit"}, {@code "slam_blocked"} or {@code "identity_denied"}
- *       (the JVM guard, like Go, never emits {@code slam_blocked} itself: it has no console/reporter; the formatters
- *       still shape one, so a shared pipeline reads every kind the same way).</li>
+ *       ({@code slam_blocked} only with a console reporter and {@link Trap#slam(boolean) Trap.slam(true)}: a request a
+ *       verified slam denied; its ref is the slam id, or "" for a target a slam cannot read whole).</li>
  *   <li>{@link #action()}: {@code "observed"} (observe mode) or {@code "blocked"} (block mode).</li>
  *   <li>{@link #ruleId()}: the matched rule id (a {@code rule_match}); {@code ""} otherwise.</li>
  *   <li>{@link #ref()}: the decoy id (a {@code decoy_hit}) or the slam id (a {@code slam_blocked}); {@code ""} otherwise.</li>

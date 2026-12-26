@@ -1,0 +1,23 @@
+[package]
+name = "xdefend-console"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "Apache-2.0"
+description = "The Xtarwall console plug-in for the XDefend Rust guard: signed rule-match events, pulls and slam (trap) events to your console, verified answers back to the guard, and signed decoy-touch reports. The only network code of XDefend for Rust."
+repository = "https://github.com/xtarwall/xdefend"
+homepage = "https://xtarwall.com/security/"
+readme = "README.md"
+keywords = ["security", "waf", "xdefend", "console"]
+categories = ["web-programming"]
+include = ["src/**/*.rs", "tests/**", "README.md", "LICENSE", "NOTICE", "Cargo.toml"]
+
+[dependencies]
+# the guard: the console's own version pairs with the core that has the Reporter API (CI checks this is not older
+# than rust/Cargo.toml's version)
+xdefend = { path = "..", version = "0.5.0" }
+# HTTPS client: blocking, rustls + webpki roots, no environment proxy unless asked, redirects switched off here
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+hmac = "0.12"
+sha2 = "0.10"
+getrandom = "0.2"

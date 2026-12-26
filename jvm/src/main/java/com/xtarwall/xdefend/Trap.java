@@ -153,5 +153,17 @@ public final class Trap {
         return this;
     }
 
+    boolean slam, caseSensitivePaths;
+
+    /**
+     * SLAM (default off; only with a {@link Options#reporter reporter}, never with allowBlock false): a path or rule
+     * Xtarwall proved for your org, sent in a verified console answer, is denied: the EXACT path with its one method (HEAD
+     * hits a GET slam) is answered 403 in any mode; a slammed rule blocks in observe mode too. Independent of contain.
+     */
+    public Trap slam(boolean on) { slam = on; return this; }
+
+    /** Slam paths compare case-sensitively (default false: JS toLowerCase on both sides). */
+    public Trap caseSensitivePaths(boolean on) { caseSensitivePaths = on; return this; }
+
     boolean wants() { return identify != null || onEvict != null || onRotate != null || onIsolate != null || tarpit; }
 }

@@ -1,0 +1,187 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.xtarwall</groupId>
+  <artifactId>xdefend-console</artifactId>
+  <version>0.1.9</version>
+  <packaging>jar</packaging>
+  <name>XDefend console plug-in for the JVM</name>
+  <description>The Xtarwall console plug-in for the XDefend JVM guard (com.xtarwall:xdefend): signed events, pulls, slam trap events and decoy touches to your console, verified console answers back. The only XDefend JVM code that talks to the network. JDK only (java.net.http), no proxy, no redirects. Guide: https://github.com/xtarwall/xdefend/blob/main/jvm/console/README.md</description>
+  <url>https://github.com/xtarwall/xdefend/blob/main/jvm/console/README.md</url>
+  <licenses>
+    <license>
+      <name>Apache-2.0</name>
+      <url>https://www.apache.org/licenses/LICENSE-2.0</url>
+    </license>
+  </licenses>
+  <developers>
+    <developer>
+      <id>xtarwall</id>
+      <name>Bhawesh Tibrewal</name>
+      <organization>Xtarwall</organization>
+      <organizationUrl>https://xtarwall.com</organizationUrl>
+    </developer>
+  </developers>
+  <scm>
+    <url>https://github.com/xtarwall/xdefend</url>
+    <connection>scm:git:https://github.com/xtarwall/xdefend.git</connection>
+    <developerConnection>scm:git:ssh://git@github.com/xtarwall/xdefend.git</developerConnection>
+    <tag>HEAD</tag>
+  </scm>
+  <issueManagement>
+    <system>GitHub</system>
+    <url>https://github.com/xtarwall/xdefend/issues</url>
+  </issueManagement>
+
+  <properties>
+    <maven.compiler.release>17</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <!-- the guard this plug-in reports for: the first core release that carries the Reporter interface (0.1.10 and older
+         on Maven Central have none). CI builds and installs jvm/ first and tests against that build, and fails when this
+         is older than jvm/pom.xml's version. -->
+    <xdefend.version>0.1.11</xdefend.version>
+  </properties>
+
+  <dependencies>
+    <!-- the guard (its Reporter interface); no other runtime dependency: java.net.http is in the JDK -->
+    <dependency>
+      <groupId>com.xtarwall</groupId>
+      <artifactId>xdefend</artifactId>
+      <version>${xdefend.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <version>5.11.4</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <!-- the default resources folder, plus README.md as META-INF/README.md in the jar (Maven Central shows no README,
+         so the jar carries one) -->
+    <resources>
+      <resource>
+        <directory>src/main/resources</directory>
+      </resource>
+      <resource>
+        <directory>${project.basedir}</directory>
+        <includes>
+          <include>README.md</include>
+        </includes>
+        <targetPath>META-INF</targetPath>
+      </resource>
+    </resources>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-resources-plugin</artifactId>
+        <version>3.3.1</version>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-dependency-plugin</artifactId>
+        <version>3.8.1</version>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-compiler-plugin</artifactId>
+        <version>3.13.0</version>
+        <configuration>
+          <compilerArgs>
+            <arg>-Xlint:all,-serial,-processing</arg>
+          </compilerArgs>
+        </configuration>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <version>3.5.2</version>
+        <configuration>
+          <trimStackTrace>false</trimStackTrace>
+        </configuration>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-jar-plugin</artifactId>
+        <version>3.4.2</version>
+        <configuration>
+          <archive>
+            <manifestEntries>
+              <Automatic-Module-Name>com.xtarwall.xdefend.console</Automatic-Module-Name>
+            </manifestEntries>
+          </archive>
+        </configuration>
+      </plugin>
+    </plugins>
+  </build>
+
+  <!-- Maven Central (Sonatype Central Portal). Off by default; used only for a release:
+         MAVEN_GPG_KEY="$(security find-generic-password -s xdefend-gpg-key -w)" \
+         MAVEN_GPG_PASSPHRASE="$(security find-generic-password -s xdefend-gpg-passphrase -w)" \
+         mvn -B -P release -DskipTests deploy
+       It adds the sources and javadoc jars Central requires, signs every file with the bc signer (reads the key from
+       the environment, no gpg agent or TTY), and uploads to the Portal as a deployment you publish by hand
+       (autoPublish=false). Credentials: server id "central" in ~/.m2/settings.xml. -->
+  <profiles>
+    <profile>
+      <id>release</id>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-source-plugin</artifactId>
+            <version>3.3.1</version>
+            <executions>
+              <execution>
+                <id>attach-sources</id>
+                <goals><goal>jar-no-fork</goal></goals>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-javadoc-plugin</artifactId>
+            <version>3.11.2</version>
+            <configuration>
+              <doclint>none</doclint>
+              <quiet>true</quiet>
+            </configuration>
+            <executions>
+              <execution>
+                <id>attach-javadocs</id>
+                <goals><goal>jar</goal></goals>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-gpg-plugin</artifactId>
+            <version>3.2.7</version>
+            <configuration>
+              <signer>bc</signer>
+            </configuration>
+            <executions>
+              <execution>
+                <id>sign-artifacts</id>
+                <phase>verify</phase>
+                <goals><goal>sign</goal></goals>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.sonatype.central</groupId>
+            <artifactId>central-publishing-maven-plugin</artifactId>
+            <version>0.12.0</version>
+            <extensions>true</extensions>
+            <configuration>
+              <publishingServerId>central</publishingServerId>
+              <autoPublish>false</autoPublish>
+            </configuration>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+  </profiles>
+</project>

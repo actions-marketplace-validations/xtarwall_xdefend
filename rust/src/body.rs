@@ -255,8 +255,8 @@ fn detect_encoding(b: &[u8]) -> &'static str {
 }
 
 const CP1252_HIGH: [u32; 32] = [
-    0x20AC, 0, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017D, 0, 0, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022,
-    0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0, 0x017E, 0x0178,
+    0x20AC, 0, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017D, 0, 0, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161,
+    0x203A, 0x0153, 0, 0x017E, 0x0178,
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -486,14 +486,21 @@ pub(crate) fn sniff(data: &[u8]) -> &'static str {
 }
 
 /// The views (None = uninspectable) and the unread mark ("too-large" / "encoding") for the first bytes of a body that
-/// is not multipart (at most max + 1 of them).
-pub(crate) fn body_info(kind: Kind, enc: &str, data: &[u8], complete: bool, content_type: &str, max: usize) -> (Option<Vec<View>>, &'static str) {
+/// is not multipart (at most max + 1 of them), and whether they are opaque: real binary bytes (not UTF-8) of a
+/// declared binary type, never inspected, so a slammed body-reading rule counts the body unread (as the Go and JVM
+/// ports do).
+pub(crate) fn body_info(kind: Kind, enc: &str, data: &[u8], complete: bool, content_type: &str, max: usize) -> (Option<Vec<View>>, &'static str, bool) {
+    let (v, un, opaque) = body_info_inner(kind, enc, data, complete, content_type, max);
+    (v, un, opaque)
+}
+
+fn body_info_inner(kind: Kind, enc: &str, data: &[u8], complete: bool, content_type: &str, max: usize) -> (Option<Vec<View>>, &'static str, bool) {
     let mut data = data.to_vec();
     let mut complete = complete;
     if !enc.is_empty() {
         let (out, whole, good) = inflate(&data, enc, max, complete);
         if !good {
-            return (Some(Vec::new()), "encoding");
+            return (Some(Vec::new()), "encoding", false);
         }
         data = out;
         complete = whole;
@@ -504,7 +511,7 @@ pub(crate) fn body_info(kind: Kind, enc: &str, data: &[u8], complete: bool, cont
     }
     let unread = if complete { "" } else { "too-large" };
     if data.is_empty() {
-        return (Some(Vec::new()), unread);
+        return (Some(Vec::new()), unread, false);
     }
     let mut kind = kind;
     if kind == Kind::Binary {
@@ -516,19 +523,19 @@ pub(crate) fn body_info(kind: Kind, enc: &str, data: &[u8], complete: bool, cont
                 Ok(t) => t,
                 // an incomplete sequence only at the end (the buffer cut at max): the valid prefix is read
                 Err(e) if e.error_len().is_none() => std::str::from_utf8(&data[..e.valid_up_to()]).unwrap_or(""),
-                Err(_) => return (Some(Vec::new()), ""),
+                Err(_) => return (Some(Vec::new()), "", true),
             };
             if text.is_empty() {
-                return (Some(Vec::new()), "");
+                return (Some(Vec::new()), "", true);
             }
-            return (Some(vec![View::Text(text.to_string())]), unread);
+            return (Some(vec![View::Text(text.to_string())]), unread, false);
         }
         kind = Kind::Any;
     }
     if kind == Kind::Multipart {
         kind = Kind::Any; // no boundary: read like any body
     }
-    (body_views_of(kind, &data, complete, content_type), unread)
+    (body_views_of(kind, &data, complete, content_type), unread, false)
 }
 
 /// Every text an app could make of bytes the sniff calls binary: lossy UTF-8 (what multer's field.text() and

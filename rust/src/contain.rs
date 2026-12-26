@@ -81,6 +81,12 @@ pub struct Trap {
     pub max_per_minute: Option<f64>,
     /// the bounded wait on a decoy route's 404 and an already-blocked source's 403 (features `tower` / `actix`).
     pub tarpit: Option<Tarpit>,
+    /// SLAM (opt-in, default false; needs `Options::reporter` and `allow_block` not false): apply the slam list of the
+    /// console's verified answers: a slammed path (exact, its one method; HEAD hits a GET slam) is answered 403 in any
+    /// mode, a slammed rule blocks in observe mode too. Not a contain hook: it needs neither `contain` nor block mode.
+    pub slam: bool,
+    /// slam paths compare case-sensitively (default false: lower case, as JS toLowerCase)
+    pub case_sensitive_paths: bool,
 }
 
 impl Trap {

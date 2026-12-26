@@ -14,6 +14,7 @@ import { createLiveGuard, createDecoyGuard, createConsoleReporter, coreDecoyGuar
 import { defendKey, signAnswer, DEFEND_SIGNATURE_HEADER } from "./console-helpers.js";
 
 const ORG = randomUUID();
+const realFetch = globalThis.fetch.bind(globalThis);
 const TRIP = randomBytes(32);
 const DKEY = defendKey(TRIP);
                                                        
@@ -96,10 +97,11 @@ test("a source that touched a decoy is blocked (block mode only); other sources 
   const decoys = createDecoyGuard({ reportUrl: "https://console.test/api/decoy/trip", orgId: ORG, tripKey: TRIP.toString("base64url"), routes: [{ decoyId: randomUUID(), path: "/admin-old" }], fetch: async (_u        , i                  ) => { trips.push(JSON.parse(i.body)); return new Response("{}", { status: 200 }); } });
   for (const mode of ["block", "observe"]         ) {
     const g = guardWith({ fetch: fakeConsole({ mode }).f, mode, decoys });
-    const d = await g.decide(info("/admin-old", "203.0.113.50"));
+    const ip = mode === "block" ? "203.0.113.50" : "203.0.113.60";  // one source per mode: a repeat inside coalesceMs is not re-sent
+    const d = await g.decide(info("/admin-old", ip));
     assert.equal(d.respond?.status, 404, "a decoy route answers an ordinary 404");
     await Promise.all(d.tasks);
-    const again = await g.decide(info("/home", "203.0.113.50"));
+    const again = await g.decide(info("/home", ip));
     assert.equal(again.respond?.status ?? 200, mode === "block" ? 403 : 200);
     assert.equal((await g.decide(info("/home", "203.0.113.51"))).respond, null);
   }
@@ -152,7 +154,9 @@ test("our service down (refused port, or accepting and never answering): the cus
     for (const consoleUrl of [`http://127.0.0.1:${deadPort}`, `http://127.0.0.1:${(hang.address()               ).port}`]) {
       for (const mode of ["observe", "block"]         ) {
         const errors            = [];
-        const g = createLiveGuard({ consoleUrl, orgId: ORG, tripKey: TRIP.toString("base64url"), mode, timeoutMs: 200, pullSeconds: 1, coalesceMs: 10, onError: (e         ) => errors.push(e) });
+        // the real fetch, bound now: the retries go on in the background (unref'd) and must never hit a later test's
+        // global-fetch spy
+        const g = createLiveGuard({ consoleUrl, orgId: ORG, tripKey: TRIP.toString("base64url"), mode, timeoutMs: 200, pullSeconds: 1, coalesceMs: 10, fetch: realFetch, onError: (e         ) => errors.push(e) });
         const app = await serve(g);
         try {
           const ok = await fetch(`${app.url}/home`);

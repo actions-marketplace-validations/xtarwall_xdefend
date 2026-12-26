@@ -10,3 +10,4 @@ python/dist/
 php/vendor/
 php/composer.lock
 jvm/target/
+jvm/console/target/

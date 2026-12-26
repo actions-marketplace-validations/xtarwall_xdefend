@@ -68,6 +68,8 @@ pub(crate) struct Spec {
     pub decoy_block_seconds_max: f64,
     pub block_table_max: usize,
     pub patterns: HashMap<String, String>,
+    pub console_toggles: Vec<String>,
+    pub console_block_seconds: Clamp,
 }
 
 fn at<'a>(v: &'a JsValue, path: &str) -> &'a JsValue {
@@ -110,12 +112,8 @@ fn load() -> Spec {
     if text(&v, "format") != "xdefend-rules" || num(&v, "formatVersion") != 1.0 {
         panic!("xdefend: rules.json has a format this version does not read");
     }
-    let mut rules: Vec<(f64, RuleSpec)> = at(&v, "rules")
-        .as_array()
-        .expect("xdefend: rules.json rules")
-        .iter()
-        .map(|r| (num(r, "order"), RuleSpec { id: text(r, "id"), family: text(r, "family"), title: text(r, "title") }))
-        .collect();
+    let mut rules: Vec<(f64, RuleSpec)> =
+        at(&v, "rules").as_array().expect("xdefend: rules.json rules").iter().map(|r| (num(r, "order"), RuleSpec { id: text(r, "id"), family: text(r, "family"), title: text(r, "title") })).collect();
     rules.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut patterns = HashMap::new();
     for (name, p) in at(&v, "patterns").as_object().expect("xdefend: rules.json patterns") {
@@ -177,6 +175,8 @@ fn load() -> Spec {
         decoy_block_seconds_max: num(&v, "decoys.blockSecondsMax"),
         block_table_max: num(&v, "decoys.blockTableMax") as usize,
         patterns,
+        console_toggles: strings(&v, "constants.consoleToggles"),
+        console_block_seconds: clamp(&v, "guard.consoleBlockSeconds"),
     }
 }
 

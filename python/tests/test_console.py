@@ -7,7 +7,10 @@ import hmac
 import http.server
 import json
 import os
+import re
+import sys
 import threading
+import types
 import time
 
 import pytest
@@ -463,13 +466,17 @@ def test_decoy_outstanding_reports_are_capped():
     errs = []
     rep = create_decoy_reporter(report_url="https://console.example/api/trip", org_id=ORG, trip_key=TRIP, transport=stuck,
                                 on_error=errs.append)
-    for i in range(xdefend_console.MAX_DECOY_OUTSTANDING + 5):
-        rep.trip("d-1", {"ip": "203.0.113.%d" % (i % 250), "method": "GET", "path": "/x"})
-    assert len([e for e in errs if "outstanding" in str(e)]) == 5
+    for i in range(xdefend_console.MAX_DECOY_OUTSTANDING + 5):  # XD035: many networks (one /16 holds 25 outstanding)
+        rep.trip("d-1", {"ip": "10.%d.%d.1" % (i % 250, i // 8), "method": "GET", "path": "/x"})
+    assert errs == []  # never told on the caller's (request) thread
     assert rep._open == xdefend_console.MAX_DECOY_OUTSTANDING
     release.set()
     assert rep.drain(10.0)
     assert rep._open == 0 and len(calls) == xdefend_console.MAX_DECOY_OUTSTANDING
+    deadline = time.monotonic() + 5
+    while not errs and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert [str(e) for e in errs] == ["decoy reporter: too many reports outstanding; 5 dropped"]
 
 
 def test_source_strings_capped_before_serialising():
@@ -509,10 +516,14 @@ def test_one_network_cannot_fill_the_coalescing_table():
     share = xdefend_console._NET_SHARE
     for i in range(share + 10):  # distinct /64s, all in 2001:db8:7::/48
         r.event("probe.secret-file", "observed", {"ip": "2001:db8:7:%x::1" % i})
-    assert len([e for e in errs if "one network" in str(e)]) == 10
+    assert not errs  # never told on the request thread: counted, then once a second with the count
     r.event("probe.secret-file", "observed", {"ip": "2001:db8:8::1"})  # another network still gets in
     r.event("probe.secret-file", "observed", {"ip": "198.51.100.9"})
-    assert len(errs) == 10 and len(r._entries) == share + 2
+    assert len(r._entries) == share + 2
+    end = time.monotonic() + 5
+    while not errs and time.monotonic() < end:
+        time.sleep(0.02)
+    assert [str(e) for e in errs] == ["console reporter: too many sources waiting from one network; 10 events dropped"]
 
 
 def _answer_at(t):
@@ -570,8 +581,11 @@ def test_forked_child_gets_fresh_locks_and_empty_queues():
             end = time.monotonic() + 5
             while time.monotonic() < end and len(fake.calls) < 2:
                 time.sleep(0.01)
-            os.write(wr, json.dumps({"paths": sorted(fake.paths())}).encode())
+            os.write(wr, json.dumps({"paths": sorted(fake.paths()), "bad": len(fake.bad),
+                                     "waited": round(5 - (end - time.monotonic()), 2)}).encode())
             code = 0
+        except BaseException as e:  # the cause reaches the parent's assert message (a flake seen once in a full run)
+            os.write(wr, json.dumps({"error": repr(e)[:300]}).encode())
         finally:
             os._exit(code)
     os.close(wr)
@@ -590,7 +604,7 @@ def test_forked_child_gets_fresh_locks_and_empty_queues():
         pytest.fail("the forked child hung (a lock or a queue copied from the parent)")
     out = json.loads(os.read(rd, 65536).decode() or "{}")
     os.close(rd)
-    assert status == 0 and out == {"paths": ["event", "pull"]}, out
+    assert status == 0 and out.get("paths") == ["event", "pull"], (status, out)
 
 
 # ---- XD028C fix round: whole-call deadline, first-send backoff, a failed worker start ----------------------------------
@@ -773,3 +787,789 @@ def test_xd031d_slam_ineffective_warned_once_per_slam_when_inspection_off():
     g2 = _slam_guard([{"ruleId": "money.negative-amount", "method": "POST"}], on_error=lambda e: errs2.append(str(e)))
     g2.decide(dict(info, body={"amount": 5}))
     assert errs2 == []
+
+
+# ---- XD032: FIFO hand-off, pull priority, two-tier share, event retry id, drops once a second --------------------------
+class Gate(object):
+    """a console that holds every POST until released; records paths in arrival order and the peak in flight."""
+
+    def __init__(self):
+        self.release, self.lock, self.cur, self.peak, self.order = threading.Event(), threading.Lock(), 0, 0, []
+
+    def __call__(self, url, headers, body, timeout_s):
+        with self.lock:
+            self.cur += 1
+            self.peak = max(self.peak, self.cur)
+            self.order.append(url.rsplit("/api/defend/", 1)[-1])
+        self.release.wait(20)
+        with self.lock:
+            self.cur -= 1
+        return 200, {}, b""
+
+
+def test_slow_console_with_coalesce_zero_and_a_full_cap_never_busy_loops():
+    gate, reads = Gate(), [0]
+
+    def clock():
+        reads[0] += 1
+        return time.time() * 1000
+    r = reporter(gate, max_in_flight=1, now=clock)
+    for i in range(200):
+        r.event("probe.secret-file", "observed", {"ip": "10.%d.0.1" % i, "path": "/.env"})
+    time.sleep(0.3)
+    reads[0] = 0
+    time.sleep(1.0)
+    assert reads[0] < 2000, reads[0]  # parity with console.js (whose old timer re-arm read the clock without pause); main's Python passes this too
+    assert len(r._waitq) == 199 and gate.peak == 1
+    gate.release.set()
+    assert r.drain(20.0)
+    assert gate.order.count("event") == 200
+
+
+def test_pull_never_waits_behind_queued_events_or_traps():
+    gate = Gate()
+    r = reporter(gate, max_in_flight=4, pull_seconds=30)
+    for i in range(200):
+        r.event("probe.secret-file", "observed", {"ip": "10.%d.0.1" % i, "path": "/.env"})
+    for i in range(20):
+        r.trap("slam_blocked", {"ip": "203.0.113.%d" % i})
+    time.sleep(0.3)
+    assert len(r._waitq) > 100 and gate.peak == 3  # events + traps hold max_in_flight - 1
+    r.pull()
+    end = time.monotonic() + 2
+    while "pull" not in gate.order and time.monotonic() < end:
+        time.sleep(0.01)
+    assert "pull" in gate.order and gate.peak <= 4
+    gate.release.set()
+    assert r.drain(20.0)
+
+
+def test_pull_takes_the_head_of_the_queue_with_one_slot():
+    order = []
+
+    def slow(url, headers, body, timeout_s):
+        order.append(url.rsplit("/api/defend/", 1)[-1])
+        time.sleep(0.05)
+        return 200, {}, b""
+    r = reporter(slow, max_in_flight=1, pull_seconds=30)
+    for i in range(10):
+        r.event("probe.secret-file", "observed", {"ip": "10.%d.0.1" % i, "path": "/.env"})
+    time.sleep(0.02)
+    r.pull()
+    assert r.drain(10.0)
+    assert len(order) == 11 and order[1] == "pull", order
+
+
+def test_many_48s_of_one_32_stop_at_the_wide_share():
+    r = reporter(Gate(), coalesce_ms=60000, on_error=lambda e: None)
+    for j in range(18):
+        for i in range(30):
+            r.event("probe.secret-file", "observed", {"ip": "2001:db8:%x:%x::1" % (j, i), "path": "/.env"})
+    assert r._wides["2001:db8::/32"] == 500 and len(r._entries) == 500
+    assert r._drops == {"too many sources waiting from one wide network": 40}
+    assert max(r._nets.values()) == 30
+
+
+def test_event_retry_keeps_its_event_id_and_an_answer_resets_the_retries():
+    fake = FakeConsole(statuses=[503, 200, 503, 503, 503, 200])
+    errs = []
+    r = reporter(fake, on_error=errs.append)
+    info = {"ip": "203.0.113.9", "path": "/.env"}
+    r.event("probe.secret-file", "observed", info)
+    assert r.drain(5.0)
+    r.event("probe.secret-file", "observed", info)
+    assert r.drain(5.0)
+    ids = [c[1]["eventId"] for c in fake.calls]
+    assert len(ids) == 6 and not errs  # the second batch's 3 retries need the reset after the first one landed
+    assert ids[0] == ids[1] and ids[2] == ids[3] == ids[4] == ids[5] and ids[1] != ids[2]
+
+
+def test_trap_drops_told_once_a_second_with_a_count():
+    gate, errs = Gate(), []
+    r = reporter(gate, on_error=errs.append)
+    for i in range(300):
+        r.trap("slam_blocked", {"ip": "203.0.113.9"})
+    assert not errs
+    end = time.monotonic() + 5
+    while not errs and time.monotonic() < end:
+        time.sleep(0.02)
+    assert [str(e) for e in errs] == ["console reporter: too many trap events waiting; 44 events dropped"]
+    gate.release.set()
+    assert r.drain(20.0)
+
+
+def test_guard_trap_source_drops_told_once_a_second():
+    import xdefend.guard as gmod
+    errs = []
+
+    class Rep(object):
+        def attach(self, s):
+            pass
+
+        def event(self, *a):
+            pass
+
+        def tick(self):
+            pass
+
+        def pull(self):
+            pass
+
+        def drain(self, t=5.0):
+            return True
+
+        def trap(self, kind, info):
+            pass
+    g = create_guard(reporter=Rep(), hints=False, on_error=errs.append)
+    for i in range(gmod.TRAP_SOURCES + 50):
+        g._trap_event("slam_blocked", {"ip": "10.%d.%d.1" % (i // 250, i % 250)}, "/x", None)
+    assert len(errs) == 1 and "1 trap events dropped" in str(errs[0])  # the first drop is told; the next 49 wait a second
+    g._trap_drop_at -= 1000
+    g._trap_event("slam_blocked", {"ip": "10.99.0.1"}, "/x", None)
+    assert len(errs) == 2 and "50 trap events dropped" in str(errs[1])
+
+
+# ---- XD032 E (REVIEW-AUTO-XD031 item 14): an unscanned multipart part under a slammed body rule, whatever the toggles --
+_BIN = b"\x00\x01\x02\x03\xff\xfe binary {\"amount\":-5}"
+_ONLY = (b"--XB\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+         + _BIN + b"\r\n--XB--\r\n")
+_WITH_FIELD = b"--XB\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhello\r\n" + _ONLY
+
+
+@pytest.mark.parametrize("body", [_ONLY, _WITH_FIELD], ids=["binary-only", "with-field"])
+@pytest.mark.parametrize("opts", [{}, {"strict_uploads": True, "disable": ["body.unscanned"]}, {"disable": ["body.unscanned"]}],
+                         ids=["strict-off", "strict-unscanned-off", "unscanned-off"])
+def test_xd032_unscanned_part_refused_under_slam_whatever_the_toggles(body, opts):
+    from test_adapters import run_wsgi, wsgi_app
+    hdr = {"CONTENT_TYPE": "multipart/form-data; boundary=XB", "CONTENT_LENGTH": str(len(body))}
+    g = _slam_guard([{"ruleId": "money.negative-amount", "method": "POST"}], **opts)
+    assert run_wsgi(g.wsgi(wsgi_app), path="/pay", method="POST", headers=hdr, body=body)[0].startswith("403")
+    g = _slam_guard([], **opts)  # no slam: the toggles keep the upload going
+    assert run_wsgi(g.wsgi(wsgi_app), path="/pay", method="POST", headers=hdr, body=body)[0].startswith("200")
+
+
+@pytest.mark.parametrize("opts", [{}, {"strict_uploads": True, "disable": ["body.unscanned"]}], ids=["strict-off", "strict-unscanned-off"])
+def test_xd032_asgi_unscanned_part_refused_under_slam(opts):
+    from test_adapters import run_asgi, echo_app
+    hdr = [("content-type", "multipart/form-data; boundary=XB"), ("content-length", str(len(_ONLY)))]
+    for slams, want in (([{"ruleId": "money.negative-amount", "method": "POST"}], 403), ([], 200)):
+        g = _slam_guard(slams, **opts)
+        sent = run_asgi(g.asgi(echo_app), path=b"/pay", method="POST", headers=hdr, body=_ONLY)
+        assert sent[0]["status"] == want, (slams, sent[0])
+
+
+# ---- XD032B: one batch of an entry in flight, freshness per field, one early re-pull --------------------------------
+
+
+def test_xd032b_one_batch_of_an_entry_in_flight_failed_batches_never_overwrite(monkeypatch):
+    monkeypatch.setattr(xdefend_console, "_DELAY_SCALE", 0.01)  # backoff 2/4 s -> 20/40 ms
+    lock, ok, state, errs = threading.Lock(), {}, {"n": 0, "cur": 0, "peak": 0}, []
+
+    def slow(url, headers, body, timeout_s):
+        with lock:
+            state["n"] += 1
+            n = state["n"]
+            state["cur"] += 1
+            state["peak"] = max(state["peak"], state["cur"])
+        time.sleep(0.1)
+        b = json.loads(body.decode())
+        with lock:
+            state["cur"] -= 1
+            if n in (2, 3):  # on 5be0003 these two overlap
+                return 503, {}, b""
+            ok[b["eventId"]] = b["count"]
+        return 200, {}, b""
+    r = reporter(slow, max_in_flight=4, on_error=errs.append)
+    calls, end = 0, time.monotonic() + 0.3
+    while time.monotonic() < end:
+        r.event("probe.secret-file", "observed", {"ip": "203.0.113.77", "path": "/.env"})
+        calls += 1
+        time.sleep(0.005)
+    assert r.drain(20.0)
+    assert not errs, errs
+    assert sum(ok.values()) == calls  # every match counted once by an answered event
+    assert state["peak"] == 1  # one POST of the entry at a time
+
+
+def _signed_at(j, t):
+    out = json.dumps(dict(j, orgId=ORG)).encode()
+    return 200, {DEFEND_SIGNATURE_HEADER: sign(out, t=t)}, out
+
+
+def test_xd032b_freshness_per_field_an_older_pull_still_applies_fields_no_newer_answer_carried():
+    now, applied, gate = int(time.time()), [], threading.Event()
+
+    def console(url, headers, body, timeout_s):
+        if url.endswith("/pull"):
+            gate.wait(5)  # lands after the event answer
+            return _signed_at({"mode": "block", "slam": [], "block": ["198.51.100.2"]}, now - 10)
+        out = _signed_at({"block": ["198.51.100.1"], "blockSeconds": 60}, now)
+        return out
+    r = reporter(console, max_in_flight=4, pull_seconds=30)
+    r.attach({"apply": applied.append})
+    r.pull()
+    r.event("probe.secret-file", "observed", {"ip": "203.0.113.1", "path": "/.env"})
+    end = time.monotonic() + 5
+    while not applied and time.monotonic() < end:
+        time.sleep(0.01)
+    gate.set()
+    assert r.drain(5.0)
+    assert applied == [{"block": ["198.51.100.1"], "blockSeconds": 60}, {"mode": "block", "slam": []}]
+
+
+def test_xd032b_a_stale_pull_answer_asks_for_one_early_re_pull_never_a_chain():
+    T = 1700000000
+    clock, paths = [T * 1000.0], []
+
+    def console(url, headers, body, timeout_s):
+        p = url.rsplit("/api/defend/", 1)[-1]
+        paths.append(p)
+        return _signed_at({"mode": "block"}, T) if p == "event" else _signed_at({"mode": "observe"}, T - 5)
+    r = reporter(console, pull_seconds=30, now=lambda: clock[0])
+    r.attach({"apply": lambda a: None})
+    r.event("probe.secret-file", "observed", {"ip": "203.0.113.1", "path": "/.env"})
+    assert r.drain(5.0)
+    r.pull()
+    assert r.drain(5.0)
+    clock[0] += 1000
+    r.tick()  # the early re-pull
+    assert r.drain(5.0)
+    for _ in range(10):
+        clock[0] += 1000
+        r.tick()  # its stale answer asks for none
+        assert r.drain(5.0)
+    assert paths == ["event", "pull", "pull"]
+    clock[0] += 30000
+    r.tick()
+    assert r.drain(5.0)
+    assert paths == ["event", "pull", "pull", "pull"]  # the regular cycle goes on
+
+
+# ---- XD035: raw ;params in slams and reported paths, opaque plain bodies, decoy coalescing and shares ---------------
+def test_xd035_slam_reads_the_raw_params_path():
+    g = _slam_guard([{"path": "/admin", "method": "GET"}])
+    for url in ("/admin;%2Fx", "/admin%3B%2Fx", "/admin%3b%2Fx", "/admin%253B%2Fx", "/admin;jsessionid=1", "http://h.example/admin;%2Fx?q=1"):
+        assert (g.decide({"method": "GET", "url": url, "headers": {}, "ip": "203.0.113.40"})["respond"] or {}).get("status") == 403, url
+    for url in ("/admin%2Fx", "/adminx", "/other;%2Fadmin", "/x;y/admin%2Fz"):
+        assert g.decide({"method": "GET", "url": url, "headers": {}, "ip": "203.0.113.41"})["respond"] is None, url
+
+
+def test_xd035_report_path_cuts_raw_and_encoded_params_before_decoding():
+    from xdefend.guard import report_path
+    for u in ("/a;token=x%2FS3CR3T/.env", "/a%3Btoken=x%2FS3CR3T/.env", "/a%3btoken=x%2FS3CR3T/.env", "/a%253Btoken=S3CR3T/.env?x=1",
+              "https://h.example/a;jsessionid=S3CR3T/.env#f"):
+        assert report_path(u) == "/a/.env", u
+    assert report_path("") == "/" and report_path("/caf%C3%A9/x") == "/caf/x"
+
+
+def test_xd035_reporter_and_trap_paths_drop_params_on_event_unchanged():
+    events, local, traps = [], [], []
+
+    class Rep(_Sink):
+        def event(self, rule_id, action, info):
+            events.append(info["path"])
+
+        def trap(self, kind, info):
+            traps.append((kind, info["path"]))
+    rep = Rep()
+    g = create_guard(reporter=rep, trap={"slam": True}, hints=False, rate_limit=False, on_event=lambda e: local.append(e["path"]))
+    for i, u in enumerate(("/a;token=x%2FS3CR3T/.env", "/a%3Btoken=x%2FS3CR3T/.env", "/a%253Btoken=S3CR3T/.env?x=1")):
+        g.decide({"method": "GET", "url": u, "headers": {}, "ip": "203.0.113.%d" % (50 + i)})
+    g.drain()
+    assert events and all(p == "/a/.env" for p in events), events
+    assert any("S3CR3T" in p for p in local)  # the local feed keeps the decoded request path
+    rep.sink["apply"]({"slam": [{"id": SLAM_ID, "seconds": 3600, "path": "/admin", "method": "GET"}]})
+    g.decide({"method": "GET", "url": "/admin;s=S3CR3T%2Fx", "headers": {}, "ip": "203.0.113.60"})
+    g.drain()
+    assert ("slam_blocked", "/admin") in traps, traps
+
+
+@pytest.mark.parametrize("server", ["wsgi", "asgi"])
+def test_xd035_opaque_plain_body_unread_under_slammed_body_rule(server):
+    from test_adapters import run_wsgi, wsgi_app, run_asgi, echo_app
+    body = b"\x00\x01\x02 {\"amount\":-5}"
+    for slams, want in (([{"ruleId": "money.negative-amount", "method": "POST"}], 403), ([], 200)):
+        g = _slam_guard(slams)
+        if server == "wsgi":
+            st = run_wsgi(g.wsgi(wsgi_app), path="/pay", method="POST", headers={"CONTENT_TYPE": "application/octet-stream", "CONTENT_LENGTH": str(len(body))}, body=body)[0]
+            assert st.startswith(str(want)), (slams, st)
+        else:
+            sent = run_asgi(g.asgi(echo_app), path=b"/pay", method="POST", headers=[("content-type", "application/octet-stream"), ("content-length", str(len(body)))], body=body)
+            assert sent[0]["status"] == want, (slams, sent[0])
+
+
+def _decoy(transport, **kw):
+    errs = []
+    return create_decoy_reporter(report_url="https://console.example/api/trip", org_id=ORG, trip_key=TRIP, transport=transport,
+                                 on_error=errs.append, **kw), errs
+
+
+def _dropped(errs):
+    out = {}
+    for e in errs:
+        m = re.match(r"^decoy reporter: (.*); (\d+) dropped$", str(e))
+        assert m, str(e)
+        out[m.group(1)] = out.get(m.group(1), 0) + int(m.group(2))
+    return out
+
+
+def test_xd035_decoy_coalesces_per_decoy_and_source_key():
+    t = [1000000.0]
+    calls = []
+
+    def ok(url, headers, body, timeout_s):
+        calls.append(json.loads(body.decode()))
+        return 200, {}, b""
+    rep, errs = _decoy(ok, now=lambda: t[0])
+    for d, ip in (("d1", "203.0.113.7"), ("d1", "203.0.113.7"), ("d1", "::ffff:203.0.113.7"), ("d2", "203.0.113.7"), ("d1", "203.0.113.8"),
+                  ("d1", None), ("d1", "not-an-ip")):
+        rep.trip(d, {"ip": ip, "url": "/admin"})
+    assert rep.drain(5) and len(calls) == 5  # repeats coalesced; another decoy, another source and every non-IP touch sent
+    t[0] += 5000
+    rep.trip("d1", {"ip": "203.0.113.7", "url": "/admin"})
+    assert rep.drain(5) and len(calls) == 6
+    z, _ = _decoy(ok, coalesce_ms=0)
+    for _ in range(3):
+        z.trip("d1", {"ip": "203.0.113.7", "url": "/admin"})
+    assert z.drain(5) and len(calls) == 9
+    f, _ = _decoy(lambda *a: (503, {}, b""), max_retries=0)
+    f.trip("d1", {"ip": "203.0.113.7", "url": "/a"})
+    assert f.drain(5)
+    f.trip("d1", {"ip": "203.0.113.7", "url": "/a"})
+    assert f.drain(5) and f._open == 0 and not f._wins  # a report that got no answer frees its pair
+    assert errs == []
+
+
+def test_xd035_decoy_network_shares_and_drops_once_a_second():
+    t = 1000000.0
+    sent = []
+    rep, errs = _decoy(lambda *a: (sent.append(1), (200, {}, b""))[1], now=lambda: t)
+    for i in range(320):  # answered in tens (under the outstanding shares, tested below)
+        rep.trip("d%d" % i, {"ip": "198.51.100.9", "url": "/x"})
+        if i % 10 == 9:
+            rep.drain(5)
+    assert len(rep._wins) == 312  # one /24 holds at most 312 pairs
+    assert len(sent) == 316  # past the share a touch is sent without coalescing (XD035C), 4 at once per network (XD035D)
+    for c in range(1, 10):
+        for i in range(100):
+            rep.trip("d", {"ip": "198.51.%d.%d" % (100 + c, i), "url": "/x"})
+            if i % 10 == 9:
+                rep.drain(5)
+    assert len(rep._wins) == 500  # one /16 holds at most 500
+    assert len(sent) == 316 + 100 + 88 + 4 + 7 * 4  # past the /16's 500 pairs: uncoalesced, 4 at once per /24
+    time.sleep(1.1)
+    assert _dropped(errs) == {"too many uncoalesced reports from one network": 4 + 8 + 7 * 96}
+    release = threading.Event()
+
+    def stuck(*a):
+        release.wait(5)
+        return 200, {}, b""
+    o, oerrs = _decoy(stuck, coalesce_ms=0)
+    for i in range(20):
+        o.trip("d", {"ip": "192.0.2.1", "url": "/x"})
+    for i in range(20):
+        o.trip("d", {"ip": "192.0.%d.1" % (3 + i % 2), "url": "/x"})
+    assert oerrs == [] and o._open == 16 + 9
+    release.set()
+    assert o.drain(10)
+    deadline = time.monotonic() + 5
+    while len(oerrs) < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert sorted(str(e) for e in oerrs) == ["decoy reporter: too many reports outstanding from one network; 4 dropped",
+                                             "decoy reporter: too many reports outstanding from one wide network; 11 dropped"]
+
+
+def test_xd035c_decoy_full_window_table_sends_a_new_source_uncoalesced():
+    from xdefend_console import MAX_SOURCES
+    t = 1000000.0
+    sent = []
+    rep, errs = _decoy(lambda url, h, body, to: (sent.append(json.loads(body.decode())["source"]["ip"]), (200, {}, b""))[1], now=lambda: t)
+    n = 0
+    for w in range(10):  # 10 /16s x 500 sources (two /24s of 250), under the 312 / 500 shares: 5,000 pairs held
+        for i in range(500):
+            rep.trip("d", {"ip": "10.%d.%d.%d" % (w, 0 if i < 250 else 1, i % 250), "url": "/x"})
+            n += 1
+            if n % 10 == 0:
+                rep.drain(5)
+    assert rep.drain(5) and len(rep._wins) == MAX_SOURCES and len(sent) == MAX_SOURCES
+    for _ in range(2):  # a different real source's first touch (and the next: no window held) is sent
+        rep.trip("d", {"ip": "203.0.113.50", "url": "/x"})
+        assert rep.drain(5)
+    rep.trip("d", {"ip": "10.0.0.1", "url": "/x"})  # a pair already held still coalesces
+    assert rep.drain(5)
+    assert sent[MAX_SOURCES:] == ["203.0.113.50", "203.0.113.50"]
+    time.sleep(1.1)
+    assert errs == []
+
+
+def _full_table(rep):
+    n = 0
+    for w in range(10):  # 10 /16s x two /24s of 250 sources: 5,000 pairs held
+        for i in range(500):
+            rep.trip("d", {"ip": "10.%d.%d.%d" % (w, 0 if i < 250 else 1, i % 250), "url": "/x"})
+            n += 1
+            if n % 10 == 0:
+                rep.drain(5)
+    assert rep.drain(5)
+
+
+def test_xd035d_decoy_windowless_touches_are_rate_bounded():
+    from xdefend_console import MAX_SOURCES
+    t = [1000000.0]
+    sent = []
+    rep, errs = _decoy(lambda url, h, body, to: (sent.append(1), (200, {}, b""))[1], now=lambda: t[0])
+    _full_table(rep)
+    assert len(rep._wins) == MAX_SOURCES and len(sent) == MAX_SOURCES
+
+    def flood():
+        for r in range(10):  # new /32s inside the 20 flooding /24s (each holds windows)
+            for w in range(10):
+                for v in (0, 1):
+                    rep.trip("d", {"ip": "10.%d.%d.%d" % (w, v, 250 + r % 5), "url": "/x"})
+            assert rep.drain(5)
+    flood()
+    assert len(sent) == 5050  # the global bucket bounds the windowless flood
+    rep.trip("d", {"ip": "203.0.113.50", "url": "/x"})  # a quiet network's first touch goes (the quiet reserve)
+    rep.trip("d", {"ip": "203.0.113.51", "url": "/x"})  # its next is no longer quiet: the global bucket is empty
+    assert rep.drain(5) and len(sent) == 5051
+    for i in range(20):
+        rep.trip("d", {"ip": "198.18.%d.1" % i, "url": "/x"})
+    assert rep.drain(5) and len(sent) == 5051 + 9  # the quiet reserve holds 10 first touches
+    t[0] += 1000  # one second: 50 more in all, 2 more per network, 10 more quiet first touches
+    before = len(sent)
+    flood()
+    assert len(sent) - before == 50
+    for i in range(20):
+        rep.trip("d", {"ip": "198.19.%d.1" % i, "url": "/x"})
+    assert rep.drain(5) and len(sent) - before == 60  # at most 60 windowless touches a second
+    t[0] += 2000
+    b2 = len(sent)
+    for i in range(10):
+        rep.trip("d", {"ip": "192.0.2.%d" % i, "url": "/x"})
+    assert rep.drain(5) and len(sent) - b2 == 4  # one /24: a burst of 4
+    deadline = time.monotonic() + 5
+    while sum(_dropped(errs).values()) < 328 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    # second flood: the first 10 /24s had 1 token left (+2), spend 3 in the global 50 and are then empty for 7 rounds (70)
+    assert _dropped(errs) == {"too many uncoalesced reports": 150 + 1 + 11 + 80 + 10, "too many uncoalesced reports from one network": 70 + 6}
+
+
+def test_xd035d_decoy_last_outstanding_slots_kept_for_quiet_networks():
+    release = threading.Event()
+    calls = []
+
+    def stuck(url, headers, body, timeout_s):
+        calls.append(1)
+        release.wait(5)
+        return 200, {}, b""
+    rep, errs = _decoy(stuck)
+    for w in range(10):  # 10 /16s x two /24s x 12 sources: 240 outstanding, every network with some open
+        for v in (0, 1):
+            for i in range(12):
+                rep.trip("d", {"ip": "10.%d.%d.%d" % (w, v, i), "url": "/x"})
+    rep.trip("d", {"ip": "10.0.0.200", "url": "/x"})
+    rep.trip("d", {"ip": "10.9.1.200", "url": "/x"})
+    for i in range(17):  # quiet networks: one touch each from 3 /24s
+        rep.trip("d", {"ip": "203.0.%d.%d" % (113 + i % 3, i), "url": "/x"})
+    assert rep._open == 240 + 3
+    for i in range(20):
+        rep.trip("d", {"ip": "198.18.%d.1" % i, "url": "/x"})
+    assert rep._open == xdefend_console.MAX_DECOY_OUTSTANDING  # the reserve fills with quiet first touches, then the cap
+    release.set()
+    assert rep.drain(10) and len(calls) == 256
+    deadline = time.monotonic() + 5
+    while not errs and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert [str(e) for e in errs] == ["decoy reporter: too many reports outstanding; 23 dropped"]
+
+
+def test_xd035_decoy_touch_path_from_the_raw_target():
+    calls = []
+
+    def ok(url, headers, body, timeout_s):
+        calls.append(json.loads(body.decode())["source"]["path"])
+        return 200, {}, b""
+    rep, _ = _decoy(ok, coalesce_ms=0)
+    for u in ("/a;token=x%2FS3CR3T/.env", "/a%3Btoken=x%2FS3CR3T/.env?q=1", "/a%3btoken=x%2FS3CR3T/.env", "/a%253Btoken=S3CR3T/.env",
+              "https://h.example/a;jsessionid=S3CR3T/.env#f"):
+        rep.trip("d", {"ip": "203.0.113.9", "url": u})
+        assert rep.drain(5)
+    rep.trip("d", {"ip": "203.0.113.9", "path": "/a;token=x/S3CR3T/.env"})
+    assert rep.drain(5)
+    assert calls == ["/a/.env"] * 5 + ["/a"]
+
+
+# ---- XD035B: rebuilt (already-decoded) targets, the literal-';' slam reading, unread plain bodies --------------------
+class _EvRep(_Sink):
+    def __init__(self):
+        super().__init__()
+        self.paths = []
+
+    def event(self, rule_id, action, info):
+        self.paths.append(info["path"])
+
+
+def test_xd035b_report_path_on_a_decoded_url_cuts_from_the_first_semicolon():
+    from xdefend.guard import report_path
+    assert report_path("/a;token=x/S3CR3T/.env", True) == "/a"
+    assert report_path("/a;token=x/S3CR3T/.env?q=1", True) == "/a"
+    assert report_path("/a/.env", True) == "/a/.env"
+    assert report_path("/a;token=x%2FS3CR3T/.env") == "/a/.env"  # a raw target keeps the per-segment cut
+
+
+def test_xd035b_wsgi_without_raw_uri_reports_no_param_tail():
+    from test_adapters import run_wsgi, wsgi_app
+    rep = _EvRep()
+    g = create_guard(reporter=rep, hints=False, rate_limit=False)
+    run_wsgi(g.wsgi(wsgi_app), path="/a;token=x/S3CR3T/.env")  # no RAW_URI / REQUEST_URI: url rebuilt from PATH_INFO
+    g.drain()
+    assert rep.paths and all("S3CR3T" not in p and p == "/a" for p in rep.paths), rep.paths
+    from xdefend.adapters import info_from_environ, fallback_info_environ
+    env = {"REQUEST_METHOD": "GET", "PATH_INFO": "/a;t=x/S3CR3T/.env", "SCRIPT_NAME": "", "QUERY_STRING": ""}
+    assert info_from_environ(g, env).get("url_decoded") is True
+    assert fallback_info_environ(env).get("url_decoded") is True
+    assert info_from_environ(g, dict(env, RAW_URI="/a;t=x%2FS3CR3T/.env")).get("url_decoded") is None
+
+
+def test_xd035b_asgi_without_raw_path_reports_no_param_tail():
+    import asyncio
+    from test_adapters import echo_app
+    rep = _EvRep()
+    g = create_guard(reporter=rep, hints=False, rate_limit=False)
+    sent = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(m):
+        sent.append(m)
+    scope = {"type": "http", "method": "GET", "path": "/a;token=x/S3CR3T/.env", "query_string": b"", "headers": [],
+             "client": ("203.0.113.70", 5000)}  # no raw_path
+    asyncio.run(g.asgi(echo_app)(scope, receive, send))
+    g.drain()
+    assert rep.paths and all(p == "/a" for p in rep.paths), rep.paths
+
+
+def test_xd035b_django_without_raw_uri_reports_no_param_tail():
+    class HttpResponse(dict):
+        def __init__(self, text, status=200, content_type=None):
+            super().__init__()
+            self.text, self.status_code, self.content_type = text, status, content_type
+    rep = _EvRep()
+    django, conf, http = types.ModuleType("django"), types.ModuleType("django.conf"), types.ModuleType("django.http")
+    conf.settings = types.SimpleNamespace(XDEFEND={"mode": "observe", "hints": False, "rate_limit": False, "reporter": rep})
+    http.HttpResponse = HttpResponse
+    saved = {k: sys.modules.get(k) for k in ("django", "django.conf", "django.http")}
+    sys.modules.update({"django": django, "django.conf": conf, "django.http": http})
+    try:
+        from xdefend.django import XDefendMiddleware
+        mw = XDefendMiddleware(lambda req: "view")
+        req = types.SimpleNamespace(META={"REQUEST_METHOD": "GET", "PATH_INFO": "/a;token=x/S3CR3T/.env", "QUERY_STRING": "",
+                                          "REMOTE_ADDR": "203.0.113.71"}, body=b"")
+        assert mw(req) == "view"
+        mw.guard.drain()
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+    assert rep.paths and all(p == "/a" for p in rep.paths), rep.paths
+
+
+def test_xd035b_decoy_touch_on_a_decoded_url_cuts_from_the_first_semicolon():
+    calls = []
+
+    def ok(url, headers, body, timeout_s):
+        calls.append(json.loads(body.decode())["source"]["path"])
+        return 200, {}, b""
+    rep, _ = _decoy(ok, coalesce_ms=0)
+    rep.trip("d", {"ip": "203.0.113.9", "url": "/a;token=x/S3CR3T/.env?q=1", "url_decoded": True})
+    assert rep.drain(5)
+    rep.trip("d", {"ip": "203.0.113.9", "url": "/a;token=x%2FS3CR3T/.env"})
+    assert rep.drain(5)
+    assert calls == ["/a", "/a/.env"]
+
+
+def test_xd035b_slam_literal_semicolon_reading():
+    from xdefend.guard import slam_literal_reading
+    assert slam_literal_reading("/api/x/..%3B/../../admin;%2Fx") == "/api/x/..;/../../admin"
+    assert slam_literal_reading("/a%3Bb%2F..%2Fadmin;%2Fx?q") == "/a;b/../admin"
+    assert slam_literal_reading("/admin%3B%2Fx") is None
+    g = _slam_guard([{"path": "/api/admin", "method": "GET"}])
+    assert (g.decide({"method": "GET", "url": "/api/x/..%3B/../../admin;%2Fx", "headers": {}, "ip": "203.0.113.72"})["respond"] or {}).get("status") == 403
+    g = _slam_guard([{"path": "/admin", "method": "GET"}])
+    assert (g.decide({"method": "GET", "url": "/a%3Bb%2F..%2Fadmin;%2Fx", "headers": {}, "ip": "203.0.113.73"})["respond"] or {}).get("status") == 403
+
+
+class _Boom(object):
+    def read(self, *a):
+        raise IOError("reset by peer")
+
+
+@pytest.mark.parametrize("case", ["raises", "chunked-unterminated"])
+def test_xd035b_plain_body_read_failure_unread_under_slammed_body_rule(case):
+    from test_adapters import wsgi_app
+    import io
+    for slams, want in (([{"ruleId": "money.negative-amount", "method": "POST"}], "403"), ([], "200")):
+        g = _slam_guard(slams, on_error=lambda e: None)
+        env = {"REQUEST_METHOD": "POST", "PATH_INFO": "/pay", "QUERY_STRING": "", "REMOTE_ADDR": "203.0.113.74", "SCRIPT_NAME": "",
+               "CONTENT_TYPE": "application/json"}
+        if case == "raises":
+            env.update({"CONTENT_LENGTH": "15", "wsgi.input": _Boom()})
+        else:  # chunked, the server never says the stream ends (no wsgi.input_terminated): the body cannot be read
+            env.update({"HTTP_TRANSFER_ENCODING": "chunked", "wsgi.input": io.BytesIO(b'{"amount":-5}')})
+        out = {}
+
+        def sr(status, headers, exc_info=None):
+            out["status"] = status
+        try:
+            list(g.wsgi(wsgi_app)(env, sr))
+        except IOError:
+            pass  # the app reads the broken stream itself
+        if want == "403":
+            assert out.get("status", "").startswith("403"), (case, out)
+        else:
+            assert not out.get("status", "").startswith("403"), (case, out)
+    from xdefend.adapters import info_from_environ
+    g = _slam_guard([])
+    assert info_from_environ(g, {"REQUEST_METHOD": "POST", "PATH_INFO": "/pay", "CONTENT_TYPE": "application/json",
+                                 "CONTENT_LENGTH": "4"}, lambda cap: None).get("body_unscanned") is True
+    assert info_from_environ(g, {"REQUEST_METHOD": "POST", "PATH_INFO": "/pay", "CONTENT_TYPE": "application/json"},
+                             lambda cap: None).get("body_unscanned") is None
+    assert info_from_environ(g, {"REQUEST_METHOD": "POST", "PATH_INFO": "/pay", "CONTENT_TYPE": "multipart/form-data; boundary=x",
+                                 "CONTENT_LENGTH": "40"}, None, lambda scan: False).get("body_unscanned") is True
+
+
+# ---- XD035C: a declared multipart body that yields no bytes (stream already consumed) is unscanned ----------------
+_MP_CT = "multipart/form-data; boundary=xb"
+
+
+def _mp(amount):
+    return ('--xb\r\nContent-Disposition: form-data; name="amount"\r\n\r\n%s\r\n--xb--\r\n' % amount).encode()
+
+
+@pytest.mark.parametrize("drained", [False, True])
+def test_xd035c_wsgi_consumed_multipart_input_unread_under_slammed_body_rule(drained):
+    from test_adapters import wsgi_app
+    import io
+    for slams, amount, want in (([{"ruleId": "money.negative-amount", "method": "POST"}], "-5", "403"),
+                                ([{"ruleId": "money.negative-amount", "method": "POST"}], "5", "403" if drained else "200"),
+                                ([], "-5", "200")):
+        g = _slam_guard(slams, on_error=lambda e: None)
+        body = _mp(amount)
+        stream = io.BytesIO(body)
+        if drained:
+            stream.read()  # an earlier WSGI layer already read the whole body
+        env = {"REQUEST_METHOD": "POST", "PATH_INFO": "/pay", "QUERY_STRING": "", "REMOTE_ADDR": "203.0.113.75", "SCRIPT_NAME": "",
+               "CONTENT_TYPE": _MP_CT, "CONTENT_LENGTH": str(len(body)), "wsgi.input": stream}
+        out = {}
+
+        def sr(status, headers, exc_info=None):
+            out["status"] = status
+        list(g.wsgi(wsgi_app)(env, sr))
+        assert out.get("status", "")[:3] == want, (drained, slams, amount, out)
+    from xdefend.adapters import info_from_environ
+    g = _slam_guard([])
+    # no declared body (no length, no transfer-encoding): nothing to scan, nothing marked
+    assert info_from_environ(g, {"REQUEST_METHOD": "POST", "PATH_INFO": "/pay", "CONTENT_TYPE": _MP_CT}, None,
+                             lambda scan: True).get("body_unscanned") is None
+    assert info_from_environ(g, {"REQUEST_METHOD": "POST", "PATH_INFO": "/pay", "CONTENT_TYPE": _MP_CT, "CONTENT_LENGTH": "40"},
+                             None, lambda scan: True).get("body_unscanned") is True
+
+
+def test_xd035d_wsgi_multipart_shorter_than_its_length_unread_under_slammed_body_rule():
+    """an earlier WSGI layer read the first form (the bytes the app may act on) and left a trailing benign form: the
+    stream ends before CONTENT_LENGTH, the guard saw only the rest, so a slammed body rule refuses it (Go shortOfLength)."""
+    from test_adapters import wsgi_app
+    import io
+    first = _mp("-5")
+    body = first + _mp("5")
+    for slams, short, want in (([{"ruleId": "money.negative-amount", "method": "POST"}], True, "403"),
+                               ([{"ruleId": "money.negative-amount", "method": "POST"}], False, "403"),
+                               ([], True, "200")):
+        g = _slam_guard(slams, on_error=lambda e: None)
+        stream = io.BytesIO(body)
+        env = {"REQUEST_METHOD": "POST", "PATH_INFO": "/pay", "QUERY_STRING": "", "REMOTE_ADDR": "203.0.113.77", "SCRIPT_NAME": "",
+               "CONTENT_TYPE": _MP_CT, "CONTENT_LENGTH": str(len(body)), "wsgi.input": stream}
+        if short:
+            stream.read(len(first))  # the earlier layer's read: the benign trailing form is all the guard gets
+        else:
+            env["wsgi.input"] = io.BytesIO(first)  # the whole body (the bad form) reaches the guard: scanned, 403
+            env["CONTENT_LENGTH"] = str(len(first))
+        out = {}
+
+        def sr(status, headers, exc_info=None):
+            out["status"] = status
+        list(g.wsgi(wsgi_app)(env, sr))
+        assert out.get("status", "")[:3] == want, (slams, short, out)
+    # a benign whole body under the slam still passes (only the short read is unscanned)
+    g = _slam_guard([{"ruleId": "money.negative-amount", "method": "POST"}], on_error=lambda e: None)
+    env = {"REQUEST_METHOD": "POST", "PATH_INFO": "/pay", "QUERY_STRING": "", "REMOTE_ADDR": "203.0.113.78", "SCRIPT_NAME": "",
+           "CONTENT_TYPE": _MP_CT, "CONTENT_LENGTH": str(len(_mp("5"))), "wsgi.input": io.BytesIO(_mp("5"))}
+    out = {}
+    list(g.wsgi(wsgi_app)(env, lambda status, headers, exc_info=None: out.update(status=status)))
+    assert out["status"][:3] == "200", out
+
+
+def _django_status(slams, req_attrs):
+    import io
+
+    class HttpResponse(dict):
+        def __init__(self, text="", status=200, content_type=None):
+            super().__init__()
+            self.text, self.status_code, self.content_type = text, status, content_type
+    rep = _Sink()
+    django, conf, http = types.ModuleType("django"), types.ModuleType("django.conf"), types.ModuleType("django.http")
+    conf.settings = types.SimpleNamespace(XDEFEND={"hints": False, "rate_limit": False, "reporter": rep, "trap": {"slam": True},
+                                                   "on_error": lambda e: None})
+    http.HttpResponse = HttpResponse
+    saved = {k: sys.modules.get(k) for k in ("django", "django.conf", "django.http")}
+    sys.modules.update({"django": django, "django.conf": conf, "django.http": http})
+    try:
+        from xdefend.django import XDefendMiddleware
+        mw = XDefendMiddleware(lambda req: HttpResponse("view"))
+        rep.sink["apply"]({"slam": [dict({"id": SLAM_ID, "seconds": 3600}, **s) for s in slams]})
+        body = req_attrs.pop("raw")
+        cl = req_attrs.pop("cl", len(body))
+        attrs = dict({"_stream": io.BytesIO(body), "_read_started": False}, **req_attrs)
+        req = types.SimpleNamespace(META={"REQUEST_METHOD": "POST", "PATH_INFO": "/pay", "QUERY_STRING": "", "REMOTE_ADDR": "203.0.113.76",
+                                          "CONTENT_TYPE": _MP_CT, "CONTENT_LENGTH": str(cl)}, **attrs)
+        return mw(req).status_code
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
+def test_xd035c_django_post_already_read_by_an_earlier_middleware_is_unread_under_slammed_body_rule():
+    slam = [{"ruleId": "money.negative-amount", "method": "POST"}]
+    # fresh stream: scanned, the slammed rule refuses the negative amount
+    assert _django_status(slam, {"raw": _mp("-5")}) == 403
+    # an earlier middleware read request.POST: the stream is at EOF and _post/_files are cached -> never scanned -> 403
+    b, ok = _mp("-5"), _mp("5")
+    assert _django_status(slam, {"raw": b"", "cl": len(b), "_post": {"amount": "-5"}, "_files": {}, "_read_started": True}) == 403
+    # partly read (some bytes left) with POST cached: still not scanned whole -> 403, even with a harmless tail
+    assert _django_status(slam, {"raw": ok[10:], "cl": len(ok), "_read_started": True}) == 403
+    # an earlier middleware read request.body: Django keeps the bytes (request._body) and resets the stream to them,
+    # so they are scanned, not refused blind
+    assert _django_status(slam, {"raw": ok, "_body": ok, "_read_started": True}) == 200
+    assert _django_status(slam, {"raw": b"", "cl": len(b), "_body": b, "_read_started": True}) == 403
+    # no slam: nothing changes
+    assert _django_status([], {"raw": b"", "cl": len(b), "_post": {"amount": "-5"}, "_files": {}, "_read_started": True}) == 200
+
+
+@pytest.mark.parametrize("ct", [_MP_CT, "application/json"])
+def test_xd035c_asgi_consumed_body_unread_under_slammed_body_rule(ct):
+    # an outer ASGI middleware already took the body and hands on an empty final message while content-length > 0
+    from test_adapters import run_asgi, echo_app
+    for slams, body, want in (([{"ruleId": "money.negative-amount", "method": "POST"}], b"", 403),
+                              ([{"ruleId": "money.negative-amount", "method": "POST"}], _mp("5") if ct == _MP_CT else b'{"amount":5}', 200),
+                              ([], b"", 200)):
+        g = _slam_guard(slams, on_error=lambda e: None)
+        n = len(_mp("-5"))
+        sent = run_asgi(g.asgi(echo_app), path=b"/pay", method="POST", body=body,
+                           headers=[("content-type", ct), ("content-length", str(len(body) or n))])
+        assert sent[0]["status"] == want, (ct, slams, body, sent[0])

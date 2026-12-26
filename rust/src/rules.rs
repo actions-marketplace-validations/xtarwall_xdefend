@@ -30,11 +30,7 @@ fn rule_test(id: &str) -> Option<fn(&Ctx) -> bool> {
             t.is_match(&travel_view(&c.path)) || c.params.iter().any(|p| t.is_match(&travel_view(p.v.as_deref().unwrap_or(&p.k))))
         },
         "ssrf.metadata-host" => |c| bare_hit(&format!("{} {}", c.pq(), c.body)) || ssrf_hit(c),
-        "xss.script-tag" => |c| {
-            pat().xss_script_or_js_url.is_match(&c.query)
-                || c.parts.iter().any(|x| xss_unit(x))
-                || c.params.iter().any(|p| xss_unit(&p.k) || p.v.as_deref().is_some_and(xss_unit))
-        },
+        "xss.script-tag" => |c| pat().xss_script_or_js_url.is_match(&c.query) || c.parts.iter().any(|x| xss_unit(x)) || c.params.iter().any(|p| xss_unit(&p.k) || p.v.as_deref().is_some_and(xss_unit)),
         "authz.jwt-alg-none" => jwt_alg_none,
         "encoding.overlong" => |c| c.malformed,
         "money.negative-amount" => |c| pat().money_negative_body.is_match(&c.body) || pat().money_negative_query.is_match(&c.query),
@@ -579,7 +575,45 @@ fn normalize_body(b: &Body, max_body: usize) -> (String, Option<JsValue>) {
             Some(v) => parsed_body(v, max_body),
             None => (js_slice(t, max_body), None),
         },
+        Body::Value(v) if too_deep(v) => (String::new(), None), // JSON.stringify throws: no body text (JS)
         Body::Value(v) => parsed_body(v.clone(), max_body),
+    }
+}
+
+/// A parsed value deeper than JSON.parse reads (10,000): JSON.stringify would throw in JS, so it is not read as text.
+pub(crate) fn too_deep(v: &JsValue) -> bool {
+    let mut stack = vec![(v, 1usize)];
+    while let Some((x, d)) = stack.pop() {
+        if d > 10_000 {
+            return true;
+        }
+        match x {
+            JsValue::Arr(a) => stack.extend(a.iter().map(|y| (y, d + 1))),
+            JsValue::Obj(o) => stack.extend(o.iter().map(|(_, y)| (y, d + 1))),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// rules.js requestContext truncated: the body handed to decide was cut at max_body, or could not be read as text at
+/// all (a value too deep to stringify).
+pub(crate) fn body_truncated(b: &Body, max_body: usize) -> bool {
+    let max = clamp_max_body(max_body);
+    let full = |v: &JsValue| match v {
+        JsValue::Obj(_) | JsValue::Arr(_) => js_len(&json_stringify(v)) > max,
+        JsValue::Str(s) => js_len(s) > max,
+        _ => false,
+    };
+    match b {
+        Body::None | Body::Views(_) => false,
+        Body::Text(s) => js_len(s) > max,
+        Body::Bytes(x) => js_len(&utf8_text(x)) > max,
+        Body::Json(t) => match json_parse(t) {
+            Some(v) => full(&v),
+            None => js_len(t) > max,
+        },
+        Body::Value(v) => too_deep(v) || full(v),
     }
 }
 
@@ -593,7 +627,7 @@ fn dec_param(x: &str) -> String {
     lenient_decode(&x.replace('+', " "))
 }
 
-fn is_absolute_target(s: &str) -> bool {
+pub(crate) fn is_absolute_target(s: &str) -> bool {
     has_prefix_fold(s, "http://") || has_prefix_fold(s, "https://")
 }
 

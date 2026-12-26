@@ -185,8 +185,10 @@ g := xdefend.New(xdefend.Options{Reporter: rep, Trap: &xdefend.Trap{Slam: true}}
 - **Signed both ways:** every call carries `x-xtarwall-defend-signature: t=<unix s>,v1=<hex HMAC-SHA256>` with the key
   HMAC-SHA256(trip key, `"dh-defend-v1"`). An answer is applied only when its one signature header verifies over the
   EXACT body bytes (constant-time compare), it was signed within 300 seconds of now, it is at most 1,000,000 bytes
-  (declared and read), it names your org, and it is not older than the newest answer already applied (a replayed or
-  reordered answer inside the window never rolls the state back; the same answer re-sent re-applies the same state).
+  (declared and read), it names your org; each field it carries (mode, toggles, block list, slam list) applies only when it is not
+  older than the newest answer that carried that field (a replayed or reordered answer inside the window never rolls a
+  field back; the same answer re-sent re-applies the same state; a pull answer with an older field asks for one early
+  re-pull in 1 s, never chained).
 - **What an answer may change:** the mode (`observe` / `block`; never block with `AllowBlock: xdefend.Bool(false)`), the
   console toggles (`money.negative-amount` only), at most 1,000 blocked IPs for 1 s .. a day (default 600 s), and the
   slam list when `Trap.Slam` is on. Applied from the reporter's goroutine without a data race (`go test -race`).
@@ -194,9 +196,13 @@ g := xdefend.New(xdefend.Options{Reporter: rep, Trap: &xdefend.Trap{Slam: true}}
   canonical path and the one method Xtarwall proved for your org (`HEAD` counts as `GET`; never the paths below it;
   `/`, wildcards, queries and fragments are refused) with a 403 in any mode, or force a slammed rule's 403 in observe
   mode. Paths match in any case unless `Trap.CaseSensitivePaths`; the deny also takes the other plausible readings
-  (`;params` kept while dots resolve; `strings.ToLower` and `EqualFold`-style case beside JS `toLowerCase`; a raw `#` or
+  (`;params` kept while dots resolve; the raw path with each segment's `;params`, raw or encoded `%3B` / `%253B`, cut
+  before decoding, so `/admin;%2Fx` reaches a slam on `/admin`; `strings.ToLower` and `EqualFold`-style case beside JS `toLowerCase`; a raw `#` or
   a raw path past 4,096 characters is refused while any slam is active; an absolute-form target read two ways, such as
-  `http:///admin`, while a path slam is). A rule slam holds only for its method (and
+  `http:///admin`, while a path slam is). The path the `Reporter` gets (events, trap events) is built from the raw target
+  with `;params` cut before decoding (`/a;token=x%2FS3CR3T/.env` is `/a/.env`); `OnEvent` keeps the decoded path. A declared
+  binary body of opaque bytes (`application/octet-stream` that sniffs as neither JSON nor text) counts as unread under a
+  slammed body-reading rule (403), as an opaque multipart part does. A rule slam holds only for its method (and
   its path, when it names one); a slammed body-reading rule (`ssrf.metadata-host`, `money.negative-amount`) answers a
   body too large, in an unknown encoding, uninspectable or unscanned (strict uploads) with block mode's 413 / 415 / 403
   in observe mode too, even when another rule matched observe-only (that rule stays `Decision.Rule`); a body handed to
@@ -212,11 +218,14 @@ g := xdefend.New(xdefend.Options{Reporter: rep, Trap: &xdefend.Trap{Slam: true}}
   in the tests.
 - **Never in the request path:** every send runs on its own goroutine with a timeout (`TimeoutMs`, default 3000,
   100..30000), at most `MaxInFlight` POSTs at once, events, trap events and pulls together (default 16, 1..256; the
-  rest wait in one queue, so at most `MaxInFlight` answers of up to 1 MB are read at once); repeats of one (rule, action, source) within
+  rest wait in one queue, so at most `MaxInFlight` answers of up to 1 MB are read at once; events and trap events take
+  `MaxInFlight - 1` slots and the pull keeps the last one, so a flood of events never delays a policy update; with
+  `MaxInFlight` 1 the pull goes to the head of the queue); repeats of one (rule, action, source) within
   `CoalesceMs` (default 5000) ride along as one event with a count, keyed as the guard keys a source (an IPv6 address by
-  its /64, IPv4-mapped as IPv4); at most 5,000 sources wait, at most 312 of them from one IPv4 /24 or IPv6 /48; at most
+  its /64, IPv4-mapped as IPv4); at most 5,000 sources wait, at most 312 of them from one IPv4 /24 or IPv6 /48 and 500
+  from one IPv4 /16 or IPv6 /32; at most
   256 trap events are outstanding; a 429 / 5xx / unreachable console is retried at most 3 times (events 2, 4, 8 s;
-  trap events 1, 2, 4 s with the same event id), then dropped with `OnError`; events dropped at a cap reach `OnError`
+  trap events 1, 2, 4 s; both with the same event id, so a send that timed out but landed is counted once), then dropped with `OnError`; events dropped at a cap reach `OnError`
   once a second with a count, never on the request goroutine. A slow or dead console never delays a
   decision. `g.Drain(timeout)` waits for what is still queued (tests, a graceful shutdown).
 - **Only to your console:** `http.Client` on its own transport with no environment proxy (`Proxy: nil`) and no redirect

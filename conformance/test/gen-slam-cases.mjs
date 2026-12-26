@@ -45,6 +45,10 @@ const D = [
   ["dot-segments", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/x/../admin" }],
   ["param-dots", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/x/..;/admin" }],
   ["params", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/admin;a=b" }],
+  // XD035: ';params' cut from the RAW path before decoding (a servlet container routes '/admin;%2Fx' to /admin)
+  ["raw-params-encoded-slash", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/admin;%2Fx" }],
+  ["raw-params-literal-dots", [{ path: "/api/admin", method: "GET" }], { method: "GET", url: "/api/x/..%3B/../../admin;%2Fx" }],
+  ["raw-params-literal-encoded-dots", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/a%3Bb%2F..%2Fadmin;%2Fx" }],
   ["backslash", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/x\\..\\admin" }],
   ["encoded", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/%61dmin" }],
   ["encoded-dots", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/x/%2e%2e/admin" }],

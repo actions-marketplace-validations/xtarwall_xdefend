@@ -3,7 +3,8 @@
 The same guard and the same answers for JVM servers, in this artifact (source: `jvm/` in github.com/xtarwall/xdefend): Java 17+, one small dependency (RE2/J, so every rule
 runs in linear time), no network code. It embeds `rules.json` and passes the whole shared conformance suite
 (`conformance/cases.json` and `conformance/http-cases.json`), so a request gets the same decision as in JavaScript,
-Python and Go. Local-only: no console reporter and no slam yet.
+Python and Go. Local-only by default; the console side (the `Reporter` interface, verified console answers and slam)
+is in the core, still with no network code (see "Console reporting and slam" below).
 
 On Maven Central as `com.xtarwall:xdefend`:
 
@@ -11,12 +12,12 @@ On Maven Central as `com.xtarwall:xdefend`:
 <dependency>
   <groupId>com.xtarwall</groupId>
   <artifactId>xdefend</artifactId>
-  <version>0.1.9</version>
+  <version>0.1.10</version>
 </dependency>
 ```
 
 ```kotlin
-implementation("com.xtarwall:xdefend:0.1.9") // Gradle
+implementation("com.xtarwall:xdefend:0.1.10") // Gradle
 ```
 
 Or build it from `jvm/` with `mvn install`.
@@ -168,6 +169,45 @@ guard is safe to share between threads. Tests: `mvn verify` in `jvm/`.
 
 Full guide (front door, response tripwire per runtime, decoys, feeds): https://github.com/xtarwall/xdefend#java--kotlin
 Licence: Apache-2.0.
+
+## Console reporting and slam (opt-in, default off)
+
+The core has no network code. It defines the `Reporter` interface (`attach` / `event` / `tick` / `pull` / `drain`, plus
+the optional `TrapReporter.trap`) that a console plug-in implements; the plug-in is a separate artifact, so this one never
+talks to the network. With a reporter set (`new Options().reporter(r)`):
+
+- every rule match goes to `event(ruleId, action, ReportInfo)` with the minimal fields only (ip, asn, country,
+  user-agent cut to 512, method, path without the query); never a body, query, cookie, session or other header. An
+  identity deny stays local (onEvent only), never the reporter. The one-time hint line is not printed.
+- the reporter hands the guard each VERIFIED console answer through the `Reporter.Sink` it got at `attach` (verifying the
+  signature, time window, org and the newest answer per field is the reporter's job). The guard bounds every field again:
+  `mode` (observe / block; never block with `allowBlock(false)`), `disable` (console toggles only), `block` (at most
+  1,000 addresses for `blockSeconds`, 1..86,400, default 600) and `slam`.
+- **slam** (only with `new Trap().slam(true)`, never with `allowBlock(false)`): at most 100 entries, each a uuid id,
+  1 s..1 day, a known rule id and/or a path (refused: `/`, a wildcard, a query, a fragment, whitespace, over 256), one
+  method (HEAD stored as GET). Every answer carrying `slam` replaces the list (`[]` clears). Checked after decoys and the
+  identity deny, before the rules: the EXACT path (any reading and case fold, JS-identical lower case; `caseSensitivePaths`
+  to compare case) with its method is answered 403 in any mode (`slam_blocked`); a slammed rule blocks in observe mode
+  too. While a slam is active a target it cannot read whole (a raw `#`, a path past the path cap; a query past the query
+  cap or an absolute-form target read two ways under a slammed rule) is refused. A slammed body-reading rule
+  (`money.negative-amount`, `ssrf.metadata-host`) refuses a body it could not read whole in observe mode too (413 / 415 /
+  403 from `answer`, `body.unscanned` for a cut or unreadable body); with body inspection off it is warned about once per
+  slam (`slam_ineffective`), never refused.
+- trap events (`rule_slammed` once per slam id, `slam_blocked`) go to `TrapReporter.trap`, one per (kind, source, slam)
+  a minute with a count, at most 5,000 sources a minute (drops reach onError at most once a second).
+- `guard.slam()`, `guard.consoleDisabled()`, `guard.local()`, `guard.pull()` and `guard.drain(ms)` read and drive it.
+
+`conformance/slam-cases.json` (written from the JS guard) is replayed whole in `ReporterTest`, with a test that the core
+never imports the console plug-in and opens no sockets.
+
+**The console plug-in** is the separate artifact `com.xtarwall:xdefend-console` (`jvm/console/`, package
+`com.xtarwall.xdefend.console`, JDK `java.net.http` only, no proxy, no redirects; it needs this core at 0.1.11 or later,
+the first release with the `Reporter` interface):
+`XDefend.create(new Options().reporter(new Console(new Console.Settings().consoleUrl(url).orgId(org).tripKey(key))))`.
+It signs events, pulls and trap events, verifies console answers (one signature header, ±300 s, 1 MB, HMAC over the
+exact body, your org, the newest signed answer per field), coalesces on the guard's source key with the two-tier network
+share, keeps one slot for the pull, and reports decoy touches with `DecoyReporter` (`onEvent(decoys::trip)`). Reported
+paths never carry `;params`. Guide: [console/README.md](console/README.md).
 
 ## Contain hooks and tarpit (opt-in, default off)
 

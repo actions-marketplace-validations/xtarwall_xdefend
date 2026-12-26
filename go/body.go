@@ -44,6 +44,9 @@ var (
 type bodyViews struct {
 	views         []any
 	uninspectable bool
+	// unscanned: a multipart part the scanner could not fully inspect (opaque binary) or a read that failed part way,
+	// kept apart from StrictUploads and the body.unscanned toggle: a slammed body rule refuses it either way (Decide)
+	unscanned bool
 }
 
 // viewSet keeps views in order, without empty or repeated ones.
@@ -558,11 +561,13 @@ func sniff(data []byte) string {
 
 // bodyInfo: the views (ok false = uninspectable) and the unread mark ("too-large" / "encoding") for the first bytes
 // of a body that is not multipart (at most max + 1 of them).
-func bodyInfo(kind, enc string, data []byte, complete bool, contentType string, max int) (views []any, ok bool, unread string) {
+// opaque: real binary bytes of a declared binary type (sniffed as neither JSON nor text): never inspected, so a slammed
+// body-reading rule counts the body unread (as an opaque multipart part, and as the JVM does).
+func bodyInfo(kind, enc string, data []byte, complete bool, contentType string, max int) (views []any, ok bool, unread string, opaque bool) {
 	if enc != "" {
 		out, whole, good := inflate(data, enc, max, complete)
 		if !good {
-			return nil, true, "encoding"
+			return nil, true, "encoding", false
 		}
 		data, complete = out, whole
 	}
@@ -574,11 +579,11 @@ func bodyInfo(kind, enc string, data []byte, complete bool, contentType string, 
 		unread = "too-large"
 	}
 	if len(data) == 0 {
-		return nil, true, unread
+		return nil, true, unread, false
 	}
 	if kind == "binary" {
 		if sniff(data) == "" {
-			return nil, true, "" // real binary bytes: never inspected, never size-limited
+			return nil, true, "", true // real binary bytes: never inspected, never size-limited (unread for a slammed body rule)
 		}
 		kind = "any"
 	}
@@ -586,7 +591,7 @@ func bodyInfo(kind, enc string, data []byte, complete bool, contentType string, 
 		kind = "any" // no boundary: read like any body
 	}
 	views, ok = bodyViewsOf(kind, data, complete, contentType)
-	return views, ok, unread
+	return views, ok, unread, false
 }
 
 // qpDecode is Python's binascii.a2b_qp (quopri.decodestring): lenient, a bad '=' is kept.
