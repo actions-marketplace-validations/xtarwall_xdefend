@@ -517,13 +517,16 @@ final class SharedState
     /**
      * contain (APCu backend only): take a named entry for $ttl seconds (0 = while APCu lives); false = someone holds it.
      * The name is the caller's (hashed with hashKey() where it holds a key); it lives under this store's namespace.
+     * $owner (a random token): the entry carries it and release($name, $owner) frees it only for that owner, so a
+     * worker whose claim expired while it was still working never frees the claim another worker took since
+     * (XDefend 0.1.10 item 1). Same check-then-delete as the record lock (APCu has no compare-and-delete for strings).
      */
-    public function claim(string $name, int $ttl): bool
+    public function claim(string $name, int $ttl, ?string $owner = null): bool
     {
         if ($this->backend !== 'apcu') {
             throw new \LogicException('xdefend shared state: claim() needs the APCu backend');
         }
-        return (bool) self::apcu('add', $this->apcuName('c:' . $name), 1, max(0, $ttl));
+        return (bool) self::apcu('add', $this->apcuName('c:' . $name), $owner ?? 1, max(0, $ttl));
     }
 
     /** contain: whether a named entry is held now */
@@ -532,12 +535,20 @@ final class SharedState
         return $this->backend === 'apcu' && self::apcu('fetch', $this->apcuName('c:' . $name)) !== null;
     }
 
-    /** contain: give a claimed entry back */
-    public function release(string $name): void
+    /** contain: give a claimed entry back; with $owner, only when the entry is still that owner's claim */
+    public function release(string $name, ?string $owner = null): void
     {
-        if ($this->backend === 'apcu') {
-            self::apcu('delete', $this->apcuName('c:' . $name));
+        if ($this->backend !== 'apcu') {
+            return;
         }
+        $n = $this->apcuName('c:' . $name);
+        if ($owner !== null) {
+            $cur = self::apcu('fetch', $n);
+            if (!is_string($cur) || !hash_equals($owner, $cur)) {
+                return; // expired and taken by another worker (or gone): not ours to free
+            }
+        }
+        self::apcu('delete', $n);
     }
 
     /** contain: raise a named counter (created at 1 with $ttl seconds); null when APCu cannot count it */

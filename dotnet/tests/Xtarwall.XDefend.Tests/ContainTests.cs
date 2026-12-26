@@ -385,6 +385,42 @@ public sealed class ContainTests : IDisposable
     }
 
     [Fact]
+    public async Task MiddlewareReleasesTheInspectionBeforeTheTarpitWait()
+    {
+        // XDefend 0.1.10 list item 9 (MEDIUM): the middleware held the inspection (body spool, head / replay views) for
+        // the whole tarpit wait; it must release it first and only then wait and write (as the JVM and Rust ports do)
+        var g = Guard(FullTrap().Tarpit(800, 4));
+        byte[] body = Encoding.ASCII.GetBytes("--b0\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b0--\r\n");
+        var q = new XDefend.Request("POST", "/admin-old").Peer("203.0.113.77")
+            .Header("host", new[] { "app.example" })
+            .Header("content-type", new[] { "multipart/form-data; boundary=b0" })
+            .Body(new System.IO.MemoryStream(body), body.Length);
+        var ins = await g.InspectAsync(q);
+        Assert.NotNull(ins.spool);
+        Response resp = g.Answer(ins, out _);
+        Assert.NotNull(resp);
+        Assert.True(ins.Tarpit);
+        var ctx = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        var sink = new System.IO.MemoryStream();
+        ctx.Response.Body = sink;
+        var started = System.Diagnostics.Stopwatch.StartNew();
+        Task t = Xtarwall.XDefend.AspNetCore.XDefendMiddleware.AnswerAsync(g, ctx, ins, resp);
+        await Task.Delay(150);
+        Assert.False(t.IsCompleted, "still in the tarpit wait");
+        Assert.Null(ins.spool); // the spooled copy (a temporary file past 1 MiB) is gone before the delay ends
+        Assert.Equal(0, ins.SpooledSize);
+        Assert.Null(ins.Body);
+        Assert.Null(ins.head);
+        var tp = (IReadOnlyDictionary<string, object>)g.ContainStats()["tarpit"];
+        Assert.Equal(1, tp["active"]); // the wait itself is still running
+        await t;
+        Assert.True(started.ElapsedMilliseconds >= 600, "the answer still waited: " + started.ElapsedMilliseconds);
+        Assert.Equal(resp.Status, ctx.Response.StatusCode);
+        Assert.True(sink.Length > 0);
+        ins.Dispose(); // the middleware's finally: a second release is harmless
+    }
+
+    [Fact]
     public async Task OneWaitPerSourceKeyAndAbortFreesTheSlot()
     {
         var g = Guard(FullTrap().Tarpit(2000, 8));

@@ -561,3 +561,74 @@ T::test('XD026C: contain across requests on REAL APCu (the php-apcu CI job): rot
         @rmdir($dir);
     }
 });
+
+T::test('XDefend 0.1.10 item 1: done() frees only its OWN in-flight rotate claim (a hook past ROTATING_TTL, another worker claimed)', static function (): void {
+    $dir = sys_get_temp_dir() . '/xdefend-rotown-' . bin2hex(random_bytes(4));
+    mkdir($dir, 0700);
+    $fake = new XdFakeApcu();
+    SharedState::$apcuFake = $fake;
+    $rot = static fn (): array => array_values(array_filter(array_keys($fake->data), static fn ($k) => strpos($k, ':c:rot:') !== false));
+    try {
+        $errs = [];
+        $aCalls = [];
+        $bCalls = [];
+        $pool = ['sharedState' => ['backend' => 'apcu', 'dir' => $dir]];
+        $b = xcGuard(xcTrap($bCalls), $errs, $pool); // worker B
+        $bClaimed = null;
+        // worker A's rotate hook runs past ROTATING_TTL: its claim expires, worker B takes the same key reference, then A's
+        // hook fails (so a rotate may run again) and A's done() must leave B's claim alone
+        $aTrap = xcTrap($aCalls, ['onRotate' => static function () use ($fake, $b, $rot, &$bClaimed): void {
+            foreach (array_keys($fake->data) as $k) {
+                if (strpos($k, ':c:rot:') !== false || strpos($k, ':c:dd:rotate:') !== false) {
+                    unset($fake->data[$k]); // A's claim and the dedupe window are past (600 s)
+                }
+            }
+            $b->decide(xcReq('198.51.100.71', '/x', ['authorization' => 'Bearer ' . XC_CANARY, 'cookie' => 'a=1']));
+            $bClaimed = $rot();
+            throw new \RuntimeException('rotate failed late');
+        }]);
+        $a = xcGuard($aTrap, $errs, $pool);
+        xcScheduled(static function () use ($a): void {
+            $a->decide(xcReq('198.51.100.70', '/x', ['authorization' => 'Bearer ' . XC_CANARY, 'cookie' => 'a=1']));
+            $a->runContain();
+        });
+        T::eq(1, count($bClaimed ?? []), 'worker B took the in-flight claim while A was still in its hook');
+        T::eq($bClaimed, $rot(), "A's done() left B's claim in place");
+        // B's own done() frees it
+        xcScheduled(static function () use ($b): void {
+            $b->runContain();
+        });
+        T::eq(['rotate'], xcKinds($bCalls), 'B rotated');
+        T::eq([], $rot(), "B's done() freed its own claim");
+    } finally {
+        SharedState::$apcuFake = null;
+        foreach (glob($dir . '/*') ?: [] as $f) {
+            @unlink($f);
+        }
+        @rmdir($dir);
+    }
+});
+
+T::test('XDefend 0.1.10 item 1: SharedState claim with an owner token is released only by that owner', static function (): void {
+    $dir = sys_get_temp_dir() . '/xdefend-claimown-' . bin2hex(random_bytes(4));
+    mkdir($dir, 0700);
+    SharedState::$apcuFake = new XdFakeApcu();
+    try {
+        $s = SharedState::fromOption(['backend' => 'apcu', 'dir' => $dir, 'namespace' => 'own']);
+        T::eq(true, $s->claim('rot:x', 600, 'owner-a'));
+        T::eq(false, $s->claim('rot:x', 600, 'owner-b'), 'held');
+        $s->release('rot:x', 'owner-b');
+        T::eq(true, $s->has('rot:x'), 'another owner cannot free it');
+        $s->release('rot:x', 'owner-a');
+        T::eq(false, $s->has('rot:x'), 'its owner can');
+        T::eq(true, $s->claim('plain', 60));
+        $s->release('plain');
+        T::eq(false, $s->has('plain'), 'an unowned claim is released by name as before');
+    } finally {
+        SharedState::$apcuFake = null;
+        foreach (glob($dir . '/*') ?: [] as $f) {
+            @unlink($f);
+        }
+        @rmdir($dir);
+    }
+});

@@ -24,10 +24,12 @@ worker) at most 1 at once unless you set max_concurrent yourself; no free slot =
 (client hang-up) frees its slot.
 """
 import hashlib
+import os
 import re
 import sys
 import threading
 import time
+import weakref
 MappingProxyType = type(type.__dict__)  # types.MappingProxyType, a read-only view (no new import)
 
 
@@ -180,6 +182,25 @@ def browser_marked(h):
     return False
 
 
+# every live Tarpit / Contain: a forked child (gunicorn / uwsgi preload) gets fresh locks and in-flight counts. A hook or
+# request thread that held a lock, a tarpit wait or a running hook slot at the fork does not exist in the child, so the
+# lock would stay held there for good (stalling every tarpitted answer and every contain hit) and the counts would never
+# come down. The child keeps what the parent decided (dedupe, rotated keys, stats), as the guard's own reset does.
+_LIVE = weakref.WeakSet()
+
+
+def _after_fork_in_child():  # pragma: no cover - runs in the forked child (tested through os.fork)
+    for o in list(_LIVE):
+        try:
+            o._after_fork()
+        except Exception:
+            pass
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
+
+
 class Tarpit(object):
     """one bounded wait per tarpitted answer: at most max_concurrent waiting at once (WSGI threads and ASGI tasks share
     the count), at most ONE waiting per source, each at most delay_ms; no free slot = no wait (fail open). A sync wait
@@ -196,6 +217,13 @@ class Tarpit(object):
         self._lock = threading.Lock()
         self._sources = set()  # sources with a wait in progress (at most one each)
         self.active = self.active_sync = self.applied = self.skipped = self.peak = 0
+        _LIVE.add(self)
+
+    def _after_fork(self):  # pragma: no cover - runs in the forked child (tested through os.fork)
+        """in a forked child: no wait of the parent's is running here (its threads and tasks are gone)"""
+        self._lock = threading.Lock()
+        self._sources = set()
+        self.active = self.active_sync = 0
 
     def _key(self, source):
         """the per-source key: the guard's source key (same /64, IPv4-mapped as IPv4), else the raw value; None = none."""
@@ -325,6 +353,15 @@ class Contain(object):
         self._live = {}         # running thread / task -> its hook kind (strong refs; drain() waits on them in tests)
         self._live_n = {k: 0 for k in self.hooks}
         self.called = self.deduped = self.dropped = self.failed = 0
+        _LIVE.add(self)
+
+    def _after_fork(self):  # pragma: no cover - runs in the forked child (tested through os.fork)
+        """in a forked child: no hook of the parent's runs here (its threads and tasks are gone), so its running slots
+        are free; dedupe entries, rotated keys and the in-flight rotate holds (finite, ROTATING_MS) stay as the parent
+        left them, so a fork never makes the child repeat a hook the parent is still running"""
+        self._lock = threading.Lock()
+        self._live = {}
+        self._live_n = {k: 0 for k in self.hooks}
 
     @property
     def has_evict(self):

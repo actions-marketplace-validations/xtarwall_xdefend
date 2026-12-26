@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Contain fixes before 0.1.10 (XDefend 0.1.10 list items 1, 9 MEDIUM and 12), in .NET, PHP and Python.** .NET:
+  `XDefendMiddleware` no longer holds the inspection (the multipart body spool, a temporary file past 1 MiB, and the
+  head / replay views) during a tarpit wait; it takes the tarpit flag and the source, releases the inspection, then
+  waits and writes the answer, as the JVM and Rust ports do. PHP: the pool-wide in-flight rotate claim (APCu) now
+  carries a random owner token (`SharedState::claim($name, $ttl, $owner)` / `release($name, $owner)`), so a worker whose
+  rotate hook ran past `ROTATING_TTL` (600 s) never frees the claim another worker took since; an unowned claim is
+  released by name as before. Python: `Tarpit` and `Contain` get fresh locks and in-flight counts (tarpit waits, the
+  sources waiting, running hook slots) in a forked child (`os.register_at_fork`, as the guard and decoy locks already
+  do), so a lock or slot held by a thread at a gunicorn / uwsgi preload fork never stalls contain in the child; dedupe
+  entries, rotated keys and in-flight rotate holds stay as the parent left them.
+
 - **Slam fix round 4 (review of PR #89), in JavaScript, Python and Go.** The built-in Worker (`workerInspectBody` on)
   now marks a body still content-encoded (anything but `identity`), in a charset other than UTF-8 / ASCII, with two
   charset parameters or with two Content-Type values as unread, so a slammed body-reading rule refuses a gzip or

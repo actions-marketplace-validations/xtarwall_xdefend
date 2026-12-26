@@ -1181,6 +1181,20 @@ public sealed partial class XDefend
             spool = null;
             if (sp != null) sp.close();
         }
+
+        /// <summary>
+        /// The middleware's answer path, before a tarpit wait: removes the spooled copy and drops the head / replay /
+        /// parts views too (the app never runs on this path), so no spool, temp file or view is held while the answer
+        /// waits. The scanned body text the decision read (info.body, at most maxRead per request) stays until the
+        /// answer is written.
+        /// </summary>
+        internal void Release()
+        {
+            Dispose();
+            replay = null;
+            head = null;
+            parts = null;
+        }
     }
 
     /// <summary>one part of a multipart body as the guard's scanner read it</summary>

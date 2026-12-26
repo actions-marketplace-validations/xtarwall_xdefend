@@ -813,3 +813,77 @@ def test_xd026c_m2_a_rotate_thread_that_never_returns_holds_its_key_600_s_at_mos
     clock[0] = 2000000.0
     hit("198.51.100.134")
     assert n[0] == 2, "rotated once it returned: never again"
+
+
+# ---- XDefend 0.1.10 item 12: Tarpit / Contain locks and in-flight counts are fresh in a forked child -----------------
+def test_forked_child_gets_fresh_tarpit_and_contain_locks():
+    import json
+    import os
+    import warnings
+    from xdefend.contain import Contain, Tarpit
+    if not hasattr(os, "fork"):
+        pytest.skip("no os.fork here")
+    tp = Tarpit({"delay_ms": 20000})
+    c = Contain({"on_rotate": lambda ref, ctx: None}, lambda e: None, lambda: time.time() * 1000)
+    waiting, stop = threading.Event(), threading.Event()
+    held, release = threading.Event(), threading.Event()
+
+    def wait_in_tarpit():  # a sync tarpit wait in progress at the fork: its thread does not exist in the child
+        waiting.set()
+        tp.hold(cancel=stop, source="198.51.100.1")
+
+    def hold_locks():  # a hook / request thread holding both locks while the parent forks (gunicorn / uwsgi preload)
+        with tp._lock, c._lock:
+            c._live_n["rotate"] += 1  # as a running hook counts itself
+            held.set()
+            release.wait(20)
+            c._live_n["rotate"] -= 1
+    threading.Thread(target=wait_in_tarpit, daemon=True).start()
+    assert waiting.wait(5)
+    deadline = time.monotonic() + 5
+    while tp.active != 1 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert tp.active == 1
+    threading.Thread(target=hold_locks, daemon=True).start()
+    assert held.wait(5)
+    rd, wr = os.pipe()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # fork() with threads running (3.12+)
+        pid = os.fork()
+    if pid == 0:  # child
+        code = 1
+        try:
+            out = [tp._lock.acquire(timeout=3), c._lock.acquire(timeout=3)]
+            for lk, got in ((tp._lock, out[0]), (c._lock, out[1])):
+                if got:
+                    lk.release()
+            out.append(tp.stats()["active"])
+            out.append(sorted(c._live_n.values()))
+            out.append(tp._take("198.51.100.1", True))  # the parent's wait (same source, the one sync slot) is gone here
+            os.write(wr, json.dumps(out).encode())
+            code = 0
+        finally:
+            os._exit(code)
+    os.close(wr)
+    deadline = time.monotonic() + 20
+    status = None
+    while time.monotonic() < deadline:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            break
+        time.sleep(0.05)
+    else:
+        os.kill(pid, 9)
+        os.waitpid(pid, 0)
+        release.set()
+        stop.set()
+        pytest.fail("the forked child hung on a contain / tarpit lock held at the fork")
+    release.set()
+    stop.set()
+    out = json.loads(os.read(rd, 65536).decode() or "null")
+    os.close(rd)
+    assert status == 0 and out == [True, True, 0, [0, 0, 0], True], out
+    deadline = time.monotonic() + 5
+    while tp.active and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert tp.stats()["active"] == 0  # the parent's own wait ended and freed its slot
