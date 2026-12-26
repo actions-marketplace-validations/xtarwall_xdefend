@@ -118,3 +118,20 @@ test("XD031: a raw '#' or an over-long raw path is refused only while a slam is 
   f.answer({ slam: [] });
   assert.equal((await g.decide(req("203.0.113.21", "/x#/../admin"))).respond, null);
 });
+
+test("XD031 fix round (HIGH): an observe-only match of another rule never skips the forced body refusal", async () => {
+  const events = [];
+  const f = fakeReporter();
+  const g = createLiveGuard({ reporter: f.r, trap: { slam: true }, strictUploads: true, hints: false, onEvent: (e) => events.push(e) });
+  f.answer({ slam: [{ id: randomUUID(), ruleId: "money.negative-amount", method: "POST", seconds: 600 }] });
+  const d = await g.decide({ ...req("203.0.113.21", "/.env", "POST"), unscanned: true });
+  assert.equal(d.respond?.status, 403);
+  assert.equal(d.rule, "probe.secret-file");
+  // the matched rule is reported once, as observed (it did not block on its own)
+  assert.deepEqual(events.filter((e) => e.type === "rule_match").map((e) => [e.ruleId, e.action]), [["probe.secret-file", "observed"]]);
+  // a body cut at maxBody under the slammed body rule: refused even with strictUploads off and another rule matched
+  const g2 = createLiveGuard({ reporter: f.r, trap: { slam: true }, hints: false });
+  f.answer({ slam: [{ id: randomUUID(), ruleId: "money.negative-amount", method: "POST", seconds: 600 }] });
+  assert.equal((await g2.decide({ ...req("203.0.113.22", "/.env", "POST"), body: "a".repeat(16385) })).respond?.status, 403);
+  assert.equal((await g2.decide({ ...req("203.0.113.22", "/.env", "POST"), body: "a".repeat(16384) })).respond, null);
+});

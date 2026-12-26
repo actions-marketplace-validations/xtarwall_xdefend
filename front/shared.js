@@ -189,6 +189,10 @@ export async function decideViews(guard, info, views, bodyOpt) {
       info.body = views[0];
       d = await guard.decide(info, bodyOpt);
       if (d?.tasks?.length) tasks.push(...d.tasks);
+    } else if (!d?.respond && d?.forcedBody === true && guard.strictUploads === true) {
+      // a slammed body-reading rule (observe mode) refuses an unscanned body even when a view matched another rule
+      // observe-only: 403, the matched rule kept (it was reported once, as observed, by the decide above)
+      return { respond: { status: 403, text: "Forbidden" }, rule: d.rule, tasks };
     }
   }
   return { ...d, tasks };

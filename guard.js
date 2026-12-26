@@ -84,7 +84,7 @@
 // provider is the host app's own job, done with the host app's own network client (see feeds.js for pure OCSF / ECS /
 // SIEM formatters and examples/feeds for a shipping recipe). No onEvent (the default) = nothing happens.
 
-import { RULES, RULE_IDS, CONSOLE_TOGGLES, CONSTANTS, requestContext, matchRules, absolutePathSearch } from "./rules.js";
+import { RULES, RULE_IDS, CONSOLE_TOGGLES, CONSTANTS, requestContext, matchRules, absolutePathSearch, lenientDecode } from "./rules.js";
 
 const IP_RE = /^[0-9a-fA-F:.]{2,45}$/;
 /** the key a source is blocked and counted by: IPv4 as is; IPv4-mapped IPv6 as its IPv4; other IPv6 as its /64. */
@@ -499,6 +499,34 @@ export function slamUnreadable(url) {
   if (/^https?:\/\//i.test(raw)) raw = absolutePathSearch(raw);
   const q = raw.indexOf("?");
   return (q >= 0 ? raw.slice(0, q) : raw).length > CONSTANTS.pathMax;
+}
+/** a raw query (absolute form handled, before decoding) longer than the query cap the rules read: while a slammed RULE
+ *  covers the request it is refused (403), never matched on a cut query (XD031 fix round, item 1). */
+export function slamQueryLong(url) {
+  let raw = String(url ?? "/");
+  if (/^https?:\/\//i.test(raw)) raw = absolutePathSearch(raw);
+  const h = raw.indexOf("#");
+  if (h >= 0) raw = raw.slice(0, h);
+  const q = raw.indexOf("?");
+  return q >= 0 && raw.length - q - 1 > CONSTANTS.queryMax;
+}
+/** an absolute-form target ("GET http://host/p") a path slam cannot read one way: an empty authority ("http:///admin":
+ *  the WHATWG parser takes "admin" as the host and "/" as the path, a url.parse / net/http router "/admin"), a '\' in
+ *  the authority, or a WHATWG path that differs from the raw text after the authority (each read as the slam reads a
+ *  path: percent-decoded once, then canonPath with case kept). A target the WHATWG parser rejects is read by its raw
+ *  text alone (absolutePathSearch), so it cannot disagree. While a path slam is active such a target is refused. */
+export function slamAbsoluteSplit(url) {
+  const raw = String(url ?? "/");
+  if (!/^https?:\/\//i.test(raw)) return false;
+  const rest = raw.replace(/^https?:\/\//i, "");
+  const ai = rest.search(/[/?#]/);
+  const auth = ai < 0 ? rest : rest.slice(0, ai);
+  if (auth === "" || auth.includes("\\")) return true;
+  const after = ai < 0 ? "/" : rest[ai] === "/" ? rest.slice(ai) : "/" + rest.slice(ai);
+  let w;
+  try { w = new URL(raw).pathname; } catch { return false; }
+  const read = (s) => { const q = s.search(/[?#]/); return canonPath(lenientDecode(q >= 0 ? s.slice(0, q) : s), true); };
+  return read(w) !== read(after);
 }
 /** the rules that read the request body (rules.json "procedure" names the body): a slam on one of them applies the
  *  block-mode body refusals in observe mode too (a body it could not read whole is refused, never waved through). */
@@ -1193,15 +1221,24 @@ export function createLiveGuard(opts = {}) {
       ctx.slamForms = () => (sf ??= slamRequestForms(ctx.path, slamCase));  // once per request, only when a slam needs it
       // a target a slam cannot read whole (a raw '#', or a raw path past the cap the rules read) is refused while any
       // slam is active: never matched on a cut path, by a path slam or a forced rule (ref null: no one slam proved it)
-      const cut = sl.length > 0 && slamUnreadable(info.url);
+      // an absolute-form target read two ways (empty authority, '\' in the authority, WHATWG and raw paths differ) is
+      // refused while a path slam is active
+      const cut = sl.length > 0 && (slamUnreadable(info.url) || (sl.some((s) => s.path) && slamAbsoluteSplit(info.url)));
       const sp = cut ? null : sl.length ? slamPathHit(ctx, sl) : null;
-      if (cut || sp) {
-        emitEvent(() => ({ type: "slam_blocked", action: "blocked", ruleId: null, ref: sp ? sp.id : null, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
-        const q = trapEvent("slam_blocked", info, path, sp ? sp.id : null); if (q) tasks.push(q); return { respond: respond(R.blocked), tasks, rule: null };
-      }
+      const slamRefuse = (ref) => {
+        emitEvent(() => ({ type: "slam_blocked", action: "blocked", ruleId: null, ref, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
+        const q = trapEvent("slam_blocked", info, path, ref); if (q) tasks.push(q); return { respond: respond(R.blocked), tasks, rule: null };
+      };
+      if (cut || sp) return slamRefuse(sp ? sp.id : null);
       const sr = sl.length ? slamRulesFor(ctx, sl) : new Set();
-      // a slammed body-reading rule applies the block-mode body refusals in observe mode too (info.unscanned below)
-      const forcedBody = !blocking && SLAM_BODY_RULES.some((id) => sr.has(id));
+      // a slammed rule never reads a cut query either: a raw query past the query cap is refused (any mode)
+      if (sr.size && slamQueryLong(info.url)) return slamRefuse(null);
+      // a slammed body-reading rule: a body cut at maxBody is refused in any mode (the rule would read only its head),
+      // and the block-mode body refusals (info.unscanned) apply in observe mode too, even when another rule matched
+      const slamBody = SLAM_BODY_RULES.some((id) => sr.has(id));
+      const forcedBody = !blocking && slamBody;
+      const bodyCut = slamBody && ctx.truncated === true;
+      const unscannedHit = !!(strictUploads && info.unscanned);
       let r = null, forced = false;
       if (!blocking && sr.size) { r = matchRules(ctx, rules.filter((x) => sr.has(x.id))); forced = !!r; }
       if (!r) r = matchRules(ctx, consoleOff.size ? rules.filter((x) => !consoleOff.has(x.id) || sr.has(x.id)) : rules);
@@ -1209,18 +1246,21 @@ export function createLiveGuard(opts = {}) {
         // strict uploads (after every rule, as the ports answer an unread body): an adapter that parsed a raw
         // multipart body (python/, go/) marks info.unscanned when a part could not be fully inspected
         // (opaque binary). The JS core takes an already-parsed body, so a plain Express app never sets this.
-        if (strictUploads && info.unscanned) {
-          const action = blocking || forcedBody ? "blocked" : "observed";
+        if (unscannedHit || bodyCut) {
+          const action = blocking || forcedBody || bodyCut ? "blocked" : "observed";
           if (local && hints && !hinted) hintOnce("body.unscanned", action);
           emitEvent(() => ({ type: "rule_match", action, ruleId: "body.unscanned", ref: null, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
           if (reporter) {
             const q = fire(() => reporter.event("body.unscanned", action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), method: ctx.method, path }));
             if (q) tasks.push(q);
           }
-          return { respond: blocking || forcedBody ? respond(R.blocked) : null, tasks, rule: "body.unscanned" };
+          return { respond: action === "blocked" ? respond(R.blocked) : null, tasks, rule: "body.unscanned" };
         }
         return { respond: null, tasks, rule: null };
       }
+      // an observe-only match of another rule never skips the body refusal a slammed body-reading rule forces: 403,
+      // the matched rule kept as the decision's rule and reported as observed (it did not block on its own)
+      const bodyRefused = !blocking && !forced && ((forcedBody && unscannedHit) || bodyCut);
       const action = blocking || forced ? "blocked" : "observed";
       if (local && hints && !hinted) hintOnce(r.id, action);
       emitEvent(() => ({ type: "rule_match", action, ruleId: r.id, ref: null, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
@@ -1228,7 +1268,14 @@ export function createLiveGuard(opts = {}) {
         const q = fire(() => reporter.event(r.id, action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), method: ctx.method, path }));
         if (q) tasks.push(q);
       }
-      if (!blocking && !forced) return { respond: null, tasks, rule: r.id };
+      if (bodyRefused) return { respond: respond(R.blocked), tasks, rule: r.id };
+      if (!blocking && !forced) {
+        const d = { respond: null, tasks, rule: r.id };
+        // (not enumerable) a slammed body-reading rule covers this request: front/shared.js decideViews refuses an
+        // unscanned body it held back from the view loop, without deciding (and reporting the match) again
+        if (forcedBody) Object.defineProperty(d, "forcedBody", { value: true });
+        return d;
+      }
       if (blocking) noteMatch(info.ip);
       return { respond: respond(R.blocked), tasks, rule: r.id };
     } catch (e) { onError(e); return { respond: null, tasks, rule: null }; }

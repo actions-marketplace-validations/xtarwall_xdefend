@@ -109,15 +109,48 @@ const D = [
   ["fold-sharp-s-not-ss", [{ path: "/stra%C3%9Fe", method: "GET" }], { method: "GET", url: "/STRASSE" }],
   ["fold-sharp-s-capital", [{ path: "/stra%C3%9Fe", method: "GET" }], { method: "GET", url: "/STRA%E1%BA%9EE" }],
   ["fold-case-sensitive", [{ path: "/%C5%BF", method: "GET" }], { method: "GET", url: "/s" }, { caseSensitivePaths: true }],
+  // XD031 fix round 4 (HIGH): a slammed body-reading rule refuses a body it could not read (unscanned: JS info.unscanned,
+  // a Go / Python adapter's uninspectable or unscanned body) in observe mode EVEN WHEN another rule matched observe-only:
+  // 403, the matched rule kept
+  ["body-unscanned-other-rule", [{ ruleId: "money.negative-amount", method: "POST" }], { method: "POST", url: "/.env", unscanned: true }, { strictUploads: true }],
+  ["body-unscanned-no-rule", [{ ruleId: "money.negative-amount", method: "POST" }], { method: "POST", url: "/upload", unscanned: true }, { strictUploads: true }],
+  ["body-unscanned-other-slam", [{ ruleId: "probe.scanner-ua", method: "POST" }], { method: "POST", url: "/.env", unscanned: true }, { strictUploads: true }],
+  ["body-unscanned-no-slam", [], { method: "POST", url: "/.env", unscanned: true }, { strictUploads: true }],
+  ["body-unscanned-other-method", [{ ruleId: "money.negative-amount", method: "PUT" }], { method: "POST", url: "/.env", unscanned: true }, { strictUploads: true }],
+  // XD031 fix round 2: a body cut at maxBody (16384 UTF-16 units) under a slammed body-reading rule is refused in any
+  // mode, strictUploads or not (rule body.unscanned, or the other rule that matched)
+  ["body-cut-slam", [{ ruleId: "money.negative-amount", method: "POST" }], { method: "POST", url: "/pay", body: "a".repeat(16384) + '{"amount":-5}' }],
+  ["body-cut-object-slam", [{ ruleId: "ssrf.metadata-host", method: "POST" }], { method: "POST", url: "/pay", body: { note: "a".repeat(16384), amount: -5 } }],
+  ["body-cut-other-rule", [{ ruleId: "money.negative-amount", method: "POST" }], { method: "POST", url: "/.env", body: "a".repeat(16385) }],
+  ["body-at-cap-slam", [{ ruleId: "money.negative-amount", method: "POST" }], { method: "POST", url: "/pay", body: "a".repeat(16384) }],
+  ["body-cut-no-slam", [], { method: "POST", url: "/pay", body: "a".repeat(16384) + '{"amount":-5}' }],
+  ["body-cut-other-slam", [{ ruleId: "probe.secret-file", method: "POST" }], { method: "POST", url: "/pay", body: "a".repeat(16385) }],
+  // XD031 fix round 1: a slammed RULE never reads a cut query: a raw query past queryMax (8192) is refused
+  ["long-query-rule-slam", [{ ruleId: "probe.secret-file", method: "GET" }], { method: "GET", url: "/ok?" + "q".repeat(8193) }],
+  ["at-cap-query-rule-slam", [{ ruleId: "probe.secret-file", method: "GET" }], { method: "GET", url: "/ok?" + "q".repeat(8192) }],
+  ["long-query-rule-slam-other-method", [{ ruleId: "probe.secret-file", method: "POST" }], { method: "GET", url: "/ok?" + "q".repeat(8193) }],
+  ["long-query-absolute-rule-slam", [{ ruleId: "probe.secret-file", method: "GET" }], { method: "GET", url: "http://h.example/ok?" + "q".repeat(8193) }],
+  // XD031 fix round 3: an absolute-form target read two ways is refused while a path slam is active
+  ["abs-empty-authority", [{ path: "/admin", method: "GET" }], { method: "GET", url: "http:///admin" }],
+  ["abs-empty-authority-backslash", [{ path: "/admin", method: "GET" }], { method: "GET", url: "http://\\admin" }],
+  ["abs-backslash-authority", [{ path: "/x", method: "GET" }], { method: "GET", url: "http://h.example\\admin/x" }],
+  ["abs-agree", [{ path: "/admin", method: "GET" }], { method: "GET", url: "http://h.example/ok" }],
+  ["abs-agree-encoded", [{ path: "/admin", method: "GET" }], { method: "GET", url: "http://h.example/a%20b?x=1" }],
+  ["abs-dots-match", [{ path: "/admin", method: "GET" }], { method: "GET", url: "http://h.example/x/../admin" }],
+  ["abs-empty-authority-rule-slam", [{ ruleId: "probe.secret-file", method: "GET" }], { method: "GET", url: "http:///ok" }],
+  ["abs-empty-authority-no-slam", [], { method: "GET", url: "http:///admin" }],
 ];
 
 async function decide(slams, req, opt = {}) {
   let sink = null;
   const reporter = { attach(s) { sink = s; }, event() {}, tick() {}, pull() {}, drain: async () => {} };
   const trap = opt.slam === false ? {} : { slam: true, ...(opt.caseSensitivePaths ? { caseSensitivePaths: true } : {}) };
-  const g = createLiveGuard({ reporter, trap, hints: false, rateLimit: false, allowBlock: opt.allowBlock !== false });
+  const g = createLiveGuard({ reporter, trap, hints: false, rateLimit: false, allowBlock: opt.allowBlock !== false, strictUploads: opt.strictUploads === true });
   sink.apply({ slam: slams.map((s) => ({ id: ID, seconds: 3600, ...s })) });
-  const d = await g.decide({ method: req.method, url: req.url, headers: { "user-agent": "slam-conformance/1" }, ip: "203.0.113.9" });
+  const info = { method: req.method, url: req.url, headers: { "user-agent": "slam-conformance/1" }, ip: "203.0.113.9" };
+  if (req.body !== undefined) info.body = req.body;
+  if (req.unscanned) info.unscanned = true;
+  const d = await g.decide(info);
   return { status: d.respond ? d.respond.status : 200, rule: d.rule };
 }
 
@@ -127,7 +160,7 @@ export async function generate() {
     decisions.push({ id, options, slams: slams.map((s) => ({ id: ID, seconds: 3600, ...s })), request, expect: await decide(slams, request, options) });
   }
   return { format: "xdefend-slam-conformance", formatVersion: 1,
-    defaults: { mode: "observe", hints: false, rateLimit: false, ip: "203.0.113.9", note: "a fresh guard per decision case with trap.slam on (unless options.slam is false) and a reporter; the case's slams go to the guard as ONE verified console answer { slam: [...] }; expect.status is 200 when the request goes through; options.caseSensitivePaths / options.allowBlock as named" },
+    defaults: { mode: "observe", hints: false, rateLimit: false, ip: "203.0.113.9", note: "a fresh guard per decision case with trap.slam on (unless options.slam is false) and a reporter; the case's slams go to the guard as ONE verified console answer { slam: [...] }; expect.status is 200 when the request goes through; options.caseSensitivePaths / options.allowBlock / options.strictUploads as named; request.body is the body handed to decide (a string = raw text, an object = a parsed body; maxBody 16384); request.unscanned = a body the adapter could not read (JS info.unscanned, a Go / Python adapter's uninspectable or unscanned body)" },
     slamPath: slamPathCases, decisions };
 }
 

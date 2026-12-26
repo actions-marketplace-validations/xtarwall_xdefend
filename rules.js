@@ -571,10 +571,13 @@ export function requestContext(info, opts = {}) {
   const q = raw.indexOf("?");
   const rawPath = (q >= 0 ? raw.slice(0, q) : raw).slice(0, CONSTANTS.pathMax);
   const rawQuery = (q >= 0 ? raw.slice(q + 1) : "").slice(0, CONSTANTS.queryMax);
-  let body = "", bodyObj;
+  let body = "", bodyObj, truncated = false;
   if (opts.inspectBody && info.body !== undefined && info.body !== null) {
-    if (typeof info.body === "string") body = info.body.slice(0, maxBody);
-    else if (typeof info.body === "object" && !(info.body instanceof Uint8Array)) { bodyObj = info.body; try { body = JSON.stringify(info.body).slice(0, maxBody); } catch { body = ""; } }
+    if (typeof info.body === "string") { body = info.body.slice(0, maxBody); truncated = info.body.length > maxBody; }
+    else if (typeof info.body === "object" && !(info.body instanceof Uint8Array)) {
+      bodyObj = info.body;
+      try { const t = JSON.stringify(info.body) ?? ""; body = t.slice(0, maxBody); truncated = t.length > maxBody; } catch { body = ""; }
+    }
   }
   const dec = (x) => lenientDecode(x.replace(/\+/g, " "));
   /** @type {[string, string | null][]} */
@@ -591,6 +594,8 @@ export function requestContext(info, opts = {}) {
     header: (n) => headerOf(info.headers, n),
     body,
     bodyObj,
+    /** the body text was cut at maxBody (a rule reading `body` saw only its first maxBody UTF-16 units) */
+    truncated,
   };
 }
 
