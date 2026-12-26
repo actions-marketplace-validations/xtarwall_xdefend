@@ -9,7 +9,7 @@
     is cut at its first `;`) and applies only answers it verified through its sink (mode, console toggles, at most 1,000
     blocks for 1 s .. a day, and with `trap: { slam: true }` the slam list). New: `pull`, `drain`, `slam`,
     `console_disabled`; `local` is false with a reporter. `console_url` / `org_id` / `trip_key` on the guard are refused.
-  - Slam as guard.js and the Go / JVM / .NET / Rust ports: readings R1/R2 plus both raw `;params` readings, folds F1
+  - Slam as guard.js and the Go / JVM / Rust ports: readings R1/R2 plus both raw `;params` readings, folds F1
     (JS toLowerCase, İ and final sigma) / F2 / F3, EXACT path + method (HEAD hits a GET slam), a slammed rule forced in
     observe mode, unreadable targets refused while a slam is active, `rule_slammed` once per id, trap events one per
     (kind, source, slam) a minute, drops told once a second. `conformance/slam-cases.json` is replayed whole.

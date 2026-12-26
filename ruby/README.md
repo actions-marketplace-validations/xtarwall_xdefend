@@ -290,8 +290,8 @@ guard = XDefend.create(mode: :observe, reporter: reporter, trap: { slam: true })
 - Slam (as guard.js and every port; `conformance/slam-cases.json` replayed whole): a path slam denies the EXACT path and
   method (HEAD hits a GET slam) under every reading (decoded, `;params` kept or cut, both raw `;params` readings) and
   fold (JS toLowerCase incl. İ and final sigma, per code point, upper-then-lower), in any mode; a slammed rule is forced
-  in observe mode; a target a slam cannot read whole (raw `#`, path or query past the cap, an absolute form read two
-  ways) is refused while a slam is active. Under a slammed body rule (money.negative-amount, ssrf.metadata-host) observe
+  in observe mode; a target a slam cannot read whole is refused: a raw `#` or a path past the cap while any slam is active, a query
+  past the cap while a slammed rule covers the request, an absolute form read two ways under a path slam or a slammed rule. Under a slammed body rule (money.negative-amount, ssrf.metadata-host) observe
   mode applies the block-mode body refusals: too large (413), an encoding (415), a body cut at max_body or too deep or
   cyclic, an opaque binary body or part, a read error, a body already consumed or shorter than its Content-Length
   (403 body.unscanned), also when an operator toggle dropped that answer. `trap: { case_sensitive_paths: true }` keeps
