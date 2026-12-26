@@ -30,6 +30,9 @@
   "type": "module",
   "main": "./index.js",
   "types": "./index.d.ts",
+  "bin": {
+    "xdefend-front": "front/server.js"
+  },
   "exports": {
     ".": {
       "types": "./index.d.ts",
@@ -45,6 +48,15 @@
     "client.js",
     "feeds.js",
     "identity.js",
+    "front/server.js",
+    "front/shared.js",
+    "front/traps.js",
+    "front/traps-core.js",
+    "front/proxy/proxy.js",
+    "front/proxy/server.js",
+    "front/auth/auth.js",
+    "front/auth/server.js",
+    "front/README.md",
     "README.md",
     "LICENSE",
     "NOTICE",
