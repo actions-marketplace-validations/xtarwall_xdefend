@@ -165,6 +165,14 @@ internal static class SlamCore
         return b.ToString();
     }
 
+    /// <summary>Unicode simple lowercase (Java Character.toLowerCase): .NET's invariant casing leaves the Turkish
+    /// İ (U+0130) as it is; Unicode maps it to i</summary>
+    private static Rune simpleLower(Rune r) => r.Value == 0x130 ? new Rune('i') : Rune.ToLowerInvariant(r);
+
+    /// <summary>Unicode simple uppercase (Java Character.toUpperCase): .NET's invariant casing leaves the dotless ı
+    /// (U+0131) as it is; Unicode maps it to I</summary>
+    private static Rune simpleUpper(Rune r) => r.Value == 0x131 ? new Rune('I') : Rune.ToUpperInvariant(r);
+
     private static string perCodePoint(string p, bool upperFirst)
     {
         var b = new StringBuilder(p.Length);
@@ -177,7 +185,7 @@ internal static class SlamCore
                 i++;
                 continue;
             }
-            b.Append(Rune.ToLowerInvariant(upperFirst ? Rune.ToUpperInvariant(r) : r).ToString());
+            b.Append(simpleLower(upperFirst ? simpleUpper(r) : r).ToString());
             i += n;
         }
         return b.ToString();
