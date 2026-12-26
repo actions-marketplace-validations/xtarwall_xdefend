@@ -77,9 +77,6 @@ const (
 	trapCountLimit = 100000
 )
 
-// delayScale multiplies the retry waits (tests shrink it; the computed waits, budgets and caps are the JS ones).
-var delayScale = 1.0
-
 var (
 	uuidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	sigRe  = regexp.MustCompile(`^t=(\d{1,12}),v1=([0-9a-f]{64})$`)
@@ -122,6 +119,7 @@ type Reporter struct {
 	client                     *http.Client
 	clock                      func() float64
 	userOnErr                  func(error)
+	delayScale                 float64 // multiplies the retry waits (tests shrink it; the waits themselves are the JS ones)
 
 	mu        sync.Mutex
 	lastNow   float64
@@ -221,6 +219,7 @@ func New(o Options) (*Reporter, error) {
 		entries:    map[string]*entry{},
 		perNet:     map[string]int{},
 		lastPull:   math.Inf(-1),
+		delayScale: 1,
 	}
 	r.timeout = time.Duration(clamp(o.TimeoutMs, 3000, 100, 30000) * float64(time.Millisecond))
 	mif := float64(o.MaxInFlight)
@@ -573,7 +572,7 @@ func (r *Reporter) schedule(e *entry, minMs float64) {
 		r.mu.Unlock()
 		return
 	}
-	wait := math.Max(math.Max(minMs*delayScale, e.sentAt+r.coalesceMs-r.now()), 0)
+	wait := math.Max(math.Max(minMs*r.delayScale, e.sentAt+r.coalesceMs-r.now()), 0)
 	e.timer = true
 	r.mu.Unlock()
 	r.after(ms(wait), func() {
@@ -718,7 +717,7 @@ func (r *Reporter) Trap(kind string, info xdefend.TrapInfo) {
 	attempt = func(i int) {
 		status := r.post(r.trapURL, body)
 		if retryable(status) && i < trapRetries {
-			r.after(ms(1000*math.Pow(2, float64(i))*delayScale), func() { attempt(i + 1) })
+			r.after(ms(1000*math.Pow(2, float64(i))*r.delayScale), func() { attempt(i + 1) })
 			return
 		}
 		if retryable(status) {
