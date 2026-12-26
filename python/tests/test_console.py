@@ -365,3 +365,23 @@ def test_decoy_touch_not_reported_in_local_only_mode():
     g = create_guard(decoys=create_decoy_guard(routes=[{"decoyId": "d-1", "path": "/admin-old"}], reporter=rep), hints=False)
     g.decide({"method": "GET", "url": "/admin-old", "headers": {}, "ip": "203.0.113.9"})
     assert rep.drain(2.0) and fake.calls == []
+
+
+def test_response_tripwire_event_reaches_the_reporter():
+    import io
+    fake = FakeConsole()
+    g = create_guard(reporter=reporter(fake), mode="block", response_tripwire={"markers": ["CANARY_7f3a9b2c4d"]}, hints=False)
+
+    def app(environ, start_response):
+        start_response("200 OK", [("Content-Type", "text/plain")])
+        return [b"row: CANARY_7f3a9b2c4d"]
+    env = {"REQUEST_METHOD": "GET", "PATH_INFO": "/export", "QUERY_STRING": "token=SECRET", "REMOTE_ADDR": "203.0.113.5",
+           "HTTP_USER_AGENT": "ua/3", "wsgi.input": io.BytesIO(b""), "CONTENT_LENGTH": "", "SERVER_PROTOCOL": "HTTP/1.1"}
+    seen = []
+    body = b"".join(g.wsgi(app)(env, lambda s, h, e=None: seen.append(s)))
+    assert seen and seen[-1].startswith("403") and b"CANARY" not in body
+    g.drain()
+    evs = [c[1] for c in fake.calls if c[0].endswith("/event")]
+    assert [(e["ruleId"], e["action"]) for e in evs] == [("response.tripwire", "blocked")]
+    assert evs[0]["source"] == {"ip": "203.0.113.5", "userAgent": "ua/3", "method": "GET", "path": "/export"}
+    assert "CANARY" not in json.dumps(fake.calls) and "SECRET" not in json.dumps(fake.calls)

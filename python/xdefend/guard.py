@@ -618,8 +618,16 @@ class Guard(object):
         return ev
 
     def _trip_event(self, info, action, count):
-        """one response_tripwire event (observed / blocked): ref is the COUNT of distinct markers found, as a string."""
+        """one response_tripwire event (observed / blocked): ref is the COUNT of distinct markers found, as a string. Goes
+        to on_event AND (as guard.js) the console reporter, with the minimal rule-match fields (never a marker or body)."""
         self._emit(lambda: self._ev("response_tripwire", action, info, None, str(count)))
+        rep = self._reporter
+        if rep is not None:
+            def send():
+                method, path, ua = self._ev_request(info)
+                rep.event("response.tripwire", action, {"ip": info.get("ip"), "asn": info.get("asn"), "country": info.get("country"),
+                                                        "userAgent": ua, "method": method, "path": path})
+            self._fire(send)
 
     def _trip_not_scannable(self, info, reason, message):
         """a response passed through UNSCANNED (content-encoded, sent as a file, an undecodable charset, ...): a
@@ -1090,7 +1098,8 @@ def create_guard(mode="observe", **options):
     """create_guard(mode="observe"|"block", allow_block=True, disable=[], decoys=create_decoy_guard(...),
     block_seconds=600, rate_limit={"matches": 10, "per_seconds": 60, "hold_seconds": 60} | False, inspect_body=True,
     max_body=16384, max_read=102400, max_upload=26214400, proxy_hops=0, ip_of=None, max_sources=50000,
-    strict_uploads=False, hints=True, now=None (ms), on_error=None).
+    strict_uploads=False, hints=True, now=None (ms), on_error=None, reporter=None (create_console_reporter(...) from
+    the separate xdefend-console package), trap=None ({"slam": True, "case_sensitive_paths": ...} and the contain hooks)).
 
     strict_uploads (default False): when a multipart body holds a part the guard cannot fully inspect (opaque binary
     bytes it does not decode), refuse it in block mode (403, rule body.unscanned) instead of letting the upload through.

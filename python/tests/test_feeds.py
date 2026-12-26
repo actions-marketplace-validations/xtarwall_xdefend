@@ -5,8 +5,8 @@ same minimal, PII-light fields on a rule match and a decoy hit (block and observ
 leak; a throwing on_event never breaks the request (on_error is told); and feed_severity / describe_feed_event / to_ocsf
 / to_ecs / to_siem_event produce shapes IDENTICAL to feeds.js (checked byte-for-byte against a node-generated golden).
 
-Not 1:1 with the JS tests (local-only Python port): there is no reporter and no slam in the Python guard, so the JS
-reporter-mode and slam cases do not port; JS returns a `tasks` array (Worker waitUntil) while Python calls on_event
+Not 1:1 with the JS tests: the reporter-mode and slam cases live in tests/test_console.py (the separate xdefend-console
+plug-in) rather than here; JS returns a `tasks` array (Worker waitUntil) while Python calls on_event
 inline, so the task-counting assertions do not port; JS test 134 (a clock that throws inside the event builder) does
 not apply because the Python guard's _now() swallows a clock error and returns the last finite reading.
 """

@@ -112,7 +112,8 @@ def _dumps(obj):
 
 
 def _src(**kv):
-    return {k: v for k, v in kv.items() if v is not None}
+    # None = JS undefined (left out); a non-finite number (asn) too, since JSON has no NaN / Infinity
+    return {k: v for k, v in kv.items() if v is not None and not (isinstance(v, float) and v != v or v in (float("inf"), float("-inf")))}
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -183,10 +184,11 @@ class _Sender(object):
                     while self._heap and self._heap[0][0] <= now:
                         self._ready.append(heapq.heappop(self._heap)[2])
                     if self._ready:
-                        if self._idle == 0 and self._workers < self._workers_max:
+                        # one worker per ready task, up to the cap: due retries and flushes run side by side (JS: 16 in flight)
+                        for _ in range(max(0, min(len(self._ready) - self._idle, self._workers_max - self._workers))):
                             self._workers += 1
                             threading.Thread(target=self._worker, name="xdefend-console-send", daemon=True).start()
-                        self._work.notify()
+                        self._work.notify(len(self._ready))
                     wait = (self._heap[0][0] - now) if self._heap else None
                     self._lock.wait(wait if wait is None else max(wait, 0.001))
 

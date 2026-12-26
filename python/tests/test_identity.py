@@ -5,10 +5,10 @@ tokens, a match answers 403 in block mode / records in observe mode, it is never
 timing-out identity_of fails OPEN. hash_identity (identity.py, not imported by guard.py) is HMAC-SHA-256; here it is
 checked byte-for-byte against the stdlib hmac. The F3-hardened behaviours are preserved: the examined-count bound, the
 truncation-bypass fix, fail-loud on a bad deny-list, and identity_denied delivered via on_event ONLY (no network path
-exists in the Python port at all, so it is local by construction).
+is ever taken for it: the reporter is never called on an identity deny; tests/test_console.py proves it).
 
-Not 1:1 with the JS tests (documented): the Python guard is local-only (no reporter), so the JS reporter-mode
-assertions become "nothing is logged" (capsys); JS awaits identity_of with a single-loop timeout race, while the Python
+Not 1:1 with the JS tests (documented): the JS reporter-mode assertions become "nothing is logged" (capsys) here and
+"never reported" in tests/test_console.py; JS awaits identity_of with a single-loop timeout race, while the Python
 port -- asyncio is not importable here -- drives a coroutine on a bounded worker thread, so the async "hung"/"slow"
 cases block inside the coroutine body with a threading.Event instead of asyncio.sleep.
 """
