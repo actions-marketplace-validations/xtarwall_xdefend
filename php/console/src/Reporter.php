@@ -636,7 +636,8 @@ final class Reporter implements \XDefend\Reporter
             return $c;
         });
         if (!$ok) {
-            $this->onError(new \RuntimeException('console reporter: the shared store stayed busy; a console answer was not applied'));
+            // busy past the budget (nothing ran), or the store failed after the closure ran (told by the store)
+            $this->onError(new \RuntimeException('console reporter: the shared store was busy or failed; a console answer may not have been recorded'));
         }
     }
 }

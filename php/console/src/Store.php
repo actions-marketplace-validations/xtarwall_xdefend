@@ -20,10 +20,15 @@ final class Store
     private \Closure $tell;
     private array $mem = [];
     private bool $degraded = false;
+    private ?SharedState $orig;
+    private float $retryAt = 0.0;
+    /** seconds a failed shared store is left alone before this (long-lived) process tries it again */
+    public const RETRY_S = 30.0;
 
     public function __construct(?SharedState $shared, \Closure $tell)
     {
         $this->shared = $shared;
+        $this->orig = $shared;
         $this->tell = $tell;
     }
 
@@ -35,11 +40,22 @@ final class Store
     /** a shared store was configured and failed in this process: the records it holds are not readable here */
     public function degraded(): bool
     {
+        $this->revive();
         return $this->degraded;
+    }
+
+    /** a failed store is tried again after RETRY_S (a long-lived worker backs off, it never stops for good) */
+    private function revive(): void
+    {
+        if ($this->degraded && $this->orig !== null && microtime(true) >= $this->retryAt) {
+            $this->shared = $this->orig;
+            $this->degraded = false;
+        }
     }
 
     public function read(string $rid): ?array
     {
+        $this->revive();
         if ($this->shared === null) {
             return $this->mem[$rid] ?? null;
         }
@@ -59,6 +75,7 @@ final class Store
      */
     public function update(string $rid, callable $fn): bool
     {
+        $this->revive();
         if ($this->shared !== null) {
             $ran = false;
             $st = $this->shared;
@@ -90,6 +107,7 @@ final class Store
     {
         $this->shared = null;
         $this->degraded = true;
+        $this->retryAt = microtime(true) + self::RETRY_S;
         ($this->tell)(new \RuntimeException('xdefend console: shared store not usable (' . $e->getMessage() . '); state kept in this process only'));
     }
 }
