@@ -1,0 +1,367 @@
+"""The console plug-in (python/console, dist xdefend-console) with the guard, against a FAKE console (an in-process
+transport that checks every signature; no socket), plus one loopback server for the real urllib timeout. Ported from
+console/test/defend-guard.test.js and defend-slam.test.js; the slam decisions replay conformance/slam-cases.json."""
+import base64
+import hashlib
+import hmac
+import http.server
+import json
+import os
+import threading
+import time
+
+import pytest
+
+import xdefend_console
+from xdefend import create_decoy_guard, create_guard
+from xdefend.guard import slam_path
+from xdefend_console import (DECOY_SIGNATURE_HEADER, DEFEND_KEY_CONTEXT, DEFEND_SIGNATURE_HEADER, create_console_reporter,
+                             create_decoy_reporter)
+
+from conftest import REPO
+
+ORG = "0b7c6c2e-6c55-4b8e-9d0e-2f3a4b5c6d7e"
+TRIP = base64.urlsafe_b64encode(bytes(range(32))).decode().rstrip("=")
+KEY = hmac.new(bytes(range(32)), DEFEND_KEY_CONTEXT.encode(), hashlib.sha256).digest()
+SLAM_ID = "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b"
+
+
+@pytest.fixture(autouse=True)
+def fast_retries(monkeypatch):
+    monkeypatch.setattr(xdefend_console, "_DELAY_SCALE", 0.001)
+
+
+def sign(body, t=None, key=KEY):
+    t = int(time.time()) if t is None else t
+    return "t=%d,v1=%s" % (t, hmac.new(key, str(t).encode() + b"." + body, hashlib.sha256).hexdigest())
+
+
+class FakeConsole(object):
+    """records every request after checking its signature; answers with `answer` (signed unless told otherwise)."""
+
+    def __init__(self, answer=None, statuses=None, sleep=0.0, tamper=None, key=KEY, header=DEFEND_SIGNATURE_HEADER):
+        self.calls, self.bad = [], []
+        self.answer, self.statuses, self.sleep, self.tamper, self.key, self.header = answer, list(statuses or []), sleep, tamper, key, header
+        self.lock = threading.Lock()
+
+    def __call__(self, url, headers, body, timeout_s):
+        if self.sleep:
+            time.sleep(self.sleep)
+        sig = headers.get(self.header, "")
+        t, mac = sig[2:].split(",v1=") if sig.startswith("t=") else ("0", "")
+        ok = hmac.compare_digest(hmac.new(self.key, t.encode() + b"." + body, hashlib.sha256).hexdigest(), mac)
+        with self.lock:
+            (self.calls if ok else self.bad).append((url, json.loads(body.decode())))
+            status = self.statuses.pop(0) if self.statuses else 200
+        if status != 200 or self.answer is None:
+            return status, {}, b""
+        out = json.dumps(self.answer).encode()
+        h = {DEFEND_SIGNATURE_HEADER: sign(out)}
+        if self.tamper:
+            h, out = self.tamper(h, out)
+        return 200, h, out
+
+    def paths(self):
+        return [u.rsplit("/api/defend/", 1)[-1] for u, _ in self.calls]
+
+
+def reporter(fake, **kw):
+    kw.setdefault("pull_seconds", 0)
+    kw.setdefault("coalesce_ms", 0)
+    return create_console_reporter(console_url="https://console.example", org_id=ORG, trip_key=TRIP, transport=fake, **kw)
+
+
+REQ = {"method": "GET", "url": "/.env?token=SECRET", "headers": {"user-agent": "ua/1", "cookie": "s=1"}, "ip": "203.0.113.5"}
+
+
+# ---- construction ----------------------------------------------------------------------------------------------
+def test_reporter_options_refused():
+    ok = dict(console_url="https://c.example", org_id=ORG, trip_key=TRIP)
+    for bad, msg in [({"console_url": "http://c.example"}, "https://"), ({"console_url": "https://u:p@c.example"}, "user name"),
+                     ({"console_url": "ftp://c.example"}, "https://"), ({"org_id": "x"}, "UUID"), ({"trip_key": "c2hvcnQ"}, "32 bytes"),
+                     ({"trip_key": None}, "32 bytes")]:
+        with pytest.raises(ValueError, match=msg):
+            create_console_reporter(**dict(ok, **bad))
+    for url in ("http://localhost:8787", "http://127.0.0.1/x", "http://[::1]:9/"):
+        create_console_reporter(**dict(ok, console_url=url))
+    create_console_reporter(consoleUrl="https://c.example", orgId=ORG, tripKey=TRIP)  # camelCase too
+    with pytest.raises(TypeError):
+        create_console_reporter(**dict(ok, nope=1))
+    with pytest.raises(ValueError, match="https://"):
+        create_decoy_reporter(report_url="http://c.example/r", org_id=ORG, trip_key=TRIP)
+    r = reporter(FakeConsole())
+    create_guard(reporter=r)
+    with pytest.raises(RuntimeError, match="already attached"):
+        create_guard(reporter=r)
+
+
+# ---- events ----------------------------------------------------------------------------------------------------
+def test_event_is_signed_and_minimal():
+    fake = FakeConsole()
+    g = create_guard(reporter=reporter(fake), hints=False)
+    d = g.decide(dict(REQ, asn=64500, country="NL"))
+    assert d["rule"] == "probe.secret-file" and d["respond"] is None  # observe
+    g.drain()
+    assert not fake.bad and fake.paths() == ["event"]
+    ev = fake.calls[0][1]
+    assert set(ev) == {"v", "orgId", "eventId", "ruleId", "action", "count", "observedAt", "source"}
+    assert ev["orgId"] == ORG and ev["ruleId"] == "probe.secret-file" and ev["action"] == "observed" and ev["count"] == 1
+    assert ev["source"] == {"ip": "203.0.113.5", "asn": 64500, "country": "NL", "userAgent": "ua/1", "method": "GET", "path": "/.env"}
+    assert len(ev["observedAt"]) == 24 and ev["observedAt"].endswith("Z") and ev["observedAt"][19] == "."
+    assert "SECRET" not in json.dumps(fake.calls) and "s=1" not in json.dumps(fake.calls)
+
+
+def test_repeats_coalesce_into_a_count():
+    fake = FakeConsole()
+    g = create_guard(reporter=reporter(fake, coalesce_ms=150), hints=False)
+    for _ in range(4):
+        g.decide(REQ)
+    g.drain()
+    counts = [c[1]["count"] for c in fake.calls]
+    assert counts == [1, 3], counts
+
+
+def test_event_retried_then_dropped():
+    fake = FakeConsole(statuses=[503, 503, 200])
+    errs = []
+    g = create_guard(reporter=reporter(fake, on_error=errs.append), hints=False)
+    g.decide(REQ)
+    g.drain()
+    assert len(fake.calls) == 3 and fake.calls[-1][1]["count"] == 1 and not errs
+    fake2 = FakeConsole(statuses=[500] * 10)
+    g2 = create_guard(reporter=reporter(fake2, on_error=errs.append), hints=False)
+    g2.decide(REQ)
+    g2.drain()
+    assert len(fake2.calls) == 4 and any("dropped" in str(e) for e in errs)
+
+
+def test_identity_deny_never_reaches_the_reporter():
+    fake = FakeConsole()
+    g = create_guard(reporter=reporter(fake), mode="block", identity_of=lambda i: "tok", deny_list=["tok"], hints=False)
+    assert g.decide({"method": "GET", "url": "/ok", "headers": {}, "ip": "203.0.113.5"})["rule"] == "identity.denied"
+    g.drain()
+    assert fake.calls == []
+
+
+# ---- answers: only a verified one is applied ---------------------------------------------------------------------
+def pulled(answer, tamper=None, now=None):
+    fake = FakeConsole(answer=answer, tamper=tamper)
+    kw = {"now": now} if now else {}
+    g = create_guard(reporter=reporter(fake, pull_seconds=3600, **kw), hints=False, rate_limit=False)
+    g.pull()
+    g.drain()
+    assert fake.paths() == ["pull"] and fake.calls[0][1] == {"v": 1, "orgId": ORG, "kind": "pull"}
+    return g
+
+
+def test_signed_answer_switches_mode_and_blocks():
+    g = pulled({"orgId": ORG, "mode": "block", "block": ["198.51.100.7"], "blockSeconds": 60})
+    assert g.mode() == "block"
+    assert g.decide(REQ)["respond"]["status"] == 403
+    assert g.decide({"method": "GET", "url": "/", "headers": {}, "ip": "198.51.100.7"})["respond"]["status"] == 403
+    assert g.decide({"method": "GET", "url": "/", "headers": {}, "ip": "198.51.100.8"})["respond"] is None
+
+
+@pytest.mark.parametrize("name,tamper", [
+    ("unsigned", lambda h, b: ({}, b)),
+    ("tampered-body", lambda h, b: (h, b.replace(b"block", b"block "))),
+    ("wrong-key", lambda h, b: ({DEFEND_SIGNATURE_HEADER: sign(b, key=b"k" * 32)}, b)),
+    ("replayed-old", lambda h, b: ({DEFEND_SIGNATURE_HEADER: sign(b, t=int(time.time()) - 301)}, b)),
+    ("future", lambda h, b: ({DEFEND_SIGNATURE_HEADER: sign(b, t=int(time.time()) + 301)}, b)),
+    ("uppercase-hex", lambda h, b: ({DEFEND_SIGNATURE_HEADER: h[DEFEND_SIGNATURE_HEADER].upper().replace("T=", "t=").replace("V1=", "v1=")}, b)),
+    ("declared-too-big", lambda h, b: (dict(h, **{"content-length": "1000001"}), b)),
+    ("too-big", lambda h, b: ({DEFEND_SIGNATURE_HEADER: sign(b + b" " * 1000001)}, b + b" " * 1000001)),
+])
+def test_unverified_answer_ignored(name, tamper):
+    g = pulled({"orgId": ORG, "mode": "block"}, tamper)
+    assert g.mode() == "observe", name
+
+
+def test_answer_for_another_org_ignored():
+    assert pulled({"orgId": "11111111-2222-4333-8444-555555555555", "mode": "block"}).mode() == "observe"
+
+
+def test_allow_block_false_and_bounds():
+    fake = FakeConsole(answer={"orgId": ORG, "mode": "block", "disable": ["probe.secret-file", "money.negative-amount"]})
+    g = create_guard(reporter=reporter(fake, pull_seconds=3600), allow_block=False, hints=False)
+    g.pull()
+    g.drain()
+    assert g.mode() == "observe" and g.console_disabled() == ["money.negative-amount"]
+
+
+def test_pull_every_pull_seconds_from_tick():
+    fake = FakeConsole()
+    clock = [1_000_000.0]
+    g = create_guard(reporter=reporter(fake, pull_seconds=30, now=lambda: clock[0]), hints=False)
+    for _ in range(5):
+        g.decide({"method": "GET", "url": "/", "headers": {}, "ip": "203.0.113.5"})
+    g.drain()
+    clock[0] += 31_000
+    g.decide({"method": "GET", "url": "/", "headers": {}, "ip": "203.0.113.5"})
+    g.drain()
+    assert fake.paths() == ["pull", "pull"]
+
+
+# ---- the console never sits in the request path ---------------------------------------------------------------------
+def test_slow_console_never_delays_a_request():
+    fake = FakeConsole(sleep=0.5)
+    g = create_guard(reporter=reporter(fake, pull_seconds=1), hints=False)
+    t0 = time.monotonic()
+    for i in range(50):
+        g.decide(dict(REQ, ip="203.0.113.%d" % i))
+    assert time.monotonic() - t0 < 0.5
+    assert g.drain(10.0)  # 50 sends of 0.5 s on at most 16 senders
+
+
+def test_real_transport_times_out_on_a_hanging_loopback_console():
+    stop = threading.Event()
+
+    class Hang(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            stop.wait(5)
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hang)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    errs = []
+    try:
+        r = create_console_reporter(console_url="http://127.0.0.1:%d" % srv.server_port, org_id=ORG, trip_key=TRIP, timeout_ms=200,
+                                    pull_seconds=0, coalesce_ms=0, on_error=errs.append)
+        g = create_guard(reporter=r, hints=False)
+        t0 = time.monotonic()
+        g.decide(REQ)
+        assert time.monotonic() - t0 < 0.1
+        assert g.drain(10.0)
+        assert errs and any("dropped" in str(e) for e in errs)
+    finally:
+        stop.set()
+        srv.shutdown()
+        srv.server_close()
+
+
+# ---- slam ------------------------------------------------------------------------------------------------------------
+def slam_guard(slams, **kw):
+    fake = FakeConsole(answer={"orgId": ORG, "slam": slams})
+    trap = kw.pop("trap", {"slam": True})
+    g = create_guard(reporter=reporter(fake, pull_seconds=3600), trap=trap, hints=False, rate_limit=False, **kw)
+    g.pull()
+    g.drain()
+    return g, fake
+
+
+def test_slam_from_a_verified_answer_blocks_the_exact_path_and_reports():
+    g, fake = slam_guard([{"id": SLAM_ID, "path": "/admin", "method": "GET", "seconds": 600}])
+    assert [s["path"] for s in g.trap()["slams"]] == ["/admin"] and g.trap()["slam"] is True
+    assert g.decide({"method": "GET", "url": "/admin?x=1", "headers": {"user-agent": "ua"}, "ip": "203.0.113.5"})["respond"]["status"] == 403
+    assert g.decide({"method": "HEAD", "url": "/Admin/", "headers": {}, "ip": "203.0.113.5"})["respond"]["status"] == 403
+    assert g.decide({"method": "GET", "url": "/admin/x", "headers": {}, "ip": "203.0.113.5"})["respond"] is None
+    assert g.decide({"method": "POST", "url": "/admin", "headers": {}, "ip": "203.0.113.5"})["respond"] is None
+    g.drain()
+    traps = [c[1] for c in fake.calls if c[0].endswith("/trap")]
+    kinds = [t["kind"] for t in traps]
+    assert kinds == ["rule_slammed", "slam_blocked"], kinds  # the second block from the same source rides along a minute
+    assert traps[0]["ref"] == SLAM_ID and traps[0]["source"] == {"path": "/admin"}
+    assert traps[1]["source"] == {"ip": "203.0.113.5", "userAgent": "ua", "method": "GET", "path": "/admin"}
+
+
+def test_slam_refused_without_opt_in_or_with_allow_block_false():
+    s = [{"id": SLAM_ID, "path": "/admin", "method": "GET", "seconds": 600}]
+    for kw in ({"trap": {}}, {"allow_block": False}):
+        g, fake = slam_guard(s, **kw)
+        assert g.trap()["slams"] == []
+        assert g.decide({"method": "GET", "url": "/admin", "headers": {}, "ip": "203.0.113.5"})["respond"] is None
+
+
+def test_empty_slam_list_clears():
+    fake = FakeConsole(answer={"orgId": ORG, "slam": [{"id": SLAM_ID, "path": "/admin", "method": "GET", "seconds": 600}]})
+    g = create_guard(reporter=reporter(fake, pull_seconds=3600), trap={"slam": True}, hints=False)
+    g.pull()
+    g.drain()
+    assert len(g.trap()["slams"]) == 1
+    fake.answer = {"orgId": ORG, "slam": []}
+    g.pull()
+    g.drain()
+    assert g.trap()["slams"] == []
+
+
+def test_forged_slam_never_applies():
+    fake = FakeConsole(answer={"orgId": ORG, "slam": [{"id": SLAM_ID, "path": "/admin", "method": "GET", "seconds": 600}]},
+                       tamper=lambda h, b: ({DEFEND_SIGNATURE_HEADER: sign(b, key=b"x" * 32)}, b))
+    g = create_guard(reporter=reporter(fake, pull_seconds=3600), trap={"slam": True}, hints=False)
+    g.pull()
+    g.drain()
+    assert g.trap()["slams"] == []
+
+
+def test_slam_trap_event_retried_with_the_same_event_id():
+    fake = FakeConsole(answer={"orgId": ORG, "slam": [{"id": SLAM_ID, "path": "/admin", "method": "GET", "seconds": 600}]})
+    g = create_guard(reporter=reporter(fake, pull_seconds=3600), trap={"slam": True}, hints=False)
+    fake.statuses = [200, 503, 503]  # the pull answers, then the rule_slammed trap fails twice
+    g.pull()
+    g.drain()
+    traps = [c[1] for c in fake.calls if c[0].endswith("/trap")]
+    assert len(traps) == 3 and len({t["eventId"] for t in traps}) == 1
+
+
+CASES = json.load(open(os.path.join(REPO, "conformance", "slam-cases.json"), encoding="utf-8"))
+
+
+@pytest.mark.parametrize("c", CASES["slamPath"], ids=lambda c: "%r-%s" % (c["input"][:24], c["caseSensitive"]))
+def test_slam_path_conformance(c):
+    assert slam_path(c["input"], c["caseSensitive"]) == c["expect"]
+
+
+class _Sink(object):
+    def __init__(self):
+        self.sink = None
+
+    def attach(self, s):
+        self.sink = s
+
+    def event(self, *a):
+        pass
+
+    def tick(self):
+        pass
+
+    def pull(self):
+        pass
+
+    def drain(self, *a):
+        pass
+
+
+@pytest.mark.parametrize("c", CASES["decisions"], ids=lambda c: c["id"])
+def test_slam_decision_conformance(c):
+    o = c["options"]
+    rep = _Sink()
+    trap = {} if o.get("slam") is False else dict({"slam": True}, **({"case_sensitive_paths": True} if o.get("caseSensitivePaths") else {}))
+    g = create_guard(reporter=rep, trap=trap, hints=False, rate_limit=False, allow_block=o.get("allowBlock") is not False)
+    rep.sink["apply"]({"slam": c["slams"]})
+    d = g.decide({"method": c["request"]["method"], "url": c["request"]["url"], "headers": {"user-agent": "slam-conformance/1"}, "ip": CASES["defaults"]["ip"]})
+    assert {"status": d["respond"]["status"] if d["respond"] else 200, "rule": d["rule"]} == c["expect"]
+
+
+# ---- decoy reporter ----------------------------------------------------------------------------------------------
+def test_decoy_touch_is_signed_with_the_trip_key_and_retried():
+    fake = FakeConsole(statuses=[503, 200], key=bytes(range(32)), header=DECOY_SIGNATURE_HEADER)
+    rep = create_decoy_reporter(report_url="https://console.example/api/trip", org_id=ORG, trip_key=TRIP, transport=fake)
+    decoys = create_decoy_guard(routes=[{"decoyId": "d-1", "path": "/admin-old"}], reporter=rep)
+    g = create_guard(decoys=decoys, reporter=reporter(FakeConsole()), hints=False)
+    t0 = time.monotonic()
+    d = g.decide({"method": "GET", "url": "/admin-old?q=SECRET", "headers": {"user-agent": "ua/2"}, "ip": "203.0.113.9"})
+    assert d["respond"]["status"] == 404 and time.monotonic() - t0 < 0.1
+    assert rep.drain(5.0)
+    assert not fake.bad and len(fake.calls) == 2
+    a, b = fake.calls[0][1], fake.calls[1][1]
+    assert a == b and a["tripId"] and a["decoyId"] == "d-1"
+    assert a["source"] == {"ip": "203.0.113.9", "userAgent": "ua/2", "method": "GET", "path": "/admin-old"}
+
+
+def test_decoy_touch_not_reported_in_local_only_mode():
+    fake = FakeConsole(key=bytes(range(32)), header=DECOY_SIGNATURE_HEADER)
+    rep = create_decoy_reporter(report_url="https://console.example/api/trip", org_id=ORG, trip_key=TRIP, transport=fake)
+    g = create_guard(decoys=create_decoy_guard(routes=[{"decoyId": "d-1", "path": "/admin-old"}], reporter=rep), hints=False)
+    g.decide({"method": "GET", "url": "/admin-old", "headers": {}, "ip": "203.0.113.9"})
+    assert rep.drain(2.0) and fake.calls == []

@@ -531,12 +531,15 @@ class Guard(object):
             self._fire(self._reporter.pull)
 
     def drain(self, timeout=5.0):
-        """wait for every report the reporter still has queued or in flight (tests; a graceful shutdown)."""
+        """wait (at most `timeout` s) for every report the reporter still has queued or in flight (tests; a graceful
+        shutdown). True when nothing is left (local-only mode: always)."""
         if self._reporter is not None:
             try:
-                self._reporter.drain(timeout)
+                return self._reporter.drain(timeout) is not False
             except Exception as e:
                 self._on_error(e)
+                return False
+        return True
 
     def trap(self):
         """{"slam", "slams"}: whether slams are switched on, and the slams in force now."""
