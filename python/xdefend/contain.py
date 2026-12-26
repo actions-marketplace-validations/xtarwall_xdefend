@@ -219,7 +219,7 @@ class Tarpit(object):
         self.active = self.active_sync = self.applied = self.skipped = self.peak = 0
         _LIVE.add(self)
 
-    def _after_fork(self):
+    def _after_fork(self):  # pragma: no cover - runs in the forked child (tested through os.fork)
         """in a forked child: no wait of the parent's is running here (its threads and tasks are gone)"""
         self._lock = threading.Lock()
         self._sources = set()
@@ -355,7 +355,7 @@ class Contain(object):
         self.called = self.deduped = self.dropped = self.failed = 0
         _LIVE.add(self)
 
-    def _after_fork(self):
+    def _after_fork(self):  # pragma: no cover - runs in the forked child (tested through os.fork)
         """in a forked child: no hook of the parent's runs here (its threads and tasks are gone), so its running slots
         are free; dedupe entries, rotated keys and the in-flight rotate holds (finite, ROTATING_MS) stay as the parent
         left them, so a fork never makes the child repeat a hook the parent is still running"""
