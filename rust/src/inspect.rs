@@ -48,8 +48,24 @@ pub struct Report {
 /// Node's http module: a repeated header in this list keeps its FIRST value; cookie is joined with "; ", set-cookie
 /// stays a list, every other repeated header is joined with ", ".
 const FIRST_ONLY: &[&str] = &[
-    "age", "authorization", "content-length", "content-type", "etag", "expires", "from", "host", "if-modified-since", "if-unmodified-since", "last-modified", "location", "max-forwards", "proxy-authorization",
-    "referer", "retry-after", "server", "user-agent",
+    "age",
+    "authorization",
+    "content-length",
+    "content-type",
+    "etag",
+    "expires",
+    "from",
+    "host",
+    "if-modified-since",
+    "if-unmodified-since",
+    "last-modified",
+    "location",
+    "max-forwards",
+    "proxy-authorization",
+    "referer",
+    "retry-after",
+    "server",
+    "user-agent",
 ];
 
 pub(crate) fn node_headers(raw: &[(String, String)]) -> Vec<(String, String)> {
@@ -110,6 +126,10 @@ pub struct Inspection {
     unread: &'static str,
     uninspectable: bool,
     failed: bool,
+    /// the declared Content-Length (None: none, or not a number)
+    content_length: Option<u64>,
+    /// the request declared a body (has_body and a Content-Length that is not 0)
+    declared: bool,
     replay: Replay,
 }
 
@@ -137,6 +157,8 @@ impl Inspection {
             unread: "",
             uninspectable: false,
             failed: false,
+            content_length: None,
+            declared: false,
             replay: Replay { chunks: VecDeque::new(), spool: None },
         };
         let r = catch_unwind(AssertUnwindSafe(|| ins.plan(head, reader)));
@@ -173,9 +195,11 @@ impl Inspection {
             g.no_ip();
         }
         let content_length: Option<u64> = values("content-length").first().and_then(|v| v.trim().parse().ok());
+        self.content_length = content_length;
         if !g.inspect_body || !head.has_body || content_length == Some(0) {
             return;
         }
+        self.declared = true;
         let cts = values("content-type");
         if cts.len() > 1 {
             self.uninspectable = true; // two Content-Type values: the frameworks may read either one
@@ -289,24 +313,30 @@ impl Inspection {
         if read_error {
             g.on_error("xdefend: the request body failed while the guard read it");
         }
-        let mut views = BodyViews { views: Vec::new(), uninspectable: self.uninspectable };
+        let mut views = BodyViews { views: Vec::new(), uninspectable: self.uninspectable, unread: false };
         let mut unread = self.unread;
+        // a body shorter than its known Content-Length was never fully scanned (XD035C/D)
+        let short = |n: u64| ended && !read_error && self.content_length.is_some_and(|cl| n < cl);
         match &mut self.reading {
             Reading::None => {}
             Reading::Plain { kind, enc, ct, buf } => {
                 let whole = ended && !read_error && buf.len() <= g.max_read;
-                let (v, un) = body_info(*kind, enc, buf, whole, ct, g.max_read);
+                let (v, un, opaque) = body_info(*kind, enc, buf, whole, ct, g.max_read);
                 match v {
                     Some(v) => views.views = v,
                     None => views.uninspectable = true,
                 }
                 unread = un;
+                // an opaque binary body, a read error, a declared body that gave no bytes, or one shorter than its
+                // Content-Length: unscanned, so a slammed body-reading rule refuses it (never a strict-uploads refusal)
+                let n = buf.len() as u64;
+                views.unread = opaque || read_error || (buf.is_empty() && self.declared) || (whole && short(n));
             }
             Reading::Multipart { scan, over } => {
                 if *over {
                     unread = "too-large"; // the guard stopped at max_upload; the rest goes to the handler uninspected
-                    // a body already malformed in the bytes read stays uninspectable (fail closed wins over the size
-                    // mark, which an operator may turn off)
+                                          // a body already malformed in the bytes read stays uninspectable (fail closed wins over the size
+                                          // mark, which an operator may turn off)
                     views.uninspectable |= scan.is_bad();
                     // strict + body.too-large off: the un-scanned remainder still fails closed as body.unscanned (F5 sibling)
                     if g.strict_uploads && !views.uninspectable && !g.too_large_on && g.unscanned_on {
@@ -314,8 +344,11 @@ impl Inspection {
                     }
                 } else {
                     scan.feed(&[], true);
+                    // a failed read, or a body shorter than its Content-Length: unscanned for a slammed body rule
+                    views.unread = read_error || (scan.seen as u64) == 0 && self.declared || short(scan.seen as u64);
                     if scan.seen > 0 {
                         let unscanned = scan.unscanned();
+                        views.unread |= unscanned;
                         let (v, bad, too_large) = scan.result();
                         views.views = v;
                         views.uninspectable |= bad;
@@ -337,20 +370,28 @@ impl Inspection {
                 }
             }
         }
-        if !views.views.is_empty() || views.uninspectable {
-            self.info.body = Body::Views(views);
-        }
         if unread == "too-large" && !g.too_large_on || unread == "encoding" && !g.encoding_on || unread == "unscanned" && !g.unscanned_on {
             unread = "";
+            views.unread = true; // a slammed body-reading rule still refuses it (decide)
         }
-        let mut d = g.decide(&self.info);
+        if views.uninspectable && !g.uninspect_on {
+            // a body the guard cannot read the way the app would is unread for a slammed body-reading rule
+            views.unread = true;
+        }
+        if !views.views.is_empty() || views.uninspectable || views.unread {
+            self.info.body = Body::Views(views);
+        }
+        let (mut d, forced_body) = g.decide_full(&self.info);
         // body.unscanned reaches on_event only when the guard itself answered nothing earlier (no decoy, blocked or held
         // source, identity deny or rule): one request = one event
         if d.respond.is_none() && d.rule.is_none() && unread == "unscanned" {
-            let action = if g.mode() == Mode::Block { "blocked" } else { "observed" };
+            let action = if g.mode() == Mode::Block || forced_body { "blocked" } else { "observed" };
             g.emit(|| g.build_event("rule_match", action, Some(UNSCANNED_ID), None, &self.info));
+            g.report(UNSCANNED_ID, action, &self.info);
         }
-        if d.respond.is_none() && !unread.is_empty() && g.mode() == Mode::Block {
+        // after every rule and view; a slammed body-reading rule (forced_body) answers as block mode does in observe
+        // mode too
+        if d.respond.is_none() && !unread.is_empty() && (g.mode() == Mode::Block || forced_body) {
             // after every rule and view
             d.respond = Some(if unread == "encoding" {
                 Response { status: 415, text: "Unsupported Media Type".into(), headers: Vec::new() }
@@ -369,7 +410,16 @@ impl Inspection {
     /// the request as an event reads it (no body): for the response tripwire's events
     pub(crate) fn event_info(&self) -> Info {
         let i = &self.info;
-        Info { method: i.method.clone(), url: i.url.clone(), headers: i.headers.clone(), raw_headers: i.raw_headers.clone(), ip: i.ip.clone(), body: Body::None, asn: i.asn, country: i.country.clone() }
+        Info {
+            method: i.method.clone(),
+            url: i.url.clone(),
+            headers: i.headers.clone(),
+            raw_headers: i.raw_headers.clone(),
+            ip: i.ip.clone(),
+            body: Body::None,
+            asn: i.asn,
+            country: i.country.clone(),
+        }
     }
 
     pub fn into_replay(mut self) -> Replay {

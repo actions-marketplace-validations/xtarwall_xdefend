@@ -118,8 +118,8 @@ pub(crate) fn charset_of(ct: &str) -> Result<Charset, String> {
 }
 
 const W1252: [u16; 32] = [
-    0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F, 0x0090, 0x2018, 0x2019, 0x201C, 0x201D,
-    0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+    0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F, 0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
 ];
 
 fn decode(b: &[u8], cs: Charset) -> Vec<String> {
@@ -140,7 +140,20 @@ fn decode1(b: &[u8], cs: Charset) -> String {
                 le = b[0] == 0xFF;
                 b = &b[2..];
             }
-            let units: Vec<u16> = b.chunks(2).map(|p| if p.len() == 2 { if le { u16::from_le_bytes([p[0], p[1]]) } else { u16::from_be_bytes([p[0], p[1]]) } } else { 0xFFFD }).collect();
+            let units: Vec<u16> = b
+                .chunks(2)
+                .map(|p| {
+                    if p.len() == 2 {
+                        if le {
+                            u16::from_le_bytes([p[0], p[1]])
+                        } else {
+                            u16::from_be_bytes([p[0], p[1]])
+                        }
+                    } else {
+                        0xFFFD
+                    }
+                })
+                .collect();
             String::from_utf16_lossy(&units)
         }
     }
@@ -287,6 +300,9 @@ impl XDefend {
     /// a response_tripwire event: action "blocked" or "observed", ref = the count of distinct markers found
     pub(crate) fn trip_event(&self, info: &Info, action: &str, n: usize) {
         self.emit(|| self.build_event("response_tripwire", action, None, Some(&n.to_string()), info));
+        // as guard.js emitTripTasks: the reporter gets it too, with the minimal rule-match fields (never a marker or
+        // body); not_scannable stays local
+        self.report("response.tripwire", action, info);
     }
 
     /// a response passed (partly) unscanned: a not_scannable event (no ref, `reason` set) EVERY time; `warning` goes to
@@ -313,7 +329,8 @@ pub(crate) fn charset_warning(name: &str) -> String {
 }
 
 pub(crate) fn partial_warning() -> String {
-    "response tripwire: a 206 / Content-Range partial response was delivered with only the part seen scanned (a marker may be split across ranges; each such response gets a not_scannable event)".to_string()
+    "response tripwire: a 206 / Content-Range partial response was delivered with only the part seen scanned (a marker may be split across ranges; each such response gets a not_scannable event)"
+        .to_string()
 }
 
 #[cfg_attr(not(any(feature = "tower", feature = "actix")), allow(dead_code))]
