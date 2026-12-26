@@ -343,6 +343,49 @@ def test_slam_decision_conformance(c):
     assert {"status": d["respond"]["status"] if d["respond"] else 200, "rule": d["rule"]} == c["expect"]
 
 
+# ---- XD031: slam deny superset, body refusals under a slammed body-reading rule -------------------------------
+def _slam_guard(slams, **kw):
+    rep = _Sink()
+    g = create_guard(reporter=rep, trap={"slam": True}, hints=False, rate_limit=False, **kw)
+    rep.sink["apply"]({"slam": [dict({"id": SLAM_ID, "seconds": 3600}, **s) for s in slams]})
+    return g
+
+
+@pytest.mark.parametrize("rule,unread,body,status", [
+    ("ssrf.metadata-host", "too-large", None, 413), ("money.negative-amount", "encoding", None, 415),
+    ("ssrf.metadata-host", None, "UNINSPECTABLE", 403), ("probe.secret-file", "too-large", None, None)])
+def test_slammed_body_rule_applies_block_mode_body_refusals_in_observe_mode(rule, unread, body, status):
+    from xdefend.adapters import UNINSPECTABLE
+    g = _slam_guard([{"ruleId": rule, "method": "POST"}])
+    info = {"method": "POST", "url": "/upload", "headers": {"user-agent": "t"}, "ip": "203.0.113.30"}
+    if unread:
+        info["unread"] = unread
+    if body:
+        info["body"] = UNINSPECTABLE
+    d = g.decide(info)
+    assert (d["respond"]["status"] if d["respond"] else None) == status
+    d2 = g.decide(dict(info, method="PUT"))  # the slam's one method only
+    assert d2["respond"] is None
+
+
+def test_slam_body_rules_are_the_rules_that_read_the_body():
+    import re
+    from xdefend.guard import SLAM_BODY_RULES
+    spec = json.load(open(os.path.join(REPO, "rules", "rules.json"), encoding="utf-8"))
+    assert sorted(SLAM_BODY_RULES) == sorted(r["id"] for r in spec["rules"] if re.search(r"\bbody\b", r["procedure"]))
+
+
+def test_slam_public_state_hides_folds_and_cut_target_has_no_ref():
+    traps = []
+    rep = _Sink()
+    rep.trap = lambda kind, info: traps.append((kind, info.get("ref")))
+    g = create_guard(reporter=rep, trap={"slam": True}, hints=False, rate_limit=False)
+    rep.sink["apply"]({"slam": [{"id": SLAM_ID, "seconds": 3600, "path": "/admin", "method": "GET"}]})
+    assert g.trap()["slams"][0].keys() == {"id", "path", "method", "ruleId", "until"}
+    assert g.decide({"method": "GET", "url": "/x#/../admin", "headers": {}, "ip": "203.0.113.31"})["respond"]["status"] == 403
+    assert traps[-1] == ("slam_blocked", None)
+
+
 # ---- decoy reporter ----------------------------------------------------------------------------------------------
 def test_decoy_touch_is_signed_with_the_trip_key_and_retried():
     fake = FakeConsole(statuses=[503, 200], key=bytes(range(32)), header=DECOY_SIGNATURE_HEADER)
