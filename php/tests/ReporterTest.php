@@ -320,7 +320,10 @@ T::test('reporter: an engine error or an unreadable request under a slammed rule
         T::eq([403, 'body.uninspectable'], [RT::status($d = $g->decide(RT::req('GET', "/x\xff"))), $d['rule']], 'engine error ' . json_encode($o));
         [$g, $rep] = RT::guard($o);
         $rep->apply(['slam' => [RT::slam(null, 'probe.secret-file')]]);
-        T::eq(403, RT::status($g->decide(RT::req('GET', '/x', ['uninspectable' => true]))), 'unreadable request ' . json_encode($o));
+        T::eq(403, RT::status($g->decide(RT::req('GET', '/x', ['uninspectable' => true, 'requestUnread' => true]))), 'unbuilt request ' . json_encode($o));
+        if ($o['mode'] === 'observe') {
+            T::eq(200, RT::status($g->decide(RT::req('GET', '/x', ['uninspectable' => true]))), 'an unread body under a slammed rule that reads no body: not refused');
+        }
         T::eq(403, RT::status($g->decide(RT::req('GET', '/x?' . str_repeat('a', 9000)))), 'query past the cap');
     }
     // no slam: an engine error in observe mode with the toggle off passes, as before
@@ -378,4 +381,27 @@ T::test('reporter: the adapter marks an opaque binary body and a short body unre
     [$g] = RT::guard();
     $info = \XDefend\Globals::build($g, 'POST', '/pay', ['content-type' => 'application/json', 'content-length' => '7'], null, null, [], $open('{"a":1}'), null);
     T::ok(!isset($info['bodyUnread']), 'a whole JSON body is not unread');
+});
+
+T::test('reporter: console state reaches the next request through the shared store (no second rule_slammed)', static function (): void {
+    $dir = sys_get_temp_dir() . '/xd-console-' . bin2hex(random_bytes(4));
+    mkdir($dir, 0700);
+    try {
+        $o = ['sharedState' => ['backend' => 'file', 'dir' => $dir]];
+        [$g, $rep] = RT::guard($o);
+        $rep->apply(['mode' => 'block', 'disable' => ['money.negative-amount'], 'block' => ['198.51.100.7'], 'slam' => [RT::slam('/admin')]]);
+        T::eq(1, count($rep->traps));
+        [$g2, $rep2] = RT::guard($o); // the next request: a fresh guard
+        T::eq('block', $g2->mode());
+        T::eq(['money.negative-amount'], $g2->consoleDisabled());
+        T::eq(403, RT::status($g2->decide(RT::req('GET', '/ADMIN'))));
+        T::eq(403, RT::status($g2->decide(RT::req('GET', '/', ['ip' => '198.51.100.7']))), 'console block carried over');
+        T::eq([], array_values(array_filter($rep2->traps, static fn ($t) => $t[0] === 'rule_slammed')));
+        $rep2->apply(['slam' => []]);
+        [$g3] = RT::guard($o);
+        T::eq(0, count($g3->slam()['slams']), 'a cleared list is cleared for later requests too');
+    } finally {
+        array_map('unlink', glob($dir . '/*') ?: []);
+        @rmdir($dir);
+    }
 });

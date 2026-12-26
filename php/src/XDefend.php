@@ -1744,6 +1744,72 @@ final class XDefend
             throw new \InvalidArgumentException('live guard: ' . $e->getMessage());
         }
         $this->reporter = $reporter;
+        if ($this->store === null && in_array(PHP_SAPI, Contain::MULTI_PROCESS_SAPIS, true)) {
+            $this->reportOnce(self::MSG_CONSOLE_PER_REQUEST);
+        }
+        $this->loadConsole();
+    }
+
+    public const MSG_CONSOLE_PER_REQUEST = 'xdefend: a console reporter without the shared store under PHP-FPM / mod_php / CGI (the guard is built afresh per request): console answers (mode, toggles, blocks, slams) hold for the request that pulled them only; set sharedState (APCu or a folder) so every request sees them';
+    private const CONSOLE_RECORD = 'console';
+
+    /** the console state the last verified answer left in the shared store (another request's pull), if any */
+    private function loadConsole(): void
+    {
+        if ($this->store === null) {
+            return;
+        }
+        try {
+            $t = $this->store->read(self::CONSOLE_RECORD);
+        } catch (\Throwable $e) {
+            $this->storeError($e);
+            return;
+        }
+        $c = is_array($t['c'] ?? null) ? $t['c'] : null;
+        if ($c === null) {
+            return;
+        }
+        $m = $c['mode'] ?? null;
+        $this->consoleMode = ($m === 'observe' || $m === 'block') ? $m : null;
+        $off = [];
+        foreach ((array) ($c['off'] ?? []) as $x) {
+            if (is_string($x) && in_array($x, Rules::$C['consoleToggles'], true)) {
+                $off[$x] = true;
+            }
+        }
+        $this->consoleOff = $off;
+        $slams = [];
+        foreach (array_slice((array) ($c['slams'] ?? []), 0, Slam::MAX) as $s) {
+            // stored entries were bounded when applied; re-derived here so a stored file can never widen a slam
+            if (!is_array($s) || !is_string($s['id'] ?? null) || !is_string($s['method'] ?? null) || !is_numeric($s['until'] ?? null)) {
+                continue;
+            }
+            $path = isset($s['path']) ? Slam::slamPath($s['path'], $this->slamCase) : null;
+            $rule = isset($s['ruleId']) && in_array($s['ruleId'], Rules::$IDS, true) ? $s['ruleId'] : null;
+            if (($path === null && $rule === null) || (isset($s['path']) && $path === null) || preg_match('/^[A-Z]{3,7}$/D', $s['method']) !== 1) {
+                continue;
+            }
+            $slams[] = ['id' => $s['id'], 'path' => $path, 'method' => $s['method'], 'ruleId' => $rule, 'until' => (float) $s['until'],
+                'folds' => $path !== null ? Slam::folds((string) Slam::slamPath($s['path'], true), $this->slamCase) : null];
+            $this->slamSeen[$s['id']] = true; // never a second rule_slammed for a slam another request announced
+        }
+        $this->slams = $slams;
+    }
+
+    /** the console state after a verified answer, for every later request (one locked record in the shared store) */
+    private function saveConsole(): void
+    {
+        if ($this->store === null) {
+            return;
+        }
+        $c = ['mode' => $this->consoleMode, 'off' => array_keys($this->consoleOff),
+            'slams' => array_map(static fn ($s) => ['id' => $s['id'], 'path' => $s['path'], 'method' => $s['method'],
+                'ruleId' => $s['ruleId'], 'until' => $s['until']], $this->slams)];
+        try {
+            $this->store->update(self::CONSOLE_RECORD, static fn (?array $cur): array => ['c' => $c], SharedState::DECOY_LOCK_BUDGET_NS);
+        } catch (\Throwable $e) {
+            $this->storeError($e);
+        }
     }
 
     /** local-only: no reporter */
@@ -1826,7 +1892,8 @@ final class XDefend
             $ms = Slam::jsClamp($j['blockSeconds'] ?? null, array_key_exists('blockSeconds', $j), $g['consoleBlockSeconds']) * 1000;
             foreach (array_slice($bl, 0, self::CONSOLE_BLOCKS) as $ip) {
                 if (is_string($ip)) {
-                    $this->blockIp($ip, $ms);
+                    // carried to later requests through the shared store like a decoy block (per request without one)
+                    $this->persist(fn () => $this->blockIp($ip, $ms), ['ip' => $ip], $ip);
                 }
             }
         }
@@ -1847,6 +1914,7 @@ final class XDefend
             }
             $this->slams = $lst;
         }
+        $this->saveConsole();
         foreach ($fresh as $s) {
             $this->slamTrap('rule_slammed', [], $s['path'], $s['id']);
         }
@@ -1962,6 +2030,8 @@ final class XDefend
             }
             return [null, $rules, [], false];
         }
+        // slams are active: a throw from here until the slammed rules are known fails CLOSED (failClosed answers 403)
+        $this->slamCovered = true;
         $u = $info['url'] ?? null;
         $url = is_string($u) && $u !== '' ? Js::scrub($u) : '/';
         $one = $info;
@@ -2015,12 +2085,12 @@ final class XDefend
             $sr[$s['ruleId']] = true;
         }
         if (!$sr) {
+            $this->slamCovered = false;
             if ($off) {
                 $rules = array_values(array_filter($rules, static fn ($id) => !isset($off[$id])));
             }
             return [null, $rules, [], false];
         }
-        $this->slamCovered = true;
         // a slammed rule never reads a cut query, nor an absolute-form target read two ways
         if (Slam::queryLong($url) || Slam::absoluteSplit($url)) {
             return [$this->slamBlocked($info, $url, null), [], [], false];
@@ -2029,9 +2099,10 @@ final class XDefend
         foreach (Slam::BODY_RULES as $id) {
             $slamBody = $slamBody || isset($sr[$id]);
         }
-        // a request the adapter could not read (a broken body, a request it could not build) while a slammed rule that
-        // does not read bodies covers it: refused (a slammed body rule refuses it below, as body.uninspectable / unread)
-        if (!$slamBody && !empty($info['uninspectable'])) {
+        // a request the adapter could not build at all (Globals::failInfo: no headers, no body) while a slammed rule
+        // covers it: refused. A body it could not read is NOT refused here under a rule that reads no body (that would
+        // refuse every such body for the slam's lifetime); a slammed body rule refuses it below.
+        if (!empty($info['requestUnread'])) {
             return [$this->slamBlocked($info, $url, null), [], [], false];
         }
         if ($slamBody && !$ib) {

@@ -87,7 +87,7 @@ final class Globals
     public static function failInfo($method, $url): array
     {
         return ['method' => is_string($method) && $method !== '' ? $method : 'GET', 'url' => is_string($url) && $url !== '' ? Js::latin1($url) : '/',
-            'headers' => [], 'ip' => null, 'uninspectable' => true];
+            'headers' => [], 'ip' => null, 'uninspectable' => true, 'requestUnread' => true];
     }
 
     /**
