@@ -707,3 +707,58 @@ def test_xd031c_unread_bodies_refused_under_slammed_body_rule():
     # no slam: nothing refused
     g = _slam_guard([])
     assert g.decide({"method": "POST", "url": "/pay", "headers": {}, "ip": "203.0.113.34", "body": _body_of_shape("cycle")})["respond"] is None
+
+
+# ---- XD031D (REVIEW-XD-PR89): an unread body under a slammed body rule, whatever the disable toggles say -------------
+@pytest.mark.parametrize("unread,disable", [("too-large", "body.too-large"), ("encoding", "body.encoding"),
+                                            ("UNINSPECTABLE", "body.uninspectable")])
+def test_xd031d_unread_body_refused_under_slam_with_its_toggle_off(unread, disable):
+    from xdefend.adapters import UNINSPECTABLE
+    info = {"method": "POST", "url": "/pay", "headers": {"user-agent": "t"}, "ip": "203.0.113.50"}
+    if unread == "UNINSPECTABLE":
+        info["body"] = UNINSPECTABLE
+    else:
+        info["unread"] = unread
+    for mode in ("observe", "block"):
+        g = _slam_guard([{"ruleId": "money.negative-amount", "method": "POST"}], disable=[disable], mode=mode)
+        d = g.decide(dict(info))
+        assert d["respond"] and d["respond"]["status"] == 403, (mode, unread)
+        assert d["rule"] == "body.unscanned"
+        g = _slam_guard([], disable=[disable], mode=mode)  # no slam: the toggle keeps the request going
+        assert g.decide(dict(info))["respond"] is None, (mode, unread)
+
+
+def test_xd031d_wsgi_padded_body_past_max_read_refused_with_too_large_off():
+    from test_adapters import run_wsgi, wsgi_app
+    body = json.dumps({"pad": "a" * 4096, "amount": -5}).encode()
+    hdr = {"CONTENT_TYPE": "application/json", "CONTENT_LENGTH": str(len(body))}
+    for disable in ([], ["body.too-large"]):
+        g = _slam_guard([{"ruleId": "money.negative-amount", "method": "POST"}], max_read=1024, disable=disable)
+        status = run_wsgi(g.wsgi(wsgi_app), path="/pay", method="POST", headers=hdr, body=body)[0]
+        assert status[:3] in ("403", "413"), (disable, status)
+    g = _slam_guard([{"ruleId": "money.negative-amount", "method": "POST"}], max_read=1024, disable=["body.too-large"])
+    assert run_wsgi(g.wsgi(wsgi_app), path="/pay", method="POST", headers=hdr, body=body)[0].startswith("403")
+    g = _slam_guard([], max_read=1024, disable=["body.too-large"])
+    assert run_wsgi(g.wsgi(wsgi_app), path="/pay", method="POST", headers=hdr, body=body)[0].startswith("200")
+
+
+def test_xd031d_slam_ineffective_warned_once_per_slam_when_inspection_off():
+    errs = []
+    rep = _Sink()
+    g = create_guard(reporter=rep, trap={"slam": True}, hints=False, rate_limit=False, inspect_body=False, on_error=lambda e: errs.append(str(e)))
+    sid = "0b6f5a8e-8c1d-4f7e-9a2b-3c4d5e6f7a8b"
+    rep.sink["apply"]({"slam": [{"id": sid, "ruleId": "money.negative-amount", "method": "POST", "seconds": 3600}]})
+    info = {"method": "POST", "url": "/pay", "headers": {"content-length": "13"}, "ip": "203.0.113.51", "body": {"amount": -5}}
+    assert g.decide(dict(info))["respond"] is None  # never refused: the body is not inspected
+    g.decide(dict(info))
+    assert g.decide(dict(info, url="/pay?amount=-5"))["respond"]["status"] == 403  # the query half still enforces
+    assert len([e for e in errs if e.startswith("slam_ineffective: body inspection off")]) == 1, errs
+    rep.sink["apply"]({"slam": [{"id": sid, "ruleId": "money.negative-amount", "method": "POST", "seconds": 3600}]})
+    g.decide(dict(info))
+    assert len([e for e in errs if e.startswith("slam_ineffective")]) == 1
+    g.decide(dict(info, headers={}))  # no body: never warned
+    # inspection on: no warning
+    errs2 = []
+    g2 = _slam_guard([{"ruleId": "money.negative-amount", "method": "POST"}], on_error=lambda e: errs2.append(str(e)))
+    g2.decide(dict(info, body={"amount": 5}))
+    assert errs2 == []

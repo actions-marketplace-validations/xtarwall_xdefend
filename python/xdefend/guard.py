@@ -453,6 +453,7 @@ class Guard(object):
         self._console_off = frozenset()  # the rules the org switched off in its console (CONSOLE_TOGGLES only)
         self._slams = []               # the active slam list (last verified answer carrying `slam`)
         self._slam_seen = set()        # slam ids already reported as applied
+        self._slam_warned = set()      # slam ids already warned as unenforceable on the body (slam_ineffective)
         self._trap_seen = {}           # kind|source|ref -> [at, n], insertion order = oldest first
         self._local_mode = "block" if _opt(o, "mode") == "block" else "observe"
         self._allow_block = _opt(o, "allow_block", "allowBlock") is not False
@@ -614,6 +615,32 @@ class Guard(object):
                     self._slam_seen.add(s["id"])
                     self._trap_event("rule_slammed", {}, s["path"], s["id"])
             self._slams = lst
+
+    def _slam_ineffective(self, ctx, lst, sr):
+        """a slammed body-reading rule covers a request carrying a body (Content-Length > 0 or Transfer-Encoding) while
+        body inspection is off: ONE on_error warning per slam (by id), never a refusal. Never raises."""
+        try:
+            if ctx is None:
+                return
+            try:
+                cl = int(str(ctx.header("content-length") or "0").strip() or "0")
+            except ValueError:
+                cl = 0
+            if cl <= 0 and not str(ctx.header("transfer-encoding") or "").strip():
+                return
+            with self._lock:
+                ids = [s["id"] for s in lst if s.get("ruleId") in SLAM_BODY_RULES and s["ruleId"] in sr and s["id"] not in self._slam_warned]
+                if not ids:
+                    return
+                if len(self._slam_warned) >= 1000:
+                    self._slam_warned.clear()
+                self._slam_warned.update(ids)
+            names = ", ".join(sorted({s["ruleId"] for s in lst if s["id"] in ids}))
+            self._on_error(RuntimeError("slam_ineffective: body inspection off: a slam on a body-reading rule (%s) cannot see request "
+                                        "bodies on this guard; only the rest of the rule (path, query) is enforced. Turn body "
+                                        "inspection on (inspect_body) to enforce it on bodies" % names))
+        except Exception:  # a warning only: never changes the answer
+            pass
 
     def _active_slams(self):
         if not self._slam_on or not self._allow_block or not self._slams:
@@ -1134,6 +1161,14 @@ class Guard(object):
                             break
                 elif info.get("body") is not None:
                     body_cut = request_context(info, True, self._max_body).truncated
+                # an adapter's unread mark (past max_read, a content encoding, an unscanned part) or a body read the wrong
+                # way is unread whatever the operator's disable toggles say (body.too-large off keeps large uploads
+                # working, never a slammed body rule's bypass): refused as guard.js bodyCut does
+                if not body_cut and (info.get("unread") or info.get("body") is UNINSPECTABLE):
+                    body_cut = True
+            if slam_body and not ib:
+                # body inspection off: the slammed body rule cannot see a body this request carries (warned once per slam)
+                self._slam_ineffective(ctx0, sl, sr)
             refusal = None
             if ib:
                 # after every rule, as Express's body parser answers before the JS guard: a body read the wrong way
