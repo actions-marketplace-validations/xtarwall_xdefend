@@ -132,6 +132,26 @@ public class ReporterTests
             if (unscanned && want == "body.unscanned" && dec.Rule == "body.uninspectable") want = "body.uninspectable";
             int ws = (int)(double)ex.get("status");
             if (Status(dec) != ws || dec.Rule != want) fails.Add(d.get("id") + ": got " + Status(dec) + " " + dec.Rule + ", want " + ws + " " + want);
+            // REVIEW-XD-PR95 LOW 3: an "unscanned" case expecting body.unscanned is also replayed on .NET's real path, an
+            // opaque multipart part under StrictUploads(true) through Inspect + Answer, and must give body.unscanned exactly
+            if (unscanned && ConformanceTests.S(ex.get("rule")) == "body.unscanned")
+            {
+                var rep2 = new Fake();
+                var o2 = new Options().Reporter(rep2).Hints(false).RateLimitOff()
+                    .Trap(new Trap().Slam(!(op.get("slam") is bool sl2 && !sl2)).CaseSensitivePaths(op.get("caseSensitivePaths") is bool csp2 && csp2))
+                    .StrictUploads(true);
+                if (op.get("allowBlock") is bool ab2 && !ab2) o2.AllowBlock(false);
+                XDefend g2 = XDefend.Create(o2);
+                rep2.sink.Apply(new Dictionary<string, object> { ["slam"] = ToNet(d.get("slams")) });
+                byte[] mp = Encoding.ASCII.GetBytes("--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n\u0001\u0002\u0003\u0000\u0004\r\n--b--\r\n");
+                var ins = g2.Inspect(new XDefend.Request(ConformanceTests.S(rq.get("method")), ConformanceTests.S(rq.get("url")))
+                    .Header("content-type", new[] { "multipart/form-data; boundary=b" }).Header("user-agent", new[] { "slam-conformance/1" })
+                    .Body(new MemoryStream(mp), mp.Length).Peer("203.0.113.9"));
+                Response ans = g2.Answer(ins);
+                int st2 = ans == null ? 200 : ans.Status;
+                if (st2 != ws || !rep2.events.Any(e => e.StartsWith("body.unscanned|", StringComparison.Ordinal)))
+                    fails.Add(d.get("id") + " (strict-uploads replay): got " + st2 + " [" + string.Join(",", rep2.events) + "], want " + ws + " body.unscanned");
+            }
         }
         Assert.True(fails.Count == 0, string.Join("\n", fails));
         log.WriteLine("slam-cases: " + sp.Count + " slam paths, " + ds.Count + " decisions give the JS answers");
