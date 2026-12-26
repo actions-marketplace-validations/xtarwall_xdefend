@@ -200,3 +200,114 @@ test("XD031C: the built-in Worker marks a body it did not read whole, so a slamm
   f.answer({ slam: [] });
   assert.equal((await post("amount=-5", "application/x-www-form-urlencoded")).status, 200);
 });
+
+// ---- XD031D (review REVIEW-XD-PR89) ----
+import { gzipSync } from "node:zlib";
+import { bodyText, decideViews } from "../front/shared.js";
+
+test("XD031D M1: the built-in Worker marks a content-encoded, non-UTF-8 or doubly labelled body unread (403 under a slammed body rule)", async () => {
+  const f = fakeReporter();
+  const g = createLiveGuard({ reporter: f.r, trap: { slam: true }, hints: false, workerInspectBody: true });
+  f.answer({ slam: [{ id: randomUUID(), ruleId: "money.negative-amount", method: "POST", seconds: 600 }] });
+  const h = g.worker(async () => new Response("ok"));
+  const post = (body, headers) => h(new Request("https://h.example/pay", { method: "POST", headers: { "cf-connecting-ip": "203.0.113.40", ...headers }, body }), {}, {});
+  const neg = '{"amount":-5}', pos = '{"amount":5}';
+  const u16 = (s) => Buffer.from(s, "utf16le");
+  assert.equal((await post(gzipSync(pos), { "content-type": "application/json", "content-encoding": "gzip" })).status, 403, "gzip");
+  assert.equal((await post(u16(pos), { "content-type": "application/json; charset=utf-16le" })).status, 403, "utf-16le");
+  assert.equal((await post(pos, { "content-type": "application/json; charset=utf-8; charset=utf-16" })).status, 403, "two charsets");
+  assert.equal((await post(pos, { "content-type": "application/json, text/plain" })).status, 403, "two Content-Type values");
+  assert.equal((await post(pos, { "content-type": "application/json; charset=windows-1252" })).status, 403, "another charset");
+  assert.equal((await post(pos, { "content-type": "application/json; charset=UTF-8", "content-encoding": "identity" })).status, 200, "utf-8 + identity");
+  assert.equal((await post(neg, { "content-type": "application/json; charset=utf-8" })).status, 403, "read and matched");
+  assert.equal((await post(u16(neg), { "content-type": "application/json" })).status, 403, "UTF-16 with no charset: NULs removed, read and matched");
+  f.answer({ slam: [] });
+  assert.equal((await post(gzipSync(neg), { "content-type": "application/json", "content-encoding": "gzip" })).status, 200, "no slam: unchanged");
+});
+
+test("XD031D M1: the Worker's header checks stay in step with front/shared.js bodyText (any problem there is unread here)", async () => {
+  const f = fakeReporter();
+  const g = createLiveGuard({ reporter: f.r, trap: { slam: true }, hints: false, workerInspectBody: true });
+  f.answer({ slam: [{ id: randomUUID(), ruleId: "money.negative-amount", method: "POST", seconds: 600 }] });
+  const h = g.worker(async () => new Response("ok"));
+  const body = '{"amount":5}';
+  const types = ["application/json", "application/json; charset=utf-8", "application/json; charset=\"UTF-8\"", "application/json;charset=us-ascii",
+    "application/json; charset=utf-7", "application/json; charset=utf-16", "application/json; charset=utf8; charset=utf8", "application/json, application/json",
+    "application/json; charset=ebcdic"];
+  const encs = [undefined, "identity", "gzip", "br", "identity, gzip", "deflate"];
+  for (const ct of types) for (const ce of encs) {
+    const headers = { "content-type": ct, "cf-connecting-ip": "203.0.113.41", ...(ce ? { "content-encoding": ce } : {}) };
+    const r = bodyText({ contentType: ct, contentEncoding: ce, bytes: new TextEncoder().encode(body), more: false }, 65536);
+    const status = (await h(new Request("https://h.example/pay", { method: "POST", headers, body }), {}, {})).status;
+    if (r.cut || r.problem) assert.equal(status, 403, `${ct} | ${ce}: bodyText says ${r.problem?.reason}`);
+    else if (r.views.length === 1) assert.equal(status, 200, `${ct} | ${ce}`);
+  }
+});
+
+test("XD031D M2: Express: a body no parser consumed is unread under a slammed body rule (Express 4 {} and Express 5 undefined)", async () => {
+  const f = fakeReporter();
+  const g = createLiveGuard({ reporter: f.r, trap: { slam: true }, hints: false });
+  const mw = g.express();
+  const run = (r) => new Promise((resolve) => {
+    const res = { statusCode: 200, setHeader() {}, end() { resolve(res.statusCode); } };
+    mw({ method: "POST", url: "/pay", socket: { remoteAddress: "203.0.113.42" }, ...r }, res, () => resolve("next"));
+  });
+  const json = { "content-type": "application/json", "content-length": "15" };
+  const cases = {
+    express5Undefined: { headers: json, body: undefined },
+    express4Empty: { headers: json, body: {} },
+    chunkedUndefined: { headers: { "content-type": "application/json", "transfer-encoding": "chunked" }, body: undefined },
+  };
+  for (const [name, r] of Object.entries(cases)) assert.equal(await run(r), "next", `no slam: ${name}`);
+  f.answer({ slam: [{ id: randomUUID(), ruleId: "money.negative-amount", method: "POST", seconds: 600 }] });
+  for (const [name, r] of Object.entries(cases)) assert.equal(await run(r), 403, name);
+  // read by a parser: Express 4 sets req._body, Express 5 ends the stream; a request with no body is never unread
+  assert.equal(await run({ headers: json, body: {}, _body: true }), "next", "express 4 parsed {}");
+  assert.equal(await run({ headers: json, body: {}, readableEnded: true }), "next", "express 5 parsed {}");
+  assert.equal(await run({ headers: json, body: { amount: 5 } }), "next", "parsed body");
+  assert.equal(await run({ headers: json, body: { amount: -5 } }), 403, "parsed and matched");
+  assert.equal(await run({ headers: { "content-length": "0" }, body: undefined }), "next", "no body");
+  assert.equal(await run({ headers: {}, body: {} }), "next", "no body, {}");
+});
+
+test("XD031D M4: a body-rule slam on a guard with body inspection off warns once per slam (slam_ineffective), never refuses", async () => {
+  for (const mk of [(o) => createLiveGuard({ ...o }), (o) => createLiveGuard({ ...o, inspectBody: false })]) {
+    const f = fakeReporter();
+    const errs = [];
+    const g = mk({ reporter: f.r, trap: { slam: true }, hints: false, onError: (e) => errs.push(String(e.message)) });
+    const id = randomUUID();
+    f.answer({ slam: [{ id, ruleId: "money.negative-amount", method: "POST", seconds: 600 }] });
+    const h = g.worker(async () => new Response("ok"));
+    const post = () => h(new Request("https://h.example/pay", { method: "POST", headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.43" }, body: '{"amount":-5}' }), {}, {});
+    assert.equal((await post()).status, 200, "never refused: the body is not inspected");
+    assert.equal((await post()).status, 200);
+    assert.equal((await h(new Request("https://h.example/pay?amount=-5", { method: "POST", headers: { "cf-connecting-ip": "203.0.113.43" } }), {}, {})).status, 403, "the query half still enforces");
+    const warned = errs.filter((m) => m.startsWith("slam_ineffective: body inspection off"));
+    assert.equal(warned.length, 1, errs.join(" | "));
+    f.answer({ slam: [{ id, ruleId: "money.negative-amount", method: "POST", seconds: 600 }] });  // the console resends it
+    await post();
+    assert.equal(errs.filter((m) => m.startsWith("slam_ineffective")).length, 1, "once per slam, not per answer");
+    f.answer({ slam: [{ id: randomUUID(), ruleId: "money.negative-amount", method: "POST", seconds: 600 }] });
+    await post();
+    assert.equal(errs.filter((m) => m.startsWith("slam_ineffective")).length, 2, "a new slam warns again");
+  }
+  // inspection on, or a request with no body: no warning
+  const f = fakeReporter();
+  const errs = [];
+  const g = createLiveGuard({ reporter: f.r, trap: { slam: true }, hints: false, onError: (e) => errs.push(String(e.message)) });
+  f.answer({ slam: [{ id: randomUUID(), ruleId: "money.negative-amount", method: "POST", seconds: 600 }] });
+  await g.decide({ ...req("203.0.113.44", "/pay", "POST"), headers: { "content-length": "12" }, body: { amount: 5 } });
+  await g.decide({ ...req("203.0.113.44", "/pay", "POST") }, { inspectBody: false });
+  assert.deepEqual(errs, []);
+});
+
+test("XD031D LOW: decideViews' slamRulesOnly pass never re-runs the identity deny-list (one identity_denied event)", async () => {
+  const f = fakeReporter();
+  const events = [];
+  const g = createLiveGuard({ reporter: f.r, trap: { slam: true }, hints: false, identityOf: () => "tok", denyList: ["tok"], onEvent: (e) => events.push(e) });
+  f.answer({ slam: [{ id: randomUUID(), ruleId: "money.negative-amount", method: "POST", seconds: 600 }] });
+  const info = { ...req("203.0.113.45", "/.env", "POST"), headers: { "user-agent": "t", "content-type": "application/json" } };
+  const d = await decideViews(g, info, ['{"a":1}', '{"b":2}', '{"amount":-5}'], { inspectBody: true, maxBody: 65536 });
+  assert.equal(d.respond?.status, 403, "the slammed rule matched a later view");
+  assert.equal(events.filter((e) => e.type === "identity_denied").length, 1);
+});

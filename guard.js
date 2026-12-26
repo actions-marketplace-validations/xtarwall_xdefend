@@ -531,6 +531,52 @@ export function slamAbsoluteSplit(url) {
 /** the rules that read the request body (rules.json "procedure" names the body): a slam on one of them applies the
  *  block-mode body refusals in observe mode too (a body it could not read whole is refused, never waved through). */
 export const SLAM_BODY_RULES = Object.freeze(["ssrf.metadata-host", "money.negative-amount"]);
+
+// ---- request bodies the built-in Worker / Express middleware did not read whole (a slammed body rule refuses them) ----
+// The same checks as front/shared.js bodyText (two Content-Type values, any Content-Encoding but identity, a charset
+// given twice) plus a charset outside UTF-8 / ASCII, since the Worker keeps one UTF-8 view only. front/ is not part of
+// the published package, so the library cannot import it: test/defend-slam.test.js holds the two in step.
+/** set by worker() on a request whose body stream exists (fetch Request headers may carry no Content-Length for it) */
+const BODY_PRESENT = Symbol("xdefend.bodyPresent");
+const WORKER_UTF8 = new Set(["", "utf-8", "utf8", "unicode-1-1-utf-8", "us-ascii", "ascii"]);
+/** true when a Worker request's headers say its body cannot be read faithfully as UTF-8 text. Never throws. */
+function workerBodyProblem(headers) {
+  try {
+    const ct = String(headers.get("content-type") ?? "").trim();
+    if (ct.split(";")[0].includes(",")) return true;   // fetch Headers joins two Content-Type values with ", "
+    if (String(headers.get("content-encoding") ?? "").toLowerCase().split(",").some((x) => { const c = x.trim(); return c && c !== "identity"; })) return true;
+    const m = [...ct.matchAll(/;\s*charset\s*=\s*"?([^";,\s]*)"?/gi)];
+    return m.length > 1 || (m.length === 1 && !WORKER_UTF8.has(m[0][1].toLowerCase()));
+  } catch { return true; }
+}
+/** the first max+1 bytes of a ReadableStream (the rest is never read: the reader is cancelled) */
+async function workerReadPrefix(stream, max) {
+  const reader = stream.getReader();
+  const parts = [];
+  let n = 0;
+  try {
+    while (n <= max) { const { done, value } = await reader.read(); if (done) break; if (value && value.byteLength) { parts.push(value); n += value.byteLength; } }
+  } finally { try { reader.cancel().catch(() => {}); } catch { /* ignore */ } }
+  const all = new Uint8Array(n);
+  let o = 0;
+  for (const x of parts) { all.set(x, o); o += x.byteLength; }
+  return { bytes: all, more: n > max };
+}
+/** Express / node:http: true when the request carries a body (Content-Length > 0, or a Transfer-Encoding) that no body
+ *  parser consumed: req.body undefined (Express 5, or no parser before the guard), or an empty {} the parser left
+ *  without reading the stream (Express 4's body-parser for a type it does not take: no req._body, stream not ended). */
+function expressBodyUnread(req) {
+  try {
+    const h = req.headers || {};
+    const cl = Number(String(h["content-length"] ?? "").trim() || "0");
+    const te = String(h["transfer-encoding"] ?? "").trim();
+    if (!((Number.isFinite(cl) && cl > 0) || te)) return false;
+    const b = req.body;
+    if (b === undefined || b === null) return true;
+    if (req._body === true || req.readableEnded === true) return false;
+    return typeof b === "object" && !Array.isArray(b) && !ArrayBuffer.isView(b) && Object.keys(b).length === 0;
+  } catch { return true; }
+}
 /** the slam list of a verified console answer, bounded again here: at most SLAM_MAX, uuid ids, a known rule id and/or
  *  a refused-if-broad path, each for 1 s to a day. An entry with anything wrong is dropped whole. */
 function parseSlams(list, t, caseSensitive) {
@@ -1064,6 +1110,21 @@ export function createLiveGuard(opts = {}) {
     for (const s of list) if (s.ruleId && slamMethodHit(s, m) && (!s.path || slamFoldHit(ctx.slamForms(), s))) out.add(s.ruleId);
     return out;
   }
+  const slamWarned = new Set();    // slam ids already warned as unenforceable on the body (slam_ineffective)
+  /** a slammed body-reading rule covers a request that carries a body (Content-Length > 0 or Transfer-Encoding) while
+   *  body inspection is off for the call: the rule never sees that body. ONE onError warning per slam (by id, as
+   *  rule_slammed is reported once), never a refusal. Never throws. */
+  function slamIneffective(ctx, list, sr, info) {
+    try {
+      const cl = Number(String(ctx.header("content-length") || "").trim() || "0");
+      if (!(info[BODY_PRESENT] === true || (Number.isFinite(cl) && cl > 0) || String(ctx.header("transfer-encoding") || "").trim())) return;
+      const ids = list.filter((s) => s.ruleId && SLAM_BODY_RULES.includes(s.ruleId) && sr.has(s.ruleId) && !slamWarned.has(s.id)).map((s) => s.id);
+      if (!ids.length) return;
+      if (slamWarned.size >= 1000) slamWarned.clear();
+      for (const id of ids) slamWarned.add(id);
+      onError(new Error(`slam_ineffective: body inspection off: a slam on a body-reading rule (${[...new Set(list.filter((s) => ids.includes(s.id)).map((s) => s.ruleId))].join(", ")}) cannot see request bodies on this guard; only the rest of the rule (path, query) is enforced. Turn body inspection on (inspectBody / workerInspectBody / the front door's XDEFEND_INSPECT_BODY) to enforce it on bodies`));
+    } catch { /* fail open: a warning only */ }
+  }
   const trapSeen = new Map();      // action|source|ref -> { at, n }: one event a minute, repeats ride along as a count
   /** report one slam action through the reporter's optional trap(); minimal fields only. Never throws. */
   function trapEvent(kind, info, path, ref) {
@@ -1156,14 +1217,18 @@ export function createLiveGuard(opts = {}) {
   /** raw = the framework's own request (Express req, Worker Request), handed only to your identify(). */
   async function decideRaw(info, bodyOpt, raw) {
     const tasks = [];
+    // front/shared.js decideViews re-decides the views it has not read yet with slamRulesOnly, after a first decide of
+    // the same request: the pre-rule stages (reporter tick, decoys, identity deny-list) already ran once and must not
+    // run (and emit) again
+    const slamOnly = !!(bodyOpt && bodyOpt.slamRulesOnly === true);
     try {
-      const p = reporter ? fire(() => reporter.tick()) : null; if (p) tasks.push(p);
+      const p = reporter && !slamOnly ? fire(() => reporter.tick()) : null; if (p) tasks.push(p);
       const blocking = mode() === "block";
       // TARPIT (contain on): an already-blocked source's 403 goes out after one bounded delay; no hook fires here
       if (blocking && isBlocked(info.ip)) return tarpit ? { respond: respond(R.blocked), tasks, rule: null, tarpit: true } : { respond: respond(R.blocked), tasks, rule: null };
       const wait = blocking ? limitedFor(info.ip) : 0;
       if (wait > 0) return { respond: respond(R.limited, { [R.limited.retryAfterHeader]: String(Math.ceil(wait / 1000)) }), tasks, rule: null };
-      if (decoys) {
+      if (decoys && !slamOnly) {
         let hit = null;
         try { hit = await decoys.inspect(info); } catch (e) { onError(e); }
         if (hit) {
@@ -1188,7 +1253,7 @@ export function createLiveGuard(opts = {}) {
       // sees or records the raw token (only action/method/path/ip + the usual PII-light fields), never rate-limit-
       // counts, never blockIp()s, and fails OPEN: a throw or rejection in identityOf reaches onError and the request
       // falls through to the ordinary rule checks, so decide's response is never flipped shut by an identity error.
-      if (identityDeny) {
+      if (identityDeny && !slamOnly) {
         let hit = false;
         try {
           const raw = await raceIdentity(identityOf(info), identityTimeoutMs);
@@ -1237,6 +1302,10 @@ export function createLiveGuard(opts = {}) {
       // a slammed body-reading rule: a body cut at maxBody is refused in any mode (the rule would read only its head),
       // and the block-mode body refusals (info.unscanned) apply in observe mode too, even when another rule matched
       const slamBody = SLAM_BODY_RULES.some((id) => sr.has(id));
+      // body inspection off for this call (the built-in Worker's default, inspectBody: false, a front/ adapter with its
+      // inspection off, forward auth): the slammed body rule cannot see a body this request carries. Never refused for
+      // that (it would refuse every body for the slam's lifetime); onError is told once per slam
+      if (slamBody && !(bodyOpt && bodyOpt.inspectBody)) slamIneffective(ctx, sl, sr, info);
       const forcedBody = !blocking && slamBody;
       // cut = the guard cut the body at maxBody or could not read it as text (ctx.truncated), or the caller did not read
       // it whole: info.bodyTruncated (front/ adapters: past maxBody, still content-encoded, a charset it cannot decode,
@@ -1694,6 +1763,9 @@ export function createLiveGuard(opts = {}) {
   function express() {
     return (req, res, next) => {
       const info = { method: req.method, url: req.originalUrl || req.url, headers: req.headers, ip: ipOf(req), body: req.body };
+      // a body no parser consumed (the guard mounted before express.json(), a route-level parser, a type the parser
+      // skips, Express 4's {} for a type it does not take) is unread: a slammed body-reading rule refuses it (403)
+      if (bodyOpts.inspectBody && expressBodyUnread(req)) info.bodyTruncated = true;
       decideRaw(info, bodyOpts, req).then(async (d) => {
         if (!d.respond) {
           // the guard's own 403 / 429 below skip the wrapper; only a let-through response is scanned, and only when the
@@ -1730,12 +1802,19 @@ export function createLiveGuard(opts = {}) {
       let d = null, info = null;
       try {
         info = { method: request.method, url: request.url, headers: request.headers, ip: request.headers.get("cf-connecting-ip") || undefined, asn: request.cf?.asn, country: request.cf?.country };
+        if (request.body) Object.defineProperty(info, BODY_PRESENT, { value: true });
         if (workerBodyOpts.inspectBody && request.body) {
-          // a body this Worker does not read whole (not JSON, a Content-Length past maxBody, text past maxBody, a broken
-          // stream) is marked info.bodyTruncated: a slammed body-reading rule refuses it (403) rather than wave it on
+          // a body this Worker does not read whole (not JSON, a Content-Length past maxBody, bytes past maxBody, a broken
+          // stream, still content-encoded, a charset other than UTF-8 / ASCII or two of them, two Content-Type values)
+          // is marked info.bodyTruncated: a slammed body-reading rule refuses it (403) rather than wave it on
           const max = workerBodyOpts.maxBody || CONSTANTS.maxBodyDefault;
-          if (/^application\/json\b/i.test(request.headers.get("content-type") || "") && Number(request.headers.get("content-length") || "0") <= max) {
-            try { const t = await request.clone().text(); info.body = t.slice(0, max); if (t.length > max) info.bodyTruncated = true; } catch (e) { onError(e); info.bodyTruncated = true; }
+          if (/^application\/json\b/i.test(request.headers.get("content-type") || "") && !workerBodyProblem(request.headers) && Number(request.headers.get("content-length") || "0") <= max) {
+            try {
+              const { bytes, more } = await workerReadPrefix(request.clone().body, max);
+              // NULs removed, as front/shared.js bodyText's UTF-8 view: the ASCII inside a UTF-16 body is still read
+              info.body = new TextDecoder().decode(bytes.length > max ? bytes.subarray(0, max) : bytes).replace(/\0/g, "");
+              if (more) info.bodyTruncated = true;
+            } catch (e) { onError(e); info.bodyTruncated = true; }
           } else info.bodyTruncated = true;
         }
         d = await decideRaw(info, workerBodyOpts, request);
