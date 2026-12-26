@@ -298,6 +298,9 @@ test("XD031D M4: a body-rule slam on a guard with body inspection off warns once
   f.answer({ slam: [{ id: randomUUID(), ruleId: "money.negative-amount", method: "POST", seconds: 600 }] });
   await g.decide({ ...req("203.0.113.44", "/pay", "POST"), headers: { "content-length": "12" }, body: { amount: 5 } });
   await g.decide({ ...req("203.0.113.44", "/pay", "POST") }, { inspectBody: false });
+  // a front/ adapter that read the body and marked it unread (gzip): refused, never warned as "inspection off"
+  const d = await g.decide({ ...req("203.0.113.44", "/pay", "POST"), headers: { "content-length": "12" }, bodyTruncated: true }, { inspectBody: false });
+  assert.equal(d.respond?.status, 403);
   assert.deepEqual(errs, []);
 });
 

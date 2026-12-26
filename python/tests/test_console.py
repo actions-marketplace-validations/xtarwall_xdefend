@@ -757,6 +757,17 @@ def test_xd031d_slam_ineffective_warned_once_per_slam_when_inspection_off():
     g.decide(dict(info))
     assert len([e for e in errs if e.startswith("slam_ineffective")]) == 1
     g.decide(dict(info, headers={}))  # no body: never warned
+    assert len([e for e in errs if e.startswith("slam_ineffective")]) == 1
+    # through WSGI with inspect_body off (the review's probe): 200, warned once
+    from test_adapters import run_wsgi, wsgi_app
+    errs3 = []
+    rep3 = _Sink()
+    g3 = create_guard(reporter=rep3, trap={"slam": True}, hints=False, rate_limit=False, inspect_body=False, on_error=lambda e: errs3.append(str(e)))
+    rep3.sink["apply"]({"slam": [{"id": sid, "ruleId": "money.negative-amount", "method": "POST", "seconds": 3600}]})
+    body = b'{"amount":-5}'
+    for _ in range(2):
+        assert run_wsgi(g3.wsgi(wsgi_app), path="/pay", method="POST", headers={"CONTENT_TYPE": "application/json", "CONTENT_LENGTH": str(len(body))}, body=body)[0].startswith("200")
+    assert len([e for e in errs3 if e.startswith("slam_ineffective: body inspection off")]) == 1, errs3
     # inspection on: no warning
     errs2 = []
     g2 = _slam_guard([{"ruleId": "money.negative-amount", "method": "POST"}], on_error=lambda e: errs2.append(str(e)))

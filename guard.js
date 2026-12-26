@@ -1304,8 +1304,9 @@ export function createLiveGuard(opts = {}) {
       const slamBody = SLAM_BODY_RULES.some((id) => sr.has(id));
       // body inspection off for this call (the built-in Worker's default, inspectBody: false, a front/ adapter with its
       // inspection off, forward auth): the slammed body rule cannot see a body this request carries. Never refused for
-      // that (it would refuse every body for the slam's lifetime); onError is told once per slam
-      if (slamBody && !(bodyOpt && bodyOpt.inspectBody)) slamIneffective(ctx, sl, sr, info);
+      // that (it would refuse every body for the slam's lifetime); onError is told once per slam. A body the caller looked
+      // at and marked unread (info.bodyTruncated: a front/ adapter's gzip body) is refused below, never warned about
+      if (slamBody && !(bodyOpt && bodyOpt.inspectBody) && info.bodyTruncated !== true) slamIneffective(ctx, sl, sr, info);
       const forcedBody = !blocking && slamBody;
       // cut = the guard cut the body at maxBody or could not read it as text (ctx.truncated), or the caller did not read
       // it whole: info.bodyTruncated (front/ adapters: past maxBody, still content-encoded, a charset it cannot decode,
