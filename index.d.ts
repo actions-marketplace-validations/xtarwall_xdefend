@@ -15,6 +15,10 @@ export interface RequestInfo {
   /** set by a raw-multipart adapter when the body held a part it could not fully inspect (opaque binary); with
    *  strictUploads on, the guard refuses the request (block mode) after every rule. The JS core never sets it. */
   unscanned?: boolean;
+  /** set by a caller that did not read the body whole (front/ adapters: past maxBody, still content-encoded, a charset
+   *  it cannot decode, two Content-Type values; the built-in Worker: past maxBody or not read): a slammed body-reading
+   *  rule refuses the request (403) in any mode. Nothing else reads it. */
+  bodyTruncated?: boolean;
 }
 
 /** The request context the rules read (built once per request by requestContext). */
