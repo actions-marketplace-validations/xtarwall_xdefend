@@ -349,6 +349,21 @@ fn an_older_field_never_rolls_the_guard_back_and_a_stale_pull_asks_for_one_early
 }
 
 #[test]
+fn from_a_cold_pool_the_pull_does_not_wait_behind_a_stalled_event() {
+    // review PR96 LOW 1: an event POST then the pull, back to back on a fresh reporter, must not share one thread
+    let t = Fake::ok();
+    let rep = Arc::new(ConsoleReporter::new(ConsoleOptions { max_in_flight: 3, coalesce_ms: Some(0.0), pull_seconds: Some(30.0), ..opts(&t) }).unwrap());
+    t.close();
+    rep.event("probe.secret-file", "observed", info("198.51.100.7"));
+    rep.pull();
+    let t0 = std::time::Instant::now();
+    assert_eq!(t.wait_for("/pull", 1).len(), 1, "the pull reached the transport while the event was stalled");
+    assert!(t0.elapsed() < Duration::from_millis(1000), "pull waited {:?}", t0.elapsed());
+    t.open();
+    assert!(rep.drain(Duration::from_secs(5)));
+}
+
+#[test]
 fn the_pull_keeps_its_own_slot_and_waiting_work_gets_slots_in_order() {
     let t = Fake::ok();
     let rep = Arc::new(ConsoleReporter::new(ConsoleOptions { max_in_flight: 3, coalesce_ms: Some(0.0), pull_seconds: Some(30.0), ..opts(&t) }).unwrap());

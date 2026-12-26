@@ -71,7 +71,9 @@ impl Sender {
         } else {
             st.ready.push_back(job);
         }
-        if st.idle == 0 && st.workers < self.sh.max {
+        // start a thread while ready jobs outnumber idle ones: a just-started or just-woken worker is counted idle
+        // until it takes a job, so two back-to-back submits (an event POST then the pull) must not share one thread
+        if st.ready.len() > st.idle && st.workers < self.sh.max {
             st.workers += 1;
             st.idle += 1; // counted idle until it picks its first job, so a burst of submits starts only what it needs
             let sh = self.sh.clone();
