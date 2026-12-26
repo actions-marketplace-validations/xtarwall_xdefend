@@ -1,4 +1,6 @@
-"""The XDefend in-app guard, ported from guard.js: local-only (no reporter, no console, no network code).
+"""The XDefend in-app guard, ported from guard.js: no network code. Local-only by default; with reporter=
+create_console_reporter(...) from the separate xdefend-console distribution (the ONLY code that talks to the network),
+matches are reported and the console's VERIFIED answers (mode, toggles, blocks, the optional slam list) are applied.
 
 Every request is checked in your own process against the rules (rules.py). One guard is safe to share between threads
 (threaded WSGI servers, Django under ASGI, free-threaded Python): its tables sit behind one lock, held only for the
@@ -15,7 +17,7 @@ import sys
 import threading
 import time
 
-from .rules import SPEC, RULES, match_rules, request_context
+from .rules import SPEC, RULES, RULE_IDS, CONSOLE_TOGGLES, match_rules, request_context
 from .adapters import UNINSPECTABLE
 
 G = SPEC["guard"]
@@ -136,7 +138,79 @@ def _hint_once(rule_id, action):
         pass  # fail open: a broken stderr never touches the request
 
 
-_CONSOLE_OPTIONS = ("console_url", "consoleUrl", "org_id", "orgId", "trip_key", "tripKey", "fetch", "reporter")
+_CONSOLE_OPTIONS = ("console_url", "consoleUrl", "org_id", "orgId", "trip_key", "tripKey", "fetch")
+_REPORTER_METHODS = ("attach", "event", "tick", "pull", "drain")
+
+# ---- SLAM helpers (guard.js): no network code, every bound fixed here ----------------------------------------------
+TRAP_COALESCE_MS = 60000
+TRAP_SOURCES = 5000
+SLAM_MAX = 100
+_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+_SLAM_METHOD = re.compile(r"[A-Z]{3,7}\Z")
+_SLAM_BAD = re.compile(r"[?#*\s]")
+_SLAM_BAD_CANON = re.compile(r"[*\s]")
+
+
+def canon_path(p, case_sensitive=False):
+    """the ONE canonical form a slam compares (guard.js canonPath), used on both sides, each already percent-decoded
+    once by request_context: '\\' read as '/', repeated slashes collapsed, ';params' stripped from every segment, '.'
+    and '..' resolved (clamped at the root), the trailing slash dropped, lower case unless case_sensitive."""
+    out = []
+    for raw in str(p).replace("\\", "/").split("/"):
+        seg = raw.split(";", 1)[0]
+        if seg == "" or seg == ".":
+            continue
+        if seg == "..":
+            if out:
+                out.pop()
+            continue
+        out.append(seg)
+    c = "/" + "/".join(out)
+    return c if case_sensitive else _js_lower(c)
+
+
+def _js_lower(s):
+    """String.prototype.toLowerCase for the paths a slam compares (Python's lower() differs only on a few code points:
+    'İ' becomes 'i̇' in both; kept as a function so a port difference has one place to live)."""
+    return s.lower()
+
+
+def slam_path(p, case_sensitive=False):
+    """a slam path in its canonical form; None = refused ("/" or anything that canonicalises to it, empty, a wildcard,
+    a query or fragment, whitespace, over 256 characters). guard.js slamPath."""
+    if not isinstance(p, str) or len(p) < 2 or len(p) > 256 or not p.startswith("/") or _SLAM_BAD.search(p):
+        return None
+    try:
+        n = request_context({"method": "GET", "url": p, "headers": {}}, False).path
+    except Exception:
+        return None
+    c = canon_path(n, case_sensitive)
+    return c if len(c) >= 2 and c.startswith("/") and not _SLAM_BAD_CANON.search(c) else None
+
+
+def _parse_slams(lst, t, case_sensitive):
+    """the slam list of a verified console answer, bounded again here (guard.js parseSlams): at most SLAM_MAX, uuid
+    ids, a known rule id and/or a refused-if-broad path, the one method proven (HEAD read as GET), each for 1 s to a
+    day. An entry with anything wrong is dropped whole."""
+    out = []
+    for s in lst[:SLAM_MAX]:
+        if not isinstance(s, dict) or not isinstance(s.get("id"), str) or not _UUID_RE.match(s["id"]):
+            continue
+        sec = _js_number(s.get("seconds"))
+        ms = max(0.0, min(sec, 86400.0)) * 1000 if math.isfinite(sec) else 0.0
+        if not ms > 0:
+            continue
+        has_rule = s.get("ruleId") is not None
+        has_path = s.get("path") is not None
+        rule_id = s["ruleId"] if has_rule and isinstance(s["ruleId"], str) and s["ruleId"] in RULE_IDS else None
+        path = slam_path(s["path"], case_sensitive) if has_path else None
+        if (has_rule and not rule_id) or (has_path and not path) or (not rule_id and not path):
+            continue
+        m = s.get("method")
+        if not isinstance(m, str) or not _SLAM_METHOD.match(m):
+            continue
+        out.append({"id": s["id"], "path": path, "method": "GET" if m == "HEAD" else m, "ruleId": rule_id, "until": t + ms})
+    return out
 
 
 def _opt(o, snake, camel=None):
@@ -223,16 +297,26 @@ class Guard(object):
     def __init__(self, **o):
         given = [k for k in _CONSOLE_OPTIONS if o.get(k) is not None]
         if given:
-            raise ValueError("xdefend: %s: the Python guard is local-only (no console reporter yet); leave them out" % ", ".join(given))
+            raise ValueError("xdefend: %s belong to the console plug-in: pass reporter=create_console_reporter(console_url=..., org_id=..., trip_key=...) from xdefend_console (pip install xdefend-console), or leave them out for local-only mode" % ", ".join(given))
+        # a reporter is an object with all five methods; anything else given is refused (one reporter per guard)
+        rep = o.get("reporter")
+        if rep is not None and not all(callable(getattr(rep, m, None)) for m in _REPORTER_METHODS):
+            raise ValueError("live guard: reporter must be create_console_reporter(...) (an object with attach, event, tick, pull and drain)")
+        self._reporter = rep
         known = {"mode", "allow_block", "allowBlock", "disable", "rules", "decoys", "block_seconds", "blockSeconds", "rate_limit", "rateLimit",
                  "inspect_body", "inspectBody", "max_body", "maxBody", "max_read", "maxRead", "max_upload", "maxUpload", "ip_of", "ipOf", "proxy_hops", "proxyHops", "max_sources", "maxSources",
                  "strict_uploads", "strictUploads", "hints", "now", "on_error", "onError",
                  "on_event", "onEvent", "deny_list", "denyList", "identity_of", "identityOf", "identity_timeout_ms", "identityTimeoutMs",
-                 "response_tripwire", "responseTripwire", "contain", "trap"}
+                 "response_tripwire", "responseTripwire", "contain", "trap", "reporter"}
         unknown = [k for k in o if k not in known]
         if unknown:
             raise TypeError("xdefend: unknown option(s): " + ", ".join(sorted(unknown)))
-        self.local = True
+        self.local = self._reporter is None
+        self._console_mode = None      # the mode from the last VERIFIED console answer
+        self._console_off = frozenset()  # the rules the org switched off in its console (CONSOLE_TOGGLES only)
+        self._slams = []               # the active slam list (last verified answer carrying `slam`)
+        self._slam_seen = set()        # slam ids already reported as applied
+        self._trap_seen = {}           # kind|source|ref -> [at, n], insertion order = oldest first
         self._local_mode = "block" if _opt(o, "mode") == "block" else "observe"
         self._allow_block = _opt(o, "allow_block", "allowBlock") is not False
         self._hints = _opt(o, "hints") is not False
@@ -335,8 +419,9 @@ class Guard(object):
         tp = _opt(o, "trap")
         if tp is not None and not isinstance(tp, dict):
             raise ValueError("live guard: trap must be a dict")
-        if tp and (tp.get("slam") is not None or tp.get("case_sensitive_paths", tp.get("caseSensitivePaths")) is not None):
-            raise ValueError("xdefend: trap.slam: the Python guard is local-only (no console reporter yet); only the contain hooks and tarpit go under trap")
+        # SLAM: absent trap or trap["slam"] is not True = no slam ever applies (and never without a reporter: no console)
+        self._slam_on = bool(tp) and tp.get("slam") is True
+        self._slam_case = bool(tp) and tp.get("case_sensitive_paths", tp.get("caseSensitivePaths")) is True
         for h in HOOKS:
             f = _trap_get(tp, h)
             if f is not None and not callable(f):
@@ -348,6 +433,117 @@ class Guard(object):
         self._tarpit = Tarpit(tcfg, source_key) if contain_on and (tcfg is True or isinstance(tcfg, dict)) else None
         if wants and not contain_on:
             self._on_error(RuntimeError('live guard: contain hooks / tarpit are configured but off (they need contain=True, mode="block" and allow_block not False); nothing will be called'))
+        # the reporter gets the only way to apply an answer, once, here; it is never exposed on the guard
+        if self._reporter is not None:
+            self._reporter.attach({"apply": self._apply_safely, "on_error": self._on_error})
+
+    # ---- console answers + slam (only with a reporter) ------------------------------------------------------------
+    def _fire(self, f):
+        """one reporter call: a raise never reaches the request (on_error is told). Reporter calls only queue work."""
+        try:
+            f()
+        except Exception as e:
+            self._on_error(e)
+
+    def _apply_safely(self, j):
+        try:
+            self._apply_console(j)
+        except Exception as e:
+            self._on_error(e)
+
+    def _apply_console(self, j):
+        """apply a console answer the reporter verified (signature, time window, org). The guard still bounds it: only
+        "observe" or "block" as a mode, only CONSOLE_TOGGLES switched off, at most 1,000 blocks, each at most a day."""
+        if not isinstance(j, dict):
+            return
+        if j.get("mode") in ("observe", "block"):
+            self._console_mode = j["mode"]
+        if isinstance(j.get("disable"), list):
+            self._console_off = frozenset(x for x in j["disable"] if isinstance(x, str) and x in CONSOLE_TOGGLES)
+        if isinstance(j.get("block"), list):
+            ms = _clamp(j.get("blockSeconds"), G["consoleBlockSeconds"]) * 1000
+            with self._lock:
+                for ip in j["block"][:1000]:
+                    if isinstance(ip, str):
+                        self._block_ip(ip, ms)
+        # SLAM: only when the app opted in (trap.slam) and blocking is allowed; the list replaces the old one
+        if self._slam_on and self._allow_block and isinstance(j.get("slam"), list):
+            lst = _parse_slams(j["slam"], self._now(), self._slam_case)
+            for s in lst:
+                if s["id"] not in self._slam_seen:
+                    if len(self._slam_seen) >= 1000:
+                        self._slam_seen.clear()
+                    self._slam_seen.add(s["id"])
+                    self._trap_event("rule_slammed", {}, s["path"], s["id"])
+            self._slams = lst
+
+    def _active_slams(self):
+        if not self._slam_on or not self._allow_block or not self._slams:
+            return []
+        t = self._now()
+        return [s for s in self._slams if s["until"] > t]
+
+    def _slam_path_hit(self, ctx, lst):
+        """EXACT canonical path + the slam's one method (HEAD hits a GET slam); never the paths below it."""
+        p = canon_path(ctx.path, self._slam_case)
+        m = str(ctx.method or "").upper()
+        for s in lst:
+            if s["path"] and (s["method"] == m or (s["method"] == "GET" and m == "HEAD")) and p == s["path"]:
+                return s
+        return None
+
+    def _trap_event(self, kind, info, path, ref):
+        """one slam action through the reporter's optional trap(): one per (kind, source, slam) a minute, repeats ride
+        along as a count; minimal fields only. Never raises."""
+        rep = self._reporter
+        if rep is None or not callable(getattr(rep, "trap", None)):
+            return
+        t = self._now()
+        k = "%s|%s|%s" % (kind, source_key(info.get("ip")) or "-", ref or "-")
+        with self._lock:
+            s = self._trap_seen.get(k)
+            if s is not None and t - s[0] < TRAP_COALESCE_MS:
+                s[1] += 1
+                return
+            if s is None and len(self._trap_seen) >= TRAP_SOURCES:
+                ok = next(iter(self._trap_seen))
+                if t - self._trap_seen[ok][0] < TRAP_COALESCE_MS:
+                    self._on_error(RuntimeError("live guard: too many trap sources this minute; event dropped"))
+                    return
+                del self._trap_seen[ok]
+            count = s[1] + 1 if s is not None else 1
+            self._trap_seen.pop(k, None)
+            self._trap_seen[k] = [t, 0]
+        self._fire(lambda: rep.trap(kind, {"ip": info.get("ip"), "asn": info.get("asn"), "country": info.get("country"),
+                                           "userAgent": _ua_of(info.get("headers")) if info else "", "method": info.get("method"),
+                                           "path": path, "ref": ref, "count": count}))
+
+    def _report_event(self, rule_id, action, info, ctx, path):
+        rep = self._reporter
+        if rep is None:
+            return
+        self._fire(lambda: rep.event(rule_id, action, {"ip": info.get("ip"), "asn": info.get("asn"), "country": info.get("country"),
+                                                       "userAgent": (ctx.header("user-agent") or "")[:512], "method": ctx.method, "path": path}))
+
+    def pull(self):
+        """pull the console's answer now (with a reporter); None in local-only mode."""
+        if self._reporter is not None:
+            self._fire(self._reporter.pull)
+
+    def drain(self, timeout=5.0):
+        """wait for every report the reporter still has queued or in flight (tests; a graceful shutdown)."""
+        if self._reporter is not None:
+            try:
+                self._reporter.drain(timeout)
+            except Exception as e:
+                self._on_error(e)
+
+    def trap(self):
+        """{"slam", "slams"}: whether slams are switched on, and the slams in force now."""
+        return {"slam": self._slam_on, "slams": [dict(s) for s in self._active_slams()]}
+
+    def console_disabled(self):
+        return sorted(self._console_off)
 
     # ---- helpers -------------------------------------------------------------------------------------------------
     def _now(self):
@@ -473,7 +669,7 @@ class Guard(object):
         return box.get("v")
 
     def mode(self):
-        return "observe" if not self._allow_block else self._local_mode
+        return "observe" if not self._allow_block else (self._console_mode or self._local_mode)
 
     def _block_room(self, k, until):
         if k in self._blocked or len(self._blocked) < self._max_sources:
@@ -637,6 +833,8 @@ class Guard(object):
         """decide one request. info = {method, url, headers, ip, body?}. Never raises."""
         try:
             ip = info.get("ip")
+            if self._reporter is not None:
+                self._fire(self._reporter.tick)
             blocking = self.mode() == "block"
             if blocking:
                 with self._lock:
@@ -665,6 +863,8 @@ class Guard(object):
                         self._on_error(e)
                     # on_event sink (built lazily, outside the lock): a decoy touch, ref = the decoy id, ruleId None
                     self._emit(lambda: self._ev("decoy_hit", "blocked", info, rule_id=None, ref=hit.get("decoyId")))
+                    if self._reporter is not None and callable(getattr(self._decoys, "report", None)):
+                        self._fire(lambda: self._decoys.report(hit.get("decoyId"), info))  # local-only mode: nothing is reported
                     if blocking:
                         self._contain_for("decoy_route" if hit["kind"] == "route" else "canary_key", info, hit.get("decoyId"), hit["kind"], hit.get("basic") is True)
                     d = {"respond": dict(R["decoyRoute"] if hit["kind"] == "route" else R["decoyCanary"]), "rule": None}
@@ -677,7 +877,7 @@ class Guard(object):
             # _block_ip()s, and fails OPEN: a throw / timeout in identity_of reaches on_error and the request falls
             # through to the ordinary rule checks, so decide's response is never flipped shut by an identity error. The
             # deny is delivered ONLY via the local on_event sink -- never logged, never over any network (privacy gate
-            # G2): there is no reporter path in the Python port at all, so this is local by construction.
+            # G2): the reporter is never called here, so an identity deny stays local by construction.
             if self._identity_deny:
                 found = False
                 try:
@@ -696,19 +896,43 @@ class Guard(object):
                         return {"respond": dict(R["blocked"]), "rule": "identity.denied"}
                     # observe mode: do NOT block; fall through to the ordinary rule checks
             ib = self._inspect_body if inspect_body is None else inspect_body
+            # SLAM (with a reporter and trap.slam): a path Xtarwall proved for your org is denied (any mode); a slammed
+            # rule blocks even in observe mode. Checked after decoys and the identity deny, before the rules.
+            sl = self._active_slams()
+            ctx0 = None
+            if sl or self._reporter is not None:
+                ctx0 = request_context(info, False)
+            path = "/"
+            if ctx0 is not None:
+                path = _NONPRINT.sub("", ctx0.path if ctx0.path.startswith("/") else "/")[:512] or "/"
+            if sl:
+                sp = self._slam_path_hit(ctx0, sl)
+                if sp is not None:
+                    self._emit(lambda: self._ev("slam_blocked", "blocked", info, rule_id=sp["ruleId"], ref=sp["id"]))
+                    self._trap_event("slam_blocked", info, path, sp["id"])
+                    return {"respond": dict(R["blocked"]), "rule": None}
+            sr = frozenset(s["ruleId"] for s in sl if s["ruleId"])
+            rules = self._rules
+            if self._console_off:
+                rules = [x for x in rules if x.id not in self._console_off or x.id in sr]
+            forced = False
+            r = None
             views = info.get("views") if ib else None
-            if isinstance(views, (list, tuple)) and views:
-                # an adapter's body views (adapters.body_views): each runs through the rules whole and on its own,
-                # never joined to another and cut; the first view that matches decides (one block, never counted twice)
-                r = None
-                for v in views:
-                    one = dict(info)
-                    one["body"] = v
-                    r = match_rules(request_context(one, True, self._max_body, whole=True), self._rules)
-                    if r:
-                        break
-            else:
-                r = match_rules(request_context(info, ib, self._max_body), self._rules)
+            for pass_rules in ([x for x in self._rules if x.id in sr], rules) if (not blocking and sr) else (rules,):
+                if isinstance(views, (list, tuple)) and views:
+                    # an adapter's body views (adapters.body_views): each runs through the rules whole and on its own,
+                    # never joined to another and cut; the first view that matches decides (one block, never counted twice)
+                    for v in views:
+                        one = dict(info)
+                        one["body"] = v
+                        r = match_rules(request_context(one, True, self._max_body, whole=True), pass_rules)
+                        if r:
+                            break
+                else:
+                    r = match_rules(request_context(info, ib, self._max_body), pass_rules)
+                if r:
+                    forced = pass_rules is not rules
+                    break
             if not r and ib:
                 # after every rule, as Express's body parser answers before the JS guard: a body read the wrong way
                 # (403), or not read whole (413 / 415, never counted against the source)
@@ -723,14 +947,18 @@ class Guard(object):
                     r = _UNSCANNED_RULE  # strict uploads: a part the guard could not fully inspect (413 in block mode)
             if not r:
                 return {"respond": None, "rule": None}
-            if self._hints and not _hinted:
+            if self.local and self._hints and not _hinted:
                 _hint_once(r.id, "blocked" if blocking else "observed")
             # on_event sink (built lazily): a rule match (synthetic body.* rules included), ref None, ruleId = the rule id
-            action = "blocked" if blocking else "observed"
+            action = "blocked" if blocking or forced else "observed"
             # match the JS oracle + Go port: among the synthetic body.* rules, ONLY body.unscanned reaches on_event
             # (body.too-large / body.encoding / body.uninspectable do not); every real rule still emits.
             if r.id not in (TOO_LARGE_ID, ENCODING_ID, UNINSPECTABLE_ID):
                 self._emit(lambda: self._ev("rule_match", action, info, rule_id=r.id, ref=None))
+                if ctx0 is not None:
+                    self._report_event(r.id, action, info, ctx0, path)
+            if forced:
+                return {"respond": dict(R["blocked"]), "rule": r.id}
             if not blocking:
                 return {"respond": None, "rule": r.id}
             if r.id in _UNREAD_RESPONSES:
@@ -771,6 +999,8 @@ class Guard(object):
                 info["ip"] = ip
             with self._lock:
                 self._block_ip(info.get("ip"), self._block_ms)
+            if self._reporter is not None and callable(getattr(self._decoys, "report", None)):
+                self._fire(lambda: self._decoys.report(did, info))  # local-only mode: nothing is reported
             self._contain_for("honey_record", info, did, "record")
             return {"decoyId": did}
         except Exception as e:
