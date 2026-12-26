@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xdefend-console"
+version = "0.1.0"
+description = "The optional console plug-in for the XDefend Python guard: the only part of XDefend that talks to the network. Signs and sends the guard's events, decoy touches and slam events to your Xtarwall console and applies only the answers whose signature verifies. Standard library only."
+readme = "README.md"
+requires-python = ">=3.9"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{name = "Xtarwall"}]
+keywords = ["security", "waf", "xdefend", "console", "hmac", "appsec"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Topic :: Security",
+]
+dependencies = ["xdefend>=0.1.10"]
+
+[project.urls]
+Homepage = "https://xtarwall.com/security/"
+Source = "https://github.com/xtarwall/xdefend"
+Issues = "https://github.com/xtarwall/xdefend/issues"
+
+[tool.setuptools]
+packages = ["xdefend_console"]

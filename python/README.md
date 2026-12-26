@@ -2,7 +2,7 @@
 
 An in-app request guard: every request is checked inside your own process, and nothing ever leaves it. Observe or
 block (403, 429 for a source that keeps matching), plus decoy routes, canary keys and honey records. Pure Python 3.9+,
-no dependencies, no network code. The same rules and answers as the JavaScript package (`@xtarwall/xdefend`), proven
+no dependencies, no network code (console reporting is the separate `xdefend-console` package). The same rules and answers as the JavaScript package (`@xtarwall/xdefend`), proven
 on a shared conformance suite.
 
 ```sh
@@ -118,6 +118,45 @@ Full guide: https://github.com/xtarwall/xdefend#python
 - **Host names.** The URL host parser (UTS 46) is a close port of Node's: every code point a host drops
   (`constants.hostIgnored`) is dropped, and every metadata address is caught. It accepts a few non-English labels
   Node rejects (bidi and joiner checks), which can only block more, never less.
+
+## Console reporter and slam (opt-in, the separate `xdefend-console` package)
+
+The guard has no network code. Reporting to your Xtarwall console is a separate distribution you install and pass
+in, as in JavaScript (`@xtarwall/xdefend-console`): `pip install xdefend-console` (source: `python/console/`, package
+`xdefend_console`, standard library only). It is the only code that talks to the network.
+
+```python
+import os
+from xdefend import create_guard, create_decoy_guard
+from xdefend_console import create_console_reporter, create_decoy_reporter
+
+env = dict(console_url=os.environ["XTARWALL_CONSOLE_URL"], org_id=os.environ["XTARWALL_ORG_ID"], trip_key=os.environ["XTARWALL_TRIP_KEY"])
+decoys = create_decoy_guard(routes=[{"decoyId": "<decoy id>", "path": "/admin-old"}],
+                            reporter=create_decoy_reporter(report_url=os.environ["XTARWALL_REPORT_URL"], org_id=env["org_id"], trip_key=env["trip_key"]))
+guard = create_guard(mode="observe", decoys=decoys, reporter=create_console_reporter(**env), trap={"slam": True})
+```
+
+- **The same wire as JavaScript**: events to `<console_url>/api/defend/event`, signed pulls to `/api/defend/pull`
+  (every `pull_seconds`, default 30, from the guard's per-request tick), slam events to `/api/defend/trap`, decoy
+  touches to `report_url`; the same fields (no body, no query string, no cookie), the same HMAC headers, bounds,
+  coalescing and retries (see `console/README.md` for the contract).
+- **Only a verified answer is applied**: signature over the exact body with `HMAC-SHA256(trip key, "dh-defend-v1")`,
+  within 5 minutes, naming your org, and never older than the newest answer already applied; anything else is
+  ignored. The guard bounds it again (a mode of `observe` or
+  `block`, only the console-switchable rules, at most 1,000 blocks, each at most a day). `allow_block=False` = never
+  block, whatever the console says.
+- **Never in the request path**: each call only queues work for a background sender (started on first use, and again
+  in a forked worker); every send has one deadline for the whole call (`timeout_ms`, default 3 s); at most
+  `max_in_flight` (16) at once; no environment proxy and no redirect is followed. `guard.drain(timeout)` waits for
+  what is queued (tests, shutdown).
+- **Slam** (off unless `trap={"slam": True}`; never with `allow_block=False`, never without a reporter): a verified
+  answer's slam list denies the EXACT path and the one method Xtarwall proved (`HEAD` counts as `GET`), or forces a
+  shipped rule's 403, **even in observe mode**, for at most a day per answer; `"/"`, wildcards and queries are refused;
+  `slam: []` clears; paths compare in one canonical form (`case_sensitive_paths=True` under `trap` if your routes are
+  case-sensitive). Each slam applied (`rule_slammed`) and each request it blocked (`slam_blocked`) goes to the console
+  as a minimal trap event (one a minute per source and slam, with a count). `guard.trap()` returns `{"slam", "slams"}`.
+  The decisions are checked against `conformance/slam-cases.json`, recorded from the JavaScript guard.
+- An identity deny-list hit is never reported (on_event only).
 
 ## Feeds: an `on_event` sink and SIEM / identity formatters
 

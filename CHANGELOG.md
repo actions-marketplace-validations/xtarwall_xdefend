@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+- **Python: console reporting and slam (opt-in), as in JavaScript (roadmap p23, part 1).** A new separate distribution
+  `xdefend-console` (`python/console/`, package `xdefend_console`, standard library only) is the only Python code that
+  talks to the network: `create_console_reporter` (signed events to `/api/defend/event`, signed pulls to
+  `/api/defend/pull`, slam trap events to `/api/defend/trap`) and `create_decoy_reporter` (signed decoy touches to
+  `report_url`), with the JS fields, headers, key derivation (`dh-defend-v1`), 5-minute window, 1 MB answer cap,
+  coalescing, retries and bounds; work runs on a background sender started on first use (and again after a fork), no
+  environment proxy, no redirect. The guard (`xdefend`, still no network code) now takes `reporter=` and applies only a
+  verified answer (mode, console toggles, at most 1,000 blocks, the slam list); the decoy guard takes `reporter=`.
+  Slam: `trap={"slam": True}` (and `case_sensitive_paths`), exact canonical path and the one proven method (`HEAD` as
+  `GET`), a slammed rule forces its 403 in observe mode, never with `allow_block=False`, `[]` clears, `rule_slammed` /
+  `slam_blocked` trap events (one a minute per source and slam), `guard.trap()`, `guard.pull()`, `guard.drain()`. An
+  identity deny is never reported. `console_url`, `org_id`, `trip_key` and `fetch` on the guard are still refused.
+- **Python console plug-in, hardened (review round on the same PR):** decoy touches are capped at 256 outstanding
+  (queued + in flight + retrying; past that dropped with `on_error`); every source string in events, trap events and
+  decoy touches is cut before serialising (ip 64, country 8, user agent 512, method 16, path 512); events coalesce on
+  the guard's source key (an IPv6 address by its /64, IPv4-mapped IPv6 as IPv4), and one IPv4 /24 or IPv6 /48 may hold
+  at most 312 of the 5,000 waiting sources; a forked child (gunicorn / uwsgi preload) gets fresh locks and empty queues
+  (`os.register_at_fork`), so a lock held at the fork or a pull marked running can no longer stall the worker; a
+  verified answer whose signed time is older than the newest one already applied is ignored (no rollback by a replayed
+  or reordered answer inside the 5-minute window).
+- **Python, final review round on the same PR:** the guard's and the decoy guard's locks are replaced in a forked child
+  too (`os.register_at_fork`, core, still no network code), so a reporter worker that held the guard's lock while it
+  applied a block list at the fork can no longer hang every block-mode `decide()` in a preloaded worker; the console
+  plug-in's `timeout_ms` is now one deadline for the whole call, reading the answer included (as `AbortSignal.timeout`
+  in JS), not a per-read timeout; a failed first send of an event keeps its 2/4/8 s backoff (as JS); a worker thread
+  that cannot be started (thread limit) is reported to `on_error` and retried, and never stops the sender; the decoy
+  reporter checks `org_id` as a UUID. **Publish order:** `xdefend-console` needs `xdefend>=0.1.10`, so bump and publish
+  the core `xdefend` 0.1.10 first, then `xdefend-console` 0.1.0.
+- **`conformance/slam-cases.json`** (new, `conformance/test/gen-slam-cases.mjs`, checked in CI): slamPath on tricky inputs and
+  trap.slam decisions recorded from the JavaScript guard; the Python port replays it.
+
 - **Java / Kotlin, .NET and Rust: contain hooks and the bounded tarpit (opt-in, off by default), ported from the Python
   and Go guards with every contain review rule (#24 part 3).** The same three switches, signals, hooks (identify,
   evict, rotate, isolate; keys, components, isolate-on-route), same-origin script gate, canary browser gate (a canary
