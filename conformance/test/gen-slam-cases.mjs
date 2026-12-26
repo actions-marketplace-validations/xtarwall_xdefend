@@ -20,7 +20,11 @@ const PATHS = ["/admin", "/Admin/", "/a/../admin", "/a/..;/admin", "/admin;jsess
   // runtime's Unicode tables differ between Node versions themselves, so they cannot be pinned here.
   "/adm%C4%B0n", "/%C4%B0", "/ADM%C4%B0N", "/x%CE%A3", "/%CE%A3", "/X%CE%A3", "/x%CE%A3y", "/x%CE%A3%CE%A3",
   "/x%CE%A3.", "/x%CE%A3.y", "/x%CE%A3'", "/x.%CE%A3", "/x%CC%81%CE%A3", "/1%CE%A3", "/x%CE%A3/y", "/x%CE%A31",
-  "/%CE%91%CE%A3%CE%91%CE%A3", "/%E2%84%AAey"];
+  "/%CE%91%CE%A3%CE%91%CE%A3", "/%E2%84%AAey",
+  // XD031: whitespace exactly as JS \s reads it (U+FEFF and \v are whitespace; U+0085 and U+001C..U+001F are not), and
+  // the length cap in UTF-16 units (an astral character counts 2): 127 astral + "/" + "x" = 256 units, + "xx" = 257
+  "/a\uFEFFb", "/a\u000Bb", "/a\u00A0b", "/a\u3000b", "/a\u0085b", "/a\u001Cb", "/a\u001Fb",
+  "/" + "\u{1F600}".repeat(127) + "x", "/" + "\u{1F600}".repeat(127) + "xx", "/a/..;/../b", "/a/;/../b"];
 
 const slamPathCases = [];
 for (const p of PATHS) for (const cs of [false, true]) slamPathCases.push({ input: p, caseSensitive: cs, expect: slamPath(p, cs) });
@@ -68,6 +72,43 @@ const D = [
   ["sigma-alone", [{ path: "/%CF%83", method: "GET" }], { method: "GET", url: "/%CE%A3" }],
   ["kelvin-sign", [{ path: "/key", method: "GET" }], { method: "GET", url: "/%E2%84%AAEY" }],
   ["allow-block-false", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/admin" }, { allowBlock: false }],
+  // XD031: any plausible reading denies: ';params' kept while dots resolve ('/a/..;/../b' is '/a/b' to an app that
+  // never treats ';' specially, '/b' to Tomcat)
+  ["params-kept-dots", [{ path: "/a/b", method: "GET" }], { method: "GET", url: "/a/..;/../b" }],
+  ["params-stripped-dots", [{ path: "/b", method: "GET" }], { method: "GET", url: "/a/..;/../b" }],
+  ["empty-param-dots", [{ path: "/a/b", method: "GET" }], { method: "GET", url: "/a/;/../b" }],
+  ["empty-param-dots-stripped", [{ path: "/b", method: "GET" }], { method: "GET", url: "/a/;/../b" }],
+  ["params-kept-other", [{ path: "/c", method: "GET" }], { method: "GET", url: "/a/..;/../b" }],
+  ["params-kept-trailing", [{ path: "/a/b", method: "GET" }], { method: "GET", url: "/a/x;y/../b;z" }],
+  // XD031: never matched on a cut path: a raw '#' or a raw path past the path cap is refused while a path slam is active
+  ["hash-with-slam", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/x#/../admin" }],
+  ["hash-in-query-with-slam", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/ok?a=#b" }],
+  ["hash-rule-slam-only", [{ ruleId: "probe.secret-file", method: "GET" }], { method: "GET", url: "/ok#x" }],
+  ["hash-no-slam", [], { method: "GET", url: "/ok#x" }],
+  ["long-with-slam", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/" + "x/".repeat(2047) + "../".repeat(2048) + "admin" }],
+  ["long-other-with-slam", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/" + "y".repeat(4096) }],
+  ["at-cap-with-slam", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/" + "y".repeat(4095) }],
+  ["long-query-with-slam", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/ok?" + "q".repeat(9000) }],
+  ["long-no-slam", [], { method: "GET", url: "/" + "y".repeat(4096) }],
+  ["long-absolute-with-slam", [{ path: "/admin", method: "GET" }], { method: "GET", url: "http://h.example/" + "y".repeat(4096) }],
+  ["long-repeated-slash", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/".repeat(4097) + "admin" }],
+  // XD031: an entry's method holds for its rule too; an entry with a path and a rule denies only when all three match
+  ["rule-slam-other-method", [{ ruleId: "probe.secret-file", method: "POST" }], { method: "GET", url: "/.env" }],
+  ["rule-slam-head", [{ ruleId: "probe.secret-file", method: "GET" }], { method: "HEAD", url: "/.env" }],
+  ["path-rule-all-match", [{ path: "/.env", ruleId: "probe.secret-file", method: "GET" }], { method: "GET", url: "/.env" }],
+  ["path-rule-rule-misses", [{ path: "/admin", ruleId: "probe.secret-file", method: "GET" }], { method: "GET", url: "/admin" }],
+  ["path-rule-path-misses", [{ path: "/admin", ruleId: "probe.secret-file", method: "GET" }], { method: "GET", url: "/.env" }],
+  ["path-rule-method-misses", [{ path: "/.env", ruleId: "probe.secret-file", method: "POST" }], { method: "GET", url: "/.env" }],
+  ["path-rule-reading", [{ path: "/a/.env", ruleId: "probe.secret-file", method: "GET" }], { method: "GET", url: "/a/x;/../.env" }],
+  // XD031: the deny compares every fold (JS toLowerCase, per-character lower, per-character upper-then-lower)
+  ["fold-long-s", [{ path: "/s", method: "GET" }], { method: "GET", url: "/%C5%BF" }],
+  ["fold-long-s-slam", [{ path: "/%C5%BF", method: "GET" }], { method: "GET", url: "/S" }],
+  ["fold-final-sigma-request", [{ path: "/x%CF%83", method: "GET" }], { method: "GET", url: "/x%CF%82" }],
+  ["fold-theta", [{ path: "/%CE%B8", method: "GET" }], { method: "GET", url: "/%CF%91" }],
+  ["fold-dotless-i", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/adm%C4%B1n" }],
+  ["fold-sharp-s-not-ss", [{ path: "/stra%C3%9Fe", method: "GET" }], { method: "GET", url: "/STRASSE" }],
+  ["fold-sharp-s-capital", [{ path: "/stra%C3%9Fe", method: "GET" }], { method: "GET", url: "/STRA%E1%BA%9EE" }],
+  ["fold-case-sensitive", [{ path: "/%C5%BF", method: "GET" }], { method: "GET", url: "/s" }, { caseSensitivePaths: true }],
 ];
 
 async function decide(slams, req, opt = {}) {

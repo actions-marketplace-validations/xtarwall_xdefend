@@ -82,3 +82,39 @@ test("slamPath is the engine guard's clean-up step: same results (engine f691e83
   ];
   for (const [p, cs, want] of cases) assert.equal(slamPath(p, cs), want, String(p));
 });
+
+test("XD031: a slammed body-reading rule refuses an unscanned upload in observe mode; other slams do not", async () => {
+  const up = (url, method = "POST") => ({ method, url, headers: { "user-agent": "t" }, ip: "203.0.113.20", unscanned: true });
+  for (const [ruleId, want] of [["ssrf.metadata-host", 403], ["money.negative-amount", 403], ["probe.secret-file", null]]) {
+    const f = fakeReporter();
+    const g = createLiveGuard({ reporter: f.r, trap: { slam: true }, strictUploads: true, hints: false });
+    f.answer({ slam: [{ id: randomUUID(), ruleId, method: "POST", seconds: 600 }] });
+    const d = await g.decide(up("/upload"));
+    assert.equal(d.respond?.status ?? null, want, ruleId);
+    assert.equal(d.rule, "body.unscanned");
+    // the slam's one method only: a GET upload is not under the POST slam
+    assert.equal((await g.decide(up("/upload", "PUT"))).respond, null, `${ruleId} other method`);
+  }
+  const f = fakeReporter();
+  const g = createLiveGuard({ reporter: f.r, trap: { slam: true }, hints: false });  // strictUploads off: as block mode, never wider
+  f.answer({ slam: [{ id: randomUUID(), ruleId: "ssrf.metadata-host", method: "POST", seconds: 600 }] });
+  assert.equal((await g.decide(up("/upload"))).respond, null);
+});
+
+test("XD031: SLAM_BODY_RULES is every rule whose procedure reads the body", async () => {
+  const { SLAM_BODY_RULES } = await import("../guard.js");
+  const { readFileSync } = await import("node:fs");
+  const spec = JSON.parse(readFileSync(new URL("../rules/rules.json", import.meta.url), "utf8"));
+  assert.deepEqual([...SLAM_BODY_RULES].sort(), spec.rules.filter((r) => /\bbody\b/.test(r.procedure)).map((r) => r.id).sort());
+});
+
+test("XD031: a raw '#' or an over-long raw path is refused only while a PATH slam is active, reported with ref null", async () => {
+  const f = fakeReporter();
+  const g = createLiveGuard({ reporter: f.r, trap: { slam: true }, hints: false });
+  f.answer({ slam: [{ id: randomUUID(), path: "/admin", method: "GET", seconds: 600 }] });
+  assert.equal((await g.decide(req("203.0.113.21", "/x#/../admin"))).respond?.status, 403);
+  assert.equal((await g.decide(req("203.0.113.21", "/" + "a/".repeat(2047) + "../".repeat(2048) + "admin"))).respond?.status, 403);
+  assert.deepEqual(f.traps.filter((t) => t.kind === "slam_blocked").map((t) => t.ref), [null]);  // coalesced: one source, one ref
+  f.answer({ slam: [] });
+  assert.equal((await g.decide(req("203.0.113.21", "/x#/../admin"))).respond, null);
+});

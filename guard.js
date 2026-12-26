@@ -84,7 +84,7 @@
 // provider is the host app's own job, done with the host app's own network client (see feeds.js for pure OCSF / ECS /
 // SIEM formatters and examples/feeds for a shipping recipe). No onEvent (the default) = nothing happens.
 
-import { RULES, RULE_IDS, CONSOLE_TOGGLES, CONSTANTS, requestContext, matchRules } from "./rules.js";
+import { RULES, RULE_IDS, CONSOLE_TOGGLES, CONSTANTS, requestContext, matchRules, absolutePathSearch } from "./rules.js";
 
 const IP_RE = /^[0-9a-fA-F:.]{2,45}$/;
 /** the key a source is blocked and counted by: IPv4 as is; IPv4-mapped IPv6 as its IPv4; other IPv6 as its /64. */
@@ -450,6 +450,57 @@ export function slamPath(p, caseSensitive) {
   const c = canonPath(n, caseSensitive);
   return c.length >= 2 && c.startsWith("/") && !/[*\s]/.test(c) ? c : null;
 }
+// ---- the slam DENY comparison: a superset of the one canonical form (XD031) ----------------------------------------
+// canonPath / slamPath stay the ONE form every port reports. The deny check is wider on purpose, so an app that routes
+// a path another plausible way can never reach a slammed route by that reading (a slam only ever denies more; "fail
+// closed beats exact"). A request is denied when ANY of its readings, under ANY of the folds, equals the slam's path
+// under the same fold (each fold applied to both sides; case-sensitive slams compare the case-preserved forms only).
+// Readings (case preserved): R1 = canonPath (';params' stripped BEFORE dots resolve, as Tomcat / Jetty read them), R2 =
+// dots resolved with ';params' KEPT as part of the segment, then params stripped from the surviving segments and
+// empty ones dropped (an app that never treats ';' specially): '/a/..;/../b' and '/a/;/../b' are '/b' in R1, '/a/b' in R2.
+// Folds: F1 = JS toLowerCase (the canonical form); F2 = each code point lowercased on its own (no Final_Sigma, U+0130
+// -> 'i': Go's strings.ToLower, a per-character lower()); F3 = each code point upper- then lowercased on its own, a
+// multi-character uppercase (ß -> SS) left as is (equal for every pair a simple case fold such as Go's EqualFold
+// equates: ſ / s, ς / σ, K-sign / k, ϑ / θ). Full case folding (ß = ss) is not compared: JS and Go have none built in.
+const ASCII_ONLY = /^[\x00-\x7f]*$/;
+const lowerCp = (ch) => String.fromCodePoint(ch.toLowerCase().codePointAt(0));
+function foldLowerEach(s) { let o = ""; for (const ch of s) o += lowerCp(ch); return o; }
+function foldUpperLowerEach(s) { let o = ""; for (const ch of s) { const u = ch.toUpperCase(); o += lowerCp([...u].length === 1 ? u : ch); } return o; }
+/** the folded forms of a case-preserved canonical path: [F1, F2, F3] (case-insensitive) or [the path] (case-sensitive) */
+export function slamFolds(p, caseSensitive) {
+  if (caseSensitive) return [p];
+  const l = p.toLowerCase();
+  return ASCII_ONLY.test(p) ? [l, l, l] : [l, foldLowerEach(p), foldUpperLowerEach(p)];
+}
+/** the case-preserved readings (R1, R2) of an already percent-decoded request path */
+export function slamReadings(p) {
+  const r1 = canonPath(p, true), kept = [];
+  for (const seg of String(p).replace(/\\/g, "/").split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") { kept.pop(); continue; }
+    kept.push(seg);
+  }
+  const r2 = "/" + kept.map((s) => s.split(";", 1)[0]).filter((s) => s !== "").join("/");
+  return r1 === r2 ? [r1] : [r1, r2];
+}
+/** whether a request (its readings) reaches a slam's path under any fold */
+function slamFoldHit(readings, s, caseSensitive) {
+  for (const r of readings) { const f = slamFolds(r, caseSensitive); for (let i = 0; i < f.length; i++) if (f[i] === s.folds[i]) return true; }
+  return false;
+}
+/** a raw request target a slam cannot read whole: a raw '#' anywhere (servers differ on where the path ends), or a raw
+ *  path (absolute form handled, query removed, before decoding) longer than the path cap the rules read. While a path
+ *  slam is active such a request is refused (403), never matched on a cut path. */
+export function slamUnreadable(url) {
+  let raw = String(url ?? "/");
+  if (raw.includes("#")) return true;
+  if (/^https?:\/\//i.test(raw)) raw = absolutePathSearch(raw);
+  const q = raw.indexOf("?");
+  return (q >= 0 ? raw.slice(0, q) : raw).length > CONSTANTS.pathMax;
+}
+/** the rules that read the request body (rules.json "procedure" names the body): a slam on one of them applies the
+ *  block-mode body refusals in observe mode too (a body it could not read whole is refused, never waved through). */
+export const SLAM_BODY_RULES = Object.freeze(["ssrf.metadata-host", "money.negative-amount"]);
 /** the slam list of a verified console answer, bounded again here: at most SLAM_MAX, uuid ids, a known rule id and/or
  *  a refused-if-broad path, each for 1 s to a day. An entry with anything wrong is dropped whole. */
 function parseSlams(list, t, caseSensitive) {
@@ -465,7 +516,10 @@ function parseSlams(list, t, caseSensitive) {
     // every slam carries the one method Xtarwall proved (HEAD read as GET); an entry without one is dropped, never "every method"
     if (typeof s.method !== "string" || !/^[A-Z]{3,7}$/.test(s.method)) continue;
     const method = s.method === "HEAD" ? "GET" : s.method;
-    out.push(Object.freeze({ id: s.id, path, method, ruleId, until: t + ms }));
+    const e = { id: s.id, path, method, ruleId, until: t + ms };
+    // the deny comparison's folded forms of the case-preserved path (not enumerable: never reported)
+    if (path) Object.defineProperty(e, "folds", { value: Object.freeze(slamFolds(slamPath(s.path, true), caseSensitive)) });
+    out.push(Object.freeze(e));
   }
   return out;
 }
@@ -964,12 +1018,23 @@ export function createLiveGuard(opts = {}) {
   let slams = [];                  // the active slam list (last verified answer carrying `slam`)
   const slamSeen = new Set();      // slam ids already reported as applied
   const activeSlams = () => { if (!slamOn || !allowBlock || !slams.length) return []; const t = now(); return slams.filter((s) => s.until > t); };
+  const slamMethodHit = (s, m) => s.method === m || (s.method === "GET" && m === "HEAD");
   function slamPathHit(ctx, list) {
-    // the request's path in the same canonical form as the slam's; HEAD is GET (servers answer it with GET's handler).
-    // EXACT match only: a slam never covers the paths below its own, and only its one method is denied.
-    const p = canonPath(ctx.path, slamCase), m = String(ctx.method || "").toUpperCase();
-    for (const s of list) if (s.path && (s.method === m || (s.method === "GET" && m === "HEAD")) && p === s.path) return s;
+    // a PATH-ONLY slam: the request's path under any reading and fold (slamReadings / slamFolds) equals the slam's;
+    // HEAD is GET (servers answer it with GET's handler). EXACT match only: a slam never covers the paths below its own,
+    // and only its one method is denied. An entry with a rule too denies only through that rule (slamRulesFor).
+    const m = String(ctx.method || "").toUpperCase();
+    let rd = null;
+    for (const s of list) if (s.path && !s.ruleId && slamMethodHit(s, m) && slamFoldHit(rd ??= slamReadings(ctx.path), s, slamCase)) return s;
     return null;
+  }
+  /** the rule ids slammed for THIS request: a rule-only entry for its one method; an entry with a path and a rule only
+   *  when the path and the method match too (never a wider slam than the one Xtarwall proved). */
+  function slamRulesFor(ctx, list) {
+    const m = String(ctx.method || "").toUpperCase(), out = new Set();
+    let rd = null;
+    for (const s of list) if (s.ruleId && slamMethodHit(s, m) && (!s.path || slamFoldHit(rd ??= slamReadings(ctx.path), s, slamCase))) out.add(s.ruleId);
+    return out;
   }
   const trapSeen = new Map();      // action|source|ref -> { at, n }: one event a minute, repeats ride along as a count
   /** report one slam action through the reporter's optional trap(); minimal fields only. Never throws. */
@@ -1124,12 +1189,17 @@ export function createLiveGuard(opts = {}) {
       const path = (ctx.path.startsWith("/") ? ctx.path : "/").replace(/[^!-~]/g, "").slice(0, 512) || "/";
       // SLAM: a path Xtarwall proved for your org is denied (any mode); a slammed rule blocks even in observe mode
       const sl = activeSlams();
-      const sp = sl.length ? slamPathHit(ctx, sl) : null;
-      if (sp) {
-        emitEvent(() => ({ type: "slam_blocked", action: "blocked", ruleId: sp.ruleId ?? null, ref: sp.id, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
-        const q = trapEvent("slam_blocked", info, path, sp.id); if (q) tasks.push(q); return { respond: respond(R.blocked), tasks, rule: null };
+      // a target a path slam cannot read whole (a raw '#', or a raw path past the cap the rules read) is refused while
+      // a path slam is active: never matched on a cut path (ref null: no one slam proved it)
+      const cut = sl.some((s) => s.path) && slamUnreadable(info.url);
+      const sp = cut ? null : sl.length ? slamPathHit(ctx, sl) : null;
+      if (cut || sp) {
+        emitEvent(() => ({ type: "slam_blocked", action: "blocked", ruleId: null, ref: sp ? sp.id : null, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
+        const q = trapEvent("slam_blocked", info, path, sp ? sp.id : null); if (q) tasks.push(q); return { respond: respond(R.blocked), tasks, rule: null };
       }
-      const sr = new Set(sl.filter((s) => s.ruleId).map((s) => s.ruleId));
+      const sr = sl.length ? slamRulesFor(ctx, sl) : new Set();
+      // a slammed body-reading rule applies the block-mode body refusals in observe mode too (info.unscanned below)
+      const forcedBody = !blocking && SLAM_BODY_RULES.some((id) => sr.has(id));
       let r = null, forced = false;
       if (!blocking && sr.size) { r = matchRules(ctx, rules.filter((x) => sr.has(x.id))); forced = !!r; }
       if (!r) r = matchRules(ctx, consoleOff.size ? rules.filter((x) => !consoleOff.has(x.id) || sr.has(x.id)) : rules);
@@ -1138,14 +1208,14 @@ export function createLiveGuard(opts = {}) {
         // multipart body (python/, go/) marks info.unscanned when a part could not be fully inspected
         // (opaque binary). The JS core takes an already-parsed body, so a plain Express app never sets this.
         if (strictUploads && info.unscanned) {
-          const action = blocking ? "blocked" : "observed";
+          const action = blocking || forcedBody ? "blocked" : "observed";
           if (local && hints && !hinted) hintOnce("body.unscanned", action);
           emitEvent(() => ({ type: "rule_match", action, ruleId: "body.unscanned", ref: null, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
           if (reporter) {
             const q = fire(() => reporter.event("body.unscanned", action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), method: ctx.method, path }));
             if (q) tasks.push(q);
           }
-          return { respond: blocking ? respond(R.blocked) : null, tasks, rule: "body.unscanned" };
+          return { respond: blocking || forcedBody ? respond(R.blocked) : null, tasks, rule: "body.unscanned" };
         }
         return { respond: null, tasks, rule: null };
       }
