@@ -860,6 +860,9 @@ final class XDefend
         $max = SharedState::RECORD_CAP;
         $b = [];
         foreach ($this->blocked as $k => $u) {
+            if (isset($this->consoleBlocks[$k]) && $this->consoleBlocks[$k][0] >= $u) {
+                continue; // a console block lives in the `console` record, never copied into each source's record
+            }
             if ($u > $t) {
                 $b[$k] = [$u, $this->bnet[$k][0] ?? '', $this->bnet[$k][1] ?? ''];
             }

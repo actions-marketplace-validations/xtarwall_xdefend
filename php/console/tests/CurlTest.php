@@ -97,6 +97,11 @@ T::test('console curl: no env proxy, no redirect, 1 MB cut, trickled body cut at
         $t = new CurlTransport();
         $base = Loop::base();
         $mk = static fn (string $p) => ['url' => $base . $p, 'headers' => [], 'body' => '{}'];
+        // control: plain curl (no CURLOPT_PROXY) with the same environment goes to the dead proxy and fails
+        $h = curl_init($base . '/ok/api/defend/pull');
+        curl_setopt_array($h, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => '{}', CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT_MS => 2000]);
+        curl_exec($h);
+        T::eq(0, (int) curl_getinfo($h, CURLINFO_RESPONSE_CODE), 'control: without the option the env proxy is used (and fails)');
         $res = $t->send([$mk('/ok/api/defend/pull')], 2.0, 4, 3.0);
         T::eq(200, $res[0][0], 'reached the console directly with http_proxy set');
         T::ok(is_string($res[0][2]) && str_contains($res[0][2], 'block'));

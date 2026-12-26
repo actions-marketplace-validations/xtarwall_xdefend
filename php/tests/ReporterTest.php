@@ -498,3 +498,21 @@ T::test('reporter: two workers applying answers to different fields both reach t
         T::eq(403, RT::status($g3->decide(RT::req('GET', '/', ['ip' => '198.51.100.9']))));
     });
 });
+
+T::test('reporter: console blocks stay in the console record, never copied into another source\'s record (XD039B review)', static function (): void {
+    xdConsoleDir(static function (array $o, string $dir): void {
+        [$g, $rep] = RT::guard($o + ['mode' => 'block', 'rateLimit' => true]);
+        $rep->apply(['block' => array_map(static fn ($i) => '198.51.' . intdiv($i, 200) . '.' . ($i % 200), range(0, 299))]);
+        $g->decide(RT::req('GET', '/x?q=%3Cscript%3Ealert(1)%3C%2Fscript%3E', ['ip' => '203.0.113.50'])); // a repeat-match persist
+        $other = 0;
+        foreach (glob($dir . '/*.json') ?: [] as $f) {
+            if (strpos($f, 'console') === false) {
+                $other += count((array) (json_decode((string) file_get_contents($f), true)['b'] ?? []));
+            }
+        }
+        T::ok(count(glob($dir . '/*.json') ?: []) >= 2, 'the source record was written');
+        T::eq(0, $other, 'no console block in a source record');
+        [$g2] = RT::guard($o + ['mode' => 'block']);
+        T::eq(403, RT::status($g2->decide(RT::req('GET', '/', ['ip' => '198.51.0.0']))), 'the first console block of a /24 carried (blockIp caps per network apply as before)');
+    });
+});
