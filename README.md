@@ -37,7 +37,7 @@ exact code that runs in your process: read it before you install it.
 |---|---|
 | **What it is** | An in-app request guard. Each request is checked against a short list of known attack signatures inside that same request: observe mode (the default) records a match, block mode answers it `403` before your handler runs. Decoy routes, canary keys and honey records come with it. |
 | **Where it runs** | Inside your own server, on any framework and any host: JavaScript and TypeScript (tested on Node 20+ and Cloudflare Workers), and Python, Go, Java / Kotlin, PHP, Ruby, .NET and Rust, each from its own package registry (see [Install](#install)). Or in front of any server in any language, with no change to the app: as a small reverse proxy, or as a check the proxy you already run asks before it forwards (tested with nginx, Traefik, Caddy and Envoy). See [Protect any server](#protect-any-server-front-door-mode). |
-| **What leaves your app** | Nothing: this package has no network code. Reporting to a console is a separate, optional plug-in you pass in. Details: [What leaves your app](#what-leaves-your-app). |
+| **What leaves your app** | Nothing: the library you import has no network code (the optional `xdefend-front` command is a proxy you run separately). Reporting to a console is a separate, optional plug-in you pass in. Details: [What leaves your app](#what-leaves-your-app). |
 | **Licence** | Apache-2.0 |
 | **Cost** | Free |
 | **Check a signed record** | [`verify/`](verify/README.md): a zero-dependency Node verifier for Xtarwall ledger exports (hash chain, Ed25519 signatures, checkpoints) and evidence trace packs, so the record can be checked without trusting us. Not part of the npm package. |
@@ -135,8 +135,8 @@ What it reads, and its limits:
 ## Design choices
 
 - **Least privilege: no network in the guard.** The guard decides every request locally, so it does not need the
-  network, and it has none: there is no network call, no network module and no dynamic import in this package (a test
-  greps the shipped files for them, and another runs every fixture with the global network function replaced by one
+  network, and it has none: there is no network call, no network module and no dynamic import in the library you import (a test
+  greps the library files for them, and another runs every fixture with the global network function replaced by one
   that fails if called). Reporting to an XShield console, and the console's signed pull, live in a separate,
   small package, [`@xtarwall/xdefend-console`](https://www.npmjs.com/package/@xtarwall/xdefend-console), which you pass
   in as a plug-in (`createLiveGuard({ reporter })`). A guard without it can never send your data anywhere, and the one
@@ -1470,7 +1470,7 @@ app.use(guard.express());   // Node: mount AFTER any compression() so the tripwi
 
 ## What leaves your app
 
-Without the plug-in, nothing: this package has no network code. With it, only to the `consoleUrl` you configure (https only;
+Without the plug-in, nothing: the library you import has no network code (the separate `xdefend-front` command only forwards to the upstream you set). With it, only to the `consoleUrl` you configure (https only;
 plain http just for localhost, 127.0.0.1 or [::1]),
 signed with a key derived from your trip key (`HMAC-SHA256(trip key, "dh-defend-v1")`): per match, at most one event
 per rule and source every few seconds, with the rule id, `observed` or `blocked`, a count, the method, the path
@@ -1512,7 +1512,7 @@ waiting), then dropped with `onError`.
 
 ## Local vs XShield console
 
-| Works locally, with no account (this package alone: no network code at all) | Needs a paid XShield console (and `@xtarwall/xdefend-console`) |
+| Works locally, with no account (the library alone: no network code at all) | Needs a paid XShield console (and `@xtarwall/xdefend-console`) |
 |---|---|
 | Rule matching on every request (observe or block) | Decoy-touch reporting: recording and alerting on a canary, route or honey-record touch |
 | `403` on a matching request in block mode | The signed pull: mode, switched-off rules and a shared blocklist across all your guards |
