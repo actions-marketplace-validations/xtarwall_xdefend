@@ -25,6 +25,9 @@ public sealed class Info
     internal object body;
     /// <summary>decoded paths the app's framework routes on, when they differ from the raw path (path rules and decoys check them)</summary>
     internal readonly List<string> pathViews = new List<string>();
+    /// <summary>the adapter did not read the body whole (past maxRead, a content encoding, a part it could not inspect) or
+    /// read it the wrong way, and an operator disable toggle dropped that mark: a slammed body-reading rule still refuses it</summary>
+    internal bool bodyUnread;
     /// <summary>the framework's own request (the middleware sets the HttpContext), or null</summary>
     internal object request;
 

@@ -86,6 +86,16 @@ public sealed class Trap
     internal readonly List<string> isolateOnRoute = new List<string>();
     internal double? dedupeSeconds, maxPerMinute, hookTimeoutMs;
     internal bool tarpit;
+    internal bool slam, caseSensitivePaths;
+
+    /// <summary>SLAM (default off; only with an <see cref="Options.Reporter"/>, never with AllowBlock false): a path or
+    /// rule Xtarwall proved for your org, sent in a verified console answer, is denied: the EXACT path with its one method
+    /// (HEAD hits a GET slam) is answered 403 in any mode; a slammed rule blocks in observe mode too. Independent of
+    /// contain.</summary>
+    public Trap Slam(bool on) { slam = on; return this; }
+
+    /// <summary>Slam paths compare case-sensitively (default false: JS toLowerCase on both sides).</summary>
+    public Trap CaseSensitivePaths(bool on) { caseSensitivePaths = on; return this; }
     internal double? tarpitDelayMs, tarpitMaxConcurrent;
 
     /// <summary>Reads the hit request's identity (your session cookie from <see cref="Info.Headers"/>, or the HttpContext

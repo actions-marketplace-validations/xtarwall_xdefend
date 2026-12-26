@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net8.0;net10.0;net11.0</TargetFrameworks>
+    <RootNamespace>Xtarwall.XDefend.Console</RootNamespace>
+    <AssemblyName>Xtarwall.XDefend.Console</AssemblyName>
+    <PackageId>Xtarwall.XDefend.Console</PackageId>
+    <Version>0.1.0</Version>
+    <!-- the oldest core with the IReporter API; CI fails when the core <Version> in
+         ../Xtarwall.XDefend/Xtarwall.XDefend.csproj is below it, or the packed nupkg depends on an older core. The ProjectReference below packs the core's current Version as the
+         dependency, so publish the core (0.1.11 or later) first, then pack this package. -->
+    <XDefendCoreMinVersion>0.1.11</XDefendCoreMinVersion>
+    <RepositoryType>git</RepositoryType>
+    <Authors>Bhawesh Tibrewal</Authors>
+    <Description>The Xtarwall console plug-in for the XDefend .NET guard (Xtarwall.XDefend): signed events, pulls, trap events and decoy touch reports, and only verified console answers applied. The only XDefend code for .NET that talks to the network; no proxy, no redirect followed, one deadline per exchange.</Description>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/xtarwall/xdefend</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/xtarwall/xdefend</RepositoryUrl>
+    <PackageTags>security;waf;aspnetcore;xdefend;xtarwall;console</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Xtarwall.XDefend/Xtarwall.XDefend.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Xtarwall.XDefend.Tests" />
+    <None Include="../../README.md" Pack="true" PackagePath="/" />
+    <None Include="../../LICENSE" Pack="true" PackagePath="/" />
+    <None Include="../../NOTICE" Pack="true" PackagePath="/" />
+  </ItemGroup>
+</Project>

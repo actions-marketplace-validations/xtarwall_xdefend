@@ -175,6 +175,9 @@ public sealed partial class XDefend
     internal void TripEvent(Info info, string action, int n)
     {
         emit(() => buildEvent("response_tripwire", action, null, n.ToString(System.Globalization.CultureInfo.InvariantCulture), info));
+        // as guard.js emitTripTasks: the reporter gets it too, with the minimal rule-match fields (never a marker or body);
+        // not_scannable and late_write_refused stay local
+        reportTrip(action, info);
     }
 
     /// <summary>the OnError warning for each not_scannable reason (detail = the encoding / charset named)</summary>

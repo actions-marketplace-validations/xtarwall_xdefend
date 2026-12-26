@@ -10,14 +10,20 @@ public sealed class Decision
     private readonly Response respond;
     private readonly string rule;
     private readonly bool tarpit;
+    /// <summary>a slammed body-reading rule covers this request: <see cref="XDefend.Answer(XDefend.Inspection)"/> applies
+    /// the block-mode body refusals (too large, encoding, unscanned, timeout) in observe mode too</summary>
+    internal readonly bool forcedBody;
 
     internal Decision(Response respond, string rule) : this(respond, rule, false) { }
 
-    internal Decision(Response respond, string rule, bool tarpit)
+    internal Decision(Response respond, string rule, bool tarpit) : this(respond, rule, tarpit, false) { }
+
+    internal Decision(Response respond, string rule, bool tarpit, bool forcedBody)
     {
         this.respond = respond;
         this.rule = rule;
         this.tarpit = tarpit;
+        this.forcedBody = forcedBody;
     }
 
     /// <summary>true = contain's tarpit is on and this answer (a decoy route's 404, an already-blocked source's 403) should

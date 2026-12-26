@@ -131,6 +131,41 @@
   inside the window is not reported again (the console already has it, and the source is blocked locally either way).
   Touches dropped at a cap reach `onError` at most once a second with a count, never from inside `trip()` (the request
   path); the old per-touch `onError` on the outstanding and retry-wait caps is gone.
+- **New package `Xtarwall.XDefend.Console` 0.1.0 (dotnet/src/Xtarwall.XDefend.Console, XD036 part 2): the console
+  plug-in for the .NET guard, the only XDefend code for .NET that talks to the network.** Needs the core with the
+  `IReporter` API (the .NET core is now 0.1.11 in the tree; publish `Xtarwall.XDefend` 0.1.11 first. CI fails when the core version is
+  below the console's floor or the packed console nupkg depends on an older core).
+  - `ConsoleReporter` (`Options.Reporter`): signed events / pulls / trap events, answers applied only when the one
+    signature header verifies over the exact body, inside +-300 s, at most 1 MB declared and read, for our org;
+    per-field watermarks and one early re-pull; coalescing per (rule, action, guard source key) with the two-tier share
+    (5,000 / 312 / 500); MaxInFlight - 1 slots for events and trap events in one FIFO with slot hand-off and the last
+    slot kept for the pull (async sends: a stalled event POST never delays the pull; test); one batch per entry; retries
+    keep the event id; drops told once a second off the request path. A trap event's ref is JSON null when no one slam
+    proved it, and an empty path is left out (as console.js).
+  - `DecoyReporter`: raw-trip-key signed touch reports, path from the raw target without query or `;params` (a decoded
+    `decoy_hit` path is cut at its first ';'); windows 5,000 / 312 / 500, outstanding 256 / 16 / 25 with 16 quiet slots,
+    uncoalesced touches rate-bounded (2/s burst 4, 50/s, 10/s quiet reserve), 4 retries within 20 s.
+  - `HttpTransport`: `UseProxy = false`, `AllowAutoRedirect = false`, one deadline over the whole exchange including
+    the answer body (loopback trickle test), at most 1 MB + 1 byte read.
+- **.NET core fixes (XD036 review):** `XDefend.ReportPath(target)` is public (decoy touch paths); a declared plain or
+  multipart body that gave no bytes (an outer layer consumed the stream) or ended short of its Content-Length counts as
+  unread under a slammed body rule (403, as Go and Python); a one-element list in a console number reads as JS
+  `Number([x])` (`[true]` is NaN, `[[5]]` is 5).
+- **.NET: console reporting and slam in the core (XD036, part 1).** `Xtarwall.XDefend` gains `IReporter`
+  (`Attach` / `Event` / `Tick` / `Pull` / `Drain`, optional `ITrapReporter.Trap`), `ReporterSink`, `ReportInfo`,
+  `TrapInfo`, `Options.Reporter`, `Trap.Slam` and `Trap.CaseSensitivePaths`, and applies verified console answers as
+  the JVM / Go / JS guards do: mode (never block with AllowBlock false), console toggles only, at most 1,000 blocks for
+  consoleBlockSeconds (JS `Number()` for the value), and the slam list (parse bounds, every reading and fold; F1 is JS
+  `toLowerCase` written out, with İ to i + U+0307 and the final sigma, because .NET's `ToLowerInvariant` has neither,
+  and F2/F3 use the Unicode simple mapping for İ / ı, which .NET's invariant casing leaves unchanged), unreadable-target
+  and absolute-form refusals, a slam method limits its rule, observe-mode body refusals under a slammed body-reading rule
+  (a cut or unreadable body, a body left unread by a disabled body.* toggle, an opaque binary body or multipart part, a
+  part-way read failure), `slam_ineffective` once per slam, trap events coalesced one per (kind, source, slam) a minute
+  with drops told once a second. Paths sent to the reporter are built from the raw target with `;params` cut before
+  decoding (raw or encoded `;`). A response tripwire hit is reported as rule `response.tripwire`. With a reporter,
+  `body.unscanned` reaches it once per request even with no `OnEvent` sink. `Js.fromJava` stops at a too-deep stack
+  (a deep or cyclic parsed body is read as unreadable, never a crash). Still no network code: a test asserts the core
+  references no networking assembly and names no networking type. `conformance/slam-cases.json` is replayed whole.
 - **JVM: console reporting and slam in the core (XD034, part 1).** `com.xtarwall:xdefend` gains the `Reporter` interface
   (`attach` / `event` / `tick` / `pull` / `drain`, optional `TrapReporter.trap`), `Options.reporter`, `Trap.slam` and
   `Trap.caseSensitivePaths`, and applies verified console answers exactly as guard.js / go/reporter.go do: mode (never

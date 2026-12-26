@@ -795,6 +795,8 @@ internal static class Rules
         internal bool malformed;
         internal IDictionary<string, string> headers = new Dictionary<string, string>(StringComparer.Ordinal);
         internal object bodyObj; // a parsed JSON object or array, walked whole by the SSRF rule
+        /// <summary>the body text was cut at maxBody, or could not be read as text at all (rules.js requestContext truncated)</summary>
+        internal bool truncated;
 
         internal string header(string name)
         {
@@ -832,7 +834,9 @@ internal static class Rules
             }
         }
         object v = Js.fromJava(b, 0);
-        if (v == null) return new object[] { "", null };
+        // [2] = true: a parsed value that could not be read as JSON text at all (a cycle, nesting past Js.MAX_DEPTH or the
+        // stack, an unsupported type)
+        if (v == null) return new object[] { "", null, true };
         return parsedBody(v, maxBody);
     }
 
@@ -860,9 +864,13 @@ internal static class Rules
         c.headers = info.headers;
         if (inspectBody)
         {
-            object[] nb = normalizeBody(info.body, maxBody);
-            c.body = (string)nb[0];
+            object[] nb = normalizeBody(info.body, int.MaxValue);
+            string full = (string)nb[0];
+            c.body = slice(full, maxBody);
             c.bodyObj = nb[1];
+            // a parsed value this port cannot read as JSON text was never read: unread, as a cut body is (rules.js:
+            // JSON.stringify threw); a slammed body-reading rule refuses it
+            c.truncated = nb.Length > 2 || full.Length > maxBody;
         }
         var qs = new List<string>();
         if (rawQuery.Length != 0)
@@ -892,6 +900,13 @@ internal static class Rules
         c.query = string.Join("&", qs);
         c.malformed = find(pat.overlong, rawPath) || find(pat.overlong, rawQuery);
         return c;
+    }
+
+    /// <summary>whether id is a rule this version knows</summary>
+    internal static bool isKnown(string id)
+    {
+        foreach (Rule r in ALL) if (r.id == id) return true;
+        return false;
     }
 
     internal static Rule match(Ctx c, IEnumerable<Rule> rules)
