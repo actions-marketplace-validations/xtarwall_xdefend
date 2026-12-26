@@ -32,6 +32,8 @@ public final class Options {
     Function<Object, String> ipOf;
     Consumer<Event> onEvent;
     Function<Info, List<String>> identityOf;
+    boolean contain;
+    Trap trap;
     Iterable<String> denyList;
     Double identityTimeoutMs;
     boolean tripSet;
@@ -143,6 +145,13 @@ public final class Options {
      * the joined form lets a duplicated header hide a deny-listed value.
      */
     public Options identityOf(Function<Info, List<String>> f) { identityOf = f; return this; }
+
+    /** CONTAIN (opt-in, default false): with mode BLOCK (allowBlock not false) and {@link #trap}, the guard calls your
+     *  own contain hooks on a high-confidence signal (see {@link Trap}). */
+    public Options contain(boolean b) { contain = b; return this; }
+
+    /** Your contain hooks and the tarpit (used only with contain(true) and mode BLOCK). */
+    public Options trap(Trap t) { trap = t; return this; }
 
     /**
      * The opaque identity tokens that are denied (a snapshot taken once at construction; updating it means building a

@@ -9,12 +9,20 @@ public sealed class Decision
 
     private readonly Response respond;
     private readonly string rule;
+    private readonly bool tarpit;
 
-    internal Decision(Response respond, string rule)
+    internal Decision(Response respond, string rule) : this(respond, rule, false) { }
+
+    internal Decision(Response respond, string rule, bool tarpit)
     {
         this.respond = respond;
         this.rule = rule;
+        this.tarpit = tarpit;
     }
+
+    /// <summary>true = contain's tarpit is on and this answer (a decoy route's 404, an already-blocked source's 403) should
+    /// go out after one bounded wait: await <see cref="XDefend.TarpitAsync"/> first. The middleware does this itself.</summary>
+    public bool Tarpit => tarpit;
 
     /// <summary>the answer to send instead of your handler (403, 404 / 401 for a decoy, 429), or null to let the request through</summary>
     public Response Respond => respond;

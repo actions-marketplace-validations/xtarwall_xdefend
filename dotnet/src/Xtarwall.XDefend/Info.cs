@@ -25,6 +25,14 @@ public sealed class Info
     internal object body;
     /// <summary>decoded paths the app's framework routes on, when they differ from the raw path (path rules and decoys check them)</summary>
     internal readonly List<string> pathViews = new List<string>();
+    /// <summary>the framework's own request (the middleware sets the HttpContext), or null</summary>
+    internal object request;
+
+    /// <summary>Attaches the framework's own request (for Trap.Identify); the middleware does this itself.</summary>
+    public Info WithRequest(object r) { request = r; return this; }
+
+    /// <summary>the framework's own request object (the HttpContext under the middleware), or null</summary>
+    public object FrameworkRequest => request;
 
     private Info() { }
 

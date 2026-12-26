@@ -16,6 +16,8 @@ public sealed class Options
     internal bool allowBlock = true;
     internal readonly List<string> disable = new List<string>();
     internal DecoyGuard decoys;
+    internal bool contain;
+    internal global::Xtarwall.XDefend.Trap trap;
     internal double? blockSeconds;
     internal bool rateLimitOff;
     internal double? rlMatches, rlPerSeconds, rlHoldSeconds;
@@ -53,6 +55,13 @@ public sealed class Options
 
     /// <summary>Your decoy routes and canary keys: a touch answers 404 / 401 and, in block mode, blocks the source.</summary>
     public Options Decoys(DecoyGuard d) { decoys = d; return this; }
+
+    /// <summary>CONTAIN (opt-in, default false): with mode Block (AllowBlock not false) and <see cref="Trap(Xtarwall.XDefend.Trap)"/>,
+    /// the guard calls your own contain hooks on a high-confidence signal (see <see cref="Xtarwall.XDefend.Trap"/>).</summary>
+    public Options Contain(bool b) { contain = b; return this; }
+
+    /// <summary>Your contain hooks and the tarpit (used only with Contain(true) and mode Block).</summary>
+    public Options Trap(Xtarwall.XDefend.Trap t) { trap = t; return this; }
 
     /// <summary>How long a decoy toucher is blocked (default 600, 0..86400).</summary>
     public Options BlockSeconds(double s) { blockSeconds = s; return this; }

@@ -254,6 +254,19 @@ impl Inspection {
         }
     }
 
+    /// TARPIT (contain on): the wait for this request's `Decision::tarpit` answer, as a future that owns what it needs
+    /// (drop the Inspection first; dropping the future ends the wait and frees its slot).
+    #[cfg(any(feature = "tower", feature = "actix"))]
+    pub fn tarpit_wait(&self) -> impl std::future::Future<Output = bool> + Send + 'static {
+        let p = self.guard.tarpit_permit(&self.info.ip);
+        async move {
+            match p {
+                Some(p) => crate::contain_sleep(p).await,
+                None => false,
+            }
+        }
+    }
+
     /// The decision, once the body is read: `ended` = the stream ended (read whole), `read_error` = it failed.
     /// Fails open: a panic inside the guard lets the request through.
     pub fn finish(&mut self, ended: bool, read_error: bool) -> (Decision, Report) {

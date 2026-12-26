@@ -97,6 +97,9 @@ public final class XDefend {
     final boolean allowBlock, hints, inspectBody, rlOn, tooLargeOn, encodingOn, uninspectOn, unscannedOn, strictUploads;
     final List<Rules.Rule> rules = new ArrayList<>();
     final DecoyGuard decoys;
+    /** contain hooks (null = off) and the contain tarpit (null = off); see {@link Trap} */
+    final Contain.Hooks contain;
+    final Contain.Tarpit tarpit;
     final double blockMs, rlMatches, rlPerMs, rlHoldMs, maxSources;
     final int maxBody, maxRead, maxUpload, proxyHops;
     final DoubleSupplier clock;
@@ -168,6 +171,20 @@ public final class XDefend {
         maxUpload = o.maxUpload <= 0 ? DEFAULT_MAX_UPLOAD : o.maxUpload;
         clock = o.now != null ? o.now : () -> System.currentTimeMillis();
         onErr = o.onError;
+        // CONTAIN (opt-in): needs contain(true), mode BLOCK and allowBlock not false; else configured hooks are reported off
+        Contain.Hooks ch = null;
+        Contain.Tarpit tp = null;
+        if (o.trap != null) {
+            boolean on = o.contain && localMode == Mode.BLOCK && allowBlock;
+            if (o.trap.wants() && !on) {
+                onError(new IllegalStateException("live guard: contain hooks / tarpit are configured but off (they need contain(true), mode BLOCK and allowBlock not false); nothing will be called"));
+            } else if (on) {
+                ch = new Contain.Hooks(o.trap, this::onError, this::stamp);
+                if (o.trap.tarpit) tp = new Contain.Tarpit(o.trap.tarpitDelayMs, o.trap.tarpitMaxConcurrent, o.trap.tarpitSyncMax);
+            }
+        }
+        contain = ch;
+        tarpit = tp;
         ipOf = o.ipOf;
         onEvent = o.onEvent;
         // IDENTITY DENY-LIST (opt-in, default OFF): a request whose opaque identity token is on the operator's own local
@@ -686,6 +703,120 @@ public final class XDefend {
         }
     }
 
+    /**
+     * CONTAIN for one high-confidence signal (block mode, contain on): rotate (a mapped canary), isolate (a mapped
+     * decoy), evict (a verified identity); each on its own thread. A canary always rotates; it isolates / evicts only
+     * for a same-origin script request, or a request with no browser marks and no ambient browser credentials (no
+     * Cookie; the canary not in Basic credentials). A route hit or a honey read acts only on a same-origin script
+     * request. Never throws, never changes the answer.
+     */
+    void containFor(String reason, Info info, String decoyId, String kind, boolean basic) {
+        final Contain.Hooks c = contain;
+        if (c == null || mode() != Mode.BLOCK || decoyId == null || decoyId.isEmpty()) return;
+        final java.util.List<Contain.Call> calls = Contain.newCalls();
+        try {
+            final Trap.Context ctx = new Trap.Context(reason, Contain.cap(decoyId, 256), Contain.cap(info.ip, 64),
+                    Contain.cap(info.method, 16), Contain.pathOf(info.url), stamp());
+            final boolean canary = kind.equals("canary");
+            if (canary) {
+                final String ref = c.keys.get(decoyId);
+                // the rotate is marked in flight HERE, before identify runs app code; the finally below always starts it
+                if (ref != null && c.take("rotate", ref)) calls.add(new Contain.Call("rotate", ref, () -> c.trap.onRotate.call(ref, ctx)));
+            }
+            Map<String, String> hs = info.headers;
+            if (Contain.sameOriginScript(hs) || (canary && !basic && !Contain.present(hs, "cookie") && !Contain.browserMarked(hs))) {
+                final String comp = c.comps.get(decoyId);
+                boolean wantIsolate = comp != null && (!kind.equals("route") || c.routeIsolate.contains(decoyId));
+                if (wantIsolate || c.has("evict")) {
+                    if (c.trap.identify == null) {
+                        if (canary && wantIsolate && c.take("isolate", comp)) calls.add(new Contain.Call("isolate", comp, () -> c.trap.onIsolate.call(comp, ctx)));
+                    } else {
+                        final Trap.Id id = c.identity(info);
+                        boolean known = id != null;
+                        if (wantIsolate && (canary || known) && c.take("isolate", comp)) calls.add(new Contain.Call("isolate", comp, () -> c.trap.onIsolate.call(comp, ctx)));
+                        if (known) {
+                            String k = Contain.identityKey(id.sessionId(), id.userId());
+                            if (c.take("evict", k)) calls.add(new Contain.Call("evict", k, () -> c.trap.onEvict.call(id, ctx)));
+                        }
+                    }
+                }
+            }
+        } catch (Throwable e) {
+            onError(e instanceof RuntimeException ? e : new IllegalStateException("xdefend: contain: " + e, e)); // never changes the answer
+        } finally {
+            c.run(calls); // every call taken (a rotate's in-flight mark included) is started or released
+        }
+    }
+
+    /**
+     * Your code read a row: when ref is one of the decoy guard's honey records, the reader's source is blocked (as a
+     * decoy hit) and the contain hooks run (when on). info: the reading request (its ip, headers; attach the framework
+     * request with {@link Info#request(Object)} for identify). Returns the decoy id, or null (not a honey record). Never
+     * throws.
+     */
+    public String honeyRead(String ref, Info info) {
+        try {
+            if (decoys == null || ref == null) return null;
+            String id = decoys.records.get(ref);
+            if (id == null || id.isEmpty()) return null;
+            Info i = info != null ? info : Info.of("GET", "/");
+            synchronized (this) {
+                blockIp(i.ip, blockMs);
+            }
+            final Info fi = i;
+            emit(() -> buildEvent("decoy_hit", "blocked", "", id, fi));
+            if (mode() == Mode.BLOCK) containFor("honey_record", i, id, "record", false);
+            return id;
+        } catch (RuntimeException | StackOverflowError e) {
+            onError(e);
+            return null;
+        }
+    }
+
+    /**
+     * TARPIT, sync: holds the calling thread for one bounded wait before a {@link Decision#tarpit()} answer. At most 1
+     * sync wait at once unless you set the tarpit's maxConcurrent (a servlet container thread is held), at most one per
+     * source; an interrupt ends it. false = no wait (tarpit off, no free slot, or that source already waiting).
+     */
+    public boolean tarpit(String source) {
+        Contain.Tarpit t = tarpit;
+        if (t == null) return false;
+        try {
+            return t.hold(source);
+        } catch (RuntimeException e) {
+            onError(e);
+            return false;
+        }
+    }
+
+    /**
+     * TARPIT, async (Ktor / coroutines, async servlets, reactive stacks): completes true after the wait, false at once
+     * when there is no free slot. Cancel the future when the client hangs up (kotlinx-coroutines' await() does this when
+     * the coroutine is cancelled): the slot is freed at once.
+     */
+    public java.util.concurrent.CompletableFuture<Boolean> tarpitAsync(String source) {
+        Contain.Tarpit t = tarpit;
+        if (t == null) return java.util.concurrent.CompletableFuture.completedFuture(false);
+        try {
+            return t.holdAsync(source);
+        } catch (RuntimeException e) {
+            onError(e);
+            return java.util.concurrent.CompletableFuture.completedFuture(false);
+        }
+    }
+
+    /** whether contain is on, and the hooks' and the tarpit's counters ("hooks" / "tarpit" are null when off) */
+    public Map<String, Object> contain() {
+        Map<String, Object> m = new java.util.LinkedHashMap<>();
+        m.put("on", contain != null);
+        m.put("hooks", contain == null ? null : contain.stats());
+        m.put("tarpit", tarpit == null ? null : tarpit.stats());
+        return m;
+    }
+
+    /** tests: waits up to ms for every contain hook started so far to return */
+    boolean drainContain(long ms) throws InterruptedException { return contain == null || contain.drain(ms); }
+
     /** Decides one request. It never throws: any error inside the guard lets the request through (onError is told). */
     public Decision decide(Info info) {
         try {
@@ -700,7 +831,8 @@ public final class XDefend {
         boolean blocking = mode() == Mode.BLOCK;
         double wait = 0;
         synchronized (this) {
-            if (blocking && isBlockedLocked(info.ip)) return new Decision(BLOCKED, null);
+            // TARPIT (contain on): an already-blocked source's 403 goes out after one bounded wait; no hook fires here
+            if (blocking && isBlockedLocked(info.ip)) return new Decision(BLOCKED, null, tarpit != null);
             if (blocking) wait = limitedFor(info.ip);
         }
         if (wait > 0) {
@@ -721,7 +853,10 @@ public final class XDefend {
                 }
                 final String decoyId = hit.decoyId;
                 emit(() -> buildEvent("decoy_hit", "blocked", "", decoyId, info));
-                return new Decision(hit.kind.equals("route") ? DECOY_ROUTE : DECOY_CANARY, null);
+                if (blocking) containFor(hit.kind.equals("route") ? "decoy_route" : "canary_key", info, decoyId, hit.kind, hit.basic);
+                // TARPIT: decoy routes only, never a canary's 401
+                if (hit.kind.equals("route")) return new Decision(DECOY_ROUTE, null, blocking && tarpit != null);
+                return new Decision(DECOY_CANARY, null);
             }
         }
         // IDENTITY DENY-LIST (opt-in): an inbound request whose identity token is on the operator's local deny-list is
@@ -848,6 +983,13 @@ public final class XDefend {
         String kind = "", enc = "", contentType = "", charset;
         boolean read, uninspectable;
         List<BodyPart> parts;
+        boolean tarpit;
+
+        /** true = the answer from {@link XDefend#answer} should go out after one tarpit wait (see Decision#tarpit) */
+        public boolean tarpit() { return tarpit; }
+
+        /** the source address the guard read for this request ("" when none) */
+        public String source() { return info.ip == null ? "" : info.ip; }
 
         Inspection(Info info) { this.info = info; }
 
@@ -963,6 +1105,7 @@ public final class XDefend {
      */
     public Inspection inspect(Request r) {
         Info info = Info.of(r.method, r.target);
+        info.request = r.native_;
         for (Map.Entry<String, List<String>> e : r.headers.entrySet()) info.headerValues(e.getKey(), e.getValue());
         for (String v : r.pathViews) info.pathView(v);
         Inspection ins = new Inspection(info);
@@ -1119,6 +1262,7 @@ public final class XDefend {
         try {
             Decision d = decide(ins.info);
             Response resp = d.respond();
+            ins.tarpit = d.tarpit();
             // body.unscanned (strict uploads): a multipart part the guard could not fully inspect is a rule_match the
             // JVM port decides HERE, not in decide (which takes already-parsed body views). It fires in BOTH modes when
             // nothing else answered and no rule matched. The resp==null && rule==null guard is the phantom-double-emit
