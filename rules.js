@@ -574,9 +574,14 @@ export function requestContext(info, opts = {}) {
   let body = "", bodyObj, truncated = false;
   if (opts.inspectBody && info.body !== undefined && info.body !== null) {
     if (typeof info.body === "string") { body = info.body.slice(0, maxBody); truncated = info.body.length > maxBody; }
-    else if (typeof info.body === "object" && !(info.body instanceof Uint8Array)) {
+    // raw bytes (Buffer / any typed array / DataView / ArrayBuffer) are not read as text: the body counts as unread
+    // (truncated), so a slammed body-reading rule refuses it rather than wave it through unread
+    else if (ArrayBuffer.isView(info.body) || info.body instanceof ArrayBuffer) truncated = true;
+    else if (typeof info.body === "object") {
       bodyObj = info.body;
-      try { const t = JSON.stringify(info.body) ?? ""; body = t.slice(0, maxBody); truncated = t.length > maxBody; } catch { body = ""; }
+      // a body JSON.stringify cannot write (a cycle, nesting deeper than the stack, a BigInt, a throwing toJSON) was
+      // never read as text: unread (truncated), as a cut body is
+      try { const t = JSON.stringify(info.body) ?? ""; body = t.slice(0, maxBody); truncated = t.length > maxBody; } catch { body = ""; truncated = true; }
     }
   }
   const dec = (x) => lenientDecode(x.replace(/\+/g, " "));
@@ -594,7 +599,8 @@ export function requestContext(info, opts = {}) {
     header: (n) => headerOf(info.headers, n),
     body,
     bodyObj,
-    /** the body text was cut at maxBody (a rule reading `body` saw only its first maxBody UTF-16 units) */
+    /** the body text was cut at maxBody (a rule reading `body` saw only its first maxBody UTF-16 units), or the body
+     *  was not read as text at all (raw bytes, or an object JSON.stringify could not write) */
     truncated,
   };
 }

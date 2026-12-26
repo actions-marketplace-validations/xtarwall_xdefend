@@ -89,8 +89,9 @@ function charsetOf(ct) {
  *  @param {{ contentType?: string|string[], contentEncoding?: string|string[], bytes?: Uint8Array, more?: boolean, decoded?: boolean }} b
  *    bytes = the first bytes read (at least maxBody + 1 when there are that many); more = there were more than maxBody;
  *    decoded = the platform already undid Content-Encoding (Express body parsers)
- *  @returns {{ text?: string, views?: string[], problem: null | { status: number, reason: string }, binary: boolean, contentType: string }}
- *    views = every reading of the body the rules must see, each run on its own (decideViews); text = views[0] */
+ *  @returns {{ text?: string, views?: string[], problem: null | { status: number, reason: string }, binary: boolean, contentType: string, cut: boolean }}
+ *    views = every reading of the body the rules must see, each run on its own (decideViews); text = views[0];
+ *    cut = more than maxBody bytes */
 export function bodyText(b, maxBody) {
   const max = clampBody(maxBody);
   const t = steeringValue(b.contentType, true), e = steeringValue(b.contentEncoding, false);
@@ -99,7 +100,8 @@ export function bodyText(b, maxBody) {
   const binary = BINARY_TYPE.test(t.value);
   // flags, one per kind of problem, whichever was recorded first (problem keeps only the first: unscannedBody must
   // not be misled by an earlier one, e.g. two Content-Types masking a gzip body)
-  const flags = { dupHeader: !!(t.dup || (e.dup && !b.decoded)), encoded: false, badCharset: false };
+  // cut: more than max bytes (its own flag: `problem` keeps only the first problem, a duplicate header can mask it)
+  const flags = { dupHeader: !!(t.dup || (e.dup && !b.decoded)), encoded: false, badCharset: false, cut: !!(b.more || (b.bytes && b.bytes.length > max)) };
   if (flags.dupHeader) p(400, "duplicate-header");
   const codings = b.decoded ? [] : e.value.toLowerCase().split(",").map((x) => x.trim()).filter((x) => x && x !== "identity");
   if (codings.length) { flags.encoded = true; p(415, "content-encoding"); return { problem, binary, contentType: t.value, ...flags }; }
@@ -177,11 +179,26 @@ export async function decideViews(guard, info, views, bodyOpt) {
   info.unscanned = false;
   const tasks = [];
   let d = null;
-  for (const v of views) {
-    info.body = v;
+  for (let i = 0; i < views.length; i++) {
+    info.body = views[i];
     d = await guard.decide(info, bodyOpt);
     if (d?.tasks?.length) tasks.push(...d.tasks);
-    if (d?.respond || d?.rule) break;
+    if (d?.respond) break;
+    if (d?.rule) {
+      // an observe-only match while slammed rules cover the request: the views not read yet are still tried against
+      // the slammed rules only (a slammed body-reading rule may match a later view); 403 if one does. The observe
+      // match is not decided or reported again.
+      if (d.slamRules === true) {
+        for (const v of views.slice(i + 1)) {
+          info.body = v;
+          const s = await guard.decide(info, { ...bodyOpt, slamRulesOnly: true });
+          if (s?.tasks?.length) tasks.push(...s.tasks);
+          if (s?.respond) { if (unscanned) info.unscanned = true; return { ...s, tasks }; }
+        }
+        info.body = views[i];
+      }
+      break;
+    }
   }
   if (unscanned) {
     info.unscanned = true;
@@ -199,8 +216,12 @@ export async function decideViews(guard, info, views, bodyOpt) {
 }
 
 /** apply the body policy to bodyText's result: the answer to send (block mode, fail closed) or null. A problem is
- *  logged either way (one line, rule "front.body-<reason>"). */
+ *  logged either way (one line, rule "front.body-<reason>"). Sets info.bodyTruncated (see below). */
 export function bodyGate(r, policy, blocking, log, info) {
+  // every adapter calls this before decideViews: info.bodyTruncated = the rules will not read this body whole (past
+  // maxBody, still content-encoded, a charset this runtime cannot decode, two Content-Type values). A slammed
+  // body-reading rule refuses such a body (403) in any mode, whatever this policy says (guard.js bodyCut).
+  if (info && typeof info === "object") info.bodyTruncated = !!(r && (r.cut === true || r.problem));
   if (!r || !r.problem) return null;
   const { status, reason } = r.problem;
   const refuse = blocking && (status === 413 ? policy.oversize === "refuse" || (policy.oversize === "pass-binary" && !r.binary) : policy.uninspectable === "refuse");

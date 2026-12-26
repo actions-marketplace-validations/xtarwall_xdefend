@@ -6,7 +6,7 @@
   "hints": false,
   "rateLimit": false,
   "ip": "203.0.113.9",
-  "note": "a fresh guard per decision case with trap.slam on (unless options.slam is false) and a reporter; the case's slams go to the guard as ONE verified console answer { slam: [...] }; expect.status is 200 when the request goes through; options.caseSensitivePaths / options.allowBlock / options.strictUploads as named; request.body is the body handed to decide (a string = raw text, an object = a parsed body; maxBody 16384); request.unscanned = a body the adapter could not read (JS info.unscanned, a Go / Python adapter's uninspectable or unscanned body)"
+  "note": "a fresh guard per decision case with trap.slam on (unless options.slam is false) and a reporter; the case's slams go to the guard as ONE verified console answer { slam: [...] }; expect.status is 200 when the request goes through; options.caseSensitivePaths / options.allowBlock / options.strictUploads as named; request.body is the body handed to decide (a string = raw text, an object = a parsed body; maxBody 16384); request.bodyShape = a parsed body JSON cannot hold, built by the runner (cycle = { amount: 5, self: <the same object> }; deep = { a: { a: ... { amount: -5 } } } nested 20000 levels); request.unscanned = a body the adapter could not read (JS info.unscanned, a Go / Python adapter's uninspectable or unscanned body)"
  },
  "slamPath": [
   {
@@ -2495,7 +2495,7 @@
     "url": "http:///ok"
    },
    "expect": {
-    "status": 200,
+    "status": 403,
     "rule": null
    }
   },
@@ -2510,6 +2510,165 @@
    "expect": {
     "status": 200,
     "rule": null
+   }
+  },
+  {
+   "id": "abs-backslash-authority-rule-slam",
+   "options": {},
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "ruleId": "probe.secret-file",
+     "method": "GET"
+    }
+   ],
+   "request": {
+    "method": "GET",
+    "url": "http://h.example\\a/ok"
+   },
+   "expect": {
+    "status": 403,
+    "rule": null
+   }
+  },
+  {
+   "id": "abs-agree-rule-slam",
+   "options": {},
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "ruleId": "probe.secret-file",
+     "method": "GET"
+    }
+   ],
+   "request": {
+    "method": "GET",
+    "url": "http://h.example/ok"
+   },
+   "expect": {
+    "status": 200,
+    "rule": null
+   }
+  },
+  {
+   "id": "body-cycle-slam",
+   "options": {},
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "ruleId": "money.negative-amount",
+     "method": "POST"
+    }
+   ],
+   "request": {
+    "method": "POST",
+    "url": "/pay",
+    "bodyShape": "cycle"
+   },
+   "expect": {
+    "status": 403,
+    "rule": "body.unscanned"
+   }
+  },
+  {
+   "id": "body-cycle-ssrf-slam",
+   "options": {},
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "ruleId": "ssrf.metadata-host",
+     "method": "POST"
+    }
+   ],
+   "request": {
+    "method": "POST",
+    "url": "/pay",
+    "bodyShape": "cycle"
+   },
+   "expect": {
+    "status": 403,
+    "rule": "body.unscanned"
+   }
+  },
+  {
+   "id": "body-cycle-no-slam",
+   "options": {},
+   "slams": [],
+   "request": {
+    "method": "POST",
+    "url": "/pay",
+    "bodyShape": "cycle"
+   },
+   "expect": {
+    "status": 200,
+    "rule": null
+   }
+  },
+  {
+   "id": "body-cycle-other-slam",
+   "options": {},
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "ruleId": "probe.secret-file",
+     "method": "POST"
+    }
+   ],
+   "request": {
+    "method": "POST",
+    "url": "/pay",
+    "bodyShape": "cycle"
+   },
+   "expect": {
+    "status": 200,
+    "rule": null
+   }
+  },
+  {
+   "id": "body-deep-slam",
+   "options": {},
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "ruleId": "money.negative-amount",
+     "method": "POST"
+    }
+   ],
+   "request": {
+    "method": "POST",
+    "url": "/pay",
+    "bodyShape": "deep"
+   },
+   "expect": {
+    "status": 403,
+    "rule": "body.unscanned"
+   }
+  },
+  {
+   "id": "body-deep-ssrf-slam",
+   "options": {},
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "ruleId": "ssrf.metadata-host",
+     "method": "POST"
+    }
+   ],
+   "request": {
+    "method": "POST",
+    "url": "/pay",
+    "bodyShape": "deep"
+   },
+   "expect": {
+    "status": 403,
+    "rule": "body.unscanned"
    }
   }
  ]

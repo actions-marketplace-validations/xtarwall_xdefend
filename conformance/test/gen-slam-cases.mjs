@@ -139,7 +139,26 @@ const D = [
   ["abs-dots-match", [{ path: "/admin", method: "GET" }], { method: "GET", url: "http://h.example/x/../admin" }],
   ["abs-empty-authority-rule-slam", [{ ruleId: "probe.secret-file", method: "GET" }], { method: "GET", url: "http:///ok" }],
   ["abs-empty-authority-no-slam", [], { method: "GET", url: "http:///admin" }],
+  // XD031C: a slammed RULE refuses a split absolute-form target too (abs-empty-authority-rule-slam above: 403)
+  ["abs-backslash-authority-rule-slam", [{ ruleId: "probe.secret-file", method: "GET" }], { method: "GET", url: "http://h.example\\a/ok" }],
+  ["abs-agree-rule-slam", [{ ruleId: "probe.secret-file", method: "GET" }], { method: "GET", url: "http://h.example/ok" }],
+  // XD031C: a parsed body the guard cannot write as JSON text (a cycle; nesting 20000 deep) counts as unread: a slammed
+  // body-reading rule refuses it (request.bodyShape builds the body: JSON cannot hold it)
+  ["body-cycle-slam", [{ ruleId: "money.negative-amount", method: "POST" }], { method: "POST", url: "/pay", bodyShape: "cycle" }],
+  ["body-cycle-ssrf-slam", [{ ruleId: "ssrf.metadata-host", method: "POST" }], { method: "POST", url: "/pay", bodyShape: "cycle" }],
+  ["body-cycle-no-slam", [], { method: "POST", url: "/pay", bodyShape: "cycle" }],
+  ["body-cycle-other-slam", [{ ruleId: "probe.secret-file", method: "POST" }], { method: "POST", url: "/pay", bodyShape: "cycle" }],
+  ["body-deep-slam", [{ ruleId: "money.negative-amount", method: "POST" }], { method: "POST", url: "/pay", bodyShape: "deep" }],
+  ["body-deep-ssrf-slam", [{ ruleId: "ssrf.metadata-host", method: "POST" }], { method: "POST", url: "/pay", bodyShape: "deep" }],
 ];
+
+/** request.bodyShape: "cycle" = { amount: 5, self: <itself> }; "deep" = { a: { a: ... { amount: -5 } } }, 20000 levels */
+export function bodyOfShape(shape) {
+  if (shape === "cycle") { const o = { amount: 5 }; o.self = o; return o; }
+  let o = { amount: -5 };
+  for (let i = 0; i < 20000; i++) o = { a: o };
+  return o;
+}
 
 async function decide(slams, req, opt = {}) {
   let sink = null;
@@ -149,6 +168,7 @@ async function decide(slams, req, opt = {}) {
   sink.apply({ slam: slams.map((s) => ({ id: ID, seconds: 3600, ...s })) });
   const info = { method: req.method, url: req.url, headers: { "user-agent": "slam-conformance/1" }, ip: "203.0.113.9" };
   if (req.body !== undefined) info.body = req.body;
+  if (req.bodyShape) info.body = bodyOfShape(req.bodyShape);
   if (req.unscanned) info.unscanned = true;
   const d = await g.decide(info);
   return { status: d.respond ? d.respond.status : 200, rule: d.rule };
@@ -160,7 +180,7 @@ export async function generate() {
     decisions.push({ id, options, slams: slams.map((s) => ({ id: ID, seconds: 3600, ...s })), request, expect: await decide(slams, request, options) });
   }
   return { format: "xdefend-slam-conformance", formatVersion: 1,
-    defaults: { mode: "observe", hints: false, rateLimit: false, ip: "203.0.113.9", note: "a fresh guard per decision case with trap.slam on (unless options.slam is false) and a reporter; the case's slams go to the guard as ONE verified console answer { slam: [...] }; expect.status is 200 when the request goes through; options.caseSensitivePaths / options.allowBlock / options.strictUploads as named; request.body is the body handed to decide (a string = raw text, an object = a parsed body; maxBody 16384); request.unscanned = a body the adapter could not read (JS info.unscanned, a Go / Python adapter's uninspectable or unscanned body)" },
+    defaults: { mode: "observe", hints: false, rateLimit: false, ip: "203.0.113.9", note: "a fresh guard per decision case with trap.slam on (unless options.slam is false) and a reporter; the case's slams go to the guard as ONE verified console answer { slam: [...] }; expect.status is 200 when the request goes through; options.caseSensitivePaths / options.allowBlock / options.strictUploads as named; request.body is the body handed to decide (a string = raw text, an object = a parsed body; maxBody 16384); request.bodyShape = a parsed body JSON cannot hold, built by the runner (cycle = { amount: 5, self: <the same object> }; deep = { a: { a: ... { amount: -5 } } } nested 20000 levels); request.unscanned = a body the adapter could not read (JS info.unscanned, a Go / Python adapter's uninspectable or unscanned body)" },
     slamPath: slamPathCases, decisions };
 }
 

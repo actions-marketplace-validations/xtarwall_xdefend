@@ -1231,16 +1231,23 @@ export function createLiveGuard(opts = {}) {
       };
       if (cut || sp) return slamRefuse(sp ? sp.id : null);
       const sr = sl.length ? slamRulesFor(ctx, sl) : new Set();
-      // a slammed rule never reads a cut query either: a raw query past the query cap is refused (any mode)
-      if (sr.size && slamQueryLong(info.url)) return slamRefuse(null);
+      // a slammed rule never reads a cut query either: a raw query past the query cap is refused (any mode); nor an
+      // absolute-form target read two ways (empty authority, '\' in the authority, WHATWG and raw paths differ)
+      if (sr.size && (slamQueryLong(info.url) || slamAbsoluteSplit(info.url))) return slamRefuse(null);
       // a slammed body-reading rule: a body cut at maxBody is refused in any mode (the rule would read only its head),
       // and the block-mode body refusals (info.unscanned) apply in observe mode too, even when another rule matched
       const slamBody = SLAM_BODY_RULES.some((id) => sr.has(id));
       const forcedBody = !blocking && slamBody;
-      const bodyCut = slamBody && ctx.truncated === true;
+      // cut = the guard cut the body at maxBody or could not read it as text (ctx.truncated), or the caller did not read
+      // it whole: info.bodyTruncated (front/ adapters: past maxBody, still content-encoded, a charset it cannot decode,
+      // two Content-Type values; the built-in Worker: past maxBody or not read)
+      const bodyCut = slamBody && (ctx.truncated === true || info.bodyTruncated === true);
       const unscannedHit = !!(strictUploads && info.unscanned);
       let r = null, forced = false;
       if (!blocking && sr.size) { r = matchRules(ctx, rules.filter((x) => sr.has(x.id))); forced = !!r; }
+      // front/shared.js decideViews, after an observe-only match of an earlier body view: only the slammed rules are
+      // tried on this view (nothing else is matched or reported again)
+      if (bodyOpt && bodyOpt.slamRulesOnly === true && !r) return { respond: null, tasks, rule: null };
       if (!r) r = matchRules(ctx, consoleOff.size ? rules.filter((x) => !consoleOff.has(x.id) || sr.has(x.id)) : rules);
       if (!r) {
         // strict uploads (after every rule, as the ports answer an unread body): an adapter that parsed a raw
@@ -1274,6 +1281,8 @@ export function createLiveGuard(opts = {}) {
         // (not enumerable) a slammed body-reading rule covers this request: front/shared.js decideViews refuses an
         // unscanned body it held back from the view loop, without deciding (and reporting the match) again
         if (forcedBody) Object.defineProperty(d, "forcedBody", { value: true });
+        // (not enumerable) slammed rules cover this request: decideViews tries them on the views it has not read yet
+        if (sr.size) Object.defineProperty(d, "slamRules", { value: true });
         return d;
       }
       if (blocking) noteMatch(info.ip);
@@ -1721,8 +1730,13 @@ export function createLiveGuard(opts = {}) {
       let d = null, info = null;
       try {
         info = { method: request.method, url: request.url, headers: request.headers, ip: request.headers.get("cf-connecting-ip") || undefined, asn: request.cf?.asn, country: request.cf?.country };
-        if (workerBodyOpts.inspectBody && /^application\/json\b/i.test(request.headers.get("content-type") || "") && Number(request.headers.get("content-length") || "0") <= (workerBodyOpts.maxBody || CONSTANTS.maxBodyDefault)) {
-          try { info.body = (await request.clone().text()).slice(0, workerBodyOpts.maxBody || CONSTANTS.maxBodyDefault); } catch (e) { onError(e); }
+        if (workerBodyOpts.inspectBody && request.body) {
+          // a body this Worker does not read whole (not JSON, a Content-Length past maxBody, text past maxBody, a broken
+          // stream) is marked info.bodyTruncated: a slammed body-reading rule refuses it (403) rather than wave it on
+          const max = workerBodyOpts.maxBody || CONSTANTS.maxBodyDefault;
+          if (/^application\/json\b/i.test(request.headers.get("content-type") || "") && Number(request.headers.get("content-length") || "0") <= max) {
+            try { const t = await request.clone().text(); info.body = t.slice(0, max); if (t.length > max) info.bodyTruncated = true; } catch (e) { onError(e); info.bodyTruncated = true; }
+          } else info.bodyTruncated = true;
         }
         d = await decideRaw(info, workerBodyOpts, request);
         // hook and report tasks are handed to waitUntil BEFORE the tarpit: a client that hangs up during the delay

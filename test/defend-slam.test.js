@@ -135,3 +135,68 @@ test("XD031 fix round (HIGH): an observe-only match of another rule never skips 
   assert.equal((await g2.decide({ ...req("203.0.113.22", "/.env", "POST"), body: "a".repeat(16385) })).respond?.status, 403);
   assert.equal((await g2.decide({ ...req("203.0.113.22", "/.env", "POST"), body: "a".repeat(16384) })).respond, null);
 });
+
+test("XD031C (HIGH): a body the guard cannot read as text counts as unread: a slammed body-reading rule refuses it", async () => {
+  const cyc = { amount: -5 }; cyc.self = cyc;
+  let deep = { amount: -5 }; for (let i = 0; i < 200_000; i++) deep = { a: deep };
+  const bodies = { cyc, deep, big: { n: 10n }, json: { toJSON() { throw new Error("x"); } }, u8: new Uint8Array([45, 53]), buf: Buffer.from('{"amount":-5}'), ab: new ArrayBuffer(4), dv: new DataView(new ArrayBuffer(4)) };
+  for (const ruleId of ["money.negative-amount", "ssrf.metadata-host"]) {
+    for (const [name, body] of Object.entries(bodies)) {
+      const f = fakeReporter();
+      const errs = [];
+      const g = createLiveGuard({ reporter: f.r, trap: { slam: true }, hints: false, onError: (e) => errs.push(e) });
+      f.answer({ slam: [{ id: randomUUID(), ruleId, method: "POST", seconds: 600 }] });
+      const d = await g.decide({ ...req("203.0.113.23", "/pay", "POST"), body });
+      assert.equal(d.respond?.status, 403, `${ruleId} ${name}`);
+      assert.equal(d.rule, "body.unscanned", `${ruleId} ${name}`);
+      assert.deepEqual(errs, [], `${ruleId} ${name}`);
+    }
+  }
+  // no slam, or a slam on a rule that reads no body: the request goes on (observe mode)
+  const f = fakeReporter();
+  const g = createLiveGuard({ reporter: f.r, trap: { slam: true }, hints: false });
+  assert.equal((await g.decide({ ...req("203.0.113.24", "/pay", "POST"), body: cyc })).respond, null);
+  f.answer({ slam: [{ id: randomUUID(), ruleId: "probe.secret-file", method: "POST", seconds: 600 }] });
+  assert.equal((await g.decide({ ...req("203.0.113.24", "/pay", "POST"), body: cyc })).respond, null);
+  f.answer({ slam: [{ id: randomUUID(), ruleId: "money.negative-amount", method: "POST", seconds: 600 }] });
+  assert.equal((await g.decide({ ...req("203.0.113.24", "/pay", "POST"), body: { amount: 5 } })).respond, null);
+});
+
+test("XD031C (HIGH): info.bodyTruncated (a caller that did not read the body whole) is refused under a slammed body rule", async () => {
+  const f = fakeReporter();
+  const g = createLiveGuard({ reporter: f.r, trap: { slam: true }, hints: false });
+  f.answer({ slam: [{ id: randomUUID(), ruleId: "money.negative-amount", method: "POST", seconds: 600 }] });
+  assert.equal((await g.decide({ ...req("203.0.113.25", "/pay", "POST"), body: "x", bodyTruncated: true })).respond?.status, 403);
+  // another rule matched observe-only: still refused, that rule kept
+  const d = await g.decide({ ...req("203.0.113.25", "/.env", "POST"), bodyTruncated: true });
+  assert.equal(d.respond?.status, 403);
+  assert.equal(d.rule, "probe.secret-file");
+  assert.equal((await g.decide({ ...req("203.0.113.25", "/pay", "POST"), body: "x" })).respond, null);
+  f.answer({ slam: [] });
+  assert.equal((await g.decide({ ...req("203.0.113.25", "/pay", "POST"), body: "x", bodyTruncated: true })).respond, null);
+});
+
+test("XD031C: a slammed rule refuses a split absolute-form target (empty authority, '\\' in the authority)", async () => {
+  const f = fakeReporter();
+  const g = createLiveGuard({ reporter: f.r, trap: { slam: true }, hints: false });
+  f.answer({ slam: [{ id: randomUUID(), ruleId: "probe.secret-file", method: "GET", seconds: 600 }] });
+  for (const url of ["http:///ok", "http://\\ok", "http://h.example\\a/ok"]) assert.equal((await g.decide(req("203.0.113.26", url))).respond?.status, 403, url);
+  assert.equal((await g.decide(req("203.0.113.26", "http://h.example/ok"))).respond, null);
+  f.answer({ slam: [] });
+  assert.equal((await g.decide(req("203.0.113.26", "http:///ok"))).respond, null);
+});
+
+test("XD031C: the built-in Worker marks a body it did not read whole, so a slammed body rule refuses it", async () => {
+  const f = fakeReporter();
+  const g = createLiveGuard({ reporter: f.r, trap: { slam: true }, hints: false, workerInspectBody: true, maxBody: 64 });
+  f.answer({ slam: [{ id: randomUUID(), ruleId: "money.negative-amount", method: "POST", seconds: 600 }] });
+  const h = g.worker(async () => new Response("ok"));
+  const post = (body, type = "application/json", extra = {}) => h(new Request("https://h.example/pay", { method: "POST", headers: { "content-type": type, "cf-connecting-ip": "203.0.113.27", ...extra }, body }), {}, {});
+  assert.equal((await post('{"amount":5}')).status, 200);
+  assert.equal((await post('{"amount":-5}')).status, 403);  // read and matched
+  assert.equal((await post(JSON.stringify({ note: "a".repeat(80), amount: -5 }))).status, 403);  // Content-Length past maxBody: not read
+  assert.equal((await post("amount=-5", "application/x-www-form-urlencoded")).status, 403);  // not JSON: not read
+  assert.equal((await h(new Request("https://h.example/pay", { headers: { "cf-connecting-ip": "203.0.113.27" } }), {}, {})).status, 200);  // no body
+  f.answer({ slam: [] });
+  assert.equal((await post("amount=-5", "application/x-www-form-urlencoded")).status, 200);
+});

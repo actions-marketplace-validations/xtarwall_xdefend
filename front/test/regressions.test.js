@@ -10,7 +10,7 @@ import { createOriginForwarder, withXDefend as lambdaWrap, createEdgeHandler } f
 import { createOriginWorker } from "../cloudflare/worker.js";
 import { withXDefend as gcp } from "../gcp/index.js";
 import { withXDefend as azure } from "../azure/index.js";
-import { safePath, bodyText, steeringValue, decideViews, MAX_BODY } from "../shared.js";
+import { safePath, bodyText, bodyGate, bodyPolicy, steeringValue, decideViews, MAX_BODY } from "../shared.js";
 import { createLiveGuard } from "../../guard.js";
 import { httpV2, alb, cloudfront, restV1 } from "./fixtures/aws-events.js";
 
@@ -400,4 +400,46 @@ test("XD031 fix round: decideViews refuses an unscanned body under a slammed bod
     // the matched rule is decided (and reported) once
     assert.equal(events.filter((e) => e.type === "rule_match").length, 1, ruleId);
   }
+});
+
+test("XD031C (HIGH): decideViews keeps trying slammed rules on later views after an observe-only match of another rule", async () => {
+  const events = [];
+  let sink = null;
+  const reporter = { attach(s) { sink = s; }, event() {}, tick() {}, pull() {}, drain: async () => {} };
+  const g = createLiveGuard({ reporter, trap: { slam: true }, hints: false, rateLimit: false, onEvent: (e) => events.push(e) });
+  sink.apply({ slam: [{ id: "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b", seconds: 600, ruleId: "money.negative-amount", method: "POST" }] });
+  const info = () => ({ method: "POST", url: "/.env", headers: { "user-agent": "t" }, ip: "203.0.113.41" });
+  const d = await decideViews(g, info(), ["café", '{"amount":-5}'], { inspectBody: true, maxBody: MAX_BODY });
+  assert.equal(d.respond?.status, 403);
+  assert.equal(d.rule, "money.negative-amount");
+  // the observe-only match was reported once; the slammed rule's block once
+  assert.deepEqual(events.filter((e) => e.type === "rule_match").map((e) => [e.ruleId, e.action]), [["probe.secret-file", "observed"], ["money.negative-amount", "blocked"]]);
+  const clean = await decideViews(g, info(), ["café", '{"amount":5}'], { inspectBody: true, maxBody: MAX_BODY });
+  assert.equal(clean.respond, null);
+  assert.equal(clean.rule, "probe.secret-file");
+  assert.equal(events.filter((e) => e.type === "rule_match").length, 3);
+});
+
+test("XD031C (HIGH): every front adapter's body problem reaches the guard as info.bodyTruncated: refused under a slammed body rule in observe mode", async () => {
+  let sink = null;
+  const reporter = { attach(s) { sink = s; }, event() {}, tick() {}, pull() {}, drain: async () => {} };
+  const g = createLiveGuard({ reporter, trap: { slam: true }, hints: false, rateLimit: false });
+  const policy = bodyPolicy({});
+  const run = async (b, slam = true) => {
+    sink.apply({ slam: slam ? [{ id: "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b", seconds: 600, ruleId: "money.negative-amount", method: "POST" }] : [] });
+    const info = { method: "POST", url: "/pay", headers: { "user-agent": "t" }, ip: "203.0.113.42" };
+    const r = bodyText(b, MAX_BODY);
+    info.body = r.text;
+    assert.equal(bodyGate(r, policy, false, null, info), null);  // observe mode: the gate itself lets it on
+    const d = await decideViews(g, info, r.views, { inspectBody: info.body !== undefined, maxBody: MAX_BODY });
+    return d.respond?.status ?? 200;
+  };
+  const big = new Uint8Array(MAX_BODY + 1).fill(97);
+  assert.equal(await run({ contentType: "text/plain", bytes: big, more: true }), 403);                                   // 413 body-too-large
+  assert.equal(await run({ contentType: "application/json", contentEncoding: "gzip", bytes: new Uint8Array([31, 139, 8]) }), 403);  // 415 content-encoding
+  assert.equal(await run({ contentType: "text/plain; charset=utf-7", bytes: Buffer.from("+AC0-5") }), 403);              // 415 charset
+  assert.equal(await run({ contentType: ["text/plain", "application/json"], contentEncoding: "gzip", bytes: big, more: true }), 403);  // 400 first, cut too
+  assert.equal(await run({ contentType: "application/json", bytes: Buffer.from('{"amount":5}') }), 200);
+  assert.equal(await run({ contentType: "text/plain", bytes: big, more: true }, false), 200);                            // no slam
+  assert.equal(bodyText({ contentType: ["a/b", "c/d"], bytes: big, more: true }, MAX_BODY).cut, true);
 });
