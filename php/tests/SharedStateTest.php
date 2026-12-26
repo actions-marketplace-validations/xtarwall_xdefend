@@ -1264,7 +1264,7 @@ T::test('shared state: hostile timing: every record full (blocks 5 short of the 
             $med($s['clean']), $med($s['decoy']), $ms($s['decoy']), $ms($s['clean']));
         $s = xdHostileTiming($errs, 46);
     }
-    if ($med($s['clean']) >= 2.0 || $med($s['decoy']) >= 2.0) {
+    if ($med($s['clean']) >= 2.0 || $med($s['decoy']) >= 2.0 || getenv('XD029P_SAMPLES')) { // XD029P_SAMPLES: TEMPORARY
         echo sprintf("     (decoys sorted: %s; clean sorted: %s)\n", $ms($s['decoy']), $ms($s['clean']));
     }
     T::ok($med($s['clean']) < 2.0, sprintf('clean request on a full store: median %.3f ms', $med($s['clean'])));
