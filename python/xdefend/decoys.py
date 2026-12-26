@@ -7,8 +7,10 @@ touches and (in block mode) blocks the source for block_seconds. Nothing is ever
 """
 
 import hashlib
+import os
 import re
 import threading
+import weakref
 
 from .rules import SPEC, PATTERNS, atob, header_of, js_trim, absolute_path_search, is_absolute_target
 
@@ -64,11 +66,31 @@ def _credentials_of(headers, names, raw=None):
     return [x for x in out if len(x[0]) > 0]
 
 
+
+# every live decoy guard: a forked child gets a fresh lock (a request thread that held it at the fork is gone there)
+_LIVE = weakref.WeakSet()
+
+
+def _after_fork_in_child():  # pragma: no cover - runs in the forked child (tested through os.fork)
+    for d in list(_LIVE):
+        try:
+            d._lock = threading.Lock()
+        except Exception:
+            pass
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
+
 class DecoyGuard(object):
     def __init__(self, routes=None, canaries=None, records=None, credential_headers=None, block_seconds=0, now=None, on_error=None, **o):
-        given = [k for k in ("report_url", "reportUrl", "org_id", "orgId", "trip_key", "tripKey", "fetch", "reporter") if o.get(k) is not None]
+        given = [k for k in ("report_url", "reportUrl", "org_id", "orgId", "trip_key", "tripKey", "fetch") if o.get(k) is not None]
         if given:
-            raise ValueError("xdefend: %s: the Python decoy guard is local-only (no console reporter yet); leave them out" % ", ".join(given))
+            raise ValueError("xdefend: %s belong to the console plug-in: pass reporter=create_decoy_reporter(report_url=..., org_id=..., trip_key=...) from xdefend_console (pip install xdefend-console), or leave them out to answer decoys locally" % ", ".join(given))
+        reporter = o.pop("reporter", None)
+        if reporter is not None and not callable(getattr(reporter, "trip", None)):
+            raise ValueError("decoy guard: reporter must be create_decoy_reporter(...) (an object with trip)")
+        self._reporter = reporter
         if o:
             raise TypeError("xdefend: unknown option(s): " + ", ".join(sorted(o)))
         self._routes = {r["path"]: r["decoyId"] for r in (routes or [])}
@@ -84,6 +106,7 @@ class DecoyGuard(object):
         self._on_error = on_error if callable(on_error) else (lambda e: None)
         self._blocked = {}
         self._lock = threading.Lock()  # one decoy guard may be shared between threads
+        _LIVE.add(self)
 
     def _t(self):
         if self._now:
@@ -120,7 +143,19 @@ class DecoyGuard(object):
             return True
 
     def report(self, decoy_id, info=None):
-        """one touch: blocks the source locally (block_seconds). Returns 0: nothing is sent (local-only)."""
+        """one touch: blocks the source locally (block_seconds), then hands it to the reporter, which queues it and
+        returns at once (a background sender signs and sends it). Returns 0: no status is awaited on the caller's thread."""
+        try:
+            self._report_local(decoy_id, info)
+        finally:
+            if self._reporter is not None:
+                try:
+                    self._reporter.trip(decoy_id, info or {})
+                except Exception as e:  # fail open: a reporter that raises never reaches the caller
+                    self._on_error(e)
+        return 0
+
+    def _report_local(self, decoy_id, info=None):
         info = info or {}
         ip = info.get("ip")
         if ip and self._block_ms:
