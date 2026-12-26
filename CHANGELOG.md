@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **Slam hardening in every port with slam (JavaScript, Python, Go), recorded in `conformance/slam-cases.json`.** The
+  reported canonical form (`slamPath` / `slam_path` / `SlamPath`) is unchanged; the DENY comparison is now a superset,
+  so an app that routes a path another plausible way cannot slip past a slam: a request is denied when any of its
+  readings (`;params` stripped before dots resolve, as before, or kept while they resolve: `/a/..;/../b` and `/a/;/../b`
+  now reach a slam on `/a/b`) equals the slam's path under any fold (JS `toLowerCase`; each character lowercased on its
+  own, as Go's `strings.ToLower`; each character upper- then lowercased, as `EqualFold` equates). Four old decision
+  cases now deny (`dotted-i-request`, `dotted-i-slam`, `final-sigma-not-medial`, `medial-sigma-not-final`); none that
+  denied lets through. While a path slam is active, a raw `#` in the target or a raw path past the 4,096-character
+  cap is refused (403, a `slam_blocked` trap event with `ref` null) instead of being matched on a cut path. An entry's
+  method now holds for its rule (a rule slam forces the rule only for that method; an entry with a path and a rule
+  denies only when path, method and rule all match, no longer as two wider slams). A slammed body-reading rule
+  (`ssrf.metadata-host`, `money.negative-amount`) applies block mode's body refusals in observe mode (too large 413,
+  encoding 415, uninspectable 403, strict-uploads unscanned 403; each only when that refusal is switched on). Python's
+  `slam_path` now refuses exactly JS `\s` (U+FEFF too; no longer U+001C..U+001F or U+0085) and counts UTF-16 units;
+  Go's slam regexps use the JS whitespace class (RE2 `\s` is ASCII only).
 - **Go: console reporting and slam (opt-in), as in JavaScript and Python (roadmap p23, part 2).** A new sub-package
   `github.com/xtarwall/xdefend/go/console` in the same module (standard library only) is the only Go code that talks to
   the network: `console.New` (signed events to `/api/defend/event`, signed pulls to `/api/defend/pull`, slam trap events

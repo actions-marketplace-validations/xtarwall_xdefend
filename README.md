@@ -896,7 +896,16 @@ never applied, whatever the console sends; in local-only mode there is no consol
   refused, as are unknown rule ids and malformed entries.
 - **One canonical form on both sides.** The slam's path and the request's path are compared after one percent-decode,
   `\` read as `/`, repeated slashes collapsed, `;params` stripped and `.` / `..` resolved, in any case unless you set
-  `trap.caseSensitivePaths: true`.
+  `trap.caseSensitivePaths: true`. The deny is deliberately a little wider than that one form, so an app that reads a
+  path another plausible way cannot be reached around a slam: the request is also read with `;params` kept while `.` /
+  `..` resolve (`/a/..;/../b` reaches a slam on `/a/b` as well as one on `/b`), and "any case" also means each character
+  lowercased on its own and each character upper- then lowercased on its own (so `ſ` matches `s`, `ς` matches `σ`).
+  While a path slam is active, a request whose raw target holds a `#` or whose raw path is longer than 4,096 characters
+  is refused (403) rather than matched on a cut path.
+- **A rule slam keeps its method.** A slammed rule is forced only for the method the slam carries; a slam that names a
+  path and a rule forces that rule only on that path and method. A slammed rule that reads the body
+  (`ssrf.metadata-host`, `money.negative-amount`) also answers a body the guard could not read whole as block mode
+  would, in observe mode (with `strictUploads`, an upload the adapter marked unscanned is refused).
 - **At most a day each time it is collected.** Each slam lasts the seconds the console gives it, capped at one day per
   answer; it stays on only while it stays on your console's list and is collected again. At most 100 at once. Every
   answer that carries a slam list replaces the whole list; an empty list (`slam: []`) clears every slam.

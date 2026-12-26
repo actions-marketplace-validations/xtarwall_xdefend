@@ -193,7 +193,12 @@ g := xdefend.New(xdefend.Options{Reporter: rep, Trap: &xdefend.Trap{Slam: true}}
 - **Slam** (`Trap.Slam: true`, off by default; never with `AllowBlock` false): a verified answer may deny the EXACT
   canonical path and the one method Xtarwall proved for your org (`HEAD` counts as `GET`; never the paths below it;
   `/`, wildcards, queries and fragments are refused) with a 403 in any mode, or force a slammed rule's 403 in observe
-  mode. Paths match in any case unless `Trap.CaseSensitivePaths`. Every answer carrying a slam list replaces the old
+  mode. Paths match in any case unless `Trap.CaseSensitivePaths`; the deny also takes the other plausible readings
+  (`;params` kept while dots resolve; `strings.ToLower` and `EqualFold`-style case beside JS `toLowerCase`; a raw `#` or
+  a raw path past 4,096 characters is refused while a path slam is active). A rule slam holds only for its method (and
+  its path, when it names one); a slammed body-reading rule (`ssrf.metadata-host`, `money.negative-amount`) answers a
+  body too large, in an unknown encoding, uninspectable or unscanned (strict uploads) with block mode's 413 / 415 / 403
+  in observe mode too. Every answer carrying a slam list replaces the old
   one (`[]` clears it). Each slam applied (`rule_slammed`) and each request a slam blocked (`slam_blocked`, also an
   `OnEvent` event) is sent to `<console>/api/defend/trap`, at most one a minute per (kind, source, slam) with a count.
   `g.Slam()` lists the slams in force; `conformance/slam-cases.json` (recorded from the JavaScript guard) is replayed
