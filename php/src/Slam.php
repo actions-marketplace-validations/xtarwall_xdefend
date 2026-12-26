@@ -303,6 +303,7 @@ final class Slam
      */
     public static function reportPath($url, bool $decoded = false): string
     {
+        Rules::load(); // a DecoyReporter may run where no guard was built yet (XD039C L4: pathMax unset = path '/')
         try {
             $url = is_string($url) ? Js::scrub($url) : '/';
             $raw = Js::slice(self::rawPathOf($url), (int) Rules::$C['pathMax']);

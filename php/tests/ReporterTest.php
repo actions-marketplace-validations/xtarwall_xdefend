@@ -605,3 +605,10 @@ T::test('XD039C M2: the shared store refuses a record over its byte cap instead 
         T::eq('small', $st->read('big')['k'] ?? null, 'the old record stays');
     });
 });
+
+T::test('XD039C L4: reportPath works in a fresh process where no guard was built (a decoy page or canary script)', static function (): void {
+    $code = 'error_reporting(E_ALL); ini_set("display_errors", "1"); require ' . var_export(realpath(__DIR__ . '/../src/autoload.php'), true)
+        . '; echo XDefend\Slam::reportPath("/wp-admin/setup.php;jsessionid=1?x=1");';
+    $out = (string) shell_exec(escapeshellarg(PHP_BINARY) . ' -n -r ' . escapeshellarg($code) . ' 2>&1');
+    T::eq('/wp-admin/setup.php', $out);
+});

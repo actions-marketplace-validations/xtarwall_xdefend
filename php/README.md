@@ -509,7 +509,8 @@ match to that object as a PII-light array (`ip`, `asn`, `country`, `userAgent` <
 raw target with the query and every raw or encoded `;params` cut; never a body, query, cookie or other header) and
 applies only answers the reporter verified and handed back through its `XDefend\Sink`, bounded again: `mode`
 (`observe` / `block`; never block with `allowBlock => false`), the console toggles in `disable`, at most 1,000
-`block` addresses for 1 s .. a day, and, only with `'trap' => ['slam' => true]`, the slam list. `consoleUrl`,
+`block` addresses for 1 s .. a day (in their own table, also with a shared store: the store's decoy-block caps never
+apply to them and they never use its room), and, only with `'trap' => ['slam' => true]`, the slam list. `consoleUrl`,
 `orgId`, `tripKey` and `fetch` on the guard are refused: they belong to the network plug-in
 `xtarwall/xdefend-console` (php/console, not on Packagist yet; see below). New methods: `pull()`, `drain($seconds)`, `slam()`,
 `consoleDisabled()`, `local()`.
@@ -532,8 +533,10 @@ applies only answers the reporter verified and handed back through its `XDefend\
   toggles, slams; blocks like decoy blocks) is carried to later requests through the shared store (`sharedState`,
   APCu or a folder: one locked `console` record, merged per field, kept 7 days). Without a store there, `onError` is told once that console answers
   hold for the request that pulled them only.
-- **Front controllers:** a path slam on `/admin` also covers `/index.php/admin` (the path after the first `*.php`
-  segment is read too, as Symfony / Laravel `getPathInfo()` and plain `PATH_INFO` route it).
+- **Front controllers:** a path slam on `/admin` also covers `/index.php/admin`, `/a.php/../index.php/admin`
+  (`%2e%2e` too) and `/x.php/index.php/admin`: after dot segments are resolved and `;params` cut, the path after EVERY
+  `*.php` segment of every reading is read too, as Symfony / Laravel `getPathInfo()`, plain `PATH_INFO` and nginx
+  `try_files` route it.
 
 ### xtarwall/xdefend-console (php/console): the network plug-in
 
@@ -549,7 +552,7 @@ after the response** (`fastcgi_finish_request()` first under PHP-FPM, `litespeed
 `'finishRequest' => false` turns that off), within ONE deadline (`timeoutMs`, default 3 s, over connect, TLS and the
 whole answer). curl never uses a proxy (http_proxy / https_proxy / ALL_PROXY ignored), never follows a redirect, speaks
 http / https only, asks for identity encoding and cuts an answer past 1 MB. The pull has its own slot: a stalled event
-POST never delays it. Answers apply only when the signature verifies over the exact bytes, inside +-300 s, for your org,
+POST never delays sending it (its answer is applied when that round's sends end, within `timeoutMs`). Answers apply only when the signature verifies over the exact bytes, inside +-300 s, for your org,
 and each field only when it is not older than the newest answer that carried it.
 
 Under PHP-FPM / mod_php / CGI the shared store (`sharedState`, the same folder or APCu as the guard) carries the pull
