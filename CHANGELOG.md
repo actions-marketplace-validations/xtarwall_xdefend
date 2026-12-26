@@ -18,6 +18,17 @@
   `xdefend.SlamPath`. Response tripwire hits and `body.unscanned` refusals are reported too; an identity deny never is;
   the hint line is not printed with a reporter. Replays `conformance/slam-cases.json`. Decoy touches are not reported
   from Go yet.
+- **Go console and slam, review round on the same PR:** with `CoalesceMs` 0 and every in-flight slot taken, waiting
+  events no longer re-arm a zero timer in a loop (one CPU core and the request-path lock): they wait in one FIFO and a
+  finishing POST hands its slot to the oldest; a first send that fails keeps its 2 s backoff with `CoalesceMs` 0 too;
+  trap events and pulls now hold the same `MaxInFlight` slots as events, so at most `MaxInFlight` replies (1 MB each)
+  are buffered at once; dropped events (too many sources, one network's share, too many trap events) reach `OnError`
+  once a second with a count, never once per request on the request goroutine; the guard reports block-table refusals
+  after releasing its lock (once per console answer), so a slow or re-entrant `OnError` cannot stall or deadlock
+  requests. `xdefend.CanonPath` / `SlamPath` lowercase exactly as JavaScript's `toLowerCase` (U+0130 to "i" + U+0307,
+  and the final-sigma rule), on both the slam and the request side; `conformance/slam-cases.json` gains slamPath and
+  decision cases for both rules (Python's `str.lower()` already agreed). Letters newer than a runtime's Unicode tables
+  still follow that runtime (JS on Node 20 and 24 differ there too).
 - **Python: console reporting and slam (opt-in), as in JavaScript (roadmap p23, part 1).** A new separate distribution
   `xdefend-console` (`python/console/`, package `xdefend_console`, standard library only) is the only Python code that
   talks to the network: `create_console_reporter` (signed events to `/api/defend/event`, signed pulls to
