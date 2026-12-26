@@ -162,6 +162,35 @@ jobs:
           XDEFEND_REQUIRE_FRAMEWORKS=1 php tests/run.php
       - name: The PHP IDNA table is the JVM one (generated from go/idna_table.go)
         run: cmp php/resources/idna.txt jvm/src/main/resources/com/xtarwall/xdefend/idna.txt
+      - name: PHP console package (xtarwall/xdefend-console, ext-curl) against the core in this checkout
+        working-directory: php/console
+        run: |
+          php -r 'exit(function_exists("curl_multi_init") ? 0 : 1);'
+          php tests/run.php
+          composer validate --strict --no-check-lock
+      - name: The console's DECLARED core floor is not older than the core version (lower bound only, never a range max)
+        run: |
+          python3 - <<'PY'
+          import json, re, sys
+          core = json.load(open("package.json"))["version"]  # the repo tag Packagist reads for xtarwall/xdefend
+          req = json.load(open("php/console/composer.json"))["require"].get("xtarwall/xdefend")
+          if not isinstance(req, str):
+              sys.exit("php/console/composer.json does not require xtarwall/xdefend")
+          lows = []
+          for alt in req.split("||"):  # every alternative's lower bound; the floor is the LOWEST of them, never a max
+              first = alt.strip().split()[0] if alt.strip() else ""
+              m = re.fullmatch(r"(?:>=|\^|~)?v?(\d+)\.(\d+)\.(\d+)", first)
+              if not m:
+                  sys.exit("cannot read a lower bound from xtarwall/xdefend " + repr(req))
+              lows.append(tuple(int(x) for x in m.groups()))
+          floor = min(lows)
+          have = tuple(int(x) for x in core.split("-")[0].split("."))
+          if floor < have:
+              sys.exit("xtarwall/xdefend-console requires xtarwall/xdefend " + req + ", older than the core " + core)
+          if floor < (0, 1, 11):
+              sys.exit("xtarwall/xdefend-console needs the core with XDefend\\Reporter (0.1.11+), declares " + req)
+          print("console floor", ".".join(map(str, floor)), ">= core", core)
+          PY
 
   # the APCu store against the REAL extension (XDefend 0.1.8 item 3): the store tests, the replay counter and a php -S
   # run (one process, so APCu carries state across its fresh-per-request PHP states). XDEFEND_REQUIRE_APCU=1 makes a

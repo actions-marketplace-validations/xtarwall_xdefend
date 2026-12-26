@@ -1,0 +1,27 @@
+{
+    "name": "xtarwall/xdefend-console",
+    "description": "Xtarwall console plug-in for the XDefend PHP guard: the only XDefend package for PHP with network code. Signed, minimal rule-match events, console answers verified before they apply (mode, toggles, blocks, slams), signed decoy touch reports.",
+    "type": "library",
+    "license": "Apache-2.0",
+    "keywords": ["security", "waf", "xdefend", "xtarwall", "console", "honeypot", "decoy", "appsec"],
+    "homepage": "https://xtarwall.com/security/",
+    "support": {
+        "issues": "https://github.com/xtarwall/xdefend/issues",
+        "source": "https://github.com/xtarwall/xdefend"
+    },
+    "require": {
+        "php": ">=8.2",
+        "ext-curl": "*",
+        "ext-json": "*",
+        "xtarwall/xdefend": ">=0.1.11 <0.2"
+    },
+    "autoload": {
+        "psr-4": { "XDefend\\Console\\": "src/" }
+    },
+    "scripts": {
+        "test": "php tests/run.php"
+    },
+    "config": {
+        "sort-packages": true
+    }
+}
