@@ -122,7 +122,7 @@ export interface LiveReporter {
 /** A path or a shipped rule Xtarwall proved for your organisation, as the guard holds it once applied. */
 export interface Slam { id: string; path: string | null; method: string; ruleId: string | null; until: number }
 
-/** No reporter = local-only mode (this package has no network code). The console's settings (consoleUrl, orgId,
+/** No reporter = local-only mode (the library has no network code; the optional front door in front/ is a separate server). The console's settings (consoleUrl, orgId,
  *  tripKey and the network function) belong to the reporter; given here, they throw. */
 export type LiveGuardOptions = LiveGuardBaseOptions & { reporter?: LiveReporter };
 
