@@ -203,6 +203,10 @@ func (g *Guard) InfoFrom(r *http.Request) (info Info, unread string) {
 	}
 	if unread == "too-large" && !g.tooLargeOn || unread == "encoding" && !g.encodingOn || unread == "unscanned" && !g.unscannedOn {
 		unread = ""
+		info.bodyUnread = true // a slammed body-reading rule still refuses it (Decide)
+	}
+	if bv.uninspectable && !g.uninspectOn {
+		info.bodyUnread = true
 	}
 	return info, unread
 }

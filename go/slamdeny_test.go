@@ -142,3 +142,93 @@ func TestSlamUnserialisableBodyRefused(t *testing.T) {
 		}
 	}
 }
+
+// XD031D (REVIEW-XD-PR89): an unread body is refused under a slammed body-reading rule whatever the Disable toggles say
+// (body.too-large off keeps large uploads working; it must not let a padded body past a slammed rule), in any mode;
+// without a slam the toggle keeps the request going.
+func TestSlamUnreadBodyRefusedWithItsToggleOff(t *testing.T) {
+	pad := `{"pad":"` + strings.Repeat("a", 4096) + `","amount":-5}`
+	cases := []struct {
+		name, disable, ct, ce, body string
+	}{
+		{"too large", "body.too-large", "application/json", "", pad},
+		{"encoding", "body.encoding", "application/json", "br", `{"amount":-5}`},
+		{"uninspectable", "body.uninspectable", "application/json; charset=klingon", "", `{"amount":-5}`},
+	}
+	for _, c := range cases {
+		for _, mode := range []Mode{Observe, Block} {
+			for _, slam := range []bool{true, false} {
+				rep := &fakeReporter{}
+				g := New(Options{Reporter: rep, Trap: &Trap{Slam: true}, Hints: Bool(false), Mode: mode, MaxRead: 1024, Disable: []string{c.disable}})
+				if slam {
+					rep.apply(map[string]any{"slam": []any{map[string]any{"id": slamID, "seconds": 60.0, "ruleId": "money.negative-amount", "method": "POST"}}})
+				}
+				h := g.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) }))
+				r := httptest.NewRequest("POST", "/pay", strings.NewReader(c.body))
+				r.Header.Set("Content-Type", c.ct)
+				if c.ce != "" {
+					r.Header.Set("Content-Encoding", c.ce)
+				}
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, r)
+				want := 200
+				if slam {
+					want = 403
+				}
+				if w.Code != want {
+					t.Errorf("%s / %s / slam %v: %d, want %d", c.name, mode, slam, w.Code, want)
+				}
+			}
+		}
+	}
+}
+
+// XD031D M4: a body-rule slam on a guard with body inspection off is warned once per slam (slam_ineffective) and never
+// refuses a body; a request with no body, or a guard that inspects bodies, is not warned.
+func TestSlamIneffectiveWarnedOncePerSlam(t *testing.T) {
+	var errs []string
+	rep := &fakeReporter{}
+	g := New(Options{Reporter: rep, Trap: &Trap{Slam: true}, Hints: Bool(false), InspectBody: Bool(false),
+		OnError: func(e error) { errs = append(errs, e.Error()) }})
+	slam := map[string]any{"slam": []any{map[string]any{"id": slamID, "seconds": 60.0, "ruleId": "money.negative-amount", "method": "POST"}}}
+	rep.apply(slam)
+	h := g.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) }))
+	post := func(target, body string) int {
+		r := httptest.NewRequest("POST", target, strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code
+	}
+	count := func() (n int) {
+		for _, e := range errs {
+			if strings.HasPrefix(e, "slam_ineffective: body inspection off") {
+				n++
+			}
+		}
+		return
+	}
+	if c := post("/pay", `{"amount":-5}`); c != 200 {
+		t.Fatalf("never refused: %d", c)
+	}
+	post("/pay", `{"amount":-5}`)
+	if c := post("/pay?amount=-5", ""); c != 403 {
+		t.Fatalf("the query half still enforces: %d", c)
+	}
+	rep.apply(slam) // the console resends it
+	post("/pay", `{"amount":-5}`)
+	if n := count(); n != 1 {
+		t.Fatalf("warned %d times, want 1: %v", n, errs)
+	}
+	var errs2 []string
+	rep2 := &fakeReporter{}
+	g2 := New(Options{Reporter: rep2, Trap: &Trap{Slam: true}, Hints: Bool(false), OnError: func(e error) { errs2 = append(errs2, e.Error()) }})
+	rep2.apply(slam)
+	if d := g2.Decide(Info{Method: "POST", URL: "/pay", Headers: http.Header{"content-length": {"12"}}, Body: `{"amount":5}`}); d.Respond != nil || len(errs2) != 0 {
+		t.Fatalf("inspection on: %+v %v", d, errs2)
+	}
+	g.Decide(Info{Method: "POST", URL: "/pay", Headers: http.Header{}})
+	if n := count(); n != 1 {
+		t.Fatalf("a request with no body is not warned: %v", errs)
+	}
+}

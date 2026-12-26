@@ -123,6 +123,7 @@ type consoleSide struct {
 	state        atomic.Pointer[consoleState]
 	applyMu      sync.Mutex      // serialises answers (each one replaces the state built from the last)
 	slamSeen     map[string]bool // under g.mu
+	slamWarned   map[string]bool // slam IDs already warned as unenforceable on the body (slam_ineffective), under g.mu
 	trapSeenTab  *omap[*trapSeen]
 	trapDrops    int     // trap events dropped since the last report (under g.mu)
 	trapDropAt   float64 // when that report went to OnError (under g.mu)
@@ -313,6 +314,7 @@ func (g *Guard) setupConsole(o Options) {
 		c.consoleToggl[id] = true
 	}
 	c.slamSeen = map[string]bool{}
+	c.slamWarned = map[string]bool{}
 	c.trapSeenTab = newOmap[*trapSeen]()
 	c.state.Store(&consoleState{})
 	if o.Trap != nil {

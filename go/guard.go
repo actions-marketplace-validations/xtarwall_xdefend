@@ -60,6 +60,9 @@ type Info struct {
 	Body any
 	// Request (optional): the framework's own request, handed only to a contain Trap.Identify (InfoFrom fills it).
 	Request *http.Request
+	// bodyUnread (InfoFrom): the body was not read whole (past MaxRead, a content encoding, an unscanned part) or was
+	// read the wrong way, and an operator Disable toggle dropped that mark: a slammed body-reading rule still refuses it
+	bodyUnread bool
 }
 
 // Response is the answer the guard gives instead of your handler.
@@ -970,6 +973,11 @@ func (g *Guard) Decide(info Info) (d Decision) {
 			slamBody = slamBody || sr[id]
 		}
 		forcedBody = !blocking && slamBody
+		if slamBody && !g.inspectBody {
+			// body inspection off: the slammed body rule cannot see a body this request carries (warned once per slam,
+			// never refused: that would refuse every body for the slam's lifetime)
+			g.slamIneffective(info, ctx0, sl, sr)
+		}
 		if len(sr) > 0 {
 			for _, x := range g.rules {
 				if sr[x.ID] {
@@ -1000,6 +1008,11 @@ func (g *Guard) Decide(info Info) (d Decision) {
 	bodyCut := false
 	if slamBody && g.inspectBody && !isViews && info.Body != nil {
 		bodyCut = newRequestContext(&info, true, g.maxBody).truncated
+	}
+	// InfoFrom's unread mark dropped by a Disable toggle (body.too-large off keeps large uploads working): still unread
+	// for a slammed body-reading rule, refused in any mode as guard.js bodyCut does
+	if slamBody && g.inspectBody && info.bodyUnread {
+		bodyCut = true
 	}
 	match := func(rs []Rule) *Rule {
 		if isViews {
@@ -1119,4 +1132,47 @@ func (g *Guard) inspectDecoys(info Info) (hit *DecoyHit) {
 		}
 	}()
 	return g.decoys.Inspect(info)
+}
+
+// slamIneffective: a slammed body-reading rule covers a request carrying a body (Content-Length > 0 or
+// Transfer-Encoding) while body inspection is off. ONE OnError warning per slam (by ID), never a refusal.
+func (g *Guard) slamIneffective(info Info, ctx *requestContext, sl []SlamEntry, sr map[string]bool) {
+	defer func() { _ = recover() }() // a warning only: never changes the answer
+	if ctx == nil {
+		return
+	}
+	has := info.Request != nil && (info.Request.ContentLength > 0 || len(info.Request.TransferEncoding) > 0)
+	if !has {
+		cl, err := strconv.ParseInt(strings.TrimSpace(ctx.header("content-length")), 10, 64)
+		has = err == nil && cl > 0 || strings.TrimSpace(ctx.header("transfer-encoding")) != ""
+	}
+	if !has {
+		return
+	}
+	c := &g.console
+	var names []string
+	g.mu.Lock()
+	for _, s := range sl {
+		if s.RuleID == "" || !sr[s.RuleID] || c.slamWarned[s.ID] {
+			continue
+		}
+		body := false
+		for _, id := range slamBodyRules {
+			body = body || id == s.RuleID
+		}
+		if !body {
+			continue
+		}
+		if len(c.slamWarned) >= slamSeenMax {
+			c.slamWarned = map[string]bool{}
+		}
+		c.slamWarned[s.ID] = true
+		names = append(names, s.RuleID)
+	}
+	g.mu.Unlock()
+	if len(names) == 0 {
+		return
+	}
+	g.onError(errorString("slam_ineffective: body inspection off: a slam on a body-reading rule (" + strings.Join(names, ", ") +
+		") cannot see request bodies on this guard; only the rest of the rule (path, query) is enforced. Turn body inspection on (InspectBody) to enforce it on bodies"))
 }
