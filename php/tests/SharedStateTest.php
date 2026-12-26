@@ -1230,6 +1230,15 @@ function xdHostileTiming(array &$errs, int $net): array
         });
     }
     T::eq(XDefend\SharedState::RECORDS, count(glob($dir . '/*-r-*.json') ?: []), 'every record written, full');
+    if (!getenv('XD029P_NOSYNC')) { // XD029P experiment switch: TEMPORARY
+    // the fill above just wrote 256 records (~6 MB) the disk has not written yet; flush them now, so the timed decoy
+    // writes below measure the library, not this setup's own write-back still in flight (XD029P)
+    foreach (glob($dir . '/*-r-*.json') ?: [] as $f) {
+        $h = fopen($f, 'r+b');
+        fsync($h);
+        fclose($h);
+    }
+    }
     // the untimed warm-up: one clean request and one decoy hit through fresh guards
     T::eq(null, xdSharedGuard($dir, $errs)->decide(xdReq('/', $net . '.200.1.7'))['respond'], 'warm-up clean passes');
     T::eq(404, xdSharedGuard($dir, $errs)->decide(xdReq('/admin-old', $net . '.200.1.8'))['respond']['status'] ?? null, 'warm-up decoy');
