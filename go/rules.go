@@ -739,7 +739,8 @@ type requestContext struct {
 	malformed           bool
 	headers             http.Header
 	body                string
-	bodyObj             any // a parsed JSON object or array, walked whole by the SSRF rule
+	bodyObj             any  // a parsed JSON object or array, walked whole by the SSRF rule
+	truncated           bool // the body text was cut at maxBody (rules.js requestContext truncated)
 }
 
 // headerOf is headers[name] (as given, lower case, or canonical); a list's first value; "" when missing.
@@ -761,20 +762,21 @@ func headerOf(h http.Header, name string) string {
 func (c *requestContext) header(name string) string { return headerOf(c.headers, name) }
 
 // normalizeBody turns Info.Body into the body text and, for a parsed object or array, the value the SSRF rule walks.
+// maxBody < 0: the whole text (newRequestContext cuts it and records whether it cut).
 func normalizeBody(b any, maxBody int) (string, any) {
 	switch x := b.(type) {
 	case nil:
 		return "", nil
 	case string:
-		return jsSlice(x, maxBody), nil
+		return cutBody(x, maxBody), nil
 	case []byte:
-		return jsSlice(utf8Text(x), maxBody), nil
+		return cutBody(utf8Text(x), maxBody), nil
 	case parsedJSON:
 		return parsedBody(x.v, maxBody)
 	case json.RawMessage:
 		v, err := jsonParse(string(x))
 		if err != nil {
-			return jsSlice(utf8Text(x), maxBody), nil
+			return cutBody(utf8Text(x), maxBody), nil
 		}
 		return parsedBody(v, maxBody)
 	default:
@@ -789,11 +791,19 @@ func normalizeBody(b any, maxBody int) (string, any) {
 func parsedBody(v any, maxBody int) (string, any) {
 	switch x := v.(type) {
 	case jsObject, []any:
-		return jsSlice(jsonStringify(x), maxBody), x
+		return cutBody(jsonStringify(x), maxBody), x
 	case string:
-		return jsSlice(x, maxBody), nil // the app parsed a JSON string: a string body, as in JS
+		return cutBody(x, maxBody), nil // the app parsed a JSON string: a string body, as in JS
 	}
 	return "", nil // a number, true, false or null: JS inspects no body
+}
+
+// cutBody is jsSlice, or the whole text when maxBody < 0.
+func cutBody(s string, maxBody int) string {
+	if maxBody < 0 {
+		return s
+	}
+	return jsSlice(s, maxBody)
 }
 
 func clampMaxBody(mb int) int {
@@ -859,7 +869,8 @@ func newRequestContext(info *Info, inspectBody bool, maxBody int) *requestContex
 	rawQuery = jsSlice(rawQuery, spec.Constants.QueryMax)
 	c := &requestContext{headers: info.Headers}
 	if inspectBody {
-		c.body, c.bodyObj = normalizeBody(info.Body, maxBody)
+		full, obj := normalizeBody(info.Body, -1)
+		c.body, c.bodyObj, c.truncated = jsSlice(full, maxBody), obj, jsLen(full) > maxBody
 	}
 	var rawParts []string
 	if rawQuery != "" {

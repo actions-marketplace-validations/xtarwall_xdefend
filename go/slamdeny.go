@@ -102,6 +102,61 @@ func slamUnreadable(url string) bool {
 	return jsLen(raw) > spec.Constants.PathMax
 }
 
+// slamQueryLong: a raw query (absolute form handled, before decoding) longer than the query cap the rules read (UTF-16
+// units, as JS counts). While a slammed RULE covers the request it is refused, never matched on a cut query.
+func slamQueryLong(url string) bool {
+	raw := url
+	if raw == "" {
+		raw = "/"
+	}
+	if isAbsoluteTarget(raw) {
+		raw = absolutePathSearch(raw)
+	}
+	if h := strings.IndexByte(raw, '#'); h >= 0 {
+		raw = raw[:h]
+	}
+	q := strings.IndexByte(raw, '?')
+	return q >= 0 && jsLen(raw[q+1:]) > spec.Constants.QueryMax
+}
+
+// slamAbsoluteSplit: an absolute-form target a path slam cannot read one way (guard.js slamAbsoluteSplit): an empty
+// authority ("http:///admin": WHATWG takes "admin" as the host, net/http routes "/admin"), a '\' in the authority, or a
+// WHATWG path that differs from the raw text after the authority (each percent-decoded once, then CanonPath with case
+// kept). A target the WHATWG parser rejects is read by its raw text alone, so it cannot disagree.
+func slamAbsoluteSplit(url string) bool {
+	if !isAbsoluteTarget(url) {
+		return false
+	}
+	rest := url[strings.Index(url, "://")+3:]
+	ai := strings.IndexAny(rest, "/?#")
+	auth := rest
+	if ai >= 0 {
+		auth = rest[:ai]
+	}
+	if auth == "" || strings.IndexByte(auth, '\\') >= 0 {
+		return true
+	}
+	after := "/"
+	if ai >= 0 {
+		if rest[ai] == '/' {
+			after = rest[ai:]
+		} else {
+			after = "/" + rest[ai:]
+		}
+	}
+	w, err := whatwgPathSearch(url)
+	if err != nil {
+		return false
+	}
+	read := func(s string) string {
+		if q := strings.IndexAny(s, "?#"); q >= 0 {
+			s = s[:q]
+		}
+		return CanonPath(lenientDecode(s), true)
+	}
+	return read(w) != read(after)
+}
+
 // slamBodyRules: the rules that read the request body (rules.json "procedure" names the body): a slam on one of them
 // applies the block-mode body refusals in observe mode too (a body it could not read whole is refused).
 var slamBodyRules = []string{"ssrf.metadata-host", "money.negative-amount"}

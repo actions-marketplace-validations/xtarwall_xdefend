@@ -88,3 +88,28 @@ func TestSlamCutTargetAndPublicState(t *testing.T) {
 		t.Fatalf("public slam state %+v", st)
 	}
 }
+
+// XD031 fix round (HIGH): the forced refusal of a body read the wrong way under a slammed body-reading rule applies
+// even when another (observe-only) rule matched: observe mode, unknown charset, a path that hits probe.secret-file.
+func TestSlamForcedBodyRefusalWithOtherRuleMatched(t *testing.T) {
+	for _, c := range []struct {
+		rule string
+		want int
+	}{{"money.negative-amount", 403}, {"ssrf.metadata-host", 403}, {"probe.scanner-ua", 200}} {
+		var events []Event
+		rep := &fakeReporter{}
+		g := New(Options{Reporter: rep, Trap: &Trap{Slam: true}, Hints: Bool(false), OnEvent: func(e Event) { events = append(events, e) }})
+		rep.apply(map[string]any{"slam": []any{map[string]any{"id": slamID, "seconds": 60.0, "ruleId": c.rule, "method": "POST"}}})
+		h := g.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) }))
+		r := httptest.NewRequest("POST", "/.env?x=1", strings.NewReader("x"))
+		r.Header.Set("Content-Type", "text/plain; charset=klingon")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != c.want {
+			t.Errorf("%s: %d, want %d", c.rule, w.Code, c.want)
+		}
+		if len(events) == 0 || events[0].RuleID != "probe.secret-file" || events[0].Action != "observed" {
+			t.Errorf("%s: the matched rule is reported as observed: %+v", c.rule, events)
+		}
+	}
+}
