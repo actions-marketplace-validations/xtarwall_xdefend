@@ -1,7 +1,8 @@
 # XDefend for PHP
 
 The XDefend in-app request guard for PHP 8.2+, with the same decisions as the JavaScript guard (`conformance/cases.json`,
-100%). No dependencies, no network code: every request is checked in your own PHP process and nothing leaves it.
+100%). No dependencies, no network code: every request is checked in your own PHP process and nothing leaves it (an optional
+console reporter, a separate package, is the only part that sends anything).
 
 - **observe** (the default): a match lets the request through and is recorded (one exception: a request to a decoy
   route is still answered 404 by the guard; the toucher is never blocked in observe mode).
@@ -499,6 +500,38 @@ $guard = XDefend\XDefend::create([
   own worker); in a single long-running process without APCu there is no wait unless you set `maxConcurrent` (then it
   caps that process). Never under `php -S`. No free slot = no wait.
 - `$guard->contain()` returns `['on', 'tarpit', 'hooks']` (counters). No network code is added.
+
+## Console reporting and slam (opt-in, needs a reporter)
+
+The core package still has **no network code** (a test scans `src/` for any socket, curl or URL read). With
+`'reporter' => $r` (any `XDefend\Reporter`: attach / event / trap / tick / pull / drain) the guard hands each rule
+match to that object as a PII-light array (`ip`, `asn`, `country`, `userAgent` <= 512, `method`, `path`: built from the
+raw target with the query and every raw or encoded `;params` cut; never a body, query, cookie or other header) and
+applies only answers the reporter verified and handed back through its `XDefend\Sink`, bounded again: `mode`
+(`observe` / `block`; never block with `allowBlock => false`), the console toggles in `disable`, at most 1,000
+`block` addresses for 1 s .. a day, and, only with `'trap' => ['slam' => true]`, the slam list. `consoleUrl`,
+`orgId`, `tripKey` and `fetch` on the guard are refused: they belong to the network plug-in
+`xtarwall/xdefend-console` (php/console, not published yet). New methods: `pull()`, `drain($seconds)`, `slam()`,
+`consoleDisabled()`, `local()`.
+
+- **Slam** (as guard.js and the Go / JVM / Rust / Ruby ports; `conformance/slam-cases.json` is replayed whole): a
+  proven path + method (HEAD hits a GET slam) is denied in any mode, compared over every reading (R1/R2 and both raw
+  `;params` readings) under the folds F1 (JS `toLowerCase`, İ and final sigma) / F2 / F3; the folds come from
+  `resources/case.txt` (V8's case data, written by `resources/gen-case.mjs`), so they need no mbstring or intl. A
+  slammed rule blocks in observe mode too. While any slam is active a raw `#` or a path past the cap is refused;
+  while a slammed rule (or path slam) covers the request a query past the cap or an absolute form read two ways is
+  refused, and so is any rule-engine error (403 whatever the toggles say). `rule_slammed` goes once per id and trap
+  events one per (kind, source, slam) a minute with a count. `'caseSensitivePaths' => true` under `trap` compares
+  case-preserved paths.
+- **Body refusals under a slammed body rule** (`money.negative-amount`, `ssrf.metadata-host`): observe mode applies
+  the block-mode answers (413 / 415 / 403), and a body no rule could read whole is 403 `body.unscanned` in any mode: a
+  body past `maxBody`, nested past 10,000 or cyclic, an opaque binary body or multipart part, a body shorter than its
+  Content-Length or with no input, and a mark an operator toggle dropped. With body inspection off a slammed body rule
+  is never a refusal; `onError` is told once per slam. Without a slam nothing changes.
+- **Per-request PHP:** under PHP-FPM / mod_php / CGI the guard is built afresh per request, so console state (mode,
+  toggles, slams; blocks like decoy blocks) is carried to later requests through the shared store (`sharedState`,
+  APCu or a folder: one locked `console` record). Without a store there, `onError` is told once that console answers
+  hold for the request that pulled them only.
 
 ## How it reads the body
 

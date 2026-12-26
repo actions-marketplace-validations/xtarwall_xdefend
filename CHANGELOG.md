@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- **Console reporting + slam in the PHP core (XD039; Composer `xtarwall/xdefend`, needs 0.1.11).** Still no network
+  code in `php/src` (a test scans it for sockets, curl and URL reads, and for any use of the console package).
+  - `'reporter' => $r` takes an `XDefend\Reporter` (attach / event / trap / tick / pull / drain): each rule match as a
+    PII-light array (path from the raw target, every raw or encoded `;params` cut) and answers applied only through
+    its `XDefend\Sink` after the reporter verified them, bounded again (mode, console toggles, at most 1,000 blocks
+    for 1 s .. a day, and with `'trap' => ['slam' => true]` the slam list). New: `pull()`, `drain()`, `slam()`,
+    `consoleDisabled()`, `local()`. `consoleUrl` / `orgId` / `tripKey` / `fetch` stay refused; `trap.slam` is no
+    longer refused.
+  - Slam as guard.js and the Go / JVM / Rust / Ruby ports, `conformance/slam-cases.json` replayed whole; folds from a
+    V8 case table (`php/resources/case.txt`, `gen-case.mjs`), so `php -n` folds İ and final sigma as JS does. Any
+    rule-engine error while a slammed rule covers the request is 403 whatever the toggles; an unbuilt request too.
+  - Under a slammed body rule observe mode applies the block-mode body refusals (413 / 415 / 403), also for a body cut
+    at maxBody, nested past 10,000 or cyclic, an opaque binary body or part, a short body or no input (new adapter mark
+    `bodyUnread`), and when an operator toggle dropped that answer. body.unscanned and response tripwire hits reach
+    the reporter too; an identity deny never does.
+  - Console state is carried across requests (PHP-FPM / mod_php / CGI) through the shared store (one `console`
+    record); console blocks are persisted like decoy blocks. Without a store there `onError` is told once.
+
 - **Console reporting + slam in the Ruby core (XD038; gem `xdefend`, needs 0.1.11).** Still no network code in the gem
   (a test scans `lib/` and what `require "xdefend"` loads).
   - `reporter:` takes an object with attach / event / tick / pull / drain (optional trap): it gets each rule match as a
