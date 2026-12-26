@@ -251,19 +251,32 @@ jobs:
           dotnet pack src/Xtarwall.XDefend/Xtarwall.XDefend.csproj -c Release --no-build -o "$RUNNER_TEMP/nupkg"
           dotnet pack src/Xtarwall.XDefend.Console/Xtarwall.XDefend.Console.csproj -c Release --no-build -o "$RUNNER_TEMP/nupkg"
           ls -l "$RUNNER_TEMP/nupkg"
-      - name: Console package's core floor is not older than the core version
+      - name: The core carries the console package's API (core version >= console floor, packed dependency too)
         run: |
           python3 - <<'PY'
-          import re, sys
+          import os, re, sys
           core = re.search(r"<Version>([^<]+)</Version>", open("dotnet/src/Xtarwall.XDefend/Xtarwall.XDefend.csproj").read())
           dep = re.search(r"<XDefendCoreMinVersion>([^<]+)</XDefendCoreMinVersion>", open("dotnet/src/Xtarwall.XDefend.Console/Xtarwall.XDefend.Console.csproj").read())
           if not core or not dep:
               sys.exit("could not read the core <Version> or the console's <XDefendCoreMinVersion>")
           c, d = core.group(1).strip(), dep.group(1).strip()
           v = lambda s: tuple(int(x) for x in s.split("-")[0].split("."))
-          if v(d) < v(c):
-              sys.exit("Xtarwall.XDefend.Console XDefendCoreMinVersion " + d + " is older than the core " + c)
-          print("console core floor", d, ">= core", c)
+          # the console packs a dependency on the in-tree core <Version> (ProjectReference): that core must carry the API
+          if v(c) < v(d):
+              sys.exit("core <Version> " + c + " is older than Xtarwall.XDefend.Console XDefendCoreMinVersion " + d + ": the packed console would depend on a core without its API")
+          import glob, zipfile
+          pk = glob.glob(os.path.join(os.environ["RUNNER_TEMP"], "nupkg", "Xtarwall.XDefend.Console.*.nupkg"))
+          if len(pk) != 1:
+              sys.exit("expected one packed Xtarwall.XDefend.Console nupkg, found " + str(pk))
+          z = zipfile.ZipFile(pk[0])
+          spec = z.read([n for n in z.namelist() if n.endswith(".nuspec")][0]).decode("utf-8")
+          deps = re.findall(r'<dependency id="Xtarwall\.XDefend" version="\[?([0-9][^",\]\)]*)', spec)
+          if not deps:
+              sys.exit("the packed console nuspec has no Xtarwall.XDefend dependency")
+          for x in deps:
+              if v(x) < v(d):
+                  sys.exit("the packed console depends on Xtarwall.XDefend >= " + x + ", older than its floor " + d)
+          print("core", c, ">= console floor", d, "; packed console depends on Xtarwall.XDefend >=", ", ".join(sorted(set(deps))))
           PY
 
   action:

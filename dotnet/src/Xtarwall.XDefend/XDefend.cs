@@ -1456,7 +1456,9 @@ public sealed partial class XDefend
     }
 
     /// <summary>the request declares a body: Content-Length over 0 or any Transfer-Encoding (go bodyDeclared)</summary>
-    private static bool declaredBody(Request r) => r.contentLength > 0 || r.headers.ContainsKey("transfer-encoding");
+    // an unknown length (-1: HTTP/2 or HTTP/3 with no Content-Length) counts as declared, as Go does; the middleware passes
+    // Body(null, 0) for a request that cannot have a body
+    private static bool declaredBody(Request r) => r.contentLength != 0 || r.headers.ContainsKey("transfer-encoding");
 
     private async ValueTask<(BodyViews, string)> readPlain(Inspection ins, string kind, string enc, Reader rd, string ct, long cl, bool declared)
     {

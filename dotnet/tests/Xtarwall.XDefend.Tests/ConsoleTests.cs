@@ -390,6 +390,12 @@ public class ConsoleTests
         Response r = g.Answer(Post(g, drained, 12));
         Assert.NotNull(r);
         Assert.Equal(403, r.Status);
+        // an HTTP/2 body with no Content-Length (-1, never a Transfer-Encoding header) that an outer layer drained
+        var drainedH2 = new MemoryStream(Encoding.ASCII.GetBytes("{\"amount\":5}"));
+        drainedH2.Position = drainedH2.Length;
+        Response rh2 = g.Answer(Post(g, drainedH2, -1));
+        Assert.NotNull(rh2);
+        Assert.Equal(403, rh2.Status);
         Response r2 = g.Answer(Post(g, new MemoryStream(Encoding.ASCII.GetBytes("{\"amount\":5}")), 64)); // short of its length
         Assert.NotNull(r2);
         Assert.Equal(403, r2.Status);

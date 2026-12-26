@@ -104,8 +104,8 @@
   path); the old per-touch `onError` on the outstanding and retry-wait caps is gone.
 - **New package `Xtarwall.XDefend.Console` 0.1.0 (dotnet/src/Xtarwall.XDefend.Console, XD036 part 2): the console
   plug-in for the .NET guard, the only XDefend code for .NET that talks to the network.** Needs the core with the
-  `IReporter` API (publish `Xtarwall.XDefend` 0.1.11 first; CI checks the console's core floor is not older than the
-  core version).
+  `IReporter` API (the .NET core is now 0.1.11 in the tree; publish `Xtarwall.XDefend` 0.1.11 first. CI fails when the core version is
+  below the console's floor or the packed console nupkg depends on an older core).
   - `ConsoleReporter` (`Options.Reporter`): signed events / pulls / trap events, answers applied only when the one
     signature header verifies over the exact body, inside +-300 s, at most 1 MB declared and read, for our org;
     per-field watermarks and one early re-pull; coalescing per (rule, action, guard source key) with the two-tier share
