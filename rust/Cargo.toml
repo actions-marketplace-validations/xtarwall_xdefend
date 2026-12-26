@@ -15,14 +15,16 @@ include = ["src/**/*.rs", "tests/**", "rules.json", "README.md", "LICENSE", "NOT
 [features]
 default = []
 # a tower Layer: axum, hyper, and anything built on tower / http 1.x
-tower = ["dep:http", "dep:http-body", "dep:http-body-util", "dep:bytes", "dep:tower-service", "dep:tower-layer"]
+tower = ["dep:tokio", "dep:http", "dep:http-body", "dep:http-body-util", "dep:bytes", "dep:tower-service", "dep:tower-layer"]
 # actix-web 4 middleware
-actix = ["dep:actix-web", "dep:futures-util", "dep:bytes"]
+actix = ["dep:tokio", "dep:actix-web", "dep:futures-util", "dep:bytes"]
 # the tower Layer plus axum's own extensions: the peer from ConnectInfo<SocketAddr>, the path from OriginalUri
 axum = ["tower", "dep:axum"]
 
 [dependencies]
 regex = "1.10"
+# the tarpit's timer in the tower / actix adapters (both already run on tokio); never in the core
+tokio = { version = "1", optional = true, default-features = false, features = ["time", "rt"] }
 http = { version = "1", optional = true }
 http-body = { version = "1", optional = true }
 http-body-util = { version = "0.1", optional = true }

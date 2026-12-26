@@ -1027,9 +1027,11 @@ minute caps, a running limit per hook, and one tarpit wait per source; the notes
 | JavaScript / TypeScript | yes | yes | the reference (`guard.js`); a hook promise not settled after `trap.hookTimeoutMs` (default 30 s) is counted failed |
 | Python | yes | yes | `contain=True`, `trap={...}` (snake or camel case); see [python/README.md](python/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
 | Go | yes | yes | `Contain: true`, `Trap: &xdefend.Trap{...}`; see [go/README.md](go/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
+| Java / Kotlin | yes | yes | `contain(true)`, `trap(new Trap()...)`; the Servlet filter (Spring Boot too) waits sync (`tarpitSyncMax`: 1 at once by default, at most 8), Ktor / coroutines use `tarpitAsync`; see [jvm/README.md](jvm/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
+| .NET | yes | yes | `Contain(true)`, `Trap(new Trap()...)`; async tarpit in the ASP.NET Core middleware (`RequestAborted` ends it); sync `Action` hooks on their own threads (at most 32 at once, 8 kept for rotate); see [dotnet/README.md](dotnet/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
+| Rust | yes | yes (`tower` / `actix`) | `contain: true`, `trap: Some(Trap {..})`; see [rust/README.md](rust/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
 | Ruby (Rack, Rails, Sinatra) | yes | yes | `contain: true`, `trap: {...}`; hooks on their own threads (no time limit: a Ruby thread cannot be stopped safely); the tarpit sleeps a server thread, 1 at once unless `max_concurrent` is set, none when `rack.multithread` is false; see [ruby/README.md](ruby/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
 | PHP (plain, PSR-15, Laravel, Symfony) | yes | yes | `'contain' => true`, `'trap' => [...]`; no threads, so hooks run after the response (shutdown + `fastcgi_finish_request`, Laravel `terminate`, Symfony `kernel.terminate`, or `$guard->runContain()`), rotate then isolate then evict, a stalled hook holds the next ones and the worker; dedupe, caps and the tarpit's count go through the APCu shared store (no APCu: no tarpit wait unless `maxConcurrent`; none under `php -S`); see [php/README.md](php/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
-| Java / Kotlin, .NET, Rust | not yet | not yet | |
 | Front door (proxy, forward-auth) | not yet | not yet | |
 
 ## Options

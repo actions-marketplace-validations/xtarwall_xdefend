@@ -6,11 +6,20 @@ public final class Decision {
 
     private final Response respond;
     private final String rule;
+    private final boolean tarpit;
 
-    Decision(Response respond, String rule) {
+    Decision(Response respond, String rule) { this(respond, rule, false); }
+
+    Decision(Response respond, String rule, boolean tarpit) {
         this.respond = respond;
         this.rule = rule;
+        this.tarpit = tarpit;
     }
+
+    /** true = contain's tarpit is on and this answer (a decoy route's 404, an already-blocked source's 403) should go out
+     *  after one bounded wait: call {@link XDefend#tarpit(String)} (sync) or {@link XDefend#tarpitAsync(String)} first.
+     *  The servlet filter does this itself. */
+    public boolean tarpit() { return tarpit; }
 
     /** the answer to send instead of your handler (403, 404 / 401 for a decoy, 429), or null to let the request through */
     public Response respond() { return respond; }
