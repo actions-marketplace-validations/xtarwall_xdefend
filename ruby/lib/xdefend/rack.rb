@@ -445,7 +445,7 @@ module XDefend
             # closed so an un-scanned over-cap body is not released (F5 sibling).
             unread = guard.strict_uploads? && !guard.too_large_on? && guard.unscanned_on? ? "unscanned" : "too-large"
           elsif scan
-            views, unread = read_multipart(env, input, scan, ct)
+            views, unread = read_multipart(env, input, scan, ct, guard, info, cl, declared)
             info["body_unread"] = true if scan.unscanned? # an opaque part: unread for a slammed body rule
             # strict uploads, enabled-aware so the downstream gate cannot drop the block (F5). A part the guard could
             # not fully inspect - an opaque binary part (scan.unscanned?) OR a scanned field past the read budget
@@ -488,9 +488,13 @@ module XDefend
         begin
           data = begin
             read_into(input, spool, cap + 1)
-          rescue StandardError
-            info["body_unread"] = true
+          rescue Rules::TIMEOUT_ERROR
             raise
+          rescue StandardError => e
+            # a read error: the body was never read whole (a slammed body rule refuses it); the app gets the rest
+            info["body_unread"] = true
+            guard.on_error(e)
+            return [nil, nil]
           end
           info["body_unread"] = true if (declared && data.empty?) || (cl && data.bytesize < [cl, cap + 1].min)
           # past the cap nothing more is read or spooled: block mode answers 413, observe mode hands the app the rest
@@ -535,12 +539,22 @@ module XDefend
         (env[SPOOLS] ||= []) << spool.file
       end
 
-      def self.read_multipart(env, input, scan, ct)
+      # guard / info / cl / declared: a read error, a declared body that gave no bytes or fewer than its Content-Length
+      # are marked body_unread (a slammed body rule refuses it)
+      def self.read_multipart(env, input, scan, ct, guard = nil, info = {}, cl = nil, declared = false)
         spool = Spool.new
         rest = input
         begin
           loop do
-            chunk = input.read(CHUNK)
+            chunk = begin
+              input.read(CHUNK)
+            rescue Rules::TIMEOUT_ERROR
+              raise
+            rescue StandardError => e
+              info["body_unread"] = true
+              guard&.on_error(e)
+              return [nil, nil]
+            end
             break if chunk.nil? || chunk.empty?
             chunk = chunk.b
             spool.write(chunk)
@@ -553,6 +567,7 @@ module XDefend
           keep_spool(env, spool)
         end
         return [nil, "too-large"] if scan.over_limit? # block: 413; observe: the rest goes to the app uninspected
+        info["body_unread"] = true if (declared && scan.seen.zero?) || (cl && scan.seen < cl)
         scan.feed("".b, true)
         return [nil, nil] if scan.seen.zero?
         views, unread = scan.result

@@ -166,7 +166,7 @@ module XDefend
     HTTP_TRANSPORT = lambda do |url, headers, body, timeout_s|
       u = URI.parse(url)
       deadline = Console.mono + timeout_s
-      http = Net::HTTP.new(u.host, u.port, nil) # nil: never a proxy (no http_proxy / https_proxy from the environment)
+      http = Net::HTTP.new(u.hostname, u.port, nil) # nil: never a proxy (no http_proxy / https_proxy from the environment)
       http.use_ssl = u.scheme == "https"
       http.open_timeout = http.read_timeout = http.write_timeout = timeout_s
       http.keep_alive_timeout = 0
@@ -176,12 +176,17 @@ module XDefend
         left = deadline - Console.mono
         sleep(left) if left.positive?
         timed_out = true
-        begin
-          sock = http.instance_variable_get(:@socket)
-          io = sock.respond_to?(:io) ? sock.io : sock
-          io&.close
-        rescue StandardError
-          nil
+        # past the deadline: keep closing until the exchange ends (killed in ensure), so a socket that only appears after
+        # a slow connect or TLS handshake is closed too
+        loop do
+          begin
+            sock = http.instance_variable_get(:@socket)
+            io = sock.respond_to?(:io) ? sock.io : sock
+            io.close if io && !io.closed?
+          rescue StandardError
+            nil
+          end
+          sleep 0.01
         end
       end
       begin

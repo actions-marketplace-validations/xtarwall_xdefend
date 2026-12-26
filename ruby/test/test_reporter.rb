@@ -247,6 +247,16 @@ class TestReporter < Minitest::Test
     assert_equal 403, app.call(rack_env("", "application/json", cl: 10))[0], "consumed"
     assert_equal 403, app.call(rack_env("", "application/json", cl: 10, input: false))[0], "no input"
     assert_equal 200, app.call(rack_env('{"amount":5}', "application/json"))[0], "readable"
+    assert_equal 403, app.call(rack_env("", "multipart/form-data; boundary=XyZ", cl: 100))[0], "multipart consumed"
+    broken = rack_env("x", "application/json", cl: 10)
+    broken["rack.input"] = Object.new.tap { |o| def o.read(*) = raise(IOError, "boom") }
+    assert_equal 403, app.call(broken)[0], "read error"
+    errors = []
+    g3, = guard(on_error: ->(e) { errors << e })
+    broken2 = rack_env("x", "application/json", cl: 10)
+    broken2["rack.input"] = Object.new.tap { |o| def o.read(*) = raise(IOError, "boom") }
+    assert_equal 200, XDefend::Rack.new(->(_env) { [200, {}, ["ok"]] }, g3).call(broken2)[0], "read error, no slam"
+    assert(errors.any? { |e| e.message == "boom" })
     g2, = guard
     assert_equal 200, XDefend::Rack.new(->(_env) { [200, {}, ["ok"]] }, g2).call(rack_env(bin, "application/octet-stream"))[0]
   end
