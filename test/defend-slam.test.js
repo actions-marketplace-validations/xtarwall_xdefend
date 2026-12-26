@@ -225,6 +225,16 @@ test("XD031D M1: the built-in Worker marks a content-encoded, non-UTF-8 or doubl
   assert.equal((await post(gzipSync(neg), { "content-type": "application/json", "content-encoding": "gzip" })).status, 200, "no slam: unchanged");
 });
 
+test("XD031D M1 regression guard: with NO slam, a block-mode Worker still reads and matches a JSON body whose headers carry a problem (as main did)", async () => {
+  const g = createLiveGuard({ mode: "block", allowBlock: true, hints: false, workerInspectBody: true });
+  const h = g.worker(async () => new Response("ok"));
+  const post = (body, headers) => h(new Request("https://h.example/pay", { method: "POST", headers: { "cf-connecting-ip": "203.0.113.41", ...headers }, body }), {}, {});
+  const neg = '{"amount":-5}', pos = '{"amount":5}';
+  assert.equal((await post(neg, { "content-type": "application/json; charset=windows-1252" })).status, 403, "windows-1252 label: still read, still matched");
+  assert.equal((await post(neg, { "content-type": "application/json, text/plain" })).status, 403, "two Content-Type values: still read, still matched");
+  assert.equal((await post(pos, { "content-type": "application/json; charset=windows-1252" })).status, 200, "a clean body with that label is not refused without a slam");
+});
+
 test("XD031D M1: the Worker's header checks stay in step with front/shared.js bodyText (any problem there is unread here)", async () => {
   const f = fakeReporter();
   const g = createLiveGuard({ reporter: f.r, trap: { slam: true }, hints: false, workerInspectBody: true });

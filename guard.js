@@ -1809,12 +1809,14 @@ export function createLiveGuard(opts = {}) {
           // stream, still content-encoded, a charset other than UTF-8 / ASCII or two of them, two Content-Type values)
           // is marked info.bodyTruncated: a slammed body-reading rule refuses it (403) rather than wave it on
           const max = workerBodyOpts.maxBody || CONSTANTS.maxBodyDefault;
-          if (/^application\/json\b/i.test(request.headers.get("content-type") || "") && !workerBodyProblem(request.headers) && Number(request.headers.get("content-length") || "0") <= max) {
+          if (/^application\/json\b/i.test(request.headers.get("content-type") || "") && Number(request.headers.get("content-length") || "0") <= max) {
             try {
               const { bytes, more } = await workerReadPrefix(request.clone().body, max);
-              // NULs removed, as front/shared.js bodyText's UTF-8 view: the ASCII inside a UTF-16 body is still read
+              // NULs removed, as front/shared.js bodyText's UTF-8 view: the ASCII inside a UTF-16 body is still read.
+              // A header problem (encoding, charset, two Content-Types) still reads this UTF-8 view, as main always did
+              // (no slam: the rules keep seeing it); it only adds the unread mark for a slammed body-reading rule
               info.body = new TextDecoder().decode(bytes.length > max ? bytes.subarray(0, max) : bytes).replace(/\0/g, "");
-              if (more) info.bodyTruncated = true;
+              if (more || workerBodyProblem(request.headers)) info.bodyTruncated = true;
             } catch (e) { onError(e); info.bodyTruncated = true; }
           } else info.bodyTruncated = true;
         }
