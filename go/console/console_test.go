@@ -450,29 +450,59 @@ func TestOutstandingCaps(t *testing.T) {
 		}
 	}))
 	defer slow.Close()
-	var dropped atomic.Int32
+	var errMu sync.Mutex
+	var errs []string
 	rep := newRep(t, slow.URL, func(o *Options) {
 		o.TimeoutMs = num(3000)
 		o.CoalesceMs = num(60000)
 		o.OnError = func(e error) {
-			if strings.Contains(e.Error(), "dropped") {
-				dropped.Add(1)
-			}
+			errMu.Lock()
+			errs = append(errs, e.Error())
+			errMu.Unlock()
 		}
 	})
+	drops := func() [3]int {
+		rep.mu.Lock()
+		defer rep.mu.Unlock()
+		return rep.drops
+	}
 	for i := 0; i < 300; i++ {
 		rep.Trap("slam_blocked", xdefend.TrapInfo{IP: "203.0.113.9"})
 	}
-	if d := dropped.Load(); d != 300-maxTraps {
+	if d := drops()[dropTraps]; d != 300-maxTraps {
 		t.Fatalf("trap cap: %d dropped, want %d", d, 300-maxTraps)
 	}
-	dropped.Store(0)
 	// one IPv6 /48 can never take more than its share of the 5,000-source table
 	for i := 0; i < 600; i++ {
 		rep.Event("probe.secret-file", "observed", xdefend.ReportInfo{IP: "2001:db8:1:" + strconv.FormatInt(int64(i), 16) + "::1", Path: "/.env"})
 	}
-	if d := dropped.Load(); d != 600-maxPerNetwork {
+	if d := drops()[dropNetwork]; d != 600-maxPerNetwork {
 		t.Fatalf("per-network share: %d dropped, want %d", d, 600-maxPerNetwork)
+	}
+	// never one OnError per dropped event on the request goroutine: one report per reason, a second later
+	errMu.Lock()
+	early := len(errs)
+	errMu.Unlock()
+	if early != 0 {
+		t.Fatalf("OnError ran on the request path: %d calls", early)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		errMu.Lock()
+		joined := strings.Join(errs, "\n")
+		n := len(errs)
+		errMu.Unlock()
+		if strings.Contains(joined, "too many trap events waiting; 44 events dropped") &&
+			strings.Contains(joined, "too many sources waiting from one network; 288 events dropped") {
+			if n != 2 {
+				t.Fatalf("one aggregated report per reason, got %d: %s", n, joined)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("aggregated drop reports: %q", joined)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	rep.mu.Lock()
 	n := len(rep.entries)
@@ -555,5 +585,136 @@ func TestRuleSlammedWithoutPathOrSource(t *testing.T) {
 	}
 	if _, ok := src["ip"]; ok || b["kind"] != "rule_slammed" {
 		t.Fatalf("rule_slammed has no source ip: %s", tr[0].body)
+	}
+}
+
+// gatedConsole answers 200 {} once gate is closed (or after 20 s) and records the peak number of requests in flight.
+func gatedConsole(t *testing.T) (srv *httptest.Server, gate chan struct{}, peak *atomic.Int32, paths func() map[string]int) {
+	gate = make(chan struct{})
+	peak = &atomic.Int32{}
+	var cur atomic.Int32
+	var mu sync.Mutex
+	seen := map[string]int{}
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		n := cur.Add(1)
+		for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
+		}
+		mu.Lock()
+		seen[r.URL.Path]++
+		mu.Unlock()
+		select {
+		case <-gate:
+		case <-time.After(20 * time.Second):
+		}
+		cur.Add(-1)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv, gate, peak, func() map[string]int {
+		mu.Lock()
+		defer mu.Unlock()
+		out := map[string]int{}
+		for k, v := range seen {
+			out[k] = v
+		}
+		return out
+	}
+}
+
+// review XD030 M1: CoalesceMs 0 + a slow console + a full in-flight cap must not spin on r.mu (the request path's lock).
+func TestSlowConsoleCoalesceZeroNoBusyLoop(t *testing.T) {
+	srv, gate, peak, _ := gatedConsole(t)
+	var reads atomic.Int64
+	rep := newRep(t, srv.URL, func(o *Options) {
+		o.CoalesceMs = num(0)
+		o.MaxInFlight = 1
+		o.TimeoutMs = num(30000)
+		o.Now = func() float64 { reads.Add(1); return float64(time.Now().UnixNano()) / 1e6 }
+	})
+	ip := func(i int) string { return "10." + strconv.Itoa(i) + ".0.1" }
+	for i := 0; i < 200; i++ {
+		rep.Event("probe.secret-file", "observed", xdefend.ReportInfo{IP: ip(i), Path: "/.env"})
+	}
+	time.Sleep(300 * time.Millisecond)
+	reads.Store(0)
+	time.Sleep(time.Second)
+	if n := reads.Load(); n > 2000 { // the spin read the clock ~1.45 million times a second
+		t.Fatalf("busy loop while the console is slow: %d clock reads in 1 s", n)
+	}
+	start := time.Now()
+	for i := 0; i < 1000; i++ {
+		rep.Event("probe.secret-file", "observed", xdefend.ReportInfo{IP: ip(i % 200), Path: "/.env"})
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("1,000 Event calls took %v with a slow console", d)
+	}
+	if p := peak.Load(); p > 1 {
+		t.Fatalf("in flight %d > MaxInFlight 1", p)
+	}
+	close(gate)
+	if !rep.Drain(20 * time.Second) {
+		t.Fatal("drain")
+	}
+}
+
+// review XD030 M1 (second half): with CoalesceMs 0 the first send's retry still waits its 2 s backoff (here x0.1).
+func TestFirstRetryKeepsBackoffWithCoalesceZero(t *testing.T) {
+	var mu sync.Mutex
+	var at []time.Time
+	fc := newConsole(t, func(p string) (int, string, []byte) {
+		mu.Lock()
+		defer mu.Unlock()
+		at = append(at, time.Now())
+		if len(at) == 1 {
+			return 503, "", nil
+		}
+		return 200, "", []byte(`{}`)
+	})
+	rep := newRep(t, fc.srv.URL, func(o *Options) { o.CoalesceMs = num(0) })
+	rep.delayScale = 0.1
+	rep.Event("probe.secret-file", "observed", xdefend.ReportInfo{IP: "203.0.113.9", Path: "/.env"})
+	if !rep.Drain(5 * time.Second) {
+		t.Fatal("drain")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(at) != 2 {
+		t.Fatalf("calls %d, want 2", len(at))
+	}
+	if gap := at[1].Sub(at[0]); gap < 150*time.Millisecond {
+		t.Fatalf("first retry after %v, want the 2 s backoff (x0.1)", gap)
+	}
+}
+
+// review XD030 LOW: trap events and pulls hold the same MaxInFlight slots as events (bounded reply buffering).
+func TestTrapsAndPullsShareInFlightCap(t *testing.T) {
+	srv, gate, peak, paths := gatedConsole(t)
+	rep := newRep(t, srv.URL, func(o *Options) {
+		o.MaxInFlight = 2
+		o.PullSeconds = num(30)
+		o.TimeoutMs = num(30000)
+	})
+	for i := 0; i < 10; i++ {
+		rep.Trap("slam_blocked", xdefend.TrapInfo{IP: "203.0.113." + strconv.Itoa(i)})
+	}
+	rep.Pull()
+	for i := 0; i < 3; i++ {
+		rep.Event("probe.secret-file", "observed", xdefend.ReportInfo{IP: "198.51.100." + strconv.Itoa(i), Path: "/.env"})
+	}
+	time.Sleep(300 * time.Millisecond)
+	if p := peak.Load(); p > 2 {
+		t.Fatalf("in flight %d > MaxInFlight 2", p)
+	}
+	close(gate)
+	if !rep.Drain(10 * time.Second) {
+		t.Fatal("drain")
+	}
+	if p := peak.Load(); p > 2 {
+		t.Fatalf("in flight %d > MaxInFlight 2", p)
+	}
+	got := paths()
+	if got["/api/defend/trap"] != 10 || got["/api/defend/pull"] != 1 || got["/api/defend/event"] != 3 {
+		t.Fatalf("posts %v", got)
 	}
 }

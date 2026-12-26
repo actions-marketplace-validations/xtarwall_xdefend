@@ -126,7 +126,10 @@ type Reporter struct {
 	sink      *xdefend.Sink
 	entries   map[string]*entry
 	perNet    map[string]int
-	inFlight  int
+	inFlight  int      // every POST (events, trap events, pulls) holds one of the maxInFlight slots
+	waitQ     []func() // FIFO of work waiting for a slot; a finishing POST hands its slot to the head (never a busy loop)
+	drops     [3]int   // events dropped since the last report (sources, one network, trap events): OnError once a second
+	dropTimer bool
 	lastPull  float64
 	pulling   bool
 	traps     int
@@ -143,6 +146,9 @@ type entry struct {
 	pending        int
 	retries        int
 	timer          bool
+	waiting        bool    // queued in waitQ for a slot (no timer is armed meanwhile)
+	sending        bool    // a POST of it is in flight: never closed (deleted) meanwhile
+	notBefore      float64 // the next send waits until then (the retry backoff)
 	sentAt         float64
 	firstAt        float64
 }
@@ -546,13 +552,13 @@ func (r *Reporter) Event(ruleID, action string, info xdefend.ReportInfo) {
 	e := r.entries[k]
 	if e == nil {
 		if len(r.entries) >= maxSources {
+			r.dropLocked(dropSources)
 			r.mu.Unlock()
-			r.onError(errors.New("console reporter: too many distinct sources waiting; event dropped"))
 			return
 		}
 		if nw != "-" && r.perNet[nw] >= maxPerNetwork {
+			r.dropLocked(dropNetwork)
 			r.mu.Unlock()
-			r.onError(errors.New("console reporter: too many sources waiting from one network; event dropped"))
 			return
 		}
 		t := r.now()
@@ -578,11 +584,12 @@ func (r *Reporter) Event(ruleID, action string, info xdefend.ReportInfo) {
 
 func (r *Reporter) schedule(e *entry, minMs float64) {
 	r.mu.Lock()
-	if e.timer {
+	if e.timer || e.waiting {
 		r.mu.Unlock()
 		return
 	}
-	wait := math.Max(math.Max(minMs*r.delayScale, e.sentAt+r.coalesceMs-r.now()), 0)
+	t := r.now()
+	wait := math.Max(math.Max(minMs*r.delayScale, e.sentAt+r.coalesceMs-t), math.Max(e.notBefore-t, 0))
 	e.timer = true
 	r.mu.Unlock()
 	r.after(ms(wait), func() {
@@ -596,7 +603,7 @@ func (r *Reporter) schedule(e *entry, minMs float64) {
 func (r *Reporter) flush(e *entry) {
 	r.mu.Lock()
 	if e.pending <= 0 {
-		if r.entries[e.k] == e {
+		if !e.sending && r.entries[e.k] == e {
 			delete(r.entries, e.k)
 			if e.net != "-" {
 				if r.perNet[e.net]--; r.perNet[e.net] <= 0 {
@@ -607,45 +614,114 @@ func (r *Reporter) flush(e *entry) {
 		r.mu.Unlock()
 		return
 	}
+	t := r.now()
+	if t < e.notBefore { // a timer armed before a failed send fired early: keep the retry backoff
+		r.mu.Unlock()
+		r.schedule(e, 0)
+		return
+	}
 	n := e.pending
 	e.pending = 0
-	t := r.now()
 	e.sentAt, e.firstAt = t, t
 	r.mu.Unlock()
 	r.send(e, n)
 	r.schedule(e, 0)
 }
 
+// send posts n matches of e now when a slot is free; with every slot taken the matches wait in e (and e once in the
+// FIFO) until a finishing POST hands its slot over (sendHeld). No timer re-arms meanwhile, so a slow console with
+// CoalesceMs 0 cannot turn the waiting entries into a busy loop on r.mu (the lock Event takes on the request path).
 func (r *Reporter) send(e *entry, n int) {
 	r.mu.Lock()
 	if r.inFlight >= r.maxInFlight {
 		e.pending += n
+		if !e.waiting {
+			e.waiting = true
+			r.waitQ = append(r.waitQ, func() { r.sendHeld(e) })
+		}
 		r.mu.Unlock()
-		r.schedule(e, 0)
 		return
 	}
 	r.inFlight++
+	e.sending = true
+	r.mu.Unlock()
+	r.postEvent(e, n)
+}
+
+// sendHeld runs with a slot handed over by release: it sends what e collected while it waited, or passes the slot on.
+func (r *Reporter) sendHeld(e *entry) {
+	r.mu.Lock()
+	e.waiting = false
+	n := e.pending
+	t := r.now()
+	if n <= 0 || t < e.notBefore {
+		r.mu.Unlock()
+		r.release()
+		r.schedule(e, 0)
+		return
+	}
+	e.pending = 0
+	e.sending = true
+	e.sentAt, e.firstAt = t, t
+	r.mu.Unlock()
+	r.postEvent(e, n)
+	r.schedule(e, 0)
+}
+
+// acquire takes a slot for one POST, or queues f to run (holding the slot) when one is released.
+func (r *Reporter) acquire(f func()) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.inFlight < r.maxInFlight {
+		r.inFlight++
+		return true
+	}
+	r.waitQ = append(r.waitQ, f)
+	return false
+}
+
+// release ends one POST: its slot goes straight to the oldest waiting work, or back to the pool.
+func (r *Reporter) release() {
+	r.mu.Lock()
+	if len(r.waitQ) == 0 {
+		r.inFlight--
+		r.mu.Unlock()
+		return
+	}
+	f := r.waitQ[0]
+	r.waitQ[0] = nil
+	r.waitQ = r.waitQ[1:]
+	r.running++ // counted for Drain before the lock is let go (goRun's own count would come a moment later)
+	r.mu.Unlock()
+	go r.runCounted(f)
+}
+
+// postEvent posts n matches of e holding a slot, then releases it; a retryable failure keeps the JS 2/4/8 s backoff.
+func (r *Reporter) postEvent(e *entry, n int) {
+	r.mu.Lock()
 	first := e.firstAt
 	r.mu.Unlock()
 	i := e.info
 	status := r.post(r.eventURL, eventBody{V: 1, OrgID: r.org, EventID: uuid4(), RuleID: e.ruleID, Action: e.action, Count: n,
 		ObservedAt: iso(first), Source: source{IP: i.IP, ASN: i.ASN, Country: i.Country, UserAgent: i.UserAgent, Method: i.Method, Path: i.Path}})
+	r.release()
 	r.mu.Lock()
-	r.inFlight--
+	e.sending = false
 	r.mu.Unlock()
 	switch {
 	case retryable(status):
 		r.mu.Lock()
 		e.retries++
 		retry := e.retries <= eventRetries
-		var backoff float64
 		if retry {
 			e.pending += n
-			backoff = 1000 * math.Pow(2, float64(e.retries))
+			// notBefore, not a timer: the first send runs with e.timer still set, so a schedule here would return early
+			// and the later schedule(e, 0) would retry at once with CoalesceMs 0
+			e.notBefore = r.now() + 1000*math.Pow(2, float64(e.retries))*r.delayScale
 		}
 		r.mu.Unlock()
 		if retry {
-			r.schedule(e, backoff)
+			r.schedule(e, 0)
 		} else {
 			r.onError(fmt.Errorf("console reporter: event not accepted (status %d); %d dropped", status, n))
 		}
@@ -668,13 +744,19 @@ func (r *Reporter) maybePull() {
 	r.lastPull = r.now()
 	r.pulling = true
 	r.mu.Unlock()
-	r.goRun(func() {
+	pull := func() {
 		defer func() {
 			r.mu.Lock()
 			r.pulling = false
 			r.mu.Unlock()
 		}()
+		defer r.release()
 		r.post(r.pullURL, pullBody{V: 1, OrgID: r.org, Kind: "pull"})
+	}
+	r.goRun(func() {
+		if r.acquire(pull) { // a slot like every POST; queued (still "pulling") while all are taken
+			pull()
+		}
 	})
 }
 
@@ -701,8 +783,8 @@ func (r *Reporter) Trap(kind string, info xdefend.TrapInfo) {
 	}
 	r.mu.Lock()
 	if r.traps >= maxTraps {
+		r.dropLocked(dropTraps)
 		r.mu.Unlock()
-		r.onError(errors.New("console reporter: too many trap events waiting; event dropped"))
 		return
 	}
 	r.traps++
@@ -725,21 +807,63 @@ func (r *Reporter) Trap(kind string, info xdefend.TrapInfo) {
 			Method: cut(info.Method, methodMax), Path: cut(info.Path, pathMax)}}
 	var attempt func(i int)
 	attempt = func(i int) {
-		status := r.post(r.trapURL, body)
-		if retryable(status) && i < trapRetries {
-			r.after(ms(1000*math.Pow(2, float64(i))*r.delayScale), func() { attempt(i + 1) })
+		if !r.acquire(func() { r.trapPost(attempt, body, i) }) { // a slot like every POST
 			return
 		}
-		if retryable(status) {
-			r.onError(errors.New("console reporter: trap event not accepted; dropped"))
-		} else if status != http.StatusOK {
-			r.onError(fmt.Errorf("console reporter: trap event refused (status %d)", status))
-		}
-		r.mu.Lock()
-		r.traps--
-		r.mu.Unlock()
+		r.trapPost(attempt, body, i)
 	}
 	r.goRun(func() { attempt(0) })
+}
+
+// trapPost posts one trap event holding a slot; a retryable failure tries again later (a new slot each time).
+func (r *Reporter) trapPost(attempt func(int), body trapBody, i int) {
+	status := r.post(r.trapURL, body)
+	r.release()
+	if retryable(status) && i < trapRetries {
+		r.after(ms(1000*math.Pow(2, float64(i))*r.delayScale), func() { attempt(i + 1) })
+		return
+	}
+	if retryable(status) {
+		r.onError(errors.New("console reporter: trap event not accepted; dropped"))
+	} else if status != http.StatusOK {
+		r.onError(fmt.Errorf("console reporter: trap event refused (status %d)", status))
+	}
+	r.mu.Lock()
+	r.traps--
+	r.mu.Unlock()
+}
+
+const (
+	dropSources = iota
+	dropNetwork
+	dropTraps
+)
+
+var dropWhy = [3]string{"too many distinct sources waiting", "too many sources waiting from one network", "too many trap events waiting"}
+
+// dropLocked (r.mu held) counts one dropped event; the first drop of a quiet spell arms one report a second later, so a
+// flood calls OnError at most once a second and never on the request goroutine.
+func (r *Reporter) dropLocked(why int) {
+	r.drops[why]++
+	if r.dropTimer {
+		return
+	}
+	r.dropTimer = true
+	r.running++
+	time.AfterFunc(time.Second, func() { r.runCounted(r.reportDrops) })
+}
+
+func (r *Reporter) reportDrops() {
+	r.mu.Lock()
+	d := r.drops
+	r.drops = [3]int{}
+	r.dropTimer = false
+	r.mu.Unlock()
+	for why, n := range d {
+		if n > 0 {
+			r.onError(fmt.Errorf("console reporter: %s; %d events dropped", dropWhy[why], n))
+		}
+	}
 }
 
 // ---- wiring -----------------------------------------------------------------------------------------------------------
@@ -764,7 +888,7 @@ func (r *Reporter) Drain(timeout time.Duration) bool {
 	end := time.Now().Add(timeout)
 	for {
 		r.mu.Lock()
-		busy := len(r.entries) > 0 || r.inFlight > 0 || r.pulling || r.traps > 0 || r.running > 0
+		busy := len(r.entries) > 0 || r.inFlight > 0 || len(r.waitQ) > 0 || r.pulling || r.traps > 0 || r.running > 0
 		r.mu.Unlock()
 		if !busy {
 			return true
