@@ -155,9 +155,11 @@ guard = create_guard(mode="observe", decoys=decoys, reporter=create_console_repo
   `slam: []` clears; paths compare in one canonical form (`case_sensitive_paths=True` under `trap` if your routes are
   case-sensitive), and the deny also takes the other plausible readings (`;params` kept while dots resolve, each
   character lowercased or upper- then lowercased on its own; a raw `#` or a raw path past 4,096 characters is refused
-  while any slam is active). A rule slam holds only for its method (and its path, when it names one); a slammed
+  while any slam is active; an absolute-form target read two ways, such as `http:///admin`, while a path slam is). A rule slam holds only for its method (and its path, when it names one); a slammed
   body-reading rule (`ssrf.metadata-host`, `money.negative-amount`) answers a body read too large, in an unknown
-  encoding, uninspectable or unscanned (strict uploads) with block mode's 413 / 415 / 403 in observe mode too. Each slam applied (`rule_slammed`) and each request it blocked (`slam_blocked`) goes to the console
+  encoding, uninspectable or unscanned (strict uploads) with block mode's 413 / 415 / 403 in observe mode too, even when another rule matched observe-only (that rule stays the
+  decision's `rule`); a body handed to `decide` and cut at `max_body` under such a slam is refused in any mode (403,
+  `body.unscanned`), and a raw query past 8,192 characters is refused while a slammed rule covers the request. Each slam applied (`rule_slammed`) and each request it blocked (`slam_blocked`) goes to the console
   as a minimal trap event (one a minute per source and slam, with a count). `guard.trap()` returns `{"slam", "slams"}`.
   The decisions are checked against `conformance/slam-cases.json`, recorded from the JavaScript guard.
 - An identity deny-list hit is never reported (on_event only).

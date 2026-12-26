@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **Slam fix round (XD031 review items 1-4), in JavaScript, Python and Go, with new `conformance/slam-cases.json`
+  cases.** (HIGH) A slammed body-reading rule's forced body refusal in observe mode now applies even when another,
+  observe-only rule matched the same request (for example a query or path hitting an unrelated rule): the request gets
+  the refusal (403 for an unscanned / uninspectable body; Python and Go keep 413 / 415 for too large / encoding), the
+  matched rule stays the decision's rule and is reported once, as observed. A body cut at `maxBody` (16,384 UTF-16
+  units by default; a body handed to `decide` whole, never an adapter's views, which are read whole) under a slammed
+  body-reading rule is refused in any mode, strict uploads or not (403, rule `body.unscanned`, or the other rule that
+  matched); `requestContext` now reports `truncated`. A slammed rule never reads a cut query: while one covers the
+  request, a raw query past the 8,192-character cap is refused (403, `slam_blocked`, `ref` null). While a path slam is
+  active, an absolute-form target read two ways is refused the same way: an empty authority (`http:///admin`, which the
+  WHATWG parser reads as host `admin`, path `/`), a `\` in the authority, or a WHATWG path that differs from the raw
+  text after the authority (both read percent-decoded and canonicalised, so `http://h/x/../admin` still matches
+  normally). front/: `decideViews` refuses an unscanned body held back from the view loop when a view matched another
+  rule observe-only under a slammed body-reading rule (front reaches slam only through `guardOptions` with a reporter
+  and `trap`), deciding and reporting the match once.
 - **Slam hardening in every port with slam (JavaScript, Python, Go), recorded in `conformance/slam-cases.json`.** The
   reported canonical form (`slamPath` / `slam_path` / `SlamPath`) is unchanged; the DENY comparison is now a superset,
   so an app that routes a path another plausible way cannot slip past a slam: a request is denied when any of its

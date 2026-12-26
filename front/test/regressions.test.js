@@ -385,3 +385,19 @@ test("views: observe mode reports the match of the second view and lets the requ
   assert.equal(clean.d.respond, null);
   assert.equal(clean.d.rule, null);
 });
+
+test("XD031 fix round: decideViews refuses an unscanned body under a slammed body-reading rule even when a view matched another rule observe-only", async () => {
+  for (const [ruleId, want] of [["money.negative-amount", 403], ["probe.scanner-ua", null]]) {
+    const events = [];
+    let sink = null;
+    const reporter = { attach(s) { sink = s; }, event() {}, tick() {}, pull() {}, drain: async () => {} };
+    const g = createLiveGuard({ reporter, trap: { slam: true }, strictUploads: true, hints: false, rateLimit: false, onEvent: (e) => events.push(e) });
+    sink.apply({ slam: [{ id: "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b", seconds: 600, ruleId, method: "POST" }] });
+    const info = { method: "POST", url: "/.env", headers: { "user-agent": "t" }, ip: "203.0.113.40", unscanned: true };
+    const d = await decideViews(g, info, ["café", "cafÃ©"], { inspectBody: true, maxBody: MAX_BODY });
+    assert.equal(d.respond?.status ?? null, want, ruleId);
+    assert.equal(d.rule, "probe.secret-file");
+    // the matched rule is decided (and reported) once
+    assert.equal(events.filter((e) => e.type === "rule_match").length, 1, ruleId);
+  }
+});

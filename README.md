@@ -901,11 +901,16 @@ never applied, whatever the console sends; in local-only mode there is no consol
   `..` resolve (`/a/..;/../b` reaches a slam on `/a/b` as well as one on `/b`), and "any case" also means each character
   lowercased on its own and each character upper- then lowercased on its own (so `ſ` matches `s`, `ς` matches `σ`).
   While any slam is active, a request whose raw target holds a `#` or whose raw path is longer than 4,096 characters
-  is refused (403) rather than matched on a cut path.
+  is refused (403) rather than matched on a cut path; so is an absolute-form target (`GET http://host/p`) read two ways
+  while a path slam is active (an empty authority such as `http:///admin`, a `\` in the authority, or a WHATWG path
+  that differs from the raw text after the authority).
 - **A rule slam keeps its method.** A slammed rule is forced only for the method the slam carries; a slam that names a
   path and a rule forces that rule only on that path and method. A slammed rule that reads the body
   (`ssrf.metadata-host`, `money.negative-amount`) also answers a body the guard could not read whole as block mode
-  would, in observe mode (with `strictUploads`, an upload the adapter marked unscanned is refused).
+  would, in observe mode (with `strictUploads`, an upload the adapter marked unscanned is refused), even when another
+  rule matched the same request observe-only (403; that rule stays the decision's rule, reported as observed). A body
+  cut at `maxBody` under such a slam is refused in any mode (403, rule `body.unscanned`), and while any slammed rule
+  covers a request a raw query past 8,192 characters is refused (403) rather than read cut.
 - **At most a day each time it is collected.** Each slam lasts the seconds the console gives it, capped at one day per
   answer; it stays on only while it stays on your console's list and is collected again. At most 100 at once. Every
   answer that carries a slam list replaces the whole list; an empty list (`slam: []`) clears every slam.
