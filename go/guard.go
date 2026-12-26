@@ -921,19 +921,20 @@ func (g *Guard) Decide(info Info) (d Decision) {
 		ctx0 = newRequestContext(&one, false, g.maxBody)
 	}
 	forcedBody := false
-	if len(sl) > 0 {
-		// a target a path slam cannot read whole (a raw '#', or a raw path past the path cap) is refused while a path
-		// slam is active: never matched on a cut path (ref "": no one slam proved it)
-		cut := false
-		for i := range sl {
-			if sl[i].Path != "" {
-				cut = slamUnreadable(info.URL)
-				break
-			}
+	var sf [][]string
+	slamForms := func() [][]string { // once per request, only when a slam needs it
+		if sf == nil {
+			sf = slamRequestForms(ctx0.path, g.console.slamCase)
 		}
+		return sf
+	}
+	if len(sl) > 0 {
+		// a target a slam cannot read whole (a raw '#', or a raw path past the path cap) is refused while any slam is
+		// active: never matched on a cut path, by a path slam or a forced rule (ref "": no one slam proved it)
+		cut := slamUnreadable(info.URL)
 		var sp *SlamEntry
 		if !cut {
-			sp = g.slamPathHit(ctx0, sl)
+			sp = g.slamPathHit(ctx0, sl, slamForms)
 		}
 		if cut || sp != nil {
 			ref := ""
@@ -948,7 +949,7 @@ func (g *Guard) Decide(info Info) (d Decision) {
 	rules := g.rules
 	var forcedRules []Rule
 	if len(sl) > 0 {
-		sr := g.slamRulesFor(ctx0, sl)
+		sr := g.slamRulesFor(ctx0, sl, slamForms)
 		for _, id := range slamBodyRules {
 			forcedBody = forcedBody || (!blocking && sr[id])
 		}

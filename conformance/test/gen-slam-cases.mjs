@@ -80,7 +80,7 @@ const D = [
   ["empty-param-dots-stripped", [{ path: "/b", method: "GET" }], { method: "GET", url: "/a/;/../b" }],
   ["params-kept-other", [{ path: "/c", method: "GET" }], { method: "GET", url: "/a/..;/../b" }],
   ["params-kept-trailing", [{ path: "/a/b", method: "GET" }], { method: "GET", url: "/a/x;y/../b;z" }],
-  // XD031: never matched on a cut path: a raw '#' or a raw path past the path cap is refused while a path slam is active
+  // XD031: never matched on a cut path: a raw '#' or a raw path past the path cap is refused while any slam is active
   ["hash-with-slam", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/x#/../admin" }],
   ["hash-in-query-with-slam", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/ok?a=#b" }],
   ["hash-rule-slam-only", [{ ruleId: "probe.secret-file", method: "GET" }], { method: "GET", url: "/ok#x" }],

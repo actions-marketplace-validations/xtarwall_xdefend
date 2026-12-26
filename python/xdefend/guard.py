@@ -253,10 +253,15 @@ def slam_readings(p):
     return [r1] if r1 == r2 else [r1, r2]
 
 
-def _slam_fold_hit(readings, s, case_sensitive):
+def slam_request_forms(p, case_sensitive=False):
+    """every reading of a request path under every fold, computed ONCE per request (then compared with each slam)"""
+    return [slam_folds(r, case_sensitive) for r in slam_readings(p)]
+
+
+def _slam_fold_hit(forms, s):
     folds = s.get("folds") or ()
-    for r in readings:
-        for a, b in zip(slam_folds(r, case_sensitive), folds):
+    for f in forms:
+        for a, b in zip(f, folds):
             if a == b:
                 return True
     return False
@@ -265,7 +270,7 @@ def _slam_fold_hit(readings, s, case_sensitive):
 def slam_unreadable(url):
     """a raw request target a slam cannot read whole: a raw '#' anywhere (servers differ on where the path ends), or a
     raw path (absolute form handled, query removed, before decoding) longer than the path cap the rules read (UTF-16
-    units, as JS counts). While a path slam is active such a request is refused, never matched on a cut path."""
+    units, as JS counts). While any slam is active such a request is refused, never matched on a cut path."""
     raw = url if isinstance(url, str) and url != "" else ("/" if not url else str(url))
     if "#" in raw:
         return True
@@ -579,31 +584,27 @@ class Guard(object):
         t = self._now()
         return [s for s in self._slams if s["until"] > t]
 
-    def _slam_path_hit(self, ctx, lst):
+    def _slam_path_hit(self, ctx, lst, forms):
         """a PATH-ONLY slam the request reaches under any reading and fold (slam_readings / slam_folds) with the slam's
         one method (HEAD hits a GET slam); EXACT, never the paths below it. An entry with a rule too denies only through
         that rule (_slam_rules_for)."""
         m = str(ctx.method or "").upper()
-        rd = None
         for s in lst:
             if s["path"] and not s["ruleId"] and (s["method"] == m or (s["method"] == "GET" and m == "HEAD")):
-                rd = rd if rd is not None else slam_readings(ctx.path)
-                if _slam_fold_hit(rd, s, self._slam_case):
+                if _slam_fold_hit(forms(), s):
                     return s
         return None
 
-    def _slam_rules_for(self, ctx, lst):
+    def _slam_rules_for(self, ctx, lst, forms):
         """the rule ids slammed for THIS request: a rule-only entry for its one method; an entry with a path and a rule
         only when the path and the method match too (never a wider slam than the one Xtarwall proved)."""
         m = str(ctx.method or "").upper()
-        out, rd = set(), None
+        out = set()
         for s in lst:
             if not s["ruleId"] or not (s["method"] == m or (s["method"] == "GET" and m == "HEAD")):
                 continue
-            if s["path"]:
-                rd = rd if rd is not None else slam_readings(ctx.path)
-                if not _slam_fold_hit(rd, s, self._slam_case):
-                    continue
+            if s["path"] and not _slam_fold_hit(forms(), s):
+                continue
             out.add(s["ruleId"])
         return frozenset(out)
 
@@ -1031,17 +1032,24 @@ class Guard(object):
             path = "/"
             if ctx0 is not None:
                 path = _NONPRINT.sub("", ctx0.path if ctx0.path.startswith("/") else "/")[:512] or "/"
+            sf = []
+
+            def forms():  # once per request, only when a slam needs it
+                if not sf:
+                    sf.append(slam_request_forms(ctx0.path, self._slam_case))
+                return sf[0]
             if sl:
-                # a target a path slam cannot read whole (a raw '#', or a raw path past the path cap) is refused while a
-                # path slam is active: never matched on a cut path (ref None: no one slam proved it)
-                cut = any(s["path"] for s in sl) and slam_unreadable(info.get("url"))
-                sp = None if cut else self._slam_path_hit(ctx0, sl)
+                # a target a slam cannot read whole (a raw '#', or a raw path past the path cap) is refused while any
+                # slam is active: never matched on a cut path, by a path slam or a forced rule (ref None: no one slam
+                # proved it)
+                cut = slam_unreadable(info.get("url"))
+                sp = None if cut else self._slam_path_hit(ctx0, sl, forms)
                 if cut or sp is not None:
                     ref = sp["id"] if sp is not None else None
                     self._emit(lambda: self._ev("slam_blocked", "blocked", info, rule_id=None, ref=ref))
                     self._trap_event("slam_blocked", info, path, ref)
                     return {"respond": dict(R["blocked"]), "rule": None}
-            sr = self._slam_rules_for(ctx0, sl) if sl else frozenset()
+            sr = self._slam_rules_for(ctx0, sl, forms) if sl else frozenset()
             # a slammed body-reading rule applies the block-mode body refusals in observe mode too
             forced_body = not blocking and any(x in sr for x in SLAM_BODY_RULES)
             rules = self._rules

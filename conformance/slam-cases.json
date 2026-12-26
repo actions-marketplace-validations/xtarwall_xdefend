@@ -1592,7 +1592,7 @@
     "url": "/ok#x"
    },
    "expect": {
-    "status": 200,
+    "status": 403,
     "rule": null
    }
   },

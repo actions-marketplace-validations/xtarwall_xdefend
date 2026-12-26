@@ -9,7 +9,7 @@
   now reach a slam on `/a/b`) equals the slam's path under any fold (JS `toLowerCase`; each character lowercased on its
   own, as Go's `strings.ToLower`; each character upper- then lowercased, as `EqualFold` equates). Four old decision
   cases now deny (`dotted-i-request`, `dotted-i-slam`, `final-sigma-not-medial`, `medial-sigma-not-final`); none that
-  denied lets through. While a path slam is active, a raw `#` in the target or a raw path past the 4,096-character
+  denied lets through. While any slam is active, a raw `#` in the target or a raw path past the 4,096-character
   cap is refused (403, a `slam_blocked` trap event with `ref` null) instead of being matched on a cut path. An entry's
   method now holds for its rule (a rule slam forces the rule only for that method; an entry with a path and a rule
   denies only when path, method and rule all match, no longer as two wider slams). A slammed body-reading rule

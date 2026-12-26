@@ -108,7 +108,7 @@ test("XD031: SLAM_BODY_RULES is every rule whose procedure reads the body", asyn
   assert.deepEqual([...SLAM_BODY_RULES].sort(), spec.rules.filter((r) => /\bbody\b/.test(r.procedure)).map((r) => r.id).sort());
 });
 
-test("XD031: a raw '#' or an over-long raw path is refused only while a PATH slam is active, reported with ref null", async () => {
+test("XD031: a raw '#' or an over-long raw path is refused only while a slam is active, reported with ref null", async () => {
   const f = fakeReporter();
   const g = createLiveGuard({ reporter: f.r, trap: { slam: true }, hints: false });
   f.answer({ slam: [{ id: randomUUID(), path: "/admin", method: "GET", seconds: 600 }] });

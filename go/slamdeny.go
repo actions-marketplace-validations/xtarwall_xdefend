@@ -63,10 +63,19 @@ func slamReadings(p string) []string {
 	return []string{r1, r2}
 }
 
-// slamFoldHit: whether a request (its readings) reaches a slam's path under any fold.
-func slamFoldHit(readings []string, s *SlamEntry, caseSensitive bool) bool {
-	for _, r := range readings {
-		f := slamFolds(r, caseSensitive)
+// slamRequestForms: every reading of a request path under every fold, computed ONCE per request.
+func slamRequestForms(p string, caseSensitive bool) [][]string {
+	rd := slamReadings(p)
+	out := make([][]string, len(rd))
+	for i, r := range rd {
+		out[i] = slamFolds(r, caseSensitive)
+	}
+	return out
+}
+
+// slamFoldHit: whether a request (its readings x folds) reaches a slam's path under the same fold.
+func slamFoldHit(forms [][]string, s *SlamEntry) bool {
+	for _, f := range forms {
 		for i := range f {
 			if i < len(s.folds) && f[i] == s.folds[i] {
 				return true
@@ -78,7 +87,7 @@ func slamFoldHit(readings []string, s *SlamEntry, caseSensitive bool) bool {
 
 // slamUnreadable: a raw request target a slam cannot read whole: a raw '#' anywhere (servers differ on where the path
 // ends), or a raw path (absolute form handled, query removed, before decoding) longer than the path cap the rules read
-// (UTF-16 units, as JS counts). While a path slam is active such a request is refused, never matched on a cut path.
+// (UTF-16 units, as JS counts). While any slam is active such a request is refused, never matched on a cut path.
 func slamUnreadable(url string) bool {
 	if strings.IndexByte(url, '#') >= 0 {
 		return true

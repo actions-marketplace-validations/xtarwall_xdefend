@@ -900,7 +900,7 @@ never applied, whatever the console sends; in local-only mode there is no consol
   path another plausible way cannot be reached around a slam: the request is also read with `;params` kept while `.` /
   `..` resolve (`/a/..;/../b` reaches a slam on `/a/b` as well as one on `/b`), and "any case" also means each character
   lowercased on its own and each character upper- then lowercased on its own (so `ſ` matches `s`, `ς` matches `σ`).
-  While a path slam is active, a request whose raw target holds a `#` or whose raw path is longer than 4,096 characters
+  While any slam is active, a request whose raw target holds a `#` or whose raw path is longer than 4,096 characters
   is refused (403) rather than matched on a cut path.
 - **A rule slam keeps its method.** A slammed rule is forced only for the method the slam carries; a slam that names a
   path and a rule forces that rule only on that path and method. A slammed rule that reads the body

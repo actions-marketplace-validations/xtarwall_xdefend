@@ -483,13 +483,15 @@ export function slamReadings(p) {
   const r2 = "/" + kept.map((s) => s.split(";", 1)[0]).filter((s) => s !== "").join("/");
   return r1 === r2 ? [r1] : [r1, r2];
 }
-/** whether a request (its readings) reaches a slam's path under any fold */
-function slamFoldHit(readings, s, caseSensitive) {
-  for (const r of readings) { const f = slamFolds(r, caseSensitive); for (let i = 0; i < f.length; i++) if (f[i] === s.folds[i]) return true; }
+/** every reading of a request path under every fold, computed ONCE per request (then compared with each slam) */
+const slamRequestForms = (p, caseSensitive) => slamReadings(p).map((r) => slamFolds(r, caseSensitive));
+/** whether a request (its readings x folds) reaches a slam's path under the same fold */
+function slamFoldHit(forms, s) {
+  for (const f of forms) for (let i = 0; i < f.length; i++) if (f[i] === s.folds[i]) return true;
   return false;
 }
 /** a raw request target a slam cannot read whole: a raw '#' anywhere (servers differ on where the path ends), or a raw
- *  path (absolute form handled, query removed, before decoding) longer than the path cap the rules read. While a path
+ *  path (absolute form handled, query removed, before decoding) longer than the path cap the rules read. While any
  *  slam is active such a request is refused (403), never matched on a cut path. */
 export function slamUnreadable(url) {
   let raw = String(url ?? "/");
@@ -1024,16 +1026,14 @@ export function createLiveGuard(opts = {}) {
     // HEAD is GET (servers answer it with GET's handler). EXACT match only: a slam never covers the paths below its own,
     // and only its one method is denied. An entry with a rule too denies only through that rule (slamRulesFor).
     const m = String(ctx.method || "").toUpperCase();
-    let rd = null;
-    for (const s of list) if (s.path && !s.ruleId && slamMethodHit(s, m) && slamFoldHit(rd ??= slamReadings(ctx.path), s, slamCase)) return s;
+    for (const s of list) if (s.path && !s.ruleId && slamMethodHit(s, m) && slamFoldHit(ctx.slamForms(), s)) return s;
     return null;
   }
   /** the rule ids slammed for THIS request: a rule-only entry for its one method; an entry with a path and a rule only
    *  when the path and the method match too (never a wider slam than the one Xtarwall proved). */
   function slamRulesFor(ctx, list) {
     const m = String(ctx.method || "").toUpperCase(), out = new Set();
-    let rd = null;
-    for (const s of list) if (s.ruleId && slamMethodHit(s, m) && (!s.path || slamFoldHit(rd ??= slamReadings(ctx.path), s, slamCase))) out.add(s.ruleId);
+    for (const s of list) if (s.ruleId && slamMethodHit(s, m) && (!s.path || slamFoldHit(ctx.slamForms(), s))) out.add(s.ruleId);
     return out;
   }
   const trapSeen = new Map();      // action|source|ref -> { at, n }: one event a minute, repeats ride along as a count
@@ -1189,9 +1189,11 @@ export function createLiveGuard(opts = {}) {
       const path = (ctx.path.startsWith("/") ? ctx.path : "/").replace(/[^!-~]/g, "").slice(0, 512) || "/";
       // SLAM: a path Xtarwall proved for your org is denied (any mode); a slammed rule blocks even in observe mode
       const sl = activeSlams();
-      // a target a path slam cannot read whole (a raw '#', or a raw path past the cap the rules read) is refused while
-      // a path slam is active: never matched on a cut path (ref null: no one slam proved it)
-      const cut = sl.some((s) => s.path) && slamUnreadable(info.url);
+      let sf = null;
+      ctx.slamForms = () => (sf ??= slamRequestForms(ctx.path, slamCase));  // once per request, only when a slam needs it
+      // a target a slam cannot read whole (a raw '#', or a raw path past the cap the rules read) is refused while any
+      // slam is active: never matched on a cut path, by a path slam or a forced rule (ref null: no one slam proved it)
+      const cut = sl.length > 0 && slamUnreadable(info.url);
       const sp = cut ? null : sl.length ? slamPathHit(ctx, sl) : null;
       if (cut || sp) {
         emitEvent(() => ({ type: "slam_blocked", action: "blocked", ruleId: null, ref: sp ? sp.id : null, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);

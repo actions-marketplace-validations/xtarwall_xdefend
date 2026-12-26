@@ -424,16 +424,12 @@ func slamMethodHit(s *SlamEntry, m string) bool {
 // slamPathHit: a PATH-ONLY slam whose path the request reaches under any reading and fold (slamReadings / slamFolds)
 // with the slam's one method (HEAD hits a GET slam); EXACT, never the paths below it. An entry with a rule too denies
 // only through that rule (slamRulesFor).
-func (g *Guard) slamPathHit(ctx *requestContext, lst []SlamEntry) *SlamEntry {
+func (g *Guard) slamPathHit(ctx *requestContext, lst []SlamEntry, forms func() [][]string) *SlamEntry {
 	m := strings.ToUpper(ctx.method)
-	var rd []string
 	for i := range lst {
 		s := &lst[i]
 		if s.Path != "" && s.RuleID == "" && slamMethodHit(s, m) {
-			if rd == nil {
-				rd = slamReadings(ctx.path)
-			}
-			if slamFoldHit(rd, s, g.console.slamCase) {
+			if slamFoldHit(forms(), s) {
 				return s
 			}
 		}
@@ -443,22 +439,16 @@ func (g *Guard) slamPathHit(ctx *requestContext, lst []SlamEntry) *SlamEntry {
 
 // slamRulesFor: the rule ids slammed for THIS request: a rule-only entry for its one method; an entry with a path and a
 // rule only when the path and the method match too (never a wider slam than the one Xtarwall proved).
-func (g *Guard) slamRulesFor(ctx *requestContext, lst []SlamEntry) map[string]bool {
+func (g *Guard) slamRulesFor(ctx *requestContext, lst []SlamEntry, forms func() [][]string) map[string]bool {
 	m := strings.ToUpper(ctx.method)
 	out := map[string]bool{}
-	var rd []string
 	for i := range lst {
 		s := &lst[i]
 		if s.RuleID == "" || !slamMethodHit(s, m) {
 			continue
 		}
-		if s.Path != "" {
-			if rd == nil {
-				rd = slamReadings(ctx.path)
-			}
-			if !slamFoldHit(rd, s, g.console.slamCase) {
-				continue
-			}
+		if s.Path != "" && !slamFoldHit(forms(), s) {
+			continue
 		}
 		out[s.RuleID] = true
 	}
