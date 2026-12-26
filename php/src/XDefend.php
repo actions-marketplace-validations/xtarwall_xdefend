@@ -142,8 +142,10 @@ final class XDefend
     private array $slams = [];
     /**
      * @var array<string,array{0:float,1:string,2:string}> console blocks [until, net1, net2] by source key: their own
-     * table, re-applied after every import() of a shared-store record (AUTO-SEC-XD039 item 1: a record load replaces
-     * the block table and would wipe a console block kept in memory only) and carried in the shared `console` record
+     * table, bounded only by CONSOLE_BLOCKS (each ends within a day), checked by isBlocked() next to the decoy block
+     * table and carried in the shared `console` record. Never in $blocked (XD039C, PR #98 review H1/H2/L1): a console
+     * block never goes through blockCapped() and never uses the shared store's decoy-block capacity, an import() of a
+     * source's record never touches it, and export() always writes every live local block.
      */
     private array $consoleBlocks = [];
     private bool $slamOn = false;
@@ -827,23 +829,6 @@ final class XDefend
                 }
             }
         }
-        $this->reapplyConsoleBlocks();
-    }
-
-    /** console blocks still running, back into the block table (after a record replaced it) */
-    private function reapplyConsoleBlocks(): void
-    {
-        if (!$this->consoleBlocks) {
-            return;
-        }
-        $t = $this->now();
-        foreach ($this->consoleBlocks as $k => [$until, $n1, $n2]) {
-            if ($until <= $t) {
-                unset($this->consoleBlocks[$k]);
-            } elseif (($this->blocked[$k] ?? 0) < $until) {
-                $this->setBlock((string) $k, $until, $n1, $n2);
-            }
-        }
     }
 
     /**
@@ -860,9 +845,6 @@ final class XDefend
         $max = SharedState::RECORD_CAP;
         $b = [];
         foreach ($this->blocked as $k => $u) {
-            if (isset($this->consoleBlocks[$k]) && $this->consoleBlocks[$k][0] >= $u) {
-                continue; // a console block lives in the `console` record, never copied into each source's record
-            }
             if ($u > $t) {
                 $b[$k] = [$u, $this->bnet[$k][0] ?? '', $this->bnet[$k][1] ?? ''];
             }
@@ -1331,7 +1313,16 @@ final class XDefend
     public function isBlocked($ip): bool
     {
         $k = $this->srcKey($ip);
-        if ($k === null || !isset($this->blocked[$k])) {
+        if ($k === null) {
+            return false;
+        }
+        if (isset($this->consoleBlocks[$k])) {
+            if ($this->consoleBlocks[$k][0] > $this->now()) {
+                return true;
+            }
+            unset($this->consoleBlocks[$k]);
+        }
+        if (!isset($this->blocked[$k])) {
             return false;
         }
         if ($this->blocked[$k] <= $this->now()) {
@@ -1832,7 +1823,6 @@ final class XDefend
             }
         }
         $this->consoleBlocks = $blocks;
-        $this->reapplyConsoleBlocks();
     }
 
     /** the console state after a verified answer, for every later request (one locked record in the shared store) */
@@ -1975,13 +1965,12 @@ final class XDefend
                 if (!is_string($ip)) {
                     continue;
                 }
-                // in the block table (bounded by blockIp's caps) AND in the console's own table, carried to later
-                // requests through the shared `console` record and re-applied after every record import
+                // only in the console's own table (bounded by CONSOLE_BLOCKS, never by the shared store's decoy-block
+                // caps: XD039C H1), carried to later requests through the shared `console` record
                 $keys = $this->srcKeys($ip);
                 if ($keys && $ms > 0) {
-                    $this->blockIp($ip, $ms);
-                    $until = $this->blocked[$keys[0]] ?? 0;
-                    if ($until > $this->now() && ($this->consoleBlocks[$keys[0]][0] ?? 0) < $until
+                    $until = $this->now() + $ms;
+                    if (($this->consoleBlocks[$keys[0]][0] ?? 0) < $until
                         && (isset($this->consoleBlocks[$keys[0]]) || count($this->consoleBlocks) < self::CONSOLE_BLOCKS)) {
                         $this->consoleBlocks[$keys[0]] = [(float) $until, $keys[1], $keys[2]];
                     }
@@ -2134,12 +2123,9 @@ final class XDefend
         $forms = null;
         $formOf = function () use (&$forms, $ctx, $info, $url): array {
             if ($forms === null) {
+                // the front-controller readings (/index.php/admin routes as /admin) are added by requestForms(), after
+                // dot segments are resolved and ;params cut, for every *.php segment of every reading (XD039C M1)
                 $paths = [$ctx->path];
-                // a front controller (Symfony / Laravel getPathInfo(), plain PHP PATH_INFO): /index.php/admin routes
-                // as /admin, so the path after the first *.php segment is read too (AUTO-SEC-XD039 item 3)
-                if (preg_match('~^/(?:[^/]*/)*?[^/]*\.php(/.*)$~is', $ctx->path, $fc) === 1) {
-                    $paths[] = $fc[1];
-                }
                 foreach ((array) ($info['altUrls'] ?? []) as $a) {
                     if (is_string($a)) {
                         try {

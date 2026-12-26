@@ -516,3 +516,92 @@ T::test('reporter: console blocks stay in the console record, never copied into 
         T::eq(403, RT::status($g2->decide(RT::req('GET', '/', ['ip' => '198.51.0.0']))), 'the first console block of a /24 carried (blockIp caps per network apply as before)');
     });
 });
+
+// XD039C (the fix round on PR #98): each test fails on 0a0b316 and passes after
+function xdDecoyOpts(array $o): array
+{
+    return $o + ['mode' => 'block', 'decoys' => ['routes' => [['decoyId' => 'd1', 'path' => '/admin-old']]]];
+}
+
+T::test('XD039C H1: 300 console blocks with the shared store on all take effect, many in one /16 and one /24 included', static function (): void {
+    xdConsoleDir(static function (array $o): void {
+        $ips = [];
+        for ($i = 1; $i <= 100; $i++) {
+            $ips[] = $i . '.20.30.' . (40 + $i % 50);          // 100 different /8s
+            $ips[] = '198.51.' . intdiv($i, 4) . '.' . ($i % 250); // one /16
+            $ips[] = '203.0.113.' . $i;                          // one /24
+        }
+        [$g, $rep] = RT::guard($o + ['mode' => 'block']);
+        $rep->apply(['block' => $ips]);
+        [$g2] = RT::guard($o + ['mode' => 'block']);
+        $n = 0;
+        $m = 0;
+        foreach ($ips as $ip) {
+            $n += RT::status($g->decide(RT::req('GET', '/', ['ip' => $ip]))) === 403 ? 1 : 0;
+            $m += RT::status($g2->decide(RT::req('GET', '/', ['ip' => $ip]))) === 403 ? 1 : 0;
+        }
+        T::eq(300, $n, 'every console block holds in the guard that applied it');
+        T::eq(300, $m, 'every console block holds in a fresh guard on the shared store');
+        T::eq(200, RT::status($g2->decide(RT::req('GET', '/', ['ip' => '192.0.2.200']))), 'others pass');
+    });
+});
+
+T::test('XD039C H2: console blocks never use the decoy-block capacity (40 console blocks, then a decoy toucher is blocked next request)', static function (): void {
+    xdConsoleDir(static function (array $o): void {
+        [$g, $rep] = RT::guard(xdDecoyOpts($o));
+        $rep->apply(['block' => array_map(static fn ($i) => (10 + $i) . '.1.2.3', range(0, 39))]);
+        [$g1] = RT::guard(xdDecoyOpts($o));
+        T::eq(404, RT::status($g1->decide(RT::req('GET', '/admin-old', ['ip' => '192.0.2.77']))), 'decoy 404');
+        [$g2] = RT::guard(xdDecoyOpts($o));
+        T::eq(403, RT::status($g2->decide(RT::req('GET', '/', ['ip' => '192.0.2.77']))), 'the decoy toucher is blocked in the next request');
+        T::eq(403, RT::status($g2->decide(RT::req('GET', '/', ['ip' => '10.1.2.3']))), 'console block still holds');
+    });
+});
+
+T::test('XD039C L1: a local decoy block is never dropped on export when the same source also holds a console block', static function (): void {
+    xdConsoleDir(static function (array $o, string $dir): void {
+        \XDefend\SharedState::$forceRecordForTests = 'zz';
+        try {
+            [$g, $rep] = RT::guard(xdDecoyOpts($o));
+            $g->decide(RT::req('GET', '/admin-old', ['ip' => '192.0.2.10'])); // a local block (decoy)
+            $rep->apply(['block' => ['192.0.2.10'], 'blockSeconds' => 86400]); // and a longer console block
+            $g->decide(RT::req('GET', '/admin-old', ['ip' => '192.0.2.20'])); // this guard rewrites the same record
+            [$gy] = RT::guard(xdDecoyOpts($o));
+            $gy->decide(RT::req('GET', '/admin-old', ['ip' => '192.0.2.30'])); // and another source does too
+            foreach (glob($dir . '/*console*') ?: [] as $f) {
+                unlink($f); // the console record lost (trimmed, failed save, evicted)
+            }
+            [$g2] = RT::guard(xdDecoyOpts($o));
+            T::eq(403, RT::status($g2->decide(RT::req('GET', '/', ['ip' => '192.0.2.10']))), 'the local block is still in the record');
+        } finally {
+            \XDefend\SharedState::$forceRecordForTests = null;
+        }
+    });
+});
+
+T::test('XD039C M1: a path slam on /admin holds for every front-controller form (dot segments, a second *.php)', static function (): void {
+    [$g, $rep] = RT::guard();
+    $rep->apply(['slam' => [RT::slam('/admin')]]);
+    foreach (['/a.php/../index.php/admin', '/a.php/%2e%2e/index.php/admin', '/x.php/index.php/admin', '/x.php/y.php/admin',
+        '/a.php/%2E%2E/index.php/admin;x=1', '/index.php/./admin', '/index.php;p=1/admin', '/.php/admin'] as $p) {
+        T::eq(403, RT::status($g->decide(RT::req('GET', $p))), $p);
+    }
+    foreach (['/x.php/index.php', '/x.php/index.php/other', '/x.phpy/admin', '/a.php/../index.php'] as $p) {
+        T::eq(200, RT::status($g->decide(RT::req('GET', $p))), $p);
+    }
+});
+
+T::test('XD039C M2: the shared store refuses a record over its byte cap instead of storing one that reads back empty', static function (): void {
+    xdConsoleDir(static function (array $o, string $dir): void {
+        $st = \XDefend\SharedState::fromOption(['backend' => 'file', 'dir' => $dir]);
+        $st->update('big', static fn () => ['k' => 'small']);
+        $threw = null;
+        try {
+            $st->update('big', static fn () => ['k' => str_repeat('a', \XDefend\SharedState::MAX_BYTES)]);
+        } catch (\RuntimeException $e) {
+            $threw = $e->getMessage();
+        }
+        T::eq(\XDefend\SharedState::OVERSIZE, $threw);
+        T::eq('small', $st->read('big')['k'] ?? null, 'the old record stays');
+    });
+});

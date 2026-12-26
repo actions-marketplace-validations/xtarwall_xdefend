@@ -332,7 +332,29 @@ final class Slam
                 }
             }
         }
+        // a front controller (Symfony / Laravel getPathInfo(), plain PHP PATH_INFO, nginx try_files): /index.php/admin,
+        // /a.php/../index.php/admin and /x.php/index.php/admin all route as /admin, so each reading (dots already
+        // resolved, ;params already cut) also gives the rest after EVERY *.php segment (AUTO-SEC-XD039 item 3, XD039C M1)
+        foreach (array_keys($rd) as $r) {
+            foreach (self::afterPhp((string) $r) as $x) {
+                $rd[$x] = true;
+            }
+        }
         return array_map(static fn ($r) => self::folds((string) $r, $caseSensitive), array_keys($rd));
+    }
+
+    /** @return list<string> the path after each *.php segment of a resolved reading (nothing after the last one) */
+    public static function afterPhp(string $r): array
+    {
+        $segs = explode('/', ltrim($r, '/'));
+        $out = [];
+        $n = count($segs);
+        for ($i = 0; $i < $n - 1; $i++) {
+            if (strlen($segs[$i]) >= 4 && strcasecmp(substr($segs[$i], -4), '.php') === 0) {
+                $out[] = '/' . implode('/', array_slice($segs, $i + 1));
+            }
+        }
+        return $out;
     }
 
     public static function foldHit(array $forms, array $slam): bool

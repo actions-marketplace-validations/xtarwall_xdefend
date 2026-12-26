@@ -872,11 +872,19 @@ final class SharedState
         return (int) max(60, min(self::MAX_TTL, ceil($left) + 60));
     }
 
+    /** the record to store; a record over MAX_BYTES is refused (a throw: nothing is written) instead of being stored
+     *  and later read back as empty (XD039C M2) */
     private static function encode(array $t): string
     {
         $t['v'] = self::VERSION;
-        return (string) json_encode($t, JSON_PRESERVE_ZERO_FRACTION);
+        $s = (string) json_encode($t, JSON_PRESERVE_ZERO_FRACTION);
+        if (strlen($s) > self::MAX_BYTES) {
+            throw new \RuntimeException(self::OVERSIZE);
+        }
+        return $s;
     }
+
+    public const OVERSIZE = 'xdefend shared state: a record over ' . self::MAX_BYTES . ' bytes was refused; not written';
 
     private function decode(string $s): ?array
     {
