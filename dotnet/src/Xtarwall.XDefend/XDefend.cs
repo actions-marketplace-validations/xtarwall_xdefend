@@ -86,6 +86,9 @@ public sealed partial class XDefend
     internal readonly bool allowBlock, hints, inspectBody, rlOn, tooLargeOn, encodingOn, uninspectOn, unscannedOn, strictUploads;
     internal readonly List<Rules.Rule> rules = new List<Rules.Rule>();
     internal readonly DecoyGuard decoys;
+    /// <summary>contain hooks (null = off) and the contain tarpit (null = off); see <see cref="Trap"/></summary>
+    internal readonly Contain.Hooks contain;
+    internal readonly Contain.Tarpit tarpit;
     internal readonly double blockMs, rlMatches, rlPerMs, rlHoldMs, maxSources;
     internal readonly int maxBody, maxRead, maxUpload, proxyHops;
     internal readonly double bodyReadMs;
@@ -161,6 +164,18 @@ public sealed partial class XDefend
         maxUpload = o.maxUpload <= 0 ? DEFAULT_MAX_UPLOAD : o.maxUpload;
         clock = o.now != null ? o.now : () => (double)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         onErr = o.onError;
+        // CONTAIN (opt-in): needs Contain(true), mode Block and AllowBlock not false; else configured hooks are reported off
+        if (o.trap != null)
+        {
+            bool on = o.contain && localMode == Mode.Block && allowBlock;
+            if (o.trap.Wants && !on)
+                OnError(new InvalidOperationException("live guard: contain hooks / tarpit are configured but off (they need Contain(true), mode Block and AllowBlock not false); nothing will be called"));
+            else if (on)
+            {
+                contain = new Contain.Hooks(o.trap, OnError, stamp);
+                if (o.trap.tarpit) tarpit = new Contain.Tarpit(o.trap.tarpitDelayMs, o.trap.tarpitMaxConcurrent);
+            }
+        }
         ipOf = o.ipOf;
         onEvent = o.onEvent;
         // IDENTITY DENY-LIST (opt-in, default OFF): OFF unless BOTH an identityOf and a non-empty denyList are given.
@@ -768,6 +783,113 @@ public sealed partial class XDefend
         }
     }
 
+    /// <summary>CONTAIN for one high-confidence signal (block mode, contain on): rotate (a mapped canary), isolate (a
+    /// mapped decoy), evict (a verified identity); each on its own task. A canary always rotates; it isolates / evicts
+    /// only for a same-origin script request, or a request with no browser marks and no ambient browser credentials (no
+    /// Cookie; the canary not in Basic credentials). A route hit or a honey read acts only on a same-origin script
+    /// request. Never throws, never changes the answer.</summary>
+    internal void ContainFor(string reason, Info info, string decoyId, string kind, bool basic)
+    {
+        Contain.Hooks c = contain;
+        if (c == null || Mode != Mode.Block || string.IsNullOrEmpty(decoyId)) return;
+        var calls = new List<Contain.Call>();
+        try
+        {
+            var ctx = new Trap.Context(reason, Contain.Cap(decoyId, 256), Contain.Cap(info.ip, 64), Contain.Cap(info.method, 16), Contain.PathOf(info.url), stamp());
+            bool canary = kind == "canary";
+            if (canary && c.keys.TryGetValue(decoyId, out string keyRef) && c.Take("rotate", keyRef))
+            {
+                // the rotate is marked in flight HERE, before Identify runs app code; the finally below always starts it
+                calls.Add(new Contain.Call("rotate", keyRef, ct => c.trap.onRotate(keyRef, ctx, ct)));
+            }
+            var hs = info.headers;
+            if (Contain.SameOriginScript(hs) || (canary && !basic && !Contain.Present(hs, "cookie") && !Contain.BrowserMarked(hs)))
+            {
+                c.comps.TryGetValue(decoyId, out string comp);
+                bool wantIsolate = comp != null && (kind != "route" || c.routeIsolate.Contains(decoyId));
+                if (wantIsolate || c.Has("evict"))
+                {
+                    if (c.trap.identify == null)
+                    {
+                        if (canary && wantIsolate && c.Take("isolate", comp)) calls.Add(new Contain.Call("isolate", comp, ct => c.trap.onIsolate(comp, ctx, ct)));
+                    }
+                    else
+                    {
+                        Trap.Id id = c.Identity(info);
+                        bool known = id != null;
+                        if (wantIsolate && (canary || known) && c.Take("isolate", comp)) calls.Add(new Contain.Call("isolate", comp, ct => c.trap.onIsolate(comp, ctx, ct)));
+                        if (known)
+                        {
+                            string k = Contain.IdentityKey(id.SessionId, id.UserId);
+                            if (c.Take("evict", k)) calls.Add(new Contain.Call("evict", k, ct => c.trap.onEvict(id, ctx, ct)));
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            OnError(e); // never changes the answer
+        }
+        finally
+        {
+            c.Run(calls); // every call taken (a rotate's in-flight mark included) is started or released
+        }
+    }
+
+    /// <summary>Your code read a row: when <paramref name="ref"/> is one of the decoy guard's honey records, the reader's
+    /// source is blocked (as a decoy hit) and the contain hooks run (when on). info: the reading request (its ip, headers;
+    /// attach the HttpContext with <see cref="Info.WithRequest"/> for Identify). Returns the decoy id, or null (not a
+    /// honey record). Never throws.</summary>
+    public string HoneyRead(string @ref, Info info)
+    {
+        try
+        {
+            if (decoys == null || @ref == null) return null;
+            if (!decoys.records.TryGetValue(@ref, out string id) || string.IsNullOrEmpty(id)) return null;
+            Info i = info ?? Info.Of("GET", "/");
+            lock (sync)
+            {
+                blockIp(i.ip, blockMs);
+            }
+            emit(() => buildEvent("decoy_hit", "blocked", null, id, i));
+            if (Mode == Mode.Block) ContainFor("honey_record", i, id, "record", false);
+            return id;
+        }
+        catch (Exception e)
+        {
+            OnError(e);
+            return null;
+        }
+    }
+
+    /// <summary>TARPIT: one bounded async wait before a <see cref="Decision.Tarpit"/> answer; it ends when
+    /// <paramref name="aborted"/> is cancelled (pass HttpContext.RequestAborted). At most MaxConcurrent at once and one per
+    /// source. false = no wait (tarpit off, no free slot, or that source already waiting). The middleware calls it itself.</summary>
+    public Task<bool> TarpitAsync(string source, CancellationToken aborted = default)
+    {
+        Contain.Tarpit t = tarpit;
+        if (t == null) return Task.FromResult(false);
+        try
+        {
+            return t.HoldAsync(source, aborted);
+        }
+        catch (Exception e)
+        {
+            OnError(e);
+            return Task.FromResult(false);
+        }
+    }
+
+    /// <summary>whether contain is on, and the hooks' and the tarpit's counters ("hooks" / "tarpit" are null when off)</summary>
+    public IReadOnlyDictionary<string, object> ContainStats()
+    {
+        return new Dictionary<string, object> { ["on"] = contain != null, ["hooks"] = contain?.Stats(), ["tarpit"] = tarpit?.Stats() };
+    }
+
+    /// <summary>tests: waits up to ms for every contain hook started so far to end</summary>
+    internal bool DrainContain(int ms) => contain == null || contain.Drain(ms);
+
     /// <summary>
     /// Decides one request. It never throws: an error inside the guard makes the request uninspectable (OnError is told):
     /// 403 in block mode, reported as body.uninspectable in observe mode. It never turns into a silent pass.
@@ -797,7 +919,8 @@ public sealed partial class XDefend
         double wait = 0;
         lock (sync)
         {
-            if (blocking && isBlockedLocked(info.ip)) return new Decision(BLOCKED, null);
+            // TARPIT (contain on): an already-blocked source's 403 goes out after one bounded wait; no hook fires here
+            if (blocking && isBlockedLocked(info.ip)) return new Decision(BLOCKED, null, tarpit != null);
             if (blocking) wait = limitedFor(info.ip);
         }
         if (wait > 0)
@@ -825,7 +948,10 @@ public sealed partial class XDefend
                 }
                 string decoyId = hit.DecoyId;
                 emit(() => buildEvent("decoy_hit", "blocked", null, decoyId, info));
-                return new Decision(hit.Kind == "route" ? DECOY_ROUTE : DECOY_CANARY, null);
+                if (blocking) ContainFor(hit.Kind == "route" ? "decoy_route" : "canary_key", info, decoyId, hit.Kind, hit.Basic);
+                // TARPIT: decoy routes only, never a canary's 401
+                if (hit.Kind == "route") return new Decision(DECOY_ROUTE, null, blocking && tarpit != null);
+                return new Decision(DECOY_CANARY, null);
             }
         }
         // IDENTITY DENY-LIST (opt-in): after the decoy block, before the body. Never records the token, never rate-limit
@@ -981,6 +1107,12 @@ public sealed partial class XDefend
 
         internal Inspection(Info info) { this.info = info; }
 
+        /// <summary>true = the answer from <see cref="XDefend.Answer(Inspection)"/> should go out after one tarpit wait</summary>
+        public bool Tarpit => decision != null && decision.Tarpit;
+
+        /// <summary>the source address the guard read for this request ("" when none)</summary>
+        public string Source => info.ip ?? "";
+
         /// <summary>the guard's reading of the body's type: "form", "multipart", "json", "binary" or "any" ("" = no body read)</summary>
         public string BodyKind => kind;
 
@@ -1048,6 +1180,20 @@ public sealed partial class XDefend
             var sp = spool;
             spool = null;
             if (sp != null) sp.close();
+        }
+
+        /// <summary>
+        /// The middleware's answer path, before a tarpit wait: removes the spooled copy and drops the head / replay /
+        /// parts views too (the app never runs on this path), so no spool, temp file or view is held while the answer
+        /// waits. The scanned body text the decision read (info.body, at most maxRead per request) stays until the
+        /// answer is written.
+        /// </summary>
+        internal void Release()
+        {
+            Dispose();
+            replay = null;
+            head = null;
+            parts = null;
         }
     }
 
@@ -1137,6 +1283,7 @@ public sealed partial class XDefend
     private async ValueTask<Inspection> inspect(Request r, bool sync, CancellationToken aborted)
     {
         Info info = Info.Of(r.method, r.target);
+        info.request = r.native_;
         foreach (var e in r.headers) info.HeaderValues(e.Key, e.Value);
         foreach (string v in r.pathViews) info.PathView(v);
         Inspection ins = new Inspection(info);

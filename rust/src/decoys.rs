@@ -51,6 +51,8 @@ pub struct DecoyOptions {
 pub struct DecoyHit {
     pub decoy_id: String,
     pub kind: &'static str,
+    /// the canary came in HTTP Basic credentials (a browser caches and resends those on its own, like a cookie)
+    pub basic: bool,
 }
 
 /// Your decoys. Safe for concurrent use.
@@ -133,20 +135,9 @@ impl DecoyGuard {
         }
     }
 
-    /// The keys in every credential header, read from the joined value and from each raw value.
-    fn credentials(&self, info: &Info) -> Vec<String> {
-        let mut out = Vec::new();
-        for n in &self.cred {
-            let n = n.to_lowercase();
-            out.extend(credential(header_of(&info.headers, &n)));
-            for (k, v) in &info.raw_headers {
-                if k.eq_ignore_ascii_case(&n) {
-                    out.extend(credential(v));
-                }
-            }
-        }
-        out.retain(|x| !x.is_empty());
-        out
+    /// The decoy id of a honey record reference, or None.
+    pub(crate) fn record_of(&self, reference: &str) -> Option<String> {
+        self.records.get(reference).filter(|id| !id.is_empty()).cloned()
     }
 
     /// A decoy touch in one request (a decoy route, or a canary key in a credential header), or None.
@@ -157,12 +148,24 @@ impl DecoyGuard {
             r = self.routes.get(&p[..p.len() - 1]);
         }
         if let Some(id) = r {
-            return Some(DecoyHit { decoy_id: id.clone(), kind: "route" });
+            return Some(DecoyHit { decoy_id: id.clone(), kind: "route", basic: false });
         }
         if !self.canaries.is_empty() {
-            for c in self.credentials(info) {
-                if let Some(id) = self.canaries.get(&canary_sha256(&c)) {
-                    return Some(DecoyHit { decoy_id: id.clone(), kind: "canary" });
+            let r = cred_res();
+            for n in &self.cred {
+                let n = n.to_lowercase();
+                let mut vals: Vec<&str> = vec![header_of(&info.headers, &n)];
+                vals.extend(info.raw_headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(&n)).map(|(_, v)| v.as_str()));
+                for v in vals {
+                    let basic = !v.is_empty() && js_len(v) <= 4096 && !r.bearer.is_match(v) && r.basic.is_match(v);
+                    for c in credential(v) {
+                        if c.is_empty() {
+                            continue;
+                        }
+                        if let Some(id) = self.canaries.get(&canary_sha256(&c)) {
+                            return Some(DecoyHit { decoy_id: id.clone(), kind: "canary", basic });
+                        }
+                    }
                 }
             }
         }

@@ -100,19 +100,19 @@ final class DecoyGuard
                 $v = Js::latin1($v); // header bytes as Node reads them (latin1); never a /u regex on invalid UTF-8
             }
             try {
-                $one = $this->credentialOf($v, $ws);
+                $one = $this->credentialOf($v, $ws, $basic);
             } catch (\Throwable $e) {
                 $failed = $failed ?? $e; // the other values are still checked
                 continue;
             }
             foreach ($one as $x) {
-                $out[] = $x;
+                $out[] = [$x, $basic]; // basic: it came in HTTP Basic credentials (a browser resends those on its own)
             }
         }
-        $out = array_values(array_filter($out, static fn ($x) => $x !== ''));
+        $out = array_values(array_filter($out, static fn ($x) => $x[0] !== ''));
         if ($failed !== null) {
             // a hit in another value still wins; with none, the caller answers uninspectable
-            foreach ($out as $c) {
+            foreach ($out as [$c]) {
                 if (isset($this->canaries[self::canarySha256($c)])) {
                     return $out;
                 }
@@ -123,8 +123,9 @@ final class DecoyGuard
     }
 
     /** the credential strings in one header value */
-    private function credentialOf(string $v, string $ws): array
+    private function credentialOf(string $v, string $ws, ?bool &$basic = null): array
     {
+        $basic = false;
         if (Js::len($v) > 4096) {
             return [];
         }
@@ -136,6 +137,7 @@ final class DecoyGuard
             if ($t === null) {
                 return [];
             }
+            $basic = true;
             $parts = explode(':', $t);
             return [$parts[0], implode(':', array_slice($parts, 1))];
         }
@@ -156,10 +158,10 @@ final class DecoyGuard
         if ($this->canaries) {
             $h = $info['headers'] ?? null;
             $raw = $info['rawHeaders'] ?? null;
-            foreach ($this->credentials(is_array($h) ? $h : null, is_array($raw) ? $raw : null) as $c) {
+            foreach ($this->credentials(is_array($h) ? $h : null, is_array($raw) ? $raw : null) as [$c, $basic]) {
                 $d = $this->canaries[self::canarySha256($c)] ?? null;
                 if ($d !== null) {
-                    return ['decoyId' => $d, 'kind' => 'canary'];
+                    return $basic ? ['decoyId' => $d, 'kind' => 'canary', 'basic' => true] : ['decoyId' => $d, 'kind' => 'canary'];
                 }
             }
         }
@@ -190,6 +192,12 @@ final class DecoyGuard
             $this->blocked[$ip] = $this->t() + $this->blockMs;
         }
         return 0;
+    }
+
+    /** the decoy id of a honey record ref, or null (no touch; XDefend::honeyRead() uses it) */
+    public function recordOf($ref): ?string
+    {
+        return is_scalar($ref) ? ($this->records[(string) $ref] ?? null) : null;
     }
 
     /** call when your code reads a row; true (and a touch) when ref is one of your honey records */

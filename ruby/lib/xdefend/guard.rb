@@ -201,7 +201,8 @@ module XDefend
     "onError" => :on_error, "on_event" => :on_event, "onEvent" => :on_event, "deny_list" => :deny_list,
     "denyList" => :deny_list, "identity_of" => :identity_of, "identityOf" => :identity_of,
     "identity_timeout_ms" => :identity_timeout_ms, "identityTimeoutMs" => :identity_timeout_ms,
-    "response_tripwire" => :response_tripwire, "responseTripwire" => :response_tripwire
+    "response_tripwire" => :response_tripwire, "responseTripwire" => :response_tripwire, "contain" => :contain,
+    "trap" => :trap
   }.freeze
   # deny-set membership is tested during the scan (XDefend.identity_hit), short-circuiting on the first hit, bounded by
   # this many EXAMINED values (guard.js IDENTITY_SCAN_CAP): an intentional DoS bound, a silent short-circuit, never
@@ -248,7 +249,7 @@ module XDefend
     s = s[0, max] if max && s.length > max
     s
   end
-  CONSOLE_OPTIONS = %w[console_url consoleUrl org_id orgId trip_key tripKey fetch reporter trap].freeze
+  CONSOLE_OPTIONS = %w[console_url consoleUrl org_id orgId trip_key tripKey fetch reporter].freeze
 
   # XDefend.create(...) returns one. decide(info) -> {"respond" => nil | {"status", "text", "headers"?}, "rule" => id | nil}
   class Guard
@@ -334,6 +335,21 @@ module XDefend
       end
       @identity_deny = !@identity_of.nil? && !@deny_set.nil? && !@deny_set.empty?
       @identity_timeout_ms = XDefend.clamp(o[:identity_timeout_ms], IDENTITY_TIMEOUT_MS) # parity only (see above)
+      # CONTAIN (opt-in, OFF by default; contain.rb): the app's own hooks under `trap`, called only with contain: true
+      # AND the app's OWN mode :block (allow_block not false) AND the hook supplied
+      tp = o[:trap]
+      raise ArgumentError, "xdefend: trap must be a Hash" if !tp.nil? && !tp.is_a?(Hash)
+      Contain::HOOKS.each do |h|
+        v = Contain.get(tp, h)
+        raise ArgumentError, "xdefend: trap.#{h} must be callable" if !v.nil? && !v.respond_to?(:call)
+      end
+      raise ArgumentError, "xdefend: trap.slam: the Ruby guard is local-only (no console reporter yet); only the contain hooks and tarpit go under trap" unless Contain.get(tp, "slam").nil?
+      tcfg = Contain.get(tp, "tarpit")
+      wants = !tp.nil? && (Contain::HOOKS.any? { |h| !Contain.get(tp, h).nil? } || (!tcfg.nil? && tcfg != false))
+      contain_on = o[:contain] == true && @local_mode == "block" && @allow_block
+      @contain = contain_on && tp ? Contain::Hooks.new(tp, method(:on_error), method(:now)) : nil
+      @tarpit = contain_on && (tcfg == true || tcfg.is_a?(Hash)) ? Contain::Tarpit.new(tcfg, XDefend.method(:source_key)) : nil
+      on_error(RuntimeError.new('live guard: contain hooks / tarpit are configured but off (they need contain: true, mode: :block and allow_block not false); nothing will be called')) if wants && !contain_on
     end
 
     # never shows the callables (identity_of / on_event / on_error may capture the HMAC secret) or the deny tokens
@@ -425,14 +441,19 @@ module XDefend
     # decide one request. info = {"method", "url", "headers", "ip", "body"?} (String or Symbol keys). Never raises.
     # Adapter keys: "views" (body views, each checked whole and on its own), "alt_urls" (other readings of the
     # target the app's parser makes), "unread" ("too-large" / "encoding").
-    def decide(info, inspect_body: nil)
+    # request: the framework's own request (the Rack env), handed only to your trap identify.
+    def decide(info, inspect_body: nil, request: nil)
       info = info.each_with_object({}) { |(k, v), h| h[k.to_s] = v }
       ip = info["ip"]
       blocking = mode == "block"
       wait = 0
       if blocking
         @lock.synchronize do
-          return { "respond" => R["blocked"].dup, "rule" => nil } if blocked_locked?(ip)
+          if blocked_locked?(ip)
+            # TARPIT (contain on): an already-blocked source's 403 goes out after one bounded wait; no hook fires here
+            return { "respond" => R["blocked"].dup, "rule" => nil, "tarpit" => true } if @tarpit
+            return { "respond" => R["blocked"].dup, "rule" => nil }
+          end
           wait = limited_for(ip)
         end
       end
@@ -458,7 +479,10 @@ module XDefend
           end
           # on_event (built lazily, outside the lock): a decoy touch, ref = the decoy id, ruleId nil
           emit { ev("decoy_hit", "blocked", info, nil, hit["decoyId"]) }
-          return { "respond" => (hit["kind"] == "route" ? R["decoyRoute"] : R["decoyCanary"]).dup, "rule" => nil }
+          contain_for(hit["kind"] == "route" ? "decoy_route" : "canary_key", info, hit["decoyId"], hit["kind"], request, hit["basic"] == true) if blocking
+          d = { "respond" => (hit["kind"] == "route" ? R["decoyRoute"] : R["decoyCanary"]).dup, "rule" => nil }
+          d["tarpit"] = true if blocking && @tarpit && hit["kind"] == "route" # TARPIT: decoy routes only, never a canary's 401
+          return d
         end
       end
       # IDENTITY DENY-LIST (opt-in): a request whose identity token is on the operator's local deny-list is blocked
@@ -645,6 +669,72 @@ module XDefend
       end
       false
     end
+
+    # ---- contain (opt-in, OFF by default) ------------------------------------------------------------------------
+    # the contain hooks for the request that ITSELF touched a decoy (never a later request from the blocked source)
+    def contain_for(reason, info, decoy_id, kind, request, basic = false)
+      return if @contain.nil? || mode != "block"
+      Contain.contain_for(@contain, now, reason, info, decoy_id, kind, request, basic)
+    rescue StandardError => e
+      on_error(e)
+    end
+
+    public
+
+    # your code read a row: when ref is one of the decoy guard's honey records, the reader's source is blocked (as a
+    # decoy hit) and the contain hooks run (when on). info = the Rack env (request.env in Rails / Sinatra: read the
+    # same way XDefend::Rack reads it, the source by the guard's own proxy_hops / ip_of, never the body) or an info
+    # Hash {"method", "url", "headers", "ip"}; request = handed only to identify (the env by default). nil = not a
+    # honey record. Never raises.
+    def honey_read(ref, info, request: nil)
+      return nil if @decoys.nil? || !@decoys.respond_to?(:record_of)
+      id = @decoys.record_of(ref)
+      return nil unless id.is_a?(String) && !id.empty?
+      if info.is_a?(Hash) && info.key?("REQUEST_METHOD") && !info.key?("headers")
+        require_relative "rack"
+        env = info
+        hs = XDefend::Rack::Adapter.headers(env)
+        info = { "method" => env["REQUEST_METHOD"], "url" => XDefend::Rack::Adapter.target(env), "headers" => hs,
+                 "ip" => XDefend::Rack::Adapter.source_ip(self, env, hs) }
+        request ||= env
+      end
+      info = (info || {}).each_with_object({}) { |(k, v), h| h[k.to_s] = v }
+      @lock.synchronize { block_ip(info["ip"], @block_ms) }
+      @decoys.report(id, info)
+      contain_for("honey_record", info, id, "record", request)
+      { "decoyId" => id }
+    rescue StandardError => e
+      on_error(e)
+      nil
+    end
+
+    # a decision with "tarpit" => true (decide() callers): call this before answering. source = the client address (one
+    # wait per source, an IPv6 address by its /64); multithread = env["rack.multithread"] (false: no wait). Every wait
+    # occupies a server thread: at most 1 at once unless you set tarpit max_concurrent yourself. false = no wait.
+    def tarpit(source: nil, multithread: true)
+      return false if @tarpit.nil?
+      @tarpit.hold(source: source, multithread: multithread)
+    rescue StandardError => e
+      on_error(e)
+      false
+    end
+
+    # {"on", "tarpit", "hooks"}: whether contain is on, the tarpit's counters and the hooks' counters
+    def contain
+      { "on" => !@contain.nil?, "tarpit" => @tarpit&.stats, "hooks" => @contain&.stats }
+    end
+
+    # wait until every contain hook started so far has returned (tests, a graceful shutdown)
+    def drain_contain(timeout = 5.0)
+      @contain.nil? ? true : @contain.drain(timeout)
+    end
+
+    # test seam: how a hook thread is started
+    def contain_hooks
+      @contain
+    end
+
+    private
 
     def block_ip(ip, ms)
       k = XDefend.source_key(ip)

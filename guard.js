@@ -62,11 +62,14 @@
 // onEvict(identity, ctx) with identity = your identify(req) -> { userId, sessionId } (on a decoy ROUTE only for a
 // same-origin script request: a cross-site link, image, prefetch or form never logs a real user out); onRotate(keyRef,
 // ctx) for a canary you mapped in trap.keys (decoyId -> your own key reference; the canary value is never passed);
-// onIsolate(component, ctx) for a decoy you mapped in trap.components (a route decoy also needs trap.isolateOnRoute). Arguments are frozen, null-prototype, strings capped at 256; hooks are
-// never awaited on the request path, a throw goes to onError, each (hook, key) fires at most once per dedupeSeconds
+// onIsolate(component, ctx) for a decoy you mapped in trap.components (a route decoy also needs trap.isolateOnRoute). Arguments are frozen, null-prototype, ctx strings capped
+// (the identity is passed whole; over 4,096 bytes = refused); a canary always rotates but evicts or isolates only for a
+// same-origin script request or a request with no browser marks and no Cookie / Basic credentials; hooks are
+// never awaited on the request path and each call runs on its own (at most 256 of each hook not yet timed out at once,
+// a promise not settled after hookTimeoutMs = failed, though it keeps running), a throw goes to onError, each (hook, key) fires at most once per dedupeSeconds
 // (default 300; evict is keyed by the identity) and each hook at most maxPerMinute times a minute (default 30).
 // trap.tarpit { delayMs (default 5000, at most 30000), maxConcurrent (default 32, at most 1024) } delays the answer to a
-// decoy route and to an already-blocked source by one bounded wait; no free slot = no delay (fail open); a client that
+// decoy route and to an already-blocked source by one bounded wait, at most one waiting per source (/64); no free slot = no delay (fail open); a client that
 // hangs up frees its slot. The guard itself never ends a session, rotates a key or switches anything off.
 // HINT (local-only mode, on unless hints: false): the first rule match this process records (observe) or the first
 // request it blocks (block mode) logs ONE line through console.info: what happened, and what XShield from xtarwall.com
@@ -81,7 +84,7 @@
 // provider is the host app's own job, done with the host app's own network client (see feeds.js for pure OCSF / ECS /
 // SIEM formatters and examples/feeds for a shipping recipe). No onEvent (the default) = nothing happens.
 
-import { RULES, RULE_IDS, CONSOLE_TOGGLES, CONSTANTS, requestContext, matchRules } from "./rules.js";
+import { RULES, RULE_IDS, CONSOLE_TOGGLES, CONSTANTS, requestContext, matchRules, absolutePathSearch, lenientDecode } from "./rules.js";
 
 const IP_RE = /^[0-9a-fA-F:.]{2,45}$/;
 /** the key a source is blocked and counted by: IPv4 as is; IPv4-mapped IPv6 as its IPv4; other IPv6 as its /64. */
@@ -447,6 +450,133 @@ export function slamPath(p, caseSensitive) {
   const c = canonPath(n, caseSensitive);
   return c.length >= 2 && c.startsWith("/") && !/[*\s]/.test(c) ? c : null;
 }
+// ---- the slam DENY comparison: a superset of the one canonical form (XD031) ----------------------------------------
+// canonPath / slamPath stay the ONE form every port reports. The deny check is wider on purpose, so an app that routes
+// a path another plausible way can never reach a slammed route by that reading (a slam only ever denies more; "fail
+// closed beats exact"). A request is denied when ANY of its readings, under ANY of the folds, equals the slam's path
+// under the same fold (each fold applied to both sides; case-sensitive slams compare the case-preserved forms only).
+// Readings (case preserved): R1 = canonPath (';params' stripped BEFORE dots resolve, as Tomcat / Jetty read them), R2 =
+// dots resolved with ';params' KEPT as part of the segment, then params stripped from the surviving segments and
+// empty ones dropped (an app that never treats ';' specially): '/a/..;/../b' and '/a/;/../b' are '/b' in R1, '/a/b' in R2.
+// Folds: F1 = JS toLowerCase (the canonical form); F2 = each code point lowercased on its own (no Final_Sigma, U+0130
+// -> 'i': Go's strings.ToLower, a per-character lower()); F3 = each code point upper- then lowercased on its own, a
+// multi-character uppercase (ß -> SS) left as is (equal for every pair a simple case fold such as Go's EqualFold
+// equates: ſ / s, ς / σ, K-sign / k, ϑ / θ). Full case folding (ß = ss) is not compared: JS and Go have none built in.
+const ASCII_ONLY = /^[\x00-\x7f]*$/;
+const lowerCp = (ch) => String.fromCodePoint(ch.toLowerCase().codePointAt(0));
+function foldLowerEach(s) { let o = ""; for (const ch of s) o += lowerCp(ch); return o; }
+function foldUpperLowerEach(s) { let o = ""; for (const ch of s) { const u = ch.toUpperCase(); o += lowerCp([...u].length === 1 ? u : ch); } return o; }
+/** the folded forms of a case-preserved canonical path: [F1, F2, F3] (case-insensitive) or [the path] (case-sensitive) */
+export function slamFolds(p, caseSensitive) {
+  if (caseSensitive) return [p];
+  const l = p.toLowerCase();
+  return ASCII_ONLY.test(p) ? [l, l, l] : [l, foldLowerEach(p), foldUpperLowerEach(p)];
+}
+/** the case-preserved readings (R1, R2) of an already percent-decoded request path */
+export function slamReadings(p) {
+  const r1 = canonPath(p, true), kept = [];
+  for (const seg of String(p).replace(/\\/g, "/").split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") { kept.pop(); continue; }
+    kept.push(seg);
+  }
+  const r2 = "/" + kept.map((s) => s.split(";", 1)[0]).filter((s) => s !== "").join("/");
+  return r1 === r2 ? [r1] : [r1, r2];
+}
+/** every reading of a request path under every fold, computed ONCE per request (then compared with each slam) */
+const slamRequestForms = (p, caseSensitive) => slamReadings(p).map((r) => slamFolds(r, caseSensitive));
+/** whether a request (its readings x folds) reaches a slam's path under the same fold */
+function slamFoldHit(forms, s) {
+  for (const f of forms) for (let i = 0; i < f.length; i++) if (f[i] === s.folds[i]) return true;
+  return false;
+}
+/** a raw request target a slam cannot read whole: a raw '#' anywhere (servers differ on where the path ends), or a raw
+ *  path (absolute form handled, query removed, before decoding) longer than the path cap the rules read. While any
+ *  slam is active such a request is refused (403), never matched on a cut path. */
+export function slamUnreadable(url) {
+  let raw = String(url ?? "/");
+  if (raw.includes("#")) return true;
+  if (/^https?:\/\//i.test(raw)) raw = absolutePathSearch(raw);
+  const q = raw.indexOf("?");
+  return (q >= 0 ? raw.slice(0, q) : raw).length > CONSTANTS.pathMax;
+}
+/** a raw query (absolute form handled, before decoding) longer than the query cap the rules read: while a slammed RULE
+ *  covers the request it is refused (403), never matched on a cut query (XD031 fix round, item 1). */
+export function slamQueryLong(url) {
+  let raw = String(url ?? "/");
+  if (/^https?:\/\//i.test(raw)) raw = absolutePathSearch(raw);
+  const h = raw.indexOf("#");
+  if (h >= 0) raw = raw.slice(0, h);
+  const q = raw.indexOf("?");
+  return q >= 0 && raw.length - q - 1 > CONSTANTS.queryMax;
+}
+/** an absolute-form target ("GET http://host/p") a path slam cannot read one way: an empty authority ("http:///admin":
+ *  the WHATWG parser takes "admin" as the host and "/" as the path, a url.parse / net/http router "/admin"), a '\' in
+ *  the authority, or a WHATWG path that differs from the raw text after the authority (each read as the slam reads a
+ *  path: percent-decoded once, then canonPath with case kept). A target the WHATWG parser rejects is read by its raw
+ *  text alone (absolutePathSearch), so it cannot disagree. While a path slam is active such a target is refused. */
+export function slamAbsoluteSplit(url) {
+  const raw = String(url ?? "/");
+  if (!/^https?:\/\//i.test(raw)) return false;
+  const rest = raw.replace(/^https?:\/\//i, "");
+  const ai = rest.search(/[/?#]/);
+  const auth = ai < 0 ? rest : rest.slice(0, ai);
+  if (auth === "" || auth.includes("\\")) return true;
+  const after = ai < 0 ? "/" : rest[ai] === "/" ? rest.slice(ai) : "/" + rest.slice(ai);
+  let w;
+  try { w = new URL(raw).pathname; } catch { return false; }
+  const read = (s) => { const q = s.search(/[?#]/); return canonPath(lenientDecode(q >= 0 ? s.slice(0, q) : s), true); };
+  return read(w) !== read(after);
+}
+/** the rules that read the request body (rules.json "procedure" names the body): a slam on one of them applies the
+ *  block-mode body refusals in observe mode too (a body it could not read whole is refused, never waved through). */
+export const SLAM_BODY_RULES = Object.freeze(["ssrf.metadata-host", "money.negative-amount"]);
+
+// ---- request bodies the built-in Worker / Express middleware did not read whole (a slammed body rule refuses them) ----
+// The same checks as front/shared.js bodyText (two Content-Type values, any Content-Encoding but identity, a charset
+// given twice) plus a charset outside UTF-8 / ASCII, since the Worker keeps one UTF-8 view only. front/ is not part of
+// the published package, so the library cannot import it: test/defend-slam.test.js holds the two in step.
+/** set by worker() on a request whose body stream exists (fetch Request headers may carry no Content-Length for it) */
+const BODY_PRESENT = Symbol("xdefend.bodyPresent");
+const WORKER_UTF8 = new Set(["", "utf-8", "utf8", "unicode-1-1-utf-8", "us-ascii", "ascii"]);
+/** true when a Worker request's headers say its body cannot be read faithfully as UTF-8 text. Never throws. */
+function workerBodyProblem(headers) {
+  try {
+    const ct = String(headers.get("content-type") ?? "").trim();
+    if (ct.split(";")[0].includes(",")) return true;   // fetch Headers joins two Content-Type values with ", "
+    if (String(headers.get("content-encoding") ?? "").toLowerCase().split(",").some((x) => { const c = x.trim(); return c && c !== "identity"; })) return true;
+    const m = [...ct.matchAll(/;\s*charset\s*=\s*"?([^";,\s]*)"?/gi)];
+    return m.length > 1 || (m.length === 1 && !WORKER_UTF8.has(m[0][1].toLowerCase()));
+  } catch { return true; }
+}
+/** the first max+1 bytes of a ReadableStream (the rest is never read: the reader is cancelled) */
+async function workerReadPrefix(stream, max) {
+  const reader = stream.getReader();
+  const parts = [];
+  let n = 0;
+  try {
+    while (n <= max) { const { done, value } = await reader.read(); if (done) break; if (value && value.byteLength) { parts.push(value); n += value.byteLength; } }
+  } finally { try { reader.cancel().catch(() => {}); } catch { /* ignore */ } }
+  const all = new Uint8Array(n);
+  let o = 0;
+  for (const x of parts) { all.set(x, o); o += x.byteLength; }
+  return { bytes: all, more: n > max };
+}
+/** Express / node:http: true when the request carries a body (Content-Length > 0, or a Transfer-Encoding) that no body
+ *  parser consumed: req.body undefined (Express 5, or no parser before the guard), or an empty {} the parser left
+ *  without reading the stream (Express 4's body-parser for a type it does not take: no req._body, stream not ended). */
+function expressBodyUnread(req) {
+  try {
+    const h = req.headers || {};
+    const cl = Number(String(h["content-length"] ?? "").trim() || "0");
+    const te = String(h["transfer-encoding"] ?? "").trim();
+    if (!((Number.isFinite(cl) && cl > 0) || te)) return false;
+    const b = req.body;
+    if (b === undefined || b === null) return true;
+    if (req._body === true || req.readableEnded === true) return false;
+    return typeof b === "object" && !Array.isArray(b) && !ArrayBuffer.isView(b) && Object.keys(b).length === 0;
+  } catch { return true; }
+}
 /** the slam list of a verified console answer, bounded again here: at most SLAM_MAX, uuid ids, a known rule id and/or
  *  a refused-if-broad path, each for 1 s to a day. An entry with anything wrong is dropped whole. */
 function parseSlams(list, t, caseSensitive) {
@@ -462,7 +592,10 @@ function parseSlams(list, t, caseSensitive) {
     // every slam carries the one method Xtarwall proved (HEAD read as GET); an entry without one is dropped, never "every method"
     if (typeof s.method !== "string" || !/^[A-Z]{3,7}$/.test(s.method)) continue;
     const method = s.method === "HEAD" ? "GET" : s.method;
-    out.push(Object.freeze({ id: s.id, path, method, ruleId, until: t + ms }));
+    const e = { id: s.id, path, method, ruleId, until: t + ms };
+    // the deny comparison's folded forms of the case-preserved path (not enumerable: never reported)
+    if (path) Object.defineProperty(e, "folds", { value: Object.freeze(slamFolds(slamPath(s.path, true), caseSensitive)) });
+    out.push(Object.freeze(e));
   }
   return out;
 }
@@ -472,6 +605,44 @@ function parseSlams(list, t, caseSensitive) {
 // supplies the hook. The guard never ends a session, rotates a key or turns anything off on its own: your hook does.
 const CONTAIN_HOOKS = ["identify", "onEvict", "onRotate", "onIsolate"];
 const CONTAIN_SEEN_MAX = 10_000;   // per hook: the dedupe table never grows past this (oldest key leaves first)
+const CONTAIN_IDENTITY_MAX_BYTES = 4096;  // a userId / sessionId longer than this (UTF-8 bytes) is refused, never cut short
+const CONTAIN_ROTATING_MS = 600_000; // an in-flight rotate holds its key at most this long (as PHP's ROTATING_TTL)
+const CONTAIN_LIVE_MAX = 256;      // per hook: its calls still running; past this a call is not started (failed, retried later)
+const utf8 = new TextEncoder();
+/** SHA-256 of bytes as lower-case hex, synchronous (the evict dedupe key is taken on the request path, and this file
+ *  imports nothing from node: so it runs unchanged in a Worker). */
+const SHA_K = new Uint32Array([0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]);
+function sha256Hex(bytes) {
+  const n = bytes.length, padded = new Uint8Array(((n + 9 + 63) >> 6) << 6);
+  padded.set(bytes); padded[n] = 0x80;
+  const dv = new DataView(padded.buffer);
+  dv.setUint32(padded.length - 8, Math.floor(n / 0x20000000)); dv.setUint32(padded.length - 4, (n << 3) >>> 0);
+  const H = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+  const W = new Uint32Array(64), rotr = (x, r) => (x >>> r) | (x << (32 - r));
+  for (let off = 0; off < padded.length; off += 64) {
+    for (let i = 0; i < 16; i++) W[i] = dv.getUint32(off + i * 4);
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(W[i - 15], 7) ^ rotr(W[i - 15], 18) ^ (W[i - 15] >>> 3), s1 = rotr(W[i - 2], 17) ^ rotr(W[i - 2], 19) ^ (W[i - 2] >>> 10);
+      W[i] = (W[i - 16] + s0 + W[i - 7] + s1) | 0;
+    }
+    let [a, b, c, d, e, f, g, h] = H;
+    for (let i = 0; i < 64; i++) {
+      const t1 = (h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + SHA_K[i] + W[i]) | 0;
+      const t2 = ((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+      h = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
+    }
+    H[0] += a; H[1] += b; H[2] += c; H[3] += d; H[4] += e; H[5] += f; H[6] += g; H[7] += h;
+  }
+  return Array.from(H, (x) => x.toString(16).padStart(8, "0")).join("");
+}
+/** the evict dedupe key: SHA-256 of the length-prefixed WHOLE values (no two identities share one; null is "-"); the
+ *  same key the Python and Go ports use. */
+function identityKey(sid, uid) {
+  const parts = [sid, uid].map((v) => (v === null ? utf8.encode("-") : (() => { const b = utf8.encode(v); const p = utf8.encode(`${b.length}:`); const o = new Uint8Array(p.length + b.length); o.set(p); o.set(b, p.length); return o; })()));
+  const out = new Uint8Array(parts[0].length + 1 + parts[1].length);
+  out.set(parts[0]); out[parts[0].length] = 0x7c; out.set(parts[1], parts[0].length + 1);
+  return sha256Hex(out);
+}
 /** a string (or a finite number, as text) capped at n characters; anything else is null. */
 const capStr = (v, n) => (typeof v === "string" && v.length ? v.slice(0, n) : typeof v === "number" && Number.isFinite(v) ? String(v).slice(0, n) : null);
 /** the path of a request target, no query or fragment, printable ASCII only, at most 512 characters. */
@@ -483,6 +654,18 @@ const pathOf = (u) => {
 };
 /** a header value from a plain or a Fetch Headers object, lower-cased ("" when absent). */
 const hdr = (h, n) => { const v = typeof h?.get === "function" ? h.get(n) : h?.[n]; return String((Array.isArray(v) ? v[0] : v) ?? "").trim().toLowerCase(); };
+/** a header is there at all (an empty value counts); a header object that cannot be read counts as a browser. */
+const present = (h, n) => { try { if (!h) return false; if (typeof h.get === "function") return h.get(n) !== null && h.get(n) !== undefined; return h[n] !== undefined && h[n] !== null; } catch { return true; } };
+/** the host[:port] of an absolute http(s) URL (default port dropped), lower case; null when it is not one. */
+const hostOf = (u) => { if (!/^https?:\/\//i.test(u)) return null; try { const x = new URL(u); return x.host.toLowerCase() || null; } catch { return null; } };
+/** the request looks like a browser's: any Sec-Fetch-* header, an Origin (also "null" or empty),
+ *  Upgrade-Insecure-Requests, or a Referer that is not this origin (one that cannot be read, or no Host, is a mark). */
+function browserMarked(h) {
+  if (["sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user"].some((n) => hdr(h, n))) return true;
+  if (present(h, "origin") || present(h, "upgrade-insecure-requests")) return true;
+  if (present(h, "referer")) { const host = hdr(h, "host"); return !host || hostOf(hdr(h, "referer")) !== host; }
+  return false;
+}
 /** a decoy-ROUTE hit or a honey-record read may end a session or isolate only when the request is your own page's
  *  script calling your own origin: a link, an <img>, a prefetch or a form from another site can make a real user's
  *  browser send it (cookies included), and that must never log them out or switch anything off. Sec-Fetch-Site same-origin with mode cors / same-origin and dest empty (fetch / XHR); a
@@ -494,16 +677,22 @@ function sameOriginScript(h) {
   if (!origin || !host || origin === "null") return false;
   try { return new URL(origin).host === host; } catch { return false; }
 }
-/** one bounded delay per tarpitted answer: at most maxConcurrent waiting at once, each at most delayMs; no free slot =
- *  no delay (fail open). The slot is released in finally, and at once when `signal` aborts (the client hung up). */
+/** one bounded delay per tarpitted answer: at most maxConcurrent waiting at once, at most ONE waiting per source (keyed
+ *  as the guard keys a source: an IPv6 address by its /64, IPv4-mapped IPv6 as IPv4; an unparsable value as itself),
+ *  each at most delayMs; no free slot = no delay (fail open). The slot is released in finally, and at once when
+ *  `signal` aborts (the client hung up). */
 function makeTarpit(cfg) {
   const c = Object.assign(Object.create(null), cfg === true ? {} : cfg);
   const delayMs = clamp(c.delayMs, 5000, 0, 30_000);
   const maxConcurrent = clamp(c.maxConcurrent, 32, 1, 1024);
+  const sources = new Set();  // source keys with a wait in progress (at most one each)
   let active = 0, applied = 0, skipped = 0, peak = 0;
-  async function hold(signal) {
-    if (delayMs <= 0 || active >= maxConcurrent || signal?.aborted) { skipped++; return false; }
+  async function hold(signal, source) {
+    let key = null;
+    if (typeof source === "string" && source) { try { key = sourceKey(source) || source; } catch { key = source; } }
+    if (delayMs <= 0 || active >= maxConcurrent || signal?.aborted || (key !== null && sources.has(key))) { skipped++; return false; }
     active++; applied++; if (active > peak) peak = active;
+    if (key !== null) sources.add(key);
     try {
       await new Promise((resolve) => {
         let done = false, h = null;
@@ -512,14 +701,15 @@ function makeTarpit(cfg) {
         if (h && typeof h === "object" && typeof h.unref === "function") h.unref();
         if (signal && typeof signal.addEventListener === "function") signal.addEventListener("abort", finish, { once: true });
       });
-    } finally { active--; }
+    } finally { active--; if (key !== null) sources.delete(key); }
     return true;
   }
   return { hold, stats: () => ({ active, applied, skipped, peak, delayMs, maxConcurrent }) };
 }
-/** the app's contain hooks: each called with frozen, null-prototype arguments of documented fields only (strings capped
- *  at 256), never awaited on the request path, deduped per (hook, key) for dedupeSeconds and capped per hook per minute
- *  (one hook's flood never uses up another's room). A throw or a rejection goes to onError; the request is unaffected. */
+/** the app's contain hooks: each called with frozen, null-prototype arguments of documented fields only (ctx strings
+ *  capped; the identity whole), never awaited on the request path, deduped per (hook, key) for dedupeSeconds and
+ *  capped per hook per minute (one hook's flood never uses up another's room); at most CONTAIN_LIVE_MAX calls of each
+ *  hook running at once. A throw, a rejection or a timeout goes to onError; the request is unaffected. */
 function makeContain(c, onError, now) {
   const hooks = Object.assign(Object.create(null), { evict: c.onEvict || null, rotate: c.onRotate || null, isolate: c.onIsolate || null });
   const identify = c.identify || null;
@@ -532,9 +722,16 @@ function makeContain(c, onError, now) {
   // a key reference is rotated at most ONCE per process: a leaked canary that keeps being presented must not rotate
   // your real key every dedupeSeconds (keyRefs come only from the <= 1,000-entry `keys` table, so this stays bounded)
   // `rotated` is marked only after the hook resolves; a FAILED rotate may run again (after dedupeSeconds), and
-  // `rotating` stops two concurrent hits from running the same rotate twice
-  const rotated = new Set(), rotating = new Set();
-  let asyncWarned = false;
+  // `rotating` (key -> this call's own hold { at }) stops two concurrent hits from running the same rotate twice. A hold
+  // older than CONTAIN_ROTATING_MS is stale (a promise that never settles must not block rotation for good): the next
+  // canary starts the rotate again (onError told). A call frees only its OWN hold, never a newer call's.
+  const rotated = new Set(), rotating = new Map();
+  let asyncWarned = false, typeWarned = false;
+  // a hook promise that has not settled after hookTimeoutMs (default 30 s) is counted failed and frees its running slot
+  // (a promise cannot be cancelled: give your hook its own timeout too)
+  const hookTimeoutMs = clamp(c.hookTimeoutMs, 30_000, 10, 300_000);
+  const live = Object.create(null);
+  for (const kind of Object.keys(hooks)) live[kind] = 0;
   const perMinute = clamp(c.maxPerMinute, 30, 1, 1000), dedupeMs = clamp(c.dedupeSeconds, 300, 10, 86_400) * 1000;
   const per = Object.create(null);
   for (const kind of Object.keys(hooks)) per[kind] = { seen: new Map(), winAt: -Infinity, winN: 0 };
@@ -544,7 +741,8 @@ function makeContain(c, onError, now) {
     const f = hooks[kind];
     if (!f) return null;
     const st = per[kind], t = now(), k = String(key), last = st.seen.get(k);
-    if (kind === "rotate" && (rotated.has(k) || rotating.has(k))) { deduped++; return null; }
+    const held = kind === "rotate" ? rotating.get(k) : undefined;
+    if (kind === "rotate" && (rotated.has(k) || (held !== undefined && t - held.at < CONTAIN_ROTATING_MS))) { deduped++; return null; }
     if (last !== undefined && t - last < dedupeMs) { deduped++; return null; }
     if (t - st.winAt >= 60_000) { st.winAt = t; st.winN = 0; }
     if (st.winN >= perMinute) { dropped++; onError(new Error(`live guard: contain ${kind} cap (${perMinute} a minute) reached; hook not called`)); return null; }
@@ -552,11 +750,36 @@ function makeContain(c, onError, now) {
     st.seen.delete(k);
     if (st.seen.size >= CONTAIN_SEEN_MAX) st.seen.delete(st.seen.keys().next().value);
     st.seen.set(k, t);
-    if (kind === "rotate") rotating.add(k);
+    const mine = { at: t };
+    if (kind === "rotate") {
+      if (held !== undefined) onError(new Error(`live guard: a contain rotate of this key reference has not returned after ${Math.round((t - held.at) / 1000)} s; started again (the earlier call may still be running)`));
+      rotating.set(k, mine);
+    }
     called++;
-    return Promise.resolve().then(() => f(...args)).then(
-      () => { if (kind === "rotate") { rotating.delete(k); rotated.add(k); } },
-      (e) => { if (kind === "rotate") rotating.delete(k); failed++; onError(e); });
+    const free = () => { if (rotating.get(k) === mine) rotating.delete(k); };
+    const fail = (e, keep = false) => { if (kind === "rotate" && !keep) free(); failed++; onError(e); };
+    // this hook's running limit: stalled evicts never block a rotate; a call not started frees its dedupe entry
+    if (live[kind] >= CONTAIN_LIVE_MAX) { st.seen.delete(k); fail(new Error(`live guard: ${CONTAIN_LIVE_MAX} contain ${kind} hooks still running; ${kind} hook not started`)); return null; }
+    live[kind]++;
+    let settled = false, timer = null;
+    const finish = (ok, e) => {
+      // a timed-out rotate keeps its key in `rotating` until the promise settles (it keeps running: no second rotate
+      // meanwhile); a late success marks the key rotated (once per process), a late failure frees it for a retry; the
+      // counters stay as they are
+      if (settled) { if (kind === "rotate") { free(); if (ok) rotated.add(k); } return; }
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      live[kind]--;
+      if (ok) { if (kind === "rotate") { free(); rotated.add(k); } } else fail(e, timedOut);
+    };
+    let timedOut = false;
+    return new Promise((resolve) => {
+      timer = setTimeout(() => { timedOut = true; finish(false, new Error(`live guard: contain ${kind} hook timed out after ${hookTimeoutMs} ms; counted failed`)); resolve(); }, hookTimeoutMs);
+      if (timer && typeof timer === "object" && typeof timer.unref === "function") timer.unref();
+      // each call runs on its own (a stalled hook never holds back another); its dedupe time is stamped when it starts
+      Promise.resolve().then(() => { if (st.seen.has(k)) st.seen.set(k, now()); return f(...args); })
+        .then(() => finish(true), (e) => finish(false, e)).then(resolve, resolve);
+    });
   }
   /** the app's identify(req), read on the hit request only; a throw = no identity (logged). It must return a
    *  SERVER-VERIFIED identity (a session your app already checked, a JWT whose signature you verified), never a raw
@@ -571,8 +794,19 @@ function makeContain(c, onError, now) {
       r = null;
     }
     const id = Object.create(null);
-    id.userId = capStr(r?.userId, 256);
-    id.sessionId = capStr(r?.sessionId, 256);
+    id.userId = null; id.sessionId = null;
+    if (r && typeof r === "object") {
+      try {
+        const raw = [r.userId, r.sessionId], got = raw.map((v) => capStr(v, Infinity));
+        if (raw.some((v, i) => v !== null && v !== undefined && v !== "" && got[i] === null) && !typeWarned) {
+          typeWarned = true; onError(new Error("live guard: trap.identify returned a userId / sessionId that is not a string or number (a UUID object? use String()); that value is not used"));
+        }
+        // passed WHOLE (a cut-short id would end the wrong session or none); one over the limit is refused
+        if (got.some((v) => v !== null && utf8.encode(v).length > CONTAIN_IDENTITY_MAX_BYTES)) {
+          onError(new Error(`live guard: trap.identify returned a userId / sessionId over ${CONTAIN_IDENTITY_MAX_BYTES} bytes; refused (no identity used, nothing evicted or isolated)`));
+        } else { id.userId = got[0]; id.sessionId = got[1]; }
+      } catch (e) { onError(e); }
+    }
     return Object.freeze(id);
   }
   return { call, identity, hasEvict: !!hooks.evict, hasIdentify: !!identify, routeIsolates: (d) => routeIsolate.has(d), keyFor: (d) => keys.get(d) ?? null, componentFor: (d) => comps.get(d) ?? null,
@@ -860,12 +1094,36 @@ export function createLiveGuard(opts = {}) {
   let slams = [];                  // the active slam list (last verified answer carrying `slam`)
   const slamSeen = new Set();      // slam ids already reported as applied
   const activeSlams = () => { if (!slamOn || !allowBlock || !slams.length) return []; const t = now(); return slams.filter((s) => s.until > t); };
+  const slamMethodHit = (s, m) => s.method === m || (s.method === "GET" && m === "HEAD");
   function slamPathHit(ctx, list) {
-    // the request's path in the same canonical form as the slam's; HEAD is GET (servers answer it with GET's handler).
-    // EXACT match only: a slam never covers the paths below its own, and only its one method is denied.
-    const p = canonPath(ctx.path, slamCase), m = String(ctx.method || "").toUpperCase();
-    for (const s of list) if (s.path && (s.method === m || (s.method === "GET" && m === "HEAD")) && p === s.path) return s;
+    // a PATH-ONLY slam: the request's path under any reading and fold (slamReadings / slamFolds) equals the slam's;
+    // HEAD is GET (servers answer it with GET's handler). EXACT match only: a slam never covers the paths below its own,
+    // and only its one method is denied. An entry with a rule too denies only through that rule (slamRulesFor).
+    const m = String(ctx.method || "").toUpperCase();
+    for (const s of list) if (s.path && !s.ruleId && slamMethodHit(s, m) && slamFoldHit(ctx.slamForms(), s)) return s;
     return null;
+  }
+  /** the rule ids slammed for THIS request: a rule-only entry for its one method; an entry with a path and a rule only
+   *  when the path and the method match too (never a wider slam than the one Xtarwall proved). */
+  function slamRulesFor(ctx, list) {
+    const m = String(ctx.method || "").toUpperCase(), out = new Set();
+    for (const s of list) if (s.ruleId && slamMethodHit(s, m) && (!s.path || slamFoldHit(ctx.slamForms(), s))) out.add(s.ruleId);
+    return out;
+  }
+  const slamWarned = new Set();    // slam ids already warned as unenforceable on the body (slam_ineffective)
+  /** a slammed body-reading rule covers a request that carries a body (Content-Length > 0 or Transfer-Encoding) while
+   *  body inspection is off for the call: the rule never sees that body. ONE onError warning per slam (by id, as
+   *  rule_slammed is reported once), never a refusal. Never throws. */
+  function slamIneffective(ctx, list, sr, info) {
+    try {
+      const cl = Number(String(ctx.header("content-length") || "").trim() || "0");
+      if (!(info[BODY_PRESENT] === true || (Number.isFinite(cl) && cl > 0) || String(ctx.header("transfer-encoding") || "").trim())) return;
+      const ids = list.filter((s) => s.ruleId && SLAM_BODY_RULES.includes(s.ruleId) && sr.has(s.ruleId) && !slamWarned.has(s.id)).map((s) => s.id);
+      if (!ids.length) return;
+      if (slamWarned.size >= 1000) slamWarned.clear();
+      for (const id of ids) slamWarned.add(id);
+      onError(new Error(`slam_ineffective: body inspection off: a slam on a body-reading rule (${[...new Set(list.filter((s) => ids.includes(s.id)).map((s) => s.ruleId))].join(", ")}) cannot see request bodies on this guard; only the rest of the rule (path, query) is enforced. Turn body inspection on (inspectBody / workerInspectBody / the front door's XDEFEND_INSPECT_BODY) to enforce it on bodies`));
+    } catch { /* fail open: a warning only */ }
   }
   const trapSeen = new Map();      // action|source|ref -> { at, n }: one event a minute, repeats ride along as a count
   /** report one slam action through the reporter's optional trap(); minimal fields only. Never throws. */
@@ -889,7 +1147,7 @@ export function createLiveGuard(opts = {}) {
    *  evicts or isolates only on a same-origin script request carrying a verified identity (another site can make a
    *  real user's browser send either; any client can send a route hit). Hook promises go into `tasks` (a Worker keeps
    *  them alive with waitUntil); they never reject and are never awaited on the request path. */
-  function containFor(reason, info, decoyId, kind, tasks, raw) {
+  function containFor(reason, info, decoyId, kind, tasks, raw, basic = false) {
     if (!contain || mode() !== "block" || typeof decoyId !== "string") return;
     const push = (q) => { if (q) tasks.push(q); };
     const c = Object.create(null);
@@ -899,8 +1157,13 @@ export function createLiveGuard(opts = {}) {
     const canary = kind === "canary";
     if (canary) { const ref = contain.keyFor(decoyId); if (ref) push(contain.call("rotate", ref, [ref, ctx])); }
     // a route hit or a honey read acts only for a same-origin script request (never a cross-site link, image,
-    // prefetch or form, which carries a real user's cookies); a canary needs the planted secret, so it is not gated
-    if (!canary && !sameOriginScript(info.headers)) return;
+    // prefetch or form, which carries a real user's cookies). A canary always rotates (above); it isolates or evicts
+    // only for a same-origin script request, or for a request with no browser marks at all (no Sec-Fetch-*, Origin,
+    // Upgrade-Insecure-Requests or cross-origin Referer: a server-side client) that also carries no ambient browser
+    // credentials (no Cookie header, the canary not in HTTP Basic credentials, which a browser resends on its own):
+    // a cross-site page that makes the victim's browser send the canary never evicts the victim's own session
+    const h = info.headers;
+    if (!sameOriginScript(h) && !(canary && !basic && !present(h, "cookie") && !browserMarked(h))) return;
     const comp = contain.componentFor(decoyId);
     const wantIsolate = !!comp && (kind !== "route" || contain.routeIsolates(decoyId));
     if (!wantIsolate && !contain.hasEvict) return;
@@ -911,12 +1174,12 @@ export function createLiveGuard(opts = {}) {
     // same-origin check alone would let an anonymous client switch a component off
     if (wantIsolate && (canary || known)) push(contain.call("isolate", comp, [comp, ctx]));
     // nothing to end without a session or a user; one evict per identity per dedupeSeconds
-    if (contain.hasEvict && known) push(contain.call("evict", `${id.sessionId ?? ""}|${id.userId ?? ""}`, [id, ctx]));
+    if (contain.hasEvict && known) push(contain.call("evict", identityKey(id.sessionId, id.userId), [id, ctx]));
   }
   /** one tarpit delay (block mode, contain on): fails open, an error = no delay. */
-  async function pause(signal) {
+  async function pause(signal, source) {
     if (!tarpit) return false;
-    try { return await tarpit.hold(signal); } catch (e) { onError(e); return false; }
+    try { return await tarpit.hold(signal, source); } catch (e) { onError(e); return false; }
   }
   /** the RequestInfo of an Express / node:http request or a Worker Request (or an info object you built). */
   /** ONE source-IP resolver for every request shape (honeyRead): a trusted ip you pass wins, then your ipOf(req);
@@ -954,14 +1217,18 @@ export function createLiveGuard(opts = {}) {
   /** raw = the framework's own request (Express req, Worker Request), handed only to your identify(). */
   async function decideRaw(info, bodyOpt, raw) {
     const tasks = [];
+    // front/shared.js decideViews re-decides the views it has not read yet with slamRulesOnly, after a first decide of
+    // the same request: the pre-rule stages (reporter tick, decoys, identity deny-list) already ran once and must not
+    // run (and emit) again
+    const slamOnly = !!(bodyOpt && bodyOpt.slamRulesOnly === true);
     try {
-      const p = reporter ? fire(() => reporter.tick()) : null; if (p) tasks.push(p);
+      const p = reporter && !slamOnly ? fire(() => reporter.tick()) : null; if (p) tasks.push(p);
       const blocking = mode() === "block";
       // TARPIT (contain on): an already-blocked source's 403 goes out after one bounded delay; no hook fires here
       if (blocking && isBlocked(info.ip)) return tarpit ? { respond: respond(R.blocked), tasks, rule: null, tarpit: true } : { respond: respond(R.blocked), tasks, rule: null };
       const wait = blocking ? limitedFor(info.ip) : 0;
       if (wait > 0) return { respond: respond(R.limited, { [R.limited.retryAfterHeader]: String(Math.ceil(wait / 1000)) }), tasks, rule: null };
-      if (decoys) {
+      if (decoys && !slamOnly) {
         let hit = null;
         try { hit = await decoys.inspect(info); } catch (e) { onError(e); }
         if (hit) {
@@ -975,7 +1242,7 @@ export function createLiveGuard(opts = {}) {
             return { type: "decoy_hit", action: "blocked", ruleId: null, ref: hit.decoyId, method: dctx ? dctx.method : String(info.method || "").toUpperCase(), path: dpath, ip: info.ip, asn: info.asn, country: info.country, userAgent: dctx ? dctx.header("user-agent").slice(0, 512) : uaOf(info.headers), timestamp: now() };
           }, tasks);
           if (reporter) { const t = fire(() => decoys.report(hit.decoyId, info)); if (t) tasks.push(t); }  // local-only mode: nothing is reported
-          if (blocking) containFor(hit.kind === "route" ? "decoy_route" : "canary_key", info, hit.decoyId, hit.kind, tasks, raw);
+          if (blocking) containFor(hit.kind === "route" ? "decoy_route" : "canary_key", info, hit.decoyId, hit.kind, tasks, raw, hit.basic === true);
           const d = { respond: respond(hit.kind === "route" ? R.decoyRoute : R.decoyCanary), tasks, rule: null };
           if (blocking && tarpit && hit.kind === "route") d.tarpit = true;  // TARPIT: decoy routes only, never a canary's 401
           return d;
@@ -986,7 +1253,7 @@ export function createLiveGuard(opts = {}) {
       // sees or records the raw token (only action/method/path/ip + the usual PII-light fields), never rate-limit-
       // counts, never blockIp()s, and fails OPEN: a throw or rejection in identityOf reaches onError and the request
       // falls through to the ordinary rule checks, so decide's response is never flipped shut by an identity error.
-      if (identityDeny) {
+      if (identityDeny && !slamOnly) {
         let hit = false;
         try {
           const raw = await raceIdentity(identityOf(info), identityTimeoutMs);
@@ -1015,31 +1282,62 @@ export function createLiveGuard(opts = {}) {
       const path = (ctx.path.startsWith("/") ? ctx.path : "/").replace(/[^!-~]/g, "").slice(0, 512) || "/";
       // SLAM: a path Xtarwall proved for your org is denied (any mode); a slammed rule blocks even in observe mode
       const sl = activeSlams();
-      const sp = sl.length ? slamPathHit(ctx, sl) : null;
-      if (sp) {
-        emitEvent(() => ({ type: "slam_blocked", action: "blocked", ruleId: sp.ruleId ?? null, ref: sp.id, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
-        const q = trapEvent("slam_blocked", info, path, sp.id); if (q) tasks.push(q); return { respond: respond(R.blocked), tasks, rule: null };
-      }
-      const sr = new Set(sl.filter((s) => s.ruleId).map((s) => s.ruleId));
+      let sf = null;
+      ctx.slamForms = () => (sf ??= slamRequestForms(ctx.path, slamCase));  // once per request, only when a slam needs it
+      // a target a slam cannot read whole (a raw '#', or a raw path past the cap the rules read) is refused while any
+      // slam is active: never matched on a cut path, by a path slam or a forced rule (ref null: no one slam proved it)
+      // an absolute-form target read two ways (empty authority, '\' in the authority, WHATWG and raw paths differ) is
+      // refused while a path slam is active
+      const cut = sl.length > 0 && (slamUnreadable(info.url) || (sl.some((s) => s.path) && slamAbsoluteSplit(info.url)));
+      const sp = cut ? null : sl.length ? slamPathHit(ctx, sl) : null;
+      const slamRefuse = (ref) => {
+        emitEvent(() => ({ type: "slam_blocked", action: "blocked", ruleId: null, ref, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
+        const q = trapEvent("slam_blocked", info, path, ref); if (q) tasks.push(q); return { respond: respond(R.blocked), tasks, rule: null };
+      };
+      if (cut || sp) return slamRefuse(sp ? sp.id : null);
+      const sr = sl.length ? slamRulesFor(ctx, sl) : new Set();
+      // a slammed rule never reads a cut query either: a raw query past the query cap is refused (any mode); nor an
+      // absolute-form target read two ways (empty authority, '\' in the authority, WHATWG and raw paths differ)
+      if (sr.size && (slamQueryLong(info.url) || slamAbsoluteSplit(info.url))) return slamRefuse(null);
+      // a slammed body-reading rule: a body cut at maxBody is refused in any mode (the rule would read only its head),
+      // and the block-mode body refusals (info.unscanned) apply in observe mode too, even when another rule matched
+      const slamBody = SLAM_BODY_RULES.some((id) => sr.has(id));
+      // body inspection off for this call (the built-in Worker's default, inspectBody: false, a front/ adapter with its
+      // inspection off, forward auth): the slammed body rule cannot see a body this request carries. Never refused for
+      // that (it would refuse every body for the slam's lifetime); onError is told once per slam. A body the caller looked
+      // at and marked unread (info.bodyTruncated: a front/ adapter's gzip body) is refused below, never warned about
+      if (slamBody && !(bodyOpt && bodyOpt.inspectBody) && info.bodyTruncated !== true) slamIneffective(ctx, sl, sr, info);
+      const forcedBody = !blocking && slamBody;
+      // cut = the guard cut the body at maxBody or could not read it as text (ctx.truncated), or the caller did not read
+      // it whole: info.bodyTruncated (front/ adapters: past maxBody, still content-encoded, a charset it cannot decode,
+      // two Content-Type values; the built-in Worker: past maxBody or not read)
+      const bodyCut = slamBody && (ctx.truncated === true || info.bodyTruncated === true);
+      const unscannedHit = !!(strictUploads && info.unscanned);
       let r = null, forced = false;
       if (!blocking && sr.size) { r = matchRules(ctx, rules.filter((x) => sr.has(x.id))); forced = !!r; }
+      // front/shared.js decideViews, after an observe-only match of an earlier body view: only the slammed rules are
+      // tried on this view (nothing else is matched or reported again)
+      if (bodyOpt && bodyOpt.slamRulesOnly === true && !r) return { respond: null, tasks, rule: null };
       if (!r) r = matchRules(ctx, consoleOff.size ? rules.filter((x) => !consoleOff.has(x.id) || sr.has(x.id)) : rules);
       if (!r) {
         // strict uploads (after every rule, as the ports answer an unread body): an adapter that parsed a raw
         // multipart body (python/, go/) marks info.unscanned when a part could not be fully inspected
         // (opaque binary). The JS core takes an already-parsed body, so a plain Express app never sets this.
-        if (strictUploads && info.unscanned) {
-          const action = blocking ? "blocked" : "observed";
+        if (unscannedHit || bodyCut) {
+          const action = blocking || forcedBody || bodyCut ? "blocked" : "observed";
           if (local && hints && !hinted) hintOnce("body.unscanned", action);
           emitEvent(() => ({ type: "rule_match", action, ruleId: "body.unscanned", ref: null, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
           if (reporter) {
             const q = fire(() => reporter.event("body.unscanned", action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), method: ctx.method, path }));
             if (q) tasks.push(q);
           }
-          return { respond: blocking ? respond(R.blocked) : null, tasks, rule: "body.unscanned" };
+          return { respond: action === "blocked" ? respond(R.blocked) : null, tasks, rule: "body.unscanned" };
         }
         return { respond: null, tasks, rule: null };
       }
+      // an observe-only match of another rule never skips the body refusal a slammed body-reading rule forces: 403,
+      // the matched rule kept as the decision's rule and reported as observed (it did not block on its own)
+      const bodyRefused = !blocking && !forced && ((forcedBody && unscannedHit) || bodyCut);
       const action = blocking || forced ? "blocked" : "observed";
       if (local && hints && !hinted) hintOnce(r.id, action);
       emitEvent(() => ({ type: "rule_match", action, ruleId: r.id, ref: null, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
@@ -1047,7 +1345,16 @@ export function createLiveGuard(opts = {}) {
         const q = fire(() => reporter.event(r.id, action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), method: ctx.method, path }));
         if (q) tasks.push(q);
       }
-      if (!blocking && !forced) return { respond: null, tasks, rule: r.id };
+      if (bodyRefused) return { respond: respond(R.blocked), tasks, rule: r.id };
+      if (!blocking && !forced) {
+        const d = { respond: null, tasks, rule: r.id };
+        // (not enumerable) a slammed body-reading rule covers this request: front/shared.js decideViews refuses an
+        // unscanned body it held back from the view loop, without deciding (and reporting the match) again
+        if (forcedBody) Object.defineProperty(d, "forcedBody", { value: true });
+        // (not enumerable) slammed rules cover this request: decideViews tries them on the views it has not read yet
+        if (sr.size) Object.defineProperty(d, "slamRules", { value: true });
+        return d;
+      }
       if (blocking) noteMatch(info.ip);
       return { respond: respond(R.blocked), tasks, rule: r.id };
     } catch (e) { onError(e); return { respond: null, tasks, rule: null }; }
@@ -1457,6 +1764,9 @@ export function createLiveGuard(opts = {}) {
   function express() {
     return (req, res, next) => {
       const info = { method: req.method, url: req.originalUrl || req.url, headers: req.headers, ip: ipOf(req), body: req.body };
+      // a body no parser consumed (the guard mounted before express.json(), a route-level parser, a type the parser
+      // skips, Express 4's {} for a type it does not take) is unread: a slammed body-reading rule refuses it (403)
+      if (bodyOpts.inspectBody && expressBodyUnread(req)) info.bodyTruncated = true;
       decideRaw(info, bodyOpts, req).then(async (d) => {
         if (!d.respond) {
           // the guard's own 403 / 429 below skip the wrapper; only a let-through response is scanned, and only when the
@@ -1475,7 +1785,7 @@ export function createLiveGuard(opts = {}) {
             const ac = typeof AbortController === "function" ? new AbortController() : null;
             const stop = () => { try { ac?.abort(); } catch { /* ignore */ } };
             res.once?.("close", stop);
-            try { await pause(ac?.signal); } finally { res.off?.("close", stop); }
+            try { await pause(ac?.signal, info.ip); } finally { res.off?.("close", stop); }
             if (res.writableEnded || res.destroyed) return;
           }
           res.statusCode = d.respond.status;
@@ -1493,14 +1803,28 @@ export function createLiveGuard(opts = {}) {
       let d = null, info = null;
       try {
         info = { method: request.method, url: request.url, headers: request.headers, ip: request.headers.get("cf-connecting-ip") || undefined, asn: request.cf?.asn, country: request.cf?.country };
-        if (workerBodyOpts.inspectBody && /^application\/json\b/i.test(request.headers.get("content-type") || "") && Number(request.headers.get("content-length") || "0") <= (workerBodyOpts.maxBody || CONSTANTS.maxBodyDefault)) {
-          try { info.body = (await request.clone().text()).slice(0, workerBodyOpts.maxBody || CONSTANTS.maxBodyDefault); } catch (e) { onError(e); }
+        if (request.body) Object.defineProperty(info, BODY_PRESENT, { value: true });
+        if (workerBodyOpts.inspectBody && request.body) {
+          // a body this Worker does not read whole (not JSON, a Content-Length past maxBody, bytes past maxBody, a broken
+          // stream, still content-encoded, a charset other than UTF-8 / ASCII or two of them, two Content-Type values)
+          // is marked info.bodyTruncated: a slammed body-reading rule refuses it (403) rather than wave it on
+          const max = workerBodyOpts.maxBody || CONSTANTS.maxBodyDefault;
+          if (/^application\/json\b/i.test(request.headers.get("content-type") || "") && Number(request.headers.get("content-length") || "0") <= max) {
+            try {
+              const { bytes, more } = await workerReadPrefix(request.clone().body, max);
+              // NULs removed, as front/shared.js bodyText's UTF-8 view: the ASCII inside a UTF-16 body is still read.
+              // A header problem (encoding, charset, two Content-Types) still reads this UTF-8 view, as main always did
+              // (no slam: the rules keep seeing it); it only adds the unread mark for a slammed body-reading rule
+              info.body = new TextDecoder().decode(bytes.length > max ? bytes.subarray(0, max) : bytes).replace(/\0/g, "");
+              if (more || workerBodyProblem(request.headers)) info.bodyTruncated = true;
+            } catch (e) { onError(e); info.bodyTruncated = true; }
+          } else info.bodyTruncated = true;
         }
         d = await decideRaw(info, workerBodyOpts, request);
         // hook and report tasks are handed to waitUntil BEFORE the tarpit: a client that hangs up during the delay
         // must not let the runtime cancel an evict or a rotate
         if (d.tasks.length && ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(Promise.all(d.tasks));
-        if (d.tarpit) await pause(request.signal);  // TARPIT: one bounded delay; a client that hangs up frees its slot
+        if (d.tarpit) await pause(request.signal, info.ip);  // TARPIT: one bounded delay; a client that hangs up frees its slot
       } catch (e) { onError(e); d = null; }
       if (d && d.respond) return new Response(d.respond.text, { status: d.respond.status, headers: { "content-type": R.contentType, ...(d.respond.headers || {}) } });
       // the handler runs OUTSIDE the tripwire try/catch: an app exception propagates exactly as it does today.
@@ -1517,7 +1841,7 @@ export function createLiveGuard(opts = {}) {
   async function drain() { if (reporter) { try { await reporter.drain(); } catch (e) { onError(e); } } }
   return { local, strictUploads, decide, express, worker, mode, isBlocked, honeyRead,
     /** a decision with tarpit: true (decide() callers on other frameworks): await this before answering. */
-    tarpit: (signal) => pause(signal),
+    tarpit: (signal, source) => pause(signal, source),
     contain: () => ({ on: !!contain, tarpit: tarpit ? tarpit.stats() : null, hooks: contain ? contain.stats() : null }), consoleDisabled: () => [...consoleOff], pull: () => (reporter ? fire(() => reporter.pull()) : null), drain,
     sources: () => ({ blocked: blocked.size, held: holds.size, counting: counts.size, networks: nets.size, heapNodes: blockHeap.size, overflowTokens: bucket.tokens }),
     isHeld: (ip) => { const k = sourceKey(ip); const h = k ? holds.get(k) : undefined; return h !== undefined && h > now(); },

@@ -547,3 +547,67 @@ T::test('laravel: XDefend registered AFTER TrustProxies keys on the client behin
         T::ok(in_array(XDefend::MSG_AFTER_TRUST_PROXIES, $errs, true), 'edge peer: reported');
     });
 });
+
+T::test('contain: Symfony kernel.terminate, Laravel terminate() and PSR-15 run the hooks after the response; identify gets the framework request', static function (): void {
+    if (!fw_need('Symfony\\Component\\HttpKernel\\HttpKernel') || !fw_need('Illuminate\\Http\\Request') || !fw_need('Nyholm\\Psr7\\Factory\\Psr17Factory')) {
+        return;
+    }
+    $calls = [];
+    $mk = static function () use (&$calls): XDefend {
+        return XDefend::create(['mode' => 'block', 'contain' => true, 'hints' => false, 'rateLimit' => false, 'sharedState' => false,
+            'decoys' => ['routes' => [['decoyId' => 'd-route', 'path' => '/admin/backup.zip']]],
+            'trap' => ['identify' => static fn ($r) => ['userId' => is_object($r) ? get_class($r) : null],
+                'onEvict' => static function ($who) use (&$calls): void {
+                    $calls[] = $who['userId'];
+                }]]);
+    };
+    $same = ['HTTP_SEC_FETCH_SITE' => 'same-origin', 'HTTP_SEC_FETCH_MODE' => 'cors', 'HTTP_SEC_FETCH_DEST' => 'empty'];
+    \XDefend\Contain::$scheduler = static function (): void {
+    }; // the shutdown fallback never runs here: only the adapters' own after-response calls
+    try {
+        $g = $mk();
+        $dispatcher = new \Symfony\Component\EventDispatcher\EventDispatcher();
+        $dispatcher->addSubscriber(new \XDefend\Symfony\RequestSubscriber($g));
+        $resolver = new class() implements \Symfony\Component\HttpKernel\Controller\ControllerResolverInterface {
+            public function getController(\Symfony\Component\HttpFoundation\Request $request): callable|false
+            {
+                return static fn () => new \Symfony\Component\HttpFoundation\Response('app');
+            }
+        };
+        $kernel = new \Symfony\Component\HttpKernel\HttpKernel($dispatcher, $resolver, null, new \Symfony\Component\HttpKernel\Controller\ArgumentResolver());
+        $req = \Symfony\Component\HttpFoundation\Request::create('/admin/backup.zip', 'GET', [], [], [], $same);
+        $res = $kernel->handle($req);
+        T::eq(404, $res->getStatusCode());
+        T::eq([], $calls, 'not before the response');
+        $kernel->terminate($req, $res);
+        T::eq([\Symfony\Component\HttpFoundation\Request::class], $calls);
+
+        $calls = [];
+        $mw = new \XDefend\Laravel\Middleware($mk());
+        $lreq = \Illuminate\Http\Request::create('/admin/backup.zip', 'GET', [], [], [], $same);
+        $lres = $mw->handle($lreq, static fn ($r) => new \Illuminate\Http\Response('app'));
+        T::eq(404, $lres->getStatusCode());
+        T::eq([], $calls);
+        $mw->terminate($lreq, $lres);
+        T::eq([\Illuminate\Http\Request::class], $calls);
+
+        $calls = [];
+        $pg = $mk();
+        $f = new \Nyholm\Psr7\Factory\Psr17Factory();
+        $pm = new \XDefend\Psr15\Middleware($pg, $f, $f);
+        $preq = $f->createServerRequest('GET', '/admin/backup.zip', ['REMOTE_ADDR' => '203.0.113.9'])
+            ->withHeader('Sec-Fetch-Site', 'same-origin')->withHeader('Sec-Fetch-Mode', 'cors')->withHeader('Sec-Fetch-Dest', 'empty');
+        $h = new class() implements \Psr\Http\Server\RequestHandlerInterface {
+            public function handle(\Psr\Http\Message\ServerRequestInterface $request): \Psr\Http\Message\ResponseInterface
+            {
+                return (new \Nyholm\Psr7\Factory\Psr17Factory())->createResponse(200);
+            }
+        };
+        T::eq(404, $pm->process($preq, $h)->getStatusCode());
+        T::eq(1, $pg->runContain(), 'a long-running PSR-15 app calls runContain() after sending');
+        T::eq(1, count($calls));
+        T::ok(strpos($calls[0], 'ServerRequest') !== false, 'identify got the PSR-7 request');
+    } finally {
+        \XDefend\Contain::$scheduler = null;
+    }
+});

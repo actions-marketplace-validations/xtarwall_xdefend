@@ -261,3 +261,54 @@ def test_a_deeply_nested_json_body_is_still_read():
         assert False, "a cycle must raise"
     except ValueError:
         pass
+
+
+# ---- XD028C: a lock held across os.fork (gunicorn / uwsgi preload) never stays held in the child ---------------------
+def test_forked_child_gets_a_fresh_guard_lock_and_decoy_lock():
+    import os
+    import time
+    import pytest
+    if not hasattr(os, "fork"):
+        pytest.skip("no os.fork here")
+    d = create_decoy_guard(routes=[{"decoyId": "d1", "path": "/admin-old"}])
+    g = create_guard("block", decoys=d, hints=False)
+    held, release = threading.Event(), threading.Event()
+
+    def hold():  # as the reporter's worker applying a block list: it holds the guard's lock while the parent forks
+        with g._lock, d._lock:
+            held.set()
+            release.wait(10)
+    threading.Thread(target=hold, daemon=True).start()
+    assert held.wait(5)
+    rd, wr = os.pipe()
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # fork() with threads running (3.12+)
+        pid = os.fork()
+    if pid == 0:  # child
+        code = 1
+        try:
+            a = g.decide({"method": "GET", "url": "/.env", "headers": {}, "ip": "203.0.113.5"})
+            b = g.decide({"method": "GET", "url": "/admin-old", "headers": {}, "ip": "203.0.113.6"})
+            c = g.decide({"method": "GET", "url": "/ok", "headers": {}, "ip": "203.0.113.6"})
+            os.write(wr, json.dumps([a["respond"]["status"], b["respond"]["status"], c["respond"]["status"]]).encode())
+            code = 0
+        finally:
+            os._exit(code)
+    os.close(wr)
+    deadline = time.monotonic() + 15
+    status = None
+    while time.monotonic() < deadline:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            break
+        time.sleep(0.05)
+    else:
+        os.kill(pid, 9)
+        os.waitpid(pid, 0)
+        release.set()
+        pytest.fail("the forked child hung on a guard or decoy lock held at the fork")
+    release.set()
+    out = json.loads(os.read(rd, 65536).decode() or "null")
+    os.close(rd)
+    assert status == 0 and out == [403, 404, 403], out  # the decoy toucher stays blocked (403) in the child too

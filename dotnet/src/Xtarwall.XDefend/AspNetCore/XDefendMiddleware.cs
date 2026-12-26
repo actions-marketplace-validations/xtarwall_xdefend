@@ -247,6 +247,21 @@ public sealed class XDefendMiddleware
         await ctx.Response.Body.WriteAsync(text, 0, text.Length, ctx.RequestAborted).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Sends the guard's own answer. TARPIT (contain on): a decoy route's 404 / an already-blocked source's 403 goes out
+    /// after one bounded async wait; a client that hangs up (RequestAborted) ends it and frees its slot. The inspection
+    /// (the body spool, a temporary file past 1 MiB, and the head / replay views) is released BEFORE that wait, so a
+    /// tarpitted request never holds a file handle or the body bytes while it waits (as the JVM and Rust ports do).
+    /// </summary>
+    internal static async Task AnswerAsync(XDefend guard, HttpContext ctx, XDefend.Inspection ins, Response resp)
+    {
+        bool tarpit = ins.Tarpit;
+        string source = ins.Source;
+        ins.Release();
+        if (tarpit) await guard.TarpitAsync(source, ctx.RequestAborted).ConfigureAwait(false);
+        await Write(ctx, resp).ConfigureAwait(false);
+    }
+
     public async Task InvokeAsync(HttpContext ctx)
     {
         // AddXDefend puts the guard first (a startup filter); an app.UseXDefend() too never inspects or decides twice
@@ -293,7 +308,7 @@ public sealed class XDefendMiddleware
             if (reported != null) ctx.Items[ReportedKey] = reported;
             if (resp != null)
             {
-                await Write(ctx, resp).ConfigureAwait(false);
+                await AnswerAsync(guard, ctx, ins, resp).ConfigureAwait(false);
                 return;
             }
             Stream original = ctx.Request.Body;

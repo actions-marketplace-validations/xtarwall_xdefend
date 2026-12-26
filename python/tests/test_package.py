@@ -19,6 +19,9 @@ NETWORK = re.compile(r"^\s*(?:import|from)\s+(?:socket|ssl|http|urllib|urllib3|r
 
 def test_no_network_code_in_the_package():
     assert SOURCES
+    # the console plug-in is a separate distribution: the core never imports it (the app passes a reporter in)
+    for p in SOURCES:
+        assert re.search(r"^\s*(?:import|from)\s+xdefend_console\b", open(p, encoding="utf-8").read(), re.M) is None, p
     # contain.py's ASGI tarpit sleeps on the asyncio the HOST server already loaded (sys.modules), never importing it;
     # that lookup is allowed there only, and only for asyncio
     for p in SOURCES:
@@ -33,7 +36,7 @@ def test_no_network_code_in_the_package():
         for node in ast.walk(ast.parse(src)):
             if isinstance(node, ast.Import):
                 for a in node.names:
-                    assert a.name in {"base64", "html", "quopri", "tempfile", "codecs", "hashlib", "hmac", "heapq", "io", "json", "math", "os", "re", "sys", "threading", "zlib", "time", "unicodedata"}, (p, a.name)
+                    assert a.name in {"base64", "html", "quopri", "tempfile", "codecs", "hashlib", "hmac", "heapq", "io", "json", "math", "os", "re", "sys", "threading", "zlib", "time", "unicodedata", "weakref"}, (p, a.name)
             if isinstance(node, ast.ImportFrom) and node.level == 0:
                 assert node.module in {"decimal", "django.conf", "django.http", "django.core.exceptions"}, (p, node.module)
 
@@ -51,14 +54,17 @@ def test_bundled_rules_json_is_the_repos():
 
 
 def test_options():
-    with pytest.raises(ValueError, match="local-only"):
+    # the console settings belong to the separate xdefend-console plug-in: on the guard they are refused, never dropped
+    with pytest.raises(ValueError, match="belong to the console plug-in"):
         create_guard(console_url="https://console.invalid")
-    with pytest.raises(ValueError, match="local-only"):
+    with pytest.raises(ValueError, match="reporter must be"):
         create_guard(reporter=object())
     with pytest.raises(TypeError, match="unknown option"):
         create_guard(mood="block")
-    with pytest.raises(ValueError, match="local-only"):
+    with pytest.raises(ValueError, match="belong to the console plug-in"):
         create_decoy_guard(report_url="https://console.invalid")
+    with pytest.raises(ValueError, match="reporter must be"):
+        create_decoy_guard(reporter=object())
     g = create_guard()
     assert g.mode() == "observe" and g.local is True
     assert create_guard(mode="block", allow_block=False).mode() == "observe"

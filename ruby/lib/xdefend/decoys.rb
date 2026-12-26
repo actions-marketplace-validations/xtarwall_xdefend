@@ -54,6 +54,12 @@ module XDefend
 
     # the credentials in each named header: the value the guard was given AND every raw value of a repeated header
     def self.credentials_of(headers, names, raw = nil)
+      credentials_with_basic(headers, names, raw).map(&:first)
+    end
+
+    # the same, each [value, basic]: basic = it came in HTTP Basic credentials (a browser caches and resends those on
+    # its own, like a cookie)
+    def self.credentials_with_basic(headers, names, raw = nil)
       values = []
       names.each do |n|
         values << (headers ? Rules.header_of(headers, n) : "")
@@ -66,25 +72,26 @@ module XDefend
         v = Rules.to_u(v)
         m = BEARER.match(v)
         if m
-          out << Rules.js_trim(m[2])
+          out << [Rules.js_trim(m[2]), false]
           next
         end
         b = BASIC.match(v)
         if b
           begin
             parts = Rules.jsplit(Rules.atob(b[1]), ":")
-            out << parts[0] << parts[1..-1].join(":")
+            out << [parts[0], true] << [parts[1..-1].join(":"), true]
           rescue ArgumentError
             nil
           end
           next
         end
-        out << Rules.js_trim(v)
+        out << [Rules.js_trim(v), false]
       end
-      out.reject(&:empty?)
+      out.reject { |x| x[0].empty? }
     end
 
-    # {"decoyId", "kind" => "route" | "canary"} or nil
+    # {"decoyId", "kind" => "route" | "canary", "basic" => true (a canary in HTTP Basic credentials: contain then never
+    # evicts or isolates for it unless the request is a same-origin script)} or nil
     def inspect_request(info)
       opt = ->(k) { info[k].nil? ? info[k.to_sym] : info[k] }
       p = DecoyGuard.path_only(opt.call("path").nil? ? opt.call("url") : opt.call("path"))
@@ -92,9 +99,9 @@ module XDefend
       r = @routes[p[0..-2]] if r.nil? && p.length > 1 && p.end_with?("/")
       return { "decoyId" => r, "kind" => "route" } unless r.nil?
       unless @canaries.empty?
-        DecoyGuard.credentials_of(opt.call("headers"), @cred_headers, opt.call("raw_headers")).each do |c|
+        DecoyGuard.credentials_with_basic(opt.call("headers"), @cred_headers, opt.call("raw_headers")).each do |c, basic|
           d = @canaries[DecoyGuard.canary_sha256(c)]
-          return { "decoyId" => d, "kind" => "canary" } if d
+          return(basic ? { "decoyId" => d, "kind" => "canary", "basic" => true } : { "decoyId" => d, "kind" => "canary" }) if d
         end
       end
       nil
@@ -125,6 +132,11 @@ module XDefend
         end
       end
       0
+    end
+
+    # the decoy id of a honey record, or nil (no touch; guard.honey_read uses it)
+    def record_of(ref)
+      @records[ref.to_s]
     end
 
     # call when your code reads a row; true (and a touch) when ref is one of your honey records

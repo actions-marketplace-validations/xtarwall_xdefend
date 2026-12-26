@@ -2,7 +2,8 @@
 
 The XDefend in-app request guard for Go servers: Go 1.21+, standard library only, no network code. It embeds the same
 `rules.json` as the JavaScript guard and passes the shared conformance suite, so a request gets the same decision in Go,
-JavaScript and Python. Every request is checked inside your own process and nothing leaves it.
+JavaScript and Python. Every request is checked inside your own process; without a console reporter (below) nothing
+leaves it.
 
 - **observe** (the zero `Options`): a match lets the request through and is reported to `OnEvent` (a decoy route still
   answers 404).
@@ -156,6 +157,73 @@ g.HoneyRead(customerID, r, "")
   cap. With `Decide` yourself: when `Decision.Tarpit` is set, call `g.Tarpit(r.Context(), info.IP)` before writing
   the answer.
 - `g.Contain()` returns whether contain is on and the tarpit's and hooks' counters. No network code, no dependency.
+
+## Console reporting and slam (opt-in, default OFF)
+
+The guard package has no network code. Reporting to an XShield console comes from the sub-package
+`github.com/xtarwall/xdefend/go/console` (same module, same `go get`), the ONLY Go code of XDefend that talks to the
+network; the guard defines the `xdefend.Reporter` interface and never imports it.
+
+```go
+import (
+	xdefend "github.com/xtarwall/xdefend/go"
+	"github.com/xtarwall/xdefend/go/console"
+)
+
+rep, err := console.New(console.Options{ConsoleURL: "https://<your console>", OrgID: orgID, TripKey: tripKey})
+if err != nil {
+	log.Fatal(err)
+}
+g := xdefend.New(xdefend.Options{Reporter: rep, Trap: &xdefend.Trap{Slam: true}}) // Slam is optional
+```
+
+- **What is sent:** each rule match (and response tripwire hit, and `body.unscanned` refusal) as a minimal signed event
+  to `<console>/api/defend/event`: rule id, action, count, method, path without its query, IP / ASN / country, user
+  agent (512 characters), time. Never a body, a query string, a cookie, a session or any other header. An identity
+  deny is never reported (it stays on `OnEvent`). A signed pull goes to `<console>/api/defend/pull` every
+  `PullSeconds` (default 30; 0 = never), started from the guard's per-request tick; `g.Pull()` pulls now.
+- **Signed both ways:** every call carries `x-xtarwall-defend-signature: t=<unix s>,v1=<hex HMAC-SHA256>` with the key
+  HMAC-SHA256(trip key, `"dh-defend-v1"`). An answer is applied only when its one signature header verifies over the
+  EXACT body bytes (constant-time compare), it was signed within 300 seconds of now, it is at most 1,000,000 bytes
+  (declared and read), it names your org, and it is not older than the newest answer already applied (a replayed or
+  reordered answer inside the window never rolls the state back; the same answer re-sent re-applies the same state).
+- **What an answer may change:** the mode (`observe` / `block`; never block with `AllowBlock: xdefend.Bool(false)`), the
+  console toggles (`money.negative-amount` only), at most 1,000 blocked IPs for 1 s .. a day (default 600 s), and the
+  slam list when `Trap.Slam` is on. Applied from the reporter's goroutine without a data race (`go test -race`).
+- **Slam** (`Trap.Slam: true`, off by default; never with `AllowBlock` false): a verified answer may deny the EXACT
+  canonical path and the one method Xtarwall proved for your org (`HEAD` counts as `GET`; never the paths below it;
+  `/`, wildcards, queries and fragments are refused) with a 403 in any mode, or force a slammed rule's 403 in observe
+  mode. Paths match in any case unless `Trap.CaseSensitivePaths`; the deny also takes the other plausible readings
+  (`;params` kept while dots resolve; `strings.ToLower` and `EqualFold`-style case beside JS `toLowerCase`; a raw `#` or
+  a raw path past 4,096 characters is refused while any slam is active; an absolute-form target read two ways, such as
+  `http:///admin`, while a path slam is). A rule slam holds only for its method (and
+  its path, when it names one); a slammed body-reading rule (`ssrf.metadata-host`, `money.negative-amount`) answers a
+  body too large, in an unknown encoding, uninspectable or unscanned (strict uploads) with block mode's 413 / 415 / 403
+  in observe mode too, even when another rule matched observe-only (that rule stays `Decision.Rule`); a body handed to
+  `Decide` and cut at `MaxBody` under such a slam is refused in any mode (403, `body.unscanned`), and a raw query past
+  8,192 characters is refused while a slammed rule covers the request. A body the middleware did not read whole stays
+  unread for such a slam even when a `Disable` toggle (`body.too-large`, `body.encoding`, `body.unscanned`,
+  `body.uninspectable`) turned off its own answer: 403 in any mode. With `InspectBody: Bool(false)` a slammed
+  body-reading rule cannot see request bodies (only its path and query half applies); the guard never refuses every body
+  for that, it tells `OnError` once per slam: `slam_ineffective: body inspection off ...`. Every answer carrying a slam list replaces the old
+  one (`[]` clears it). Each slam applied (`rule_slammed`) and each request a slam blocked (`slam_blocked`, also an
+  `OnEvent` event) is sent to `<console>/api/defend/trap`, at most one a minute per (kind, source, slam) with a count.
+  `g.Slam()` lists the slams in force; `conformance/slam-cases.json` (recorded from the JavaScript guard) is replayed
+  in the tests.
+- **Never in the request path:** every send runs on its own goroutine with a timeout (`TimeoutMs`, default 3000,
+  100..30000), at most `MaxInFlight` POSTs at once, events, trap events and pulls together (default 16, 1..256; the
+  rest wait in one queue, so at most `MaxInFlight` answers of up to 1 MB are read at once); repeats of one (rule, action, source) within
+  `CoalesceMs` (default 5000) ride along as one event with a count, keyed as the guard keys a source (an IPv6 address by
+  its /64, IPv4-mapped as IPv4); at most 5,000 sources wait, at most 312 of them from one IPv4 /24 or IPv6 /48; at most
+  256 trap events are outstanding; a 429 / 5xx / unreachable console is retried at most 3 times (events 2, 4, 8 s;
+  trap events 1, 2, 4 s with the same event id), then dropped with `OnError`; events dropped at a cap reach `OnError`
+  once a second with a count, never on the request goroutine. A slow or dead console never delays a
+  decision. `g.Drain(timeout)` waits for what is still queued (tests, a graceful shutdown).
+- **Only to your console:** `http.Client` on its own transport with no environment proxy (`Proxy: nil`) and no redirect
+  followed (`CheckRedirect` returns `http.ErrUseLastResponse`); `ConsoleURL` must be https (plain http only to
+  localhost, 127.0.0.1 or [::1]) with no user name or password. The trip key stays on your server.
+- **Not yet in Go:** decoy touches are answered locally but not reported to a console (the JavaScript and Python decoy
+  reporters do that).
 
 ## Licence
 

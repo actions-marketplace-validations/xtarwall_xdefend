@@ -222,6 +222,58 @@ let guarded = xdefend::tower::XDefendLayer::new(o).tripwire().layer(app);
   hidden request headers), and also scans the page actix renders for an inner service's `Err` (`e.error_response()`:
   rendered once, and exactly the scanned rendering is delivered: a marker is refused 403 with a blocked event, observe mode records it, a clean error keeps its page). **Error type change:** with the tripwire on, that `Err` reaches middleware outside the guard as `xdefend::actix::Replayed` (the scanned page) or `xdefend::actix::Blocked` (refused), so `e.as_error::<MyErr>()` no longer matches directly; use `xdefend::actix::original_error(&e).as_error::<MyErr>()` (works with the tripwire on or off) or `cause()` on either type, and never render the cause again (that page is unscanned). **Streaming in block mode:** a streaming body that is not `text/event-stream` is held until `max_scan` bytes arrived or the stream ended, so a long-poll, NDJSON progress feed or token stream sent as `application/json` sends no head until then (as the tower layer always did); serve such routes as `text/event-stream`, or without the tripwire. Residual: the `on_timeout` option has no effect (the crate never waits on a timer).
 
+## Contain hooks and tarpit (opt-in, default off)
+
+Opt-in, off by default: nothing runs unless contain is on, the guard's OWN mode is block (allow-block not false) and
+you supply the hook. The guard only CALLS your code; it never ends a session, rotates a key or switches anything off
+itself. Same rules as the JS / Python / Go guards:
+
+- **Signals:** only the request that itself hit a decoy route, presented a canary key, or read a honey record
+  (`honey_read`). Never a later request from the blocked source (behind NAT that may be someone else).
+- **Hooks:** `identify` (a SERVER-VERIFIED identity only; read your session cookie, the guard runs before your session
+  layer), `on_evict`, `on_rotate` (the key you mapped in `keys` for that canary; once per key per process, a failed
+  rotate is retried later), `on_isolate` (the component you mapped in `components`; a route decoy also needs
+  `isolate_on_route`). A route hit or a honey read evicts / isolates only for your own page's same-origin script. A
+  canary always rotates; it evicts / isolates only for a same-origin script or a request with no browser marks
+  (Sec-Fetch-*, Origin, Upgrade-Insecure-Requests, a cross-origin Referer) and no ambient browser credentials (Cookie,
+  the canary in HTTP Basic), so a cross-site page cannot make a victim's browser evict the victim.
+- **Identities** reach `on_evict` whole; a value over 4096 UTF-8 bytes is refused (reported). The evict dedupe key is
+  SHA-256 of the length-prefixed values, the same key as Python's.
+- **Limits:** each (hook, key) at most once per `dedupe_seconds` (300); each hook at most `max_per_minute` (30) calls a
+  minute; at most 256 calls of EACH hook running at once (stalled evicts never block a rotate); a hook that cannot be
+  started is counted failed, its dedupe entry freed and `on_error` told. A rotate still in flight after 600 s no longer
+  holds its key (`on_error` told): a new canary may rotate it again. Every hook runs on its own, never on the request
+  path; an error goes to `on_error` and never changes the answer.
+- **Tarpit:** a decoy route's 404 and an already-blocked source's 403 wait `delay_ms` (5000, 0..30000) first, at most
+  `max_concurrent` (32) at once and at most ONE per source (an IPv6 address by its /64, IPv4-mapped as IPv4); no free
+  slot = no wait (fail open). A canary's 401 is never delayed.
+
+```rust
+let guard = XDefend::new(Options {
+    mode: Mode::Block, decoys: Some(decoys), contain: true,
+    trap: Some(Trap {
+        identify: Some(Arc::new(|info: &Info| sessions_verify(info.header_values("cookie")))), // Option<Identity>
+        on_evict: Some(Arc::new(|id: &Identity, _ctx: &ContainContext| revoke(id))),         // -> Result<(), String>
+        on_rotate: Some(Arc::new(|key_ref: &str, _ctx: &ContainContext| rotate(key_ref))),
+        keys: HashMap::from([("stripe-canary".into(), "stripe-live".into())]),
+        tarpit: Some(Tarpit::default()),
+        ..Default::default()
+    }),
+    ..Default::default()
+});
+let decoy = guard.honey_read(row_ref, &info); // your data layer read a row
+```
+
+Rust specifics: each hook runs on its own `std::thread` (the core needs no async runtime); Rust cannot stop a running
+thread, so give a network hook its own deadline. The tower layer (axum) and the actix middleware hold the tarpitted
+answer with tokio's timer (both already run on tokio; the optional `tokio` dependency comes with those features); a
+client that hangs up drops the future, which ends the wait and frees its slot. Not on a tokio runtime = no wait (fail
+open). Other servers: hold `guard.tarpit_permit(source)` for `permit.delay` when `Decision::tarpit` is true (dropping it
+frees the slot). `guard.contain()` returns the counters. **Public API change (crate 0.4.0):** new fields
+`Decision::tarpit`, `Options::contain` / `Options::trap` and `DecoyHit::basic`; code that builds these structs with a
+struct literal (no `..Default::default()`) or destructures them exhaustively must add the field, so the next release
+should be 0.5.0.
+
 ## Tests
 
 `cargo test --all-features` runs `conformance/cases.json` (every request, sequence and vector), the http cases of

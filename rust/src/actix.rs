@@ -145,8 +145,14 @@ where
                 }
             }
             let (decision, report) = ins.finish(ended, err.is_some());
+            let tarpit = if decision.tarpit { Some(ins.tarpit_wait()) } else { None };
             if let Some(r) = decision.respond {
                 drop(ins);
+                // TARPIT (contain on): a decoy route's 404 / an already-blocked source's 403 goes out after one bounded wait; a
+                // client that hangs up drops this future, which ends the wait and frees its slot
+                if let Some(w) = tarpit {
+                    w.await;
+                }
                 let mut drained = ended || err.is_some();
                 if !drained {
                     // only chunks already here (never waiting on a client that trickles or stalls)

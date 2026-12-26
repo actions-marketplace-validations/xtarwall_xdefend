@@ -15,6 +15,10 @@ export interface RequestInfo {
   /** set by a raw-multipart adapter when the body held a part it could not fully inspect (opaque binary); with
    *  strictUploads on, the guard refuses the request (block mode) after every rule. The JS core never sets it. */
   unscanned?: boolean;
+  /** set by a caller that did not read the body whole (front/ adapters: past maxBody, still content-encoded, a charset
+   *  it cannot decode, two Content-Type values; the built-in Worker: past maxBody or not read): a slammed body-reading
+   *  rule refuses the request (403) in any mode. Nothing else reads it. */
+  bodyTruncated?: boolean;
 }
 
 /** The request context the rules read (built once per request by requestContext). */
@@ -33,6 +37,8 @@ export interface RequestContext {
   /** the body as JSON text, at most maxBody characters, or "" */
   body: string;
   bodyObj?: unknown;
+  /** true when the body text was cut at maxBody (a rule reading `body` saw only its head), or the body was not read as text at all (raw bytes, or an object JSON.stringify could not write) */
+  truncated: boolean;
 }
 
 export interface Rule {
@@ -50,7 +56,9 @@ export declare function requestContext(info: RequestInfo, opts?: { inspectBody?:
 /** the first rule the request matches, or null */
 export declare function matchRules(ctx: RequestContext, rules?: Rule[]): Rule | null;
 
-export interface DecoyHit { decoyId: string; kind: "route" | "canary" }
+/** basic: true = a canary that came in HTTP Basic credentials (contain then evicts or isolates only for a same-origin
+ *  script request) */
+export interface DecoyHit { decoyId: string; kind: "route" | "canary"; basic?: true }
 
 /** what a decoy guard hands a touch to: createDecoyReporter(...) from @xtarwall/xdefend-console */
 export interface DecoyReporter {
@@ -268,7 +276,7 @@ export interface Decision {
   tarpit?: true;
 }
 
-/** who made the request, as your identify(req) reads it (strings, capped at 256; null when unknown) */
+/** who made the request, as your identify(req) reads it (whole strings; over 4,096 UTF-8 bytes = refused; null when unknown) */
 export interface ContainIdentity { readonly userId: string | null; readonly sessionId: string | null }
 /** what triggered a contain hook: frozen, null-prototype, nothing from headers or body, never the canary value */
 export interface ContainContext {
@@ -313,12 +321,18 @@ export interface TrapOptions {
    *  verified identity (needs identify). Warning: any signed-in user calling a listed route from your pages switches
    *  the component off until you switch it back on. */
   isolateOnRoute?: string[];
+  /** a hook promise not settled after this many ms is counted failed and frees its running slot (default 30,000,
+   *  10-300,000); a promise cannot be cancelled (it keeps running), so give your hook its own timeout too. At most 256
+   *  calls of each hook that have not timed out run at once. A rotate still running holds its key reference for at most
+   *  600 s, then the next canary starts it again (onError told). */
+  hookTimeoutMs?: number;
   /** each hook at most this many calls a minute (default 30, 1-1,000) */
   maxPerMinute?: number;
   /** one (hook, key) at most once in this many seconds (default 300, 10-86,400); evict is keyed by the identity */
   dedupeSeconds?: number;
   /** delay a decoy route's 404 and an already-blocked source's 403 by one bounded wait: delayMs default 5,000 (max
-   *  30,000), maxConcurrent default 32 (max 1,024); no free slot = no delay; a client that hangs up frees its slot */
+   *  30,000), maxConcurrent default 32 (max 1,024), at most one waiting request per source (an IPv6 source by its
+   *  /64); no free slot = no delay; a client that hangs up frees its slot */
   tarpit?: boolean | { delayMs?: number; maxConcurrent?: number };
 }
 
@@ -350,8 +364,9 @@ export interface LiveGuard {
    *  Fetch Request's cf-connecting-ip is read only on a guard whose worker() was called (off Cloudflare anyone can
    *  send that header); otherwise the Node rules (req.ip / proxyHops / socket peer). */
   honeyRead(ref: string | number, req: any, opts?: { ip?: string }): { decoyId: string; tasks: Promise<unknown>[] } | null;
-  /** one bounded tarpit delay (a Decision with tarpit: true); resolves false at once when off or no slot is free */
-  tarpit(signal?: AbortSignal): Promise<boolean>;
+  /** one bounded tarpit delay (a Decision with tarpit: true); source = the client address (one wait per source, an
+   *  IPv6 address by its /64). Resolves false at once when off, no slot is free or that source already waits. */
+  tarpit(signal?: AbortSignal, source?: string): Promise<boolean>;
   /** whether contain is on, the tarpit's counters and the hooks' counters */
   contain(): { on: boolean; tarpit: null | { active: number; applied: number; skipped: number; peak: number; delayMs: number; maxConcurrent: number }; hooks: null | { called: number; deduped: number; dropped: number; failed: number } };
   /** the ids of the rules this guard checks */

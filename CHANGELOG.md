@@ -2,6 +2,170 @@
 
 ## Unreleased
 
+- **Contain fixes before 0.1.10 (XDefend 0.1.10 list items 1, 9 MEDIUM and 12), in .NET, PHP and Python.** .NET:
+  `XDefendMiddleware` no longer holds the inspection (the multipart body spool, a temporary file past 1 MiB, and the
+  head / replay views) during a tarpit wait; it takes the tarpit flag and the source, releases the inspection, then
+  waits and writes the answer, as the JVM and Rust ports do. PHP: the pool-wide in-flight rotate claim (APCu) now
+  carries a random owner token (`SharedState::claim($name, $ttl, $owner)` / `release($name, $owner)`), so a worker whose
+  rotate hook ran past `ROTATING_TTL` (600 s) never frees the claim another worker took since; an unowned claim is
+  released by name as before. Python: `Tarpit` and `Contain` get fresh locks and in-flight counts (tarpit waits, the
+  sources waiting, running hook slots) in a forked child (`os.register_at_fork`, as the guard and decoy locks already
+  do), so a lock or slot held by a thread at a gunicorn / uwsgi preload fork never stalls contain in the child; dedupe
+  entries, rotated keys and in-flight rotate holds stay as the parent left them.
+
+- **Slam fix round 4 (review of PR #89), in JavaScript, Python and Go.** The built-in Worker (`workerInspectBody` on)
+  now marks a body still content-encoded (anything but `identity`), in a charset other than UTF-8 / ASCII, with two
+  charset parameters or with two Content-Type values as unread, so a slammed body-reading rule refuses a gzip or
+  UTF-16 JSON body (403) instead of reading it as junk UTF-8; it reads at most `maxBody` + 1 bytes and drops NULs as
+  front/shared.js `bodyText` does. The checks are front/shared.js `bodyText`'s (front/ is not in the published package,
+  so the library keeps its own copy; a test holds the two in step). Express: a request with a body (Content-Length > 0
+  or Transfer-Encoding) that no parser consumed (`req.body` undefined, as in Express 5 or with the guard mounted
+  before the parser, or Express 4's empty `{}` with no `req._body` and the stream not ended) is marked unread, so a
+  slammed body-reading rule refuses it. Python and Go: a body the adapter did not read whole (past the read cap, a
+  content encoding, an unscanned part, or read the wrong way) is refused (403) under a slammed body-reading rule even
+  when the operator disabled `body.too-large`, `body.encoding`, `body.unscanned` or `body.uninspectable`, as the JS
+  front door does. All three: with body inspection off (the built-in Worker's default, `inspectBody: false`,
+  `inspect_body=False`, `InspectBody: Bool(false)`, a front adapter with its inspection off) a slam on a body-reading
+  rule cannot see request bodies; the guard now tells `onError` / `on_error` / `OnError` once per slam
+  (`slam_ineffective: body inspection off ...`) when such a slam covers a request that carries a body, and never
+  refuses every body for it. front/shared.js `decideViews`' slammed-rules-only pass no longer runs the reporter tick,
+  the decoy check or the identity deny-list again (one `identity_denied` event per request).
+
+- **Slam fix round 3 (XD031 review items 5-9), in JavaScript, Python and Go, with new `conformance/slam-cases.json`
+  cases.** (HIGH) A body the guard cannot read as text now counts as unread, so a slammed body-reading rule refuses it
+  (403, rule `body.unscanned`) instead of reading an empty body: a parsed body that cannot be written as JSON (a cycle,
+  nesting deeper than the stack, a `BigInt`, a throwing `toJSON`; in Python a cycle, whole adapter views
+  included; in Go a value `encoding/json` refuses: a cycle, a channel, a func) and, in JavaScript and
+  Python, raw bytes (`Buffer`, any typed array, `DataView`, `ArrayBuffer`; `bytes`, `bytearray`, `memoryview`). Go reads
+  `[]byte` as text, as before. Python's `js_number` writes an integer past the double range as `null`, as JSON.stringify
+  writes Infinity. (HIGH) front/: every adapter now passes `info.bodyTruncated` to the guard (set by `bodyGate`, which
+  every adapter calls before `decideViews`) when the rules will not read the body whole: past `maxBody` (its own flag,
+  `bodyText(...).cut`, so a duplicate header recorded first cannot mask it), still content-encoded, a charset the
+  runtime cannot decode, or two Content-Type values. Under a slammed body-reading rule the guard refuses such a body in
+  any mode (403; the front door's own 413 / 415 still answer it in block mode unless the operator opted out), so a
+  gzip or UTF-7 body no longer passes a slam in observe mode. (HIGH) front/: `decideViews` no longer stops at an
+  observe-only match of another rule while slammed rules cover the request: the views not read yet are tried against
+  the slammed rules only (403 if one matches; the observe match is not decided or reported again). Python and Go try
+  the slammed rules on every view first already. A slammed RULE now also refuses an absolute-form target read two ways
+  (empty authority, `\` in the authority, WHATWG and raw paths differ), as a path slam does
+  (`abs-empty-authority-rule-slam` is now 403). The built-in Worker (`guard.worker`, `workerInspectBody` on) marks a
+  body it did not read whole (not JSON, a Content-Length past `maxBody`, text past `maxBody`, a broken stream), so a
+  slammed body-reading rule refuses it rather than wave it on.
+- **Slam fix round (XD031 review items 1-4), in JavaScript, Python and Go, with new `conformance/slam-cases.json`
+  cases.** (HIGH) A slammed body-reading rule's forced body refusal in observe mode now applies even when another,
+  observe-only rule matched the same request (for example a query or path hitting an unrelated rule): the request gets
+  the refusal (403 for an unscanned / uninspectable body; Python and Go keep 413 / 415 for too large / encoding), the
+  matched rule stays the decision's rule and is reported once, as observed. A body cut at `maxBody` (16,384 UTF-16
+  units by default; a body handed to `decide` whole, never an adapter's views, which are read whole) under a slammed
+  body-reading rule is refused in any mode, strict uploads or not (403, rule `body.unscanned`, or the other rule that
+  matched); `requestContext` now reports `truncated`. A slammed rule never reads a cut query: while one covers the
+  request, a raw query past the 8,192-character cap is refused (403, `slam_blocked`, `ref` null). While a path slam is
+  active, an absolute-form target read two ways is refused the same way: an empty authority (`http:///admin`, which the
+  WHATWG parser reads as host `admin`, path `/`), a `\` in the authority, or a WHATWG path that differs from the raw
+  text after the authority (both read percent-decoded and canonicalised, so `http://h/x/../admin` still matches
+  normally). front/: `decideViews` refuses an unscanned body held back from the view loop when a view matched another
+  rule observe-only under a slammed body-reading rule (front reaches slam only through `guardOptions` with a reporter
+  and `trap`), deciding and reporting the match once.
+- **Slam hardening in every port with slam (JavaScript, Python, Go), recorded in `conformance/slam-cases.json`.** The
+  reported canonical form (`slamPath` / `slam_path` / `SlamPath`) is unchanged; the DENY comparison is now a superset,
+  so an app that routes a path another plausible way cannot slip past a slam: a request is denied when any of its
+  readings (`;params` stripped before dots resolve, as before, or kept while they resolve: `/a/..;/../b` and `/a/;/../b`
+  now reach a slam on `/a/b`) equals the slam's path under any fold (JS `toLowerCase`; each character lowercased on its
+  own, as Go's `strings.ToLower`; each character upper- then lowercased, as `EqualFold` equates). Four old decision
+  cases now deny (`dotted-i-request`, `dotted-i-slam`, `final-sigma-not-medial`, `medial-sigma-not-final`); none that
+  denied lets through. While any slam is active, a raw `#` in the target or a raw path past the 4,096-character
+  cap is refused (403, a `slam_blocked` trap event with `ref` null) instead of being matched on a cut path. An entry's
+  method now holds for its rule (a rule slam forces the rule only for that method; an entry with a path and a rule
+  denies only when path, method and rule all match, no longer as two wider slams). A slammed body-reading rule
+  (`ssrf.metadata-host`, `money.negative-amount`) applies block mode's body refusals in observe mode (too large 413,
+  encoding 415, uninspectable 403, strict-uploads unscanned 403; each only when that refusal is switched on). Python's
+  `slam_path` now refuses exactly JS `\s` (U+FEFF too; no longer U+001C..U+001F or U+0085) and counts UTF-16 units;
+  Go's slam regexps use the JS whitespace class (RE2 `\s` is ASCII only).
+- **Go: console reporting and slam (opt-in), as in JavaScript and Python (roadmap p23, part 2).** A new sub-package
+  `github.com/xtarwall/xdefend/go/console` in the same module (standard library only) is the only Go code that talks to
+  the network: `console.New` (signed events to `/api/defend/event`, signed pulls to `/api/defend/pull`, slam trap events
+  to `/api/defend/trap`) with the JS fields, header, key derivation (`dh-defend-v1`), 300-second window, 1 MB answer
+  cap, constant-time HMAC over the exact body bytes, org check, and a verified answer older than the newest one applied
+  ignored; goroutines with timeouts, at most 16 in flight, coalescing on the guard's source key (at most 5,000 sources,
+  312 per IPv4 /24 or IPv6 /48), at most 256 trap events outstanding, 3 retries, an `http.Client` with no environment
+  proxy and no redirect followed. The guard (still no network code; `nonet_test.go` unchanged) gains the
+  `xdefend.Reporter` interface (+ optional `xdefend.TrapReporter`), `Options.Reporter`, verified answers applied
+  race-clean (mode, console toggles, at most 1,000 blocks, the slam list), `Trap.Slam` / `Trap.CaseSensitivePaths`
+  (exact canonical path + method, `HEAD` as `GET`, a slammed rule forces its 403 in observe mode, never with
+  `AllowBlock` false, `[]` clears), `slam_blocked` `OnEvent` events, `rule_slammed` / `slam_blocked` trap events (one a
+  minute per source and slam), `g.Pull()`, `g.Drain()`, `g.Slam()`, `g.ConsoleDisabled()`, `xdefend.CanonPath`,
+  `xdefend.SlamPath`. Response tripwire hits and `body.unscanned` refusals are reported too; an identity deny never is;
+  the hint line is not printed with a reporter. Replays `conformance/slam-cases.json`. Decoy touches are not reported
+  from Go yet.
+- **Go console and slam, review round on the same PR:** with `CoalesceMs` 0 and every in-flight slot taken, waiting
+  events no longer re-arm a zero timer in a loop (one CPU core and the request-path lock): they wait in one FIFO and a
+  finishing POST hands its slot to the oldest; a first send that fails keeps its 2 s backoff with `CoalesceMs` 0 too;
+  trap events and pulls now hold the same `MaxInFlight` slots as events, so at most `MaxInFlight` replies (1 MB each)
+  are buffered at once; dropped events (too many sources, one network's share, too many trap events) reach `OnError`
+  once a second with a count, never once per request on the request goroutine; the guard reports block-table refusals
+  after releasing its lock (once per console answer), so a slow or re-entrant `OnError` cannot stall or deadlock
+  requests, and a full trap-source table (5,000 a minute) tells `OnError` at most once a second with a count. `xdefend.CanonPath` / `SlamPath` lowercase exactly as JavaScript's `toLowerCase` (U+0130 to "i" + U+0307,
+  and the final-sigma rule), on both the slam and the request side; `conformance/slam-cases.json` gains slamPath and
+  decision cases for both rules (Python's `str.lower()` already agreed). Letters newer than a runtime's Unicode tables
+  still follow that runtime (JS on Node 20 and 24 differ there too).
+- **Python: console reporting and slam (opt-in), as in JavaScript (roadmap p23, part 1).** A new separate distribution
+  `xdefend-console` (`python/console/`, package `xdefend_console`, standard library only) is the only Python code that
+  talks to the network: `create_console_reporter` (signed events to `/api/defend/event`, signed pulls to
+  `/api/defend/pull`, slam trap events to `/api/defend/trap`) and `create_decoy_reporter` (signed decoy touches to
+  `report_url`), with the JS fields, headers, key derivation (`dh-defend-v1`), 5-minute window, 1 MB answer cap,
+  coalescing, retries and bounds; work runs on a background sender started on first use (and again after a fork), no
+  environment proxy, no redirect. The guard (`xdefend`, still no network code) now takes `reporter=` and applies only a
+  verified answer (mode, console toggles, at most 1,000 blocks, the slam list); the decoy guard takes `reporter=`.
+  Slam: `trap={"slam": True}` (and `case_sensitive_paths`), exact canonical path and the one proven method (`HEAD` as
+  `GET`), a slammed rule forces its 403 in observe mode, never with `allow_block=False`, `[]` clears, `rule_slammed` /
+  `slam_blocked` trap events (one a minute per source and slam), `guard.trap()`, `guard.pull()`, `guard.drain()`. An
+  identity deny is never reported. `console_url`, `org_id`, `trip_key` and `fetch` on the guard are still refused.
+- **Python console plug-in, hardened (review round on the same PR):** decoy touches are capped at 256 outstanding
+  (queued + in flight + retrying; past that dropped with `on_error`); every source string in events, trap events and
+  decoy touches is cut before serialising (ip 64, country 8, user agent 512, method 16, path 512); events coalesce on
+  the guard's source key (an IPv6 address by its /64, IPv4-mapped IPv6 as IPv4), and one IPv4 /24 or IPv6 /48 may hold
+  at most 312 of the 5,000 waiting sources; a forked child (gunicorn / uwsgi preload) gets fresh locks and empty queues
+  (`os.register_at_fork`), so a lock held at the fork or a pull marked running can no longer stall the worker; a
+  verified answer whose signed time is older than the newest one already applied is ignored (no rollback by a replayed
+  or reordered answer inside the 5-minute window).
+- **Python, final review round on the same PR:** the guard's and the decoy guard's locks are replaced in a forked child
+  too (`os.register_at_fork`, core, still no network code), so a reporter worker that held the guard's lock while it
+  applied a block list at the fork can no longer hang every block-mode `decide()` in a preloaded worker; the console
+  plug-in's `timeout_ms` is now one deadline for the whole call, reading the answer included (as `AbortSignal.timeout`
+  in JS), not a per-read timeout; a failed first send of an event keeps its 2/4/8 s backoff (as JS); a worker thread
+  that cannot be started (thread limit) is reported to `on_error` and retried, and never stops the sender; the decoy
+  reporter checks `org_id` as a UUID. **Publish order:** `xdefend-console` needs `xdefend>=0.1.10`, so bump and publish
+  the core `xdefend` 0.1.10 first, then `xdefend-console` 0.1.0.
+- **`conformance/slam-cases.json`** (new, `conformance/test/gen-slam-cases.mjs`, checked in CI): slamPath on tricky inputs and
+  trap.slam decisions recorded from the JavaScript guard; the Python port replays it.
+
+- **Java / Kotlin, .NET and Rust: contain hooks and the bounded tarpit (opt-in, off by default), ported from the Python
+  and Go guards with every contain review rule (#24 part 3).** The same three switches, signals, hooks (identify,
+  evict, rotate, isolate; keys, components, isolate-on-route), same-origin script gate, canary browser gate (a canary
+  always rotates; evict / isolate only for a same-origin script or an unmarked request with no Cookie and the canary
+  not in Basic credentials), whole identities (4096 UTF-8 bytes, refused not cut; the evict dedupe key is the Python
+  SHA-256 of the length-prefixed values, pinned by the same test vectors in all three suites), dedupe 300 s, a rotate
+  marked in flight before identify runs app code and always started or released, per-kind running caps of 256, hooks
+  run independently (a JVM daemon thread with a timeout + interrupt, a .NET `Task.Run` whose `CancellationToken` is
+  cancelled at the timeout, a Rust `std::thread`), and a start failure is counted failed with its dedupe entry freed.
+  `honeyRead` / `HoneyRead` / `honey_read` on each guard. Tarpit: one wait per source key (/64, IPv4-mapped); the
+  Servlet filter (Spring Boot too) waits sync at most `tarpitSyncMax` at once (default 1, hard max 8; `maxConcurrent`
+  sizes async waits only and never raises it), Ktor / coroutines use
+  `tarpitAsync` (a cancellable `CompletableFuture`), the ASP.NET Core middleware awaits it with `RequestAborted`, the
+  Rust tower / actix adapters with tokio's timer (a dropped future frees the slot). **Rust public API change:** new
+  fields `Decision::tarpit`, `Options::contain` / `Options::trap`, `DecoyHit::basic` (breaking for struct literals;
+  the next crate release should be 0.5.0) and an optional `tokio` dependency (time) enabled by the `tower` / `actix`
+  features. JVM: `Decision.tarpit()`, `DecoyGuard.Hit.basic`, `Info.request()`; .NET: `Decision.Tarpit`,
+  `DecoyGuard.Hit.Basic`, `Info.FrameworkRequest` (all additive).
+  Review fixes (PR #85): .NET sync `Action` hooks run on their own dedicated thread (never the shared ThreadPool, so a
+  hung revocation call cannot starve request processing) with at most 32 sync hooks running at once per guard, 8 of
+  them kept for rotate so stalled sync evict / isolate hooks (together at most 24) never block a rotate (over =
+  counted failed, dedupe entry freed, `OnError` told); JVM `Trap.tarpitSyncMax(n)` is the sync Servlet cap, separate
+  from `maxConcurrent`; in all three ports a rotate's in-flight mark expires after 600 s (as PHP's `ROTATING_TTL`), so a
+  hung rotate no longer blocks its key for the life of the process (`onError` told; its late end never clears the newer
+  mark). Rust: a panicking `Options::now` clock no longer unwinds out of `contain_for`; `Inspection::finish` has its
+  rustdoc back.
+
 - **Python and Go: contain hooks and the bounded tarpit (opt-in, off by default), ported from the JS package with stricter rules (part of #24).**
   The same three switches (contain on, the app's own block mode with blocking allowed, the hook supplied), the same
   signals (the request that itself hit a decoy route, presented a canary key, or read a honey record), the same hooks
@@ -24,10 +188,67 @@
   loop, ASGI sleeps on the event loop and stops on `http.disconnect`. Go: `Options.Contain`, `Options.Trap`,
   `Decision.Tarpit`, `Guard.Tarpit(ctx, source)`, `Guard.HoneyRead`,
   `Guard.Contain()`; `Check`, `CheckWrap` and `Middleware` hold the answer and stop when `r.Context()` is done.
-  Stricter than the JS package for now (the browser gate on a canary, whole identities, one wait per source, the
-  sync cap); JS gets the same next. JVM, PHP, Ruby, .NET, Rust and the front door do not have contain yet. `conformance/cases.json` is unchanged: contain
+  The JS package now follows the same rules and Ruby and PHP have them too (entries below). JVM, .NET, Rust and the
+  front door do not have contain yet. `conformance/cases.json` is unchanged: contain
   never changes a status.
 
+- **JavaScript: contain catches up with the Python and Go ports (part of #24).** A canary always rotates but evicts or
+  isolates only for a same-origin script request, or a request with no browser marks (no `Sec-Fetch-*`, `Origin`,
+  `Upgrade-Insecure-Requests` or cross-origin `Referer`) and no ambient browser credentials (no `Cookie`, the canary
+  not in HTTP Basic credentials); `createDecoyGuard().inspect()` now answers `basic: true` for a canary that came in
+  Basic credentials. The identity reaches `onEvict` whole (it was cut at 256 characters; over 4,096 UTF-8 bytes:
+  refused, `onError` told; an id that is not a string or number: reported once), and the evict dedupe key is the same
+  SHA-256 of the length-prefixed values as the other ports, stamped when the hook starts. At most 256 calls of each
+  hook run at once (stalled evicts never block a rotate; a call past that is not started, counted failed and frees its
+  dedupe entry), and a hook promise not settled after `trap.hookTimeoutMs` (default 30,000) is counted failed and frees
+  its slot. The tarpit holds at most one request per source (an IPv6 source by its /64); `guard.tarpit(signal, source)`
+  takes the source (`express()` and `worker()` pass it).
+- **Ruby: contain hooks and the bounded tarpit (opt-in, off by default; part of #24).** The same switches
+  (`contain: true`, your own `mode: :block`, the hook under `trap:`), signals, browser gate, whole identities with the
+  same SHA-256 evict key, dedupe, rotate once per process and per-hook minute caps as the other ports.
+  `XDefend.create(trap:)` is accepted now (it was refused as a console option; `trap: { slam: }` still is). Each hook
+  call runs on its own thread (at most 256 of each hook at once; a call that cannot start is counted failed and frees
+  its dedupe entry); a Ruby thread cannot be stopped safely, so there is no hook time limit. `guard.honey_read(ref,
+  info, request:)`, `guard.tarpit(source:, multithread:)`, `guard.contain`, `guard.drain_contain`;
+  `DecoyGuard#inspect_request` answers `"basic" => true` for a canary in HTTP Basic credentials and `record_of(ref)`
+  names a honey record. `XDefend::Rack` (Rails and Sinatra ride on it) hands `identify` the Rack env and sleeps the
+  tarpit on the server thread: at most 1 at once unless `max_concurrent` is set, one per source key, none when
+  `rack.multithread` is false.
+
+- **PHP: contain hooks and the bounded tarpit (opt-in, off by default; part of #24).** The same three switches
+  (`'contain' => true`, the app's own `'mode' => 'block'` with `allowBlock` not false, the hook under `'trap'`), the
+  same signals, hooks (`identify`, `onEvict`, `onRotate`, `onIsolate`; `keys`, `components`, `isolateOnRoute`, snake
+  case also read), browser gate (the Basic flag now comes from the decoy guard), whole identities (over 4,096 bytes:
+  refused) with the same SHA-256 evict key, dedupe (default 300 s, a key reference rotated once) and per-hook minute
+  caps (default 30). PHP has no threads, so the hooks run AFTER the response, in the order rotate, isolate, evict, each
+  in its own try/catch (`\Throwable` to `onError`): in a shutdown function after `fastcgi_finish_request()` /
+  `litespeed_finish_request()`, in Laravel's `terminate()`, on Symfony's `kernel.terminate`, or when a long-running
+  PSR-15 app calls `$guard->runContain()`. A stalled hook holds the hooks after it and the worker. The rotate is queued
+  (and the after-response run registered) before `identify` runs app code. PHP-FPM builds the guard afresh per request,
+  so with the APCu shared store dedupe, caps and rotate-once hold across requests (names hashed); without it they hold
+  per request only (told once). The tarpit (a decoy route's 404, an already-blocked source's 403) counts its waits and
+  keeps one wait per source key through the APCu store (slots with a TTL, so a killed worker frees its slot): at most 1
+  at once across the pool unless `maxConcurrent` is set; no APCu = no wait unless `maxConcurrent` is set (then per
+  process); never under `php -S`. New: `$guard->tarpit()`, `$guard->runContain()`, `$guard->honeyRead($ref, $info)`,
+  `$guard->contain()`, `DecoyGuard::recordOf()`; `decide()` adds `'tarpit' => true` only when the tarpit is on.
+- **Ruby, Python and JS contain fixes (REVIEW-AUTO-XD026).** Ruby and Python start the rotate before `identify` runs
+  app code, so a raise outside `StandardError` / `Exception` or a `throw` (Sinatra `halt`) there never skips the rotate
+  or leaves its key marked rotating, and anything taken but not started is freed. JS keeps a timed-out rotate's key
+  reserved until the hook settles (a late success marks it rotated; a late failure frees it for a retry).
+- **Contain fix round (REVIEW-XD-PR84).** JS, Ruby and Python: an in-flight rotate holds its key reference for at most
+  600 s (as PHP's `ROTATING_TTL`); after that the next canary starts it again (`onError` told: the earlier call may
+  still be running), and a call frees only its own hold, so the stale call's late end never frees the new one. Ruby
+  and Python take and start the rotate inside the block that frees a taken-but-not-started call. PHP: each guard
+  registers its after-response shutdown function once (a long-running worker calling `runContain()` after every
+  response no longer adds one per contained request); without the APCu store under PHP-FPM / mod_php / CGI /
+  LiteSpeed the tarpit is off even with `maxConcurrent`, and `onRotate` / `onIsolate` are not called unless
+  `trap` `allowUnshared` => true (evict still runs), told once; a tarpit wait tries at most 8 pool slots from a random
+  start (never `maxConcurrent` claims); the dedupe table drops its oldest entry without renumbering numeric keys; an
+  APCu minute cap that cannot be counted is told once. A contain test now runs against real APCu on the `php-apcu`
+  job. Docs: the JS running limit is 256 calls not yet timed out (a timed-out promise keeps running); the PHP
+  `identify` example looks the session up instead of trusting the raw cookie; APCu 5.1.22+ and
+  `apc.use_request_time=0`; Laravel needs the guard bound as a singleton for `terminate()`; `prepend.php` cannot carry
+  hooks.
 ## 0.1.9 (25 December 2026)
 
 The JavaScript package `@xtarwall/xdefend` (npm, JSR) and the Python, JVM, .NET and Ruby packages move to 0.1.9; Go is tagged

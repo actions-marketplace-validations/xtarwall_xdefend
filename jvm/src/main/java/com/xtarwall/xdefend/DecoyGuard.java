@@ -36,7 +36,12 @@ public final class DecoyGuard {
     public static final class Hit {
         public final String decoyId, kind;
 
-        Hit(String id, String kind) { decoyId = id; this.kind = kind; }
+        /** the canary came in HTTP Basic credentials (a browser caches and resends those on its own, like a cookie) */
+        public final boolean basic;
+
+        Hit(String id, String kind) { this(id, kind, false); }
+
+        Hit(String id, String kind, boolean basic) { decoyId = id; this.kind = kind; this.basic = basic; }
     }
 
     /** Builds a DecoyGuard. */
@@ -159,9 +164,21 @@ public final class DecoyGuard {
             if (rv != null) return new Hit(rv, "route");
         }
         if (!canaries.isEmpty()) {
-            for (String c : credentials(info)) {
-                String id = canaries.get(canarySha256(c));
-                if (id != null) return new Hit(id, "canary");
+            for (String n : cred) {
+                String ln = n.toLowerCase(Locale.ROOT);
+                List<String> vals = new ArrayList<>();
+                String joined = info.headers.get(ln);
+                if (joined != null) vals.add(joined);
+                List<String> raw = info.rawHeaders.get(ln);
+                if (raw != null) vals.addAll(raw);
+                for (String v : vals) {
+                    boolean basic = v != null && v.length() <= 4096 && !BEARER.matcher(v).find() && BASIC.matcher(v).find();
+                    for (String c : credential(v)) {
+                        if (c.isEmpty()) continue;
+                        String id = canaries.get(canarySha256(c));
+                        if (id != null) return new Hit(id, "canary", basic);
+                    }
+                }
             }
         }
         return null;

@@ -28,6 +28,8 @@ public final class Info {
     Object body;
     /** decoded paths the app's framework routes on, when they differ from the raw path (path rules and decoys check them) */
     final List<String> pathViews = new ArrayList<>();
+    /** the framework's own request object (the servlet filter sets the HttpServletRequest), or null */
+    Object request;
 
     private Info() {}
 
@@ -113,6 +115,12 @@ public final class Info {
         body = json == null ? null : new JsonText(json);
         return this;
     }
+
+    /** Attaches the framework's own request (for Trap.identify); the servlet filter does this itself. */
+    public Info request(Object r) { request = r; return this; }
+
+    /** the framework's own request object (an HttpServletRequest under the servlet filter), or null */
+    public Object request() { return request; }
 
     public String method() { return method; }
 
