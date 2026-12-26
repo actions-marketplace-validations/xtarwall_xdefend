@@ -21,7 +21,8 @@
   features. JVM: `Decision.tarpit()`, `DecoyGuard.Hit.basic`, `Info.request()`; .NET: `Decision.Tarpit`,
   `DecoyGuard.Hit.Basic`, `Info.FrameworkRequest` (all additive).
   Review fixes (PR #85): .NET sync `Action` hooks run on their own dedicated thread (never the shared ThreadPool, so a
-  hung revocation call cannot starve request processing) with at most 32 sync hooks running at once per guard (over =
+  hung revocation call cannot starve request processing) with at most 32 sync hooks running at once per guard, 8 of
+  them kept for rotate so stalled sync evict / isolate hooks (together at most 24) never block a rotate (over =
   counted failed, dedupe entry freed, `OnError` told); JVM `Trap.tarpitSyncMax(n)` is the sync Servlet cap, separate
   from `maxConcurrent`; in all three ports a rotate's in-flight mark expires after 600 s (as PHP's `ROTATING_TTL`), so a
   hung rotate no longer blocks its key for the life of the process (`onError` told; its late end never clears the newer

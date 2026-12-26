@@ -22,6 +22,7 @@ public sealed class ContainTests : IDisposable
     {
         Contain.LiveMax = 256;
         Contain.SyncMax = 32;
+        Contain.SyncRotateReserve = 8;
         Contain.Start = Contain.DefaultStart;
     }
 
@@ -225,6 +226,7 @@ public sealed class ContainTests : IDisposable
     public void SyncHooksAreCappedAcrossAllKindsAndAnOverflowFailsFreesDedupeAndRetries()
     {
         Contain.SyncMax = 2;
+        Contain.SyncRotateReserve = 0; // the total cap alone (the rotate reserve has its own test)
         var stall = new ManualResetEventSlim();
         int evicts = 0;
         var g = Guard(FullTrap().OnEvict((Trap.Id id, Trap.Context ctx) => { Interlocked.Increment(ref evicts); stall.Wait(3000); })
@@ -247,6 +249,36 @@ public sealed class ContainTests : IDisposable
         g.Decide(SameOrigin("/admin-old", "203.0.113.65", "sid=S7")); // the refused call's dedupe entry was freed
         Drain(g);
         Assert.Equal(2, evicts); // S1, then S7 on the retry
+    }
+
+    [Fact]
+    public void StalledSyncEvictsAndIsolatesNeverTakeTheSlotsKeptForASyncRotate()
+    {
+        // REVIEW-AUTO-XD027 item 1: the default caps (32 sync hooks, 8 of them kept for rotate)
+        var stall = new ManualResetEventSlim();
+        var rotated = new ManualResetEventSlim();
+        int evicts = 0, isolates = 0;
+        var g = Guard(FullTrap().MaxPerMinute(1000)
+            .OnEvict((Trap.Id id, Trap.Context ctx) => { Interlocked.Increment(ref evicts); stall.Wait(5000); })
+            .OnIsolate((string comp, Trap.Context ctx) => { Interlocked.Increment(ref isolates); stall.Wait(5000); })
+            .OnRotate((string r, Trap.Context ctx) => rotated.Set()));
+        try
+        {
+            for (int i = 0; i < 40; i++) g.Decide(SameOrigin("/admin-old", "203.0.113." + (100 + i), "sid=F" + i)); // isolate:admin once + 40 evicts
+            var end = DateTime.UtcNow.AddSeconds(3);
+            while (Volatile.Read(ref evicts) + Volatile.Read(ref isolates) < 24 && DateTime.UtcNow < end) Thread.Sleep(10);
+            Assert.Equal(24, Volatile.Read(ref evicts) + Volatile.Read(ref isolates)); // evict + isolate together: 32 - 8
+            Assert.True(Err("24 synchronous evict / isolate hooks still running"));
+            g.Decide(CanaryReq()); // a SYNC rotate: still runs (its sync evict and isolate are refused)
+            Assert.True(rotated.Wait(2000), "the sync rotate ran while 24 stalled evict / isolate hooks held their cap");
+            Thread.Sleep(50);
+            Assert.Equal(24, Volatile.Read(ref evicts) + Volatile.Read(ref isolates));
+        }
+        finally
+        {
+            stall.Set();
+            Drain(g);
+        }
     }
 
     [Fact]

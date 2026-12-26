@@ -121,8 +121,9 @@ string decoy = guard.HoneyRead(rowRef, info);   // your data layer read a row
 .NET specifics: each async hook runs on `Task.Run` with a `CancellationToken` that is cancelled after `HookTimeoutMs`
 (30000); the call is then counted failed and `OnError` told (a slow rotate keeps its once-only mark until its task
 really ends, or for at most 600 s). Sync `Action` overloads exist for every hook; they cannot see the token, so they
-cannot be cancelled: each runs on its own dedicated thread (never the shared ThreadPool) and at most 32 sync hooks (all
-kinds) run at once per guard, past which a call is counted failed, its dedupe entry freed and `OnError` told. Prefer the
+cannot be cancelled: each runs on its own dedicated thread (never the shared ThreadPool) and at most 32 sync hooks run
+at once per guard, 8 of them kept for rotate (sync evict + isolate together at most 24, so stalled ones never block a
+rotate), past which a call is counted failed, its dedupe entry freed and `OnError` told. Prefer the
 async overloads for anything that can hang. `Info.FrameworkRequest` is the `HttpContext` under the
 middleware. The ASP.NET Core middleware awaits the tarpit itself; `HttpContext.RequestAborted` ends the wait and frees
 its slot. Other hosts: `await guard.TarpitAsync(source, aborted)` when `Decision.Tarpit` is true. `guard.ContainStats()`

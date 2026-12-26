@@ -98,21 +98,22 @@ public sealed class Trap
 
     /// <summary><see cref="OnEvict(Func{Id, Context, CancellationToken, Task})"/>, synchronous. A synchronous hook cannot see
     /// the token, so it cannot be cancelled: each runs on its own dedicated thread (never the shared ThreadPool), and at
-    /// most 32 synchronous hooks (all kinds) run at once per guard; past that a call is counted failed (OnError told).</summary>
+    /// most 32 synchronous hooks run at once per guard, 8 of them kept for rotate (sync evict + isolate together at most
+    /// 24, so stalled ones never block a rotate); past that a call is counted failed (OnError told).</summary>
     public Trap OnEvict(Action<Id, Context> h) { onEvict = h == null ? null : (id, c, _) => { h(id, c); return Task.CompletedTask; }; evictSync = h != null; return this; }
 
     /// <summary>Rotates the key you mapped in <see cref="Keys"/> for the canary presented (once per key reference per process).</summary>
     public Trap OnRotate(Func<string, Context, CancellationToken, Task> h) { onRotate = h; rotateSync = false; return this; }
 
     /// <summary><see cref="OnRotate(Func{string, Context, CancellationToken, Task})"/>, synchronous (cannot be cancelled; its own
-    /// thread, at most 32 synchronous hooks at once: see OnEvict).</summary>
+    /// thread, at most 32 synchronous hooks at once, 8 of them only for rotate: see OnEvict).</summary>
     public Trap OnRotate(Action<string, Context> h) { onRotate = h == null ? null : (k, c, _) => { h(k, c); return Task.CompletedTask; }; rotateSync = h != null; return this; }
 
     /// <summary>Fences off the component you mapped in <see cref="Components"/> (a route decoy also needs IsolateOnRoute).</summary>
     public Trap OnIsolate(Func<string, Context, CancellationToken, Task> h) { onIsolate = h; isolateSync = false; return this; }
 
     /// <summary><see cref="OnIsolate(Func{string, Context, CancellationToken, Task})"/>, synchronous (cannot be cancelled; its own
-    /// thread, at most 32 synchronous hooks at once: see OnEvict).</summary>
+    /// thread, at most 32 synchronous hooks at once, sync evict + isolate together at most 24: see OnEvict).</summary>
     public Trap OnIsolate(Action<string, Context> h) { onIsolate = h == null ? null : (k, c, _) => { h(k, c); return Task.CompletedTask; }; isolateSync = h != null; return this; }
 
     /// <summary>canary decoy id -> your own key reference (at most 1,000; values 1..256 characters).</summary>

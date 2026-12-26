@@ -18,6 +18,9 @@ internal static class Contain
     /// <summary>all kinds, per guard: the SYNCHRONOUS hooks running at once (each holds a dedicated thread it cannot be
     /// cancelled off); past it a call is not started (settable so tests can lower it)</summary>
     internal static int SyncMax = 32;
+    /// <summary>of SyncMax, the slots only a synchronous ROTATE may take: stalled sync evict / isolate hooks (together at
+    /// most SyncMax - this) never block a rotate (settable so tests can change it)</summary>
+    internal static int SyncRotateReserve = 8;
     /// <summary>a rotate still in flight after this long no longer holds its key: a new canary may rotate it again</summary>
     internal const double RotatingTtlMs = 600_000;
     /// <summary>starts one hook task: an async hook on the shared pool, a synchronous one on its own dedicated thread
@@ -189,7 +192,7 @@ internal static class Contain
         /// <summary>key -> its in-flight mark (the object is the mark's identity; At = when it was taken)</summary>
         private readonly Dictionary<string, Fly> rotating = new Dictionary<string, Fly>();
         private readonly Dictionary<string, int> live = new Dictionary<string, int>();
-        private int running, syncRunning;
+        private int running, syncRunning, syncOther; // syncOther = the sync evict / isolate hooks among syncRunning
 
         private sealed class Fly
         {
@@ -361,6 +364,7 @@ internal static class Contain
         private void start(Call c)
         {
             bool sync = Sync(c.Kind);
+            bool other = sync && c.Kind != "rotate";
             Fly fly = null;
             lock (gate)
             {
@@ -368,9 +372,13 @@ internal static class Contain
                     throw new InvalidOperationException("live guard: " + LiveMax + " contain " + c.Kind + " hooks still running; " + c.Kind + " hook not started");
                 if (sync && syncRunning >= SyncMax)
                     throw new InvalidOperationException("live guard: " + SyncMax + " synchronous contain hooks still running (each holds its own thread); " + c.Kind + " hook not started");
+                int otherMax = Math.Max(0, SyncMax - Math.Max(0, SyncRotateReserve));
+                if (other && syncOther >= otherMax)
+                    throw new InvalidOperationException("live guard: " + otherMax + " synchronous evict / isolate hooks still running (each holds its own thread; " + (SyncMax - otherMax) + " of the " + SyncMax + " sync slots are kept for rotate); " + c.Kind + " hook not started");
                 live[c.Kind]++;
                 running++;
                 if (sync) syncRunning++;
+                if (other) syncOther++;
                 if (c.Kind == "rotate") rotating.TryGetValue(c.Key, out fly);
             }
             var cts = new CancellationTokenSource();
@@ -391,6 +399,7 @@ internal static class Contain
                     live[c.Kind]--;
                     running--;
                     if (sync) syncRunning--;
+                    if (other) syncOther--;
                     Monitor.PulseAll(gate);
                 }
                 cts.Dispose();
@@ -426,6 +435,7 @@ internal static class Contain
                     live[c.Kind]--;
                     running--;
                     if (sync) syncRunning--;
+                    if (other) syncOther--;
                     Monitor.PulseAll(gate);
                 }
                 cts.Dispose();
