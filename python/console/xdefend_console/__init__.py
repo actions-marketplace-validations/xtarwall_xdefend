@@ -40,7 +40,9 @@ import threading
 import time
 import uuid
 import heapq
+import io
 import weakref
+import http.client
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
@@ -166,13 +168,64 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None  # a 3xx is the answer (status), never followed: the signed body goes only to the configured URL
 
 
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+class _DeadlineRaw(io.RawIOBase):
+    """the answer's socket, read against ONE deadline for the whole call (JS: AbortSignal.timeout): every receive gets
+    only the time left, so a console that drips a byte at a time (status line, headers or body) cannot hold a worker."""
+
+    def __init__(self, sock, raw, deadline):
+        self._sock, self._raw, self._deadline = sock, raw, deadline  # raw: the socket's own reader (it keeps the socket open)
+
+    def readable(self):
+        return True
+
+    def readinto(self, b):
+        left = self._deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("console call deadline passed")
+        self._sock.settimeout(left)
+        return self._raw.readinto(b)
+
+    def close(self):
+        try:
+            self._raw.close()
+        finally:
+            io.RawIOBase.close(self)
+
+
+def _deadline_conn(base, deadline):
+    class _Resp(http.client.HTTPResponse):
+        def __init__(self, sock, *a, **k):
+            http.client.HTTPResponse.__init__(self, sock, *a, **k)
+            self.fp = io.BufferedReader(_DeadlineRaw(sock, self.fp.detach(), deadline))  # nothing read yet
+
+    class _Conn(base):
+        response_class = _Resp
+    return _Conn
+
+
+class _DeadlineHTTP(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_deadline_conn(http.client.HTTPConnection, req.xd_deadline), req)
+
+
+class _DeadlineHTTPS(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        kw = {"context": self._context}
+        if hasattr(self, "_check_hostname"):  # Python < 3.12 passes it along; 3.12+ dropped it
+            kw["check_hostname"] = self._check_hostname
+        return self.do_open(_deadline_conn(http.client.HTTPSConnection, req.xd_deadline), req, **kw)
+
+
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _DeadlineHTTP, _DeadlineHTTPS)
 
 
 def _urllib_transport(url, headers, body, timeout_s):
     """POST body; returns (status, headers (lower-case names), body bytes or None when declared over 1 MB). Raises on
-    no answer (refused, timed out). No environment proxy, no redirect."""
+    no answer (refused, timed out). No environment proxy, no redirect. timeout_s is ONE deadline for the whole call
+    (connect, send and reading the answer), as console.js's AbortSignal.timeout; only a hung DNS lookup is left to the
+    system resolver."""
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    req.xd_deadline = time.monotonic() + timeout_s
     try:
         res = _OPENER.open(req, timeout=timeout_s)
     except urllib.error.HTTPError as e:
@@ -207,11 +260,11 @@ class _Sender(object):
         self._pid = None
 
     def _start(self):
-        self._pid = os.getpid()
         self._heap, self._seq, self._ready, self._idle, self._workers, self._busy = [], 0, [], 0, 0, 0
         self._work = threading.Condition(self._lock)
         t = threading.Thread(target=self._loop, name="xdefend-console", daemon=True)
-        t.start()
+        t.start()  # a raise (thread limit) leaves _pid unset: the next submit tries again (the caller's _fire catches)
+        self._pid = os.getpid()
 
     def submit(self, fn, delay_ms=0):
         with self._lock:
@@ -227,6 +280,7 @@ class _Sender(object):
 
     def _loop(self):
         while True:
+            spawn = 0
             with self._lock:
                 while True:
                     now = time.monotonic()
@@ -234,12 +288,24 @@ class _Sender(object):
                         self._ready.append(heapq.heappop(self._heap)[2])
                     if self._ready:
                         # one worker per ready task, up to the cap: due retries and flushes run side by side (JS: 16 in flight)
-                        for _ in range(max(0, min(len(self._ready) - self._idle, self._workers_max - self._workers))):
-                            self._workers += 1
-                            threading.Thread(target=self._worker, name="xdefend-console-send", daemon=True).start()
+                        spawn = max(0, min(len(self._ready) - self._idle, self._workers_max - self._workers))
+                        self._workers += spawn
                         self._work.notify(len(self._ready))
+                        if spawn:
+                            break  # threads start after the lock is released: a submit() never waits on a bootstrap
                     wait = (self._heap[0][0] - now) if self._heap else None
                     self._lock.wait(wait if wait is None else max(wait, 0.001))
+            failed = None
+            for _ in range(spawn):
+                try:
+                    threading.Thread(target=self._worker, name="xdefend-console-send", daemon=True).start()
+                except Exception as e:  # thread limit: undo the count, tell on_error, try again shortly (never die)
+                    failed = e
+                    with self._lock:
+                        self._workers -= 1
+            if failed is not None:
+                self._on_error(failed)
+                time.sleep(0.5)
 
     def _worker(self):
         while True:
@@ -466,14 +532,12 @@ class ConsoleReporter(object):
                     return None
                 t = self._now()
                 e = {"k": k, "net": net, "ruleId": str(rule_id), "action": str(action), "info": dict(info), "pending": 0, "retries": 0,
-                     "timer": True, "sentAt": t, "firstAt": t}
+                     "timer": False, "sentAt": t, "firstAt": t}
                 self._entries[k] = e
                 self._nets[net] = self._nets.get(net, 0) + 1
 
-                def first():
+                def first():  # JS: send(e, 1).then(() => schedule(e)); a backoff timer _send set is kept
                     self._send(e, 1)
-                    with self._lock:
-                        e["timer"] = False
                     self._schedule(e)  # closes the entry (or flushes what came in meanwhile) after coalesce_ms
                 self._sender.submit(first)
                 return None
@@ -507,8 +571,7 @@ class ConsoleReporter(object):
     def pull(self):
         """pull now, whatever pull_seconds says (a pull already running counts)."""
         if not self._pull_ms:
-            # pull_seconds=0 still pulls on an explicit call (JS: maybePull returns early only on pullMs 0, so pull()
-            # does nothing there either): keep it the same
+            # pull_seconds=0: pull() does nothing, as in JS (maybePull returns early on pullMs 0)
             return None
         with self._lock:
             self._last_pull = float("-inf")
@@ -619,7 +682,7 @@ class DecoyReporter(object):
         if not isinstance(o["report_url"], str) or not re.match(r"https?://", o["report_url"]):
             raise ValueError("decoy reporter: report_url is required")
         _require_secure_url(o["report_url"], "decoy reporter", "report_url")
-        if not isinstance(o["org_id"], str) or not re.match(r"[0-9a-f-]{36}\Z", o["org_id"]):
+        if not isinstance(o["org_id"], str) or not _UUID.match(o["org_id"]):
             raise ValueError("decoy reporter: org_id is required")
         key = _b64url(o["trip_key"] or "")
         if len(key) < 32:

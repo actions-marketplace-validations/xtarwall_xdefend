@@ -22,6 +22,14 @@
   (`os.register_at_fork`), so a lock held at the fork or a pull marked running can no longer stall the worker; a
   verified answer whose signed time is older than the newest one already applied is ignored (no rollback by a replayed
   or reordered answer inside the 5-minute window).
+- **Python, final review round on the same PR:** the guard's and the decoy guard's locks are replaced in a forked child
+  too (`os.register_at_fork`, core, still no network code), so a reporter worker that held the guard's lock while it
+  applied a block list at the fork can no longer hang every block-mode `decide()` in a preloaded worker; the console
+  plug-in's `timeout_ms` is now one deadline for the whole call, reading the answer included (as `AbortSignal.timeout`
+  in JS), not a per-read timeout; a failed first send of an event keeps its 2/4/8 s backoff (as JS); a worker thread
+  that cannot be started (thread limit) is reported to `on_error` and retried, and never stops the sender; the decoy
+  reporter checks `org_id` as a UUID. **Publish order:** `xdefend-console` needs `xdefend>=0.1.10`, so bump and publish
+  the core `xdefend` 0.1.10 first, then `xdefend-console` 0.1.0.
 - **`conformance/slam-cases.json`** (new, `conformance/test/gen-slam-cases.mjs`, checked in CI): slamPath on tricky inputs and
   trap.slam decisions recorded from the JavaScript guard; the Python port replays it.
 

@@ -527,3 +527,71 @@ def test_forked_child_gets_fresh_locks_and_empty_queues():
     out = json.loads(os.read(rd, 65536).decode() or "{}")
     os.close(rd)
     assert status == 0 and out == {"paths": ["event", "pull"]}, out
+
+
+# ---- XD028C fix round: whole-call deadline, first-send backoff, a failed worker start ----------------------------------
+def test_real_transport_deadline_covers_a_dripping_answer():
+    stop = threading.Event()
+
+    class Drip(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):  # a byte every 0.1 s: each read is fast, the whole answer is not (JS: AbortSignal.timeout)
+            self.rfile.read(int(self.headers["content-length"]))
+            self.send_response(200)
+            self.send_header("content-length", "100")
+            self.end_headers()
+            for _ in range(100):
+                if stop.is_set():
+                    return
+                try:
+                    self.wfile.write(b"x")
+                    self.wfile.flush()
+                except Exception:
+                    return
+                time.sleep(0.1)
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Drip)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(OSError):  # TimeoutError
+            xdefend_console._urllib_transport("http://127.0.0.1:%d/api/defend/pull" % srv.server_port, {}, b"{}", 0.5)
+        assert time.monotonic() - t0 < 2.0
+    finally:
+        stop.set()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_a_failed_first_send_keeps_its_backoff(monkeypatch):
+    monkeypatch.setattr(xdefend_console, "_DELAY_SCALE", 0.1)  # backoff 2 s -> 0.2 s
+    fake = FakeConsole(statuses=[500])
+    at = []
+
+    def timed(*a):
+        at.append(time.monotonic())
+        return fake(*a)
+    g = create_guard(reporter=reporter(timed), hints=False, rate_limit=False)
+    g.decide(REQ)
+    assert g.drain(10.0)
+    assert len(at) == 2 and at[1] - at[0] >= 0.15, at  # JS: a new entry has no timer, so its retry waits 2 s
+
+
+def test_a_worker_that_cannot_start_never_stops_the_sender(monkeypatch):
+    real, errs, failed = threading.Thread, [], []
+
+    class Flaky(real):
+        def start(self):
+            if self.name == "xdefend-console-send" and not failed:
+                failed.append(1)
+                raise RuntimeError("can't start new thread")
+            return real.start(self)
+    monkeypatch.setattr(xdefend_console.threading, "Thread", Flaky)
+    fake = FakeConsole()
+    g = create_guard(reporter=reporter(fake, on_error=errs.append), hints=False, rate_limit=False)
+    g.decide(REQ)
+    assert g.drain(10.0)
+    assert failed and any("start new thread" in str(e) for e in errs) and fake.paths() == ["event"]

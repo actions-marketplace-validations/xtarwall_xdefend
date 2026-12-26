@@ -7,8 +7,10 @@ touches and (in block mode) blocks the source for block_seconds. Nothing is ever
 """
 
 import hashlib
+import os
 import re
 import threading
+import weakref
 
 from .rules import SPEC, PATTERNS, atob, header_of, js_trim, absolute_path_search, is_absolute_target
 
@@ -64,6 +66,22 @@ def _credentials_of(headers, names, raw=None):
     return [x for x in out if len(x[0]) > 0]
 
 
+
+# every live decoy guard: a forked child gets a fresh lock (a request thread that held it at the fork is gone there)
+_LIVE = weakref.WeakSet()
+
+
+def _after_fork_in_child():  # pragma: no cover - runs in the forked child (tested through os.fork)
+    for d in list(_LIVE):
+        try:
+            d._lock = threading.Lock()
+        except Exception:
+            pass
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
+
 class DecoyGuard(object):
     def __init__(self, routes=None, canaries=None, records=None, credential_headers=None, block_seconds=0, now=None, on_error=None, **o):
         given = [k for k in ("report_url", "reportUrl", "org_id", "orgId", "trip_key", "tripKey", "fetch") if o.get(k) is not None]
@@ -88,6 +106,7 @@ class DecoyGuard(object):
         self._on_error = on_error if callable(on_error) else (lambda e: None)
         self._blocked = {}
         self._lock = threading.Lock()  # one decoy guard may be shared between threads
+        _LIVE.add(self)
 
     def _t(self):
         if self._now:

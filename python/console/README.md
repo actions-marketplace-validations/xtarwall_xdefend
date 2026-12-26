@@ -10,15 +10,21 @@ bounds and retries. Pure Python 3.9+, standard library only. Licence: Apache-2.0
 pip install xdefend xdefend-console
 ```
 
+`xdefend-console` needs `xdefend>=0.1.10`. **Publish order:** bump and publish the core `xdefend` 0.1.10 first, then
+`xdefend-console` 0.1.0 (published the other way round, `pip install xdefend-console` cannot resolve its dependency).
+
 ```python
 from xdefend import create_guard, create_decoy_guard
 from xdefend_console import create_console_reporter, create_decoy_reporter
 
-guard = create_guard(mode="observe", trap={"slam": True}, reporter=create_console_reporter(
-    console_url="https://<your console>", org_id="<org uuid>", trip_key="<base64url, server-side only>"))
 decoys = create_decoy_guard(routes=[{"decoyId": "<decoy id>", "path": "/admin-old"}], reporter=create_decoy_reporter(
     report_url="https://<your console>/...", org_id="<org uuid>", trip_key="<trip key>"))
+guard = create_guard(mode="observe", trap={"slam": True}, decoys=decoys, reporter=create_console_reporter(
+    console_url="https://<your console>", org_id="<org uuid>", trip_key="<base64url, server-side only>"))
 ```
+
+Pass the decoy guard to `create_guard(decoys=...)`: its routes are checked only there, and a decoy touch reaches
+`report_url` only from a guard that also has a console reporter (as in JavaScript).
 
 - `console_url` / `report_url` must be `https://` (plain `http://` only for `localhost`, `127.0.0.1`, `[::1]`); no user
   name or password in the URL. `org_id` is a UUID; `trip_key` at least 32 bytes (base64url). One reporter per guard.
@@ -36,7 +42,8 @@ decoys = create_decoy_guard(routes=[{"decoyId": "<decoy id>", "path": "/admin-ol
   older than the newest answer already applied (a replayed or reordered older answer never rolls the guard back).
 - It never sits in the request path: work goes to a background sender (started on first use and again after a fork),
   and a forked child (gunicorn / uwsgi preload) starts with fresh locks and empty queues,
-  every call has a timeout (`timeout_ms`, 3 s; decoy 5 s), at most `max_in_flight` (16) run at once, a `429`/`5xx`/
+  every call has one deadline for the whole call, reading the answer included, as `AbortSignal.timeout` in JS
+  (`timeout_ms`, 3 s; decoy 5 s; only a hung DNS lookup is left to the system resolver), at most `max_in_flight` (16) run at once, a `429`/`5xx`/
   unreachable console is retried at most 3 times then dropped (`on_error`). No environment proxy; redirects are not
   followed. `transport=` takes your own `(url, headers, body, timeout_s) -> (status, headers, body)` (tests use a fake).
 

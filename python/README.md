@@ -146,8 +146,9 @@ guard = create_guard(mode="observe", decoys=decoys, reporter=create_console_repo
   `block`, only the console-switchable rules, at most 1,000 blocks, each at most a day). `allow_block=False` = never
   block, whatever the console says.
 - **Never in the request path**: each call only queues work for a background sender (started on first use, and again
-  in a forked worker); every send has a timeout (`timeout_ms`, default 3 s); at most `max_in_flight` (16) at once; no
-  environment proxy and no redirect is followed. `guard.drain(timeout)` waits for what is queued (tests, shutdown).
+  in a forked worker); every send has one deadline for the whole call (`timeout_ms`, default 3 s); at most
+  `max_in_flight` (16) at once; no environment proxy and no redirect is followed. `guard.drain(timeout)` waits for
+  what is queued (tests, shutdown).
 - **Slam** (off unless `trap={"slam": True}`; never with `allow_block=False`, never without a reporter): a verified
   answer's slam list denies the EXACT path and the one method Xtarwall proved (`HEAD` counts as `GET`), or forces a
   shipped rule's 403, **even in observe mode**, for at most a day per answer; `"/"`, wildcards and queries are refused;

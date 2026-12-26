@@ -12,15 +12,34 @@ lets the request through (fail open; on_error is told). Nothing ever leaves the 
 
 import heapq
 import math
+import os
 import re
 import sys
 import threading
 import time
+import weakref
 
 from .rules import SPEC, RULES, RULE_IDS, CONSOLE_TOGGLES, match_rules, request_context
 from .adapters import UNINSPECTABLE
 
 G = SPEC["guard"]
+
+# every live guard, so a forked child (gunicorn / uwsgi preload) gets a fresh lock: a thread that held one at the fork
+# (the console reporter's worker applying a verified answer, or a request thread) does not exist in the child, and the
+# lock would otherwise stay held forever there, hanging every block-mode decide()
+_LIVE = weakref.WeakSet()
+
+
+def _after_fork_in_child():  # pragma: no cover - runs in the forked child (tested through os.fork)
+    for g in list(_LIVE):
+        try:
+            g._lock = threading.RLock()
+        except Exception:
+            pass
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
 R = G["responses"]
 HINT = SPEC["hint"]
 _IP_RE = re.compile(r"[0-9a-fA-F:.]{2,45}\Z")
@@ -412,6 +431,7 @@ class Guard(object):
         self._nets = {}         # network -> {key: None} of its COUNTING keys, least recently matched first
         self._bucket = {"tokens": 0.0, "at": 0}
         self._lock = threading.RLock()  # the tables above; never held while a rule, a decoy check or ip_of runs
+        _LIVE.add(self)  # a forked child replaces it with a fresh one (_after_fork_in_child)
         self.rules = [r.id for r in self._rules]
         # CONTAIN (opt-in, OFF by default; contain.py): the app's own hooks under `trap`, called only with contain=True
         # AND the app's OWN mode "block" AND allow_block not False AND the hook supplied
