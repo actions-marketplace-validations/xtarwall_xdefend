@@ -771,8 +771,9 @@ way, constants, responses; see `rules/README.md`) and `conformance/cases.json` i
 
 The same guard and the same answers for Ruby apps, in `ruby/`: Ruby 3.1+, standard library only, no network code. It
 embeds `rules.json` and passes the whole shared conformance suite (`conformance/cases.json`, and
-`conformance/http-cases.json` as raw bytes over a socket to Puma running the middleware). Local-only: no console
-reporter and no slam yet. Install it from RubyGems (details in `ruby/README.md`):
+`conformance/http-cases.json` as raw bytes over a socket to Puma running the middleware). Console reporting and slam
+come from the separate gem `xdefend-console` (`ruby/console/`, passed in as `reporter:`; the guard gem stays free of
+network code). Install it from RubyGems (details in `ruby/README.md`):
 
 ```sh
 gem install xdefend   # or in a Gemfile: gem "xdefend"

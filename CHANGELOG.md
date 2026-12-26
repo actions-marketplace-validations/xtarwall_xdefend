@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+- **Console reporting + slam in the Ruby core (XD038; gem `xdefend`, needs 0.1.11).** Still no network code in the gem
+  (a test scans `lib/` and what `require "xdefend"` loads).
+  - `reporter:` takes an object with attach / event / tick / pull / drain (optional trap): it gets each rule match as a
+    PII-light Hash (path from the raw target, every `;params` cut; a target rebuilt from PATH_INFO without REQUEST_URI
+    is cut at its first `;`) and applies only answers it verified through its sink (mode, console toggles, at most 1,000
+    blocks for 1 s .. a day, and with `trap: { slam: true }` the slam list). New: `pull`, `drain`, `slam`,
+    `console_disabled`; `local` is false with a reporter. `console_url` / `org_id` / `trip_key` on the guard are refused.
+  - Slam as guard.js and the Go / JVM / .NET / Rust ports: readings R1/R2 plus both raw `;params` readings, folds F1
+    (JS toLowerCase, İ and final sigma) / F2 / F3, EXACT path + method (HEAD hits a GET slam), a slammed rule forced in
+    observe mode, unreadable targets refused while a slam is active, `rule_slammed` once per id, trap events one per
+    (kind, source, slam) a minute, drops told once a second. `conformance/slam-cases.json` is replayed whole.
+  - Under a slammed body rule observe mode applies the block-mode body refusals (413 / 415 / 403), also for a body cut
+    at max_body, too deep or cyclic, an opaque binary body or multipart part, a read error, a body already consumed or
+    shorter than its Content-Length, and when an operator toggle dropped that answer. body.unscanned and response
+    tripwire hits (rule `response.tripwire`) reach the reporter too; an identity deny never does.
+- **New gem `xdefend-console` 0.1.0 (ruby/console, XD038): the console plug-in for the Ruby guard, the only XDefend for
+  Ruby code that talks to the network.** Depends on `xdefend` >= 0.1.11 (publish the core first; CI checks the
+  console's core dependency is not older than ruby/lib/xdefend/version.rb).
+  - `XDefend::Console::Reporter`: signed events / pulls / trap events, answers applied only when the one signature
+    header verifies over the exact body (constant time), inside +-300 s, at most 1 MB declared and actual, for our org;
+    per-field watermarks and one early re-pull; coalescing per (rule, action, guard source key) with the two-tier share
+    (5,000 / 312 per /24|/48 / 500 per /16|/32); max_in_flight - 1 slots for events and trap events in one FIFO with
+    hand-off, the pull on its own thread and slot (tested with a stalled event transport); one batch per entry, retries
+    keep the event id; drops told once a second off the request path.
+  - `XDefend::Console::DecoyReporter`: windows 5,000 / 312 / 500, outstanding 256 / 16 / 25 + 16 quiet slots,
+    uncoalesced touches 2/s per network (burst 4), 50/s in all, 10/s quiet reserve; 4 retries within 20 s.
+  - Net::HTTP with no proxy, no redirects, Accept-Encoding identity and ONE deadline over the whole call incl. the body
+    (a watchdog closes the socket; loopback trickle test). A forked child starts with fresh locks and empty queues.
+
 - **Console reporting + slam in the Rust core (XD037; crate `xdefend`, needs 0.6.0: new public fields on `Options` and
   `Trap`).** Still no network code in the crate (a test scans `src/` and the dependencies).
   - `Options::reporter` takes a `Reporter` (attach / event / tick / pull / drain, optional trap): it gets each rule

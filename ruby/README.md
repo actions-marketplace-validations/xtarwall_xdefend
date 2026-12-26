@@ -167,8 +167,8 @@ guard = XDefend.create(
 - Through the Rack adapter, header values reach `identity_of` Latin-1 decoded (as in the JavaScript and Python
   versions): a non-ASCII `jörg` arrives as `jÃ¶rg`, so its hash never equals `hash_identity(secret, "jörg")`. Keep
   identities ASCII, or re-encode first: `k.encode("ISO-8859-1").force_encoding("UTF-8")`.
-- The deny is sent to `on_event` only. The Ruby guard has no reporter, so nothing is sent over the network. The event
-  never holds the token.
+- The deny is sent to `on_event` only, never to a console reporter, so nothing about it is sent over the network. The
+  event never holds the token.
 - `Guard#inspect` shows callables as `[callable]` and the deny-list only as a count.
 
 ## Response tripwire (opt-in, default OFF)
@@ -269,6 +269,33 @@ guard.honey_read(params[:id], request.env)
   means `guard.tarpit(source: ip, multithread: true)` before answering.
 - `guard.contain` returns `{"on", "tarpit", "hooks"}` with the counters; `guard.drain_contain` waits for running hooks
   (tests, a graceful shutdown).
+
+## Console reporting and slam (opt-in: the separate gem xdefend-console)
+
+The guard gem has no network code (a test scans `lib/` and what `require "xdefend"` loads). Reporting to an Xtarwall
+console is the separate gem `xdefend-console` (`ruby/console/`, see its README), passed in as `reporter:`:
+
+```ruby
+require "xdefend/console"
+reporter = XDefend::Console::Reporter.new(console_url: "https://<your console>", org_id: "<org uuid>", trip_key: ENV["XTARWALL_TRIP_KEY"])
+guard = XDefend.create(mode: :observe, reporter: reporter, trap: { slam: true })
+```
+
+- A reporter gets each rule match (and body.unscanned, and response tripwire hits as `response.tripwire`) with only
+  ip / asn / country / user agent / method / path; the path is built from the raw target with the query and every
+  `;params` cut (`/a;token=x%2FS3CR3T/.env` is reported as `/a/.env`). An identity deny never reaches it.
+- It applies only answers it verified, through the guard's sink: the console mode (`allow_block: false` still wins),
+  its toggles (console toggles only), at most 1,000 blocks for 1 s .. a day, and with `trap: { slam: true }` the slam
+  list. `guard.pull`, `guard.drain(timeout)`, `guard.slam`, `guard.console_disabled`, `guard.local`.
+- Slam (as guard.js and every port; `conformance/slam-cases.json` replayed whole): a path slam denies the EXACT path and
+  method (HEAD hits a GET slam) under every reading (decoded, `;params` kept or cut, both raw `;params` readings) and
+  fold (JS toLowerCase incl. İ and final sigma, per code point, upper-then-lower), in any mode; a slammed rule is forced
+  in observe mode; a target a slam cannot read whole (raw `#`, path or query past the cap, an absolute form read two
+  ways) is refused while a slam is active. Under a slammed body rule (money.negative-amount, ssrf.metadata-host) observe
+  mode applies the block-mode body refusals: too large (413), an encoding (415), a body cut at max_body or too deep or
+  cyclic, an opaque binary body or part, a read error, a body already consumed or shorter than its Content-Length
+  (403 body.unscanned), also when an operator toggle dropped that answer. `trap: { case_sensitive_paths: true }` keeps
+  case. Trap events (`rule_slammed` once per slam, `slam_blocked`) are coalesced one per (kind, source, slam) a minute.
 
 ## Tests
 
