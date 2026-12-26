@@ -798,7 +798,7 @@ internal static class Js
     /// <summary>A .NET value (IDictionary, IEnumerable/array, string, number, bool, null) as a parsed JSON value; null when unsupported.</summary>
     internal static object fromJava(object v, int depth)
     {
-        if (depth > MAX_DEPTH) return null;
+        if (depth > MAX_DEPTH || !System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack()) return null;
         if (v == null || v == NULL) return NULL;
         if (v is string || v is bool || v is JsObject) return v;
         if (isNumber(v))

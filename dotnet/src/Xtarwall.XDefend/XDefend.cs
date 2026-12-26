@@ -11,12 +11,14 @@ using System.Threading.Tasks;
 namespace Xtarwall.XDefend;
 
 /// <summary>
-/// The XDefend in-app guard for .NET, ported from guard.js through the JVM port: local-only (no reporter, no console,
-/// no network code). Every request is checked in your own process against the rules of rules.json. In observe mode (the
+/// The XDefend in-app guard for .NET, ported from guard.js through the JVM port. This library has NO network code: it
+/// is local-only by default; with <see cref="Options.Reporter"/> (the console plug-in from the separate NuGet package
+/// Xtarwall.XDefend.Console, the only code that talks to the network) matches are reported and the console's VERIFIED
+/// answers applied (mode, console toggles, blocks, slams). Every request is checked in your own process against the rules of rules.json. In observe mode (the
 /// default) a match lets the request through and records the rule; in block mode it is answered 403, a source that keeps
 /// matching gets 429 for a while, and a source that touched one of your decoys gets 403 for blockSeconds. Any error
-/// inside the guard lets the request through (fail open; OnError is told). Nothing ever leaves the process. Safe for
-/// concurrent use.
+/// inside the guard lets the request through (fail open; OnError is told). Without a reporter nothing ever leaves the
+/// process. Safe for concurrent use.
 /// </summary>
 /// <example><code>
 /// XDefend guard = XDefend.Create(new Options().Mode(Mode.Block));
@@ -200,6 +202,13 @@ public sealed partial class XDefend
         identitySlots = identityDeny ? new SemaphoreSlim(IDENTITY_THREAD_SLOTS, IDENTITY_THREAD_SLOTS) : null;
         // RESPONSE TRIPWIRE (opt-in, default OFF): throws on a misconfigured option (as guard.js does)
         trip = TripConfig.Parse(o);
+        // the console side (Options.Reporter, Trap.Slam): still no network code here
+        slamOn = o.trap != null && o.trap.slam;
+        slamCase = o.trap != null && o.trap.caseSensitivePaths;
+        reporter = o.reporter;
+        trapper = o.reporter as ITrapReporter;
+        // the reporter gets the only way to apply an answer, once, here; it is never exposed on the guard
+        if (reporter != null) reporter.Attach(new ReporterSink(applySafely, OnError));
     }
 
     /// <summary>the response tripwire in force (the ASP.NET Core middleware drives it), null when off</summary>
@@ -383,7 +392,7 @@ public sealed partial class XDefend
         return run.hit;
     }
 
-    /// <summary>A guard. It never contacts anything: there is no network code in this library.</summary>
+    /// <summary>A guard. It never contacts anything itself: there is no network code in this library (a reporter may).</summary>
     public static XDefend Create(Options o) { return new XDefend(o == null ? new Options() : o); }
 
     /// <summary>An observe-mode guard with every default.</summary>
@@ -397,8 +406,17 @@ public sealed partial class XDefend
 
     private static double clampInt(int v, double[] c) { return v == 0 ? c[0] : Math.Max(c[1], Math.Min(v, c[2])); }
 
-    /// <summary>The mode in force: Observe when AllowBlock is false, else the mode option.</summary>
-    public Mode Mode => allowBlock ? localMode : Mode.Observe;
+    /// <summary>The mode in force: Observe when AllowBlock is false, else the mode of the last verified console answer
+    /// (with a reporter), else the mode option.</summary>
+    public Mode Mode
+    {
+        get
+        {
+            if (!allowBlock) return global::Xtarwall.XDefend.Mode.Observe;
+            Mode? m = cstate.mode;
+            return m ?? localMode;
+        }
+    }
 
     /// <summary>The ids of the rules in force, in match order.</summary>
     public IReadOnlyList<string> Rules
@@ -569,15 +587,17 @@ public sealed partial class XDefend
 
     private void blockIp(string ip, double ms)
     {
+        if (!addBlock(ip, ms)) OnError(new InvalidOperationException("live guard: block table full of longer blocks; block not added"));
+    }
+
+    /// <summary>false = refused (the table is full of longer blocks); not an address or no time = nothing to do (true)</summary>
+    private bool addBlock(string ip, double ms)
+    {
         string k = sourceKey(ip);
-        if (k.Length == 0 || ms <= 0) return;
+        if (k.Length == 0 || ms <= 0) return true;
         double until = now() + ms;
-        if (blocked.TryGetValue(k, out double u) && u >= until) return;
-        if (!blockRoom(k, until))
-        {
-            OnError(new InvalidOperationException("live guard: block table full of longer blocks; block not added"));
-            return;
-        }
+        if (blocked.TryGetValue(k, out double u) && u >= until) return true;
+        if (!blockRoom(k, until)) return false;
         blocked[k] = until;
         bheap.add(new HeapNode(until, k));
         if (bheap.size() > 4 * blocked.Count + 1024)
@@ -585,6 +605,7 @@ public sealed partial class XDefend
             bheap.clear();
             foreach (var e in blocked) bheap.add(new HeapNode(e.Value, e.Key));
         }
+        return true;
     }
 
     private bool isBlockedLocked(string ip)
@@ -915,6 +936,8 @@ public sealed partial class XDefend
 
     private Decision decideOrThrow(Info info)
     {
+        IReporter rep = reporter;
+        if (rep != null) fire(rep.Tick); // queues a pull when one is due; never waits for it
         bool blocking = Mode == Mode.Block;
         double wait = 0;
         lock (sync)
@@ -963,54 +986,7 @@ public sealed partial class XDefend
             if (blocking) return new Decision(BLOCKED, "identity.denied");
             // observe mode: fall through to the ordinary rule checks
         }
-        Rules.Rule r = null;
-        if (info.body is BodyViews bv && inspectBody)
-        {
-            Rules.Ctx c = global::Xtarwall.XDefend.Rules.context(info, false, maxBody);
-            if (bv.views.Count == 0) r = global::Xtarwall.XDefend.Rules.match(c, rules);
-            foreach (object v in bv.views)
-            {
-                if (v is string sv)
-                {
-                    c.body = sv;
-                    c.bodyObj = null;
-                }
-                else
-                {
-                    c.body = Js.jsonStringify(v);
-                    c.bodyObj = v;
-                }
-                if ((r = global::Xtarwall.XDefend.Rules.match(c, rules)) != null) break;
-            }
-            if (r == null && bv.uninspectable && uninspectOn) r = UNINSPECTABLE_RULE;
-        }
-        else
-        {
-            r = global::Xtarwall.XDefend.Rules.match(global::Xtarwall.XDefend.Rules.context(info, inspectBody && !(info.body is BodyViews), maxBody), rules);
-        }
-        if (r == null) return Decision.PASS;
-        if (hints && Volatile.Read(ref HINTED) == 0) hintOnce(r.id, blocking);
-        // OnEvent: a rule match, in both modes. body.uninspectable does NOT emit (as JS/Go/Python/JVM: among the body.*
-        // rules only body.unscanned reaches OnEvent, emitted in Answer).
-        if (!ReferenceEquals(r, UNINSPECTABLE_RULE))
-        {
-            string action = blocking ? "blocked" : "observed";
-            string rid = r.id;
-            emit(() => buildEvent("rule_match", action, rid, null, info));
-        }
-        if (!blocking) return new Decision(null, r.id);
-        lock (sync)
-        {
-            try
-            {
-                noteMatch(info.ip);
-            }
-            catch (Exception e)
-            {
-                OnError(e); // a failure there never turns the 403 into a pass
-            }
-        }
-        return new Decision(BLOCKED, r.id);
+        return decideRules(info, blocking); // XDefendConsole.cs: slam, then the rules
     }
 
     // ---- adapters: read a request the way the app will, put the body back --------------------------------------------
@@ -1104,6 +1080,7 @@ public sealed partial class XDefend
         internal IReadOnlyList<BodyPart> parts;
         internal Decision decision; // decided once per request: the report and the answer share it
         internal int unscannedEmitted; // body.unscanned reaches OnEvent once per request, however often Answer runs
+        internal bool partUnscanned; // a part / opaque body the scanner could not inspect, or a read that failed part way
 
         internal Inspection(Info info) { this.info = info; }
 
@@ -1386,8 +1363,16 @@ public sealed partial class XDefend
         if (rd.timedOut) unread = "timeout";
         ins.uninspectable = bv != null && bv.uninspectable;
         if (bv != null && (bv.views.Count != 0 || bv.uninspectable)) info.body = bv;
-        if (unread == "too-large" && !tooLargeOn || unread == "encoding" && !encodingOn || unread == "unscanned" && !unscannedOn) unread = "";
-        if (unread == "timeout" && Mode != Mode.Block) unread = "";
+        if (unread == "too-large" && !tooLargeOn || unread == "encoding" && !encodingOn || unread == "unscanned" && !unscannedOn
+            || unread == "timeout" && Mode != Mode.Block)
+        {
+            unread = "";
+            info.bodyUnread = true; // a slammed body-reading rule still refuses it (decide)
+        }
+        // also with strictUploads off or body.unscanned disabled: a part the guard could not inspect (opaque binary, a read
+        // that failed part way) is unread for a slammed body-reading rule; so is a body read the wrong way with
+        // body.uninspectable disabled
+        if (ins.partUnscanned || bv != null && bv.uninspectable && !uninspectOn) info.bodyUnread = true;
         ins.unread = unread;
         return ins;
     }
@@ -1500,6 +1485,8 @@ public sealed partial class XDefend
         ins.whole = whole;
         ins.replay = new SequenceStream(new MemoryStream(data, false), rest);
         var bi = global::Xtarwall.XDefend.Body.bodyInfo(kind, enc, data, whole, ct, maxRead);
+        // opaque binary bytes were never inspected: unread for a slammed body-reading rule (REVIEW-AUTO-XD034 3)
+        if (bi.opaque) ins.partUnscanned = true;
         if (enc.Length == 0 || data.Length == 0) return (new BodyViews(bi.views, !bi.ok), bi.unread);
         // ASP.NET never inflates a request body by itself: an app reading Request.Body gets the encoded bytes. Those are
         // read too, as the app would parse them (raw text, JSON, form), next to the inflated text (CROSS-PORT note).
@@ -1548,6 +1535,7 @@ public sealed partial class XDefend
         {
             OnError(e);
             rest = new FailingStream(e);
+            ins.partUnscanned = true;
         }
         finally
         {
@@ -1558,6 +1546,7 @@ public sealed partial class XDefend
         scan.feed(buf, 0, true);
         if (scan.seen == 0) return (new BodyViews(null, false), "");
         Multipart.Result res = scan.result();
+        if (scan.unscanned) ins.partUnscanned = true;
         if (!res.bad && !res.tooLarge && scan.complete()) ins.parts = new List<BodyPart>(scan.slices).AsReadOnly();
         // strict uploads, enabled-aware so the downstream gate cannot drop the block (F5). A part the guard could not
         // fully inspect — an opaque binary part (scan.unscanned) OR a scanned field past the read budget (res.tooLarge,
@@ -1598,13 +1587,16 @@ public sealed partial class XDefend
             // body.unscanned (strict uploads) is decided here, not in Decide: it reaches OnEvent in both modes only when
             // nothing else answered and no rule matched (an early decoy / blocked-IP / held answer or a real rule already
             // produced its own event: one request, one event). Only body.unscanned among the body.* marks emits.
-            if (resp == null && d.Rule == null && ins.unread == "unscanned" && onEvent != null
+            if (resp == null && d.Rule == null && ins.unread == "unscanned" && (onEvent != null || reporter != null)
                 && Interlocked.Exchange(ref ins.unscannedEmitted, 1) == 0)
             {
-                string action = Mode == Mode.Block ? "blocked" : "observed";
+                string action = Mode == Mode.Block || d.forcedBody ? "blocked" : "observed";
                 emit(() => buildEvent("rule_match", action, UNSCANNED, null, ins.info));
+                if (reporter != null) report(UNSCANNED, action, ins.info, global::Xtarwall.XDefend.Rules.context(ins.info, false, maxBody));
             }
-            if (resp == null && ins.unread.Length != 0 && Mode == Mode.Block)
+            // after every rule and view; a slammed body-reading rule (d.forcedBody) answers as block mode does in observe
+            // mode too
+            if (resp == null && ins.unread.Length != 0 && (Mode == Mode.Block || d.forcedBody))
             {
                 // body.unscanned -> 403 Forbidden (matching body.uninspectable), encoding -> 415, timeout -> 408, else 413
                 resp = ins.unread == "encoding" ? UNSUPPORTED_ENCODING

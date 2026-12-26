@@ -18,6 +18,7 @@ public sealed class Options
     internal DecoyGuard decoys;
     internal bool contain;
     internal global::Xtarwall.XDefend.Trap trap;
+    internal IReporter reporter;
     internal double? blockSeconds;
     internal bool rateLimitOff;
     internal double? rlMatches, rlPerSeconds, rlHoldSeconds;
@@ -62,6 +63,16 @@ public sealed class Options
 
     /// <summary>Your contain hooks and the tarpit (used only with Contain(true) and mode Block).</summary>
     public Options Trap(Xtarwall.XDefend.Trap t) { trap = t; return this; }
+
+    /// <summary>
+    /// The console plug-in (optional, default null = local-only): <c>new Xtarwall.XDefend.Console.ConsoleReporter(...)</c>
+    /// from the separate NuGet package Xtarwall.XDefend.Console, the ONLY code of XDefend for .NET that talks to the
+    /// network. Each rule match is handed to it as a minimal <see cref="ReportInfo"/>; it applies the console's VERIFIED
+    /// answers (mode, the console toggles, blocks, and the slam list when <c>Trap.Slam(true)</c> is on). Its calls never
+    /// sit in the request path. One reporter per guard (<see cref="XDefend.Create(Options)"/> throws when it is already
+    /// attached).
+    /// </summary>
+    public Options Reporter(IReporter r) { reporter = r; return this; }
 
     /// <summary>How long a decoy toucher is blocked (default 600, 0..86400).</summary>
     public Options BlockSeconds(double s) { blockSeconds = s; return this; }
