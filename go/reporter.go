@@ -75,7 +75,8 @@ type TrapReporter interface {
 // SlamEntry is one slam in force (Guard.Slam). Path "" = a rule slam only; RuleID "" = a path slam only.
 type SlamEntry struct {
 	ID, Path, Method, RuleID string
-	Until                    float64 // the guard's clock, in milliseconds
+	Until                    float64  // the guard's clock, in milliseconds
+	folds                    []string // the deny comparison's folded forms of the case-preserved path (never reported)
 }
 
 // SlamState is Guard.Slam(): whether slams are switched on (Trap.Slam), and the slams in force now.
@@ -95,8 +96,8 @@ const (
 var (
 	uuidRe        = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	slamMethodRe  = regexp.MustCompile(`^[A-Z]{3,7}$`)
-	slamBadRe     = regexp.MustCompile(`[?#*\s]`)
-	slamBadCanon  = regexp.MustCompile(`[*\s]`)
+	slamBadRe     = regexp.MustCompile(`[?#*` + jsSpace + `]`)
+	slamBadCanon  = regexp.MustCompile(`[*` + jsSpace + `]`)
 	consoleBlockC = clampSpec{Default: 600, Min: 1, Max: 86400} // rules.json guard.consoleBlockSeconds
 )
 
@@ -286,7 +287,11 @@ func parseSlams(list []any, t float64, caseSensitive bool) []SlamEntry {
 		if m == "HEAD" {
 			m = "GET"
 		}
-		out = append(out, SlamEntry{ID: id, Path: path, Method: m, RuleID: ruleID, Until: t + ms})
+		e := SlamEntry{ID: id, Path: path, Method: m, RuleID: ruleID, Until: t + ms}
+		if path != "" {
+			e.folds = slamFolds(SlamPath(pv.(string), true), caseSensitive)
+		}
+		out = append(out, e)
 	}
 	return out
 }
@@ -412,17 +417,52 @@ func (g *Guard) activeSlams(st *consoleState) []SlamEntry {
 	return out
 }
 
-// slamPathHit: the EXACT canonical path and the slam's one method (HEAD hits a GET slam); never the paths below it.
+func slamMethodHit(s *SlamEntry, m string) bool {
+	return s.Method == m || (s.Method == "GET" && m == "HEAD")
+}
+
+// slamPathHit: a PATH-ONLY slam whose path the request reaches under any reading and fold (slamReadings / slamFolds)
+// with the slam's one method (HEAD hits a GET slam); EXACT, never the paths below it. An entry with a rule too denies
+// only through that rule (slamRulesFor).
 func (g *Guard) slamPathHit(ctx *requestContext, lst []SlamEntry) *SlamEntry {
-	p := CanonPath(ctx.path, g.console.slamCase)
 	m := strings.ToUpper(ctx.method)
+	var rd []string
 	for i := range lst {
 		s := &lst[i]
-		if s.Path != "" && (s.Method == m || (s.Method == "GET" && m == "HEAD")) && p == s.Path {
-			return s
+		if s.Path != "" && s.RuleID == "" && slamMethodHit(s, m) {
+			if rd == nil {
+				rd = slamReadings(ctx.path)
+			}
+			if slamFoldHit(rd, s, g.console.slamCase) {
+				return s
+			}
 		}
 	}
 	return nil
+}
+
+// slamRulesFor: the rule ids slammed for THIS request: a rule-only entry for its one method; an entry with a path and a
+// rule only when the path and the method match too (never a wider slam than the one Xtarwall proved).
+func (g *Guard) slamRulesFor(ctx *requestContext, lst []SlamEntry) map[string]bool {
+	m := strings.ToUpper(ctx.method)
+	out := map[string]bool{}
+	var rd []string
+	for i := range lst {
+		s := &lst[i]
+		if s.RuleID == "" || !slamMethodHit(s, m) {
+			continue
+		}
+		if s.Path != "" {
+			if rd == nil {
+				rd = slamReadings(ctx.path)
+			}
+			if !slamFoldHit(rd, s, g.console.slamCase) {
+				continue
+			}
+		}
+		out[s.RuleID] = true
+	}
+	return out
 }
 
 // trapEvent reports one slam action through the reporter's optional Trap: one per (kind, source, slam) a minute,
@@ -526,6 +566,9 @@ func (g *Guard) Slam() SlamState {
 	act := g.activeSlams(st)
 	out := make([]SlamEntry, len(act))
 	copy(out, act)
+	for i := range out {
+		out[i].folds = nil
+	}
 	return SlamState{On: g.console.slamOn, Slams: out}
 }
 

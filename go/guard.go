@@ -76,6 +76,9 @@ type Decision struct {
 	Rule    string
 	// Tarpit (contain on): hold the answer with Guard.Tarpit(r.Context(), info.IP) before writing it (Check does it itself).
 	Tarpit bool
+	// forcedBody: a slammed body-reading rule covers this request, so the middleware applies the block-mode body
+	// refusals (too large, encoding, unscanned) in observe mode too.
+	forcedBody bool
 }
 
 // RateLimit: a source that matches Matches rules within PerSeconds is held (429) for HoldSeconds. nil fields take
@@ -917,22 +920,37 @@ func (g *Guard) Decide(info Info) (d Decision) {
 		one.Body = nil
 		ctx0 = newRequestContext(&one, false, g.maxBody)
 	}
+	forcedBody := false
 	if len(sl) > 0 {
-		if sp := g.slamPathHit(ctx0, sl); sp != nil {
-			hit := *sp
-			g.emit(func() Event { return g.buildEvent("slam_blocked", "blocked", hit.RuleID, hit.ID, info) })
-			g.trapEvent("slam_blocked", info, eventPath(ctx0.path), hit.ID)
+		// a target a path slam cannot read whole (a raw '#', or a raw path past the path cap) is refused while a path
+		// slam is active: never matched on a cut path (ref "": no one slam proved it)
+		cut := false
+		for i := range sl {
+			if sl[i].Path != "" {
+				cut = slamUnreadable(info.URL)
+				break
+			}
+		}
+		var sp *SlamEntry
+		if !cut {
+			sp = g.slamPathHit(ctx0, sl)
+		}
+		if cut || sp != nil {
+			ref := ""
+			if sp != nil {
+				ref = sp.ID
+			}
+			g.emit(func() Event { return g.buildEvent("slam_blocked", "blocked", "", ref, info) })
+			g.trapEvent("slam_blocked", info, eventPath(ctx0.path), ref)
 			return Decision{Respond: respond(R.Blocked)}
 		}
 	}
 	rules := g.rules
 	var forcedRules []Rule
 	if len(sl) > 0 {
-		sr := map[string]bool{}
-		for _, s := range sl {
-			if s.RuleID != "" {
-				sr[s.RuleID] = true
-			}
+		sr := g.slamRulesFor(ctx0, sl)
+		for _, id := range slamBodyRules {
+			forcedBody = forcedBody || (!blocking && sr[id])
 		}
 		if len(sr) > 0 {
 			for _, x := range g.rules {
@@ -989,10 +1007,11 @@ func (g *Guard) Decide(info Info) (d Decision) {
 		r = match(rules)
 		if r == nil && isViews && bv.uninspectable && g.uninspectOn {
 			r = &uninspectableRule // after every rule: a body read the wrong way
+			forced = forcedBody    // a slammed body-reading rule refuses it in observe mode too
 		}
 	}
 	if r == nil {
-		return Decision{}
+		return Decision{forcedBody: forcedBody}
 	}
 	action := "observed"
 	if blocking || forced {
@@ -1013,10 +1032,10 @@ func (g *Guard) Decide(info Info) (d Decision) {
 		}
 	}
 	if forced {
-		return Decision{Respond: respond(R.Blocked), Rule: r.ID}
+		return Decision{Respond: respond(R.Blocked), Rule: r.ID, forcedBody: forcedBody}
 	}
 	if !blocking {
-		return Decision{Rule: r.ID}
+		return Decision{Rule: r.ID, forcedBody: forcedBody}
 	}
 	g.note(info.IP)
 	return Decision{Respond: respond(R.Blocked), Rule: r.ID}

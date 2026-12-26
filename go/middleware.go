@@ -349,7 +349,7 @@ func (g *Guard) check(w http.ResponseWriter, r *http.Request) (pass bool, info I
 	// that body.unscanned is enabled (InfoFrom drops it otherwise).
 	if resp == nil && d.Rule == "" && unread == "unscanned" { // resp==nil: an early decoy/blocked-IP/held response already answered; do not also emit a phantom body.unscanned
 		action := "observed"
-		if g.Mode() == Block {
+		if g.Mode() == Block || d.forcedBody {
 			action = "blocked"
 		}
 		g.emit(func() Event { return g.buildEvent("rule_match", action, "body.unscanned", "", info) })
@@ -359,7 +359,9 @@ func (g *Guard) check(w http.ResponseWriter, r *http.Request) (pass bool, info I
 			g.report(unscannedID, action, info, newRequestContext(&one, false, g.maxBody))
 		}
 	}
-	if resp == nil && unread != "" && g.Mode() == Block { // after every rule and view (InfoFrom drops a disabled one)
+	// after every rule and view (InfoFrom drops a disabled one); a slammed body-reading rule (d.forcedBody) answers as
+	// block mode does in observe mode too
+	if resp == nil && unread != "" && (g.Mode() == Block || d.forcedBody) {
 		switch unread {
 		case "encoding":
 			resp = unsupportedEncoding
