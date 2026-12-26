@@ -632,8 +632,11 @@ func (g *Guard) HoneyRead(ref string, r *http.Request, ip string) (decoyID strin
 		info.IP = ip
 	}
 	g.mu.Lock()
-	g.blockIP(info.IP, g.blockMs)
+	added := g.blockIP(info.IP, g.blockMs)
 	g.mu.Unlock()
+	if !added {
+		g.onError(errBlockTableFull)
+	}
 	g.containFor("honey_record", info, id, "record", false)
 	return id, true
 }

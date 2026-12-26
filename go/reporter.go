@@ -128,7 +128,7 @@ type consoleSide struct {
 
 // CanonPath is the ONE canonical form a slam compares (guard.js canonPath), used on both sides, each already
 // percent-decoded once: '\' read as '/', repeated slashes collapsed, ';params' stripped from every segment, '.' and
-// '..' resolved (clamped at the root), the trailing slash dropped, lower case unless caseSensitive.
+// '..' resolved (clamped at the root), the trailing slash dropped, lower case (as JS toLowerCase) unless caseSensitive.
 func CanonPath(p string, caseSensitive bool) string {
 	out := []string{}
 	for _, raw := range strings.Split(strings.ReplaceAll(p, "\\", "/"), "/") {
@@ -151,7 +151,7 @@ func CanonPath(p string, caseSensitive bool) string {
 	if caseSensitive {
 		return c
 	}
-	return strings.ToLower(c)
+	return jsLower(c) // JS toLowerCase, special casing included (İ, final sigma): identical slam paths in every port
 }
 
 // SlamPath is a slam path in its canonical form; "" = refused ("/" or anything that canonicalises to it, empty, a
@@ -360,13 +360,17 @@ func (g *Guard) applyConsole(j map[string]any) {
 		if len(b) > consoleBlocks {
 			b = b[:consoleBlocks]
 		}
+		refused := 0
 		g.mu.Lock()
 		for _, x := range b {
-			if ip, ok := x.(string); ok {
-				g.blockIP(ip, ms)
+			if ip, ok := x.(string); ok && !g.blockIP(ip, ms) {
+				refused++
 			}
 		}
 		g.mu.Unlock()
+		if refused > 0 { // reported once, after the lock: a slow or re-entrant OnError never stalls or deadlocks requests
+			g.onError(errors.New("live guard: block table full of longer blocks; " + strconv.Itoa(refused) + " console blocks not added"))
+		}
 	}
 	var fresh []SlamEntry
 	// SLAM: only when the app opted in (Trap.Slam) and blocking is allowed; the list replaces the old one ([] clears)

@@ -13,7 +13,14 @@ const ID = "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b";
 const ID2 = "7a2b3c4d-5e6f-4a1b-9c2d-3e4f5a6b7c8d";
 const PATHS = ["/admin", "/Admin/", "/a/../admin", "/a/..;/admin", "/admin;jsessionid=1", "//admin", "/admin//x",
   "\\admin", "/%2e%2e/admin", "/adm%69n", "/admin%2Fx", "/", "//", "/.", "/..", "/./", "", "admin", "/a*", "/a?x=1",
-  "/a#f", "/a b", "/a\tb", "/" + "x".repeat(255), "/" + "x".repeat(256), "/caf%C3%A9", "/%zz", "/a/./b/../c", "/A/B"];
+  "/a#f", "/a b", "/a\tb", "/" + "x".repeat(255), "/" + "x".repeat(256), "/caf%C3%A9", "/%zz", "/a/./b/../c", "/A/B",
+  // where JS toLowerCase differs from a plain per-code-point lowercase (Go's strings.ToLower): U+0130 becomes "i" +
+  // U+0307, and Final_Sigma (Σ after a cased letter and before none, case-ignorable characters skipped) becomes ς;
+  // the Kelvin sign U+212A already agrees. Only Unicode's stable special casing is listed: code points newer than a
+  // runtime's Unicode tables differ between Node versions themselves, so they cannot be pinned here.
+  "/adm%C4%B0n", "/%C4%B0", "/ADM%C4%B0N", "/x%CE%A3", "/%CE%A3", "/X%CE%A3", "/x%CE%A3y", "/x%CE%A3%CE%A3",
+  "/x%CE%A3.", "/x%CE%A3.y", "/x%CE%A3'", "/x.%CE%A3", "/x%CC%81%CE%A3", "/1%CE%A3", "/x%CE%A3/y", "/x%CE%A31",
+  "/%CE%91%CE%A3%CE%91%CE%A3", "/%E2%84%AAey"];
 
 const slamPathCases = [];
 for (const p of PATHS) for (const cs of [false, true]) slamPathCases.push({ input: p, caseSensitive: cs, expect: slamPath(p, cs) });
@@ -50,6 +57,16 @@ const D = [
   ["no-slam-observe", [], { method: "GET", url: "/.env" }],
   ["second-entry", [{ path: "/a1", method: "GET" }, { id: ID2, path: "/a2", method: "DELETE" }], { method: "DELETE", url: "/a2" }],
   ["slam-off", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/admin" }, { slam: false }],
+  ["dotted-i-request", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/adm%C4%B0n" }],
+  ["dotted-i-slam", [{ path: "/adm%C4%B0n", method: "GET" }], { method: "GET", url: "/admin" }],
+  ["dotted-i-slam-same", [{ path: "/adm%C4%B0n", method: "GET" }], { method: "GET", url: "/ADM%C4%B0N" }],
+  ["dotted-i-slam-combining", [{ path: "/adm%C4%B0n", method: "GET" }], { method: "GET", url: "/admi%CC%87n" }],
+  ["final-sigma-slam", [{ path: "/x%CE%A3", method: "GET" }], { method: "GET", url: "/x%CF%82" }],
+  ["final-sigma-not-medial", [{ path: "/x%CE%A3", method: "GET" }], { method: "GET", url: "/x%CF%83" }],
+  ["medial-sigma-slam", [{ path: "/x%CE%A3y", method: "GET" }], { method: "GET", url: "/X%CF%83Y" }],
+  ["medial-sigma-not-final", [{ path: "/x%CE%A3y", method: "GET" }], { method: "GET", url: "/x%CF%82y" }],
+  ["sigma-alone", [{ path: "/%CF%83", method: "GET" }], { method: "GET", url: "/%CE%A3" }],
+  ["kelvin-sign", [{ path: "/key", method: "GET" }], { method: "GET", url: "/%E2%84%AAEY" }],
   ["allow-block-false", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/admin" }, { allowBlock: false }],
 ];
 

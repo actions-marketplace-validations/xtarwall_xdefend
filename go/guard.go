@@ -622,18 +622,21 @@ func (g *Guard) blockRoom(k string, until float64) bool {
 	return false
 }
 
-func (g *Guard) blockIP(ip string, ms float64) {
+var errBlockTableFull = fmt.Errorf("live guard: block table full of longer blocks; block not added")
+
+// blockIP adds a block (under g.mu); false when the table is full of longer blocks and it was refused. The caller
+// reports a refusal (errBlockTableFull) AFTER g.mu.Unlock(): the user's OnError never runs under the guard lock.
+func (g *Guard) blockIP(ip string, ms float64) bool {
 	k := sourceKey(ip)
 	if k == "" || ms <= 0 {
-		return
+		return true
 	}
 	until := g.now() + ms
 	if u, ok := g.blocked[k]; ok && u >= until {
-		return
+		return true
 	}
 	if !g.blockRoom(k, until) {
-		g.onError(fmt.Errorf("live guard: block table full of longer blocks; block not added"))
-		return
+		return false
 	}
 	g.blocked[k] = until
 	heap.Push(&g.bheap, blockItem{until, k})
@@ -644,6 +647,7 @@ func (g *Guard) blockIP(ip string, ms float64) {
 		}
 		heap.Init(&g.bheap)
 	}
+	return true
 }
 
 func (g *Guard) isBlocked(ip string) bool {
@@ -866,8 +870,11 @@ func (g *Guard) Decide(info Info) (d Decision) {
 	if g.decoys != nil {
 		if hit := g.inspectDecoys(info); hit != nil {
 			g.mu.Lock()
-			g.blockIP(info.IP, g.blockMs)
+			added := g.blockIP(info.IP, g.blockMs)
 			g.mu.Unlock()
+			if !added {
+				g.onError(errBlockTableFull)
+			}
 			g.emit(func() Event { return g.buildEvent("decoy_hit", "blocked", "", hit.DecoyID, info) })
 			if blocking {
 				reason := "canary_key"
