@@ -462,9 +462,9 @@ func TestOutstandingCaps(t *testing.T) {
 		t.Fatalf("trap cap: %d dropped, want %d", d, 300-maxTraps)
 	}
 	dropped.Store(0)
-	// one IPv6 /32 can never take more than its share of the 5,000-source table
+	// one IPv6 /48 can never take more than its share of the 5,000-source table
 	for i := 0; i < 600; i++ {
-		rep.Event("probe.secret-file", "observed", xdefend.ReportInfo{IP: "2001:db8:" + strconv.FormatInt(int64(i), 16) + "::1", Path: "/.env"})
+		rep.Event("probe.secret-file", "observed", xdefend.ReportInfo{IP: "2001:db8:1:" + strconv.FormatInt(int64(i), 16) + "::1", Path: "/.env"})
 	}
 	if d := dropped.Load(); d != 600-maxPerNetwork {
 		t.Fatalf("per-network share: %d dropped, want %d", d, 600-maxPerNetwork)

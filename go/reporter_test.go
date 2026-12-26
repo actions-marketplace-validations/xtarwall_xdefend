@@ -404,3 +404,23 @@ func TestTripwireAndUnscannedReachReporter(t *testing.T) {
 		t.Fatalf("no query in a report: %q", p)
 	}
 }
+
+func TestBodyUnscannedReachesReporter(t *testing.T) {
+	var s seen
+	rep := &fakeReporter{}
+	png := "\x89PNG\r\n\x1a\n some-binary-bytes"
+	file := "--XB\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n" + png + "\r\n--XB--\r\n"
+	h := New(Options{Mode: Block, Reporter: rep, StrictUploads: true}).Middleware(s.handler())
+	if w := serve(h, post("/upload?x=1", "multipart/form-data; boundary=XB", file)); w.Code != 403 {
+		t.Fatalf("strict uploads: %d", w.Code)
+	}
+	ev := rep.evs()
+	if len(ev) != 1 || ev[0] != "body.unscanned|blocked" {
+		t.Fatalf("reporter events %v", ev)
+	}
+	rep.mu.Lock()
+	defer rep.mu.Unlock()
+	if rep.infos[0].Path != "/upload" || rep.infos[0].Method != "POST" {
+		t.Fatalf("info %+v", rep.infos[0])
+	}
+}

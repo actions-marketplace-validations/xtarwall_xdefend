@@ -470,8 +470,10 @@ that the package imports no network module).
 
 The same guard for Go servers, in `go/` (module `github.com/xtarwall/xdefend/go`, package `xdefend`): Go 1.21+,
 standard library only, no network code, the same rules and the same answers. It embeds `rules.json` and passes the whole
-shared conformance suite, so a request gets the same decision as in JavaScript and Python. Local-only: no console
-reporter and no slam yet.
+shared conformance suite, so a request gets the same decision as in JavaScript and Python. Console reporting and slam
+are opt-in, from the sub-package `github.com/xtarwall/xdefend/go/console` in the same module (the only Go code that
+talks to the network; the guard package itself still has none; decoy touches are not reported from Go yet); see
+`go/README.md`.
 
 ```sh
 go get github.com/xtarwall/xdefend/go
@@ -540,8 +542,8 @@ refusal — with the same minimal, PII-light fields as every other port (no body
 must be **fast** (push to a channel, never a network call here); the guard still has no network code. Default (nil) =
 nothing happens, zero overhead. Shape an event for a SIEM with the pure formatters `xdefend.ToOCSF`, `xdefend.ToECS` and
 `xdefend.ToSIEMEvent` (OCSF 1.10.0 / ECS / a flat Sentinel row, identical to `feeds.js`), then ship the batch with your
-own client, outside the guard. The Go guard never emits `slam_blocked` (it has no console/reporter); the formatters
-still shape one, so a shared pipeline reads every kind the same way.
+own client, outside the guard. The Go guard emits `slam_blocked` only with a console reporter and `Trap.Slam` on; the
+formatters shape every kind the same way, so a shared pipeline reads them alike.
 
 ```go
 events := make(chan xdefend.Event, 1024)

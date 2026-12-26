@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **Go: console reporting and slam (opt-in), as in JavaScript and Python (roadmap p23, part 2).** A new sub-package
+  `github.com/xtarwall/xdefend/go/console` in the same module (standard library only) is the only Go code that talks to
+  the network: `console.New` (signed events to `/api/defend/event`, signed pulls to `/api/defend/pull`, slam trap events
+  to `/api/defend/trap`) with the JS fields, header, key derivation (`dh-defend-v1`), 300-second window, 1 MB answer
+  cap, constant-time HMAC over the exact body bytes, org check, and a verified answer older than the newest one applied
+  ignored; goroutines with timeouts, at most 16 in flight, coalescing on the guard's source key (at most 5,000 sources,
+  312 per IPv4 /24 or IPv6 /48), at most 256 trap events outstanding, 3 retries, an `http.Client` with no environment
+  proxy and no redirect followed. The guard (still no network code; `nonet_test.go` unchanged) gains the
+  `xdefend.Reporter` interface (+ optional `xdefend.TrapReporter`), `Options.Reporter`, verified answers applied
+  race-clean (mode, console toggles, at most 1,000 blocks, the slam list), `Trap.Slam` / `Trap.CaseSensitivePaths`
+  (exact canonical path + method, `HEAD` as `GET`, a slammed rule forces its 403 in observe mode, never with
+  `AllowBlock` false, `[]` clears), `slam_blocked` `OnEvent` events, `rule_slammed` / `slam_blocked` trap events (one a
+  minute per source and slam), `g.Pull()`, `g.Drain()`, `g.Slam()`, `g.ConsoleDisabled()`, `xdefend.CanonPath`,
+  `xdefend.SlamPath`. Response tripwire hits and `body.unscanned` refusals are reported too; an identity deny never is;
+  the hint line is not printed with a reporter. Replays `conformance/slam-cases.json`. Decoy touches are not reported
+  from Go yet.
+
 - **Java / Kotlin, .NET and Rust: contain hooks and the bounded tarpit (opt-in, off by default), ported from the Python
   and Go guards with every contain review rule (#24 part 3).** The same three switches, signals, hooks (identify,
   evict, rotate, isolate; keys, components, isolate-on-route), same-origin script gate, canary browser gate (a canary

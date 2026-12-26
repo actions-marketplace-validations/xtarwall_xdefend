@@ -18,7 +18,7 @@
 //     to <console>/api/defend/trap, retried at most 3 times with the same event id;
 //   - it never sits in the request path: every call queues work for goroutines, every send has a timeout (TimeoutMs),
 //     at most MaxInFlight run at once, repeats of one (rule, action, source network key) within CoalesceMs ride along as
-//     one event with a count (at most 5,000 sources waiting, at most 500 of them from one IPv4 /16 or IPv6 /32), a 429 / 5xx /
+//     one event with a count (at most 5,000 sources waiting, at most 312 of them from one IPv4 /24 or IPv6 /48), a 429 / 5xx /
 //     unreachable console is retried at most 3 times, then dropped (OnError), and at most 5,000 events + 256 trap events
 //     are outstanding at once (queued, in flight or waiting to retry).
 //
@@ -65,7 +65,7 @@ const (
 	MaxAnswer = 1000000
 
 	maxSources     = 5000 // coalesce entries (distinct rule|action|source) waiting
-	maxPerNetwork  = 500  // of which from one network (IPv4 /16, IPv6 /32)
+	maxPerNetwork  = 312  // of which from one network (IPv4 /24, IPv6 /48), as the Python port
 	maxTraps       = 256  // trap events outstanding (queued, in flight, waiting to retry)
 	eventRetries   = 3
 	trapRetries    = 3
@@ -529,7 +529,7 @@ func (r *Reporter) Event(ruleID, action string, info xdefend.ReportInfo) {
 	info.Path = cut(info.Path, pathMax)
 	src, nw := "-", "-"
 	if keys := xdefend.SourceKeys(info.IP); keys != nil {
-		src, nw = keys[0], keys[2] // the guard's source key (/32, IPv6 /64, IPv4-mapped as IPv4) and its /16 or /32
+		src, nw = keys[0], keys[1] // the guard's source key (/32, IPv6 /64, IPv4-mapped as IPv4) and its /24 or /48
 	}
 	k := ruleID + "|" + action + "|" + src
 	r.mu.Lock()
