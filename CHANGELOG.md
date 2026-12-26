@@ -14,6 +14,14 @@
   `GET`), a slammed rule forces its 403 in observe mode, never with `allow_block=False`, `[]` clears, `rule_slammed` /
   `slam_blocked` trap events (one a minute per source and slam), `guard.trap()`, `guard.pull()`, `guard.drain()`. An
   identity deny is never reported. `console_url`, `org_id`, `trip_key` and `fetch` on the guard are still refused.
+- **Python console plug-in, hardened (review round on the same PR):** decoy touches are capped at 256 outstanding
+  (queued + in flight + retrying; past that dropped with `on_error`); every source string in events, trap events and
+  decoy touches is cut before serialising (ip 64, country 8, user agent 512, method 16, path 512); events coalesce on
+  the guard's source key (an IPv6 address by its /64, IPv4-mapped IPv6 as IPv4), and one IPv4 /24 or IPv6 /48 may hold
+  at most 312 of the 5,000 waiting sources; a forked child (gunicorn / uwsgi preload) gets fresh locks and empty queues
+  (`os.register_at_fork`), so a lock held at the fork or a pull marked running can no longer stall the worker; a
+  verified answer whose signed time is older than the newest one already applied is ignored (no rollback by a replayed
+  or reordered answer inside the 5-minute window).
 - **`conformance/slam-cases.json`** (new, `conformance/test/gen-slam-cases.mjs`, checked in CI): slamPath on tricky inputs and
   trap.slam decisions recorded from the JavaScript guard; the Python port replays it.
 

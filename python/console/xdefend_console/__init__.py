@@ -8,20 +8,23 @@ Two reporters, each passed into the guard that uses it (dependency injection):
       query, IP / ASN / country, user agent, time) POSTed to <console>/api/defend/event;
     - every pull_seconds (default 30; 0 = never) it POSTs a signed pull to <console>/api/defend/pull;
     - the console's answers are HMAC-signed. An answer is handed to the guard ONLY when its signature verifies (over
-      the exact body, inside +-5 minutes, with the key derived from your trip key) and it names your org; anything
-      else is ignored. The guard then bounds what it applies (mode, toggles, block list, and the optional slam list,
+      the exact body, inside +-5 minutes, with the key derived from your trip key), it names your org and it is not
+      older (signed time) than the newest answer already applied; anything else is ignored. The guard then bounds what it applies (mode, toggles, block list, and the optional slam list,
       passed through untouched: only a guard created with trap={"slam": True} applies it; this plug-in never creates one).
     - trap(kind, info): each slam action the guard hands over (rule_slammed / slam_blocked) becomes a minimal signed
       event POSTed to <console>/api/defend/trap; at most 256 waiting, each retried at most 3 times with the same event id.
     - it never sits in the request path: every call queues work for a background sender (started on first use, and
       again after a fork), every send has a timeout (timeout_ms), at most max_in_flight run at once, repeats of one
-      (rule, action, source) within coalesce_ms ride along as one event with a count (at most 5,000 sources waiting),
+      (rule, action, source) within coalesce_ms ride along as one event with a count (the source is the guard's source
+      key: an IPv6 address by its /64, IPv4-mapped as IPv4; at most 5,000 sources waiting, at most 312 of them from one
+      IPv4 /24 or IPv6 /48), every source string is capped (ip 64, country 8, user agent 512, method 16, path 512),
       and a 429 / 5xx / unreachable console is retried at most 3 times, then dropped (on_error).
   create_decoy_reporter(report_url=, org_id=, trip_key=)     ->  create_decoy_guard(reporter=...)
     - each decoy touch becomes a signed report (ids, time, IP / ASN / country / user agent / method / path; no query
       string, never a body) POSTed to report_url; a 429 / 5xx / unreachable answer is retried with backoff, re-signed
       each time with the same trip id: every attempt has a timeout (timeout_ms, default 5 s), at most 4 retries within
-      about 20 seconds, at most 100 reports waiting at once; past that the report is dropped and on_error is called.
+      about 20 seconds, at most 100 reports waiting to retry and 256 outstanding (queued + in flight + retrying) at
+      once; past that the report is dropped and on_error is called. Source strings are capped as above.
 It never contacts the source of a request or anyone else: the only traffic is to the console URL you configure, with
 no environment proxy and no redirect followed. The trip key stays on your server.
 """
@@ -37,9 +40,12 @@ import threading
 import time
 import uuid
 import heapq
+import weakref
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
+
+from xdefend import source_keys
 
 __all__ = ["create_console_reporter", "create_decoy_reporter", "DEFEND_KEY_CONTEXT", "DEFEND_SIGNATURE_HEADER",
            "DECOY_SIGNATURE_HEADER"]
@@ -58,6 +64,35 @@ _SIG = re.compile(r"t=(\d{1,12}),v1=([0-9a-f]{64})\Z")
 _LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 # retry waits are multiplied by this (tests shrink it; the computed waits, budgets and caps are the JS ones)
 _DELAY_SCALE = 1.0
+#: string caps on every source field before it is serialised (events, traps and decoy touches alike)
+_CAPS = {"ip": 64, "country": 8, "userAgent": 512, "method": 16, "path": 512}
+#: coalescing table: at most this many (rule, action, source) entries waiting, and at most _NET_SHARE of them from one
+#: network (IPv4 /24, IPv6 /48; addresses that are not IPs share one bucket), so one network can never fill the table
+MAX_SOURCES = 5000
+_NET_SHARE = MAX_SOURCES // 16
+#: decoy touches outstanding at once (queued + in flight + waiting to retry); past it a touch is dropped (on_error)
+MAX_DECOY_OUTSTANDING = 256
+
+# every live reporter, so a forked child (gunicorn / uwsgi preload) gets fresh locks and empty queues: the parent's
+# threads do not exist there, and a lock one of them held at the fork would stay held forever in the child
+_LIVE = weakref.WeakSet()
+
+
+def _after_fork_in_child():  # pragma: no cover - runs in the forked child (tested through os.fork)
+    for r in list(_LIVE):
+        try:
+            r._reset_after_fork()
+        except Exception:
+            pass
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
+
+
+def _cap(v, field):
+    """a non-empty string cut to its cap; anything else None (left out)."""
+    return v[:_CAPS[field]] if isinstance(v, str) and v else None
 
 
 def _clamp(v, d, lo, hi):
@@ -112,8 +147,18 @@ def _dumps(obj):
 
 
 def _src(**kv):
-    # None = JS undefined (left out); a non-finite number (asn) too, since JSON has no NaN / Infinity
-    return {k: v for k, v in kv.items() if v is not None and not (isinstance(v, float) and v != v or v in (float("inf"), float("-inf")))}
+    # None = JS undefined (left out); a non-finite number (asn) too, since JSON has no NaN / Infinity; every string
+    # field cut to its cap (_CAPS) before serialising
+    out = {}
+    for k, v in kv.items():
+        if v is None or isinstance(v, float) and (v != v or v in (float("inf"), float("-inf"))):
+            continue
+        if k in _CAPS:
+            if not isinstance(v, str):
+                continue
+            v = v[:_CAPS[k]]
+        out[k] = v
+    return out
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -155,6 +200,10 @@ class _Sender(object):
         self._workers_max = workers
         self._on_error = on_error
         self._lock = threading.Condition()
+        self._pid = None
+
+    def _reset_after_fork(self):
+        self._lock = threading.Condition()  # the parent's may be held by a thread that does not exist here
         self._pid = None
 
     def _start(self):
@@ -243,12 +292,26 @@ class ConsoleReporter(object):
         self._user_on_error = o["on_error"] if callable(o["on_error"]) else None
         self._sink = None
         self._lock = threading.RLock()
+        self._answer_lock = threading.Lock()  # only around the newest-answer check + apply (never held with self._lock)
+        self._applied_t = None  # the signed time of the newest answer applied: an older one is never applied
         self._entries = {}
+        self._nets = {}  # network -> entries waiting from it (the per-network share)
         self._in_flight = 0
         self._last_pull = float("-inf")
         self._pulling = False
         self._traps = 0
         self._sender = _Sender(self._max_in_flight, self._on_error)
+        _LIVE.add(self)
+
+    def _reset_after_fork(self):
+        """in a forked child: fresh locks, empty queues. The parent keeps (and sends) what it had waiting, so the child
+        starting empty never reports anything twice; the newest applied answer time stays (the guard's state did too)."""
+        self._lock = threading.RLock()
+        self._answer_lock = threading.Lock()
+        self._entries, self._nets = {}, {}
+        self._in_flight, self._pulling, self._traps = 0, False, 0
+        self._last_pull = float("-inf")
+        self._sender._reset_after_fork()
 
     # ---- helpers ------------------------------------------------------------------------------------------------
     def _now(self):
@@ -292,9 +355,15 @@ class ConsoleReporter(object):
             return None
         if not isinstance(j, dict) or j.get("orgId") != self._org:
             return None
-        sink = self._sink
-        if sink:
-            sink["apply"]({k: j[k] for k in ("mode", "disable", "block", "blockSeconds", "slam") if k in j})
+        with self._answer_lock:
+            # never apply an answer older than the newest one applied (a replayed or reordered answer inside the window
+            # would roll the guard back); the same signed second re-applies (a re-sent answer is idempotent)
+            if self._applied_t is not None and t < self._applied_t:
+                return None
+            self._applied_t = t
+            sink = self._sink
+            if sink:
+                sink["apply"]({k: j[k] for k in ("mode", "disable", "block", "blockSeconds", "slam") if k in j})
         return j
 
     def _post(self, url, obj):
@@ -366,7 +435,13 @@ class ConsoleReporter(object):
                 n, e["pending"] = e["pending"], 0
                 e["sentAt"] = e["firstAt"] = self._now()
             else:
-                self._entries.pop(e["k"], None)
+                if self._entries.get(e["k"]) is e:
+                    del self._entries[e["k"]]
+                    left = self._nets.get(e["net"], 1) - 1
+                    if left > 0:
+                        self._nets[e["net"]] = left
+                    else:
+                        self._nets.pop(e["net"], None)
                 return
         self._send(e, n)
         self._schedule(e)
@@ -376,17 +451,24 @@ class ConsoleReporter(object):
         along later as a count. Queues only; never blocks the caller."""
         if not isinstance(info, dict):
             return None
-        k = "%s|%s|%s" % (rule_id, action, info.get("ip") or "-")
+        # keyed on the guard's source key (an IPv6 address by its /64, IPv4-mapped IPv6 as IPv4), never the raw address
+        keys = source_keys(info.get("ip"))
+        net = keys[1] if keys else "-"
+        k = "%s|%s|%s" % (rule_id, action, keys[0] if keys else "-")
         with self._lock:
             e = self._entries.get(k)
             if e is None:
-                if len(self._entries) >= 5000:
+                if len(self._entries) >= MAX_SOURCES:
                     self._on_error(RuntimeError("console reporter: too many distinct sources waiting; event dropped"))
                     return None
+                if self._nets.get(net, 0) >= _NET_SHARE:
+                    self._on_error(RuntimeError("console reporter: too many sources waiting from one network; event dropped"))
+                    return None
                 t = self._now()
-                e = {"k": k, "ruleId": str(rule_id), "action": str(action), "info": dict(info), "pending": 0, "retries": 0,
+                e = {"k": k, "net": net, "ruleId": str(rule_id), "action": str(action), "info": dict(info), "pending": 0, "retries": 0,
                      "timer": True, "sentAt": t, "firstAt": t}
                 self._entries[k] = e
+                self._nets[net] = self._nets.get(net, 0) + 1
 
                 def first():
                     self._send(e, 1)
@@ -438,8 +520,6 @@ class ConsoleReporter(object):
         if kind not in ("rule_slammed", "slam_blocked") or not isinstance(info, dict):
             return None
 
-        def s(v, n):
-            return v[:n] if isinstance(v, str) and v else None
         with self._lock:
             if self._traps >= 256:
                 self._on_error(RuntimeError("console reporter: too many trap events waiting; event dropped"))
@@ -450,9 +530,9 @@ class ConsoleReporter(object):
         body = {"v": 1, "orgId": self._org, "eventId": str(uuid.uuid4()), "kind": kind,
                 "ref": ref if isinstance(ref, str) and _UUID.match(ref) else None,
                 "count": int(_clamp(info.get("count"), 1, 1, 100000) // 1), "observedAt": _iso(self._now()),
-                "source": _src(ip=s(info.get("ip"), 64), asn=asn if isinstance(asn, (int, float)) and not isinstance(asn, bool) else None,
-                               country=s(info.get("country"), 8), userAgent=s(info.get("userAgent"), 512), method=s(info.get("method"), 16),
-                               path=s(info.get("path"), 512))}
+                "source": _src(ip=_cap(info.get("ip"), "ip"), asn=asn if isinstance(asn, (int, float)) and not isinstance(asn, bool) else None,
+                               country=_cap(info.get("country"), "country"), userAgent=_cap(info.get("userAgent"), "userAgent"),
+                               method=_cap(info.get("method"), "method"), path=_cap(info.get("path"), "path"))}
 
         def attempt(i):
             status = self._post(self._trap_url, body)
@@ -553,8 +633,15 @@ class DecoyReporter(object):
         self._max_retries = max(0, min(mr if isinstance(mr, int) and not isinstance(mr, bool) else 4, 4))
         self._lock = threading.Lock()
         self._waiting = 0
-        self._open = 0
+        self._open = 0  # outstanding: queued + in flight + waiting to retry (at most MAX_DECOY_OUTSTANDING)
         self._sender = _Sender(16, self._on_error)
+        _LIVE.add(self)
+
+    def _reset_after_fork(self):
+        """in a forked child: a fresh lock and no outstanding reports (the parent still sends its own)."""
+        self._lock = threading.Lock()
+        self._waiting = self._open = 0
+        self._sender._reset_after_fork()
 
     def _on_error(self, e):
         if self._user_on_error:
@@ -581,40 +668,63 @@ class DecoyReporter(object):
     def trip(self, decoy_id, req=None):
         """report one touch (signed), in the background; returns None at once (the status reaches no caller)."""
         req = req if isinstance(req, dict) else {}
+        with self._lock:
+            full = self._open >= MAX_DECOY_OUTSTANDING
+            if not full:
+                self._open += 1
+        if full:
+            self._on_error(RuntimeError("decoy reporter: too many reports outstanding; this one is dropped"))
+            return None
+        try:
+            body = self._body(decoy_id, req)
+        except Exception as e:
+            with self._lock:
+                self._open -= 1
+            self._on_error(e)
+            return None
+
+        def step(i, spent):
+            done = True
+            try:
+                done = self._step(body, i, spent, step)
+            finally:
+                if done:
+                    with self._lock:
+                        self._open -= 1
+        self._sender.submit(lambda: step(0, 0))
+        return None
+
+    def _body(self, decoy_id, req):
         asn = req.get("asn")
-        body = _dumps({"v": 1, "orgId": self._org, "decoyId": decoy_id, "tripId": str(uuid.uuid4()), "observedAt": _iso(float(self._now())),
+        return _dumps({"v": 1, "orgId": self._org, "decoyId": decoy_id, "tripId": str(uuid.uuid4()), "observedAt": _iso(float(self._now())),
                        "source": _src(ip=req.get("ip") or None, asn=asn if isinstance(asn, (int, float)) and not isinstance(asn, bool) else None,
                                       country=req.get("country") or None, userAgent=_header_of(req.get("headers"), "user-agent") or None,
                                       method=req.get("method") or None, path=_path_only(req["path"] if req.get("path") is not None else req.get("url")))})
-        with self._lock:
-            self._open += 1
 
-        def step(i, spent):
-            status, ra = self._attempt(body)
-            retryable = status == 429 or status == 0 or status >= 500
-            if retryable and i < self._max_retries:
-                backoff = min(1000 * 2 ** i, self.RETRY_MAX_WAIT_MS)
-                wait = min(max(ra or 0, backoff) + random.randint(0, 249), self.RETRY_MAX_WAIT_MS + 250)
-                if spent + wait <= self.RETRY_BUDGET_MS:
-                    with self._lock:
-                        full = self._waiting >= self.MAX_WAITING
-                        if not full:
-                            self._waiting += 1
-                    if full:
-                        self._on_error(RuntimeError("decoy reporter: too many reports waiting to retry; this one is dropped"))
-                    else:
-                        def again():
-                            with self._lock:
-                                self._waiting -= 1
-                            step(i + 1, spent + wait)
-                        self._sender.submit(again, wait * _DELAY_SCALE)
-                        return
-            if retryable:
-                self._on_error(RuntimeError("decoy reporter: report not accepted (status %d)" % status))
-            with self._lock:
-                self._open -= 1
-        self._sender.submit(lambda: step(0, 0))
-        return None
+    def _step(self, body, i, spent, step):
+        """one attempt; True when this report is finished (sent, refused or dropped), False when a retry is queued."""
+        status, ra = self._attempt(body)
+        retryable = status == 429 or status == 0 or status >= 500
+        if retryable and i < self._max_retries:
+            backoff = min(1000 * 2 ** i, self.RETRY_MAX_WAIT_MS)
+            wait = min(max(ra or 0, backoff) + random.randint(0, 249), self.RETRY_MAX_WAIT_MS + 250)
+            if spent + wait <= self.RETRY_BUDGET_MS:
+                with self._lock:
+                    full = self._waiting >= self.MAX_WAITING
+                    if not full:
+                        self._waiting += 1
+                if full:
+                    self._on_error(RuntimeError("decoy reporter: too many reports waiting to retry; this one is dropped"))
+                else:
+                    def again():
+                        with self._lock:
+                            self._waiting -= 1
+                        step(i + 1, spent + wait)
+                    self._sender.submit(again, wait * _DELAY_SCALE)
+                    return False
+        if retryable:
+            self._on_error(RuntimeError("decoy reporter: report not accepted (status %d)" % status))
+        return True
 
     def drain(self, timeout=5.0):
         end = time.monotonic() + float(timeout)

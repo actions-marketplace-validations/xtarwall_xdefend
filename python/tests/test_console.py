@@ -385,3 +385,145 @@ def test_response_tripwire_event_reaches_the_reporter():
     assert [(e["ruleId"], e["action"]) for e in evs] == [("response.tripwire", "blocked")]
     assert evs[0]["source"] == {"ip": "203.0.113.5", "userAgent": "ua/3", "method": "GET", "path": "/export"}
     assert "CANARY" not in json.dumps(fake.calls) and "SECRET" not in json.dumps(fake.calls)
+
+
+# ---- XD028 fix round: outstanding cap, source caps, coalescing by source key, fork, newest answer only ---------------
+def test_decoy_outstanding_reports_are_capped():
+    release = threading.Event()
+    calls = []
+
+    def stuck(url, headers, body, timeout_s):
+        calls.append(1)
+        release.wait(5)
+        return 200, {}, b""
+    errs = []
+    rep = create_decoy_reporter(report_url="https://console.example/api/trip", org_id=ORG, trip_key=TRIP, transport=stuck,
+                                on_error=errs.append)
+    for i in range(xdefend_console.MAX_DECOY_OUTSTANDING + 5):
+        rep.trip("d-1", {"ip": "203.0.113.%d" % (i % 250), "method": "GET", "path": "/x"})
+    assert len([e for e in errs if "outstanding" in str(e)]) == 5
+    assert rep._open == xdefend_console.MAX_DECOY_OUTSTANDING
+    release.set()
+    assert rep.drain(10.0)
+    assert rep._open == 0 and len(calls) == xdefend_console.MAX_DECOY_OUTSTANDING
+
+
+def test_source_strings_capped_before_serialising():
+    big = "A" * 10000
+    fake = FakeConsole(key=bytes(range(32)), header=DECOY_SIGNATURE_HEADER)
+    rep = create_decoy_reporter(report_url="https://console.example/api/trip", org_id=ORG, trip_key=TRIP, transport=fake)
+    rep.trip("d-1", {"ip": "1" * 200, "country": "NLNLNLNLNLNL", "method": "GETGETGETGETGETGETGET", "path": "/" + big,
+                     "headers": {"user-agent": big}})
+    assert rep.drain(5.0)
+    src = fake.calls[0][1]["source"]
+    assert [len(src[k]) for k in ("ip", "country", "userAgent", "method", "path")] == [64, 8, 512, 16, 512]
+    fake2 = FakeConsole()
+    r = reporter(fake2)
+    r.event("probe.secret-file", "observed", {"ip": "2" * 200, "country": "X" * 50, "userAgent": big, "method": "M" * 50, "path": "/" + big})
+    assert r.drain(5.0)
+    src = fake2.calls[0][1]["source"]
+    assert [len(src[k]) for k in ("ip", "country", "userAgent", "method", "path")] == [64, 8, 512, 16, 512]
+
+
+@pytest.mark.parametrize("ips", [
+    ["2001:db8:1:2::1", "2001:db8:1:2::ffff", "2001:db8:1:2:aaaa:bbbb:cccc:dddd"],  # one /64
+    ["203.0.113.5", "::ffff:203.0.113.5", "::ffff:cb00:7105"],  # IPv4-mapped IPv6 is the IPv4 source
+])
+def test_coalescing_keys_on_the_guard_source_key(ips):
+    fake = FakeConsole()
+    r = reporter(fake, coalesce_ms=150)
+    for ip in ips:
+        r.event("probe.secret-file", "observed", {"ip": ip, "method": "GET", "path": "/.env"})
+    assert r.drain(5.0)
+    assert [c[1]["count"] for c in fake.calls] == [1, 2]
+
+
+def test_one_network_cannot_fill_the_coalescing_table():
+    fake = FakeConsole()
+    errs = []
+    r = reporter(fake, coalesce_ms=60000, on_error=errs.append)
+    share = xdefend_console._NET_SHARE
+    for i in range(share + 10):  # distinct /64s, all in 2001:db8:7::/48
+        r.event("probe.secret-file", "observed", {"ip": "2001:db8:7:%x::1" % i})
+    assert len([e for e in errs if "one network" in str(e)]) == 10
+    r.event("probe.secret-file", "observed", {"ip": "2001:db8:8::1"})  # another network still gets in
+    r.event("probe.secret-file", "observed", {"ip": "198.51.100.9"})
+    assert len(errs) == 10 and len(r._entries) == share + 2
+
+
+def _answer_at(t):
+    return lambda h, b: ({DEFEND_SIGNATURE_HEADER: sign(b, t=t)}, b)
+
+
+def test_older_verified_answer_after_a_newer_one_is_ignored():
+    now = int(time.time())
+    fake = FakeConsole(answer={"orgId": ORG, "mode": "block"}, tamper=_answer_at(now))
+    g = create_guard(reporter=reporter(fake, pull_seconds=3600), hints=False, rate_limit=False)
+    g.pull()
+    g.drain()
+    assert g.mode() == "block"
+    fake.answer, fake.tamper = {"orgId": ORG, "mode": "observe"}, _answer_at(now - 10)  # valid, in the window, but older
+    g.pull()
+    g.drain()
+    assert g.mode() == "block"
+    fake.tamper = _answer_at(now)  # the same signed second re-applies (idempotent re-send)
+    g.pull()
+    g.drain()
+    assert g.mode() == "observe"
+    fake.answer, fake.tamper = {"orgId": ORG, "mode": "block"}, _answer_at(now + 1)
+    g.pull()
+    g.drain()
+    assert g.mode() == "block"
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="no os.fork here")
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+def test_forked_child_gets_fresh_locks_and_empty_queues():
+    fake = FakeConsole()
+    r = reporter(fake, coalesce_ms=60000, pull_seconds=3600)
+    g = create_guard(reporter=r, hints=False, rate_limit=False)
+    g.decide(REQ)
+    g.decide(REQ)  # an entry waiting on its (parent-thread) timer at the fork
+    time.sleep(0.2)
+    assert r._entries
+    held, release = threading.Event(), threading.Event()
+
+    def hold():  # a parent thread holds both locks across the fork: in the child they would stay held forever
+        with r._lock, r._sender._lock:
+            held.set()
+            release.wait(10)
+    threading.Thread(target=hold, daemon=True).start()
+    assert held.wait(5)
+    r._pulling, r._in_flight = True, r._max_in_flight
+    rd, wr = os.pipe()
+    pid = os.fork()
+    if pid == 0:  # child
+        code = 1
+        try:
+            del fake.calls[:]
+            g.decide(REQ)  # the same source: sent at once (a stale entry would only count it, forever)
+            g.pull()
+            end = time.monotonic() + 5
+            while time.monotonic() < end and len(fake.calls) < 2:
+                time.sleep(0.01)
+            os.write(wr, json.dumps({"paths": sorted(fake.paths())}).encode())
+            code = 0
+        finally:
+            os._exit(code)
+    os.close(wr)
+    release.set()
+    r._pulling, r._in_flight = False, 0
+    deadline = time.monotonic() + 15
+    status = None
+    while time.monotonic() < deadline:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            break
+        time.sleep(0.05)
+    else:
+        os.kill(pid, 9)
+        os.waitpid(pid, 0)
+        pytest.fail("the forked child hung (a lock or a queue copied from the parent)")
+    out = json.loads(os.read(rd, 65536).decode() or "{}")
+    os.close(rd)
+    assert status == 0 and out == {"paths": ["event", "pull"]}, out

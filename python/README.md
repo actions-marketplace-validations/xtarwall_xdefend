@@ -141,7 +141,8 @@ guard = create_guard(mode="observe", decoys=decoys, reporter=create_console_repo
   touches to `report_url`; the same fields (no body, no query string, no cookie), the same HMAC headers, bounds,
   coalescing and retries (see `console/README.md` for the contract).
 - **Only a verified answer is applied**: signature over the exact body with `HMAC-SHA256(trip key, "dh-defend-v1")`,
-  within 5 minutes, naming your org; anything else is ignored. The guard bounds it again (a mode of `observe` or
+  within 5 minutes, naming your org, and never older than the newest answer already applied; anything else is
+  ignored. The guard bounds it again (a mode of `observe` or
   `block`, only the console-switchable rules, at most 1,000 blocks, each at most a day). `allow_block=False` = never
   block, whatever the console says.
 - **Never in the request path**: each call only queues work for a background sender (started on first use, and again
