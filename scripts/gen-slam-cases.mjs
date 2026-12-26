@@ -1,0 +1,82 @@
+// Writes conformance/slam-cases.json: the SLAM answers every XDefend port with a console reporter must give, recorded
+// from the JavaScript guard itself (guard.js is the oracle): slamPath on tricky inputs, and full decisions of a
+// trap.slam guard after a verified answer (handed straight to the guard through a fake reporter's attach sink: the
+// signature checks are the console plug-in's job and are tested there).
+//
+//   node scripts/gen-slam-cases.mjs           # rewrite the file
+//   node scripts/gen-slam-cases.mjs --check   # exit 1 when the guard's answers and the file differ
+import { readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import { createLiveGuard, slamPath } from "../guard.js";
+
+const ID = "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b";
+const ID2 = "7a2b3c4d-5e6f-4a1b-9c2d-3e4f5a6b7c8d";
+const PATHS = ["/admin", "/Admin/", "/a/../admin", "/a/..;/admin", "/admin;jsessionid=1", "//admin", "/admin//x",
+  "\\admin", "/%2e%2e/admin", "/adm%69n", "/admin%2Fx", "/", "//", "/.", "/..", "/./", "", "admin", "/a*", "/a?x=1",
+  "/a#f", "/a b", "/a\tb", "/" + "x".repeat(255), "/" + "x".repeat(256), "/caf%C3%A9", "/%zz", "/a/./b/../c", "/A/B"];
+
+const slamPathCases = [];
+for (const p of PATHS) for (const cs of [false, true]) slamPathCases.push({ input: p, caseSensitive: cs, expect: slamPath(p, cs) });
+
+// [id, slams, request {method, url}, options]
+const D = [
+  ["exact-get", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/admin" }],
+  ["head-is-get", [{ path: "/admin", method: "GET" }], { method: "HEAD", url: "/admin" }],
+  ["head-slam-is-get", [{ path: "/admin", method: "HEAD" }], { method: "GET", url: "/admin" }],
+  ["other-method", [{ path: "/admin", method: "GET" }], { method: "POST", url: "/admin" }],
+  ["post-slam", [{ path: "/api/x", method: "POST" }], { method: "POST", url: "/api/x?y=1" }],
+  ["below-path", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/admin/users" }],
+  ["above-path", [{ path: "/admin/users", method: "GET" }], { method: "GET", url: "/admin" }],
+  ["case-insensitive", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/ADMIN" }],
+  ["case-sensitive", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/ADMIN" }, { caseSensitivePaths: true }],
+  ["trailing-slash", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/admin/" }],
+  ["double-slash", [{ path: "/admin", method: "GET" }], { method: "GET", url: "//admin" }],
+  ["dot-segments", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/x/../admin" }],
+  ["param-dots", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/x/..;/admin" }],
+  ["params", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/admin;a=b" }],
+  ["backslash", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/x\\..\\admin" }],
+  ["encoded", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/%61dmin" }],
+  ["encoded-dots", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/x/%2e%2e/admin" }],
+  ["query-ignored", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/admin?x=1" }],
+  ["no-method-refused", [{ path: "/admin" }], { method: "GET", url: "/admin" }],
+  ["lower-method-refused", [{ path: "/admin", method: "get" }], { method: "GET", url: "/admin" }],
+  ["root-refused", [{ path: "/", method: "GET" }], { method: "GET", url: "/" }],
+  ["wildcard-refused", [{ path: "/adm*", method: "GET" }], { method: "GET", url: "/admin" }],
+  ["bad-id-refused", [{ id: "not-a-uuid", path: "/admin", method: "GET" }], { method: "GET", url: "/admin" }],
+  ["zero-seconds-refused", [{ seconds: 0, path: "/admin", method: "GET" }], { method: "GET", url: "/admin" }],
+  ["unknown-rule-refused", [{ ruleId: "no.such-rule", path: "/admin", method: "GET" }], { method: "GET", url: "/admin" }],
+  ["rule-slam-observe", [{ ruleId: "probe.secret-file", method: "GET" }], { method: "GET", url: "/.env" }],
+  ["rule-slam-other-path", [{ ruleId: "probe.secret-file", method: "GET" }], { method: "GET", url: "/ok" }],
+  ["no-slam-observe", [], { method: "GET", url: "/.env" }],
+  ["second-entry", [{ path: "/a1", method: "GET" }, { id: ID2, path: "/a2", method: "DELETE" }], { method: "DELETE", url: "/a2" }],
+  ["slam-off", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/admin" }, { slam: false }],
+  ["allow-block-false", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/admin" }, { allowBlock: false }],
+];
+
+async function decide(slams, req, opt = {}) {
+  let sink = null;
+  const reporter = { attach(s) { sink = s; }, event() {}, tick() {}, pull() {}, drain: async () => {} };
+  const trap = opt.slam === false ? {} : { slam: true, ...(opt.caseSensitivePaths ? { caseSensitivePaths: true } : {}) };
+  const g = createLiveGuard({ reporter, trap, hints: false, rateLimit: false, allowBlock: opt.allowBlock !== false });
+  sink.apply({ slam: slams.map((s) => ({ id: ID, seconds: 3600, ...s })) });
+  const d = await g.decide({ method: req.method, url: req.url, headers: { "user-agent": "slam-conformance/1" }, ip: "203.0.113.9" });
+  return { status: d.respond ? d.respond.status : 200, rule: d.rule };
+}
+
+export async function generate() {
+  const decisions = [];
+  for (const [id, slams, request, options = {}] of D) {
+    decisions.push({ id, options, slams: slams.map((s) => ({ id: ID, seconds: 3600, ...s })), request, expect: await decide(slams, request, options) });
+  }
+  return { format: "xdefend-slam-conformance", formatVersion: 1,
+    defaults: { mode: "observe", hints: false, rateLimit: false, ip: "203.0.113.9", note: "a fresh guard per decision case with trap.slam on (unless options.slam is false) and a reporter; the case's slams go to the guard as ONE verified console answer { slam: [...] }; expect.status is 200 when the request goes through; options.caseSensitivePaths / options.allowBlock as named" },
+    slamPath: slamPathCases, decisions };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const file = new URL("../conformance/slam-cases.json", import.meta.url);
+  const text = JSON.stringify(await generate(), null, 1) + "\n";
+  if (process.argv.includes("--check")) {
+    if (readFileSync(file, "utf8") !== text) { console.error("conformance/slam-cases.json is out of date: run node scripts/gen-slam-cases.mjs"); process.exit(1); }
+  } else { writeFileSync(file, text); console.log("wrote conformance/slam-cases.json"); }
+}
