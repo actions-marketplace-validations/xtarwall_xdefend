@@ -65,9 +65,9 @@ public sealed class Options
     public Options Trap(Xtarwall.XDefend.Trap t) { trap = t; return this; }
 
     /// <summary>
-    /// The console plug-in (optional, default null = local-only): <c>new Xtarwall.XDefend.Console.ConsoleReporter(...)</c>
-    /// from the separate NuGet package Xtarwall.XDefend.Console, the ONLY code of XDefend for .NET that talks to the
-    /// network. Each rule match is handed to it as a minimal <see cref="ReportInfo"/>; it applies the console's VERIFIED
+    /// The console plug-in (optional, default null = local-only): an <see cref="IReporter"/>, yours or the one from the
+    /// separate NuGet package Xtarwall.XDefend.Console (not published yet), the ONLY code of XDefend for .NET that talks to
+    /// the network. Each rule match is handed to it as a minimal <see cref="ReportInfo"/>; it applies the console's VERIFIED
     /// answers (mode, the console toggles, blocks, and the slam list when <c>Trap.Slam(true)</c> is on). Its calls never
     /// sit in the request path. One reporter per guard (<see cref="XDefend.Create(Options)"/> throws when it is already
     /// attached).

@@ -4,7 +4,8 @@ The XDefend guard inside ASP.NET Core apps: the same rules and the same answers 
 guards (`conformance/cases.json`, 100%), checked on raw HTTP bytes through a real Kestrel (`conformance/http-cases.json`).
 Observe mode by default (a match is reported, the request goes on); block mode answers 403 / 429 / 404 / 401 / 413 / 415
 itself. An error inside the guard never lets a request through silently: it is answered 403 in block mode and reported
-as `body.uninspectable` in observe mode (`OnError` is told). No network code.
+as `body.uninspectable` in observe mode (`OnError` is told). No network code (console reporting is a separate, opt-in
+plug-in: see below).
 
 Targets .NET 8, .NET 10 (LTS) and .NET 11. Package id `Xtarwall.XDefend`, on NuGet (or build from `dotnet/`):
 
@@ -182,6 +183,33 @@ builder.Services.AddXDefend(o => o.Mode(Mode.Block).ResponseTripwire(new[] { "CA
   never sees. Whatever body the app wrote is still scanned first, and a marker in it is refused (the 403 drops the header).
 - FAIL OPEN: an error inside the tripwire delivers the response (`OnError` told). `onTimeout` has no effect (the
   middleware never waits on a timer).
+
+## Console reporting and slam (opt-in, default off)
+
+The core package has NO network code. To report to the Xtarwall console and apply its verified answers, plug in a
+reporter: `new Options().Reporter(r)`, where `r` is an `IReporter`: your own, or the console plug-in package
+`Xtarwall.XDefend.Console` once it ships (not published yet; it will be the only XDefend code that talks to the network). The guard hands it
+each rule match as a minimal `ReportInfo` (ip, asn, country, user agent, method, and the path without query or
+`;params`; never a body, query, cookie or other header), calls `Tick()` on every request so it can start a pull, and
+gives it, once, a `ReporterSink` whose `Apply` takes an answer the reporter already verified. The guard bounds every
+field again: `mode` (never block with `AllowBlock(false)`), `disable` (console toggles only), `block` (at most 1,000
+addresses for `blockSeconds`, 1..86,400, default 600) and `slam`.
+
+```csharp
+var guard = XDefend.Create(new Options()
+    .Reporter(myReporter)              // IReporter; also ITrapReporter to get slam actions
+    .Trap(new Trap().Slam(true)));     // SLAM: default off
+```
+
+**Slam** (only with a reporter and `Trap.Slam(true)`, never with `AllowBlock(false)`): a path or rule Xtarwall proved
+for your org is denied. The EXACT path with its one method (HEAD hits a GET slam) is answered 403 in any mode, compared
+over every reading of the request (decoded path, each `PathView`, the raw path with `;params` cut before decoding) and
+every case fold (JS `toLowerCase`, per code point, upper-then-lower; `Trap.CaseSensitivePaths(true)` compares as sent);
+never the paths below it. A slammed rule blocks in observe mode too; a slammed body-reading rule
+(`money.negative-amount`, `ssrf.metadata-host`) also refuses, in observe mode, a body the guard could not read whole
+(413 / 415 / 403 as block mode answers it). While a slam is active a target it cannot read whole (a raw `#`, a raw path
+past the path cap) is refused. `guard.Slam()` shows the slams in force, `guard.ConsoleDisabled()` the console toggles,
+`guard.Pull()` / `guard.Drain(ms)` reach the reporter, and `guard.Local` is true without one.
 
 ## Events and the identity deny-list (both opt-in, default off)
 

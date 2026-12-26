@@ -102,6 +102,21 @@
   inside the window is not reported again (the console already has it, and the source is blocked locally either way).
   Touches dropped at a cap reach `onError` at most once a second with a count, never from inside `trip()` (the request
   path); the old per-touch `onError` on the outstanding and retry-wait caps is gone.
+- **.NET: console reporting and slam in the core (XD036, part 1).** `Xtarwall.XDefend` gains `IReporter`
+  (`Attach` / `Event` / `Tick` / `Pull` / `Drain`, optional `ITrapReporter.Trap`), `ReporterSink`, `ReportInfo`,
+  `TrapInfo`, `Options.Reporter`, `Trap.Slam` and `Trap.CaseSensitivePaths`, and applies verified console answers as
+  the JVM / Go / JS guards do: mode (never block with AllowBlock false), console toggles only, at most 1,000 blocks for
+  consoleBlockSeconds (JS `Number()` for the value), and the slam list (parse bounds, every reading and fold; F1 is JS
+  `toLowerCase` written out, with İ to i + U+0307 and the final sigma, because .NET's `ToLowerInvariant` has neither,
+  and F2/F3 use the Unicode simple mapping for İ / ı, which .NET's invariant casing leaves unchanged), unreadable-target
+  and absolute-form refusals, a slam method limits its rule, observe-mode body refusals under a slammed body-reading rule
+  (a cut or unreadable body, a body left unread by a disabled body.* toggle, an opaque binary body or multipart part, a
+  part-way read failure), `slam_ineffective` once per slam, trap events coalesced one per (kind, source, slam) a minute
+  with drops told once a second. Paths sent to the reporter are built from the raw target with `;params` cut before
+  decoding (raw or encoded `;`). A response tripwire hit is reported as rule `response.tripwire`. With a reporter,
+  `body.unscanned` reaches it once per request even with no `OnEvent` sink. `Js.fromJava` stops at a too-deep stack
+  (a deep or cyclic parsed body is read as unreadable, never a crash). Still no network code: a test asserts the core
+  references no networking assembly and names no networking type. `conformance/slam-cases.json` is replayed whole.
 - **JVM: console reporting and slam in the core (XD034, part 1).** `com.xtarwall:xdefend` gains the `Reporter` interface
   (`attach` / `event` / `tick` / `pull` / `drain`, optional `TrapReporter.trap`), `Options.reporter`, `Trap.slam` and
   `Trap.caseSensitivePaths`, and applies verified console answers exactly as guard.js / go/reporter.go do: mode (never

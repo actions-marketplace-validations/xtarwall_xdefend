@@ -5,8 +5,8 @@ using System.Collections.Generic;
 namespace Xtarwall.XDefend;
 
 /// <summary>
-/// The console plug-in a guard reports to (<see cref="Options.Reporter"/>): <c>Xtarwall.XDefend.Console.Console</c> from
-/// the separate NuGet package <c>Xtarwall.XDefend.Console</c>, the ONLY code of XDefend for .NET that talks to the
+/// The console plug-in a guard reports to (<see cref="Options.Reporter"/>): yours, or the one from the separate NuGet
+/// package <c>Xtarwall.XDefend.Console</c> (not published yet), the ONLY code of XDefend for .NET that talks to the
 /// network. This core library has no network code: it hands the reporter each rule match and, when the console answers
 /// with a VERIFIED answer (signature, time window, org, newest per field: the reporter's job), gets that answer through
 /// the <see cref="ReporterSink"/> it attached, and bounds every field again.

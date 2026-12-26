@@ -12,8 +12,8 @@ namespace Xtarwall.XDefend;
 
 /// <summary>
 /// The XDefend in-app guard for .NET, ported from guard.js through the JVM port. This library has NO network code: it
-/// is local-only by default; with <see cref="Options.Reporter"/> (the console plug-in from the separate NuGet package
-/// Xtarwall.XDefend.Console, the only code that talks to the network) matches are reported and the console's VERIFIED
+/// is local-only by default; with <see cref="Options.Reporter"/> (the console plug-in: yours, or the separate NuGet package
+/// Xtarwall.XDefend.Console once it ships, the only code that talks to the network) matches are reported and the console's VERIFIED
 /// answers applied (mode, console toggles, blocks, slams). Every request is checked in your own process against the rules of rules.json. In observe mode (the
 /// default) a match lets the request through and records the rule; in block mode it is answered 403, a source that keeps
 /// matching gets 429 for a while, and a source that touched one of your decoys gets 403 for blockSeconds. Any error
