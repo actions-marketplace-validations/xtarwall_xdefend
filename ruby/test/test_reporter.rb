@@ -251,6 +251,23 @@ class TestReporter < Minitest::Test
     assert_equal 200, XDefend::Rack.new(->(_env) { [200, {}, ["ok"]] }, g2).call(rack_env(bin, "application/octet-stream"))[0]
   end
 
+  def test_response_tripwire_hit_reaches_the_reporter
+    skip "rack not installed" unless defined?(::Rack)
+    mark = "XDT-canary-7f3a9c2e5b1d4e6f"
+    g, rep = guard(mode: "block", response_tripwire: { "markers" => [mark] })
+    app = XDefend::Rack.new(->(_env) { [200, { "content-type" => "text/plain" }, ["leak #{mark}"]] }, g)
+    env = { "REQUEST_METHOD" => "GET", "REQUEST_URI" => "/r;jsessionid=x?q=1", "PATH_INFO" => "/r", "QUERY_STRING" => "q=1",
+            "REMOTE_ADDR" => "203.0.113.9", "rack.input" => StringIO.new("") }
+    res = app.call(env)
+    body = +""
+    res[2].each { |x| body << x }
+    refute_includes body, mark
+    ev = rep.events.find { |e| e[0] == "response.tripwire" }
+    refute_nil ev, rep.events.inspect
+    assert_equal "blocked", ev[1]
+    assert_equal "/r", ev[2]["path"]
+  end
+
   def test_core_gem_has_no_network_code
     src = Dir[File.join(REPO, "ruby", "lib", "**", "*.rb")]
     refute_empty src
