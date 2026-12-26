@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
-# XDefend for Ruby: the in-app request guard, local-only, the same decisions as the JavaScript reference.
+# XDefend for Ruby: the in-app request guard, the same decisions as the JavaScript reference. No network code: console
+# reporting is the opt-in gem xdefend-console (reporter: XDefend::Console::Reporter.new(...)).
 #
 #   guard = XDefend.create(mode: :block)
 #   guard.decide({ "method" => "GET", "url" => "/item?id=1' OR 1=1--", "headers" => {}, "ip" => "203.0.113.9" })
@@ -17,6 +18,7 @@ require_relative "xdefend/feeds"
 require_relative "xdefend/tripwire"
 require_relative "xdefend/identity"
 require_relative "xdefend/contain"
+require_relative "xdefend/reporter"
 
 module XDefend
   autoload :Rack, File.expand_path("xdefend/rack", __dir__)

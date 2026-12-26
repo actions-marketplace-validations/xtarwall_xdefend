@@ -61,7 +61,8 @@ class TestContain < Minitest::Test
     assert_empty calls
     assert(errors.any? { |e| e.message.include?("configured but off") })
     assert_raises(ArgumentError) { XDefend.create(trap: { on_evict: "x" }) }
-    assert_raises(ArgumentError) { XDefend.create(trap: { slam: true }) }
+    # trap slam: true is accepted (console slams, reporter.rb); with no reporter it never denies anything
+    assert_equal({ "on" => true, "slams" => [] }, XDefend.create(trap: { slam: true }).slam)
   end
 
   def test_decoy_route_isolate_and_evict_with_a_frozen_minimal_ctx

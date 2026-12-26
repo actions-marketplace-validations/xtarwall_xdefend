@@ -223,6 +223,13 @@ jobs:
           bundle exec ruby -Ilib test/frameworks/test_rails.rb
           bundle exec ruby -Ilib test/frameworks/test_sinatra.rb
           gem build xdefend.gemspec
+      - name: Ruby console gem (xdefend-console) against the core in this checkout
+        working-directory: ruby
+        run: |
+          bundle exec ruby -Ilib -Iconsole/lib -e 'Dir["console/test/test_*.rb"].sort.each { |f| require File.expand_path(f) }'
+          # the console's core dependency is never older than the core version in this checkout
+          ruby -Ilib -Iconsole/lib -e 'require "xdefend/version"; s = Gem::Specification.load("console/xdefend-console.gemspec"); d = s.dependencies.find { |x| x.name == "xdefend" }; min = d.requirement.requirements.map { |_, v| v }.max; abort("xdefend-console depends on xdefend #{d.requirement}, core is #{XDefend::VERSION}") if min < Gem::Version.new(XDefend::VERSION)'
+          cd console && gem build xdefend-console.gemspec
 
   dotnet:
     runs-on: ubuntu-latest

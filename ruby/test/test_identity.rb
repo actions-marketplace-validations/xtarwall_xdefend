@@ -158,7 +158,7 @@ class TestIdentity < Minitest::Test
     refute_match(/Net::HTTP|TCPSocket|URI\.open|require "net/, src)
     refute_match(/Net::HTTP|TCPSocket|require "net|require "socket/, File.read(File.expand_path("../lib/xdefend/identity.rb", __dir__)))
     refute_match(/Net::HTTP|TCPSocket|require "net|require "socket/, File.read(File.expand_path("../lib/xdefend/feeds.rb", __dir__)))
-    assert_raises(ArgumentError) { guard(reporter: Object.new) } # the Ruby guard refuses any reporter
+    assert_raises(ArgumentError) { guard(reporter: Object.new) } # a reporter must have attach / event / tick / pull / drain
   end
 
   README = File.expand_path("../README.md", __dir__)

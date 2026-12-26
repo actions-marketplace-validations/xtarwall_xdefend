@@ -34,7 +34,8 @@ module XDefend
     CAMEL = { "identify" => "identify", "on_evict" => "onEvict", "on_rotate" => "onRotate", "on_isolate" => "onIsolate",
               "keys" => "keys", "components" => "components", "isolate_on_route" => "isolateOnRoute",
               "dedupe_seconds" => "dedupeSeconds", "max_per_minute" => "maxPerMinute", "tarpit" => "tarpit",
-              "delay_ms" => "delayMs", "max_concurrent" => "maxConcurrent", "slam" => "slam" }.freeze
+              "delay_ms" => "delayMs", "max_concurrent" => "maxConcurrent", "slam" => "slam",
+              "case_sensitive_paths" => "caseSensitivePaths" }.freeze
     NONPRINT = /[^!-~]/.freeze
 
     # an option by its snake_case or camelCase name, as a String or a Symbol key (snake wins); nil when absent
