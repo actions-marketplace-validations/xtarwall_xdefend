@@ -17,10 +17,11 @@
 //   - Trap: each slam action the guard hands over (rule_slammed / slam_blocked) becomes a minimal signed event POSTed
 //     to <console>/api/defend/trap, retried at most 3 times with the same event id;
 //   - it never sits in the request path: every call queues work for goroutines, every send has a timeout (TimeoutMs),
-//     at most MaxInFlight run at once, repeats of one (rule, action, source network key) within CoalesceMs ride along as
+//     at most MaxInFlight POSTs (events, trap events and pulls together) run at once, repeats of one (rule, action, source network key) within CoalesceMs ride along as
 //     one event with a count (at most 5,000 sources waiting, at most 312 of them from one IPv4 /24 or IPv6 /48), a 429 / 5xx /
 //     unreachable console is retried at most 3 times, then dropped (OnError), and at most 5,000 events + 256 trap events
-//     are outstanding at once (queued, in flight or waiting to retry).
+//     are outstanding at once (queued, in flight or waiting to retry); events dropped at a cap reach OnError once a
+//     second with a count, never on the request goroutine.
 //
 // It never contacts the source of a request or anyone else: the only traffic is to the console URL you configure, with
 // no environment proxy and no redirect followed. The trip key stays on your server.
@@ -94,13 +95,15 @@ type Options struct {
 	PullSeconds *float64
 	// TimeoutMs: per call (default 3000, 100..30000).
 	TimeoutMs *float64
-	// MaxInFlight: calls at once (default 16, 1..256). 0 = the default.
+	// MaxInFlight: POSTs at once, events, trap events and pulls together (default 16, 1..256); the rest wait in one
+	// FIFO. 0 = the default.
 	MaxInFlight int
 	// CoalesceMs: repeats of one (rule, action, source) within this ride along as a count (default 5000, 0..60000).
 	CoalesceMs *float64
 	// Now: the clock in milliseconds (tests). Default: the wall clock.
 	Now func() float64
-	// OnError is told about every report dropped or refused and every answer that failed to apply. Default: the
+	// OnError is told about every report refused or dropped after its retries, every answer that failed to apply, and
+	// (once a second, with a count, off the request path) events dropped at a cap. Default: the
 	// guard's OnError.
 	OnError func(error)
 	// RoundTripper (tests, or your own transport): replaces the default transport. The client around it still has no
@@ -147,7 +150,7 @@ type entry struct {
 	retries        int
 	timer          bool
 	waiting        bool    // queued in waitQ for a slot (no timer is armed meanwhile)
-	sending        bool    // a POST of it is in flight: never closed (deleted) meanwhile
+	sending        int     // POSTs of it in flight: never closed (deleted) meanwhile
 	notBefore      float64 // the next send waits until then (the retry backoff)
 	sentAt         float64
 	firstAt        float64
@@ -603,7 +606,7 @@ func (r *Reporter) schedule(e *entry, minMs float64) {
 func (r *Reporter) flush(e *entry) {
 	r.mu.Lock()
 	if e.pending <= 0 {
-		if !e.sending && r.entries[e.k] == e {
+		if e.sending == 0 && r.entries[e.k] == e {
 			delete(r.entries, e.k)
 			if e.net != "-" {
 				if r.perNet[e.net]--; r.perNet[e.net] <= 0 {
@@ -643,7 +646,7 @@ func (r *Reporter) send(e *entry, n int) {
 		return
 	}
 	r.inFlight++
-	e.sending = true
+	e.sending++
 	r.mu.Unlock()
 	r.postEvent(e, n)
 }
@@ -661,7 +664,7 @@ func (r *Reporter) sendHeld(e *entry) {
 		return
 	}
 	e.pending = 0
-	e.sending = true
+	e.sending++
 	e.sentAt, e.firstAt = t, t
 	r.mu.Unlock()
 	r.postEvent(e, n)
@@ -706,7 +709,7 @@ func (r *Reporter) postEvent(e *entry, n int) {
 		ObservedAt: iso(first), Source: source{IP: i.IP, ASN: i.ASN, Country: i.Country, UserAgent: i.UserAgent, Method: i.Method, Path: i.Path}})
 	r.release()
 	r.mu.Lock()
-	e.sending = false
+	e.sending--
 	r.mu.Unlock()
 	switch {
 	case retryable(status):

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -422,5 +423,45 @@ func TestBodyUnscannedReachesReporter(t *testing.T) {
 	defer rep.mu.Unlock()
 	if rep.infos[0].Path != "/upload" || rep.infos[0].Method != "POST" {
 		t.Fatalf("info %+v", rep.infos[0])
+	}
+}
+
+// review XD030 LOW: a full trap-source table never calls OnError once per dropped slam_blocked on the request path.
+func TestTrapSourceDropsToldOncePerSecond(t *testing.T) {
+	rep := &fakeReporter{}
+	var mu sync.Mutex
+	var errs []string
+	now := 1_000_000.0
+	g := New(Options{Reporter: rep, Trap: &Trap{Slam: true}, Hints: Bool(false), RateLimit: &RateLimit{Off: true},
+		Now:     func() float64 { mu.Lock(); defer mu.Unlock(); return now },
+		OnError: func(e error) { mu.Lock(); errs = append(errs, e.Error()); mu.Unlock() }})
+	rep.apply(map[string]any{"slam": []any{map[string]any{"id": slamID, "seconds": 600.0, "path": "/admin", "method": "GET"}}})
+	ip := func(i int) string {
+		return "10." + strconv.Itoa(i>>16&255) + "." + strconv.Itoa(i>>8&255) + "." + strconv.Itoa(i&255)
+	}
+	for i := 0; i < trapSources+500; i++ {
+		g.Decide(Info{Method: "GET", URL: "/admin", IP: ip(i)})
+	}
+	count := func() (int, string) {
+		mu.Lock()
+		defer mu.Unlock()
+		n := 0
+		for _, e := range errs {
+			if strings.Contains(e, "trap sources") {
+				n++
+			}
+		}
+		return n, strings.Join(errs, "\n")
+	}
+	if n, all := count(); n != 1 || !strings.Contains(all, "; 1 trap events dropped") {
+		t.Fatalf("500 drops in one second: %d OnError calls, want 1: %s", n, all)
+	}
+	mu.Lock()
+	now += 1500
+	mu.Unlock()
+	g.Decide(Info{Method: "GET", URL: "/admin", IP: ip(trapSources + 600)})
+	// 501: the rule_slammed event at apply holds one of the 5,000 slots
+	if n, all := count(); n != 2 || !strings.Contains(all, "; 501 trap events dropped") {
+		t.Fatalf("the next second's report carries the count: %d: %s", n, all)
 	}
 }

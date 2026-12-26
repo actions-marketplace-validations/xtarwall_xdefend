@@ -123,6 +123,8 @@ type consoleSide struct {
 	applyMu      sync.Mutex      // serialises answers (each one replaces the state built from the last)
 	slamSeen     map[string]bool // under g.mu
 	trapSeenTab  *omap[*trapSeen]
+	trapDrops    int     // trap events dropped since the last report (under g.mu)
+	trapDropAt   float64 // when that report went to OnError (under g.mu)
 	consoleToggl map[string]bool
 }
 
@@ -449,8 +451,16 @@ func (g *Guard) trapEvent(kind string, info Info, path, ref string) {
 	if !ok && c.trapSeenTab.size() >= trapSources {
 		ok0, ov, _ := c.trapSeenTab.first()
 		if t-ov.at < trapCoalesceMs {
+			// counted, and told at most once a second: never one OnError per dropped event on the request path
+			c.trapDrops++
+			n := 0
+			if t-c.trapDropAt >= 1000 || t < c.trapDropAt {
+				n, c.trapDrops, c.trapDropAt = c.trapDrops, 0, t
+			}
 			g.mu.Unlock()
-			g.onError(errors.New("live guard: too many trap sources this minute; event dropped"))
+			if n > 0 {
+				g.onError(errors.New("live guard: too many trap sources this minute; " + strconv.Itoa(n) + " trap events dropped"))
+			}
 			return
 		}
 		c.trapSeenTab.del(ok0)

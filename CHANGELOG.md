@@ -25,7 +25,7 @@
   are buffered at once; dropped events (too many sources, one network's share, too many trap events) reach `OnError`
   once a second with a count, never once per request on the request goroutine; the guard reports block-table refusals
   after releasing its lock (once per console answer), so a slow or re-entrant `OnError` cannot stall or deadlock
-  requests. `xdefend.CanonPath` / `SlamPath` lowercase exactly as JavaScript's `toLowerCase` (U+0130 to "i" + U+0307,
+  requests, and a full trap-source table (5,000 a minute) tells `OnError` at most once a second with a count. `xdefend.CanonPath` / `SlamPath` lowercase exactly as JavaScript's `toLowerCase` (U+0130 to "i" + U+0307,
   and the final-sigma rule), on both the slam and the request side; `conformance/slam-cases.json` gains slamPath and
   decision cases for both rules (Python's `str.lower()` already agreed). Letters newer than a runtime's Unicode tables
   still follow that runtime (JS on Node 20 and 24 differ there too).

@@ -199,11 +199,13 @@ g := xdefend.New(xdefend.Options{Reporter: rep, Trap: &xdefend.Trap{Slam: true}}
   `g.Slam()` lists the slams in force; `conformance/slam-cases.json` (recorded from the JavaScript guard) is replayed
   in the tests.
 - **Never in the request path:** every send runs on its own goroutine with a timeout (`TimeoutMs`, default 3000,
-  100..30000), at most `MaxInFlight` at once (default 16, 1..256); repeats of one (rule, action, source) within
+  100..30000), at most `MaxInFlight` POSTs at once, events, trap events and pulls together (default 16, 1..256; the
+  rest wait in one queue, so at most `MaxInFlight` answers of up to 1 MB are read at once); repeats of one (rule, action, source) within
   `CoalesceMs` (default 5000) ride along as one event with a count, keyed as the guard keys a source (an IPv6 address by
   its /64, IPv4-mapped as IPv4); at most 5,000 sources wait, at most 312 of them from one IPv4 /24 or IPv6 /48; at most
   256 trap events are outstanding; a 429 / 5xx / unreachable console is retried at most 3 times (events 2, 4, 8 s;
-  trap events 1, 2, 4 s with the same event id), then dropped with `OnError`. A slow or dead console never delays a
+  trap events 1, 2, 4 s with the same event id), then dropped with `OnError`; events dropped at a cap reach `OnError`
+  once a second with a count, never on the request goroutine. A slow or dead console never delays a
   decision. `g.Drain(timeout)` waits for what is still queued (tests, a graceful shutdown).
 - **Only to your console:** `http.Client` on its own transport with no environment proxy (`Proxy: nil`) and no redirect
   followed (`CheckRedirect` returns `http.ErrUseLastResponse`); `ConsoleURL` must be https (plain http only to

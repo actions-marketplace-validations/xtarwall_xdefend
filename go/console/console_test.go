@@ -461,48 +461,59 @@ func TestOutstandingCaps(t *testing.T) {
 			errMu.Unlock()
 		}
 	})
-	drops := func() [3]int {
-		rep.mu.Lock()
-		defer rep.mu.Unlock()
-		return rep.drops
+	// dropped = still counted + already told (a report may fire mid-loop on a slow runner: sum both, never one window)
+	reported := func(phrase string) int {
+		errMu.Lock()
+		defer errMu.Unlock()
+		n := 0
+		for _, e := range errs {
+			if i := strings.Index(e, phrase+"; "); i >= 0 {
+				v, _ := strconv.Atoi(strings.Fields(e[i+len(phrase)+2:])[0])
+				n += v
+			}
+		}
+		return n
 	}
+	dropped := func(why int, phrase string) int {
+		rep.mu.Lock()
+		d := rep.drops[why]
+		rep.mu.Unlock()
+		return d + reported(phrase)
+	}
+	const trapPhrase, netPhrase = "too many trap events waiting", "too many sources waiting from one network"
 	for i := 0; i < 300; i++ {
 		rep.Trap("slam_blocked", xdefend.TrapInfo{IP: "203.0.113.9"})
 	}
-	if d := drops()[dropTraps]; d != 300-maxTraps {
+	if d := dropped(dropTraps, trapPhrase); d != 300-maxTraps {
 		t.Fatalf("trap cap: %d dropped, want %d", d, 300-maxTraps)
+	}
+	errMu.Lock()
+	early := len(errs)
+	errMu.Unlock()
+	if early != 0 {
+		t.Fatalf("OnError ran on the request path: %d calls", early) // 300 Trap calls take far less than the 1 s window
 	}
 	// one IPv6 /48 can never take more than its share of the 5,000-source table
 	for i := 0; i < 600; i++ {
 		rep.Event("probe.secret-file", "observed", xdefend.ReportInfo{IP: "2001:db8:1:" + strconv.FormatInt(int64(i), 16) + "::1", Path: "/.env"})
 	}
-	if d := drops()[dropNetwork]; d != 600-maxPerNetwork {
+	if d := dropped(dropNetwork, netPhrase); d != 600-maxPerNetwork {
 		t.Fatalf("per-network share: %d dropped, want %d", d, 600-maxPerNetwork)
 	}
-	// never one OnError per dropped event on the request goroutine: one report per reason, a second later
-	errMu.Lock()
-	early := len(errs)
-	errMu.Unlock()
-	if early != 0 {
-		t.Fatalf("OnError ran on the request path: %d calls", early)
-	}
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		errMu.Lock()
-		joined := strings.Join(errs, "\n")
-		n := len(errs)
-		errMu.Unlock()
-		if strings.Contains(joined, "too many trap events waiting; 44 events dropped") &&
-			strings.Contains(joined, "too many sources waiting from one network; 288 events dropped") {
-			if n != 2 {
-				t.Fatalf("one aggregated report per reason, got %d: %s", n, joined)
-			}
-			break
-		}
+	// never one OnError per dropped event: the counts arrive aggregated, at most one call per reason a second
+	deadline := time.Now().Add(4 * time.Second)
+	for reported(trapPhrase) != 300-maxTraps || reported(netPhrase) != 600-maxPerNetwork {
 		if time.Now().After(deadline) {
-			t.Fatalf("aggregated drop reports: %q", joined)
+			errMu.Lock()
+			t.Fatalf("aggregated drop reports: %q", errs)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+	errMu.Lock()
+	calls := len(errs)
+	errMu.Unlock()
+	if calls > 4 {
+		t.Fatalf("%d OnError calls for 332 drops, want one per reason a second", calls)
 	}
 	rep.mu.Lock()
 	n := len(rep.entries)
