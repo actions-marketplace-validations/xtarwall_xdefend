@@ -1322,12 +1322,12 @@ public sealed partial class XDefend
                 if (scan == Multipart.BAD) bv = new BodyViews(null, true);
                 else if (scan == null)
                 {
-                    (bv, unread) = await readPlain(ins, "any", "", rd, bodyCt).ConfigureAwait(false);
+                    (bv, unread) = await readPlain(ins, "any", "", rd, bodyCt, r.contentLength, declaredBody(r)).ConfigureAwait(false);
                 }
                 else if (r.contentLength > maxUpload) unread = (strictUploads && !tooLargeOn && unscannedOn) ? "unscanned" : "too-large"; // hard cap, never read: strict + body.too-large off still fails closed (F5 sibling)
                 else
                 {
-                    (bv, unread) = await readMultipart(ins, scan, rd).ConfigureAwait(false);
+                    (bv, unread) = await readMultipart(ins, scan, rd, r.contentLength, declaredBody(r)).ConfigureAwait(false);
                 }
             }
             else if (kind != "binary" && r.contentLength > maxRead && tooLargeOn && Mode == Mode.Block)
@@ -1336,7 +1336,7 @@ public sealed partial class XDefend
             }
             else
             {
-                (bv, unread) = await readPlain(ins, kind, enc, rd, bodyCt).ConfigureAwait(false);
+                (bv, unread) = await readPlain(ins, kind, enc, rd, bodyCt, r.contentLength, declaredBody(r)).ConfigureAwait(false);
             }
             ins.read = true;
         }
@@ -1455,7 +1455,10 @@ public sealed partial class XDefend
         }
     }
 
-    private async ValueTask<(BodyViews, string)> readPlain(Inspection ins, string kind, string enc, Reader rd, string ct)
+    /// <summary>the request declares a body: Content-Length over 0 or any Transfer-Encoding (go bodyDeclared)</summary>
+    private static bool declaredBody(Request r) => r.contentLength > 0 || r.headers.ContainsKey("transfer-encoding");
+
+    private async ValueTask<(BodyViews, string)> readPlain(Inspection ins, string kind, string enc, Reader rd, string ct, long cl, bool declared)
     {
         Stream @in = rd.s;
         byte[] buf = new byte[Math.Min(maxRead + 1, 64 << 10)];
@@ -1481,6 +1484,10 @@ public sealed partial class XDefend
         byte[] data = new byte[n];
         Array.Copy(buf, data, n);
         bool whole = err == null && n <= maxRead;
+        // a declared body that gave no bytes (an outer layer consumed the stream) or one that ended short of its
+        // Content-Length was never fully inspected: unread for a slammed body-reading rule (go/middleware.go
+        // bodyDeclared / shortOfLength; REVIEW-XD-PR95 LOW)
+        if (err == null && ((n == 0 && declared) || (whole && cl >= 0 && n < cl))) ins.partUnscanned = true;
         ins.head = data;
         ins.whole = whole;
         ins.replay = new SequenceStream(new MemoryStream(data, false), rest);
@@ -1508,8 +1515,10 @@ public sealed partial class XDefend
         return (new BodyViews(all, !bi.ok), bi.unread);
     }
 
-    private async ValueTask<(BodyViews, string)> readMultipart(Inspection ins, Multipart.Scan scan, Reader rd)
+    private async ValueTask<(BodyViews, string)> readMultipart(Inspection ins, Multipart.Scan scan, Reader rd, long cl, bool declared)
     {
+        long total = 0;
+        bool failed = false;
         Stream @in = rd.s;
         Multipart.Spool sp = new Multipart.Spool();
         ins.spool = sp;
@@ -1522,6 +1531,7 @@ public sealed partial class XDefend
             {
                 int n = await rd.read(buf, 0, buf.Length).ConfigureAwait(false);
                 if (n <= 0) break; // 0 = the end of the stream in .NET (Java: -1 ends, 0 loops)
+                total += n;
                 sp.write(buf, n);
                 scan.feed(buf, n, false);
                 if (scan.overLimit())
@@ -1536,6 +1546,7 @@ public sealed partial class XDefend
             OnError(e);
             rest = new FailingStream(e);
             ins.partUnscanned = true;
+            failed = true;
         }
         finally
         {
@@ -1544,6 +1555,8 @@ public sealed partial class XDefend
         }
         if (over) return (new BodyViews(null, false), (strictUploads && !tooLargeOn && unscannedOn) ? "unscanned" : "too-large"); // stopped at maxUpload: strict + body.too-large off still fails closed (F5 sibling)
         scan.feed(buf, 0, true);
+        // read to its end: no bytes from a declared body, or fewer than its Content-Length, is unread (as readPlain)
+        if (!failed && ((total == 0 && declared) || (cl >= 0 && total < cl))) ins.partUnscanned = true;
         if (scan.seen == 0) return (new BodyViews(null, false), "");
         Multipart.Result res = scan.result();
         if (scan.unscanned) ins.partUnscanned = true;

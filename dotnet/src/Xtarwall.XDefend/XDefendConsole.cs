@@ -28,6 +28,14 @@ public sealed partial class XDefend
     /// <summary>the path a reporter / trap event sends (see SlamCore.reportPath); onEvent keeps eventPath of the decoded path</summary>
     internal static string reportPath(string target) => SlamCore.reportPath(target);
 
+    /// <summary>
+    /// The path a console report carries for a RAW request target (path and query as the server saw them): query and
+    /// fragment cut, capped, every <c>;params</c> cut per raw segment (a raw or encoded ';') before decoding, then
+    /// decoded. Public for the console plug-in (<c>Xtarwall.XDefend.Console</c>: decoy touch paths); a token inside a
+    /// path parameter never leaves the server.
+    /// </summary>
+    public static string ReportPath(string target) => SlamCore.reportPath(target ?? "/");
+
     private void applySafely(IReadOnlyDictionary<string, object> answer)
     {
         try

@@ -12,5 +12,6 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/Xtarwall.XDefend/Xtarwall.XDefend.csproj" />
+    <ProjectReference Include="../../src/Xtarwall.XDefend.Console/Xtarwall.XDefend.Console.csproj" />
   </ItemGroup>
 </Project>

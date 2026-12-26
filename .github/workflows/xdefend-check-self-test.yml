@@ -249,7 +249,22 @@ jobs:
           dotnet build Xtarwall.XDefend.sln -c Release --no-restore
           dotnet test Xtarwall.XDefend.sln -c Release --no-build --logger "console;verbosity=normal"
           dotnet pack src/Xtarwall.XDefend/Xtarwall.XDefend.csproj -c Release --no-build -o "$RUNNER_TEMP/nupkg"
+          dotnet pack src/Xtarwall.XDefend.Console/Xtarwall.XDefend.Console.csproj -c Release --no-build -o "$RUNNER_TEMP/nupkg"
           ls -l "$RUNNER_TEMP/nupkg"
+      - name: Console package's core floor is not older than the core version
+        run: |
+          python3 - <<'PY'
+          import re, sys
+          core = re.search(r"<Version>([^<]+)</Version>", open("dotnet/src/Xtarwall.XDefend/Xtarwall.XDefend.csproj").read())
+          dep = re.search(r"<XDefendCoreMinVersion>([^<]+)</XDefendCoreMinVersion>", open("dotnet/src/Xtarwall.XDefend.Console/Xtarwall.XDefend.Console.csproj").read())
+          if not core or not dep:
+              sys.exit("could not read the core <Version> or the console's <XDefendCoreMinVersion>")
+          c, d = core.group(1).strip(), dep.group(1).strip()
+          v = lambda s: tuple(int(x) for x in s.split("-")[0].split("."))
+          if v(d) < v(c):
+              sys.exit("Xtarwall.XDefend.Console XDefendCoreMinVersion " + d + " is older than the core " + c)
+          print("console core floor", d, ">= core", c)
+          PY
 
   action:
     runs-on: ubuntu-latest

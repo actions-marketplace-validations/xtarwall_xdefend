@@ -535,11 +535,20 @@ internal static class SlamCore
             if (l.Count == 0) return 0;
             if (l.Count == 1)
             {
+                // JS Number([x]) = Number(String([x])): null -> "" (0), a bool -> "true" / "false" (NaN), a number -> its
+                // own string (-0 -> "0"), a string as is, a nested list joined (recursion), an object "[object Object]"
                 object e = l[0];
                 if (isNull(e)) return 0;
-                if (e is string || e is bool || isNumber(e)) return jsNum(e, true);
+                if (e is bool) return double.NaN;
+                if (isNumber(e))
+                {
+                    double d = Convert.ToDouble(e, CultureInfo.InvariantCulture);
+                    return d == 0 ? 0 : d;
+                }
+                if (e is string) return jsNum(e, true);
+                if (asList(e) != null) return jsNum(e, true);
             }
-            return double.NaN;
+            return double.NaN; // two or more elements join with a comma: never a number
         }
         return double.NaN;
     }
