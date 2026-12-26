@@ -37,7 +37,7 @@ export interface RequestContext {
   /** the body as JSON text, at most maxBody characters, or "" */
   body: string;
   bodyObj?: unknown;
-  /** true when the body text was cut at maxBody (a rule reading `body` saw only its head) */
+  /** true when the body text was cut at maxBody (a rule reading `body` saw only its head), or the body was not read as text at all (raw bytes, or an object JSON.stringify could not write) */
   truncated: boolean;
 }
 

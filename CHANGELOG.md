@@ -5,8 +5,8 @@
 - **Slam fix round 3 (XD031 review items 5-9), in JavaScript, Python and Go, with new `conformance/slam-cases.json`
   cases.** (HIGH) A body the guard cannot read as text now counts as unread, so a slammed body-reading rule refuses it
   (403, rule `body.unscanned`) instead of reading an empty body: a parsed body that cannot be written as JSON (a cycle,
-  nesting deeper than the stack, a `BigInt`, a throwing `toJSON`; in Python a cycle or a value with no JSON form, whole
-  adapter views included; in Go a value `encoding/json` refuses: a cycle, a channel, a func) and, in JavaScript and
+  nesting deeper than the stack, a `BigInt`, a throwing `toJSON`; in Python a cycle, whole adapter views
+  included; in Go a value `encoding/json` refuses: a cycle, a channel, a func) and, in JavaScript and
   Python, raw bytes (`Buffer`, any typed array, `DataView`, `ArrayBuffer`; `bytes`, `bytearray`, `memoryview`). Go reads
   `[]byte` as text, as before. Python's `js_number` writes an integer past the double range as `null`, as JSON.stringify
   writes Infinity. (HIGH) front/: every adapter now passes `info.bodyTruncated` to the guard (set by `bodyGate`, which
