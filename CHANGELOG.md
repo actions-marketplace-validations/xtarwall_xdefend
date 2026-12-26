@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **Python: console reporting and slam (opt-in), as in JavaScript (roadmap p23, part 1).** A new separate distribution
+  `xdefend-console` (`python/console/`, package `xdefend_console`, standard library only) is the only Python code that
+  talks to the network: `create_console_reporter` (signed events to `/api/defend/event`, signed pulls to
+  `/api/defend/pull`, slam trap events to `/api/defend/trap`) and `create_decoy_reporter` (signed decoy touches to
+  `report_url`), with the JS fields, headers, key derivation (`dh-defend-v1`), 5-minute window, 1 MB answer cap,
+  coalescing, retries and bounds; work runs on a background sender started on first use (and again after a fork), no
+  environment proxy, no redirect. The guard (`xdefend`, still no network code) now takes `reporter=` and applies only a
+  verified answer (mode, console toggles, at most 1,000 blocks, the slam list); the decoy guard takes `reporter=`.
+  Slam: `trap={"slam": True}` (and `case_sensitive_paths`), exact canonical path and the one proven method (`HEAD` as
+  `GET`), a slammed rule forces its 403 in observe mode, never with `allow_block=False`, `[]` clears, `rule_slammed` /
+  `slam_blocked` trap events (one a minute per source and slam), `guard.trap()`, `guard.pull()`, `guard.drain()`. An
+  identity deny is never reported. `console_url`, `org_id`, `trip_key` and `fetch` on the guard are still refused.
+- **`conformance/slam-cases.json`** (new, `scripts/gen-slam-cases.mjs`, checked in CI): slamPath on tricky inputs and
+  trap.slam decisions recorded from the JavaScript guard; the Python port replays it.
+
 - **Python and Go: contain hooks and the bounded tarpit (opt-in, off by default), ported from the JS package with stricter rules (part of #24).**
   The same three switches (contain on, the app's own block mode with blocking allowed, the hook supplied), the same
   signals (the request that itself hit a decoy route, presented a canary key, or read a honey record), the same hooks

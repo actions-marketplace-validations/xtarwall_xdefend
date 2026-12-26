@@ -1,0 +1,38 @@
+# XDefend console plug-in for Python (xdefend-console)
+
+The optional console plug-in for [XDefend for Python (`xdefend`)](https://pypi.org/project/xdefend/). It is **the only
+part of XDefend for Python that talks to the network**: it signs and sends the guard's events, decoy touches and slam
+events to your Xtarwall console, pulls the console's signed answers, and hands the guard only the answers whose
+signature verifies. A port of `@xtarwall/xdefend-console` (`console/console.js`): the same endpoints, fields, headers,
+bounds and retries. Pure Python 3.9+, standard library only. Licence: Apache-2.0.
+
+```sh
+pip install xdefend xdefend-console
+```
+
+```python
+from xdefend import create_guard, create_decoy_guard
+from xdefend_console import create_console_reporter, create_decoy_reporter
+
+guard = create_guard(mode="observe", trap={"slam": True}, reporter=create_console_reporter(
+    console_url="https://<your console>", org_id="<org uuid>", trip_key="<base64url, server-side only>"))
+decoys = create_decoy_guard(routes=[{"decoyId": "<decoy id>", "path": "/admin-old"}], reporter=create_decoy_reporter(
+    report_url="https://<your console>/...", org_id="<org uuid>", trip_key="<trip key>"))
+```
+
+- `console_url` / `report_url` must be `https://` (plain `http://` only for `localhost`, `127.0.0.1`, `[::1]`); no user
+  name or password in the URL. `org_id` is a UUID; `trip_key` at least 32 bytes (base64url). One reporter per guard.
+- **Events** to `<console_url>/api/defend/event` (rule id, `observed`/`blocked`, count, method, path without query, IP,
+  ASN, country, user agent, time), at most one per rule and source every `coalesce_ms` (5 s) with a count; **pulls** to
+  `/api/defend/pull` every `pull_seconds` (30; 0 = never); **trap events** (`rule_slammed`, `slam_blocked`) to
+  `/api/defend/trap`, at most 256 waiting, 3 retries with the same event id; **decoy touches** to `report_url`, signed
+  with the trip key in `x-xtarwall-signature`, at most 4 retries within about 20 s, at most 100 waiting.
+- **Answers** apply only when `x-xtarwall-defend-signature` verifies (HMAC-SHA256 over the exact body, within 5 minutes,
+  key `HMAC-SHA256(trip key, "dh-defend-v1")`), the body is at most 1 MB and it names your org.
+- It never sits in the request path: work goes to a background sender (started on first use and again after a fork),
+  every call has a timeout (`timeout_ms`, 3 s; decoy 5 s), at most `max_in_flight` (16) run at once, a `429`/`5xx`/
+  unreachable console is retried at most 3 times then dropped (`on_error`). No environment proxy; redirects are not
+  followed. `transport=` takes your own `(url, headers, body, timeout_s) -> (status, headers, body)` (tests use a fake).
+
+Tests: `python -m pytest` in `python/` runs them with the guard (`tests/test_console.py`, a fake console that checks
+every signature, plus one loopback server for the real timeout).
