@@ -337,9 +337,16 @@ def test_slam_decision_conformance(c):
     o = c["options"]
     rep = _Sink()
     trap = {} if o.get("slam") is False else dict({"slam": True}, **({"case_sensitive_paths": True} if o.get("caseSensitivePaths") else {}))
-    g = create_guard(reporter=rep, trap=trap, hints=False, rate_limit=False, allow_block=o.get("allowBlock") is not False)
+    g = create_guard(reporter=rep, trap=trap, hints=False, rate_limit=False, allow_block=o.get("allowBlock") is not False,
+                     strict_uploads=o.get("strictUploads") is True)
     rep.sink["apply"]({"slam": c["slams"]})
-    d = g.decide({"method": c["request"]["method"], "url": c["request"]["url"], "headers": {"user-agent": "slam-conformance/1"}, "ip": CASES["defaults"]["ip"]})
+    req = c["request"]
+    info = {"method": req["method"], "url": req["url"], "headers": {"user-agent": "slam-conformance/1"}, "ip": CASES["defaults"]["ip"]}
+    if "body" in req:
+        info["body"] = req["body"]  # a string = raw text, an object = a parsed body (cut at max_body)
+    if req.get("unscanned"):
+        info["unread"] = "unscanned"  # a body the adapter could not fully inspect (strict uploads)
+    d = g.decide(info)
     assert {"status": d["respond"]["status"] if d["respond"] else 200, "rule": d["rule"]} == c["expect"]
 
 
@@ -638,3 +645,20 @@ def test_a_worker_that_cannot_start_never_stops_the_sender(monkeypatch):
     g.decide(REQ)
     assert g.drain(10.0)
     assert failed and any("start new thread" in str(e) for e in errs) and fake.paths() == ["event"]
+
+
+def test_forced_body_refusal_applies_when_another_rule_matched():
+    """XD031 fix round (HIGH): observe mode, a slammed body-reading rule, a body read the wrong way (unknown charset ->
+    UNINSPECTABLE), a path that hits another rule observe-only: 403, the matched rule kept and reported as observed."""
+    from xdefend.adapters import UNINSPECTABLE
+    for rule, status in (("money.negative-amount", 403), ("ssrf.metadata-host", 403), ("probe.scanner-ua", None)):
+        events = []
+        g = _slam_guard([{"ruleId": rule, "method": "POST"}], on_event=events.append)
+        d = g.decide({"method": "POST", "url": "/.env?x=1", "headers": {"user-agent": "t"}, "ip": "203.0.113.31", "body": UNINSPECTABLE})
+        assert (d["respond"]["status"] if d["respond"] else None) == status, rule
+        assert d["rule"] == "probe.secret-file"
+        assert [(e["ruleId"], e["action"]) for e in events if e["type"] == "rule_match"] == [("probe.secret-file", "observed")]
+    # a too-large body under the slammed body rule, another rule matched: 413 as block mode answers it
+    g = _slam_guard([{"ruleId": "money.negative-amount", "method": "POST"}])
+    d = g.decide({"method": "POST", "url": "/.env", "headers": {"user-agent": "t"}, "ip": "203.0.113.32", "unread": "too-large"})
+    assert d["respond"]["status"] == 413 and d["rule"] == "probe.secret-file"

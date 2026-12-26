@@ -19,7 +19,7 @@ import threading
 import time
 import weakref
 
-from .rules import SPEC, RULES, RULE_IDS, CONSOLE_TOGGLES, match_rules, request_context, js_len, is_absolute_target, absolute_path_search
+from .rules import SPEC, RULES, RULE_IDS, CONSOLE_TOGGLES, match_rules, request_context, js_len, is_absolute_target, absolute_path_search, whatwg_path_search, lenient_decode
 from .adapters import UNINSPECTABLE
 
 G = SPEC["guard"]
@@ -278,6 +278,43 @@ def slam_unreadable(url):
         raw = absolute_path_search(raw)
     q = raw.find("?")
     return js_len(raw[:q] if q >= 0 else raw) > SPEC["constants"]["pathMax"]
+
+
+def slam_query_long(url):
+    """a raw query (absolute form handled, before decoding) longer than the query cap the rules read (UTF-16 units).
+    While a slammed RULE covers the request it is refused, never matched on a cut query (guard.js slamQueryLong)."""
+    raw = url if isinstance(url, str) and url != "" else ("/" if not url else str(url))
+    if is_absolute_target(raw):
+        raw = absolute_path_search(raw)
+    h = raw.find("#")
+    if h >= 0:
+        raw = raw[:h]
+    q = raw.find("?")
+    return q >= 0 and js_len(raw[q + 1:]) > SPEC["constants"]["queryMax"]
+
+
+def slam_absolute_split(url):
+    """an absolute-form target a path slam cannot read one way (guard.js slamAbsoluteSplit): an empty authority
+    ("http:///admin": WHATWG takes "admin" as the host, a raw-text router "/admin"), a backslash in the authority, or a
+    WHATWG path that differs from the raw text after the authority (each percent-decoded once, then canon_path with
+    case kept). A target the WHATWG parser rejects is read by its raw text alone, so it cannot disagree."""
+    if not isinstance(url, str) or not is_absolute_target(url):
+        return False
+    rest = url[url.index("://") + 3:]
+    m = re.search(r"[/?#]", rest)
+    auth = rest[:m.start()] if m else rest
+    if auth == "" or "\\" in auth:
+        return True
+    after = "/" if not m else (rest[m.start():] if rest[m.start()] == "/" else "/" + rest[m.start():])
+    try:
+        w = whatwg_path_search(url)
+    except Exception:
+        return False
+
+    def read(s):
+        q = re.search(r"[?#]", s)
+        return canon_path(lenient_decode(s[:q.start()] if q else s), True)
+    return read(w) != read(after)
 
 
 # the rules that read the request body (rules.json "procedure" names the body): a slam on one of them applies the
@@ -1043,6 +1080,9 @@ class Guard(object):
                 # slam is active: never matched on a cut path, by a path slam or a forced rule (ref None: no one slam
                 # proved it)
                 cut = slam_unreadable(info.get("url"))
+                # an absolute-form target read two ways is refused while a path slam is active
+                if not cut and any(s.get("path") for s in sl) and slam_absolute_split(info.get("url")):
+                    cut = True
                 sp = None if cut else self._slam_path_hit(ctx0, sl, forms)
                 if cut or sp is not None:
                     ref = sp["id"] if sp is not None else None
@@ -1050,8 +1090,15 @@ class Guard(object):
                     self._trap_event("slam_blocked", info, path, ref)
                     return {"respond": dict(R["blocked"]), "rule": None}
             sr = self._slam_rules_for(ctx0, sl, forms) if sl else frozenset()
-            # a slammed body-reading rule applies the block-mode body refusals in observe mode too
-            forced_body = not blocking and any(x in sr for x in SLAM_BODY_RULES)
+            if sr and slam_query_long(info.get("url")):
+                # a slammed rule never reads a cut query: a raw query past the query cap is refused (any mode)
+                self._emit(lambda: self._ev("slam_blocked", "blocked", info, rule_id=None, ref=None))
+                self._trap_event("slam_blocked", info, path, None)
+                return {"respond": dict(R["blocked"]), "rule": None}
+            # a slammed body-reading rule: a body cut at max_body is refused in any mode (the rule would read only its
+            # head); the block-mode body refusals apply in observe mode too, even when another rule matched
+            slam_body = any(x in sr for x in SLAM_BODY_RULES)
+            forced_body = not blocking and slam_body
             rules = self._rules
             if self._console_off:
                 rules = [x for x in rules if x.id not in self._console_off or x.id in sr]
@@ -1073,19 +1120,37 @@ class Guard(object):
                 if r:
                     forced = pass_rules is not rules
                     break
-            if not r and ib:
+            body_cut = False
+            if slam_body and ib and not (isinstance(views, (list, tuple)) and views) and info.get("body") is not None:
+                body_cut = request_context(info, True, self._max_body).truncated  # views are read whole, never cut
+            refusal = None
+            if ib:
                 # after every rule, as Express's body parser answers before the JS guard: a body read the wrong way
                 # (403), or not read whole (413 / 415, never counted against the source)
                 unread = info.get("unread")
                 if self._uninspectable_on and info.get("body") is UNINSPECTABLE:
-                    r = _UNINSPECTABLE_RULE
+                    refusal = _UNINSPECTABLE_RULE
                 elif unread == "too-large" and self._too_large_on:
-                    r = _TOO_LARGE_RULE
+                    refusal = _TOO_LARGE_RULE
                 elif unread == "encoding" and self._encoding_on:
-                    r = _ENCODING_RULE
+                    refusal = _ENCODING_RULE
                 elif unread == "unscanned" and self._strict_uploads and self._unscanned_on:
-                    r = _UNSCANNED_RULE  # strict uploads: a part the guard could not fully inspect (413 in block mode)
-                forced = forced_body and r is not None  # a slammed body-reading rule: answered as block mode would
+                    refusal = _UNSCANNED_RULE  # strict uploads: a part the guard could not fully inspect (413 in block mode)
+            # an observe-only match of another rule never skips the body refusal a slammed body-reading rule forces
+            # (or a body cut at max_body): answered with that refusal, the matched rule kept and reported as observed
+            body_refused = None
+            if r and not blocking and not forced:
+                if forced_body and refusal is not None:
+                    body_refused = dict(_UNREAD_RESPONSES.get(refusal.id, R["blocked"]))
+                elif body_cut:
+                    body_refused = dict(R["blocked"])
+            if not r:
+                if refusal is not None:
+                    r = refusal
+                    forced = forced_body  # a slammed body-reading rule: answered as block mode would
+                elif body_cut:
+                    r = _UNSCANNED_RULE  # the cut body under a slammed body-reading rule: 403 (as guard.js answers it)
+                    forced = True
             if not r:
                 return {"respond": None, "rule": None}
             if self.local and self._hints and not _hinted:
@@ -1098,6 +1163,8 @@ class Guard(object):
                 self._emit(lambda: self._ev("rule_match", action, info, rule_id=r.id, ref=None))
                 if ctx0 is not None:
                     self._report_event(r.id, action, info, ctx0, path)
+            if body_refused is not None:
+                return {"respond": body_refused, "rule": r.id}
             if forced:
                 return {"respond": dict(_UNREAD_RESPONSES.get(r.id, R["blocked"])), "rule": r.id}
             if not blocking:
