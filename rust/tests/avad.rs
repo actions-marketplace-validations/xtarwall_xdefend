@@ -5,6 +5,8 @@ use xdefend::__internals::json_parse;
 
 use xdefend::*;
 
+type IdFn = Arc<dyn Fn(&Info) -> Option<AvadIdentity> + Send + Sync>;
+
 fn cases() -> JsValue {
     let p = concat!(env!("CARGO_MANIFEST_DIR"), "/../conformance/avad-cases.json");
     json_parse(&std::fs::read_to_string(p).expect("conformance/avad-cases.json is in the repo")).unwrap()
@@ -118,7 +120,7 @@ fn avad_l1_buyer_test_two_events_keyed_hash_no_secret() {
 
 #[test]
 fn avad_event_identity_bad_shapes_dropped() {
-    let run = |f: Option<Arc<dyn Fn(&Info) -> Option<AvadIdentity> + Send + Sync>>| {
+    let run = |f: Option<IdFn>| {
         let evs: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
         let errs: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
         let (sink, e2) = (evs.clone(), errs.clone());
@@ -132,7 +134,7 @@ fn avad_event_identity_bad_shapes_dropped() {
     let (e, _) = run(None);
     assert!(e.identity.is_none());
     assert_eq!(e.decoy_kind.as_deref(), Some("route"));
-    let bads: Vec<Arc<dyn Fn(&Info) -> Option<AvadIdentity> + Send + Sync>> = vec![
+    let bads: Vec<IdFn> = vec![
         Arc::new(|_: &Info| Some(AvadIdentity { kind: "user".into(), hash: "alice@example.com".into(), hash_key_id: "k".into() })),
         Arc::new(|_: &Info| Some(AvadIdentity { kind: "user".into(), hash: "A".repeat(64), hash_key_id: "k".into() })),
         Arc::new(|_: &Info| Some(AvadIdentity { kind: "user".into(), hash: "a".repeat(64), hash_key_id: String::new() })),
