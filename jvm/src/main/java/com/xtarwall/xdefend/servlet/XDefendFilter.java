@@ -155,7 +155,9 @@ public class XDefendFilter implements Filter {
 
     /**
      * The paths a servlet container routes this URI on (getServletPath()+getPathInfo()): each segment's ;params
-     * stripped, then percent-decoded (UTF-8), then (second view) dot segments resolved. Empty when equal to the raw path.
+     * stripped, then percent-decoded (UTF-8), then (second view) repeated '/' merged and dot segments resolved, in that
+     * order as Tomcat's CoyoteAdapter.normalize does (XD045: "/wp-backup//.." is "/", never "/wp-backup/"). Empty when
+     * equal to the raw path.
      * %2F and %5C stay encoded (XD042B, conformance/README.md "Decoy path canonical form": they never become structure;
      * Tomcat refuses them by default), so "/admin%2Fbackup.zip" is never the view "/admin/backup.zip", as in every port.
      */
@@ -168,7 +170,7 @@ public class XDefendFilter implements Filter {
             if (s >= 0) segs[i] = segs[i].substring(0, s);
         }
         String decoded = pctDecode(String.join("/", segs));
-        String resolved = removeDots(decoded);
+        String resolved = removeDots(decoded.replaceAll("/{2,}", "/"));
         if (!decoded.equals(uri)) out.add(decoded);
         if (!resolved.equals(uri) && !resolved.equals(decoded)) out.add(resolved);
         return out;

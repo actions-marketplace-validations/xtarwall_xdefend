@@ -18,8 +18,8 @@ import org.junit.jupiter.api.Test;
  * XD042B: the decoy-path cases WITH the path views the servlet filter adds (XDefendFilter.pathViews, what a servlet
  * container routes on). conformance/decoy-path-cases.json passes no view, so this is the only replay of the JVM's
  * pathView lookup: %2F and %5C stay encoded in a view, so "/admin%2Fbackup.zip" is a miss on JVM as in every port.
- * The JVM agrees with JavaScript on every case except "...//.." spellings: RFC 3986 remove_dot_segments (the container)
- * pops the empty segment, so "/wp-backup//.." is routed as "/wp-backup/" and the view rightly hits that decoy.
+ * The JVM agrees with JavaScript on every case, "...//.." spellings included (XD045): the view merges repeated '/' before
+ * resolving dot segments, as Tomcat's CoyoteAdapter.normalize does, so "/wp-backup//.." is the view "/" and no decoy.
  */
 @SuppressWarnings("unchecked")
 class DecoyPathViewTest {
@@ -30,6 +30,9 @@ class DecoyPathViewTest {
         assertEquals(List.of(), XDefendFilter.pathViews("/admin%5Cbackup.zip"));
         assertEquals(List.of("/admin%2Fx/backup.zip"), XDefendFilter.pathViews("/admin%2F%78/backup.zip"));
         assertEquals(List.of("/admin/backup.zip"), XDefendFilter.pathViews("/admin;x/backup.zip"));
+        // XD045: "//" merges before the dots resolve (Tomcat CoyoteAdapter.normalize), so ".." pops a real segment
+        assertEquals(List.of("/"), XDefendFilter.pathViews("/wp-backup//.."));
+        assertEquals(List.of("/a/"), XDefendFilter.pathViews("/a//b//.."));
         DecoyGuard g = DecoyGuard.builder().route("d-deep", "/admin/backup.zip").build();
         for (String uri : List.of("/admin%2Fbackup.zip", "/admin%5Cbackup.zip", "/admin%2fbackup.zip", "/x/..%2Fadmin/backup.zip")) {
             Info info = Info.of("GET", uri);
@@ -46,7 +49,7 @@ class DecoyPathViewTest {
         for (Object o : (List<Object>) d.get("routes")) b.route((String) ((Map<String, Object>) o).get("decoyId"), (String) ((Map<String, Object>) o).get("path"));
         DecoyGuard g = b.build();
         List<String> bad = new ArrayList<>();
-        int withViews = 0, extra = 0;
+        int withViews = 0;
         for (Object o : (List<Object>) d.get("cases")) {
             List<Object> c = (List<Object>) o;
             String url = (String) c.get(0), want = (String) c.get(1);
@@ -59,14 +62,9 @@ class DecoyPathViewTest {
             }
             DecoyGuard.Hit h = g.inspect(info);
             String got = h == null ? null : h.decoyId;
-            if (want == null && got != null && url.contains("//..") && !url.toLowerCase(java.util.Locale.ROOT).matches(".*%(2f|5c).*")) {
-                extra++;   // RFC 3986 remove_dot_segments: "/wp-backup//.." IS "/wp-backup/" to the container (the view is its route)
-                continue;
-            }
             if (want == null ? got != null : !want.equals(got)) bad.add(url + " want " + want + " got " + got);
         }
         assertEquals(List.of(), bad.subList(0, Math.min(20, bad.size())), bad.size() + " disagree");
-        assertTrue(extra < 50, "extra container-view hits: " + extra);
         assertTrue(withViews > 1000, "cases with a path view: " + withViews);
     }
 }
