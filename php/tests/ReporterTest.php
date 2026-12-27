@@ -271,6 +271,30 @@ T::test('reporter: trap events: rule_slammed once per id, slam_blocked coalesced
     T::eq(3, $rep->traps[2][1]['count'], 'the two coalesced repeats ride along');
 });
 
+T::test('reporter: a trap table full of attacker sources never crowds out rule_slammed for a newly applied slam (W11C item 18)', static function (): void {
+    [$g, $rep] = RT::guard(['now' => static function () { return 1e12; }, 'onError' => static function ($e): void {}]);
+    $one = RT::slam('/admin', null, 'GET', 600);
+    $rep->apply(['slam' => [$one]]);
+    for ($i = 0; $i < XDefend::TRAP_SOURCES + 10; $i++) {
+        $g->decide(['method' => 'GET', 'url' => '/admin', 'headers' => ['user-agent' => 't'], 'ip' => '10.' . (($i >> 8) & 255) . '.' . ($i & 255) . '.1']);
+    }
+    $blocked = static function () use ($rep): int {
+        return count(array_filter($rep->traps, static function ($x) { return $x[0] === 'slam_blocked'; }));
+    };
+    T::eq(XDefend::TRAP_SOURCES - 1, $blocked(), 'the table is full: the first rule_slammed holds one slot');
+    $id2 = '7a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d';
+    $rep->apply(['slam' => [$one, RT::slam('/export', null, 'GET', 600, $id2)]]);
+    $refs = [];
+    foreach ($rep->traps as $x) {
+        if ($x[0] === 'rule_slammed') {
+            $refs[] = $x[1]['ref'];
+        }
+    }
+    T::eq([RT::SLAM_ID, $id2], $refs, "the new slam's notice is sent");
+    T::eq(403, RT::status($g->decide(RT::req('GET', '/admin', ['ip' => '10.200.0.1']))), 'blocking is unaffected');
+    T::eq(XDefend::TRAP_SOURCES - 1, $blocked(), 'a new attacker source is still capped');
+});
+
 T::test('reporter: reported paths are built from the raw target with ;params cut (raw and encoded), never decoded across', static function (): void {
     T::eq('/a/.env', Slam::reportPath('/a;token=x%2FS3CR3T/.env?x=1'));
     T::eq('/admin', Slam::reportPath('/admin%3Bjsessionid=abc'));

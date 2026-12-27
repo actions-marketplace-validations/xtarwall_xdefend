@@ -2153,7 +2153,8 @@ final class XDefend
             $this->trapSeen[$k][1]++;
             return;
         }
-        if ($s === null && count($this->trapSeen) >= self::TRAP_SOURCES) {
+        // rule_slammed is never crowded out by attacker sources (bounded by the slam list, once per id)
+        if ($s === null && $kind !== 'rule_slammed' && count($this->trapSeen) >= self::TRAP_SOURCES) {
             $fk = array_key_first($this->trapSeen);
             if ($t - $this->trapSeen[$fk][0] < self::TRAP_COALESCE_MS) {
                 // counted, and told at most once a second: never one onError per dropped event on the request path
