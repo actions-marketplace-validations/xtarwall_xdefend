@@ -14,6 +14,8 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -25,7 +27,7 @@ final class Contain {
     private Contain() {}
 
     static final int SEEN_MAX = 10000; // per hook: the dedupe table never grows past this (oldest key leaves first)
-    /** a rotate still in flight after this long no longer holds its key: a new canary may rotate it again */
+    /** a call still in flight after this long no longer holds its key (every kind): a new hit may run it again */
     static final double ROTATING_TTL_MS = 600_000;
     /** the sync (thread-holding) tarpit cap: default 1, never above this */
     static final int SYNC_MAX_HARD = 8;
@@ -217,11 +219,12 @@ final class Contain {
         private final Map<String, LinkedHashMap<String, Double>> seen = new HashMap<>();
         private final Map<String, double[]> win = new HashMap<>(); // kind -> {windowStart, count}
         private final Set<String> rotated = new HashSet<>();
-        /** key -> its in-flight mark (the object is the mark's identity; at = when it was taken) */
-        private final Map<String, Fly> rotating = new HashMap<>();
+        /** kind + NUL + key -> its in-flight mark, every kind (the object is the mark's identity; at = when it was taken):
+         *  an evict / isolate still running past dedupeSeconds is not started again either */
+        private final Map<String, Fly> inflight = new HashMap<>();
         private final Map<String, Integer> live = new HashMap<>();
         private final Set<Thread> running = new HashSet<>();
-        int called, deduped, dropped, failed;
+        int called, deduped, dropped, failed, rearmed;
 
         Hooks(Trap t, Consumer<Throwable> onErr, DoubleSupplier now) {
             trap = t;
@@ -262,14 +265,12 @@ final class Contain {
             double t = now.getAsDouble();
             boolean capped, stale = false;
             synchronized (this) {
-                if (kind.equals("rotate")) {
-                    Fly f = rotating.get(key);
-                    if (rotated.contains(key) || (f != null && t - f.at < ROTATING_TTL_MS)) {
-                        deduped++;
-                        return false;
-                    }
-                    stale = f != null; // a hung rotate: its mark expired; replaced below only if this call goes ahead
+                Fly f = inflight.get(fk(kind, key));
+                if ((kind.equals("rotate") && rotated.contains(key)) || (f != null && t - f.at < ROTATING_TTL_MS)) {
+                    deduped++;
+                    return false;
                 }
+                stale = f != null; // a hung call: its mark expired; replaced below only if this call goes ahead
                 LinkedHashMap<String, Double> s = seen.get(kind);
                 Double last = s.get(key);
                 if (last != null && t - last < dedupeMs) {
@@ -292,12 +293,15 @@ final class Contain {
                         it.remove();
                     }
                     s.put(key, t);
-                    if (kind.equals("rotate")) rotating.put(key, new Fly(t));
+                    inflight.put(fk(kind, key), new Fly(t));
+                    if (stale) rearmed++;
                     called++;
                 }
             }
             if (stale && !capped) {
-                onErr.accept(new IllegalStateException("live guard: contain rotate for " + key + " still in flight after " + (long) (ROTATING_TTL_MS / 1000) + "s; its mark expired, so a new canary may rotate it again"));
+                onErr.accept(new IllegalStateException(kind.equals("rotate")
+                        ? "live guard: contain rotate for " + key + " still in flight after " + (long) (ROTATING_TTL_MS / 1000) + "s; its mark expired, so a new canary may rotate it again"
+                        : "live guard: contain " + kind + " for " + key + " still in flight after " + (long) (ROTATING_TTL_MS / 1000) + "s; its mark expired, so it is started again"));
             }
             if (capped) {
                 onErr.accept(new IllegalStateException("live guard: contain " + kind + " cap (" + (long) perMinute + " a minute) reached; hook not called"));
@@ -314,13 +318,14 @@ final class Contain {
             }
         }
 
-        /** a call ended: its own rotate mark goes (fly null = whatever mark the key has; a newer mark taken after this one
-         *  expired stays); ok = rotated for good; failed counted unless already counted */
+        private static String fk(String kind, String key) { return kind + '\0' + key; }
+
+        /** a call ended: its own in-flight mark goes (fly null = whatever mark the key has; a newer mark taken after this
+         *  one expired stays); ok = a rotate rotated for good; failed counted unless already counted */
         private synchronized void done(String kind, String key, Fly fly, boolean ok, boolean countFail) {
-            if (kind.equals("rotate")) {
-                if (fly == null || rotating.get(key) == fly) rotating.remove(key);
-                if (ok) rotated.add(key);
-            }
+            String k = fk(kind, key);
+            if (fly == null || inflight.get(k) == fly) inflight.remove(k);
+            if (ok && kind.equals("rotate")) rotated.add(key);
             if (!ok && countFail) failed++;
         }
 
@@ -362,7 +367,10 @@ final class Contain {
         }
 
         private void start(Call c) {
-            final AtomicBoolean settled = new AtomicBoolean(false), timedOut = new AtomicBoolean(false);
+            // one state decides once (REVIEW-XD-PR85: settle vs timeout counted one failure twice): 0 running, 1 ended,
+            // 2 timed out (counted failed by the timer; the body's late end counts nothing)
+            final AtomicInteger state = new AtomicInteger(0);
+            final AtomicReference<ScheduledFuture<?>> timeout = new AtomicReference<>();
             final Thread[] self = new Thread[1];
             final Fly[] fly = new Fly[1];
             Runnable body = () -> {
@@ -374,8 +382,10 @@ final class Contain {
                 } catch (Throwable e) {
                     onErr.accept(e instanceof RuntimeException ? e : new IllegalStateException("live guard: contain " + c.kind + " hook failed: " + e, e));
                 } finally {
-                    settled.set(true);
-                    done(c.kind, c.key, fly[0], ok, !timedOut.get()); // a timed-out call was already counted failed
+                    boolean first = state.compareAndSet(0, 1);
+                    ScheduledFuture<?> sf = timeout.get();
+                    if (sf != null) sf.cancel(false); // never left in the shared timer queue for up to timeoutMs
+                    done(c.kind, c.key, fly[0], ok, first); // a timed-out call was already counted failed
                     synchronized (this) {
                         live.put(c.kind, live.get(c.kind) - 1);
                         running.remove(self[0]);
@@ -391,7 +401,7 @@ final class Contain {
                 th = threads.newThread(body);
                 if (th == null) throw new IllegalStateException("live guard: contain " + c.kind + " hook not started: no thread");
                 self[0] = th;
-                if (c.kind.equals("rotate")) fly[0] = rotating.get(c.key);
+                fly[0] = inflight.get(fk(c.kind, c.key));
                 live.put(c.kind, live.get(c.kind) + 1);
                 running.add(th);
             }
@@ -405,15 +415,23 @@ final class Contain {
                 throw e;
             }
             try {
-                timer().schedule(() -> {
-                    if (settled.get()) return;
-                    timedOut.set(true);
+                ScheduledFuture<?> sf = timer().schedule(() -> {
+                    if (!state.compareAndSet(0, 2)) return;
                     synchronized (this) {
                         failed++;
                     }
                     th.interrupt();
-                    onErr.accept(new IllegalStateException("live guard: contain " + c.kind + " hook still running after " + (long) timeoutMs + "ms; counted failed and interrupted"));
+                    // the app's onError never runs on the one shared timer thread (a slow one would stall every hook
+                    // timeout and async tarpit wait)
+                    Throwable e = new IllegalStateException("live guard: contain " + c.kind + " hook still running after " + (long) timeoutMs + "ms; counted failed and interrupted");
+                    try {
+                        CompletableFuture.runAsync(() -> onErr.accept(e));
+                    } catch (Throwable x) {
+                        onErr.accept(e);
+                    }
                 }, (long) timeoutMs, TimeUnit.MILLISECONDS);
+                timeout.set(sf);
+                if (state.get() != 0) sf.cancel(false); // the hook ended before the timer was stored
             } catch (Throwable e) {
                 onErr.accept(new IllegalStateException("live guard: contain hook timer not started: " + e, e)); // the hook still runs
             }
@@ -436,6 +454,7 @@ final class Contain {
             m.put("deduped", deduped);
             m.put("dropped", dropped);
             m.put("failed", failed);
+            m.put("rearmed", rearmed);
             return m;
         }
     }
@@ -505,7 +524,8 @@ final class Contain {
             AtomicBoolean freed = new AtomicBoolean(false);
             ScheduledFuture<?> sf;
             try {
-                sf = timer().schedule(() -> { f.complete(true); }, (long) delayMs, TimeUnit.MILLISECONDS);
+                // completed off the shared timer thread: the app's non-async dependents (thenRun(write)) never run on it
+                sf = timer().schedule(() -> { f.completeAsync(() -> true); }, (long) delayMs, TimeUnit.MILLISECONDS);
             } catch (Throwable e) {
                 release(k, false);
                 return CompletableFuture.completedFuture(false);

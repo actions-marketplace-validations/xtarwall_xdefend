@@ -377,4 +377,66 @@ class ContainTest {
         r.add(XDefend.create().tarpit("192.0.2.13"));
         assertEquals(List.of(false), r);
     }
+
+    @Test
+    void w11aAnEvictStillRunningIsNotStartedAgainAndAStaleHoldRearms() throws Exception {
+        AtomicInteger n = new AtomicInteger();
+        CountDownLatch release = new CountDownLatch(1);
+        Trap t = fullTrap().isolateOnRoute(List.of()).onEvict((id, ctx) -> {
+            n.incrementAndGet();
+            try {
+                release.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                // a hook that ignores interrupts
+            }
+        });
+        XDefend g = guard(t);
+        g.decide(sameOrigin("/admin-old"));
+        long until = System.currentTimeMillis() + 2000;
+        while (n.get() < 1 && System.currentTimeMillis() < until) Thread.sleep(5);
+        clock[0] += 400_000; // past dedupeSeconds (300), under the 600 s hold
+        g.decide(sameOrigin("/admin-old").ip("203.0.113.6"));
+        Thread.sleep(50);
+        assertEquals(1, n.get(), "no second evict of the same identity while the first is still running");
+        assertEquals(0, ((Map<?, ?>) g.contain().get("hooks")).get("rearmed"));
+        clock[0] += 201_000;
+        g.decide(sameOrigin("/admin-old").ip("203.0.113.7"));
+        until = System.currentTimeMillis() + 2000;
+        while (n.get() < 2 && System.currentTimeMillis() < until) Thread.sleep(5);
+        assertEquals(2, n.get());
+        assertEquals(1, ((Map<?, ?>) g.contain().get("hooks")).get("rearmed"));
+        assertTrue(errors.stream().anyMatch(e -> e.getMessage().contains("contain evict") && e.getMessage().contains("still in flight after 600s")), errors.toString());
+        release.countDown();
+        drain(g);
+    }
+
+    @Test
+    void w11aAHookThatEndsCancelsItsTimeoutAndATimeoutNeverRunsOnErrorOnTheTimerThread() throws Exception {
+        java.util.concurrent.BlockingQueue<Runnable> q = Contain.timer().getQueue();
+        int before = q.size();
+        XDefend g = guard(fullTrap().hookTimeoutMs(600_000));
+        g.decide(canaryReq());
+        drain(g);
+        Thread.sleep(20);
+        assertEquals(before, q.size(), "the ended hook's timeout task left the shared timer queue");
+        List<String> where = new CopyOnWriteArrayList<>();
+        CountDownLatch release = new CountDownLatch(1);
+        Trap t = fullTrap().hookTimeoutMs(100).onRotate((ref, ctx) -> {
+            try {
+                release.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                // interrupted at the timeout
+            }
+        });
+        XDefend g2 = XDefend.create(new Options().mode(Mode.BLOCK).decoys(decoys()).contain(true).trap(t).now(() -> clock[0])
+                .onError(e -> { if (e.getMessage() != null && e.getMessage().contains("still running after")) where.add(Thread.currentThread().getName()); }));
+        g2.decide(canaryReq().ip("198.51.100.90"));
+        long until = System.currentTimeMillis() + 3000;
+        while (where.isEmpty() && System.currentTimeMillis() < until) Thread.sleep(10);
+        release.countDown();
+        drain(g2);
+        assertEquals(1, where.size());
+        assertNotEquals("xdefend-contain-timer", where.get(0), "a slow onError must not stall every hook timeout and tarpit wait");
+        assertEquals(1, ((Map<?, ?>) g2.contain().get("hooks")).get("failed"), "a timed-out call is counted failed once");
+    }
 }
