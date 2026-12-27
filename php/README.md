@@ -1,7 +1,8 @@
 # XDefend for PHP
 
 The XDefend in-app request guard for PHP 8.2+, with the same decisions as the JavaScript guard (`conformance/cases.json`,
-100%). No dependencies, no network code: every request is checked in your own PHP process and nothing leaves it.
+100%). No dependencies, no network code: every request is checked in your own PHP process and nothing leaves it (an optional
+console reporter, a separate package, is the only part that sends anything).
 
 - **observe** (the default): a match lets the request through and is recorded (one exception: a request to a decoy
   route is still answered 404 by the guard; the toucher is never blocked in observe mode).
@@ -499,6 +500,72 @@ $guard = XDefend\XDefend::create([
   own worker); in a single long-running process without APCu there is no wait unless you set `maxConcurrent` (then it
   caps that process). Never under `php -S`. No free slot = no wait.
 - `$guard->contain()` returns `['on', 'tarpit', 'hooks']` (counters). No network code is added.
+
+## Console reporting and slam (opt-in, needs a reporter)
+
+The core package still has **no network code** (a test scans `src/` for any socket, curl or URL read). With
+`'reporter' => $r` (any `XDefend\Reporter`: attach / event / trap / tick / pull / drain) the guard hands each rule
+match to that object as a PII-light array (`ip`, `asn`, `country`, `userAgent` <= 512, `method`, `path`: built from the
+raw target with the query and every raw or encoded `;params` cut; never a body, query, cookie or other header) and
+applies only answers the reporter verified and handed back through its `XDefend\Sink`, bounded again: `mode`
+(`observe` / `block`; never block with `allowBlock => false`), the console toggles in `disable`, at most 1,000
+`block` addresses for 1 s .. a day (in their own table, also with a shared store: the store's decoy-block caps never
+apply to them and they never use its room), and, only with `'trap' => ['slam' => true]`, the slam list. `consoleUrl`,
+`orgId`, `tripKey` and `fetch` on the guard are refused: they belong to the network plug-in
+`xtarwall/xdefend-console` (php/console, not on Packagist yet; see below). New methods: `pull()`, `drain($seconds)`, `slam()`,
+`consoleDisabled()`, `local()`.
+
+- **Slam** (as guard.js and the Go / JVM / Rust / Ruby ports; `conformance/slam-cases.json` is replayed whole): a
+  proven path + method (HEAD hits a GET slam) is denied in any mode, compared over every reading (R1/R2 and both raw
+  `;params` readings) under the folds F1 (JS `toLowerCase`, İ and final sigma) / F2 / F3; the folds come from
+  `resources/case.txt` (V8's case data, written by `resources/gen-case.mjs`), so they need no mbstring or intl. A
+  slammed rule blocks in observe mode too. While any slam is active a raw `#` or a path past the cap is refused;
+  while a slammed rule (or path slam) covers the request a query past the cap or an absolute form read two ways is
+  refused, and so is any rule-engine error (403 whatever the toggles say). `rule_slammed` goes once per id and trap
+  events one per (kind, source, slam) a minute with a count. `'caseSensitivePaths' => true` under `trap` compares
+  case-preserved paths.
+- **Body refusals under a slammed body rule** (`money.negative-amount`, `ssrf.metadata-host`): observe mode applies
+  the block-mode answers (413 / 415 / 403), and a body no rule could read whole is 403 `body.unscanned` in any mode: a
+  body past `maxBody`, nested past 10,000 or cyclic, an opaque binary body or multipart part, a body shorter than its
+  Content-Length or with no input, and a mark an operator toggle dropped. With body inspection off a slammed body rule
+  is never a refusal; `onError` is told once per slam. Without a slam nothing changes.
+- **Per-request PHP:** under PHP-FPM / mod_php / CGI the guard is built afresh per request, so console state (mode,
+  toggles, slams; blocks like decoy blocks) is carried to later requests through the shared store (`sharedState`,
+  APCu or a folder: one locked `console` record, merged per field, kept 7 days). Without a store there, `onError` is told once that console answers
+  hold for the request that pulled them only.
+- **Front controllers:** a path slam on `/admin` also covers `/index.php/admin`, `/a.php/../index.php/admin`
+  (`%2e%2e` too) and `/x.php/index.php/admin`: after dot segments are resolved and `;params` cut, the path after EVERY
+  `*.php` segment of every reading is read too, as Symfony / Laravel `getPathInfo()`, plain `PATH_INFO` and nginx
+  `try_files` route it.
+
+### xtarwall/xdefend-console (php/console): the network plug-in
+
+```php
+$reporter = new XDefend\Console\Reporter(['consoleUrl' => 'https://<your console>', 'orgId' => '<uuid>', 'tripKey' => '<base64url>']);
+$guard = XDefend\XDefend::create(['reporter' => $reporter, 'trap' => ['slam' => true], 'sharedState' => true]);
+$decoys = new XDefend\Console\DecoyReporter(['reportUrl' => 'https://<your console>/...', 'orgId' => '<uuid>', 'tripKey' => '<base64url>']);
+$decoys->trip('decoy-id', ['ip' => $ip, 'headers' => $headers, 'method' => 'GET', 'url' => $_SERVER['REQUEST_URI']]);
+```
+
+Requires `xtarwall/xdefend` >= 0.1.11 and ext-curl. The guard's calls only queue; the reporter sends at **shutdown,
+after the response** (`fastcgi_finish_request()` first under PHP-FPM, `litespeed_finish_request()` under LiteSpeed;
+`'finishRequest' => false` turns that off), within ONE deadline (`timeoutMs`, default 3 s, over connect, TLS and the
+whole answer). curl never uses a proxy (http_proxy / https_proxy / ALL_PROXY ignored), never follows a redirect, speaks
+http / https only, asks for identity encoding and cuts an answer past 1 MB. The pull has its own slot: a stalled event
+POST never delays sending it (its answer is applied when that round's sends end, within `timeoutMs`). Answers apply only when the signature verifies over the exact bytes, inside +-300 s, for your org,
+and each field only when it is not older than the newest answer that carried it.
+
+Under PHP-FPM / mod_php / CGI the shared store (`sharedState`, the same folder or APCu as the guard) carries the pull
+gate (one pull per `pullSeconds` for the whole app), the answer watermarks, the coalescing windows (the first event of
+a rule, action and source is sent, repeats inside `coalesceMs` are counted there and sent later as one batch), the retry
+queue (same event id) and the drop counts, each under its record lock with no network call inside it. Caps: 5,000
+sources waiting, 312 per /24 | /48 and 500 per /16 | /32, 256 trap events, 256 retries; decoys: 256 outstanding (16 per
+/24 | /48, 25 per /16 | /32, the last 16 for quiet networks), 5,000 coalescing windows, windowless touches 2/s per
+network (burst 4), 50/s in all, 10/s quiet reserve.
+
+**Long-running servers** (RoadRunner, Swoole / OpenSwoole, FrankenPHP worker mode, ReactPHP, AMPHP): one guard and
+reporter live for many requests and shutdown runs only when the worker exits, so call `$guard->drain(0.5)` (or a
+timer) after each response; `sharedState` may stay off there (state lives in the object).
 
 ## How it reads the body
 

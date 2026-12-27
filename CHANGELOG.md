@@ -19,6 +19,36 @@
     and linux/arm64 on native runners; only on a `vX.Y.Z` tag that matches package.json (never the moving `v1` tag) it
     pushes each platform by digest, smokes that digest, joins them into `ghcr.io/xtarwall/xdefend-front:<version>` and
     `:0`, attests it, and never overwrites a released version.
+- **Console reporting + slam in the PHP core (XD039; Composer `xtarwall/xdefend`, needs 0.1.11).** Still no network
+  code in `php/src` (a test scans it for sockets, curl and URL reads, and for any use of the console package).
+  - `'reporter' => $r` takes an `XDefend\Reporter` (attach / event / trap / tick / pull / drain): each rule match as a
+    PII-light array (path from the raw target, every raw or encoded `;params` cut) and answers applied only through
+    its `XDefend\Sink` after the reporter verified them, bounded again (mode, console toggles, at most 1,000 blocks
+    for 1 s .. a day in their own table, never under the shared store's decoy-block caps, and with `'trap' => ['slam' => true]` the slam list). New: `pull()`, `drain()`, `slam()`,
+    `consoleDisabled()`, `local()`. `consoleUrl` / `orgId` / `tripKey` / `fetch` stay refused; `trap.slam` is no
+    longer refused.
+  - Slam as guard.js and the Go / JVM / Rust / Ruby ports, `conformance/slam-cases.json` replayed whole; folds from a
+    V8 case table (`php/resources/case.txt`, `gen-case.mjs`), so `php -n` folds İ and final sigma as JS does. Any
+    rule-engine error while a slammed rule covers the request is 403 whatever the toggles; an unbuilt request too.
+  - Under a slammed body rule observe mode applies the block-mode body refusals (413 / 415 / 403), also for a body cut
+    at maxBody, nested past 10,000 or cyclic, an opaque binary body or part, a short body or no input (new adapter mark
+    `bodyUnread`), and when an operator toggle dropped that answer. body.unscanned and response tripwire hits reach
+    the reporter too; an identity deny never does.
+  - Console state is carried across requests (PHP-FPM / mod_php / CGI) through the shared store (one `console`
+    record, merged per field under its lock, with a 7-day life); console blocks have their own table (checked next to
+    the decoy blocks, never in a source's record, never using its room; a local block is always exported), and a slam
+    keeps its raw path so a reload never decodes it twice. A path slam also covers the front controller
+    (`/index.php/admin`, dot segments and `%2e%2e` resolved first, the rest after every `*.php` segment). The shared
+    store refuses a record over 256 KB instead of storing one that reads back empty. Without a store there `onError`
+    is told once.
+  - New Composer package **`xtarwall/xdefend-console` 0.1.0** (php/console, needs `xtarwall/xdefend` >= 0.1.11 and
+    ext-curl; not on Packagist yet): `XDefend\Console\Reporter` and `DecoyReporter`, sent at shutdown after the
+    response within one deadline; no proxy, no redirect, http/https only, identity encoding, 1 MB cut; reserved pull
+    slot; pull gate, watermarks, coalescing windows, retries (same event id) and drop counts in the shared store under
+    its lock, so PHP-FPM never pulls or POSTs on every request (a store that fails or a pull record that cannot be
+    read means no pull and no answer applied, never a pull per request). The event and decoy records stay under
+    their byte budget (each network a byte share as well as a row share; the decoy retry queue counted in bytes;
+    decoyId cut at 128). CI checks the console's declared core floor.
 
 - **Console reporting + slam in the Ruby core (XD038; gem `xdefend`, needs 0.1.11).** Still no network code in the gem
   (a test scans `lib/` and what `require "xdefend"` loads).

@@ -93,8 +93,8 @@ T::test('contain: off by default; all three switches needed; the decide() answer
     T::eq(['respond' => ['status' => 404, 'text' => 'Not Found'], 'rule' => null], $plain->decide(xcReq('203.0.113.11', '/admin/backup.zip')));
 });
 
-T::test('contain: trap options are checked (slam is local-only, unknown names and non-callable hooks throw)', static function (): void {
-    foreach ([['slam' => true], ['onEvict' => 'nope'], ['bogus' => 1]] as $t) {
+T::test('contain: trap options are checked (unknown names and non-callable hooks throw; slam belongs to the console side)', static function (): void {
+    foreach ([['onEvict' => 'nope'], ['bogus' => 1]] as $t) {
         $threw = false;
         try {
             XDefend::create(['mode' => 'block', 'contain' => true, 'trap' => $t, 'sharedState' => false]);
