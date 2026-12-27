@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.1.11 (27 December 2026)
+
+Core 0.1.11 in every registry; the Rust crate is 0.6.0 (`Canary`, `DecoyHit` and `Event` gained a field, `mint` feature).
+The Rust console crate now depends on xdefend 0.6.0. Maven `com.xtarwall:xdefend-console` starts at 0.1.0; the npm
+console plug-in `@xtarwall/xdefend-console` is 0.1.3. The front door (`xdefend-front` command and the GHCR image) ships
+from this release.
+
 - **Canary locations in every library port** (Python, Go, Rust, PHP, Ruby, Java/Kotlin, .NET, as the JavaScript reference;
   the front door has no canary locations yet: its `XDEFEND_CANARY_KEYS` canaries carry none): the
   optional canary `location`, refused at config time (unknown, wrong case, empty, non-string, one sha256 with two

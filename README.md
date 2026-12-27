@@ -661,12 +661,12 @@ On Maven Central as `com.xtarwall:xdefend`:
 <dependency>
   <groupId>com.xtarwall</groupId>
   <artifactId>xdefend</artifactId>
-  <version>0.1.10</version>
+  <version>0.1.11</version>
 </dependency>
 ```
 
 ```kotlin
-implementation("com.xtarwall:xdefend:0.1.10") // Gradle
+implementation("com.xtarwall:xdefend:0.1.11") // Gradle
 ```
 
 Or build it from `jvm/` with `mvn install`.
@@ -929,10 +929,10 @@ cannot change), with no change to the app:
   [front/README.md](front/README.md#when-xdefend-is-down-or-slow).
 
 ```sh
-# npm (Node 20+): the xdefend-front command, in @xtarwall/xdefend from the next tagged release after 0.1.10
+# npm (Node 20+): the xdefend-front command, in @xtarwall/xdefend from 0.1.11
 XDEFEND_UPSTREAM=http://127.0.0.1:8000 npx -p @xtarwall/xdefend xdefend-front
 
-# container image: ghcr.io/xtarwall/xdefend-front appears from the next tagged release (linux/amd64 and linux/arm64)
+# container image: ghcr.io/xtarwall/xdefend-front from 0.1.11 (linux/amd64 and linux/arm64)
 docker run -p 8080:8080 -e XDEFEND_UPSTREAM=http://your-app:8000 -e XDEFEND_MODE=observe ghcr.io/xtarwall/xdefend-front:0
 
 # or build the image from a checkout today

@@ -4,7 +4,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>com.xtarwall</groupId>
   <artifactId>xdefend-console</artifactId>
-  <version>0.1.9</version>
+  <version>0.1.0</version>
   <packaging>jar</packaging>
   <name>XDefend console plug-in for the JVM</name>
   <description>The Xtarwall console plug-in for the XDefend JVM guard (com.xtarwall:xdefend): signed events, pulls, slam trap events and decoy touches to your console, verified console answers back. The only XDefend JVM code that talks to the network. JDK only (java.net.http), no proxy, no redirects. Guide: https://github.com/xtarwall/xdefend/blob/main/jvm/console/README.md</description>
