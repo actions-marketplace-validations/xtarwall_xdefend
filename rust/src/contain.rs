@@ -348,8 +348,7 @@ impl Hooks {
         if !self.has(kind) {
             return false;
         }
-        let mut stale = false;
-        let capped = {
+        let (capped, stale) = {
             let mut st = self.lock();
             let st = &mut *st;
             let fly = st.inflight.get(&(kind, key.to_string())).map(|f| f.0);
@@ -357,7 +356,7 @@ impl Hooks {
                 st.stats.deduped += 1;
                 return false;
             }
-            stale = fly.is_some(); // a hung call: its mark expired; replaced below only if this call goes ahead
+            let stale = fly.is_some(); // a hung call: its mark expired; replaced below only if this call goes ahead
             let hs = st.per.get_mut(kind).expect("kind");
             if let Some(last) = hs.seen.get(key) {
                 if now - last < self.dedupe_ms {
@@ -371,7 +370,7 @@ impl Hooks {
             }
             if hs.win_n >= self.per_minute {
                 st.stats.dropped += 1;
-                true
+                (true, stale)
             } else {
                 hs.win_n += 1.0;
                 if hs.seen.remove(key).is_some() {
@@ -391,7 +390,7 @@ impl Hooks {
                     st.stats.rearmed += 1;
                 }
                 st.stats.called += 1;
-                false
+                (false, stale)
             }
         };
         if stale && !capped {
