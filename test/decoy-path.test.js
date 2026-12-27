@@ -111,7 +111,9 @@ test("decoy path (XD042B): a route that is not already canonical is refused at c
   }
   // the reviewer's repro: "/..;/" used to canonicalise to "/" and trap the homepage
   assert.throws(() => createDecoyGuard({ routes: [{ decoyId: "x", path: "/..;/" }] }), /resolves to "\/"/);
-  for (const path of ["/..;/", "/%2e%2e", "/;", "/.;/admin", "//admin", "/a/../admin"]) assert.ok(d.routeChecks.some(([p, r]) => p === path && r), path);
+  for (const path of ["/..;/", "/%2e%2e", "/;", "/.;/admin", "//admin", "/a/../admin", "/"]) assert.ok(d.routeChecks.some(([p, r]) => p === path && r), path);
+  // XD045: "/" is canonical but traps the homepage by explicit config: refused too, in the same error family
+  assert.throws(() => createDecoyGuard({ routes: [{ decoyId: "home", path: "/" }] }), /^Error: decoy guard: route "\/" is the site root/);
   // ignoreCase never refuses a cased route (the check keeps case)
   assert.doesNotThrow(() => createDecoyGuard({ routes: [{ decoyId: "u", path: "/Old-Admin" }], ignoreCase: true }));
 });

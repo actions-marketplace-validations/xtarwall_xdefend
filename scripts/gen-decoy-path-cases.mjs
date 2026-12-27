@@ -63,7 +63,7 @@ const ROUTE_CHECKS = ["/..;/", "/%2e%2e", "/;", "/.;/admin", "//admin", "/a/../a
   "/", "/admin-old", "/wp-backup/", "/admin/backup.zip", "/Old-Admin", "/admin%2Fold", "/admin%2fold", "/a%3Bb", "/admin%5Cbackup", "/a\\b",
   "/.env", "/.git/config", "/..a", "/a..", "/a.", "/%20x", "/wp-admin-old", "/backup.zip", "/admin%25", "/%2561dmin", "/%G1", "/é"];
 // the card's routes: the generator stops if client.js ever accepts one of them
-const MUST_REFUSE = ["/..;/", "/%2e%2e", "/;", "/.;/admin", "//admin", "/a/../admin"];
+const MUST_REFUSE = ["/..;/", "/%2e%2e", "/;", "/.;/admin", "//admin", "/a/../admin", "/"];   // XD045: "/" traps the homepage
 
 function routeChecks() {
   return ROUTE_CHECKS.map((path) => {

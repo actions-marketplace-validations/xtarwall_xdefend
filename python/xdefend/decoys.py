@@ -106,6 +106,9 @@ def _refuse_non_canonical_route(path):
     and the front door (conformance/decoy-path-cases.json routeChecks)."""
     import json
     r = str(path)
+    # XD045: "/" is canonical, but a decoy there traps every visitor of the homepage (by explicit config): refused too
+    if r == "/":
+        raise ValueError('decoy guard: route "/" is the site root: every visitor of the homepage would be trapped; configure a path no real visitor uses, such as "/admin-old"')
     c = canonical_decoy_path(r)
     if c != r:
         q = lambda v: json.dumps(v, ensure_ascii=False)

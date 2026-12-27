@@ -445,6 +445,8 @@ public sealed class DecoyGuard
     /// message in all 8 ports and the front door (conformance/decoy-path-cases.json routeChecks).</summary>
     internal static void RefuseNonCanonicalRoute(string r)
     {
+        // XD045: "/" is canonical, but a decoy there traps every visitor of the homepage (by explicit config): refused too
+        if (string.Equals(r, "/", StringComparison.Ordinal)) throw new ArgumentException("decoy guard: route \"/\" is the site root: every visitor of the homepage would be trapped; configure a path no real visitor uses, such as \"/admin-old\"");
         string c = CanonicalPath(r);
         if (!string.Equals(c, r, StringComparison.Ordinal))
             throw new ArgumentException("decoy guard: route " + Js.jsonStringify(r) + " is not a plain path: it resolves to " + Js.jsonStringify(c)

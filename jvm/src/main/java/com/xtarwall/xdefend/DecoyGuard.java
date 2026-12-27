@@ -396,6 +396,8 @@ public final class DecoyGuard {
      *  would make it trap that other path ("/..;/" -> "/", "/.;/admin" -> "/admin"). The same rule and message in all 8
      *  ports and the front door (conformance/decoy-path-cases.json routeChecks). */
     static void refuseNonCanonicalRoute(String r) {
+        // XD045: "/" is canonical, but a decoy there traps every visitor of the homepage (by explicit config): refused too
+        if (r.equals("/")) throw new IllegalArgumentException("decoy guard: route \"/\" is the site root: every visitor of the homepage would be trapped; configure a path no real visitor uses, such as \"/admin-old\"");
         String c = canonicalPath(r);
         if (!c.equals(r)) throw new IllegalArgumentException("decoy guard: route " + Js.jsonStringify(r) + " is not a plain path: it resolves to "
                 + Js.jsonStringify(c) + " (dot segments, ';' parameters, repeated '/' and %XX of unreserved characters are resolved before matching), so requests to "

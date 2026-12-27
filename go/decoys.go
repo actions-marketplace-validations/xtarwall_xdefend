@@ -9,6 +9,7 @@ package xdefend
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -318,6 +319,10 @@ func (d *DecoyGuard) RecordRead(ref string, info Info) bool {
 // time: the canonical lookup would make it trap that other path ("/..;/" -> "/", "/.;/admin" -> "/admin"). The same rule
 // and message in all 8 ports and the front door (conformance/decoy-path-cases.json routeChecks).
 func refuseNonCanonicalRoute(r string) error {
+	// XD045: "/" is canonical, but a decoy there traps every visitor of the homepage (by explicit config): refused too
+	if r == "/" {
+		return errors.New(`decoy guard: route "/" is the site root: every visitor of the homepage would be trapped; configure a path no real visitor uses, such as "/admin-old"`)
+	}
 	if c := canonicalDecoyPath(r); c != r {
 		return fmt.Errorf("decoy guard: route %s is not a plain path: it resolves to %s (dot segments, ';' parameters, repeated '/' and %%XX of unreserved characters are resolved before matching), so requests to %s would be trapped; configure the resolved path itself", jsonStringify(r), jsonStringify(c), jsonStringify(c))
 	}

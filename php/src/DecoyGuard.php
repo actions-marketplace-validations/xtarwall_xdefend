@@ -338,6 +338,10 @@ final class DecoyGuard
      */
     private static function refuseNonCanonicalRoute(string $r): void
     {
+        // XD045: "/" is canonical, but a decoy there traps every visitor of the homepage (by explicit config): refused too
+        if ($r === '/') {
+            throw new \InvalidArgumentException('decoy guard: route "/" is the site root: every visitor of the homepage would be trapped; configure a path no real visitor uses, such as "/admin-old"');
+        }
         $c = self::canonicalPath($r);
         if ($c !== $r) {
             $q = static fn (string $v): string => (string) json_encode($v, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);

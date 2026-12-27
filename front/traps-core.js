@@ -102,6 +102,8 @@ function routePath(from, i, p) {
   }
   // XD042B: the decoy guard also matches a route by its canonical form, so a route that is not already canonical would
   // trap another path: "/..;/", "/%2e%2e" and "/;" resolve to "/" (every visitor of the homepage), "/.;/admin" to "/admin"
+  // XD045: "/" is canonical, but a decoy there traps every visitor of the homepage (by explicit config): refused too
+  if (p === "/") fail(`${from}: entry ${i + 1} ("/") is the site root: every visitor of the homepage would be trapped; configure a path no real visitor uses, such as /admin-old`);
   const c = canonicalRoute(p);
   if (c !== p) fail(`${from}: entry ${i + 1} (${JSON.stringify(p)}) resolves to ${JSON.stringify(c)} once dot segments, ';' parameters, repeated '/' and %XX of unreserved characters are resolved, so requests to ${JSON.stringify(c)} would be trapped: configure the resolved path itself`);
   return p.length > 1 ? p.replace(/\/+$/, "") || "/" : p;   // "/trap/" is stored as "/trap": the request matches with or without the '/'
