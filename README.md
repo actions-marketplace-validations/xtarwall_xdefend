@@ -393,8 +393,8 @@ only, never request data. `hints: false` turns it off.
 ## Open agent-defence spec (AVAD 0.2) level 1
 
 [AVAD](https://github.com/xtarwall/agent-defence-spec) is an open, vendor-neutral draft spec for how an app records and
-answers an AI attacker agent. **AVAD 0.2 L1 (Detect): met in the JavaScript, Python, Go and Rust packages on this branch,
-not yet released; not yet met in the PHP, Ruby, Java/Kotlin and .NET packages** (their guards do not yet name the decoy
+answers an AI attacker agent. **AVAD 0.2 L1 (Detect): met in the JavaScript, Python, Go, Rust, PHP and Ruby packages on this
+branch, not yet released; not yet met in the Java/Kotlin and .NET packages** (their guards do not yet name the decoy
 kind or take an event identity, and they have no `toAvad`). Level 1 asks for:
 
 - at least one canary key and one decoy route (`createDecoyGuard`);
@@ -428,7 +428,10 @@ const guard = createLiveGuard({
 ```
 
 Python: `to_avad`, `avad_identity`, `event_identity=`. Go: `ToAVAD`, `AvadIdentityOf`, `Options.EventIdentity`. Rust:
-`to_avad`, `avad_identity`, `Options::event_identity`. All of them replay `conformance/avad-cases.json` (generated from
+`to_avad`, `avad_identity`, `Options::event_identity`. PHP: `Avad::toAvad`, `Identity::avadIdentity`, `'eventIdentity' =>`
+(a Generator, Fiber or promise object it returns is never run: no identity, onError told). Ruby: `XDefend.to_avad`,
+`XDefend.avad_identity`, `event_identity:` (only a Hash is kept; a Thread, Fiber or Enumerator is never joined or
+resumed). All of them replay `conformance/avad-cases.json` (generated from
 `avad.js`: `node scripts/gen-avad-cases.mjs`) and the spec's own L1 buyer test (touch the decoy route, present the
 canary, see two events with the right fields, a keyed hash and no secret).
 
