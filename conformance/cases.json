@@ -10023,6 +10023,257 @@
     "rule": null
    },
    "matches": []
+  },
+  {
+   "id": "r0410",
+   "source": "edge",
+   "request": {
+    "method": "GET",
+    "url": "/admin-old;jsessionid=x",
+    "headers": {},
+    "ip": "198.51.100.160"
+   },
+   "observe": {
+    "respond": {
+     "status": 404,
+     "text": "Not Found"
+    },
+    "rule": null
+   },
+   "block": {
+    "respond": {
+     "status": 404,
+     "text": "Not Found"
+    },
+    "rule": null
+   },
+   "matches": []
+  },
+  {
+   "id": "r0411",
+   "source": "edge",
+   "request": {
+    "method": "GET",
+    "url": "/admin-old%3Bjsessionid=x",
+    "headers": {},
+    "ip": "198.51.100.161"
+   },
+   "observe": {
+    "respond": {
+     "status": 404,
+     "text": "Not Found"
+    },
+    "rule": null
+   },
+   "block": {
+    "respond": {
+     "status": 404,
+     "text": "Not Found"
+    },
+    "rule": null
+   },
+   "matches": []
+  },
+  {
+   "id": "r0412",
+   "source": "edge",
+   "request": {
+    "method": "GET",
+    "url": "/admin-old%3btoken=y?q=1",
+    "headers": {},
+    "ip": "198.51.100.162"
+   },
+   "observe": {
+    "respond": {
+     "status": 404,
+     "text": "Not Found"
+    },
+    "rule": null
+   },
+   "block": {
+    "respond": {
+     "status": 404,
+     "text": "Not Found"
+    },
+    "rule": null
+   },
+   "matches": []
+  },
+  {
+   "id": "r0413",
+   "source": "edge",
+   "request": {
+    "method": "GET",
+    "url": "/admin-old%253Bx",
+    "headers": {},
+    "ip": "198.51.100.163"
+   },
+   "observe": {
+    "respond": {
+     "status": 404,
+     "text": "Not Found"
+    },
+    "rule": null
+   },
+   "block": {
+    "respond": {
+     "status": 404,
+     "text": "Not Found"
+    },
+    "rule": null
+   },
+   "matches": []
+  },
+  {
+   "id": "r0414",
+   "source": "edge",
+   "request": {
+    "method": "GET",
+    "url": "/wp-backup/;jsessionid=x",
+    "headers": {},
+    "ip": "198.51.100.164"
+   },
+   "observe": {
+    "respond": {
+     "status": 404,
+     "text": "Not Found"
+    },
+    "rule": null
+   },
+   "block": {
+    "respond": {
+     "status": 404,
+     "text": "Not Found"
+    },
+    "rule": null
+   },
+   "matches": []
+  },
+  {
+   "id": "r0415",
+   "source": "edge",
+   "request": {
+    "method": "GET",
+    "url": "/admin-old;a=1/",
+    "headers": {},
+    "ip": "198.51.100.165"
+   },
+   "observe": {
+    "respond": {
+     "status": 404,
+     "text": "Not Found"
+    },
+    "rule": null
+   },
+   "block": {
+    "respond": {
+     "status": 404,
+     "text": "Not Found"
+    },
+    "rule": null
+   },
+   "matches": []
+  },
+  {
+   "id": "r0416",
+   "source": "edge",
+   "request": {
+    "method": "GET",
+    "url": "https://h.test/admin-old;jsessionid=x",
+    "headers": {},
+    "ip": "198.51.100.166"
+   },
+   "observe": {
+    "respond": {
+     "status": 404,
+     "text": "Not Found"
+    },
+    "rule": null
+   },
+   "block": {
+    "respond": {
+     "status": 404,
+     "text": "Not Found"
+    },
+    "rule": null
+   },
+   "matches": []
+  },
+  {
+   "id": "r0417",
+   "source": "edge",
+   "request": {
+    "method": "GET",
+    "url": "/admin-old.bak;jsessionid=x",
+    "headers": {},
+    "ip": "198.51.100.167"
+   },
+   "observe": {
+    "respond": null,
+    "rule": null
+   },
+   "block": {
+    "respond": null,
+    "rule": null
+   },
+   "matches": []
+  },
+  {
+   "id": "r0418",
+   "source": "edge",
+   "request": {
+    "method": "GET",
+    "url": "/admin-oldx%3Bx",
+    "headers": {},
+    "ip": "198.51.100.168"
+   },
+   "observe": {
+    "respond": null,
+    "rule": null
+   },
+   "block": {
+    "respond": null,
+    "rule": null
+   },
+   "matches": []
+  },
+  {
+   "id": "r0419",
+   "source": "edge",
+   "request": {
+    "method": "GET",
+    "url": "/admin-old/x;y",
+    "headers": {},
+    "ip": "198.51.100.169"
+   },
+   "observe": {
+    "respond": null,
+    "rule": null
+   },
+   "block": {
+    "respond": null,
+    "rule": null
+   },
+   "matches": []
+  },
+  {
+   "id": "r0420",
+   "source": "edge",
+   "request": {
+    "method": "GET",
+    "url": "/x;y/admin-old",
+    "headers": {},
+    "ip": "198.51.100.170"
+   },
+   "observe": {
+    "respond": null,
+    "rule": null
+   },
+   "block": {
+    "respond": null,
+    "rule": null
+   },
+   "matches": []
   }
  ],
  "sequences": [
@@ -15255,6 +15506,101 @@
     "parts": [
      "b=c=d"
     ],
+    "malformed": false
+   },
+   {
+    "url": "/admin-old;jsessionid=x",
+    "path": "/admin-old;jsessionid=x",
+    "query": "",
+    "params": [],
+    "parts": [],
+    "malformed": false
+   },
+   {
+    "url": "/admin-old%3Bjsessionid=x",
+    "path": "/admin-old;jsessionid=x",
+    "query": "",
+    "params": [],
+    "parts": [],
+    "malformed": false
+   },
+   {
+    "url": "/admin-old%3btoken=y?q=1",
+    "path": "/admin-old;token=y",
+    "query": "q=1",
+    "params": [
+     [
+      "q",
+      "1"
+     ]
+    ],
+    "parts": [
+     "q=1"
+    ],
+    "malformed": false
+   },
+   {
+    "url": "/admin-old%253Bx",
+    "path": "/admin-old%3Bx",
+    "query": "",
+    "params": [],
+    "parts": [],
+    "malformed": false
+   },
+   {
+    "url": "/wp-backup/;jsessionid=x",
+    "path": "/wp-backup/;jsessionid=x",
+    "query": "",
+    "params": [],
+    "parts": [],
+    "malformed": false
+   },
+   {
+    "url": "/admin-old;a=1/",
+    "path": "/admin-old;a=1/",
+    "query": "",
+    "params": [],
+    "parts": [],
+    "malformed": false
+   },
+   {
+    "url": "https://h.test/admin-old;jsessionid=x",
+    "path": "/admin-old;jsessionid=x",
+    "query": "",
+    "params": [],
+    "parts": [],
+    "malformed": false
+   },
+   {
+    "url": "/admin-old.bak;jsessionid=x",
+    "path": "/admin-old.bak;jsessionid=x",
+    "query": "",
+    "params": [],
+    "parts": [],
+    "malformed": false
+   },
+   {
+    "url": "/admin-oldx%3Bx",
+    "path": "/admin-oldx;x",
+    "query": "",
+    "params": [],
+    "parts": [],
+    "malformed": false
+   },
+   {
+    "url": "/admin-old/x;y",
+    "path": "/admin-old/x;y",
+    "query": "",
+    "params": [],
+    "parts": [],
+    "malformed": false
+   },
+   {
+    "url": "/x;y/admin-old",
+    "path": "/x;y/admin-old",
+    "query": "",
+    "params": [],
+    "parts": [],
     "malformed": false
    }
   ],

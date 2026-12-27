@@ -26,6 +26,9 @@ def canary_sha256(value):
     return hashlib.sha256(str(value).encode("utf-8", "surrogatepass")).hexdigest()
 
 
+_RAW_PARAM = re.compile(r";|%(?:25)*3b", re.I)  # a raw or encoded ';' (guard.py cut_raw_params)
+
+
 def _path_only(url):
     s = url if isinstance(url, str) and url else "/"
     if is_absolute_target(s):
@@ -121,6 +124,12 @@ class DecoyGuard(object):
         r = self._routes.get(p)
         if r is None and len(p) > 1 and p.endswith("/"):
             r = self._routes.get(p[:-1])
+        # each RAW segment's path parameter (";jsessionid=x", "%3Btoken=y") cut before matching: only an exact route after the cut
+        c = "/".join(_RAW_PARAM.split(seg, 1)[0] for seg in p.split("/"))
+        if r is None and c != p:
+            r = self._routes.get(c)
+            if r is None and len(c) > 1 and c.endswith("/"):
+                r = self._routes.get(c[:-1])
         if r is not None:
             return {"decoyId": r, "kind": "route"}
         if self._canaries:

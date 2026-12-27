@@ -21,9 +21,15 @@ test("decoy path: spellings an upstream routes to the same handler all hit the d
 
 test("decoy path: reserved escapes keep their meaning, and other paths never match", async () => {
   const g = guard();
-  for (const url of ["/wp-admin-old%3Fx", "/wp-admin-old%23", "/wp-admin-old%3bx", "/wp-admin-old%2577", "/wp-admin-older", "/wp-admin-old/x", "/wp-admin", "/", "/x/wp-admin-old", "/wp-admin-old..", "/%2577p-admin-old"]) {
+  for (const url of ["/wp-admin-old%3Fx", "/wp-admin-old%23", "/wp-admin-old%2577", "/wp-admin-older", "/wp-admin-old/x", "/wp-admin", "/", "/x/wp-admin-old", "/wp-admin-old..", "/%2577p-admin-old"]) {
     assert.equal(await hit(g, url), null, url);
   }
+});
+
+test("decoy path: a path parameter in a raw segment (';' or an encoded one, %3B / %3b / %253B) is cut before matching, as every port does", async () => {
+  const g = guard();
+  for (const url of ["/wp-admin-old%3bx", "/wp-admin-old%3Bjsessionid=AB12", "/wp-admin-old%253Bx", "/wp-backup/%3Bx"]) assert.ok(["d1", "d2"].includes(await hit(g, url)), url);
+  for (const url of ["/wp-admin-old.bak%3Bx", "/wp-admin-oldx;x", "/wp-admin-old/x%3By", "/x%3By/wp-admin-old"]) assert.equal(await hit(g, url), null, url);
 });
 
 test("decoy path: case is folded only with ignoreCase (the library default stays case-sensitive, as conformance pins)", async () => {

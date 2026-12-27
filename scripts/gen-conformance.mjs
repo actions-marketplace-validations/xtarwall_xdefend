@@ -110,6 +110,11 @@ const EDGE = [
   { url: "/", headers: { authorization: `Token ${CANARY}` } }, { url: "/", headers: { authorization: `Bearer ${CANARY}x` } }, { url: "https://h.test/admin-old?x=1" },
   // methods and odd input
   { url: "/.env", method: "head" }, { url: "" }, { url: "/?" }, { url: "/?&&=&" }, { url: "/?a" }, { url: "/a?b=c=d&e" },
+  // a decoy route asked for with a path parameter (each raw segment cut at ';' or an encoded one before matching), and
+  // look-alikes that must never reach a decoy
+  { url: "/admin-old;jsessionid=x" }, { url: "/admin-old%3Bjsessionid=x" }, { url: "/admin-old%3btoken=y?q=1" }, { url: "/admin-old%253Bx" },
+  { url: "/wp-backup/;jsessionid=x" }, { url: "/admin-old;a=1/" }, { url: "https://h.test/admin-old;jsessionid=x" },
+  { url: "/admin-old.bak;jsessionid=x" }, { url: "/admin-oldx%3Bx" }, { url: "/admin-old/x;y" }, { url: "/x;y/admin-old" },
 ];
 
 function infoOf(r, i) { return { method: r.method ?? "GET", url: r.url, headers: r.headers ?? {}, body: r.body, ip: r.ip ?? `198.51.100.${(i % 250) + 1}` }; }
