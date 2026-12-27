@@ -606,3 +606,43 @@ test("XD026C (REVIEW-XD-PR84 M2): a rotate that never settles holds its key for 
   await hit("198.51.100.114");
   assert.equal(rotations, 2, "rotated once it returned: never again");
 });
+
+test("W11A item 2/5: an evict still running is not started again after dedupeSeconds; a hold older than 600 s re-arms (stats.rearmed)", async (t) => {
+  keepAlive(t);
+  let clock = 0, n = 0;
+  const releases = [], errors = [];
+  const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), now: () => clock, onError: (e) => errors.push(e), trap: {
+    identify: () => ({ userId: "u", sessionId: "s" }), onEvict: () => { n++; return new Promise((r) => releases.push(r)); }, hookTimeoutMs: 300_000, dedupeSeconds: 10 } });
+  const tasks = [];
+  tasks.push(...(await g.decide(req("203.0.113.120", "/admin/backup.zip", sameSite))).tasks);
+  await tick(); await tick();
+  assert.equal(n, 1);
+  clock = 60_000;  // past dedupeSeconds, the first evict still running
+  tasks.push(...(await g.decide(req("203.0.113.121", "/admin/backup.zip", sameSite))).tasks);
+  await tick(); await tick();
+  assert.equal(n, 1, "no second evict of the same identity while the first is still running");
+  assert.equal(g.contain().hooks.rearmed, 0);
+  clock = 700_000;  // the hold is stale (600 s): started again, onError told, counted
+  tasks.push(...(await g.decide(req("203.0.113.122", "/admin/backup.zip", sameSite))).tasks);
+  await tick(); await tick();
+  assert.equal(n, 2);
+  assert.equal(g.contain().hooks.rearmed, 1);
+  assert.ok(errors.some((e) => /contain evict .*has not returned after 700 s; started again/.test(e.message)));
+  for (const r of releases) r();
+  await Promise.all(tasks);
+});
+
+test("W11A item 3: a timed-out JS hook keeps its running slot until its promise settles (at most 256 stalled)", async (t) => {
+  keepAlive(t);
+  const errors = [];
+  const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), onError: (e) => errors.push(e), trap: {
+    identify: (r) => ({ userId: r.headers["x-session"] ?? null, sessionId: r.headers["x-session"] ?? null }), onEvict: () => new Promise(() => {}),
+    hookTimeoutMs: 10, maxPerMinute: 1000 } });
+  const tasks = [];
+  for (let i = 0; i < 256; i++) tasks.push(...(await g.decide(req(`203.0.${114 + (i >> 8)}.${i & 255}`, "/admin/backup.zip", { ...sameSite, "x-session": `t${i}` }))).tasks);
+  await Promise.all(tasks);
+  assert.equal(g.contain().hooks.failed, 256, "all 256 timed out");
+  await Promise.all((await g.decide(req("203.0.120.1", "/admin/backup.zip", { ...sameSite, "x-session": "t-extra" }))).tasks);
+  assert.equal(g.contain().hooks.failed, 257);
+  assert.ok(errors.some((e) => /256 contain evict hooks still running/.test(e.message)), "the 257th is refused while 256 stalled promises still run");
+});

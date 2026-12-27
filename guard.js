@@ -782,27 +782,30 @@ function makeContain(c, onError, now) {
   // a key reference is rotated at most ONCE per process: a leaked canary that keeps being presented must not rotate
   // your real key every dedupeSeconds (keyRefs come only from the <= 1,000-entry `keys` table, so this stays bounded)
   // `rotated` is marked only after the hook resolves; a FAILED rotate may run again (after dedupeSeconds), and
-  // `rotating` (key -> this call's own hold { at }) stops two concurrent hits from running the same rotate twice. A hold
-  // older than CONTAIN_ROTATING_MS is stale (a promise that never settles must not block rotation for good): the next
-  // canary starts the rotate again (onError told). A call frees only its OWN hold, never a newer call's.
-  const rotated = new Set(), rotating = new Map();
+  // `inflight[kind]` (key -> this call's own hold { at }) stops two concurrent hits from running the same hook for the
+  // same key twice (every kind: an evict / isolate still running past dedupeSeconds is not started again either). A
+  // hold older than CONTAIN_ROTATING_MS is stale (a promise that never settles must not block the key for good): the
+  // next hit starts the hook again (onError told, stats.rearmed counted). A call frees only its OWN hold.
+  const rotated = new Set(), inflight = Object.create(null);
+  for (const kind of Object.keys(hooks)) inflight[kind] = new Map();
   let asyncWarned = false, typeWarned = false;
-  // a hook promise that has not settled after hookTimeoutMs (default 30 s) is counted failed and frees its running slot
-  // (a promise cannot be cancelled: give your hook its own timeout too)
+  // a hook promise that has not settled after hookTimeoutMs (default 30 s) is counted failed, but it keeps its running
+  // slot until it settles (a promise cannot be cancelled: give your hook its own timeout too), so at most
+  // CONTAIN_LIVE_MAX promises of each hook are ever pending, stalled ones included
   const hookTimeoutMs = clamp(c.hookTimeoutMs, 30_000, 10, 300_000);
   const live = Object.create(null);
   for (const kind of Object.keys(hooks)) live[kind] = 0;
   const perMinute = clamp(c.maxPerMinute, 30, 1, 1000), dedupeMs = clamp(c.dedupeSeconds, 300, 10, 86_400) * 1000;
   const per = Object.create(null);
   for (const kind of Object.keys(hooks)) per[kind] = { seen: new Map(), winAt: -Infinity, winN: 0 };
-  let called = 0, deduped = 0, dropped = 0, failed = 0;
+  let called = 0, deduped = 0, dropped = 0, failed = 0, rearmed = 0;
   /** call one hook (dedupe + cap first); the returned promise never rejects. null = not called. */
   function call(kind, key, args) {
     const f = hooks[kind];
     if (!f) return null;
     const st = per[kind], t = now(), k = String(key), last = st.seen.get(k);
-    const held = kind === "rotate" ? rotating.get(k) : undefined;
-    if (kind === "rotate" && (rotated.has(k) || (held !== undefined && t - held.at < CONTAIN_ROTATING_MS))) { deduped++; return null; }
+    const held = inflight[kind].get(k);
+    if ((kind === "rotate" && rotated.has(k)) || (held !== undefined && t - held.at < CONTAIN_ROTATING_MS)) { deduped++; return null; }
     if (last !== undefined && t - last < dedupeMs) { deduped++; return null; }
     if (t - st.winAt >= 60_000) { st.winAt = t; st.winN = 0; }
     if (st.winN >= perMinute) { dropped++; onError(new Error(`live guard: contain ${kind} cap (${perMinute} a minute) reached; hook not called`)); return null; }
@@ -811,26 +814,27 @@ function makeContain(c, onError, now) {
     if (st.seen.size >= CONTAIN_SEEN_MAX) st.seen.delete(st.seen.keys().next().value);
     st.seen.set(k, t);
     const mine = { at: t };
-    if (kind === "rotate") {
-      if (held !== undefined) onError(new Error(`live guard: a contain rotate of this key reference has not returned after ${Math.round((t - held.at) / 1000)} s; started again (the earlier call may still be running)`));
-      rotating.set(k, mine);
+    if (held !== undefined) {
+      rearmed++;
+      onError(new Error(`live guard: a contain ${kind} of this ${kind === "rotate" ? "key reference" : kind === "evict" ? "identity" : "component"} has not returned after ${Math.round((t - held.at) / 1000)} s; started again (the earlier call may still be running)`));
     }
+    inflight[kind].set(k, mine);
     called++;
-    const free = () => { if (rotating.get(k) === mine) rotating.delete(k); };
-    const fail = (e, keep = false) => { if (kind === "rotate" && !keep) free(); failed++; onError(e); };
+    const free = () => { if (inflight[kind].get(k) === mine) inflight[kind].delete(k); };
+    const fail = (e, keep = false) => { if (!keep) free(); failed++; onError(e); };
     // this hook's running limit: stalled evicts never block a rotate; a call not started frees its dedupe entry
     if (live[kind] >= CONTAIN_LIVE_MAX) { st.seen.delete(k); fail(new Error(`live guard: ${CONTAIN_LIVE_MAX} contain ${kind} hooks still running; ${kind} hook not started`)); return null; }
     live[kind]++;
     let settled = false, timer = null;
     const finish = (ok, e) => {
-      // a timed-out rotate keeps its key in `rotating` until the promise settles (it keeps running: no second rotate
-      // meanwhile); a late success marks the key rotated (once per process), a late failure frees it for a retry; the
-      // counters stay as they are
-      if (settled) { if (kind === "rotate") { free(); if (ok) rotated.add(k); } return; }
+      // a timed-out call keeps its key in `inflight` AND its running slot until the promise settles (it keeps running:
+      // no second call for that key meanwhile, and stalled promises never pass CONTAIN_LIVE_MAX); a late success marks
+      // a rotate's key rotated (once per process), a late failure frees the key for a retry; the counters stay as they are
+      if (settled) { live[kind]--; free(); if (ok && kind === "rotate") rotated.add(k); return; }
       settled = true;
       if (timer !== null) clearTimeout(timer);
-      live[kind]--;
-      if (ok) { if (kind === "rotate") { free(); rotated.add(k); } } else fail(e, timedOut);
+      if (!timedOut) live[kind]--;
+      if (ok) { free(); if (kind === "rotate") rotated.add(k); } else fail(e, timedOut);
     };
     let timedOut = false;
     return new Promise((resolve) => {
@@ -870,7 +874,7 @@ function makeContain(c, onError, now) {
     return Object.freeze(id);
   }
   return { call, identity, hasEvict: !!hooks.evict, hasIdentify: !!identify, routeIsolates: (d) => routeIsolate.has(d), keyFor: (d) => keys.get(d) ?? null, componentFor: (d) => comps.get(d) ?? null,
-    stats: () => ({ called, deduped, dropped, failed }) };
+    stats: () => ({ called, deduped, dropped, failed, rearmed }) };
 }
 
 /**

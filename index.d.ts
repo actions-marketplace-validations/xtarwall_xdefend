@@ -353,10 +353,11 @@ export interface TrapOptions {
    *  verified identity (needs identify). Warning: any signed-in user calling a listed route from your pages switches
    *  the component off until you switch it back on. */
   isolateOnRoute?: string[];
-  /** a hook promise not settled after this many ms is counted failed and frees its running slot (default 30,000,
-   *  10-300,000); a promise cannot be cancelled (it keeps running), so give your hook its own timeout too. At most 256
-   *  calls of each hook that have not timed out run at once. A rotate still running holds its key reference for at most
-   *  600 s, then the next canary starts it again (onError told). */
+  /** a hook promise not settled after this many ms is counted failed (default 30,000, 10-300,000); a promise cannot be
+   *  cancelled (it keeps running and keeps its running slot until it settles), so give your hook its own timeout too. At
+   *  most 256 calls of each hook are pending at once, stalled ones included. A call still running holds its key (key
+   *  reference, identity or component) for at most 600 s: no second call for that key meanwhile; then the next hit starts
+   *  it again (onError told, contain().hooks.rearmed counted). */
   hookTimeoutMs?: number;
   /** each hook at most this many calls a minute (default 30, 1-1,000) */
   maxPerMinute?: number;
@@ -400,7 +401,7 @@ export interface LiveGuard {
    *  IPv6 address by its /64). Resolves false at once when off, no slot is free or that source already waits. */
   tarpit(signal?: AbortSignal, source?: string): Promise<boolean>;
   /** whether contain is on, the tarpit's counters and the hooks' counters */
-  contain(): { on: boolean; tarpit: null | { active: number; applied: number; skipped: number; peak: number; delayMs: number; maxConcurrent: number }; hooks: null | { called: number; deduped: number; dropped: number; failed: number } };
+  contain(): { on: boolean; tarpit: null | { active: number; applied: number; skipped: number; peak: number; delayMs: number; maxConcurrent: number }; hooks: null | { called: number; deduped: number; dropped: number; failed: number; rearmed: number } };
   /** the ids of the rules this guard checks */
   rules: string[];
 }
