@@ -144,6 +144,12 @@ type Options struct {
 	// JS object to its values; the guard does no crypto and never sees a raw identity. The deny-list feature is OFF
 	// unless both IdentityOf and a non-empty DenyList are given.
 	IdentityOf func(Info) []string
+	// EventIdentity (opt-in, default OFF; AVAD 0.2 section 4.2, as guard.js eventIdentity): return the request's
+	// identity as an already-KEYED hash (Hash = 64 lower-case hex HMAC-SHA-256 YOUR code made, e.g. AvadIdentityOf).
+	// The guard does no crypto: it checks the shape and sets Event.Identity on OnEvent events (not response tripwires)
+	// for ToAVAD. nil = no identity known; a panic or a wrong shape = no identity on that event (OnError told). It is
+	// unrelated to the deny-list, which stays OFF unless IdentityOf and DenyList are both given.
+	EventIdentity func(Info) *AvadIdentity
 	// DenyList: the opaque identity tokens to block (same form as IdentityOf returns). Read once here; changing it means
 	// a new guard. Empty / nil = off. A non-empty list with no valid (non-empty) token PANICS at New (fail loud): a
 	// typo'd deny-list would silently leave this control off, a footgun.
@@ -407,6 +413,7 @@ type Guard struct {
 	onErr             func(error)
 	onEvent           func(Event)
 	identityOf        func(Info) []string
+	eventIdentity     func(Info) *AvadIdentity
 	denySet           map[string]struct{}
 	identityDeny      bool
 	identityTimeoutMs float64
@@ -509,6 +516,7 @@ func New(o Options) *Guard {
 		g.denySet = set
 	}
 	g.identityOf = o.IdentityOf
+	g.eventIdentity = o.EventIdentity
 	g.identityDeny = o.IdentityOf != nil && len(g.denySet) > 0
 	g.identityTimeoutMs = clampOpt(o.IdentityTimeoutMs, identityTimeout)
 	g.setupContain(o)
@@ -584,7 +592,7 @@ func (g *Guard) stamp() float64 {
 // guard's own clock. ip/asn/country ride straight from Info.
 func (g *Guard) buildEvent(typ, action, ruleID, ref string, info Info) Event {
 	c := newRequestContext(&info, false, g.maxBody)
-	return Event{
+	ev := Event{
 		Type:      typ,
 		Action:    action,
 		RuleID:    ruleID,
@@ -597,6 +605,30 @@ func (g *Guard) buildEvent(typ, action, ruleID, ref string, info Info) Event {
 		UserAgent: jsSlice(c.header("user-agent"), 512),
 		Timestamp: g.stamp(),
 	}
+	if g.eventIdentity != nil && typ != "response_tripwire" {
+		ev.Identity = g.identityForEvent(info)
+	}
+	return ev
+}
+
+// identityForEvent calls EventIdentity and keeps its answer only when it is a well-formed keyed identity.
+func (g *Guard) identityForEvent(info Info) (out *AvadIdentity) {
+	defer func() {
+		if e := recover(); e != nil {
+			g.onError(fmt.Errorf("xdefend: EventIdentity: %v", e))
+			out = nil
+		}
+	}()
+	r := g.eventIdentity(info)
+	if r == nil {
+		return nil
+	}
+	if r.Kind == "" || r.HashKeyID == "" || !avadHashRe.MatchString(r.Hash) {
+		g.onError(fmt.Errorf("xdefend: EventIdentity must return {Kind, Hash, HashKeyID} with Hash = 64 lower-case hex (a keyed HMAC-SHA-256); no identity on this event"))
+		return nil
+	}
+	cp := *r
+	return &cp
 }
 
 func (g *Guard) now() float64 {
@@ -881,7 +913,11 @@ func (g *Guard) Decide(info Info) (d Decision) {
 			if !added {
 				g.onError(errBlockTableFull)
 			}
-			g.emit(func() Event { return g.buildEvent("decoy_hit", "blocked", "", hit.DecoyID, info) })
+			g.emit(func() Event {
+				ev := g.buildEvent("decoy_hit", "blocked", "", hit.DecoyID, info)
+				ev.DecoyKind = hit.Kind
+				return ev
+			})
 			if blocking {
 				reason := "canary_key"
 				if hit.Kind == "route" {

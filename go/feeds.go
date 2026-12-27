@@ -56,6 +56,11 @@ type Event struct {
 	// "partial", "offload" (X-Accel-Redirect / X-Sendfile ...), "upgrade" (101 / hijacked) or "unscanned" (Check);
 	// empty on every other event.
 	Reason string `json:",omitempty"`
+	// DecoyKind: on a decoy_hit only, which kind of decoy was touched ("route" or "canary"); empty otherwise.
+	DecoyKind string `json:",omitempty"`
+	// Identity: set only when Options.EventIdentity returned a well-formed keyed identity for this request (decoy,
+	// rule, slam and identity events; never a response tripwire). Read by ToAVAD (AVAD 0.2 section 4.2).
+	Identity *AvadIdentity `json:",omitempty"`
 
 	HasRuleID bool `json:",omitempty"` // omitempty: json.Marshal of a guard-built event stays as before
 	HasRef    bool `json:",omitempty"`

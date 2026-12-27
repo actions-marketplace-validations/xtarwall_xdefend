@@ -13,10 +13,11 @@ from .decoys import DecoyGuard, canary_sha256, create_decoy_guard
 from .guard import Guard, create_guard, source_key, source_keys
 from .rules import CONSOLE_TOGGLES, RULE_IDS, RULES, SPEC, match_rules, request_context
 from .feeds import SIEM_COLUMNS, describe_feed_event, feed_severity, to_ecs, to_ocsf, to_siem_event
-from .identity import hash_identity
+from .identity import avad_identity, hash_identity
+from .avad import AVAD_CAPS, AVAD_SPEC, avad_inert, to_avad
 
 __version__ = "0.1.10"
 __all__ = ["create_guard", "Guard", "create_decoy_guard", "DecoyGuard", "canary_sha256", "source_key", "source_keys",
            "RULES", "RULE_IDS", "CONSOLE_TOGGLES", "SPEC", "match_rules", "request_context",
            "feed_severity", "describe_feed_event", "to_ocsf", "to_ecs", "to_siem_event", "SIEM_COLUMNS",
-           "hash_identity", "__version__"]
+           "hash_identity", "avad_identity", "to_avad", "avad_inert", "AVAD_SPEC", "AVAD_CAPS", "__version__"]

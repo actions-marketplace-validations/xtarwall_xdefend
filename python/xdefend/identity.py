@@ -27,3 +27,14 @@ def hash_identity(secret, value):
     if not isinstance(value, str) or value == "":
         raise ValueError("hash_identity: value must be a non-empty string")
     return hmac.new(secret.encode("utf-8"), value.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def avad_identity(kind, value, secret, key_id):
+    """An AVAD 0.2 identity block (open agent-defence spec section 4.2): {"kind", "hash", "hash_key_id"} where hash is
+    hash_identity(secret, value) and key_id is YOUR name for the secret (rotate the secret, change the key id; never
+    derive it from the secret). Same answer as identity.js's avadIdentity."""
+    if not isinstance(kind, str) or kind == "":
+        raise ValueError("avad_identity: kind must be a non-empty string")
+    if not isinstance(key_id, str) or key_id == "":
+        raise ValueError("avad_identity: key_id must be a non-empty string")
+    return {"kind": kind, "hash": hash_identity(secret, value), "hash_key_id": key_id}
