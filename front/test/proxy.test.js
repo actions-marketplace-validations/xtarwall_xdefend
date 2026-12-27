@@ -1057,4 +1057,7 @@ test("XD042B: XDEFEND_DECOY_ROUTES refuses a route that is not already canonical
   assert.throws(() => parseTraps({ XDEFEND_DECOY_ROUTES: "/admin-old,home=/..;/" }), /entry 2 \("\/\.\.;\/"\) resolves to "\/"/);
   assert.throws(() => parseTraps({ XDEFEND_DECOY_ROUTES: "/trap//" }), /resolves to "\/trap\/"/);
   assert.equal(parseTraps({ XDEFEND_DECOY_ROUTES: "/trap/" }).decoys.routes[0].path, "/trap");
+  // XD045: "/" is canonical but would trap the homepage: refused at start-up, naming the entry
+  assert.throws(() => parseTraps({ XDEFEND_DECOY_ROUTES: "/admin-old,home=/" }), /XDEFEND_DECOY_ROUTES: entry 2 \("\/"\) is the site root/);
+  assert.throws(() => parseTraps({ XDEFEND_DECOY_ROUTES: "/" }), /XDEFEND_DECOY_ROUTES: entry 1/);
 });

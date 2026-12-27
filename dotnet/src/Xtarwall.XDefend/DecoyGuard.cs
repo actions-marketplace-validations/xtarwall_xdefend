@@ -74,6 +74,7 @@ public sealed class DecoyGuard
         internal readonly List<string[]> canaries = new List<string[]>();
         internal List<string> cred;
         internal double blockSeconds;
+        internal bool ignoreCase;
         internal Func<double> now;
 
         /// <summary>a decoy route: the exact path (no query)</summary>
@@ -107,6 +108,12 @@ public sealed class DecoyGuard
         /// <summary>how long <see cref="DecoyGuard.Report"/> blocks a source in this decoy guard (default 0 = never; at most a day)</summary>
         public Setup BlockSeconds(double s) { blockSeconds = s; return this; }
 
+        /// <summary>XD045, as JavaScript's <c>ignoreCase</c> (off by default): a decoy route also matches when only ASCII A-Z
+        /// case differs ("/ADMIN-OLD" reaches "/admin-old"); no Unicode case mapping ("/ADMİN-OLD" and the Kelvin sign stay
+        /// misses). ASP.NET routes case-insensitively, so turn it on for an ASP.NET app. The exact lookups keep case; the
+        /// canonical form (and, here, the server's path views) is compared folded.</summary>
+        public Setup IgnoreCase(bool on) { ignoreCase = on; return this; }
+
         /// <summary>The clock in milliseconds (tests).</summary>
         public Setup Now(Func<double> clock) { now = clock; return this; }
 
@@ -122,6 +129,8 @@ public sealed class DecoyGuard
     internal readonly Dictionary<string, string> routes, canaries, records;
     /// <summary>the routes by their canonical spelling (XD042, CanonicalPath)</summary>
     internal readonly Dictionary<string, string> canon = new Dictionary<string, string>();
+    /// <summary>XD045: <see cref="canon"/> is keyed ASCII-folded and every canonical lookup folds (JavaScript ignoreCase)</summary>
+    internal readonly bool ignoreCase;
     // sha256 -> location, only for canaries configured with one (each value is the list's own string)
     internal readonly Dictionary<string, string> canaryLocations;
     internal readonly List<string> cred;
@@ -134,7 +143,8 @@ public sealed class DecoyGuard
     {
         foreach (var r in b.routes.Keys) RefuseNonCanonicalRoute(r);
         routes = new Dictionary<string, string>(b.routes);
-        foreach (var e in b.routes) canon[CanonicalPath(e.Key)] = e.Value;
+        ignoreCase = b.ignoreCase;
+        foreach (var e in b.routes) canon[Fold(CanonicalPath(e.Key))] = e.Value;
         // refused HERE, at config time: a location not on the list, and the same sha256 given two different locations
         // (none counts as one: a hit would be ambiguous). The same sha256 with the same location again is fine.
         canaries = new Dictionary<string, string>();
@@ -246,17 +256,16 @@ public sealed class DecoyGuard
             if (r == null && cutP.Length > 1 && cutP.EndsWith("/", StringComparison.Ordinal)) r = routes.TryGetValue(cutP.Substring(0, cutP.Length - 1), out var c1) ? c1 : null;
         }
         // the raw path's canonical form (XD042: raw ';' cut, unreserved escapes, "//", "." and ".."), the same in all 8 ports
-        if (r == null)
-        {
-            string k = CanonicalPath(p);
-            r = canon.TryGetValue(k, out var k0) ? k0 : null;
-            if (r == null && k.Length > 1 && k.EndsWith("/", StringComparison.Ordinal)) r = canon.TryGetValue(k.Substring(0, k.Length - 1), out var k1) ? k1 : null;
-        }
+        if (r == null) r = CanonOf(Fold(CanonicalPath(p)));
+        // ignoreCase: the cut path, folded, as client.js does ("/ADMIN-OLD%3Bx": canonicalPath never cuts an encoded ';')
+        if (r == null && ignoreCase && cutP != p) r = CanonOf(AsciiLower(cutP));
         if (r != null) return new Hit(r, "route");
         foreach (string v in info.pathViews)
         {
             string rv = routes.TryGetValue(v, out var v0) ? v0 : null;
             if (rv == null && v.Length > 1 && v.EndsWith("/", StringComparison.Ordinal)) rv = routes.TryGetValue(v.Substring(0, v.Length - 1), out var v1) ? v1 : null;
+            // ignoreCase: the server's view compared folded too (every route is canonical, so this is the route in any ASCII case)
+            if (rv == null && ignoreCase) rv = CanonOf(AsciiLower(v));
             if (rv != null) return new Hit(rv, "route");
         }
         if (canaries.Count != 0)
@@ -445,11 +454,35 @@ public sealed class DecoyGuard
     /// message in all 8 ports and the front door (conformance/decoy-path-cases.json routeChecks).</summary>
     internal static void RefuseNonCanonicalRoute(string r)
     {
+        // XD045: "/" is canonical, but a decoy there traps every visitor of the homepage (by explicit config): refused too
+        if (string.Equals(r, "/", StringComparison.Ordinal)) throw new ArgumentException("decoy guard: route \"/\" is the site root: every visitor of the homepage would be trapped; configure a path no real visitor uses, such as \"/admin-old\"");
         string c = CanonicalPath(r);
         if (!string.Equals(c, r, StringComparison.Ordinal))
             throw new ArgumentException("decoy guard: route " + Js.jsonStringify(r) + " is not a plain path: it resolves to " + Js.jsonStringify(c)
                 + " (dot segments, ';' parameters, repeated '/' and %XX of unreserved characters are resolved before matching), so requests to "
                 + Js.jsonStringify(c) + " would be trapped; configure the resolved path itself");
+    }
+
+    /// <summary>the route whose (folded, with ignoreCase) canonical form is <paramref name="k"/>, or with one trailing '/'
+    /// dropped; null otherwise</summary>
+    string CanonOf(string k)
+    {
+        if (canon.TryGetValue(k, out var r)) return r;
+        if (k.Length > 1 && k.EndsWith("/", StringComparison.Ordinal) && canon.TryGetValue(k.Substring(0, k.Length - 1), out var r1)) return r1;
+        return null;
+    }
+
+    string Fold(string s) => ignoreCase ? AsciiLower(s) : s;
+
+    /// <summary>ASCII A-Z to a-z only (client.js asciiLower): never ToLowerInvariant, which also maps U+0130 and the Kelvin sign</summary>
+    internal static string AsciiLower(string s)
+    {
+        int i = 0;
+        while (i < s.Length && (s[i] < 'A' || s[i] > 'Z')) i++;
+        if (i == s.Length) return s;
+        var b = new System.Text.StringBuilder(s);
+        for (; i < b.Length; i++) if (b[i] >= 'A' && b[i] <= 'Z') b[i] = (char)(b[i] + 32);
+        return b.ToString();
     }
 
     internal static string CanonicalPath(string p)

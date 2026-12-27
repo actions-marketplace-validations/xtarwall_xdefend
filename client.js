@@ -109,9 +109,11 @@ function canonicalPath(p, ignoreCase) {
 }
 /** XD042B: refuse a decoy route whose canonical form (canonicalPath, case kept) is not the route itself: the canonical
  *  lookup would make it trap requests to that other path ("/..;/" -> "/", "/.;/admin" -> "/admin"). The same rule and
- *  message in all 8 ports and the front door (conformance/decoy-path-cases.json routeChecks). */
+ *  message in all 8 ports and the front door (conformance/decoy-path-cases.json routeChecks). XD045: "/" is refused too. */
 function refuseNonCanonicalRoute(path) {
   const r = String(path);
+  // XD045: "/" is canonical, but a decoy there traps every visitor of the homepage (by explicit config): refused too
+  if (r === "/") throw new Error(`decoy guard: route "/" is the site root: every visitor of the homepage would be trapped; configure a path no real visitor uses, such as "/admin-old"`);
   const c = canonicalPath(r, false);
   if (c !== r) {
     throw new Error(`decoy guard: route ${JSON.stringify(r)} is not a plain path: it resolves to ${JSON.stringify(c)} (dot segments, ';' parameters, repeated '/' and %XX of unreserved characters are resolved before matching), so requests to ${JSON.stringify(c)} would be trapped; configure the resolved path itself`);

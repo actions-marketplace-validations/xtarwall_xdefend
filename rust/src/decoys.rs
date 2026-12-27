@@ -399,6 +399,10 @@ pub fn mint_canaries(locations: &[&str], opts: &MintOptions) -> Result<MintedCan
 /// would make it trap that other path ("/..;/" -> "/", "/.;/admin" -> "/admin"). The same rule and message in all 8 ports
 /// and the front door (conformance/decoy-path-cases.json routeChecks).
 fn refuse_non_canonical_route(r: &str) -> Result<(), String> {
+    // XD045: "/" is canonical, but a decoy there traps every visitor of the homepage (by explicit config): refused too
+    if r == "/" {
+        return Err(r#"decoy guard: route "/" is the site root: every visitor of the homepage would be trapped; configure a path no real visitor uses, such as "/admin-old""#.to_string());
+    }
     let c = canonical_decoy_path(r);
     if c == r {
         return Ok(());

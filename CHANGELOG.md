@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- .NET: `DecoyGuard.Builder().IgnoreCase(true)` (XD045), JavaScript's `ignoreCase` for the decoy routes: ASCII `A-Z`
+  folded only, off by default; turn it on for an ASP.NET app (ASP.NET routes case-insensitively, so `/ADMIN-OLD` missed
+  the decoy `/admin-old`). New `ignoreCaseCases` in `conformance/decoy-path-cases.json` (insert only), replayed by JS and .NET.
+- **Breaking for some configs: the decoy route `/` is refused at start-up** (XD045, all 8 ports and the front door's
+  `XDEFEND_DECOY_ROUTES`): it trapped every visitor of the homepage; the error starts `decoy guard: route "/" is the site root`.
 - **Breaking for some configs: a decoy route that is not a plain path is now refused at start-up** (XD042B, all 8 ports
   and the front door's `XDEFEND_DECOY_ROUTES`). With the canonical lookup below, such a route trapped a different path:
   `/..;/`, `/%2e%2e` and `/;` resolved to `/` (the homepage: every visitor got a `404` and, in block mode, was blocked;

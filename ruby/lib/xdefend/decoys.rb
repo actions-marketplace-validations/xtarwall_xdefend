@@ -130,6 +130,8 @@ module XDefend
     # ports and the front door (conformance/decoy-path-cases.json routeChecks). Compared byte for byte.
     def self.refuse_non_canonical_route(path)
       r = path.to_s
+      # XD045: "/" is canonical, but a decoy there traps every visitor of the homepage (by explicit config): refused too
+      raise ArgumentError, 'decoy guard: route "/" is the site root: every visitor of the homepage would be trapped; configure a path no real visitor uses, such as "/admin-old"' if r.b == "/".b
       c = canonical_path(r)
       return if c.b == r.b
       q = ->(v) { JSON.generate(v.dup.force_encoding(Encoding::UTF_8).scrub) }

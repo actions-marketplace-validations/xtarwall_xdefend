@@ -82,6 +82,18 @@ address: without `ProxyHops` / `IpOf` nothing is blocked or rate-limited by sour
 Regexes run on .NET's linear-time `RegexOptions.NonBacktracking` engine; the patterns it cannot read are small code checks,
 as in the Go port. Tests: `dotnet test` in `dotnet/`.
 
+## Decoy routes and case (ASP.NET: turn IgnoreCase on)
+
+ASP.NET routes case-insensitively, so `/ADMIN-OLD` reaches the handler for `/admin-old`, while a decoy route matches with
+its case kept by default (as in JavaScript). For an ASP.NET app turn on `DecoyGuard.Builder().IgnoreCase(true)` (XD045, the
+same as JavaScript's `ignoreCase`): a decoy route then also matches when only ASCII `A-Z` case differs, in any spelling
+the canonical form resolves, and on the path ASP.NET routes on. No Unicode case mapping (`/ADMİN-OLD` stays a miss). The
+route `/` is refused at `Build()` (it would trap the homepage).
+
+```csharp
+DecoyGuard decoys = DecoyGuard.Builder().Route("d1", "/admin-old").IgnoreCase(true).Build();
+```
+
 ## Canary locations (optional)
 
 A canary can say where it was planted, so a hit names the place that leaked (docs/CANARY-LOCATIONS.md).
