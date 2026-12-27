@@ -84,7 +84,8 @@ function pathOnly(url) {
   return p || "/";
 }
 /** the form a server is likely to route a path by, so a decoy cannot be dodged by spelling: %XX of an unreserved
- *  character, '/' or '\\' decoded once (never %25, %3F, %23, %3B: those keep their meaning), '\\' read as '/', each
+ *  character, '/' or '\\' decoded once (never %25, %3F, %23, %3B: those keep their meaning here; the raw ';'/%3B cut in
+ *  inspect() runs before this), '\\' read as '/', each
  *  segment's ";params" dropped (Tomcat, Spring), "//" collapsed, "." and ".." segments resolved. One trailing '/' is
  *  kept (the caller strips it as for the exact match). ignoreCase also lowercases (IIS, case-insensitive routers). */
 function canonicalPath(p, ignoreCase) {
@@ -178,10 +179,12 @@ export function createDecoyGuard(opts = {}) {
   async function inspect(req) {
     const p = pathOnly(req.path ?? req.url);
     // each RAW segment's path parameter (";jsessionid=x", "%3Btoken=y") cut before matching: "/a;x=1" and "/a%3Bx" reach
-    // the decoy "/a" (only an exact route after the cut: "/a.bak;x" never does)
+    // the decoy "/a" (only an exact route after the cut: "/a.bak;x" never does). The cut path is looked up as it is (and
+    // case-folded with ignoreCase), never re-spelled by canonicalPath: the other 7 ports cut the same way, so
+    // "/x/..%3Bfoo/a" or "//a%3Bx" is not a decoy hit in any port (conformance/cases.json pins them).
     const c = p.split("/").map((seg) => seg.split(/;|%(?:25)*3[bB]/, 1)[0]).join("/");
     const r = routeOf(routes, p) ?? (c !== p ? routeOf(routes, c) : undefined)
-      ?? (canonRoutes.size ? routeOf(canonRoutes, canonicalPath(p, ignoreCase)) ?? routeOf(canonRoutes, canonicalPath(c, ignoreCase)) : undefined);
+      ?? (canonRoutes.size ? routeOf(canonRoutes, canonicalPath(p, ignoreCase)) ?? (ignoreCase && c !== p ? routeOf(canonRoutes, c.toLowerCase()) : undefined) : undefined);
     if (r) return { decoyId: r, kind: "route" };
     if (canaries.size) {
       for (const [c, basic] of credentialsOf(req.headers, credHeaders)) {

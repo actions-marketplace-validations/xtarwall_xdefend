@@ -32,6 +32,19 @@ test("decoy path: a path parameter in a raw segment (';' or an encoded one, %3B 
   for (const url of ["/wp-admin-old.bak%3Bx", "/wp-admin-oldx;x", "/wp-admin-old/x%3By", "/x%3By/wp-admin-old"]) assert.equal(await hit(g, url), null, url);
 });
 
+test("decoy path: the cut path is never re-spelled, so a %3B cut joined with a JS-only spelling is not a hit (all 8 ports agree; review PR #103)", async () => {
+  // canonicalPath runs on the raw path only (it keeps %3B); the cut path is looked up as it is. These are pinned for
+  // every port in conformance/cases.json too.
+  for (const g of [guard(), guard({ ignoreCase: true })]) {
+    for (const url of ["/x/..%3Bfoo/wp-admin-old", "//wp-admin-old%3Bx", "/x/../wp-admin-old%3Bx", "/%77p-admin-old%3Bx", "/wp-admin-old%2F%3Bx"]) assert.equal(await hit(g, url), null, url);
+  }
+  // the front door (ignoreCase) still folds case on the cut path: an encoded parameter reaches the decoy in any case
+  const ci = guard({ ignoreCase: true });
+  for (const url of ["/WP-ADMIN-OLD%3Bx", "/Wp-Admin-Old%253Bx", "/WP-BACKUP/%3bx"]) assert.ok(["d1", "d2"].includes(await hit(ci, url)), url);
+  // the JS-only spellings (front door): a raw ';' on a re-spelled path still hits, through canonicalPath on the raw path
+  for (const url of ["//wp-admin-old;x", "/;x/wp-admin-old", "/x;y/../wp-admin-old", "/%77p-admin-old;x", "/wp-admin-old%2F;x"]) assert.equal(await hit(guard(), url), "d1", url);
+});
+
 test("decoy path: case is folded only with ignoreCase (the library default stays case-sensitive, as conformance pins)", async () => {
   assert.equal(await hit(guard(), "/WP-ADMIN-OLD"), null);
   assert.equal(await hit(guard(), "/Wp-Admin-Old"), null);
