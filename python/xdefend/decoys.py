@@ -91,6 +91,40 @@ def mint_canaries(locations, prefix=None, id_prefix="canary-", length=32):
 _RAW_PARAM = re.compile(r";|%(?:25)*3b", re.I)  # a raw or encoded ';' (guard.py cut_raw_params)
 
 
+_UNRESERVED_ESC = re.compile(r"%([0-9A-Fa-f]{2})")
+_UNRESERVED = re.compile(r"[A-Za-z0-9\-._~]")
+
+
+def _unreserved_or_keep(m):
+    ch = chr(int(m.group(1), 16))
+    return ch if _UNRESERVED.fullmatch(ch) else m.group(0)
+
+
+def canonical_decoy_path(p):
+    """XD042: the ONE decoy-path canonical form, the same in all 8 ports (conformance/README.md "Decoy path canonical form",
+    replayed from conformance/decoy-path-cases.json). Split on a literal '/' only; per segment cut at the first RAW ';'
+    (an encoded %3B stays literal); decode ONLY an unreserved escape (%61 -> a), one pass; drop "" and "." segments, ".."
+    pops one (never above the root); a trailing '/' when the LAST segment (after cut and decode) is "", "." or "..".
+    %2F, %5C, a backslash and %3B never become structure. A path not starting with '/' is left as it is. Case is kept."""
+    if not p.startswith("/"):
+        return p
+    out = []
+    trailing = False
+    for raw in p.split("/")[1:]:
+        seg = _UNRESERVED_ESC.sub(_unreserved_or_keep, raw.split(";", 1)[0])
+        if seg in ("", "."):
+            trailing = True
+            continue
+        if seg == "..":
+            if out:
+                out.pop()
+            trailing = True
+            continue
+        out.append(seg)
+        trailing = False
+    return "/" + "/".join(out) + ("/" if trailing and out else "")
+
+
 def _path_only(url):
     s = url if isinstance(url, str) and url else "/"
     if is_absolute_target(s):
@@ -159,6 +193,8 @@ class DecoyGuard(object):
         if o:
             raise TypeError("xdefend: unknown option(s): " + ", ".join(sorted(o)))
         self._routes = {r["path"]: r["decoyId"] for r in (routes or [])}
+        # the same routes by their canonical spelling (XD042), looked up when the exact and the cut path miss
+        self._canon = {canonical_decoy_path(r["path"]): r["decoyId"] for r in (routes or [])}
         # sha256 -> (decoyId, location). A location (optional) must be on CANARY_LOCATIONS: refused HERE, at config time;
         # the same sha256 given two different locations (None counts) is refused too (a hit would be ambiguous)
         self._canaries = {}
@@ -202,6 +238,12 @@ class DecoyGuard(object):
             r = self._routes.get(c)
             if r is None and len(c) > 1 and c.endswith("/"):
                 r = self._routes.get(c[:-1])
+        # the raw path's canonical form (XD042: raw ';' cut, unreserved escapes, "//", "." and ".."), the same in all 8 ports
+        if r is None:
+            k = canonical_decoy_path(p)
+            r = self._canon.get(k)
+            if r is None and len(k) > 1 and k.endswith("/"):
+                r = self._canon.get(k[:-1])
         if r is not None:
             return {"decoyId": r, "kind": "route"}
         if self._canaries:

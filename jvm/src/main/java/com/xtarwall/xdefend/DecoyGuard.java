@@ -105,6 +105,8 @@ public final class DecoyGuard {
     public static Builder builder() { return new Builder(); }
 
     final Map<String, String> routes, canaries, records;
+    /** the routes by their canonical spelling (XD042, canonicalPath) */
+    final Map<String, String> canon = new HashMap<>();
     /** sha256 -> location, only for canaries configured with one (each value is the list's own string) */
     final Map<String, String> canaryLocations;
     final List<String> cred;
@@ -114,6 +116,7 @@ public final class DecoyGuard {
 
     private DecoyGuard(Builder b) {
         routes = new HashMap<>(b.routes);
+        for (Map.Entry<String, String> e : b.routes.entrySet()) canon.put(canonicalPath(e.getKey()), e.getValue());
         // refused HERE, at config time: a location not on the list, and the same sha256 given two different locations
         // (none counts as one: a hit would be ambiguous). The same sha256 with the same location again is fine.
         canaries = new HashMap<>();
@@ -215,6 +218,12 @@ public final class DecoyGuard {
         if (r == null && !cutP.equals(p)) {
             r = routes.get(cutP);
             if (r == null && cutP.length() > 1 && cutP.endsWith("/")) r = routes.get(cutP.substring(0, cutP.length() - 1));
+        }
+        // the raw path's canonical form (XD042: raw ';' cut, unreserved escapes, "//", "." and ".."), the same in all 8 ports
+        if (r == null) {
+            String k = canonicalPath(p);
+            r = canon.get(k);
+            if (r == null && k.length() > 1 && k.endsWith("/")) r = canon.get(k.substring(0, k.length() - 1));
         }
         if (r != null) return new Hit(r, "route");
         for (String v : info.pathViews) {
@@ -373,5 +382,50 @@ public final class DecoyGuard {
             canaries.add(new MintedCanary(decoyId, canarySha256(value.toString()), loc));
         }
         return new Minted(plant, canaries);
+    }
+
+    /**
+     * XD042: the ONE decoy-path canonical form, the same in all 8 ports (conformance/README.md "Decoy path canonical form",
+     * replayed from conformance/decoy-path-cases.json). Split on a literal '/' only; per segment cut at the first RAW ';'
+     * (an encoded %3B stays literal); decode ONLY an unreserved escape (%61 -> a), one pass; drop "" and "." segments, ".."
+     * pops one (never above the root); a trailing '/' when the LAST segment (after cut and decode) is "", "." or "..".
+     * %2F, %5C, a backslash and %3B never become structure. A path not starting with '/' is left as it is. Case is kept.
+     */
+    static String canonicalPath(String p) {
+        if (!p.startsWith("/")) return p;
+        List<String> out = new ArrayList<>();
+        boolean trailing = false;
+        String[] segs = p.split("/", -1);
+        for (int n = 1; n < segs.length; n++) {
+            String raw = segs[n];
+            int semi = raw.indexOf(';');
+            if (semi >= 0) raw = raw.substring(0, semi);
+            String seg = decodeUnreserved(raw);
+            if (seg.isEmpty() || seg.equals(".")) { trailing = true; continue; }
+            if (seg.equals("..")) { if (!out.isEmpty()) out.remove(out.size() - 1); trailing = true; continue; }
+            out.add(seg);
+            trailing = false;
+        }
+        return "/" + String.join("/", out) + (trailing && !out.isEmpty() ? "/" : "");
+    }
+
+    private static String decodeUnreserved(String s) {
+        if (s.indexOf('%') < 0) return s;
+        StringBuilder b = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if (ch == '%' && i + 2 < s.length()) {
+                int h = Character.digit(s.charAt(i + 1), 16), l = Character.digit(s.charAt(i + 2), 16);
+                if (h >= 0 && l >= 0 && s.charAt(i + 1) < 128 && s.charAt(i + 2) < 128) {
+                    char v = (char) (h * 16 + l);
+                    if ((v >= 'A' && v <= 'Z') || (v >= 'a' && v <= 'z') || (v >= '0' && v <= '9') || v == '-' || v == '.' || v == '_' || v == '~') b.append(v);
+                    else b.append(s, i, i + 3);
+                    i += 2;
+                    continue;
+                }
+            }
+            b.append(ch);
+        }
+        return b.toString();
     }
 }

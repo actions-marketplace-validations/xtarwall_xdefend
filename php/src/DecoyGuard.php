@@ -23,6 +23,8 @@ final class DecoyGuard
     public const B62 = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
 
     private array $routes = [];
+    /** the routes by their canonical spelling (XD042, canonicalPath) */
+    private array $canon = [];
     private array $canaries = [];
     private array $records = [];
     private array $credHeaders;
@@ -51,6 +53,7 @@ final class DecoyGuard
         }
         foreach ($o['routes'] ?? [] as $r) {
             $this->routes[(string) $r['path']] = (string) $r['decoyId'];
+            $this->canon[self::canonicalPath((string) $r['path'])] = (string) $r['decoyId'];
         }
         // sha256 -> [decoyId, location|null]. A location (optional) must be on CANARY_LOCATIONS: refused HERE, at config
         // time; the same sha256 given two different locations (null counts) is refused too (a hit would be ambiguous)
@@ -240,6 +243,14 @@ final class DecoyGuard
                 $r = $this->routes[substr($c, 0, -1)] ?? null;
             }
         }
+        // the raw path's canonical form (XD042: raw ';' cut, unreserved escapes, "//", "." and ".."), the same in all 8 ports
+        if ($r === null) {
+            $k = self::canonicalPath($p);
+            $r = $this->canon[$k] ?? null;
+            if ($r === null && strlen($k) > 1 && substr($k, -1) === '/') {
+                $r = $this->canon[substr($k, 0, -1)] ?? null;
+            }
+        }
         if ($r !== null) {
             return ['decoyId' => $r, 'kind' => 'route'];
         }
@@ -308,5 +319,43 @@ final class DecoyGuard
     public function routes(): array
     {
         return $this->routes;
+    }
+
+    /**
+     * XD042: the ONE decoy-path canonical form, the same in all 8 ports (conformance/README.md "Decoy path canonical form",
+     * replayed from conformance/decoy-path-cases.json). Split on a literal '/' only; per segment cut at the first RAW ';'
+     * (an encoded %3B stays literal); decode ONLY an unreserved escape (%61 -> a), one pass; drop "" and "." segments, ".."
+     * pops one (never above the root); a trailing '/' when the LAST segment (after cut and decode) is "", "." or "..".
+     * %2F, %5C, a backslash and %3B never become structure. A path not starting with '/' is left as it is. Case is kept.
+     */
+    public static function canonicalPath(string $p): string
+    {
+        if ($p === '' || $p[0] !== '/') {
+            return $p;
+        }
+        $out = [];
+        $trailing = false;
+        foreach (array_slice(explode('/', $p), 1) as $raw) {
+            $semi = strpos($raw, ';');
+            if ($semi !== false) {
+                $raw = substr($raw, 0, $semi);
+            }
+            $seg = (string) preg_replace_callback('/%([0-9A-Fa-f]{2})/', static function (array $m): string {
+                $ch = chr((int) hexdec($m[1]));
+                return preg_match('/\A[A-Za-z0-9\-._~]\z/', $ch) === 1 ? $ch : $m[0];
+            }, $raw);
+            if ($seg === '' || $seg === '.') {
+                $trailing = true;
+                continue;
+            }
+            if ($seg === '..') {
+                array_pop($out);
+                $trailing = true;
+                continue;
+            }
+            $out[] = $seg;
+            $trailing = false;
+        }
+        return '/' . implode('/', $out) . ($trailing && $out !== [] ? '/' : '');
     }
 }

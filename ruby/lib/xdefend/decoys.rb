@@ -91,6 +91,8 @@ module XDefend
       raise ArgumentError, "xdefend: unknown option(s): #{o.keys.join(', ')}" unless o.empty?
       g = ->(h, k) { h[k] || h[k.to_sym] }
       @routes = (routes || []).map { |r| [g.call(r, "path"), g.call(r, "decoyId")] }.to_h
+      # the same routes by their canonical spelling (XD042, canonical_path)
+      @canon = (routes || []).map { |r| [DecoyGuard.canonical_path(g.call(r, "path")), g.call(r, "decoyId")] }.to_h
       # sha256 -> [decoyId, location]. A location (optional) must be on CANARY_LOCATIONS: refused HERE, at config time;
       # the same sha256 given two different locations (nil counts) is refused too (a hit would be ambiguous)
       @canaries = {}
@@ -120,6 +122,36 @@ module XDefend
 
     def t
       @now ? @now.call : Process.clock_gettime(Process::CLOCK_REALTIME, :float_millisecond)
+    end
+
+    # XD042: the ONE decoy-path canonical form, the same in all 8 ports (conformance/README.md "Decoy path canonical form",
+    # replayed from conformance/decoy-path-cases.json). Split on a literal '/' only; per segment cut at the first RAW ';'
+    # (an encoded %3B stays literal); decode ONLY an unreserved escape (%61 -> a), one pass; drop "" and "." segments, ".."
+    # pops one (never above the root); a trailing '/' when the LAST segment (after cut and decode) is "", "." or "..".
+    # %2F, %5C, a backslash and %3B never become structure. A path not starting with '/' is left as it is. Case is kept.
+    # Works on the bytes (String#b), so a path that is not valid UTF-8 never raises; the result keeps the input's encoding.
+    def self.canonical_path(path)
+      p = path.to_s
+      return p unless p.start_with?("/")
+      out = []
+      trailing = false
+      p.b.split("/", -1).drop(1).each do |raw|
+        i = raw.index(";")
+        raw = raw[0, i] if i
+        seg = raw.gsub(/%([0-9A-Fa-f]{2})/n) { (ch = Regexp.last_match(1).hex.chr).match?(/\A[A-Za-z0-9\-._~]\z/n) ? ch : Regexp.last_match(0) }
+        if seg.empty? || seg == "."
+          trailing = true
+          next
+        end
+        if seg == ".."
+          out.pop
+          trailing = true
+          next
+        end
+        out << seg
+        trailing = false
+      end
+      ("/" + out.join("/") + (trailing && !out.empty? ? "/" : "")).force_encoding(p.encoding)
     end
 
     def self.path_only(url)
@@ -179,6 +211,12 @@ module XDefend
       if r.nil? && c != p
         r = @routes[c]
         r = @routes[c[0..-2]] if r.nil? && c.length > 1 && c.end_with?("/")
+      end
+      # the raw path's canonical form (XD042: raw ';' cut, unreserved escapes, "//", "." and ".."), the same in all 8 ports
+      if r.nil?
+        k = DecoyGuard.canonical_path(p)
+        r = @canon[k]
+        r = @canon[k[0..-2]] if r.nil? && k.length > 1 && k.end_with?("/")
       end
       return { "decoyId" => r, "kind" => "route" } unless r.nil?
       unless @canaries.empty?

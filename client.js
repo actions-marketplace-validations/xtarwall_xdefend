@@ -83,26 +83,31 @@ function pathOnly(url) {
   if (/^https?:\/\//i.test(s)) p = absolutePath(s); else p = s.split(/[?#]/, 1)[0];
   return p || "/";
 }
-/** the form a server is likely to route a path by, so a decoy cannot be dodged by spelling: %XX of an unreserved
- *  character, '/' or '\\' decoded once (never %25, %3F, %23, %3B: those keep their meaning here; the raw ';'/%3B cut in
- *  inspect() runs before this), '\\' read as '/', each
- *  segment's ";params" dropped (Tomcat, Spring), "//" collapsed, "." and ".." segments resolved. One trailing '/' is
- *  kept (the caller strips it as for the exact match). ignoreCase also lowercases (IIS, case-insensitive routers). */
+/** XD042: the ONE decoy-path canonical form, the same in all 8 ports (conformance/README.md "Decoy path canonical form",
+ *  replayed from conformance/decoy-path-cases.json). In this order: split on a literal '/' only; per segment cut at the
+ *  first RAW ';' (Tomcat/Spring ";params"; an encoded %3B stays literal text here); percent-decode ONLY an unreserved
+ *  character (%61 -> a, %2e -> '.'), one pass (%2561 stays); drop "" and "." segments ("//" collapses), ".." pops one
+ *  segment and never climbs above the root. The result ends in '/' when the LAST segment (after the cut and the decode)
+ *  is "", "." or ".." (RFC 3986), so "/wp-backup/;x" and "/wp-backup/." keep their slash. ignoreCase folds ASCII A-Z only.
+ *  NEVER decoded into structure: %2F, %5C, '\\' and %3B stay literal (decoding them can make a real Express/Go/Rails path a
+ *  decoy hit). A path that does not start with '/' is left as it is. */
 function canonicalPath(p, ignoreCase) {
-  let s = String(p).replace(/%([0-9A-Fa-f]{2})/g, (m, h) => { const c = String.fromCharCode(parseInt(h, 16)); return /[A-Za-z0-9\-._~/\\]/.test(c) ? c : m; });
-  s = s.replace(/\\/g, "/");
-  const trailing = s.length > 1 && s.endsWith("/");
+  const s = String(p);
+  if (!s.startsWith("/")) return ignoreCase ? asciiLower(s) : s;
+  const segs = s.split("/");
   const out = [];
-  for (const raw of s.split("/")) {
-    const seg = raw.split(";", 1)[0];
-    if (seg === "" || seg === ".") continue;
-    if (seg === "..") { out.pop(); continue; }
+  let trailing = false;
+  for (let i = 1; i < segs.length; i++) {
+    const seg = segs[i].split(";", 1)[0].replace(/%([0-9A-Fa-f]{2})/g, (m, h) => { const c = String.fromCharCode(parseInt(h, 16)); return /^[A-Za-z0-9\-._~]$/.test(c) ? c : m; });
+    if (seg === "" || seg === ".") { trailing = true; continue; }
+    if (seg === "..") { out.pop(); trailing = true; continue; }
     out.push(seg);
+    trailing = false;
   }
-  let c = "/" + out.join("/");
-  if (trailing && c.length > 1) c += "/";
-  return ignoreCase ? c.toLowerCase() : c;
+  const c = "/" + out.join("/") + (trailing && out.length ? "/" : "");
+  return ignoreCase ? asciiLower(c) : c;
 }
+function asciiLower(s) { return s.replace(/[A-Z]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 32)); }
 /** the credential strings a request presents in the configured headers (Bearer value, Basic user and password); each
  *  [value, basic]: basic = it came in HTTP Basic credentials (a browser caches and resends those on its own). */
 function credentialsOf(headers, names) {
@@ -147,8 +152,8 @@ export function createDecoyGuard(opts = {}) {
     reporter = opts.reporter;
   }
   const routes = new Map((opts.routes || []).map((r) => [r.path, r.decoyId]));
-  // the same routes by their canonical spelling (canonicalPath), looked up when the exact path misses: "//a",
-  // "/%61", "/a;x=1", "/x/../a" reach the decoy "/a". ignoreCase (off by default) also folds case: "/A" reaches "/a".
+  // the same routes by their canonical spelling (canonicalPath, XD042), looked up when the exact path misses: "//a",
+  // "/%61", "/a;x=1", "/x/../a" reach the decoy "/a". ignoreCase (off by default) also folds ASCII case: "/A" reaches "/a".
   const ignoreCase = opts.ignoreCase === true;
   const canonRoutes = new Map((opts.routes || []).map((r) => [canonicalPath(r.path, ignoreCase), r.decoyId]));
   const routeOf = (m, p) => m.get(p) ?? (p.length > 1 && p.endsWith("/") ? m.get(p.slice(0, -1)) : undefined);
@@ -179,15 +184,13 @@ export function createDecoyGuard(opts = {}) {
   async function inspect(req) {
     const p = pathOnly(req.path ?? req.url);
     // each RAW segment's path parameter (";jsessionid=x", "%3Btoken=y") cut before matching: "/a;x=1" and "/a%3Bx" reach
-    // the decoy "/a" (only an exact route after the cut: "/a.bak;x" never does). The cut path is looked up as it is (and
-    // case-folded with ignoreCase), never re-spelled by canonicalPath: the other 7 ports cut the same way, so
-    // "/x/..%3Bfoo/a" or "//a%3Bx" is not a decoy hit in any port (conformance/cases.json pins them).
+    // the decoy "/a" (only an exact route after the cut: "/a.bak;x" never does). That cut path is looked up as it is (and
+    // ASCII-folded with ignoreCase), never re-spelled: "/x/..%3Bfoo/a" or "//a%3Bx" is not a decoy hit in any port
+    // (conformance/cases.json pins them). The raw path's canonical form (canonicalPath, XD042: raw ';' cut, unreserved
+    // escapes, "//", "." and "..") is the third lookup, the same in all 8 ports.
     const c = p.split("/").map((seg) => seg.split(/;|%(?:25)*3[bB]/, 1)[0]).join("/");
     const r = routeOf(routes, p) ?? (c !== p ? routeOf(routes, c) : undefined)
-      ?? (canonRoutes.size ? routeOf(canonRoutes, canonicalPath(p, ignoreCase)) ?? (ignoreCase && c !== p ? routeOf(canonRoutes, c.toLowerCase()) : undefined)
-        // a RAW ';' only (never %3B): cut each segment's ";params" first, then re-spell, so a decoy ending in '/' still
-        // catches "//wp-backup/;x" (Tomcat strips ";x" and routes it there in one hop; review PR #107)
-        ?? (p.includes(";") ? routeOf(canonRoutes, canonicalPath(p.split("/").map((s) => s.split(";", 1)[0]).join("/"), ignoreCase)) : undefined) : undefined);
+      ?? (canonRoutes.size ? routeOf(canonRoutes, canonicalPath(p, ignoreCase)) ?? (ignoreCase && c !== p ? routeOf(canonRoutes, asciiLower(c)) : undefined) : undefined);
     if (r) return { decoyId: r, kind: "route" };
     if (canaries.size) {
       for (const [c, basic] of credentialsOf(req.headers, credHeaders)) {
