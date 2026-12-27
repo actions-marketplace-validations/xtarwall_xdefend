@@ -18,6 +18,7 @@ declare(strict_types=1);
 // ONE long-lived guard is how a PHP worker server runs (RoadRunner, FrankenPHP worker mode, Swoole, ReactPHP). Under
 // PHP-FPM, mod_php or CGI the guard is built afresh for every request, so this bench ALSO times, and records apart:
 // - "construction": DecoyGuard::create + XDefend::create in a warm process (rules already loaded), per request;
+// - "rulesLoad": Rules::load() (rules.json read, parsed, patterns compiled) in a warm process: FPM runs it per request;
 // - "coldProcess": a fresh `php` process (bench/latency/php_cold.php) that loads the autoloader and rules.json, builds
 //   both guards and decides one benign request; the time from before the autoloader to after that decide. This is
 //   without opcache unless your CLI enables it (recorded), so it is an upper bound for an FPM request with opcache.
@@ -189,6 +190,21 @@ for ($i = 0; $i < 200 + $n; $i++) {
 }
 unset($g2);
 
+// Rules::load() again (rules.json read + JSON parse + pattern compile): PHP-FPM keeps opcache's compiled code between
+// requests but not static properties, so this runs on every FPM request; timed by clearing the private loaded flag
+$loadedFlag = new \ReflectionProperty(Rules::class, 'loaded');
+$rulesLoad = [];
+for ($i = 0; $i < 20 + 200; $i++) {
+    $loadedFlag->setValue(null, false);
+    $t0 = hrtime(true);
+    Rules::load();
+    $t1 = hrtime(true);
+    if ($i >= 20) {
+        $rulesLoad[] = ($t1 - $t0) / 1000.0;
+    }
+}
+$validate('after the rules reload');
+
 // a fresh process per request: autoload + rules.json + both guards + one benign decide (bench/latency/php_cold.php)
 $cold = [];
 $coldScript = escapeshellarg(__DIR__ . '/php_cold.php');
@@ -213,6 +229,7 @@ $cores = PHP_OS_FAMILY === 'Darwin' ? (int) trim((string) shell_exec('sysctl -n 
 $opcache = function_exists('opcache_get_status') && ini_get('opcache.enable_cli') ? 'opcache on in CLI' . (ini_get('opcache.jit') ? ' (jit ' . ini_get('opcache.jit') . ')' : '') : 'opcache off in CLI';
 $cs = bench_rounded(bench_stats($cons));
 $co = bench_rounded(bench_stats($cold));
+$rl = bench_rounded(bench_stats($rulesLoad));
 
 $res = [
     'format' => 'xdefend-latency', 'formatVersion' => 1, 'runtime' => 'php',
@@ -237,11 +254,12 @@ $res = [
     'perRequestGuard' => [
         'note' => 'PHP-FPM, mod_php and CGI build the guard for every request: add one of these to the decide figure',
         'construction' => $cs + ['what' => 'DecoyGuard::create + XDefend::create in a warm process (rules.json already loaded), after 200 warm-up builds'],
+        'rulesLoad' => $rl + ['what' => 'Rules::load(): rules.json read, parsed and its patterns compiled, in a warm process (PHP-FPM runs it per request: statics do not survive a request, opcache or not)'],
         'coldProcess' => $co + ['what' => 'a fresh php process: autoloader + rules.json + both guards + one benign decide (php_cold.php), ' . $opcache],
     ],
 ];
 file_put_contents($out, json_encode($res, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION) . "\n");
 $a = $results['all']['added'];
 $bn = $results['benign']['added'];
-printf("php: all p50 +%s us, p99 +%s us | benign p50 +%s us, p99 +%s us | %d req/s one core | construction p50 %s us | cold process p50 %s us | load %s -> %s | %s\n",
-    $a['p50'], $a['p99'], $bn['p50'], $bn['p99'], $res['requestsPerSecondOneCore'], $cs['p50'], $co['p50'], $load0[0] ?? '?', $load1[0] ?? '?', $out);
+printf("php: all p50 +%s us, p99 +%s us | benign p50 +%s us, p99 +%s us | %d req/s one core | construction p50 %s us | rules load p50 %s us | cold process p50 %s us | load %s -> %s | %s\n",
+    $a['p50'], $a['p99'], $bn['p50'], $bn['p99'], $res['requestsPerSecondOneCore'], $cs['p50'], $rl['p50'], $co['p50'], $load0[0] ?? '?', $load1[0] ?? '?', $out);

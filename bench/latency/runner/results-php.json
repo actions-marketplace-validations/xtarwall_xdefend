@@ -1,0 +1,186 @@
+{
+    "format": "xdefend-latency",
+    "formatVersion": 1,
+    "runtime": "php",
+    "runtimeVersion": "PHP 8.5.4 NTS, opcache off in CLI",
+    "guardVersion": "rules 0.1.10 (php/ has no package version: Packagist versions come from git tags)",
+    "call": "$guard->decide($info)",
+    "where": "GitHub-hosted runner (Linux, X64)",
+    "generatedAt": "2026-12-27T06:23:08.788Z",
+    "machine": {
+        "os": "Linux 7.0.0-1024-azure",
+        "arch": "x86_64",
+        "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+        "cores": 4
+    },
+    "loadAverage": {
+        "before": [
+            2.43,
+            0.69,
+            0.24
+        ],
+        "after": [
+            2.21,
+            0.7,
+            0.25
+        ]
+    },
+    "corpus": {
+        "file": "conformance/cases.json",
+        "sha256": "f008f9c9998cd20d443f7b4f3f7c9297476fa50302b42b95e037348d432529d4",
+        "requests": 409,
+        "classes": {
+            "benign": 160,
+            "attack": 239,
+            "decoy": 10
+        }
+    },
+    "options": {
+        "mode": "block",
+        "contain": true,
+        "hints": false,
+        "reporter": "none (console off)",
+        "decoys": "conformance decoys, blockSeconds 0",
+        "clock": "injected, +60000 ms per decide call",
+        "other": "defaults"
+    },
+    "method": {
+        "warmupPasses": 10,
+        "timedPasses": 50,
+        "timedCallsPerSide": 20450,
+        "timer": "hrtime(true)",
+        "percentile": "nearest rank",
+        "rounding": "up to 0.1 us",
+        "added": "guard minus baseline at each percentile",
+        "server": "one long-lived guard, as a PHP worker server (RoadRunner, FrankenPHP worker mode, Swoole) keeps it"
+    },
+    "validation": {
+        "checked": 818,
+        "mismatches": 0
+    },
+    "unit": "microseconds",
+    "results": {
+        "all": {
+            "guard": {
+                "n": 20450,
+                "p50": 100.5,
+                "p95": 225.5,
+                "p99": 6987.3,
+                "max": 19508.5,
+                "mean": 338.0
+            },
+            "baseline": {
+                "n": 20450,
+                "p50": 0.4,
+                "p95": 0.5,
+                "p99": 0.6,
+                "max": 38.1,
+                "mean": 0.4
+            },
+            "added": {
+                "p50": 100.1,
+                "p95": 225.1,
+                "p99": 6986.8,
+                "max": 19470.5,
+                "mean": 337.6
+            }
+        },
+        "benign": {
+            "guard": {
+                "n": 8000,
+                "p50": 99.7,
+                "p95": 258.7,
+                "p99": 7189.4,
+                "max": 7464.9,
+                "mean": 319.6
+            },
+            "baseline": {
+                "n": 8000,
+                "p50": 0.4,
+                "p95": 0.5,
+                "p99": 0.5,
+                "max": 38.1,
+                "mean": 0.4
+            },
+            "added": {
+                "p50": 99.3,
+                "p95": 258.3,
+                "p99": 7189.0,
+                "max": 7426.9,
+                "mean": 319.2
+            }
+        },
+        "attack": {
+            "guard": {
+                "n": 11950,
+                "p50": 103.8,
+                "p95": 226.7,
+                "p99": 6945.2,
+                "max": 19508.5,
+                "mean": 362.6
+            },
+            "baseline": {
+                "n": 11950,
+                "p50": 0.4,
+                "p95": 0.5,
+                "p99": 0.6,
+                "max": 10.8,
+                "mean": 0.4
+            },
+            "added": {
+                "p50": 103.5,
+                "p95": 226.3,
+                "p99": 6944.7,
+                "max": 19497.7,
+                "mean": 362.2
+            }
+        },
+        "decoy": {
+            "guard": {
+                "n": 500,
+                "p50": 40.4,
+                "p95": 73.1,
+                "p99": 79.4,
+                "max": 104.6,
+                "mean": 46.4
+            },
+            "baseline": {
+                "n": 500,
+                "p50": 0.4,
+                "p95": 0.5,
+                "p99": 0.6,
+                "max": 7.3,
+                "mean": 0.5
+            },
+            "added": {
+                "p50": 40.0,
+                "p95": 72.7,
+                "p99": 78.8,
+                "max": 97.4,
+                "mean": 46.0
+            }
+        }
+    },
+    "requestsPerSecondOneCore": 2958,
+    "perRequestGuard": {
+        "note": "PHP-FPM, mod_php and CGI build the guard for every request: add one of these to the decide figure",
+        "construction": {
+            "n": 409,
+            "p50": 31.3,
+            "p95": 40.0,
+            "p99": 60.5,
+            "max": 68.4,
+            "mean": 32.4,
+            "what": "DecoyGuard::create + XDefend::create in a warm process (rules.json already loaded), after 200 warm-up builds"
+        },
+        "coldProcess": {
+            "n": 30,
+            "p50": 10567.2,
+            "p95": 11113.6,
+            "p99": 11179.7,
+            "max": 11179.7,
+            "mean": 10523.9,
+            "what": "a fresh php process: autoloader + rules.json + both guards + one benign decide (php_cold.php), opcache off in CLI"
+        }
+    }
+}

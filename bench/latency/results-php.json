@@ -6,7 +6,7 @@
     "guardVersion": "rules 0.1.10 (php/ has no package version: Packagist versions come from git tags)",
     "call": "$guard->decide($info)",
     "where": "local machine",
-    "generatedAt": "2026-12-27T06:20:47.741Z",
+    "generatedAt": "2026-12-27T06:25:08.044Z",
     "machine": {
         "os": "Darwin 27.3.0",
         "arch": "arm64",
@@ -15,14 +15,14 @@
     },
     "loadAverage": {
         "before": [
-            3.21,
-            2.67,
-            2.74
+            2.24,
+            2.25,
+            2.52
         ],
         "after": [
-            3.04,
-            2.64,
-            2.73
+            2.3,
+            2.26,
+            2.52
         ]
     },
     "corpus": {
@@ -63,39 +63,64 @@
         "all": {
             "guard": {
                 "n": 20450,
-                "p50": 10.6,
-                "p95": 27.4,
-                "p99": 463.8,
-                "max": 1890.8,
-                "mean": 29.2
+                "p50": 10.5,
+                "p95": 26.9,
+                "p99": 470.5,
+                "max": 1785.1,
+                "mean": 28.8
             },
             "baseline": {
                 "n": 20450,
                 "p50": 0.0,
                 "p95": 0.1,
                 "p99": 0.1,
-                "max": 0.3,
+                "max": 0.4,
                 "mean": 0.1
             },
             "added": {
-                "p50": 10.6,
-                "p95": 27.3,
-                "p99": 463.8,
-                "max": 1890.5,
-                "mean": 29.2
+                "p50": 10.5,
+                "p95": 26.9,
+                "p99": 470.4,
+                "max": 1784.8,
+                "mean": 28.8
             }
         },
         "benign": {
             "guard": {
                 "n": 8000,
-                "p50": 10.2,
-                "p95": 32.0,
-                "p99": 587.9,
-                "max": 913.0,
-                "mean": 29.0
+                "p50": 10.0,
+                "p95": 31.2,
+                "p99": 583.5,
+                "max": 893.0,
+                "mean": 28.6
             },
             "baseline": {
                 "n": 8000,
+                "p50": 0.0,
+                "p95": 0.1,
+                "p99": 0.1,
+                "max": 0.4,
+                "mean": 0.1
+            },
+            "added": {
+                "p50": 10.0,
+                "p95": 31.1,
+                "p99": 583.5,
+                "max": 892.7,
+                "mean": 28.6
+            }
+        },
+        "attack": {
+            "guard": {
+                "n": 11950,
+                "p50": 11.0,
+                "p95": 27.2,
+                "p99": 424.8,
+                "max": 1785.1,
+                "mean": 29.9
+            },
+            "baseline": {
+                "n": 11950,
                 "p50": 0.0,
                 "p95": 0.1,
                 "p99": 0.1,
@@ -103,46 +128,21 @@
                 "mean": 0.1
             },
             "added": {
-                "p50": 10.2,
-                "p95": 32.0,
-                "p99": 587.9,
-                "max": 912.9,
-                "mean": 29.0
-            }
-        },
-        "attack": {
-            "guard": {
-                "n": 11950,
-                "p50": 11.1,
-                "p95": 27.5,
-                "p99": 428.2,
-                "max": 1890.8,
-                "mean": 30.4
-            },
-            "baseline": {
-                "n": 11950,
-                "p50": 0.0,
-                "p95": 0.1,
-                "p99": 0.1,
-                "max": 0.3,
-                "mean": 0.1
-            },
-            "added": {
-                "p50": 11.1,
-                "p95": 27.4,
-                "p99": 428.1,
-                "max": 1890.5,
-                "mean": 30.3
+                "p50": 11.0,
+                "p95": 27.2,
+                "p99": 424.7,
+                "max": 1785.0,
+                "mean": 29.9
             }
         },
         "decoy": {
             "guard": {
                 "n": 500,
-                "p50": 4.6,
-                "p95": 7.9,
-                "p99": 8.9,
-                "max": 10.0,
-                "mean": 5.0
+                "p50": 4.5,
+                "p95": 7.7,
+                "p99": 8.2,
+                "max": 9.0,
+                "mean": 4.9
             },
             "baseline": {
                 "n": 500,
@@ -153,33 +153,42 @@
                 "mean": 0.1
             },
             "added": {
-                "p50": 4.6,
-                "p95": 7.8,
-                "p99": 8.8,
-                "max": 10.0,
-                "mean": 5.0
+                "p50": 4.5,
+                "p95": 7.7,
+                "p99": 8.1,
+                "max": 9.0,
+                "mean": 4.9
             }
         }
     },
-    "requestsPerSecondOneCore": 34291,
+    "requestsPerSecondOneCore": 34786,
     "perRequestGuard": {
         "note": "PHP-FPM, mod_php and CGI build the guard for every request: add one of these to the decide figure",
         "construction": {
             "n": 409,
-            "p50": 2.8,
-            "p95": 2.9,
-            "p99": 3.0,
-            "max": 9.1,
+            "p50": 2.9,
+            "p95": 3.0,
+            "p99": 3.7,
+            "max": 5.1,
             "mean": 2.9,
             "what": "DecoyGuard::create + XDefend::create in a warm process (rules.json already loaded), after 200 warm-up builds"
         },
+        "rulesLoad": {
+            "n": 200,
+            "p50": 157.8,
+            "p95": 171.8,
+            "p99": 191.7,
+            "max": 220.8,
+            "mean": 159.7,
+            "what": "Rules::load(): rules.json read, parsed and its patterns compiled, in a warm process (PHP-FPM runs it per request: statics do not survive a request, opcache or not)"
+        },
         "coldProcess": {
             "n": 30,
-            "p50": 3978.9,
-            "p95": 7287.4,
-            "p99": 7698.1,
-            "max": 7698.1,
-            "mean": 4478.8,
+            "p50": 3875.9,
+            "p95": 4237.0,
+            "p99": 4344.3,
+            "max": 4344.3,
+            "mean": 3946.3,
             "what": "a fresh php process: autoloader + rules.json + both guards + one benign decide (php_cold.php), opcache off in CLI"
         }
     }
