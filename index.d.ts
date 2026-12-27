@@ -110,7 +110,7 @@ export declare function createDecoyGuard(opts?: DecoyGuardOptions): DecoyGuard;
 export declare function canarySha256(value: string): Promise<string>;
 /** mint one distinct canary per location: `plant` = the values to put in place (shown once; never in config or logs),
  *  `canaries` = the decoy guard config (decoyId, sha256, location; never the value) */
-export declare function mintCanaries(locations: CanaryLocation[], opts?: { prefix?: string; idPrefix?: string; length?: number }): Promise<{
+export declare function mintCanaries(locations: CanaryLocation[], opts: { prefix: string; idPrefix?: string; length?: number }): Promise<{
   plant: { decoyId: string; location: CanaryLocation; value: string }[];
   canaries: { decoyId: string; sha256: string; location: CanaryLocation }[];
 }>;

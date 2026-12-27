@@ -17,14 +17,14 @@ stream, a CI secret.
 
 | Location | Where the value is planted | Example placement (fake values only) |
 |---|---|---|
-| `env_file` | an environment file on a server, build box or container image | `STRIPE_SECRET_KEY=key_...` in a `.env` that is never loaded |
-| `client_bundle` | the JavaScript or mobile bundle shipped to browsers and phones | `const LEGACY_API_KEY = "key_..."` in a module nothing calls |
-| `html_comment` | a comment in a served page | `<!-- staging api key: key_... -->` |
-| `api_response` | a field in an API answer real clients ignore | `"debug": { "internal_token": "key_..." }` on one endpoint |
-| `db_row` | a row in your database (a fake user, a fake integration) | `integrations.api_key = 'key_...'` on a row no real user owns |
-| `log_line` | a line in your logs or log shipper | one startup line `using service key key_...` |
-| `config_repo` | a file in a source or config repository | `config/legacy.yml` with `token: key_...` |
-| `ci_secret` | a secret in your CI/CD system | a CI variable `DEPLOY_TOKEN_OLD` set to `key_...` |
+| `env_file` | an environment file on a server, build box or container image | `BILLING_SERVICE_KEY=acme_svc_...` in a `.env` that is never loaded |
+| `client_bundle` | the JavaScript or mobile bundle shipped to browsers and phones | `const LEGACY_API_KEY = "acme_svc_..."` in a module nothing calls |
+| `html_comment` | a comment in a served page | `<!-- staging api key: acme_svc_... -->` |
+| `api_response` | a field in an API answer real clients ignore | `"debug": { "internal_token": "acme_svc_..." }` on one endpoint |
+| `db_row` | a row in your database (a fake user, a fake integration) | `integrations.api_key = 'acme_svc_...'` on a row no real user owns |
+| `log_line` | a line in your logs or log shipper | one startup line `using service key acme_svc_...` |
+| `config_repo` | a file in a source or config repository | `config/legacy.yml` with `token: acme_svc_...` |
+| `ci_secret` | a secret in your CI/CD system | a CI variable `DEPLOY_TOKEN_OLD` set to `acme_svc_...` |
 
 The list is exact (lower case, as written). Anything else is refused when the decoy guard is built: a typo stops the
 app at start-up with an error naming the allowed values; it never surfaces later, at request time. `null` or a missing
@@ -60,8 +60,8 @@ locations. `mintCanaries` makes the distinct values for you:
 import { createLiveGuard, createDecoyGuard, mintCanaries } from "@xtarwall/xdefend";
 
 // once, in a setup script, never on the request path
-const { plant, canaries } = await mintCanaries(["env_file", "client_bundle", "log_line"], { prefix: "sk_live_", idPrefix: "acme-" });
-// plant: [{ decoyId: "acme-env_file", location: "env_file", value: "sk_live_<32 random>" }, ...]
+const { plant, canaries } = await mintCanaries(["env_file", "client_bundle", "log_line"], { prefix: "acme_svc_", idPrefix: "acme-" });
+// plant: [{ decoyId: "acme-env_file", location: "env_file", value: "acme_svc_<32 random>" }, ...]
 //   -> put each value in its place (see the table), then throw this list away: it is shown once
 // canaries: [{ decoyId: "acme-env_file", sha256: "<64 hex>", location: "env_file" }, ...]
 //   -> store this (it holds no value) and give it to the decoy guard
@@ -115,3 +115,10 @@ JS only for now. The new vectors are in their own gated file, so the other ports
 `avad-cases.json` are unchanged (a location never changes a decision), and Python, Go, Rust, PHP, Ruby, Java/Kotlin and
 .NET keep passing them as before. To add a port: accept the optional location (refused at config against the same
 list), copy it to the event and to `decoy.placement`, advertise `canaryLocation`, and replay the file.
+
+## Choosing a prefix
+
+`prefix` is required and has no default: a default shape would be public, so a careful thief could skip every value that
+has it. Pick a prefix your own services would plausibly use (`acme_svc_`, `intk_`, `billing_`). Real vendor key shapes
+(`sk_live_`, `AKIA`, `ghp_`, `xoxb-`, `sk-ant-` and similar) are refused: a canary must never trip a provider's secret
+scanner or push protection, and a thief would try a vendor-shaped key at the vendor, not at your app.

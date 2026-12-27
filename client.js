@@ -37,10 +37,18 @@ const B62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
  * @param {{ prefix?: string, idPrefix?: string, length?: number }} [opts] prefix: the start of each value, shaped like your
  *   real keys (default "key_"); idPrefix: the start of each decoyId (default "canary-"); length: random characters (default 32, 16 to 128)
  */
+/** real vendor key shapes a canary must never imitate (secret scanners and push protection act on them) */
+const VENDOR_KEY_PREFIXES = Object.freeze(["sk_live_", "sk_test_", "rk_live_", "rk_test_", "pk_live_", "pk_test_", "whsec_", "akia", "asia", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxs-", "aiza", "sk-ant-", "sk-proj-", "sk-", "npm_", "pypi-", "shpat_", "shpss_", "sg.", "sq0", "dop_v1_", "hf_"]);
 export async function mintCanaries(locations, opts = {}) {
   if (!Array.isArray(locations) || locations.length === 0) throw new Error("mintCanaries: locations must be a non-empty array");
   const o = opts || {};
-  const prefix = o.prefix === undefined ? "key_" : String(o.prefix);
+  // review PR #105: no default prefix (a documented default is a shape a thief can skip), and never a real vendor's key
+  // shape (a canary must not trip a provider's secret scanner or be tried at the vendor instead of at your app)
+  if (typeof o.prefix !== "string" || !/^[A-Za-z][A-Za-z0-9_-]{1,15}$/.test(o.prefix)) throw new Error("mintCanaries: opts.prefix is required: 2-16 characters, a letter first, then letters, digits, _ or - (pick one your own services would plausibly use)");
+  const lower = o.prefix.toLowerCase();
+  const vendor = VENDOR_KEY_PREFIXES.find((v) => lower.startsWith(v));
+  if (vendor) throw new Error(`mintCanaries: prefix ${JSON.stringify(o.prefix)} looks like a real vendor key (${vendor}); use a prefix of your own`);
+  const prefix = o.prefix;
   const idPrefix = o.idPrefix === undefined ? "canary-" : String(o.idPrefix);
   const len = o.length === undefined ? 32 : Number(o.length);
   if (!Number.isInteger(len) || len < 16 || len > 128) throw new Error("mintCanaries: length must be an integer from 16 to 128");

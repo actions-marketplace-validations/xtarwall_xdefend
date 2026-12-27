@@ -78,7 +78,7 @@ test("the guard copies a location only for a canary hit with a listed value (a c
 });
 
 test("the planted value is never stored, evented or exported: only its sha256 is configured", async () => {
-  const { plant, canaries } = await mintCanaries(["env_file", "log_line"]);
+  const { plant, canaries } = await mintCanaries(["env_file", "log_line"], { prefix: "acme_svc_" });
   const decoys = createDecoyGuard({ canaries });
   const events = [];
   const g = createLiveGuard({ mode: "block", decoys, onEvent: (e) => events.push(e) });
@@ -90,19 +90,23 @@ test("the planted value is never stored, evented or exported: only its sha256 is
 });
 
 test("mintCanaries: one distinct value per location, sha256 of the value, decoyIds by location, refuses bad input", async () => {
-  const { plant, canaries } = await mintCanaries([...CANARY_LOCATIONS], { prefix: "sk_test_", idPrefix: "acme-", length: 24 });
+  const { plant, canaries } = await mintCanaries([...CANARY_LOCATIONS], { prefix: "acme_svc_", idPrefix: "acme-", length: 24 });
   assert.equal(new Set(plant.map((p) => p.value)).size, CANARY_LOCATIONS.length);
   for (const [i, p] of plant.entries()) {
-    assert.match(p.value, /^sk_test_[0-9A-Za-z]{24}$/);
+    assert.match(p.value, /^acme_svc_[0-9A-Za-z]{24}$/);
     assert.equal(canaries[i].sha256, createHash("sha256").update(p.value).digest("hex"));
     assert.equal(canaries[i].decoyId, `acme-${p.location}`);
     assert.equal(Object.hasOwn(canaries[i], "value"), false);
   }
-  const d = await mintCanaries(["db_row"]);
-  assert.match(d.plant[0].value, /^key_[0-9A-Za-z]{32}$/);
+  const d = await mintCanaries(["db_row"], { prefix: "intk_" });
+  assert.match(d.plant[0].value, /^intk_[0-9A-Za-z]{32}$/);
   assert.equal(d.canaries[0].decoyId, "canary-db_row");
-  await assert.rejects(mintCanaries(["desktop"]), /not one of/);
-  await assert.rejects(mintCanaries(["db_row", "db_row"]), /listed twice/);
-  await assert.rejects(mintCanaries([]), /non-empty/);
-  await assert.rejects(mintCanaries(["db_row"], { length: 8 }), /length/);
+  await assert.rejects(mintCanaries(["desktop"], { prefix: "intk_" }), /not one of/);
+  await assert.rejects(mintCanaries(["db_row", "db_row"], { prefix: "intk_" }), /listed twice/);
+  await assert.rejects(mintCanaries([], { prefix: "intk_" }), /non-empty/);
+  await assert.rejects(mintCanaries(["db_row"], { prefix: "intk_", length: 8 }), /length/);
+  // review PR #105 MEDIUMs: no default prefix, never a real vendor key shape
+  await assert.rejects(mintCanaries(["db_row"]), /prefix is required/);
+  for (const bad of ["sk_live_", "SK_TEST_x", "AKIA", "ghp_", "xoxb-", "sk-ant-", "AIza", "glpat-"]) await assert.rejects(mintCanaries(["db_row"], { prefix: bad }), /real vendor key/, bad);
+  for (const bad of ["", "1abc", "a", "has space", "x".repeat(17)]) await assert.rejects(mintCanaries(["db_row"], { prefix: bad }), /prefix is required/, JSON.stringify(bad));
 });

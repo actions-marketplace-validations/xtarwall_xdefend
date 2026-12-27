@@ -443,7 +443,7 @@ canary, see two events with the right fields, a keyed hash and no secret).
 **Canary locations (JavaScript, opt-in).** A canary may carry where it was planted, from a closed list (`env_file`,
 `client_bundle`, `html_comment`, `api_response`, `db_row`, `log_line`, `config_repo`, `ci_secret`): `canaries: [{ decoyId,
 sha256, location }]`. Anything else is refused when the decoy guard is built. A hit then names the place that leaked:
-the event's `decoyLocation`, and AVAD's optional `decoy.placement`. `mintCanaries(locations)` mints one distinct value
+the event's `decoyLocation`, and AVAD's optional `decoy.placement`. `mintCanaries(locations, { prefix })` (a prefix of your own: real vendor key shapes are refused) mints one distinct value
 per location; the value is never stored, only its sha256. No location = exactly as before. See
 [docs/CANARY-LOCATIONS.md](docs/CANARY-LOCATIONS.md).
 
