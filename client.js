@@ -184,7 +184,10 @@ export function createDecoyGuard(opts = {}) {
     // "/x/..%3Bfoo/a" or "//a%3Bx" is not a decoy hit in any port (conformance/cases.json pins them).
     const c = p.split("/").map((seg) => seg.split(/;|%(?:25)*3[bB]/, 1)[0]).join("/");
     const r = routeOf(routes, p) ?? (c !== p ? routeOf(routes, c) : undefined)
-      ?? (canonRoutes.size ? routeOf(canonRoutes, canonicalPath(p, ignoreCase)) ?? (ignoreCase && c !== p ? routeOf(canonRoutes, c.toLowerCase()) : undefined) : undefined);
+      ?? (canonRoutes.size ? routeOf(canonRoutes, canonicalPath(p, ignoreCase)) ?? (ignoreCase && c !== p ? routeOf(canonRoutes, c.toLowerCase()) : undefined)
+        // a RAW ';' only (never %3B): cut each segment's ";params" first, then re-spell, so a decoy ending in '/' still
+        // catches "//wp-backup/;x" (Tomcat strips ";x" and routes it there in one hop; review PR #107)
+        ?? (p.includes(";") ? routeOf(canonRoutes, canonicalPath(p.split("/").map((s) => s.split(";", 1)[0]).join("/"), ignoreCase)) : undefined) : undefined);
     if (r) return { decoyId: r, kind: "route" };
     if (canaries.size) {
       for (const [c, basic] of credentialsOf(req.headers, credHeaders)) {

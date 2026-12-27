@@ -43,6 +43,13 @@ test("decoy path: the cut path is never re-spelled, so a %3B cut joined with a J
   for (const url of ["/WP-ADMIN-OLD%3Bx", "/Wp-Admin-Old%253Bx", "/WP-BACKUP/%3bx"]) assert.ok(["d1", "d2"].includes(await hit(ci, url)), url);
   // the JS-only spellings (front door): a raw ';' on a re-spelled path still hits, through canonicalPath on the raw path
   for (const url of ["//wp-admin-old;x", "/;x/wp-admin-old", "/x;y/../wp-admin-old", "/%77p-admin-old;x", "/wp-admin-old%2F;x"]) assert.equal(await hit(guard(), url), "d1", url);
+  // review PR #107 MEDIUM: the same holds for a decoy that ends in '/' (d2 = /wp-backup/)
+  for (const g of [guard(), guard({ ignoreCase: true })]) {
+    for (const url of ["//wp-backup/;x", "/x/../wp-backup/;x", "/%77p-backup/;x", "/x/..;foo/wp-backup/;y"]) assert.equal(await hit(g, url), "d2", url);
+  }
+  assert.equal(await hit(guard({ ignoreCase: true }), "//WP-BACKUP/;x"), "d2");
+  // and an encoded parameter is still never re-spelled (the five shared vectors stay misses)
+  for (const url of ["//wp-backup/%3Bx", "/x/../wp-backup/%3Bx"]) assert.equal(await hit(guard(), url), null, url);
 });
 
 test("decoy path: case is folded only with ignoreCase (the library default stays case-sensitive, as conformance pins)", async () => {

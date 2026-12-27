@@ -1576,8 +1576,11 @@ const guard = createLiveGuard({ decoys });         // touchers are then blocked 
 a decoy path now counts as a decoy hit: with a decoy `/admin/backup.zip`, a request for a real `/admin/backup.zip;v2`
 (or `/admin/backup.zip%3Bv2`) is answered `404` and its source blocked in block mode. Never use a decoy path that is the
 part before `;` of a real path. The JavaScript guard (and the front door built on it) also matches other spellings an
-upstream may route to the same handler (`//admin-old`, `/x/../admin-old`, `/%61dmin-old`); the other ports match the
-exact path after the cut.
+upstream may route to the same handler (`//admin-old`, `/x/../admin-old`, `/%61dmin-old`, and `%2F` or `\` read as `/`,
+so a real route that differs from a decoy only by those spellings would also count as a hit); the other ports match the
+exact path after the cut. A raw `;` parameter is cut and then re-spelled (`//admin-old;x` hits); an encoded `%3B` parameter
+is cut but never re-spelled (`//admin-old%3Bx` does not). If an upstream decodes `%3B` before a `;`-aware server (nginx
+`proxy_pass http://app/;` in front of Tomcat), put the guard after nginx.
 
 **Decoy values are minted per customer by their own console and never ship in this package.** The package only
 holds the code that recognises them: a canary is configured by its sha256 (`canarySha256(value)`), so the value itself
