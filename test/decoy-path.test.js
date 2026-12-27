@@ -100,6 +100,17 @@ test("decoy path (XD042): conformance/decoy-path-cases.json is what the generato
   assert.ok(d.cases.length > 5000);
 });
 
+test("decoy path (XD045): JS replays conformance/decoy-path-cases.json ignoreCaseCases (the vectors .NET IgnoreCase replays)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const d = JSON.parse(readFileSync(new URL("../conformance/decoy-path-cases.json", import.meta.url), "utf8"));
+  const g = createDecoyGuard({ routes: d.routes, ignoreCase: true });
+  let bad = 0;
+  for (const [url, want] of d.ignoreCaseCases) if (((await g.inspect({ method: "GET", url, headers: {} }))?.decoyId ?? null) !== want) bad++;
+  assert.equal(bad, 0);
+  const m = new Map(d.ignoreCaseCases);
+  for (const [u, want] of [["/ADMIN-OLD", "d-route"], ["/ADMIN-OLD%3Bx", "d-route"], ["/old-admin", "d-upper"], ["/ADMİN-OLD", null], ["/admin-olK", null]]) assert.equal(m.get(u), want, u);
+});
+
 test("decoy path (XD042B): a route that is not already canonical is refused at config time (it would trap another path)", async () => {
   const { readFileSync } = await import("node:fs");
   const d = JSON.parse(readFileSync(new URL("../conformance/decoy-path-cases.json", import.meta.url), "utf8"));

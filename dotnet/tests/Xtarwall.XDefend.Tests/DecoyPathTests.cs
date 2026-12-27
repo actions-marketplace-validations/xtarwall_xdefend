@@ -30,6 +30,47 @@ public class DecoyPathTests
         Assert.True(cases.Count > 5000);
     }
 
+    /// <summary>XD045: IgnoreCase(true) agrees with JavaScript's ignoreCase on every ignoreCaseCases vector</summary>
+    [Fact]
+    public void IgnoreCaseCasesAgreeWithJavaScript()
+    {
+        var d = ConformanceTests.O(ConformanceTests.Load("conformance/decoy-path-cases.json"));
+        var b = DecoyGuard.Builder().IgnoreCase(true);
+        foreach (object x in ConformanceTests.L(d.get("routes"))) b.Route((string)ConformanceTests.O(x).get("decoyId"), (string)ConformanceTests.O(x).get("path"));
+        DecoyGuard g = b.Build();
+        var cases = ConformanceTests.L(d.get("ignoreCaseCases"));
+        var bad = new List<string>();
+        foreach (object o in cases)
+        {
+            var c = ConformanceTests.L(o);
+            string url = (string)c[0];
+            string want = c[1] is string w ? w : null;
+            string got = g.Inspect(Info.Of("GET", url))?.DecoyId;
+            if (want != got) bad.Add(url + " want " + want + " got " + got);
+        }
+        Assert.True(bad.Count == 0, bad.Count + " of " + cases.Count + " disagree: " + string.Join(" | ", bad.Take(20)));
+        Assert.True(cases.Count > 1000);
+    }
+
+    /// <summary>XD045: off by default (as JavaScript); on, ASCII A-Z only; the route check keeps case; a server path view
+    /// (what ASP.NET routes on) is compared folded too</summary>
+    [Fact]
+    public void IgnoreCaseIsOptInAndAsciiOnly()
+    {
+        DecoyGuard off = DecoyGuard.Builder().Route("d1", "/admin-old").Build();
+        Assert.Null(off.Inspect(Info.Of("GET", "/ADMIN-OLD")));
+        DecoyGuard on = DecoyGuard.Builder().Route("d1", "/admin-old").Route("d2", "/Old-Admin").IgnoreCase(true).Build();
+        Assert.Equal("d1", on.Inspect(Info.Of("GET", "/ADMIN-OLD"))?.DecoyId);
+        Assert.Equal("d1", on.Inspect(Info.Of("GET", "/Admin-Old%3Bx"))?.DecoyId);
+        Assert.Equal("d2", on.Inspect(Info.Of("GET", "/old-admin"))?.DecoyId);
+        Assert.Null(on.Inspect(Info.Of("GET", "/ADM\u0130N-OLD")));
+        Assert.Null(on.Inspect(Info.Of("GET", "/admin-ol\u212A")));
+        Assert.Equal("/admin-old\u212A\u0130", DecoyGuard.AsciiLower("/ADMIN-OLD\u212A\u0130"));
+        Assert.Throws<System.ArgumentException>(() => DecoyGuard.Builder().Route("d", "/").IgnoreCase(true).Build());
+        Assert.Equal("d1", on.Inspect(Info.Of("GET", "/x").PathView("/ADMIN-OLD"))?.DecoyId);
+        Assert.Null(off.Inspect(Info.Of("GET", "/x").PathView("/ADMIN-OLD")));
+    }
+
     [Fact]
     public void StructureIsNeverDecoded()
     {

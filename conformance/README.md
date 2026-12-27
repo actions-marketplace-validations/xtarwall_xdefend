@@ -114,8 +114,10 @@ The canonical form of a path `p`, exactly in this order:
 5. join the kept segments as `/` + segments joined by `/`; add a trailing `/` when the LAST segment (after step 3) was
    `""`, `.` or `..` and at least one segment is kept (RFC 3986: `/wp-backup/;x`, `/wp-backup/.` and `/wp-backup/x/..`
    are all `/wp-backup/`);
-6. case is kept. JavaScript's `ignoreCase` (the front door turns it on) folds ASCII `A-Z` only, on both sides; the other
-   ports have no such option.
+6. case is kept. JavaScript's `ignoreCase` (the front door turns it on) and .NET's `DecoyGuard.Builder().IgnoreCase(true)`
+   (XD045) fold ASCII `A-Z` only, on both sides, also on the cut path (`/ADMIN-OLD%3Bx`); the other ports have no such
+   option. `ignoreCaseCases` in `decoy-path-cases.json` (computed from `client.js` with `ignoreCase: true`) is replayed by
+   JavaScript and .NET.
 
 Never part of the form (a decoding here could turn a real Express, Go or Rails path into a decoy hit): `%2F`, `%5C` or `\`
 as `/`, `%3B` as a separator, a second round of decoding, Unicode case folding. JVM and .NET also look up the decoded path
@@ -127,4 +129,6 @@ not the route itself (byte for byte, case kept: `/..;/`, `/%2e%2e`, `/;`, `/.;/a
 `/admin//`, `/%61dmin`, `/admin;x`) fails at config time with an error that starts `decoy guard: route "<route>" `, so a
 route can never trap another path (`/..;/` would otherwise trap `/`). A route that does not start with `/` is its own
 canonical form. `routeChecks` in `decoy-path-cases.json` lists `[route, refused]` pairs computed from `client.js`; every
-port and the front door (`XDEFEND_DECOY_ROUTES`, which stores `/a/` as `/a` after the check) replay it.
+port and the front door (`XDEFEND_DECOY_ROUTES`, which stores `/a/` as `/a` after the check) replay it. The route `/` is
+canonical but refused too (XD045: it traps every visitor of the homepage), with an error that starts
+`decoy guard: route "/" is the site root`.
