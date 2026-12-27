@@ -24,7 +24,7 @@ final class XDefend
     private const CONSOLE_OPTIONS = ['consoleUrl', 'orgId', 'tripKey', 'fetch'];
     private const KNOWN = ['mode', 'allowBlock', 'disable', 'decoys', 'blockSeconds', 'rateLimit', 'inspectBody', 'maxBody', 'maxRead',
         'maxUpload', 'ipOf', 'proxyHops', 'maxSources', 'strictUploads', 'hints', 'now', 'onError',
-        'onEvent', 'denyList', 'identityOf', 'identityTimeoutMs', 'responseTripwire', 'sharedState', 'trap', 'contain', 'reporter'];
+        'onEvent', 'eventIdentity', 'denyList', 'identityOf', 'identityTimeoutMs', 'responseTripwire', 'sharedState', 'trap', 'contain', 'reporter'];
     // identityOf's result is bounded by this many ms in the async ports (guard.js IDENTITY_TIMEOUT_MS). PHP has no
     // async/threads, so identityOf is called synchronously and this is accepted for PARITY only (clamped, never raced).
     private const IDENTITY_TIMEOUT_MS = ['default' => 50, 'min' => 1, 'max' => 5000];
@@ -212,6 +212,8 @@ final class XDefend
     private ?array $denySet = null;
     /** @var callable|null returns the request's opaque identity token(s) (null = feature off) */
     private $identityOf = null;
+    /** @var callable|null eventIdentity: returns the request's identity as an already-keyed hash (null = feature off) */
+    private $eventIdentity = null;
     private bool $identityDeny = false;
     private float $identityTimeoutMs;
 
@@ -276,6 +278,18 @@ final class XDefend
             throw new \InvalidArgumentException('xdefend: onEvent must be a function');
         }
         $this->onEvent = $onEvent;
+        // eventIdentity (opt-in, default OFF; open agent-defence spec AVAD 0.2 section 4.2, as guard.js): a SYNC callable
+        // returning the request's identity as an already-KEYED hash ['kind', 'hash', 'hash_key_id'] (hash = 64 lower-case
+        // hex HMAC-SHA-256 your code made, e.g. with Identity::avadIdentity). The guard does no crypto and never sees a
+        // raw identity: it checks the shape and adds it to onEvent events (decoy, rule, slam, identity; not response
+        // tripwires) as 'identity', for Avad::toAvad. Called only when onEvent is set, inside the event thunk. A throw, a
+        // non-array (a Generator, Fiber or promise object is never run or awaited) or a wrong shape = no identity on that
+        // event (onError told once). Unrelated to the identity deny-list, which stays OFF unless both of its options are given.
+        $eventIdentity = $o['eventIdentity'] ?? null;
+        if ($eventIdentity !== null && !is_callable($eventIdentity)) {
+            throw new \InvalidArgumentException('xdefend: eventIdentity must be a function');
+        }
+        $this->eventIdentity = $eventIdentity;
         // RESPONSE TRIPWIRE (opt-in, default OFF): see Tripwire. Throws on a misconfigured option (as guard.js does).
         $this->trip = Tripwire::create($this, $o['responseTripwire'] ?? null);
 
@@ -398,7 +412,7 @@ final class XDefend
             } catch (\Throwable $e) {
                 $this->onError($e);
             }
-            $this->emit(fn () => $this->ev('decoy_hit', $blocking ? 'blocked' : 'observed', $info, null, $id));
+            $this->emit(fn () => $this->ev('decoy_hit', $blocking ? 'blocked' : 'observed', $info, null, $id, 'honey'));
             if ($blocking) {
                 $this->containFor('honey_record', $info, $ip, $id, 'record', false);
             }
@@ -1699,13 +1713,55 @@ final class XDefend
     }
 
     /** one event array with exactly the minimal, PII-light fields (the same keys as guard.js / the other ports). */
-    private function ev(string $type, string $action, array $info, ?string $ruleId = null, ?string $ref = null): array
+    private function ev(string $type, string $action, array $info, ?string $ruleId = null, ?string $ref = null, ?string $decoyKind = null): array
     {
         [$method, $path, $ua] = $this->evRequest($info);
         $t = static fn ($v) => is_string($v) ? self::evText($v) : $v;
-        return ['type' => $type, 'action' => $action, 'ruleId' => $ruleId, 'ref' => $ref, 'method' => $t($method),
-            'path' => $t($path), 'ip' => $t($info['ip'] ?? null), 'asn' => $t($info['asn'] ?? null),
+        $e = ['type' => $type, 'action' => $action, 'ruleId' => $ruleId, 'ref' => $ref];
+        if ($decoyKind !== null) {
+            $e['decoyKind'] = $decoyKind; // "route" | "canary" | "honey", decoy hits only (guard.js key order)
+        }
+        $e += ['method' => $t($method), 'path' => $t($path), 'ip' => $t($info['ip'] ?? null), 'asn' => $t($info['asn'] ?? null),
             'country' => $t($info['country'] ?? null), 'userAgent' => $t($ua), 'timestamp' => $this->evNow()];
+        // a path parameter in the RAW target (';jsessionid=', '%3Btoken='): add reportPath, cut from the raw target as the
+        // reporter gets it, so Avad::toAvad never exports the decoded `path` (which keeps it); absent otherwise
+        $url = $info['url'] ?? null;
+        $decoded = ($info['urlDecoded'] ?? null) === true;
+        if (Slam::hasPathParam($url, $decoded)) {
+            $e['reportPath'] = Slam::reportPath($url, $decoded);
+        }
+        if ($this->eventIdentity !== null && $type !== 'response_tripwire') {
+            $id = $this->identityForEvent($info);
+            if ($id !== null) {
+                $e['identity'] = $id;
+            }
+        }
+        return $e;
+    }
+
+    /** eventIdentity(info) when it returns a well-formed keyed identity, else null (onError told once). A non-array
+     *  answer (a Generator, a Fiber, a promise object) is dropped as it is: never iterated, resumed or awaited. */
+    private function identityForEvent(array $info): ?array
+    {
+        try {
+            $r = ($this->eventIdentity)($info);
+        } catch (\Throwable $e) {
+            $this->onError($e);
+            return null;
+        }
+        if ($r === null) {
+            return null;
+        }
+        $h = is_array($r) ? ($r['hash'] ?? null) : null;
+        $ok = is_array($r) && is_string($r['kind'] ?? null) && $r['kind'] !== '' && is_string($r['hash_key_id'] ?? null)
+            && $r['hash_key_id'] !== '' && is_string($h) && preg_match('/\A[0-9a-f]{64}\z/', $h) === 1;
+        if (!$ok) {
+            $this->onError(new \RuntimeException(is_object($r)
+                ? 'xdefend: eventIdentity returned an object (a Generator, Fiber or promise is never run or awaited); it must return [kind, hash, hash_key_id] synchronously; no identity on this event'
+                : 'xdefend: eventIdentity must return [kind, hash, hash_key_id] with hash = 64 lower-case hex (a keyed HMAC-SHA-256); no identity on this event'));
+            return null;
+        }
+        return ['kind' => $r['kind'], 'hash' => $h, 'hash_key_id' => $r['hash_key_id']];
     }
 
     /** an event string as valid UTF-8, applied AFTER truncation: a valid string is returned byte-for-byte unchanged;
@@ -1729,6 +1785,7 @@ final class XDefend
             'maxRead' => $this->maxRead, 'maxUpload' => $this->maxUpload, 'proxyHops' => $this->proxyHops,
             'decoys' => $this->decoys !== null, 'onEvent' => $this->onEvent !== null ? '[callable]' : null,
             'identityOf' => $this->identityOf !== null ? '[callable]' : null,
+            'eventIdentity' => $this->eventIdentity !== null ? '[callable]' : null,
             'denyList' => $this->denySet !== null ? count($this->denySet) . ' token(s)' : null];
     }
 
@@ -2382,7 +2439,7 @@ final class XDefend
                     // onEvent sink (built lazily): a decoy touch, ref = the decoy id, ruleId null. This is the ONLY
                     // emit on the decoy path, so an early decoy answer never also emits a phantom body.unscanned below.
                     $decoyId = $hit['decoyId'] ?? null;
-                    $this->emit(fn () => $this->ev('decoy_hit', 'blocked', $info, null, is_string($decoyId) ? $decoyId : null));
+                    $this->emit(fn () => $this->ev('decoy_hit', 'blocked', $info, null, is_string($decoyId) ? $decoyId : null, is_string($hit['kind'] ?? null) ? $hit['kind'] : null));
                     $out = ['respond' => self::resp($hit['kind'] === 'route' ? $resp['decoyRoute'] : $resp['decoyCanary']), 'rule' => null];
                     if ($blocking && $this->contain !== null) {
                         // CONTAIN: the request that ITSELF touched the decoy; hooks run after the response

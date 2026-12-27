@@ -258,6 +258,16 @@ final class Slam
         }, explode('/', $raw)));
     }
 
+    /** whether a request target carries a path parameter (a raw or encoded ';' in its raw path, or any ';' when the
+     *  adapter rebuilt it from an already-decoded path): only then can the decoded event path hold one */
+    public static function hasPathParam($url, bool $decoded = false): bool
+    {
+        if (!is_string($url)) {
+            return false;
+        }
+        return preg_match(self::RAW_PARAM, self::rawPathOf($url)) === 1 || ($decoded && strpos($url, ';') !== false);
+    }
+
     /** the raw path of a request target: absolute form resolved, query and fragment cut, never decoded */
     public static function rawPathOf(?string $url): string
     {
