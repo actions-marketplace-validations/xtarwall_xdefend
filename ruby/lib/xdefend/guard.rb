@@ -536,7 +536,15 @@ module XDefend
         if slam_covers
           # a slammed rule covers this request: a timeout (in ANY rule) fails CLOSED, 403 body.uninspectable in any mode
           # and whatever the body.uninspectable toggle says; a slam only ever denies more (REVIEW-XD-PR97 LOW 1). Like
-          # every body.uninspectable answer it is told to on_error, not on_event / the reporter.
+          # every body.uninspectable answer it is told to on_error, not on_event / the reporter. In block mode it counts
+          # toward the rate limit like any refused match, so repeated timeouts reach 429 (AUTO-SEC-W11C 1).
+          if blocking
+            begin
+              @lock.synchronize { note_match(ip) }
+            rescue StandardError => e2
+              on_error(e2) # the 403 is decided: a bookkeeping error never lets the request through
+            end
+          end
           return { "respond" => R["blocked"].dup, "rule" => UNINSPECTABLE_ID }
         end
         r = @uninspectable_on ? UNINSPECTABLE_RULE : nil # a rule that ran too long on this input: never a silent pass

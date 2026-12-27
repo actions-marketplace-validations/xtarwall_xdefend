@@ -224,6 +224,22 @@ class TestReporter < Minitest::Test
     refute_empty errs
   end
 
+  # AUTO-SEC-W11C 1: in block mode a timeout refused under a slammed rule counts toward the rate limit, so a source that
+  # keeps triggering timeouts reaches 429 as any repeated match does; observe mode never counts (it never escalates)
+  def test_regex_timeout_under_a_slammed_rule_counts_toward_the_rate_limit
+    rl = { matches: 2, per_seconds: 60, hold_seconds: 60 }
+    rep = FakeReporter.new
+    g = XDefend.create(reporter: rep, trap: { slam: true }, hints: false, mode: "block", rate_limit: rl, on_error: ->(_e) {})
+    rep.apply({ "slam" => [slam(rule: "xss.script-tag")] })
+    got = with_rule_timeout { Array.new(3) { g.decide(req("GET", "/q?x=1"))["respond"]["status"] } }
+    assert_equal [403, 403, 429], got, "repeated timeouts under a slam escalate to 429"
+    rep2 = FakeReporter.new
+    g2 = XDefend.create(reporter: rep2, trap: { slam: true }, hints: false, mode: "observe", rate_limit: rl, on_error: ->(_e) {})
+    rep2.apply({ "slam" => [slam(rule: "xss.script-tag")] })
+    got2 = with_rule_timeout { Array.new(3) { g2.decide(req("GET", "/q?x=1"))["respond"]["status"] } }
+    assert_equal [403, 403, 403], got2, "observe mode: refused under the slam, never rate limited"
+  end
+
   def test_query_deeper_than_the_walk_refused_under_a_slammed_rule
     g, rep = guard
     rep.apply({ "slam" => [slam(rule: "sqli.union-select")] })
