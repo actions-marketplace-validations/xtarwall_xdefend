@@ -2401,6 +2401,7 @@ final class XDefend
         if ($this->reporter !== null) {
             $this->fire(fn () => $this->reporter->tick()); // notes a pull when one is due; never sends it here
         }
+        $ip = null; // known to failClosed once read (it counts a refusal toward the rate limit in block mode)
         try {
             $resp = Rules::$SPEC['guard']['responses'];
             $ip = $this->blockSource($info);
@@ -2526,8 +2527,11 @@ final class XDefend
                 // any engine error on request input (PCRE limit, a key PHP cannot hold, a TypeError): never a pass
                 $this->onError($e);
                 if ($this->slamCovered) {
-                    // a slammed rule covers this request: 403 whatever the toggles and the mode (a slam only denies more)
-                    $this->report(Rules::UNINSPECTABLE, 'blocked', $info);
+                    // a slammed rule covers this request: 403 whatever the toggles and the mode (a slam only denies more).
+                    // In block mode it counts toward the rate limit like any refused match, so repeated engine errors
+                    // reach 429; like every body.uninspectable answer it reaches onError only, never onEvent or the
+                    // reporter (as Ruby; REVIEW-XD-PR113 MEDIUM 2 + LOW 1)
+                    $this->countRefusal($ip, $info);
                     return ['respond' => self::resp($resp['blocked']), 'rule' => Rules::UNINSPECTABLE];
                 }
                 $r = $this->uninspectableOn ? Rules::UNINSPECTABLE : null;
@@ -2606,14 +2610,19 @@ final class XDefend
             } catch (\Throwable $e2) {
                 // the decision below still stands
             }
-            return $this->failClosed();
+            return $this->failClosed($ip, $info);
         }
     }
 
-    /** an error inside decide() itself: body.uninspectable (403 in block mode, reported in observe), never a pass */
-    private function failClosed(): array
+    /**
+     * an error inside decide() itself: body.uninspectable (403 in block mode, reported in observe), never a pass; a 403
+     * in any mode while slams are active and the slammed rules are not known yet, or one covers the request. A 403 in
+     * block mode counts toward the rate limit like any refused match (as Ruby uninspectable_answer; REVIEW-XD-PR113 LOW 1).
+     */
+    private function failClosed($ip, array $info): array
     {
         if ($this->slamCovered) {
+            $this->countRefusal($ip, $info);
             return ['respond' => ['status' => 403, 'text' => 'Forbidden'], 'rule' => Rules::UNINSPECTABLE];
         }
         if (!$this->uninspectableOn) {
@@ -2627,7 +2636,27 @@ final class XDefend
             $blocking = true;
             $blocked = ['status' => 403, 'text' => 'Forbidden'];
         }
+        if ($blocking) {
+            $this->countRefusal($ip, $info);
+        }
         return ['respond' => $blocking ? $blocked : null, 'rule' => Rules::UNINSPECTABLE];
+    }
+
+    /** a refused request counted toward the rate limit, in block mode only (observe never escalates); never throws: the
+     *  403 is decided, a bookkeeping error never lets the request through */
+    private function countRefusal($ip, array $info): void
+    {
+        try {
+            if ($ip !== null && $this->rl !== null && $this->mode() === 'block') {
+                $this->persist(fn () => $this->noteMatch($ip), $info, $ip);
+            }
+        } catch (\Throwable $e) {
+            try {
+                $this->onError($e);
+            } catch (\Throwable $e2) {
+                // the 403 stands
+            }
+        }
     }
 
     private static function resp(array $r): array
