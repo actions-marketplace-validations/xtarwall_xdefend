@@ -41,4 +41,17 @@ public static class Identity
             CryptographicOperations.ZeroMemory(key);
         }
     }
+
+    /// <summary>
+    /// An AVAD 0.2 identity (open agent-defence spec section 4.2): <paramref name="kind"/>,
+    /// <c>HashIdentity(secret, value)</c> and <paramref name="keyId"/>, YOUR name for the secret (rotate the secret, change
+    /// the key id; never derive it from the secret). Same answer as identity.js's avadIdentity.
+    /// </summary>
+    /// <exception cref="ArgumentException">an empty kind, key id, secret or value (the message never carries the secret or value)</exception>
+    public static global::Xtarwall.XDefend.AvadIdentity AvadIdentity(string kind, string value, string secret, string keyId)
+    {
+        if (string.IsNullOrEmpty(kind)) throw new ArgumentException("avadIdentity: kind must be a non-empty string", nameof(kind));
+        if (string.IsNullOrEmpty(keyId)) throw new ArgumentException("avadIdentity: keyId must be a non-empty string", nameof(keyId));
+        return new global::Xtarwall.XDefend.AvadIdentity(kind, HashIdentity(secret, value), keyId);
+    }
 }

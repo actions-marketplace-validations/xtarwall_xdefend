@@ -395,9 +395,8 @@ only, never request data. `hints: false` turns it off.
 ## Open agent-defence spec (AVAD 0.2) level 1
 
 [AVAD](https://github.com/xtarwall/agent-defence-spec) is an open, vendor-neutral draft spec for how an app records and
-answers an AI attacker agent. **AVAD 0.2 L1 (Detect): met in the JavaScript, Python, Go, Rust, PHP, Ruby and Java/Kotlin
-packages on this branch, not yet released; not yet met in the .NET package** (its guard does not yet name the decoy
-kind or take an event identity, and it has no `toAvad`). Level 1 asks for:
+answers an AI attacker agent. **AVAD 0.2 L1 (Detect): met in the JavaScript, Python, Go, Rust, PHP, Ruby, Java/Kotlin
+and .NET packages on this branch, not yet released.** Level 1 asks for:
 
 - at least one canary key and one decoy route (`createDecoyGuard`);
 - events in the AVAD format with every required field: `toAvad(event)` maps one `onEvent` event to an `avad/0.2`
@@ -434,7 +433,10 @@ Python: `to_avad`, `avad_identity`, `event_identity=`. Go: `ToAVAD`, `AvadIdenti
 (a Generator, Fiber or promise object it returns is never run: no identity, onError told). Ruby: `XDefend.to_avad`,
 `XDefend.avad_identity`, `event_identity:` (only a Hash is kept; a Thread, Fiber or Enumerator is never joined or
 resumed). Java/Kotlin: `Avad.toAvad(event)`, `Identity.avadIdentity` (an `AvadIdentity` record),
-`Options.eventIdentity(info -> ...)` (synchronous by type). All of them replay `conformance/avad-cases.json` (generated from
+`Options.eventIdentity(info -> ...)` (synchronous by type). .NET: `Avad.ToAvad(ev)` (an ordered `AvadEvent`, `.ToJson()`),
+`Identity.AvadIdentity` (an `AvadIdentity` record), `Options.EventIdentity(info => ...)`, and `Event.DecoyKind` /
+`ReportPath` / `Identity` (a Task, ValueTask or IAsyncEnumerable it returns is never awaited: no identity, onError told).
+All of them replay `conformance/avad-cases.json` (generated from
 `avad.js`: `node scripts/gen-avad-cases.mjs`) and the spec's own L1 buyer test (touch the decoy route, present the
 canary, see two events with the right fields, a keyed hash and no secret).
 

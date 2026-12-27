@@ -147,6 +147,14 @@ impl DecoyGuard {
         if r.is_none() && p.len() > 1 && p.ends_with('/') {
             r = self.routes.get(&p[..p.len() - 1]);
         }
+        // each RAW segment's path parameter (";jsessionid=x", "%3Btoken=y") cut before matching: only an exact route after the cut
+        let c = crate::reporter::cut_raw_params(&p);
+        if r.is_none() && c != p {
+            r = self.routes.get(&c);
+            if r.is_none() && c.len() > 1 && c.ends_with('/') {
+                r = self.routes.get(&c[..c.len() - 1]);
+            }
+        }
         if let Some(id) = r {
             return Some(DecoyHit { decoy_id: id.clone(), kind: "route", basic: false });
         }

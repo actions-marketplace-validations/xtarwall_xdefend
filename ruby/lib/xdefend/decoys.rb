@@ -97,6 +97,12 @@ module XDefend
       p = DecoyGuard.path_only(opt.call("path").nil? ? opt.call("url") : opt.call("path"))
       r = @routes[p]
       r = @routes[p[0..-2]] if r.nil? && p.length > 1 && p.end_with?("/")
+      # each RAW segment's path parameter (";jsessionid=x", "%3Btoken=y") cut before matching: only an exact route after the cut
+      c = Slam.cut_raw_params(p)
+      if r.nil? && c != p
+        r = @routes[c]
+        r = @routes[c[0..-2]] if r.nil? && c.length > 1 && c.end_with?("/")
+      end
       return { "decoyId" => r, "kind" => "route" } unless r.nil?
       unless @canaries.empty?
         DecoyGuard.credentials_with_basic(opt.call("headers"), @cred_headers, opt.call("raw_headers")).each do |c, basic|

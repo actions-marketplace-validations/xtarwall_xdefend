@@ -115,7 +115,11 @@ export function createDecoyGuard(opts = {}) {
    *  request is a same-origin script). @returns {Promise<{decoyId: string, kind: "route"|"canary", basic?: true} | null>} */
   async function inspect(req) {
     const p = pathOnly(req.path ?? req.url);
-    const r = routeOf(routes, p) ?? (canonRoutes.size ? routeOf(canonRoutes, canonicalPath(p, ignoreCase)) : undefined);
+    // each RAW segment's path parameter (";jsessionid=x", "%3Btoken=y") cut before matching: "/a;x=1" and "/a%3Bx" reach
+    // the decoy "/a" (only an exact route after the cut: "/a.bak;x" never does)
+    const c = p.split("/").map((seg) => seg.split(/;|%(?:25)*3[bB]/, 1)[0]).join("/");
+    const r = routeOf(routes, p) ?? (c !== p ? routeOf(routes, c) : undefined)
+      ?? (canonRoutes.size ? routeOf(canonRoutes, canonicalPath(p, ignoreCase)) ?? routeOf(canonRoutes, canonicalPath(c, ignoreCase)) : undefined);
     if (r) return { decoyId: r, kind: "route" };
     if (canaries.size) {
       for (const [c, basic] of credentialsOf(req.headers, credHeaders)) {

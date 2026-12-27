@@ -152,6 +152,14 @@ final class DecoyGuard
         if ($r === null && strlen($p) > 1 && substr($p, -1) === '/') {
             $r = $this->routes[substr($p, 0, -1)] ?? null;
         }
+        // each RAW segment's path parameter (";jsessionid=x", "%3Btoken=y") cut before matching: only an exact route after the cut
+        $c = Slam::cutRawParams($p);
+        if ($r === null && $c !== $p) {
+            $r = $this->routes[$c] ?? null;
+            if ($r === null && strlen($c) > 1 && substr($c, -1) === '/') {
+                $r = $this->routes[substr($c, 0, -1)] ?? null;
+            }
+        }
         if ($r !== null) {
             return ['decoyId' => $r, 'kind' => 'route'];
         }
