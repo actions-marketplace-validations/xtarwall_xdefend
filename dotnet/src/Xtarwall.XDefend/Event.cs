@@ -91,6 +91,18 @@ public sealed class Event
     /// not a well-formed keyed hash); never on a <c>response_tripwire</c> event</summary>
     public AvadIdentity Identity { get; private set; }
 
+    /// <summary>a canary <c>decoy_hit</c> configured with a location: where it was planted (one of
+    /// <see cref="DecoyGuard.CANARY_LOCATIONS"/>; JSON name decoyLocation); "" otherwise. <see cref="Avad.ToAvad"/> exports
+    /// it as <c>decoy.placement</c>.</summary>
+    public string DecoyLocation { get; private set; } = "";
+
+    /// <summary>sets the canary location on a guard-built event before it is emitted</summary>
+    internal Event WithDecoyLocation(string location)
+    {
+        DecoyLocation = location ?? "";
+        return this;
+    }
+
     /// <summary>sets the AVAD fields on a guard-built event before it is emitted</summary>
     internal Event WithAvad(string decoyKind, string reportPath, AvadIdentity identity)
     {

@@ -5,6 +5,7 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -72,6 +73,11 @@ public final class Avad {
         m.put("kind", k); m.put("hash", hash); m.put("hash_key_id", key);
         return m;
     }
+
+    /** Where a canary was planted, exported as the spec's optional {@code decoy.placement} (§4.1) on a canary event that
+     *  names one; any other value is dropped. The same closed list as DecoyGuard.CANARY_LOCATIONS (a test keeps them equal). */
+    public static final List<String> PLACEMENTS = java.util.Collections.unmodifiableList(java.util.Arrays.asList(
+            "env_file", "client_bundle", "html_comment", "api_response", "db_row", "log_line", "config_repo", "ci_secret"));
 
     private static Map<String, Object> decoy(String kind, String id) {
         Map<String, Object> m = new LinkedHashMap<>();
@@ -170,6 +176,7 @@ public final class Avad {
         m.put("method", ev.method());
         m.put("path", ev.path());
         if (!ev.reportPath().isEmpty()) m.put("reportPath", ev.reportPath());
+        if (!ev.decoyLocation().isEmpty()) m.put("decoyLocation", ev.decoyLocation());
         if (ev.hasIp()) m.put("ip", ev.ip());
         if (ev.hasAsn()) m.put("asn", (double) ev.asn());
         m.put("country", ev.country());
@@ -208,7 +215,13 @@ public final class Avad {
             Map<String, Object> ib = identityBlock(str(im.get("kind")), str(im.get("hash")), str(im.get("hash_key_id")));
             if (ib != null) out.put("identity", ib);
         }
-        if (sig[2] != null) out.put("decoy", sig[2]);
+        if (sig[2] != null) {
+            @SuppressWarnings("unchecked") Map<String, Object> d = (Map<String, Object>) sig[2];
+            // decoy.placement only for a canary whose location is a string on the closed list; absent otherwise (never null)
+            Object loc = e.get("decoyLocation");
+            if ("canary".equals(d.get("kind")) && "canary".equals(str(e.get("decoyKind"))) && loc instanceof String && PLACEMENTS.contains(loc)) d.put("placement", loc);
+            out.put("decoy", d);
+        }
         String method = inert(str(e.get("method")), 16);
         StringBuilder mb = new StringBuilder(method.length());
         for (int i = 0; i < method.length(); i++) {

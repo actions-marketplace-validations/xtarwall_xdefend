@@ -1165,7 +1165,10 @@ public final class XDefend {
                 }
                 final String decoyId = hit.decoyId;
                 final String decoyKind = hit.kind;
-                emit(() -> buildEvent("decoy_hit", "blocked", "", decoyId, info, decoyKind));
+                // decoyLocation: a canary only, and only a value on the list (checked again here: nothing else reaches an event)
+                final String loc = "canary".equals(hit.kind) && hit.location != null && DecoyGuard.CANARY_LOCATIONS.contains(hit.location) ? hit.location : null;
+                emit(() -> loc == null ? buildEvent("decoy_hit", "blocked", "", decoyId, info, decoyKind)
+                        : buildEvent("decoy_hit", "blocked", "", decoyId, info, decoyKind).withDecoyLocation(loc));
                 if (blocking) containFor(hit.kind.equals("route") ? "decoy_route" : "canary_key", info, decoyId, hit.kind, hit.basic);
                 // TARPIT: decoy routes only, never a canary's 401
                 if (hit.kind.equals("route")) return new Decision(DECOY_ROUTE, null, blocking && tarpit != null);

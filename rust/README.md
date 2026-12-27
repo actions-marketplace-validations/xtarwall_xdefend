@@ -294,6 +294,21 @@ Your own reporter implements `attach`, `event`, `tick`, `pull`, `drain` (and opt
 at once (queue the work for your own thread or task). The ready-made one is `xdefend_console::ConsoleReporter`
 (rust/console, see its README); it also has `DecoyReporter` for signed decoy-touch reports.
 
+## Canary locations (optional)
+
+A canary can say where it was planted, so a hit names the place that leaked (docs/CANARY-LOCATIONS.md). `Canary {
+location: Some("env_file".into()), .. }` takes one of `CANARY_LOCATIONS` (`env_file`, `client_bundle`, `html_comment`,
+`api_response`, `db_row`, `log_line`, `config_repo`, `ci_secret`); anything else, or one sha256 given two different
+locations, is refused when the decoy guard is built (`DecoyGuard::new` panics, `DecoyGuard::try_new` returns the error).
+A hit then carries `location`, the `decoy_hit` event `decoy_location` (JSON `decoyLocation`) and `to_avad`
+`decoy.placement`. No location = exactly the output of before.
+
+```rust
+// once, in a setup script: one distinct value per place; prefix is required and never a real vendor key shape
+let m = xdefend::mint_canaries(&["env_file", "client_bundle"], &xdefend::MintOptions { prefix: Some("acme_svc_".into()), ..Default::default() })?;
+// m.plant: (decoy_id, location, value) to put in place, shown once; m.canaries: (decoy_id, sha256, location) for DecoyOptions
+```
+
 ## Tests
 
 `cargo test --all-features` runs `conformance/cases.json` (every request, sequence and vector), the http cases of

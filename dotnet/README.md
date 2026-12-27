@@ -82,6 +82,22 @@ address: without `ProxyHops` / `IpOf` nothing is blocked or rate-limited by sour
 Regexes run on .NET's linear-time `RegexOptions.NonBacktracking` engine; the patterns it cannot read are small code checks,
 as in the Go port. Tests: `dotnet test` in `dotnet/`.
 
+## Canary locations (optional)
+
+A canary can say where it was planted, so a hit names the place that leaked (docs/CANARY-LOCATIONS.md).
+`DecoyGuard.Builder().Canary(id, sha256, "env_file")` takes one of `DecoyGuard.CANARY_LOCATIONS` (`env_file`,
+`client_bundle`, `html_comment`, `api_response`, `db_row`, `log_line`, `config_repo`, `ci_secret`; null = none);
+anything else, or one sha256 given two different locations, makes `Build()` throw `ArgumentException` at start-up. A hit
+then carries `Location`, the `decoy_hit` event `DecoyLocation` (JSON `decoyLocation`) and `Avad.ToAvad`
+`decoy.placement`. No location = exactly the output of before.
+
+```csharp
+// once, in a setup script: one distinct value per place; the prefix is required and never a real vendor key shape
+DecoyGuard.Minted m = DecoyGuard.MintCanaries(new[] { "env_file", "client_bundle" }, "acme_svc_");
+// m.Plant: DecoyId, Location, Value to put in place (shown once); m.Canaries: DecoyId, Sha256, Location
+DecoyGuard decoys = DecoyGuard.Builder().Canaries(m.Canaries).Build();
+```
+
 ## Contain hooks and tarpit (opt-in, default off)
 
 Opt-in, off by default: nothing runs unless contain is on, the guard's OWN mode is block (allow-block not false) and

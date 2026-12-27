@@ -70,7 +70,7 @@ impl T {
 fn decoys() -> DecoyGuard {
     DecoyGuard::new(DecoyOptions {
         routes: vec![DecoyRoute { decoy_id: "r1".into(), path: "/admin-old".into() }],
-        canaries: vec![Canary { decoy_id: "c1".into(), sha256: canary_sha256(CANARY) }],
+        canaries: vec![Canary { decoy_id: "c1".into(), sha256: canary_sha256(CANARY), ..Default::default() }],
         records: vec![HoneyRecord { decoy_id: "h1".into(), reference: "row-77".into() }],
         ..Default::default()
     })

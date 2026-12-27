@@ -23,6 +23,8 @@ axum = ["tower", "dep:axum"]
 
 [dependencies]
 regex = "1.10"
+# mint_canaries only: the OS CSPRNG for canary values (no network code)
+getrandom = "0.2"
 # the tarpit's timer in the tower / actix adapters (both already run on tokio); never in the core
 tokio = { version = "1", optional = true, default-features = false, features = ["time", "rt"] }
 http = { version = "1", optional = true }

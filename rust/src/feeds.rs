@@ -46,6 +46,9 @@ pub struct Event {
     pub reason: Option<String>,
     /// a decoy_hit only: which kind of decoy was touched ("route", "canary" or "honey"); None otherwise
     pub decoy_kind: Option<String>,
+    /// a canary decoy_hit configured with a location only: where the canary was planted (one of `CANARY_LOCATIONS`;
+    /// JSON name decoyLocation); None otherwise. `to_avad` exports it as decoy.placement.
+    pub decoy_location: Option<String>,
     /// set only when the RAW request target carried a path parameter (a raw or encoded ';'): the path cut from the raw
     /// target exactly as the Reporter gets it ("/a;token=x%2FS3CR3T/.env" is "/a/.env"). `path` keeps the decoded
     /// request path; `to_avad` exports this one when it is set.
