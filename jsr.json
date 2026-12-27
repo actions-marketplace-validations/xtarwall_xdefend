@@ -12,6 +12,7 @@
       "client.js",
       "feeds.js",
       "identity.js",
+      "avad.js",
       "README.md",
       "LICENSE",
       "NOTICE",
