@@ -1,0 +1,206 @@
+# XDefend front-door image: ghcr.io/xtarwall/xdefend-front:<version> and :0 (the reverse proxy and forward-auth check,
+# front/proxy/Dockerfile). The same pattern as XWatch's release-image.yml.
+#
+#   pull_request (these paths)  build the image for linux/amd64 and linux/arm64 on native runners and smoke it
+#                               (scripts/front-image-smoke.sh: non-root, read-only root, no capabilities, block mode in
+#                               front of a stand-in app). Nothing is pushed.
+#   push of a tag vX.Y.Z        the same; then each platform is built again on its native runner, pushed BY DIGEST (no
+#                               tag), pulled back by that digest and smoked again, so the bytes that ship are the bytes
+#                               that were tested. The publish job joins the two digests into one multi-platform index
+#                               (docker buildx imagetools create, no rebuild, no QEMU), tags it :<version> and :0, and
+#                               attests that index. A :<version> that already exists in GHCR is never overwritten.
+#                               Only vX.Y.Z tags: the moving `v1` tag of the XDefend check action never starts this.
+#   workflow_dispatch           build + smoke. With `push` ticked: from a vX.Y.Z tag ref, the release path above; from any
+#                               other ref, only :dev-<short sha> is pushed (never :<version> or :0).
+#
+# pull_request only, never pull_request_target. Write permissions live on push-platform and publish alone, which run
+# only on a tag push or a ticked dispatch.
+name: Release front-door image
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+    inputs:
+      push:
+        description: Push the image to GHCR (unticked = build and smoke only)
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - front/proxy/Dockerfile
+      - front/proxy/Dockerfile.dockerignore
+      - scripts/front-image-smoke.sh
+      - .github/workflows/release-front-image.yml
+permissions:
+  contents: read
+concurrency:
+  group: xdefend-front-image-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  IMAGE: ghcr.io/xtarwall/xdefend-front
+jobs:
+  build:
+    name: build + smoke (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux/amd64, runner: ubuntu-latest }
+          - { platform: linux/arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build (no push)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: front/proxy/Dockerfile
+          platforms: ${{ matrix.platform }}
+          load: true
+          push: false
+          tags: xdefend-front:smoke
+      - name: Smoke
+        run: |
+          docker image ls xdefend-front:smoke
+          scripts/front-image-smoke.sh xdefend-front:smoke
+
+  push-platform:
+    name: push by digest + smoke that digest (${{ matrix.platform }})
+    needs: build
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.push)
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { platform: linux/amd64, runner: ubuntu-latest, key: amd64 }
+          - { platform: linux/arm64, runner: ubuntu-24.04-arm, key: arm64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write        # push the untagged per-platform image to ghcr.io/xtarwall/xdefend-front
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Refuse a released version before pushing anything
+        run: |
+          set -euo pipefail
+          v="$(node -p 'require("./package.json").version')"
+          case "$GITHUB_REF" in
+            refs/tags/v*)
+              [ "$GITHUB_REF_NAME" = "v$v" ] || { echo "::error::tag $GITHUB_REF_NAME does not match package.json $v"; exit 1; }
+              if docker buildx imagetools inspect "$IMAGE:$v" >/dev/null 2>&1; then echo "::error::$IMAGE:$v already exists; a released version is never replaced"; exit 1; fi ;;
+          esac
+      - name: Build natively and push by digest (no tag)
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: front/proxy/Dockerfile
+          platforms: ${{ matrix.platform }}
+          # plain per-platform manifests, so the publish job can join them; provenance is the attestation on the index
+          provenance: false
+          sbom: false
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+      - name: Pull that digest back and smoke it
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          ref="$IMAGE@$DIGEST"
+          docker pull "$ref"
+          scripts/front-image-smoke.sh "$ref"
+          mkdir -p "$RUNNER_TEMP/digests"; echo "$DIGEST" > "$RUNNER_TEMP/digests/${{ matrix.key }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.key }}
+          path: ${{ runner.temp }}/digests/${{ matrix.key }}
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: push-platform
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.push)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write        # attach the digest file to the tag's GitHub Release, when the release exists
+      packages: write        # tag the joined index in ghcr.io/xtarwall/xdefend-front
+      id-token: write        # sign the build provenance attestation
+      attestations: write    # store the attestation
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tags (release only from a vX.Y.Z tag that matches package.json; never overwrite a version)
+        id: v
+        run: |
+          set -euo pipefail
+          v="$(node -p 'require("./package.json").version')"
+          case "$GITHUB_REF" in
+            refs/tags/v*)
+              [ "$GITHUB_REF_NAME" = "v$v" ] || { echo "::error::tag $GITHUB_REF_NAME does not match package.json $v"; exit 1; }
+              if docker buildx imagetools inspect "$IMAGE:$v" >/dev/null 2>&1; then echo "::error::$IMAGE:$v already exists; a released version is never replaced"; exit 1; fi
+              { echo "release=true"; echo "version=$v"; echo "tags=-t $IMAGE:$v -t $IMAGE:${v%%.*}"; } >> "$GITHUB_OUTPUT" ;;
+            *)
+              dev="dev-${GITHUB_SHA::12}"
+              echo "::notice::not a vX.Y.Z tag ref ($GITHUB_REF): pushing $IMAGE:$dev only"
+              { echo "release=false"; echo "version=$dev"; echo "tags=-t $IMAGE:$dev"; } >> "$GITHUB_OUTPUT" ;;
+          esac
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+      - name: Join the smoked digests into one index (no rebuild)
+        id: push
+        env:
+          TAGS: ${{ steps.v.outputs.tags }}
+        run: |
+          set -euo pipefail
+          srcs=(); for f in digests/amd64 digests/arm64; do d="$(cat "$f")"; [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::bad digest in $f"; exit 1; }; srcs+=("$IMAGE@$d"); done
+          # shellcheck disable=SC2086 # TAGS is "-t ref -t ref", built above from fixed text and package.json
+          docker buildx imagetools create $TAGS "${srcs[@]}"
+          first="${TAGS#-t }"; first="${first%% *}"
+          digest="$(docker buildx imagetools inspect "$first" --format '{{json .Manifest}}' | jq -r .digest)"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::could not read the index digest"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+      - name: Print the digest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          VERSION: ${{ steps.v.outputs.version }}
+          RELEASE: ${{ steps.v.outputs.release }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          line="$IMAGE:$VERSION@$DIGEST"
+          { echo "### XDefend front-door image"; echo; echo '```'; echo "$line"; echo '```'; echo; echo "Verify: \`gh attestation verify oci://$line --repo $GITHUB_REPOSITORY\`"; } >> "$GITHUB_STEP_SUMMARY"
+          echo "$line" > xdefend-front-image-digest.txt
+          if [ "$RELEASE" = "true" ] && gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -qxF xdefend-front-image-digest.txt; then
+              echo "::error::xdefend-front-image-digest.txt is already on release $GITHUB_REF_NAME; refusing to replace it"; exit 1
+            fi
+            gh release upload "$GITHUB_REF_NAME" xdefend-front-image-digest.txt --repo "$GITHUB_REPOSITORY"
+          fi

@@ -19,7 +19,7 @@
   <a href="https://xtarwall.com/">xtarwall.com</a>
 </p>
 
-**XDefend (`@xtarwall/xdefend`) is a free, open-source guard that checks every request inside your own app, with no network code and no dependencies.**
+**XDefend (`@xtarwall/xdefend`) is a free, open-source guard that checks every request inside your own app. The library you import has no network code, and the package has no dependencies.**
 It matches each request against a short list of known attack signatures **inside that same request**. In observe mode,
 the default, a match is only recorded and the request goes through untouched (one exception: a request to one of your
 decoy routes is still answered `404` by the guard); in block mode the match is answered `403` before your handler runs. It also carries the client side of decoys: decoy routes, canary keys and honey records. On
@@ -37,7 +37,7 @@ exact code that runs in your process: read it before you install it.
 |---|---|
 | **What it is** | An in-app request guard. Each request is checked against a short list of known attack signatures inside that same request: observe mode (the default) records a match, block mode answers it `403` before your handler runs. Decoy routes, canary keys and honey records come with it. |
 | **Where it runs** | Inside your own server, on any framework and any host: JavaScript and TypeScript (tested on Node 20+ and Cloudflare Workers), and Python, Go, Java / Kotlin, PHP, Ruby, .NET and Rust, each from its own package registry (see [Install](#install)). Or in front of any server in any language, with no change to the app: as a small reverse proxy, or as a check the proxy you already run asks before it forwards (tested with nginx, Traefik, Caddy and Envoy). See [Protect any server](#protect-any-server-front-door-mode). |
-| **What leaves your app** | Nothing: this package has no network code. Reporting to a console is a separate, optional plug-in you pass in. Details: [What leaves your app](#what-leaves-your-app). |
+| **What leaves your app** | Nothing: the library you import has no network code (the optional `xdefend-front` command is a proxy you run separately). Reporting to a console is a separate, optional plug-in you pass in. Details: [What leaves your app](#what-leaves-your-app). |
 | **Licence** | Apache-2.0 |
 | **Cost** | Free |
 | **Check a signed record** | [`verify/`](verify/README.md): a zero-dependency Node verifier for Xtarwall ledger exports (hash chain, Ed25519 signatures, checkpoints) and evidence trace packs, so the record can be checked without trusting us. Not part of the npm package. |
@@ -135,8 +135,8 @@ What it reads, and its limits:
 ## Design choices
 
 - **Least privilege: no network in the guard.** The guard decides every request locally, so it does not need the
-  network, and it has none: there is no network call, no network module and no dynamic import in this package (a test
-  greps the shipped files for them, and another runs every fixture with the global network function replaced by one
+  network, and it has none: there is no network call, no network module and no dynamic import in the library you import (a test
+  greps the library files for them, and another runs every fixture with the global network function replaced by one
   that fails if called). Reporting to an XShield console, and the console's signed pull, live in a separate,
   small package, [`@xtarwall/xdefend-console`](https://www.npmjs.com/package/@xtarwall/xdefend-console), which you pass
   in as a plug-in (`createLiveGuard({ reporter })`). A guard without it can never send your data anywhere, and the one
@@ -862,6 +862,13 @@ cannot change), with no change to the app:
   [front/README.md](front/README.md#when-xdefend-is-down-or-slow).
 
 ```sh
+# npm (Node 20+): the xdefend-front command, in @xtarwall/xdefend from the next tagged release after 0.1.10
+XDEFEND_UPSTREAM=http://127.0.0.1:8000 npx -p @xtarwall/xdefend xdefend-front
+
+# container image: ghcr.io/xtarwall/xdefend-front appears from the next tagged release (linux/amd64 and linux/arm64)
+docker run -p 8080:8080 -e XDEFEND_UPSTREAM=http://your-app:8000 -e XDEFEND_MODE=observe ghcr.io/xtarwall/xdefend-front:0
+
+# or build the image from a checkout today
 docker build -f front/proxy/Dockerfile -t xdefend-front .
 docker run -p 8080:8080 -e XDEFEND_UPSTREAM=http://your-app:8000 -e XDEFEND_MODE=observe xdefend-front
 ```
@@ -872,8 +879,9 @@ refuses a body it cannot fully read (over 64 KB, compressed, an unknown charset:
 set `XDEFEND_OVERSIZE_BODY=pass-binary` first if your app takes uploads ([front/README.md](front/README.md#bodies-what-the-rules-read-and-what-block-mode-refuses)).
 
 The guard still has no network code. **The front-door pieces are proxies and do forward traffic**, to the one upstream
-you configure and nothing else; they live in [`front/`](front/), apart from the library files, and are not in the npm
-package yet. They complement a cloud WAF (AWS WAF, Google Cloud Armor, Azure WAF, Cloudflare WAF); they do not replace
+you configure and nothing else; they live in [`front/`](front/), apart from the library files. The npm package carries
+the reverse proxy and forward-auth only as the `xdefend-front` command: `import "@xtarwall/xdefend"` never loads them,
+so the library you import still has no network code. They complement a cloud WAF (AWS WAF, Google Cloud Armor, Azure WAF, Cloudflare WAF); they do not replace
 one. Setup for each platform, the client-IP setting to make before block mode, and what is and is not tested:
 [front/README.md](front/README.md). The deploy examples have not been run against real cloud accounts.
 
@@ -1462,7 +1470,7 @@ app.use(guard.express());   // Node: mount AFTER any compression() so the tripwi
 
 ## What leaves your app
 
-Without the plug-in, nothing: this package has no network code. With it, only to the `consoleUrl` you configure (https only;
+Without the plug-in, nothing: the library you import has no network code (the separate `xdefend-front` command only forwards to the upstream you set). With it, only to the `consoleUrl` you configure (https only;
 plain http just for localhost, 127.0.0.1 or [::1]),
 signed with a key derived from your trip key (`HMAC-SHA256(trip key, "dh-defend-v1")`): per match, at most one event
 per rule and source every few seconds, with the rule id, `observed` or `blocked`, a count, the method, the path
@@ -1504,7 +1512,7 @@ waiting), then dropped with `onError`.
 
 ## Local vs XShield console
 
-| Works locally, with no account (this package alone: no network code at all) | Needs a paid XShield console (and `@xtarwall/xdefend-console`) |
+| Works locally, with no account (the library alone: no network code at all) | Needs a paid XShield console (and `@xtarwall/xdefend-console`) |
 |---|---|
 | Rule matching on every request (observe or block) | Decoy-touch reporting: recording and alerting on a canary, route or honey-record touch |
 | `403` on a matching request in block mode | The signed pull: mode, switched-off rules and a shared blocklist across all your guards |
@@ -1537,7 +1545,8 @@ npm test
 ```
 
 Runs the rule fixtures (every rule fires on its fixtures and on nothing in the ordinary corpus, and no rule
-backtracks badly on 50 KB inputs), the no-network checks (the shipped files carry no network code; every fixture,
+backtracks badly on 50 KB inputs), the no-network checks (the library files, everything `require('@xtarwall/xdefend')` loads, carry no network code; the
+front door in `front/` is a separate server and is not loaded by the import; every fixture,
 decoy, rate limit and pull runs with the global network function set to fail if called) and the export checks. The
 guard tests with a console (signed and unsigned answers, the rate-limit invariants under floods, the console being down
 or hanging) ship with `@xtarwall/xdefend-console`.
