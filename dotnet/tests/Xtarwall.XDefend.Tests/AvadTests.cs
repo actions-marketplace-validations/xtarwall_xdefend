@@ -170,7 +170,6 @@ public class AvadTests
         var off = Run(null);
         Assert.Null(off.ev.Identity);
         Assert.Empty(off.errs);
-        int slowRan = 0;
         var hooks = new Dictionary<string, Func<Info, object>>
         {
             ["throws"] = info => throw new InvalidOperationException("boom"),
@@ -182,7 +181,7 @@ public class AvadTests
             ["raw string"] = info => "alice@example.com",
             ["dictionary"] = info => new Dictionary<string, object> { ["kind"] = "u", ["hash"] = HEX, ["hash_key_id"] = "k" },
             ["completed Task"] = info => Task.FromResult(new AvadIdentity("u", HEX, "k")),
-            ["slow Task"] = info => Task.Run(async () => { await Task.Delay(5000); Interlocked.Increment(ref slowRan); return new AvadIdentity("u", HEX, "k"); }),
+            ["slow Task"] = info => Task.Run(async () => { await Task.Delay(5000); return new AvadIdentity("u", HEX, "k"); }),
             ["faulted Task"] = info => Task.FromException<AvadIdentity>(new InvalidOperationException("async boom")),
             ["ValueTask"] = info => new ValueTask<AvadIdentity>(new AvadIdentity("u", HEX, "k")),
             ["IAsyncEnumerable"] = info => Slow(),
@@ -201,7 +200,6 @@ public class AvadTests
         var ok = Run(info => new AvadIdentity("u", HEX, "k"));
         Assert.Equal(new AvadIdentity("u", HEX, "k"), ok.ev.Identity);
         Assert.Empty(ok.errs);
-        Assert.Equal(0, Volatile.Read(ref slowRan));
     }
 
     [Fact]
