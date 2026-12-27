@@ -158,10 +158,10 @@ public final class DecoyGuard {
         String r = routes.get(p);
         if (r == null && p.length() > 1 && p.endsWith("/")) r = routes.get(p.substring(0, p.length() - 1));
         // each RAW segment's path parameter (";jsessionid=x", "%3Btoken=y") cut before matching: only an exact route after the cut
-        String c = Slam.cutRawParams(p);
-        if (r == null && !c.equals(p)) {
-            r = routes.get(c);
-            if (r == null && c.length() > 1 && c.endsWith("/")) r = routes.get(c.substring(0, c.length() - 1));
+        String cutP = Slam.cutRawParams(p);
+        if (r == null && !cutP.equals(p)) {
+            r = routes.get(cutP);
+            if (r == null && cutP.length() > 1 && cutP.endsWith("/")) r = routes.get(cutP.substring(0, cutP.length() - 1));
         }
         if (r != null) return new Hit(r, "route");
         for (String v : info.pathViews) {
