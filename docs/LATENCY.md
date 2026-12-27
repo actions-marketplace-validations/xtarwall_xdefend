@@ -206,7 +206,7 @@ python3 bench/latency/py_bench.py                          # Python 3.9+ (no ins
 php bench/latency/php_bench.php                            # PHP 8.2+ (no Composer: php/src/autoload.php)
 ruby bench/latency/rb_bench.rb                             # Ruby 3.1+ (no gem install: ruby/lib)
 dotnet run -c Release --project bench/latency/dotnet       # .NET 10 SDK (the guard project also needs the .NET 11 SDK)
-# JVM (Java 11+): compile jvm/, then the one bench file against its classes and re2j:
+# JVM (Java 17+): compile jvm/, then the one bench file against its classes and re2j:
 (cd jvm && mvn -q -DskipTests compile && mvn -q dependency:build-classpath -Dmdep.includeScope=runtime -Dmdep.outputFile=/tmp/xd-cp.txt)
 javac -d /tmp/xd-bench -cp "jvm/target/classes:$(cat /tmp/xd-cp.txt)" bench/latency/jvm/com/xtarwall/xdefend/LatencyBench.java
 java -cp "/tmp/xd-bench:jvm/target/classes:$(cat /tmp/xd-cp.txt)" com.xtarwall.xdefend.LatencyBench
