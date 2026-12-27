@@ -71,6 +71,19 @@ class TestAvad < Minitest::Test
     end
   end
 
+  def test_invalid_utf8_url_never_drops_the_decoy_event_and_never_exports_a_token
+    # review PR #102 MEDIUM: a UTF-8-tagged url with an invalid byte used to raise in the reportPath check and drop the event
+    events = []
+    g = events_guard(events)
+    bad = "/admin/backup.zip;jsessionid=SECRET9?x=\xFF".dup.force_encoding(Encoding::UTF_8)
+    refute bad.valid_encoding?
+    d = g.decide({ "method" => "GET", "url" => bad, "headers" => { "user-agent" => "a" }, "ip" => "198.51.100.77" })
+    g.decide({ "method" => "GET", "url" => "/admin/backup.zip?x=\xFF".dup.force_encoding(Encoding::UTF_8), "headers" => { "user-agent" => "a" }, "ip" => "198.51.100.78" })
+    assert_operator events.size, :>=, 1, "the event is still delivered"
+    events.each { |e| refute_match(/SECRET|jsessionid/i, JSON.generate(XDefend.to_avad(e)).b) }
+    refute_nil d
+  end
+
   def test_path_parameters_never_reach_the_wire_through_the_real_guard
     events = []
     g = events_guard(events)

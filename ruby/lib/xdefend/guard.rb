@@ -657,10 +657,17 @@ module XDefend
                "country" => XDefend.ev_text(info["country"], EV_MAX), "userAgent" => ua, "timestamp" => ts)
       # a path parameter in the RAW target (";jsessionid=", "%3Btoken="): add reportPath, cut from the raw target as the
       # reporter gets it, so to_avad never exports the decoded "path" (which keeps it); absent otherwise
+      # (review PR #102 MEDIUM: normalised first, so an invalid byte in a UTF-8-tagged url can never raise here and drop
+      # the event; any failure sets "/" so the decoded path is never the fallback)
       url = info["url"]
       decoded = info["url_decoded"] == true
-      if url.is_a?(String) && (Slam::RAW_PARAM.match?(Slam.raw_path_of(url)) || (decoded && url.include?(";")))
-        e["reportPath"] = Slam.report_path(url, decoded)
+      if url.is_a?(String)
+        begin
+          u = Rules.to_u(url)
+          e["reportPath"] = Slam.report_path(u, decoded) if Slam::RAW_PARAM.match?(Slam.raw_path_of(u)) || (decoded && u.include?(";"))
+        rescue StandardError
+          e["reportPath"] = "/"
+        end
       end
       if !@event_identity.nil? && type != "response_tripwire"
         id = identity_for_event(info)

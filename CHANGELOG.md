@@ -9,7 +9,7 @@
   PHP and JVM honey reads `honey`); an event whose raw target carries a path parameter gains `reportPath` (cut from the raw
   target; `toAvad` exports it); with `eventIdentity` set, events (not response tripwires) carry `identity`. The hook is
   synchronous and off by default: a throw, a non-array / non-Hash answer (a Generator, Fiber, Thread, Enumerator or
-  promise is never run, joined or awaited) or a wrong shape gives no identity and one onError. Both ports replay
+  promise is never run, joined or awaited) or a wrong shape gives no identity and one onError. All three ports replay
   `conformance/avad-cases.json`.
 
 - **AVAD 0.2 level 1 events: no path parameter on the wire, no crash from an async identity hook (PR #100 fix round).**
