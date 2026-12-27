@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **AVAD 0.2 level 1 in the .NET package** (the last port; the #100 and #102 review fixes from the start). `Avad.ToAvad(Event)`
+  (an insertion-ordered `AvadEvent`, `ToJson()`), `Avad.Inert`, `Identity.AvadIdentity` (record `AvadIdentity`),
+  `Options.EventIdentity`, and `Event.DecoyKind` (`route`, `canary`, `honey`) / `ReportPath` (cut from the raw target before
+  decoding; any failure there gives "/", never the decoded path) / `Identity`. The hook is synchronous and off by default
+  (the deny-list stays off): a throw, a Task / ValueTask / IAsyncEnumerable (never awaited or enumerated), or a wrong shape
+  gives no identity and one onError; the event is still delivered. `AvadTests` replays `conformance/avad-cases.json` in place.
+
+- **Decoy routes match when asked for with a path parameter, in every port.** `/admin-old;jsessionid=x`,
+  `/admin-old%3Bjsessionid=x` (any case, also `%253B`) and `/wp-backup/;x` now reach their decoy: each raw path segment is
+  cut at `;` or an encoded one before an exact route lookup (the same cut as `reportPath`). Look-alikes such as
+  `/admin-old.bak;x`, `/admin-oldx%3Bx` or `/x;y/admin-old` never match. JS: `%3B` was a "reserved escape" in
+  `client.js` and did not match; it now does, as everywhere else. New vectors in `conformance/cases.json` (r0410-r0420).
+
 - **AVAD 0.2 level 1 in the PHP, Ruby and Java/Kotlin packages** (as JS, Python, Go and Rust in #100, with that PR's review fixes from
   the start). PHP: `XDefend\Avad::toAvad`, `Identity::avadIdentity`, option `eventIdentity`. Ruby: `XDefend.to_avad`,
   `XDefend.avad_identity`, option `event_identity` / `eventIdentity`. JVM: `Avad.toAvad(Event)`, `Identity.avadIdentity` (record

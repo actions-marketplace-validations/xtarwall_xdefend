@@ -68,7 +68,7 @@ public class AvadTests
         AvadEvent x = Map(O(r.get("ev")), O(r.get("opts"))), y = Map(O(r.get("ev")), O(r.get("opts")));
         Assert.Matches((string)r.get("idPattern"), (string)x["id"]);
         Assert.NotEqual(x["id"], y["id"]);
-        Assert.Equal((string)c.get("spec"), Avad.SPEC);
+        Assert.Equal(Avad.SPEC, (string)c.get("spec"));
         var caps = O(c.get("caps"));
         Assert.Equal(caps.keys, Avad.CAPS.Select(k => k.Key).ToList());
         Assert.Equal(caps.vals.Select(v => (int)(double)v).ToList(), Avad.CAPS.Select(k => k.Value).ToList());
