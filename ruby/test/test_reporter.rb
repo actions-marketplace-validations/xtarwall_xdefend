@@ -195,6 +195,42 @@ class TestReporter < Minitest::Test
     assert_equal 403, g2.decide(req("GET", "/q?" + ("a=1&" * 3000)))["respond"]["status"]
   end
 
+  # W11C (REVIEW-XD-PR97 LOW 1): a regex timeout while a slammed rule covers the request fails CLOSED, in any mode and
+  # whatever the body.uninspectable toggle says; without a slam the toggle still decides
+  def with_rule_timeout
+    rules = XDefend::Rules.singleton_class
+    rules.send(:alias_method, :__w11c_match_rules, :match_rules)
+    rules.send(:define_method, :match_rules) { |*_a, **_k| raise XDefend::Rules::TIMEOUT_ERROR, "stub timeout" }
+    yield
+  ensure
+    rules.send(:alias_method, :match_rules, :__w11c_match_rules)
+    rules.send(:remove_method, :__w11c_match_rules)
+  end
+
+  def test_regex_timeout_under_a_slammed_rule_fails_closed
+    errs = []
+    [["observe", false], ["observe", true], ["block", false], ["block", true]].each do |mode, off|
+      opts = { mode: mode, on_error: ->(e) { errs << e } }
+      opts[:disable] = ["body.uninspectable"] if off
+      g, rep = guard(**opts)
+      rep.apply({ "slam" => [slam(rule: "xss.script-tag")] })
+      d = with_rule_timeout { g.decide(req("GET", "/q?x=1")) }
+      assert_equal 403, d["respond"] && d["respond"]["status"], "#{mode} off=#{off}: a timeout under a slammed rule is refused"
+      assert_equal "body.uninspectable", d["rule"]
+      # the slam's method does not cover POST: the toggle decides as before
+      d2 = with_rule_timeout { g.decide(req("POST", "/q?x=1")) }
+      assert_nil d2["respond"], "#{mode} off=#{off}: no slam covers it: no forced refusal" if off || mode == "observe"
+    end
+    refute_empty errs
+  end
+
+  def test_query_deeper_than_the_walk_refused_under_a_slammed_rule
+    g, rep = guard
+    rep.apply({ "slam" => [slam(rule: "sqli.union-select")] })
+    assert_equal 403, g.decide(req("GET", "/q?a=1", "xdefend.query_uninspectable" => true))["respond"]["status"]
+    assert_nil g.decide(req("POST", "/q?a=1", "xdefend.query_uninspectable" => true))["respond"], "no slammed rule covers POST"
+  end
+
   def test_folds_dotted_i_and_final_sigma
     assert_equal "i̇", XDefend::Slam.js_lower("İ")
     assert_equal "/ας", XDefend::Slam.js_lower("/ΑΣ")

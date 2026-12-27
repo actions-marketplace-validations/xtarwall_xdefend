@@ -519,7 +519,7 @@ module XDefend
       # SLAM (with a reporter and trap slam: true): a path Xtarwall proved for your org is denied (any mode); a slammed
       # rule blocks even in observe mode; a slammed body-reading rule applies the block-mode body refusals in observe
       # mode too. Checked after the decoys and the identity deny, before the rules.
-      sa, rules, forced_rules, slam_body = slam_stage(info, blocking, ib)
+      sa, rules, forced_rules, slam_body, slam_covers = slam_stage(info, blocking, ib)
       return sa if sa
       forced_body = !blocking && slam_body
       body_cut = slam_body && ib && (body_cut?(info) || body_unread?(info))
@@ -533,6 +533,12 @@ module XDefend
         r ||= match_info(info, ib, rules)
       rescue Rules::TIMEOUT_ERROR => e
         on_error(e)
+        if slam_covers
+          # a slammed rule covers this request: a timeout (in ANY rule) fails CLOSED, 403 body.uninspectable in any mode
+          # and whatever the body.uninspectable toggle says; a slam only ever denies more (REVIEW-XD-PR97 LOW 1). Like
+          # every body.uninspectable answer it is told to on_error, not on_event / the reporter.
+          return { "respond" => R["blocked"].dup, "rule" => UNINSPECTABLE_ID }
+        end
         r = @uninspectable_on ? UNINSPECTABLE_RULE : nil # a rule that ran too long on this input: never a silent pass
         forced = forced_body && !r.nil?
       end
