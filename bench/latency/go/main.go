@@ -268,7 +268,7 @@ func main() {
 	}
 	sum := sha256.Sum256(raw)
 	out := map[string]any{
-		"format": "xdefend-latency", "formatVersion": 1, "runtime": "go", "runtimeVersion": runtime.Version(), "guardVersion": c.Version,
+		"format": "xdefend-latency", "formatVersion": 1, "runtime": "go", "runtimeVersion": runtime.Version(), "guardVersion": "go/ module at this checkout (conformance file " + c.Version + ")",
 		"call": "g.Decide(info)", "generatedAt": time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
 		"machine":     map[string]any{"os": osName(), "arch": runtime.GOARCH, "cpu": cpuModel(), "cores": runtime.NumCPU()},
 		"loadAverage": map[string]any{"before": load0, "after": load1},

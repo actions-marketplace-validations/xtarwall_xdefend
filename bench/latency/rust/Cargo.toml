@@ -1,0 +1,13 @@
+# Latency micro-bench for the Rust guard. Its own crate, outside rust/, so nothing here ships in the xdefend crate.
+#   cd bench/latency/rust && cargo run --release -- [--passes 50] [--warmup 10] [--out ../results-rust.json]
+[package]
+name = "xdefend-latency-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+xdefend = { path = "../../../rust" }
+
+[profile.release]
+debug = false
