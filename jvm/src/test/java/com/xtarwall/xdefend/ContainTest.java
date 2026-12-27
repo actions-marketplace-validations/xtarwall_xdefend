@@ -209,6 +209,39 @@ class ContainTest {
         drain(g);
     }
 
+    /** W11A-2 (AUTO-SEC-W11A item 1): hooks that never return must not stop containment for good; a late return never
+     *  frees a slot twice */
+    @Test
+    void stalledHooksFreeTheirRunningSlotsAfter600s() throws Exception {
+        Contain.liveMax = 1;
+        final CountDownLatch[] gate = {new CountDownLatch(1)};
+        List<String> ran = java.util.Collections.synchronizedList(new ArrayList<>());
+        Trap t = fullTrap().onEvict((id, ctx) -> { ran.add(id.sessionId()); gate[0].await(5, TimeUnit.SECONDS); });
+        XDefend g = guard(t);
+        g.decide(sameOrigin("/admin-old").ip("203.0.113.70").header("cookie", "sid=A1"));
+        g.decide(sameOrigin("/admin-old").ip("203.0.113.71").header("cookie", "sid=A2")); // the one slot is held: refused
+        long end = System.currentTimeMillis() + 2000;
+        while (ran.size() < 1 && System.currentTimeMillis() < end) Thread.sleep(10);
+        assertTrue(errors.stream().anyMatch(e -> e.getMessage().contains("contain evict hooks still running")));
+        clock[0] += 600_001;
+        g.decide(sameOrigin("/admin-old").ip("203.0.113.72").header("cookie", "sid=A3"));
+        end = System.currentTimeMillis() + 2000;
+        while (ran.size() < 2 && System.currentTimeMillis() < end) Thread.sleep(10);
+        assertEquals(2, ran.size(), "600 s later the stalled call's slot is freed: a new containment runs " + ran + errors);
+        assertTrue(errors.stream().anyMatch(e -> e.getMessage().contains("has not returned after 600 s; its running slot is freed")));
+        gate[0].countDown();
+        drain(g);
+        gate[0] = new CountDownLatch(1);
+        g.decide(sameOrigin("/admin-old").ip("203.0.113.73").header("cookie", "sid=A4"));
+        g.decide(sameOrigin("/admin-old").ip("203.0.113.74").header("cookie", "sid=A5"));
+        end = System.currentTimeMillis() + 2000;
+        while (ran.size() < 3 && System.currentTimeMillis() < end) Thread.sleep(10);
+        Thread.sleep(100);
+        assertEquals(3, ran.size(), "the late return freed nothing twice: one slot, one call " + ran);
+        gate[0].countDown();
+        drain(g);
+    }
+
     @Test
     void aThreadStartFailureMarksFailedFreesDedupeAndRetries() throws Exception {
         Contain.threads = r -> { throw new OutOfMemoryError("unable to create native thread"); };

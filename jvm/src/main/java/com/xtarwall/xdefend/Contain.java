@@ -224,6 +224,11 @@ final class Contain {
         private final Map<String, Fly> inflight = new HashMap<>();
         private final Map<String, Integer> live = new HashMap<>();
         private final Set<Thread> running = new HashSet<>();
+        /** each running call's slot in live (thread -> kind + start ms): whoever removes it frees the slot (the call's
+         *  end, or the 600 s reclaim in start), so a late return never frees a slot twice and stalled hooks never hold
+         *  all liveMax for good */
+        private final Map<Thread, Fly> slots = new HashMap<>();
+        private final Map<Thread, String> slotKind = new HashMap<>();
         int called, deduped, dropped, failed, rearmed;
 
         Hooks(Trap t, Consumer<Throwable> onErr, DoubleSupplier now) {
@@ -387,29 +392,60 @@ final class Contain {
                     if (sf != null) sf.cancel(false); // never left in the shared timer queue for up to timeoutMs
                     done(c.kind, c.key, fly[0], ok, first); // a timed-out call was already counted failed
                     synchronized (this) {
-                        live.put(c.kind, live.get(c.kind) - 1);
+                        if (slots.remove(self[0]) != null) live.put(c.kind, live.get(c.kind) - 1);
+                        slotKind.remove(self[0]);
                         running.remove(self[0]);
                         notifyAll();
                     }
                 }
             };
-            Thread th;
-            synchronized (this) {
-                if (live.get(c.kind) >= liveMax) {
-                    throw new IllegalStateException("live guard: " + liveMax + " contain " + c.kind + " hooks still running; " + c.kind + " hook not started");
-                }
-                th = threads.newThread(body);
-                if (th == null) throw new IllegalStateException("live guard: contain " + c.kind + " hook not started: no thread");
-                self[0] = th;
-                fly[0] = inflight.get(fk(c.kind, c.key));
-                live.put(c.kind, live.get(c.kind) + 1);
-                running.add(th);
+            double at;
+            try {
+                at = now.getAsDouble(); // read outside the lock (the clock may be app code)
+            } catch (Throwable e) {
+                at = Double.POSITIVE_INFINITY; // a broken clock: the slot is held until the call ends, as before
             }
+            Thread th = null;
+            int freed = 0;
+            boolean full;
+            synchronized (this) {
+                if (live.get(c.kind) >= liveMax) { // at the cap: calls started ROTATING_TTL_MS ago or more free their slots
+                    for (Iterator<Map.Entry<Thread, Fly>> it = slots.entrySet().iterator(); it.hasNext(); ) {
+                        Map.Entry<Thread, Fly> en = it.next();
+                        if (c.kind.equals(slotKind.get(en.getKey())) && at - en.getValue().at >= ROTATING_TTL_MS) {
+                            it.remove();
+                            live.put(c.kind, live.get(c.kind) - 1);
+                            freed++;
+                        }
+                    }
+                }
+                full = live.get(c.kind) >= liveMax;
+                if (!full) {
+                    th = threads.newThread(body);
+                    if (th != null) {
+                        self[0] = th;
+                        fly[0] = inflight.get(fk(c.kind, c.key));
+                        live.put(c.kind, live.get(c.kind) + 1);
+                        running.add(th);
+                        slots.put(th, new Fly(at));
+                        slotKind.put(th, c.kind);
+                    }
+                }
+            }
+            for (int i = 0; i < freed; i++) {
+                onErr.accept(new IllegalStateException("live guard: a contain " + c.kind + " hook has not returned after " + (long) (ROTATING_TTL_MS / 1000) + " s; its running slot is freed (the call may still be running)"));
+            }
+            if (full) {
+                throw new IllegalStateException("live guard: " + liveMax + " contain " + c.kind + " hooks still running; " + c.kind + " hook not started");
+            }
+            if (th == null) throw new IllegalStateException("live guard: contain " + c.kind + " hook not started: no thread");
+            final Thread thr = th;
             try {
                 th.start();
             } catch (Throwable e) {
                 synchronized (this) {
-                    live.put(c.kind, live.get(c.kind) - 1);
+                    if (slots.remove(th) != null) live.put(c.kind, live.get(c.kind) - 1);
+                    slotKind.remove(th);
                     running.remove(th);
                 }
                 throw e;
@@ -420,7 +456,7 @@ final class Contain {
                     synchronized (this) {
                         failed++;
                     }
-                    th.interrupt();
+                    thr.interrupt();
                     // the app's onError never runs on the one shared timer thread (a slow one would stall every hook
                     // timeout and async tarpit wait)
                     Throwable e = new IllegalStateException("live guard: contain " + c.kind + " hook still running after " + (long) timeoutMs + "ms; counted failed and interrupted");
