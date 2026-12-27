@@ -190,7 +190,10 @@ fn mo(prefix: &str) -> MintOptions {
     MintOptions { prefix: Some(prefix.into()), ..Default::default() }
 }
 fn mint_err(locs: &[&str], o: &MintOptions) -> String {
-    mint_canaries(locs, o).err().expect("refused")
+    match mint_canaries(locs, o) {
+        Ok(_) => panic!("refused"),
+        Err(e) => e,
+    }
 }
 
 #[test]
