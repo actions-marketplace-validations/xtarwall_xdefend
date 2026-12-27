@@ -156,6 +156,8 @@ public class XDefendFilter implements Filter {
     /**
      * The paths a servlet container routes this URI on (getServletPath()+getPathInfo()): each segment's ;params
      * stripped, then percent-decoded (UTF-8), then (second view) dot segments resolved. Empty when equal to the raw path.
+     * %2F and %5C stay encoded (XD042B, conformance/README.md "Decoy path canonical form": they never become structure;
+     * Tomcat refuses them by default), so "/admin%2Fbackup.zip" is never the view "/admin/backup.zip", as in every port.
      */
     static List<String> pathViews(String uri) {
         List<String> out = new ArrayList<>();
@@ -177,7 +179,8 @@ public class XDefendFilter implements Filter {
         ByteArrayOutputStream o = new ByteArrayOutputStream();
         byte[] in = s.getBytes(StandardCharsets.UTF_8);
         for (int i = 0; i < in.length; i++) {
-            if (in[i] == '%' && i + 2 < in.length && hex(in[i + 1]) >= 0 && hex(in[i + 2]) >= 0) {
+            if (in[i] == '%' && i + 2 < in.length && hex(in[i + 1]) >= 0 && hex(in[i + 2]) >= 0 && (hex(in[i + 1]) << 4 | hex(in[i + 2])) != '/'
+                    && (hex(in[i + 1]) << 4 | hex(in[i + 2])) != '\\') {
                 o.write(hex(in[i + 1]) << 4 | hex(in[i + 2]));
                 i += 2;
             } else o.write(in[i]);
