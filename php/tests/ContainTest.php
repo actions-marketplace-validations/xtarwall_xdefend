@@ -187,7 +187,7 @@ T::test('contain: identities whole (SHA-256 length-prefixed key), over 4096 byte
         $g->decide(xcReq('203.0.113.43', '/admin/backup.zip', ['x-user' => 'u2'] + XC_SAME));
         $g->decide(xcReq('203.0.113.44', '/admin/backup.zip', ['x-user' => 'u3'] + XC_SAME)); // past the cap
         $g->runContain();
-        T::eq(['called' => 2, 'deduped' => 1, 'dropped' => 1, 'failed' => 0, 'pending' => 0], $g->contain()['hooks']);
+        T::eq(['called' => 2, 'deduped' => 1, 'dropped' => 1, 'failed' => 0, 'rearmed' => 0, 'pending' => 0], $g->contain()['hooks']);
     });
     T::eq(['evict', 'evict'], xcKinds($calls));
     T::eq(['u1', 'u2'], [$calls[0][1]['userId'], $calls[1][1]['userId']]);
@@ -630,5 +630,36 @@ T::test('XDefend 0.1.10 item 1: SharedState claim with an owner token is release
             @unlink($f);
         }
         @rmdir($dir);
+    }
+});
+
+T::test('W11A item 2: an evict still in flight in one worker is not started again by another after dedupeSeconds (owned in-flight claim, every kind)', static function (): void {
+    $dir = sys_get_temp_dir() . '/xdefend-contain-' . bin2hex(random_bytes(4));
+    mkdir($dir, 0700);
+    $fake = new XdFakeApcu();
+    SharedState::$apcuFake = $fake;
+    try {
+        $calls = [];
+        $errs = [];
+        xcScheduled(static function () use (&$calls, &$errs, $dir, $fake): void {
+            $a = xcGuard(xcTrap($calls, ['isolateOnRoute' => []]), $errs, ['sharedState' => ['backend' => 'apcu', 'dir' => $dir]]);
+            $a->decide(xcReq('203.0.113.60', '/admin/backup.zip', ['x-user' => 'u1'] + XC_SAME)); // taken, still running
+            foreach (array_keys($fake->data) as $k) {
+                if (strpos($k, ':c:dd:evict:') !== false) {
+                    unset($fake->data[$k]); // dedupeSeconds passed; worker A's evict is still running
+                }
+            }
+            $b = xcGuard(xcTrap($calls, ['isolateOnRoute' => []]), $errs, ['sharedState' => ['backend' => 'apcu', 'dir' => $dir]]);
+            $b->decide(xcReq('203.0.113.61', '/admin/backup.zip', ['x-user' => 'u1'] + XC_SAME));
+            $b->runContain();
+            T::eq([], xcKinds($calls), 'worker B does not start a second evict of the same identity');
+            T::eq(1, $b->contain()['hooks']['deduped'], 'counted deduped');
+            T::eq(0, $b->contain()['hooks']['rearmed'], 'the rearmed key is in the stats (same shape as every port)');
+            $a->runContain();
+            T::eq(['evict'], xcKinds($calls), 'worker A ran its evict');
+            T::eq([], array_values(array_filter(array_keys($fake->data), static fn ($k) => strpos($k, ':c:rot:evict:') !== false)), 'its in-flight claim is freed when it ends');
+        });
+    } finally {
+        SharedState::$apcuFake = null;
     }
 });

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Contain (every port, W11A items 2 + 5): evict and isolate now take the same in-flight hold rotate had, so a hook
+  still running past `dedupeSeconds` is not started again for the same identity or component (PHP: an owned
+  pool-wide claim with the 600 s TTL, every kind). A hold older than 600 s re-arms (onError told) and the hooks stats
+  gain one counter with the same name in every port: `rearmed` (PHP reports 0: an expired pool-wide claim is dropped
+  by the store's TTL, unseen by the next worker). Go's rotate mark gains the 600 s stale bound the other ports had.
+  Rust: `HookStats` gains the pub field `rearmed` (a struct-literal break; part of the next crate minor, 0.6.0).
+- Contain (JS, W11A item 3): a timed-out hook keeps its running slot until its promise settles, so at most 256 calls
+  of each hook are pending, stalled ones included (was: 256 not yet timed out, stalled promises could pile up).
+- Contain (JVM, W11A items 6 + 8): settle vs timeout is decided once (no double-counted failure); the hook's timeout
+  task is cancelled when the hook ends; the timeout's onError and the async tarpit completion no longer run on the
+  shared timer thread. (.NET: the same single-state decision; ContainTests run in a non-parallel collection.)
+
 - Docs: JVM README states the Tomcat `//`-merge assumption for decoy path views; .NET README says to keep decoy routes ASCII (`IgnoreCase` folds `A-Z` only, ASP.NET `OrdinalIgnoreCase` also folds `É`/`é`) and the ASP.NET quick-start now sets `IgnoreCase(true)` (XD048).
 - .NET: `DecoyGuard.Builder().IgnoreCase(true)` (XD045), JavaScript's `ignoreCase` for the decoy routes: ASCII `A-Z`
   folded only, off by default; turn it on for an ASP.NET app (ASP.NET routes case-insensitively, so `/ADMIN-OLD` missed

@@ -386,7 +386,7 @@ final class Contain
         }
         $t = (float) ($this->now)();
         $st = &$this->per[$kind];
-        if ($kind === 'rotate' && (isset($this->rotated[$key]) || isset($this->rotating[$key]))) {
+        if (($kind === 'rotate' && isset($this->rotated[$key])) || isset($this->rotating[$kind . "\0" . $key])) {
             $this->deduped++;
             return false;
         }
@@ -402,17 +402,17 @@ final class Contain
                 // a key reference rotated once stays rotated while APCu lives ('rotd', written only when the hook
                 // returned); one in flight is claimed for a FINITE time ('rot'), so a worker killed mid-hook, an exit
                 // or a runner that never ran never blocks rotation for the whole pool for good
-                if ($kind === 'rotate') {
-                    // the in-flight claim carries this worker's owner token: done() frees it only while it is still
-                    // ours (a hook past ROTATING_TTL never frees the claim another worker took since; 0.1.10 item 1)
-                    $owner = bin2hex(random_bytes(16));
-                    $n = $this->shared('rot', $kind, $key);
-                    if ($this->store->has($this->shared('rotd', $kind, $key)) || !$this->store->claim($n, self::ROTATING_TTL, $owner)) {
-                        $this->deduped++;
-                        return false;
-                    }
-                    $claims[] = [$n, $owner];
+                // the in-flight claim (every kind since W11A item 2: an evict / isolate still running in another
+                // worker past dedupeSeconds is not started again either) carries this worker's owner token: done()
+                // frees it only while it is still ours (a hook past ROTATING_TTL never frees the claim another worker
+                // took since; 0.1.10 item 1)
+                $owner = bin2hex(random_bytes(16));
+                $n = $this->shared('rot', $kind, $key);
+                if (($kind === 'rotate' && $this->store->has($this->shared('rotd', $kind, $key))) || !$this->store->claim($n, self::ROTATING_TTL, $owner)) {
+                    $this->deduped++;
+                    return false;
                 }
+                $claims[] = [$n, $owner];
                 $n = $this->shared('dd', $kind, $key);
                 if (!$this->store->claim($n, (int) ceil($this->dedupeMs / 1000))) {
                     $this->release($claims);
@@ -449,9 +449,7 @@ final class Contain
             unset($st['seen'][array_key_first($st['seen'])]); // never array_shift: it renumbers numeric keys
         }
         $st['seen'][$key] = $t;
-        if ($kind === 'rotate') {
-            $this->rotating[$key] = $owner ?? true; // the owner token of the pool-wide claim (true = none taken)
-        }
+        $this->rotating[$kind . "\0" . $key] = $owner ?? true; // the owner token of the pool-wide claim (true = none taken)
         $this->called++;
         return true;
     }
@@ -594,9 +592,14 @@ final class Contain
 
     private function done(string $kind, string $key, bool $ok): void
     {
+        $owner = $this->rotating[$kind . "\0" . $key] ?? null;
+        unset($this->rotating[$kind . "\0" . $key]);
+        if ($this->store !== null && is_string($owner)) {
+            // done: a failed call may run again. Only OUR claim is freed: past ROTATING_TTL another worker may hold it
+            // now; a token with no matching entry (the store failed when it was taken) is a no-op release
+            $this->release([[$this->shared('rot', $kind, $key), $owner]]);
+        }
         if ($kind === 'rotate') {
-            $owner = $this->rotating[$key] ?? null;
-            unset($this->rotating[$key]);
             if ($ok) {
                 $this->rotated[$key] = true;
                 if ($this->store !== null) {
@@ -606,11 +609,6 @@ final class Contain
                         $this->err($e);
                     }
                 }
-            }
-            if ($this->store !== null && is_string($owner)) {
-                // done: a failed rotate may run again. Only OUR claim is freed: past ROTATING_TTL another worker may hold
-                // it now, and without a token this worker never took one (the store failed), so there is none to free
-                $this->release([[$this->shared('rot', $kind, $key), $owner]]);
             }
         }
         if (!$ok) {
@@ -674,8 +672,10 @@ final class Contain
 
     public function stats(): array
     {
+        // rearmed: same key as every port. A PHP hook runs to its end inside one worker, and a pool-wide in-flight claim
+        // older than ROTATING_TTL is dropped by the store's TTL, unseen by the next worker, so it stays 0 here.
         return ['called' => $this->called, 'deduped' => $this->deduped, 'dropped' => $this->dropped, 'failed' => $this->failed,
-            'pending' => count($this->pending)];
+            'rearmed' => 0, 'pending' => count($this->pending)];
     }
 
     // ---- tarpit ---------------------------------------------------------------------------------------------------
