@@ -215,10 +215,12 @@ The guard never breaks your app:
   organization id). An answer that does not verify is ignored, so nobody else can switch your guard to block mode or
   get a user blocked through it.
 
-**Latency (measured):** one `decide` call adds a median of 3.1 µs (Rust), 5.0 µs (JavaScript), 7.5 µs (Go) or 17.7 µs
-(Python) to a request, with p99 at 119.2 µs, 99.9 µs, 2,600.9 µs and 2,165.6 µs. These are figures for the full conformance
-mix of benign, attack and decoy requests, including 4 to 108 KB tokens and bodies, run on one core of an Apple M5. Java,
-.NET, PHP and Ruby are not measured yet. Method, every percentile and the commands to re-run it:
+**Latency (measured):** one `decide` call adds a median of 3.1 µs (Rust), 5.0 µs (JavaScript), 7.5 µs (Go), 10.5 µs
+(PHP, one long-lived guard), 17.7 µs (Python) or 24.5 µs (Ruby) to a request, with p99 at 119.2 µs, 99.9 µs, 2,600.9 µs,
+470.4 µs, 2,165.6 µs and 1,543.4 µs, on one core of an Apple M5. On a slower GitHub-hosted runner, it adds 21.5 µs (.NET)
+and 32.7 µs (Java/Kotlin), with p99 at 1,317.8 µs and 3,960.8 µs. These are figures for the full conformance mix of
+benign, attack and decoy requests, including 4 to 108 KB tokens and bodies. Under PHP-FPM the guard and its rules are
+built for every request: about 170 µs at p50 with opcache. Method, every percentile and the commands to re-run it:
 [docs/LATENCY.md](docs/LATENCY.md).
 
 ## How a source is keyed
