@@ -173,4 +173,30 @@ class TestCanaryLocation < Minitest::Test
       assert_includes e.message, msg
     end
   end
+  # review PR #106: a canary given as a Struct (or any object with the readers) worked before locations; it must still
+  # work, with or without a location member, and anything else is refused at config time with a clear error
+  def test_struct_and_reader_canaries_are_accepted_and_other_objects_refused
+    value = "acme_svc_struct_canary_value_123456"
+    sha = XDefend::DecoyGuard.canary_sha256(value)
+    req = { "url" => "/", "headers" => { "authorization" => "Bearer #{value}" } }
+    two = Struct.new(:decoyId, :sha256)
+    three = Struct.new(:decoyId, :sha256, :location)
+    reader = Class.new do
+      def initialize(sha) = @sha = sha
+      def decoyId = "d-reader"
+      def sha256 = @sha
+      def location = "log_line"
+    end
+    assert_equal({ "decoyId" => "d2", "kind" => "canary" }, XDefend.decoys(canaries: [two.new("d2", sha)]).inspect_request(req.dup))
+    assert_equal({ "decoyId" => "d3", "kind" => "canary", "location" => "env_file" },
+                 XDefend.decoys(canaries: [three.new("d3", sha, "env_file")]).inspect_request(req.dup))
+    assert_equal({ "decoyId" => "d3", "kind" => "canary" }, XDefend.decoys(canaries: [three.new("d3", sha, nil)]).inspect_request(req.dup))
+    assert_equal({ "decoyId" => "d-reader", "kind" => "canary", "location" => "log_line" },
+                 XDefend.decoys(canaries: [reader.new(sha)]).inspect_request(req.dup))
+    assert_raises(ArgumentError) { XDefend.decoys(canaries: [three.new("d3", sha, "desktop")]) } # the location is still checked
+    [42, "a" * 64, nil, Object.new].each do |bad|
+      e = assert_raises(ArgumentError, bad.inspect) { XDefend.decoys(canaries: [bad]) }
+      assert_match(/Hash or an object answering decoyId and sha256/, e.message)
+    end
+  end
 end

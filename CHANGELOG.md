@@ -32,6 +32,11 @@
   (the deny-list stays off): a throw, a Task / ValueTask / IAsyncEnumerable (never awaited or enumerated), or a wrong shape
   gives no identity and one onError; the event is still delivered. `AvadTests` replays `conformance/avad-cases.json` in place.
 
+- **Ruby: a canary given as a Struct or any object with the readers works again (review PR #106).** The location check
+  assumed a Hash, so a `Struct.new(:decoyId, :sha256)` canary raised `NoMethodError` when the guard was built. A canary
+  is now a Hash (string or symbol keys) or any object answering `decoyId` and `sha256` (`location` read when it answers
+  it); anything else is refused at config time with an `ArgumentError` that says so.
+
 - **JS decoy guard: the cut path is never re-spelled (review PR #103).** After the `;`/`%3B` cut, `client.js` looked the
   cut path up again through its spelling canonicalisation, so `/x/..%3Bfoo/admin-old`, `//admin-old%3Bx`,
   `/x/../admin-old%3Bx`, `/%61dmin-old%3Bx` and `/admin-old%2F%3Bx` were decoy hits in JS only. The cut path is now

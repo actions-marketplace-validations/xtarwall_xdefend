@@ -33,6 +33,20 @@ module XDefend
     # value}], "canaries" => [{decoyId, sha256, location}]}: plant each value and throw that list away (shown once); pass
     # canaries (no values) to XDefend.decoys. prefix is REQUIRED (2-16 characters, a letter first, then letters, digits,
     # _ or -) and never a real vendor key shape; length = random base62 characters (16 to 128).
+    # one canary as {"decoyId", "sha256", "location"}: a Hash (string or symbol keys) or any object answering decoyId and
+    # sha256 (a Struct, a Data, a model; location read when it answers it). Anything else is refused HERE, at config time
+    # (review PR #106: a Struct without a location member used to raise NoMethodError).
+    def self.canary_fields(c)
+      if c.is_a?(Hash)
+        pick = ->(k) { c.key?(k) ? c[k] : c[k.to_sym] }
+        return { "decoyId" => pick.call("decoyId"), "sha256" => pick.call("sha256"), "location" => pick.call("location") }
+      end
+      unless c.respond_to?(:decoyId) && c.respond_to?(:sha256)
+        raise ArgumentError, "decoy guard: each canary must be a Hash or an object answering decoyId and sha256 (got #{c.class})"
+      end
+      { "decoyId" => c.decoyId, "sha256" => c.sha256, "location" => c.respond_to?(:location) ? c.location : nil }
+    end
+
     def self.mint_canaries(locations, prefix: nil, id_prefix: "canary-", length: 32)
       raise ArgumentError, "mint_canaries: locations must be a non-empty array" unless locations.is_a?(Array) && !locations.empty?
       unless prefix.is_a?(String) && PREFIX_RE.match?(prefix)
@@ -79,17 +93,18 @@ module XDefend
       # sha256 -> [decoyId, location]. A location (optional) must be on CANARY_LOCATIONS: refused HERE, at config time;
       # the same sha256 given two different locations (nil counts) is refused too (a hit would be ambiguous)
       @canaries = {}
-      (canaries || []).each do |c|
-        key = g.call(c, "sha256").to_s.downcase
-        loc = c.key?("location") ? c["location"] : c[:location]
+      (canaries || []).each do |c0|
+        c = DecoyGuard.canary_fields(c0)
+        key = c["sha256"].to_s.downcase
+        loc = c["location"]
         unless loc.nil? || (loc.is_a?(String) && CANARY_LOCATIONS.include?(loc))
-          raise ArgumentError, "decoy guard: canary #{JSON.generate(g.call(c, 'decoyId').to_s)} location #{JSON.generate(loc.to_s)} is not one of #{CANARY_LOCATIONS.join(', ')} (leave it out for no location)"
+          raise ArgumentError, "decoy guard: canary #{JSON.generate(c['decoyId'].to_s)} location #{JSON.generate(loc.to_s)} is not one of #{CANARY_LOCATIONS.join(', ')} (leave it out for no location)"
         end
         prev = @canaries[key]
         if prev && prev[1] != loc
           raise ArgumentError, "decoy guard: canary sha256 #{key[0, 12]}... is given two different locations (#{prev[1] || 'none'}, #{loc || 'none'}): mint one value per location (mint_canaries)"
         end
-        @canaries[key] = [g.call(c, "decoyId"), loc]
+        @canaries[key] = [c["decoyId"], loc]
       end
       @records = (records || []).map { |r| [g.call(r, "ref").to_s, g.call(r, "decoyId")] }.to_h
       @cred_headers = (credential_headers || D["credentialHeaders"]).map(&:to_s)
