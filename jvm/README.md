@@ -95,6 +95,10 @@ blocks its source. Async: a `DeferredResult` is written on an ASYNC dispatch, wh
 in it is refused with `403` too (the REQUEST pass first records a `not_scannable` `async` event when the async cycle
 starts). Not covered there: `ResponseBodyEmitter` / `SseEmitter` streams and WebFlux (not a Servlet filter).
 
+Decoy routes and the servlet path: the filter's path views merge repeated `/` before resolving dot segments, as Tomcat does,
+so `/wp-backup//..` is `/`, not `/wp-backup/`. On Jetty 9.4 or Undertow a spelling like `/wp-backup//..` may still route to
+the decoy path; for XDefend it is a miss there (never a false trap). Jetty 10+ and 12 reject it with `400`.
+
 Register the filter for `DispatcherType.ERROR` (and `ASYNC`) as well as `REQUEST`, as above (or
 `@WebFilter(dispatcherTypes = {REQUEST, ERROR, ASYNC})`): a container error page runs on an ERROR dispatch, and the
 response tripwire scans it only when the filter sees that dispatch.

@@ -74,6 +74,7 @@ public sealed class DecoyGuard
         internal readonly List<string[]> canaries = new List<string[]>();
         internal List<string> cred;
         internal double blockSeconds;
+        internal bool ignoreCase;
         internal Func<double> now;
 
         /// <summary>a decoy route: the exact path (no query)</summary>
@@ -107,6 +108,12 @@ public sealed class DecoyGuard
         /// <summary>how long <see cref="DecoyGuard.Report"/> blocks a source in this decoy guard (default 0 = never; at most a day)</summary>
         public Setup BlockSeconds(double s) { blockSeconds = s; return this; }
 
+        /// <summary>XD045, as JavaScript's <c>ignoreCase</c> (off by default): a decoy route also matches when only ASCII A-Z
+        /// case differs ("/ADMIN-OLD" reaches "/admin-old"); no Unicode case mapping ("/ADMİN-OLD" and the Kelvin sign stay
+        /// misses). ASP.NET routes case-insensitively, so turn it on for an ASP.NET app. The exact lookups keep case; the
+        /// canonical form (and, here, the server's path views) is compared folded.</summary>
+        public Setup IgnoreCase(bool on) { ignoreCase = on; return this; }
+
         /// <summary>The clock in milliseconds (tests).</summary>
         public Setup Now(Func<double> clock) { now = clock; return this; }
 
@@ -120,6 +127,10 @@ public sealed class DecoyGuard
     public static Setup Builder() { return new Setup(); }
 
     internal readonly Dictionary<string, string> routes, canaries, records;
+    /// <summary>the routes by their canonical spelling (XD042, CanonicalPath)</summary>
+    internal readonly Dictionary<string, string> canon = new Dictionary<string, string>();
+    /// <summary>XD045: <see cref="canon"/> is keyed ASCII-folded and every canonical lookup folds (JavaScript ignoreCase)</summary>
+    internal readonly bool ignoreCase;
     // sha256 -> location, only for canaries configured with one (each value is the list's own string)
     internal readonly Dictionary<string, string> canaryLocations;
     internal readonly List<string> cred;
@@ -130,7 +141,10 @@ public sealed class DecoyGuard
 
     private DecoyGuard(Setup b)
     {
+        foreach (var r in b.routes.Keys) RefuseNonCanonicalRoute(r);
         routes = new Dictionary<string, string>(b.routes);
+        ignoreCase = b.ignoreCase;
+        foreach (var e in b.routes) canon[Fold(CanonicalPath(e.Key))] = e.Value;
         // refused HERE, at config time: a location not on the list, and the same sha256 given two different locations
         // (none counts as one: a hit would be ambiguous). The same sha256 with the same location again is fine.
         canaries = new Dictionary<string, string>();
@@ -241,11 +255,17 @@ public sealed class DecoyGuard
             r = routes.TryGetValue(cutP, out var c0) ? c0 : null;
             if (r == null && cutP.Length > 1 && cutP.EndsWith("/", StringComparison.Ordinal)) r = routes.TryGetValue(cutP.Substring(0, cutP.Length - 1), out var c1) ? c1 : null;
         }
+        // the raw path's canonical form (XD042: raw ';' cut, unreserved escapes, "//", "." and ".."), the same in all 8 ports
+        if (r == null) r = CanonOf(Fold(CanonicalPath(p)));
+        // ignoreCase: the cut path, folded, as client.js does ("/ADMIN-OLD%3Bx": canonicalPath never cuts an encoded ';')
+        if (r == null && ignoreCase && cutP != p) r = CanonOf(AsciiLower(cutP));
         if (r != null) return new Hit(r, "route");
         foreach (string v in info.pathViews)
         {
             string rv = routes.TryGetValue(v, out var v0) ? v0 : null;
             if (rv == null && v.Length > 1 && v.EndsWith("/", StringComparison.Ordinal)) rv = routes.TryGetValue(v.Substring(0, v.Length - 1), out var v1) ? v1 : null;
+            // ignoreCase: the server's view compared folded too (every route is canonical, so this is the route in any ASCII case)
+            if (rv == null && ignoreCase) rv = CanonOf(AsciiLower(v));
             if (rv != null) return new Hit(rv, "route");
         }
         if (canaries.Count != 0)
@@ -420,5 +440,94 @@ public sealed class DecoyGuard
             canaries.Add(new MintedCanary(decoyId, CanarySha256(val), loc));
         }
         return new Minted(plant, canaries);
+    }
+
+    /// <summary>
+    /// XD042: the ONE decoy-path canonical form, the same in all 8 ports (conformance/README.md "Decoy path canonical form",
+    /// replayed from conformance/decoy-path-cases.json). Split on a literal '/' only; per segment cut at the first RAW ';'
+    /// (an encoded %3B stays literal); decode ONLY an unreserved escape (%61 -> a), one pass; drop "" and "." segments, ".."
+    /// pops one (never above the root); a trailing '/' when the LAST segment (after cut and decode) is "", "." or "..".
+    /// %2F, %5C, a backslash and %3B never become structure. A path not starting with '/' is left as it is. Case is kept.
+    /// </summary>
+    /// <summary>XD042B: a decoy route whose canonical form is not the route itself is refused at config time: the
+    /// canonical lookup would make it trap that other path ("/..;/" -> "/", "/.;/admin" -> "/admin"). The same rule and
+    /// message in all 8 ports and the front door (conformance/decoy-path-cases.json routeChecks).</summary>
+    internal static void RefuseNonCanonicalRoute(string r)
+    {
+        // XD045: "/" is canonical, but a decoy there traps every visitor of the homepage (by explicit config): refused too
+        if (string.Equals(r, "/", StringComparison.Ordinal)) throw new ArgumentException("decoy guard: route \"/\" is the site root: every visitor of the homepage would be trapped; configure a path no real visitor uses, such as \"/admin-old\"");
+        string c = CanonicalPath(r);
+        if (!string.Equals(c, r, StringComparison.Ordinal))
+            throw new ArgumentException("decoy guard: route " + Js.jsonStringify(r) + " is not a plain path: it resolves to " + Js.jsonStringify(c)
+                + " (dot segments, ';' parameters, repeated '/' and %XX of unreserved characters are resolved before matching), so requests to "
+                + Js.jsonStringify(c) + " would be trapped; configure the resolved path itself");
+    }
+
+    /// <summary>the route whose (folded, with ignoreCase) canonical form is <paramref name="k"/>, or with one trailing '/'
+    /// dropped; null otherwise</summary>
+    string CanonOf(string k)
+    {
+        if (canon.TryGetValue(k, out var r)) return r;
+        if (k.Length > 1 && k.EndsWith("/", StringComparison.Ordinal) && canon.TryGetValue(k.Substring(0, k.Length - 1), out var r1)) return r1;
+        return null;
+    }
+
+    string Fold(string s) => ignoreCase ? AsciiLower(s) : s;
+
+    /// <summary>ASCII A-Z to a-z only (client.js asciiLower): never ToLowerInvariant, which also maps U+0130 and the Kelvin sign</summary>
+    internal static string AsciiLower(string s)
+    {
+        int i = 0;
+        while (i < s.Length && (s[i] < 'A' || s[i] > 'Z')) i++;
+        if (i == s.Length) return s;
+        var b = new System.Text.StringBuilder(s);
+        for (; i < b.Length; i++) if (b[i] >= 'A' && b[i] <= 'Z') b[i] = (char)(b[i] + 32);
+        return b.ToString();
+    }
+
+    internal static string CanonicalPath(string p)
+    {
+        if (!p.StartsWith("/", StringComparison.Ordinal)) return p;
+        var output = new List<string>();
+        bool trailing = false;
+        string[] segs = p.Split('/');
+        for (int n = 1; n < segs.Length; n++)
+        {
+            string raw = segs[n];
+            int semi = raw.IndexOf(';');
+            if (semi >= 0) raw = raw.Substring(0, semi);
+            string seg = DecodeUnreserved(raw);
+            if (seg.Length == 0 || seg == ".") { trailing = true; continue; }
+            if (seg == "..") { if (output.Count > 0) output.RemoveAt(output.Count - 1); trailing = true; continue; }
+            output.Add(seg);
+            trailing = false;
+        }
+        return "/" + string.Join("/", output) + (trailing && output.Count > 0 ? "/" : "");
+    }
+
+    static int Unhex(char c) => c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+
+    static string DecodeUnreserved(string s)
+    {
+        if (s.IndexOf('%') < 0) return s;
+        var b = new System.Text.StringBuilder(s.Length);
+        for (int i = 0; i < s.Length; i++)
+        {
+            char ch = s[i];
+            if (ch == '%' && i + 2 < s.Length)
+            {
+                int h = Unhex(s[i + 1]), l = Unhex(s[i + 2]);
+                if (h >= 0 && l >= 0)
+                {
+                    char v = (char)(h * 16 + l);
+                    if ((v >= 'A' && v <= 'Z') || (v >= 'a' && v <= 'z') || (v >= '0' && v <= '9') || v == '-' || v == '.' || v == '_' || v == '~') b.Append(v);
+                    else b.Append(s, i, 3);
+                    i += 2;
+                    continue;
+                }
+            }
+            b.Append(ch);
+        }
+        return b.ToString();
     }
 }

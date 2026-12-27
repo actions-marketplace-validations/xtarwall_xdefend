@@ -155,7 +155,11 @@ public class XDefendFilter implements Filter {
 
     /**
      * The paths a servlet container routes this URI on (getServletPath()+getPathInfo()): each segment's ;params
-     * stripped, then percent-decoded (UTF-8), then (second view) dot segments resolved. Empty when equal to the raw path.
+     * stripped, then percent-decoded (UTF-8), then (second view) repeated '/' merged and dot segments resolved, in that
+     * order as Tomcat's CoyoteAdapter.normalize does (XD045: "/wp-backup//.." is "/", never "/wp-backup/"). Empty when
+     * equal to the raw path.
+     * %2F and %5C stay encoded (XD042B, conformance/README.md "Decoy path canonical form": they never become structure;
+     * Tomcat refuses them by default), so "/admin%2Fbackup.zip" is never the view "/admin/backup.zip", as in every port.
      */
     static List<String> pathViews(String uri) {
         List<String> out = new ArrayList<>();
@@ -166,7 +170,7 @@ public class XDefendFilter implements Filter {
             if (s >= 0) segs[i] = segs[i].substring(0, s);
         }
         String decoded = pctDecode(String.join("/", segs));
-        String resolved = removeDots(decoded);
+        String resolved = removeDots(decoded.replaceAll("/{2,}", "/"));
         if (!decoded.equals(uri)) out.add(decoded);
         if (!resolved.equals(uri) && !resolved.equals(decoded)) out.add(resolved);
         return out;
@@ -177,7 +181,8 @@ public class XDefendFilter implements Filter {
         ByteArrayOutputStream o = new ByteArrayOutputStream();
         byte[] in = s.getBytes(StandardCharsets.UTF_8);
         for (int i = 0; i < in.length; i++) {
-            if (in[i] == '%' && i + 2 < in.length && hex(in[i + 1]) >= 0 && hex(in[i + 2]) >= 0) {
+            if (in[i] == '%' && i + 2 < in.length && hex(in[i + 1]) >= 0 && hex(in[i + 2]) >= 0 && (hex(in[i + 1]) << 4 | hex(in[i + 2])) != '/'
+                    && (hex(in[i + 1]) << 4 | hex(in[i + 2])) != '\\') {
                 o.write(hex(in[i + 1]) << 4 | hex(in[i + 2]));
                 i += 2;
             } else o.write(in[i]);
