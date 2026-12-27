@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -194,6 +195,17 @@ internal static class Contain
         private readonly Dictionary<string, Fly> inflight = new Dictionary<string, Fly>();
         private static string Fk(string kind, string key) => kind + "\0" + key;
         private readonly Dictionary<string, int> live = new Dictionary<string, int>();
+        /// <summary>each running call's slot (live, and the sync counts for a sync hook): whoever removes it frees the
+        /// slot (the call's end, or the 600 s reclaim in start), so a late end never frees a slot twice and stalled hooks
+        /// never hold every slot for good</summary>
+        private readonly HashSet<Slot> slots = new HashSet<Slot>();
+
+        private sealed class Slot
+        {
+            internal string Kind;
+            internal double At;
+            internal bool Sync, Other;
+        }
         private int running, syncRunning, syncOther; // syncOther = the sync evict / isolate hooks among syncRunning
 
         private sealed class Fly
@@ -366,21 +378,49 @@ internal static class Contain
             bool sync = Sync(c.Kind);
             bool other = sync && c.Kind != "rotate";
             Fly fly = null;
+            double at;
+            try
+            {
+                at = now(); // read outside the lock (the clock may be app code)
+            }
+            catch (Exception)
+            {
+                at = double.PositiveInfinity; // a broken clock: the slot is held until the call ends, as before
+            }
+            var slot = new Slot { Kind = c.Kind, At = at, Sync = sync, Other = other };
+            var freed = new List<string>();
+            string refuse = null;
             lock (gate)
             {
-                if (live[c.Kind] >= LiveMax)
-                    throw new InvalidOperationException("live guard: " + LiveMax + " contain " + c.Kind + " hooks still running; " + c.Kind + " hook not started");
-                if (sync && syncRunning >= SyncMax)
-                    throw new InvalidOperationException("live guard: " + SyncMax + " synchronous contain hooks still running (each holds its own thread); " + c.Kind + " hook not started");
                 int otherMax = Math.Max(0, SyncMax - Math.Max(0, SyncRotateReserve));
-                if (other && syncOther >= otherMax)
-                    throw new InvalidOperationException("live guard: " + otherMax + " synchronous evict / isolate hooks still running (each holds its own thread; " + (SyncMax - otherMax) + " of the " + SyncMax + " sync slots are kept for rotate); " + c.Kind + " hook not started");
-                live[c.Kind]++;
-                running++;
-                if (sync) syncRunning++;
-                if (other) syncOther++;
-                inflight.TryGetValue(Fk(c.Kind, c.Key), out fly);
+                if (live[c.Kind] >= LiveMax || (sync && syncRunning >= SyncMax) || (other && syncOther >= otherMax))
+                {
+                    // at a cap: calls started RotatingTtlMs ago or more free their slots (they may still be running)
+                    foreach (Slot s in slots.Where(x => at - x.At >= RotatingTtlMs).ToList())
+                    {
+                        free(s);
+                        freed.Add(s.Kind);
+                    }
+                }
+                if (live[c.Kind] >= LiveMax)
+                    refuse = "live guard: " + LiveMax + " contain " + c.Kind + " hooks still running; " + c.Kind + " hook not started";
+                else if (sync && syncRunning >= SyncMax)
+                    refuse = "live guard: " + SyncMax + " synchronous contain hooks still running (each holds its own thread); " + c.Kind + " hook not started";
+                else if (other && syncOther >= otherMax)
+                    refuse = "live guard: " + otherMax + " synchronous evict / isolate hooks still running (each holds its own thread; " + (SyncMax - otherMax) + " of the " + SyncMax + " sync slots are kept for rotate); " + c.Kind + " hook not started";
+                else
+                {
+                    live[c.Kind]++;
+                    running++;
+                    if (sync) syncRunning++;
+                    if (other) syncOther++;
+                    slots.Add(slot);
+                    inflight.TryGetValue(Fk(c.Kind, c.Key), out fly);
+                }
             }
+            foreach (string k in freed)
+                onErr(new InvalidOperationException("live guard: a contain " + k + " hook has not returned after " + (long)(RotatingTtlMs / 1000) + " s; its running slot is freed (the call may still be running)"));
+            if (refuse != null) throw new InvalidOperationException(refuse);
             var cts = new CancellationTokenSource();
             Task task;
             try
@@ -396,10 +436,8 @@ internal static class Contain
             {
                 lock (gate)
                 {
-                    live[c.Kind]--;
+                    if (slots.Contains(slot)) free(slot);
                     running--;
-                    if (sync) syncRunning--;
-                    if (other) syncOther--;
                     Monitor.PulseAll(gate);
                 }
                 cts.Dispose();
@@ -433,14 +471,21 @@ internal static class Contain
                 done(c.Kind, c.Key, fly, ok, !late); // a timed-out call was already counted failed
                 lock (gate)
                 {
-                    live[c.Kind]--;
+                    if (slots.Contains(slot)) free(slot);
                     running--;
-                    if (sync) syncRunning--;
-                    if (other) syncOther--;
                     Monitor.PulseAll(gate);
                 }
                 cts.Dispose();
             }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
+
+        /// <summary>frees one call's slot (under gate): live and its sync counts</summary>
+        private void free(Slot s)
+        {
+            slots.Remove(s);
+            live[s.Kind]--;
+            if (s.Sync) syncRunning--;
+            if (s.Other) syncOther--;
         }
 
         /// <summary>waits up to ms for every hook started so far to end (tests; never the request path)</summary>

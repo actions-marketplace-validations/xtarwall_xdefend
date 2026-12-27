@@ -209,6 +209,56 @@ public sealed class ContainTests : IDisposable
         Drain(g);
     }
 
+    /// <summary>W11A-2 (AUTO-SEC-W11A item 1): hooks that never return must not stop containment for good; a late end
+    /// never frees a slot twice</summary>
+    [Fact]
+    public void StalledHooksFreeTheirRunningSlotsAfter600s()
+    {
+        Contain.LiveMax = 1;
+        var stall = new ManualResetEventSlim();
+        var ran = new ConcurrentQueue<string>();
+        var g = Guard(FullTrap().OnEvict((Trap.Id id, Trap.Context ctx) => { ran.Enqueue(id.SessionId); stall.Wait(5000); }));
+        g.Decide(SameOrigin("/admin-old", "203.0.113.70", "sid=A1"));
+        g.Decide(SameOrigin("/admin-old", "203.0.113.71", "sid=A2")); // the one slot is held: refused
+        Assert.True(Err("contain evict hooks still running"));
+        clock += 600_001;
+        g.Decide(SameOrigin("/admin-old", "203.0.113.72", "sid=A3"));
+        var end = DateTime.UtcNow.AddSeconds(2);
+        while (ran.Count < 2 && DateTime.UtcNow < end) Thread.Sleep(10);
+        Assert.Equal(new[] { "A1", "A3" }, ran.ToArray());
+        Assert.True(Err("has not returned after 600 s; its running slot is freed"));
+        stall.Set();
+        Drain(g);
+        stall.Reset();
+        g.Decide(SameOrigin("/admin-old", "203.0.113.73", "sid=A4"));
+        g.Decide(SameOrigin("/admin-old", "203.0.113.74", "sid=A5"));
+        Thread.Sleep(200);
+        Assert.Equal(new[] { "A1", "A3", "A4" }, ran.ToArray()); // the late end freed nothing twice: one slot, one call
+        stall.Set();
+        Drain(g);
+    }
+
+    /// <summary>W11A-2: the same for the synchronous-hook thread cap (stalled sync evicts must not hold it for good)</summary>
+    [Fact]
+    public void StalledSyncHooksFreeTheSyncCapAfter600s()
+    {
+        Contain.SyncMax = 1;
+        Contain.SyncRotateReserve = 0;
+        var stall = new ManualResetEventSlim();
+        var ran = new ConcurrentQueue<string>();
+        var g = Guard(FullTrap().OnEvict((Trap.Id id, Trap.Context ctx) => { ran.Enqueue(id.SessionId); stall.Wait(5000); }));
+        g.Decide(SameOrigin("/admin-old", "203.0.113.80", "sid=B1"));
+        g.Decide(SameOrigin("/admin-old", "203.0.113.81", "sid=B2"));
+        Assert.True(Err("synchronous contain hooks still running"));
+        clock += 600_001;
+        g.Decide(SameOrigin("/admin-old", "203.0.113.82", "sid=B3"));
+        var end = DateTime.UtcNow.AddSeconds(2);
+        while (ran.Count < 2 && DateTime.UtcNow < end) Thread.Sleep(10);
+        Assert.Equal(new[] { "B1", "B3" }, ran.ToArray());
+        stall.Set();
+        Drain(g);
+    }
+
     [Fact]
     public void ASyncHookRunsOnItsOwnThreadNeverThePool()
     {
