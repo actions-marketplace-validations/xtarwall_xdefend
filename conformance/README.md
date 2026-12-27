@@ -76,8 +76,10 @@ tested in `test/defend-contain.test.js`.
 # conformance/canary-location-cases.json: canaries placed per location (every port)
 
 Written by `node scripts/gen-canary-location-cases.mjs` (`--check` to compare) from `client.js`, `guard.js` and
-`avad.js`; replayed by `test/canary-location.test.js`. Gated `requires: ["canaryLocation"]`: every port advertises it
-and replays this one file, and `cases.json` / `avad-cases.json` are unchanged (a location never changes a decision). `config`
+`avad.js`; replayed by `test/canary-location.test.js`. The
+file carries `requires: ["canaryLocation"]`, which each port's replay checks against the capabilities it advertises (every
+port advertises it, so every port replays this one file; the JS replay, the source of truth, does not read it, and `ports`
+is a label no harness reads), and `cases.json` / `avad-cases.json` are unchanged (a location never changes a decision). `config`
 (built or refused at config time), `hits` (a hit per location through the guard: inspect, answer, event, AVAD event),
 `mapper` (`toAvad` alone: `decoy.placement` only for a canary with a listed location). Design and the port recipe:
 `docs/CANARY-LOCATIONS.md`.

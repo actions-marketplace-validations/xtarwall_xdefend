@@ -15,7 +15,7 @@ include = ["src/**/*.rs", "tests/**", "README.md", "LICENSE", "NOTICE", "Cargo.t
 [dependencies]
 # the guard: the console's own version pairs with the core that has the Reporter API (CI checks this is not older
 # than rust/Cargo.toml's version)
-xdefend = { path = "..", version = "0.5.0" }
+xdefend = { path = "..", version = "0.6.0" }
 # HTTPS client: blocking, rustls + webpki roots, no environment proxy unless asked, redirects switched off here
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 hmac = "0.12"

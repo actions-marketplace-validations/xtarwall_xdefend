@@ -1,7 +1,8 @@
 # Canary locations: a canary hit says where the value was stolen from
 
-Status: in all eight ports (JavaScript, Python, Go, Rust, PHP, Ruby, Java/Kotlin, .NET), unreleased (see
-[Ports](#ports)). Off by default: a config with no location behaves exactly as before.
+Status: in all eight library ports (JavaScript, Python, Go, Rust, PHP, Ruby, Java/Kotlin, .NET), unreleased (see
+[Ports](#ports)). The front door (proxy and Worker adapters) has no canary locations yet: it builds its canaries from
+`XDEFEND_CANARY_KEYS` with no location, so its hits carry none. Off by default: a config with no location behaves exactly as before.
 
 ## Why
 
@@ -106,7 +107,7 @@ Already planted canaries keep working: add a `location` to their config entry, o
 - **mapper:** `toAvad` alone (placement on a listed canary location; dropped for an unknown, hostile or non-string
   location, and for a route or honey event).
 
-It is gated `requires: ["canaryLocation"]`; every port advertises the capability and replays the one shared file. `test/canary-location.test.js` replays it, and `npm test`
+The file carries `requires: ["canaryLocation"]`, which each port's replay checks against the capabilities it advertises; every port advertises it and replays the one shared file (the JS replay, the source of truth, does not read it; `ports` is a label no harness reads). `test/canary-location.test.js` replays it, and `npm test`
 runs the `--check`.
 
 ## Ports

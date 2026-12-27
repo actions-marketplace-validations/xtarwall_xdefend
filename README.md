@@ -422,7 +422,7 @@ and .NET packages on this branch, not yet released.** Level 1 asks for:
 import { createLiveGuard, createDecoyGuard, toAvad } from "@xtarwall/xdefend";
 import { createHmac } from "node:crypto";
 const guard = createLiveGuard({
-  decoys: createDecoyGuard({ routes: [{ decoyId: "old-admin", path: "/admin-old" }], canaries: [{ decoyId: "stripe", sha256: "<sha256 of your planted key>" }] }),
+  decoys: createDecoyGuard({ routes: [{ decoyId: "old-admin", path: "/admin-old" }], canaries: [{ decoyId: "old-api-key", sha256: "<sha256 of your planted key>" }] }),
   eventIdentity: (info) => info.headers["x-session"] ? { kind: "session", hash: createHmac("sha256", process.env.ID_KEY).update(info.headers["x-session"]).digest("hex"), hash_key_id: "k2026-12" } : null,
   onEvent: (ev) => myLog.write(JSON.stringify(toAvad(ev))),
 });
@@ -440,7 +440,7 @@ All of them replay `conformance/avad-cases.json` (generated from
 `avad.js`: `node scripts/gen-avad-cases.mjs`) and the spec's own L1 buyer test (touch the decoy route, present the
 canary, see two events with the right fields, a keyed hash and no secret).
 
-**Canary locations (every port, opt-in).** A canary may carry where it was planted, from a closed list (`env_file`,
+**Canary locations (every library port, opt-in; the front door has none yet).** A canary may carry where it was planted, from a closed list (`env_file`,
 `client_bundle`, `html_comment`, `api_response`, `db_row`, `log_line`, `config_repo`, `ci_secret`): `canaries: [{ decoyId,
 sha256, location }]`. Anything else is refused when the decoy guard is built. A hit then names the place that leaked:
 the event's `decoyLocation`, and AVAD's optional `decoy.placement`. `mintCanaries(locations, { prefix })` (a prefix of your own: real vendor key shapes are refused) mints one distinct value
@@ -661,12 +661,12 @@ On Maven Central as `com.xtarwall:xdefend`:
 <dependency>
   <groupId>com.xtarwall</groupId>
   <artifactId>xdefend</artifactId>
-  <version>0.1.10</version>
+  <version>0.1.11</version>
 </dependency>
 ```
 
 ```kotlin
-implementation("com.xtarwall:xdefend:0.1.10") // Gradle
+implementation("com.xtarwall:xdefend:0.1.11") // Gradle
 ```
 
 Or build it from `jvm/` with `mvn install`.
@@ -929,10 +929,10 @@ cannot change), with no change to the app:
   [front/README.md](front/README.md#when-xdefend-is-down-or-slow).
 
 ```sh
-# npm (Node 20+): the xdefend-front command, in @xtarwall/xdefend from the next tagged release after 0.1.10
+# npm (Node 20+): the xdefend-front command, in @xtarwall/xdefend from 0.1.11
 XDEFEND_UPSTREAM=http://127.0.0.1:8000 npx -p @xtarwall/xdefend xdefend-front
 
-# container image: ghcr.io/xtarwall/xdefend-front appears from the next tagged release (linux/amd64 and linux/arm64)
+# container image: ghcr.io/xtarwall/xdefend-front from 0.1.11 (linux/amd64 and linux/arm64)
 docker run -p 8080:8080 -e XDEFEND_UPSTREAM=http://your-app:8000 -e XDEFEND_MODE=observe ghcr.io/xtarwall/xdefend-front:0
 
 # or build the image from a checkout today
@@ -1028,7 +1028,7 @@ import { createLiveGuard, createDecoyGuard, canarySha256 } from "@xtarwall/xdefe
 
 const decoys = createDecoyGuard({
   routes: [{ decoyId: "d-backup", path: "/admin/backup.zip" }],
-  canaries: [{ decoyId: "d-stripe", sha256: await canarySha256(process.env.CANARY_STRIPE_KEY) }],
+  canaries: [{ decoyId: "d-billing-key", sha256: await canarySha256(process.env.CANARY_BILLING_KEY) }],
   records: [{ decoyId: "d-cust", ref: "cust_9999" }],
 });
 
@@ -1039,9 +1039,9 @@ const guard = createLiveGuard({
   trap: {             // switch 3: the hooks you supply; leave one out and it is never called
     identify: (req) => ({ userId: req.user?.id, sessionId: req.sessionID }),  // server-verified only (see below)
     onEvict: async ({ sessionId }) => { if (sessionId) await sessionStore.destroy(sessionId); },
-    onRotate: async (keyRef) => { await secrets.rotate(keyRef); },          // "stripe-live", never the canary value
+    onRotate: async (keyRef) => { await secrets.rotate(keyRef); },          // "billing-live", never the canary value
     onIsolate: async (component) => { await flags.disable(component); },    // "customers-api"
-    keys: { "d-stripe": "stripe-live" },        // canary decoyId -> your own key reference
+    keys: { "d-billing-key": "billing-live" }, // canary decoyId -> your own key reference
     components: { "d-cust": "customers-api" },  // decoyId -> your component
     tarpit: { delayMs: 3000, maxConcurrent: 16 },
   },
@@ -1553,7 +1553,7 @@ no query string, no cookies, no other headers. Neither package ever contacts the
 | Kind | What you plant | What counts as a touch | Answer |
 |---|---|---|---|
 | Canary key | a credential-shaped value, placed where an intruder would look (an old config file, a fake environment variable) | a request presenting it in `Authorization` or `x-api-key` (or a header you name), compared by sha256 | `401` |
-| Decoy route | a path no page of yours links to | any request to that exact path | an ordinary `404` |
+| Decoy route | a path no page of yours links to | any request to that exact path, also with a path parameter on any segment (see below) | an ordinary `404` |
 | Honey record | a fake row your code never returns to a real user | your code reads it and calls `guard.recordRead(ref, req)` | (your code decides) |
 
 ```js
@@ -1569,6 +1569,18 @@ const decoys = createDecoyGuard({
 app.use(decoys.express());                         // on its own, or:
 const guard = createLiveGuard({ decoys });         // touchers are then blocked in block mode
 ```
+
+**A decoy route also matches with a path parameter.** Every port cuts each raw path segment at `;` or an encoded one
+(`%3B` in any case, nested `%253B`, `%25253B`) before the exact lookup, so `/admin-old;jsessionid=x` and
+`/admin-old%3Bx` reach the decoy `/admin-old`. So a real file or resource whose name contains `;` (or `%3B`) right after
+a decoy path now counts as a decoy hit: with a decoy `/admin/backup.zip`, a request for a real `/admin/backup.zip;v2`
+(or `/admin/backup.zip%3Bv2`) is answered `404` and its source blocked in block mode. Never use a decoy path that is the
+part before `;` of a real path. The JavaScript guard (and the front door built on it) also matches other spellings an
+upstream may route to the same handler (`//admin-old`, `/x/../admin-old`, `/%61dmin-old`, and `%2F` or `\` read as `/`,
+so a real route that differs from a decoy only by those spellings would also count as a hit); the other ports match the
+exact path after the cut. A raw `;` parameter is cut and then re-spelled (`//admin-old;x` hits); an encoded `%3B` parameter
+is cut but never re-spelled (`//admin-old%3Bx` does not). If an upstream decodes `%3B` before a `;`-aware server (nginx
+`proxy_pass http://app/;` in front of Tomcat), put the guard after nginx.
 
 **Decoy values are minted per customer by their own console and never ship in this package.** The package only
 holds the code that recognises them: a canary is configured by its sha256 (`canarySha256(value)`), so the value itself
