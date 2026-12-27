@@ -37,11 +37,13 @@
   is now a Hash (string or symbol keys) or any object answering `decoyId` and `sha256` (`location` read when it answers
   it); anything else is refused at config time with an `ArgumentError` that says so.
 
-- **JS decoy guard: the cut path is never re-spelled (review PR #103).** After the `;`/`%3B` cut, `client.js` looked the
-  cut path up again through its spelling canonicalisation, so `/x/..%3Bfoo/admin-old`, `//admin-old%3Bx`,
-  `/x/../admin-old%3Bx`, `/%61dmin-old%3Bx` and `/admin-old%2F%3Bx` were decoy hits in JS only. The cut path is now
-  looked up as it is (case-folded only with `ignoreCase`, so the front door still matches `/ADMIN-OLD%3Bx`), as in the
-  other 7 ports; the five are pinned in `conformance/cases.json` (r0421-r0425). The other ports were not given the JS
+- **JS decoy guard: an ENCODED parameter is cut but never re-spelled (review PR #103).** After the `;`/`%3B` cut,
+  `client.js` looked the cut path up again through its spelling canonicalisation, so ANY encoded `%3B` parameter combined
+  with a re-spelling (`//`, `..`, `%XX`, `%2F`, `\`) was a decoy hit in JS only — for example `/x/..%3Bfoo/admin-old`,
+  `//admin-old%3Bx`, `/x/../admin-old%3Bx`, `/%61dmin-old%3Bx`, `/admin-old%2F%3Bx`. The `%3B`-cut path is now looked up
+  as it is (case-folded only with `ignoreCase`, so the front door still matches `/ADMIN-OLD%3Bx`), as in the other 7
+  ports; those five examples are pinned in `conformance/cases.json` (r0421-r0425). A RAW `;` parameter is still cut and
+  then re-spelled in JS, also for a decoy ending in `/` (`//wp-backup/;x`; review PR #107). The other ports were not given the JS
   spelling canonicalisation: it decodes `%2F` and reads `\` as `/`, which can turn a real path into a decoy path on
   stacks where those are literal characters (Express, Go net/http, Rails), so it stays JS and front door only (a raw
   `;` on a re-spelled path, such as `//admin-old;x`, still hits in JS through it).

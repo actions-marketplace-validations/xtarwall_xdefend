@@ -196,7 +196,15 @@ class TestCanaryLocation < Minitest::Test
     assert_raises(ArgumentError) { XDefend.decoys(canaries: [three.new("d3", sha, "desktop")]) } # the location is still checked
     [42, "a" * 64, nil, Object.new].each do |bad|
       e = assert_raises(ArgumentError, bad.inspect) { XDefend.decoys(canaries: [bad]) }
-      assert_match(/Hash or an object answering decoyId and sha256/, e.message)
+      assert_match(/Hash.*or an object answering decoyId and sha256/, e.message)
     end
+    # review PR #107: a Hash-like wrapper ([] + key?, not a Hash) booted on main and must keep booting
+    hashlike = Class.new do
+      def initialize(h) = @h = h
+      def [](k) = @h[k]
+      def key?(k) = @h.key?(k)
+    end
+    assert_equal({ "decoyId" => "d-hl", "kind" => "canary" },
+                 XDefend.decoys(canaries: [hashlike.new({ "decoyId" => "d-hl", "sha256" => sha })]).inspect_request(req.dup))
   end
 end

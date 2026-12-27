@@ -37,12 +37,13 @@ module XDefend
     # sha256 (a Struct, a Data, a model; location read when it answers it). Anything else is refused HERE, at config time
     # (review PR #106: a Struct without a location member used to raise NoMethodError).
     def self.canary_fields(c)
-      if c.is_a?(Hash)
+      # a Hash, or any Hash-like object answering [] and key? (main accepted those: keep them booting; review PR #107)
+      if c.is_a?(Hash) || (c.respond_to?(:[]) && c.respond_to?(:key?))
         pick = ->(k) { c.key?(k) ? c[k] : c[k.to_sym] }
         return { "decoyId" => pick.call("decoyId"), "sha256" => pick.call("sha256"), "location" => pick.call("location") }
       end
       unless c.respond_to?(:decoyId) && c.respond_to?(:sha256)
-        raise ArgumentError, "decoy guard: each canary must be a Hash or an object answering decoyId and sha256 (got #{c.class})"
+        raise ArgumentError, "decoy guard: each canary must be a Hash (or Hash-like: [] and key?) or an object answering decoyId and sha256 (got #{c.class})"
       end
       { "decoyId" => c.decoyId, "sha256" => c.sha256, "location" => c.respond_to?(:location) ? c.location : nil }
     end
