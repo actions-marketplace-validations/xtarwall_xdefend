@@ -1,6 +1,6 @@
 # Canary locations: a canary hit says where the value was stolen from
 
-Status: JavaScript reference (`@xtarwall/xdefend`, unreleased). The other seven ports do not have it yet (see
+Status: in all eight ports (JavaScript, Python, Go, Rust, PHP, Ruby, Java/Kotlin, .NET), unreleased (see
 [Ports](#ports)). Off by default: a config with no location behaves exactly as before.
 
 ## Why
@@ -106,15 +106,32 @@ Already planted canaries keep working: add a `location` to their config entry, o
 - **mapper:** `toAvad` alone (placement on a listed canary location; dropped for an unknown, hostile or non-string
   location, and for a route or honey event).
 
-It is gated `requires: ["canaryLocation"]`, `ports: ["js"]`. `test/canary-location.test.js` replays it, and `npm test`
+It is gated `requires: ["canaryLocation"]`; every port advertises the capability and replays the one shared file. `test/canary-location.test.js` replays it, and `npm test`
 runs the `--check`.
 
 ## Ports
 
-JS only for now. The new vectors are in their own gated file, so the other ports never read them. `cases.json` and
-`avad-cases.json` are unchanged (a location never changes a decision), and Python, Go, Rust, PHP, Ruby, Java/Kotlin and
-.NET keep passing them as before. To add a port: accept the optional location (refused at config against the same
-list), copy it to the event and to `decoy.placement`, advertise `canaryLocation`, and replay the file.
+Every port takes the optional location (refused at config time against the same list), copies it to the event and to
+`decoy.placement`, mints with the same rules (CSPRNG, rejection sampling, prefix required, the same vendor-shape
+refusals; the value is never stored), and replays `conformance/canary-location-cases.json`:
+
+| Port | Event field | Mint helper | Replay |
+|---|---|---|---|
+| JavaScript | `decoyLocation` | `mintCanaries(locations, { prefix })` | `test/canary-location.test.js` |
+| Python | `decoyLocation` (event dict) | `mint_canaries(locations, prefix=...)` | `python/tests/test_canary_location.py` |
+| Go | `DecoyLocation` | `MintCanaries` | `go/canary_location_test.go` |
+| Rust | `decoy_location` | `mint_canaries(&[..], &MintOptions)` | `rust/tests/canary_location.rs` |
+| PHP | `decoyLocation` | `DecoyGuard::mintCanaries` | `php/tests/CanaryLocationTest.php` |
+| Ruby | `decoyLocation` | `XDefend.mint_canaries` | `ruby/test/test_canary_location.rb` |
+| Java/Kotlin | `decoyLocation` | `DecoyGuard.mintCanaries` | `jvm/src/test/java/com/xtarwall/xdefend/CanaryLocationTest.java` |
+| .NET | `DecoyLocation` | `DecoyGuard.MintCanaries` | `dotnet/tests/Xtarwall.XDefend.Tests/CanaryLocationTests.cs` |
+
+Typed ports (Go, Rust, Java, .NET) cannot even build a config holding a non-string location; the replay counts "does not
+decode or construct" as refused. `cases.json` and `avad-cases.json` are unchanged (a location never changes a decision).
+
+API note for the next release: Go's `Canary` and Rust's `Canary`, `DecoyHit` and `Event` gained a field, so an unkeyed
+Go literal (`Canary{"id", h}`) or an exhaustive Rust struct literal no longer compiles (use keyed fields /
+`..Default::default()`).
 
 ## Choosing a prefix
 

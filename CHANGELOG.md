@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Canary locations in every port** (Python, Go, Rust, PHP, Ruby, Java/Kotlin, .NET, as the JavaScript reference): the
+  optional canary `location`, refused at config time (unknown, wrong case, empty, non-string, one sha256 with two
+  locations); `decoyLocation` on the decoy_hit event and `decoy.placement` in the AVAD mapper, only for a listed canary
+  location; a mint helper (`mint_canaries` / `MintCanaries` / `mintCanaries`, prefix required, real vendor key shapes
+  refused, CSPRNG with rejection sampling, the value never stored). Each port replays
+  `conformance/canary-location-cases.json`, now advertised for all eight ports. No location = unchanged output. API
+  note: Go `Canary` and Rust `Canary` / `DecoyHit` / `Event` gained a field (keyed literals keep compiling).
+
 - **Canary locations (JavaScript reference).** `createDecoyGuard({ canaries: [{ decoyId, sha256, location }] })`: an
   optional `location` from a closed list (`env_file`, `client_bundle`, `html_comment`, `api_response`, `db_row`,
   `log_line`, `config_repo`, `ci_secret`; `CANARY_LOCATIONS`). An unknown, wrong-case, empty or non-string location,
