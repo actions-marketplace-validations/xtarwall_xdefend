@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- Decoy routes match in ONE canonical spelling in all 8 ports and the front door (XD042; spec: "Decoy path canonical form"
+  in `conformance/README.md`). After the exact and the cut lookup, the raw path's canonical form is looked up: these now
+  reach a decoy in JS, Python, Go, Rust, PHP, Ruby, JVM and .NET alike (before, only JS and the front door, or none):
+  - `//admin-old`, `///admin-old//` (repeated slashes);
+  - `/x/../admin-old`, `/./admin-old`, `/../admin-old`, `/x/..;/admin-old` (dot segments, never above the root);
+  - `/%61dmin-old`, `/admin%2Dold`, `/x/%2e%2e/admin-old` (unreserved escapes, decoded once);
+  - `//admin-old;x`, `/x;y/../admin-old` (a raw `;` parameter with the above);
+  - `//wp-backup/;x`, `/x/../wp-backup/;x`, `/wp-backup/.` on a decoy that ends in `/` (review PR #107 MEDIUM: the slash
+    survives the `;x` cut).
+- Never a decoy hit in any port (vectors pin it): `%2F`, `%5C` and `\` read as `/` (`/admin-old%2F`, `/x%2F..%2Fadmin-old`,
+  `/admin%5Cbackup.zip`), `%3B` as a separator inside the canonical form (`//admin-old%3Bx`, `/x/..%3B/admin-old`), a
+  double escape (`/%2561dmin-old`), a case change (`/admin-%4Fld`). **Changed for JS and the front door:** they used to read
+  `%2F`, `%5C` and `\` as `/` (`/wp-admin-old%2f` was a decoy hit); they no longer do. The front door keeps
+  `/ADMIN-OLD%3Bx` (cut, then case-folded) and still answers any dot segment `400` before the decoy lookup.
+- `ignoreCase` (JS, front door) folds ASCII A-Z only (it used `toLowerCase`, which also mapped `İ` and the Kelvin sign).
+- A decoy route with a path parameter (`/admin-old;jsessionid=ABC`) already hit in PHP and Python since PR #103 (vector
+  r0410); new vectors r0426-r0461 in `conformance/cases.json`, and `conformance/decoy-path-cases.json` (7,918 generated
+  spellings, `node scripts/gen-decoy-path-cases.mjs`) replayed by every port.
+
 - JSR: `avad.js` (imported by `index.js` since the AVAD mapper) is now in `jsr.json`'s publish list; without it the JSR
   package of 0.1.11 could not be published (npm already shipped it through `package.json` `files`).
 

@@ -83,3 +83,41 @@ is a label no harness reads), and `cases.json` / `avad-cases.json` are unchanged
 (built or refused at config time), `hits` (a hit per location through the guard: inspect, answer, event, AVAD event),
 `mapper` (`toAvad` alone: `decoy.placement` only for a canary with a listed location). Design and the port recipe:
 `docs/CANARY-LOCATIONS.md`.
+
+# conformance/decoy-path-cases.json: the decoy-path canonical form (every port)
+
+Written by `node scripts/gen-decoy-path-cases.mjs` (`--check` to compare) from `client.js`; replayed by every port's
+decoy-path test (`test/decoy-path.test.js`, `python/tests/test_decoy_path.py`, `go/decoy_path_test.go`,
+`rust/tests/decoy_path.rs`, `php/tests/DecoyPathTest.php`, `ruby/test/test_decoy_path.rb`, `jvm/.../DecoyPathTest.java`,
+`dotnet/.../DecoyPathTests.cs`). One decoy guard with `routes` (no `ignoreCase`); each case is `[url, decoyId or null]`:
+7,918 generated spellings (prefixes, spellings of each decoy, suffixes) that must give the same answer in all 8 ports.
+
+## Decoy path canonical form (XD042)
+
+A decoy route is looked up three times, in this order, and the first hit wins:
+
+1. the path as it is (the part before `?` / `#`; an absolute-form target's path), then with one trailing `/` removed;
+2. the **cut path**: each raw segment cut at its first `;` or encoded `;` (`%3B` in any case, `%253B`, `%25253B`...),
+   looked up as it is (never re-spelled), then with one trailing `/` removed;
+3. the **canonical form** of the raw path, against the routes' own canonical forms, then with one trailing `/` removed
+   (so `/wp-backup` never reaches a decoy `/wp-backup/`, as in 1 and 2).
+
+The canonical form of a path `p`, exactly in this order:
+
+1. if `p` does not start with `/`, it is `p` unchanged;
+2. split `p` on a literal `/` only (never on `%2F`, `%5C` or `\`), drop the first (empty) piece;
+3. each segment: cut at its first RAW `;` (an encoded `%3B` stays literal text here), then decode every `%XX` (two hex
+   digits, any case) whose byte is an unreserved character `A-Z a-z 0-9 - . _ ~`, in one left-to-right pass (so `%2561`
+   stays `%2561`, `%%61` is `%a`, `%2F` / `%5C` / `%3B` / `%00` stay as written);
+4. walk the segments: `""` and `.` are dropped, `..` removes the last kept segment (nothing above the root), anything else
+   is kept;
+5. join the kept segments as `/` + segments joined by `/`; add a trailing `/` when the LAST segment (after step 3) was
+   `""`, `.` or `..` and at least one segment is kept (RFC 3986: `/wp-backup/;x`, `/wp-backup/.` and `/wp-backup/x/..`
+   are all `/wp-backup/`);
+6. case is kept. JavaScript's `ignoreCase` (the front door turns it on) folds ASCII `A-Z` only, on both sides; the other
+   ports have no such option.
+
+Never part of the form (a decoding here could turn a real Express, Go or Rails path into a decoy hit): `%2F`, `%5C` or `\`
+as `/`, `%3B` as a separator, a second round of decoding, Unicode case folding. JVM and .NET also look up the decoded path
+the servlet container / ASP.NET actually routes on (`Info.pathView`, set by their adapters), unchanged. Two routes with the
+same canonical form: which one a canonical hit names is not specified (configure distinct routes).

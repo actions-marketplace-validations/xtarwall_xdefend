@@ -1575,12 +1575,27 @@ const guard = createLiveGuard({ decoys });         // touchers are then blocked 
 `/admin-old%3Bx` reach the decoy `/admin-old`. So a real file or resource whose name contains `;` (or `%3B`) right after
 a decoy path now counts as a decoy hit: with a decoy `/admin/backup.zip`, a request for a real `/admin/backup.zip;v2`
 (or `/admin/backup.zip%3Bv2`) is answered `404` and its source blocked in block mode. Never use a decoy path that is the
-part before `;` of a real path. The JavaScript guard (and the front door built on it) also matches other spellings an
-upstream may route to the same handler (`//admin-old`, `/x/../admin-old`, `/%61dmin-old`, and `%2F` or `\` read as `/`,
-so a real route that differs from a decoy only by those spellings would also count as a hit); the other ports match the
-exact path after the cut. A raw `;` parameter is cut and then re-spelled (`//admin-old;x` hits); an encoded `%3B` parameter
-is cut but never re-spelled (`//admin-old%3Bx` does not). If an upstream decodes `%3B` before a `;`-aware server (nginx
-`proxy_pass http://app/;` in front of Tomcat), put the guard after nginx.
+part before `;` of a real path.
+
+**A decoy route matches in the same spellings in every port** (XD042; the spec is "Decoy path canonical form" in
+`conformance/README.md`, and all 8 ports replay `conformance/decoy-path-cases.json`, 7,918 generated spellings). After the
+exact path and the cut path miss, the raw path is put in one canonical form and looked up again. These now reach the decoy
+`/admin-old` (or `/wp-backup/`) in JS, Python, Go, Rust, PHP, Ruby, JVM, .NET and the front door:
+
+- repeated slashes: `//admin-old`, `///admin-old//`;
+- `.` and `..` segments, never above the root: `/x/../admin-old`, `/./admin-old`, `/../admin-old`, `/x/..;/admin-old`;
+- encoded unreserved characters (letters, digits, `-`, `.`, `_`, `~`), decoded once: `/%61dmin-old`, `/admin%2Dold`,
+  `/x/%2e%2e/admin-old`;
+- a raw `;` parameter on any segment, combined with the above: `//admin-old;x`, `/x;y/../admin-old`,
+  `/admin-old;jsessionid=ABC`, and on a decoy that ends in `/`: `//wp-backup/;x`, `/x/../wp-backup/;x`, `/wp-backup/.`.
+
+These never do, in any port: `%2F`, `%5C` and `\` are never read as `/` (`/admin%2Fbackup.zip` is not the decoy
+`/admin/backup.zip`: on Express, Go 1.22+ ServeMux or Rails it names a different resource, so decoding it could make a real
+path a decoy hit), `%3B` is never a separator inside the canonical form (`//admin-old%3Bx` is no hit; `/admin-old%3Bx` still
+is, through the cut), an escape is decoded once (`/%2561dmin-old` is no hit) and case is kept (`/ADMIN-OLD` is no hit;
+`ignoreCase: true`, a JavaScript and front door option, folds ASCII A-Z only). Before this release the JavaScript guard and
+the front door also read `%2F`, `%5C` and `\` as `/` (`/admin-old%2F` hit); they no longer do. If an upstream decodes `%3B`
+before a `;`-aware server (nginx `proxy_pass http://app/;` in front of Tomcat), put the guard after nginx.
 
 **Decoy values are minted per customer by their own console and never ship in this package.** The package only
 holds the code that recognises them: a canary is configured by its sha256 (`canarySha256(value)`), so the value itself

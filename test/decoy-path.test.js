@@ -36,7 +36,7 @@ test("decoy path: a path parameter in a raw segment (';' or an encoded one, %3B 
   for (const url of ["/wp-admin-old.bak%3Bx", "/wp-admin-oldx;x", "/wp-admin-old/x%3By", "/x%3By/wp-admin-old"]) assert.equal(await hit(g, url), null, url);
 });
 
-test("decoy path: the cut path is never re-spelled, so a %3B cut joined with a JS-only spelling is not a hit (all 8 ports agree; review PR #103)", async () => {
+test("decoy path: the cut path is never re-spelled, so a %3B cut joined with a re-spelling is not a hit (all 8 ports agree; review PR #103)", async () => {
   // canonicalPath runs on the raw path only (it keeps %3B); the cut path is looked up as it is. These are pinned for
   // every port in conformance/cases.json too.
   for (const g of [guard(), guard({ ignoreCase: true })]) {
@@ -45,7 +45,7 @@ test("decoy path: the cut path is never re-spelled, so a %3B cut joined with a J
   // the front door (ignoreCase) still folds case on the cut path: an encoded parameter reaches the decoy in any case
   const ci = guard({ ignoreCase: true });
   for (const url of ["/WP-ADMIN-OLD%3Bx", "/Wp-Admin-Old%253Bx", "/WP-BACKUP/%3bx"]) assert.ok(["d1", "d2"].includes(await hit(ci, url)), url);
-  // the JS-only spellings (front door): a raw ';' on a re-spelled path still hits, through canonicalPath on the raw path
+  // XD042 (every port now): a raw ';' on a re-spelled path still hits, through canonicalPath on the raw path
   for (const url of ["//wp-admin-old;x", "/;x/wp-admin-old", "/x;y/../wp-admin-old", "/%77p-admin-old;x"]) assert.equal(await hit(guard(), url), "d1", url);
   assert.equal(await hit(guard(), "/wp-admin-old%2F;x"), null);   // XD042: %2F stays literal
   // review PR #107 MEDIUM: the same holds for a decoy that ends in '/' (d2 = /wp-backup/)
