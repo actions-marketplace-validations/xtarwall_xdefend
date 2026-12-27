@@ -1020,7 +1020,10 @@ public sealed partial class XDefend
                     blockIp(info.ip, blockMs);
                 }
                 string decoyId = hit.DecoyId, decoyKind = hit.Kind;
-                emit(() => buildEvent("decoy_hit", "blocked", null, decoyId, info, decoyKind));
+                // decoyLocation: a canary only, and only a value on the list (checked again here: nothing else reaches an event)
+                string decoyLoc = hit.Kind == "canary" ? DecoyGuard.ListedLocation(hit.Location) : null;
+                emit(() => decoyLoc == null ? buildEvent("decoy_hit", "blocked", null, decoyId, info, decoyKind)
+                    : buildEvent("decoy_hit", "blocked", null, decoyId, info, decoyKind).WithDecoyLocation(decoyLoc));
                 if (blocking) ContainFor(hit.Kind == "route" ? "decoy_route" : "canary_key", info, decoyId, hit.Kind, hit.Basic);
                 // TARPIT: decoy routes only, never a canary's 401
                 if (hit.Kind == "route") return new Decision(DECOY_ROUTE, null, blocking && tarpit != null);

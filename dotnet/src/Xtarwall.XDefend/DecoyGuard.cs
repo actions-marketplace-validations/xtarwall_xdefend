@@ -28,6 +28,22 @@ public sealed class DecoyGuard
     }
 
     /// <summary>a decoy that was touched: its id and "route" or "canary"</summary>
+    /// <summary>WHERE a canary was planted (operator config, never read from a request), so a hit says where the value
+    /// was stolen from. A closed list, exactly as client.js has it: anything else is refused when the decoy guard is built
+    /// (docs/CANARY-LOCATIONS.md). <see cref="Avad.PLACEMENTS"/> keeps its own copy; a test keeps the copies equal.</summary>
+    public static readonly IReadOnlyList<string> CANARY_LOCATIONS = Array.AsReadOnly(new[]
+    {
+        "env_file", "client_bundle", "html_comment", "api_response", "db_row", "log_line", "config_repo", "ci_secret",
+    });
+
+    /// <summary>the list's own string equal to <paramref name="s"/> (ordinal, exact case), or null</summary>
+    internal static string ListedLocation(string s)
+    {
+        if (s == null) return null;
+        foreach (string l in CANARY_LOCATIONS) if (string.Equals(l, s, StringComparison.Ordinal)) return l;
+        return null;
+    }
+
     public sealed class Hit
     {
         /// <summary>the decoy's id</summary>
@@ -39,15 +55,23 @@ public sealed class DecoyGuard
         /// <summary>the canary came in HTTP Basic credentials (a browser caches and resends those on its own, like a cookie)</summary>
         public readonly bool Basic;
 
-        internal Hit(string id, string kind) : this(id, kind, false) { }
+        /// <summary>a canary configured with a location: where it was planted (one of <see cref="CANARY_LOCATIONS"/>);
+        /// null otherwise</summary>
+        public readonly string Location;
 
-        internal Hit(string id, string kind, bool basic) { DecoyId = id; Kind = kind; Basic = basic; }
+        internal Hit(string id, string kind) : this(id, kind, false, null) { }
+
+        internal Hit(string id, string kind, bool basic) : this(id, kind, basic, null) { }
+
+        internal Hit(string id, string kind, bool basic, string location) { DecoyId = id; Kind = kind; Basic = basic; Location = location; }
     }
 
     /// <summary>Builds a DecoyGuard (start one with <see cref="DecoyGuard.Builder"/>).</summary>
     public sealed class Setup
     {
-        internal readonly Dictionary<string, string> routes = new Dictionary<string, string>(), canaries = new Dictionary<string, string>(), records = new Dictionary<string, string>();
+        internal readonly Dictionary<string, string> routes = new Dictionary<string, string>(), records = new Dictionary<string, string>();
+        // {decoyId, sha256, location (null = none)} in order; validated by Build(), at config time
+        internal readonly List<string[]> canaries = new List<string[]>();
         internal List<string> cred;
         internal double blockSeconds;
         internal Func<double> now;
@@ -56,7 +80,23 @@ public sealed class DecoyGuard
         public Setup Route(string decoyId, string path) { routes[path] = decoyId; return this; }
 
         /// <summary>a canary key, by the SHA-256 hex of the planted value</summary>
-        public Setup Canary(string decoyId, string sha256Hex) { canaries[sha256Hex.ToLowerInvariant()] = decoyId; return this; }
+        public Setup Canary(string decoyId, string sha256Hex) { return Canary(decoyId, sha256Hex, null); }
+
+        /// <summary>a canary key planted in <paramref name="location"/> (one of <see cref="CANARY_LOCATIONS"/>; null = no
+        /// location). A location not on the list (wrong case, empty) or one sha256 given two different locations makes
+        /// <see cref="Build"/> throw.</summary>
+        public Setup Canary(string decoyId, string sha256Hex, string location)
+        {
+            canaries.Add(new[] { decoyId, sha256Hex.ToLowerInvariant(), location });
+            return this;
+        }
+
+        /// <summary>every canary <see cref="MintCanaries"/> returned</summary>
+        public Setup Canaries(IEnumerable<MintedCanary> minted)
+        {
+            foreach (MintedCanary c in minted) Canary(c.DecoyId, c.Sha256, c.Location);
+            return this;
+        }
 
         /// <summary>a honey record, by its reference</summary>
         public Setup Record(string decoyId, string @ref) { records[@ref] = decoyId; return this; }
@@ -71,6 +111,8 @@ public sealed class DecoyGuard
         public Setup Now(Func<double> clock) { now = clock; return this; }
 
         /// <summary>the decoy guard</summary>
+        /// <exception cref="ArgumentException">a canary location not on <see cref="CANARY_LOCATIONS"/>, or one sha256 given
+        /// two different locations (a typo stops the app at start-up, never at request time)</exception>
         public DecoyGuard Build() { return new DecoyGuard(this); }
     }
 
@@ -78,6 +120,8 @@ public sealed class DecoyGuard
     public static Setup Builder() { return new Setup(); }
 
     internal readonly Dictionary<string, string> routes, canaries, records;
+    // sha256 -> location, only for canaries configured with one (each value is the list's own string)
+    internal readonly Dictionary<string, string> canaryLocations;
     internal readonly List<string> cred;
     internal readonly double blockMs;
     internal readonly Func<double> now;
@@ -87,7 +131,30 @@ public sealed class DecoyGuard
     private DecoyGuard(Setup b)
     {
         routes = new Dictionary<string, string>(b.routes);
-        canaries = new Dictionary<string, string>(b.canaries);
+        // refused HERE, at config time: a location not on the list, and the same sha256 given two different locations
+        // (none counts as one: a hit would be ambiguous). The same sha256 with the same location again is fine.
+        canaries = new Dictionary<string, string>();
+        canaryLocations = new Dictionary<string, string>();
+        foreach (string[] c in b.canaries)
+        {
+            string loc = null;
+            if (c[2] != null)
+            {
+                loc = ListedLocation(c[2]);
+                if (loc == null)
+                    throw new ArgumentException("decoy guard: canary " + Js.jsonStringify(c[0] ?? "null") + " location " + Js.jsonStringify(c[2])
+                        + " is not one of " + string.Join(", ", CANARY_LOCATIONS) + " (leave it out for no location)");
+            }
+            if (canaries.ContainsKey(c[1]))
+            {
+                canaryLocations.TryGetValue(c[1], out string prev);
+                if (!string.Equals(prev, loc, StringComparison.Ordinal))
+                    throw new ArgumentException("decoy guard: canary sha256 " + c[1].Substring(0, Math.Min(12, c[1].Length)) + "... is given two different locations ("
+                        + (prev ?? "none") + ", " + (loc ?? "none") + "): mint one value per location (MintCanaries)");
+            }
+            canaries[c[1]] = c[0];
+            if (loc != null) canaryLocations[c[1]] = loc;
+        }
         records = new Dictionary<string, string>(b.records);
         cred = b.cred != null ? b.cred : CREDENTIAL_HEADERS;
         double bs = double.IsNaN(b.blockSeconds) ? 0 : b.blockSeconds;
@@ -195,7 +262,9 @@ public sealed class DecoyGuard
                     foreach (string c in credential(v))
                     {
                         if (c.Length == 0) continue;
-                        if (canaries.TryGetValue(CanarySha256(c), out var id) && id != null) return new Hit(id, "canary", basic);
+                        string h = CanarySha256(c);
+                        // location only when one was configured: an existing config gets exactly today's hit
+                        if (canaries.TryGetValue(h, out var id) && id != null) return new Hit(id, "canary", basic, canaryLocations.TryGetValue(h, out var loc) ? loc : null);
                     }
                 }
             }
@@ -252,5 +321,104 @@ public sealed class DecoyGuard
         if (id == null || id.Length == 0) return false;
         Report(id, info);
         return true;
+    }
+
+    /// <summary>real vendor key shapes a canary must never imitate (secret scanners and push protection act on them); the
+    /// same list as client.js VENDOR_KEY_PREFIXES</summary>
+    internal static readonly IReadOnlyList<string> VENDOR_KEY_PREFIXES = Array.AsReadOnly(new[]
+    {
+        "sk_live_", "sk_test_", "rk_live_", "rk_test_", "pk_live_", "pk_test_", "whsec_", "akia", "asia", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+        "github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxs-", "aiza", "sk-ant-", "sk-proj-", "sk-", "npm_", "pypi-", "shpat_", "shpss_",
+        "sg.", "sq0", "dop_v1_", "hf_",
+    });
+    internal const string B62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+    /// <summary>one value to plant: put <see cref="Value"/> in <see cref="Location"/>, then throw it away (shown once;
+    /// never kept by the guard)</summary>
+    public sealed class PlantedCanary
+    {
+        public readonly string DecoyId, Location, Value;
+
+        internal PlantedCanary(string decoyId, string location, string value) { DecoyId = decoyId; Location = location; Value = value; }
+    }
+
+    /// <summary>what the decoy guard is given (<see cref="Setup.Canaries"/>): the decoy id, the SHA-256 hex of the value,
+    /// the location; never the value</summary>
+    public sealed class MintedCanary
+    {
+        public readonly string DecoyId, Sha256, Location;
+
+        internal MintedCanary(string decoyId, string sha256, string location) { DecoyId = decoyId; Sha256 = sha256; Location = location; }
+    }
+
+    /// <summary><see cref="MintCanaries"/>: <see cref="Plant"/> (the values, shown once) and <see cref="Canaries"/> (no
+    /// value, for the decoy guard)</summary>
+    public sealed class Minted
+    {
+        public readonly IReadOnlyList<PlantedCanary> Plant;
+        public readonly IReadOnlyList<MintedCanary> Canaries;
+
+        internal Minted(List<PlantedCanary> plant, List<MintedCanary> canaries) { Plant = plant.AsReadOnly(); Canaries = canaries.AsReadOnly(); }
+    }
+
+    internal static bool PrefixOk(string p)
+    {
+        // the whole string, by hand (no regex anchoring to get wrong): ^[A-Za-z][A-Za-z0-9_-]{1,15}$
+        if (p == null || p.Length < 2 || p.Length > 16) return false;
+        for (int i = 0; i < p.Length; i++)
+        {
+            char c = p[i];
+            bool letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+            if (i == 0 ? !letter : !(letter || (c >= '0' && c <= '9') || c == '_' || c == '-')) return false;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Mint one DISTINCT canary per location (so one hit names one location), once, in a setup script, never on the
+    /// request path. <paramref name="prefix"/> is REQUIRED (no default: a default shape would be public): 2-16 characters,
+    /// a letter first, then letters, digits, _ or -, never a real vendor key shape. <paramref name="idPrefix"/> (null =
+    /// "canary-") + the location is each decoy id; <paramref name="length"/> random base62 characters (16 to 128) from
+    /// <see cref="RandomNumberGenerator"/>, bytes &gt;= 248 drawn again (no modulo bias).
+    /// </summary>
+    /// <exception cref="ArgumentException">empty locations, a location not on the list or listed twice, a bad prefix or
+    /// length</exception>
+    public static Minted MintCanaries(IEnumerable<string> locations, string prefix, string idPrefix = "canary-", int length = 32)
+    {
+        var locs = locations == null ? new List<string>() : new List<string>(locations);
+        if (locs.Count == 0) throw new ArgumentException("MintCanaries: locations must be a non-empty array");
+        if (!PrefixOk(prefix)) throw new ArgumentException("MintCanaries: opts.prefix is required: 2-16 characters, a letter first, then letters, digits, _ or - (pick one your own services would plausibly use)");
+        string lower = prefix.ToLowerInvariant();
+        foreach (string v in VENDOR_KEY_PREFIXES)
+        {
+            if (lower.StartsWith(v, StringComparison.Ordinal)) throw new ArgumentException("MintCanaries: prefix " + Js.jsonStringify(prefix) + " looks like a real vendor key (" + v + "); use a prefix of your own");
+        }
+        string idp = idPrefix ?? "canary-";
+        if (length < 16 || length > 128) throw new ArgumentException("MintCanaries: length must be an integer from 16 to 128");
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var plant = new List<PlantedCanary>();
+        var canaries = new List<MintedCanary>();
+        byte[] buf = new byte[length];
+        foreach (string location in locs)
+        {
+            string loc = ListedLocation(location);
+            if (loc == null) throw new ArgumentException("MintCanaries: location " + (location == null ? "null" : Js.jsonStringify(location)) + " is not one of " + string.Join(", ", CANARY_LOCATIONS));
+            if (!seen.Add(loc)) throw new ArgumentException("MintCanaries: location " + loc + " is listed twice (one canary per location)");
+            var value = new System.Text.StringBuilder(prefix);
+            int want = prefix.Length + length;
+            while (value.Length < want)
+            {
+                RandomNumberGenerator.Fill(buf);
+                foreach (byte b in buf)
+                {
+                    // 62 does not divide 256: bytes >= 248 are drawn again (no modulo bias)
+                    if (b < 248 && value.Length < want) value.Append(B62[b % 62]);
+                }
+            }
+            string decoyId = idp + loc, val = value.ToString();
+            plant.Add(new PlantedCanary(decoyId, loc, val));
+            canaries.Add(new MintedCanary(decoyId, CanarySha256(val), loc));
+        }
+        return new Minted(plant, canaries);
     }
 }

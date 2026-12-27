@@ -20,8 +20,13 @@ import (
 // DecoyRoute is a path no real user ever visits.
 type DecoyRoute struct{ DecoyID, Path string }
 
-// Canary is a planted key, given as the sha256 hex of its value (CanarySHA256), never the value itself.
-type Canary struct{ DecoyID, SHA256 string }
+// Canary is a planted key, given as the sha256 hex of its value (CanarySHA256), never the value itself. Location
+// (optional, nil = none) is where it was planted, one of CanaryLocations (LocationOf("env_file")); anything else,
+// "" included, is refused when the decoy guard is built. MintCanaries fills it.
+type Canary struct {
+	DecoyID, SHA256 string
+	Location        *string
+}
 
 // HoneyRecord is a row no real user ever reads.
 type HoneyRecord struct{ DecoyID, Ref string }
@@ -37,9 +42,11 @@ type DecoyOptions struct {
 	OnError           func(error)
 }
 
-// DecoyHit is a decoy touch: Kind is "route" or "canary".
+// DecoyHit is a decoy touch: Kind is "route" or "canary". Location: where the canary was planted, only when one was
+// configured ("" otherwise, and always "" for a route).
 type DecoyHit struct {
 	DecoyID, Kind string
+	Location      string
 	// basic: the canary came in HTTP Basic credentials (a browser caches and resends those on its own, like a cookie)
 	basic bool
 }
@@ -47,7 +54,7 @@ type DecoyHit struct {
 // DecoyGuard holds your decoys. Safe for concurrent use.
 type DecoyGuard struct {
 	routes   map[string]string
-	canaries map[string]string
+	canaries map[string]canaryEntry
 	records  map[string]string
 	cred     []string
 	blockMs  float64
@@ -62,14 +69,24 @@ func CanarySHA256(value string) string {
 	return hex.EncodeToString(s[:])
 }
 
-// NewDecoys returns a decoy guard.
+// NewDecoys returns a decoy guard. It panics on a config error (a canary location not on CanaryLocations, or one
+// sha256 given two different locations), so a typo stops the app at start-up; NewDecoysChecked returns the error.
 func NewDecoys(o DecoyOptions) *DecoyGuard {
-	d := &DecoyGuard{routes: map[string]string{}, canaries: map[string]string{}, records: map[string]string{}, blocked: map[string]float64{}, now: o.Now}
+	d, err := NewDecoysChecked(o)
+	if err != nil {
+		panic(err.Error())
+	}
+	return d
+}
+
+// NewDecoysChecked is NewDecoys returning a config error instead of panicking.
+func NewDecoysChecked(o DecoyOptions) (*DecoyGuard, error) {
+	d := &DecoyGuard{routes: map[string]string{}, canaries: map[string]canaryEntry{}, records: map[string]string{}, blocked: map[string]float64{}, now: o.Now}
 	for _, r := range o.Routes {
 		d.routes[r.Path] = r.DecoyID
 	}
-	for _, c := range o.Canaries {
-		d.canaries[strings.ToLower(c.SHA256)] = c.DecoyID
+	if err := d.addCanaries(o.Canaries); err != nil {
+		return nil, err
 	}
 	for _, r := range o.Records {
 		d.records[r.Ref] = r.DecoyID
@@ -86,7 +103,7 @@ func NewDecoys(o DecoyOptions) *DecoyGuard {
 	if d.now == nil {
 		d.now = func() float64 { return float64(time.Now().UnixNano()) / 1e6 }
 	}
-	return d
+	return d, nil
 }
 
 var (
@@ -200,8 +217,9 @@ func (d *DecoyGuard) Inspect(info Info) *DecoyHit {
 	}
 	if len(d.canaries) > 0 {
 		for _, c := range d.credentials(info) {
-			if id, ok := d.canaries[CanarySHA256(c.key)]; ok {
-				return &DecoyHit{DecoyID: id, Kind: "canary", basic: c.basic}
+			if m, ok := d.canaries[CanarySHA256(c.key)]; ok {
+				// Location only when one was configured: an existing config (no location) gets exactly today's hit
+				return &DecoyHit{DecoyID: m.id, Kind: "canary", Location: m.location, basic: c.basic}
 			}
 		}
 	}

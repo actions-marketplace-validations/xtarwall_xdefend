@@ -1,0 +1,171 @@
+<?php
+
+declare(strict_types=1);
+
+// Canary locations (docs/CANARY-LOCATIONS.md) in the PHP port: config-time validation, the hit / event / AVAD field, the
+// mint helper, and the replay of ../conformance/canary-location-cases.json (one shared file, no per-port copy), gated on
+// the capability "canaryLocation" this port advertises.
+
+use XDefend\Avad;
+use XDefend\DecoyGuard;
+use XDefend\XDefend;
+
+const CANARY_LOC_CAPS = ['canaryLocation'];
+const CANARY_LOC_NOW = 1766800000000;
+
+function canary_loc_cases(): ?array
+{
+    static $c = null;
+    $c ??= json_decode((string) file_get_contents(XDEFEND_REPO . '/conformance/canary-location-cases.json'), true, 512, JSON_THROW_ON_ERROR);
+    // gated: a case file requiring a capability this port does not advertise is not replayed (never the case here)
+    return array_diff($c['requires'] ?? [], CANARY_LOC_CAPS) === [] ? $c : null;
+}
+
+function canary_loc_cfg(array $list): array
+{
+    return array_map(static function (array $c): array {
+        unset($c['value']);
+        return $c;
+    }, $list);
+}
+
+/** the message of the exception $fn throws, or fails */
+function canary_loc_throws(callable $fn, string $msg): string
+{
+    try {
+        $fn();
+    } catch (\InvalidArgumentException $e) {
+        return $e->getMessage();
+    }
+    throw new \RuntimeException("expected a refusal: $msg");
+}
+
+/** JS JSON drops undefined fields (asn, country unset); a null decoyLocation would be a bug, checked separately */
+function canary_loc_json(array $ev): array
+{
+    return array_filter($ev, static fn ($v, $k) => $v !== null || $k === 'ruleId' || $k === 'ref', ARRAY_FILTER_USE_BOTH);
+}
+
+function canary_loc_guard($decoys, array &$events): XDefend
+{
+    return XDefend::create(['mode' => 'block', 'hints' => false, 'decoys' => $decoys, 'now' => static fn () => CANARY_LOC_NOW,
+        'onEvent' => static function ($e) use (&$events) { $events[] = $e; }]);
+}
+
+T::test('canary location: one closed list in DecoyGuard, XDefend, Avad, client.js and the vectors', static function (): void {
+    $c = canary_loc_cases();
+    T::ok($c !== null, 'canaryLocation is advertised');
+    T::eq($c['locations'], DecoyGuard::CANARY_LOCATIONS);
+    T::eq($c['locations'], XDefend::CANARY_LOCATIONS_GUARD);
+    T::eq($c['locations'], Avad::PLACEMENTS);
+    $js = (string) file_get_contents(XDEFEND_REPO . '/client.js');
+    preg_match('/const VENDOR_KEY_PREFIXES = Object\.freeze\(\[([^\]]+)\]\)/', $js, $m);
+    T::eq(array_map(static fn ($v) => trim(trim($v), '"'), explode(',', $m[1])), DecoyGuard::VENDOR_KEY_PREFIXES);
+    preg_match('/const B62 = "([^"]+)"/', $js, $m);
+    T::eq($m[1], DecoyGuard::B62);
+});
+
+T::test('canary location: every config vector is built or refused at config time', static function (): void {
+    foreach (canary_loc_cases()['config'] as $c) {
+        if ($c['refused']) {
+            $msg = canary_loc_throws(static fn () => new DecoyGuard(['canaries' => canary_loc_cfg($c['canaries'])]), $c['id']);
+            T::ok(str_contains($msg, 'decoy guard: canary'), $c['id'] . ': ' . $msg);
+        } else {
+            new DecoyGuard(['canaries' => canary_loc_cfg($c['canaries'])]);
+        }
+    }
+    $msg = canary_loc_throws(static fn () => new DecoyGuard(['canaries' => [['decoyId' => 'x', 'sha256' => str_repeat('a', 64), 'location' => 'desktop']]]), 'desktop');
+    T::ok(str_contains($msg, 'env_file, client_bundle'), 'the error names the allowed values');
+    foreach ([true, false, 0, 7, 1.5, ['env_file'], '', 'ENV_FILE'] as $bad) {
+        canary_loc_throws(static fn () => new DecoyGuard(['canaries' => [['decoyId' => 'x', 'sha256' => str_repeat('a', 64), 'location' => $bad]]]), json_encode($bad));
+    }
+    $msg = canary_loc_throws(static fn () => new DecoyGuard(['canaries' => [['decoyId' => 'x', 'sha256' => str_repeat('a', 64)],
+        ['decoyId' => 'y', 'sha256' => str_repeat('A', 64), 'location' => 'env_file']]]), 'none vs env_file');
+    T::ok(str_contains($msg, 'two different locations'), $msg);
+});
+
+T::test('canary location: every hit vector replays through the real guard (inspect, answer, event, AVAD) and every mapper case', static function (): void {
+    $c = canary_loc_cases();
+    foreach ($c['hits'] as $h) {
+        $decoys = new DecoyGuard(['routes' => $h['routes'] ?? [], 'canaries' => canary_loc_cfg($h['canaries'])]);
+        T::eq($h['inspect'], $decoys->inspect($h['request']), $h['id'] . ': inspect');
+        $events = [];
+        $d = canary_loc_guard($decoys, $events)->decide($h['request']);
+        $r = $d['respond'] ?? null;
+        T::eq($h['respond'], $r !== null ? ['status' => $r['status'], 'text' => $r['text']] : null, $h['id'] . ': respond');
+        $ev = null;
+        foreach ($events as $e) {
+            if ($e['type'] === 'decoy_hit') {
+                $ev = $e;
+                break;
+            }
+        }
+        T::eq($h['event'], $ev !== null ? canary_loc_json($ev) : null, $h['id'] . ': event');
+        if ($ev !== null) {
+            T::ok(array_key_exists('decoyLocation', $h['event']) || !array_key_exists('decoyLocation', $ev), $h['id'] . ': no decoyLocation key');
+            T::eq($h['avad'], Avad::toAvad($ev, ['id' => $h['avad']['id']]), $h['id'] . ': avad');
+        }
+    }
+    foreach ($c['mapper'] as $name => $m) {
+        T::eq($m['avad'], Avad::toAvad($m['ev'], $m['opts']), "mapper $name");
+    }
+});
+
+T::test('canary location: no location = no location keys on the hit, the event or the AVAD event', static function (): void {
+    $v = 'acme_NOLOC_1234567890';
+    $decoys = new DecoyGuard(['canaries' => [['decoyId' => 'd', 'sha256' => DecoyGuard::canarySha256($v)]]]);
+    $req = ['method' => 'GET', 'url' => '/', 'headers' => ['authorization' => 'Bearer ' . $v], 'ip' => '203.0.113.9'];
+    T::eq(['decoyId' => 'd', 'kind' => 'canary'], $decoys->inspect($req));
+    $events = [];
+    canary_loc_guard($decoys, $events)->decide($req);
+    T::ok(!array_key_exists('decoyLocation', $events[0]), 'no decoyLocation');
+    T::ok(!array_key_exists('placement', Avad::toAvad($events[0], ['id' => '00000000-0000-4000-8000-000000000001'])['decoy']), 'no placement');
+});
+
+T::test('canary location: a hit cannot inject a location into the event (the guard keeps its own list)', static function (): void {
+    // DecoyGuard is final and the guard only takes a DecoyGuard, so a custom decoys object cannot exist in PHP; the
+    // guard-side filter is still checked directly (defence in depth)
+    $with = Closure::bind(static fn (array $e, array $hit) => XDefend::withLocation($e, $hit), null, XDefend::class);
+    foreach ([['kind' => 'canary', 'location' => "env_file\n<script>"], ['kind' => 'canary', 'location' => 7],
+        ['kind' => 'route', 'location' => 'env_file'], ['kind' => 'canary', 'location' => 'ENV_FILE']] as $hit) {
+        T::ok(!array_key_exists('decoyLocation', $with(['type' => 'decoy_hit'], $hit)), json_encode($hit));
+    }
+    T::eq(['type' => 'decoy_hit', 'decoyLocation' => 'db_row'], $with(['type' => 'decoy_hit'], ['kind' => 'canary', 'location' => 'db_row']));
+});
+
+T::test('canary location: DecoyGuard::mintCanaries rules', static function (): void {
+    $out = DecoyGuard::mintCanaries(['env_file', 'client_bundle', 'log_line'], ['prefix' => 'acme_svc_', 'idPrefix' => 'acme-']);
+    T::eq(['acme-env_file', 'acme-client_bundle', 'acme-log_line'], array_column($out['plant'], 'decoyId'));
+    foreach ($out['plant'] as $i => $p) {
+        T::ok(preg_match('/^acme_svc_[0-9A-Za-z]{32}$/D', $p['value']) === 1, $p['value']);
+        T::eq(['decoyId' => $p['decoyId'], 'sha256' => DecoyGuard::canarySha256($p['value']), 'location' => $p['location']], $out['canaries'][$i]);
+    }
+    T::eq(3, count(array_unique(array_column($out['plant'], 'value'))));
+    T::eq('canary-db_row', DecoyGuard::mintCanaries(['db_row'], ['prefix' => 'intk_'])['canaries'][0]['decoyId']);
+    T::eq(5 + 16, strlen(DecoyGuard::mintCanaries(['db_row'], ['prefix' => 'intk_', 'length' => 16])['plant'][0]['value']));
+    T::eq(5 + 128, strlen(DecoyGuard::mintCanaries(['db_row'], ['prefix' => 'intk_', 'length' => 128])['plant'][0]['value']));
+    $hit = (new DecoyGuard(['canaries' => $out['canaries']]))->inspect(['url' => '/', 'headers' => ['authorization' => 'Bearer ' . $out['plant'][2]['value']]]);
+    T::eq(['decoyId' => 'acme-log_line', 'kind' => 'canary', 'location' => 'log_line'], $hit);
+    $bad = [
+        [[], ['prefix' => 'acme_'], 'non-empty'],
+        [['desktop'], ['prefix' => 'acme_'], 'not one of'],
+        [['env_file', 'env_file'], ['prefix' => 'acme_'], 'listed twice'],
+        [['env_file'], [], 'prefix is required'],
+        [['env_file'], ['prefix' => 'a'], 'prefix is required'],
+        [['env_file'], ['prefix' => "abc\nsk_live_"], 'prefix is required'],
+        [['env_file'], ['prefix' => "abc\n"], 'prefix is required'],
+        [['env_file'], ['prefix' => '1abc'], 'prefix is required'],
+        [['env_file'], ['prefix' => str_repeat('a', 17)], 'prefix is required'],
+        [['env_file'], ['prefix' => 'SK_LIVE_x'], 'real vendor key'],
+        [['env_file'], ['prefix' => 'AKIAxyz'], 'real vendor key'],
+        [['env_file'], ['prefix' => 'sk-anything'], 'real vendor key'],
+        [['env_file'], ['prefix' => 'acme_', 'length' => 15], 'length'],
+        [['env_file'], ['prefix' => 'acme_', 'length' => 129], 'length'],
+        [['env_file'], ['prefix' => 'acme_', 'length' => '32'], 'length'],
+        [['env_file'], ['prefix' => 'acme_', 'length' => 32.0], 'length'],
+    ];
+    foreach ($bad as [$locs, $o, $want]) {
+        $msg = canary_loc_throws(static fn () => DecoyGuard::mintCanaries($locs, $o), json_encode([$locs, $o]));
+        T::ok(str_contains($msg, $want), json_encode([$locs, $o]) . ': ' . $msg);
+    }
+});

@@ -119,6 +119,23 @@ Full guide: https://github.com/xtarwall/xdefend#python
   (`constants.hostIgnored`) is dropped, and every metadata address is caught. It accepts a few non-English labels
   Node rejects (bidi and joiner checks), which can only block more, never less.
 
+## Canary locations (optional)
+
+A canary may carry where it was planted, from a closed list (`env_file, client_bundle, html_comment, api_response,
+db_row, log_line, config_repo, ci_secret`; `xdefend.CANARY_LOCATIONS`). Anything else (a typo, upper case, `""`, a number
+or `True`) is refused when the decoy guard is built; no `location` behaves exactly as before. A hit then carries
+`location`, the `decoy_hit` event `decoyLocation`, and `to_avad` writes `decoy.placement`. `mint_canaries` makes one
+distinct value per place (the prefix is required, and never a real vendor key shape such as `sk_live_` or `AKIA`):
+
+```python
+from xdefend import mint_canaries, create_decoy_guard
+out = mint_canaries(["env_file", "client_bundle"], prefix="acme_svc_", id_prefix="acme-")  # length=32 (16..128)
+# out["plant"]: [{decoyId, location, value}] -> plant each value, then throw this list away
+decoys = create_decoy_guard(canaries=out["canaries"])  # [{decoyId, sha256, location}], no values
+```
+
+The full guide: [docs/CANARY-LOCATIONS.md](../docs/CANARY-LOCATIONS.md).
+
 ## Console reporter and slam (opt-in, the separate `xdefend-console` package)
 
 The guard has no network code. Reporting to your Xtarwall console is a separate distribution you install and pass

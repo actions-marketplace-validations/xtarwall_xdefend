@@ -40,8 +40,10 @@ pub mod actix;
 pub mod tower;
 
 pub use contain::{identity_key, ContainContext, ContainStats, HookResult, HookStats, Identity, Tarpit, TarpitPermit, TarpitStats, Trap, IDENTITY_MAX_BYTES};
-pub use decoys::{canary_sha256, Canary, DecoyGuard, DecoyHit, DecoyOptions, DecoyRoute, HoneyRecord};
-pub use avad::{avad_identity, avad_inert, to_avad, AvadIdentity, AvadOptions, AVAD_SPEC};
+pub use decoys::{canary_sha256, Canary, DecoyGuard, DecoyHit, DecoyOptions, DecoyRoute, HoneyRecord, MintOptions, MintedCanaries, PlantedCanary, CANARY_LOCATIONS};
+#[cfg(feature = "mint")]
+pub use decoys::mint_canaries;
+pub use avad::{avad_identity, avad_inert, to_avad, AvadIdentity, AvadOptions, AVAD_PLACEMENTS, AVAD_SPEC};
 pub use feeds::{describe_feed_event, feed_severity, to_ecs, to_ocsf, to_siem_event, Event, FeedOptions, Product, SIEM_COLUMNS};
 pub use identity::{hash_identity, IdentityError, IdentityKey, IDENTITY_SCAN_CAP};
 pub use inspect::{Inspection, Replay, Report, RequestHead};
@@ -778,6 +780,7 @@ impl XDefend {
             timestamp: ts.trunc(),
             reason: None,
             decoy_kind: None,
+            decoy_location: None,
             report_path: if reporter::has_raw_param(&info.url) { Some(reporter::report_path(&info.url)) } else { None },
             identity: if kind != "response_tripwire" { self.identity_for_event(info) } else { None },
         }
@@ -1299,7 +1302,9 @@ impl XDefend {
                     let mut st = self.lock();
                     self.block_ip(&mut st, &info.ip, self.block_ms);
                 }
-                self.emit(|| Event { decoy_kind: Some(hit.kind.to_string()), ..self.build_event("decoy_hit", "blocked", None, Some(&hit.decoy_id), info) });
+                // decoyLocation: a canary only, and only a value on the list (checked again here, so nothing else reaches an event)
+                let loc = if hit.kind == "canary" { hit.location.and_then(decoys::listed_location).map(String::from) } else { None };
+                self.emit(|| Event { decoy_kind: Some(hit.kind.to_string()), decoy_location: loc.clone(), ..self.build_event("decoy_hit", "blocked", None, Some(&hit.decoy_id), info) });
                 if blocking {
                     self.contain_for(if hit.kind == "route" { "decoy_route" } else { "canary_key" }, info, &hit.decoy_id, hit.kind, hit.basic);
                 }

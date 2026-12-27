@@ -440,7 +440,7 @@ All of them replay `conformance/avad-cases.json` (generated from
 `avad.js`: `node scripts/gen-avad-cases.mjs`) and the spec's own L1 buyer test (touch the decoy route, present the
 canary, see two events with the right fields, a keyed hash and no secret).
 
-**Canary locations (JavaScript, opt-in).** A canary may carry where it was planted, from a closed list (`env_file`,
+**Canary locations (every port, opt-in).** A canary may carry where it was planted, from a closed list (`env_file`,
 `client_bundle`, `html_comment`, `api_response`, `db_row`, `log_line`, `config_repo`, `ci_secret`): `canaries: [{ decoyId,
 sha256, location }]`. Anything else is refused when the decoy guard is built. A hit then names the place that leaked:
 the event's `decoyLocation`, and AVAD's optional `decoy.placement`. `mintCanaries(locations, { prefix })` (a prefix of your own: real vendor key shapes are refused) mints one distinct value

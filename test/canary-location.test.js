@@ -1,6 +1,6 @@
 // Canaries placed per location (docs/CANARY-LOCATIONS.md): config-time validation, the hit / event / AVAD field, the
 // mint helper, and the replay of conformance/canary-location-cases.json (JS reference; the file is gated
-// requires: ["canaryLocation"], ports: ["js"]).
+// requires: ["canaryLocation"]; every port replays it).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";

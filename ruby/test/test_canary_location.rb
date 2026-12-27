@@ -1,0 +1,176 @@
+# frozen_string_literal: true
+
+# Canary locations (docs/CANARY-LOCATIONS.md) in the Ruby port: config-time validation, the hit / event / AVAD field, the
+# mint helper, and the replay of ../conformance/canary-location-cases.json (one shared file, no per-port copy), gated on
+# the capability "canaryLocation" this port advertises.
+require_relative "helper"
+
+class TestCanaryLocation < Minitest::Test
+  CASES = load_json(File.join(REPO, "conformance", "canary-location-cases.json"))
+  CAPS = %w[canaryLocation].freeze
+  NOW = 1_766_800_000_000
+
+  def gate
+    missing = CASES.fetch("requires", []) - CAPS
+    skip("requires capability not advertised: #{missing.join(', ')}") unless missing.empty?
+  end
+
+  def cfg(list)
+    list.map { |c| c.reject { |k, _| k == "value" } }
+  end
+
+  # JS JSON drops undefined fields (asn, country unset); a nil decoyLocation would be a bug, checked separately
+  def as_json(ev)
+    ev.reject { |k, v| v.nil? && !%w[ruleId ref].include?(k) }
+  end
+
+  def guard(decoys, events)
+    XDefend.create(mode: "block", hints: false, decoys: decoys, now: -> { NOW }, on_event: ->(e) { events << e })
+  end
+
+  def test_one_list_everywhere
+    gate
+    assert_equal CASES["locations"], XDefend::DecoyGuard::CANARY_LOCATIONS
+    assert_equal CASES["locations"], XDefend::Guard::CANARY_LOCATIONS_GUARD
+    assert_equal CASES["locations"], XDefend::Avad::AVAD_PLACEMENTS
+    js = File.read(File.join(REPO, "client.js"), mode: "r:UTF-8")
+    vendor = js[/const VENDOR_KEY_PREFIXES = Object\.freeze\(\[([^\]]+)\]\)/, 1].split(",").map { |v| v.strip.delete('"') }
+    assert_equal vendor, XDefend::DecoyGuard::VENDOR_KEY_PREFIXES
+    assert_equal js[/const B62 = "([^"]+)"/, 1], XDefend::DecoyGuard::B62
+  end
+
+  def test_every_config_vector
+    gate
+    CASES["config"].each do |c|
+      if c["refused"]
+        e = assert_raises(ArgumentError, c["id"]) { XDefend.decoys(canaries: cfg(c["canaries"])) }
+        assert_match(/decoy guard: canary/, e.message, c["id"])
+      else
+        XDefend.decoys(canaries: cfg(c["canaries"]))
+      end
+    end
+  end
+
+  def test_config_error_names_allowed_values_refuses_non_strings_and_none_vs_location
+    e = assert_raises(ArgumentError) { XDefend.decoys(canaries: [{ "decoyId" => "x", "sha256" => "a" * 64, "location" => "desktop" }]) }
+    assert_match(/env_file, client_bundle/, e.message)
+    [true, false, 0, 7, 1.5, ["env_file"], "", :env_file, "ENV_FILE"].each do |bad|
+      assert_raises(ArgumentError, bad.inspect) { XDefend.decoys(canaries: [{ "decoyId" => "x", "sha256" => "a" * 64, "location" => bad }]) }
+    end
+    e = assert_raises(ArgumentError) do
+      XDefend.decoys(canaries: [{ "decoyId" => "x", "sha256" => "a" * 64 }, { "decoyId" => "y", "sha256" => "A" * 64, "location" => "env_file" }])
+    end
+    assert_match(/two different locations/, e.message)
+    XDefend.decoys(canaries: [{ decoyId: "x", sha256: "a" * 64, location: "db_row" }]) # symbol keys read too
+  end
+
+  def test_every_hit_vector_replays_through_the_real_guard
+    gate
+    CASES["hits"].each do |h|
+      decoys = XDefend.decoys(routes: h["routes"] || [], canaries: cfg(h["canaries"]))
+      got = decoys.inspect_request(h["request"].dup)
+      h["inspect"].nil? ? assert_nil(got, h["id"]) : assert_equal(h["inspect"], got, "#{h['id']}: inspect")
+      events = []
+      d = guard(decoys, events).decide(h["request"].dup)
+      r = d["respond"]
+      if h["respond"].nil?
+        assert_nil r, "#{h['id']}: respond"
+      else
+        assert_equal h["respond"], { "status" => r["status"], "text" => r["text"] }, "#{h['id']}: respond"
+      end
+      ev = events.find { |e| e["type"] == "decoy_hit" }
+      if h["event"].nil?
+        assert_nil ev, h["id"]
+        next
+      end
+      assert_equal h["event"], as_json(ev), "#{h['id']}: event"
+      refute ev.key?("decoyLocation"), h["id"] unless h["event"].key?("decoyLocation")
+      assert_equal h["avad"], XDefend.to_avad(ev, { "id" => h["avad"]["id"] }), "#{h['id']}: avad"
+    end
+  end
+
+  def test_every_mapper_vector
+    gate
+    CASES["mapper"].each do |name, m|
+      assert_equal m["avad"], XDefend.to_avad(m["ev"], m["opts"]), name
+      assert_equal JSON.generate(m["avad"]), JSON.generate(XDefend.to_avad(m["ev"], m["opts"])), name
+    end
+  end
+
+  def test_no_location_has_no_location_keys
+    v = "acme_NOLOC_1234567890"
+    decoys = XDefend.decoys(canaries: [{ "decoyId" => "d", "sha256" => XDefend::DecoyGuard.canary_sha256(v) }])
+    req = { "method" => "GET", "url" => "/", "headers" => { "authorization" => "Bearer #{v}" }, "ip" => "203.0.113.9" }
+    assert_equal({ "decoyId" => "d", "kind" => "canary" }, decoys.inspect_request(req.dup))
+    events = []
+    guard(decoys, events).decide(req.dup)
+    refute events[0].key?("decoyLocation")
+    refute XDefend.to_avad(events[0], { "id" => "00000000-0000-4000-8000-000000000001" })["decoy"].key?("placement")
+  end
+
+  class Custom
+    def initialize(hit)
+      @hit = hit
+    end
+
+    def inspect_request(_info)
+      @hit.dup
+    end
+
+    def blocked?(_ip)
+      false
+    end
+
+    def is_blocked(_ip)
+      false
+    end
+  end
+
+  def test_custom_decoys_cannot_inject_a_location
+    [{ "decoyId" => "d", "kind" => "canary", "location" => "env_file\n<script>" },
+     { "decoyId" => "d", "kind" => "canary", "location" => 7 },
+     { "decoyId" => "d", "kind" => "route", "location" => "env_file" }].each do |hit|
+      events = []
+      guard(Custom.new(hit), events).decide({ "method" => "GET", "url" => "/", "headers" => {}, "ip" => "203.0.113.8" })
+      ev = events.find { |e| e["type"] == "decoy_hit" }
+      refute_nil ev, hit.inspect
+      refute ev.key?("decoyLocation"), hit.inspect
+    end
+  end
+
+  def test_mint_canaries_rules
+    out = XDefend.mint_canaries(%w[env_file client_bundle log_line], prefix: "acme_svc_", id_prefix: "acme-")
+    assert_equal %w[acme-env_file acme-client_bundle acme-log_line], out["plant"].map { |p| p["decoyId"] }
+    out["plant"].zip(out["canaries"]).each do |p, c|
+      assert_match(/\Aacme_svc_[0-9A-Za-z]{32}\z/, p["value"])
+      assert_equal({ "decoyId" => p["decoyId"], "sha256" => XDefend::DecoyGuard.canary_sha256(p["value"]), "location" => p["location"] }, c)
+    end
+    assert_equal 3, out["plant"].map { |p| p["value"] }.uniq.size
+    assert_equal "canary-db_row", XDefend.mint_canaries(["db_row"], prefix: "intk_")["canaries"][0]["decoyId"]
+    assert_equal 5 + 16, XDefend.mint_canaries(["db_row"], prefix: "intk_", length: 16)["plant"][0]["value"].length
+    assert_equal 5 + 128, XDefend.mint_canaries(["db_row"], prefix: "intk_", length: 128)["plant"][0]["value"].length
+    decoys = XDefend.decoys(canaries: out["canaries"])
+    hit = decoys.inspect_request({ "url" => "/", "headers" => { "authorization" => "Bearer #{out['plant'][2]['value']}" } })
+    assert_equal({ "decoyId" => "acme-log_line", "kind" => "canary", "location" => "log_line" }, hit)
+    [
+      [[], { prefix: "acme_" }, "non-empty"],
+      [["desktop"], { prefix: "acme_" }, "not one of"],
+      [%w[env_file env_file], { prefix: "acme_" }, "listed twice"],
+      [["env_file"], {}, "prefix is required"],
+      [["env_file"], { prefix: "a" }, "prefix is required"],
+      [["env_file"], { prefix: "abc\nsk_live_" }, "prefix is required"],
+      [["env_file"], { prefix: "abc\n" }, "prefix is required"],
+      [["env_file"], { prefix: "1abc" }, "prefix is required"],
+      [["env_file"], { prefix: "a" * 17 }, "prefix is required"],
+      [["env_file"], { prefix: "SK_LIVE_x" }, "real vendor key"],
+      [["env_file"], { prefix: "AKIAxyz" }, "real vendor key"],
+      [["env_file"], { prefix: "sk-anything" }, "real vendor key"],
+      [["env_file"], { prefix: "acme_", length: 15 }, "length"],
+      [["env_file"], { prefix: "acme_", length: 129 }, "length"],
+      [["env_file"], { prefix: "acme_", length: 32.0 }, "length"]
+    ].each do |locs, kw, msg|
+      e = assert_raises(ArgumentError, "#{locs.inspect} #{kw.inspect}") { XDefend.mint_canaries(locs, **kw) }
+      assert_includes e.message, msg
+    end
+  end
+end

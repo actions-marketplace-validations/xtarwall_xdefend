@@ -22,6 +22,17 @@ import weakref
 from .rules import SPEC, RULES, RULE_IDS, CONSOLE_TOGGLES, match_rules, request_context, js_len, js_slice, is_absolute_target, absolute_path_search, whatwg_path_search, lenient_decode
 from .adapters import UNINSPECTABLE
 
+# the closed canary location list (decoys.py CANARY_LOCATIONS; this file keeps its own copy, so a custom decoys object
+# cannot put free text into an event: decoyLocation is copied only when it is on this list)
+CANARY_LOCATIONS_GUARD = ("env_file", "client_bundle", "html_comment", "api_response", "db_row", "log_line", "config_repo", "ci_secret")
+
+
+def _with_location(ev, hit):
+    loc = hit.get("location")
+    if hit.get("kind") == "canary" and isinstance(loc, str) and loc in CANARY_LOCATIONS_GUARD:
+        ev["decoyLocation"] = loc
+    return ev
+
 G = SPEC["guard"]
 
 # every live guard, so a forked child (gunicorn / uwsgi preload) gets a fresh lock: a thread that held one at the fork
@@ -1176,7 +1187,7 @@ class Guard(object):
                     except Exception as e:  # the decoy answer is decided: a bookkeeping error never undoes it
                         self._on_error(e)
                     # on_event sink (built lazily, outside the lock): a decoy touch, ref = the decoy id, ruleId None
-                    self._emit(lambda: self._ev("decoy_hit", "blocked", info, rule_id=None, ref=hit.get("decoyId"), decoy_kind=hit.get("kind")))
+                    self._emit(lambda: _with_location(self._ev("decoy_hit", "blocked", info, rule_id=None, ref=hit.get("decoyId"), decoy_kind=hit.get("kind")), hit))
                     if self._reporter is not None and callable(getattr(self._decoys, "report", None)):
                         self._fire(lambda: self._decoys.report(hit.get("decoyId"), info))  # local-only mode: nothing is reported
                     if blocking:

@@ -19,11 +19,23 @@ pub struct DecoyRoute {
     pub path: String,
 }
 
+/// WHERE a canary was planted (operator config, never read from a request), so a hit says where the value was stolen
+/// from. A closed list, exactly as client.js has it: anything else is refused when the decoy guard is built
+/// (docs/CANARY-LOCATIONS.md). avad.rs keeps its own copy (AVAD_PLACEMENTS); a test keeps the copies equal.
+pub const CANARY_LOCATIONS: [&str; 8] = ["env_file", "client_bundle", "html_comment", "api_response", "db_row", "log_line", "config_repo", "ci_secret"];
+
+/// The list entry equal to `s` (so a stored location is always one of the list's own strings), or None.
+pub(crate) fn listed_location(s: &str) -> Option<&'static str> {
+    CANARY_LOCATIONS.iter().copied().find(|l| *l == s)
+}
+
 /// A planted key, given as the sha256 hex of its value (`canary_sha256`), never the value itself.
-#[derive(Clone, Debug)]
+/// `location` (optional): where it was planted, one of `CANARY_LOCATIONS`; None = no location (as before).
+#[derive(Clone, Debug, Default)]
 pub struct Canary {
     pub decoy_id: String,
     pub sha256: String,
+    pub location: Option<String>,
 }
 
 /// A row no real user ever reads.
@@ -53,12 +65,14 @@ pub struct DecoyHit {
     pub kind: &'static str,
     /// the canary came in HTTP Basic credentials (a browser caches and resends those on its own, like a cookie)
     pub basic: bool,
+    /// a canary configured with a location: where it was planted (one of `CANARY_LOCATIONS`); None otherwise
+    pub location: Option<&'static str>,
 }
 
 /// Your decoys. Safe for concurrent use.
 pub struct DecoyGuard {
     routes: HashMap<String, String>,
-    canaries: HashMap<String, String>,
+    canaries: HashMap<String, (String, Option<&'static str>)>,
     records: HashMap<String, String>,
     cred: Vec<String>,
     block_ms: f64,
@@ -115,17 +129,56 @@ fn credential(v: &str) -> Vec<String> {
 }
 
 impl DecoyGuard {
+    /// Builds the decoy guard. PANICS on a bad canary location (not on `CANARY_LOCATIONS`, wrong case or empty) or on
+    /// one sha256 given two different locations: a typo stops the app at start-up, never at request time. Use
+    /// `try_new` to get the error instead.
     pub fn new(o: DecoyOptions) -> DecoyGuard {
+        DecoyGuard::try_new(o).unwrap_or_else(|e| panic!("{}", e))
+    }
+
+    /// `new` that returns the config error (a bad canary location, one value with two locations) instead of panicking.
+    pub fn try_new(o: DecoyOptions) -> Result<DecoyGuard, String> {
         let bs = if o.block_seconds.is_nan() { 0.0 } else { o.block_seconds };
-        DecoyGuard {
+        // sha256 -> (decoyId, location). Refused HERE, at config time: a location not on the list, and the same sha256
+        // given two different locations (None counts as one: a hit would be ambiguous). Same sha256 + same location is fine.
+        let mut canaries: HashMap<String, (String, Option<&'static str>)> = HashMap::new();
+        for c in o.canaries {
+            let key = c.sha256.to_lowercase();
+            let location = match c.location.as_deref() {
+                None => None,
+                Some(l) => match listed_location(l) {
+                    Some(x) => Some(x),
+                    None => {
+                        return Err(format!(
+                            "decoy guard: canary {} location {} is not one of {} (leave it out for no location)",
+                            crate::json::JsValue::Str(c.decoy_id.clone()).to_json(),
+                            crate::json::JsValue::Str(l.to_string()).to_json(),
+                            CANARY_LOCATIONS.join(", ")
+                        ))
+                    }
+                },
+            };
+            if let Some((_, prev)) = canaries.get(&key) {
+                if *prev != location {
+                    return Err(format!(
+                        "decoy guard: canary sha256 {}... is given two different locations ({}, {}): mint one value per location (mint_canaries)",
+                        key.chars().take(12).collect::<String>(),
+                        prev.unwrap_or("none"),
+                        location.unwrap_or("none")
+                    ));
+                }
+            }
+            canaries.insert(key, (c.decoy_id, location));
+        }
+        Ok(DecoyGuard {
             routes: o.routes.into_iter().map(|r| (r.path, r.decoy_id)).collect(),
-            canaries: o.canaries.into_iter().map(|c| (c.sha256.to_lowercase(), c.decoy_id)).collect(),
+            canaries,
             records: o.records.into_iter().map(|r| (r.reference, r.decoy_id)).collect(),
             cred: o.credential_headers.unwrap_or_else(|| spec().credential_headers.clone()),
             block_ms: bs.min(spec().decoy_block_seconds_max).max(0.0) * 1000.0,
             now: o.now,
             blocked: Mutex::new(HashMap::new()),
-        }
+        })
     }
 
     fn now(&self) -> f64 {
@@ -156,7 +209,7 @@ impl DecoyGuard {
             }
         }
         if let Some(id) = r {
-            return Some(DecoyHit { decoy_id: id.clone(), kind: "route", basic: false });
+            return Some(DecoyHit { decoy_id: id.clone(), kind: "route", basic: false, location: None });
         }
         if !self.canaries.is_empty() {
             let r = cred_res();
@@ -170,8 +223,9 @@ impl DecoyGuard {
                         if c.is_empty() {
                             continue;
                         }
-                        if let Some(id) = self.canaries.get(&canary_sha256(&c)) {
-                            return Some(DecoyHit { decoy_id: id.clone(), kind: "canary", basic });
+                        if let Some((id, location)) = self.canaries.get(&canary_sha256(&c)) {
+                            // location only when one was configured: an existing config gets exactly today's hit
+                            return Some(DecoyHit { decoy_id: id.clone(), kind: "canary", basic, location: *location });
                         }
                     }
                 }
@@ -229,4 +283,94 @@ impl DecoyGuard {
             _ => false,
         }
     }
+}
+
+/// Real vendor key shapes a canary must never imitate (secret scanners and push protection act on them); the same list
+/// as client.js VENDOR_KEY_PREFIXES.
+#[cfg(feature = "mint")]
+const VENDOR_KEY_PREFIXES: [&str; 32] = ["sk_live_", "sk_test_", "rk_live_", "rk_test_", "pk_live_", "pk_test_", "whsec_", "akia", "asia", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxs-", "aiza", "sk-ant-", "sk-proj-", "sk-", "npm_", "pypi-", "shpat_", "shpss_", "sg.", "sq0", "dop_v1_", "hf_"];
+#[cfg(feature = "mint")]
+const B62: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/// Options for `mint_canaries`. `prefix` is REQUIRED (no default: a default shape would be public): 2-16 characters, a
+/// letter first, then letters, digits, `_` or `-`, never a real vendor key shape. `id_prefix` default "canary-";
+/// `length` (random characters after the prefix) default 32, 16 to 128.
+#[derive(Clone, Debug, Default)]
+pub struct MintOptions {
+    pub prefix: Option<String>,
+    pub id_prefix: Option<String>,
+    pub length: Option<usize>,
+}
+
+/// One value to plant: put `value` in `location`, then throw it away (it is shown once; the guard never stores it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlantedCanary {
+    pub decoy_id: String,
+    pub location: String,
+    pub value: String,
+}
+
+/// `plant` (the values, shown once) and `canaries` (decoy_id, sha256, location: what you give `DecoyOptions`).
+#[derive(Clone, Debug)]
+pub struct MintedCanaries {
+    pub plant: Vec<PlantedCanary>,
+    pub canaries: Vec<Canary>,
+}
+
+#[cfg(feature = "mint")]
+fn prefix_ok(p: &str) -> bool {
+    // full-string check by hand (no regex anchoring to get wrong): ^[A-Za-z][A-Za-z0-9_-]{1,15}$
+    let b = p.as_bytes();
+    (2..=16).contains(&b.len()) && b[0].is_ascii_alphabetic() && b[1..].iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-')
+}
+
+/// Mint one DISTINCT canary per location (so one hit names one location), once, in a setup script, never on the
+/// request path. Base62 characters from the OS CSPRNG (getrandom) with rejection sampling (bytes >= 248 drawn again).
+/// Needs the `mint` feature.
+#[cfg(feature = "mint")]
+pub fn mint_canaries(locations: &[&str], opts: &MintOptions) -> Result<MintedCanaries, String> {
+    if locations.is_empty() {
+        return Err("mint_canaries: locations must be a non-empty array".into());
+    }
+    let prefix = match opts.prefix.as_deref() {
+        Some(p) if prefix_ok(p) => p,
+        _ => return Err("mint_canaries: opts.prefix is required: 2-16 characters, a letter first, then letters, digits, _ or - (pick one your own services would plausibly use)".into()),
+    };
+    let lower = prefix.to_ascii_lowercase();
+    if let Some(v) = VENDOR_KEY_PREFIXES.iter().find(|v| lower.starts_with(*v)) {
+        return Err(format!("mint_canaries: prefix {} looks like a real vendor key ({}); use a prefix of your own", crate::json::JsValue::Str(prefix.to_string()).to_json(), v));
+    }
+    let id_prefix = opts.id_prefix.clone().unwrap_or_else(|| "canary-".into());
+    let len = opts.length.unwrap_or(32);
+    if !(16..=128).contains(&len) {
+        return Err("mint_canaries: length must be an integer from 16 to 128".into());
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    let (mut plant, mut canaries) = (Vec::new(), Vec::new());
+    for &location in locations {
+        let loc = match listed_location(location) {
+            Some(l) => l,
+            None => return Err(format!("mint_canaries: location {} is not one of {}", crate::json::JsValue::Str(location.to_string()).to_json(), CANARY_LOCATIONS.join(", "))),
+        };
+        if seen.contains(&loc) {
+            return Err(format!("mint_canaries: location {} is listed twice (one canary per location)", loc));
+        }
+        seen.push(loc);
+        let mut value = String::with_capacity(prefix.len() + len);
+        value.push_str(prefix);
+        let mut buf = vec![0u8; len];
+        while value.len() < prefix.len() + len {
+            getrandom::getrandom(&mut buf).map_err(|e| format!("mint_canaries: no OS randomness: {}", e))?;
+            for &b in &buf {
+                // 62 does not divide 256: bytes >= 248 are drawn again (no modulo bias)
+                if b < 248 && value.len() < prefix.len() + len {
+                    value.push(B62[(b % 62) as usize] as char);
+                }
+            }
+        }
+        let decoy_id = format!("{}{}", id_prefix, loc);
+        canaries.push(Canary { decoy_id: decoy_id.clone(), sha256: canary_sha256(&value), location: Some(loc.to_string()) });
+        plant.push(PlantedCanary { decoy_id, location: loc.to_string(), value });
+    }
+    Ok(MintedCanaries { plant, canaries })
 }

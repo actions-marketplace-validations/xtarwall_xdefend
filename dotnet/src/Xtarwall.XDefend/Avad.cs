@@ -152,6 +152,14 @@ public static class Avad
         return new AvadEvent().Put("kind", k).Put("hash", hash).Put("hash_key_id", key);
     }
 
+    /// <summary>Where a canary was planted, exported as the spec's optional <c>decoy.placement</c> (§4.1) on a canary
+    /// event that names one; any other value is dropped. The same closed list as <see cref="DecoyGuard.CANARY_LOCATIONS"/>
+    /// (a test keeps them equal).</summary>
+    public static readonly IReadOnlyList<string> PLACEMENTS = Array.AsReadOnly(new[]
+    {
+        "env_file", "client_bundle", "html_comment", "api_response", "db_row", "log_line", "config_repo", "ci_secret",
+    });
+
     private static AvadEvent decoy(string kind, string id) => new AvadEvent().Put("kind", kind).Put("id", id);
 
     /// <summary>(signal, class, decoy block or null) for one event, as avad.js avadSignal</summary>
@@ -249,6 +257,7 @@ public static class Avad
             m["method"] = ev.Method;
             m["path"] = ev.Path;
             if (ev.ReportPath.Length != 0) m["reportPath"] = ev.ReportPath;
+            if (ev.DecoyLocation.Length != 0) m["decoyLocation"] = ev.DecoyLocation;
             if (ev.ipRaw != null) m["ip"] = ev.ipRaw;
             if (ev.hasAsn) m["asn"] = (double)ev.Asn;
             m["country"] = ev.Country;
@@ -293,7 +302,18 @@ public static class Avad
         o.Put("class", sig.cls);
         AvadEvent ib = identityOf(optsHasIdentity ? (optIdentity == Js.NULL ? null : optIdentity) : G("identity"));
         if (ib != null) o.Put("identity", ib);
-        if (sig.decoy != null) o.Put("decoy", sig.decoy);
+        if (sig.decoy != null)
+        {
+            // decoy.placement only for a canary whose location is a string on the closed list; absent otherwise (never null)
+            if (sig.decoy["kind"] as string == "canary" && str(G("decoyKind")) == "canary" && G("decoyLocation") is string loc)
+            {
+                foreach (string pl in PLACEMENTS)
+                {
+                    if (string.Equals(pl, loc, StringComparison.Ordinal)) { sig.decoy.Put("placement", pl); break; }
+                }
+            }
+            o.Put("decoy", sig.decoy);
+        }
         string method = Inert(str(G("method")), 16);
         var mb = new StringBuilder(method.Length);
         foreach (char c in method) mb.Append(c >= 'a' && c <= 'z' ? (char)(c - 32) : c); // ASCII only: every port agrees

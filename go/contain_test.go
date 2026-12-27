@@ -73,7 +73,7 @@ func (r *ctRec) trap() *Trap {
 
 func ctDecoys() *DecoyGuard {
 	return NewDecoys(DecoyOptions{Routes: []DecoyRoute{{"d-route", "/admin/backup.zip"}},
-		Canaries: []Canary{{"d-canary", CanarySHA256(ctCanary)}}, Records: []HoneyRecord{{"d-record", "cust_9999"}}})
+		Canaries: []Canary{{DecoyID: "d-canary", SHA256: CanarySHA256(ctCanary)}}, Records: []HoneyRecord{{"d-record", "cust_9999"}}})
 }
 
 var ctSame = map[string]string{"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty"}

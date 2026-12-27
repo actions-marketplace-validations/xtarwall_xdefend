@@ -170,6 +170,22 @@ guard is safe to share between threads. Tests: `mvn verify` in `jvm/`.
 Full guide (front door, response tripwire per runtime, decoys, feeds): https://github.com/xtarwall/xdefend#java--kotlin
 Licence: Apache-2.0.
 
+## Canary locations (optional)
+
+A canary can say where it was planted, so a hit names the place that leaked (docs/CANARY-LOCATIONS.md).
+`DecoyGuard.builder().canary(id, sha256, "env_file")` takes one of `DecoyGuard.CANARY_LOCATIONS` (`env_file`,
+`client_bundle`, `html_comment`, `api_response`, `db_row`, `log_line`, `config_repo`, `ci_secret`; null = none);
+anything else, or one sha256 given two different locations, makes `build()` throw `IllegalArgumentException` at
+start-up. A hit then carries `location`, the `decoy_hit` event `decoyLocation()` and `Avad.toAvad` `decoy.placement`.
+No location = exactly the output of before.
+
+```java
+// once, in a setup script: one distinct value per place; the prefix is required and never a real vendor key shape
+DecoyGuard.Minted m = DecoyGuard.mintCanaries(List.of("env_file", "client_bundle"), "acme_svc_");
+// m.plant: decoyId, location, value to put in place (shown once); m.canaries: decoyId, sha256, location
+DecoyGuard decoys = DecoyGuard.builder().canaries(m.canaries).build();
+```
+
 ## Console reporting and slam (opt-in, default off)
 
 The core has no network code. It defines the `Reporter` interface (`attach` / `event` / `tick` / `pull` / `drain`, plus

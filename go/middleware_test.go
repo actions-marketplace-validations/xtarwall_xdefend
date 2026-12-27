@@ -186,7 +186,7 @@ func TestMiddlewareSourceIPAndRateLimit(t *testing.T) {
 
 func TestMiddlewareDecoys(t *testing.T) {
 	var s seen
-	d := NewDecoys(DecoyOptions{Routes: []DecoyRoute{{"d1", "/admin-old"}}, Canaries: []Canary{{"c1", CanarySHA256("ck_live_x")}}})
+	d := NewDecoys(DecoyOptions{Routes: []DecoyRoute{{"d1", "/admin-old"}}, Canaries: []Canary{{DecoyID: "c1", SHA256: CanarySHA256("ck_live_x")}}})
 	g := New(Options{Mode: Block, Hints: Bool(false), Decoys: d, BlockSeconds: Num(60)})
 	h := g.Middleware(s.handler())
 	r := httptest.NewRequest("GET", "/admin-old/", nil)
@@ -449,7 +449,7 @@ func TestMiddlewareAbsoluteTargets(t *testing.T) {
 // Regression (review finding 4): a canary in any value of a repeated credential header is found.
 func TestMiddlewareRepeatedCanaryHeader(t *testing.T) {
 	var s seen
-	d := NewDecoys(DecoyOptions{Canaries: []Canary{{"c1", CanarySHA256("ck_live_x")}}})
+	d := NewDecoys(DecoyOptions{Canaries: []Canary{{DecoyID: "c1", SHA256: CanarySHA256("ck_live_x")}}})
 	h := New(Options{Mode: Block, Hints: Bool(false), Decoys: d}).Middleware(s.handler())
 	for i, vals := range [][]string{{"ck_live_x", "x"}, {"x", "ck_live_x"}, {"Bearer ck_live_x", "Bearer y"}} {
 		r := httptest.NewRequest("GET", "/api/me", nil)
