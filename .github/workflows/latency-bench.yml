@@ -1,5 +1,7 @@
-# Latency bench (docs/LATENCY.md): runs the per-request decide() micro-bench for JavaScript, Python, Go and Rust on the
-# conformance corpus and uploads bench/latency/results-*.json. It never gates on the numbers (shared runners are
+# Latency bench (docs/LATENCY.md): runs the per-request decide() micro-bench for all eight runtimes (JavaScript, Python,
+# Go, Rust, PHP, Ruby, Java/Kotlin on the JVM, .NET) on the conformance corpus and uploads bench/latency/results-*.json.
+# The JVM and .NET rows in docs/LATENCY.md are taken from this job's artifact (no local toolchain on the machine that
+# measured the others), so they are GitHub-runner figures. It never gates on the numbers (shared runners are
 # noisy); it fails only when a harness cannot run or a decision stops matching conformance/cases.json.
 # pull_request only, never pull_request_target; the token is read-only; nothing is pushed or published.
 name: Latency bench
@@ -14,6 +16,12 @@ on:
       - "python/xdefend/**"
       - "go/**"
       - "rust/src/**"
+      - "php/src/**"
+      - "php/resources/**"
+      - "ruby/lib/**"
+      - "jvm/src/main/**"
+      - "jvm/pom.xml"
+      - "dotnet/src/Xtarwall.XDefend/**"
       - "conformance/cases.json"
   push:
     branches: [main]
@@ -26,7 +34,7 @@ concurrency:
 jobs:
   bench:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -48,6 +56,39 @@ jobs:
       - name: Rust (release build, the runner's toolchain)
         working-directory: bench/latency/rust
         run: cargo run --release -q -- --out "$RUNNER_TEMP/results-rust.json"
+      - name: PHP (the runner's php)
+        run: php -v | head -1 && php bench/latency/php_bench.php --out "$RUNNER_TEMP/results-php.json"
+      - name: Ruby (the runner's ruby)
+        run: ruby -v && ruby bench/latency/rb_bench.rb --out "$RUNNER_TEMP/results-ruby.json"
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: JVM (Temurin 21; the guard's classes plus re2j, its one runtime dependency)
+        run: |
+          java -version
+          cd jvm
+          G=org.apache.maven.plugins:maven-dependency-plugin:3.8.1:go-offline
+          mvn -B -ntp -q $G || { sleep 15; mvn -B -ntp -q -U $G; } || { sleep 30; mvn -B -ntp -q -U $G; }
+          mvn -B -ntp -q -DskipTests compile
+          mvn -B -ntp -q org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath -Dmdep.includeScope=runtime -Dmdep.outputFile="$RUNNER_TEMP/cp.txt"
+          cd ..
+          CP="jvm/target/classes:$(cat "$RUNNER_TEMP/cp.txt")"
+          javac -d "$RUNNER_TEMP/jvm-bench" -cp "$CP" bench/latency/jvm/com/xtarwall/xdefend/LatencyBench.java
+          java -cp "$RUNNER_TEMP/jvm-bench:$CP" com.xtarwall.xdefend.LatencyBench --out "$RUNNER_TEMP/results-jvm.json"
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+      - name: .NET (net10.0, Release)
+        env:
+          DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+          DOTNET_NOLOGO: "1"
+        run: |
+          dotnet --list-sdks
+          dotnet restore bench/latency/dotnet/LatencyBench.csproj || { sleep 15; dotnet restore bench/latency/dotnet/LatencyBench.csproj; }
+          dotnet run -c Release --no-restore --project bench/latency/dotnet/LatencyBench.csproj -- --out "$RUNNER_TEMP/results-dotnet.json"
       - name: Table
         run: node bench/latency/table.mjs "$RUNNER_TEMP" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
