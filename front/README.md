@@ -14,8 +14,11 @@ request goes through); block answers a match `403` before it reaches your app, a
 
 **These pieces forward traffic.** The guard itself has no network code. The proxy, the Cloudflare Worker and the Lambda
 origin forwarder are proxies: they open connections to the **one** upstream you configure, and to nothing else. They
-live here in `front/`, apart from the library files, and they are not part of the npm package yet. Use the container
-image, or copy the file you need next to `@xtarwall/xdefend` (keep `front/shared.js`, `front/traps.js` and `front/traps-core.js` beside it).
+live here in `front/`, apart from the library files. From the next tagged release, the reverse proxy and forward-auth
+ship in the npm package as the `xdefend-front` command, but `import "@xtarwall/xdefend"` never loads them: the library
+you import still has no network code. They also ship as the image `ghcr.io/xtarwall/xdefend-front`. For the cloud
+adapters (Lambda, Cloud Functions, Azure Functions, the Worker), copy the file you need next to `@xtarwall/xdefend`
+(keep `front/shared.js`, `front/traps.js` and `front/traps-core.js` beside it).
 
 **It complements a cloud WAF; it does not replace one.** AWS WAF, Google Cloud Armor, Azure WAF and Cloudflare's WAF
 filter at the network edge with managed rule sets, bot controls and DDoS protection. XDefend adds XDefend's own rules
@@ -72,13 +75,29 @@ Blocks and holds live in memory per process: per container, per Lambda execution
 
 ## Reverse proxy (any host)
 
+Three ways to run the same proxy:
+
 ```sh
+# 1. npm (Node 20+): the xdefend-front command (in @xtarwall/xdefend from the next tagged release after 0.1.10)
+XDEFEND_UPSTREAM=http://127.0.0.1:8000 npx -p @xtarwall/xdefend xdefend-front
+#    or: npm install @xtarwall/xdefend, then XDEFEND_UPSTREAM=... npx xdefend-front
+
+# 2. the image (appears on ghcr.io from the next tagged release; linux/amd64 and linux/arm64)
+docker run -p 8080:8080 --read-only --cap-drop ALL -e XDEFEND_UPSTREAM=http://your-app:8000 ghcr.io/xtarwall/xdefend-front:0
+
+# 3. build the image yourself from a checkout
 docker build -f front/proxy/Dockerfile -t xdefend-front .
 docker run -p 8080:8080 -e XDEFEND_UPSTREAM=http://your-app:8000 xdefend-front
 ```
 
-Or without Docker, from a checkout: `XDEFEND_UPSTREAM=http://127.0.0.1:8000 node front/proxy/server.js`. The compose
+Or straight from a checkout: `XDEFEND_UPSTREAM=http://127.0.0.1:8000 node front/proxy/server.js`. The compose
 example puts it in front of a Python app: `docker compose -f front/proxy/docker-compose.example.yml up --build`.
+
+The image runs as the non-root user `node`, carries no Node package manager (npm, npx and corepack are removed; the Debian
+base keeps its own apt/dpkg), takes its settings from environment variables
+only (nothing secret is built in), works with a read-only root file system, and has a `HEALTHCHECK` on
+`XDEFEND_HEALTH_PATH`. Each release image is built for both platforms, smoke-tested by its pushed digest, and has a
+build provenance attestation: `gh attestation verify oci://ghcr.io/xtarwall/xdefend-front:<version> --repo xtarwall/xdefend`.
 
 | Variable | Default | |
 |---|---|---|
@@ -195,7 +214,7 @@ in the same process: they never see the response as it is sent, and the platform
 proxy container for those. The Node wrappers also take `opts.env` (an object with the same names) in place of
 `process.env`; `guardOptions` passed in code still win over the environment.
 
-The image: official Node 24 LTS Alpine, pinned by digest, runs as the `node` user, no `npm install` (no dependencies),
+The image: official Node 24 LTS slim (Debian), pinned by digest, runs as the `node` user, no `npm install` (no dependencies),
 a `HEALTHCHECK` on the health path.
 
 ## Forward-auth: the proxy you already run asks
@@ -209,7 +228,8 @@ docker run -e XDEFEND_FRONT_MODE=auth -e XDEFEND_AUTH_PROXY=nginx -e XDEFEND_TRU
   -e XDEFEND_MODE=observe xdefend-front
 ```
 
-Or without Docker: `XDEFEND_AUTH_PROXY=caddy XDEFEND_TRUSTED_PROXIES=loopback node front/auth/server.js`.
+Or without Docker: `XDEFEND_FRONT_MODE=auth XDEFEND_AUTH_PROXY=caddy XDEFEND_TRUSTED_PROXIES=loopback npx -p @xtarwall/xdefend xdefend-front`
+(from the next tagged release), or from a checkout `XDEFEND_AUTH_PROXY=caddy XDEFEND_TRUSTED_PROXIES=loopback node front/auth/server.js`.
 
 **What it checks: the path, the query, the headers and the decoys. Not the body.** Proxies do not send the request
 body to an auth endpoint, so body rules (SQL injection or SSRF in a JSON body, and so on) never run in this mode. For

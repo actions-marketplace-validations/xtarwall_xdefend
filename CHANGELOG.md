@@ -2,6 +2,83 @@
 
 ## Unreleased
 
+- **The front door is publishable: an npm command and a container image (W8A).** Nothing is published until the next
+  tagged release.
+  - npm: `@xtarwall/xdefend` now carries the reverse proxy and forward-auth as the `xdefend-front` command
+    (`npx -p @xtarwall/xdefend xdefend-front`, `XDEFEND_FRONT_MODE=proxy|auth`, settings by environment variables as
+    before). The `files` list adds the eight front-door files it runs and front/README.md; tests, the cloud adapters and
+    the Dockerfile stay out. `import "@xtarwall/xdefend"` never loads them, so the library still has no network code.
+    New `front/test/package.test.js`: `npm pack`, an offline install of the tarball into an empty folder, then the
+    command in block mode in front of a 127.0.0.1 app (health 200, an ordinary request passes, `/.env` and a SQL
+    injection probe 403 and never reach the app, clean stop on SIGTERM). Runs in the Front door workflow on Node 20/22/24.
+  - Image: front/proxy/Dockerfile moves to `node:24-slim` pinned by its multi-arch digest, removes npm / npx / corepack
+    from the image, and adds OCI labels. `scripts/front-image-smoke.sh` is the one smoke test for pull requests and
+    releases: user `node`, no package manager, `--read-only --cap-drop ALL --security-opt no-new-privileges`, the
+    HEALTHCHECK reports healthy, block-mode answers, blocked requests never reach the app, clean stop.
+  - New workflow `release-front-image.yml` (the XWatch image pattern): on a pull request it builds and smokes linux/amd64
+    and linux/arm64 on native runners; only on a `vX.Y.Z` tag that matches package.json (never the moving `v1` tag) it
+    pushes each platform by digest, smokes that digest, joins them into `ghcr.io/xtarwall/xdefend-front:<version>` and
+    `:0`, attests it, and never overwrites a released version.
+- **Console reporting + slam in the PHP core (XD039; Composer `xtarwall/xdefend`, needs 0.1.11).** Still no network
+  code in `php/src` (a test scans it for sockets, curl and URL reads, and for any use of the console package).
+  - `'reporter' => $r` takes an `XDefend\Reporter` (attach / event / trap / tick / pull / drain): each rule match as a
+    PII-light array (path from the raw target, every raw or encoded `;params` cut) and answers applied only through
+    its `XDefend\Sink` after the reporter verified them, bounded again (mode, console toggles, at most 1,000 blocks
+    for 1 s .. a day in their own table, never under the shared store's decoy-block caps, and with `'trap' => ['slam' => true]` the slam list). New: `pull()`, `drain()`, `slam()`,
+    `consoleDisabled()`, `local()`. `consoleUrl` / `orgId` / `tripKey` / `fetch` stay refused; `trap.slam` is no
+    longer refused.
+  - Slam as guard.js and the Go / JVM / Rust / Ruby ports, `conformance/slam-cases.json` replayed whole; folds from a
+    V8 case table (`php/resources/case.txt`, `gen-case.mjs`), so `php -n` folds İ and final sigma as JS does. Any
+    rule-engine error while a slammed rule covers the request is 403 whatever the toggles; an unbuilt request too.
+  - Under a slammed body rule observe mode applies the block-mode body refusals (413 / 415 / 403), also for a body cut
+    at maxBody, nested past 10,000 or cyclic, an opaque binary body or part, a short body or no input (new adapter mark
+    `bodyUnread`), and when an operator toggle dropped that answer. body.unscanned and response tripwire hits reach
+    the reporter too; an identity deny never does.
+  - Console state is carried across requests (PHP-FPM / mod_php / CGI) through the shared store (one `console`
+    record, merged per field under its lock, with a 7-day life); console blocks have their own table (checked next to
+    the decoy blocks, never in a source's record, never using its room; a local block is always exported), and a slam
+    keeps its raw path so a reload never decodes it twice. A path slam also covers the front controller
+    (`/index.php/admin`, dot segments and `%2e%2e` resolved first, the rest after every `*.php` segment). The shared
+    store refuses a record over 256 KB instead of storing one that reads back empty. Without a store there `onError`
+    is told once.
+  - New Composer package **`xtarwall/xdefend-console` 0.1.0** (php/console, needs `xtarwall/xdefend` >= 0.1.11 and
+    ext-curl; not on Packagist yet): `XDefend\Console\Reporter` and `DecoyReporter`, sent at shutdown after the
+    response within one deadline; no proxy, no redirect, http/https only, identity encoding, 1 MB cut; reserved pull
+    slot; pull gate, watermarks, coalescing windows, retries (same event id) and drop counts in the shared store under
+    its lock, so PHP-FPM never pulls or POSTs on every request (a store that fails or a pull record that cannot be
+    read means no pull and no answer applied, never a pull per request). The event and decoy records stay under
+    their byte budget (each network a byte share as well as a row share; the decoy retry queue counted in bytes;
+    decoyId cut at 128). CI checks the console's declared core floor.
+
+- **Console reporting + slam in the Ruby core (XD038; gem `xdefend`, needs 0.1.11).** Still no network code in the gem
+  (a test scans `lib/` and what `require "xdefend"` loads).
+  - `reporter:` takes an object with attach / event / tick / pull / drain (optional trap): it gets each rule match as a
+    PII-light Hash (path from the raw target, every `;params` cut; a target rebuilt from PATH_INFO without REQUEST_URI
+    is cut at its first `;`) and applies only answers it verified through its sink (mode, console toggles, at most 1,000
+    blocks for 1 s .. a day, and with `trap: { slam: true }` the slam list). New: `pull`, `drain`, `slam`,
+    `console_disabled`; `local` is false with a reporter. `console_url` / `org_id` / `trip_key` on the guard are refused.
+  - Slam as guard.js and the Go / JVM / Rust ports: readings R1/R2 plus both raw `;params` readings, folds F1
+    (JS toLowerCase, İ and final sigma) / F2 / F3, EXACT path + method (HEAD hits a GET slam), a slammed rule forced in
+    observe mode, unreadable targets refused while a slam is active, `rule_slammed` once per id, trap events one per
+    (kind, source, slam) a minute, drops told once a second. `conformance/slam-cases.json` is replayed whole.
+  - Under a slammed body rule observe mode applies the block-mode body refusals (413 / 415 / 403), also for a body cut
+    at max_body, too deep or cyclic, an opaque binary body or multipart part, a read error, a body already consumed or
+    shorter than its Content-Length, and when an operator toggle dropped that answer. body.unscanned and response
+    tripwire hits (rule `response.tripwire`) reach the reporter too; an identity deny never does.
+- **New gem `xdefend-console` 0.1.0 (ruby/console, XD038): the console plug-in for the Ruby guard, the only XDefend for
+  Ruby code that talks to the network.** Depends on `xdefend` >= 0.1.11 (publish the core first; CI checks the
+  console's core dependency is not older than ruby/lib/xdefend/version.rb).
+  - `XDefend::Console::Reporter`: signed events / pulls / trap events, answers applied only when the one signature
+    header verifies over the exact body (constant time), inside +-300 s, at most 1 MB declared and actual, for our org;
+    per-field watermarks and one early re-pull; coalescing per (rule, action, guard source key) with the two-tier share
+    (5,000 / 312 per /24|/48 / 500 per /16|/32); max_in_flight - 1 slots for events and trap events in one FIFO with
+    hand-off, the pull on its own thread and slot (tested with a stalled event transport); one batch per entry, retries
+    keep the event id; drops told once a second off the request path.
+  - `XDefend::Console::DecoyReporter`: windows 5,000 / 312 / 500, outstanding 256 / 16 / 25 + 16 quiet slots,
+    uncoalesced touches 2/s per network (burst 4), 50/s in all, 10/s quiet reserve; 4 retries within 20 s.
+  - Net::HTTP with no proxy, no redirects, Accept-Encoding identity and ONE deadline over the whole call incl. the body
+    (a watchdog closes the socket; loopback trickle test). A forked child starts with fresh locks and empty queues.
+
 - **Console reporting + slam in the Rust core (XD037; crate `xdefend`, needs 0.6.0: new public fields on `Options` and
   `Trap`).** Still no network code in the crate (a test scans `src/` and the dependencies).
   - `Options::reporter` takes a `Reporter` (attach / event / tick / pull / drain, optional trap): it gets each rule
@@ -102,6 +179,41 @@
   inside the window is not reported again (the console already has it, and the source is blocked locally either way).
   Touches dropped at a cap reach `onError` at most once a second with a count, never from inside `trip()` (the request
   path); the old per-touch `onError` on the outstanding and retry-wait caps is gone.
+- **New package `Xtarwall.XDefend.Console` 0.1.0 (dotnet/src/Xtarwall.XDefend.Console, XD036 part 2): the console
+  plug-in for the .NET guard, the only XDefend code for .NET that talks to the network.** Needs the core with the
+  `IReporter` API (the .NET core is now 0.1.11 in the tree; publish `Xtarwall.XDefend` 0.1.11 first. CI fails when the core version is
+  below the console's floor or the packed console nupkg depends on an older core).
+  - `ConsoleReporter` (`Options.Reporter`): signed events / pulls / trap events, answers applied only when the one
+    signature header verifies over the exact body, inside +-300 s, at most 1 MB declared and read, for our org;
+    per-field watermarks and one early re-pull; coalescing per (rule, action, guard source key) with the two-tier share
+    (5,000 / 312 / 500); MaxInFlight - 1 slots for events and trap events in one FIFO with slot hand-off and the last
+    slot kept for the pull (async sends: a stalled event POST never delays the pull; test); one batch per entry; retries
+    keep the event id; drops told once a second off the request path. A trap event's ref is JSON null when no one slam
+    proved it, and an empty path is left out (as console.js).
+  - `DecoyReporter`: raw-trip-key signed touch reports, path from the raw target without query or `;params` (a decoded
+    `decoy_hit` path is cut at its first ';'); windows 5,000 / 312 / 500, outstanding 256 / 16 / 25 with 16 quiet slots,
+    uncoalesced touches rate-bounded (2/s burst 4, 50/s, 10/s quiet reserve), 4 retries within 20 s.
+  - `HttpTransport`: `UseProxy = false`, `AllowAutoRedirect = false`, one deadline over the whole exchange including
+    the answer body (loopback trickle test), at most 1 MB + 1 byte read.
+- **.NET core fixes (XD036 review):** `XDefend.ReportPath(target)` is public (decoy touch paths); a declared plain or
+  multipart body that gave no bytes (an outer layer consumed the stream) or ended short of its Content-Length counts as
+  unread under a slammed body rule (403, as Go and Python); a one-element list in a console number reads as JS
+  `Number([x])` (`[true]` is NaN, `[[5]]` is 5).
+- **.NET: console reporting and slam in the core (XD036, part 1).** `Xtarwall.XDefend` gains `IReporter`
+  (`Attach` / `Event` / `Tick` / `Pull` / `Drain`, optional `ITrapReporter.Trap`), `ReporterSink`, `ReportInfo`,
+  `TrapInfo`, `Options.Reporter`, `Trap.Slam` and `Trap.CaseSensitivePaths`, and applies verified console answers as
+  the JVM / Go / JS guards do: mode (never block with AllowBlock false), console toggles only, at most 1,000 blocks for
+  consoleBlockSeconds (JS `Number()` for the value), and the slam list (parse bounds, every reading and fold; F1 is JS
+  `toLowerCase` written out, with İ to i + U+0307 and the final sigma, because .NET's `ToLowerInvariant` has neither,
+  and F2/F3 use the Unicode simple mapping for İ / ı, which .NET's invariant casing leaves unchanged), unreadable-target
+  and absolute-form refusals, a slam method limits its rule, observe-mode body refusals under a slammed body-reading rule
+  (a cut or unreadable body, a body left unread by a disabled body.* toggle, an opaque binary body or multipart part, a
+  part-way read failure), `slam_ineffective` once per slam, trap events coalesced one per (kind, source, slam) a minute
+  with drops told once a second. Paths sent to the reporter are built from the raw target with `;params` cut before
+  decoding (raw or encoded `;`). A response tripwire hit is reported as rule `response.tripwire`. With a reporter,
+  `body.unscanned` reaches it once per request even with no `OnEvent` sink. `Js.fromJava` stops at a too-deep stack
+  (a deep or cyclic parsed body is read as unreadable, never a crash). Still no network code: a test asserts the core
+  references no networking assembly and names no networking type. `conformance/slam-cases.json` is replayed whole.
 - **JVM: console reporting and slam in the core (XD034, part 1).** `com.xtarwall:xdefend` gains the `Reporter` interface
   (`attach` / `event` / `tick` / `pull` / `drain`, optional `TrapReporter.trap`), `Options.reporter`, `Trap.slam` and
   `Trap.caseSensitivePaths`, and applies verified console answers exactly as guard.js / go/reporter.go do: mode (never

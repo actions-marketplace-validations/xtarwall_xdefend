@@ -7,6 +7,8 @@ Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Xtarwall.XDefend", "src\Xta
 EndProject
 Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Xtarwall.XDefend.Tests", "tests\Xtarwall.XDefend.Tests\Xtarwall.XDefend.Tests.csproj", "{6B1C9C4E-1C1A-4C55-9E21-3A1B5E0C0002}"
 EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Xtarwall.XDefend.Console", "src\Xtarwall.XDefend.Console\Xtarwall.XDefend.Console.csproj", "{6B1C9C4E-1C1A-4C55-9E21-3A1B5E0C0003}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -21,5 +23,9 @@ Global
 		{6B1C9C4E-1C1A-4C55-9E21-3A1B5E0C0002}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{6B1C9C4E-1C1A-4C55-9E21-3A1B5E0C0002}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{6B1C9C4E-1C1A-4C55-9E21-3A1B5E0C0002}.Release|Any CPU.Build.0 = Release|Any CPU
+		{6B1C9C4E-1C1A-4C55-9E21-3A1B5E0C0003}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{6B1C9C4E-1C1A-4C55-9E21-3A1B5E0C0003}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{6B1C9C4E-1C1A-4C55-9E21-3A1B5E0C0003}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{6B1C9C4E-1C1A-4C55-9E21-3A1B5E0C0003}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 EndGlobal

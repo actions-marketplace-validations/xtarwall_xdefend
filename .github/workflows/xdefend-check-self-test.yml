@@ -162,6 +162,35 @@ jobs:
           XDEFEND_REQUIRE_FRAMEWORKS=1 php tests/run.php
       - name: The PHP IDNA table is the JVM one (generated from go/idna_table.go)
         run: cmp php/resources/idna.txt jvm/src/main/resources/com/xtarwall/xdefend/idna.txt
+      - name: PHP console package (xtarwall/xdefend-console, ext-curl) against the core in this checkout
+        working-directory: php/console
+        run: |
+          php -r 'exit(function_exists("curl_multi_init") ? 0 : 1);'
+          php tests/run.php
+          composer validate --strict --no-check-lock
+      - name: The console's DECLARED core floor is not older than the core version (lower bound only, never a range max)
+        run: |
+          python3 - <<'PY'
+          import json, re, sys
+          core = json.load(open("package.json"))["version"]  # the repo tag Packagist reads for xtarwall/xdefend
+          req = json.load(open("php/console/composer.json"))["require"].get("xtarwall/xdefend")
+          if not isinstance(req, str):
+              sys.exit("php/console/composer.json does not require xtarwall/xdefend")
+          lows = []
+          for alt in req.split("||"):  # every alternative's lower bound; the floor is the LOWEST of them, never a max
+              first = alt.strip().split()[0] if alt.strip() else ""
+              m = re.fullmatch(r"(?:>=|\^|~)?v?(\d+)\.(\d+)\.(\d+)", first)
+              if not m:
+                  sys.exit("cannot read a lower bound from xtarwall/xdefend " + repr(req))
+              lows.append(tuple(int(x) for x in m.groups()))
+          floor = min(lows)
+          have = tuple(int(x) for x in core.split("-")[0].split("."))
+          if floor < have:
+              sys.exit("xtarwall/xdefend-console requires xtarwall/xdefend " + req + ", older than the core " + core)
+          if floor < (0, 1, 11):
+              sys.exit("xtarwall/xdefend-console needs the core with XDefend\\Reporter (0.1.11+), declares " + req)
+          print("console floor", ".".join(map(str, floor)), ">= core", core)
+          PY
 
   # the APCu store against the REAL extension (XDefend 0.1.8 item 3): the store tests, the replay counter and a php -S
   # run (one process, so APCu carries state across its fresh-per-request PHP states). XDEFEND_REQUIRE_APCU=1 makes a
@@ -223,6 +252,13 @@ jobs:
           bundle exec ruby -Ilib test/frameworks/test_rails.rb
           bundle exec ruby -Ilib test/frameworks/test_sinatra.rb
           gem build xdefend.gemspec
+      - name: Ruby console gem (xdefend-console) against the core in this checkout
+        working-directory: ruby
+        run: |
+          bundle exec ruby -Ilib -Iconsole/lib -e 'Dir["console/test/test_*.rb"].sort.each { |f| require File.expand_path(f) }'
+          # the console's core dependency is never older than the core version in this checkout
+          ruby -Ilib -Iconsole/lib -e 'require "xdefend/version"; s = Gem::Specification.load("console/xdefend-console.gemspec"); d = s.dependencies.find { |x| x.name == "xdefend" }; min = d.requirement.requirements.map { |_, v| v }.max; abort("xdefend-console depends on xdefend #{d.requirement}, core is #{XDefend::VERSION}") if min < Gem::Version.new(XDefend::VERSION)'
+          cd console && gem build xdefend-console.gemspec
 
   dotnet:
     runs-on: ubuntu-latest
@@ -249,7 +285,35 @@ jobs:
           dotnet build Xtarwall.XDefend.sln -c Release --no-restore
           dotnet test Xtarwall.XDefend.sln -c Release --no-build --logger "console;verbosity=normal"
           dotnet pack src/Xtarwall.XDefend/Xtarwall.XDefend.csproj -c Release --no-build -o "$RUNNER_TEMP/nupkg"
+          dotnet pack src/Xtarwall.XDefend.Console/Xtarwall.XDefend.Console.csproj -c Release --no-build -o "$RUNNER_TEMP/nupkg"
           ls -l "$RUNNER_TEMP/nupkg"
+      - name: The core carries the console package's API (core version >= console floor, packed dependency too)
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          core = re.search(r"<Version>([^<]+)</Version>", open("dotnet/src/Xtarwall.XDefend/Xtarwall.XDefend.csproj").read())
+          dep = re.search(r"<XDefendCoreMinVersion>([^<]+)</XDefendCoreMinVersion>", open("dotnet/src/Xtarwall.XDefend.Console/Xtarwall.XDefend.Console.csproj").read())
+          if not core or not dep:
+              sys.exit("could not read the core <Version> or the console's <XDefendCoreMinVersion>")
+          c, d = core.group(1).strip(), dep.group(1).strip()
+          v = lambda s: tuple(int(x) for x in s.split("-")[0].split("."))
+          # the console packs a dependency on the in-tree core <Version> (ProjectReference): that core must carry the API
+          if v(c) < v(d):
+              sys.exit("core <Version> " + c + " is older than Xtarwall.XDefend.Console XDefendCoreMinVersion " + d + ": the packed console would depend on a core without its API")
+          import glob, zipfile
+          pk = glob.glob(os.path.join(os.environ["RUNNER_TEMP"], "nupkg", "Xtarwall.XDefend.Console.*.nupkg"))
+          if len(pk) != 1:
+              sys.exit("expected one packed Xtarwall.XDefend.Console nupkg, found " + str(pk))
+          z = zipfile.ZipFile(pk[0])
+          spec = z.read([n for n in z.namelist() if n.endswith(".nuspec")][0]).decode("utf-8")
+          deps = re.findall(r'<dependency id="Xtarwall\.XDefend" version="\[?([0-9][^",\]\)]*)', spec)
+          if not deps:
+              sys.exit("the packed console nuspec has no Xtarwall.XDefend dependency")
+          for x in deps:
+              if v(x) < v(d):
+                  sys.exit("the packed console depends on Xtarwall.XDefend >= " + x + ", older than its floor " + d)
+          print("core", c, ">= console floor", d, "; packed console depends on Xtarwall.XDefend >=", ", ".join(sorted(set(deps))))
+          PY
 
   action:
     runs-on: ubuntu-latest

@@ -334,7 +334,8 @@ public class ConformanceTests
     {
         var banned = new[] { "System.Net.Http", "System.Net.Sockets", "HttpClient", "WebRequest", "WebClient", "Socket", "TcpClient", "UdpClient", "Dns.", "System.Net.WebSockets" };
         var hits = new List<string>();
-        foreach (var f in Directory.EnumerateFiles(Path.Combine(Root(), "dotnet", "src"), "*.cs", SearchOption.AllDirectories))
+        // the core only: dotnet/src/Xtarwall.XDefend.Console is the separate opt-in package that talks to the console
+        foreach (var f in Directory.EnumerateFiles(Path.Combine(Root(), "dotnet", "src", "Xtarwall.XDefend"), "*.cs", SearchOption.AllDirectories))
         {
             string text = File.ReadAllText(f);
             foreach (var b in banned) if (text.Contains(b, StringComparison.Ordinal)) hits.Add(f + ": " + b);

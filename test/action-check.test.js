@@ -317,8 +317,10 @@ test("wiring: tests, fixtures and examples are not read; guard.decide() is not a
 test("wiring on this repo's own root: nothing from test/ or console/test/ is read", () => {
   // front/ holds the front-door adapters, which do run a guard (proxy, Worker, cloud wrappers): left out here, so this
   // checks that the library itself mounts none. rust/console (crate xdefend-console) names the crate in its Cargo.toml
-  // and this check does not read Rust wiring yet, so it would only ever read "unclear" there: left out too
-  const r = scan(repo, undefined, { ignore: ["front", "rust/console"] });
+  // and this check does not read Rust wiring yet, so it would only ever read "unclear" there: left out too; ruby/console
+  // (gem xdefend-console) depends on the gem xdefend in its gemspec and shows a mount line in its README: the same;
+  // php/console (Composer xtarwall/xdefend-console) requires xtarwall/xdefend and its README points at a mount: the same
+  const r = scan(repo, undefined, { ignore: ["front", "rust/console", "ruby/console", "php/console"] });
   assert.ok(r.testsSkipped >= 2);
   for (const g of r.guards) assert.doesNotMatch(g.file, /(?:^|\/)test\//, g.file);
   assert.equal(summarize(r).wired, "no", "the library defines the guard but mounts none");

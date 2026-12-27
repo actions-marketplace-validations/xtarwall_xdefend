@@ -872,11 +872,22 @@ final class SharedState
         return (int) max(60, min(self::MAX_TTL, ceil($left) + 60));
     }
 
+    /** the record to store; a record over MAX_BYTES is refused (a throw: nothing is written) instead of being stored
+     *  and later read back as empty (XD039C M2) */
     private static function encode(array $t): string
     {
         $t['v'] = self::VERSION;
-        return (string) json_encode($t, JSON_PRESERVE_ZERO_FRACTION);
+        $s = json_encode($t, JSON_PRESERVE_ZERO_FRACTION);
+        if ($s === false) {
+            throw new \RuntimeException('shared state record cannot be encoded'); // never write an empty record
+        }
+        if (strlen($s) > self::MAX_BYTES) {
+            throw new \RuntimeException(self::OVERSIZE);
+        }
+        return $s;
     }
+
+    public const OVERSIZE = 'xdefend shared state: a record over ' . self::MAX_BYTES . ' bytes was refused; not written';
 
     private function decode(string $s): ?array
     {
@@ -895,8 +906,23 @@ final class SharedState
         return $t;
     }
 
+    private bool $unusableSeen = false;
+
+    /** whether a record read since the last clearUnusable() was unusable (over MAX_BYTES or unreadable) and read as
+     *  empty: the console reporter never treats such a record as "no watermark yet" (XD039C M4) */
+    public function unusableSeen(): bool
+    {
+        return $this->unusableSeen;
+    }
+
+    public function clearUnusable(): void
+    {
+        $this->unusableSeen = false;
+    }
+
     private function unusable(string $msg): void
     {
+        $this->unusableSeen = true;
         self::tellOnce($this->reporter, $msg, $this);
     }
 

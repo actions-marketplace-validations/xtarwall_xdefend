@@ -714,12 +714,17 @@ internal static class Body
         internal readonly List<object> views;
         internal readonly bool ok;
         internal readonly string unread;
+        /// <summary>real binary bytes (the sniff found no text): never inspected (a slammed body-reading rule refuses them)</summary>
+        internal readonly bool opaque;
 
-        internal Info(List<object> v, bool ok, string unread)
+        internal Info(List<object> v, bool ok, string unread) : this(v, ok, unread, false) { }
+
+        internal Info(List<object> v, bool ok, string unread, bool opaque)
         {
             views = v;
             this.ok = ok;
             this.unread = unread;
+            this.opaque = opaque;
         }
     }
 
@@ -739,7 +744,7 @@ internal static class Body
         if (data.Length == 0) return new Info(null, true, unread);
         if (kind == "binary")
         {
-            if (sniff(data).Length == 0) return new Info(null, true, ""); // real binary bytes: never inspected nor size-limited
+            if (sniff(data).Length == 0) return new Info(null, true, "", true); // real binary bytes: never inspected nor size-limited
             kind = "any";
         }
         if (kind == "multipart") kind = "any";

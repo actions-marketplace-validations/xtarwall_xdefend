@@ -4,7 +4,8 @@ The XDefend guard inside ASP.NET Core apps: the same rules and the same answers 
 guards (`conformance/cases.json`, 100%), checked on raw HTTP bytes through a real Kestrel (`conformance/http-cases.json`).
 Observe mode by default (a match is reported, the request goes on); block mode answers 403 / 429 / 404 / 401 / 413 / 415
 itself. An error inside the guard never lets a request through silently: it is answered 403 in block mode and reported
-as `body.uninspectable` in observe mode (`OnError` is told). No network code.
+as `body.uninspectable` in observe mode (`OnError` is told). No network code (console reporting is a separate, opt-in
+plug-in: see below).
 
 Targets .NET 8, .NET 10 (LTS) and .NET 11. Package id `Xtarwall.XDefend`, on NuGet (or build from `dotnet/`):
 
@@ -182,6 +183,71 @@ builder.Services.AddXDefend(o => o.Mode(Mode.Block).ResponseTripwire(new[] { "CA
   never sees. Whatever body the app wrote is still scanned first, and a marker in it is refused (the 403 drops the header).
 - FAIL OPEN: an error inside the tripwire delivers the response (`OnError` told). `onTimeout` has no effect (the
   middleware never waits on a timer).
+
+## Console reporting and slam (opt-in, default off)
+
+The core package has NO network code. To report to the Xtarwall console and apply its verified answers, plug in a
+reporter: `new Options().Reporter(r)`, where `r` is an `IReporter`: your own, or `ConsoleReporter` from the separate
+package `Xtarwall.XDefend.Console` (in this repo under `src/Xtarwall.XDefend.Console`, not published to NuGet yet; the
+only XDefend code for .NET that talks to the network, see below). The guard hands it
+each rule match as a minimal `ReportInfo` (ip, asn, country, user agent, method, and the path without query or
+`;params`; never a body, query, cookie or other header), calls `Tick()` on every request so it can start a pull, and
+gives it, once, a `ReporterSink` whose `Apply` takes an answer the reporter already verified. The guard bounds every
+field again: `mode` (never block with `AllowBlock(false)`), `disable` (console toggles only), `block` (at most 1,000
+addresses for `blockSeconds`, 1..86,400, default 600) and `slam`.
+
+```csharp
+var guard = XDefend.Create(new Options()
+    .Reporter(myReporter)              // IReporter; also ITrapReporter to get slam actions
+    .Trap(new Trap().Slam(true)));     // SLAM: default off
+```
+
+**Slam** (only with a reporter and `Trap.Slam(true)`, never with `AllowBlock(false)`): a path or rule Xtarwall proved
+for your org is denied. The EXACT path with its one method (HEAD hits a GET slam) is answered 403 in any mode, compared
+over every reading of the request (decoded path, each `PathView`, the raw path with `;params` cut before decoding) and
+every case fold (JS `toLowerCase`, per code point, upper-then-lower; `Trap.CaseSensitivePaths(true)` compares as sent);
+never the paths below it. A slammed rule blocks in observe mode too; a slammed body-reading rule
+(`money.negative-amount`, `ssrf.metadata-host`) also refuses, in observe mode, a body the guard could not read whole
+(413 / 415 / 403 as block mode answers it). While a slam is active a target it cannot read whole (a raw `#`, a raw path
+past the path cap) is refused. `guard.Slam()` shows the slams in force, `guard.ConsoleDisabled()` the console toggles,
+`guard.Pull()` / `guard.Drain(ms)` reach the reporter, and `guard.Local` is true without one.
+
+### The console plug-in: `Xtarwall.XDefend.Console`
+
+```csharp
+using Xtarwall.XDefend.Console;
+
+var console = new ConsoleReporter(new ConsoleSettings {
+    ConsoleUrl = "https://console.example", OrgId = orgUuid, TripKey = tripKey });   // from the console
+var guard = XDefend.Create(new Options().Reporter(console).Trap(new Trap().Slam(true)));
+
+var decoys = new DecoyReporter(new DecoySettings { ReportUrl = reportUrl, OrgId = orgUuid, TripKey = tripKey });
+// a decoy_hit event carries the decoded path: everything from its first ';' is cut before it is sent
+new Options().OnEvent(e => decoys.Trip(e));   // or decoys.Trip(decoyId, new DecoyTouch { Ip = .., Url = rawTarget, .. })
+```
+
+- `ConsoleReporter` signs each event, pull (every `PullSeconds`, default 30, 0 = never) and trap event with
+  HMAC-SHA256 under a key derived from the trip key (`x-xtarwall-defend-signature: t=..,v1=..`). An answer (on any 200)
+  reaches the guard only when its one signature header verifies over the exact body bytes (constant time), inside
+  +-300 s, at most 1,000,000 bytes declared and read, for your org; each field (mode, disable, block with blockSeconds,
+  slam) applies only when not older than the newest answer that carried it, and a pull answer with an older field asks
+  for one early re-pull in 1 s.
+- Never in the request path: every call queues async work. At most `MaxInFlight` POSTs (default 16): events and trap
+  events share all but one slot in one FIFO with slot hand-off, and the pull keeps the last slot, so a console that
+  stalls event POSTs never delays the pull. Repeats of one (rule, action, source key: IPv6 by its /64) within
+  `CoalesceMs` (default 5 s) ride along as a count; at most 5,000 sources waiting, 312 per IPv4 /24 or IPv6 /48, 500 per
+  /16 or /32; one batch of an entry in flight; 429 / 5xx / unreachable retried 3 times (2, 4, 8 s) with the same event
+  id; at most 256 trap events waiting (retries 1, 2, 4 s, same id); drops reach `OnError` at most once a second.
+- `DecoyReporter` signs each touch with the raw trip key (`x-xtarwall-signature`); repeats of one (decoy, source key)
+  within 5 s are not sent again (5,000 / 312 / 500, non-IP sources never coalesced; past a full table a touch goes out
+  uncoalesced at 2/s per network, 50/s in all, with a 10/s reserve for a quiet network); 256 outstanding, 16 per /24 |
+  /48, 25 per /16 | /32, the last 16 kept for a network with none open; 4 retries within 20 s (Retry-After honoured).
+- `HttpTransport` (the default): `SocketsHttpHandler` with `UseProxy = false` and `AllowAutoRedirect = false` (no
+  environment proxy; a 3xx is the answer), one deadline over the whole exchange including the answer body (a console that
+  trickles its body is cut off at `TimeoutMs`, default 3 s), at most 1 MB + 1 byte read. Pass your own `ITransport` to
+  replace it. Settings are checked: https only (plain http only to localhost / 127.0.0.1 / [::1]), no user-info, an org
+  UUID, a trip key of at least 32 bytes; `Attach` refuses a second guard.
+- Needs the core with the `IReporter` API (`Xtarwall.XDefend` 0.1.11 or later).
 
 ## Events and the identity deny-list (both opt-in, default off)
 

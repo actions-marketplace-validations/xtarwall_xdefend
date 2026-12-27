@@ -4,12 +4,18 @@
 # Forward-auth (your nginx / Traefik / Caddy / Envoy asks it):
 #        docker run -e XDEFEND_FRONT_MODE=auth -e XDEFEND_AUTH_PROXY=nginx -e XDEFEND_TRUSTED_PROXIES=private xdefend-front
 #
-# Base: the official Node 24 LTS Alpine image, pinned by its multi-arch index digest (node:24-alpine as resolved on
-# 17 Dec 2026). Renew the digest when you take a newer Node: docker buildx imagetools inspect node:24-alpine
-FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f
+# Base: the official Node 24 LTS Debian slim image, pinned by its multi-arch index digest (node:24-slim as resolved on
+# 27 Dec 2026; linux/amd64 and linux/arm64). Renew the digest when you take a newer Node:
+#   docker buildx imagetools inspect node:24-slim
+# Config is by environment variables only; nothing secret is copied in. The root file system can be read-only
+# (docker run --read-only): the process writes nothing to disk.
+FROM node:24-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
 
 WORKDIR /app
 ENV NODE_ENV=production
+# no package manager in the running image: the proxy has no dependencies, so npm, npx and corepack are only attack surface
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+      /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg /opt/yarn-*
 # only what the proxy runs: the guard (no network code), the front-door helpers and the proxy. No npm install: there
 # are no dependencies. Files stay owned by root, so the process cannot rewrite them.
 COPY package.json index.js guard.js rules.js client.js feeds.js identity.js LICENSE NOTICE ./
@@ -17,6 +23,10 @@ COPY front/shared.js front/traps.js front/traps-core.js front/server.js front/
 COPY front/proxy/proxy.js front/proxy/server.js front/proxy/
 COPY front/auth/auth.js front/auth/server.js front/auth/
 
+LABEL org.opencontainers.image.source="https://github.com/xtarwall/xdefend" \
+      org.opencontainers.image.title="xdefend-front" \
+      org.opencontainers.image.description="XDefend front door: the request guard as a reverse proxy or forward-auth check in front of any app" \
+      org.opencontainers.image.licenses="Apache-2.0"
 USER node
 EXPOSE 8080
 STOPSIGNAL SIGTERM
