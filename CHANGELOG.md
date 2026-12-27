@@ -2,10 +2,11 @@
 
 ## Unreleased
 
-- **AVAD 0.2 level 1 in the PHP and Ruby packages** (as JS, Python, Go and Rust in #100, with that PR's review fixes from
+- **AVAD 0.2 level 1 in the PHP, Ruby and Java/Kotlin packages** (as JS, Python, Go and Rust in #100, with that PR's review fixes from
   the start). PHP: `XDefend\Avad::toAvad`, `Identity::avadIdentity`, option `eventIdentity`. Ruby: `XDefend.to_avad`,
-  `XDefend.avad_identity`, option `event_identity` / `eventIdentity`. Decoy events gain `decoyKind` (`route`, `canary`;
-  PHP honey reads `honey`); an event whose raw target carries a path parameter gains `reportPath` (cut from the raw
+  `XDefend.avad_identity`, option `event_identity` / `eventIdentity`. JVM: `Avad.toAvad(Event)`, `Identity.avadIdentity` (record
+  `AvadIdentity`), `Options.eventIdentity`, and `Event.decoyKind()` / `reportPath()` / `identity()`. Decoy events gain `decoyKind` (`route`, `canary`;
+  PHP and JVM honey reads `honey`); an event whose raw target carries a path parameter gains `reportPath` (cut from the raw
   target; `toAvad` exports it); with `eventIdentity` set, events (not response tripwires) carry `identity`. The hook is
   synchronous and off by default: a throw, a non-array / non-Hash answer (a Generator, Fiber, Thread, Enumerator or
   promise is never run, joined or awaited) or a wrong shape gives no identity and one onError. Both ports replay
