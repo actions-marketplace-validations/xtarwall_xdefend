@@ -90,6 +90,7 @@ module XDefend
       raise ArgumentError, "xdefend: #{given.join(', ')}: the Ruby decoy guard is local-only; leave them out" unless given.empty?
       raise ArgumentError, "xdefend: unknown option(s): #{o.keys.join(', ')}" unless o.empty?
       g = ->(h, k) { h[k] || h[k.to_sym] }
+      (routes || []).each { |r| DecoyGuard.refuse_non_canonical_route(g.call(r, "path")) }
       @routes = (routes || []).map { |r| [g.call(r, "path"), g.call(r, "decoyId")] }.to_h
       # the same routes by their canonical spelling (XD042, canonical_path)
       @canon = (routes || []).map { |r| [DecoyGuard.canonical_path(g.call(r, "path")), g.call(r, "decoyId")] }.to_h
@@ -122,6 +123,19 @@ module XDefend
 
     def t
       @now ? @now.call : Process.clock_gettime(Process::CLOCK_REALTIME, :float_millisecond)
+    end
+
+    # XD042B: a decoy route whose canonical form is not the route itself is refused at config time: the canonical lookup
+    # would make it trap that other path ("/..;/" -> "/", "/.;/admin" -> "/admin"). The same rule and message in all 8
+    # ports and the front door (conformance/decoy-path-cases.json routeChecks). Compared byte for byte.
+    def self.refuse_non_canonical_route(path)
+      r = path.to_s
+      c = canonical_path(r)
+      return if c.b == r.b
+      q = ->(v) { JSON.generate(v.dup.force_encoding(Encoding::UTF_8).scrub) }
+      raise ArgumentError, "decoy guard: route #{q.call(r)} is not a plain path: it resolves to #{q.call(c)} (dot segments, ';' parameters, " \
+                           "repeated '/' and %XX of unreserved characters are resolved before matching), so requests to #{q.call(c)} would be " \
+                           "trapped; configure the resolved path itself"
     end
 
     # XD042: the ONE decoy-path canonical form, the same in all 8 ports (conformance/README.md "Decoy path canonical form",

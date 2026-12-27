@@ -140,6 +140,9 @@ impl DecoyGuard {
 
     /// `new` that returns the config error (a bad canary location, one value with two locations) instead of panicking.
     pub fn try_new(o: DecoyOptions) -> Result<DecoyGuard, String> {
+        for r in &o.routes {
+            refuse_non_canonical_route(&r.path)?;
+        }
         let bs = if o.block_seconds.is_nan() { 0.0 } else { o.block_seconds };
         // sha256 -> (decoyId, location). Refused HERE, at config time: a location not on the list, and the same sha256
         // given two different locations (None counts as one: a hit would be ambiguous). Same sha256 + same location is fine.
@@ -392,6 +395,23 @@ pub fn mint_canaries(locations: &[&str], opts: &MintOptions) -> Result<MintedCan
 /// (an encoded %3B stays literal); decode ONLY an unreserved escape (%61 -> a), one pass; drop "" and "." segments, ".."
 /// pops one (never above the root); a trailing '/' when the LAST segment (after cut and decode) is "", "." or "..".
 /// %2F, %5C, a backslash and %3B never become structure. A path not starting with '/' is left as it is. Case is kept.
+/// XD042B: a decoy route whose canonical form is not the route itself is refused at config time: the canonical lookup
+/// would make it trap that other path ("/..;/" -> "/", "/.;/admin" -> "/admin"). The same rule and message in all 8 ports
+/// and the front door (conformance/decoy-path-cases.json routeChecks).
+fn refuse_non_canonical_route(r: &str) -> Result<(), String> {
+    let c = canonical_decoy_path(r);
+    if c == r {
+        return Ok(());
+    }
+    let q = |v: &str| crate::json::JsValue::Str(v.to_string()).to_json();
+    Err(format!(
+        "decoy guard: route {} is not a plain path: it resolves to {} (dot segments, ';' parameters, repeated '/' and %XX of unreserved characters are resolved before matching), so requests to {} would be trapped; configure the resolved path itself",
+        q(r),
+        q(&c),
+        q(&c)
+    ))
+}
+
 pub fn canonical_decoy_path(p: &str) -> String {
     if !p.starts_with('/') {
         return p.to_string();

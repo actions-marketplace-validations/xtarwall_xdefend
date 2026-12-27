@@ -28,3 +28,21 @@ T::test('decoy path (XD042): %2F, %5C, a backslash and %3B never become structur
     T::eq(DecoyGuard::canonicalPath('/a%2Fb%5Cc\\d%3Be'), '/a%2Fb%5Cc\\d%3Be');
     T::eq(DecoyGuard::canonicalPath('/%2561'), '/%2561');
 });
+
+T::test('decoy path (XD042B): a route that is not already canonical is refused at config time, as in JavaScript', static function (): void {
+    $d = json_decode((string) file_get_contents(XDEFEND_REPO . '/conformance/decoy-path-cases.json'), true, 512, JSON_THROW_ON_ERROR);
+    T::ok(count($d['routeChecks']) >= 40, 'routeChecks count');
+    foreach ($d['routeChecks'] as [$path, $refused]) {
+        $err = null;
+        try {
+            new DecoyGuard(['routes' => [['decoyId' => 'd-check', 'path' => $path]]]);
+        } catch (\InvalidArgumentException $e) {
+            $err = $e->getMessage();
+        }
+        if ($refused) {
+            T::ok($err !== null && str_starts_with($err, 'decoy guard: route ' . json_encode($path, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . ' '), 'refused: ' . $path . ' got ' . var_export($err, true));
+        } else {
+            T::eq(null, $err, 'accepted: ' . $path);
+        }
+    }
+});

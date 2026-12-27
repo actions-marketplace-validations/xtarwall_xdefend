@@ -9,6 +9,7 @@ package xdefend
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"math"
 	"net/http"
 	"regexp"
@@ -84,6 +85,11 @@ func NewDecoys(o DecoyOptions) *DecoyGuard {
 func NewDecoysChecked(o DecoyOptions) (*DecoyGuard, error) {
 	d := &DecoyGuard{routes: map[string]string{}, canaries: map[string]canaryEntry{}, records: map[string]string{}, blocked: map[string]float64{}, now: o.Now}
 	d.canon = map[string]string{}
+	for _, r := range o.Routes {
+		if err := refuseNonCanonicalRoute(r.Path); err != nil {
+			return nil, err
+		}
+	}
 	for _, r := range o.Routes {
 		d.routes[r.Path] = r.DecoyID
 		d.canon[canonicalDecoyPath(r.Path)] = r.DecoyID
@@ -308,6 +314,16 @@ func (d *DecoyGuard) RecordRead(ref string, info Info) bool {
 // first RAW ';' (an encoded %3B stays literal); decode ONLY an unreserved escape (%61 -> a), one pass; drop "" and "."
 // segments, ".." pops one (never above the root); a trailing '/' when the LAST segment (after cut and decode) is "", "."
 // or "..". %2F, %5C, a backslash and %3B never become structure. A path not starting with '/' is left as it is. Case is kept.
+// refuseNonCanonicalRoute (XD042B): a decoy route whose canonical form is not the route itself is refused at config
+// time: the canonical lookup would make it trap that other path ("/..;/" -> "/", "/.;/admin" -> "/admin"). The same rule
+// and message in all 8 ports and the front door (conformance/decoy-path-cases.json routeChecks).
+func refuseNonCanonicalRoute(r string) error {
+	if c := canonicalDecoyPath(r); c != r {
+		return fmt.Errorf("decoy guard: route %s is not a plain path: it resolves to %s (dot segments, ';' parameters, repeated '/' and %%XX of unreserved characters are resolved before matching), so requests to %s would be trapped; configure the resolved path itself", jsonStringify(r), jsonStringify(c), jsonStringify(c))
+	}
+	return nil
+}
+
 func canonicalDecoyPath(p string) string {
 	if !strings.HasPrefix(p, "/") {
 		return p

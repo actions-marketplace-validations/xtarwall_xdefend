@@ -100,6 +100,18 @@ def _unreserved_or_keep(m):
     return ch if _UNRESERVED.fullmatch(ch) else m.group(0)
 
 
+def _refuse_non_canonical_route(path):
+    """XD042B: a decoy route whose canonical form is not the route itself is refused at config time: the canonical lookup
+    would make it trap that other path ("/..;/" -> "/", "/.;/admin" -> "/admin"). The same rule and message in all 8 ports
+    and the front door (conformance/decoy-path-cases.json routeChecks)."""
+    import json
+    r = str(path)
+    c = canonical_decoy_path(r)
+    if c != r:
+        q = lambda v: json.dumps(v, ensure_ascii=False)
+        raise ValueError("decoy guard: route %s is not a plain path: it resolves to %s (dot segments, ';' parameters, repeated '/' and %%XX of unreserved characters are resolved before matching), so requests to %s would be trapped; configure the resolved path itself" % (q(r), q(c), q(c)))
+
+
 def canonical_decoy_path(p):
     """XD042: the ONE decoy-path canonical form, the same in all 8 ports (conformance/README.md "Decoy path canonical form",
     replayed from conformance/decoy-path-cases.json). Split on a literal '/' only; per segment cut at the first RAW ';'
@@ -192,6 +204,8 @@ class DecoyGuard(object):
         self._reporter = reporter
         if o:
             raise TypeError("xdefend: unknown option(s): " + ", ".join(sorted(o)))
+        for r in (routes or []):
+            _refuse_non_canonical_route(r["path"])
         self._routes = {r["path"]: r["decoyId"] for r in (routes or [])}
         # the same routes by their canonical spelling (XD042), looked up when the exact and the cut path miss
         self._canon = {canonical_decoy_path(r["path"]): r["decoyId"] for r in (routes or [])}

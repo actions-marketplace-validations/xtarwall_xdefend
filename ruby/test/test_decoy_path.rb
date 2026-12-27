@@ -19,6 +19,20 @@ class TestDecoyPath < Minitest::Test
     assert_operator CASES["cases"].length, :>, 5000
   end
 
+  # XD042B: a route that is not already canonical is refused at config time, exactly as client.js decides
+  def test_route_checks_agree_with_javascript
+    assert_operator CASES["routeChecks"].length, :>=, 40
+    CASES["routeChecks"].each do |path, refused|
+      build = -> { XDefend::DecoyGuard.new(routes: [{ "decoyId" => "d-check", "path" => path }]) }
+      if refused
+        e = assert_raises(ArgumentError, path) { build.call }
+        assert e.message.start_with?("decoy guard: route #{JSON.generate(path)} "), path
+      else
+        build.call
+      end
+    end
+  end
+
   def test_structure_is_never_decoded
     assert_equal "/wp-backup/", XDefend::DecoyGuard.canonical_path("//wp-backup/;x")
     assert_equal "/a", XDefend::DecoyGuard.canonical_path("/x/%2e%2e/../a")

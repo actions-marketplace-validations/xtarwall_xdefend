@@ -27,3 +27,16 @@ def test_canonical_form_never_decodes_structure():
     assert canonical_decoy_path("/x/%2e%2e/../a") == "/a"
     assert canonical_decoy_path("/a%2Fb%5Cc\\d%3Be") == "/a%2Fb%5Cc\\d%3Be"
     assert canonical_decoy_path("/%2561") == "/%2561"
+
+
+def test_decoy_route_checks_agree():
+    """XD042B: a route that is not already canonical is refused at config time, exactly as client.js decides."""
+    import pytest
+    assert len(CASES["routeChecks"]) >= 40
+    for path, refused in CASES["routeChecks"]:
+        if refused:
+            with pytest.raises(ValueError) as e:
+                create_decoy_guard(routes=[{"decoyId": "d-check", "path": path}])
+            assert str(e.value).startswith("decoy guard: route " + json.dumps(path, ensure_ascii=False) + " "), path
+        else:
+            create_decoy_guard(routes=[{"decoyId": "d-check", "path": path}])

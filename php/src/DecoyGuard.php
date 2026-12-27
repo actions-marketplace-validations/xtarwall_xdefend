@@ -52,6 +52,9 @@ final class DecoyGuard
             throw new \InvalidArgumentException('xdefend: unknown option(s): ' . implode(', ', $unknown));
         }
         foreach ($o['routes'] ?? [] as $r) {
+            self::refuseNonCanonicalRoute((string) $r['path']);
+        }
+        foreach ($o['routes'] ?? [] as $r) {
             $this->routes[(string) $r['path']] = (string) $r['decoyId'];
             $this->canon[self::canonicalPath((string) $r['path'])] = (string) $r['decoyId'];
         }
@@ -328,6 +331,22 @@ final class DecoyGuard
      * pops one (never above the root); a trailing '/' when the LAST segment (after cut and decode) is "", "." or "..".
      * %2F, %5C, a backslash and %3B never become structure. A path not starting with '/' is left as it is. Case is kept.
      */
+    /**
+     * XD042B: a decoy route whose canonical form is not the route itself is refused at config time: the canonical lookup
+     * would make it trap that other path ("/..;/" -> "/", "/.;/admin" -> "/admin"). The same rule and message in all 8
+     * ports and the front door (conformance/decoy-path-cases.json routeChecks).
+     */
+    private static function refuseNonCanonicalRoute(string $r): void
+    {
+        $c = self::canonicalPath($r);
+        if ($c !== $r) {
+            $q = static fn (string $v): string => (string) json_encode($v, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+            throw new \InvalidArgumentException('decoy guard: route ' . $q($r) . ' is not a plain path: it resolves to ' . $q($c)
+                . " (dot segments, ';' parameters, repeated '/' and %XX of unreserved characters are resolved before matching), so requests to "
+                . $q($c) . ' would be trapped; configure the resolved path itself');
+        }
+    }
+
     public static function canonicalPath(string $p): string
     {
         if ($p === '' || $p[0] !== '/') {

@@ -24,3 +24,24 @@ fn decoy_path_cases_all_agree() {
     assert!(bad.is_empty(), "{} of {} disagree: {:?}", bad.len(), cases.len(), &bad[..bad.len().min(20)]);
     assert!(cases.len() > 5000);
 }
+
+/// XD042B: a route that is not already canonical is refused at config time, exactly as client.js decides (routeChecks)
+#[test]
+fn decoy_route_checks_agree() {
+    let p = concat!(env!("CARGO_MANIFEST_DIR"), "/../conformance/decoy-path-cases.json");
+    let d = json_parse(&std::fs::read_to_string(p).expect("conformance/decoy-path-cases.json is in the repo")).unwrap();
+    let checks = d.get("routeChecks").and_then(|c| c.as_array()).unwrap();
+    assert!(checks.len() >= 40);
+    for c in checks {
+        let c = c.as_array().unwrap();
+        let path = c[0].as_str().unwrap().to_string();
+        let refused = matches!(c[1], JsValue::Bool(true));
+        let got = DecoyGuard::try_new(DecoyOptions { routes: vec![DecoyRoute { decoy_id: "d-check".into(), path: path.clone() }], ..Default::default() });
+        match (refused, got) {
+            (true, Err(e)) => assert!(e.starts_with(&format!("decoy guard: route {} ", JsValue::Str(path.clone()).to_json())), "{}: {}", path, e),
+            (true, Ok(_)) => panic!("{}: want refused, was accepted", path),
+            (false, Err(e)) => panic!("{}: want accepted, got {}", path, e),
+            (false, Ok(_)) => {}
+        }
+    }
+}
