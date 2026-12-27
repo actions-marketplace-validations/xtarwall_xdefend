@@ -188,6 +188,13 @@ func (d *DecoyGuard) Inspect(info Info) *DecoyHit {
 	if !ok && len(p) > 1 && strings.HasSuffix(p, "/") {
 		r, ok = d.routes[p[:len(p)-1]]
 	}
+	// each RAW segment's path parameter (";jsessionid=x", "%3Btoken=y") cut before matching: only an exact route after the cut
+	if c := cutRawParams(p); !ok && c != p {
+		r, ok = d.routes[c]
+		if !ok && len(c) > 1 && strings.HasSuffix(c, "/") {
+			r, ok = d.routes[c[:len(c)-1]]
+		}
+	}
 	if ok {
 		return &DecoyHit{DecoyID: r, Kind: "route"}
 	}

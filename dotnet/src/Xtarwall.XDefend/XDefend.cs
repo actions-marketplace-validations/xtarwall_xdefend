@@ -111,6 +111,8 @@ public sealed partial class XDefend
 
     internal readonly Action<Event> onEvent;
     internal readonly Func<Info, CancellationToken, IReadOnlyList<string>> identityOf;
+    /// <summary>AVAD 0.2 eventIdentity (opt-in, default OFF; <see cref="Options.EventIdentity"/>)</summary>
+    internal readonly Func<Info, object> eventIdentity;
     internal readonly HashSet<string> denySet;
     internal readonly bool identityDeny;
     internal readonly double identityTimeoutMs;
@@ -182,6 +184,7 @@ public sealed partial class XDefend
         onEvent = o.onEvent;
         // IDENTITY DENY-LIST (opt-in, default OFF): OFF unless BOTH an identityOf and a non-empty denyList are given.
         identityOf = o.identityOf;
+        eventIdentity = o.eventIdentity; // AVAD 0.2: opt-in, default OFF; unrelated to the deny-list below
         HashSet<string> deny = null;
         if (o.denyList != null)
         {
@@ -280,7 +283,54 @@ public sealed partial class XDefend
         }
         // Event's constructor replaces any lone surrogate with U+FFFD, so every string is valid for a JSON encoder. An
         // unknown ip is null (JS undefined), so the OCSF uid reads "-" as feeds.js does.
-        return new Event(type, action, ruleId, @ref, method, path, string.IsNullOrEmpty(info.ip) ? null : info.ip, info.asn, info.country, ua, stamp());
+        Event ev = new Event(type, action, ruleId, @ref, method, path, string.IsNullOrEmpty(info.ip) ? null : info.ip, info.asn, info.country, ua, stamp());
+        // AVAD 0.2: a path parameter in the RAW target (';jsessionid=', '%3Btoken='): add reportPath, cut from the raw target
+        // before decoding as the reporter gets it, so Avad.ToAvad never exports the decoded path (which keeps it); ""
+        // otherwise. Any failure here FAILS CLOSED to "/", never to the decoded path.
+        string rp;
+        try
+        {
+            string raw = SlamCore.rawPath(info.url);
+            rp = SlamCore.cutRawParams(raw) == raw ? "" : reportPath(info.url);
+        }
+        catch (Exception)
+        {
+            rp = "/";
+        }
+        AvadIdentity id = eventIdentity != null && type != "response_tripwire" ? identityForEvent(info) : null;
+        return rp.Length == 0 && id == null ? ev : ev.WithAvad("", rp, id);
+    }
+
+    /// <summary>buildEvent plus the decoy kind ("route", "canary", "honey") of a decoy_hit</summary>
+    internal Event buildEvent(string type, string action, string ruleId, string @ref, Info info, string decoyKind)
+    {
+        Event e = buildEvent(type, action, ruleId, @ref, info);
+        return string.IsNullOrEmpty(decoyKind) ? e : e.WithAvad(decoyKind, e.ReportPath, e.Identity);
+    }
+
+    /// <summary>
+    /// eventIdentity(info) when it returns a well-formed <see cref="AvadIdentity"/>, else null. A throw, or any other
+    /// answer (a Task, a ValueTask, an IAsyncEnumerable, a dictionary, a string, a malformed identity), gives no identity
+    /// and tells OnError once; null is "no identity", not an error. Nothing is awaited, enumerated or blocked on, and the
+    /// whole call and shape check sit inside the catch, so a hostile answer can never drop the event.
+    /// </summary>
+    private AvadIdentity identityForEvent(Info info)
+    {
+        try
+        {
+            object r = eventIdentity(info);
+            if (r == null) return null;
+            if (r is AvadIdentity a && a.WellFormed()) return new AvadIdentity(a.Kind, a.Hash, a.HashKeyId);
+            // a Task's fault is observed (never awaited) so it cannot surface later as an unobserved task exception
+            if (r is Task t) t.ContinueWith(static x => _ = x.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            OnError(new ArgumentException("live guard: eventIdentity must return an AvadIdentity(kind, hash, hashKeyId) with hash = 64 lower-case hex (a keyed HMAC-SHA-256), synchronously; no identity on this event"));
+            return null;
+        }
+        catch (Exception e)
+        {
+            OnError(e);
+            return null;
+        }
     }
 
     // ---- the identity deny-list (opt-in) -----------------------------------------------------------------------------
@@ -873,7 +923,7 @@ public sealed partial class XDefend
             {
                 blockIp(i.ip, blockMs);
             }
-            emit(() => buildEvent("decoy_hit", "blocked", null, id, i));
+            emit(() => buildEvent("decoy_hit", "blocked", null, id, i, "honey"));
             if (Mode == Mode.Block) ContainFor("honey_record", i, id, "record", false);
             return id;
         }
@@ -969,8 +1019,8 @@ public sealed partial class XDefend
                 {
                     blockIp(info.ip, blockMs);
                 }
-                string decoyId = hit.DecoyId;
-                emit(() => buildEvent("decoy_hit", "blocked", null, decoyId, info));
+                string decoyId = hit.DecoyId, decoyKind = hit.Kind;
+                emit(() => buildEvent("decoy_hit", "blocked", null, decoyId, info, decoyKind));
                 if (blocking) ContainFor(hit.Kind == "route" ? "decoy_route" : "canary_key", info, decoyId, hit.Kind, hit.Basic);
                 // TARPIT: decoy routes only, never a canary's 401
                 if (hit.Kind == "route") return new Decision(DECOY_ROUTE, null, blocking && tarpit != null);

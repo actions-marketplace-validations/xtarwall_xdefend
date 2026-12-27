@@ -167,6 +167,13 @@ public sealed class DecoyGuard
         string p = pathOnly(info.url);
         string r = routes.TryGetValue(p, out var r0) ? r0 : null;
         if (r == null && p.Length > 1 && p.EndsWith("/", StringComparison.Ordinal)) r = routes.TryGetValue(p.Substring(0, p.Length - 1), out var r1) ? r1 : null;
+        // each RAW segment's path parameter (";jsessionid=x", "%3Btoken=y") cut before matching: only an exact route after the cut
+        string cutP = SlamCore.cutRawParams(p);
+        if (r == null && cutP != p)
+        {
+            r = routes.TryGetValue(cutP, out var c0) ? c0 : null;
+            if (r == null && cutP.Length > 1 && cutP.EndsWith("/", StringComparison.Ordinal)) r = routes.TryGetValue(cutP.Substring(0, cutP.Length - 1), out var c1) ? c1 : null;
+        }
         if (r != null) return new Hit(r, "route");
         foreach (string v in info.pathViews)
         {

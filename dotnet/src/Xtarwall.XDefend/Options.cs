@@ -38,6 +38,7 @@ public sealed class Options
     internal Func<object, string> ipOf;
     internal Action<Event> onEvent;
     internal Func<Info, CancellationToken, IReadOnlyList<string>> identityOf;
+    internal Func<Info, object> eventIdentity;
     internal IEnumerable<string> denyList;
     internal double? identityTimeoutMs;
     internal bool tripSet;
@@ -185,6 +186,20 @@ public sealed class Options
     /// </para>
     /// </summary>
     public Options IdentityOf(Func<Info, CancellationToken, IReadOnlyList<string>> f) { identityOf = f; return this; }
+
+    /// <summary>
+    /// eventIdentity (opt-in, default OFF; open agent-defence spec AVAD 0.2 section 4.2): return the request's identity as
+    /// an already-KEYED hash, an <see cref="AvadIdentity"/> (for example
+    /// <c>Identity.AvadIdentity("session", value, secret, "k2026-12")</c>), or null. The guard does no crypto and never sees
+    /// a raw identity: it checks the shape and attaches it to OnEvent events (decoy, rule, identity; never response
+    /// tripwires) as <see cref="Event.Identity"/>, for <see cref="Avad.ToAvad"/>. It is called synchronously, only when
+    /// OnEvent is set, while the event is built (after the decision). A throw, or anything that is not a well-formed
+    /// <see cref="AvadIdentity"/> (a Task, a ValueTask, an IAsyncEnumerable, a dictionary, a raw string), means no identity
+    /// on that event and <see cref="OnError"/> told once; the event is still delivered and nothing is ever awaited.
+    /// Unrelated to the identity deny-list (<see cref="IdentityOf(Func{Info, CancellationToken, IReadOnlyList{string}})"/> +
+    /// <see cref="DenyList"/>), which stays OFF.
+    /// </summary>
+    public Options EventIdentity(Func<Info, object> f) { eventIdentity = f; return this; }
 
     /// <summary><see cref="IdentityOf(Func{Info, CancellationToken, IReadOnlyList{string}})"/> without the cancellation token.</summary>
     public Options IdentityOf(Func<Info, IReadOnlyList<string>> f)
