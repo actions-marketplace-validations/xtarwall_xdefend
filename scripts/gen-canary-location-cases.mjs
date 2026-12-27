@@ -1,6 +1,6 @@
 // Writes conformance/canary-location-cases.json FROM client.js, guard.js and avad.js: canaries placed per location
 // (docs/CANARY-LOCATIONS.md). JavaScript is the one source of truth; expected output is NEVER hand-written: add an input
-// below and re-run. The file is gated: `requires: ["canaryLocation"]`; all eight ports advertise it and replay this file (one
+// below and re-run. The file carries `requires: ["canaryLocation"]` (each port's replay checks it against what it advertises; the JS replay does not read it, `ports` is a label); all eight ports advertise it and replay this file (one
 // shared copy, never per-port copies). cases.json and avad-cases.json are
 // unchanged (a location never changes a decision: a canary is still 401). A port turns it on by implementing the
 // small config + event field, advertising the capability and replaying this file.

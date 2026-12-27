@@ -6,7 +6,7 @@ clients; `#![forbid(unsafe_code)]`). Observe mode (the default) records a match 
 mode answers 403, a source that keeps matching gets 429 for a while, and a source that touched one of your decoys gets
 403 for `block_seconds`. Any error inside the guard lets the request through (fail open; `on_error` is told).
 
-MSRV: Rust 1.80. The core depends on `regex` only; the adapters are optional features.
+MSRV: Rust 1.80. The core depends on `regex` only (`getrandom` comes in with the `mint` feature, for `mint_canaries`); the adapters are optional features.
 
 ```sh
 cargo add xdefend --features axum   # or: tower, actix
