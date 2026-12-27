@@ -473,6 +473,11 @@ module XDefend
         return { "respond" => { "status" => lim["status"], "text" => lim["text"],
                                 "headers" => { lim["retryAfterHeader"] => (wait / 1000.0).ceil.to_s } }, "rule" => nil }
       end
+      # SLAMS ACTIVE (REVIEW-XD-PR113 MEDIUM 1, as PHP slamCovered): from here until the slammed rules are known (the
+      # decoys, the slam stage), and after that while a slammed rule covers the request (the body checks, the rules), a
+      # regex that runs too long ANYWHERE fails CLOSED in the rescue below: 403 body.uninspectable in any mode, whatever
+      # the body.uninspectable toggle says, counted toward the rate limit in block mode. A slam only ever denies more.
+      slam_closed = slams_active?
       unless @decoys.nil?
         hit = begin
           @decoys.inspect_request(info)
@@ -521,6 +526,7 @@ module XDefend
       # mode too. Checked after the decoys and the identity deny, before the rules.
       sa, rules, forced_rules, slam_body, slam_covers = slam_stage(info, blocking, ib)
       return sa if sa
+      slam_closed = slam_covers # the slammed rules are known: fail closed only while one covers this request
       forced_body = !blocking && slam_body
       body_cut = slam_body && ib && (body_cut?(info) || body_unread?(info))
       r = nil
@@ -533,20 +539,8 @@ module XDefend
         r ||= match_info(info, ib, rules)
       rescue Rules::TIMEOUT_ERROR => e
         on_error(e)
-        if slam_covers
-          # a slammed rule covers this request: a timeout (in ANY rule) fails CLOSED, 403 body.uninspectable in any mode
-          # and whatever the body.uninspectable toggle says; a slam only ever denies more (REVIEW-XD-PR97 LOW 1). Like
-          # every body.uninspectable answer it is told to on_error, not on_event / the reporter. In block mode it counts
-          # toward the rate limit like any refused match, so repeated timeouts reach 429 (AUTO-SEC-W11C 1).
-          if blocking
-            begin
-              @lock.synchronize { note_match(ip) }
-            rescue StandardError => e2
-              on_error(e2) # the 403 is decided: a bookkeeping error never lets the request through
-            end
-          end
-          return { "respond" => R["blocked"].dup, "rule" => UNINSPECTABLE_ID }
-        end
+        # a slammed rule covers this request: a timeout (in ANY rule) fails CLOSED (REVIEW-XD-PR97 LOW 1)
+        return slam_uninspectable(ip, blocking) if slam_covers
         r = @uninspectable_on ? UNINSPECTABLE_RULE : nil # a rule that ran too long on this input: never a silent pass
         forced = forced_body && !r.nil?
       end
@@ -588,6 +582,9 @@ module XDefend
       { "respond" => R["blocked"].dup, "rule" => r.id }
     rescue Rules::TIMEOUT_ERROR => e
       on_error(e)
+      # a timeout outside the rules (Rules.request_context in the slam stage, the body checks, a decoy under a global
+      # Regexp.timeout) while slams are active: fails CLOSED as one inside the rules does (REVIEW-XD-PR113 MEDIUM 1)
+      return slam_uninspectable(ip, blocking) if slam_closed
       uninspectable_answer(ip)
     rescue StandardError => e
       on_error(e)
@@ -610,6 +607,31 @@ module XDefend
     end
 
     private
+
+    # true when a slam is live (trap slam on, a reporter that may block, an unexpired slam); never raises
+    def slams_active?
+      !active_slams(@console_state).empty?
+    rescue StandardError
+      false
+    end
+
+    # a request a slammed rule covers (or one met while slams are active, before the slammed rules are known) that the
+    # guard could not inspect: 403 body.uninspectable in ANY mode, whatever the body.uninspectable toggle says (a slam
+    # only ever denies more). Like every body.uninspectable answer it is told to on_error, not on_event / the reporter.
+    # In block mode it counts toward the rate limit like any refused match, so repeated timeouts reach 429
+    # (AUTO-SEC-W11C 1); observe mode never counts.
+    def slam_uninspectable(ip, blocking)
+      if blocking
+        begin
+          @lock.synchronize { note_match(ip) }
+        rescue StandardError => e
+          on_error(e) # the 403 is decided: a bookkeeping error never lets the request through
+        end
+      end
+      { "respond" => R["blocked"].dup, "rule" => UNINSPECTABLE_ID }
+    rescue StandardError
+      { "respond" => { "status" => 403, "text" => "Forbidden" }, "rule" => UNINSPECTABLE_ID }
+    end
 
     # the response tripwire (XDefend::Rack drives it), nil when off
     def tripwire

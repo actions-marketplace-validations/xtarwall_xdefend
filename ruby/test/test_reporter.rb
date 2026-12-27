@@ -240,6 +240,67 @@ class TestReporter < Minitest::Test
     assert_equal [403, 403, 403], got2, "observe mode: refused under the slam, never rate limited"
   end
 
+  # REVIEW-XD-PR113 MEDIUM 1: a timeout OUTSIDE the rules while a slam is active (Rules.request_context in the slam
+  # stage, the body checks after it, a decoy under a global Regexp.timeout) fails closed like one inside them: 403 in
+  # observe mode and with body.uninspectable off; with rate_limit on, block mode reaches 429. No slam: the toggle and
+  # the mode decide as before.
+  def with_context_timeout
+    rules = XDefend::Rules.singleton_class
+    rules.send(:alias_method, :__w11c3_request_context, :request_context)
+    rules.send(:define_method, :request_context) { |*_a, **_k| raise XDefend::Rules::TIMEOUT_ERROR, "stub timeout" }
+    yield
+  ensure
+    rules.send(:alias_method, :request_context, :__w11c3_request_context)
+    rules.send(:remove_method, :__w11c3_request_context)
+  end
+
+  def test_timeout_outside_the_rules_under_a_slam_fails_closed
+    [["observe", false], ["observe", true], ["block", true]].each do |mode, off|
+      opts = { mode: mode, on_error: ->(_e) {} }
+      opts[:disable] = ["body.uninspectable"] if off
+      g, rep = guard(**opts)
+      rep.apply({ "slam" => [slam(rule: "xss.script-tag")] })
+      d = with_context_timeout { g.decide(req("GET", "/q?x=1")) }
+      assert_equal 403, d["respond"] && d["respond"]["status"], "#{mode} off=#{off}: a slam-stage timeout is refused"
+      assert_equal "body.uninspectable", d["rule"]
+      g2, = guard(**opts) # no slam: the toggle and the mode decide, as before
+      d2 = with_context_timeout { g2.decide(req("GET", "/q?x=1")) }
+      assert_nil d2["respond"], "#{mode} off=#{off}: no slam, no forced refusal" if off || mode == "observe"
+    end
+  end
+
+  def test_timeout_outside_the_rules_under_a_slam_counts_toward_the_rate_limit
+    rl = { matches: 2, per_seconds: 60, hold_seconds: 60 }
+    [["block", [403, 403, 429]], ["observe", [403, 403, 403]]].each do |mode, want|
+      rep = FakeReporter.new
+      g = XDefend.create(reporter: rep, trap: { slam: true }, hints: false, mode: mode, rate_limit: rl,
+                         disable: ["body.uninspectable"], on_error: ->(_e) {})
+      rep.apply({ "slam" => [slam(rule: "xss.script-tag")] })
+      got = with_context_timeout { Array.new(3) { g.decide(req("GET", "/q?x=1"))["respond"]["status"] } }
+      assert_equal want, got, "#{mode}: repeated slam-stage timeouts"
+    end
+  end
+
+  def test_body_check_timeout_under_a_slammed_body_rule_fails_closed
+    g, rep = guard(mode: "observe", inspect_body: true, on_error: ->(_e) {}, disable: ["body.uninspectable"])
+    rep.apply({ "slam" => [slam(rule: "ssrf.metadata-host", method: "POST")] })
+    g.define_singleton_method(:body_cut?) { |_i| raise XDefend::Rules::TIMEOUT_ERROR, "stub timeout" }
+    d = g.decide(req("POST", "/q", "body" => "a=1"))
+    assert_equal 403, d["respond"] && d["respond"]["status"], "a body-check timeout under a slammed body rule is refused"
+    assert_equal "body.uninspectable", d["rule"]
+  end
+
+  def test_decoy_timeout_under_a_slam_fails_closed
+    dec = Object.new
+    dec.define_singleton_method(:inspect_request) { |_i| raise XDefend::Rules::TIMEOUT_ERROR, "stub timeout" }
+    g, rep = guard(mode: "observe", decoys: dec, on_error: ->(_e) {}, disable: ["body.uninspectable"])
+    assert_nil g.decide(req("GET", "/q?x=1"))["respond"], "no slam: the toggle decides, as before"
+    rep.apply({ "slam" => [slam(rule: "xss.script-tag")] })
+    d = g.decide(req("GET", "/q?x=1"))
+    assert_equal 403, d["respond"] && d["respond"]["status"], "a decoy timeout while a slam is active is refused"
+    assert_equal "body.uninspectable", d["rule"]
+  end
+
   def test_query_deeper_than_the_walk_refused_under_a_slammed_rule
     g, rep = guard
     rep.apply({ "slam" => [slam(rule: "sqli.union-select")] })
