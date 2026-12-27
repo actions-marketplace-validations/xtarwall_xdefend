@@ -186,9 +186,11 @@ fn canary_location_vectors_replay() {
     }
 }
 
+#[cfg(feature = "mint")]
 fn mo(prefix: &str) -> MintOptions {
     MintOptions { prefix: Some(prefix.into()), ..Default::default() }
 }
+#[cfg(feature = "mint")]
 fn mint_err(locs: &[&str], o: &MintOptions) -> String {
     match mint_canaries(locs, o) {
         Ok(_) => panic!("refused"),
@@ -196,6 +198,7 @@ fn mint_err(locs: &[&str], o: &MintOptions) -> String {
     }
 }
 
+#[cfg(feature = "mint")]
 #[test]
 fn mint_canaries_rules() {
     let m = mint_canaries(&["env_file", "client_bundle", "log_line"], &MintOptions { prefix: Some("acme_svc_".into()), id_prefix: Some("acme-".into()), ..Default::default() }).unwrap();

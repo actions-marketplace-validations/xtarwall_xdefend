@@ -40,7 +40,9 @@ pub mod actix;
 pub mod tower;
 
 pub use contain::{identity_key, ContainContext, ContainStats, HookResult, HookStats, Identity, Tarpit, TarpitPermit, TarpitStats, Trap, IDENTITY_MAX_BYTES};
-pub use decoys::{canary_sha256, mint_canaries, Canary, DecoyGuard, DecoyHit, DecoyOptions, DecoyRoute, HoneyRecord, MintOptions, MintedCanaries, PlantedCanary, CANARY_LOCATIONS};
+pub use decoys::{canary_sha256, Canary, DecoyGuard, DecoyHit, DecoyOptions, DecoyRoute, HoneyRecord, MintOptions, MintedCanaries, PlantedCanary, CANARY_LOCATIONS};
+#[cfg(feature = "mint")]
+pub use decoys::mint_canaries;
 pub use avad::{avad_identity, avad_inert, to_avad, AvadIdentity, AvadOptions, AVAD_PLACEMENTS, AVAD_SPEC};
 pub use feeds::{describe_feed_event, feed_severity, to_ecs, to_ocsf, to_siem_event, Event, FeedOptions, Product, SIEM_COLUMNS};
 pub use identity::{hash_identity, IdentityError, IdentityKey, IDENTITY_SCAN_CAP};

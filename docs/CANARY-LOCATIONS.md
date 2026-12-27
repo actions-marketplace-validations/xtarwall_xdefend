@@ -120,7 +120,7 @@ refusals; the value is never stored), and replays `conformance/canary-location-c
 | JavaScript | `decoyLocation` | `mintCanaries(locations, { prefix })` | `test/canary-location.test.js` |
 | Python | `decoyLocation` (event dict) | `mint_canaries(locations, prefix=...)` | `python/tests/test_canary_location.py` |
 | Go | `DecoyLocation` | `MintCanaries` | `go/canary_location_test.go` |
-| Rust | `decoy_location` | `mint_canaries(&[..], &MintOptions)` | `rust/tests/canary_location.rs` |
+| Rust | `decoy_location` | `mint_canaries(&[..], &MintOptions)` (feature `mint`) | `rust/tests/canary_location.rs` |
 | PHP | `decoyLocation` | `DecoyGuard::mintCanaries` | `php/tests/CanaryLocationTest.php` |
 | Ruby | `decoyLocation` | `XDefend.mint_canaries` | `ruby/test/test_canary_location.rb` |
 | Java/Kotlin | `decoyLocation` | `DecoyGuard.mintCanaries` | `jvm/src/test/java/com/xtarwall/xdefend/CanaryLocationTest.java` |

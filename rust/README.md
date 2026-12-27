@@ -303,6 +303,9 @@ locations, is refused when the decoy guard is built (`DecoyGuard::new` panics, `
 A hit then carries `location`, the `decoy_hit` event `decoy_location` (JSON `decoyLocation`) and `to_avad`
 `decoy.placement`. No location = exactly the output of before.
 
+
+`mint_canaries` needs the `mint` feature (`xdefend = { version = "…", features = ["mint"] }`): it pulls the OS random
+source, so it is off by default and the core still builds for `wasm32-unknown-unknown`.
 ```rust
 // once, in a setup script: one distinct value per place; prefix is required and never a real vendor key shape
 let m = xdefend::mint_canaries(&["env_file", "client_bundle"], &xdefend::MintOptions { prefix: Some("acme_svc_".into()), ..Default::default() })?;

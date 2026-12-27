@@ -8,7 +8,9 @@
   location; a mint helper (`mint_canaries` / `MintCanaries` / `mintCanaries`, prefix required, real vendor key shapes
   refused, CSPRNG with rejection sampling, the value never stored). Each port replays
   `conformance/canary-location-cases.json`, now advertised for all eight ports. No location = unchanged output. API
-  note: Go `Canary` and Rust `Canary` / `DecoyHit` / `Event` gained a field (keyed literals keep compiling).
+  note: Go `Canary` gained a field (a release note: unkeyed literals must name it). Rust `Canary` / `DecoyHit` / `Event`
+  gained a field, so existing Rust struct literals stop compiling: the next Rust release is 0.6.0. Rust `mint_canaries`
+  is behind the new `mint` feature (off by default; the core still builds for wasm32-unknown-unknown).
 
 - **Canary locations (JavaScript reference).** `createDecoyGuard({ canaries: [{ decoyId, sha256, location }] })`: an
   optional `location` from a closed list (`env_file`, `client_bundle`, `html_comment`, `api_response`, `db_row`,

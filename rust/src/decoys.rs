@@ -287,7 +287,9 @@ impl DecoyGuard {
 
 /// Real vendor key shapes a canary must never imitate (secret scanners and push protection act on them); the same list
 /// as client.js VENDOR_KEY_PREFIXES.
+#[cfg(feature = "mint")]
 const VENDOR_KEY_PREFIXES: [&str; 32] = ["sk_live_", "sk_test_", "rk_live_", "rk_test_", "pk_live_", "pk_test_", "whsec_", "akia", "asia", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxs-", "aiza", "sk-ant-", "sk-proj-", "sk-", "npm_", "pypi-", "shpat_", "shpss_", "sg.", "sq0", "dop_v1_", "hf_"];
+#[cfg(feature = "mint")]
 const B62: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
 /// Options for `mint_canaries`. `prefix` is REQUIRED (no default: a default shape would be public): 2-16 characters, a
@@ -315,6 +317,7 @@ pub struct MintedCanaries {
     pub canaries: Vec<Canary>,
 }
 
+#[cfg(feature = "mint")]
 fn prefix_ok(p: &str) -> bool {
     // full-string check by hand (no regex anchoring to get wrong): ^[A-Za-z][A-Za-z0-9_-]{1,15}$
     let b = p.as_bytes();
@@ -323,6 +326,8 @@ fn prefix_ok(p: &str) -> bool {
 
 /// Mint one DISTINCT canary per location (so one hit names one location), once, in a setup script, never on the
 /// request path. Base62 characters from the OS CSPRNG (getrandom) with rejection sampling (bytes >= 248 drawn again).
+/// Needs the `mint` feature.
+#[cfg(feature = "mint")]
 pub fn mint_canaries(locations: &[&str], opts: &MintOptions) -> Result<MintedCanaries, String> {
     if locations.is_empty() {
         return Err("mint_canaries: locations must be a non-empty array".into());
