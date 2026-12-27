@@ -10,7 +10,13 @@ using Xunit;
 
 namespace Xtarwall.XDefend.Tests;
 
+/// <summary>W11A item 8 (REVIEW-XD-PR85): ContainTests change the process-wide statics Contain.LiveMax / Contain.Start, so
+/// the class runs alone (xUnit runs other classes in parallel; any class that triggers contain could flake).</summary>
+[CollectionDefinition("ContainStatics", DisableParallelization = true)]
+public sealed class ContainStaticsCollection { }
+
 /// <summary>CONTAIN hooks + tarpit (issue #24 part 3), mirroring python/tests/test_contain.py.</summary>
+[Collection("ContainStatics")]
 public sealed class ContainTests : IDisposable
 {
     const string CANARY = "sk_live_canary_value_1";
@@ -449,5 +455,34 @@ public sealed class ContainTests : IDisposable
         await first;
         Assert.False(await Guard(FullTrap().Tarpit(0, 1)).TarpitAsync("192.0.2.12"));
         Assert.False(await XDefend.Create(new Options()).TarpitAsync("192.0.2.13"));
+    }
+
+    [Fact]
+    public void W11AAnEvictStillRunningIsNotStartedAgainAndAStaleHoldRearms()
+    {
+        int n = 0;
+        var release = new ManualResetEventSlim();
+        var g = Guard(FullTrap().IsolateOnRoute(new string[0]).OnEvict((Trap.Id id, Trap.Context ctx) =>
+        {
+            Interlocked.Increment(ref n);
+            release.Wait(5000);
+        }));
+        g.Decide(SameOrigin("/admin-old"));
+        var until = DateTime.UtcNow.AddSeconds(2);
+        while (Volatile.Read(ref n) < 1 && DateTime.UtcNow < until) Thread.Sleep(5);
+        clock += 400_000; // past DedupeSeconds (300), under the 600 s hold
+        g.Decide(SameOrigin("/admin-old", "203.0.113.6"));
+        Thread.Sleep(50);
+        Assert.Equal(1, Volatile.Read(ref n));
+        Assert.Equal(0, ((IReadOnlyDictionary<string, object>)g.ContainStats()["hooks"])["rearmed"]);
+        clock += 201_000;
+        g.Decide(SameOrigin("/admin-old", "203.0.113.7"));
+        until = DateTime.UtcNow.AddSeconds(2);
+        while (Volatile.Read(ref n) < 2 && DateTime.UtcNow < until) Thread.Sleep(5);
+        Assert.Equal(2, Volatile.Read(ref n));
+        Assert.Equal(1, ((IReadOnlyDictionary<string, object>)g.ContainStats()["hooks"])["rearmed"]);
+        Assert.Contains(errors, e => e.Message.Contains("contain evict") && e.Message.Contains("still in flight after 600s"));
+        release.Set();
+        Drain(g);
     }
 }

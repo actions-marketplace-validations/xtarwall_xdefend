@@ -189,8 +189,10 @@ internal static class Contain
         private readonly Dictionary<string, LinkedList<string>> order = new Dictionary<string, LinkedList<string>>();
         private readonly Dictionary<string, double[]> win = new Dictionary<string, double[]>();
         private readonly HashSet<string> rotated = new HashSet<string>();
-        /// <summary>key -> its in-flight mark (the object is the mark's identity; At = when it was taken)</summary>
-        private readonly Dictionary<string, Fly> rotating = new Dictionary<string, Fly>();
+        /// <summary>kind + NUL + key -> its in-flight mark, every kind (the object is the mark's identity; At = when it was
+        /// taken): an evict / isolate still running past DedupeSeconds is not started again either</summary>
+        private readonly Dictionary<string, Fly> inflight = new Dictionary<string, Fly>();
+        private static string Fk(string kind, string key) => kind + "\0" + key;
         private readonly Dictionary<string, int> live = new Dictionary<string, int>();
         private int running, syncRunning, syncOther; // syncOther = the sync evict / isolate hooks among syncRunning
 
@@ -199,7 +201,7 @@ internal static class Contain
             internal readonly double At;
             internal Fly(double at) { At = at; }
         }
-        internal int called, deduped, dropped, failed;
+        internal int called, deduped, dropped, failed, rearmed;
 
         internal Hooks(Trap t, Action<Exception> onErr, Func<double> now)
         {
@@ -259,14 +261,11 @@ internal static class Contain
             bool go = false;
             lock (gate)
             {
-                if (kind == "rotate")
+                if (kind == "rotate" && rotated.Contains(key)) { deduped++; return false; }
+                if (inflight.TryGetValue(Fk(kind, key), out Fly f))
                 {
-                    if (rotated.Contains(key)) { deduped++; return false; }
-                    if (rotating.TryGetValue(key, out Fly f))
-                    {
-                        if (t - f.At < RotatingTtlMs) { deduped++; return false; }
-                        stale = key; // a hung rotate: its mark expired; replaced below only if this call goes ahead
-                    }
+                    if (t - f.At < RotatingTtlMs) { deduped++; return false; }
+                    stale = key; // a hung call: its mark expired; replaced below only if this call goes ahead
                 }
                 if (seen[kind].TryGetValue(key, out double last) && t - last < dedupeMs) { deduped++; return false; }
                 double[] w = win[kind];
@@ -283,12 +282,15 @@ internal static class Contain
                     }
                     seen[kind][key] = t;
                     order[kind].AddLast(key);
-                    if (kind == "rotate") rotating[key] = new Fly(t);
+                    inflight[Fk(kind, key)] = new Fly(t);
+                    if (stale != null) rearmed++;
                     called++;
                     go = true;
                 }
             }
-            if (go && stale != null) onErr(new TimeoutException("live guard: contain rotate for " + stale + " still in flight after " + (long)(RotatingTtlMs / 1000) + "s; its mark expired, so a new canary may rotate it again"));
+            if (go && stale != null) onErr(new TimeoutException(kind == "rotate"
+                ? "live guard: contain rotate for " + stale + " still in flight after " + (long)(RotatingTtlMs / 1000) + "s; its mark expired, so a new canary may rotate it again"
+                : "live guard: contain " + kind + " for " + stale + " still in flight after " + (long)(RotatingTtlMs / 1000) + "s; its mark expired, so it is started again"));
             if (go) return true;
             onErr(new InvalidOperationException("live guard: contain " + kind + " cap (" + (long)perMinute + " a minute) reached; hook not called"));
             return false;
@@ -306,11 +308,9 @@ internal static class Contain
         {
             lock (gate)
             {
-                if (kind == "rotate")
-                {
-                    if (fly == null || (rotating.TryGetValue(key, out Fly cur) && ReferenceEquals(cur, fly))) rotating.Remove(key);
-                    if (ok) rotated.Add(key);
-                }
+                string k = Fk(kind, key);
+                if (fly == null || (inflight.TryGetValue(k, out Fly cur) && ReferenceEquals(cur, fly))) inflight.Remove(k);
+                if (ok && kind == "rotate") rotated.Add(key);
                 if (!ok && countFail) failed++;
             }
         }
@@ -379,7 +379,7 @@ internal static class Contain
                 running++;
                 if (sync) syncRunning++;
                 if (other) syncOther++;
-                if (c.Kind == "rotate") rotating.TryGetValue(c.Key, out fly);
+                inflight.TryGetValue(Fk(c.Kind, c.Key), out fly);
             }
             var cts = new CancellationTokenSource();
             Task task;
@@ -405,13 +405,15 @@ internal static class Contain
                 cts.Dispose();
                 throw;
             }
-            int settled = 0, timedOut = 0;
+            // one state decides once (REVIEW-XD-PR85: settle vs timeout counted one failure twice): 0 running, 1 ended,
+            // 2 timed out (counted failed by the timer; the late end counts nothing)
+            int state = 0;
             Timer timer = null;
             try
             {
                 timer = new Timer(_ =>
                 {
-                    if (Volatile.Read(ref settled) != 0 || Interlocked.Exchange(ref timedOut, 1) != 0) return;
+                    if (Interlocked.CompareExchange(ref state, 2, 0) != 0) return;
                     lock (gate) failed++;
                     onErr(new TimeoutException("live guard: contain " + c.Kind + " hook still running after " + (long)timeoutMs + "ms; counted failed and its token cancelled"));
                     try { cts.Cancel(); } catch (Exception) { /* disposed: it already ended */ }
@@ -423,10 +425,9 @@ internal static class Contain
             }
             task.ContinueWith(t =>
             {
-                Volatile.Write(ref settled, 1);
+                bool late = Interlocked.CompareExchange(ref state, 1, 0) == 2;
                 timer?.Dispose();
                 bool ok = t.Status == TaskStatus.RanToCompletion;
-                bool late = Volatile.Read(ref timedOut) != 0;
                 if (t.IsFaulted) onErr(t.Exception?.GetBaseException() ?? new InvalidOperationException("live guard: contain " + c.Kind + " hook failed"));
                 else if (t.IsCanceled && !late) onErr(new OperationCanceledException("live guard: contain " + c.Kind + " hook was cancelled"));
                 done(c.Kind, c.Key, fly, ok, !late); // a timed-out call was already counted failed
@@ -461,7 +462,7 @@ internal static class Contain
         internal IReadOnlyDictionary<string, object> Stats()
         {
             lock (gate)
-                return new Dictionary<string, object> { ["called"] = called, ["deduped"] = deduped, ["dropped"] = dropped, ["failed"] = failed };
+                return new Dictionary<string, object> { ["called"] = called, ["deduped"] = deduped, ["dropped"] = dropped, ["failed"] = failed, ["rearmed"] = rearmed };
         }
     }
 
