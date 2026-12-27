@@ -237,6 +237,8 @@ pub struct HookStats {
     pub deduped: u64,
     pub dropped: u64,
     pub failed: u64,
+    /// calls started again over an in-flight hold older than 600 s (a hook that never returned), every kind
+    pub rearmed: u64,
 }
 
 /// The tarpit's counters (`XDefend::contain`).
@@ -278,8 +280,9 @@ struct HookState {
 struct St {
     per: HashMap<&'static str, HookState>,
     rotated: HashSet<String>,
-    /// key -> (when its in-flight mark was taken, the mark's number)
-    rotating: HashMap<String, (f64, u64)>,
+    /// (kind, key) -> (when its in-flight mark was taken, the mark's number), every kind: an evict / isolate still
+    /// running past dedupe_seconds is not started again either
+    inflight: HashMap<(&'static str, String), (f64, u64)>,
     fly_n: u64,
     live: HashMap<&'static str, usize>,
     running: usize,
@@ -349,14 +352,12 @@ impl Hooks {
         let capped = {
             let mut st = self.lock();
             let st = &mut *st;
-            if kind == "rotate" {
-                let fly = st.rotating.get(key).map(|f| f.0);
-                if st.rotated.contains(key) || fly.is_some_and(|at| now - at < ROTATING_TTL_MS) {
-                    st.stats.deduped += 1;
-                    return false;
-                }
-                stale = fly.is_some(); // a hung rotate: its mark expired; replaced below only if this call goes ahead
+            let fly = st.inflight.get(&(kind, key.to_string())).map(|f| f.0);
+            if (kind == "rotate" && st.rotated.contains(key)) || fly.is_some_and(|at| now - at < ROTATING_TTL_MS) {
+                st.stats.deduped += 1;
+                return false;
             }
+            stale = fly.is_some(); // a hung call: its mark expired; replaced below only if this call goes ahead
             let hs = st.per.get_mut(kind).expect("kind");
             if let Some(last) = hs.seen.get(key) {
                 if now - last < self.dedupe_ms {
@@ -383,17 +384,22 @@ impl Hooks {
                 }
                 hs.seen.insert(key.to_string(), now);
                 hs.order.push_back(key.to_string());
-                if kind == "rotate" {
-                    st.fly_n += 1;
-                    let n = st.fly_n;
-                    st.rotating.insert(key.to_string(), (now, n));
+                st.fly_n += 1;
+                let n = st.fly_n;
+                st.inflight.insert((kind, key.to_string()), (now, n));
+                if stale {
+                    st.stats.rearmed += 1;
                 }
                 st.stats.called += 1;
                 false
             }
         };
         if stale && !capped {
-            on_err(&format!("live guard: contain rotate for {} still in flight after {}s; its mark expired, so a new canary may rotate it again", key, (ROTATING_TTL_MS / 1000.0) as i64));
+            if kind == "rotate" {
+                on_err(&format!("live guard: contain rotate for {} still in flight after {}s; its mark expired, so a new canary may rotate it again", key, (ROTATING_TTL_MS / 1000.0) as i64));
+            } else {
+                on_err(&format!("live guard: contain {} for {} still in flight after {}s; its mark expired, so it is started again", kind, key, (ROTATING_TTL_MS / 1000.0) as i64));
+            }
         }
         if capped {
             on_err(&format!("live guard: contain {} cap ({} a minute) reached; hook not called", kind, self.per_minute as i64));
@@ -404,14 +410,13 @@ impl Hooks {
 
     /// A call ended: its own rotate mark goes (`fly` None = whatever mark the key has; a newer mark taken after this one
     /// expired stays); ok = rotated for good.
-    fn done(st: &mut St, kind: &str, key: &str, fly: Option<u64>, ok: bool) {
-        if kind == "rotate" {
-            if fly.is_none() || st.rotating.get(key).map(|f| f.1) == fly {
-                st.rotating.remove(key);
-            }
-            if ok {
-                st.rotated.insert(key.to_string());
-            }
+    fn done(st: &mut St, kind: &'static str, key: &str, fly: Option<u64>, ok: bool) {
+        let fk = (kind, key.to_string());
+        if fly.is_none() || st.inflight.get(&fk).map(|f| f.1) == fly {
+            st.inflight.remove(&fk);
+        }
+        if ok && kind == "rotate" {
+            st.rotated.insert(key.to_string());
         }
         if !ok {
             st.stats.failed += 1;
@@ -447,7 +452,7 @@ impl Hooks {
             let (full, fly) = {
                 let mut st = self.lock();
                 let live = st.live.get(kind).copied().unwrap_or(0);
-                let fly = if kind == "rotate" { st.rotating.get(&key).map(|f| f.1) } else { None };
+                let fly = st.inflight.get(&(kind, key.clone())).map(|f| f.1);
                 if live >= self.live_max {
                     (true, fly)
                 } else {

@@ -364,3 +364,45 @@ async fn tarpit_waits_and_a_dropped_future_frees_the_slot() {
     let _ = h.await;
     assert_eq!(g.contain().tarpit.unwrap().active, 0);
 }
+
+/// W11A items 2 + 5: an evict still running past dedupe_seconds is not started again for that identity; a hold older
+/// than 600 s re-arms (on_error told, HookStats::rearmed counted), the same as every other port.
+#[test]
+fn w11a_an_evict_still_running_is_not_started_again_and_a_stale_hold_rearms() {
+    let t = T::new();
+    let n = Arc::new(AtomicUsize::new(0));
+    let open = Arc::new(AtomicUsize::new(0));
+    let mut tr = t.trap();
+    tr.isolate_on_route = vec![];
+    let (n2, o2) = (n.clone(), open.clone());
+    tr.on_evict = Some(Arc::new(move |_: &Identity, _: &xdefend::ContainContext| {
+        n2.fetch_add(1, Ordering::SeqCst);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while o2.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(())
+    }));
+    let g = t.guard(tr);
+    let wait_for = |want: usize| {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while n.load(Ordering::SeqCst) < want && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    g.decide(&same_origin("/admin-old", "203.0.113.5", "sid=S1"));
+    wait_for(1);
+    t.advance(400_000); // past dedupe_seconds (300), under the 600 s hold
+    g.decide(&same_origin("/admin-old", "203.0.113.6", "sid=S1"));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(n.load(Ordering::SeqCst), 1, "no second evict of the same identity while the first is still running");
+    assert_eq!(g.contain().hooks.map(|h| h.rearmed), Some(0));
+    t.advance(201_000);
+    g.decide(&same_origin("/admin-old", "203.0.113.7", "sid=S1"));
+    wait_for(2);
+    assert_eq!(n.load(Ordering::SeqCst), 2);
+    assert_eq!(g.contain().hooks.map(|h| h.rearmed), Some(1));
+    assert!(t.err("contain evict for"));
+    open.store(1, Ordering::SeqCst);
+    assert!(g.drain_contain(5000));
+}
