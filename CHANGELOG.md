@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **AVAD 0.2 level 1 in the PHP, Ruby and Java/Kotlin packages** (as JS, Python, Go and Rust in #100, with that PR's review fixes from
+  the start). PHP: `XDefend\Avad::toAvad`, `Identity::avadIdentity`, option `eventIdentity`. Ruby: `XDefend.to_avad`,
+  `XDefend.avad_identity`, option `event_identity` / `eventIdentity`. JVM: `Avad.toAvad(Event)`, `Identity.avadIdentity` (record
+  `AvadIdentity`), `Options.eventIdentity`, and `Event.decoyKind()` / `reportPath()` / `identity()`. Decoy events gain `decoyKind` (`route`, `canary`;
+  PHP and JVM honey reads `honey`); an event whose raw target carries a path parameter gains `reportPath` (cut from the raw
+  target; `toAvad` exports it); with `eventIdentity` set, events (not response tripwires) carry `identity`. The hook is
+  synchronous and off by default: a throw, a non-array / non-Hash answer (a Generator, Fiber, Thread, Enumerator or
+  promise is never run, joined or awaited) or a wrong shape gives no identity and one onError. All three ports replay
+  `conformance/avad-cases.json`.
+
 - **AVAD 0.2 level 1 events: no path parameter on the wire, no crash from an async identity hook (PR #100 fix round).**
   - When the raw request target carries a path parameter (`;jsessionid=…`, `%3Btoken=…`, `;token=x%2F…`), every guard
     event (JS, Python, Go, Rust) gets `reportPath` / `report_path` / `ReportPath`, cut from the raw target as the console

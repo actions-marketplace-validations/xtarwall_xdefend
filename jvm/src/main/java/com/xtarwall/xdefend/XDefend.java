@@ -130,6 +130,7 @@ public final class XDefend {
 
     final Consumer<Event> onEvent;
     final java.util.function.Function<Info, List<String>> identityOf;
+    final java.util.function.Function<Info, AvadIdentity> eventIdentity;
     final Set<String> denySet;
     final boolean identityDeny;
     final double identityTimeoutMs;
@@ -212,6 +213,7 @@ public final class XDefend {
         // identity: identityOf returns the already-opaque token(s) (hash them with Identity.hashIdentity). OFF unless
         // BOTH an identityOf and a non-empty denyList are given.
         identityOf = o.identityOf;
+        eventIdentity = o.eventIdentity; // AVAD 0.2: opt-in, default OFF (Options.eventIdentity)
         Set<String> deny = null;
         if (o.denyList != null) {
             int seen = 0;
@@ -349,6 +351,29 @@ public final class XDefend {
      * path (no query) and the user-agent, applies the same PII-light cleaning the JS/Go/Python guards apply, and stamps
      * the guard's own clock. ip / asn / country ride straight from Info.
      */
+    Event buildEvent(String type, String action, String ruleId, String ref, Info info, String decoyKind) {
+        Event e = buildEvent(type, action, ruleId, ref, info);
+        return decoyKind == null || decoyKind.isEmpty() ? e : e.withAvad(decoyKind, e.reportPath(), e.identity());
+    }
+
+    /** eventIdentity(info) when it returns a well-formed keyed identity, else null (onError told once on a throw or a
+     *  wrong shape) */
+    private AvadIdentity identityForEvent(Info info) {
+        AvadIdentity r;
+        try {
+            r = eventIdentity.apply(info);
+        } catch (Throwable e) {
+            onError(e instanceof RuntimeException ? (RuntimeException) e : new RuntimeException("xdefend: eventIdentity failed: " + e, e));
+            return null;
+        }
+        if (r == null) return null;
+        if (!r.wellFormed()) {
+            onError(new IllegalArgumentException("xdefend: eventIdentity must return AvadIdentity(kind, hash, hashKeyId) with hash = 64 lower-case hex (a keyed HMAC-SHA-256); no identity on this event"));
+            return null;
+        }
+        return new AvadIdentity(r.kind(), r.hash(), r.hashKeyId());
+    }
+
     Event buildEvent(String type, String action, String ruleId, String ref, Info info) {
         String method, path, ua;
         Rules.Ctx c = null;
@@ -367,7 +392,13 @@ public final class XDefend {
             String h = info.headers.get("user-agent");
             ua = h == null ? "" : Rules.slice(h, 512);
         }
-        return new Event(type, action, ruleId, ref, method, path, info.ip, info.asn, info.country, ua, stamp());
+        Event ev = new Event(type, action, ruleId, ref, method, path, info.ip, info.asn, info.country, ua, stamp());
+        // a path parameter in the RAW target (';jsessionid=', '%3Btoken='): add reportPath, cut from the raw target as the
+        // reporter gets it, so Avad.toAvad never exports the decoded path (which keeps it); "" otherwise
+        String raw = Slam.rawPath(info.url);
+        String rp = Slam.cutRawParams(raw).equals(raw) ? "" : reportPath(info.url);
+        AvadIdentity id = eventIdentity != null && !"response_tripwire".equals(type) ? identityForEvent(info) : null;
+        return rp.isEmpty() && id == null ? ev : ev.withAvad("", rp, id);
     }
 
     // ---- the identity deny-list (opt-in) -----------------------------------------------------------------------------
@@ -1043,7 +1074,7 @@ public final class XDefend {
                 blockIp(i.ip, blockMs);
             }
             final Info fi = i;
-            emit(() -> buildEvent("decoy_hit", "blocked", "", id, fi));
+            emit(() -> buildEvent("decoy_hit", "blocked", "", id, fi, "honey"));
             if (mode() == Mode.BLOCK) containFor("honey_record", i, id, "record", false);
             return id;
         } catch (RuntimeException | StackOverflowError e) {
@@ -1133,7 +1164,8 @@ public final class XDefend {
                     blockIp(info.ip, blockMs);
                 }
                 final String decoyId = hit.decoyId;
-                emit(() -> buildEvent("decoy_hit", "blocked", "", decoyId, info));
+                final String decoyKind = hit.kind;
+                emit(() -> buildEvent("decoy_hit", "blocked", "", decoyId, info, decoyKind));
                 if (blocking) containFor(hit.kind.equals("route") ? "decoy_route" : "canary_key", info, decoyId, hit.kind, hit.basic);
                 // TARPIT: decoy routes only, never a canary's 401
                 if (hit.kind.equals("route")) return new Decision(DECOY_ROUTE, null, blocking && tarpit != null);
