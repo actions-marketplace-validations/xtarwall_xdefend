@@ -10,4 +10,7 @@ export { createDecoyGuard, canarySha256 } from "./client.js";
 export { toOcsf, toEcs, toSiemEvent, feedSeverity, describeFeedEvent, SIEM_COLUMNS } from "./feeds.js";
 // Optional identity helper (no network code; not imported by guard.js): HMAC-SHA-256 an identity value into the opaque
 // token the guard's denyList / identityOf compare. See identity.js.
-export { hashIdentity } from "./identity.js";
+export { hashIdentity, avadIdentity } from "./identity.js";
+// Pure mapper (no network code; not imported by guard.js): one onEvent event -> one AVAD 0.2 event (open agent-defence
+// spec, level 1). See avad.js.
+export { toAvad, avadInert, AVAD_SPEC, AVAD_CAPS } from "./avad.js";

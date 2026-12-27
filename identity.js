@@ -24,3 +24,13 @@ export async function hashIdentity(secret, value) {
   const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   return hex(await crypto.subtle.sign("HMAC", key, enc.encode(value)));
 }
+
+/** An AVAD 0.2 identity block (open agent-defence spec §4.2): { kind, hash, hash_key_id } where hash is
+ *  HMAC-SHA-256(secret, value) in lower-case hex and hash_key_id is YOUR name for the secret (for example "k2026-12"),
+ *  so a consumer knows which key made the hash after you rotate it. Never derive the key id from the secret. `kind`
+ *  says what the value was ("user", "session", "api_key"). Async (Web Crypto), like hashIdentity. */
+export async function avadIdentity(kind, value, secret, keyId) {
+  if (typeof kind !== "string" || kind.length === 0) throw new Error("avadIdentity: kind must be a non-empty string");
+  if (typeof keyId !== "string" || keyId.length === 0) throw new Error("avadIdentity: keyId must be a non-empty string");
+  return { kind, hash: await hashIdentity(secret, value), hash_key_id: keyId };
+}

@@ -141,7 +141,8 @@ def test_on_event_fires_on_a_decoy_hit():
     d = g.decide({"method": "GET", "url": "/admin-old?x=1", "headers": {"user-agent": "ua/1"}, "ip": "203.0.113.4"})
     assert d["respond"]["status"] == 404
     assert len(events) == 1
-    assert sorted(events[0].keys()) == EVENT_KEYS
+    assert sorted(events[0].keys()) == sorted(EVENT_KEYS + ["decoyKind"])
+    assert events[0]["decoyKind"] == "route"
     assert events[0]["type"] == "decoy_hit"
     assert events[0]["action"] == "blocked"
     assert events[0]["ref"] == "d1"

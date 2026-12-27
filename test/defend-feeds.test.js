@@ -71,7 +71,8 @@ test("onEvent fires on a decoy hit: ref is the decoy id, ruleId null, path witho
   await Promise.allSettled(d.tasks);
   assert.equal(d.respond?.status, 404);
   assert.equal(events.length, 1);
-  assert.deepEqual(Object.keys(events[0]).sort(), EVENT_KEYS);
+  assert.deepEqual(Object.keys(events[0]).sort(), [...EVENT_KEYS, "decoyKind"].sort());
+  assert.equal(events[0].decoyKind, "route");
   assert.equal(events[0].type, "decoy_hit");
   assert.equal(events[0].action, "blocked");
   assert.equal(events[0].ref, "d1");

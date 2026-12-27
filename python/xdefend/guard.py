@@ -513,7 +513,7 @@ class Guard(object):
         known = {"mode", "allow_block", "allowBlock", "disable", "rules", "decoys", "block_seconds", "blockSeconds", "rate_limit", "rateLimit",
                  "inspect_body", "inspectBody", "max_body", "maxBody", "max_read", "maxRead", "max_upload", "maxUpload", "ip_of", "ipOf", "proxy_hops", "proxyHops", "max_sources", "maxSources",
                  "strict_uploads", "strictUploads", "hints", "now", "on_error", "onError",
-                 "on_event", "onEvent", "deny_list", "denyList", "identity_of", "identityOf", "identity_timeout_ms", "identityTimeoutMs",
+                 "on_event", "onEvent", "deny_list", "denyList", "identity_of", "identityOf", "identity_timeout_ms", "identityTimeoutMs", "event_identity", "eventIdentity",
                  "response_tripwire", "responseTripwire", "contain", "trap", "reporter"}
         unknown = [k for k in o if k not in known]
         if unknown:
@@ -578,6 +578,15 @@ class Guard(object):
         if identity_of is not None and not callable(identity_of):
             raise ValueError("live guard: identity_of must be callable")
         self._identity_of = identity_of if callable(identity_of) else None
+        # event_identity (opt-in, default OFF; AVAD 0.2 section 4.2, as guard.js eventIdentity): a SYNC callable returning
+        # the request's identity as an already-KEYED hash {"kind", "hash", "hash_key_id"} (hash = 64 lower-case hex
+        # HMAC-SHA-256 your code made, e.g. with avad_identity). The guard does no crypto: it checks the shape and adds it
+        # to on_event events (not response tripwires) as "identity" for to_avad. A raise, a coroutine or a wrong shape =
+        # no identity on that event (on_error told). Unrelated to the deny-list, which stays OFF unless both are given.
+        event_identity = _opt(o, "event_identity", "eventIdentity")
+        if event_identity is not None and not callable(event_identity):
+            raise ValueError("live guard: event_identity must be callable")
+        self._event_identity = event_identity if callable(event_identity) else None
         deny = _opt(o, "deny_list", "denyList")
         self._deny_set = None
         if deny is not None:
@@ -866,15 +875,49 @@ class Guard(object):
         m = info.get("method")
         return (m if isinstance(m, str) and m else "GET").upper(), "/", _ua_of(info.get("headers"))
 
-    def _ev(self, ev_type, action, info, rule_id=None, ref=None, reason=None):
+    def _with_identity(self, ev, info):
+        """add event_identity(info) to an event when it returns a well-formed keyed identity; anything else is dropped."""
+        try:
+            r = self._event_identity(info)
+        except Exception as e:  # noqa: BLE001 -- an operator hook must never break the event
+            self._on_error(e)
+            return
+        if r is None:
+            return
+        if hasattr(r, "__await__"):
+            try:
+                r.close()
+            except Exception:
+                pass
+            self._on_error(RuntimeError("live guard: event_identity returned a coroutine; it must return {kind, hash, hash_key_id} synchronously (no identity on this event)"))
+            return
+        h = r.get("hash") if isinstance(r, dict) else None
+        ok = (isinstance(r, dict) and isinstance(r.get("kind"), str) and r["kind"] != "" and isinstance(r.get("hash_key_id"), str)
+              and r["hash_key_id"] != "" and isinstance(h, str) and re.fullmatch(r"[0-9a-f]{64}", h) is not None)
+        if not ok:
+            self._on_error(ValueError("live guard: event_identity must return {kind, hash, hash_key_id} with hash = 64 lower-case hex (a keyed HMAC-SHA-256); no identity on this event"))
+            return
+        ev["identity"] = {"kind": r["kind"], "hash": h, "hash_key_id": r["hash_key_id"]}
+
+    def _ev(self, ev_type, action, info, rule_id=None, ref=None, reason=None, decoy_kind=None):
         """one event dict with exactly the minimal, PII-light fields (the same shape, keys and order as guard.js).
         ``reason`` (after ref, as guard.js) is set ONLY on a not_scannable response_tripwire event."""
         method, path, ua = self._ev_request(info)
         ev = {"type": ev_type, "action": action, "ruleId": rule_id, "ref": ref}
+        if decoy_kind is not None:
+            ev["decoyKind"] = decoy_kind
         if reason is not None:
             ev["reason"] = reason
         ev.update({"method": method, "path": path, "ip": info.get("ip"), "asn": info.get("asn"),
                    "country": info.get("country"), "userAgent": ua, "timestamp": self._ev_now()})
+        # a path parameter in the RAW target (';jsessionid=', '%3Btoken='): add reportPath, cut from the raw target as the
+        # reporter gets it, so to_avad never exports the decoded one; absent otherwise (guard.js withReportPath)
+        url = info.get("url")
+        decoded = info.get("url_decoded") is True
+        if isinstance(url, str) and (_RAW_PARAM.search(_raw_path_of(url)) or (decoded and ";" in url)):
+            ev["reportPath"] = report_path(url, decoded)
+        if self._event_identity is not None and ev_type != "response_tripwire":
+            self._with_identity(ev, info)
         return ev
 
     def _trip_event(self, info, action, count):
@@ -1133,7 +1176,7 @@ class Guard(object):
                     except Exception as e:  # the decoy answer is decided: a bookkeeping error never undoes it
                         self._on_error(e)
                     # on_event sink (built lazily, outside the lock): a decoy touch, ref = the decoy id, ruleId None
-                    self._emit(lambda: self._ev("decoy_hit", "blocked", info, rule_id=None, ref=hit.get("decoyId")))
+                    self._emit(lambda: self._ev("decoy_hit", "blocked", info, rule_id=None, ref=hit.get("decoyId"), decoy_kind=hit.get("kind")))
                     if self._reporter is not None and callable(getattr(self._decoys, "report", None)):
                         self._fire(lambda: self._decoys.report(hit.get("decoyId"), info))  # local-only mode: nothing is reported
                     if blocking:
