@@ -136,7 +136,7 @@ func TestAvadL1BuyerTest(t *testing.T) {
 		h.Write([]byte(v))
 		return hex.EncodeToString(h.Sum(nil))
 	}
-	decoys := NewDecoys(DecoyOptions{Routes: []DecoyRoute{{DecoyID: "d-route", Path: "/admin/backup.zip"}}, Canaries: []Canary{{"d-canary", CanarySHA256(canary)}}})
+	decoys := NewDecoys(DecoyOptions{Routes: []DecoyRoute{{DecoyID: "d-route", Path: "/admin/backup.zip"}}, Canaries: []Canary{{DecoyID: "d-canary", SHA256: CanarySHA256(canary)}}})
 	var evs []Event
 	g := New(Options{Decoys: decoys, Now: fixedNow(1766800000000), OnEvent: func(e Event) { evs = append(evs, e) },
 		EventIdentity: func(i Info) *AvadIdentity {

@@ -1712,6 +1712,19 @@ final class XDefend
         }
     }
 
+    /** the closed canary location list (DecoyGuard::CANARY_LOCATIONS; this file keeps its own copy) */
+    public const CANARY_LOCATIONS_GUARD = ['env_file', 'client_bundle', 'html_comment', 'api_response', 'db_row', 'log_line', 'config_repo', 'ci_secret'];
+
+    /** decoyLocation on a decoy_hit event: only for a canary, and only a value on this file's own list (no free text) */
+    private static function withLocation(array $e, array $hit): array
+    {
+        $loc = $hit['location'] ?? null;
+        if (($hit['kind'] ?? null) === 'canary' && is_string($loc) && in_array($loc, self::CANARY_LOCATIONS_GUARD, true)) {
+            $e['decoyLocation'] = $loc;
+        }
+        return $e;
+    }
+
     /** one event array with exactly the minimal, PII-light fields (the same keys as guard.js / the other ports). */
     private function ev(string $type, string $action, array $info, ?string $ruleId = null, ?string $ref = null, ?string $decoyKind = null): array
     {
@@ -2439,7 +2452,7 @@ final class XDefend
                     // onEvent sink (built lazily): a decoy touch, ref = the decoy id, ruleId null. This is the ONLY
                     // emit on the decoy path, so an early decoy answer never also emits a phantom body.unscanned below.
                     $decoyId = $hit['decoyId'] ?? null;
-                    $this->emit(fn () => $this->ev('decoy_hit', 'blocked', $info, null, is_string($decoyId) ? $decoyId : null, is_string($hit['kind'] ?? null) ? $hit['kind'] : null));
+                    $this->emit(fn () => self::withLocation($this->ev('decoy_hit', 'blocked', $info, null, is_string($decoyId) ? $decoyId : null, is_string($hit['kind'] ?? null) ? $hit['kind'] : null), $hit));
                     $out = ['respond' => self::resp($hit['kind'] === 'route' ? $resp['decoyRoute'] : $resp['decoyCanary']), 'rule' => null];
                     if ($blocking && $this->contain !== null) {
                         // CONTAIN: the request that ITSELF touched the decoy; hooks run after the response

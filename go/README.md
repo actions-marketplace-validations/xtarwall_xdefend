@@ -98,6 +98,24 @@ response, error pages included, before `done` runs (echo: `if err := next(c); er
 (`ProxyHops`, `IPOf`), body limits and every option: the
 [Go section of the main README](https://github.com/xtarwall/xdefend#go) and the doc comments on `Options`.
 
+## Canary locations (optional)
+
+A canary may carry where it was planted, from a closed list (`env_file, client_bundle, html_comment, api_response,
+db_row, log_line, config_repo, ci_secret`; `xdefend.CanaryLocations`), in `Canary.Location` (a `*string`, nil = none;
+`xdefend.LocationOf("env_file")`). Anything else, `""` included, is a config error: `NewDecoys` panics at start-up,
+`NewDecoysChecked` returns the error. A hit then carries `Location`, the `decoy_hit` event `DecoyLocation`, and
+`ToAVAD` writes `decoy.placement`. `MintCanaries` makes one distinct value per place (the prefix is required, and never
+a real vendor key shape such as `sk_live_` or `AKIA`):
+
+```go
+plant, canaries, err := xdefend.MintCanaries([]string{"env_file", "client_bundle"}, xdefend.MintOptions{Prefix: "acme_svc_"}) // Length 32 (16..128)
+// plant: []PlantedCanary{DecoyID, Location, Value} -> plant each value, then throw this list away
+decoys := xdefend.NewDecoys(xdefend.DecoyOptions{Canaries: canaries}) // DecoyID, SHA256, Location: no values
+```
+
+`Canary` gained a field, so an unkeyed literal `Canary{"id", hash}` no longer compiles: write `Canary{DecoyID: "id",
+SHA256: hash}`. The full guide: [docs/CANARY-LOCATIONS.md](../docs/CANARY-LOCATIONS.md).
+
 ## Contain hooks and tarpit (opt-in, default OFF)
 
 The same feature as the JS package's [Contain](../README.md#contain-opt-in-off-by-default): the guard only calls your

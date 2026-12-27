@@ -78,6 +78,9 @@ func avadIdentityBlock(id *AvadIdentity) map[string]any {
 	return map[string]any{"kind": kind, "hash": id.Hash, "hash_key_id": key}
 }
 
+// avadPlacements: the closed canary location list (CanaryLocations), exported as the spec's optional decoy.placement.
+var avadPlacements = map[string]bool{"env_file": true, "client_bundle": true, "html_comment": true, "api_response": true, "db_row": true, "log_line": true, "config_repo": true, "ci_secret": true}
+
 var avadDecoySignal = map[string]string{"route": "decoy.route_touched", "canary": "decoy.canary_used", "honey": "decoy.honey_read"}
 
 func avadSignal(ev Event) (string, string, map[string]any) {
@@ -88,7 +91,12 @@ func avadSignal(ev Event) (string, string, map[string]any) {
 			id = "unknown"
 		}
 		if s, ok := avadDecoySignal[ev.DecoyKind]; ok {
-			return s, "near_certain", map[string]any{"kind": ev.DecoyKind, "id": id}
+			decoy := map[string]any{"kind": ev.DecoyKind, "id": id}
+			// decoy.placement only for a canary whose location is on the closed list; absent otherwise (never "")
+			if ev.DecoyKind == "canary" && avadPlacements[ev.DecoyLocation] {
+				decoy["placement"] = ev.DecoyLocation
+			}
+			return s, "near_certain", decoy
 		}
 		return "x-xtarwall.decoy_touched", "near_certain", map[string]any{"kind": "unknown", "id": id}
 	case "rule_match":

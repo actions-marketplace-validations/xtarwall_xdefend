@@ -58,6 +58,9 @@ type Event struct {
 	Reason string `json:",omitempty"`
 	// DecoyKind: on a decoy_hit only, which kind of decoy was touched ("route" or "canary"); empty otherwise.
 	DecoyKind string `json:",omitempty"`
+	// DecoyLocation: on a canary decoy_hit whose canary was configured with a location (one of CanaryLocations), where
+	// it was planted; empty otherwise. ToAVAD exports it as decoy.placement.
+	DecoyLocation string `json:",omitempty"`
 	// ReportPath: set only when the RAW request target carried a path parameter (a raw or encoded ';'): the path cut
 	// from the raw target exactly as the Reporter gets it ("/a;token=x%2FS3CR3T/.env" is "/a/.env"). Path keeps the
 	// decoded request path; ToAVAD exports ReportPath when it is set.

@@ -21,6 +21,8 @@ AVAD_CAPS = {"path": 512, "user_agent": 256, "method": 16, "ip": 64, "country": 
 _NOT_INERT = re.compile("[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
 _HASH_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _UUID_RE = re.compile(r"\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
+# the closed canary location list (decoys.py CANARY_LOCATIONS), exported as the spec's optional decoy.placement (s4.1)
+AVAD_PLACEMENTS = ("env_file", "client_bundle", "html_comment", "api_response", "db_row", "log_line", "config_repo", "ci_secret")
 _DECOY_SIGNAL = {"route": "decoy.route_touched", "canary": "decoy.canary_used", "honey": "decoy.honey_read"}
 
 
@@ -54,7 +56,12 @@ def avad_signal(ev):
         did = avad_inert("" if ref is None else str(ref), AVAD_CAPS["label"]) or "unknown"
         kind = ev.get("decoyKind")
         if isinstance(kind, str) and kind in _DECOY_SIGNAL:
-            return _DECOY_SIGNAL[kind], "near_certain", {"kind": kind, "id": did}
+            decoy = {"kind": kind, "id": did}
+            loc = ev.get("decoyLocation")
+            # decoy.placement only for a canary whose location is on the closed list; absent otherwise (never None)
+            if kind == "canary" and isinstance(loc, str) and loc in AVAD_PLACEMENTS:
+                decoy["placement"] = loc
+            return _DECOY_SIGNAL[kind], "near_certain", decoy
         return "x-xtarwall.decoy_touched", "near_certain", {"kind": "unknown", "id": did}
     if t == "rule_match":
         return "rule.signature_match", "context", None

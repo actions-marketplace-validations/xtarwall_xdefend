@@ -27,6 +27,8 @@ module XDefend
     NOT_INERT = /[\u0000-\u001f\u007f-\u009f؜‎‏  ‪-‮⁦-⁩]/.freeze
     HASH_RE = /\A[0-9a-f]{64}\z/.freeze
     UUID_RE = /\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/i.freeze
+    # the closed canary location list (DecoyGuard::CANARY_LOCATIONS), exported as the spec's optional decoy.placement
+    AVAD_PLACEMENTS = %w[env_file client_bundle html_comment api_response db_row log_line config_repo ci_secret].freeze
     DECOY_SIGNAL = { "route" => "decoy.route_touched", "canary" => "decoy.canary_used", "honey" => "decoy.honey_read" }.freeze
 
     module_function
@@ -81,7 +83,13 @@ module XDefend
         kind = get(ev, "decoyKind")
         id = inert(js_string(get(ev, "ref")), AVAD_CAPS["label"])
         id = "unknown" if id.empty?
-        return [DECOY_SIGNAL[kind], "near_certain", { "kind" => kind, "id" => id }] if kind.is_a?(String) && DECOY_SIGNAL.key?(kind)
+        if kind.is_a?(String) && DECOY_SIGNAL.key?(kind)
+          decoy = { "kind" => kind, "id" => id }
+          loc = get(ev, "decoyLocation")
+          # decoy.placement only for a canary whose location is on the closed list; absent otherwise (never nil)
+          decoy["placement"] = loc if kind == "canary" && loc.is_a?(String) && AVAD_PLACEMENTS.include?(loc)
+          return [DECOY_SIGNAL[kind], "near_certain", decoy]
+        end
         ["x-xtarwall.decoy_touched", "near_certain", { "kind" => "unknown", "id" => id }]
       when "rule_match" then ["rule.signature_match", "context", nil]
       when "response_tripwire"

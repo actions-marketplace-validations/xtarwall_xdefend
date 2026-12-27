@@ -325,6 +325,23 @@ guard object lives across requests there and already keeps the tables.
 - **Not shared:** the overflow token bucket used only when `maxSources` is full, and decoy blocks made by
   `DecoyGuard::recordRead()` (honey records) when you call it yourself. On several servers each host has its own store.
 
+## Canary locations (optional)
+
+A canary may carry where it was planted, from a closed list (`env_file, client_bundle, html_comment, api_response,
+db_row, log_line, config_repo, ci_secret`; `DecoyGuard::CANARY_LOCATIONS`). Anything else (a typo, upper case, `''`, a
+number or a bool) throws when the decoy guard is built; no `location` behaves exactly as before. A hit then carries
+`location`, the `decoy_hit` event `decoyLocation`, and `Avad::toAvad` writes `decoy.placement`.
+`DecoyGuard::mintCanaries` makes one distinct value per place (the prefix is required, and never a real vendor key
+shape such as `sk_live_` or `AKIA`):
+
+```php
+$out = XDefend\DecoyGuard::mintCanaries(['env_file', 'client_bundle'], ['prefix' => 'acme_svc_', 'idPrefix' => 'acme-']); // length 32 (16..128)
+// $out['plant']: [decoyId, location, value] -> plant each value, then throw this list away
+$decoys = new XDefend\DecoyGuard(['canaries' => $out['canaries']]); // [decoyId, sha256, location], no values
+```
+
+The full guide: [docs/CANARY-LOCATIONS.md](../docs/CANARY-LOCATIONS.md).
+
 ## SIEM / SOAR feeds and the identity deny-list (both opt-in, default OFF)
 
 Two optional extras, ported from the JS core (and matching the Go and Python ports). Both are OFF unless you ask for
