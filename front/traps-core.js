@@ -100,7 +100,26 @@ function routePath(from, i, p) {
   if (!p.startsWith("/") || p.length > 256 || /[\s?#\x00-\x1f\x7f]/.test(p) || p.split("/").some((seg) => seg === "." || seg === "..")) {
     fail(`${from}: entry ${i + 1} is not a path such as /wp-admin-old (it must start with '/', at most 256 characters, no query, spaces or '.' segments)`);
   }
+  // XD042B: the decoy guard also matches a route by its canonical form, so a route that is not already canonical would
+  // trap another path: "/..;/", "/%2e%2e" and "/;" resolve to "/" (every visitor of the homepage), "/.;/admin" to "/admin"
+  const c = canonicalRoute(p);
+  if (c !== p) fail(`${from}: entry ${i + 1} (${JSON.stringify(p)}) resolves to ${JSON.stringify(c)} once dot segments, ';' parameters, repeated '/' and %XX of unreserved characters are resolved, so requests to ${JSON.stringify(c)} would be trapped: configure the resolved path itself`);
   return p.length > 1 ? p.replace(/\/+$/, "") || "/" : p;   // "/trap/" is stored as "/trap": the request matches with or without the '/'
+}
+/** client.js canonicalPath (conformance/README.md "Decoy path canonical form"), case kept; copied so this file stays pure.
+ *  test/traps-core.test.js replays conformance/decoy-path-cases.json routeChecks through parseTraps, so it cannot drift. */
+function canonicalRoute(s) {
+  const segs = s.split("/");
+  const out = [];
+  let trailing = false;
+  for (let i = 1; i < segs.length; i++) {
+    const seg = segs[i].split(";", 1)[0].replace(/%([0-9A-Fa-f]{2})/g, (m, h) => { const ch = String.fromCharCode(parseInt(h, 16)); return /^[A-Za-z0-9\-._~]$/.test(ch) ? ch : m; });
+    if (seg === "" || seg === ".") { trailing = true; continue; }
+    if (seg === "..") { out.pop(); trailing = true; continue; }
+    out.push(seg);
+    trailing = false;
+  }
+  return "/" + out.join("/") + (trailing && out.length ? "/" : "");
 }
 /** the spelling two routes are compared by for repeats (the front door matches decoys case-insensitively) */
 const routeKey = (p) => p.toLowerCase().replace(/\/{2,}/g, "/");

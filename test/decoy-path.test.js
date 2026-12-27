@@ -99,3 +99,19 @@ test("decoy path (XD042): conformance/decoy-path-cases.json is what the generato
   assert.equal(bad, 0);
   assert.ok(d.cases.length > 5000);
 });
+
+test("decoy path (XD042B): a route that is not already canonical is refused at config time (it would trap another path)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const d = JSON.parse(readFileSync(new URL("../conformance/decoy-path-cases.json", import.meta.url), "utf8"));
+  assert.ok(d.routeChecks.length >= 40);
+  for (const [path, refused] of d.routeChecks) {
+    const build = () => createDecoyGuard({ routes: [{ decoyId: "d-check", path }] });
+    if (refused) assert.throws(build, (e) => e.message.startsWith("decoy guard: route ") && e.message.includes(JSON.stringify(path)), path);
+    else assert.doesNotThrow(build, path);
+  }
+  // the reviewer's repro: "/..;/" used to canonicalise to "/" and trap the homepage
+  assert.throws(() => createDecoyGuard({ routes: [{ decoyId: "x", path: "/..;/" }] }), /resolves to "\/"/);
+  for (const path of ["/..;/", "/%2e%2e", "/;", "/.;/admin", "//admin", "/a/../admin"]) assert.ok(d.routeChecks.some(([p, r]) => p === path && r), path);
+  // ignoreCase never refuses a cased route (the check keeps case)
+  assert.doesNotThrow(() => createDecoyGuard({ routes: [{ decoyId: "u", path: "/Old-Admin" }], ignoreCase: true }));
+});

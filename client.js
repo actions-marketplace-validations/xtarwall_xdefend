@@ -107,6 +107,16 @@ function canonicalPath(p, ignoreCase) {
   const c = "/" + out.join("/") + (trailing && out.length ? "/" : "");
   return ignoreCase ? asciiLower(c) : c;
 }
+/** XD042B: refuse a decoy route whose canonical form (canonicalPath, case kept) is not the route itself: the canonical
+ *  lookup would make it trap requests to that other path ("/..;/" -> "/", "/.;/admin" -> "/admin"). The same rule and
+ *  message in all 8 ports and the front door (conformance/decoy-path-cases.json routeChecks). */
+function refuseNonCanonicalRoute(path) {
+  const r = String(path);
+  const c = canonicalPath(r, false);
+  if (c !== r) {
+    throw new Error(`decoy guard: route ${JSON.stringify(r)} is not a plain path: it resolves to ${JSON.stringify(c)} (dot segments, ';' parameters, repeated '/' and %XX of unreserved characters are resolved before matching), so requests to ${JSON.stringify(c)} would be trapped; configure the resolved path itself`);
+  }
+}
 function asciiLower(s) { return s.replace(/[A-Z]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 32)); }
 /** the credential strings a request presents in the configured headers (Bearer value, Basic user and password); each
  *  [value, basic]: basic = it came in HTTP Basic credentials (a browser caches and resends those on its own). */
@@ -151,6 +161,9 @@ export function createDecoyGuard(opts = {}) {
     if (!opts.reporter || typeof opts.reporter !== "object" || typeof opts.reporter.trip !== "function") throw new Error("decoy guard: reporter must be createDecoyReporter(...) (an object with trip)");
     reporter = opts.reporter;
   }
+  // XD042B: a route must already be in its canonical form (exact equality, case kept), refused HERE at config time: a
+  // route such as "/..;/", "/%2e%2e" or "/;" would otherwise canonicalise to "/" and trap every visitor of the homepage.
+  for (const r of opts.routes || []) refuseNonCanonicalRoute(r.path);
   const routes = new Map((opts.routes || []).map((r) => [r.path, r.decoyId]));
   // the same routes by their canonical spelling (canonicalPath, XD042), looked up when the exact path misses: "//a",
   // "/%61", "/a;x=1", "/x/../a" reach the decoy "/a". ignoreCase (off by default) also folds ASCII case: "/A" reaches "/a".

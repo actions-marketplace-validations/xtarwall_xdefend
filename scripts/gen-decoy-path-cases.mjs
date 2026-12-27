@@ -55,6 +55,25 @@ function spellings() {
   return [...out];
 }
 
+// XD042B: configured routes checked at CONFIG time. A route whose canonical form is not the route itself is refused (the
+// canonical lookup would make it trap that other path: "/..;/" -> "/"); every port and the front door replay these and
+// must refuse / accept exactly as client.js does. Outcomes are computed from client.js, never hand-written.
+const ROUTE_CHECKS = ["/..;/", "/%2e%2e", "/;", "/.;/admin", "//admin", "/a/../admin", "/admin//", "/%61dmin", "/admin;x", "/admin/;x",
+  "/admin/.", "/..", "/.", "/admin/..", "/%2E", "/admin%2Dold", "/admin-old;jsessionid=ABC", "//", "/x/..;/admin-old", "/admin%7E", "/;/admin",
+  "/", "/admin-old", "/wp-backup/", "/admin/backup.zip", "/Old-Admin", "/admin%2Fold", "/admin%2fold", "/a%3Bb", "/admin%5Cbackup", "/a\\b",
+  "/.env", "/.git/config", "/..a", "/a..", "/a.", "/%20x", "/wp-admin-old", "/backup.zip", "/admin%25", "/%2561dmin", "/%G1", "/é"];
+// the card's routes: the generator stops if client.js ever accepts one of them
+const MUST_REFUSE = ["/..;/", "/%2e%2e", "/;", "/.;/admin", "//admin", "/a/../admin"];
+
+function routeChecks() {
+  return ROUTE_CHECKS.map((path) => {
+    let refused = false;
+    try { newDecoys({ routes: [{ decoyId: "d-check", path }] }); } catch { refused = true; }
+    if (MUST_REFUSE.includes(path) && !refused) throw new Error(`client.js accepts the decoy route ${JSON.stringify(path)}: it must be refused`);
+    return [path, refused];
+  });
+}
+
 async function build() {
   const g = newDecoys({ routes: ROUTES });
   const cases = [];
@@ -65,6 +84,8 @@ async function build() {
     ports: ["js", "python", "go", "rust", "php", "ruby", "jvm", "dotnet"],
     defaults: { note: "one decoy guard built with routes (no canaries, no records, no ignoreCase); each case: inspect({ method: GET, url, headers: {} }) gives the decoyId hit, or null. url is the raw request target (origin form)." },
     routes: ROUTES,
+    routeChecksNote: "XD042B: each [path, refused]: building a decoy guard with routes [{ decoyId: d-check, path }] fails at config time (refused true) or succeeds; the error names the route.",
+    routeChecks: routeChecks(),
     cases,
   };
 }

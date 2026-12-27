@@ -1045,3 +1045,16 @@ test("XDA4 tripwire observe: a marker is logged at a full window or when the res
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(o.logs.filter((l) => l.xdefend === "observed" && l.path === "/abort").length, 1);
 });
+
+test("XD042B: XDEFEND_DECOY_ROUTES refuses a route that is not already canonical (conformance/decoy-path-cases.json routeChecks)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const d = JSON.parse(readFileSync(new URL("../../conformance/decoy-path-cases.json", import.meta.url), "utf8"));
+  for (const [path, refused] of d.routeChecks) {
+    const run = () => parseTraps({ XDEFEND_DECOY_ROUTES: path });
+    if (refused) assert.throws(run, (e) => /XDEFEND_DECOY_ROUTES: entry 1/.test(e.message), path);
+    else assert.doesNotThrow(run, path);
+  }
+  assert.throws(() => parseTraps({ XDEFEND_DECOY_ROUTES: "/admin-old,home=/..;/" }), /entry 2 \("\/\.\.;\/"\) resolves to "\/"/);
+  assert.throws(() => parseTraps({ XDEFEND_DECOY_ROUTES: "/trap//" }), /resolves to "\/trap\/"/);
+  assert.equal(parseTraps({ XDEFEND_DECOY_ROUTES: "/trap/" }).decoys.routes[0].path, "/trap");
+});
