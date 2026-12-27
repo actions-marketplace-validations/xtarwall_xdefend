@@ -797,6 +797,163 @@
           "path": "/u"
         }
       }
+    },
+    "path-param-jsessionid": {
+      "ev": {
+        "type": "rule_match",
+        "action": "observed",
+        "ruleId": "traversal.parent-dir",
+        "ref": null,
+        "method": "GET",
+        "path": "/x/../etc/passwd;jsessionid=SECRET4",
+        "timestamp": 28
+      },
+      "opts": {
+        "id": "00000000-0000-4000-8000-000000000025"
+      },
+      "avad": {
+        "spec": "avad/0.2",
+        "id": "00000000-0000-4000-8000-000000000025",
+        "time": "1970-01-01T00:00:00.028Z",
+        "signal": "rule.signature_match",
+        "class": "context",
+        "http": {
+          "method": "GET",
+          "path": "/x/../etc/passwd"
+        }
+      }
+    },
+    "path-param-encoded-semicolon": {
+      "ev": {
+        "type": "rule_match",
+        "action": "observed",
+        "ruleId": "traversal.parent-dir",
+        "ref": null,
+        "method": "GET",
+        "path": "/x/../etc/passwd%3Btoken=SECRET2",
+        "timestamp": 29
+      },
+      "opts": {
+        "id": "00000000-0000-4000-8000-000000000026"
+      },
+      "avad": {
+        "spec": "avad/0.2",
+        "id": "00000000-0000-4000-8000-000000000026",
+        "time": "1970-01-01T00:00:00.029Z",
+        "signal": "rule.signature_match",
+        "class": "context",
+        "http": {
+          "method": "GET",
+          "path": "/x/../etc/passwd"
+        }
+      }
+    },
+    "path-param-encoded-semicolon-lower": {
+      "ev": {
+        "type": "rule_match",
+        "action": "observed",
+        "ruleId": "x",
+        "ref": null,
+        "method": "GET",
+        "path": "/a%3btoken=SECRET5/b",
+        "timestamp": 30
+      },
+      "opts": {
+        "id": "00000000-0000-4000-8000-000000000027"
+      },
+      "avad": {
+        "spec": "avad/0.2",
+        "id": "00000000-0000-4000-8000-000000000027",
+        "time": "1970-01-01T00:00:00.030Z",
+        "signal": "rule.signature_match",
+        "class": "context",
+        "http": {
+          "method": "GET",
+          "path": "/a/b"
+        }
+      }
+    },
+    "path-param-encoded-slash-raw": {
+      "ev": {
+        "type": "rule_match",
+        "action": "observed",
+        "ruleId": "x",
+        "ref": null,
+        "method": "GET",
+        "path": "/a;token=x%2FS3CR3T/.env",
+        "timestamp": 31
+      },
+      "opts": {
+        "id": "00000000-0000-4000-8000-000000000028"
+      },
+      "avad": {
+        "spec": "avad/0.2",
+        "id": "00000000-0000-4000-8000-000000000028",
+        "time": "1970-01-01T00:00:00.031Z",
+        "signal": "rule.signature_match",
+        "class": "context",
+        "http": {
+          "method": "GET",
+          "path": "/a/.env"
+        }
+      }
+    },
+    "path-param-report-path-wins": {
+      "ev": {
+        "type": "rule_match",
+        "action": "observed",
+        "ruleId": "traversal.parent-dir",
+        "ref": null,
+        "method": "GET",
+        "path": "/a;token=x/S3CR3T/../../etc/passwd",
+        "reportPath": "/a/../../etc/passwd",
+        "timestamp": 32
+      },
+      "opts": {
+        "id": "00000000-0000-4000-8000-000000000029"
+      },
+      "avad": {
+        "spec": "avad/0.2",
+        "id": "00000000-0000-4000-8000-000000000029",
+        "time": "1970-01-01T00:00:00.032Z",
+        "signal": "rule.signature_match",
+        "class": "context",
+        "http": {
+          "method": "GET",
+          "path": "/a/../../etc/passwd"
+        }
+      }
+    },
+    "path-param-decoy-report-path": {
+      "ev": {
+        "type": "decoy_hit",
+        "action": "blocked",
+        "ruleId": null,
+        "ref": "d",
+        "decoyKind": "route",
+        "method": "GET",
+        "path": "/old;jsessionid=SECRET1",
+        "reportPath": "/old",
+        "timestamp": 33
+      },
+      "opts": {
+        "id": "00000000-0000-4000-8000-000000000030"
+      },
+      "avad": {
+        "spec": "avad/0.2",
+        "id": "00000000-0000-4000-8000-000000000030",
+        "time": "1970-01-01T00:00:00.033Z",
+        "signal": "decoy.route_touched",
+        "class": "near_certain",
+        "decoy": {
+          "kind": "route",
+          "id": "d"
+        },
+        "http": {
+          "method": "GET",
+          "path": "/old"
+        }
+      }
     }
   },
   "randomId": {

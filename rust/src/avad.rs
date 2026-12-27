@@ -126,6 +126,17 @@ fn uuid4() -> String {
 }
 
 /// One guard `Event` -> one AVAD 0.2 event (serialise it with `.to_json()`).
+/// one segment of the exported path cut at its first ';' or '%3B' (any case), as avad.js avadPath does
+fn cut_param(seg: &str) -> &str {
+    let b = seg.as_bytes();
+    for i in 0..b.len() {
+        if b[i] == b';' || (b[i] == b'%' && i + 2 < b.len() && b[i + 1] == b'3' && (b[i + 2] == b'b' || b[i + 2] == b'B')) {
+            return &seg[..i];
+        }
+    }
+    seg
+}
+
 pub fn to_avad(ev: &Event, opts: &AvadOptions) -> JsValue {
     let (sig, class, decoy) = signal(ev);
     let id = match opts.id.as_deref() {
@@ -140,8 +151,11 @@ pub fn to_avad(ev: &Event, opts: &AvadOptions) -> JsValue {
     if let Some((k, i)) = decoy {
         out.push(("decoy".into(), JsValue::Obj(vec![("kind".into(), JsValue::Str(k)), ("id".into(), JsValue::Str(i))])));
     }
-    let raw_path = ev.path.split(['?', '#']).next().unwrap_or("");
-    let mut path = avad_inert(raw_path, CAP_PATH);
+    // the raw-cut report_path wins (no path parameter); either way each segment is cut at its first ';' or '%3B'
+    let from = ev.report_path.as_deref().unwrap_or(&ev.path);
+    let raw_path = from.split(['?', '#']).next().unwrap_or("");
+    let cut: Vec<&str> = raw_path.split('/').map(cut_param).collect();
+    let mut path = avad_inert(&cut.join("/"), CAP_PATH);
     if path.is_empty() {
         path = "/".into();
     }

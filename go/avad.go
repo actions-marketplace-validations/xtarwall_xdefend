@@ -130,6 +130,9 @@ func avadUpperASCII(s string) string {
 }
 
 // ToAVAD maps one guard Event to one AVAD 0.2 event (a JSON-ready map; json.Marshal it to ship).
+// avadParamRe: where a path parameter starts in one segment of the exported path (a ';' or a '%3B', any case).
+var avadParamRe = regexp.MustCompile(`;|%3[bB]`)
+
 func ToAVAD(ev Event, opts *AvadOptions) map[string]any {
 	o := AvadOptions{}
 	if opts != nil {
@@ -152,10 +155,19 @@ func ToAVAD(ev Event, opts *AvadOptions) map[string]any {
 		out["decoy"] = decoy
 	}
 	path := ev.Path
+	if ev.ReportPath != "" { // cut from the RAW target: no path parameter, never the decoded one
+		path = ev.ReportPath
+	}
 	if i := strings.IndexAny(path, "?#"); i >= 0 {
 		path = path[:i]
 	}
-	path = AvadInert(path, AvadCaps["path"])
+	segs := strings.Split(path, "/") // each segment cut at its first ';' or '%3B' (any case), as avad.js avadPath
+	for i, seg := range segs {
+		if loc := avadParamRe.FindStringIndex(seg); loc != nil {
+			segs[i] = seg[:loc[0]]
+		}
+	}
+	path = AvadInert(strings.Join(segs, "/"), AvadCaps["path"])
 	if path == "" {
 		path = "/"
 	}

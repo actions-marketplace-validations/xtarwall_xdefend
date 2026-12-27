@@ -46,6 +46,10 @@ pub struct Event {
     pub reason: Option<String>,
     /// a decoy_hit only: which kind of decoy was touched ("route", "canary" or "honey"); None otherwise
     pub decoy_kind: Option<String>,
+    /// set only when the RAW request target carried a path parameter (a raw or encoded ';'): the path cut from the raw
+    /// target exactly as the Reporter gets it ("/a;token=x%2FS3CR3T/.env" is "/a/.env"). `path` keeps the decoded
+    /// request path; `to_avad` exports this one when it is set.
+    pub report_path: Option<String>,
     /// set only when `Options::event_identity` returned a well-formed keyed identity for this request (decoy, rule,
     /// slam and identity events; never a response tripwire). Read by `to_avad` (AVAD 0.2 section 4.2).
     pub identity: Option<crate::avad::AvadIdentity>,

@@ -76,3 +76,22 @@ def test_event_identity_off_by_default_and_bad_shapes_dropped():
     assert "identity" not in ev and errors == []
     with pytest.raises(ValueError):
         create_guard(event_identity="x")
+
+
+def test_path_parameters_never_reach_the_avad_wire():
+    """';jsessionid=', '%3Btoken=' and ';token=x%2F...' in the raw target: the event gets reportPath (cut from the raw
+    target) and to_avad exports that, never the decoded path (REVIEW-XD-PR100 MEDIUM)."""
+    events = []
+    g = create_guard(on_event=events.append, on_error=lambda e: None)
+    urls = ["/x/../etc/passwd;jsessionid=SECRET4", "/x/../etc/passwd%3Btoken=SECRET2", "/a;token=x%2FSECRET3/../../etc/passwd"]
+    for i, url in enumerate(urls):
+        g.decide({"method": "GET", "url": url, "headers": {"user-agent": "agent/1"}, "ip": "203.0.113.%d" % (70 + i)})
+    assert len(events) >= len(urls)
+    for ev in events:
+        assert isinstance(ev.get("reportPath"), str)
+        wire = json.dumps(to_avad(ev))
+        assert not re.search(r"SECRET|;|jsessionid|token=", wire, re.I), wire
+    plain = []
+    g2 = create_guard(on_event=plain.append, on_error=lambda e: None)
+    g2.decide({"method": "GET", "url": "/x/../etc/passwd?q=1", "headers": {}, "ip": "203.0.113.80"})
+    assert plain and "reportPath" not in plain[0]

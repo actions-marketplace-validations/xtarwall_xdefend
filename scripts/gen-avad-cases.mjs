@@ -45,6 +45,14 @@ const EVENTS = {
   "asn-not-integer-dropped": { ev: { type: "rule_match", action: "observed", ruleId: "x", ref: null, method: "GET", path: "/n", asn: 1.5, timestamp: 24 }, opts: { id: ID(23) } },
   "asn-negative-dropped": { ev: { type: "rule_match", action: "observed", ruleId: "x", ref: null, method: "GET", path: "/n", asn: -1, timestamp: 25 }, opts: { id: ID(24) } },
   "id-uppercase-lowered": { ev: { type: "rule_match", action: "observed", ruleId: "x", ref: null, method: "GET", path: "/u", timestamp: 26 }, opts: { id: "ABCDEF00-0000-4000-8000-0000000000AA" } },
+  // path parameters (§4.1 "no secret"): a guard event's reportPath (cut from the RAW target) wins over its decoded path;
+  // without one, every segment is still cut at ";" and at "%3B" (any case) as a second guard
+  "path-param-jsessionid": { ev: { type: "rule_match", action: "observed", ruleId: "traversal.parent-dir", ref: null, method: "GET", path: "/x/../etc/passwd;jsessionid=SECRET4", timestamp: 28 }, opts: { id: ID(25) } },
+  "path-param-encoded-semicolon": { ev: { type: "rule_match", action: "observed", ruleId: "traversal.parent-dir", ref: null, method: "GET", path: "/x/../etc/passwd%3Btoken=SECRET2", timestamp: 29 }, opts: { id: ID(26) } },
+  "path-param-encoded-semicolon-lower": { ev: { type: "rule_match", action: "observed", ruleId: "x", ref: null, method: "GET", path: "/a%3btoken=SECRET5/b", timestamp: 30 }, opts: { id: ID(27) } },
+  "path-param-encoded-slash-raw": { ev: { type: "rule_match", action: "observed", ruleId: "x", ref: null, method: "GET", path: "/a;token=x%2FS3CR3T/.env", timestamp: 31 }, opts: { id: ID(28) } },
+  "path-param-report-path-wins": { ev: { type: "rule_match", action: "observed", ruleId: "traversal.parent-dir", ref: null, method: "GET", path: "/a;token=x/S3CR3T/../../etc/passwd", reportPath: "/a/../../etc/passwd", timestamp: 32 }, opts: { id: ID(29) } },
+  "path-param-decoy-report-path": { ev: { type: "decoy_hit", action: "blocked", ruleId: null, ref: "d", decoyKind: "route", method: "GET", path: "/old;jsessionid=SECRET1", reportPath: "/old", timestamp: 33 }, opts: { id: ID(30) } },
 };
 
 // opts.id that is not a UUID is ignored and a random v4-shaped UUID is used: the port checks the shape only

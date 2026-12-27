@@ -35,6 +35,7 @@ fn event_of(e: &JsValue) -> Event {
         timestamp: e.get("timestamp").and_then(|t| t.as_f64()).unwrap_or(f64::NAN),
         reason: st(e.get("reason")),
         decoy_kind: st(e.get("decoyKind")),
+        report_path: st(e.get("reportPath")),
         identity: ident(e.get("identity")),
     }
 }
@@ -116,6 +117,33 @@ fn avad_l1_buyer_test_two_events_keyed_hash_no_secret() {
             assert!(!wire.contains(s), "{} in {}", s, wire);
         }
     }
+}
+
+/// REVIEW-XD-PR100 MEDIUM: ';jsessionid=', '%3Btoken=' and ';token=x%2F...' in the raw target never reach the AVAD wire.
+#[test]
+fn avad_path_parameters_never_exported() {
+    let evs: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = evs.clone();
+    let g = XDefend::new(Options { on_event: Some(Arc::new(move |e: &Event| sink.lock().unwrap().push(e.clone()))), on_error: Some(Arc::new(|_m: &str| {})), ..Default::default() });
+    let urls = ["/x/../etc/passwd;jsessionid=SECRET4", "/x/../etc/passwd%3Btoken=SECRET2", "/a;token=x%2FSECRET3/../../etc/passwd"];
+    for u in urls {
+        g.decide(&Info { method: "GET".into(), url: u.into(), headers: vec![("user-agent".into(), "agent/1".into())], ip: "203.0.113.70".into(), ..Default::default() });
+    }
+    let got = evs.lock().unwrap().clone();
+    assert!(got.len() >= urls.len(), "{} events", got.len());
+    for e in &got {
+        assert!(e.report_path.is_some(), "{:?}", e);
+        let wire = to_avad(e, &AvadOptions::default()).to_json();
+        for s in ["SECRET", ";", "jsessionid", "token="] {
+            assert!(!wire.contains(s), "{} in {}", s, wire);
+        }
+    }
+    let plain: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink2 = plain.clone();
+    let g2 = XDefend::new(Options { on_event: Some(Arc::new(move |e: &Event| sink2.lock().unwrap().push(e.clone()))), ..Default::default() });
+    g2.decide(&Info { method: "GET".into(), url: "/x/../etc/passwd?q=1".into(), ip: "203.0.113.80".into(), ..Default::default() });
+    let p = plain.lock().unwrap();
+    assert!(!p.is_empty() && p[0].report_path.is_none(), "{:?}", *p);
 }
 
 #[test]

@@ -10,8 +10,10 @@
 //     known (§4.1);
 //   - the identity is carried ONLY as a keyed hash: an identity whose hash is not 64 lower-case hex characters (an
 //     HMAC-SHA-256, §4.2) or that has no key id is dropped, so a raw user id or email can never ride along;
-//   - no body, query string, cookie, authorisation header or secret: the guard event carries none, and the path is cut
-//     at "?" and "#" again here (§4.1);
+//   - no body, query string, cookie, authorisation header or secret: the guard event carries none; the path exported is
+//     the event's `reportPath` when present (cut from the RAW target, so ';jsessionid=...', '%3Btoken=...' and
+//     ';token=x%2F...' never leave), else `path`; either way it is cut at "?" and "#" again here and each segment is cut
+//     at ";" and at "%3B" (§4.1);
 //   - every string copied from a request (path, user agent, method, ...) is made inert: C0/C1 control characters, line
 //     and paragraph separators and text-direction characters removed, then capped by code points (§4.1);
 //   - signals outside the closed §3.1 list use the "x-xtarwall." prefix and the class "context" (§9.4), except
@@ -81,15 +83,17 @@ export function avadTime(msSinceEpoch) {
   return new Date(t).toISOString();
 }
 
-/** the path with no query string or fragment, inert and capped; "/" when nothing is left. */
+/** the path with no query string, fragment or path parameter (each segment cut at its first ";" or "%3B", any case),
+ *  inert and capped; "/" when nothing is left. */
 export function avadPath(p) {
-  const s = typeof p === "string" ? p.split(/[?#]/, 1)[0] : "";
+  const s = typeof p === "string" ? p.split(/[?#]/, 1)[0].split("/").map((seg) => seg.split(/;|%3[bB]/, 1)[0]).join("/") : "";
   return avadInert(s, AVAD_CAPS.path) || "/";
 }
 
 /**
  * One guard event -> one AVAD 0.2 event (a plain object; JSON.stringify it to ship).
- * @param {object} ev one onEvent event; `decoyKind` ("route" | "canary" | "honey") and `identity`
+ * @param {object} ev one onEvent event; `decoyKind` ("route" | "canary" | "honey"), `reportPath` (the raw-cut path,
+ *   preferred over `path`) and `identity`
  *   ({ kind, hash, hash_key_id }, from the guard's eventIdentity option) are read when present
  * @param {{ id?: string, identity?: { kind: string, hash: string, hash_key_id: string } }} [opts] `id`: the event id
  *   to use (a UUID; anything else is ignored and a random one is made); `identity`: wins over ev.identity
@@ -104,7 +108,7 @@ export function toAvad(ev, opts = {}) {
   if (identity) out.identity = identity;
   if (decoy) out.decoy = decoy;
   const method = avadInert(e.method, AVAD_CAPS.method).replace(/[a-z]/g, (c) => c.toUpperCase());  // ASCII only: every port agrees
-  out.http = { ...(method ? { method } : {}), path: avadPath(e.path) };
+  out.http = { ...(method ? { method } : {}), path: avadPath(typeof e.reportPath === "string" ? e.reportPath : e.path) };
   const source = {};
   const ip = avadInert(e.ip, AVAD_CAPS.ip);
   if (ip) source.ip = ip;

@@ -18,7 +18,7 @@ import time
 AVAD_SPEC = "avad/0.2"
 AVAD_CAPS = {"path": 512, "user_agent": 256, "method": 16, "ip": 64, "country": 8, "label": 128}
 
-_NOT_INERT = re.compile("[\u0000-\u001f\u007f-\u009f؜‎‏  ‪-‮⁦-⁩]")
+_NOT_INERT = re.compile("[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
 _HASH_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _UUID_RE = re.compile(r"\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
 _DECOY_SIGNAL = {"route": "decoy.route_touched", "canary": "decoy.canary_used", "honey": "decoy.honey_read"}
@@ -91,7 +91,10 @@ def _uuid4():
 
 
 def avad_path(p):
+    """the path with no query string, fragment or path parameter (each segment cut at its first ";" or "%3B", any
+    case), inert and capped; "/" when nothing is left (avad.js avadPath)."""
     s = re.split(r"[?#]", p, maxsplit=1)[0] if isinstance(p, str) else ""
+    s = "/".join(re.split(r";|%3[bB]", seg, maxsplit=1)[0] for seg in s.split("/"))
     return avad_inert(s, AVAD_CAPS["path"]) or "/"
 
 
@@ -111,7 +114,8 @@ def to_avad(ev, opts=None):
         out["decoy"] = decoy
     method = re.sub(r"[a-z]", lambda m: m.group(0).upper(), avad_inert(e.get("method"), AVAD_CAPS["method"]))
     http = {"method": method} if method else {}
-    http["path"] = avad_path(e.get("path"))
+    rp = e.get("reportPath")
+    http["path"] = avad_path(rp if isinstance(rp, str) else e.get("path"))  # the raw-cut path wins (no path parameter)
     out["http"] = http
     source = {}
     ip = avad_inert(e.get("ip"), AVAD_CAPS["ip"])

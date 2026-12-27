@@ -524,6 +524,11 @@ export function reportPath(url) {
   const d = lenientDecode(cutRawParams(rawPathOf(url).slice(0, CONSTANTS.pathMax))).split("/").map((seg) => seg.split(";", 1)[0]).join("/");
   return (d.startsWith("/") ? d : "/").replace(/[^!-~]/g, "").slice(0, 512) || "/";
 }
+/** whether the RAW path (query and fragment cut, before decoding) carries a path parameter: a raw or encoded ';'. Only
+ *  then can the decoded onEvent path hold one ('/a;token=x%2FS3CR3T' decodes to '/a;token=x/S3CR3T'). */
+function rawHasPathParam(url) {
+  return /;|%(?:25)*3b/i.test(rawPathOf(url));
+}
 /** every reading of a request under every fold, computed ONCE per request (then compared with each slam): the rules'
  *  decoded path and, when the raw target carries a path parameter, the raw ';params' readings (cut at a raw or encoded
  *  ';', and cut at a literal ';' only; a slam only ever denies more, so the union is compared) */
@@ -941,7 +946,8 @@ export function createLiveGuard(opts = {}) {
   const identityDeny = !!(identityOf && denySet && denySet.size);
   // eventIdentity (opt-in, default OFF; open agent-defence spec AVAD 0.2 §4.2): a SYNC operator function that returns
   // the request's identity as an already-KEYED hash, { kind, hash, hash_key_id } (hash = HMAC-SHA-256 lower-case hex,
-  // for example from avadIdentity / node:crypto createHmac, computed by YOUR code). The guard does no crypto and never
+  // computed by YOUR code with node:crypto's synchronous createHmac("sha256", key).update(value).digest("hex"); the
+  // async avadIdentity helper returns a promise, so it cannot be used here). The guard does no crypto and never
   // sees a raw identity: it only checks the shape and attaches it to the onEvent events (decoy, rule, slam, identity)
   // as `identity`, so toAvad can carry it. Called only when onEvent is set, inside the event thunk (never on the
   // response path); a throw, a promise or a wrong shape = no identity on that event (onError told). It has nothing to
@@ -1018,14 +1024,26 @@ export function createLiveGuard(opts = {}) {
    *  request field (e.g. the user-agent header) is read on the match path; when one is, the event is built lazily
    *  INSIDE fire's try, so a throw while building it is caught (onError told) and can never flip decide's response open.
    *  The event is frozen so the sink cannot mutate it into another call. */
-  const emitEvent = (build, tasks, info) => { if (!onEvent) return; const q = fire(() => onEvent(Object.freeze(withIdentity(build(), info)))); if (q) tasks.push(q); };
+  const emitEvent = (build, tasks, info) => { if (!onEvent) return; const q = fire(() => onEvent(Object.freeze(withIdentity(withReportPath(build(), info), info)))); if (q) tasks.push(q); };
+  /** when the raw target carries a path parameter (';jsessionid=', '%3Btoken='), add `reportPath`: the path cut from the
+   *  RAW target exactly as the console reporter gets it, so toAvad exports that and never the decoded `path` (which keeps
+   *  the parameter, as before). Absent otherwise, so ordinary events keep their shape. */
+  function withReportPath(ev, info) {
+    if (info !== undefined && info !== null && info.url !== undefined && rawHasPathParam(info.url)) ev.reportPath = reportPath(info.url);
+    return ev;
+  }
   /** attach eventIdentity(info) to an event when it returns a well-formed keyed identity; anything else is dropped. */
   function withIdentity(ev, info) {
     if (!eventIdentity || info === undefined) return ev;
-    let r = null;
-    try { r = eventIdentity(info); } catch (e) { onError(e); return ev; }
-    if (r === null || r === undefined) return ev;
-    if (typeof r.then === "function") { onError(new Error("live guard: eventIdentity returned a promise; it must return { kind, hash, hash_key_id } synchronously (no identity on this event)")); return ev; }
+    let r = null, thenable = false;
+    try { r = eventIdentity(info); if (r === null || r === undefined) return ev; thenable = typeof r.then === "function"; } catch (e) { onError(e); return ev; }
+    if (thenable) {
+      // consume it: a rejection (an async avadIdentity on a request without the identity value) must never become an
+      // unhandled rejection that kills the process. One onError for the misuse; the event goes out without identity.
+      Promise.resolve(r).catch(() => {});
+      onError(new Error("live guard: eventIdentity returned a promise; it must return { kind, hash, hash_key_id } synchronously (use node:crypto createHmac, not the async avadIdentity); no identity on this event"));
+      return ev;
+    }
     const ok = typeof r === "object" && typeof r.kind === "string" && r.kind !== "" && typeof r.hash_key_id === "string" && r.hash_key_id !== "" && typeof r.hash === "string" && /^[0-9a-f]{64}$/.test(r.hash);
     if (!ok) { onError(new Error("live guard: eventIdentity must return { kind, hash, hash_key_id } with hash = 64 lower-case hex (a keyed HMAC-SHA-256); no identity on this event")); return ev; }
     ev.identity = Object.freeze({ kind: r.kind, hash: r.hash, hash_key_id: r.hash_key_id });
@@ -1462,7 +1480,7 @@ export function createLiveGuard(opts = {}) {
     const out = [];
     if (!onEvent && !reporter) return out;
     const f = tripFields(info);
-    if (onEvent) { const q = fire(() => onEvent(Object.freeze({ type: "response_tripwire", action, ruleId: null, ref: String(count), method: f.method, path: f.path, ip: info.ip, asn: info.asn, country: info.country, userAgent: f.userAgent, timestamp: now() }))); if (q) out.push(q); }
+    if (onEvent) { const q = fire(() => onEvent(Object.freeze(withReportPath({ type: "response_tripwire", action, ruleId: null, ref: String(count), method: f.method, path: f.path, ip: info.ip, asn: info.asn, country: info.country, userAgent: f.userAgent, timestamp: now() }, info)))); if (q) out.push(q); }
     if (reporter) { const q = fire(() => reporter.event("response.tripwire", action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: f.userAgent, method: f.method, path: reportPath(info.url) })); if (q) out.push(q); }
     return out;
   }
@@ -1481,7 +1499,7 @@ export function createLiveGuard(opts = {}) {
   function warnNotScannable(info, reason, message) {
     const out = [];
     warnOnce(reason, message);
-    if (onEvent) { const f = tripFields(info); const q = fire(() => onEvent(Object.freeze({ type: "response_tripwire", action: "not_scannable", ruleId: null, ref: null, reason, method: f.method, path: f.path, ip: info.ip, asn: info.asn, country: info.country, userAgent: f.userAgent, timestamp: now() }))); if (q) out.push(q); }
+    if (onEvent) { const f = tripFields(info); const q = fire(() => onEvent(Object.freeze(withReportPath({ type: "response_tripwire", action: "not_scannable", ruleId: null, ref: null, reason, method: f.method, path: f.path, ip: info.ip, asn: info.asn, country: info.country, userAgent: f.userAgent, timestamp: now() }, info)))); if (q) out.push(q); }
     return out;
   }
   const TRIP_WARN = {
@@ -1546,7 +1564,7 @@ export function createLiveGuard(opts = {}) {
       ? "response tripwire: a response stream did not produce maxScan bytes within the scan window and was refused (onTimeout: \"closed\")"
       : "response tripwire: the response stream did not close within the scan window and was delivered unscanned (a long-poll or endless stream)");
     const out = [];
-    if (onEvent) { const f = tripFields(info); const q = fire(() => onEvent(Object.freeze({ type: "response_tripwire", action, ruleId: null, ref: null, reason: "scan_timeout", bytesScanned, limit: tripMaxScan, timeoutMs: TRIP_SCAN_TIMEOUT_MS, method: f.method, path: f.path, ip: info.ip, asn: info.asn, country: info.country, userAgent: f.userAgent, timestamp: now() }))); if (q) out.push(q); }
+    if (onEvent) { const f = tripFields(info); const q = fire(() => onEvent(Object.freeze(withReportPath({ type: "response_tripwire", action, ruleId: null, ref: null, reason: "scan_timeout", bytesScanned, limit: tripMaxScan, timeoutMs: TRIP_SCAN_TIMEOUT_MS, method: f.method, path: f.path, ip: info.ip, asn: info.asn, country: info.country, userAgent: f.userAgent, timestamp: now() }, info)))); if (q) out.push(q); }
     return out;
   }
   /** a header value (case-insensitive) from a writeHead(status[, statusMessage][, headers]) argument list — headers as an

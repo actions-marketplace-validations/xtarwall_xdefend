@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **AVAD 0.2 level 1 events: no path parameter on the wire, no crash from an async identity hook (PR #100 fix round).**
+  - When the raw request target carries a path parameter (`;jsessionid=…`, `%3Btoken=…`, `;token=x%2F…`), every guard
+    event (JS, Python, Go, Rust) gets `reportPath` / `report_path` / `ReportPath`, cut from the raw target as the console
+    reporter gets it; `toAvad` exports it instead of the decoded `path`, and cuts each segment at `;` and `%3B` too.
+    Ordinary events keep their shape. Six new vectors in `conformance/avad-cases.json`.
+  - JS: a promise returned by `eventIdentity` is consumed (a rejection no longer becomes an unhandled rejection that
+    stops Node); onError is told once and the event goes out without identity. The docs now show the synchronous
+    `createHmac` pattern for this hook.
+  - Rust: `Event` has three new public fields on this branch (`decoy_kind`, `identity`, `report_path`). Code that builds
+    `Event { … }` without `..Default::default()` must add them.
+
 - **The front door is publishable: an npm command and a container image (W8A).** Nothing is published until the next
   tagged release.
   - npm: `@xtarwall/xdefend` now carries the reverse proxy and forward-auth as the `xdefend-front` command

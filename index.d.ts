@@ -236,6 +236,10 @@ export interface AvadIdentity { kind: string; hash: string; hash_key_id: string 
 export interface GuardEvent {
   /** decoy_hit only: which kind of decoy was touched (a decoy route, a canary key, a honey record) */
   decoyKind?: "route" | "canary" | "honey";
+  /** present only when the RAW request target carried a path parameter (a raw or encoded ';'): the path cut from the
+   *  raw target exactly as the console reporter gets it ('/a;token=x%2FS3CR3T/.env' is '/a/.env'). `path` keeps the
+   *  decoded request path; toAvad exports reportPath when it is present. */
+  reportPath?: string;
   /** present only when the guard's eventIdentity option returned a well-formed keyed identity for this request
    *  (decoy, rule, slam and identity events; never a response tripwire) */
   identity?: AvadIdentity;

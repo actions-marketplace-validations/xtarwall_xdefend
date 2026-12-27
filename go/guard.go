@@ -605,6 +605,9 @@ func (g *Guard) buildEvent(typ, action, ruleID, ref string, info Info) Event {
 		UserAgent: jsSlice(c.header("user-agent"), 512),
 		Timestamp: g.stamp(),
 	}
+	if rawParamRe.MatchString(rawPathOf(info.URL)) { // a path parameter in the raw target: ToAVAD exports the raw-cut path
+		ev.ReportPath = reportPath(info.URL)
+	}
 	if g.eventIdentity != nil && typ != "response_tripwire" {
 		ev.Identity = g.identityForEvent(info)
 	}

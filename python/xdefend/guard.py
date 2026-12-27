@@ -910,6 +910,12 @@ class Guard(object):
             ev["reason"] = reason
         ev.update({"method": method, "path": path, "ip": info.get("ip"), "asn": info.get("asn"),
                    "country": info.get("country"), "userAgent": ua, "timestamp": self._ev_now()})
+        # a path parameter in the RAW target (';jsessionid=', '%3Btoken='): add reportPath, cut from the raw target as the
+        # reporter gets it, so to_avad never exports the decoded one; absent otherwise (guard.js withReportPath)
+        url = info.get("url")
+        decoded = info.get("url_decoded") is True
+        if isinstance(url, str) and (_RAW_PARAM.search(_raw_path_of(url)) or (decoded and ";" in url)):
+            ev["reportPath"] = report_path(url, decoded)
         if self._event_identity is not None and ev_type != "response_tripwire":
             self._with_identity(ev, info)
         return ev

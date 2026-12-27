@@ -107,3 +107,59 @@ test("eventIdentity: off by default; a wrong shape, a promise or a throw attache
   assert.equal(ok.errors.length, 0, "null = no identity known, not an error");
   assert.throws(() => createLiveGuard({ eventIdentity: "x" }), /eventIdentity must be a function/);
 });
+
+test("eventIdentity: a rejecting promise, or the async avadIdentity on a request without the identity header, never crashes the process; onError once, no identity", async () => {
+  const decoys = createDecoyGuard({ routes: [{ decoyId: "d", path: "/old" }] });
+  const unhandled = [];
+  const spy = (e) => unhandled.push(e);
+  process.on("unhandledRejection", spy);
+  try {
+    for (const hook of [() => Promise.reject(new Error("x")), (info) => avadIdentity("session", info.headers["x-session"], "k", "k1")]) {
+      const events = []; const errors = [];
+      const g = createLiveGuard({ decoys, onEvent: (e) => events.push(e), onError: (e) => errors.push(e), eventIdentity: hook });
+      const d = await g.decide({ method: "GET", url: "/old", headers: {}, ip: "203.0.113.61" });
+      await Promise.allSettled(d.tasks);
+      for (let i = 0; i < 3; i++) await new Promise((r) => setImmediate(r));
+      assert.equal(d.respond?.status, 404, "the decoy answer never changes");
+      assert.equal(events.length, 1);
+      assert.equal(events[0].identity, undefined);
+      assert.equal(errors.length, 1, "onError told once");
+      assert.match(String(errors[0].message), /returned a promise/);
+    }
+    assert.equal(unhandled.length, 0, `no unhandled rejection: ${unhandled.map(String).join(", ")}`);
+  } finally { process.off("unhandledRejection", spy); }
+});
+
+test("eventIdentity: a result whose then getter throws loses only the identity, not the event", async () => {
+  const decoys = createDecoyGuard({ routes: [{ decoyId: "d", path: "/old" }] });
+  const events = []; const errors = [];
+  const g = createLiveGuard({ decoys, onEvent: (e) => events.push(e), onError: (e) => errors.push(e), eventIdentity: () => ({ get then() { throw new Error("getter"); } }) });
+  const d = await g.decide({ method: "GET", url: "/old", headers: {}, ip: "203.0.113.62" });
+  await Promise.allSettled(d.tasks);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].identity, undefined);
+  assert.equal(errors.length, 1);
+});
+
+test("path parameters never reach the AVAD wire: ';jsessionid=', '%3Btoken=', ';token=x%2F...' (cut from the raw target)", async () => {
+  const decoys = createDecoyGuard({ routes: [{ decoyId: "d", path: "/old" }] });
+  const events = [];
+  const g = createLiveGuard({ decoys, onEvent: (e) => events.push(e), onError: () => {} });
+  const urls = ["/x/../etc/passwd;jsessionid=SECRET4", "/x/../etc/passwd%3Btoken=SECRET2", "/a;token=x%2FSECRET3/../../etc/passwd", "/old;jsessionid=SECRET1"];
+  for (const [i, url] of urls.entries()) {
+    const d = await g.decide({ method: "GET", url, headers: { "user-agent": "agent/1" }, ip: `203.0.113.${70 + i}` });
+    await Promise.allSettled(d.tasks);
+  }
+  assert.ok(events.length >= urls.length, `an event per request (${events.length})`);
+  for (const ev of events) {
+    assert.equal(typeof ev.reportPath, "string", "a raw path parameter adds reportPath");
+    const wire = JSON.stringify(toAvad(ev));
+    assert.ok(!/SECRET|;|jsessionid|token=/i.test(wire), `no path parameter in ${wire}`);
+  }
+  const plain = [];
+  const g2 = createLiveGuard({ decoys, onEvent: (e) => plain.push(e), onError: () => {} });
+  const d = await g2.decide({ method: "GET", url: "/old?x=1", headers: {}, ip: "203.0.113.80" });
+  await Promise.allSettled(d.tasks);
+  assert.equal(plain.length, 1);
+  assert.equal(Object.hasOwn(plain[0], "reportPath"), false, "no path parameter = the event keeps its shape");
+});

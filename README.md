@@ -397,11 +397,19 @@ kind or take an event identity, and they have no `toAvad`). Level 1 asks for:
   `identity.kind` + `identity.hash` + `identity.hash_key_id` when known). XDefend's own event kinds outside the spec's
   closed list go out as `x-xtarwall.*` with class `context`;
 - no secret, body, query string or cookie in an event, and every copied string (path, user agent) made inert:
-  control, line-break and text-direction characters removed, length capped;
+  control, line-break and text-direction characters removed, length capped. Path parameters never leave either: when
+  the raw target carries one (`;jsessionid=…`, `%3Btoken=…`, `;token=x%2F…`) the event gets a `reportPath` cut from the
+  raw target, and `toAvad` exports that (each segment is also cut at `;` and `%3B`);
 - a keyed identity hash only: pass `eventIdentity` (off by default) to return the request's identity as an
-  HMAC-SHA-256 that YOUR code made, plus your name for the key (`avadIdentity(kind, value, secret, keyId)`, or
-  `createHmac` from `node:crypto` in a synchronous hook). The guard does no crypto and never sees the raw identity. An
-  identity that is not a 64-hex keyed hash with a key id is dropped. This is not the identity deny-list, which stays off.
+  HMAC-SHA-256 that YOUR code made, plus your name for the key. The hook is synchronous: use `createHmac` from
+  `node:crypto` as below (it gives the same hash as the async `avadIdentity(kind, value, secret, keyId)` helper, which
+  returns a promise and so cannot be used in this hook; a promise is reported to `onError` and the event goes out with
+  no identity). Return `null` when the request has no identity value. The guard does no crypto and never sees the raw
+  identity. An identity that is not a 64-hex keyed hash with a key id is dropped. The check reads the shape only: a bare
+  `sha256(userId)` would pass it but is not conformant (§4.2 needs a keyed hash). This is not the identity deny-list,
+  which stays off;
+- `source.ip` is copied from the event when the guard knows it (the spec allows it). Collect the minimum (§10): drop it
+  before you ship if your log does not need it (`delete avad.source?.ip`).
 
 ```js
 import { createLiveGuard, createDecoyGuard, toAvad } from "@xtarwall/xdefend";

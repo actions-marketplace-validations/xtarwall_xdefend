@@ -778,6 +778,7 @@ impl XDefend {
             timestamp: ts.trunc(),
             reason: None,
             decoy_kind: None,
+            report_path: if reporter::has_raw_param(&info.url) { Some(reporter::report_path(&info.url)) } else { None },
             identity: if kind != "response_tripwire" { self.identity_for_event(info) } else { None },
         }
     }

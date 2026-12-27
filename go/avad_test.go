@@ -63,6 +63,7 @@ func avadEvent(m map[string]any) Event {
 	ev.UserAgent, _ = s("userAgent")
 	ev.Reason, _ = s("reason")
 	ev.DecoyKind, _ = s("decoyKind")
+	ev.ReportPath, _ = s("reportPath")
 	if a, ok := m["asn"].(float64); ok && a == float64(int(a)) {
 		ev.ASN, ev.HasASN = int(a), true
 	}
@@ -173,6 +174,35 @@ func TestAvadL1BuyerTest(t *testing.T) {
 				t.Errorf("%q in %s", s, wire)
 			}
 		}
+	}
+}
+
+// REVIEW-XD-PR100 MEDIUM: ';jsessionid=', '%3Btoken=' and ';token=x%2F...' in the raw target never reach the AVAD wire.
+func TestAvadPathParametersNeverExported(t *testing.T) {
+	var evs []Event
+	g := New(Options{OnEvent: func(e Event) { evs = append(evs, e) }, OnError: func(error) {}})
+	urls := []string{"/x/../etc/passwd;jsessionid=SECRET4", "/x/../etc/passwd%3Btoken=SECRET2", "/a;token=x%2FSECRET3/../../etc/passwd"}
+	for _, u := range urls {
+		g.Decide(Info{Method: "GET", URL: u, Headers: http.Header{"User-Agent": {"agent/1"}}, IP: "203.0.113.70"})
+	}
+	if len(evs) < len(urls) {
+		t.Fatalf("%d events for %d requests", len(evs), len(urls))
+	}
+	bad := regexp.MustCompile(`(?i)SECRET|;|jsessionid|token=`)
+	for _, e := range evs {
+		if e.ReportPath == "" {
+			t.Errorf("no ReportPath on %+v", e)
+		}
+		b, _ := json.Marshal(ToAVAD(e, nil))
+		if bad.Match(b) {
+			t.Errorf("path parameter on the wire: %s", b)
+		}
+	}
+	var plain []Event
+	g2 := New(Options{OnEvent: func(e Event) { plain = append(plain, e) }, OnError: func(error) {}})
+	g2.Decide(Info{Method: "GET", URL: "/x/../etc/passwd?q=1", Headers: http.Header{}, IP: "203.0.113.80"})
+	if len(plain) == 0 || plain[0].ReportPath != "" {
+		t.Fatalf("a plain request keeps its shape: %+v", plain)
 	}
 }
 
