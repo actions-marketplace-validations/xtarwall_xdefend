@@ -9,7 +9,7 @@ older have none, so pin the core at 0.1.11+ if you declare it yourself).
 <dependency>
   <groupId>com.xtarwall</groupId>
   <artifactId>xdefend-console</artifactId>
-  <version>0.1.9</version>
+  <version>0.1.0</version>
 </dependency>
 ```
 

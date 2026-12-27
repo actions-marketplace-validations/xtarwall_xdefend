@@ -78,7 +78,7 @@ Blocks and holds live in memory per process: per container, per Lambda execution
 Three ways to run the same proxy:
 
 ```sh
-# 1. npm (Node 20+): the xdefend-front command (in @xtarwall/xdefend from the next tagged release after 0.1.10)
+# 1. npm (Node 20+): the xdefend-front command (in @xtarwall/xdefend from 0.1.11)
 XDEFEND_UPSTREAM=http://127.0.0.1:8000 npx -p @xtarwall/xdefend xdefend-front
 #    or: npm install @xtarwall/xdefend, then XDEFEND_UPSTREAM=... npx xdefend-front
 
