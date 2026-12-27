@@ -1593,7 +1593,7 @@ These never do, in any port: `%2F`, `%5C` and `\` are never read as `/` (`/admin
 `/admin/backup.zip`: on Express, Go 1.22+ ServeMux or Rails it names a different resource, so decoding it could make a real
 path a decoy hit), `%3B` is never a separator inside the canonical form (`//admin-old%3Bx` is no hit; `/admin-old%3Bx` still
 is, through the cut), an escape is decoded once (`/%2561dmin-old` is no hit) and case is kept (`/ADMIN-OLD` is no hit;
-`ignoreCase: true`, a JavaScript and front door option, folds ASCII A-Z only). Before this release the JavaScript guard and
+`ignoreCase: true`, a JavaScript and front door option, folds ASCII A-Z only). At the front door two things differ: any `.` or `..` segment (however encoded) is answered `400` before the decoy lookup (never forwarded, but not counted as a decoy touch), and case is folded (`ignoreCase` is on there, so `/ADMIN-OLD` is a hit). Before this release the JavaScript guard and
 the front door also read `%2F`, `%5C` and `\` as `/` (`/admin-old%2F` hit); they no longer do. If an upstream decodes `%3B`
 before a `;`-aware server (nginx `proxy_pass http://app/;` in front of Tomcat), put the guard after nginx.
 
