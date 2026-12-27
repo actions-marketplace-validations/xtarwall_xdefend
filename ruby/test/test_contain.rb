@@ -359,4 +359,30 @@ class TestContain < Minitest::Test
     2.times { gate << :ok }
     assert g.drain_contain
   end
+  # W11A-2 (AUTO-SEC-W11A item 1): hooks that never return must not stop containment for good
+  def test_w11a2_stalled_hooks_free_their_running_slots_after_600_s
+    clock = 1_000_000.0
+    errors = []
+    ran = Queue.new
+    release = Queue.new
+    g = guard({ identify: ->(r) { { session_id: r["headers"]["x-session"] } }, on_evict: lambda { |w, _c|
+      ran << w["session_id"]
+      release.pop
+    }, max_per_minute: 1000 }, errors, now: -> { clock })
+    hit = ->(n, s) { g.decide(req("198.18.#{n >> 8}.#{n & 255}", "/admin/backup.zip", SAME.merge("x-session" => s))) }
+    256.times { |i| hit.call(i, "s#{i}") }
+    hit.call(256, "refused")
+    assert(errors.any? { |e| e.message.include?("256 contain evict hooks still running") }, "256 stalled hooks hold every slot")
+    clock += 600_001.0
+    hit.call(257, "fresh")
+    seen = []
+    Timeout.timeout(5) { seen << ran.pop until seen.include?("fresh") }
+    assert_includes seen, "fresh", "600 s later a new containment runs"
+    assert_equal 256, errors.count { |e| e.message.include?("has not returned after 600 s; its running slot is freed") }
+    257.times { release << true }
+    assert g.drain_contain
+    c = g.instance_variable_get(:@contain)
+    assert_equal 0, c.instance_variable_get(:@live_n)["evict"], "the late returns freed nothing twice"
+    assert_empty c.instance_variable_get(:@slots)
+  end
 end

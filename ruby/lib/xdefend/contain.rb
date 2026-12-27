@@ -242,6 +242,9 @@ module XDefend
         @type_warned = false
         @lock = Mutex.new
         @live = {} # thread -> kind
+        # thread -> [kind, start ms]: its running slot. Whoever deletes it frees the slot (the call's end, or the 600 s
+        # reclaim in start), so a late return never frees a slot twice and stalled hooks never hold all LIVE_MAX
+        @slots = {}
         @live_n = @hooks.keys.to_h { |k| [k, 0] }
         @called = @deduped = @dropped = @failed = @rearmed = 0
         @spawn = ->(&blk) { Thread.new(&blk) } # replaced in tests to prove a start failure is cleaned up
@@ -343,10 +346,30 @@ module XDefend
       end
 
       def start(kind, key, args)
-        @lock.synchronize do
-          raise RuntimeError, "live guard: #{LIVE_MAX} contain #{kind} hooks still running; #{kind} hook not started" if @live_n[kind] >= LIVE_MAX
+        at = slot_now
+        freed = 0
+        full = @lock.synchronize do
+          if @live_n[kind] >= LIVE_MAX # at the cap: calls started ROTATING_MS ago or more free their slots
+            @slots.delete_if do |_th, (k, t0)|
+              next false unless k == kind && at - t0 >= ROTATING_MS
+
+              @live_n[kind] -= 1
+              freed += 1
+              true
+            end
+          end
+          next true if @live_n[kind] >= LIVE_MAX
+
           @live_n[kind] += 1
+          false
         end
+        freed.times do
+          @on_error.call(RuntimeError.new("live guard: a contain #{kind} hook has not returned after #{ROTATING_MS / 1000} s; its running slot is freed (the call may still be running)"))
+        rescue StandardError
+          nil
+        end
+        raise RuntimeError, "live guard: #{LIVE_MAX} contain #{kind} hooks still running; #{kind} hook not started" if full
+
         hold = @lock.synchronize { @inflight[[kind, key.to_s]] } # taken just now, on this thread
         th = nil
         begin
@@ -356,10 +379,17 @@ module XDefend
             run_one(kind, key, args, hold)
           end
           raise RuntimeError, "live guard: contain #{kind} hook not started" unless th.is_a?(Thread)
-          @lock.synchronize { @live[th] = kind }
+          @lock.synchronize do
+            @live[th] = kind
+            @slots[th] = [kind, at]
+          end
           gate << true
         rescue Exception # rubocop:disable Lint/RescueException
-          @lock.synchronize { @live_n[kind] -= 1 }
+          @lock.synchronize do
+            @live.delete(th) if th
+            @slots.delete(th) if th
+            @live_n[kind] -= 1
+          end
           raise
         end
       end
@@ -380,8 +410,16 @@ module XDefend
         done(kind, key, ok, hold)
       ensure
         @lock.synchronize do
-          @live_n[kind] -= 1 if @live.delete(Thread.current)
+          @live.delete(Thread.current)
+          @live_n[kind] -= 1 if @slots.delete(Thread.current)
         end
+      end
+
+      # the start time of a slot (ms); a broken clock: held until the call ends, as before
+      def slot_now
+        Float(@now.call)
+      rescue StandardError
+        Float::INFINITY
       end
 
       def not_started(kind, key, err)

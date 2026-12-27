@@ -272,7 +272,7 @@ guard.honey_read(params[:id], request.env)
   refused, `on_error` told). `ctx` is a frozen `{"reason", "decoy_id", "source", "method", "path", "at"}`. `identify`
   gets the Rack env (`XDefend::Rack`) or the `request:` you pass to `decide` / `honey_read`.
 - **Hooks run on their own threads**, never on the request path: a stalled hook never holds back a later one, at most
-  256 calls of each hook run at once (stalled evicts never block a rotate), and a call that cannot start is counted
+  256 calls of each hook run at once (stalled evicts never block a rotate; a call still running 600 s after it started frees its slot, onError told, so stalled hooks never stop containment for good), and a call that cannot start is counted
   failed, frees its dedupe entry and goes to `on_error`. A Ruby thread cannot be stopped safely, so there is no hook
   time limit: give your hook its own timeout. Dedupe (default 300 s; evict keyed by a SHA-256 of the whole identity),
   rotate once per process, and at most `max_per_minute` calls of each hook a minute (default 30). A rotate thread that
