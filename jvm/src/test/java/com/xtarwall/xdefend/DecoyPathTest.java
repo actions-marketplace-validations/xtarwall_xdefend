@@ -41,4 +41,21 @@ class DecoyPathTest {
         assertEquals("/a%2Fb%5Cc\\d%3Be", DecoyGuard.canonicalPath("/a%2Fb%5Cc\\d%3Be"));
         assertEquals("/%2561", DecoyGuard.canonicalPath("/%2561"));
     }
+
+    /** XD042B: a route that is not already canonical is refused at config time, exactly as client.js decides (routeChecks) */
+    @Test
+    void routeChecksAgreeWithJavaScript() throws Exception {
+        Map<String, Object> d = (Map<String, Object>) AvadTest.plain(Js.jsonParse(new String(Files.readAllBytes(Paths.get("..", "conformance", "decoy-path-cases.json")), StandardCharsets.UTF_8)));
+        List<Object> checks = (List<Object>) d.get("routeChecks");
+        assertTrue(checks.size() >= 40);
+        for (Object o : checks) {
+            List<Object> c = (List<Object>) o;
+            String path = (String) c.get(0);
+            boolean refused = Boolean.TRUE.equals(c.get(1));
+            String err = null;
+            try { DecoyGuard.builder().route("d-check", path).build(); } catch (IllegalArgumentException e) { err = e.getMessage(); }
+            if (refused) assertTrue(err != null && err.startsWith("decoy guard: route " + Js.jsonStringify(path) + " "), path + ": " + err);
+            else assertEquals(null, err, path);
+        }
+    }
 }

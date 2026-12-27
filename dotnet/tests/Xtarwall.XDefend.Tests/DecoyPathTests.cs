@@ -38,4 +38,24 @@ public class DecoyPathTests
         Assert.Equal("/a%2Fb%5Cc\\d%3Be", DecoyGuard.CanonicalPath("/a%2Fb%5Cc\\d%3Be"));
         Assert.Equal("/%2561", DecoyGuard.CanonicalPath("/%2561"));
     }
+
+    /// <summary>XD042B: a route that is not already canonical is refused at config time, exactly as client.js decides</summary>
+    [Fact]
+    public void RouteChecksAgreeWithJavaScript()
+    {
+        var d = ConformanceTests.O(ConformanceTests.Load("conformance/decoy-path-cases.json"));
+        var checks = ConformanceTests.L(d.get("routeChecks"));
+        Assert.True(checks.Count >= 40);
+        foreach (object o in checks)
+        {
+            var c = ConformanceTests.L(o);
+            string path = (string)c[0];
+            bool refused = c[1] is bool r && r;
+            string err = null;
+            try { DecoyGuard.Builder().Route("d-check", path).Build(); }
+            catch (System.ArgumentException e) { err = e.Message; }
+            if (refused) Assert.True(err != null && err.StartsWith("decoy guard: route " + Js.jsonStringify(path) + " ", System.StringComparison.Ordinal), path + ": " + err);
+            else Assert.True(err == null, path + ": " + err);
+        }
+    }
 }

@@ -115,6 +115,7 @@ public final class DecoyGuard {
     private final Map<String, Double> blocked = new HashMap<>();
 
     private DecoyGuard(Builder b) {
+        for (String r : b.routes.keySet()) refuseNonCanonicalRoute(r);
         routes = new HashMap<>(b.routes);
         for (Map.Entry<String, String> e : b.routes.entrySet()) canon.put(canonicalPath(e.getKey()), e.getValue());
         // refused HERE, at config time: a location not on the list, and the same sha256 given two different locations
@@ -391,6 +392,16 @@ public final class DecoyGuard {
      * pops one (never above the root); a trailing '/' when the LAST segment (after cut and decode) is "", "." or "..".
      * %2F, %5C, a backslash and %3B never become structure. A path not starting with '/' is left as it is. Case is kept.
      */
+    /** XD042B: a decoy route whose canonical form is not the route itself is refused at config time: the canonical lookup
+     *  would make it trap that other path ("/..;/" -> "/", "/.;/admin" -> "/admin"). The same rule and message in all 8
+     *  ports and the front door (conformance/decoy-path-cases.json routeChecks). */
+    static void refuseNonCanonicalRoute(String r) {
+        String c = canonicalPath(r);
+        if (!c.equals(r)) throw new IllegalArgumentException("decoy guard: route " + Js.jsonStringify(r) + " is not a plain path: it resolves to "
+                + Js.jsonStringify(c) + " (dot segments, ';' parameters, repeated '/' and %XX of unreserved characters are resolved before matching), so requests to "
+                + Js.jsonStringify(c) + " would be trapped; configure the resolved path itself");
+    }
+
     static String canonicalPath(String p) {
         if (!p.startsWith("/")) return p;
         List<String> out = new ArrayList<>();

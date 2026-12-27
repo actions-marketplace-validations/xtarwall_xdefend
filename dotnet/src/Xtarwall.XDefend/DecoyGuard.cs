@@ -132,6 +132,7 @@ public sealed class DecoyGuard
 
     private DecoyGuard(Setup b)
     {
+        foreach (var r in b.routes.Keys) RefuseNonCanonicalRoute(r);
         routes = new Dictionary<string, string>(b.routes);
         foreach (var e in b.routes) canon[CanonicalPath(e.Key)] = e.Value;
         // refused HERE, at config time: a location not on the list, and the same sha256 given two different locations
@@ -439,6 +440,18 @@ public sealed class DecoyGuard
     /// pops one (never above the root); a trailing '/' when the LAST segment (after cut and decode) is "", "." or "..".
     /// %2F, %5C, a backslash and %3B never become structure. A path not starting with '/' is left as it is. Case is kept.
     /// </summary>
+    /// <summary>XD042B: a decoy route whose canonical form is not the route itself is refused at config time: the
+    /// canonical lookup would make it trap that other path ("/..;/" -> "/", "/.;/admin" -> "/admin"). The same rule and
+    /// message in all 8 ports and the front door (conformance/decoy-path-cases.json routeChecks).</summary>
+    internal static void RefuseNonCanonicalRoute(string r)
+    {
+        string c = CanonicalPath(r);
+        if (!string.Equals(c, r, StringComparison.Ordinal))
+            throw new ArgumentException("decoy guard: route " + Js.jsonStringify(r) + " is not a plain path: it resolves to " + Js.jsonStringify(c)
+                + " (dot segments, ';' parameters, repeated '/' and %XX of unreserved characters are resolved before matching), so requests to "
+                + Js.jsonStringify(c) + " would be trapped; configure the resolved path itself");
+    }
+
     internal static string CanonicalPath(string p)
     {
         if (!p.StartsWith("/", StringComparison.Ordinal)) return p;
