@@ -200,6 +200,7 @@ module XDefend
     "strictUploads" => :strict_uploads, "hints" => :hints, "now" => :now, "on_error" => :on_error,
     "onError" => :on_error, "on_event" => :on_event, "onEvent" => :on_event, "deny_list" => :deny_list,
     "denyList" => :deny_list, "identity_of" => :identity_of, "identityOf" => :identity_of,
+    "event_identity" => :event_identity, "eventIdentity" => :event_identity,
     "identity_timeout_ms" => :identity_timeout_ms, "identityTimeoutMs" => :identity_timeout_ms,
     "response_tripwire" => :response_tripwire, "responseTripwire" => :response_tripwire, "contain" => :contain,
     "trap" => :trap, "reporter" => :reporter
@@ -313,6 +314,15 @@ module XDefend
       # is built, zero overhead. Must be local and fast: it runs inline in the request.
       raise ArgumentError, "xdefend: on_event must be callable" if !o[:on_event].nil? && !o[:on_event].respond_to?(:call)
       @on_event = o[:on_event]
+      # event_identity (opt-in, default OFF; open agent-defence spec AVAD 0.2 section 4.2, as guard.js eventIdentity): a
+      # SYNC callable returning the request's identity as an already-KEYED hash {"kind", "hash", "hash_key_id"} (String or
+      # Symbol keys; hash = 64 lower-case hex HMAC-SHA-256 your code made, e.g. with XDefend.avad_identity). The guard
+      # does no crypto: it checks the shape and adds it to on_event events (decoy, rule, slam, identity; not response
+      # tripwires) as "identity", for XDefend.to_avad. Called only when on_event is set, inside the event thunk. A raise,
+      # anything but a Hash (a Thread, Fiber, Enumerator or promise is never joined, resumed or awaited) or a wrong shape
+      # = no identity on that event (on_error told once). Unrelated to the identity deny-list, which stays OFF.
+      raise ArgumentError, "xdefend: event_identity must be callable" if !o[:event_identity].nil? && !o[:event_identity].respond_to?(:call)
+      @event_identity = o[:event_identity]
       # RESPONSE TRIPWIRE (opt-in, default OFF): see Tripwire. Raises on a misconfigured option (as guard.js throws).
       @trip = Tripwire.create(self, o[:response_tripwire])
       # IDENTITY DENY-LIST (opt-in, default OFF): identity_of(info) returns already-opaque token(s) (hash them with
@@ -357,7 +367,7 @@ module XDefend
     def inspect
       cb = ->(x) { x.nil? ? "nil" : "[callable]" }
       "#<XDefend::Guard mode=#{mode} rules=#{@rules.size} decoys=#{!@decoys.nil?} on_event=#{cb.call(@on_event)} " \
-        "identity_of=#{cb.call(@identity_of)} deny_list=#{@deny_set.nil? ? 'nil' : "[#{@deny_set.size} tokens]"} " \
+        "identity_of=#{cb.call(@identity_of)} event_identity=#{cb.call(@event_identity)} deny_list=#{@deny_set.nil? ? 'nil' : "[#{@deny_set.size} tokens]"} " \
         "on_error=#{cb.call(@user_on_error)} reporter=#{cb.call(@reporter)}>"
     end
     alias to_s inspect
@@ -479,7 +489,7 @@ module XDefend
             on_error(e) # the decoy answer is decided: a bookkeeping error never undoes it
           end
           # on_event (built lazily, outside the lock): a decoy touch, ref = the decoy id, ruleId nil
-          emit { ev("decoy_hit", "blocked", info, nil, hit["decoyId"]) }
+          emit { ev("decoy_hit", "blocked", info, nil, hit["decoyId"], hit["kind"].is_a?(String) ? hit["kind"] : nil) }
           contain_for(hit["kind"] == "route" ? "decoy_route" : "canary_key", info, hit["decoyId"], hit["kind"], request, hit["basic"] == true) if blocking
           d = { "respond" => (hit["kind"] == "route" ? R["decoyRoute"] : R["decoyCanary"]).dup, "rule" => nil }
           d["tarpit"] = true if blocking && @tarpit && hit["kind"] == "route" # TARPIT: decoy routes only, never a canary's 401
@@ -636,13 +646,49 @@ module XDefend
     end
 
     # one event Hash: exactly the minimal, PII-light fields, the same keys and order as guard.js
-    def ev(type, action, info, rule_id, ref)
+    def ev(type, action, info, rule_id, ref, decoy_kind = nil)
       method, path, ua = ev_request(info)
       t = now
       ts = t.is_a?(Float) && t.finite? ? t.to_i : t
-      { "type" => type, "action" => action, "ruleId" => rule_id, "ref" => ref, "method" => method, "path" => path,
-        "ip" => XDefend.ev_text(info["ip"], EV_MAX), "asn" => XDefend.ev_text(info["asn"], EV_MAX),
-        "country" => XDefend.ev_text(info["country"], EV_MAX), "userAgent" => ua, "timestamp" => ts }
+      e = { "type" => type, "action" => action, "ruleId" => rule_id, "ref" => ref }
+      e["decoyKind"] = decoy_kind unless decoy_kind.nil? # "route" | "canary", decoy hits only (guard.js key order)
+      e.merge!("method" => method, "path" => path,
+               "ip" => XDefend.ev_text(info["ip"], EV_MAX), "asn" => XDefend.ev_text(info["asn"], EV_MAX),
+               "country" => XDefend.ev_text(info["country"], EV_MAX), "userAgent" => ua, "timestamp" => ts)
+      # a path parameter in the RAW target (";jsessionid=", "%3Btoken="): add reportPath, cut from the raw target as the
+      # reporter gets it, so to_avad never exports the decoded "path" (which keeps it); absent otherwise
+      url = info["url"]
+      decoded = info["url_decoded"] == true
+      if url.is_a?(String) && (Slam::RAW_PARAM.match?(Slam.raw_path_of(url)) || (decoded && url.include?(";")))
+        e["reportPath"] = Slam.report_path(url, decoded)
+      end
+      if !@event_identity.nil? && type != "response_tripwire"
+        id = identity_for_event(info)
+        e["identity"] = id if id
+      end
+      e
+    end
+
+    # event_identity(info) when it returns a well-formed keyed identity, else nil (on_error told once). Anything but a
+    # Hash (a Thread, Fiber, Enumerator, promise) is dropped as it is: never joined, resumed or awaited. (Every Ruby
+    # object answers #then, so a "thenable" test would mean nothing here: only the exact Hash shape is accepted.)
+    def identity_for_event(info)
+      r = begin
+        @event_identity.call(info)
+      rescue StandardError => e
+        on_error(e)
+        return nil
+      end
+      return nil if r.nil?
+      g = ->(k) { r.key?(k) ? r[k] : r[k.to_sym] }
+      ok = r.is_a?(Hash) && g.call("kind").is_a?(String) && !g.call("kind").empty? && g.call("hash_key_id").is_a?(String) &&
+           !g.call("hash_key_id").empty? && g.call("hash").is_a?(String) && Avad::HASH_RE.match?(g.call("hash"))
+      unless ok
+        on_error(ArgumentError.new(r.is_a?(Hash) ? "xdefend: event_identity must return {kind, hash, hash_key_id} with hash = 64 lower-case hex (a keyed HMAC-SHA-256); no identity on this event"
+                                                 : "xdefend: event_identity must return a Hash {kind, hash, hash_key_id} synchronously (a #{r.class} is never joined, resumed or awaited); no identity on this event"))
+        return nil
+      end
+      { "kind" => g.call("kind"), "hash" => g.call("hash"), "hash_key_id" => g.call("hash_key_id") }
     end
 
     # the adapter's unread answer for this request (body.uninspectable / too-large / encoding / unscanned), or nil
