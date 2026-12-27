@@ -26,6 +26,68 @@ def canary_sha256(value):
     return hashlib.sha256(str(value).encode("utf-8", "surrogatepass")).hexdigest()
 
 
+# WHERE a canary was planted (operator config, never read from a request), so a hit says where the value was stolen
+# from. A closed list, the same as client.js CANARY_LOCATIONS (docs/CANARY-LOCATIONS.md): anything else is refused when
+# the decoy guard is built. guard.py and avad.py keep their own copies (tests/test_canary_location.py keeps them equal).
+CANARY_LOCATIONS = ("env_file", "client_bundle", "html_comment", "api_response", "db_row", "log_line", "config_repo", "ci_secret")
+# real vendor key shapes a canary must never imitate (client.js VENDOR_KEY_PREFIXES, exactly)
+VENDOR_KEY_PREFIXES = ("sk_live_", "sk_test_", "rk_live_", "rk_test_", "pk_live_", "pk_test_", "whsec_", "akia", "asia", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxs-", "aiza", "sk-ant-", "sk-proj-", "sk-", "npm_", "pypi-", "shpat_", "shpss_", "sg.", "sq0", "dop_v1_", "hf_")
+_B62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+_PREFIX_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{1,15}")
+
+
+def _location_of(c):
+    """the canary's location (None = no location), or ValueError naming the allowed values (config time only)."""
+    loc = c.get("location")
+    if loc is None:
+        return None
+    if not isinstance(loc, str) or loc not in CANARY_LOCATIONS:  # True is an int, 7 is not a str: both refused
+        raise ValueError("decoy guard: canary %s location %s is not one of %s (leave it out for no location)"
+                         % (_js_str(str(c.get("decoyId"))), _js_str(loc if isinstance(loc, str) else str(loc)), ", ".join(CANARY_LOCATIONS)))
+    return loc
+
+
+def _js_str(v):
+    import json
+    return json.dumps(v)
+
+
+def mint_canaries(locations, prefix=None, id_prefix="canary-", length=32):
+    """Mint one DISTINCT canary per location (so one hit names one location). Returns {"plant": [{decoyId, location,
+    value}], "canaries": [{decoyId, sha256, location}]}: put each plant value in its place and throw that list away
+    (shown once); pass canaries (no values) to create_decoy_guard. prefix is REQUIRED (2-16 characters, a letter first,
+    then letters, digits, _ or -) and never a real vendor key shape; length = random base62 characters (16 to 128)."""
+    if not isinstance(locations, (list, tuple)) or len(locations) == 0:
+        raise ValueError("mint_canaries: locations must be a non-empty list")
+    if not isinstance(prefix, str) or _PREFIX_RE.fullmatch(prefix) is None:
+        raise ValueError("mint_canaries: prefix is required: 2-16 characters, a letter first, then letters, digits, _ or - (pick one your own services would plausibly use)")
+    lower = prefix.lower()
+    vendor = next((v for v in VENDOR_KEY_PREFIXES if lower.startswith(v)), None)
+    if vendor:
+        raise ValueError("mint_canaries: prefix %s looks like a real vendor key (%s); use a prefix of your own" % (_js_str(prefix), vendor))
+    id_prefix = "canary-" if id_prefix is None else str(id_prefix)
+    if isinstance(length, bool) or not isinstance(length, int) or length < 16 or length > 128:
+        raise ValueError("mint_canaries: length must be an integer from 16 to 128")
+    seen, plant, canaries = set(), [], []
+    for location in locations:
+        if not isinstance(location, str) or location not in CANARY_LOCATIONS:
+            raise ValueError("mint_canaries: location %s is not one of %s" % (_js_str(location if isinstance(location, str) else str(location)), ", ".join(CANARY_LOCATIONS)))
+        if location in seen:
+            raise ValueError("mint_canaries: location %s is listed twice (one canary per location)" % location)
+        seen.add(location)
+        # rejection sampling: 62 does not divide 256, so bytes >= 248 are drawn again (no modulo bias)
+        out = []
+        while len(out) < length:
+            for b in os.urandom(length):  # the OS CSPRNG (secrets uses it too)
+                if b < 248 and len(out) < length:
+                    out.append(_B62[b % 62])
+        value = prefix + "".join(out)
+        decoy_id = id_prefix + location
+        plant.append({"decoyId": decoy_id, "location": location, "value": value})
+        canaries.append({"decoyId": decoy_id, "sha256": canary_sha256(value), "location": location})
+    return {"plant": plant, "canaries": canaries}
+
+
 _RAW_PARAM = re.compile(r";|%(?:25)*3b", re.I)  # a raw or encoded ';' (guard.py cut_raw_params)
 
 
@@ -97,7 +159,17 @@ class DecoyGuard(object):
         if o:
             raise TypeError("xdefend: unknown option(s): " + ", ".join(sorted(o)))
         self._routes = {r["path"]: r["decoyId"] for r in (routes or [])}
-        self._canaries = {str(c["sha256"]).lower(): c["decoyId"] for c in (canaries or [])}
+        # sha256 -> (decoyId, location). A location (optional) must be on CANARY_LOCATIONS: refused HERE, at config time;
+        # the same sha256 given two different locations (None counts) is refused too (a hit would be ambiguous)
+        self._canaries = {}
+        for c in (canaries or []):
+            key = str(c["sha256"]).lower()
+            loc = _location_of(c)
+            prev = self._canaries.get(key)
+            if prev is not None and prev[1] != loc:
+                raise ValueError("decoy guard: canary sha256 %s... is given two different locations (%s, %s): mint one value per location (mint_canaries)"
+                                 % (key[:12], prev[1] or "none", loc or "none"))
+            self._canaries[key] = (c["decoyId"], loc)
         self._records = {str(r["ref"]): r["decoyId"] for r in (records or [])}
         self._cred_headers = list(credential_headers or _D["credentialHeaders"])
         try:
@@ -134,9 +206,13 @@ class DecoyGuard(object):
             return {"decoyId": r, "kind": "route"}
         if self._canaries:
             for c, basic in _credentials_of(info.get("headers"), self._cred_headers, info.get("raw_headers")):
-                d = self._canaries.get(canary_sha256(c))
-                if d:
-                    return {"decoyId": d, "kind": "canary", "basic": True} if basic else {"decoyId": d, "kind": "canary"}
+                m = self._canaries.get(canary_sha256(c))
+                if m and m[0]:
+                    # location only when one was configured: an existing config (no location) gets exactly today's hit
+                    hit = {"decoyId": m[0], "kind": "canary", "basic": True} if basic else {"decoyId": m[0], "kind": "canary"}
+                    if m[1] is not None:
+                        hit["location"] = m[1]
+                    return hit
         return None
 
     def is_blocked(self, ip):
@@ -189,6 +265,6 @@ class DecoyGuard(object):
 
 
 def create_decoy_guard(**options):
-    """create_decoy_guard(routes=[{"decoyId", "path"}], canaries=[{"decoyId", "sha256"}], records=[{"decoyId", "ref"}],
+    """create_decoy_guard(routes=[{"decoyId", "path"}], canaries=[{"decoyId", "sha256", "location"?}], records=[{"decoyId", "ref"}],
     credential_headers=["authorization", "x-api-key"], block_seconds=0, now=None (ms), on_error=None)."""
     return DecoyGuard(**options)

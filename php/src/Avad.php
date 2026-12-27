@@ -32,6 +32,8 @@ final class Avad
     private const NOT_INERT = '/[\x{0000}-\x{001f}\x{007f}-\x{009f}\x{061c}\x{200e}\x{200f}\x{2028}\x{2029}\x{202a}-\x{202e}\x{2066}-\x{2069}]/u';
     private const HASH_RE = '/\A[0-9a-f]{64}\z/';
     private const UUID_RE = '/\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/i';
+    /** the closed canary location list (DecoyGuard::CANARY_LOCATIONS), exported as the spec's optional decoy.placement */
+    public const PLACEMENTS = ['env_file', 'client_bundle', 'html_comment', 'api_response', 'db_row', 'log_line', 'config_repo', 'ci_secret'];
     private const DECOY_SIGNAL = ['route' => 'decoy.route_touched', 'canary' => 'decoy.canary_used', 'honey' => 'decoy.honey_read'];
 
     /** make one copied string inert (section 4.1): drop control, line-break and text-direction characters, cap by code
@@ -79,7 +81,13 @@ final class Avad
             $id = self::inert(self::jsString($ev['ref'] ?? null), self::CAPS['label']);
             $id = $id === '' ? 'unknown' : $id;
             if (is_string($kind) && isset(self::DECOY_SIGNAL[$kind])) {
-                return [self::DECOY_SIGNAL[$kind], 'near_certain', ['kind' => $kind, 'id' => $id]];
+                $decoy = ['kind' => $kind, 'id' => $id];
+                $loc = $ev['decoyLocation'] ?? null;
+                // decoy.placement only for a canary whose location is on the closed list; absent otherwise (never null)
+                if ($kind === 'canary' && is_string($loc) && in_array($loc, self::PLACEMENTS, true)) {
+                    $decoy['placement'] = $loc;
+                }
+                return [self::DECOY_SIGNAL[$kind], 'near_certain', $decoy];
             }
             return ['x-xtarwall.decoy_touched', 'near_certain', ['kind' => 'unknown', 'id' => $id]];
         }

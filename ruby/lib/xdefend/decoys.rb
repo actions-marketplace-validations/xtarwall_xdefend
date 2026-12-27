@@ -7,7 +7,9 @@
 # touches and (in block mode) blocks the source for block_seconds. Nothing is ever sent anywhere.
 
 require "digest"
+require "json"
 require "monitor"
+require "securerandom"
 require_relative "rules"
 
 module XDefend
@@ -17,6 +19,51 @@ module XDefend
     BEARER = Regexp.new("\\A((?:[bB][eE][aA][rR][eE][rR]|[tT][oO][kK][eE][nN]))#{WS}+([^\\n\\r\\u2028\\u2029]+)\\z")
     BASIC = Regexp.new("\\A[bB][aA][sS][iI][cC]#{WS}+([A-Za-z0-9+/=]+)\\z")
     REPORTER_OPTIONS = %w[report_url reportUrl org_id orgId trip_key tripKey fetch reporter].freeze
+
+    # WHERE a canary was planted (operator config, never read from a request), so a hit says where the value was stolen
+    # from. A closed list, the same as client.js CANARY_LOCATIONS (docs/CANARY-LOCATIONS.md): anything else is refused
+    # when the decoy guard is built. guard.rb and avad.rb keep their own copies (test/test_canary_location.rb checks).
+    CANARY_LOCATIONS = %w[env_file client_bundle html_comment api_response db_row log_line config_repo ci_secret].freeze
+    # real vendor key shapes a canary must never imitate (client.js VENDOR_KEY_PREFIXES, exactly)
+    VENDOR_KEY_PREFIXES = ["sk_live_", "sk_test_", "rk_live_", "rk_test_", "pk_live_", "pk_test_", "whsec_", "akia", "asia", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxs-", "aiza", "sk-ant-", "sk-proj-", "sk-", "npm_", "pypi-", "shpat_", "shpss_", "sg.", "sq0", "dop_v1_", "hf_"].freeze
+    B62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    PREFIX_RE = /\A[A-Za-z][A-Za-z0-9_-]{1,15}\z/.freeze
+
+    # Mint one DISTINCT canary per location (so one hit names one location). Returns {"plant" => [{decoyId, location,
+    # value}], "canaries" => [{decoyId, sha256, location}]}: plant each value and throw that list away (shown once); pass
+    # canaries (no values) to XDefend.decoys. prefix is REQUIRED (2-16 characters, a letter first, then letters, digits,
+    # _ or -) and never a real vendor key shape; length = random base62 characters (16 to 128).
+    def self.mint_canaries(locations, prefix: nil, id_prefix: "canary-", length: 32)
+      raise ArgumentError, "mint_canaries: locations must be a non-empty array" unless locations.is_a?(Array) && !locations.empty?
+      unless prefix.is_a?(String) && PREFIX_RE.match?(prefix)
+        raise ArgumentError, "mint_canaries: prefix is required: 2-16 characters, a letter first, then letters, digits, _ or - (pick one your own services would plausibly use)"
+      end
+      lower = prefix.downcase
+      vendor = VENDOR_KEY_PREFIXES.find { |v| lower.start_with?(v) }
+      raise ArgumentError, "mint_canaries: prefix #{JSON.generate(prefix)} looks like a real vendor key (#{vendor}); use a prefix of your own" if vendor
+      id_prefix = id_prefix.nil? ? "canary-" : id_prefix.to_s
+      raise ArgumentError, "mint_canaries: length must be an integer from 16 to 128" unless length.is_a?(Integer) && length >= 16 && length <= 128
+      seen = {}
+      plant = []
+      canaries = []
+      locations.each do |location|
+        unless location.is_a?(String) && CANARY_LOCATIONS.include?(location)
+          raise ArgumentError, "mint_canaries: location #{JSON.generate(location.to_s)} is not one of #{CANARY_LOCATIONS.join(', ')}"
+        end
+        raise ArgumentError, "mint_canaries: location #{location} is listed twice (one canary per location)" if seen[location]
+        seen[location] = true
+        # rejection sampling: 62 does not divide 256, so bytes >= 248 are drawn again (no modulo bias)
+        out = +""
+        while out.length < length
+          SecureRandom.random_bytes(length).each_byte { |b| out << B62[b % 62] if b < 248 && out.length < length }
+        end
+        value = prefix + out
+        decoy_id = "#{id_prefix}#{location}"
+        plant << { "decoyId" => decoy_id, "location" => location, "value" => value }
+        canaries << { "decoyId" => decoy_id, "sha256" => canary_sha256(value), "location" => location }
+      end
+      { "plant" => plant, "canaries" => canaries }
+    end
 
     # sha256 hex of a string (use it once to turn a planted canary value into the hash you configure)
     def self.canary_sha256(value)
@@ -29,7 +76,21 @@ module XDefend
       raise ArgumentError, "xdefend: unknown option(s): #{o.keys.join(', ')}" unless o.empty?
       g = ->(h, k) { h[k] || h[k.to_sym] }
       @routes = (routes || []).map { |r| [g.call(r, "path"), g.call(r, "decoyId")] }.to_h
-      @canaries = (canaries || []).map { |c| [g.call(c, "sha256").to_s.downcase, g.call(c, "decoyId")] }.to_h
+      # sha256 -> [decoyId, location]. A location (optional) must be on CANARY_LOCATIONS: refused HERE, at config time;
+      # the same sha256 given two different locations (nil counts) is refused too (a hit would be ambiguous)
+      @canaries = {}
+      (canaries || []).each do |c|
+        key = g.call(c, "sha256").to_s.downcase
+        loc = c.key?("location") ? c["location"] : c[:location]
+        unless loc.nil? || (loc.is_a?(String) && CANARY_LOCATIONS.include?(loc))
+          raise ArgumentError, "decoy guard: canary #{JSON.generate(g.call(c, 'decoyId').to_s)} location #{JSON.generate(loc.to_s)} is not one of #{CANARY_LOCATIONS.join(', ')} (leave it out for no location)"
+        end
+        prev = @canaries[key]
+        if prev && prev[1] != loc
+          raise ArgumentError, "decoy guard: canary sha256 #{key[0, 12]}... is given two different locations (#{prev[1] || 'none'}, #{loc || 'none'}): mint one value per location (mint_canaries)"
+        end
+        @canaries[key] = [g.call(c, "decoyId"), loc]
+      end
       @records = (records || []).map { |r| [g.call(r, "ref").to_s, g.call(r, "decoyId")] }.to_h
       @cred_headers = (credential_headers || D["credentialHeaders"]).map(&:to_s)
       bs = XDefend.js_number_of(block_seconds)
@@ -106,8 +167,12 @@ module XDefend
       return { "decoyId" => r, "kind" => "route" } unless r.nil?
       unless @canaries.empty?
         DecoyGuard.credentials_with_basic(opt.call("headers"), @cred_headers, opt.call("raw_headers")).each do |c, basic|
-          d = @canaries[DecoyGuard.canary_sha256(c)]
-          return(basic ? { "decoyId" => d, "kind" => "canary", "basic" => true } : { "decoyId" => d, "kind" => "canary" }) if d
+          m = @canaries[DecoyGuard.canary_sha256(c)]
+          next unless m && m[0]
+          # location only when one was configured: an existing config (no location) gets exactly today's hit
+          hit = basic ? { "decoyId" => m[0], "kind" => "canary", "basic" => true } : { "decoyId" => m[0], "kind" => "canary" }
+          hit["location"] = m[1] unless m[1].nil?
+          return hit
         end
       end
       nil

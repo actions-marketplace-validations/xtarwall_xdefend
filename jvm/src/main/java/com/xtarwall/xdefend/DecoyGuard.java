@@ -4,6 +4,9 @@ import com.google.re2j.Matcher;
 import com.google.re2j.Pattern;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -32,6 +35,12 @@ public final class DecoyGuard {
         BLOCK_TABLE_MAX = Spec.num(d.get("blockTableMax"));
     }
 
+    /** WHERE a canary was planted (operator config, never read from a request), so a hit says where the value was
+     *  stolen from. A closed list, exactly as client.js has it: anything else is refused when the decoy guard is built
+     *  (docs/CANARY-LOCATIONS.md). {@link Avad#PLACEMENTS} keeps its own copy; a test keeps the copies equal. */
+    public static final List<String> CANARY_LOCATIONS = Collections.unmodifiableList(Arrays.asList(
+            "env_file", "client_bundle", "html_comment", "api_response", "db_row", "log_line", "config_repo", "ci_secret"));
+
     /** a decoy that was touched: its id and "route" or "canary" */
     public static final class Hit {
         public final String decoyId, kind;
@@ -39,14 +48,21 @@ public final class DecoyGuard {
         /** the canary came in HTTP Basic credentials (a browser caches and resends those on its own, like a cookie) */
         public final boolean basic;
 
-        Hit(String id, String kind) { this(id, kind, false); }
+        /** a canary configured with a location: where it was planted (one of {@link #CANARY_LOCATIONS}); null otherwise */
+        public final String location;
 
-        Hit(String id, String kind, boolean basic) { decoyId = id; this.kind = kind; this.basic = basic; }
+        Hit(String id, String kind) { this(id, kind, false, null); }
+
+        Hit(String id, String kind, boolean basic) { this(id, kind, basic, null); }
+
+        Hit(String id, String kind, boolean basic, String location) { decoyId = id; this.kind = kind; this.basic = basic; this.location = location; }
     }
 
     /** Builds a DecoyGuard. */
     public static final class Builder {
-        final Map<String, String> routes = new HashMap<>(), canaries = new HashMap<>(), records = new HashMap<>();
+        final Map<String, String> routes = new HashMap<>(), records = new HashMap<>();
+        // {decoyId, sha256, location (null = none)} in order; validated by build(), at config time
+        final List<String[]> canaries = new ArrayList<>();
         List<String> cred;
         double blockSeconds;
         DoubleSupplier now;
@@ -55,7 +71,20 @@ public final class DecoyGuard {
         public Builder route(String decoyId, String path) { routes.put(path, decoyId); return this; }
 
         /** a canary key, by the SHA-256 hex of the planted value */
-        public Builder canary(String decoyId, String sha256Hex) { canaries.put(sha256Hex.toLowerCase(Locale.ROOT), decoyId); return this; }
+        public Builder canary(String decoyId, String sha256Hex) { return canary(decoyId, sha256Hex, null); }
+
+        /** a canary key planted in {@code location} (one of {@link #CANARY_LOCATIONS}; null = no location). A location
+         *  not on the list (wrong case, empty) or one sha256 given two different locations makes {@link #build} throw. */
+        public Builder canary(String decoyId, String sha256Hex, String location) {
+            canaries.add(new String[] {decoyId, sha256Hex.toLowerCase(Locale.ROOT), location});
+            return this;
+        }
+
+        /** every canary {@link #mintCanaries} returned */
+        public Builder canaries(List<MintedCanary> minted) {
+            for (MintedCanary c : minted) canary(c.decoyId, c.sha256, c.location);
+            return this;
+        }
 
         /** a honey record, by its reference */
         public Builder record(String decoyId, String ref) { records.put(ref, decoyId); return this; }
@@ -68,12 +97,16 @@ public final class DecoyGuard {
 
         public Builder now(DoubleSupplier clock) { now = clock; return this; }
 
+        /** @throws IllegalArgumentException a canary location not on {@link #CANARY_LOCATIONS}, or one sha256 given two
+         *  different locations (a typo stops the app at start-up, never at request time) */
         public DecoyGuard build() { return new DecoyGuard(this); }
     }
 
     public static Builder builder() { return new Builder(); }
 
     final Map<String, String> routes, canaries, records;
+    /** sha256 -> location, only for canaries configured with one (each value is the list's own string) */
+    final Map<String, String> canaryLocations;
     final List<String> cred;
     final double blockMs;
     final DoubleSupplier now;
@@ -81,7 +114,27 @@ public final class DecoyGuard {
 
     private DecoyGuard(Builder b) {
         routes = new HashMap<>(b.routes);
-        canaries = new HashMap<>(b.canaries);
+        // refused HERE, at config time: a location not on the list, and the same sha256 given two different locations
+        // (none counts as one: a hit would be ambiguous). The same sha256 with the same location again is fine.
+        canaries = new HashMap<>();
+        canaryLocations = new HashMap<>();
+        for (String[] c : b.canaries) {
+            String loc = c[2];
+            if (loc != null) {
+                int at = CANARY_LOCATIONS.indexOf(loc);
+                if (at < 0) throw new IllegalArgumentException("decoy guard: canary " + Js.jsonStringify(String.valueOf(c[0])) + " location "
+                        + Js.jsonStringify(loc) + " is not one of " + String.join(", ", CANARY_LOCATIONS) + " (leave it out for no location)");
+                loc = CANARY_LOCATIONS.get(at);
+            }
+            if (canaries.containsKey(c[1])) {
+                String prev = canaryLocations.get(c[1]);
+                if (prev == null ? loc != null : !prev.equals(loc)) throw new IllegalArgumentException("decoy guard: canary sha256 "
+                        + c[1].substring(0, Math.min(12, c[1].length())) + "... is given two different locations (" + (prev == null ? "none" : prev)
+                        + ", " + (loc == null ? "none" : loc) + "): mint one value per location (mintCanaries)");
+            }
+            canaries.put(c[1], c[0]);
+            if (loc != null) canaryLocations.put(c[1], loc);
+        }
         records = new HashMap<>(b.records);
         cred = b.cred != null ? b.cred : CREDENTIAL_HEADERS;
         double bs = Double.isNaN(b.blockSeconds) ? 0 : b.blockSeconds;
@@ -181,8 +234,10 @@ public final class DecoyGuard {
                     boolean basic = v != null && v.length() <= 4096 && !BEARER.matcher(v).find() && BASIC.matcher(v).find();
                     for (String c : credential(v)) {
                         if (c.isEmpty()) continue;
-                        String id = canaries.get(canarySha256(c));
-                        if (id != null) return new Hit(id, "canary", basic);
+                        String h = canarySha256(c);
+                        String id = canaries.get(h);
+                        // location only when one was configured: an existing config gets exactly today's hit
+                        if (id != null) return new Hit(id, "canary", basic, canaryLocations.get(h));
                     }
                 }
             }
@@ -228,5 +283,95 @@ public final class DecoyGuard {
         if (id == null || id.isEmpty()) return false;
         report(id, info);
         return true;
+    }
+
+    /** real vendor key shapes a canary must never imitate (secret scanners and push protection act on them); the same
+     *  list as client.js VENDOR_KEY_PREFIXES */
+    static final List<String> VENDOR_KEY_PREFIXES = Collections.unmodifiableList(Arrays.asList("sk_live_", "sk_test_", "rk_live_", "rk_test_",
+            "pk_live_", "pk_test_", "whsec_", "akia", "asia", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-",
+            "xoxa-", "xoxs-", "aiza", "sk-ant-", "sk-proj-", "sk-", "npm_", "pypi-", "shpat_", "shpss_", "sg.", "sq0", "dop_v1_", "hf_"));
+    static final String B62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    private static final SecureRandom RNG = new SecureRandom();
+
+    /** one value to plant: put {@code value} in {@code location}, then throw it away (shown once; never kept by the guard) */
+    public static final class PlantedCanary {
+        public final String decoyId, location, value;
+
+        PlantedCanary(String decoyId, String location, String value) { this.decoyId = decoyId; this.location = location; this.value = value; }
+    }
+
+    /** what the decoy guard is given ({@link Builder#canaries}): the decoy id, the SHA-256 hex of the value, the location */
+    public static final class MintedCanary {
+        public final String decoyId, sha256, location;
+
+        MintedCanary(String decoyId, String sha256, String location) { this.decoyId = decoyId; this.sha256 = sha256; this.location = location; }
+    }
+
+    /** {@link #mintCanaries}: {@code plant} (the values, shown once) and {@code canaries} (no value, for the decoy guard) */
+    public static final class Minted {
+        public final List<PlantedCanary> plant;
+        public final List<MintedCanary> canaries;
+
+        Minted(List<PlantedCanary> plant, List<MintedCanary> canaries) {
+            this.plant = Collections.unmodifiableList(plant);
+            this.canaries = Collections.unmodifiableList(canaries);
+        }
+    }
+
+    static boolean prefixOk(String p) {
+        // the whole string, by hand (no regex anchoring to get wrong): ^[A-Za-z][A-Za-z0-9_-]{1,15}$
+        if (p == null || p.length() < 2 || p.length() > 16) return false;
+        for (int i = 0; i < p.length(); i++) {
+            char c = p.charAt(i);
+            boolean letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+            if (i == 0 ? !letter : !(letter || (c >= '0' && c <= '9') || c == '_' || c == '-')) return false;
+        }
+        return true;
+    }
+
+    /** {@link #mintCanaries(List, String, String, int)} with idPrefix "canary-" and 32 random characters */
+    public static Minted mintCanaries(List<String> locations, String prefix) { return mintCanaries(locations, prefix, "canary-", 32); }
+
+    /**
+     * Mint one DISTINCT canary per location (so one hit names one location), once, in a setup script, never on the request
+     * path. {@code prefix} is REQUIRED (no default: a default shape would be public): 2-16 characters, a letter first, then
+     * letters, digits, _ or -, never a real vendor key shape. {@code idPrefix} (null = "canary-") + the location is each
+     * decoyId; {@code length} random base62 characters (16 to 128) from {@link SecureRandom}, bytes >= 248 drawn again.
+     * @throws IllegalArgumentException empty locations, a location not on the list or listed twice, a bad prefix or length
+     */
+    public static Minted mintCanaries(List<String> locations, String prefix, String idPrefix, int length) {
+        if (locations == null || locations.isEmpty()) throw new IllegalArgumentException("mintCanaries: locations must be a non-empty array");
+        if (!prefixOk(prefix)) throw new IllegalArgumentException("mintCanaries: opts.prefix is required: 2-16 characters, a letter first, then letters, digits, _ or - (pick one your own services would plausibly use)");
+        String lower = prefix.toLowerCase(Locale.ROOT);
+        for (String v : VENDOR_KEY_PREFIXES) {
+            if (lower.startsWith(v)) throw new IllegalArgumentException("mintCanaries: prefix " + Js.jsonStringify(prefix) + " looks like a real vendor key (" + v + "); use a prefix of your own");
+        }
+        String idp = idPrefix == null ? "canary-" : idPrefix;
+        if (length < 16 || length > 128) throw new IllegalArgumentException("mintCanaries: length must be an integer from 16 to 128");
+        List<String> seen = new ArrayList<>();
+        List<PlantedCanary> plant = new ArrayList<>();
+        List<MintedCanary> canaries = new ArrayList<>();
+        byte[] buf = new byte[length];
+        for (String location : locations) {
+            int at = location == null ? -1 : CANARY_LOCATIONS.indexOf(location);
+            if (at < 0) throw new IllegalArgumentException("mintCanaries: location " + (location == null ? "null" : Js.jsonStringify(location)) + " is not one of " + String.join(", ", CANARY_LOCATIONS));
+            String loc = CANARY_LOCATIONS.get(at);
+            if (seen.contains(loc)) throw new IllegalArgumentException("mintCanaries: location " + loc + " is listed twice (one canary per location)");
+            seen.add(loc);
+            StringBuilder value = new StringBuilder(prefix);
+            int want = prefix.length() + length;
+            while (value.length() < want) {
+                RNG.nextBytes(buf);
+                for (byte x : buf) {
+                    int b = x & 0xFF;
+                    // 62 does not divide 256: bytes >= 248 are drawn again (no modulo bias)
+                    if (b < 248 && value.length() < want) value.append(B62.charAt(b % 62));
+                }
+            }
+            String decoyId = idp + loc;
+            plant.add(new PlantedCanary(decoyId, loc, value.toString()));
+            canaries.add(new MintedCanary(decoyId, canarySha256(value.toString()), loc));
+        }
+        return new Minted(plant, canaries);
     }
 }

@@ -35,6 +35,7 @@ fn event_of(e: &JsValue) -> Event {
         timestamp: e.get("timestamp").and_then(|t| t.as_f64()).unwrap_or(f64::NAN),
         reason: st(e.get("reason")),
         decoy_kind: st(e.get("decoyKind")),
+        decoy_location: st(e.get("decoyLocation")),
         report_path: st(e.get("reportPath")),
         identity: ident(e.get("identity")),
     }
@@ -76,7 +77,7 @@ fn avad_l1_buyer_test_two_events_keyed_hash_no_secret() {
     const SESSION: &str = "sess_ALICE_RAW_TOKEN";
     let decoys = DecoyGuard::new(DecoyOptions {
         routes: vec![DecoyRoute { decoy_id: "d-route".into(), path: "/admin/backup.zip".into() }],
-        canaries: vec![Canary { decoy_id: "d-canary".into(), sha256: canary_sha256(CANARY) }],
+        canaries: vec![Canary { decoy_id: "d-canary".into(), sha256: canary_sha256(CANARY), ..Default::default() }],
         ..Default::default()
     });
     let evs: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));

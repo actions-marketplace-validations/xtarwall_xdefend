@@ -104,6 +104,23 @@ Known differences from JavaScript, by design: a JS lone surrogate becomes U+FFFD
 than 1,000 levels are checked as text only (Ruby's JSON parser recurses on the C stack); a declared `utf-8-sig` charset
 (a Python codec name, not a Ruby encoding) is uninspectable.
 
+## Canary locations (optional)
+
+A canary may carry where it was planted, from a closed list (`env_file, client_bundle, html_comment, api_response,
+db_row, log_line, config_repo, ci_secret`; `XDefend::CANARY_LOCATIONS`). Anything else (a typo, upper case, `""`, a
+number, a Symbol) raises when the decoy guard is built; no `location` behaves exactly as before. A hit then carries
+`"location"`, the `decoy_hit` event `"decoyLocation"`, and `XDefend.to_avad` writes `decoy.placement`.
+`XDefend.mint_canaries` makes one distinct value per place (the prefix is required, and never a real vendor key shape
+such as `sk_live_` or `AKIA`):
+
+```ruby
+out = XDefend.mint_canaries(%w[env_file client_bundle], prefix: "acme_svc_", id_prefix: "acme-") # length: 32 (16..128)
+# out["plant"]: [{decoyId, location, value}] -> plant each value, then throw this list away
+decoys = XDefend.decoys(canaries: out["canaries"]) # [{decoyId, sha256, location}], no values
+```
+
+The full guide: [docs/CANARY-LOCATIONS.md](../docs/CANARY-LOCATIONS.md).
+
 ## Events for a SIEM (opt-in, off by default)
 
 `on_event:` is called inline, once per security event, with a small Hash: `type` (`rule_match`, `decoy_hit`,

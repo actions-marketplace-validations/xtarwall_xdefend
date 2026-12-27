@@ -137,6 +137,10 @@ fn cut_param(seg: &str) -> &str {
     seg
 }
 
+/// Where a canary was planted, exported as the spec's optional `decoy.placement` (§4.1) on a canary event that names
+/// one; any other value is dropped. The same closed list as decoys.rs CANARY_LOCATIONS (a test keeps them equal).
+pub const AVAD_PLACEMENTS: [&str; 8] = ["env_file", "client_bundle", "html_comment", "api_response", "db_row", "log_line", "config_repo", "ci_secret"];
+
 pub fn to_avad(ev: &Event, opts: &AvadOptions) -> JsValue {
     let (sig, class, decoy) = signal(ev);
     let id = match opts.id.as_deref() {
@@ -149,7 +153,14 @@ pub fn to_avad(ev: &Event, opts: &AvadOptions) -> JsValue {
         out.push(("identity".into(), b));
     }
     if let Some((k, i)) = decoy {
-        out.push(("decoy".into(), JsValue::Obj(vec![("kind".into(), JsValue::Str(k)), ("id".into(), JsValue::Str(i))])));
+        let mut d = vec![("kind".to_string(), JsValue::Str(k.clone())), ("id".into(), JsValue::Str(i))];
+        // decoy.placement only for a canary whose location is on the closed list; absent otherwise (never null)
+        if k == "canary" {
+            if let Some(l) = ev.decoy_location.as_deref().filter(|l| AVAD_PLACEMENTS.contains(l)) {
+                d.push(("placement".into(), JsValue::Str(l.to_string())));
+            }
+        }
+        out.push(("decoy".into(), JsValue::Obj(d)));
     }
     // the raw-cut report_path wins (no path parameter); either way each segment is cut at its first ';' or '%3B'
     let from = ev.report_path.as_deref().unwrap_or(&ev.path);

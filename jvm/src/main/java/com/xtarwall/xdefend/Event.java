@@ -41,6 +41,9 @@ public final class Event {
     // Options.eventIdentity returned (null when off or absent)
     private final String decoyKind, reportPath;
     private final AvadIdentity identity;
+    // a canary decoy_hit configured with a location only: where it was planted (one of DecoyGuard.CANARY_LOCATIONS;
+    // JSON name decoyLocation), "" otherwise. Avad.toAvad exports it as decoy.placement.
+    private final String decoyLocation;
 
     Event(String type, String action, String ruleId, String ref, String method, String path,
           String ip, int asn, String country, String userAgent, double timestamp) {
@@ -63,6 +66,7 @@ public final class Event {
         this.decoyKind = "";
         this.reportPath = "";
         this.identity = null;
+        this.decoyLocation = "";
     }
 
     private Event(Event e, boolean hasRuleId, boolean hasRef, boolean hasIp, boolean hasAsn) {
@@ -72,6 +76,7 @@ public final class Event {
         this.reason = e.reason;
         this.hasRuleId = hasRuleId; this.hasRef = hasRef; this.hasIp = hasIp; this.hasAsn = hasAsn;
         this.decoyKind = e.decoyKind; this.reportPath = e.reportPath; this.identity = e.identity;
+        this.decoyLocation = e.decoyLocation;
     }
 
     private Event(Event e, String reason) {
@@ -81,6 +86,7 @@ public final class Event {
         this.reason = reason == null ? "" : reason;
         this.hasRuleId = e.hasRuleId; this.hasRef = e.hasRef; this.hasIp = e.hasIp; this.hasAsn = e.hasAsn;
         this.decoyKind = e.decoyKind; this.reportPath = e.reportPath; this.identity = e.identity;
+        this.decoyLocation = e.decoyLocation;
     }
 
     private Event(Event e, String decoyKind, String reportPath, AvadIdentity identity) {
@@ -92,7 +98,20 @@ public final class Event {
         this.decoyKind = decoyKind == null ? "" : decoyKind;
         this.reportPath = reportPath == null ? "" : reportPath;
         this.identity = identity;
+        this.decoyLocation = e.decoyLocation;
     }
+
+    private Event(Event e, String decoyLocation, int marker) {
+        this.type = e.type; this.action = e.action; this.ruleId = e.ruleId; this.ref = e.ref; this.method = e.method;
+        this.path = e.path; this.ip = e.ip; this.asn = e.asn; this.country = e.country; this.userAgent = e.userAgent;
+        this.timestamp = e.timestamp;
+        this.reason = e.reason;
+        this.hasRuleId = e.hasRuleId; this.hasRef = e.hasRef; this.hasIp = e.hasIp; this.hasAsn = e.hasAsn;
+        this.decoyKind = e.decoyKind; this.reportPath = e.reportPath; this.identity = e.identity;
+        this.decoyLocation = decoyLocation == null ? "" : decoyLocation;
+    }
+
+    Event withDecoyLocation(String location) { return new Event(this, location, 0); }
 
     /** this event with its AVAD fields (package-private: the guard builds every event) */
     Event withAvad(String decoyKind, String reportPath, AvadIdentity identity) { return new Event(this, decoyKind, reportPath, identity); }
@@ -155,6 +174,9 @@ public final class Event {
      *  removed before decoding) when the target carries a path parameter; {@code ""} otherwise. {@link Avad#toAvad}
      *  exports it instead of {@link #path()}, which keeps the decoded parameter as before. */
     public String reportPath() { return reportPath; }
+
+    /** a canary decoy_hit configured with a location: where it was planted; "" otherwise */
+    public String decoyLocation() { return decoyLocation; }
 
     /** the keyed identity {@link Options#eventIdentity} returned for this request, or {@code null} (off, absent, or not a
      *  well-formed keyed hash); never on a {@code response_tripwire} event */

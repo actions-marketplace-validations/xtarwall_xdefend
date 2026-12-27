@@ -125,7 +125,7 @@ func (c *confCases) decoyGuard() *DecoyGuard {
 		o.Routes = append(o.Routes, DecoyRoute{r.DecoyID, r.Path})
 	}
 	for _, k := range c.Decoys.Canaries {
-		o.Canaries = append(o.Canaries, Canary{k.DecoyID, k.SHA256})
+		o.Canaries = append(o.Canaries, Canary{DecoyID: k.DecoyID, SHA256: k.SHA256})
 	}
 	for _, r := range c.Decoys.Records {
 		o.Records = append(o.Records, HoneyRecord{r.DecoyID, r.Ref})

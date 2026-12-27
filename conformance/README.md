@@ -73,11 +73,11 @@ functions and may delay an answer, so no case here covers them and every answer 
 The JavaScript behaviour a port must match (three switches, signals, arguments, dedupe and caps, tarpit bounds) is
 tested in `test/defend-contain.test.js`.
 
-# conformance/canary-location-cases.json: canaries placed per location (JavaScript only for now)
+# conformance/canary-location-cases.json: canaries placed per location (every port)
 
 Written by `node scripts/gen-canary-location-cases.mjs` (`--check` to compare) from `client.js`, `guard.js` and
-`avad.js`; replayed by `test/canary-location.test.js`. Gated `requires: ["canaryLocation"]`, `ports: ["js"]`: no other
-port reads it yet, and `cases.json` / `avad-cases.json` are unchanged (a location never changes a decision). `config`
+`avad.js`; replayed by `test/canary-location.test.js`. Gated `requires: ["canaryLocation"]`: every port advertises it
+and replays this one file, and `cases.json` / `avad-cases.json` are unchanged (a location never changes a decision). `config`
 (built or refused at config time), `hits` (a hit per location through the guard: inspect, answer, event, AVAD event),
 `mapper` (`toAvad` alone: `decoy.placement` only for a canary with a listed location). Design and the port recipe:
 `docs/CANARY-LOCATIONS.md`.

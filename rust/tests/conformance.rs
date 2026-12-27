@@ -29,7 +29,7 @@ fn decoy_guard(c: &JsValue) -> Arc<DecoyGuard> {
     let d = c.get("decoys").expect("decoys");
     Arc::new(DecoyGuard::new(DecoyOptions {
         routes: arr(d, "routes").iter().map(|r| DecoyRoute { decoy_id: s(r, "decoyId").into(), path: s(r, "path").into() }).collect(),
-        canaries: arr(d, "canaries").iter().map(|r| Canary { decoy_id: s(r, "decoyId").into(), sha256: s(r, "sha256").into() }).collect(),
+        canaries: arr(d, "canaries").iter().map(|r| Canary { decoy_id: s(r, "decoyId").into(), sha256: s(r, "sha256").into(), ..Default::default() }).collect(),
         records: arr(d, "records").iter().map(|r| HoneyRecord { decoy_id: s(r, "decoyId").into(), reference: s(r, "ref").into() }).collect(),
         ..Default::default()
     }))

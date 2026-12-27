@@ -919,6 +919,10 @@ func (g *Guard) Decide(info Info) (d Decision) {
 			g.emit(func() Event {
 				ev := g.buildEvent("decoy_hit", "blocked", "", hit.DecoyID, info)
 				ev.DecoyKind = hit.Kind
+				// decoyLocation only for a canary, and only a value on this file's own copy of the list (no free text)
+				if hit.Kind == "canary" && canaryLocationsGuard[hit.Location] {
+					ev.DecoyLocation = hit.Location
+				}
 				return ev
 			})
 			if blocking {

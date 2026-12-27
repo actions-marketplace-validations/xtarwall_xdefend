@@ -39,6 +39,14 @@ module XDefend
     DecoyGuard.new(**options)
   end
 
+  # one distinct canary per location: XDefend.mint_canaries(["env_file", "client_bundle"], prefix: "acme_svc_")
+  # (DecoyGuard.mint_canaries; prefix required, never a real vendor key shape)
+  def self.mint_canaries(locations, **opts)
+    DecoyGuard.mint_canaries(locations, **opts)
+  end
+
+  CANARY_LOCATIONS = DecoyGuard::CANARY_LOCATIONS
+
   def self.request_context(info, inspect_body: false, max_body: nil)
     Rules.request_context(info, inspect_body: inspect_body, max_body: max_body)
   end

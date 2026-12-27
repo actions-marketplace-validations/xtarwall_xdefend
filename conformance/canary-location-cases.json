@@ -5,7 +5,14 @@
     "canaryLocation"
   ],
   "ports": [
-    "js"
+    "js",
+    "python",
+    "go",
+    "rust",
+    "php",
+    "ruby",
+    "jvm",
+    "dotnet"
   ],
   "spec": "avad/0.2",
   "locations": [

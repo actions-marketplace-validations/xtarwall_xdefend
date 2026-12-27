@@ -489,7 +489,7 @@ module XDefend
             on_error(e) # the decoy answer is decided: a bookkeeping error never undoes it
           end
           # on_event (built lazily, outside the lock): a decoy touch, ref = the decoy id, ruleId nil
-          emit { ev("decoy_hit", "blocked", info, nil, hit["decoyId"], hit["kind"].is_a?(String) ? hit["kind"] : nil) }
+          emit { with_location(ev("decoy_hit", "blocked", info, nil, hit["decoyId"], hit["kind"].is_a?(String) ? hit["kind"] : nil), hit) }
           contain_for(hit["kind"] == "route" ? "decoy_route" : "canary_key", info, hit["decoyId"], hit["kind"], request, hit["basic"] == true) if blocking
           d = { "respond" => (hit["kind"] == "route" ? R["decoyRoute"] : R["decoyCanary"]).dup, "rule" => nil }
           d["tarpit"] = true if blocking && @tarpit && hit["kind"] == "route" # TARPIT: decoy routes only, never a canary's 401
@@ -643,6 +643,16 @@ module XDefend
       m = info["method"]
       [m.is_a?(String) && !m.empty? ? XDefend.ev_text(m, EV_MAX).upcase : "GET", "/",
        XDefend.ev_text(Rules.header_of(info["headers"], "user-agent").to_s, EV_MAX)]
+    end
+
+    # the closed canary location list (DecoyGuard::CANARY_LOCATIONS; this file keeps its own copy, so a custom decoys
+    # object cannot put free text into an event: decoyLocation is copied only for a canary and only when on this list)
+    CANARY_LOCATIONS_GUARD = %w[env_file client_bundle html_comment api_response db_row log_line config_repo ci_secret].freeze
+
+    def with_location(e, hit)
+      loc = hit["location"]
+      e["decoyLocation"] = loc if hit["kind"] == "canary" && loc.is_a?(String) && CANARY_LOCATIONS_GUARD.include?(loc)
+      e
     end
 
     # one event Hash: exactly the minimal, PII-light fields, the same keys and order as guard.js

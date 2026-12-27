@@ -12,6 +12,16 @@ namespace XDefend;
  */
 final class DecoyGuard
 {
+    /**
+     * WHERE a canary was planted (operator config, never read from a request), so a hit says where the value was stolen
+     * from. A closed list, the same as client.js CANARY_LOCATIONS (docs/CANARY-LOCATIONS.md): anything else is refused
+     * when the decoy guard is built. XDefend.php and Avad.php keep their own copies (tests/CanaryLocationTest.php checks).
+     */
+    public const CANARY_LOCATIONS = ['env_file', 'client_bundle', 'html_comment', 'api_response', 'db_row', 'log_line', 'config_repo', 'ci_secret'];
+    /** real vendor key shapes a canary must never imitate (client.js VENDOR_KEY_PREFIXES, exactly) */
+    public const VENDOR_KEY_PREFIXES = ['sk_live_', 'sk_test_', 'rk_live_', 'rk_test_', 'pk_live_', 'pk_test_', 'whsec_', 'akia', 'asia', 'ghp_', 'gho_', 'ghu_', 'ghs_', 'ghr_', 'github_pat_', 'glpat-', 'xoxb-', 'xoxp-', 'xoxa-', 'xoxs-', 'aiza', 'sk-ant-', 'sk-proj-', 'sk-', 'npm_', 'pypi-', 'shpat_', 'shpss_', 'sg.', 'sq0', 'dop_v1_', 'hf_'];
+    public const B62 = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+
     private array $routes = [];
     private array $canaries = [];
     private array $records = [];
@@ -42,8 +52,22 @@ final class DecoyGuard
         foreach ($o['routes'] ?? [] as $r) {
             $this->routes[(string) $r['path']] = (string) $r['decoyId'];
         }
+        // sha256 -> [decoyId, location|null]. A location (optional) must be on CANARY_LOCATIONS: refused HERE, at config
+        // time; the same sha256 given two different locations (null counts) is refused too (a hit would be ambiguous)
         foreach ($o['canaries'] ?? [] as $c) {
-            $this->canaries[Js::lower((string) $c['sha256'])] = (string) $c['decoyId'];
+            $key = Js::lower((string) $c['sha256']);
+            $loc = $c['location'] ?? null;
+            if ($loc !== null && !(is_string($loc) && in_array($loc, self::CANARY_LOCATIONS, true))) {
+                throw new \InvalidArgumentException('decoy guard: canary ' . json_encode((string) ($c['decoyId'] ?? ''), JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE)
+                    . ' location ' . json_encode(is_scalar($loc) ? (is_bool($loc) ? ($loc ? 'true' : 'false') : (string) $loc) : gettype($loc), JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE)
+                    . ' is not one of ' . implode(', ', self::CANARY_LOCATIONS) . ' (leave it out for no location)');
+            }
+            $prev = $this->canaries[$key] ?? null;
+            if ($prev !== null && $prev[1] !== $loc) {
+                throw new \InvalidArgumentException('decoy guard: canary sha256 ' . substr($key, 0, 12) . '... is given two different locations ('
+                    . ($prev[1] ?? 'none') . ', ' . ($loc ?? 'none') . '): mint one value per location (DecoyGuard::mintCanaries)');
+            }
+            $this->canaries[$key] = [(string) $c['decoyId'], $loc];
         }
         foreach ($o['records'] ?? [] as $r) {
             $this->records[(string) $r['ref']] = (string) $r['decoyId'];
@@ -54,6 +78,62 @@ final class DecoyGuard
         $this->now = is_callable($o['now'] ?? null) ? $o['now'] : null;
         $this->onError = is_callable($o['onError'] ?? null) ? $o['onError'] : static function (): void {
         };
+    }
+
+    /**
+     * Mint one DISTINCT canary per location (so one hit names one location). Returns ['plant' => [[decoyId, location,
+     * value]], 'canaries' => [[decoyId, sha256, location]]]: plant each value and throw that list away (shown once); pass
+     * canaries (no values) to the decoy guard. $o: prefix (REQUIRED: 2-16 characters, a letter first, then letters,
+     * digits, _ or -; never a real vendor key shape), idPrefix (default "canary-"), length (random base62 characters,
+     * default 32, 16 to 128).
+     */
+    public static function mintCanaries(array $locations, array $o = []): array
+    {
+        if ($locations === [] || !array_is_list($locations)) {
+            throw new \InvalidArgumentException('mintCanaries: locations must be a non-empty array');
+        }
+        $prefix = $o['prefix'] ?? null;
+        // D: $ never matches before a trailing newline ("abc\n" is refused)
+        if (!is_string($prefix) || preg_match('/^[A-Za-z][A-Za-z0-9_-]{1,15}$/D', $prefix) !== 1) {
+            throw new \InvalidArgumentException('mintCanaries: prefix is required: 2-16 characters, a letter first, then letters, digits, _ or - (pick one your own services would plausibly use)');
+        }
+        $lower = strtolower($prefix);
+        foreach (self::VENDOR_KEY_PREFIXES as $v) {
+            if (str_starts_with($lower, $v)) {
+                throw new \InvalidArgumentException('mintCanaries: prefix ' . json_encode($prefix) . " looks like a real vendor key ($v); use a prefix of your own");
+            }
+        }
+        $idPrefix = array_key_exists('idPrefix', $o) && $o['idPrefix'] !== null ? (string) $o['idPrefix'] : 'canary-';
+        $len = $o['length'] ?? 32;
+        if (!is_int($len) || $len < 16 || $len > 128) {
+            throw new \InvalidArgumentException('mintCanaries: length must be an integer from 16 to 128');
+        }
+        $seen = [];
+        $plant = [];
+        $canaries = [];
+        foreach ($locations as $location) {
+            if (!is_string($location) || !in_array($location, self::CANARY_LOCATIONS, true)) {
+                throw new \InvalidArgumentException('mintCanaries: location ' . json_encode(is_scalar($location) ? (string) $location : gettype($location)) . ' is not one of ' . implode(', ', self::CANARY_LOCATIONS));
+            }
+            if (isset($seen[$location])) {
+                throw new \InvalidArgumentException("mintCanaries: location $location is listed twice (one canary per location)");
+            }
+            $seen[$location] = true;
+            // rejection sampling: 62 does not divide 256, so bytes >= 248 are drawn again (no modulo bias)
+            $out = '';
+            while (strlen($out) < $len) {
+                foreach (unpack('C*', random_bytes($len)) as $b) {
+                    if ($b < 248 && strlen($out) < $len) {
+                        $out .= self::B62[$b % 62];
+                    }
+                }
+            }
+            $value = $prefix . $out;
+            $decoyId = $idPrefix . $location;
+            $plant[] = ['decoyId' => $decoyId, 'location' => $location, 'value' => $value];
+            $canaries[] = ['decoyId' => $decoyId, 'sha256' => self::canarySha256($value), 'location' => $location];
+        }
+        return ['plant' => $plant, 'canaries' => $canaries];
     }
 
     /** sha256 hex of a string: turn a planted canary value into the hash you configure */
@@ -144,7 +224,7 @@ final class DecoyGuard
         return [Js::trim($v)];
     }
 
-    /** ['decoyId' => id, 'kind' => 'route'|'canary'] or null */
+    /** ['decoyId' => id, 'kind' => 'route'|'canary', 'basic' => true?, 'location' => configured location?] or null */
     public function inspect(array $info): ?array
     {
         $p = self::pathOnly($info['path'] ?? $info['url'] ?? null);
@@ -167,9 +247,14 @@ final class DecoyGuard
             $h = $info['headers'] ?? null;
             $raw = $info['rawHeaders'] ?? null;
             foreach ($this->credentials(is_array($h) ? $h : null, is_array($raw) ? $raw : null) as [$c, $basic]) {
-                $d = $this->canaries[self::canarySha256($c)] ?? null;
-                if ($d !== null) {
-                    return $basic ? ['decoyId' => $d, 'kind' => 'canary', 'basic' => true] : ['decoyId' => $d, 'kind' => 'canary'];
+                $m = $this->canaries[self::canarySha256($c)] ?? null;
+                if ($m !== null) {
+                    // location only when one was configured: an existing config (no location) gets exactly today's hit
+                    $hit = $basic ? ['decoyId' => $m[0], 'kind' => 'canary', 'basic' => true] : ['decoyId' => $m[0], 'kind' => 'canary'];
+                    if ($m[1] !== null) {
+                        $hit['location'] = $m[1];
+                    }
+                    return $hit;
                 }
             }
         }
