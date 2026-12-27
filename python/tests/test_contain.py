@@ -479,7 +479,7 @@ def test_item2_create_task_failure_marks_failed_and_clears_the_rotating_mark():
             g.decide(req("203.0.113.170", "/", {"authorization": "Bearer " + CANARY}))
         finally:
             loop.create_task = real
-        assert g.contain()["hooks"]["failed"] == 1 and not g._contain._rotating and not g._contain._live
+        assert g.contain()["hooks"]["failed"] == 1 and not g._contain._inflight and not g._contain._live
         g.decide(req("203.0.113.171", "/", {"authorization": "Bearer " + CANARY}))
         await g._contain.drain_async(5)
         return n[0]
@@ -681,7 +681,7 @@ def test_item8_async_hook_cancelled_before_it_starts_frees_its_marks():
         await asyncio.sleep(0)
         await asyncio.sleep(0)
         c = g._contain
-        assert c.stats()["failed"] == 1 and not c._rotating and not c._live and "k" not in c._per["rotate"]["seen"]
+        assert c.stats()["failed"] == 1 and not c._inflight and not c._live and "k" not in c._per["rotate"]["seen"]
         g.decide(req("203.0.113.251", "/", {"authorization": "Bearer " + CANARY}))
         await c.drain_async(5)
         return n[0]
@@ -722,7 +722,7 @@ def test_item9_async_hooks_have_a_time_limit(monkeypatch):
         g.decide(req("203.0.113.30", "/", {"authorization": "Bearer " + CANARY}))
         await g._contain.drain_async(5)
         c = g._contain
-        assert c.stats()["failed"] == 1 and not c._rotating and not c._live
+        assert c.stats()["failed"] == 1 and not c._inflight and not c._live
         clock[0] += 301000  # a timed-out rotate is a failed one: retried after the dedupe window, like a raise
         g.decide(req("203.0.113.31", "/", {"authorization": "Bearer " + CANARY}))
         await c.drain_async(5)
@@ -773,7 +773,7 @@ def test_xd026b_identify_raising_a_base_exception_still_rotates_and_frees_rotati
         g.decide(req("198.51.100.40", "/x", {"authorization": "Bearer " + CANARY}))
     settle(g)
     assert rec.plain() == [("rotate", "stripe-live")]
-    assert not g._contain._rotating
+    assert not g._contain._inflight
 
 
 def test_xd026c_m2_a_rotate_thread_that_never_returns_holds_its_key_600_s_at_most():
@@ -887,3 +887,33 @@ def test_forked_child_gets_fresh_tarpit_and_contain_locks():
     while tp.active and time.monotonic() < deadline:
         time.sleep(0.01)
     assert tp.stats()["active"] == 0  # the parent's own wait ended and freed its slot
+
+
+def test_w11a_item2_5_an_evict_still_running_is_not_started_again_and_a_stale_hold_rearms():
+    """W11A items 2 + 5: evict / isolate take the in-flight hold rotate had; a hold older than 600 s re-arms
+    (onError told, stats()["rearmed"] counted, the same counter in every port)."""
+    clock, errors, n = [0.0], [], [0]
+    gate, started = threading.Event(), threading.Semaphore(0)
+
+    def stuck(who, ctx):
+        n[0] += 1
+        started.release()
+        gate.wait(10)
+    g = guard(errors=errors, now=lambda: clock[0], trap={
+        "identify": lambda info: {"user_id": "u", "session_id": "s"}, "on_evict": stuck, "dedupe_seconds": 10})
+
+    def hit(ip):
+        g.decide(req(ip, "/admin/backup.zip", SAME))
+    hit("203.0.113.140")
+    assert started.acquire(timeout=5)
+    clock[0] = 60000.0  # past dedupe_seconds, the first evict still running
+    hit("203.0.113.141")
+    assert n[0] == 1, "no second evict of the same identity while the first is still running"
+    assert g.contain()["hooks"]["rearmed"] == 0
+    clock[0] = 700000.0
+    hit("203.0.113.142")
+    assert started.acquire(timeout=5)
+    assert n[0] == 2 and g.contain()["hooks"]["rearmed"] == 1
+    assert any("contain evict" in str(e) and "has not returned after 700 s; started again" in str(e) for e in errors)
+    gate.set()
+    settle(g)

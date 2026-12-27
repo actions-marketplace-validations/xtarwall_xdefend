@@ -343,21 +343,22 @@ class Contain(object):
         self.per_minute = _clamp(_get(trap, "max_per_minute"), 30, 1, 1000)
         self.dedupe_ms = _clamp(_get(trap, "dedupe_seconds"), 300, 10, 86400) * 1000
         self._per = {k: {"seen": {}, "win_at": float("-inf"), "win_n": 0} for k in self.hooks}
-        # a key reference is rotated at most ONCE per process (marked only after the hook returns cleanly); `rotating`
-        # stops two concurrent hits from running the same rotate twice
-        # (key -> this call's own hold {"at"}; a hold older than ROTATING_MS is stale: a hung sync hook must not block
-        # rotation for good; a call frees only its OWN hold)
-        self._rotated, self._rotating = set(), {}
+        # a key reference is rotated at most ONCE per process (marked only after the hook returns cleanly); `_inflight`
+        # stops two concurrent hits from running the same hook for the same key twice, every kind (an evict / isolate
+        # still running past dedupe_seconds is not started again either)
+        # ((kind, key) -> this call's own hold {"at"}; a hold older than ROTATING_MS is stale: a hung sync hook must not
+        # block the key for good, the next hit re-arms it and `rearmed` counts it; a call frees only its own hold)
+        self._rotated, self._inflight = set(), {}
         self._async_warned = self._type_warned = False
         self._lock = threading.Lock()
         self._live = {}         # running thread / task -> its hook kind (strong refs; drain() waits on them in tests)
         self._live_n = {k: 0 for k in self.hooks}
-        self.called = self.deduped = self.dropped = self.failed = 0
+        self.called = self.deduped = self.dropped = self.failed = self.rearmed = 0
         _LIVE.add(self)
 
     def _after_fork(self):  # pragma: no cover - runs in the forked child (tested through os.fork)
         """in a forked child: no hook of the parent's runs here (its threads and tasks are gone), so its running slots
-        are free; dedupe entries, rotated keys and the in-flight rotate holds (finite, ROTATING_MS) stay as the parent
+        are free; dedupe entries, rotated keys and the in-flight holds (finite, ROTATING_MS) stay as the parent
         left them, so a fork never makes the child repeat a hook the parent is still running"""
         self._lock = threading.Lock()
         self._live = {}
@@ -376,8 +377,8 @@ class Contain(object):
         with self._lock:
             st = self._per[kind]
             last = st["seen"].get(k)
-            held = self._rotating.get(k) if kind == "rotate" else None
-            if kind == "rotate" and (k in self._rotated or (held is not None and t - held["at"] < ROTATING_MS)):
+            held = self._inflight.get((kind, k))
+            if (kind == "rotate" and k in self._rotated) or (held is not None and t - held["at"] < ROTATING_MS):
                 self.deduped += 1
                 return False
             if last is not None and t - last < self.dedupe_ms:
@@ -392,28 +393,30 @@ class Contain(object):
                 if len(st["seen"]) >= SEEN_MAX:
                     st["seen"].pop(next(iter(st["seen"])))
                 st["seen"][k] = t
-                if kind == "rotate":
-                    stale = held
-                    self._rotating[k] = {"at": t}
+                stale = held
+                if stale is not None:
+                    self.rearmed += 1
+                self._inflight[(kind, k)] = {"at": t}
                 self.called += 1
             else:
                 self.dropped += 1
         if stale is not None:
-            self._on_error(RuntimeError("live guard: a contain rotate of this key reference has not returned after %d s; started again (the earlier call may still be running)" % round((t - stale["at"]) / 1000.0)))
+            what = {"rotate": "key reference", "evict": "identity"}.get(kind, "component")
+            self._on_error(RuntimeError("live guard: a contain %s of this %s has not returned after %d s; started again (the earlier call may still be running)" % (kind, what, round((t - stale["at"]) / 1000.0))))
         if full:
             self._on_error(RuntimeError("live guard: contain %s cap (%d a minute) reached; hook not called" % (kind, self.per_minute)))
             return False
         return True
 
     def _done(self, kind, key, ok, hold=None):
-        """hold = the call's own rotate hold (None = taken but never started: freed as is); a call started again after
-        ROTATING_MS never frees the newer call's hold."""
+        """hold = the call's own in-flight hold (None = taken but never started: freed as is); a call started again
+        after ROTATING_MS never frees the newer call's hold."""
         with self._lock:
-            if kind == "rotate":
-                if hold is None or self._rotating.get(key) is hold:
-                    self._rotating.pop(key, None)
-                if ok:
-                    self._rotated.add(key)
+            fk = (kind, str(key))
+            if hold is None or self._inflight.get(fk) is hold:
+                self._inflight.pop(fk, None)
+            if kind == "rotate" and ok:
+                self._rotated.add(key)
             if not ok:
                 self.failed += 1
 
@@ -488,7 +491,7 @@ class Contain(object):
     def _start(self, loop, kind, key, args):
         f = self.hooks[kind]
         with self._lock:  # the hold take() made just now, on this thread
-            hold = self._rotating.get(str(key)) if kind == "rotate" else None
+            hold = self._inflight.get((kind, str(key)))
         if loop is not None and _is_coroutine_fn(f):
             with self._lock:  # checked first, so a refused call never creates a coroutine
                 if self._live_n[kind] >= LIVE_MAX:
@@ -589,7 +592,8 @@ class Contain(object):
 
     def stats(self):
         with self._lock:
-            return {"called": self.called, "deduped": self.deduped, "dropped": self.dropped, "failed": self.failed}
+            return {"called": self.called, "deduped": self.deduped, "dropped": self.dropped, "failed": self.failed,
+                    "rearmed": self.rearmed}
 
 
 def identity_key(sid, uid):

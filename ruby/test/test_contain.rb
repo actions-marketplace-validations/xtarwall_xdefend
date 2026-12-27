@@ -227,7 +227,7 @@ class TestContain < Minitest::Test
       g.drain_contain
       assert_equal ["rotate"], kinds(calls), "the rotate ran although identify raised / threw"
       hooks = g.contain_hooks
-      assert_empty hooks.instance_variable_get(:@rotating), "no key left marked rotating"
+      assert_empty hooks.instance_variable_get(:@inflight), "no key left marked rotating"
     end
   end
 
@@ -330,5 +330,33 @@ class TestContain < Minitest::Test
     clock = 2_000_000.0
     hit.call("198.51.100.124")
     assert_equal 2, n, "rotated once it returned: never again"
+  end
+
+  def test_w11a_item2_5_an_evict_still_running_is_not_started_again_and_a_stale_hold_rearms
+    clock = 0.0
+    errors = []
+    n = 0
+    gate = Queue.new
+    started = Queue.new
+    g = guard({ identify: ->(_r) { { user_id: "u", session_id: "s" } }, on_evict: lambda { |_w, _c|
+      n += 1
+      started << n
+      gate.pop
+    }, dedupe_seconds: 10 }, errors, now: -> { clock })
+    hit = ->(ip) { g.decide(req(ip, "/admin/backup.zip", SAME)) }
+    hit.call("203.0.113.140")
+    Timeout.timeout(5) { started.pop }
+    clock = 60_000.0 # past dedupe_seconds, the first evict still running
+    hit.call("203.0.113.141")
+    assert_equal 1, n, "no second evict of the same identity while the first is still running"
+    assert_equal 0, g.contain["hooks"]["rearmed"]
+    clock = 700_000.0
+    hit.call("203.0.113.142")
+    Timeout.timeout(5) { started.pop }
+    assert_equal 2, n
+    assert_equal 1, g.contain["hooks"]["rearmed"]
+    assert(errors.any? { |e| e.message =~ /contain evict .*has not returned after 700 s; started again/ })
+    2.times { gate << :ok }
+    assert g.drain_contain
   end
 end
