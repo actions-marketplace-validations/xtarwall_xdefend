@@ -5,7 +5,7 @@
 // Feeds to a SIEM / SOAR / identity provider: the guard's onEvent callback (local, off by default) plus the pure OCSF / ECS / SIEM formatters in feeds.js. The guard adds no network code; shipping is the host app's own job (examples/feeds).
 export { createLiveGuard, sourceKey } from "./guard.js";
 export { RULES, RULE_IDS, CONSOLE_TOGGLES, requestContext, matchRules } from "./rules.js";
-export { createDecoyGuard, canarySha256 } from "./client.js";
+export { createDecoyGuard, canarySha256, mintCanaries, CANARY_LOCATIONS } from "./client.js";
 // Pure formatters (no network code): map one onEvent event into OCSF / ECS / a flat SIEM row. See feeds.js.
 export { toOcsf, toEcs, toSiemEvent, feedSeverity, describeFeedEvent, SIEM_COLUMNS } from "./feeds.js";
 // Optional identity helper (no network code; not imported by guard.js): HMAC-SHA-256 an identity value into the opaque

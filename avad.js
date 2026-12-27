@@ -6,7 +6,8 @@
 //
 // What it guarantees (each one is a MUST of AVAD 0.2 level 1, replayed by every port from conformance/avad-cases.json):
 //   - every required field: spec, id (UUID), time (RFC 3339 UTC, always YYYY-MM-DDTHH:MM:SS.mmmZ), signal, class;
-//     decoy.kind + decoy.id on decoy signals; identity.kind + identity.hash + identity.hash_key_id when an identity is
+//     decoy.kind + decoy.id on decoy signals (plus the optional decoy.placement on a canary configured with a location,
+//     JS reference only for now: conformance/canary-location-cases.json); identity.kind + identity.hash + identity.hash_key_id when an identity is
 //     known (§4.1);
 //   - the identity is carried ONLY as a keyed hash: an identity whose hash is not 64 lower-case hex characters (an
 //     HMAC-SHA-256, §4.2) or that has no key id is dropped, so a raw user id or email can never ride along;
@@ -51,6 +52,11 @@ export function avadIdentityBlock(id) {
   return { kind, hash, hash_key_id: keyId };
 }
 
+/** where a canary was planted (client.js CANARY_LOCATIONS, a closed list; copied here so this file stays copyable on
+ *  its own). Exported as the spec's optional `decoy.placement` (§4.1) on a canary event that names one; any other
+ *  value is dropped, so the wire carries only these names, never free text. docs/CANARY-LOCATIONS.md. */
+export const AVAD_PLACEMENTS = Object.freeze(["env_file", "client_bundle", "html_comment", "api_response", "db_row", "log_line", "config_repo", "ci_secret"]);
+
 const DECOY_SIGNAL = Object.freeze({ route: "decoy.route_touched", canary: "decoy.canary_used", honey: "decoy.honey_read" });
 
 /** the §3.1 signal, its class and the decoy block for one guard event. */
@@ -59,7 +65,12 @@ export function avadSignal(ev) {
   if (type === "decoy_hit") {
     const kind = ev.decoyKind;
     const id = avadInert(ev.ref == null ? "" : String(ev.ref), AVAD_CAPS.label) || "unknown";
-    if (Object.prototype.hasOwnProperty.call(DECOY_SIGNAL, kind)) return { signal: DECOY_SIGNAL[kind], class: "near_certain", decoy: { kind, id } };
+    if (Object.prototype.hasOwnProperty.call(DECOY_SIGNAL, kind)) {
+      const decoy = { kind, id };
+      // decoy.placement only for a canary whose location is on the closed list; absent otherwise (not null/undefined)
+      if (kind === "canary" && AVAD_PLACEMENTS.includes(ev.decoyLocation)) decoy.placement = ev.decoyLocation;
+      return { signal: DECOY_SIGNAL[kind], class: "near_certain", decoy };
+    }
     return { signal: "x-xtarwall.decoy_touched", class: "near_certain", decoy: { kind: "unknown", id } };
   }
   if (type === "rule_match") return { signal: "rule.signature_match", class: "context", decoy: null };
@@ -92,7 +103,8 @@ export function avadPath(p) {
 
 /**
  * One guard event -> one AVAD 0.2 event (a plain object; JSON.stringify it to ship).
- * @param {object} ev one onEvent event; `decoyKind` ("route" | "canary" | "honey"), `reportPath` (the raw-cut path,
+ * @param {object} ev one onEvent event; `decoyKind` ("route" | "canary" | "honey"), `decoyLocation` (a canary's planted
+ *   location, one of AVAD_PLACEMENTS -> decoy.placement), `reportPath` (the raw-cut path,
  *   preferred over `path`) and `identity`
  *   ({ kind, hash, hash_key_id }, from the guard's eventIdentity option) are read when present
  * @param {{ id?: string, identity?: { kind: string, hash: string, hash_key_id: string } }} [opts] `id`: the event id

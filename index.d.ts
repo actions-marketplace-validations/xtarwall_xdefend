@@ -58,7 +58,12 @@ export declare function matchRules(ctx: RequestContext, rules?: Rule[]): Rule | 
 
 /** basic: true = a canary that came in HTTP Basic credentials (contain then evicts or isolates only for a same-origin
  *  script request) */
-export interface DecoyHit { decoyId: string; kind: "route" | "canary"; basic?: true }
+export interface DecoyHit { decoyId: string; kind: "route" | "canary"; basic?: true; /** canary only, when configured */ location?: CanaryLocation }
+
+/** where a canary was planted (operator config, never read from a request): docs/CANARY-LOCATIONS.md */
+export type CanaryLocation = "env_file" | "client_bundle" | "html_comment" | "api_response" | "db_row" | "log_line" | "config_repo" | "ci_secret";
+/** the closed list of canary locations; any other location is refused when the decoy guard is built */
+export declare const CANARY_LOCATIONS: readonly CanaryLocation[];
 
 /** what a decoy guard hands a touch to: createDecoyReporter(...) from @xtarwall/xdefend-console */
 export interface DecoyReporter {
@@ -68,8 +73,9 @@ export interface DecoyReporter {
 
 export interface DecoyGuardOptions {
   routes?: { decoyId: string; path: string }[];
-  /** sha256 hex of each canary value you planted (canarySha256(value)) */
-  canaries?: { decoyId: string; sha256: string }[];
+  /** sha256 hex of each canary value you planted (canarySha256(value)); location (optional) = where it was planted,
+   *  one of CANARY_LOCATIONS (anything else throws here, at config time; the same sha256 with two locations throws) */
+  canaries?: { decoyId: string; sha256: string; location?: CanaryLocation }[];
   records?: { decoyId: string; ref: string }[];
   /** match decoy routes case-insensitively too (IIS, case-insensitive routers); default false. The front door turns it on. */
   ignoreCase?: boolean;
@@ -102,6 +108,12 @@ export interface DecoyGuard {
 export declare function createDecoyGuard(opts?: DecoyGuardOptions): DecoyGuard;
 /** sha256 hex of a string: turn a planted canary value into the hash you configure */
 export declare function canarySha256(value: string): Promise<string>;
+/** mint one distinct canary per location: `plant` = the values to put in place (shown once; never in config or logs),
+ *  `canaries` = the decoy guard config (decoyId, sha256, location; never the value) */
+export declare function mintCanaries(locations: CanaryLocation[], opts?: { prefix?: string; idPrefix?: string; length?: number }): Promise<{
+  plant: { decoyId: string; location: CanaryLocation; value: string }[];
+  canaries: { decoyId: string; sha256: string; location: CanaryLocation }[];
+}>;
 
 /** A console answer the reporter verified (signature, time window, organization). The guard still bounds it. */
 export interface ConsoleAnswer { mode?: unknown; disable?: unknown; block?: unknown; blockSeconds?: unknown; slam?: unknown }
@@ -236,6 +248,8 @@ export interface AvadIdentity { kind: string; hash: string; hash_key_id: string 
 export interface GuardEvent {
   /** decoy_hit only: which kind of decoy was touched (a decoy route, a canary key, a honey record) */
   decoyKind?: "route" | "canary" | "honey";
+  /** decoy_hit of a canary configured with a location only: where it was planted (exported by toAvad as decoy.placement) */
+  decoyLocation?: CanaryLocation;
   /** present only when the RAW request target carried a path parameter (a raw or encoded ';'): the path cut from the
    *  raw target exactly as the console reporter gets it ('/a;token=x%2FS3CR3T/.env' is '/a/.env'). `path` keeps the
    *  decoded request path; toAvad exports reportPath when it is present. */
@@ -414,7 +428,7 @@ export declare function avadInert(s: unknown, cap: number): string;
 /** one AVAD 0.2 event (JSON-ready) */
 export interface AvadEvent {
   spec: "avad/0.2"; id: string; time: string; signal: string; class: "near_certain" | "context" | "response";
-  identity?: AvadIdentity; decoy?: { kind: string; id: string };
+  identity?: AvadIdentity; decoy?: { kind: string; id: string; placement?: CanaryLocation };
   http: { method?: string; path: string };
   source?: { ip?: string; asn?: number; country?: string; user_agent?: string };
 }

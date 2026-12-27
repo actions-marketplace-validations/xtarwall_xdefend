@@ -170,6 +170,12 @@ const clamp = (v, d, lo, hi) => { const n = Number(v); return Number.isFinite(n)
 
 // ---- HINT: one console.info line per process, local-only mode, never request data ----------------------------------
 let hinted = false;
+// where a canary was planted (client.js CANARY_LOCATIONS; kept here so this file stays copyable on its own, and
+// test/canary-location.test.js keeps the copies equal): a decoy guard's hit.location is copied into the event only
+// when it is a canary hit and the value is on this list (a custom decoys object can never inject free text)
+const CANARY_LOCATIONS = Object.freeze(["env_file", "client_bundle", "html_comment", "api_response", "db_row", "log_line", "config_repo", "ci_secret"]);
+export const CANARY_LOCATIONS_GUARD = CANARY_LOCATIONS;
+
 const XSHIELD_LINE = "XShield from xtarwall.com is the paid, hosted product that uses XDefend, adding XGuard's proof, decoy alerts at any hour, a console and signed evidence packs (early access).";
 /** the hint's words ({what}: one of the two `what` texts with {id} filled; {off}: how this language turns hints off). */
 export const HINT = Object.freeze({
@@ -1338,7 +1344,11 @@ export function createLiveGuard(opts = {}) {
           emitEvent(() => {
             let dctx = null; try { dctx = requestContext(info, { inspectBody: false }); } catch { /* fail open */ }
             const dpath = dctx ? ((dctx.path.startsWith("/") ? dctx.path : "/").replace(/[^!-~]/g, "").slice(0, 512) || "/") : "/";
-            return { type: "decoy_hit", action: "blocked", ruleId: null, ref: hit.decoyId, decoyKind: hit.kind, method: dctx ? dctx.method : String(info.method || "").toUpperCase(), path: dpath, ip: info.ip, asn: info.asn, country: info.country, userAgent: dctx ? dctx.header("user-agent").slice(0, 512) : uaOf(info.headers), timestamp: now() };
+            const ev = { type: "decoy_hit", action: "blocked", ruleId: null, ref: hit.decoyId, decoyKind: hit.kind, method: dctx ? dctx.method : String(info.method || "").toUpperCase(), path: dpath, ip: info.ip, asn: info.asn, country: info.country, userAgent: dctx ? dctx.header("user-agent").slice(0, 512) : uaOf(info.headers), timestamp: now() };
+            // where the canary was planted (operator config, never the request): only when configured, so an existing
+            // config's event is exactly as before
+            if (hit.kind === "canary" && CANARY_LOCATIONS.includes(hit.location)) ev.decoyLocation = hit.location;
+            return ev;
           }, tasks, info);
           if (reporter) { const t = fire(() => decoys.report(hit.decoyId, info)); if (t) tasks.push(t); }  // local-only mode: nothing is reported
           if (blocking) containFor(hit.kind === "route" ? "decoy_route" : "canary_key", info, hit.decoyId, hit.kind, tasks, raw, hit.basic === true);
