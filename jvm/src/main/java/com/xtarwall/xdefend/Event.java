@@ -36,6 +36,11 @@ public final class Event {
     // explicit "" as present. The accessors still return "" (never null) either way. Likewise asn: feeds.js reads
     // Number.isFinite(asn), so an explicit 0 is present; the constructor reads 0 as absent, {@link #of} keeps a non-null 0.
     private final boolean hasRuleId, hasRef, hasIp, hasAsn;
+    // AVAD 0.2 level 1 (open agent-defence spec): the decoy kind on a decoy_hit ("route" | "canary" | "honey", "" otherwise),
+    // the path cut from the RAW target when it carries a path parameter ("" otherwise), and the keyed identity
+    // Options.eventIdentity returned (null when off or absent)
+    private final String decoyKind, reportPath;
+    private final AvadIdentity identity;
 
     Event(String type, String action, String ruleId, String ref, String method, String path,
           String ip, int asn, String country, String userAgent, double timestamp) {
@@ -55,6 +60,9 @@ public final class Event {
         this.hasRef = !this.ref.isEmpty();
         this.hasIp = !this.ip.isEmpty();
         this.hasAsn = asn != 0;
+        this.decoyKind = "";
+        this.reportPath = "";
+        this.identity = null;
     }
 
     private Event(Event e, boolean hasRuleId, boolean hasRef, boolean hasIp, boolean hasAsn) {
@@ -63,6 +71,7 @@ public final class Event {
         this.timestamp = e.timestamp;
         this.reason = e.reason;
         this.hasRuleId = hasRuleId; this.hasRef = hasRef; this.hasIp = hasIp; this.hasAsn = hasAsn;
+        this.decoyKind = e.decoyKind; this.reportPath = e.reportPath; this.identity = e.identity;
     }
 
     private Event(Event e, String reason) {
@@ -71,7 +80,22 @@ public final class Event {
         this.timestamp = e.timestamp;
         this.reason = reason == null ? "" : reason;
         this.hasRuleId = e.hasRuleId; this.hasRef = e.hasRef; this.hasIp = e.hasIp; this.hasAsn = e.hasAsn;
+        this.decoyKind = e.decoyKind; this.reportPath = e.reportPath; this.identity = e.identity;
     }
+
+    private Event(Event e, String decoyKind, String reportPath, AvadIdentity identity) {
+        this.type = e.type; this.action = e.action; this.ruleId = e.ruleId; this.ref = e.ref; this.method = e.method;
+        this.path = e.path; this.ip = e.ip; this.asn = e.asn; this.country = e.country; this.userAgent = e.userAgent;
+        this.timestamp = e.timestamp;
+        this.reason = e.reason;
+        this.hasRuleId = e.hasRuleId; this.hasRef = e.hasRef; this.hasIp = e.hasIp; this.hasAsn = e.hasAsn;
+        this.decoyKind = decoyKind == null ? "" : decoyKind;
+        this.reportPath = reportPath == null ? "" : reportPath;
+        this.identity = identity;
+    }
+
+    /** this event with its AVAD fields (package-private: the guard builds every event) */
+    Event withAvad(String decoyKind, String reportPath, AvadIdentity identity) { return new Event(this, decoyKind, reportPath, identity); }
 
     /** this event with a not_scannable reason (package-private: the guard builds every event) */
     Event withReason(String reason) { return new Event(this, reason); }
@@ -123,6 +147,18 @@ public final class Event {
 
     /** milliseconds since the epoch, from the guard's own clock */
     public double timestamp() { return timestamp; }
+
+    /** the decoy kind of a {@code decoy_hit}: {@code "route"}, {@code "canary"} or {@code "honey"}; {@code ""} otherwise */
+    public String decoyKind() { return decoyKind; }
+
+    /** the path cut from the RAW request target (query, fragment and every path parameter such as {@code ;jsessionid=}
+     *  removed before decoding) when the target carries a path parameter; {@code ""} otherwise. {@link Avad#toAvad}
+     *  exports it instead of {@link #path()}, which keeps the decoded parameter as before. */
+    public String reportPath() { return reportPath; }
+
+    /** the keyed identity {@link Options#eventIdentity} returned for this request, or {@code null} (off, absent, or not a
+     *  well-formed keyed hash); never on a {@code response_tripwire} event */
+    public AvadIdentity identity() { return identity; }
 
     /** why a response_tripwire not_scannable response was not (fully) scanned; {@code ""} on every other event */
     public String reason() { return reason; }

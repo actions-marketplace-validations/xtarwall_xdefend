@@ -32,6 +32,7 @@ public final class Options {
     Function<Object, String> ipOf;
     Consumer<Event> onEvent;
     Function<Info, List<String>> identityOf;
+    Function<Info, AvadIdentity> eventIdentity;
     boolean contain;
     Trap trap;
     Reporter reporter;
@@ -146,6 +147,17 @@ public final class Options {
      * the joined form lets a duplicated header hide a deny-listed value.
      */
     public Options identityOf(Function<Info, List<String>> f) { identityOf = f; return this; }
+
+    /**
+     * eventIdentity (opt-in, default OFF; open agent-defence spec AVAD 0.2 section 4.2): returns the request's identity as
+     * an already-KEYED hash (for example {@code Identity.avadIdentity("session", value, secret, "k2026-12")}), or null.
+     * The guard does no crypto and never sees a raw identity: it checks the shape and attaches it to onEvent events
+     * (decoy, rule, slam, identity; never response tripwires) as {@link Event#identity()}, for {@link Avad#toAvad}. It is
+     * synchronous by type and called only when onEvent is set, while the event is built (after the decision). A throw
+     * or a value that is not a well-formed keyed hash = no identity on that event (onError told once). Unrelated to the
+     * identity deny-list ({@link #identityOf} + {@link #denyList}), which stays OFF.
+     */
+    public Options eventIdentity(Function<Info, AvadIdentity> f) { eventIdentity = f; return this; }
 
     /** CONTAIN (opt-in, default false): with mode BLOCK (allowBlock not false) and {@link #trap}, the guard calls your
      *  own contain hooks on a high-confidence signal (see {@link Trap}). */
