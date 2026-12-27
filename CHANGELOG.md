@@ -10,6 +10,11 @@
   Rust: `HookStats` gains the pub field `rearmed` (a struct-literal break; part of the next crate minor, 0.6.0).
 - Contain (JS, W11A item 3): a timed-out hook keeps its running slot until its promise settles, so at most 256 calls
   of each hook are pending, stalled ones included (was: 256 not yet timed out, stalled promises could pile up).
+- Contain (every port with a running-call cap: JS, Python, Go, JVM, .NET, Ruby, Rust; W11A-2, AUTO-SEC-W11A item 1):
+  a hook call still running 600 s after it started frees its running slot (onError told once per call: "a contain
+  <kind> hook has not returned after 600 s; its running slot is freed"), so 256 stalled hooks can no longer stop
+  containment of that kind for good (fail-open). The call itself keeps running; a late return never frees a slot twice.
+  PHP has no running-call cap (hooks run after the response in the same worker): unchanged.
 - Contain (JVM, W11A items 6 + 8): settle vs timeout is decided once (no double-counted failure); the hook's timeout
   task is cancelled when the hook ends; the timeout's onError and the async tarpit completion no longer run on the
   shared timer thread. (.NET: the same single-state decision; ContainTests run in a non-parallel collection.)

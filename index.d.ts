@@ -354,8 +354,9 @@ export interface TrapOptions {
    *  the component off until you switch it back on. */
   isolateOnRoute?: string[];
   /** a hook promise not settled after this many ms is counted failed (default 30,000, 10-300,000); a promise cannot be
-   *  cancelled (it keeps running and keeps its running slot until it settles), so give your hook its own timeout too. At
-   *  most 256 calls of each hook are pending at once, stalled ones included. A call still running holds its key (key
+   *  cancelled (it keeps running and keeps its running slot until it settles, 600 s at most), so give your hook its own
+   *  timeout too. At most 256 calls of each hook hold a running slot at once; a call still running after 600 s frees its
+   *  slot (onError told), so stalled hooks never stop new containments for good. A call still running holds its key (key
    *  reference, identity or component) for at most 600 s: no second call for that key meanwhile; then the next hit starts
    *  it again (onError told, contain().hooks.rearmed counted). */
   hookTimeoutMs?: number;

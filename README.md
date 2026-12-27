@@ -1101,9 +1101,10 @@ app.get("/api/customers/:id", (req, res) => {
   hook never holds back a later one; at most 256 calls of each hook are pending at once, timed-out ones included
   (stalled evicts never block a rotate; past that a call is not started, counted failed, `onError` told, and its dedupe
   entry freed so a later hit retries). A hook promise not settled after `trap.hookTimeoutMs` (default 30,000, 10 to
-  300,000) is counted failed, but it keeps running and keeps its slot until it settles: a promise cannot be cancelled,
-  so a hook that always hangs stops new calls of that hook at 256 instead of piling up. Give your hook its own timeout
-  too. A call still running (evict, rotate or isolate) holds its key for at most 600 s, so a hook running past
+  300,000) is counted failed, but it keeps running and keeps its slot until it settles or for 600 s at most: a promise
+  cannot be cancelled, so a hook that always hangs holds at most 256 slots, and 600 s after a call started its slot is
+  freed (`onError` told; the call itself may still be running), so stalled hooks never stop new containments for good.
+  Give your hook its own timeout too. A call still running (evict, rotate or isolate) holds its key for at most 600 s, so a hook running past
   `dedupeSeconds` is not started again for the same identity, component or key reference meanwhile. After 600 s the next hit starts it
   again (`onError` told, `contain().hooks.rearmed` counted; same counter in every port) while the earlier call may still
   be running, and the earlier call's late end never frees the new call's hold. In a Worker the hook promises are handed to

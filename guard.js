@@ -790,11 +790,21 @@ function makeContain(c, onError, now) {
   for (const kind of Object.keys(hooks)) inflight[kind] = new Map();
   let asyncWarned = false, typeWarned = false;
   // a hook promise that has not settled after hookTimeoutMs (default 30 s) is counted failed, but it keeps its running
-  // slot until it settles (a promise cannot be cancelled: give your hook its own timeout too), so at most
-  // CONTAIN_LIVE_MAX promises of each hook are ever pending, stalled ones included
+  // slot until it settles or for CONTAIN_ROTATING_MS at most (a promise cannot be cancelled: give your hook its own
+  // timeout too): stalled hooks never use up the slots for good, so a NEW containment always acts again (onError told
+  // once per freed slot; the stalled promise itself may still be pending)
   const hookTimeoutMs = clamp(c.hookTimeoutMs, 30_000, 10, 300_000);
-  const live = Object.create(null);
-  for (const kind of Object.keys(hooks)) live[kind] = 0;
+  const live = Object.create(null), slots = Object.create(null);
+  for (const kind of Object.keys(hooks)) { live[kind] = 0; slots[kind] = new Set(); }
+  /** frees the running slots of this hook's calls started CONTAIN_ROTATING_MS ago or more (whoever removes a call's
+   *  record decrements `live`, so a late settle never frees a slot twice) */
+  function reclaim(kind, t) {
+    for (const rec of slots[kind]) {
+      if (t - rec.at < CONTAIN_ROTATING_MS) continue;
+      slots[kind].delete(rec); live[kind]--;
+      onError(new Error(`live guard: a contain ${kind} hook has not returned after ${Math.round(CONTAIN_ROTATING_MS / 1000)} s; its running slot is freed (the call may still be running)`));
+    }
+  }
   const perMinute = clamp(c.maxPerMinute, 30, 1, 1000), dedupeMs = clamp(c.dedupeSeconds, 300, 10, 86_400) * 1000;
   const per = Object.create(null);
   for (const kind of Object.keys(hooks)) per[kind] = { seen: new Map(), winAt: -Infinity, winN: 0 };
@@ -823,17 +833,21 @@ function makeContain(c, onError, now) {
     const free = () => { if (inflight[kind].get(k) === mine) inflight[kind].delete(k); };
     const fail = (e, keep = false) => { if (!keep) free(); failed++; onError(e); };
     // this hook's running limit: stalled evicts never block a rotate; a call not started frees its dedupe entry
+    if (live[kind] >= CONTAIN_LIVE_MAX) reclaim(kind, t);
     if (live[kind] >= CONTAIN_LIVE_MAX) { st.seen.delete(k); fail(new Error(`live guard: ${CONTAIN_LIVE_MAX} contain ${kind} hooks still running; ${kind} hook not started`)); return null; }
     live[kind]++;
+    const slot = { at: t };
+    slots[kind].add(slot);
+    const release = () => { if (slots[kind].delete(slot)) live[kind]--; };
     let settled = false, timer = null;
     const finish = (ok, e) => {
       // a timed-out call keeps its key in `inflight` AND its running slot until the promise settles (it keeps running:
-      // no second call for that key meanwhile, and stalled promises never pass CONTAIN_LIVE_MAX); a late success marks
+      // no second call for that key meanwhile) or the slot is reclaimed after CONTAIN_ROTATING_MS; a late success marks
       // a rotate's key rotated (once per process), a late failure frees the key for a retry; the counters stay as they are
-      if (settled) { live[kind]--; free(); if (ok && kind === "rotate") rotated.add(k); return; }
+      if (settled) { release(); free(); if (ok && kind === "rotate") rotated.add(k); return; }
       settled = true;
       if (timer !== null) clearTimeout(timer);
-      if (!timedOut) live[kind]--;
+      if (!timedOut) release();
       if (ok) { free(); if (kind === "rotate") rotated.add(k); } else fail(e, timedOut);
     };
     let timedOut = false;

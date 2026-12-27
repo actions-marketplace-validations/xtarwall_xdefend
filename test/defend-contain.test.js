@@ -646,3 +646,27 @@ test("W11A item 3: a timed-out JS hook keeps its running slot until its promise 
   assert.equal(g.contain().hooks.failed, 257);
   assert.ok(errors.some((e) => /256 contain evict hooks still running/.test(e.message)), "the 257th is refused while 256 stalled promises still run");
 });
+
+test("W11A-2 (AUTO-SEC-W11A item 1): stalled hooks free their running slots after 600 s, so a new containment acts again; a late settle never frees a slot twice", async (t) => {
+  keepAlive(t);
+  const errors = [], ran = [], releases = [];
+  let clock = 1_000_000;
+  const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), now: () => clock, onError: (e) => errors.push(e.message), trap: {
+    identify: (r) => ({ userId: r.headers["x-session"] ?? null, sessionId: r.headers["x-session"] ?? null }),
+    onEvict: (who) => { ran.push(who.sessionId); return new Promise((r) => releases.push(r)); }, hookTimeoutMs: 10, maxPerMinute: 1000 } });
+  const hit = async (n, session) => Promise.all((await g.decide(req(`198.18.${n >> 8}.${n & 255}`, "/admin/backup.zip", { ...sameSite, "x-session": session }))).tasks);
+  for (let i = 0; i < 256; i++) await hit(i, `s${i}`);
+  await hit(256, "refused-now");
+  assert.ok(!ran.includes("refused-now"), "the 257th is refused while 256 stalled hooks hold every slot");
+  clock += 600_001;
+  await hit(257, "fresh");
+  assert.ok(ran.includes("fresh"), "600 s later the stalled calls' slots are freed: a new containment for another identity runs");
+  assert.equal(errors.filter((e) => /contain evict hook has not returned after 600 s; its running slot is freed/.test(e)).length, 256);
+  for (const r of releases.splice(0, 256)) r(); // the 256 stalled promises settle late: their slots are already free
+  await tick(); await tick();
+  for (let i = 0; i < 255; i++) await hit(300 + i, `n${i}`);
+  assert.ok(ran.includes("n254"), "255 more fit next to 'fresh'");
+  await hit(600, "over");
+  assert.ok(!ran.includes("over"), "a late settle freed nothing twice: the 257th running call is refused again");
+  for (const r of releases) r();
+});
