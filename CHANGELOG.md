@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- JSR: `avad.js` (imported by `index.js` since the AVAD mapper) is now in `jsr.json`'s publish list; without it the JSR
+  package of 0.1.11 could not be published (npm already shipped it through `package.json` `files`).
+
 ## 0.1.11 (27 December 2026)
 
 Core 0.1.11 in every registry; the Rust crate is 0.6.0 (`Canary`, `DecoyHit` and `Event` gained a field, `mint` feature).
