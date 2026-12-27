@@ -3,6 +3,7 @@
 # hook errors never touch the request; per-hook dedupe and per-minute caps; rotate once per process; no hook on a later
 # request from the blocked source; the tarpit is bounded (delay and concurrency), fails open, and a cancel frees the slot.
 import asyncio
+import os
 import threading
 import time
 
@@ -960,3 +961,18 @@ def test_w11a2_stalled_hooks_free_their_slots_after_600s(monkeypatch):
     finally:
         release.set()
     settle(g)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_w11a2_identity_slots_are_free_in_a_forked_child():
+    """item 15 (REVIEW-XD-PR91): identity slots held by the parent's threads must not stay taken in a forked child"""
+    from xdefend import guard as gm
+    g = guard()
+    g._identity_slots = threading.BoundedSemaphore(gm.IDENTITY_THREAD_SLOTS)
+    while g._identity_slots.acquire(False):
+        pass
+    pid = os.fork()
+    if pid == 0:  # pragma: no cover - the child
+        os._exit(0 if g._identity_slots.acquire(False) else 1)
+    _, status = os.waitpid(pid, 0)
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, "the child got the parent's taken identity slots"

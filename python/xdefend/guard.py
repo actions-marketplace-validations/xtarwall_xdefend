@@ -47,6 +47,11 @@ def _after_fork_in_child():  # pragma: no cover - runs in the forked child (test
             g._lock = threading.RLock()
         except Exception:
             pass
+        try:  # the parent's identify threads do not exist in the child: their slots are free (REVIEW-XD-PR91, item 15)
+            if getattr(g, "_identity_slots", None) is not None:
+                g._identity_slots = threading.BoundedSemaphore(IDENTITY_THREAD_SLOTS)
+        except Exception:
+            pass
 
 
 if hasattr(os, "register_at_fork"):
