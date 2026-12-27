@@ -949,12 +949,15 @@ test("XDA4 decoys: spellings of a decoy route are answered 404 and never forward
     const u = await rawUpstream((_q, s) => { s.writeHead(200); s.end("upstream"); });
     const t = await trapOptions({ XDEFEND_DECOY_ROUTES: "/wp-admin-old,/trap/", XDEFEND_BLOCK_SECONDS: "0" }, "proxy");   // 0: each spelling is answered as a decoy, not as a blocked source
     const f = await front({ upstream: u.url, mode, guardOptions: t.guardOptions });
-    for (const path of ["//wp-admin-old", "/%77p-admin-old", "/wp-admin-old;x=1", "/WP-ADMIN-OLD", "/wp-admin-old%2f", "/wp-admin-old/", "/trap", "/TRAP/"]) {
+    // XD042: the shared canonical form ("//", unreserved escapes, raw ';params', "." and ".."); %2F is never decoded
+    for (const path of ["//wp-admin-old", "/%77p-admin-old", "/wp-admin-old;x=1", "/WP-ADMIN-OLD", "/;x/wp-admin-old", "/WP-ADMIN-OLD%3Bx", "/wp-admin-old/", "/trap", "/TRAP/", "/trap/;x"]) {
       const r = await send(f.port, { path });
       assert.equal(r.status, 404, `${mode} ${path}`);
     }
     assert.equal(u.st.seen.length, 0, `${mode}: nothing forwarded`);
     assert.equal((await send(f.port, { path: "/wp-admin-older" })).status, 200);
+    // XD042: %2F, %5C and '\\' never become a '/' (on Express, Go 1.22+ or Rails these name a different resource)
+    for (const path of ["/wp-admin-old%2f", "/wp-admin-old%5C", "/%2Fwp-admin-old"]) assert.equal((await send(f.port, { path })).status, 200, `${mode} ${path}`);
   }
 });
 
@@ -1041,4 +1044,17 @@ test("XDA4 tripwire observe: a marker is logged at a full window or when the res
   assert.equal(a.status, 200);
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(o.logs.filter((l) => l.xdefend === "observed" && l.path === "/abort").length, 1);
+});
+
+test("XD042B: XDEFEND_DECOY_ROUTES refuses a route that is not already canonical (conformance/decoy-path-cases.json routeChecks)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const d = JSON.parse(readFileSync(new URL("../../conformance/decoy-path-cases.json", import.meta.url), "utf8"));
+  for (const [path, refused] of d.routeChecks) {
+    const run = () => parseTraps({ XDEFEND_DECOY_ROUTES: path });
+    if (refused) assert.throws(run, (e) => /XDEFEND_DECOY_ROUTES: entry 1/.test(e.message), path);
+    else assert.doesNotThrow(run, path);
+  }
+  assert.throws(() => parseTraps({ XDEFEND_DECOY_ROUTES: "/admin-old,home=/..;/" }), /entry 2 \("\/\.\.;\/"\) resolves to "\/"/);
+  assert.throws(() => parseTraps({ XDEFEND_DECOY_ROUTES: "/trap//" }), /resolves to "\/trap\/"/);
+  assert.equal(parseTraps({ XDEFEND_DECOY_ROUTES: "/trap/" }).decoys.routes[0].path, "/trap");
 });

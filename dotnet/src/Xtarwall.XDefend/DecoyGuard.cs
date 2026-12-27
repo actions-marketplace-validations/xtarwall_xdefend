@@ -120,6 +120,8 @@ public sealed class DecoyGuard
     public static Setup Builder() { return new Setup(); }
 
     internal readonly Dictionary<string, string> routes, canaries, records;
+    /// <summary>the routes by their canonical spelling (XD042, CanonicalPath)</summary>
+    internal readonly Dictionary<string, string> canon = new Dictionary<string, string>();
     // sha256 -> location, only for canaries configured with one (each value is the list's own string)
     internal readonly Dictionary<string, string> canaryLocations;
     internal readonly List<string> cred;
@@ -130,7 +132,9 @@ public sealed class DecoyGuard
 
     private DecoyGuard(Setup b)
     {
+        foreach (var r in b.routes.Keys) RefuseNonCanonicalRoute(r);
         routes = new Dictionary<string, string>(b.routes);
+        foreach (var e in b.routes) canon[CanonicalPath(e.Key)] = e.Value;
         // refused HERE, at config time: a location not on the list, and the same sha256 given two different locations
         // (none counts as one: a hit would be ambiguous). The same sha256 with the same location again is fine.
         canaries = new Dictionary<string, string>();
@@ -240,6 +244,13 @@ public sealed class DecoyGuard
         {
             r = routes.TryGetValue(cutP, out var c0) ? c0 : null;
             if (r == null && cutP.Length > 1 && cutP.EndsWith("/", StringComparison.Ordinal)) r = routes.TryGetValue(cutP.Substring(0, cutP.Length - 1), out var c1) ? c1 : null;
+        }
+        // the raw path's canonical form (XD042: raw ';' cut, unreserved escapes, "//", "." and ".."), the same in all 8 ports
+        if (r == null)
+        {
+            string k = CanonicalPath(p);
+            r = canon.TryGetValue(k, out var k0) ? k0 : null;
+            if (r == null && k.Length > 1 && k.EndsWith("/", StringComparison.Ordinal)) r = canon.TryGetValue(k.Substring(0, k.Length - 1), out var k1) ? k1 : null;
         }
         if (r != null) return new Hit(r, "route");
         foreach (string v in info.pathViews)
@@ -420,5 +431,70 @@ public sealed class DecoyGuard
             canaries.Add(new MintedCanary(decoyId, CanarySha256(val), loc));
         }
         return new Minted(plant, canaries);
+    }
+
+    /// <summary>
+    /// XD042: the ONE decoy-path canonical form, the same in all 8 ports (conformance/README.md "Decoy path canonical form",
+    /// replayed from conformance/decoy-path-cases.json). Split on a literal '/' only; per segment cut at the first RAW ';'
+    /// (an encoded %3B stays literal); decode ONLY an unreserved escape (%61 -> a), one pass; drop "" and "." segments, ".."
+    /// pops one (never above the root); a trailing '/' when the LAST segment (after cut and decode) is "", "." or "..".
+    /// %2F, %5C, a backslash and %3B never become structure. A path not starting with '/' is left as it is. Case is kept.
+    /// </summary>
+    /// <summary>XD042B: a decoy route whose canonical form is not the route itself is refused at config time: the
+    /// canonical lookup would make it trap that other path ("/..;/" -> "/", "/.;/admin" -> "/admin"). The same rule and
+    /// message in all 8 ports and the front door (conformance/decoy-path-cases.json routeChecks).</summary>
+    internal static void RefuseNonCanonicalRoute(string r)
+    {
+        string c = CanonicalPath(r);
+        if (!string.Equals(c, r, StringComparison.Ordinal))
+            throw new ArgumentException("decoy guard: route " + Js.jsonStringify(r) + " is not a plain path: it resolves to " + Js.jsonStringify(c)
+                + " (dot segments, ';' parameters, repeated '/' and %XX of unreserved characters are resolved before matching), so requests to "
+                + Js.jsonStringify(c) + " would be trapped; configure the resolved path itself");
+    }
+
+    internal static string CanonicalPath(string p)
+    {
+        if (!p.StartsWith("/", StringComparison.Ordinal)) return p;
+        var output = new List<string>();
+        bool trailing = false;
+        string[] segs = p.Split('/');
+        for (int n = 1; n < segs.Length; n++)
+        {
+            string raw = segs[n];
+            int semi = raw.IndexOf(';');
+            if (semi >= 0) raw = raw.Substring(0, semi);
+            string seg = DecodeUnreserved(raw);
+            if (seg.Length == 0 || seg == ".") { trailing = true; continue; }
+            if (seg == "..") { if (output.Count > 0) output.RemoveAt(output.Count - 1); trailing = true; continue; }
+            output.Add(seg);
+            trailing = false;
+        }
+        return "/" + string.Join("/", output) + (trailing && output.Count > 0 ? "/" : "");
+    }
+
+    static int Unhex(char c) => c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+
+    static string DecodeUnreserved(string s)
+    {
+        if (s.IndexOf('%') < 0) return s;
+        var b = new System.Text.StringBuilder(s.Length);
+        for (int i = 0; i < s.Length; i++)
+        {
+            char ch = s[i];
+            if (ch == '%' && i + 2 < s.Length)
+            {
+                int h = Unhex(s[i + 1]), l = Unhex(s[i + 2]);
+                if (h >= 0 && l >= 0)
+                {
+                    char v = (char)(h * 16 + l);
+                    if ((v >= 'A' && v <= 'Z') || (v >= 'a' && v <= 'z') || (v >= '0' && v <= '9') || v == '-' || v == '.' || v == '_' || v == '~') b.Append(v);
+                    else b.Append(s, i, 3);
+                    i += 2;
+                    continue;
+                }
+            }
+            b.Append(ch);
+        }
+        return b.ToString();
     }
 }

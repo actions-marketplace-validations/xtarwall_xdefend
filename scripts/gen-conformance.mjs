@@ -118,6 +118,18 @@ const EDGE = [
   // the cut path is looked up as it is, never re-spelled (review PR #103): an encoded ';' cut joined with "..", "//",
   // "%61" or "%2F" is no decoy hit in any port (JS used to re-spell the cut path and was the only one to answer 404)
   { url: "/x/..%3Bfoo/admin-old" }, { url: "//admin-old%3Bx" }, { url: "/x/../admin-old%3Bx" }, { url: "/%61dmin-old%3Bx" }, { url: "/admin-old%2F%3Bx" },
+  // XD042 decoy-path canonical form (conformance/README.md): spellings an upstream routes to the decoy hit in every port
+  // (raw ';' cut per segment, unreserved escapes, "//", "." and "..", never above the root; a trailing ';x' keeps '/')...
+  { url: "//admin-old" }, { url: "///admin-old//" }, { url: "/x/../admin-old" }, { url: "/./admin-old" }, { url: "/../admin-old" },
+  { url: "/x/%2e%2e/admin-old" }, { url: "/x/..;/admin-old" }, { url: "/%61dmin-old" }, { url: "/admin%2Dold" }, { url: "/admin-%6fld" },
+  { url: "//admin-old;x" }, { url: "/x/../admin-old;jsessionid=ABC" }, { url: "/admin-old;jsessionid=ABC" }, { url: "/x;y/../admin-old" },
+  { url: "//wp-backup/;x" }, { url: "/x/../wp-backup/;x" }, { url: "/%77p-backup/;x" }, { url: "/x/..;foo/wp-backup/;y" },
+  { url: "/wp-backup/." }, { url: "/wp-backup/x/.." }, { url: "/x%3B/../admin-old" },
+  // ...and real-path look-alikes that never do: %2F, %5C, '\\' and %3B never become structure, escapes are decoded once,
+  // reserved escapes stay, and case is kept
+  { url: "/x%2F..%2Fadmin-old" }, { url: "/x%5C..%5Cadmin-old" }, { url: "/x\\..\\admin-old" }, { url: "/x/..%2Fadmin-old" }, { url: "/x/..\\admin-old" },
+  { url: "/%2Fadmin-old" }, { url: "/admin-old%2F" }, { url: "/admin-old%5C" }, { url: "/admin-old\\" }, { url: "/wp-backup%2F" },
+  { url: "/x/..%3B/admin-old" }, { url: "/%2561dmin-old" }, { url: "/admin-old%2e" }, { url: "/admin-old/.." }, { url: "/admin-%4Fld" },
 ];
 
 function infoOf(r, i) { return { method: r.method ?? "GET", url: r.url, headers: r.headers ?? {}, body: r.body, ip: r.ip ?? `198.51.100.${(i % 250) + 1}` }; }

@@ -9,6 +9,7 @@ package xdefend
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"math"
 	"net/http"
 	"regexp"
@@ -54,6 +55,7 @@ type DecoyHit struct {
 // DecoyGuard holds your decoys. Safe for concurrent use.
 type DecoyGuard struct {
 	routes   map[string]string
+	canon    map[string]string // the routes by their canonical spelling (XD042, canonicalDecoyPath)
 	canaries map[string]canaryEntry
 	records  map[string]string
 	cred     []string
@@ -82,8 +84,15 @@ func NewDecoys(o DecoyOptions) *DecoyGuard {
 // NewDecoysChecked is NewDecoys returning a config error instead of panicking.
 func NewDecoysChecked(o DecoyOptions) (*DecoyGuard, error) {
 	d := &DecoyGuard{routes: map[string]string{}, canaries: map[string]canaryEntry{}, records: map[string]string{}, blocked: map[string]float64{}, now: o.Now}
+	d.canon = map[string]string{}
+	for _, r := range o.Routes {
+		if err := refuseNonCanonicalRoute(r.Path); err != nil {
+			return nil, err
+		}
+	}
 	for _, r := range o.Routes {
 		d.routes[r.Path] = r.DecoyID
+		d.canon[canonicalDecoyPath(r.Path)] = r.DecoyID
 	}
 	if err := d.addCanaries(o.Canaries); err != nil {
 		return nil, err
@@ -212,6 +221,14 @@ func (d *DecoyGuard) Inspect(info Info) *DecoyHit {
 			r, ok = d.routes[c[:len(c)-1]]
 		}
 	}
+	// the raw path's canonical form (XD042: raw ';' cut, unreserved escapes, "//", "." and ".."), the same in all 8 ports
+	if !ok {
+		k := canonicalDecoyPath(p)
+		r, ok = d.canon[k]
+		if !ok && len(k) > 1 && strings.HasSuffix(k, "/") {
+			r, ok = d.canon[k[:len(k)-1]]
+		}
+	}
 	if ok {
 		return &DecoyHit{DecoyID: r, Kind: "route"}
 	}
@@ -290,4 +307,87 @@ func (d *DecoyGuard) RecordRead(ref string, info Info) bool {
 	}
 	d.Report(id, info)
 	return true
+}
+
+// canonicalDecoyPath is XD042's ONE decoy-path canonical form, the same in all 8 ports (conformance/README.md "Decoy path
+// canonical form", replayed from conformance/decoy-path-cases.json). Split on a literal '/' only; per segment cut at the
+// first RAW ';' (an encoded %3B stays literal); decode ONLY an unreserved escape (%61 -> a), one pass; drop "" and "."
+// segments, ".." pops one (never above the root); a trailing '/' when the LAST segment (after cut and decode) is "", "."
+// or "..". %2F, %5C, a backslash and %3B never become structure. A path not starting with '/' is left as it is. Case is kept.
+// refuseNonCanonicalRoute (XD042B): a decoy route whose canonical form is not the route itself is refused at config
+// time: the canonical lookup would make it trap that other path ("/..;/" -> "/", "/.;/admin" -> "/admin"). The same rule
+// and message in all 8 ports and the front door (conformance/decoy-path-cases.json routeChecks).
+func refuseNonCanonicalRoute(r string) error {
+	if c := canonicalDecoyPath(r); c != r {
+		return fmt.Errorf("decoy guard: route %s is not a plain path: it resolves to %s (dot segments, ';' parameters, repeated '/' and %%XX of unreserved characters are resolved before matching), so requests to %s would be trapped; configure the resolved path itself", jsonStringify(r), jsonStringify(c), jsonStringify(c))
+	}
+	return nil
+}
+
+func canonicalDecoyPath(p string) string {
+	if !strings.HasPrefix(p, "/") {
+		return p
+	}
+	out := []string{}
+	trailing := false
+	for _, raw := range strings.Split(p, "/")[1:] {
+		if i := strings.IndexByte(raw, ';'); i >= 0 {
+			raw = raw[:i]
+		}
+		seg := decodeUnreservedEscapes(raw)
+		switch seg {
+		case "", ".":
+			trailing = true
+			continue
+		case "..":
+			if len(out) > 0 {
+				out = out[:len(out)-1]
+			}
+			trailing = true
+			continue
+		}
+		out = append(out, seg)
+		trailing = false
+	}
+	c := "/" + strings.Join(out, "/")
+	if trailing && len(out) > 0 {
+		c += "/"
+	}
+	return c
+}
+
+func unhex(c byte) int {
+	switch {
+	case c >= '0' && c <= '9':
+		return int(c - '0')
+	case c >= 'a' && c <= 'f':
+		return int(c-'a') + 10
+	case c >= 'A' && c <= 'F':
+		return int(c-'A') + 10
+	}
+	return -1
+}
+
+func decodeUnreservedEscapes(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			h, l := unhex(s[i+1]), unhex(s[i+2])
+			if h >= 0 && l >= 0 {
+				v := byte(h<<4 | l)
+				if (v >= 'A' && v <= 'Z') || (v >= 'a' && v <= 'z') || (v >= '0' && v <= '9') || v == '-' || v == '.' || v == '_' || v == '~' {
+					b.WriteByte(v)
+				} else {
+					b.WriteString(s[i : i+3])
+				}
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }

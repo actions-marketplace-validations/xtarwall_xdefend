@@ -72,6 +72,8 @@ pub struct DecoyHit {
 /// Your decoys. Safe for concurrent use.
 pub struct DecoyGuard {
     routes: HashMap<String, String>,
+    /// the routes by their canonical spelling (XD042, canonical_decoy_path)
+    canon: HashMap<String, String>,
     canaries: HashMap<String, (String, Option<&'static str>)>,
     records: HashMap<String, String>,
     cred: Vec<String>,
@@ -138,6 +140,9 @@ impl DecoyGuard {
 
     /// `new` that returns the config error (a bad canary location, one value with two locations) instead of panicking.
     pub fn try_new(o: DecoyOptions) -> Result<DecoyGuard, String> {
+        for r in &o.routes {
+            refuse_non_canonical_route(&r.path)?;
+        }
         let bs = if o.block_seconds.is_nan() { 0.0 } else { o.block_seconds };
         // sha256 -> (decoyId, location). Refused HERE, at config time: a location not on the list, and the same sha256
         // given two different locations (None counts as one: a hit would be ambiguous). Same sha256 + same location is fine.
@@ -171,6 +176,7 @@ impl DecoyGuard {
             canaries.insert(key, (c.decoy_id, location));
         }
         Ok(DecoyGuard {
+            canon: o.routes.iter().map(|r| (canonical_decoy_path(&r.path), r.decoy_id.clone())).collect(),
             routes: o.routes.into_iter().map(|r| (r.path, r.decoy_id)).collect(),
             canaries,
             records: o.records.into_iter().map(|r| (r.reference, r.decoy_id)).collect(),
@@ -206,6 +212,15 @@ impl DecoyGuard {
             r = self.routes.get(&c);
             if r.is_none() && c.len() > 1 && c.ends_with('/') {
                 r = self.routes.get(&c[..c.len() - 1]);
+            }
+        }
+        // the raw path's canonical form (XD042: raw ';' cut, unreserved escapes, "//", "." and ".."), the same in all 8 ports
+        let k;
+        if r.is_none() {
+            k = canonical_decoy_path(&p);
+            r = self.canon.get(&k);
+            if r.is_none() && k.len() > 1 && k.ends_with('/') {
+                r = self.canon.get(&k[..k.len() - 1]);
             }
         }
         if let Some(id) = r {
@@ -373,4 +388,83 @@ pub fn mint_canaries(locations: &[&str], opts: &MintOptions) -> Result<MintedCan
         plant.push(PlantedCanary { decoy_id, location: loc.to_string(), value });
     }
     Ok(MintedCanaries { plant, canaries })
+}
+
+/// XD042: the ONE decoy-path canonical form, the same in all 8 ports (conformance/README.md "Decoy path canonical form",
+/// replayed from conformance/decoy-path-cases.json). Split on a literal '/' only; per segment cut at the first RAW ';'
+/// (an encoded %3B stays literal); decode ONLY an unreserved escape (%61 -> a), one pass; drop "" and "." segments, ".."
+/// pops one (never above the root); a trailing '/' when the LAST segment (after cut and decode) is "", "." or "..".
+/// %2F, %5C, a backslash and %3B never become structure. A path not starting with '/' is left as it is. Case is kept.
+/// XD042B: a decoy route whose canonical form is not the route itself is refused at config time: the canonical lookup
+/// would make it trap that other path ("/..;/" -> "/", "/.;/admin" -> "/admin"). The same rule and message in all 8 ports
+/// and the front door (conformance/decoy-path-cases.json routeChecks).
+fn refuse_non_canonical_route(r: &str) -> Result<(), String> {
+    let c = canonical_decoy_path(r);
+    if c == r {
+        return Ok(());
+    }
+    let q = |v: &str| crate::json::JsValue::Str(v.to_string()).to_json();
+    Err(format!(
+        "decoy guard: route {} is not a plain path: it resolves to {} (dot segments, ';' parameters, repeated '/' and %XX of unreserved characters are resolved before matching), so requests to {} would be trapped; configure the resolved path itself",
+        q(r),
+        q(&c),
+        q(&c)
+    ))
+}
+
+pub fn canonical_decoy_path(p: &str) -> String {
+    if !p.starts_with('/') {
+        return p.to_string();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut trailing = false;
+    for raw in p.split('/').skip(1) {
+        let raw = raw.split(';').next().unwrap_or("");
+        let seg = decode_unreserved_escapes(raw);
+        if seg.is_empty() || seg == "." {
+            trailing = true;
+            continue;
+        }
+        if seg == ".." {
+            out.pop();
+            trailing = true;
+            continue;
+        }
+        out.push(seg);
+        trailing = false;
+    }
+    let mut c = format!("/{}", out.join("/"));
+    if trailing && !out.is_empty() {
+        c.push('/');
+    }
+    c
+}
+
+fn decode_unreserved_escapes(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    let mut start = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let h = (b[i + 1] as char).to_digit(16);
+            let l = (b[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (h, l) {
+                let v = (h * 16 + l) as u8;
+                if v.is_ascii_alphanumeric() || matches!(v, b'-' | b'.' | b'_' | b'~') {
+                    out.push_str(&s[start..i]);
+                    out.push(v as char);
+                    start = i + 3;
+                }
+                i += 3;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&s[start..]);
+    out
 }
