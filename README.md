@@ -215,10 +215,12 @@ The guard never breaks your app:
   organization id). An answer that does not verify is ignored, so nobody else can switch your guard to block mode or
   get a user blocked through it.
 
-**Latency (measured):** one `decide` call adds a median of 3.1 µs (Rust), 5.0 µs (JavaScript), 7.5 µs (Go) or 17.7 µs
-(Python) to a request, with p99 at 119.2 µs, 99.9 µs, 2,600.9 µs and 2,165.6 µs. These are figures for the full conformance
-mix of benign, attack and decoy requests, including 4 to 108 KB tokens and bodies, run on one core of an Apple M5. Java,
-.NET, PHP and Ruby are not measured yet. Method, every percentile and the commands to re-run it:
+**Latency (measured):** one `decide` call adds a median of 3.1 µs (Rust), 5.0 µs (JavaScript), 7.5 µs (Go), 10.5 µs
+(PHP, one long-lived guard), 17.7 µs (Python) or 24.5 µs (Ruby) to a request, with p99 at 119.2 µs, 99.9 µs, 2,600.9 µs,
+470.4 µs, 2,165.6 µs and 1,543.4 µs, on one core of an Apple M5. On a slower GitHub-hosted runner, it adds 21.5 µs (.NET)
+and 32.7 µs (Java/Kotlin), with p99 at 1,317.8 µs and 3,960.8 µs. These are figures for the full conformance mix of
+benign, attack and decoy requests, including 4 to 108 KB tokens and bodies. Under PHP-FPM the guard and its rules are
+built for every request: about 170 µs at p50 with opcache. Method, every percentile and the commands to re-run it:
 [docs/LATENCY.md](docs/LATENCY.md).
 
 ## How a source is keyed
@@ -393,9 +395,9 @@ only, never request data. `hints: false` turns it off.
 ## Open agent-defence spec (AVAD 0.2) level 1
 
 [AVAD](https://github.com/xtarwall/agent-defence-spec) is an open, vendor-neutral draft spec for how an app records and
-answers an AI attacker agent. **AVAD 0.2 L1 (Detect): met in the JavaScript, Python, Go and Rust packages on this branch,
-not yet released; not yet met in the PHP, Ruby, Java/Kotlin and .NET packages** (their guards do not yet name the decoy
-kind or take an event identity, and they have no `toAvad`). Level 1 asks for:
+answers an AI attacker agent. **AVAD 0.2 L1 (Detect): met in the JavaScript, Python, Go, Rust, PHP, Ruby and Java/Kotlin
+packages on this branch, not yet released; not yet met in the .NET package** (its guard does not yet name the decoy
+kind or take an event identity, and it has no `toAvad`). Level 1 asks for:
 
 - at least one canary key and one decoy route (`createDecoyGuard`);
 - events in the AVAD format with every required field: `toAvad(event)` maps one `onEvent` event to an `avad/0.2`
@@ -428,7 +430,11 @@ const guard = createLiveGuard({
 ```
 
 Python: `to_avad`, `avad_identity`, `event_identity=`. Go: `ToAVAD`, `AvadIdentityOf`, `Options.EventIdentity`. Rust:
-`to_avad`, `avad_identity`, `Options::event_identity`. All of them replay `conformance/avad-cases.json` (generated from
+`to_avad`, `avad_identity`, `Options::event_identity`. PHP: `Avad::toAvad`, `Identity::avadIdentity`, `'eventIdentity' =>`
+(a Generator, Fiber or promise object it returns is never run: no identity, onError told). Ruby: `XDefend.to_avad`,
+`XDefend.avad_identity`, `event_identity:` (only a Hash is kept; a Thread, Fiber or Enumerator is never joined or
+resumed). Java/Kotlin: `Avad.toAvad(event)`, `Identity.avadIdentity` (an `AvadIdentity` record),
+`Options.eventIdentity(info -> ...)` (synchronous by type). All of them replay `conformance/avad-cases.json` (generated from
 `avad.js`: `node scripts/gen-avad-cases.mjs`) and the spec's own L1 buyer test (touch the decoy route, present the
 canary, see two events with the right fields, a keyed hash and no secret).
 

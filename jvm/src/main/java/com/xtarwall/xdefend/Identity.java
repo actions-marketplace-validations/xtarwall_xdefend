@@ -55,4 +55,15 @@ public final class Identity {
             throw new IllegalStateException("hashIdentity: HMAC-SHA-256 unavailable", e);
         }
     }
+
+    /**
+     * An AVAD 0.2 identity (open agent-defence spec section 4.2): {@code kind}, {@code hashIdentity(secret, value)} and
+     * {@code keyId}, YOUR name for the secret (rotate the secret, change the key id; never derive it from the secret).
+     * Same answer as identity.js's avadIdentity. Throws on an empty kind, key id, secret or value.
+     */
+    public static AvadIdentity avadIdentity(String kind, String value, String secret, String keyId) {
+        if (kind == null || kind.isEmpty()) throw new IllegalArgumentException("avadIdentity: kind must be a non-empty string");
+        if (keyId == null || keyId.isEmpty()) throw new IllegalArgumentException("avadIdentity: keyId must be a non-empty string");
+        return new AvadIdentity(kind, hashIdentity(secret, value), keyId);
+    }
 }

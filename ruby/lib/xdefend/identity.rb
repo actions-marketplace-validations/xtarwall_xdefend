@@ -93,6 +93,16 @@ module XDefend
     Identity.hash_identity(secret, value)
   end
 
+  # An AVAD 0.2 identity block (open agent-defence spec section 4.2): {"kind", "hash", "hash_key_id"} where hash is
+  # hash_identity(secret, value) and key_id is YOUR name for the secret (rotate the secret, change the key id; never
+  # derive it from the secret). Synchronous, so it can be returned straight from the guard's event_identity hook. Same
+  # answer as identity.js's avadIdentity.
+  def self.avad_identity(kind, value, secret, key_id)
+    raise ArgumentError, "avad_identity: kind must be a non-empty string" unless kind.is_a?(String) && !kind.empty?
+    raise ArgumentError, "avad_identity: key_id must be a non-empty string" unless key_id.is_a?(String) && !key_id.empty?
+    { "kind" => kind, "hash" => Identity.hash_identity(secret, value), "hash_key_id" => key_id }
+  end
+
   # every value of a request header, for an identity_of that must see a repeated header (a duplicated X-Api-Key)
   # instead of only one value. info is the Hash identity_of receives; name is case-insensitive. For a cookie, do not use
   # this (its pieces split on "," only, never on ";"): parse with your app's own parser (Rack::Utils.parse_cookies_header)

@@ -44,6 +44,23 @@ final class Identity
     }
 
     /**
+     * An AVAD 0.2 identity block (open agent-defence spec section 4.2): ['kind', 'hash', 'hash_key_id'] where hash is
+     * hashIdentity(secret, value) and keyId is YOUR name for the secret (rotate the secret, change the key id; never
+     * derive it from the secret). `kind` says what the value was ("user", "session", "api_key"). Synchronous, so it can
+     * be returned straight from the guard's eventIdentity hook. Same answer as identity.js's avadIdentity.
+     */
+    public static function avadIdentity(string $kind, #[\SensitiveParameter] $value, #[\SensitiveParameter] $secret, string $keyId): array
+    {
+        if ($kind === '') {
+            throw new \InvalidArgumentException('avadIdentity: kind must be a non-empty string');
+        }
+        if ($keyId === '') {
+            throw new \InvalidArgumentException('avadIdentity: keyId must be a non-empty string');
+        }
+        return ['kind' => $kind, 'hash' => self::hashIdentity($secret, $value), 'hash_key_id' => $keyId];
+    }
+
+    /**
      * True when any opaque token in what identityOf returned (a string, or an array of strings — list or assoc, whose
      * VALUES are scanned) is on the deny-set. Membership is tested DURING iteration and short-circuits on the first
      * hit, so a deny-listed token is caught regardless of its position up to IDENTITY_SCAN_CAP examined values;
