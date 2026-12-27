@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -756,4 +757,53 @@ func TestContainW11AInFlightHoldEveryKindAndRearmed(t *testing.T) {
 	}
 	close(release)
 	settle(g)
+}
+
+// W11A-2 (AUTO-SEC-W11A item 1): hooks that never return must not stop containment for good: 600 s after a call
+// started, its running slot is freed (OnError told), and a late return never frees a slot twice.
+func TestContainW11A2StalledHooksFreeTheirSlotsAfter600s(t *testing.T) {
+	old := containLiveMax
+	containLiveMax = 2
+	defer func() { containLiveMax = old }()
+	var mu sync.Mutex
+	now := 1e6
+	clock := func() float64 { mu.Lock(); defer mu.Unlock(); return now }
+	release, ran := make(chan struct{}), make(chan string, 16)
+	errs := &ctErrs{}
+	g := ctGuard(&Trap{Identify: func(i Info) Identity { return Identity{SessionID: i.Headers.Get("X-Session")} },
+		OnEvict: func(w Identity, _ ContainContext) error { ran <- w.SessionID; <-release; return nil }}, errs, func(o *Options) { o.Now = clock })
+	hit := func(n int, s string) {
+		g.Decide(ctInfo("198.18.0."+strconv.Itoa(n), "/admin/backup.zip", ctWho(map[string]string{"X-Session": s})))
+	}
+	hit(1, "s1")
+	hit(2, "s2")
+	hit(3, "refused")
+	if errs.has("evict hook not started") != 1 {
+		t.Fatalf("2 stalled hooks hold both slots: %v", errs.l)
+	}
+	mu.Lock()
+	now += 600001
+	mu.Unlock()
+	hit(4, "fresh")
+	got := map[string]bool{}
+	for deadline := time.After(2 * time.Second); !got["fresh"]; {
+		select {
+		case s := <-ran:
+			got[s] = true
+		case <-deadline:
+			close(release)
+			t.Fatalf("600 s later a new containment must run: %v %v", got, errs.l)
+		}
+	}
+	if n := errs.has("has not returned after 600 s; its running slot is freed"); n != 2 {
+		t.Fatalf("one OnError per freed slot: %d", n)
+	}
+	close(release)
+	settle(g)
+	g.contain.mu.Lock()
+	live, slots := g.contain.live["evict"], len(g.contain.slots)
+	g.contain.mu.Unlock()
+	if live != 0 || slots != 0 {
+		t.Fatalf("the late returns freed nothing twice: live %d slots %d", live, slots)
+	}
 }
