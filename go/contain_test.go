@@ -710,3 +710,50 @@ func TestContainStalledEvictsNeverBlockRotate(t *testing.T) {
 		t.Fatal("rotate still runs while evicts are stalled")
 	}
 }
+
+// W11A items 2 + 5: an evict still running past DedupeSeconds is not started again for that identity; a hold older
+// than 600 s re-arms (OnError told, Hooks.Rearmed counted), the same as every other port.
+func TestContainW11AInFlightHoldEveryKindAndRearmed(t *testing.T) {
+	var mu sync.Mutex
+	now := 1e6
+	clock := func() float64 { mu.Lock(); defer mu.Unlock(); return now }
+	adv := func(ms float64) { mu.Lock(); now += ms; mu.Unlock() }
+	var nmu sync.Mutex
+	n := 0
+	started, release := make(chan struct{}, 4), make(chan struct{})
+	errs := &ctErrs{}
+	g := ctGuard(&Trap{Identify: func(Info) Identity { return Identity{UserID: "u", SessionID: "s"} },
+		OnEvict: func(Identity, ContainContext) error {
+			nmu.Lock()
+			n++
+			nmu.Unlock()
+			started <- struct{}{}
+			<-release
+			return nil
+		},
+		DedupeSeconds: Num(10)}, errs, func(o *Options) { o.Now = clock })
+	hit := func(ip string) { g.Decide(ctInfo(ip, "/admin/backup.zip", ctWho(nil))) }
+	hit("203.0.113.140")
+	<-started
+	adv(60000) // past DedupeSeconds, the first evict still running
+	hit("203.0.113.141")
+	if nmu.Lock(); n != 1 {
+		nmu.Unlock()
+		t.Fatalf("a second evict of the same identity started while the first still runs")
+	}
+	nmu.Unlock()
+	if r := g.Contain().Hooks.Rearmed; r != 0 {
+		t.Fatalf("rearmed = %d", r)
+	}
+	adv(640000) // the hold is stale (600 s)
+	hit("203.0.113.142")
+	<-started
+	if r := g.Contain().Hooks.Rearmed; r != 1 {
+		t.Fatalf("rearmed = %d, want 1", r)
+	}
+	if errs.has("contain evict of this identity has not returned after 700 s; started again") != 1 {
+		t.Fatalf("OnError not told: %v", errs.l)
+	}
+	close(release)
+	settle(g)
+}

@@ -95,7 +95,8 @@ type TarpitStats struct {
 	MaxConcurrent                  int
 }
 
-type HookStats struct{ Called, Deduped, Dropped, Failed int }
+// Rearmed counts calls started again over an in-flight hold older than 600 s (a hook that never returned).
+type HookStats struct{ Called, Deduped, Dropped, Failed, Rearmed int }
 
 // ContainStats is Guard.Contain(): whether contain is on, and the tarpit's and the hooks' counters (nil when off).
 type ContainStats struct {
@@ -218,13 +219,23 @@ type containHooks struct {
 	onErr        func(error)
 	now          func() float64
 
-	mu                sync.Mutex
-	per               map[string]*hookState
-	rotated, rotating map[string]bool
-	live              map[string]int // per hook: calls running now
-	st                HookStats
-	wg                sync.WaitGroup // running containments (tests wait on it; never the request path)
+	mu       sync.Mutex
+	per      map[string]*hookState
+	rotated  map[string]bool
+	inflight map[string]*containHold // kind+"\x00"+key -> the running call's own hold (every kind)
+	live     map[string]int          // per hook: calls running now
+	st       HookStats
+	wg       sync.WaitGroup // running containments (tests wait on it; never the request path)
 }
+
+// containHold marks one running call for its key: a second hit for that key is not started while it runs (every
+// kind), until the hold is containRotatingMs old (a hook that never returns must not block the key for good). Only the
+// call that took a hold frees it.
+type containHold struct{ at float64 }
+
+const containRotatingMs = 600000.0
+
+func holdKey(kind, key string) string { return kind + "\x00" + key }
 
 type hookCall struct {
 	kind, key string
@@ -247,7 +258,7 @@ func containTable(m map[string]string) map[string]string {
 func newContain(t *Trap, onErr func(error), now func() float64) *containHooks {
 	c := &containHooks{trap: *t, keys: containTable(t.Keys), comps: containTable(t.Components), routeIsolate: map[string]bool{},
 		perMinute: clampF(t.MaxPerMinute, 30, 1, 1000), dedupeMs: clampF(t.DedupeSeconds, 300, 10, 86400) * 1000,
-		onErr: onErr, now: now, per: map[string]*hookState{}, rotated: map[string]bool{}, rotating: map[string]bool{}, live: map[string]int{}}
+		onErr: onErr, now: now, per: map[string]*hookState{}, rotated: map[string]bool{}, inflight: map[string]*containHold{}, live: map[string]int{}}
 	for i, d := range t.IsolateOnRoute {
 		if i >= 1000 {
 			break
@@ -283,7 +294,8 @@ func (c *containHooks) take(kind, key string) bool {
 	t := c.now()
 	c.mu.Lock()
 	st := c.per[kind]
-	if kind == "rotate" && (c.rotated[key] || c.rotating[key]) {
+	held := c.inflight[holdKey(kind, key)]
+	if (kind == "rotate" && c.rotated[key]) || (held != nil && t-held.at < containRotatingMs) {
 		c.st.Deduped++
 		c.mu.Unlock()
 		return false
@@ -310,11 +322,19 @@ func (c *containHooks) take(kind, key string) bool {
 		}
 	}
 	st.seen.set(key, t)
-	if kind == "rotate" {
-		c.rotating[key] = true
+	c.inflight[holdKey(kind, key)] = &containHold{at: t}
+	if held != nil {
+		c.st.Rearmed++
 	}
 	c.st.Called++
 	c.mu.Unlock()
+	if held != nil {
+		what := map[string]string{"rotate": "key reference", "evict": "identity"}[kind]
+		if what == "" {
+			what = "component"
+		}
+		c.onErr(fmt.Errorf("live guard: a contain %s of this %s has not returned after %d s; started again (the earlier call may still be running)", kind, what, int(math.Round((t-held.at)/1000))))
+	}
 	return true
 }
 
@@ -330,14 +350,16 @@ func (c *containHooks) started(kind, key string) {
 	}
 }
 
-func (c *containHooks) done(kind, key string, ok bool) {
+// done ends one call; hold = the hold its take made (nil = never started: freed as is). A call that outlived
+// containRotatingMs and was started again never frees the newer call's hold.
+func (c *containHooks) done(kind, key string, ok bool, hold *containHold) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if kind == "rotate" {
-		delete(c.rotating, key)
-		if ok {
-			c.rotated[key] = true
-		}
+	if hk := holdKey(kind, key); hold == nil || c.inflight[hk] == hold {
+		delete(c.inflight, hk)
+	}
+	if kind == "rotate" && ok {
+		c.rotated[key] = true
 	}
 	if !ok {
 		c.st.Failed++
@@ -378,19 +400,20 @@ func identityKey(id Identity) string {
 func (c *containHooks) run(calls []hookCall) {
 	for _, h := range calls {
 		c.mu.Lock()
+		hold := c.inflight[holdKey(h.kind, h.key)] // the hold take() made just now, on this goroutine
 		if c.live[h.kind] >= containLiveMax {
 			if st := c.per[h.kind]; st != nil {
 				st.seen.del(h.key)
 			}
 			c.mu.Unlock()
-			c.done(h.kind, h.key, false)
+			c.done(h.kind, h.key, false, hold)
 			c.onErr(fmt.Errorf("live guard: %d contain %s hooks still running; %s hook not started", containLiveMax, h.kind, h.kind))
 			continue
 		}
 		c.live[h.kind]++
 		c.mu.Unlock()
 		c.wg.Add(1)
-		go func(h hookCall) {
+		go func(h hookCall, hold *containHold) {
 			defer c.wg.Done()
 			defer func() {
 				c.mu.Lock()
@@ -411,8 +434,8 @@ func (c *containHooks) run(calls []hookCall) {
 				}
 				return true
 			}()
-			c.done(h.kind, h.key, ok)
-		}(h)
+			c.done(h.kind, h.key, ok, hold)
+		}(h, hold)
 	}
 }
 
