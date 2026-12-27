@@ -1,0 +1,164 @@
+{
+ "format": "xdefend-latency",
+ "formatVersion": 1,
+ "runtime": "javascript",
+ "runtimeVersion": "node v24.22.3",
+ "guardVersion": "0.1.10",
+ "call": "await guard.decide(info)",
+ "generatedAt": "2026-12-27T03:48:09.692Z",
+ "machine": {
+  "os": "Darwin 27.3.0",
+  "arch": "arm64",
+  "cpu": "Apple M5",
+  "cores": 10,
+  "memoryGB": 24
+ },
+ "loadAverage": {
+  "before": [
+   2.27,
+   4.03,
+   5.2
+  ],
+  "after": [
+   2.27,
+   4.03,
+   5.2
+  ]
+ },
+ "corpus": {
+  "file": "conformance/cases.json",
+  "sha256": "f008f9c9998cd20d443f7b4f3f7c9297476fa50302b42b95e037348d432529d4",
+  "requests": 409,
+  "classes": {
+   "benign": 160,
+   "attack": 239,
+   "decoy": 10
+  }
+ },
+ "options": {
+  "mode": "block",
+  "contain": true,
+  "hints": false,
+  "reporter": "none (console off)",
+  "decoys": "conformance decoys, blockSeconds 0",
+  "clock": "injected, +60000 ms per decide call",
+  "other": "defaults"
+ },
+ "method": {
+  "warmupPasses": 10,
+  "timedPasses": 50,
+  "timedCallsPerSide": 20450,
+  "timer": "process.hrtime.bigint()",
+  "percentile": "nearest rank",
+  "rounding": "up to 0.1 us",
+  "added": "guard minus baseline at each percentile"
+ },
+ "validation": {
+  "checked": 818,
+  "mismatches": 0
+ },
+ "unit": "microseconds",
+ "results": {
+  "all": {
+   "guard": {
+    "n": 20450,
+    "p50": 5.1,
+    "p95": 20.7,
+    "p99": 100.1,
+    "max": 1255.7,
+    "mean": 10.2
+   },
+   "baseline": {
+    "n": 20450,
+    "p50": 0.1,
+    "p95": 0.2,
+    "p99": 0.3,
+    "max": 11.4,
+    "mean": 0.1
+   },
+   "added": {
+    "p50": 5,
+    "p95": 20.6,
+    "p99": 99.9,
+    "max": 1244.3,
+    "mean": 10.1
+   }
+  },
+  "benign": {
+   "guard": {
+    "n": 8000,
+    "p50": 4.5,
+    "p95": 18.5,
+    "p99": 112.4,
+    "max": 740.8,
+    "mean": 9.6
+   },
+   "baseline": {
+    "n": 8000,
+    "p50": 0.1,
+    "p95": 0.2,
+    "p99": 0.2,
+    "max": 4.6,
+    "mean": 0.1
+   },
+   "added": {
+    "p50": 4.5,
+    "p95": 18.4,
+    "p99": 112.3,
+    "max": 736.2,
+    "mean": 9.5
+   }
+  },
+  "attack": {
+   "guard": {
+    "n": 11950,
+    "p50": 5.5,
+    "p95": 22.5,
+    "p99": 87.5,
+    "max": 1255.7,
+    "mean": 10.7
+   },
+   "baseline": {
+    "n": 11950,
+    "p50": 0.1,
+    "p95": 0.2,
+    "p99": 0.3,
+    "max": 11.4,
+    "mean": 0.1
+   },
+   "added": {
+    "p50": 5.4,
+    "p95": 22.4,
+    "p99": 87.3,
+    "max": 1244.3,
+    "mean": 10.6
+   }
+  },
+  "decoy": {
+   "guard": {
+    "n": 500,
+    "p50": 2.6,
+    "p95": 25.2,
+    "p99": 45.1,
+    "max": 101.4,
+    "mean": 8.4
+   },
+   "baseline": {
+    "n": 500,
+    "p50": 0.1,
+    "p95": 0.2,
+    "p99": 0.3,
+    "max": 1.6,
+    "mean": 0.1
+   },
+   "added": {
+    "p50": 2.5,
+    "p95": 25.1,
+    "p99": 44.9,
+    "max": 99.8,
+    "mean": 8.4
+   }
+  }
+ },
+ "requestsPerSecondOneCore": 98575
+}

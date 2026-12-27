@@ -1,0 +1,23 @@
+{
+ "format": "xdefend-latency",
+ "formatVersion": 1,
+ "runtime": "rust",
+ "runtimeVersion": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+ "guardVersion": "0.5.0",
+ "call": "guard.decide(&info)",
+ "generatedAtUnix": 1798343294,
+ "machine": {"os": "Darwin 27.3.0", "arch": "aarch64", "cpu": "Apple M5", "cores": 10},
+ "loadAverage": {"before": [2.33, 4.02, 5.19], "after": [2.33, 4.02, 5.19]},
+ "corpus": {"file": "conformance/cases.json", "sha256": "f008f9c9998cd20d443f7b4f3f7c9297476fa50302b42b95e037348d432529d4", "requests": 409, "classes": {"benign": 160, "attack": 239, "decoy": 10}},
+ "options": {"mode": "block", "contain": true, "hints": false, "reporter": "none (console off)", "decoys": "conformance decoys, default options", "clock": "injected, +60000 ms per decide call", "other": "defaults", "build": "cargo --release"},
+ "method": {"warmupPasses": 10, "timedPasses": 50, "timedCallsPerSide": 20450, "timer": "std::time::Instant", "percentile": "nearest rank", "rounding": "up to 0.1 us", "added": "guard minus baseline at each percentile"},
+ "validation": {"checked": 818, "mismatches": 0},
+ "unit": "microseconds",
+ "results": {
+  "all": {"guard": {"n": 20450, "p50": 3.1, "p95": 23, "p99": 119.2, "max": 301.3, "mean": 7.4}, "baseline": {"n": 20450, "p50": 0, "p95": 0.1, "p99": 0.1, "max": 5.6, "mean": 0.1}, "added": {"p50": 3.1, "p95": 23, "p99": 119.2, "max": 295.8, "mean": 7.3}},
+  "benign": {"guard": {"n": 8000, "p50": 2.7, "p95": 7.1, "p99": 150.2, "max": 234.4, "mean": 6.9}, "baseline": {"n": 8000, "p50": 0, "p95": 0.1, "p99": 0.1, "max": 0.1, "mean": 0.1}, "added": {"p50": 2.7, "p95": 7.1, "p99": 150.2, "max": 234.3, "mean": 6.9}},
+  "attack": {"guard": {"n": 11950, "p50": 3.5, "p95": 32.3, "p99": 91, "max": 301.3, "mean": 7.9}, "baseline": {"n": 11950, "p50": 0, "p95": 0.1, "p99": 0.1, "max": 5.6, "mean": 0.1}, "added": {"p50": 3.5, "p95": 32.2, "p99": 90.9, "max": 295.8, "mean": 7.9}},
+  "decoy": {"guard": {"n": 500, "p50": 1.5, "p95": 4, "p99": 4.6, "max": 8.4, "mean": 1.9}, "baseline": {"n": 500, "p50": 0, "p95": 0.1, "p99": 0.1, "max": 0.1, "mean": 0.1}, "added": {"p50": 1.5, "p95": 4, "p99": 4.5, "max": 8.3, "mean": 1.8}}
+ },
+ "requestsPerSecondOneCore": 136907
+}

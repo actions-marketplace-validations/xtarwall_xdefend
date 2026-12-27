@@ -1,0 +1,164 @@
+{
+ "call": "g.Decide(info)",
+ "corpus": {
+  "classes": {
+   "attack": 239,
+   "benign": 160,
+   "decoy": 10
+  },
+  "file": "conformance/cases.json",
+  "requests": 409,
+  "sha256": "f008f9c9998cd20d443f7b4f3f7c9297476fa50302b42b95e037348d432529d4"
+ },
+ "format": "xdefend-latency",
+ "formatVersion": 1,
+ "generatedAt": "2026-12-27T03:48:58.047Z",
+ "guardVersion": "go/ module at this checkout (conformance file 0.1.10)",
+ "loadAverage": {
+  "after": [
+   3.59,
+   4.1,
+   5.16
+  ],
+  "before": [
+   3.59,
+   4.1,
+   5.16
+  ]
+ },
+ "machine": {
+  "arch": "arm64",
+  "cores": 10,
+  "cpu": "Apple M5",
+  "os": "Darwin 27.3.0"
+ },
+ "method": {
+  "added": "guard minus baseline at each percentile",
+  "percentile": "nearest rank",
+  "rounding": "up to 0.1 us",
+  "timedCallsPerSide": 20450,
+  "timedPasses": 50,
+  "timer": "time.Now / time.Since (monotonic)",
+  "warmupPasses": 10
+ },
+ "options": {
+  "GOMAXPROCS": 1,
+  "clock": "injected, +60000 ms per decide call",
+  "contain": true,
+  "decoys": "conformance decoys, default options",
+  "hints": false,
+  "mode": "block",
+  "other": "defaults",
+  "reporter": "none (console off)"
+ },
+ "requestsPerSecondOneCore": 14609,
+ "results": {
+  "all": {
+   "added": {
+    "max": 5158.5,
+    "mean": 68.5,
+    "p50": 7.5,
+    "p95": 50.3,
+    "p99": 2600.9
+   },
+   "baseline": {
+    "max": 0.3,
+    "mean": 0.1,
+    "n": 20450,
+    "p50": 0,
+    "p95": 0.1,
+    "p99": 0.1
+   },
+   "guard": {
+    "max": 5158.8,
+    "mean": 68.5,
+    "n": 20450,
+    "p50": 7.5,
+    "p95": 50.3,
+    "p99": 2601
+   }
+  },
+  "attack": {
+   "added": {
+    "max": 3884,
+    "mean": 68.6,
+    "p50": 7,
+    "p95": 81.2,
+    "p99": 1538.4
+   },
+   "baseline": {
+    "max": 0.3,
+    "mean": 0.1,
+    "n": 11950,
+    "p50": 0,
+    "p95": 0.1,
+    "p99": 0.1
+   },
+   "guard": {
+    "max": 3884.2,
+    "mean": 68.6,
+    "n": 11950,
+    "p50": 7,
+    "p95": 81.2,
+    "p99": 1538.4
+   }
+  },
+  "benign": {
+   "added": {
+    "max": 5158.6,
+    "mean": 72.5,
+    "p50": 8.6,
+    "p95": 46.5,
+    "p99": 2665.3
+   },
+   "baseline": {
+    "max": 0.3,
+    "mean": 0.1,
+    "n": 8000,
+    "p50": 0,
+    "p95": 0.1,
+    "p99": 0.1
+   },
+   "guard": {
+    "max": 5158.8,
+    "mean": 72.5,
+    "n": 8000,
+    "p50": 8.6,
+    "p95": 46.5,
+    "p99": 2665.4
+   }
+  },
+  "decoy": {
+   "added": {
+    "max": 39.8,
+    "mean": 2.2,
+    "p50": 1.8,
+    "p95": 3.5,
+    "p99": 4.4
+   },
+   "baseline": {
+    "max": 0.1,
+    "mean": 0.1,
+    "n": 500,
+    "p50": 0,
+    "p95": 0.1,
+    "p99": 0.1
+   },
+   "guard": {
+    "max": 39.8,
+    "mean": 2.2,
+    "n": 500,
+    "p50": 1.8,
+    "p95": 3.6,
+    "p99": 4.5
+   }
+  }
+ },
+ "runtime": "go",
+ "runtimeVersion": "go1.27.5",
+ "unit": "microseconds",
+ "validation": {
+  "checked": 818,
+  "mismatches": 0
+ }
+}
