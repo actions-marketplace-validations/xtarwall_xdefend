@@ -44,6 +44,11 @@ pub struct Event {
     /// "partial", "offload", "upgrade", "unscanned"); None otherwise. describe_feed_event also knows the other ports'
     /// reasons ("async", "file", "stream", "buffer") so one feed reads the same for every runtime
     pub reason: Option<String>,
+    /// a decoy_hit only: which kind of decoy was touched ("route", "canary" or "honey"); None otherwise
+    pub decoy_kind: Option<String>,
+    /// set only when `Options::event_identity` returned a well-formed keyed identity for this request (decoy, rule,
+    /// slam and identity events; never a response tripwire). Read by `to_avad` (AVAD 0.2 section 4.2).
+    pub identity: Option<crate::avad::AvadIdentity>,
 }
 
 /// The product stamped on the output; each None keeps the default (XDefend / Xtarwall / the repository URL).
@@ -180,7 +185,7 @@ fn ms(ev: &Event) -> f64 {
 }
 
 /// new Date(ms).toISOString()
-fn iso(ms: f64) -> String {
+pub(crate) fn iso(ms: f64) -> String {
     let t = ms.trunc().clamp(-8.64e15, 8.64e15) as i64;
     let (days, rem) = (t.div_euclid(86_400_000), t.rem_euclid(86_400_000));
     // civil_from_days (H. Hinnant)

@@ -384,6 +384,44 @@ guard logs **one** line through `console.info`: what happened, and what XShield 
 (a Worker: once per isolate), never per request and never with a reporter; the line holds the rule id and the mode
 only, never request data. `hints: false` turns it off.
 
+## Open agent-defence spec (AVAD 0.2) level 1
+
+[AVAD](https://github.com/xtarwall/agent-defence-spec) is an open, vendor-neutral draft spec for how an app records and
+answers an AI attacker agent. **AVAD 0.2 L1 (Detect): met in the JavaScript, Python, Go and Rust packages on this branch,
+not yet released; not yet met in the PHP, Ruby, Java/Kotlin and .NET packages** (their guards do not yet name the decoy
+kind or take an event identity, and they have no `toAvad`). Level 1 asks for:
+
+- at least one canary key and one decoy route (`createDecoyGuard`);
+- events in the AVAD format with every required field: `toAvad(event)` maps one `onEvent` event to an `avad/0.2`
+  event (`spec`, a UUID `id`, RFC 3339 UTC `time`, a closed-list `signal`, `class`, `decoy.kind` + `decoy.id`, and
+  `identity.kind` + `identity.hash` + `identity.hash_key_id` when known). XDefend's own event kinds outside the spec's
+  closed list go out as `x-xtarwall.*` with class `context`;
+- no secret, body, query string or cookie in an event, and every copied string (path, user agent) made inert:
+  control, line-break and text-direction characters removed, length capped;
+- a keyed identity hash only: pass `eventIdentity` (off by default) to return the request's identity as an
+  HMAC-SHA-256 that YOUR code made, plus your name for the key (`avadIdentity(kind, value, secret, keyId)`, or
+  `createHmac` from `node:crypto` in a synchronous hook). The guard does no crypto and never sees the raw identity. An
+  identity that is not a 64-hex keyed hash with a key id is dropped. This is not the identity deny-list, which stays off.
+
+```js
+import { createLiveGuard, createDecoyGuard, toAvad } from "@xtarwall/xdefend";
+import { createHmac } from "node:crypto";
+const guard = createLiveGuard({
+  decoys: createDecoyGuard({ routes: [{ decoyId: "old-admin", path: "/admin-old" }], canaries: [{ decoyId: "stripe", sha256: "<sha256 of your planted key>" }] }),
+  eventIdentity: (info) => info.headers["x-session"] ? { kind: "session", hash: createHmac("sha256", process.env.ID_KEY).update(info.headers["x-session"]).digest("hex"), hash_key_id: "k2026-12" } : null,
+  onEvent: (ev) => myLog.write(JSON.stringify(toAvad(ev))),
+});
+```
+
+Python: `to_avad`, `avad_identity`, `event_identity=`. Go: `ToAVAD`, `AvadIdentityOf`, `Options.EventIdentity`. Rust:
+`to_avad`, `avad_identity`, `Options::event_identity`. All of them replay `conformance/avad-cases.json` (generated from
+`avad.js`: `node scripts/gen-avad-cases.mjs`) and the spec's own L1 buyer test (touch the decoy route, present the
+canary, see two events with the right fields, a keyed hash and no secret).
+
+Not claimed: L2 (session kill and key rotation as AVAD responses, signed reports and orders, an owner alert on every
+action) and L3 (cross-guard quarantine, the evidence chain, packs and an offline verifier). Paths the guard does not see
+(background workers, direct database connections) still honour a stolen token until your app revokes it.
+
 ## Feeds: SIEM, SOAR and identity providers
 
 To forward XDefend's live events to a SIEM (Splunk, Microsoft Sentinel, Elastic), a SOAR, or an identity provider,
