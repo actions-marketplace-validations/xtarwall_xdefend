@@ -353,6 +353,9 @@ class Contain(object):
         self._lock = threading.Lock()
         self._live = {}         # running thread / task -> its hook kind (strong refs; drain() waits on them in tests)
         self._live_n = {k: 0 for k in self.hooks}
+        # running thread / task -> (kind, start ms): its running slot. Whoever pops it frees the slot (the call's end, or
+        # the 600 s reclaim below), so a late return never frees a slot twice and stalled hooks never hold all LIVE_MAX
+        self._slots = {}
         self.called = self.deduped = self.dropped = self.failed = self.rearmed = 0
         _LIVE.add(self)
 
@@ -363,6 +366,7 @@ class Contain(object):
         self._lock = threading.Lock()
         self._live = {}
         self._live_n = {k: 0 for k in self.hooks}
+        self._slots = {}
 
     @property
     def has_evict(self):
@@ -488,8 +492,29 @@ class Contain(object):
     def _full(self, kind):
         return RuntimeError("live guard: %d contain %s hooks still running; %s hook not started" % (LIVE_MAX, kind, kind))
 
+    def _reclaim(self, kind):
+        """at the cap only: frees the running slots of this hook's calls started ROTATING_MS ago or more (they may still
+        be running; onError told once per call), so stalled hooks never stop new containments for good"""
+        try:
+            t = float(self._now())
+        except Exception:
+            return
+        freed = 0
+        with self._lock:
+            if self._live_n[kind] < LIVE_MAX:
+                return
+            for x, (k, at) in list(self._slots.items()):
+                if k == kind and t - at >= ROTATING_MS:
+                    del self._slots[x]
+                    self._live_n[kind] -= 1
+                    freed += 1
+        for _ in range(freed):
+            self._on_error(RuntimeError("live guard: a contain %s hook has not returned after %d s; its running slot is freed (the call may still be running)" % (kind, ROTATING_MS // 1000)))
+
     def _start(self, loop, kind, key, args):
         f = self.hooks[kind]
+        self._reclaim(kind)
+        at = self._slot_at()  # read outside the lock (the clock may be app code)
         with self._lock:  # the hold take() made just now, on this thread
             hold = self._inflight.get((kind, str(key)))
         if loop is not None and _is_coroutine_fn(f):
@@ -505,6 +530,7 @@ class Contain(object):
             with self._lock:  # the task has not run yet (nothing awaited since create_task)
                 self._live_n[kind] += 1
                 self._live[task] = kind
+                self._slots[task] = (kind, at)
             task.add_done_callback(lambda t, kind=kind, key=key, hold=hold: self._task_done(kind, key, t, hold))
             return
         th = threading.Thread(target=self._run_thread, args=(kind, key, args, hold), name="xdefend-contain", daemon=True)
@@ -513,17 +539,25 @@ class Contain(object):
                 raise self._full(kind)
             self._live_n[kind] += 1
             self._live[th] = kind
+            self._slots[th] = (kind, at)
         try:
             th.start()
         except BaseException:
             self._forget(th)
             raise
 
+    def _slot_at(self):
+        try:
+            return float(self._now())
+        except Exception:  # a broken clock: the slot is held until the call ends, as before
+            return float("inf")
+
     def _forget(self, x):
         with self._lock:
-            kind = self._live.pop(x, None)
-            if kind is not None:
-                self._live_n[kind] -= 1
+            self._live.pop(x, None)
+            slot = self._slots.pop(x, None)
+            if slot is not None:
+                self._live_n[slot[0]] -= 1
 
     def _task_done(self, kind, key, task, hold=None):
         """a hook task finished, raised, timed out or was cancelled (also before it ever ran): all bookkeeping here."""

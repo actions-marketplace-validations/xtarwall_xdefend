@@ -917,3 +917,46 @@ def test_w11a_item2_5_an_evict_still_running_is_not_started_again_and_a_stale_ho
     assert any("contain evict" in str(e) and "has not returned after 700 s; started again" in str(e) for e in errors)
     gate.set()
     settle(g)
+
+
+def test_w11a2_stalled_hooks_free_their_slots_after_600s(monkeypatch):
+    """AUTO-SEC-W11A item 1: hooks that never return must not stop containment for good; a late return never frees a
+    slot twice"""
+    from xdefend import contain as cm
+    monkeypatch.setattr(cm, "LIVE_MAX", 2)
+    clock, release, ran, errs = [1000000.0], threading.Event(), [], []
+
+    def evict(who, ctx):
+        ran.append(who["session_id"])
+        release.wait(10)
+
+    g = guard(errors=errs, now=lambda: clock[0], trap={"identify": lambda r: {"session_id": r["headers"].get("x-session")},
+                                                      "on_evict": evict})
+    hit = lambda n, s: g.decide(req("198.18.0.%d" % n, "/admin/backup.zip", dict(SAME, **{"x-session": s})))
+    try:
+        hit(1, "s1")
+        hit(2, "s2")
+        hit(3, "refused")
+        assert any("evict hook not started" in str(e) for e in errs), "2 stalled hooks hold both slots"
+        clock[0] += 600001.0
+        hit(4, "fresh")
+        deadline = time.time() + 2
+        while "fresh" not in ran and time.time() < deadline:
+            time.sleep(0.01)
+        assert "fresh" in ran, "600 s later the stalled calls' slots are freed: a new containment runs"
+        assert sum("has not returned after 600 s; its running slot is freed" in str(e) for e in errs) == 2
+    finally:
+        release.set()
+    settle(g)
+    c = g._contain
+    assert c._live_n["evict"] == 0 and not c._slots, "the late returns freed nothing twice"
+    release.clear()
+    hit(5, "n1")
+    hit(6, "n2")
+    before = sum("evict hook not started" in str(e) for e in errs)
+    hit(7, "over")
+    try:
+        assert sum("evict hook not started" in str(e) for e in errs) == before + 1, "the cap still holds"
+    finally:
+        release.set()
+    settle(g)

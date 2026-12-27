@@ -335,7 +335,8 @@ guard.honey_read(customer_id, {"method": "GET", "url": request.path, "headers": 
   stopped, so give one that calls a network its own timeout. A thread or task that cannot be started, one cancelled
   before it ran, or one over the limit of 256 running calls of the same hook (`LIVE_MAX`, per hook: stalled evicts
   never block a rotate) marks that call failed, frees its dedupe entry so a later hit retries it, and tells
-  `on_error` (a cancelled task: counted failed, no `on_error`).
+  `on_error` (a cancelled task: counted failed, no `on_error`). A call still running 600 s after it started frees its
+  running slot (`on_error` told; the call itself may still be running), so stalled hooks never stop containment for good.
 - **Tarpit:** `trap["tarpit"]` (`True` or `{"delay_ms": 5000 (max 30000), "max_concurrent": 32 (max 1024)}`) holds a
   decoy route's 404 and an already-blocked source's 403, never a canary's 401, a rule's 403 or a 429. At most **one
   waiting request per source**, keyed as the guard keys a source (an IPv6 address by its /64, an IPv4-mapped IPv6
