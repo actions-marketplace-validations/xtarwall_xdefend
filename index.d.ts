@@ -190,6 +190,11 @@ export interface LiveGuardBaseOptions {
    *  A promise it returns is bounded by identityTimeoutMs (default 50 ms): a hung / never-settling promise does not stall
    *  the request, it is treated as no identity (fail open, onError told). Return the authoritative token first; the
    *  deny-set membership scan is bounded, so a token far down a very long list is not guaranteed to be examined. */
+  /** opt-in, default OFF (AVAD 0.2 §4.2): a SYNC function returning this request's identity as an already-keyed hash,
+   *  { kind, hash, hash_key_id }, attached to onEvent events as `identity` (for toAvad). The guard does no crypto and
+   *  never sees a raw identity; a throw, a promise or a wrong shape = no identity on that event (onError told). It is
+   *  unrelated to the identity deny-list (identityOf + denyList), which stays OFF unless both are given. */
+  eventIdentity?: (info: RequestInfo) => AvadIdentity | null | undefined;
   identityOf?: (info: RequestInfo) => string | string[] | Record<string, unknown> | null | undefined | Promise<string | string[] | Record<string, unknown> | null | undefined>;
   /** the opaque identity tokens to block, read once at create time (an iterable of non-empty strings, never a bare
    *  string). A non-empty list that yields no valid string token throws at createLiveGuard time (fail loud, not silent). */
@@ -224,7 +229,16 @@ export interface LiveGuardBaseOptions {
 }
 
 /** One security event handed to onEvent: the same minimal, PII-light fields the reporter gets, never a body or query. */
+/** an identity as an already-KEYED hash (open agent-defence spec AVAD 0.2 §4.2): hash = HMAC-SHA-256 in 64 lower-case
+ *  hex, hash_key_id = your name for the secret that made it, kind = what the value was ("user", "session", "api_key") */
+export interface AvadIdentity { kind: string; hash: string; hash_key_id: string }
+
 export interface GuardEvent {
+  /** decoy_hit only: which kind of decoy was touched (a decoy route, a canary key, a honey record) */
+  decoyKind?: "route" | "canary" | "honey";
+  /** present only when the guard's eventIdentity option returned a well-formed keyed identity for this request
+   *  (decoy, rule, slam and identity events; never a response tripwire) */
+  identity?: AvadIdentity;
   /** a rule match (observe or block, including body.unscanned), a decoy / canary touch, a slam block, an identity
    *  deny-list hit, or a response tripwire (a planted marker in an outgoing response) */
   type: "rule_match" | "decoy_hit" | "slam_blocked" | "identity_denied" | "response_tripwire";
@@ -381,6 +395,28 @@ export declare function sourceKey(ip: string): string | undefined;
  *  Hash both sides with the same secret (node:crypto's createHmac gives the same token synchronously in Node). Uses the
  *  global Web Crypto (Node 20+ and Workers); secret and value must both be non-empty strings. */
 export declare function hashIdentity(secret: string, value: string): Promise<string>;
+/** an AVAD 0.2 identity block: { kind, hash: hashIdentity(secret, value), hash_key_id: keyId }. keyId is YOUR name for
+ *  the secret (rotate the secret, change the key id); never derive it from the secret. */
+export declare function avadIdentity(kind: string, value: string, secret: string, keyId: string): Promise<AvadIdentity>;
+
+// ---- AVAD: the open agent-defence spec's event (avad/0.2), level 1 -------------------------------------------------
+
+/** the wire identifier every AVAD event carries: "avad/0.2" */
+export declare const AVAD_SPEC: "avad/0.2";
+/** the code-point caps applied to copied strings (path 512, user_agent 256, method 16, ip 64, country 8, other 128) */
+export declare const AVAD_CAPS: Readonly<{ path: number; user_agent: number; method: number; ip: number; country: number; label: number }>;
+/** make one copied string inert (AVAD §4.1): control, line-break and text-direction characters removed, capped by code points */
+export declare function avadInert(s: unknown, cap: number): string;
+/** one AVAD 0.2 event (JSON-ready) */
+export interface AvadEvent {
+  spec: "avad/0.2"; id: string; time: string; signal: string; class: "near_certain" | "context" | "response";
+  identity?: AvadIdentity; decoy?: { kind: string; id: string };
+  http: { method?: string; path: string };
+  source?: { ip?: string; asn?: number; country?: string; user_agent?: string };
+}
+/** pure mapper: one GuardEvent -> one AVAD 0.2 event. opts.id pins the event id (a UUID; else a random one);
+ *  opts.identity wins over event.identity. Only a keyed hash (64 lower-case hex) with a kind and key id is carried. */
+export declare function toAvad(event: GuardEvent, opts?: { id?: string; identity?: AvadIdentity }): AvadEvent;
 
 // ---- Feeds: pure formatters (no network code) that map one GuardEvent into a SIEM / SOAR / IdP shape ----------------
 

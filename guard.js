@@ -873,6 +873,7 @@ function makeContain(c, onError, now) {
  *   strictUploads?: boolean, trap?: { slam?: boolean, caseSensitivePaths?: boolean }, hints?: boolean,
  *   identityOf?: (info: any) => (string | string[] | object | null | Promise<string | string[] | object | null>),
  *   denyList?: Iterable<string>, identityTimeoutMs?: number,
+ *   eventIdentity?: (info: any) => ({ kind: string, hash: string, hash_key_id: string } | null),
  *   responseTripwire?: { markers: Iterable<string>, maxScan?: number, onTimeout?: "open" | "closed" } | false,
  *   now?: () => number, onError?: (e: unknown) => void }} opts
  */
@@ -938,6 +939,15 @@ export function createLiveGuard(opts = {}) {
     if (seen > 0 && denySet.size === 0) throw new Error("live guard: denyList must be an iterable of non-empty strings (received a non-empty list with no valid string tokens)");
   }
   const identityDeny = !!(identityOf && denySet && denySet.size);
+  // eventIdentity (opt-in, default OFF; open agent-defence spec AVAD 0.2 §4.2): a SYNC operator function that returns
+  // the request's identity as an already-KEYED hash, { kind, hash, hash_key_id } (hash = HMAC-SHA-256 lower-case hex,
+  // for example from avadIdentity / node:crypto createHmac, computed by YOUR code). The guard does no crypto and never
+  // sees a raw identity: it only checks the shape and attaches it to the onEvent events (decoy, rule, slam, identity)
+  // as `identity`, so toAvad can carry it. Called only when onEvent is set, inside the event thunk (never on the
+  // response path); a throw, a promise or a wrong shape = no identity on that event (onError told). It has nothing to
+  // do with the identity deny-list, which stays OFF unless identityOf and denyList are both given.
+  if (o.eventIdentity !== undefined && o.eventIdentity !== null && typeof o.eventIdentity !== "function") throw new Error("live guard: eventIdentity must be a function");
+  const eventIdentity = typeof o.eventIdentity === "function" ? o.eventIdentity : null;
   // identityOf is awaited in the request path; a thenable it returns is bounded by this many ms (fail open on timeout).
   const identityTimeoutMs = clamp(o.identityTimeoutMs, IDENTITY_TIMEOUT_MS.default, IDENTITY_TIMEOUT_MS.min, IDENTITY_TIMEOUT_MS.max);
   // RESPONSE TRIPWIRE (opt-in, default OFF): inspect the OUTGOING response for operator-planted honey-markers (a canary
@@ -1008,7 +1018,19 @@ export function createLiveGuard(opts = {}) {
    *  request field (e.g. the user-agent header) is read on the match path; when one is, the event is built lazily
    *  INSIDE fire's try, so a throw while building it is caught (onError told) and can never flip decide's response open.
    *  The event is frozen so the sink cannot mutate it into another call. */
-  const emitEvent = (build, tasks) => { if (!onEvent) return; const q = fire(() => onEvent(Object.freeze(build()))); if (q) tasks.push(q); };
+  const emitEvent = (build, tasks, info) => { if (!onEvent) return; const q = fire(() => onEvent(Object.freeze(withIdentity(build(), info)))); if (q) tasks.push(q); };
+  /** attach eventIdentity(info) to an event when it returns a well-formed keyed identity; anything else is dropped. */
+  function withIdentity(ev, info) {
+    if (!eventIdentity || info === undefined) return ev;
+    let r = null;
+    try { r = eventIdentity(info); } catch (e) { onError(e); return ev; }
+    if (r === null || r === undefined) return ev;
+    if (typeof r.then === "function") { onError(new Error("live guard: eventIdentity returned a promise; it must return { kind, hash, hash_key_id } synchronously (no identity on this event)")); return ev; }
+    const ok = typeof r === "object" && typeof r.kind === "string" && r.kind !== "" && typeof r.hash_key_id === "string" && r.hash_key_id !== "" && typeof r.hash === "string" && /^[0-9a-f]{64}$/.test(r.hash);
+    if (!ok) { onError(new Error("live guard: eventIdentity must return { kind, hash, hash_key_id } with hash = 64 lower-case hex (a keyed HMAC-SHA-256); no identity on this event")); return ev; }
+    ev.identity = Object.freeze({ kind: r.kind, hash: r.hash, hash_key_id: r.hash_key_id });
+    return ev;
+  }
 
   let onWorker = false;             // set by worker(): only then is a Fetch Request's cf-connecting-ip trusted (infoOf)
   let consoleMode = null;           // the mode from the last VERIFIED console answer
@@ -1298,8 +1320,8 @@ export function createLiveGuard(opts = {}) {
           emitEvent(() => {
             let dctx = null; try { dctx = requestContext(info, { inspectBody: false }); } catch { /* fail open */ }
             const dpath = dctx ? ((dctx.path.startsWith("/") ? dctx.path : "/").replace(/[^!-~]/g, "").slice(0, 512) || "/") : "/";
-            return { type: "decoy_hit", action: "blocked", ruleId: null, ref: hit.decoyId, method: dctx ? dctx.method : String(info.method || "").toUpperCase(), path: dpath, ip: info.ip, asn: info.asn, country: info.country, userAgent: dctx ? dctx.header("user-agent").slice(0, 512) : uaOf(info.headers), timestamp: now() };
-          }, tasks);
+            return { type: "decoy_hit", action: "blocked", ruleId: null, ref: hit.decoyId, decoyKind: hit.kind, method: dctx ? dctx.method : String(info.method || "").toUpperCase(), path: dpath, ip: info.ip, asn: info.asn, country: info.country, userAgent: dctx ? dctx.header("user-agent").slice(0, 512) : uaOf(info.headers), timestamp: now() };
+          }, tasks, info);
           if (reporter) { const t = fire(() => decoys.report(hit.decoyId, info)); if (t) tasks.push(t); }  // local-only mode: nothing is reported
           if (blocking) containFor(hit.kind === "route" ? "decoy_route" : "canary_key", info, hit.decoyId, hit.kind, tasks, raw, hit.basic === true);
           const d = { respond: respond(hit.kind === "route" ? R.decoyRoute : R.decoyCanary), tasks, rule: null };
@@ -1329,7 +1351,7 @@ export function createLiveGuard(opts = {}) {
           const ipath = () => { const c = ictx(); return c ? ((c.path.startsWith("/") ? c.path : "/").replace(/[^!-~]/g, "").slice(0, 512) || "/") : "/"; };
           const imethod = () => { const c = ictx(); return c ? c.method : String(info.method || "").toUpperCase(); };
           const iua = () => { const c = ictx(); return c ? c.header("user-agent").slice(0, 512) : uaOf(info.headers); };
-          emitEvent(() => ({ type: "identity_denied", action, ruleId: null, ref: null, method: imethod(), path: ipath(), ip: info.ip, asn: info.asn, country: info.country, userAgent: iua(), timestamp: now() }), tasks);
+          emitEvent(() => ({ type: "identity_denied", action, ruleId: null, ref: null, method: imethod(), path: ipath(), ip: info.ip, asn: info.asn, country: info.country, userAgent: iua(), timestamp: now() }), tasks, info);
           // reporter / console path INTENTIONALLY OMITTED pending the G2 privacy verdict: an identity deny stays LOCAL —
           // it emits only to the local onEvent sink, never over the network (a reporter.event could reach the shared
           // brain). All other reporter.event calls (rule matches, decoys, slams) are unaffected.
@@ -1353,7 +1375,7 @@ export function createLiveGuard(opts = {}) {
       const cut = sl.length > 0 && (slamUnreadable(info.url) || (sl.some((s) => s.path) && slamAbsoluteSplit(info.url)));
       const sp = cut ? null : sl.length ? slamPathHit(ctx, sl) : null;
       const slamRefuse = (ref) => {
-        emitEvent(() => ({ type: "slam_blocked", action: "blocked", ruleId: null, ref, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
+        emitEvent(() => ({ type: "slam_blocked", action: "blocked", ruleId: null, ref, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks, info);
         const q = trapEvent("slam_blocked", info, rpath(), ref); if (q) tasks.push(q); return { respond: respond(R.blocked), tasks, rule: null };
       };
       if (cut || sp) return slamRefuse(sp ? sp.id : null);
@@ -1388,7 +1410,7 @@ export function createLiveGuard(opts = {}) {
         if (unscannedHit || bodyCut) {
           const action = blocking || forcedBody || bodyCut ? "blocked" : "observed";
           if (local && hints && !hinted) hintOnce("body.unscanned", action);
-          emitEvent(() => ({ type: "rule_match", action, ruleId: "body.unscanned", ref: null, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
+          emitEvent(() => ({ type: "rule_match", action, ruleId: "body.unscanned", ref: null, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks, info);
           if (reporter) {
             const q = fire(() => reporter.event("body.unscanned", action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), method: ctx.method, path: rpath() }));
             if (q) tasks.push(q);
@@ -1402,7 +1424,7 @@ export function createLiveGuard(opts = {}) {
       const bodyRefused = !blocking && !forced && ((forcedBody && unscannedHit) || bodyCut);
       const action = blocking || forced ? "blocked" : "observed";
       if (local && hints && !hinted) hintOnce(r.id, action);
-      emitEvent(() => ({ type: "rule_match", action, ruleId: r.id, ref: null, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks);
+      emitEvent(() => ({ type: "rule_match", action, ruleId: r.id, ref: null, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks, info);
       if (reporter) {
         const q = fire(() => reporter.event(r.id, action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), method: ctx.method, path: rpath() }));
         if (q) tasks.push(q);
