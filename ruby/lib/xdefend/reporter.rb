@@ -498,7 +498,8 @@ module XDefend
           s[1] += 1
           next
         end
-        if s.nil? && @trap_seen.size >= TRAP_SOURCES
+        # rule_slammed is never crowded out by attacker sources (bounded by the slam list, once per id)
+        if s.nil? && kind != "rule_slammed" && @trap_seen.size >= TRAP_SOURCES
           fk, fv = @trap_seen.first
           if t - fv[0] < TRAP_COALESCE_MS
             # counted, and told at most once a second: never one on_error per dropped event on the request path

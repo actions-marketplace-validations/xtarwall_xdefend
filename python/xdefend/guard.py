@@ -776,7 +776,8 @@ class Guard(object):
             if s is not None and t - s[0] < TRAP_COALESCE_MS:
                 s[1] += 1
                 return
-            if s is None and len(self._trap_seen) >= TRAP_SOURCES:
+            # rule_slammed is never crowded out by attacker sources (bounded by the slam list, once per id)
+            if s is None and kind != "rule_slammed" and len(self._trap_seen) >= TRAP_SOURCES:
                 ok = next(iter(self._trap_seen))
                 if t - self._trap_seen[ok][0] < TRAP_COALESCE_MS:
                     # counted, and told at most once a second with the count: never one on_error per dropped event

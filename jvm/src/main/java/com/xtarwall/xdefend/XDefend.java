@@ -881,7 +881,8 @@ public final class XDefend {
                 seen[1]++;
                 return;
             }
-            if (seen == null && trapSeen.size() >= Console.TRAP_SOURCES) {
+            // rule_slammed is never crowded out by attacker sources (bounded by the slam list, once per id)
+            if (seen == null && !"rule_slammed".equals(kind) && trapSeen.size() >= Console.TRAP_SOURCES) {
                 String f = first(trapSeen);
                 if (t - trapSeen.get(f)[0] < Console.TRAP_COALESCE_MS) {
                     trapDrops++;
