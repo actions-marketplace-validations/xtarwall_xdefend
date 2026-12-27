@@ -1597,6 +1597,22 @@ is, through the cut), an escape is decoded once (`/%2561dmin-old` is no hit) and
 the front door also read `%2F`, `%5C` and `\` as `/` (`/admin-old%2F` hit); they no longer do. If an upstream decodes `%3B`
 before a `;`-aware server (nginx `proxy_pass http://app/;` in front of Tomcat), put the guard after nginx.
 
+**A decoy route must be a plain path: anything else is refused at start-up** (XD042B, every port and the front door).
+Because a request is also matched by its canonical form, a route that is not already in that form would trap a different
+path: `/..;/`, `/%2e%2e` and `/;` all resolve to `/` (every visitor of your homepage would get a `404` and, in block mode,
+be blocked), `/.;/admin` resolves to `/admin`. So building a decoy guard (or reading `XDEFEND_DECOY_ROUTES` at the front
+door) fails with an error naming the route when its canonical form is not the route itself: a `.` or `..` segment, a raw
+`;` parameter, a repeated `/` (`//admin`, `/admin//`) or an encoded unreserved character (`/%61dmin`). Configure the
+resolved path instead. One trailing `/` is fine (`/wp-backup/`), and so are `%2F`, `%5C`, `\`, `%3B` and dots inside a
+segment (`/.env`, `/a..b`): they stay as written. The list both ways is `routeChecks` in `conformance/decoy-path-cases.json`.
+
+**A decoy must never shadow a real file or route on your app or upstream.** A decoy is answered `404` and its source
+blocked, so a decoy path that a real page, file or API route also answers turns your own users into "intruders". This
+matters more than it looks: the front door forwards `%2F`, `%5C` and `\` spellings unchanged (they are never read as `/`
+in the decoy lookup), so a request for `/admin%2Fbackup.zip` is not the decoy `/admin/backup.zip` there, but an upstream
+that decodes those escapes before routing (nginx `$uri`, IIS, Symfony) would serve its own `/admin/backup.zip` for it. Pick
+decoy paths that nothing on the upstream serves, in any spelling.
+
 **Decoy values are minted per customer by their own console and never ship in this package.** The package only
 holds the code that recognises them: a canary is configured by its sha256 (`canarySha256(value)`), so the value itself
 need not sit in your config either. Without a `reporter`, a touch is answered and (with `blockSeconds`) blocked

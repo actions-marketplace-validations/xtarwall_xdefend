@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **Breaking for some configs: a decoy route that is not a plain path is now refused at start-up** (XD042B, all 8 ports
+  and the front door's `XDEFEND_DECOY_ROUTES`). With the canonical lookup below, such a route trapped a different path:
+  `/..;/`, `/%2e%2e` and `/;` resolved to `/` (the homepage: every visitor got a `404` and, in block mode, was blocked;
+  this was already true in JavaScript before XD042), `/.;/admin` to `/admin`. Building the guard now throws (Go:
+  `NewDecoysChecked` returns the error, `NewDecoys` panics; Rust: `try_new` returns it, `new` panics) with a message naming
+  the route, when its canonical form is not the route itself: a `.` or `..` segment, a raw `;` parameter (`/admin;x`,
+  `/admin-old;jsessionid=ABC`), a repeated `/` (`//admin`, `/admin//`, `//`) or an encoded unreserved character
+  (`/%61dmin`, `/admin%2Dold`, `/%2E`). A config that listed such a route and used to start will now stop: replace the
+  route with the path it resolves to (the error says which). One trailing `/` (`/wp-backup/`), `%2F`, `%5C`, `\`, `%3B`
+  and dots inside a segment (`/.env`) are unchanged. Every port replays the new `routeChecks` list in
+  `conformance/decoy-path-cases.json` (generated from `client.js`).
+- JVM: the servlet filter's path views keep `%2F` and `%5C` encoded, so `/admin%2Fbackup.zip` is no longer a hit on the
+  decoy `/admin/backup.zip` on JVM (it already was not in every other port; Tomcat refuses `%2F` by default). The JVM now
+  replays all decoy-path cases with those views too.
+- README Decoys: a decoy must never shadow a real file or route on the upstream (an upstream that decodes `%2F`, `%5C` or
+  `\` itself, such as nginx `$uri`, IIS or Symfony, would serve that path for a spelling the front door forwards).
 - Decoy routes match in ONE canonical spelling in all 8 ports and the front door (XD042; spec: "Decoy path canonical form"
   in `conformance/README.md`). After the exact and the cut lookup, the raw path's canonical form is looked up: these now
   reach a decoy in JS, Python, Go, Rust, PHP, Ruby, JVM and .NET alike (before, only JS and the front door, or none):

@@ -121,3 +121,10 @@ Never part of the form (a decoding here could turn a real Express, Go or Rails p
 as `/`, `%3B` as a separator, a second round of decoding, Unicode case folding. JVM and .NET also look up the decoded path
 the servlet container / ASP.NET actually routes on (`Info.pathView`, set by their adapters), unchanged. Two routes with the
 same canonical form: which one a canonical hit names is not specified (configure distinct routes).
+
+A configured route must already be in canonical form (XD042B): building a decoy guard with a route whose canonical form is
+not the route itself (byte for byte, case kept: `/..;/`, `/%2e%2e`, `/;`, `/.;/admin`, `//admin`, `/a/../admin`,
+`/admin//`, `/%61dmin`, `/admin;x`) fails at config time with an error that starts `decoy guard: route "<route>" `, so a
+route can never trap another path (`/..;/` would otherwise trap `/`). A route that does not start with `/` is its own
+canonical form. `routeChecks` in `decoy-path-cases.json` lists `[route, refused]` pairs computed from `client.js`; every
+port and the front door (`XDEFEND_DECOY_ROUTES`, which stores `/a/` as `/a` after the check) replay it.
