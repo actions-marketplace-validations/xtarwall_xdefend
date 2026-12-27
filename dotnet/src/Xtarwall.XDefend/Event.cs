@@ -78,6 +78,28 @@ public sealed class Event
         return this;
     }
 
+    /// <summary>the decoy kind of a <c>decoy_hit</c>: "route", "canary" or "honey"; "" otherwise (AVAD 0.2 level 1)</summary>
+    public string DecoyKind { get; private set; } = "";
+
+    /// <summary>the path cut from the RAW request target (query, fragment and every path parameter such as
+    /// <c>;jsessionid=</c> or <c>%3Btoken=</c> removed per raw segment before decoding) when the target carries a path
+    /// parameter; "" otherwise. <see cref="Avad.ToAvad"/> exports it instead of <see cref="Path"/>, which keeps the decoded
+    /// parameter as before.</summary>
+    public string ReportPath { get; private set; } = "";
+
+    /// <summary>the keyed identity <see cref="Options.EventIdentity"/> returned for this request, or null (off, absent, or
+    /// not a well-formed keyed hash); never on a <c>response_tripwire</c> event</summary>
+    public AvadIdentity Identity { get; private set; }
+
+    /// <summary>sets the AVAD fields on a guard-built event before it is emitted</summary>
+    internal Event WithAvad(string decoyKind, string reportPath, AvadIdentity identity)
+    {
+        DecoyKind = decoyKind ?? "";
+        ReportPath = reportPath == null ? "" : WellFormed(reportPath);
+        Identity = identity;
+        return this;
+    }
+
     /// <summary>"rule_match", "decoy_hit", "slam_blocked", "identity_denied" or "response_tripwire"</summary>
     public string Type { get; }
 
