@@ -23,6 +23,54 @@ const hex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padSt
 /** sha256 hex of a string (use it once to turn a planted canary value into the hash you configure). */
 export async function canarySha256(value) { return hex(await crypto.subtle.digest("SHA-256", enc.encode(String(value)))); }
 
+/** WHERE a canary was planted (operator config, never read from a request), so a hit says where the value was stolen
+ *  from. A closed list: anything else is refused when the decoy guard is built. avad.js and guard.js keep the same list
+ *  (each file stays copyable on its own; test/canary-location.test.js keeps the copies equal). docs/CANARY-LOCATIONS.md. */
+export const CANARY_LOCATIONS = Object.freeze(["env_file", "client_bundle", "html_comment", "api_response", "db_row", "log_line", "config_repo", "ci_secret"]);
+
+const B62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+/**
+ * Mint one DISTINCT canary per location (so one hit names one location). Returns `plant` (the values to put in place,
+ * shown to you once: keep them out of logs and out of this guard's config) and `canaries` (what you pass to
+ * createDecoyGuard: decoyId, sha256, location; never the value).
+ * @param {string[]} locations each one of CANARY_LOCATIONS, no repeats
+ * @param {{ prefix?: string, idPrefix?: string, length?: number }} [opts] prefix: the start of each value, shaped like your
+ *   real keys (default "key_"); idPrefix: the start of each decoyId (default "canary-"); length: random characters (default 32, 16 to 128)
+ */
+/** real vendor key shapes a canary must never imitate (secret scanners and push protection act on them) */
+const VENDOR_KEY_PREFIXES = Object.freeze(["sk_live_", "sk_test_", "rk_live_", "rk_test_", "pk_live_", "pk_test_", "whsec_", "akia", "asia", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxs-", "aiza", "sk-ant-", "sk-proj-", "sk-", "npm_", "pypi-", "shpat_", "shpss_", "sg.", "sq0", "dop_v1_", "hf_"]);
+export async function mintCanaries(locations, opts = {}) {
+  if (!Array.isArray(locations) || locations.length === 0) throw new Error("mintCanaries: locations must be a non-empty array");
+  const o = opts || {};
+  // review PR #105: no default prefix (a documented default is a shape a thief can skip), and never a real vendor's key
+  // shape (a canary must not trip a provider's secret scanner or be tried at the vendor instead of at your app)
+  if (typeof o.prefix !== "string" || !/^[A-Za-z][A-Za-z0-9_-]{1,15}$/.test(o.prefix)) throw new Error("mintCanaries: opts.prefix is required: 2-16 characters, a letter first, then letters, digits, _ or - (pick one your own services would plausibly use)");
+  const lower = o.prefix.toLowerCase();
+  const vendor = VENDOR_KEY_PREFIXES.find((v) => lower.startsWith(v));
+  if (vendor) throw new Error(`mintCanaries: prefix ${JSON.stringify(o.prefix)} looks like a real vendor key (${vendor}); use a prefix of your own`);
+  const prefix = o.prefix;
+  const idPrefix = o.idPrefix === undefined ? "canary-" : String(o.idPrefix);
+  const len = o.length === undefined ? 32 : Number(o.length);
+  if (!Number.isInteger(len) || len < 16 || len > 128) throw new Error("mintCanaries: length must be an integer from 16 to 128");
+  const seen = new Set();
+  const plant = [];
+  const canaries = [];
+  for (const location of locations) {
+    if (!CANARY_LOCATIONS.includes(location)) throw new Error(`mintCanaries: location ${JSON.stringify(location)} is not one of ${CANARY_LOCATIONS.join(", ")}`);
+    if (seen.has(location)) throw new Error(`mintCanaries: location ${location} is listed twice (one canary per location)`);
+    seen.add(location);
+    // rejection sampling: 62 does not divide 256, so bytes >= 248 are drawn again (no bias)
+    let value = prefix;
+    while (value.length < prefix.length + len) {
+      for (const b of crypto.getRandomValues(new Uint8Array(len))) { if (b < 248 && value.length < prefix.length + len) value += B62[b % 62]; }
+    }
+    const decoyId = `${idPrefix}${location}`;
+    plant.push({ decoyId, location, value });
+    canaries.push({ decoyId, sha256: await canarySha256(value), location });
+  }
+  return { plant, canaries };
+}
+
 function headerOf(headers, name) {
   if (!headers) return undefined;
   if (typeof headers.get === "function") return headers.get(name) ?? undefined;
@@ -73,7 +121,7 @@ function credentialsOf(headers, names) {
 /**
  * No reporter = local only (touches are answered and, with blockSeconds, blocked; nothing is sent).
  * reporter = createDecoyReporter(...) from @xtarwall/xdefend-console (or any object with trip(decoyId, req)).
- * @param {{ routes?: {decoyId: string, path: string}[], canaries?: {decoyId: string, sha256: string}[],
+ * @param {{ routes?: {decoyId: string, path: string}[], canaries?: {decoyId: string, sha256: string, location?: string}[],
  *   records?: {decoyId: string, ref: string}[], credentialHeaders?: string[], blockSeconds?: number, ignoreCase?: boolean,
  *   reporter?: { trip: (decoyId: string, req: object) => Promise<number> },
  *   now?: () => number, onError?: (e: unknown) => void }} [opts]
@@ -103,7 +151,20 @@ export function createDecoyGuard(opts = {}) {
   const ignoreCase = opts.ignoreCase === true;
   const canonRoutes = new Map((opts.routes || []).map((r) => [canonicalPath(r.path, ignoreCase), r.decoyId]));
   const routeOf = (m, p) => m.get(p) ?? (p.length > 1 && p.endsWith("/") ? m.get(p.slice(0, -1)) : undefined);
-  const canaries = new Map((opts.canaries || []).map((c) => [String(c.sha256).toLowerCase(), c.decoyId]));
+  // sha256 -> { decoyId, location }. A location (optional) must be one of CANARY_LOCATIONS: refused HERE, at config
+  // time, never at request time. The same sha256 given two different locations is refused too (a hit would be ambiguous).
+  const canaries = new Map();
+  for (const c of opts.canaries || []) {
+    const key = String(c.sha256).toLowerCase();
+    const loc = c.location;
+    if (loc !== undefined && loc !== null && !CANARY_LOCATIONS.includes(loc)) {
+      throw new Error(`decoy guard: canary ${JSON.stringify(String(c.decoyId))} location ${JSON.stringify(typeof loc === "string" ? loc : String(loc))} is not one of ${CANARY_LOCATIONS.join(", ")} (leave it out for no location)`);
+    }
+    const location = loc === undefined || loc === null ? undefined : loc;
+    const prev = canaries.get(key);
+    if (prev && prev.location !== location) throw new Error(`decoy guard: canary sha256 ${key.slice(0, 12)}... is given two different locations (${prev.location ?? "none"}, ${location ?? "none"}): mint one value per location (mintCanaries)`);
+    canaries.set(key, { decoyId: c.decoyId, location });
+  }
   const records = new Map((opts.records || []).map((r) => [String(r.ref), r.decoyId]));
   const credHeaders = opts.credentialHeaders || ["authorization", "x-api-key"];
   const blockMs = Math.max(0, Math.min(Number(opts.blockSeconds) || 0, 86_400)) * 1000;
@@ -112,7 +173,8 @@ export function createDecoyGuard(opts = {}) {
   const blocked = new Map(); // ip -> until (ms)
 
   /** basic: true = the canary came in HTTP Basic credentials (contain then never evicts or isolates for it unless the
-   *  request is a same-origin script). @returns {Promise<{decoyId: string, kind: "route"|"canary", basic?: true} | null>} */
+   *  request is a same-origin script). location: where the canary was planted, only when configured.
+   *  @returns {Promise<{decoyId: string, kind: "route"|"canary", basic?: true, location?: string} | null>} */
   async function inspect(req) {
     const p = pathOnly(req.path ?? req.url);
     // each RAW segment's path parameter (";jsessionid=x", "%3Btoken=y") cut before matching: "/a;x=1" and "/a%3Bx" reach
@@ -123,8 +185,14 @@ export function createDecoyGuard(opts = {}) {
     if (r) return { decoyId: r, kind: "route" };
     if (canaries.size) {
       for (const [c, basic] of credentialsOf(req.headers, credHeaders)) {
-        const id = canaries.get(await canarySha256(c));
-        if (id) return basic ? { decoyId: id, kind: "canary", basic: true } : { decoyId: id, kind: "canary" };
+        const m = canaries.get(await canarySha256(c));
+        if (m) {
+          // location only when one was configured: an existing config (no location) gets exactly today's hit
+          const hit = { decoyId: m.decoyId, kind: "canary" };
+          if (basic) hit.basic = true;
+          if (m.location !== undefined) hit.location = m.location;
+          return hit;
+        }
       }
     }
     return null;

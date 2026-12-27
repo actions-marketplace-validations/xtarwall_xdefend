@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Canary locations (JavaScript reference).** `createDecoyGuard({ canaries: [{ decoyId, sha256, location }] })`: an
+  optional `location` from a closed list (`env_file`, `client_bundle`, `html_comment`, `api_response`, `db_row`,
+  `log_line`, `config_repo`, `ci_secret`; `CANARY_LOCATIONS`). An unknown, wrong-case, empty or non-string location,
+  or one sha256 given two different locations, is refused at config time, never at request time. The hit
+  (`location`), the onEvent event (`decoyLocation`) and `toAvad` (`decoy.placement`, an optional AVAD 0.2 §4.1 field)
+  carry it. `mintCanaries(locations, { prefix, idPrefix, length })` mints one distinct value per location and returns the
+  values to plant apart from the sha256-only config. No location = unchanged hit, event and AVAD output. The answer
+  (401), the contain hooks and the console report are unchanged. JS-only vectors are in
+  `conformance/canary-location-cases.json` (`node scripts/gen-canary-location-cases.mjs`, gated
+  `requires: ["canaryLocation"]`); `cases.json` and `avad-cases.json` are unchanged. Design:
+  `docs/CANARY-LOCATIONS.md`.
+
 - **AVAD 0.2 level 1 in the .NET package** (the last port; the #100 and #102 review fixes from the start). `Avad.ToAvad(Event)`
   (an insertion-ordered `AvadEvent`, `ToJson()`), `Avad.Inert`, `Identity.AvadIdentity` (record `AvadIdentity`),
   `Options.EventIdentity`, and `Event.DecoyKind` (`route`, `canary`, `honey`) / `ReportPath` (cut from the raw target before
