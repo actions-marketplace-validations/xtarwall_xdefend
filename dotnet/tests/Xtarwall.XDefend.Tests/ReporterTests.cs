@@ -451,6 +451,24 @@ public class ReporterTests
         Assert.Equal(SlamCore.TRAP_SOURCES, rep.kinds.Count);
     }
 
+    /// <summary>W11C item 18: a trap table full of attacker sources never crowds out rule_slammed for a newly applied slam</summary>
+    [Fact]
+    public void TrapSourceCapNeverDropsRuleSlammed()
+    {
+        var rep = new Fake();
+        XDefend g = XDefend.Create(new Options().Reporter(rep).Hints(false).Now(() => 1e12).OnError(e => { }).Trap(new Trap().Slam(true)));
+        rep.Apply(Slams(SlamOf("/admin", "GET")));
+        for (int i = 0; i < SlamCore.TRAP_SOURCES + 10; i++) g.Decide(Get("/admin").Ip("10." + (i >> 16 & 255) + "." + (i >> 8 & 255) + "." + (i & 255)));
+        Assert.Equal(SlamCore.TRAP_SOURCES - 1, rep.kinds.Count(k => k == "slam_blocked")); // the table is full: the first rule_slammed holds one slot
+        string id2 = "7a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d";
+        rep.Apply(Slams(SlamOf("/admin", "GET"), "{\"id\":\"" + id2 + "\",\"seconds\":3600,\"path\":\"/export\",\"method\":\"GET\"}"));
+        var refs = new List<string>();
+        for (int i = 0; i < rep.kinds.Count; i++) if (rep.kinds[i] == "rule_slammed") refs.Add(rep.traps[i].Ref);
+        Assert.Equal(new List<string> { SLAM_ID, id2 }, refs); // the new slam's notice is sent
+        Assert.Equal(403, Status(g.Decide(Get("/admin").Ip("10.200.0.1")))); // blocking is unaffected
+        Assert.Equal(SlamCore.TRAP_SOURCES - 1, rep.kinds.Count(k => k == "slam_blocked")); // a new attacker source is still capped
+    }
+
     /// <summary>the core has no network code: no reference to a networking assembly, and no networking type in its source</summary>
     [Fact]
     public void CoreHasNoNetworkCode()

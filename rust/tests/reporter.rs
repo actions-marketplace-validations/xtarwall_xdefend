@@ -328,6 +328,28 @@ fn trap_source_drops_told_once_a_second() {
     assert!(all.last().unwrap().contains("; 501 trap events dropped"), "{:?}", all.last());
 }
 
+/// W11C item 18: a trap table full of attacker sources never crowds out rule_slammed for a newly applied slam.
+#[test]
+fn trap_source_cap_never_drops_rule_slammed() {
+    let rep = Arc::new(Fake::default());
+    let g = XDefend::new(Options { trap: slam_trap(), now: Some(Arc::new(|| 1e12)), on_error: Some(Arc::new(|_: &str| {})), ..opts(&rep) });
+    let one = format!(r#"{{"id":"{}","seconds":3600,"path":"/admin","method":"GET"}}"#, SLAM_ID);
+    rep.apply(&format!(r#"{{"slam":[{}]}}"#, one));
+    for i in 0..5010u32 {
+        let ip = format!("10.{}.{}.{}", i / 65536, (i / 256) % 256, i % 256);
+        g.decide(&Info { method: "GET".into(), url: "/admin".into(), ip, ..Default::default() });
+    }
+    let blocked = || rep.kinds().iter().filter(|k| *k == "slam_blocked").count();
+    assert_eq!(blocked(), 4999, "the table is full: the first rule_slammed holds one slot");
+    let id2 = "7a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d";
+    rep.apply(&format!(r#"{{"slam":[{},{{"id":"{}","seconds":3600,"path":"/export","method":"GET"}}]}}"#, one, id2));
+    let refs: Vec<String> = rep.traps.lock().unwrap().iter().filter(|(k, _)| k == "rule_slammed").filter_map(|(_, i)| i.ref_id.clone()).collect();
+    assert_eq!(refs, vec![SLAM_ID.to_string(), id2.to_string()], "the new slam's notice is sent");
+    let d = g.decide(&Info { method: "GET".into(), url: "/admin".into(), ip: "10.200.0.1".into(), ..Default::default() });
+    assert_eq!(status(&d), 403, "blocking is unaffected");
+    assert_eq!(blocked(), 4999, "a new attacker source is still capped");
+}
+
 fn post(g: &Arc<XDefend>, ct: &str, body: &[u8], extra: &[(&str, &str)], ended: bool, read_error: bool) -> (Option<u16>, Option<String>) {
     let mut headers = vec![("content-type".to_string(), ct.as_bytes().to_vec())];
     for (k, v) in extra {

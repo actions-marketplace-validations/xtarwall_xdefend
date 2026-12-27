@@ -231,6 +231,23 @@ class TestReporter < Minitest::Test
     assert_nil g.decide(req("POST", "/q?a=1", "xdefend.query_uninspectable" => true))["respond"], "no slammed rule covers POST"
   end
 
+  # W11C item 18: a trap table full of attacker sources never crowds out rule_slammed for a newly applied slam
+  def test_trap_source_cap_never_drops_rule_slammed
+    g, rep = guard(now: -> { 1e12 }, on_error: ->(_e) {})
+    one = slam(path: "/admin", seconds: 600)
+    rep.apply({ "slam" => [one] })
+    (XDefend::TRAP_SOURCES + 10).times do |i|
+      g.decide({ "method" => "GET", "url" => "/admin", "headers" => UA, "ip" => "10.#{(i >> 8) & 255}.#{i & 255}.1" })
+    end
+    blocked = -> { rep.traps.count { |k, _| k == "slam_blocked" } }
+    assert_equal XDefend::TRAP_SOURCES - 1, blocked.call, "the table is full: the first rule_slammed holds one slot"
+    id2 = "7a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d"
+    rep.apply({ "slam" => [one, slam(path: "/export", seconds: 600, id: id2)] })
+    assert_equal [SLAM_ID, id2], rep.traps.select { |k, _| k == "rule_slammed" }.map { |_, i| i["ref"] }, "the new slam's notice is sent"
+    assert_equal 403, g.decide(req("GET", "/admin", "ip" => "10.200.0.1"))["respond"]["status"], "blocking is unaffected"
+    assert_equal XDefend::TRAP_SOURCES - 1, blocked.call, "a new attacker source is still capped"
+  end
+
   def test_folds_dotted_i_and_final_sigma
     assert_equal "i̇", XDefend::Slam.js_lower("İ")
     assert_equal "/ας", XDefend::Slam.js_lower("/ΑΣ")
