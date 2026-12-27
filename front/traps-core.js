@@ -107,7 +107,8 @@ function routePath(from, i, p) {
   return p.length > 1 ? p.replace(/\/+$/, "") || "/" : p;   // "/trap/" is stored as "/trap": the request matches with or without the '/'
 }
 /** client.js canonicalPath (conformance/README.md "Decoy path canonical form"), case kept; copied so this file stays pure.
- *  test/traps-core.test.js replays conformance/decoy-path-cases.json routeChecks through parseTraps, so it cannot drift. */
+ *  front/test/proxy.test.js ("XD042B: XDEFEND_DECOY_ROUTES refuses a route that is not already canonical") replays
+ *  conformance/decoy-path-cases.json routeChecks through parseTraps, so it cannot drift. */
 function canonicalRoute(s) {
   const segs = s.split("/");
   const out = [];
