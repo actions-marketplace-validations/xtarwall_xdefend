@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments, clippy::type_complexity, clippy::manual_range_contains, clippy::collapsible_else_if, clippy::comparison_chain)]
 
+mod avad;
 mod body;
 mod contain;
 mod decoys;
@@ -40,6 +41,7 @@ pub mod tower;
 
 pub use contain::{identity_key, ContainContext, ContainStats, HookResult, HookStats, Identity, Tarpit, TarpitPermit, TarpitStats, Trap, IDENTITY_MAX_BYTES};
 pub use decoys::{canary_sha256, Canary, DecoyGuard, DecoyHit, DecoyOptions, DecoyRoute, HoneyRecord};
+pub use avad::{avad_identity, avad_inert, to_avad, AvadIdentity, AvadOptions, AVAD_SPEC};
 pub use feeds::{describe_feed_event, feed_severity, to_ecs, to_ocsf, to_siem_event, Event, FeedOptions, Product, SIEM_COLUMNS};
 pub use identity::{hash_identity, IdentityError, IdentityKey, IDENTITY_SCAN_CAP};
 pub use inspect::{Inspection, Replay, Report, RequestHead};
@@ -227,6 +229,12 @@ pub struct Options {
     /// or a panic lets the request go on to the ordinary checks (fail open; `on_error` is told, without the value). At
     /// most IDENTITY_SCAN_CAP (1024) returned values are examined.
     pub identity_of: Option<Arc<dyn Fn(&Info) -> Result<Vec<String>, String> + Send + Sync>>,
+    /// opt-in, default OFF (AVAD 0.2 section 4.2, as guard.js eventIdentity): return the request's identity as an
+    /// already-KEYED hash (`hash` = 64 lower-case hex HMAC-SHA-256 YOUR code made, e.g. `avad_identity`). The guard does
+    /// no crypto: it checks the shape and sets `Event::identity` on on_event events (not response tripwires) for
+    /// `to_avad`. None = no identity known; a panic or a wrong shape = no identity on that event (`on_error` told).
+    /// Unrelated to the deny-list, which stays OFF unless `identity_of` and `deny_list` are both given.
+    pub event_identity: Option<Arc<dyn Fn(&Info) -> Option<AvadIdentity> + Send + Sync>>,
     /// the opaque identity tokens to deny (the same form `identity_of` returns). Read once by `XDefend::new`. A
     /// non-empty list with no non-empty token panics there (a typo'd list would silently leave the control off).
     pub deny_list: Vec<String>,
@@ -274,6 +282,7 @@ impl Default for Options {
             on_error: None,
             on_event: None,
             identity_of: None,
+            event_identity: None,
             deny_list: Vec::new(),
             response_tripwire: None,
             reporter: None,
@@ -509,6 +518,7 @@ pub struct XDefend {
     on_err: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     on_event: Option<Arc<dyn Fn(&Event) + Send + Sync>>,
     identity_of: Option<Arc<dyn Fn(&Info) -> Result<Vec<String>, String> + Send + Sync>>,
+    event_identity: Option<Arc<dyn Fn(&Info) -> Option<AvadIdentity> + Send + Sync>>,
     deny: HashSet<String>,
     pub(crate) fault: bool,
     state: Arc<Mutex<State>>,
@@ -668,6 +678,7 @@ impl XDefend {
             on_err: o.on_error.clone(),
             on_event: o.on_event.clone(),
             identity_of: if deny.is_empty() { None } else { o.identity_of.clone() },
+            event_identity: o.event_identity.clone(),
             deny,
             fault: o.fault_injection,
             state: tables,
@@ -766,7 +777,27 @@ impl XDefend {
             user_agent: Some(jsutil::js_slice(c.header("user-agent"), 512)),
             timestamp: ts.trunc(),
             reason: None,
+            decoy_kind: None,
+            report_path: if reporter::has_raw_param(&info.url) { Some(reporter::report_path(&info.url)) } else { None },
+            identity: if kind != "response_tripwire" { self.identity_for_event(info) } else { None },
         }
+    }
+
+    /// event_identity(info), kept only when it is a well-formed keyed identity (a panic or a wrong shape: on_error).
+    fn identity_for_event(&self, info: &Info) -> Option<AvadIdentity> {
+        let f = self.event_identity.as_ref()?;
+        let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(info))) {
+            Ok(r) => r?,
+            Err(_) => {
+                self.on_error("xdefend: event_identity: panic");
+                return None;
+            }
+        };
+        if r.kind.is_empty() || r.hash_key_id.is_empty() || !avad::is_keyed_hash(&r.hash) {
+            self.on_error("xdefend: event_identity must return { kind, hash, hash_key_id } with hash = 64 lower-case hex (a keyed HMAC-SHA-256); no identity on this event");
+            return None;
+        }
+        Some(r)
     }
 
     /// true when identity_of returned a deny-listed token. Fails open: an Err or a panic is reported (never the value)
@@ -1061,7 +1092,7 @@ impl XDefend {
             let mut st = self.lock();
             self.block_ip(&mut st, &info.ip, self.block_ms);
         }
-        self.emit(|| self.build_event("decoy_hit", "blocked", None, Some(&id), info));
+        self.emit(|| Event { decoy_kind: Some("honey".into()), ..self.build_event("decoy_hit", "blocked", None, Some(&id), info) });
         if self.mode() == Mode::Block {
             self.contain_for("honey_record", info, &id, "record", false);
         }
@@ -1268,7 +1299,7 @@ impl XDefend {
                     let mut st = self.lock();
                     self.block_ip(&mut st, &info.ip, self.block_ms);
                 }
-                self.emit(|| self.build_event("decoy_hit", "blocked", None, Some(&hit.decoy_id), info));
+                self.emit(|| Event { decoy_kind: Some(hit.kind.to_string()), ..self.build_event("decoy_hit", "blocked", None, Some(&hit.decoy_id), info) });
                 if blocking {
                     self.contain_for(if hit.kind == "route" { "decoy_route" } else { "canary_key" }, info, &hit.decoy_id, hit.kind, hit.basic);
                 }

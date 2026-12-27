@@ -618,6 +618,12 @@ fn raw_param_at(seg: &str) -> Option<usize> {
     None
 }
 
+/// Whether the RAW path (query and fragment cut, before decoding) carries a path parameter (a raw or encoded ';'):
+/// only then can the decoded on_event path hold one.
+pub(crate) fn has_raw_param(url: &str) -> bool {
+    raw_path_of(url).split('/').any(|seg| raw_param_at(seg).is_some())
+}
+
 /// Each RAW path segment cut at its first raw or encoded ';' (before any percent-decoding, so an encoded '/' inside a
 /// parameter never reads as a segment boundary).
 pub(crate) fn cut_raw_params(raw: &str) -> String {
