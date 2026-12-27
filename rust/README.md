@@ -240,7 +240,7 @@ itself. Same rules as the JS / Python / Go guards:
 - **Identities** reach `on_evict` whole; a value over 4096 UTF-8 bytes is refused (reported). The evict dedupe key is
   SHA-256 of the length-prefixed values, the same key as Python's.
 - **Limits:** each (hook, key) at most once per `dedupe_seconds` (300); each hook at most `max_per_minute` (30) calls a
-  minute; at most 256 calls of EACH hook running at once (stalled evicts never block a rotate); a hook that cannot be
+  minute; at most 256 calls of EACH hook running at once (stalled evicts never block a rotate; a call still running 600 s after it started frees its slot, onError told, so stalled hooks never stop containment for good); a hook that cannot be
   started is counted failed, its dedupe entry freed and `on_error` told. A rotate still in flight after 600 s no longer
   holds its key (`on_error` told): a new canary may rotate it again. Every hook runs on its own, never on the request
   path; an error goes to `on_error` and never changes the answer.
