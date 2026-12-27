@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Docs: JVM README states the Tomcat `//`-merge assumption for decoy path views; .NET README says to keep decoy routes ASCII (`IgnoreCase` folds `A-Z` only, ASP.NET `OrdinalIgnoreCase` also folds `É`/`é`) and the ASP.NET quick-start now sets `IgnoreCase(true)` (XD048).
 - .NET: `DecoyGuard.Builder().IgnoreCase(true)` (XD045), JavaScript's `ignoreCase` for the decoy routes: ASCII `A-Z`
   folded only, off by default; turn it on for an ASP.NET app (ASP.NET routes case-insensitively, so `/ADMIN-OLD` missed
   the decoy `/admin-old`). New `ignoreCaseCases` in `conformance/decoy-path-cases.json` (insert only), replayed by JS and .NET.

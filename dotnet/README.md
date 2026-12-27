@@ -18,7 +18,8 @@ using Xtarwall.XDefend;
 using Xtarwall.XDefend.AspNetCore;
 
 var builder = WebApplication.CreateBuilder(args);
-builder.Services.AddXDefend(o => o.Mode(Mode.Block));   // one guard, put first in the pipeline by itself
+builder.Services.AddXDefend(o => o.Mode(Mode.Block)
+    .Decoys(DecoyGuard.Builder().Route("d1", "/admin-old").IgnoreCase(true).Build()));  // one guard, put first in the pipeline by itself; IgnoreCase because ASP.NET routes case-insensitively
 var app = builder.Build();
 app.MapPost("/orders", (Order o) => Results.Ok(o));    // the JSON body the guard inspected
 app.Run();
@@ -87,7 +88,7 @@ as in the Go port. Tests: `dotnet test` in `dotnet/`.
 ASP.NET routes case-insensitively, so `/ADMIN-OLD` reaches the handler for `/admin-old`, while a decoy route matches with
 its case kept by default (as in JavaScript). For an ASP.NET app turn on `DecoyGuard.Builder().IgnoreCase(true)` (XD045, the
 same as JavaScript's `ignoreCase`): a decoy route then also matches when only ASCII `A-Z` case differs, in any spelling
-the canonical form resolves, and on the path ASP.NET routes on. No Unicode case mapping (`/ADMİN-OLD` stays a miss). The
+the canonical form resolves, and on the path ASP.NET routes on. No Unicode case mapping (`/ADMİN-OLD` stays a miss): `IgnoreCase` folds `A-Z` only (the same as JavaScript), while ASP.NET routing uses `OrdinalIgnoreCase`, which also folds letters like `É`/`é`. So keep decoy routes ASCII: a non-ASCII decoy route misses a `/CAFÉ` spelling that ASP.NET still routes to its handler. The
 route `/` is refused at `Build()` (it would trap the homepage).
 
 ```csharp
