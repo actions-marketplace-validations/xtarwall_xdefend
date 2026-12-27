@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- **Canary locations in every port** (Python, Go, Rust, PHP, Ruby, Java/Kotlin, .NET, as the JavaScript reference): the
+- **Canary locations in every library port** (Python, Go, Rust, PHP, Ruby, Java/Kotlin, .NET, as the JavaScript reference;
+  the front door has no canary locations yet: its `XDEFEND_CANARY_KEYS` canaries carry none): the
   optional canary `location`, refused at config time (unknown, wrong case, empty, non-string, one sha256 with two
   locations); `decoyLocation` on the decoy_hit event and `decoy.placement` in the AVAD mapper, only for a listed canary
   location; a mint helper (`mint_canaries` / `MintCanaries` / `mintCanaries`, prefix required, real vendor key shapes
@@ -31,9 +32,27 @@
   (the deny-list stays off): a throw, a Task / ValueTask / IAsyncEnumerable (never awaited or enumerated), or a wrong shape
   gives no identity and one onError; the event is still delivered. `AvadTests` replays `conformance/avad-cases.json` in place.
 
+- **Ruby: a canary given as a Struct or any object with the readers works again (review PR #106).** The location check
+  assumed a Hash, so a `Struct.new(:decoyId, :sha256)` canary raised `NoMethodError` when the guard was built. A canary
+  is now a Hash (string or symbol keys) or any object answering `decoyId` and `sha256` (`location` read when it answers
+  it); anything else is refused at config time with an `ArgumentError` that says so.
+
+- **JS decoy guard: an ENCODED parameter is cut but never re-spelled (review PR #103).** After the `;`/`%3B` cut,
+  `client.js` looked the cut path up again through its spelling canonicalisation, so ANY encoded `%3B` parameter combined
+  with a re-spelling (`//`, `..`, `%XX`, `%2F`, `\`) was a decoy hit in JS only — for example `/x/..%3Bfoo/admin-old`,
+  `//admin-old%3Bx`, `/x/../admin-old%3Bx`, `/%61dmin-old%3Bx`, `/admin-old%2F%3Bx`. The `%3B`-cut path is now looked up
+  as it is (case-folded only with `ignoreCase`, so the front door still matches `/ADMIN-OLD%3Bx`), as in the other 7
+  ports; those five examples are pinned in `conformance/cases.json` (r0421-r0425). A RAW `;` parameter is still cut and
+  then re-spelled in JS, also for a decoy ending in `/` (`//wp-backup/;x`; review PR #107). The other ports were not given the JS
+  spelling canonicalisation: it decodes `%2F` and reads `\` as `/`, which can turn a real path into a decoy path on
+  stacks where those are literal characters (Express, Go net/http, Rails), so it stays JS and front door only (a raw
+  `;` on a re-spelled path, such as `//admin-old;x`, still hits in JS through it).
+
 - **Decoy routes match when asked for with a path parameter, in every port.** `/admin-old;jsessionid=x`,
   `/admin-old%3Bjsessionid=x` (any case, also `%253B`) and `/wp-backup/;x` now reach their decoy: each raw path segment is
-  cut at `;` or an encoded one before an exact route lookup (the same cut as `reportPath`). Look-alikes such as
+  cut at `;` or an encoded one before an exact route lookup (the same cut as `reportPath`; JS also matches its
+  other spellings on the raw path, see above). A real file whose name has `;` right after a decoy path now counts as a
+  decoy hit (README "Decoys"). Look-alikes such as
   `/admin-old.bak;x`, `/admin-oldx%3Bx` or `/x;y/admin-old` never match. JS: `%3B` was a "reserved escape" in
   `client.js` and did not match; it now does, as everywhere else. New vectors in `conformance/cases.json` (r0410-r0420).
 

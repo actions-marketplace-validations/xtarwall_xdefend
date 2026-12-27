@@ -10274,6 +10274,106 @@
     "rule": null
    },
    "matches": []
+  },
+  {
+   "id": "r0421",
+   "source": "edge",
+   "request": {
+    "method": "GET",
+    "url": "/x/..%3Bfoo/admin-old",
+    "headers": {},
+    "ip": "198.51.100.171"
+   },
+   "observe": {
+    "respond": null,
+    "rule": "probe.secret-file"
+   },
+   "block": {
+    "respond": {
+     "status": 403,
+     "text": "Forbidden"
+    },
+    "rule": "probe.secret-file"
+   },
+   "matches": [
+    "probe.secret-file"
+   ]
+  },
+  {
+   "id": "r0422",
+   "source": "edge",
+   "request": {
+    "method": "GET",
+    "url": "//admin-old%3Bx",
+    "headers": {},
+    "ip": "198.51.100.172"
+   },
+   "observe": {
+    "respond": null,
+    "rule": null
+   },
+   "block": {
+    "respond": null,
+    "rule": null
+   },
+   "matches": []
+  },
+  {
+   "id": "r0423",
+   "source": "edge",
+   "request": {
+    "method": "GET",
+    "url": "/x/../admin-old%3Bx",
+    "headers": {},
+    "ip": "198.51.100.173"
+   },
+   "observe": {
+    "respond": null,
+    "rule": null
+   },
+   "block": {
+    "respond": null,
+    "rule": null
+   },
+   "matches": []
+  },
+  {
+   "id": "r0424",
+   "source": "edge",
+   "request": {
+    "method": "GET",
+    "url": "/%61dmin-old%3Bx",
+    "headers": {},
+    "ip": "198.51.100.174"
+   },
+   "observe": {
+    "respond": null,
+    "rule": null
+   },
+   "block": {
+    "respond": null,
+    "rule": null
+   },
+   "matches": []
+  },
+  {
+   "id": "r0425",
+   "source": "edge",
+   "request": {
+    "method": "GET",
+    "url": "/admin-old%2F%3Bx",
+    "headers": {},
+    "ip": "198.51.100.175"
+   },
+   "observe": {
+    "respond": null,
+    "rule": null
+   },
+   "block": {
+    "respond": null,
+    "rule": null
+   },
+   "matches": []
   }
  ],
  "sequences": [
@@ -15598,6 +15698,46 @@
    {
     "url": "/x;y/admin-old",
     "path": "/x;y/admin-old",
+    "query": "",
+    "params": [],
+    "parts": [],
+    "malformed": false
+   },
+   {
+    "url": "/x/..%3Bfoo/admin-old",
+    "path": "/x/..;foo/admin-old",
+    "query": "",
+    "params": [],
+    "parts": [],
+    "malformed": false
+   },
+   {
+    "url": "//admin-old%3Bx",
+    "path": "//admin-old;x",
+    "query": "",
+    "params": [],
+    "parts": [],
+    "malformed": false
+   },
+   {
+    "url": "/x/../admin-old%3Bx",
+    "path": "/x/../admin-old;x",
+    "query": "",
+    "params": [],
+    "parts": [],
+    "malformed": false
+   },
+   {
+    "url": "/%61dmin-old%3Bx",
+    "path": "/admin-old;x",
+    "query": "",
+    "params": [],
+    "parts": [],
+    "malformed": false
+   },
+   {
+    "url": "/admin-old%2F%3Bx",
+    "path": "/admin-old/;x",
     "query": "",
     "params": [],
     "parts": [],

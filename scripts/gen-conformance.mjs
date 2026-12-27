@@ -115,6 +115,9 @@ const EDGE = [
   { url: "/admin-old;jsessionid=x" }, { url: "/admin-old%3Bjsessionid=x" }, { url: "/admin-old%3btoken=y?q=1" }, { url: "/admin-old%253Bx" },
   { url: "/wp-backup/;jsessionid=x" }, { url: "/admin-old;a=1/" }, { url: "https://h.test/admin-old;jsessionid=x" },
   { url: "/admin-old.bak;jsessionid=x" }, { url: "/admin-oldx%3Bx" }, { url: "/admin-old/x;y" }, { url: "/x;y/admin-old" },
+  // the cut path is looked up as it is, never re-spelled (review PR #103): an encoded ';' cut joined with "..", "//",
+  // "%61" or "%2F" is no decoy hit in any port (JS used to re-spell the cut path and was the only one to answer 404)
+  { url: "/x/..%3Bfoo/admin-old" }, { url: "//admin-old%3Bx" }, { url: "/x/../admin-old%3Bx" }, { url: "/%61dmin-old%3Bx" }, { url: "/admin-old%2F%3Bx" },
 ];
 
 function infoOf(r, i) { return { method: r.method ?? "GET", url: r.url, headers: r.headers ?? {}, body: r.body, ip: r.ip ?? `198.51.100.${(i % 250) + 1}` }; }
