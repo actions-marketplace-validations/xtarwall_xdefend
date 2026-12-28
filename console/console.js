@@ -752,12 +752,17 @@ export function createDecoyReporter(opts) {
     async function attempt() {
       const t = Math.floor(now() / 1000);
       const mac = hex(await crypto.subtle.sign("HMAC", await key(), enc.encode(`${t}.${body}`)));
+      let th = null;
       try {
         const signal = typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined;
-        const res = await doFetch(o.reportUrl, { method: "POST", headers: { "content-type": "application/json", [DECOY_SIGNATURE_HEADER]: `t=${t},v1=${mac}` }, body, signal });
+        // the whole attempt ends at timeoutMs even when the fetch ignores its signal or its DNS lookup hangs (a custom
+        // fetch, a resolver that never answers): this reporter has no slot leases, so a never-settling fetch would
+        // otherwise hold an outstanding slot forever (W11B item 13)
+        const deadline = new Promise((_, no) => { th = setTimeout(() => no(new Error(`decoy reporter: no answer within ${timeoutMs} ms`)), timeoutMs); });
+        const res = await Promise.race([doFetch(o.reportUrl, { method: "POST", headers: { "content-type": "application/json", [DECOY_SIGNATURE_HEADER]: `t=${t},v1=${mac}` }, body, signal }), deadline]);
         const ra = Number(typeof res.headers?.get === "function" ? res.headers.get("retry-after") : NaN);
         return { status: res.status, retryAfterMs: Number.isFinite(ra) && ra >= 0 ? ra * 1000 : null };
-      } catch (e) { onError(e); return { status: 0, retryAfterMs: null }; }
+      } catch (e) { onError(e); return { status: 0, retryAfterMs: null }; } finally { if (th !== null) clearTimeout(th); }
     }
     let r = await attempt(), spent = 0;
     for (let i = 0; i < maxRetries && (r.status === 429 || r.status === 0 || r.status >= 500); i++) {

@@ -379,3 +379,12 @@ test("XD035 decoy: the touch path is built from the raw target; ';params' (raw o
   await d.trip("d", { ip: "203.0.113.9", path: "/a;token=x/S3CR3T/.env" });
   assert.deepEqual(trips.map((x) => x.source.path), ["/a/.env", "/a/.env", "/a/.env", "/a/.env", "/a/.env", "/a"]);
 });
+
+test("W11B item 13 decoy: a fetch that ignores its signal (a hung DNS lookup) still ends the attempt at timeoutMs and frees its slot", async () => {
+  const { d, errs } = decoyRep({ timeoutMs: 100, maxRetries: 0, fetch: () => new Promise(() => {}) });
+  const start = Date.now();
+  assert.equal(await d.trip("d", { ip: "203.0.113.9", url: "/x" }), 0, "unreachable: status 0");
+  assert.ok(Date.now() - start < 1000, "bounded by timeoutMs");
+  assert.ok(errs.some((e) => /no answer within 100 ms/.test(e.message)), errs.map((e) => e.message).join("; "));
+});
+
