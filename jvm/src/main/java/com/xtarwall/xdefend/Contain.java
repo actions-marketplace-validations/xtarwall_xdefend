@@ -519,6 +519,17 @@ final class Contain {
             m.put("dropped", dropped);
             m.put("failed", failed);
             m.put("rearmed", rearmed);
+            // alive: per kind, calls really unfinished (stalled ones included); saturated: some kind is at its alive
+            // ceiling, so its new calls are not started until calls return. Same shape in every port (decision 11+12 (a)).
+            Map<String, Object> al = new LinkedHashMap<>();
+            boolean sat = false;
+            for (String k : new String[] {"evict", "rotate", "isolate"}) {
+                int n = alive.getOrDefault(k, 0);
+                al.put(k, n);
+                if (n >= ALIVE_FACTOR * liveMax) sat = true;
+            }
+            m.put("alive", al);
+            m.put("saturated", sat);
             return m;
         }
     }

@@ -261,6 +261,10 @@ class ContainTest {
         long end = System.currentTimeMillis() + 3000;
         while (ran.size() < 4 && System.currentTimeMillis() < end) Thread.sleep(10);
         assertEquals(4, ran.size(), "4 stalled hooks, each slot reclaimed after 600 s " + ran + errors);
+        // W11A-5 (c) (decision 11+12 (a)): the saturated state is visible in stats, per kind
+        Map<?, ?> hs = (Map<?, ?>) g.contain().get("hooks");
+        assertEquals(Map.of("evict", 4, "rotate", 0, "isolate", 0), hs.get("alive"));
+        assertEquals(true, hs.get("saturated"));
         g.decide(sameOrigin("/admin-old").ip("203.0.113.120").header("cookie", "sid=OVER"));
         Thread.sleep(100);
         assertFalse(ran.contains("OVER"), "4 threads still alive: the hook is not started");
@@ -271,6 +275,9 @@ class ContainTest {
         synchronized (g.contain) {
             assertEquals(0, (int) g.contain.alive.getOrDefault("evict", 0), "late returns decremented once each");
         }
+        Map<?, ?> after = (Map<?, ?>) g.contain().get("hooks");
+        assertEquals(Map.of("evict", 0, "rotate", 0, "isolate", 0), after.get("alive"), "the returns cleared alive");
+        assertEquals(false, after.get("saturated"));
     }
 
     /** W11A-3 (d): without an injected now, slot age reads System.nanoTime (monotonic), never the wall clock */
