@@ -98,15 +98,23 @@ final class Globals
      */
     /**
      * AUTO-SEC-W11D2 4: a framework header bag built from $_SERVER-style params (Symfony ServerBag, a PSR-7 request made
-     * from globals) folds a client header "Content_Length" (HTTP_CONTENT_LENGTH) into content-length. Only that forged
-     * fingerprint (HTTP_CONTENT_LENGTH present, the real CONTENT_LENGTH absent) drops it: servers whose params carry
-     * neither (ReactPHP, RoadRunner, Swoole) keep the header they parsed.
+     * from globals) folds a client header "Content_Length" (HTTP_CONTENT_LENGTH) into content-length, and when the real
+     * CONTENT_LENGTH is there too, whichever key comes later in the params wins (under FPM usually the client's).
+     * AUTO-SEC-W11D2 6: whenever HTTP_CONTENT_LENGTH is present, content-length comes ONLY from the real CONTENT_LENGTH
+     * (the length the server framed the body by), or is dropped when there is none. Servers whose params carry neither
+     * (ReactPHP, RoadRunner, Swoole) keep the header they parsed.
      */
     public static function dropAliasLength(array $headers, array $server): array
     {
-        $real = $server['CONTENT_LENGTH'] ?? null;
-        if (isset($server['HTTP_CONTENT_LENGTH']) && !(is_string($real) && $real !== '') && !is_int($real)) {
-            unset($headers['content-length']);
+        if (isset($server['HTTP_CONTENT_LENGTH'])) {
+            $real = $server['CONTENT_LENGTH'] ?? null;
+            if (is_int($real)) {
+                $headers['content-length'] = (string) $real;
+            } elseif (is_string($real) && $real !== '') {
+                $headers['content-length'] = Js::latin1($real);
+            } else {
+                unset($headers['content-length']);
+            }
         }
         return $headers;
     }
