@@ -116,7 +116,7 @@ fn slam_conformance() {
         let flag = |k: &str| matches!(o.get(k), Some(JsValue::Bool(true)));
         let rep = Arc::new(Fake::default());
         let trap = Trap { slam: !matches!(o.get("slam"), Some(JsValue::Bool(false))), case_sensitive_paths: flag("caseSensitivePaths"), ..Default::default() };
-        let g = XDefend::new(Options { trap: Some(trap), allow_block: !matches!(o.get("allowBlock"), Some(JsValue::Bool(false))), strict_uploads: flag("strictUploads"), ..opts(&rep) });
+        let g = XDefend::new(Options { trap: Some(trap), allow_block: !matches!(o.get("allowBlock"), Some(JsValue::Bool(false))), strict_uploads: flag("strictUploads"), fail_closed_unknown_length: flag("failClosedUnknownLength"), ..opts(&rep) });
         let slams = json_stringify(d.get("slams").unwrap());
         rep.apply(&format!("{{\"slam\":{}}}", slams));
         let rq = d.get("request").unwrap();
@@ -127,6 +127,14 @@ fn slam_conformance() {
             ip: "203.0.113.9".into(),
             ..Default::default()
         };
+        // request.headers: added to the request's headers (W11D-2 / W11D-3 ul-* vectors)
+        if let Some(JsValue::Obj(hs)) = rq.get("headers") {
+            for (k, v) in hs {
+                if let JsValue::Str(s) = v {
+                    info.headers.push((k.clone(), s.clone()));
+                }
+            }
+        }
         match rq.get("body") {
             Some(JsValue::Str(s)) => info.body = Body::Text(s.clone()), // raw text
             Some(v) => info.body = Body::Json(json_stringify(v)),       // a body the app parsed, JS key order kept

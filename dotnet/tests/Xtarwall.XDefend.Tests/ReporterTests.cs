@@ -108,11 +108,14 @@ public class ReporterTests
             var rep = new Fake();
             var o = new Options().Reporter(rep).Hints(false).RateLimitOff()
                 .Trap(new Trap().Slam(!(op.get("slam") is bool sl && !sl)).CaseSensitivePaths(op.get("caseSensitivePaths") is bool csp && csp))
-                .StrictUploads(op.get("strictUploads") is bool su && su);
+                .StrictUploads(op.get("strictUploads") is bool su && su)
+                .FailClosedUnknownLength(op.get("failClosedUnknownLength") is bool fu && fu);
             if (op.get("allowBlock") is bool ab && !ab) o.AllowBlock(false);
             XDefend g = XDefend.Create(o);
             rep.sink.Apply(new Dictionary<string, object> { ["slam"] = ToNet(d.get("slams")) });
             Info info = Info.Of(ConformanceTests.S(rq.get("method")), ConformanceTests.S(rq.get("url"))).Header("user-agent", "slam-conformance/1").Ip("203.0.113.9");
+            if (rq.get("headers") is Js.JsObject hs) // request.headers (ul-* vectors)
+                foreach (string k in hs.keys) info.Header(k, ConformanceTests.S(hs.get(k)));
             object body = rq.get("body");
             if (body is string bs) info.Body(bs);
             else if (body != null && body != Js.NULL) info.JsonBody(Js.jsonStringify(body)); // a parsed body, its key order kept

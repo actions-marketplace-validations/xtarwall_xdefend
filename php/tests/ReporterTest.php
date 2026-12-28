@@ -125,10 +125,14 @@ T::test('reporter: conformance/slam-cases.json replayed whole (slamPath and deci
     foreach ($c['decisions'] as $k) {
         $o = $k['options'];
         [$g, $rep] = RT::guard(['slam' => ($o['slam'] ?? null) !== false, 'caseSensitivePaths' => ($o['caseSensitivePaths'] ?? null) === true,
-            'allowBlock' => ($o['allowBlock'] ?? null) !== false, 'strictUploads' => ($o['strictUploads'] ?? null) === true]);
+            'allowBlock' => ($o['allowBlock'] ?? null) !== false, 'strictUploads' => ($o['strictUploads'] ?? null) === true,
+            'failClosedUnknownLength' => ($o['failClosedUnknownLength'] ?? null) === true]);
         $rep->apply(['slam' => $k['slams']]);
         $r = $k['request'];
         $info = RT::req($r['method'], $r['url']);
+        if (is_array($r['headers'] ?? null)) {
+            $info['headers'] = $r['headers'] + $info['headers']; // request.headers (ul-* vectors)
+        }
         if (array_key_exists('body', $r)) {
             $info['body'] = $r['body'];
         }

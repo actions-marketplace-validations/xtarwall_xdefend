@@ -23,7 +23,7 @@ final class XDefend
     public const MAX_UPLOAD = 25 * 1024 * 1024;
     private const CONSOLE_OPTIONS = ['consoleUrl', 'orgId', 'tripKey', 'fetch'];
     private const KNOWN = ['mode', 'allowBlock', 'disable', 'decoys', 'blockSeconds', 'rateLimit', 'inspectBody', 'maxBody', 'maxRead',
-        'maxUpload', 'ipOf', 'proxyHops', 'maxSources', 'strictUploads', 'hints', 'now', 'onError',
+        'maxUpload', 'ipOf', 'proxyHops', 'maxSources', 'strictUploads', 'failClosedUnknownLength', 'hints', 'now', 'onError',
         'onEvent', 'eventIdentity', 'denyList', 'identityOf', 'identityTimeoutMs', 'responseTripwire', 'sharedState', 'trap', 'contain', 'reporter'];
     // identityOf's result is bounded by this many ms in the async ports (guard.js IDENTITY_TIMEOUT_MS). PHP has no
     // async/threads, so identityOf is called synchronously and this is accepted for PARITY only (clamped, never raced).
@@ -174,6 +174,7 @@ final class XDefend
     private bool $encodingOn;
     private bool $unscannedOn;
     private bool $strictUploads;
+    private bool $failClosedUnknownLength;
     private ?DecoyGuard $decoys;
     private float $blockMs;
     private ?array $rl;
@@ -244,6 +245,8 @@ final class XDefend
         $this->encodingOn = !in_array(Rules::ENCODING, $off, true);
         $this->unscannedOn = !in_array(Rules::UNSCANNED, $off, true);
         $this->strictUploads = ($o['strictUploads'] ?? null) === true; // opt-in, default off
+        // opt-in, default off (0.1.10 item 21): under a slammed body-reading rule, a body of unknown length is unread
+        $this->failClosedUnknownLength = ($o['failClosedUnknownLength'] ?? null) === true;
         $d = $o['decoys'] ?? null;
         $this->decoys = $d instanceof DecoyGuard ? $d : (is_array($d) ? new DecoyGuard($d) : null);
         $this->blockMs = self::clamp($o['blockSeconds'] ?? null, $g['blockSeconds']) * 1000;
@@ -2323,6 +2326,42 @@ final class XDefend
     }
 
     /** a body handed to decide that the slammed body rule cannot read whole: cut at maxBody (no adapter views) */
+    /** failClosedUnknownLength (0.1.10 item 21; guard.js unknownLength; W11D-3 order): a Transfer-Encoding header = unknown, even with a Content-Length (RFC 9112); else a Content-Length counts only as ASCII digits 0-9 (space / tab around them allowed), anything else = unknown, with or without a body; else a non-empty body
+     *  (text, an array with an entry, an object with a property, views). Never throws. */
+    private static function unknownLength(array $info): bool
+    {
+        try {
+            $h = is_array($info['headers'] ?? null) ? $info['headers'] : null;
+            if (trim(Rules::headerOf($h, 'transfer-encoding'), " \t") !== '') {
+                return true;
+            }
+            $cl = trim(Rules::headerOf($h, 'content-length'), " \t");
+            if ($cl !== '') {
+                return preg_match('/\A[0-9]+\z/', $cl) !== 1;
+            }
+            $v = $info['views'] ?? null;
+            if (is_array($v) && $v) {
+                return true;
+            }
+            $b = $info['body'] ?? null;
+            if ($b === null) {
+                return false;
+            }
+            if (is_string($b)) {
+                return $b !== '';
+            }
+            if (is_array($b)) {
+                return count($b) > 0;
+            }
+            if ($b instanceof \stdClass) {
+                return count(get_object_vars($b)) > 0;
+            }
+            return true;
+        } catch (\Throwable $e) {
+            return true;
+        }
+    }
+
     private function bodyCut(array $info): bool
     {
         if (is_array($info['views'] ?? null) && $info['views']) {
@@ -2511,7 +2550,8 @@ final class XDefend
                 if ($deep) {
                     unset($mi['body']); // never stringified (JS throws): the rest of the request is still matched
                 }
-                $bodyCut = $deep || $this->bodyCut($info) || $this->bodyUnread($info);
+                $bodyCut = $deep || $this->bodyCut($info) || $this->bodyUnread($info)
+                    || ($this->failClosedUnknownLength && self::unknownLength($info)); // guard.js bodyCut
             }
             $r = null;
             $forced = false;

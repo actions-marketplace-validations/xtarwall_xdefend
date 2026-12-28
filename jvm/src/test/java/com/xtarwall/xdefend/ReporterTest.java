@@ -115,13 +115,18 @@ class ReporterTest {
             Fake rep = new Fake();
             Options o = new Options().reporter(rep).hints(false).rateLimitOff()
                     .trap(new Trap().slam(!Boolean.FALSE.equals(op.get("slam"))).caseSensitivePaths(Boolean.TRUE.equals(op.get("caseSensitivePaths"))))
-                    .strictUploads(Boolean.TRUE.equals(op.get("strictUploads")));
+                    .strictUploads(Boolean.TRUE.equals(op.get("strictUploads")))
+                    .failClosedUnknownLength(Boolean.TRUE.equals(op.get("failClosedUnknownLength")));
             if (Boolean.FALSE.equals(op.get("allowBlock"))) o.allowBlock(false);
             XDefend g = XDefend.create(o);
             Map<String, Object> ans = new LinkedHashMap<>();
             ans.put("slam", toJava(d.get("slams")));
             rep.sink.apply(ans);
             Info info = Info.of((String) rq.get("method"), (String) rq.get("url")).header("user-agent", "slam-conformance/1").ip("203.0.113.9");
+            if (rq.get("headers") instanceof Js.JsObject) { // request.headers (ul-* vectors)
+                Js.JsObject hs = (Js.JsObject) rq.get("headers");
+                for (String k : hs.keys) info.header(k, (String) hs.get(k));
+            }
             Object body = rq.get("body");
             if (body instanceof String) info.body((String) body);
             else if (body != null) info.jsonBody(Js.jsonStringify(body)); // a parsed body, its key order kept

@@ -599,6 +599,8 @@ timer) after each response; `sharedState` may stay off there (state lives in the
 
 **Register the guard first** (0.1.10 item 21; `prepend.php` already runs before the app). PHP itself reads the whole request body before any PHP code runs, and the guard reads `php://input` from its start, so code that ran earlier cannot hide part of a body from it; a multipart body is read from what PHP parsed. The other ports' guards see only the bytes still unread when they run, so there mounting them outermost matters.
 
+**`'failClosedUnknownLength' => true`** (opt-in, default off; 0.1.10 item 21): with it on, while a slammed body-reading rule is active, a request body with no Content-Length (a `Transfer-Encoding` header, or a non-empty body with neither header, as HTTP/2 can send) is treated as not read whole and refused (403, rule `body.unscanned`), so a chunked body that earlier code may have partly read never passes as inspected. Use it when the guard cannot be mounted outermost; clients that send such bodies to a slammed route get 403 until the slam ends. Off, nothing changes. The same switch and the same answers in all 8 ports (shared vectors `ul-*` in `conformance/slam-cases.json`). A `Transfer-Encoding` header counts as an unknown length even when a Content-Length is also sent (RFC 9112: Transfer-Encoding wins), and a Content-Length counts only as plain ASCII digits (space or tab around them allowed): a sign, a list, other digits or a line break make it unknown too.
+
 ## How it reads the body
 
 The one rule: the guard inspects exactly what your app will read. Verified under `php -S` (PHP 8.5; the CI runs 8.2 and

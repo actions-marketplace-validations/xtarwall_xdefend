@@ -85,7 +85,7 @@ public sealed partial class XDefend
     // ---- options in force --------------------------------------------------------------------------------------------
 
     internal readonly Mode localMode;
-    internal readonly bool allowBlock, hints, inspectBody, rlOn, tooLargeOn, encodingOn, uninspectOn, unscannedOn, strictUploads;
+    internal readonly bool allowBlock, hints, inspectBody, rlOn, tooLargeOn, encodingOn, uninspectOn, unscannedOn, strictUploads, failClosedUnknownLength;
     internal readonly List<Rules.Rule> rules = new List<Rules.Rule>();
     internal readonly DecoyGuard decoys;
     /// <summary>contain hooks (null = off) and the contain tarpit (null = off); see <see cref="Trap"/></summary>
@@ -156,6 +156,7 @@ public sealed partial class XDefend
         uninspectOn = !off.Contains(UNINSPECTABLE);
         unscannedOn = !off.Contains(UNSCANNED);
         strictUploads = o.strictUploads;
+        failClosedUnknownLength = o.failClosedUnknownLength;
         foreach (Rules.Rule r in global::Xtarwall.XDefend.Rules.ALL) if (!off.Contains(r.id)) rules.Add(r);
         rlOn = !o.rateLimitOff;
         bodyReadMs = o.bodyReadSeconds < 0 || double.IsNaN(o.bodyReadSeconds) ? 0 : o.bodyReadSeconds * 1000;

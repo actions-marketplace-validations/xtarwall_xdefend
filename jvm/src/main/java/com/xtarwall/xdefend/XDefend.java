@@ -101,7 +101,7 @@ public final class XDefend {
     // ---- options in force --------------------------------------------------------------------------------------------
 
     final Mode localMode;
-    final boolean allowBlock, hints, inspectBody, rlOn, tooLargeOn, encodingOn, uninspectOn, unscannedOn, strictUploads;
+    final boolean allowBlock, hints, inspectBody, rlOn, tooLargeOn, encodingOn, uninspectOn, unscannedOn, strictUploads, failClosedUnknownLength;
     final List<Rules.Rule> rules = new ArrayList<>();
     final DecoyGuard decoys;
     /** contain hooks (null = off) and the contain tarpit (null = off); see {@link Trap} */
@@ -183,6 +183,7 @@ public final class XDefend {
         uninspectOn = !off.contains(UNINSPECTABLE);
         unscannedOn = !off.contains(UNSCANNED);
         strictUploads = o.strictUploads;
+        failClosedUnknownLength = o.failClosedUnknownLength;
         for (Rules.Rule r : Rules.ALL) if (!off.contains(r.id)) rules.add(r);
         rlOn = !o.rateLimitOff;
         rlMatches = clamp(o.rlMatches, RL_MATCHES);
@@ -1006,6 +1007,54 @@ public final class XDefend {
     // ---- decide ------------------------------------------------------------------------------------------------------
 
     /** the body views an adapter hands decide: each checked whole and on its own; uninspectable = read the wrong way */
+    /** failClosedUnknownLength (0.1.10 item 21; guard.js unknownLength; W11D-3 order): a Transfer-Encoding header = unknown, even with a Content-Length (RFC 9112); else a Content-Length counts only as ASCII digits 0-9 (space / tab around them allowed), anything else = unknown, with or without a body; else a non-empty body
+     *  (text, bytes, a JSON object with a key or a non-empty array, views). Never throws. */
+    static boolean unknownLength(Info info) {
+        try {
+            if (!ows(info.headers.get("transfer-encoding")).isEmpty()) return true;
+            String cl = ows(info.headers.get("content-length"));
+            if (!cl.isEmpty()) {
+                for (int i = 0; i < cl.length(); i++) {
+                    char c = cl.charAt(i);
+                    if (c < '0' || c > '9') return true;
+                }
+                return false;
+            }
+            Object b = info.body;
+            if (b == null) return false;
+            if (b instanceof BodyViews) return ((BodyViews) b).uninspectable || !((BodyViews) b).views.isEmpty();
+            if (b instanceof byte[]) return ((byte[]) b).length > 0;
+            if (b instanceof Info.JsonText) {
+                String t = ((Info.JsonText) b).text;
+                try {
+                    return nonEmptyDoc(Js.jsonParse(t));
+                } catch (Exception e) {
+                    return !t.isEmpty();
+                }
+            }
+            return nonEmptyDoc(b);
+        } catch (RuntimeException e) {
+            return true;
+        }
+    }
+
+    private static boolean nonEmptyDoc(Object v) {
+        if (v == null || v == Js.NULL) return false;
+        if (v instanceof String) return !((String) v).isEmpty();
+        if (v instanceof Js.JsObject) return ((Js.JsObject) v).size() > 0;
+        if (v instanceof java.util.Map) return !((java.util.Map<?, ?>) v).isEmpty();
+        if (v instanceof java.util.Collection) return !((java.util.Collection<?>) v).isEmpty();
+        return true;
+    }
+
+    private static String ows(String s) {
+        if (s == null) return "";
+        int a = 0, z = s.length();
+        while (a < z && (s.charAt(a) == ' ' || s.charAt(a) == '\t')) a++;
+        while (z > a && (s.charAt(z - 1) == ' ' || s.charAt(z - 1) == '\t')) z--;
+        return s.substring(a, z);
+    }
+
     static final class BodyViews {
         final List<Object> views;
         final boolean uninspectable;
@@ -1238,6 +1287,8 @@ public final class XDefend {
         boolean bodyCut = false;
         if (slamBody && inspectBody && !isViews && info.body != null) bodyCut = Rules.context(info, true, maxBody).truncated;
         if (slamBody && inspectBody && info.bodyUnread) bodyCut = true;
+        // failClosedUnknownLength on (default off): a body of unknown length is unread (guard.js bodyCut)
+        if (slamBody && inspectBody && failClosedUnknownLength && unknownLength(info)) bodyCut = true;
         Rules.Rule r = null;
         boolean forced = false;
         if (!blocking && !forcedRules.isEmpty()) {
