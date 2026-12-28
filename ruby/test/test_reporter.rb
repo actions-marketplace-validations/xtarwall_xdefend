@@ -92,10 +92,12 @@ class TestReporter < Minitest::Test
     SLAMS["decisions"].each do |c|
       o = c["options"]
       g, rep = guard(slam: o["slam"] != false, case_sensitive_paths: o["caseSensitivePaths"] == true,
-                     allow_block: o["allowBlock"] != false, strict_uploads: o["strictUploads"] == true)
+                     allow_block: o["allowBlock"] != false, strict_uploads: o["strictUploads"] == true,
+                     fail_closed_unknown_length: o["failClosedUnknownLength"] == true)
       rep.apply({ "slam" => c["slams"] })
       r = c["request"]
       info = req(r["method"], r["url"])
+      info["headers"] = info["headers"].merge(r["headers"]) if r["headers"]
       info["body"] = r["body"] if r.key?("body")
       info["body"] = shape(r["bodyShape"]) if r["bodyShape"]
       info["unread"] = "unscanned" if r["unscanned"] # the Rack adapter's mark for a part it could not read

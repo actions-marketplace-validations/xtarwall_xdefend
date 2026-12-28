@@ -598,6 +598,22 @@ module XDefend
     end
 
     # a body handed to decide that the slammed body rule cannot read whole: cut at max_body, too deep, a cycle
+    # fail_closed_unknown_length (0.1.10 item 21; guard.js unknownLength): no Content-Length header, and a
+    # Transfer-Encoding header or a non-empty body (text, a Hash with a key, a non-empty Array, views). Never raises.
+    def unknown_length?(info)
+      h = info["headers"]
+      return false unless Rules.header_of(h, "content-length").to_s.strip.empty?
+      return true unless Rules.header_of(h, "transfer-encoding").to_s.strip.empty?
+      v = info["views"]
+      return true if v.is_a?(Array) && v.any? { |x| !x.nil? && !(x.respond_to?(:empty?) && x.empty?) }
+      b = info["body"]
+      return false if b.nil?
+      return !b.empty? if b.is_a?(String) || b.is_a?(Hash) || b.is_a?(Array)
+      true
+    rescue StandardError
+      true
+    end
+
     def body_cut?(info)
       return false if info["views"].is_a?(Array) && !info["views"].empty?
       b = info["body"]
