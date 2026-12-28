@@ -6,7 +6,7 @@
   "hints": false,
   "rateLimit": false,
   "ip": "203.0.113.9",
-  "note": "a fresh guard per decision case with trap.slam on (unless options.slam is false) and a reporter; the case's slams go to the guard as ONE verified console answer { slam: [...] }; expect.status is 200 when the request goes through; options.caseSensitivePaths / options.allowBlock / options.strictUploads / options.failClosedUnknownLength as named; request.headers (when present) are added to the request's headers (lower-case names); request.body is the body handed to decide (a string = raw text, an object = a parsed body; maxBody 16384); request.bodyShape = a parsed body JSON cannot hold, built by the runner (cycle = { amount: 5, self: <the same object> }; deep = { a: { a: ... { amount: -5 } } } nested 20000 levels); request.unscanned = a body the adapter could not read (JS info.unscanned, a Go / Python adapter's uninspectable or unscanned body)"
+  "note": "a fresh guard per decision case with trap.slam on (unless options.slam is false) and a reporter; the case's slams go to the guard as ONE verified console answer { slam: [...] }; expect.status is 200 when the request goes through; options.caseSensitivePaths / options.allowBlock / options.strictUploads / options.failClosedUnknownLength as named (a Transfer-Encoding header = unknown length, even with a Content-Length; a Content-Length counts only as ASCII digits 0-9 with optional space / tab around them, anything else = unknown); request.headers (when present) are added to the request's headers (lower-case names); request.body is the body handed to decide (a string = raw text, an object = a parsed body; maxBody 16384); request.bodyShape = a parsed body JSON cannot hold, built by the runner (cycle = { amount: 5, self: <the same object> }; deep = { a: { a: ... { amount: -5 } } } nested 20000 levels); request.unscanned = a body the adapter could not read (JS info.unscanned, a Go / Python adapter's uninspectable or unscanned body)"
  },
  "slamPath": [
   {
@@ -3096,6 +3096,341 @@
     "url": "/pay",
     "headers": {
      "transfer-encoding": "chunked"
+    },
+    "body": "{\"amount\":5}"
+   },
+   "expect": {
+    "status": 200,
+    "rule": null
+   }
+  },
+  {
+   "id": "ul-te-and-cl-slam",
+   "options": {
+    "failClosedUnknownLength": true
+   },
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "ruleId": "money.negative-amount",
+     "method": "POST"
+    }
+   ],
+   "request": {
+    "method": "POST",
+    "url": "/pay",
+    "headers": {
+     "transfer-encoding": "chunked",
+     "content-length": "12"
+    },
+    "body": "{\"amount\":5}"
+   },
+   "expect": {
+    "status": 403,
+    "rule": "body.unscanned"
+   }
+  },
+  {
+   "id": "ul-te-and-cl-flag-off",
+   "options": {},
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "ruleId": "money.negative-amount",
+     "method": "POST"
+    }
+   ],
+   "request": {
+    "method": "POST",
+    "url": "/pay",
+    "headers": {
+     "transfer-encoding": "chunked",
+     "content-length": "12"
+    },
+    "body": "{\"amount\":5}"
+   },
+   "expect": {
+    "status": 200,
+    "rule": null
+   }
+  },
+  {
+   "id": "ul-cl-letters-slam",
+   "options": {
+    "failClosedUnknownLength": true
+   },
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "ruleId": "money.negative-amount",
+     "method": "POST"
+    }
+   ],
+   "request": {
+    "method": "POST",
+    "url": "/pay",
+    "headers": {
+     "content-length": "abc"
+    },
+    "body": "{\"amount\":5}"
+   },
+   "expect": {
+    "status": 403,
+    "rule": "body.unscanned"
+   }
+  },
+  {
+   "id": "ul-cl-negative-slam",
+   "options": {
+    "failClosedUnknownLength": true
+   },
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "ruleId": "money.negative-amount",
+     "method": "POST"
+    }
+   ],
+   "request": {
+    "method": "POST",
+    "url": "/pay",
+    "headers": {
+     "content-length": "-12"
+    },
+    "body": "{\"amount\":5}"
+   },
+   "expect": {
+    "status": 403,
+    "rule": "body.unscanned"
+   }
+  },
+  {
+   "id": "ul-cl-plus-slam",
+   "options": {
+    "failClosedUnknownLength": true
+   },
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "ruleId": "money.negative-amount",
+     "method": "POST"
+    }
+   ],
+   "request": {
+    "method": "POST",
+    "url": "/pay",
+    "headers": {
+     "content-length": "+12"
+    },
+    "body": "{\"amount\":5}"
+   },
+   "expect": {
+    "status": 403,
+    "rule": "body.unscanned"
+   }
+  },
+  {
+   "id": "ul-cl-list-slam",
+   "options": {
+    "failClosedUnknownLength": true
+   },
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "ruleId": "money.negative-amount",
+     "method": "POST"
+    }
+   ],
+   "request": {
+    "method": "POST",
+    "url": "/pay",
+    "headers": {
+     "content-length": "12, 12"
+    },
+    "body": "{\"amount\":5}"
+   },
+   "expect": {
+    "status": 403,
+    "rule": "body.unscanned"
+   }
+  },
+  {
+   "id": "ul-cl-non-ascii-digits-slam",
+   "options": {
+    "failClosedUnknownLength": true
+   },
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "ruleId": "money.negative-amount",
+     "method": "POST"
+    }
+   ],
+   "request": {
+    "method": "POST",
+    "url": "/pay",
+    "headers": {
+     "content-length": "١٢"
+    },
+    "body": "{\"amount\":5}"
+   },
+   "expect": {
+    "status": 403,
+    "rule": "body.unscanned"
+   }
+  },
+  {
+   "id": "ul-cl-newline-slam",
+   "options": {
+    "failClosedUnknownLength": true
+   },
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "ruleId": "money.negative-amount",
+     "method": "POST"
+    }
+   ],
+   "request": {
+    "method": "POST",
+    "url": "/pay",
+    "headers": {
+     "content-length": "12\n"
+    },
+    "body": "{\"amount\":5}"
+   },
+   "expect": {
+    "status": 403,
+    "rule": "body.unscanned"
+   }
+  },
+  {
+   "id": "ul-cl-letters-no-body-slam",
+   "options": {
+    "failClosedUnknownLength": true
+   },
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "ruleId": "money.negative-amount",
+     "method": "POST"
+    }
+   ],
+   "request": {
+    "method": "POST",
+    "url": "/pay",
+    "headers": {
+     "content-length": "abc"
+    }
+   },
+   "expect": {
+    "status": 403,
+    "rule": "body.unscanned"
+   }
+  },
+  {
+   "id": "ul-cl-letters-flag-off",
+   "options": {},
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "ruleId": "money.negative-amount",
+     "method": "POST"
+    }
+   ],
+   "request": {
+    "method": "POST",
+    "url": "/pay",
+    "headers": {
+     "content-length": "abc"
+    },
+    "body": "{\"amount\":5}"
+   },
+   "expect": {
+    "status": 200,
+    "rule": null
+   }
+  },
+  {
+   "id": "ul-cl-ows-slam",
+   "options": {
+    "failClosedUnknownLength": true
+   },
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "ruleId": "money.negative-amount",
+     "method": "POST"
+    }
+   ],
+   "request": {
+    "method": "POST",
+    "url": "/pay",
+    "headers": {
+     "content-length": " 12\t"
+    },
+    "body": "{\"amount\":5}"
+   },
+   "expect": {
+    "status": 200,
+    "rule": null
+   }
+  },
+  {
+   "id": "ul-cl-zero-slam",
+   "options": {
+    "failClosedUnknownLength": true
+   },
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "ruleId": "money.negative-amount",
+     "method": "POST"
+    }
+   ],
+   "request": {
+    "method": "POST",
+    "url": "/pay",
+    "headers": {
+     "content-length": "0"
+    },
+    "body": "{\"amount\":5}"
+   },
+   "expect": {
+    "status": 200,
+    "rule": null
+   }
+  },
+  {
+   "id": "ul-cl-huge-slam",
+   "options": {
+    "failClosedUnknownLength": true
+   },
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "ruleId": "money.negative-amount",
+     "method": "POST"
+    }
+   ],
+   "request": {
+    "method": "POST",
+    "url": "/pay",
+    "headers": {
+     "content-length": "99999999999999999999999"
     },
     "body": "{\"amount\":5}"
    },

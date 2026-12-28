@@ -177,6 +177,21 @@ const D = [
     ["ul-chunked-no-slam", [], { headers: { "transfer-encoding": "chunked" }, body: '{"amount":5}' }, UL],
     ["ul-chunked-other-slam", [{ ruleId: "probe.secret-file", method: "POST" }], { headers: { "transfer-encoding": "chunked" }, body: '{"amount":5}' }, UL],
     ["ul-chunked-other-method", [{ ruleId: "money.negative-amount", method: "PUT" }], { headers: { "transfer-encoding": "chunked" }, body: '{"amount":5}' }, UL],
+    // W11D-3 (AUTO-SEC-W11D2 1): Transfer-Encoding wins over Content-Length (RFC 9112); a Content-Length counts only as
+    // ASCII digits (space / tab around it allowed); anything else is an unknown length, with or without a body
+    ["ul-te-and-cl-slam", M, { headers: { "transfer-encoding": "chunked", "content-length": "12" }, body: '{"amount":5}' }, UL],
+    ["ul-te-and-cl-flag-off", M, { headers: { "transfer-encoding": "chunked", "content-length": "12" }, body: '{"amount":5}' }],
+    ["ul-cl-letters-slam", M, { headers: { "content-length": "abc" }, body: '{"amount":5}' }, UL],
+    ["ul-cl-negative-slam", M, { headers: { "content-length": "-12" }, body: '{"amount":5}' }, UL],
+    ["ul-cl-plus-slam", M, { headers: { "content-length": "+12" }, body: '{"amount":5}' }, UL],
+    ["ul-cl-list-slam", M, { headers: { "content-length": "12, 12" }, body: '{"amount":5}' }, UL],
+    ["ul-cl-non-ascii-digits-slam", M, { headers: { "content-length": "\u0661\u0662" }, body: '{"amount":5}' }, UL],
+    ["ul-cl-newline-slam", M, { headers: { "content-length": "12\n" }, body: '{"amount":5}' }, UL],
+    ["ul-cl-letters-no-body-slam", M, { headers: { "content-length": "abc" } }, UL],
+    ["ul-cl-letters-flag-off", M, { headers: { "content-length": "abc" }, body: '{"amount":5}' }],
+    ["ul-cl-ows-slam", M, { headers: { "content-length": " 12\t" }, body: '{"amount":5}' }, UL],
+    ["ul-cl-zero-slam", M, { headers: { "content-length": "0" }, body: '{"amount":5}' }, UL],
+    ["ul-cl-huge-slam", M, { headers: { "content-length": "99999999999999999999999" }, body: '{"amount":5}' }, UL],
   ].map(([id, sl, r, o]) => [id, sl, { method: "POST", url: "/pay", ...r }, o]),
 ];
 
@@ -208,7 +223,7 @@ export async function generate() {
     decisions.push({ id, options, slams: slams.map((s) => ({ id: ID, seconds: 3600, ...s })), request, expect: await decide(slams, request, options) });
   }
   return { format: "xdefend-slam-conformance", formatVersion: 1,
-    defaults: { mode: "observe", hints: false, rateLimit: false, ip: "203.0.113.9", note: "a fresh guard per decision case with trap.slam on (unless options.slam is false) and a reporter; the case's slams go to the guard as ONE verified console answer { slam: [...] }; expect.status is 200 when the request goes through; options.caseSensitivePaths / options.allowBlock / options.strictUploads / options.failClosedUnknownLength as named; request.headers (when present) are added to the request's headers (lower-case names); request.body is the body handed to decide (a string = raw text, an object = a parsed body; maxBody 16384); request.bodyShape = a parsed body JSON cannot hold, built by the runner (cycle = { amount: 5, self: <the same object> }; deep = { a: { a: ... { amount: -5 } } } nested 20000 levels); request.unscanned = a body the adapter could not read (JS info.unscanned, a Go / Python adapter's uninspectable or unscanned body)" },
+    defaults: { mode: "observe", hints: false, rateLimit: false, ip: "203.0.113.9", note: "a fresh guard per decision case with trap.slam on (unless options.slam is false) and a reporter; the case's slams go to the guard as ONE verified console answer { slam: [...] }; expect.status is 200 when the request goes through; options.caseSensitivePaths / options.allowBlock / options.strictUploads / options.failClosedUnknownLength as named (a Transfer-Encoding header = unknown length, even with a Content-Length; a Content-Length counts only as ASCII digits 0-9 with optional space / tab around them, anything else = unknown); request.headers (when present) are added to the request's headers (lower-case names); request.body is the body handed to decide (a string = raw text, an object = a parsed body; maxBody 16384); request.bodyShape = a parsed body JSON cannot hold, built by the runner (cycle = { amount: 5, self: <the same object> }; deep = { a: { a: ... { amount: -5 } } } nested 20000 levels); request.unscanned = a body the adapter could not read (JS info.unscanned, a Go / Python adapter's uninspectable or unscanned body)" },
     slamPath: slamPathCases, decisions };
 }
 

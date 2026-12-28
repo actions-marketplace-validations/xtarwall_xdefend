@@ -626,13 +626,18 @@ async function workerReadPrefix(stream, max) {
  *  Express 4's body-parser default for a type it does not take, also when the stream has ENDED because something else
  *  read it (busboy / multer / a manual read, then the JSON parser's {}: 0.1.10 item 20). Only a declared body of 1-2
  *  bytes keeps an empty {} as read: Express 5's parse of a literal "{}" sets no req._body, and no rule matches 2 bytes. */
-/** failClosedUnknownLength (0.1.10 item 21): true when the request carries a body whose length nothing declares: no
- *  Content-Length header, and a Transfer-Encoding header or a non-empty body handed to the guard (a non-empty string,
- *  an object with a key, a non-empty array or byte view). The same predicate in every port. Never throws. */
+/** failClosedUnknownLength (0.1.10 item 21): true when the request carries a body whose length nothing declares. The
+ *  same rule in every port (W11D-3, AUTO-SEC-W11D2 1): a Transfer-Encoding header = unknown, even with a Content-Length
+ *  (RFC 9112: Transfer-Encoding wins); else a Content-Length counts only as ASCII digits 0-9 (space / tab around them
+ *  allowed), anything else (a sign, a list, other digits, a line break) = unknown, with or without a body; else (neither
+ *  header) a non-empty body handed to the guard (a non-empty string, an object with a key, a non-empty array or byte
+ *  view) = unknown. Never throws. */
+function owsTrim(v) { return String(v ?? "").replace(/^[ \t]+|[ \t]+$/g, ""); }
 function unknownLength(header, body) {
   try {
-    if (String(header("content-length") ?? "").trim()) return false;
-    if (String(header("transfer-encoding") ?? "").trim()) return true;
+    if (owsTrim(header("transfer-encoding"))) return true;
+    const cl = owsTrim(header("content-length"));
+    if (cl) return !/^[0-9]+$/.test(cl);
     if (body === undefined || body === null) return false;
     if (typeof body === "string") return body.length > 0;
     if (ArrayBuffer.isView(body)) return body.byteLength > 0;

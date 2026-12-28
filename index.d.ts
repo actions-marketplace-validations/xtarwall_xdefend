@@ -172,7 +172,8 @@ export interface LiveGuardBaseOptions {
   strictUploads?: boolean;
   /** fail closed on an unknown length (default false, 0.1.10 item 21): under a slammed body-reading rule, a request body
    *  with no Content-Length (Transfer-Encoding: chunked, or a non-empty body with neither header, as HTTP/2 sends) is
-   *  treated as not read whole (403 body.unscanned): an earlier middleware may have consumed part of it unseen. */
+   *  treated as not read whole (403 body.unscanned): an earlier middleware may have consumed part of it unseen. A
+   *  Transfer-Encoding header wins over a Content-Length, and a Content-Length that is not plain ASCII digits is unknown. */
   failClosedUnknownLength?: boolean;
   /** slam: true lets a verified console answer deny a path (or switch on a shipped rule) Xtarwall proved for your
    *  organisation, 403 even in observe mode (default off; never with allowBlock: false; at most 100, each for at most a

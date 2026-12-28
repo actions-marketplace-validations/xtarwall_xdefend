@@ -431,3 +431,20 @@ test("failClosedUnknownLength (0.1.10 item 21): off by default; on, a body with 
   assert.equal(await run({ failClosedUnknownLength: true }, {}, {}), 200, "no body");
   assert.equal(await run({ failClosedUnknownLength: true, inspectBody: false }, chunked, { amount: 5 }), 200, "body inspection off: never refused for it");
 });
+
+test("W11D-3 (AUTO-SEC-W11D2 1): Transfer-Encoding wins over Content-Length; a malformed Content-Length is an unknown length", async () => {
+  const run = async (headers, body) => {
+    const { r, answer } = fakeReporter();
+    const g = createLiveGuard({ reporter: r, trap: { slam: true }, hints: false, rateLimit: false, failClosedUnknownLength: true });
+    answer({ slam: [{ id: randomUUID(), seconds: 60, ruleId: "money.negative-amount", method: "POST" }] });
+    return new Promise((resolve) => {
+      const res = { statusCode: 200, setHeader() {}, end() { resolve(this.statusCode); } };
+      const rq = { method: "POST", originalUrl: "/pay", url: "/pay", headers: { "user-agent": "t", ...headers }, socket: { remoteAddress: "203.0.113.9" }, body, _body: true };
+      g.express()(rq, res, () => resolve(200));
+    });
+  };
+  assert.equal(await run({ "transfer-encoding": "chunked", "content-length": "12" }, { amount: 5 }), 403, "TE + CL: TE wins");
+  for (const v of ["abc", "-12", "+12", "12, 12", "\u0661\u0662", "12\n"]) assert.equal(await run({ "content-length": v }, { amount: 5 }), 403, JSON.stringify(v));
+  assert.equal(await run({ "content-length": "abc" }, {}), 403, "a malformed length with no body is still unknown");
+  for (const v of [" 12\t", "0", "99999999999999999999999"]) assert.equal(await run({ "content-length": v }, { amount: 5 }), 200, JSON.stringify(v));
+});
