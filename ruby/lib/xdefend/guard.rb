@@ -829,14 +829,25 @@ module XDefend
     # nothing is reported. A reporter error reaches on_error, never the decoy's answer.
     def report_decoy(hit, info)
       return unless @reporter && @decoys.respond_to?(:report)
-      also = hit["kind"] == "route" && @decoys.respond_to?(:canary_of) ? @decoys.canary_of(info) : nil
-      [hit, also].each do |h|
-        next unless h.is_a?(Hash) && h["decoyId"]
-        r = h["kind"] == "canary" && h["header"].is_a?(String) ? info.merge("presentedHeader" => h["header"], "presentedScheme" => h["scheme"]) : info
-        fire { @decoys.report(h["decoyId"], r) }
+      # the confirmed touch first: a canary check that raises (a hostile credential header, a Regexp timeout) never
+      # suppresses it (python guard.py: the route, then canary_of in its own try)
+      report_one(hit, info)
+      return unless hit["kind"] == "route" && @decoys.respond_to?(:canary_of)
+      also = begin
+        @decoys.canary_of(info)
+      rescue StandardError => e # Rules::TIMEOUT_ERROR is a StandardError: on_error is told, never silent
+        on_error(e)
+        nil
       end
+      report_one(also, info)
     rescue StandardError => e
       on_error(e)
+    end
+
+    def report_one(h, info)
+      return unless h.is_a?(Hash) && h["decoyId"]
+      r = h["kind"] == "canary" && h["header"].is_a?(String) ? info.merge("presentedHeader" => h["header"], "presentedScheme" => h["scheme"]) : info
+      fire { @decoys.report(h["decoyId"], r) }
     end
 
     public

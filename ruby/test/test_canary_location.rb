@@ -290,4 +290,18 @@ class TestCanaryLocation < Minitest::Test
     assert_equal ["boom"], errs
     assert dg.blocked?("203.0.113.7")
   end
+  # W13C-F (REVIEW-XD-PR124 MEDIUM 3): a canary check that raises (a Regexp timeout included) never suppresses the route report
+  def test_w13cf_raising_canary_of_still_reports_the_route_first
+    [XDefend::Rules::TIMEOUT_ERROR, RuntimeError].each do |klass|
+      rep = RcTrips.new
+      dg = XDefend.decoys(routes: [{ "decoyId" => "rc-route", "path" => "/admin-old" }], reporter: rep)
+      dg.define_singleton_method(:canary_of) { |_| raise klass, "canary boom" }
+      errs = []
+      g = XDefend.create(reporter: RcConsole.new, hints: false, rate_limit: false, mode: "block", decoys: dg, on_error: ->(e) { errs << e.message })
+      d = g.decide({ "method" => "GET", "url" => "/admin-old", "headers" => { "authorization" => "Bearer x" }, "ip" => "203.0.113.9" })
+      assert_equal 404, d["respond"]["status"], klass.name
+      assert_equal [["rc-route", nil, nil]], rep.trips, "#{klass.name}: the route trip still arrives"
+      assert_includes errs, "canary boom", klass.name
+    end
+  end
 end
