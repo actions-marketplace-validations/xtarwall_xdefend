@@ -8,7 +8,8 @@
   `presentedHeader` / `presentedScheme`, as the JavaScript and Python guards do. A decoy route hit that also presents a
   canary is now reported as both (route, then canary) in Ruby, PHP and Python, with the route's 404 unchanged; new
   `canary_of` / `canaryOf` on the decoy guard; shared vectors `conformance/decoy-route-canary-cases.json` (RC-001..007,
-  new file). The other ports adopt it later. `php/README.md` console snippet fixed (it now builds every object it uses).
+  new file). The route is always reported first and a canary check that fails reaches onError / on_error; a honey
+  record read is reported too, only with a console reporter. The other ports adopt it later. `php/README.md` console snippet fixed (it now builds every object it uses).
 
 ## 0.1.12 (28 December 2026)
 
