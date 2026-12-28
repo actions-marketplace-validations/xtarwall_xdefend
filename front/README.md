@@ -83,7 +83,7 @@ XDEFEND_UPSTREAM=http://127.0.0.1:8000 npx -p @xtarwall/xdefend xdefend-front
 #    or: npm install @xtarwall/xdefend, then XDEFEND_UPSTREAM=... npx xdefend-front
 
 # 2. the image (appears on ghcr.io from the next tagged release; linux/amd64 and linux/arm64)
-docker run -p 8080:8080 --read-only --cap-drop ALL -e XDEFEND_UPSTREAM=http://your-app:8000 ghcr.io/xtarwall/xdefend-front:0.1
+docker run -p 8080:8080 --read-only --cap-drop ALL -e XDEFEND_UPSTREAM=http://your-app:8000 ghcr.io/xtarwall/xdefend-front:0
 
 # 3. build the image yourself from a checkout
 docker build -f front/proxy/Dockerfile -t xdefend-front .
@@ -97,8 +97,8 @@ The image runs as the non-root user `node`, carries no Node package manager (npm
 base keeps its own apt/dpkg), takes its settings from environment variables
 only (nothing secret is built in), works with a read-only root file system, and has a `HEALTHCHECK` on
 `XDEFEND_HEALTH_PATH` (it probes `XDEFEND_HOST` when that names one host, such as a container IP or `::1`, else
-`127.0.0.1`). Tags: `:<version>` (fixed), `:0.1` (the newest 0.1.x: follow this one) and `:0` (the newest 0.x release:
-under 0.x a minor release may break, so pin `:0.1` rather than `:0`). Each release image is built for both platforms, smoke-tested by its pushed digest, and has a
+`127.0.0.1`; from the next release). Tags: `:<version>` (fixed) and `:0` (follows every 0.x release, and under 0.x a
+minor release may break); from the next release also `:0.1` (the newest 0.1.x: pin that rather than `:0`). Each release image is built for both platforms, smoke-tested by its pushed digest, and has a
 build provenance attestation: `gh attestation verify oci://ghcr.io/xtarwall/xdefend-front:<version> --repo xtarwall/xdefend`.
 
 | Variable | Default | |

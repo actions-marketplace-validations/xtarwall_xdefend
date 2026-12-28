@@ -119,7 +119,7 @@
 - Go (API note, W11A-5 (c), REVIEW-XD-PR114-R2): `HookStats` gained a map field (`Alive`), so two `HookStats` values can
   no longer be compared with `==` (a compile error for code that did); compare the fields you need.
 - Front-door image (0.1.10 list item 28, REVIEW-XD-PR99 LOWs): a release is also tagged `:<major>.<minor>` (`:0.1`),
-  and the READMEs now point at `:0.1` (`:0` follows every 0.x release, and under 0.x a minor may break). The
+  and the READMEs say to pin `:0.1` once it exists (`:0` follows every 0.x release, and under 0.x a minor may break). The
   `HEALTHCHECK` probes `XDEFEND_HOST` when it names one host (a container IP, `::1`, an IPv6-only bind: the container
   reported unhealthy before), else `127.0.0.1`. The image workflow's pull-request paths now list every file the image
   copies in (`front/**`, the library files, `package.json`, `LICENSE`, `NOTICE`), so such a PR gets the arm64 build and
