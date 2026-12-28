@@ -23,6 +23,23 @@
 - Docs (response tripwire residuals, Go / Rust / JVM / Worker): each remaining limit is written as a known limit with
   why and the test that pins it (Go `Check` is never silent, JVM async goes live with `async`, the Worker's
   `onTimeout` open / closed choice and its `scan_timeout` event).
+- Front door: Python and Go wrappers for Google Cloud Functions and Azure Functions (`front/python/xdefend_gcp.py`,
+  `xdefend_azure.py`; Go module `github.com/xtarwall/xdefend/front/go`, packages `gcp` and `azure`), on the ports' own
+  guards. Tested through the Python Functions Framework, azure-functions' request types and a net/http server (CI job
+  `function-wrappers`); not yet run on real cloud accounts.
+- Front door: agent honeytokens on the proxy (off unless `XDEFEND_HONEYTOKEN_SECRET` is set). `xdefend-front
+  mint-honeytoken openai|anthropic` mints a fake AI-model API key carrying an HMAC tag under your secret; a request
+  presenting one (any header or the target) is answered 401 with the vendor's bad-key answer, never forwarded, and
+  logged as one `decoy_hit` line with the caller's fingerprint (header order, client/SDK headers, HTTP version, TLS facts,
+  JA4 from a header you trust, connection timing), never the key. Real-shaped keys we did not mint pass untouched.
+  The scan also runs on WebSocket upgrade handshakes (`Authorization`, OpenAI Realtime's `Sec-WebSocket-Protocol`:
+  401, never tunnelled), reads the credential inside `Authorization: Basic`, decodes each `%XX` escape of the target on
+  its own, and a kept fingerprint header that carries the key is logged as `[redacted]`. The Python function wrappers
+  refuse `response_tripwire` (they never see the response).
+- Front door: the AWS Lambda adapter ships in the npm package (`@xtarwall/xdefend/front/aws-lambda`, with types, and
+  `@xtarwall/xdefend/front/aws-lambda/forwarder`); `import "@xtarwall/xdefend"` still loads no network code. CI runs
+  `withXDefend`, the origin forwarder and Lambda@Edge from the packed tarball inside AWS's Lambda Node.js 22 runtime
+  image with the Runtime Interface Emulator (`scripts/front-lambda-rie.sh`; no AWS account).
 - Ruby and PHP live guards report decoy hits (roadmap row 79, list 58): the Ruby and PHP decoy guards take an opt-in
   `reporter` (`XDefend::Console::DecoyReporter` / `XDefend\Console\DecoyReporter`, or any object with `trip`; default
   none = local-only, as before), and with a console reporter on the live guard every decoy hit is reported, a canary with
