@@ -107,8 +107,18 @@ type ContainStats struct {
 
 const containSeenMax = 10000 // per hook: the dedupe table never grows past this (oldest key leaves first)
 
-// containLiveMax: per hook, the calls running at once; past it a call is not started (a var so tests can lower it).
+// containLiveMax: per hook, the calls holding a running slot; past it a call is not started (a var so tests can lower it).
 var containLiveMax = 256
+
+// containAliveFactor: per hook, goroutines really running (stalled ones whose slot the 600 s reclaim freed included)
+// stay under containAliveFactor * containLiveMax; at it a hook is not started (OnError told; the block / tarpit / mark
+// itself still applies: never fail open).
+const containAliveFactor = 4
+
+// containMonoBase: slot age is read as time.Since on this (a monotonic reading): a wall-clock step never frees slots.
+var containMonoBase = time.Now()
+
+func containMonoMs() float64 { return float64(time.Since(containMonoBase)) / 1e6 }
 
 // IdentityMaxBytes: an Identity UserID / SessionID longer than this (bytes) is refused, never cut short.
 const IdentityMaxBytes = 4096
@@ -224,6 +234,8 @@ type containHooks struct {
 	rotated  map[string]bool
 	inflight map[string]*containHold // kind+"\x00"+key -> the running call's own hold (every kind)
 	live     map[string]int          // per hook: calls holding a running slot now
+	alive    map[string]int          // per hook: goroutines really running (-1 only when one returns; never by the reclaim)
+	slotNow  func() float64          // slot age clock: monotonic unless the app injected Options.Now
 	// each running call's slot: whoever deletes it frees the slot (the call's end, or the 600 s reclaim in run), so a
 	// late return never frees a slot twice and stalled hooks never hold all containLiveMax for good
 	slots map[*containSlot]bool
@@ -267,7 +279,7 @@ func containTable(m map[string]string) map[string]string {
 func newContain(t *Trap, onErr func(error), now func() float64) *containHooks {
 	c := &containHooks{trap: *t, keys: containTable(t.Keys), comps: containTable(t.Components), routeIsolate: map[string]bool{},
 		perMinute: clampF(t.MaxPerMinute, 30, 1, 1000), dedupeMs: clampF(t.DedupeSeconds, 300, 10, 86400) * 1000,
-		onErr: onErr, now: now, per: map[string]*hookState{}, rotated: map[string]bool{}, inflight: map[string]*containHold{}, live: map[string]int{}, slots: map[*containSlot]bool{}}
+		onErr: onErr, now: now, per: map[string]*hookState{}, rotated: map[string]bool{}, inflight: map[string]*containHold{}, live: map[string]int{}, alive: map[string]int{}, slots: map[*containSlot]bool{}, slotNow: containMonoMs}
 	for i, d := range t.IsolateOnRoute {
 		if i >= 1000 {
 			break
@@ -405,10 +417,12 @@ func identityKey(id Identity) string {
 }
 
 // run starts each hook call of one containment on its own goroutine: a stalled hook never holds back a later one. A
-// hook with containLiveMax calls still running is not started: failed, its dedupe entry freed, OnError told.
+// hook with containLiveMax calls holding a slot, or containAliveFactor * containLiveMax goroutines still running, is not
+// started: failed, its dedupe entry freed, OnError told (the block itself is decided before and still applies). Order:
+// reclaim (count only), slot cap, alive ceiling, reserve + start, then the freed slots told once with the count.
 func (c *containHooks) run(calls []hookCall) {
 	for _, h := range calls {
-		t := c.now()
+		t := c.slotNow()
 		c.mu.Lock()
 		hold := c.inflight[holdKey(h.kind, h.key)] // the hold take() made just now, on this goroutine
 		freed := 0
@@ -422,21 +436,28 @@ func (c *containHooks) run(calls []hookCall) {
 			}
 		}
 		reclaimed := func() {
-			for i := 0; i < freed; i++ {
-				c.onErr(fmt.Errorf("live guard: a contain %s hook has not returned after %d s; its running slot is freed (the call may still be running)", h.kind, int(containRotatingMs/1000)))
+			if freed > 0 {
+				c.onErr(fmt.Errorf("live guard: %d contain %s hook call(s) have not returned after %d s; their running slots are freed (the calls may still be running)", freed, h.kind, int(containRotatingMs/1000)))
 			}
 		}
+		var refuse error
 		if c.live[h.kind] >= containLiveMax {
+			refuse = fmt.Errorf("live guard: %d contain %s hooks still running; %s hook not started", containLiveMax, h.kind, h.kind)
+		} else if aliveMax := containAliveFactor * containLiveMax; c.alive[h.kind] >= aliveMax {
+			refuse = fmt.Errorf("live guard: %d contain %s hook calls still alive (stalled ones included); %s hook not started (the containment itself still applies)", aliveMax, h.kind, h.kind)
+		}
+		if refuse != nil {
 			if st := c.per[h.kind]; st != nil {
 				st.seen.del(h.key)
 			}
 			c.mu.Unlock()
 			reclaimed()
 			c.done(h.kind, h.key, false, hold)
-			c.onErr(fmt.Errorf("live guard: %d contain %s hooks still running; %s hook not started", containLiveMax, h.kind, h.kind))
+			c.onErr(refuse)
 			continue
 		}
 		c.live[h.kind]++
+		c.alive[h.kind]++
 		slot := &containSlot{kind: h.kind, at: t}
 		c.slots[slot] = true
 		c.mu.Unlock()
@@ -450,6 +471,7 @@ func (c *containHooks) run(calls []hookCall) {
 					delete(c.slots, slot)
 					c.live[h.kind]--
 				}
+				c.alive[h.kind]-- // this goroutine really returns: exactly once
 				c.mu.Unlock()
 			}()
 			c.started(h.kind, h.key)
@@ -724,6 +746,9 @@ func (g *Guard) setupContain(o Options) {
 		return
 	}
 	g.contain = newContain(t, g.onError, g.stamp)
+	if o.Now != nil { // an injected clock (tests, a simulated clock) also ages the slots
+		g.contain.slotNow = g.stamp
+	}
 	if t.Tarpit != nil {
 		g.tarpit = newTarpit(t.Tarpit)
 	}
