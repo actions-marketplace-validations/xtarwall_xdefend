@@ -30,7 +30,9 @@ LABEL org.opencontainers.image.source="https://github.com/xtarwall/xdefend" \
 USER node
 EXPOSE 8080
 STOPSIGNAL SIGTERM
+# the probe goes to XDEFEND_HOST when it names one host (a container IP, ::1, an IPv6-only bind), else 127.0.0.1 (the
+# default 0.0.0.0, and ::, which Node binds dual-stack)
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-  CMD ["node", "-e", "fetch('http://127.0.0.1:'+(process.env.XDEFEND_PORT||process.env.PORT||8080)+(process.env.XDEFEND_HEALTH_PATH||'/__xdefend/health')).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+  CMD ["node", "-e", "const h=process.env.XDEFEND_HOST||'';const a=!h||h==='0.0.0.0'||h==='::'?'127.0.0.1':h.includes(':')?'['+h+']':h;fetch('http://'+a+':'+(process.env.XDEFEND_PORT||process.env.PORT||8080)+(process.env.XDEFEND_HEALTH_PATH||'/__xdefend/health')).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
 # XDEFEND_FRONT_MODE=proxy (default) runs the reverse proxy; XDEFEND_FRONT_MODE=auth runs the forward-auth endpoint
 CMD ["node", "front/server.js"]

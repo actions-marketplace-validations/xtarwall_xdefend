@@ -1,12 +1,13 @@
 // The public surface: index.js exports exactly the names index.d.ts declares, nothing reaches past the three files,
-// and the package carries no network code at all (least privilege; reporting is the @xtarwall/xdefend-console plug-in).
+// and the library files carry no network code (least privilege; reporting is the @xtarwall/xdefend-console plug-in). The
+// front-door command the package also ships (front/, a proxy: network code by design) is never loaded by an import.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import * as api from "../index.js";
 
 const dts = readFileSync(new URL("../index.d.ts", import.meta.url), "utf8");
-const SHIPPED = ["index.js", "guard.js", "rules.js", "client.js", "feeds.js", "identity.js", "avad.js"];
+const LIBRARY = ["index.js", "guard.js", "rules.js", "client.js", "feeds.js", "identity.js", "avad.js"];
 const NETWORK = /\bfetch\s*\(|\.fetch\s*\(|globalThis\s*\.\s*fetch|\bXMLHttpRequest\b|\bWebSocket\b|\bsendBeacon\b|\bEventSource\b|\bimport\s*\(|\brequire\s*\(|["']node:(?:http|https|http2|net|tls|dgram|dns|child_process)["']|["'](?:http|https|net|tls|dgram|dns)["']/;
 
 test("index.d.ts declares exactly the runtime exports of index.js", () => {
@@ -17,7 +18,7 @@ test("index.d.ts declares exactly the runtime exports of index.js", () => {
 test("the package has no dependencies and imports only its own files", () => {
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   assert.equal(pkg.dependencies, undefined);
-  for (const f of SHIPPED) {
+  for (const f of LIBRARY) {
     const src = readFileSync(new URL(`../${f}`, import.meta.url), "utf8");
     for (const m of src.matchAll(/^\s*(?:import|export)\b[^"'\n]*?from\s*["']([^"']+)["']/gm)) {
       assert.match(m[1], /^\.\/(?:guard|rules|client|feeds|identity|avad)\.js$/, `${f} imports ${m[1]}`);
@@ -36,8 +37,8 @@ test("the core files (guard, rules, client) import only each other, never feeds.
   }
 });
 
-test("no network code in any shipped file (no network call, no network module, no dynamic import)", () => {
-  for (const f of [...SHIPPED, "index.d.ts"]) {
+test("no network code in any library file (no network call, no network module, no dynamic import)", () => {
+  for (const f of [...LIBRARY, "index.d.ts"]) {
     const hit = NETWORK.exec(readFileSync(new URL(`../${f}`, import.meta.url), "utf8"));
     assert.equal(hit, null, `${f}: ${hit?.[0]}`);
   }

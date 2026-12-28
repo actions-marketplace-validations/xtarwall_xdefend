@@ -5,8 +5,11 @@
 //! into JSON text with `JsValue::to_json`.
 //!
 //! ```
-//! let ev = xdefend::Event { kind: "rule_match".into(), action: "blocked".into(), rule_id: Some("sql.union".into()),
-//!     method: "POST".into(), path: "/api/pay".into(), timestamp: 1700000000000.0, ..Default::default() };
+//! let mut ev = xdefend::Event::new("rule_match", "blocked");
+//! ev.rule_id = Some("sql.union".into());
+//! ev.method = "POST".into();
+//! ev.path = "/api/pay".into();
+//! ev.timestamp = 1700000000000.0;
 //! let row = xdefend::to_siem_event(&ev, &xdefend::FeedOptions::default()).to_json();
 //! assert!(row.starts_with(r#"{"TimeGenerated":"2023-11-14T22:13:20.000Z","Tool":"XDefend""#));
 //! ```
@@ -16,7 +19,16 @@ use crate::json::JsValue;
 /// One security event the guard hands `on_event`: PII-light, never a body and never a query string. A field that is
 /// `None` is absent (JavaScript null / undefined); `Some("")` is an empty string, and the formatters keep the two apart
 /// exactly as feeds.js does.
+///
+/// `Event` is `#[non_exhaustive]`: more fields may land in a minor release without breaking your build. Outside this
+/// crate, build one with `Event::new(kind, action)` (or `Event::default()`) and set the pub fields; a struct literal,
+/// even with `..Default::default()`, does not compile:
+///
+/// ```compile_fail,E0639
+/// let _ = xdefend::Event { kind: "rule_match".into(), ..Default::default() };
+/// ```
 #[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct Event {
     /// "rule_match", "decoy_hit", "identity_denied", "response_tripwire" (or "slam_blocked" from the JavaScript core)
     pub kind: String,
@@ -56,6 +68,14 @@ pub struct Event {
     /// set only when `Options::event_identity` returned a well-formed keyed identity for this request (decoy, rule,
     /// slam and identity events; never a response tripwire). Read by `to_avad` (AVAD 0.2 section 4.2).
     pub identity: Option<crate::avad::AvadIdentity>,
+}
+
+impl Event {
+    /// An event of this kind and action, every other field empty (`None`, `""`, timestamp 0): set the pub fields you
+    /// need. The way to build one outside this crate, since `Event` is `#[non_exhaustive]`.
+    pub fn new(kind: impl Into<String>, action: impl Into<String>) -> Event {
+        Event { kind: kind.into(), action: action.into(), ..Default::default() }
+    }
 }
 
 /// The product stamped on the output; each None keeps the default (XDefend / Xtarwall / the repository URL).

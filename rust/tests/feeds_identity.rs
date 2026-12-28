@@ -16,20 +16,19 @@ fn opt_str(v: Option<&JsValue>) -> Option<String> {
 }
 
 fn event_of(e: &JsValue) -> Event {
-    Event {
-        kind: opt_str(e.get("type")).unwrap(),
-        action: opt_str(e.get("action")).unwrap(),
-        rule_id: opt_str(e.get("ruleId")),
-        ref_id: opt_str(e.get("ref")),
-        method: opt_str(e.get("method")).unwrap_or_default(),
-        path: opt_str(e.get("path")).unwrap_or_default(),
-        ip: opt_str(e.get("ip")),
-        asn: e.get("asn").and_then(|a| a.as_f64()).map(|a| a as u32),
-        country: opt_str(e.get("country")),
-        user_agent: opt_str(e.get("userAgent")),
-        timestamp: e.get("timestamp").and_then(|t| t.as_f64()).unwrap_or(f64::NAN),
-        reason: opt_str(e.get("reason")),
-        ..Default::default()
+    {
+        let mut ev = Event::new(opt_str(e.get("type")).unwrap(), opt_str(e.get("action")).unwrap());
+        ev.rule_id = opt_str(e.get("ruleId"));
+        ev.ref_id = opt_str(e.get("ref"));
+        ev.method = opt_str(e.get("method")).unwrap_or_default();
+        ev.path = opt_str(e.get("path")).unwrap_or_default();
+        ev.ip = opt_str(e.get("ip"));
+        ev.asn = e.get("asn").and_then(|a| a.as_f64()).map(|a| a as u32);
+        ev.country = opt_str(e.get("country"));
+        ev.user_agent = opt_str(e.get("userAgent"));
+        ev.timestamp = e.get("timestamp").and_then(|t| t.as_f64()).unwrap_or(f64::NAN);
+        ev.reason = opt_str(e.get("reason"));
+        ev
     }
 }
 

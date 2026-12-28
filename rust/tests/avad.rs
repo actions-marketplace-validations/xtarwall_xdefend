@@ -21,23 +21,23 @@ fn ident(v: Option<&JsValue>) -> Option<AvadIdentity> {
 }
 /// a vector's JSON event as a typed Event (a non-integer or negative asn, which a u32 cannot hold, = absent)
 fn event_of(e: &JsValue) -> Event {
-    Event {
-        kind: st(e.get("type")).unwrap_or_default(),
-        action: st(e.get("action")).unwrap_or_default(),
-        rule_id: st(e.get("ruleId")),
-        ref_id: st(e.get("ref")),
-        method: st(e.get("method")).unwrap_or_default(),
-        path: st(e.get("path")).unwrap_or_default(),
-        ip: st(e.get("ip")),
-        asn: e.get("asn").and_then(|a| a.as_f64()).filter(|a| *a >= 0.0 && a.fract() == 0.0).map(|a| a as u32),
-        country: st(e.get("country")),
-        user_agent: st(e.get("userAgent")),
-        timestamp: e.get("timestamp").and_then(|t| t.as_f64()).unwrap_or(f64::NAN),
-        reason: st(e.get("reason")),
-        decoy_kind: st(e.get("decoyKind")),
-        decoy_location: st(e.get("decoyLocation")),
-        report_path: st(e.get("reportPath")),
-        identity: ident(e.get("identity")),
+    {
+        let mut ev = Event::new(st(e.get("type")).unwrap_or_default(), st(e.get("action")).unwrap_or_default());
+        ev.rule_id = st(e.get("ruleId"));
+        ev.ref_id = st(e.get("ref"));
+        ev.method = st(e.get("method")).unwrap_or_default();
+        ev.path = st(e.get("path")).unwrap_or_default();
+        ev.ip = st(e.get("ip"));
+        ev.asn = e.get("asn").and_then(|a| a.as_f64()).filter(|a| *a >= 0.0 && a.fract() == 0.0).map(|a| a as u32);
+        ev.country = st(e.get("country"));
+        ev.user_agent = st(e.get("userAgent"));
+        ev.timestamp = e.get("timestamp").and_then(|t| t.as_f64()).unwrap_or(f64::NAN);
+        ev.reason = st(e.get("reason"));
+        ev.decoy_kind = st(e.get("decoyKind"));
+        ev.decoy_location = st(e.get("decoyLocation"));
+        ev.report_path = st(e.get("reportPath"));
+        ev.identity = ident(e.get("identity"));
+        ev
     }
 }
 fn opts_of(o: Option<&JsValue>) -> AvadOptions {

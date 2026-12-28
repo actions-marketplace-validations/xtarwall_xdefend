@@ -515,18 +515,18 @@ fn a_clean_full_body_keeps_its_content_length() {
 
 #[test]
 fn feeds_describe_tripwire_events() {
-    let ev = |action: &str, r: Option<&str>| Event { kind: "response_tripwire".into(), action: action.into(), ref_id: r.map(String::from), method: "GET".into(), path: "/export".into(), ..Default::default() };
+    let ev = |action: &str, r: Option<&str>| { let mut ev = Event::new("response_tripwire", action); ev.ref_id = r.map(String::from); ev.method = "GET".into(); ev.path = "/export".into(); ev };
     assert_eq!(xdefend::feed_severity(&ev("blocked", Some("2"))), "high");
     assert_eq!(xdefend::feed_severity(&ev("observed", Some("1"))), "medium");
     assert_eq!(xdefend::feed_severity(&ev("not_scannable", None)), "info");
     assert_eq!(xdefend::describe_feed_event(&ev("blocked", Some("2"))), "Refused an outgoing response carrying 2 planted marker(s) (GET /export).");
     assert_eq!(xdefend::describe_feed_event(&ev("observed", Some("1"))), "Recorded an outgoing response carrying 1 planted marker(s) (GET /export).");
     assert_eq!(
-        xdefend::describe_feed_event(&Event { reason: Some("partial".into()), ..ev("not_scannable", None) }),
+        xdefend::describe_feed_event(&{ let mut ev = ev("not_scannable", None); ev.reason = Some("partial".into()); ev }),
         "Delivered a partial (206) outgoing response; only the part sent was checked, a marker split across ranges is not seen (GET /export)."
     );
     assert_eq!(
-        xdefend::describe_feed_event(&Event { reason: Some("charset".into()), ..ev("not_scannable", None) }),
+        xdefend::describe_feed_event(&{ let mut ev = ev("not_scannable", None); ev.reason = Some("charset".into()); ev }),
         "Delivered an outgoing response in a charset the guard cannot decode; only its UTF-8 reading was checked (GET /export)."
     );
     assert_eq!(
