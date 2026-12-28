@@ -486,3 +486,20 @@ fn a_reporter_attaches_to_one_guard_only_and_a_guard_reports_its_matches() {
     assert_eq!(s[0].json().get("source").unwrap().get("path").unwrap().as_str(), Some("/.env"), "no query, no ;params");
     assert!(g.drain(Duration::from_secs(5)));
 }
+
+#[test]
+fn a_reporter_re_attaches_once_its_guard_is_dropped() {
+    // W11B item 23: a config reload drops the old guard and builds a new one with the same reporter
+    let t = Fake::ok();
+    let rep = Arc::new(ConsoleReporter::new(ConsoleOptions { coalesce_ms: Some(0.0), ..opts(&t) }).unwrap());
+    let g = XDefend::new(Options { reporter: Some(rep.clone()), hints: false, ..Default::default() });
+    drop(g);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| XDefend::new(Options { reporter: Some(rep.clone()), hints: false, ..Default::default() })));
+    let g2 = r.expect("the old guard is gone: the reporter attaches to the new one");
+    let r3 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| XDefend::new(Options { reporter: Some(rep.clone()), ..Default::default() })));
+    assert!(r3.is_err(), "while the new guard lives a third is still refused");
+    g2.decide(&Info { method: "GET".into(), url: "/.env".into(), ip: "192.0.2.6".into(), ..Default::default() });
+    let s = t.wait_for("/event", 1);
+    assert_eq!(s[0].get("ruleId").as_deref(), Some("probe.secret-file"), "the new guard reports through it");
+    assert!(g2.drain(Duration::from_secs(5)));
+}

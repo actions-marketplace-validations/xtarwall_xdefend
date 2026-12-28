@@ -47,7 +47,8 @@ pub struct ConsoleOptions {
     pub retry_delay_scale: Option<f64>,
 }
 
-/// The console reporter: pass it as `xdefend::Options::reporter`. One reporter per guard.
+/// The console reporter: pass it as `xdefend::Options::reporter`. One reporter per live guard: once that guard is dropped
+/// (a config reload) the same reporter attaches to the new one.
 ///
 /// ```no_run
 /// use std::sync::Arc;
@@ -800,8 +801,9 @@ impl xdefend::Reporter for ConsoleReporter {
     /// Called once by the guard it is passed to; the guard hands over the only way to apply a verified answer.
     fn attach(&self, sink: Sink) -> Result<(), String> {
         let mut st = lock(&self.inner.mu);
-        if st.sink.is_some() {
-            return Err("console reporter: already attached to a guard (create one reporter per guard)".into());
+        // a sink whose guard was dropped (a config reload) no longer counts: the reporter re-attaches to the new guard
+        if st.sink.as_ref().is_some_and(Sink::is_live) {
+            return Err("console reporter: already attached to a live guard (create one reporter per guard)".into());
         }
         st.sink = Some(sink);
         Ok(())
