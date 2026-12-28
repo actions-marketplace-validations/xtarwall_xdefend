@@ -226,7 +226,7 @@ public sealed class ContainTests : IDisposable
         var end = DateTime.UtcNow.AddSeconds(2);
         while (ran.Count < 2 && DateTime.UtcNow < end) Thread.Sleep(10);
         Assert.Equal(new[] { "A1", "A3" }, ran.ToArray());
-        Assert.True(Err("has not returned after 600 s; its running slot is freed"));
+        Assert.True(Err("contain evict hook call(s) have not returned after 600 s; their running slots are freed")); // W11A-3 (c): once, with the count
         stall.Set();
         Drain(g);
         stall.Reset();
@@ -261,6 +261,47 @@ public sealed class ContainTests : IDisposable
         Assert.Equal(new[] { "B1", "B3" }, ran.ToArray());
         stall.Set();
         Drain(g);
+    }
+
+    /// <summary>W11A-3 (b) (AUTO-SEC-W11A item 10): a reclaimed slot's call is still unfinished; at AliveFactor x LiveMax
+    /// a hook is not started (reported) while the block for a NEW source still applies; late ends never decrement twice</summary>
+    [Fact]
+    public void AliveCeilingRefusesTheHookNotTheBlock()
+    {
+        Contain.LiveMax = 1;
+        var stall = new ManualResetEventSlim();
+        var ran = new ConcurrentQueue<string>();
+        var g = Guard(new Trap()
+            .Identify(i => { i.Headers.TryGetValue("cookie", out string c); return new Trap.Id(null, c != null && c.StartsWith("sid=", StringComparison.Ordinal) ? c.Substring(4) : null); })
+            .OnEvict((Trap.Id id, Trap.Context ctx) => { ran.Enqueue(id.SessionId); stall.Wait(10000); })
+            .HookTimeoutMs(300_000));
+        for (int r = 0; r < 4; r++)
+        {
+            g.Decide(SameOrigin("/admin-old", "203.0.113." + (100 + r), "sid=C" + r));
+            clock += 600_001;
+        }
+        var end = DateTime.UtcNow.AddSeconds(3);
+        while (ran.Count < 4 && DateTime.UtcNow < end) Thread.Sleep(10);
+        Assert.Equal(4, ran.Count);
+        g.Decide(SameOrigin("/admin-old", "203.0.113.120", "sid=OVER"));
+        Thread.Sleep(100);
+        Assert.DoesNotContain("OVER", ran);
+        Assert.Equal(1, errors.Count(e => e.Message.Contains("4 contain evict hook calls still alive (stalled ones included); evict hook not started")));
+        Assert.Equal(403, g.Decide(Info.Of("GET", "/").Ip("203.0.113.120")).Respond.Status);
+        stall.Set();
+        Drain(g);
+        lock (g.contain) { } // happens-before for the read below (the continuation writes under the hooks' own gate)
+        Assert.Equal(0, g.contain.alive["evict"]); // late ends decremented once each
+        Assert.Equal(new[] { "C0", "C1", "C2", "C3" }, ran.OrderBy(x => x).ToArray());
+    }
+
+    /// <summary>W11A-3 (d): without an injected Now, slot age reads a Stopwatch (monotonic), never the wall clock</summary>
+    [Fact]
+    public void SlotAgeIsMonotonicWithoutAnInjectedClock()
+    {
+        var g = XDefend.Create(new Options().Mode(Mode.Block).Decoys(Decoys()).Contain(true).Trap(FullTrap()).OnError(e => errors.Enqueue(e)));
+        double got = g.contain.slotNow(), mono = Contain.MonoMs();
+        Assert.True(Math.Abs(got - mono) < 5_000, "slot clock " + got + " vs Stopwatch ms " + mono);
     }
 
     [Fact]

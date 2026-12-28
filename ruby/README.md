@@ -273,7 +273,7 @@ guard.honey_read(params[:id], request.env)
   gets the Rack env (`XDefend::Rack`) or the `request:` you pass to `decide` / `honey_read`.
 - **Hooks run on their own threads**, never on the request path: a stalled hook never holds back a later one, at most
   256 calls of each hook run at once (stalled evicts never block a rotate; a call still running 600 s after it started frees its slot, onError told, so stalled hooks never stop containment for good), and a call that cannot start is counted
-  failed, frees its dedupe entry and goes to `on_error`. A Ruby thread cannot be stopped safely, so there is no hook
+  failed, frees its dedupe entry and goes to `on_error`. At most 4 x that many calls of each hook are alive at once, stalled ones whose slot was freed included: past that the hook is not started (onError told) while the block itself still applies. Slot age runs on a monotonic clock. A Ruby thread cannot be stopped safely, so there is no hook
   time limit: give your hook its own timeout. Dedupe (default 300 s; evict keyed by a SHA-256 of the whole identity),
   rotate once per process, and at most `max_per_minute` calls of each hook a minute (default 30). A rotate thread that
   has not returned holds its key reference for at most 600 s; after that the next canary starts the rotate again

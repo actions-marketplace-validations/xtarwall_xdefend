@@ -176,7 +176,9 @@ public sealed partial class XDefend
                 OnError(new InvalidOperationException("live guard: contain hooks / tarpit are configured but off (they need Contain(true), mode Block and AllowBlock not false); nothing will be called"));
             else if (on)
             {
-                contain = new Contain.Hooks(o.trap, OnError, stamp);
+                // slot age (the 600 s reclaim) on a monotonic clock (Stopwatch): a wall-clock step never frees running
+                // slots early; an injected Now (tests, a simulated clock) is used for it too
+                contain = new Contain.Hooks(o.trap, OnError, stamp, o.now != null ? stamp : (Func<double>)Contain.MonoMs);
                 if (o.trap.tarpit) tarpit = new Contain.Tarpit(o.trap.tarpitDelayMs, o.trap.tarpitMaxConcurrent);
             }
         }

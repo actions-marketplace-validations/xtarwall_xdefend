@@ -164,7 +164,7 @@ g.HoneyRead(customerID, r, "")
 - **Off the request path, each hook on its own:** every hook call runs on its own goroutine, so a stalled hook never
   holds back a later one; a returned error or a panic goes to `OnError` and never changes the answer. At most 256 calls
   of each hook run at once (stalled evicts never block a rotate); past that the call is not started, counted failed,
-  its dedupe entry freed (a later hit retries) and `OnError` told. A call still running 600 s after it started frees its
+  its dedupe entry freed (a later hit retries) and `OnError` told. At most 4 x that many calls of each hook are alive at once, stalled ones whose slot was freed included: past that the hook is not started (onError told) while the block itself still applies. Slot age runs on a monotonic clock. A call still running 600 s after it started frees its
   slot (`OnError` told; the goroutine keeps running), so stalled hooks never stop containment for good. Go cannot stop
   a running goroutine: give a hook that calls a network its own deadline.
 - **Tarpit:** `Trap.Tarpit` holds a decoy route's 404 and an already-blocked source's 403 (never a canary's 401, a

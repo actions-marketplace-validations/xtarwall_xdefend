@@ -15,6 +15,16 @@
   <kind> hook has not returned after 600 s; its running slot is freed"), so 256 stalled hooks can no longer stop
   containment of that kind for good (fail-open). The call itself keeps running; a late return never frees a slot twice.
   PHP has no running-call cap (hooks run after the response in the same worker): unchanged.
+- Contain (JS, Python, Go, Ruby, JVM, .NET, Rust; W11A-3, AUTO-SEC-W11A items 5-10): a hard ceiling on hook calls
+  really still running, which the 600 s reclaim never lowers: at most 4 x 256 (1,024) per hook, stalled ones whose slot
+  was freed included (.NET also: at most 4 x SyncMax unfinished synchronous hook threads). Past it the hook is not
+  started (counted failed, onError: "1024 contain <kind> hook calls still alive (stalled ones included); <kind> hook
+  not started (the containment itself still applies)"); the block / tarpit / mark still applies, so containment never
+  fails open. Freed slots are now told ONCE per start with the count ("N contain <kind> hook call(s) have not returned
+  after 600 s; their running slots are freed"), after the start decision; Ruby releases a reservation on every path
+  (ensure + started flag: a raising on_error, throw or Thread#kill never leaks a slot). Slot age (and Rust's hook
+  timeout sweep) runs on a monotonic clock (performance.now, time.monotonic, time.Since, CLOCK_MONOTONIC,
+  System.nanoTime, Stopwatch, Instant) unless the app injects its own `now`.
 - Contain (Rust, W11A-2 item 6): hook timeout. New `Trap::hook_timeout_ms` (default 30000, 10..300000): a hook call
   still running past it is reported once (`on_error`) and counted failed, checked lazily on each later containment
   (a thread cannot be stopped: it keeps running; its late return counts nothing). `Trap` gains a pub field: a

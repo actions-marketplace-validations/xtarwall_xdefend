@@ -241,7 +241,7 @@ itself. Same rules as the JS / Python / Go guards:
   SHA-256 of the length-prefixed values, the same key as Python's.
 - **Limits:** each (hook, key) at most once per `dedupe_seconds` (300); each hook at most `max_per_minute` (30) calls a
   minute; at most 256 calls of EACH hook running at once (stalled evicts never block a rotate; a call still running 600 s after it started frees its slot, onError told, so stalled hooks never stop containment for good); a hook that cannot be
-  started is counted failed, its dedupe entry freed and `on_error` told. A rotate still in flight after 600 s no longer
+  started is counted failed, its dedupe entry freed and `on_error` told. At most 4 x that many calls of each hook are alive at once, stalled ones whose slot was freed included: past that the hook is not started (onError told) while the block itself still applies. Slot age runs on a monotonic clock. A rotate still in flight after 600 s no longer
   holds its key (`on_error` told): a new canary may rotate it again. Every hook runs on its own, never on the request
   path; an error goes to `on_error` and never changes the answer.
 - **Tarpit:** a decoy route's 404 and an already-blocked source's 403 wait `delay_ms` (5000, 0..30000) first, at most
