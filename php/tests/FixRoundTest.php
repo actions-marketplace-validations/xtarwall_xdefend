@@ -414,21 +414,13 @@ T::test('F5 raw multipart PUT: an over-budget field on the raw path is NOT relea
 });
 
 // REVIEW-XD-PR113 LOW 3: probe.secret-file's path split goes through Rules::split, so a PCRE error throws RegexError (the
-// guard answers body.uninspectable) instead of a silent no-match (preg_split false: a warning and no segment checked)
+// guard answers body.uninspectable) instead of a silent no-match (preg_split false: no segment checked). A fresh process:
+// this one has the split pattern cached JIT-compiled already, and a JIT-compiled pattern ignores pcre.jit=0 set later.
 T::test('fix W11C-3: a PCRE error in the secret-file path split throws RegexError, never a silent no-match', static function (): void {
-    $saved = [ini_get('pcre.jit'), ini_get('pcre.backtrack_limit')];
-    $sp = new \ReflectionMethod(\XDefend\Rules::class, 'secretPath');
-    ini_set('pcre.jit', '0');
-    ini_set('pcre.backtrack_limit', '0'); // every match runs out at once: the split's PCRE call fails
-    $got = null;
-    try {
-        $sp->invoke(null, '/a/.env');
-    } catch (\Throwable $e) {
-        $got = $e;
-    } finally {
-        ini_set('pcre.jit', (string) $saved[0]);
-        ini_set('pcre.backtrack_limit', (string) $saved[1]);
-    }
-    T::ok($got instanceof \XDefend\RegexError, 'RegexError, got ' . ($got ? get_class($got) . ': ' . $got->getMessage() : 'none'));
-    T::ok(str_contains($got->getTraceAsString(), 'Rules::split'), 'thrown by Rules::split');
+    $code = 'error_reporting(E_ALL); require ' . var_export(realpath(__DIR__ . '/../src/autoload.php'), true) . ';'
+        . ' $m = new ReflectionMethod(XDefend\Rules::class, "secretPath");'
+        . ' try { $r = $m->invoke(null, "/a/.env"); echo "returned:", var_export($r, true); }'
+        . ' catch (Throwable $e) { echo get_class($e), "|", str_contains($e->getTraceAsString(), "Rules::split") ? "split" : "other"; }';
+    $out = (string) shell_exec(escapeshellarg(PHP_BINARY) . ' -n -d pcre.jit=0 -d pcre.backtrack_limit=0 -r ' . escapeshellarg($code) . ' 2>&1');
+    T::eq('XDefend\RegexError|split', $out, 'every match runs out at once: the split throws');
 });
