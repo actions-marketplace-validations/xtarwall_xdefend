@@ -588,6 +588,26 @@
    "input": "/a/;/../b",
    "caseSensitive": true,
    "expect": "/b"
+  },
+  {
+   "input": "/admin%3B%2Fx",
+   "caseSensitive": false,
+   "expect": "/admin/x"
+  },
+  {
+   "input": "/admin%3B%2Fx",
+   "caseSensitive": true,
+   "expect": "/admin/x"
+  },
+  {
+   "input": "/admin%253B%2Fx",
+   "caseSensitive": false,
+   "expect": "/admin%3b/x"
+  },
+  {
+   "input": "/admin%253B%2Fx",
+   "caseSensitive": true,
+   "expect": "/admin%3B/x"
   }
  ],
  "decisions": [
@@ -927,6 +947,46 @@
    "request": {
     "method": "GET",
     "url": "/a%3Bb%2F..%2Fadmin;%2Fx"
+   },
+   "expect": {
+    "status": 403,
+    "rule": null
+   }
+  },
+  {
+   "id": "raw-params-encoded-semicolon",
+   "options": {},
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "path": "/admin",
+     "method": "GET"
+    }
+   ],
+   "request": {
+    "method": "GET",
+    "url": "/admin%3B%2Fx"
+   },
+   "expect": {
+    "status": 403,
+    "rule": null
+   }
+  },
+  {
+   "id": "raw-params-double-encoded-semicolon",
+   "options": {},
+   "slams": [
+    {
+     "id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+     "seconds": 3600,
+     "path": "/admin",
+     "method": "GET"
+    }
+   ],
+   "request": {
+    "method": "GET",
+    "url": "/admin%253B%2Fx"
    },
    "expect": {
     "status": 403,

@@ -307,7 +307,8 @@ impl ConsoleShared {
                     return;
                 }
             }
-            if prev.is_none() && seen.trap.len() >= TRAP_SOURCES {
+            // rule_slammed is never crowded out by attacker sources (bounded by the slam list, once per id)
+            if prev.is_none() && kind != "rule_slammed" && seen.trap.len() >= TRAP_SOURCES {
                 let first = seen.trap.first_key();
                 let first_at = first.as_ref().and_then(|f| seen.trap.get(f)).map(|s| s.at).unwrap_or(f64::NEG_INFINITY);
                 if t - first_at < TRAP_COALESCE_MS {

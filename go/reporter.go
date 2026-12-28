@@ -480,7 +480,8 @@ func (g *Guard) trapEvent(kind string, info Info, path, ref string) {
 		g.mu.Unlock()
 		return
 	}
-	if !ok && c.trapSeenTab.size() >= trapSources {
+	// rule_slammed is never crowded out by attacker sources (bounded by the slam list, once per id)
+	if !ok && kind != "rule_slammed" && c.trapSeenTab.size() >= trapSources {
 		ok0, ov, _ := c.trapSeenTab.first()
 		if t-ov.at < trapCoalesceMs {
 			// counted, and told at most once a second: never one OnError per dropped event on the request path

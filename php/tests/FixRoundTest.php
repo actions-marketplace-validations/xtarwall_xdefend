@@ -412,3 +412,15 @@ T::test('F5 raw multipart PUT: an over-budget field on the raw path is NOT relea
     $infoS = Globals::build($gs, 'PUT', '/up', $headers, null, [], [], $open2, null);
     T::eq(403, $gs->decide($infoS)['respond']['status'] ?? null, 'strict: the raw over-budget field fails closed (403)');
 });
+
+// REVIEW-XD-PR113 LOW 3: probe.secret-file's path split goes through Rules::split, so a PCRE error throws RegexError (the
+// guard answers body.uninspectable) instead of a silent no-match (preg_split false: no segment checked). A fresh process:
+// this one has the split pattern cached JIT-compiled already, and a JIT-compiled pattern ignores pcre.jit=0 set later.
+T::test('fix W11C-3: a PCRE error in the secret-file path split throws RegexError, never a silent no-match', static function (): void {
+    $code = 'error_reporting(E_ALL); require ' . var_export(realpath(__DIR__ . '/../src/autoload.php'), true) . ';'
+        . ' $m = new ReflectionMethod(XDefend\Rules::class, "secretPath");'
+        . ' try { $r = $m->invoke(null, "/a/.env"); echo "returned:", var_export($r, true); }'
+        . ' catch (Throwable $e) { echo get_class($e), "|", str_contains($e->getTraceAsString(), "Rules::split") ? "split" : "other"; }';
+    $out = (string) shell_exec(escapeshellarg(PHP_BINARY) . ' -n -d pcre.jit=0 -d pcre.backtrack_limit=0 -r ' . escapeshellarg($code) . ' 2>&1');
+    T::eq('XDefend\RegexError|split', $out, 'every match runs out at once: the split throws');
+});

@@ -437,6 +437,23 @@ class ReporterTest {
         assertEquals(Console.TRAP_SOURCES, rep.kinds.size(), "rule_slammed + one slam_blocked per source until the cap");
     }
 
+    /** W11C item 18: a trap table full of attacker sources never crowds out rule_slammed for a newly applied slam */
+    @Test
+    void trapSourceCapNeverDropsRuleSlammed() {
+        Fake rep = new Fake();
+        XDefend g = XDefend.create(new Options().reporter(rep).hints(false).now(() -> 1e12).onError(e -> { }).trap(new Trap().slam(true)));
+        rep.apply(slams(slam("/admin", "GET")));
+        for (int i = 0; i < Console.TRAP_SOURCES + 10; i++) g.decide(get("/admin").ip("10." + (i >> 16 & 255) + "." + (i >> 8 & 255) + "." + (i & 255)));
+        assertEquals(Console.TRAP_SOURCES - 1, rep.kinds.stream().filter("slam_blocked"::equals).count(), "the table is full: the first rule_slammed holds one slot");
+        String id2 = "7a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d";
+        rep.apply(slams(slam("/admin", "GET"), "{\"id\":\"" + id2 + "\",\"seconds\":3600,\"path\":\"/export\",\"method\":\"GET\"}"));
+        List<String> refs = new ArrayList<>();
+        for (int i = 0; i < rep.kinds.size(); i++) if ("rule_slammed".equals(rep.kinds.get(i))) refs.add(rep.traps.get(i).ref());
+        assertEquals(List.of(SLAM_ID, id2), refs, "the new slam's notice is sent");
+        assertEquals(403, g.decide(get("/admin").ip("10.200.0.1")).respond().status(), "blocking is unaffected");
+        assertEquals(Console.TRAP_SOURCES - 1, rep.kinds.stream().filter("slam_blocked"::equals).count(), "a new attacker source is still capped");
+    }
+
     /** the core has no network code: it never imports the console artifact, java.net.http, sockets or URL connections */
     @Test
     void coreHasNoNetworkCode() throws IOException {

@@ -185,8 +185,8 @@ public sealed class DecoyGuard
 
     private const RegexOptions RX = RegexOptions.NonBacktracking | RegexOptions.CultureInvariant;
     internal const string JS_WS = @"[\x09-\x0d    -     　﻿]";
-    internal static readonly Regex BEARER = new Regex(@"^((?:[bB][eE][aA][rR][eE][rR]|[tT][oO][kK][eE][nN]))" + JS_WS + @"+([^\n\r  ]+)\z", RX);
-    internal static readonly Regex BASIC = new Regex(@"^[bB][aA][sS][iI][cC]" + JS_WS + @"+([A-Za-z0-9+/=]+)\z", RX);
+    internal static readonly Regex BEARER = new Regex(@"^((?:[bB][eE][aA][rR][eE][rR]|[tT][oO][kK][eE][nN]))" + JS_WS + @"+([^\n\r  ]+)\z", RX, Regex.InfiniteMatchTimeout);
+    internal static readonly Regex BASIC = new Regex(@"^[bB][aA][sS][iI][cC]" + JS_WS + @"+([A-Za-z0-9+/=]+)\z", RX, Regex.InfiniteMatchTimeout);
 
     internal static string pathOnly(string url)
     {
