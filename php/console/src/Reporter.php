@@ -586,7 +586,18 @@ final class Reporter implements \XDefend\Reporter
             $this->onError(new \RuntimeException('console reporter: the shared store is not usable; a console answer was not applied'));
             return;
         }
-        $ok = $this->store->update(self::PULL_RECORD, function (?array $c, bool $unusable = false) use ($t, $j, $isPull, $now): ?array {
+        // two-phase (item 26, AUTO-SEC-XD039C 3-4): the first locked update only records the watermarks and names what to
+        // apply; the guard gets the answer AFTER the store confirmed that write, so a write that fails after the closure
+        // ran (or a store that failed before it, which runs the closure on this process's memory) never applies an
+        // answer without its stored watermark. The apply itself (W12B-2, AUTO-SEC-W12B 1) runs in a second locked
+        // update of the same record, field by field only where the stored watermark is still THIS answer's time: a
+        // newer answer another worker recorded in between wins, and an older one can never be applied after it (the
+        // pull lock is held around the guard's own console-record lock, the order main always had). A crash or a busy
+        // store between the two loses one answer; the next pull carries it again (the same time is not older than its
+        // own watermark).
+        $apply = [];
+        $ok = $this->store->update(self::PULL_RECORD, function (?array $c, bool $unusable = false) use ($t, $j, $isPull, $now, &$apply): ?array {
+            $apply = [];
             if ($unusable || !empty($c['uw'])) {
                 // the stored watermarks cannot be read: this answer is NOT applied (it may be older than one already
                 // applied); its time becomes the floor for every field so an older answer in flight is refused too,
@@ -615,13 +626,7 @@ final class Reporter implements \XDefend\Reporter
                     $out['blockSeconds'] = $j['blockSeconds'];
                 }
             }
-            if ($out && $this->sink !== null) {
-                try {
-                    $this->sink->apply($out);
-                } catch (\Throwable $e) {
-                    $this->onError($e);
-                }
-            }
+            $apply = $out;
             if ($stale && $isPull && empty($c['rp'])) {
                 // a stale pull answer: pull again in 1 s instead of pullSeconds, once per pull cycle (never chained)
                 $c['rp'] = true;
@@ -637,7 +642,49 @@ final class Reporter implements \XDefend\Reporter
         });
         if (!$ok) {
             // busy past the budget (nothing ran), or the store failed after the closure ran (told by the store)
-            $this->onError(new \RuntimeException('console reporter: the shared store was busy or failed; a console answer may not have been recorded'));
+            $this->onError(new \RuntimeException('console reporter: the shared store was busy or failed; a console answer was not applied'));
+            return;
+        }
+        if (!$apply || $this->sink === null) {
+            return;
+        }
+        if ($this->store->degraded()) {
+            // the store failed before the closure ran: the watermarks are in this process's memory only
+            $this->onError(new \RuntimeException('console reporter: the shared store is not usable; a console answer was not applied'));
+            return;
+        }
+        $refused = false;
+        $did = false;
+        $ok = $this->store->update(self::PULL_RECORD, function (?array $c, bool $unusable = false) use ($t, $apply, &$refused, &$did): ?array {
+            if ($unusable || !empty($c['uw']) || $this->store->degraded()) {
+                // unreadable now, or the store failed before this ran (the closure is on this process's memory): the
+                // stored watermarks cannot be checked, so nothing is applied
+                $refused = true;
+                return null;
+            }
+            $wm = is_array($c['wm'] ?? null) ? $c['wm'] : [];
+            $now = [];
+            foreach (['mode', 'disable', 'block', 'slam'] as $f) {
+                if (array_key_exists($f, $apply) && ($wm[$f] ?? null) === $t) {
+                    $now[$f] = $apply[$f];
+                    if ($f === 'block' && array_key_exists('blockSeconds', $apply)) {
+                        $now['blockSeconds'] = $apply['blockSeconds'];
+                    }
+                }
+            }
+            if ($now) {
+                $did = true;
+                try {
+                    $this->sink->apply($now); // under the pull record's lock: no other answer is recorded or applied meanwhile
+                } catch (\Throwable $e) {
+                    $this->onError($e);
+                }
+            }
+            return null; // nothing to rewrite
+        });
+        if ($refused || (!$ok && !$did)) {
+            // busy past the budget (nothing ran), or the watermarks could not be checked: the next pull carries it again
+            $this->onError(new \RuntimeException('console reporter: the shared store was busy or not usable; a console answer was not applied'));
         }
     }
 }

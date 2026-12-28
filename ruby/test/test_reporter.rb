@@ -403,9 +403,10 @@ class TestReporter < Minitest::Test
       rep.apply({ "slam" => [slam(rule: "money.negative-amount", method: "POST")] })
       app = XDefend::Rack.new(ok, g)
       want = on ? 403 : 200
-      assert_equal want, app.call(rack_env("", "application/json", cl: nil))[0], "consumed json, option #{on}"
+      # consumed = an earlier reader drained the input (pos at its end, as on Puma), W12B item 57
+      assert_equal want, app.call(drained(rack_env('{"amount":-5}', "application/json", cl: nil)))[0], "consumed json, option #{on}"
       assert_equal want, app.call(rack_env("", "application/x-www-form-urlencoded", cl: nil, input: false))[0], "no input, option #{on}"
-      assert_equal want, app.call(rack_env("", "multipart/form-data; boundary=XyZ", cl: nil))[0], "multipart consumed, option #{on}"
+      assert_equal want, app.call(drained(rack_env("--XyZ--\r\n", "multipart/form-data; boundary=XyZ", cl: nil)))[0], "multipart consumed, option #{on}"
       parsed = rack_env("", "", cl: nil)
       parsed.delete("CONTENT_TYPE")
       parsed["rack.request.form_hash"] = { "amount" => "5" }
@@ -414,6 +415,53 @@ class TestReporter < Minitest::Test
       bare = rack_env("", "", cl: nil)
       bare.delete("CONTENT_TYPE")
       assert_equal 200, app.call(bare)[0], "no evidence, option #{on}"
+    end
+  end
+
+  def drained(env)
+    env["rack.input"].read
+    env
+  end
+
+  # W12B (0.1.10 item 57): where rack.input reports its position, the position decides, not a client header: a body an
+  # earlier reader drained (pos > 0) is refused under the option even with no Content-Type (HTTP/2 needs none), and a
+  # genuinely empty one (pos 0) is allowed even with a Content-Type; an input with no position keeps the header rule
+  def test_rack_input_position_decides_drained_versus_empty_under_the_option
+    skip "rack not installed" unless defined?(::Rack)
+    nopos = Class.new do
+      def initialize(s) = (@io = StringIO.new(s))
+      def read(*a) = @io.read(*a)
+      def gets = @io.gets
+      def each(&b) = @io.each(&b)
+      def rewind = @io.rewind
+    end
+    [true, false].each do |on|
+      g, rep = guard(fail_closed_unknown_length: on)
+      rep.apply({ "slam" => [slam(rule: "money.negative-amount", method: "POST")] })
+      app = XDefend::Rack.new(->(_env) { [200, {}, ["ok"]] }, g)
+      want = on ? 403 : 200
+      bare = drained(rack_env('{"amount":-5}', "", cl: nil))
+      bare.delete("CONTENT_TYPE")
+      assert_equal want, app.call(bare)[0], "drained, no Content-Type, option #{on}"
+      assert_equal 200, app.call(rack_env("", "application/json", cl: nil))[0], "genuinely empty, Content-Type, option #{on}"
+      e = rack_env("", "application/json", cl: nil)
+      e["rack.input"] = nopos.new("")
+      assert_equal want, app.call(e)[0], "no position: the header rule, option #{on}"
+    end
+  end
+
+  # W12B-2 (review PR #120 LOW, a pin: already true on the PR head): a no-length body an earlier reader PARTLY read (pos > 0,
+  # bytes left) gives the guard only its clean tail; with no length it is of unknown length under the option (403 under a
+  # slam, Reporter#unknown_length? on views with no length), unchanged with it off
+  def test_rack_partly_read_body_without_length_is_unknown_under_the_option
+    skip "rack not installed" unless defined?(::Rack)
+    [true, false].each do |on|
+      g, rep = guard(fail_closed_unknown_length: on)
+      rep.apply({ "slam" => [slam(rule: "money.negative-amount", method: "POST")] })
+      app = XDefend::Rack.new(->(_env) { [200, {}, ["ok"]] }, g)
+      e = rack_env('{"amount":-5,"note":"x"}', "application/json", cl: nil)
+      e["rack.input"].read(14) # an earlier reader took the negative amount; the tail is clean JSON-ish text
+      assert_equal(on ? 403 : 200, app.call(e)[0], "partly read, no length, option #{on}")
     end
   end
 

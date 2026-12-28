@@ -456,6 +456,117 @@ T::test('XD039C M4: an unreadable pull record never lets an older answer apply, 
     });
 });
 
+T::test('W12B item 26: an answer is applied only after its watermark write succeeded (a write failing after the closure applies nothing)', static function (): void {
+    CT::dir(static function (array $st): void {
+        $queue = [];
+        $break = false;
+        $net = new FakeNet(static function () use (&$queue, &$break, $st) {
+            if ($break) {
+                chmod($st['dir'], 0500); // the store's next write (the answer's watermark) fails; reads and the lock still work
+            }
+            return array_shift($queue) ?? [200, [], ''];
+        });
+        $applied = [];
+        $t = (int) floor(CT::$now / 1000);
+        $r = CT::rep($net, ['sharedState' => $st]);
+        $r->attach(new \XDefend\Sink(static function ($a) use (&$applied): void {
+            $applied[] = $a;
+        }, static function (\Throwable $e): void {
+        }));
+        $queue = [CT::answer(['mode' => 'block'], $t)];
+        $r->pull();
+        $r->drain(0.01);
+        T::eq([['mode' => 'block']], $applied, 'a healthy store: applied after the write');
+        CT::$now += 60000;
+        $break = true;
+        $queue = [CT::answer(['mode' => 'observe'], $t + 60)];
+        try {
+            $r->pull();
+            $r->drain(0.01);
+        } finally {
+            chmod($st['dir'], 0700);
+        }
+        T::eq([['mode' => 'block']], $applied, 'the answer whose watermark was not written is not applied');
+        T::ok((bool) array_filter(CT::$errors, static fn ($m) => str_contains($m, 'not applied')), 'told: ' . implode(' | ', CT::$errors));
+    });
+});
+
+T::test('W12B item 26: a failed shared store is tried again after RETRY_S (a long-lived worker backs off, never stops)', static function (): void {
+    CT::dir(static function (array $st): void {
+        $tell = [];
+        $store = new \XDefend\Console\Store(\XDefend\SharedState::fromOption($st), static function (\Throwable $e) use (&$tell): void {
+            $tell[] = $e->getMessage();
+        });
+        T::ok($store->update('xdct', static fn (?array $c) => ['n' => 1]), 'healthy write');
+        chmod($st['dir'], 0500);
+        try {
+            T::eq(false, $store->update('xdct', static fn (?array $c) => ['n' => 2]), 'the write fails after the closure ran');
+        } finally {
+            chmod($st['dir'], 0700);
+        }
+        T::ok($store->degraded(), 'degraded');
+        T::eq(1, count($tell), 'told once');
+        T::ok($store->update('xdct', static fn (?array $c) => ['n' => 3]), 'in memory while degraded');
+        T::ok($store->degraded(), 'still degraded inside RETRY_S');
+        $p = new ReflectionProperty(\XDefend\Console\Store::class, 'retryAt');
+        $p->setValue($store, microtime(true) - 1); // RETRY_S has passed
+        T::ok(!$store->degraded(), 'the shared store is tried again');
+        T::eq(1, $store->read('xdct')['n'] ?? null, 'reads the shared record again (the in-memory one was this process only)');
+    });
+});
+
+T::test('W12B-2 (AUTO-SEC-W12B 1): two reporters interleaved between the watermark write and the apply never leave an older answer applied after a newer one', static function (): void {
+    CT::dir(static function (array $st): void {
+        $t = (int) floor(CT::$now / 1000);
+        $qa = [];
+        $qb = [];
+        $netA = new FakeNet(static function () use (&$qa) {
+            return array_shift($qa) ?? [200, [], ''];
+        });
+        $netB = new FakeNet(static function () use (&$qb) {
+            return array_shift($qb) ?? [200, [], ''];
+        });
+        $b = CT::rep($netB, ['sharedState' => $st]);
+        $a = CT::rep($netA, ['sharedState' => $st]);
+        $applied = []; // [mode, signed time] in the order the guard got them
+        $when = ['block' => $t, 'observe' => $t + 60];
+        $b->attach(new \XDefend\Sink(static function ($x) use (&$applied, $when): void {
+            $applied[] = [$x['mode'], $when[$x['mode']]];
+        }, static function (\Throwable $e): void {
+        }));
+        $inA = false;
+        $a->attach(new \XDefend\Sink(static function ($x) use (&$applied, &$inA, $b, $when): void {
+            if (!$inA) {
+                // worker B, holding a NEWER verified answer, runs its whole pull between A's watermark write and A's apply
+                $inA = true;
+                $b->pull();
+                $b->drain(0.05);
+            }
+            $applied[] = [$x['mode'], $when[$x['mode']]];
+        }, static function (\Throwable $e): void {
+        }));
+        CT::$now += 60000;
+        $qa = [CT::answer(['mode' => 'block'], $t)];
+        $qb = [CT::answer(['mode' => 'observe'], $t + 60)];
+        $a->pull();
+        $a->drain(0.05);
+        T::ok($inA, 'A applied its answer');
+        for ($i = 1; $i < count($applied); $i++) {
+            T::ok($applied[$i][1] >= $applied[$i - 1][1], 'an older answer applied after a newer one: ' . json_encode($applied));
+        }
+        // the newer answer comes back on B's next pull and is the one left in force
+        $qb = [CT::answer(['mode' => 'observe'], $t + 60)];
+        $b->pull();
+        $b->drain(0.05);
+        T::eq('observe', end($applied)[0] ?? null, 'the newer policy is the one left applied: ' . json_encode($applied));
+        foreach ($applied as $i => $x) {
+            if ($i > 0) {
+                T::ok($x[1] >= $applied[$i - 1][1], 'ordered: ' . json_encode($applied));
+            }
+        }
+    });
+});
+
 // conformance/decoy-uncoalesced-cases.json (W12A item 54; JS: console/test/console-queue.test.js, Python:
 // test_w11b3_decoy_paced_wide_network_quiet_limit): a paced wide network takes at most ~1 quiet-reserve touch a second
 T::test('W12A decoy: a paced wide network takes at most ~1 quiet-reserve touch a second (decoy-uncoalesced-cases.json)', static function (): void {
