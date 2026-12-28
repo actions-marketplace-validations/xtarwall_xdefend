@@ -645,8 +645,8 @@ T::test('W12A decoy: the trip body request object (decoy-presented-cases.json me
     }
 });
 
-// forwarding (W12A presentedScheme): the PHP decoy guard is local-only and the live guard never reports a decoy hit, so
-// a wrapper does inspect() -> DecoyGuard::presented() -> DecoyReporter::trip(); the reporter then sends the header + scheme
+// forwarding (W12A presentedScheme): a wrapper outside the live guard (which reports hits itself since W13C) does
+// inspect() -> DecoyGuard::presented() -> DecoyReporter::trip(); the reporter then sends the header + scheme
 // that presented the canary. A route hit carries none.
 T::test('W12A decoy: a canary hit forwarded with DecoyGuard::presented() carries presentedHeader / presentedScheme', static function (): void {
     $value = 'ck_fwd_canary_value_12345';
