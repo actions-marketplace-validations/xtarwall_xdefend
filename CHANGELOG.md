@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Front door: agent honeytokens on the proxy (off unless `XDEFEND_HONEYTOKEN_SECRET` is set). `xdefend-front
+  mint-honeytoken openai|anthropic` mints a fake AI-model API key carrying an HMAC tag under your secret; a request
+  presenting one (any header or the target) is answered 401 with the vendor's bad-key answer, never forwarded, and
+  logged as one `decoy_hit` line with the caller's fingerprint (header order, client/SDK headers, HTTP version, TLS facts,
+  JA4 from a header you trust, connection timing), never the key. Real-shaped keys we did not mint pass untouched.
 - Front door: the AWS Lambda adapter ships in the npm package (`@xtarwall/xdefend/front/aws-lambda`, with types, and
   `@xtarwall/xdefend/front/aws-lambda/forwarder`); `import "@xtarwall/xdefend"` still loads no network code. CI runs
   `withXDefend`, the origin forwarder and Lambda@Edge from the packed tarball inside AWS's Lambda Node.js 22 runtime

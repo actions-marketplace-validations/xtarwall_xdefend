@@ -28,7 +28,7 @@ and decoys, in your own process or container, under your control. Run both.
 
 | Piece | Where | What it is |
 |---|---|---|
-| [`proxy/`](#reverse-proxy-any-host) | any host that runs a container or Node 20+ | reverse proxy + Dockerfile + compose example |
+| [`proxy/`](#reverse-proxy-any-host) | any host that runs a container or Node 20+ | reverse proxy + Dockerfile + compose example; [agent honeytokens](#agent-honeytokens-fake-ai-model-api-keys-proxy-only-off-by-default) |
 | [`auth/`](#forward-auth-the-proxy-you-already-run-asks) | behind nginx, Traefik, Caddy or Envoy (tested in CI); another proxy works only if it sends one of these four header shapes | a check endpoint your proxy asks before it forwards (same image, `XDEFEND_FRONT_MODE=auth`) |
 | [`aws-lambda/`](#aws) | AWS Lambda, API Gateway, ALB, CloudFront | `withXDefend(handler)`, an origin forwarder, a Lambda@Edge handler |
 | [`gcp/`](#google-cloud) | Cloud Run, Cloud Functions, GKE | the proxy container as a sidecar; `withXDefend(fn)` for Node functions |
@@ -220,6 +220,37 @@ proxy container for those. The Node wrappers also take `opts.env` (an object wit
 
 The image: official Node 24 LTS slim (Debian), pinned by digest, runs as the `node` user, no `npm install` (no dependencies),
 a `HEALTHCHECK` on the health path.
+
+### Agent honeytokens: fake AI-model API keys (proxy only, off by default)
+
+Plant a fake OpenAI- or Anthropic-shaped API key where an intruder or a rogue agent hunts for keys (a `.env` in a
+repository, a CI variable, a config file, an unused vault entry). When anyone presents it to **your** proxy (the front
+door in front of your own AI gateway, or any app), the request is answered `401` with the vendor's own bad-key answer,
+**never forwarded**, and one line is logged:
+
+```json
+{"xdefend":"decoy_hit","trap":"honeytoken","token":{"kind":"openai","id":"3f9a0c1d2e4b","where":"header:authorization"},"status":401,"method":"POST","path":"/v1/chat/completions","ip":"203.0.113.9","fingerprint":{"headerOrder":["host","user-agent","x-stainless-lang","authorization"],"headers":{"user-agent":"OpenAI/Python 1.55.0","x-stainless-lang":"python"},"http":"1.1","tls":null,"ja4":null,"timing":{"receivedAt":"...","connectionAgeMs":12,"requestsOnConnection":1}}}
+```
+
+```sh
+export XDEFEND_HONEYTOKEN_SECRET="$(openssl rand -base64 48)"    # 32+ characters; keep it like any secret
+npx xdefend-front mint-honeytoken openai      # or anthropic: prints {"kind","id","key"}; note where you plant each id
+```
+
+- **Nothing is stored.** Each key carries a 128-bit HMAC-SHA256 tag under your secret over its random bytes; every byte
+  looks random (no fixed marker). A real key, a guessed one, or one minted under another secret fails the tag and is
+  forwarded untouched. Rotate with `XDEFEND_HONEYTOKEN_PREVIOUS` (old secrets, comma-separated, still honoured).
+- **Where it looks:** every request header value (`Authorization: Bearer`, `x-api-key`, `api-key`, cookies, any other)
+  and the request target (query string, URL-decoded), the first 16 KB of each. Not request bodies, not upgrade
+  (WebSocket) requests.
+- **The fingerprint:** header names in the order sent (a client library's signature), the values of client and SDK
+  headers only (`user-agent`, `accept*`, `x-stainless-*`, `anthropic-version`, `openai-organization`, ...; never
+  `authorization`, `x-api-key` or `cookie`), the HTTP version, TLS protocol / cipher / ALPN / SNI when the proxy itself
+  terminates TLS, and the connection's age and request count. JA4: Node cannot see a TLS ClientHello, so set
+  `XDEFEND_HONEYTOKEN_JA4_HEADER` to the header a front end you run writes it into (for example a load balancer that
+  computes JA4), and only when that front end overwrites any client-sent copy. The key is never logged: its kind and
+  id are.
+- It answers in observe and block mode alike (a presented honeytoken is never a false positive under your own secret).
 
 ## Forward-auth: the proxy you already run asks
 

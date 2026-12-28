@@ -18,3 +18,4 @@
 !front/auth/server.js
 !front/proxy/proxy.js
 !front/proxy/server.js
+!front/proxy/honeytokens.js

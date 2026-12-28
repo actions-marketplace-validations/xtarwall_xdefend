@@ -25,9 +25,13 @@
 //     Content-Type, is marked info.unscanned), honey records (the upstream names a served honey record in one response header, which is
 //     stripped here), and the response tripwire (the upstream's response is scanned by the library's own tripwire,
 //     through a second guard with no rules; upstream responses are then asked for uncompressed).
+//   - agent honeytokens (front/proxy/honeytokens.js, off unless opts.honeytokens.secret is set): a request carrying a
+//     fake AI-model API key minted under your secret, in any header or the target, is answered 401 (the vendor's bad-key
+//     answer), never forwarded, and logged as one "decoy_hit" line with the caller's fingerprint (never the key).
 import http from "node:http";
 import https from "node:https";
 import { createLiveGuard } from "@xtarwall/xdefend";
+import { createHoneytokens, fingerprint, honeytokenAnswer } from "./honeytokens.js";
 import { stripHopByHop, fromForwardedFor, cleanIp, CLIENT_FORWARDING, logDecision, logPath, jsonLog, bodyPolicy, bodyText, bodyGate, decideViews, isBlocking, safePath, trustedChain, unscannedBody, MAX_BODY } from "../shared.js";
 
 const DEFAULT_HEALTH = "/__xdefend/health";
@@ -87,7 +91,8 @@ function heldCount(chunks, cap, hold, cs) {
  *   preserveHost?: boolean, trustForwardedHost?: boolean, inspectBody?: boolean, maxBody?: number, uninspectable?: "refuse"|"pass",
  *   oversizeBody?: "refuse"|"pass-binary"|"pass", healthPath?: string, timeoutMs?: number, bodyPeekMs?: number, tunnelIdleMs?: number,
  *   maxConnections?: number, log?: false | ((rec: object) => void), onError?: (e: unknown) => void,
- *   tripwire?: null | { markers: string[], maxScan?: number, onTimeout?: "open"|"closed", scanTimeoutMs?: number }, honey?: null | { header: string } }} opts
+ *   tripwire?: null | { markers: string[], maxScan?: number, onTimeout?: "open"|"closed", scanTimeoutMs?: number }, honey?: null | { header: string },
+ *   honeytokens?: null | { secret: string, previous?: string[], ja4Header?: string } }} opts
  */
 export function createProxy(opts = {}) {
   const up = parseUpstream(opts.upstream);
@@ -106,6 +111,10 @@ export function createProxy(opts = {}) {
   const mod = up.protocol === "https:" ? https : http;
   const agent = new mod.Agent({ keepAlive: true });
   const strict = guard.strictUploads === true;   // strict uploads: mark a body the rules could not fully read, whatever its label (onRequest)
+  // AGENT HONEYTOKENS: off unless a secret is given (a short secret throws here, at start)
+  const htok = opts.honeytokens && opts.honeytokens.secret ? createHoneytokens(opts.honeytokens) : null;
+  const ja4Header = htok && typeof opts.honeytokens.ja4Header === "string" && opts.honeytokens.ja4Header ? opts.honeytokens.ja4Header.toLowerCase() : null;
+  const conns = new WeakMap();   // socket -> { at, n }: connection age and request count for a honeytoken fingerprint
   const honeyHeader = opts.honey && typeof opts.honey.header === "string" ? opts.honey.header.toLowerCase() : null;
   // RESPONSE TRIPWIRE. Block mode: the library's own scan (guard.js wrapResponse, reached through express()), on a
   // second guard that has no rules, no rate limit and no decoys, so it never answers a request itself: it only wraps the
@@ -185,6 +194,19 @@ export function createProxy(opts = {}) {
       }
       if (req.method === "CONNECT" || !target.startsWith("/") || !safePath(target)) { answer(res, { status: 400, text: "Bad Request" }, { connection: "close" }); return; }
       const ip = clientIp(req);
+      if (htok) {
+        // a minted fake AI-model key: answered as the vendor answers a bad key, never forwarded, one decoy_hit line
+        let hit = null;
+        try { hit = htok.scan(req.headers, target); } catch (e) { onError(e); hit = null; }   // fail open
+        if (hit) {
+          const c = conns.get(req.socket);
+          let fp = null;
+          try { fp = fingerprint(req, { receivedAt: Date.now(), connectedAt: c?.at, requestsOnConnection: c?.n, ja4Header }); } catch (e) { onError(e); }
+          if (log) { try { log({ t: new Date().toISOString(), xdefend: "decoy_hit", trap: "honeytoken", token: { kind: hit.kind, id: hit.id, where: hit.where }, status: 401, method: String(req.method || "GET").slice(0, 16), path: logPath(target), ip: ip ?? null, fingerprint: fp }); } catch { /* never break a request */ } }
+          answer(res, honeytokenAnswer(hit.kind), hasBody(req) ? { connection: "close" } : {});
+          return;
+        }
+      }
       const info = { method: req.method, url: target, headers: req.headers, ip, body: undefined };
       let peek = null, views;
       // every body is read (GET too, any Content-Type): the client never decides whether the rules see it
@@ -487,7 +509,11 @@ export function createProxy(opts = {}) {
     } catch (e) { onError(e); rawAnswer(socket, { status: 502, text: "Bad Gateway" }); }
   }
 
-  const server = http.createServer(onRequest);
+  const server = http.createServer((req, res) => {
+    if (htok) { const c = conns.get(req.socket); if (c) c.n += 1; }
+    return onRequest(req, res);
+  });
+  if (htok) server.on("connection", (socket) => conns.set(socket, { at: Date.now(), n: 0 }));
   if (Number(opts.maxConnections) > 0) server.maxConnections = Number(opts.maxConnections);
   const tunnels = new Set();   // upgraded connections: the server no longer tracks them, so close() ends them itself
   const pending = new Set();   // upgrade requests still waiting on the upstream's answer: close() ends them too

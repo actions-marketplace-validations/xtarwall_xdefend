@@ -14,7 +14,7 @@ const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const NPM = process.platform === "win32" ? "npm.cmd" : "npm";
 const FRONT_FILES = [
   "front/server.js", "front/shared.js", "front/traps.js", "front/traps-core.js",
-  "front/proxy/proxy.js", "front/proxy/server.js", "front/auth/auth.js", "front/auth/server.js",
+  "front/proxy/proxy.js", "front/proxy/server.js", "front/proxy/honeytokens.js", "front/auth/auth.js", "front/auth/server.js",
   "front/aws-lambda/index.js", "front/aws-lambda/index.d.ts", "front/aws-lambda/forwarder.js",
 ];
 const cleanups = [];
