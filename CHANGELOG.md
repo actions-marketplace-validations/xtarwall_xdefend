@@ -56,8 +56,9 @@
   bounded; PHP only with an async resolver).
 - Console reporters, Python DNS slots (W11B-2, AUTO-SEC-W11B 1): calls to the same (host, port) share one in-flight
   lookup, a call waits for a lookup slot up to its deadline (it used to fail at once), and one name holds at most 2 of
-  the 4 slots. A burst of reports to a slow but healthy resolver no longer makes the policy pull fail, and a name the
-  resolver hangs on (a decoy `report_url`) cannot take the slots the console host needs.
+  the 4 slots; the policy pull also has one reserved slot of its own. A burst of reports to a slow but healthy resolver
+  no longer makes the policy pull fail, and names the resolver hangs on (decoy `report_url`s) cannot take the slots the
+  console's pull needs.
 - .NET console reporters (W11B item 25): any `ITransport` is bounded at timeout + 1 s (then status 0); `HttpTransport`
   is `IDisposable`. JVM README documents the custom `Transport` contract.
 - Rust console reporter (W11B item 23, W11B-2 AUTO-SEC-W11B 2): a reporter re-attaches to a new guard once its old guard

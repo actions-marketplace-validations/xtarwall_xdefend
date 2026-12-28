@@ -1772,3 +1772,62 @@ def test_w11b2_a_hung_name_cannot_take_the_slots_the_console_pull_needs(monkeypa
         release.set()
         srv.shutdown()
         srv.server_close()
+
+
+def test_w11b2_two_hung_names_fill_the_shared_slots_and_the_pull_still_resolves(monkeypatch):
+    """AUTO-SEC-W11B 1: two names the resolver hangs on hold 2 shared slots each (all 4); the policy pull has a reserved
+    slot of its own, so a pull to the console's healthy host still resolves and answers."""
+    import xdefend_console as xc
+    import socket as _socket
+
+    class Ok(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("content-length", "0") or 0))
+            self.send_response(200)
+            self.send_header("content-length", "0")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Ok)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_address[1]
+    real, release, hung = _socket.getaddrinfo, threading.Event(), []
+
+    def resolver(host, *a, **k):
+        if host in ("hung1.test", "hung2.test"):
+            hung.append(host)
+            release.wait(20)
+            raise _socket.gaierror(8, "hung")
+        if host == "console.test":
+            return real("127.0.0.1", *a, **k)
+        return real(host, *a, **k)
+    monkeypatch.setattr(_socket, "getaddrinfo", resolver)
+    monkeypatch.setattr(xc, "_DNS_JOIN_S", 0.0)
+    end = time.monotonic() + 5
+    while getattr(xc, "_DNS_HELD", None) and time.monotonic() < end:  # an earlier test's released lookups still ending
+        time.sleep(0.01)
+    try:
+        for name in ("hung1.test", "hung2.test"):
+            for _ in range(4):
+                try:
+                    xc._urllib_transport("http://%s:%d/r" % (name, port), {}, b"{}", 0.15)
+                except Exception:  # noqa: BLE001 - unreachable (status 0) is the expected outcome
+                    pass
+        assert len(hung) == 4, (hung, xc._DNS_HELD)  # every shared slot is held by a hung lookup
+        st = xc._urllib_transport("http://console.test:%d/api/defend/pull" % port, {"content-type": "application/json"}, b"{}", 2.0)[0]
+        assert st == 200, st
+    finally:
+        release.set()
+    try:
+        end = time.monotonic() + 5  # every slot comes back once the hung lookups end (the pull took none twice)
+        while (xc._DNS_HELD or xc._DNS_SLOTS._value != xc._DNS_THREADS) and time.monotonic() < end:
+            time.sleep(0.01)
+        assert xc._DNS_SLOTS._value == xc._DNS_THREADS and xc._DNS_PULL_SLOT._value == 1, (xc._DNS_SLOTS._value, xc._DNS_HELD)
+        st = xc._urllib_transport("http://console.test:%d/api/defend/pull" % port, {}, b"{}", 2.0)
+        assert st[0] == 200  # a pull while a shared slot is free uses (and gives back) only that one
+        time.sleep(0.05)
+        assert xc._DNS_SLOTS._value == xc._DNS_THREADS, xc._DNS_SLOTS._value
+    finally:
+        srv.shutdown()
+        srv.server_close()

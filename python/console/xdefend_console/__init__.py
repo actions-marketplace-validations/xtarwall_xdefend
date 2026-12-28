@@ -106,8 +106,9 @@ _LIVE = weakref.WeakSet()
 
 
 def _after_fork_in_child():  # pragma: no cover - runs in the forked child (tested through os.fork)
-    global _DNS_SLOTS, _DNS_LOCK, _DNS_INFLIGHT, _DNS_HELD
+    global _DNS_SLOTS, _DNS_PULL_SLOT, _DNS_LOCK, _DNS_INFLIGHT, _DNS_HELD
     _DNS_SLOTS = threading.BoundedSemaphore(_DNS_THREADS)  # the parent's lookup threads do not exist here
+    _DNS_PULL_SLOT = threading.BoundedSemaphore(1)
     _DNS_LOCK, _DNS_INFLIGHT, _DNS_HELD = threading.Lock(), {}, {}
     for r in list(_LIVE):
         try:
@@ -227,11 +228,13 @@ class _DeadlineRaw(io.RawIOBase):
 # deadline (then unreachable, status 0), so a hung resolver can never pile up threads. A lookup older than _DNS_JOIN_S
 # is not joined any more (a new call starts a fresh one when a slot is free), but one (host, port) never holds more than
 # _DNS_PER_KEY slots: a name the resolver hangs on (a decoy report_url, say) cannot take the slots the console's own
-# host needs for its pull (past the cap a call joins the newest lookup for its name).
+# host needs for its pull (past the cap a call joins the newest lookup for its name). The policy pull also has one
+# reserved slot of its own (_DNS_PULL_SLOT): with every shared slot held (several hung names) it still resolves.
 _DNS_THREADS = 4
 _DNS_PER_KEY = 2
 _DNS_JOIN_S = 30.0
 _DNS_SLOTS = threading.BoundedSemaphore(_DNS_THREADS)
+_DNS_PULL_SLOT = threading.BoundedSemaphore(1)
 _DNS_LOCK = threading.Lock()
 _DNS_INFLIGHT = {}  # (host, port) -> newest _Lookup
 _DNS_HELD = {}  # (host, port) -> slots its lookups hold
@@ -254,15 +257,22 @@ def _join_or_none(key):
     return None
 
 
-def _resolve(host, port, deadline):
-    """getaddrinfo(host, port) bounded by the call's deadline (raises TimeoutError past it); shares an in-flight lookup"""
+def _resolve(host, port, deadline, pull=False):
+    """getaddrinfo(host, port) bounded by the call's deadline (raises TimeoutError past it); shares an in-flight lookup.
+    pull = the policy pull: with every shared slot held it waits on its own reserved slot instead."""
     key = (host, port)
-    slots, lock, inflight, held = _DNS_SLOTS, _DNS_LOCK, _DNS_INFLIGHT, _DNS_HELD
+    lock, inflight, held = _DNS_LOCK, _DNS_INFLIGHT, _DNS_HELD
     with lock:
         lk = _join_or_none(key)
     if lk is None:
-        if not slots.acquire(True, max(0.0, deadline - time.monotonic())):
-            raise TimeoutError("console call deadline passed (every DNS lookup slot is held)")
+        slots = _DNS_SLOTS
+        if pull and slots.acquire(False):
+            pass  # a shared slot was free
+        else:
+            if pull:
+                slots = _DNS_PULL_SLOT
+            if not slots.acquire(True, max(0.0, deadline - time.monotonic())):
+                raise TimeoutError("console call deadline passed (every DNS lookup slot is held)")
         with lock:
             lk = _join_or_none(key)
             if lk is not None:  # another call started this lookup (or hit the cap) while we waited for a slot
@@ -272,7 +282,7 @@ def _resolve(host, port, deadline):
                 inflight[key] = lk
                 held[key] = held.get(key, 0) + 1
 
-                def look(lk=lk):
+                def look(lk=lk, slots=slots):
                     try:
                         lk.out = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
                     except BaseException as e:  # handed to the callers (or dropped when they gave up)
@@ -312,11 +322,11 @@ def _resolve(host, port, deadline):
     return out
 
 
-def _deadline_connect(deadline):
+def _deadline_connect(deadline, pull=False):
     """socket.create_connection with the lookup and every connect attempt inside the call's deadline"""
     def connect(address, timeout=None, source_address=None, *a, **k):
         err = None
-        for af, st, proto, _, sa in _resolve(address[0], address[1], deadline):
+        for af, st, proto, _, sa in _resolve(address[0], address[1], deadline, pull):
             left = deadline - time.monotonic()
             if left <= 0:
                 raise TimeoutError("console call deadline passed")
@@ -335,7 +345,7 @@ def _deadline_connect(deadline):
     return connect
 
 
-def _deadline_conn(base, deadline):
+def _deadline_conn(base, deadline, pull=False):
     class _Resp(http.client.HTTPResponse):
         def __init__(self, sock, *a, **k):
             http.client.HTTPResponse.__init__(self, sock, *a, **k)
@@ -346,13 +356,13 @@ def _deadline_conn(base, deadline):
 
         def __init__(self, *a, **k):
             base.__init__(self, *a, **k)
-            self._create_connection = _deadline_connect(deadline)  # HTTPS still wraps with server_hostname=self.host
+            self._create_connection = _deadline_connect(deadline, pull)  # HTTPS still wraps with server_hostname=self.host
     return _Conn
 
 
 class _DeadlineHTTP(urllib.request.HTTPHandler):
     def http_open(self, req):
-        return self.do_open(_deadline_conn(http.client.HTTPConnection, req.xd_deadline), req)
+        return self.do_open(_deadline_conn(http.client.HTTPConnection, req.xd_deadline, getattr(req, "xd_pull", False)), req)
 
 
 class _DeadlineHTTPS(urllib.request.HTTPSHandler):
@@ -360,7 +370,7 @@ class _DeadlineHTTPS(urllib.request.HTTPSHandler):
         kw = {"context": self._context}
         if hasattr(self, "_check_hostname"):  # Python < 3.12 passes it along; 3.12+ dropped it
             kw["check_hostname"] = self._check_hostname
-        return self.do_open(_deadline_conn(http.client.HTTPSConnection, req.xd_deadline), req, **kw)
+        return self.do_open(_deadline_conn(http.client.HTTPSConnection, req.xd_deadline, getattr(req, "xd_pull", False)), req, **kw)
 
 
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _DeadlineHTTP, _DeadlineHTTPS)
@@ -373,6 +383,7 @@ def _urllib_transport(url, headers, body, timeout_s):
     a bounded lookup thread the call stops waiting for at the deadline."""
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     req.xd_deadline = time.monotonic() + timeout_s
+    req.xd_pull = urlsplit(url).path.endswith("/api/defend/pull")  # the pull's reserved DNS slot
     try:
         res = _OPENER.open(req, timeout=timeout_s)
     except urllib.error.HTTPError as e:
