@@ -112,6 +112,13 @@
 - Docs (0.1.10 item 21, W11D): every port's README says to mount the guard outermost; a chunked body that earlier code
   partly read cannot be detected by an in-app guard.
 
+- **Rust: `Event` is now `#[non_exhaustive]`** (0.1.10 list item 29; a break, part of the next crate minor, 0.7.0). More
+  fields can then land without breaking a build. Outside the crate, `Event { .. }` no longer compiles, not even with
+  `..Default::default()`: build one with the new `Event::new(kind, action)` (or `Event::default()`) and set the pub
+  fields. Reading the fields, and the events the guard hands `on_event`, are unchanged. A `compile_fail` doctest pins it.
+- Go (API note, W11A-5 (c), REVIEW-XD-PR114-R2): `HookStats` gained a map field (`Alive`), so two `HookStats` values can
+  no longer be compared with `==` (a compile error for code that did); compare the fields you need.
+
 ## 0.1.11 (27 December 2026)
 
 Core 0.1.11 in every registry; the Rust crate is 0.6.0 (`Canary`, `DecoyHit` and `Event` gained a field, `mint` feature).
