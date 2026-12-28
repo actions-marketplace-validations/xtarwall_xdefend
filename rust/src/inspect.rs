@@ -244,6 +244,17 @@ impl Inspection {
         self.reading = Reading::Plain { kind, enc, ct, buf: Vec::new() };
     }
 
+    /// fail_closed_unknown_length on (default off): the adapter KNOWS an earlier layer took the body before the guard
+    /// (actix: Payload::None on HTTP/2, where actix-http always hands a payload; tower: an ended body whose size hint does
+    /// not prove 0 bytes, as a drained hyper Incoming passed on). Unread for a slammed body rule unless the request
+    /// declares Content-Length: 0; the header evidence is not needed (W13B, list 57).
+    #[cfg(any(feature = "actix", feature = "tower"))]
+    pub(crate) fn body_taken_upstream(&mut self) {
+        if self.guard.inspect_body && self.guard.fail_closed_unknown_length && self.content_length != Some(0) && !self.wants_body() {
+            self.drained = true;
+        }
+    }
+
     /// Whether the guard wants to read the body.
     pub fn wants_body(&self) -> bool {
         !matches!(self.reading, Reading::None)

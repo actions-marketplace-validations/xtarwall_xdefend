@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- Rust actix-web, `fail_closed_unknown_length` (XDEFEND list 57): a body an earlier middleware took on HTTP/2 is now
+  refused under a slammed body rule whatever the headers say, unless a `Content-Length: 0` declares no body
+  (actix-http always hands an HTTP/2 request a payload, so a missing one means it was consumed); before, an HTTP/2
+  client that sent neither Content-Type nor Transfer-Encoding passed. Rust tower / axum, same option, on HTTP/2 or
+  later: a body that ended before the guard read it without an exact size hint of 0 (a drained HTTP/2 `Incoming`
+  passed on; hyper gives an empty request that proof) is refused the same way, unless a `Content-Length: 0` declares
+  no body. A body that proves 0 (a tower body), HTTP/1.x on both adapters and the option off keep the header rule. The
+  JVM generic path keeps the header rule: the servlet API has no signal that tells a drained body from an empty one
+  (`rust/README.md`, `jvm/README.md` say why).
+- Rust tower: the guard's own `ReplayBody` now carries the original body's exact-0 size hint, so a second xdefend guard
+  nested inside the first no longer refuses a genuinely empty request under the option (never derived from "the
+  replay ended", so a drained body is not laundered past an inner guard). The tower "consumed" check runs on HTTP/2 or
+  later only, so a base body that ends without proving 0 (`lambda_http`'s `Body::Empty`) no longer makes an empty
+  HTTP/1 request look consumed.
+- Known limit (Rust tower, list 57): a body-size limit between a draining layer and the guard forges the exact-0 proof
+  (`http_body_util::Limited`, as tower-http's `RequestBodyLimitLayer` uses, reports exact 0 once its budget is spent),
+  so a drained HTTP/2 body of exactly the limit passes. Mount the guard outside any `RequestBodyLimitLayer`, or
+  outermost (axum's `DefaultBodyLimit` is not affected). Pinned in `rust/tests/tower_drained.rs`.
+- Docs (response tripwire residuals, Go / Rust / JVM / Worker): each remaining limit is written as a known limit with
+  why and the test that pins it (Go `Check` is never silent, JVM async goes live with `async`, the Worker's
+  `onTimeout` open / closed choice and its `scan_timeout` event).
 - Front door: Python and Go wrappers for Google Cloud Functions and Azure Functions (`front/python/xdefend_gcp.py`,
   `xdefend_azure.py`; Go module `github.com/xtarwall/xdefend/front/go`, packages `gcp` and `azure`), on the ports' own
   guards. Tested through the Python Functions Framework, azure-functions' request types and a net/http server (CI job
