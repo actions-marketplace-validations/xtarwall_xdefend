@@ -591,8 +591,10 @@ gate (one pull per `pullSeconds` for the whole app), the answer watermarks, the 
 a rule, action and source is sent, repeats inside `coalesceMs` are counted there and sent later as one batch), the retry
 queue (same event id) and the drop counts, each under its record lock with no network call inside it. Caps: 5,000
 sources waiting, 312 per /24 | /48 and 500 per /16 | /32, 256 trap events, 256 retries; decoys: 256 outstanding (16 per
-/24 | /48, 25 per /16 | /32, the last 16 for quiet networks), 5,000 coalescing windows, windowless touches 2/s per
-network (burst 4), 50/s in all, 10/s quiet reserve.
+/24 | /48, 25 per /16 | /32, the last 16 for quiet networks), 5,000 coalescing windows, windowless touches 10/s per
+/16 | /32 (burst 20, checked first), 2/s per /24 | /48 (burst 4), 50/s in all, 10/s quiet reserve (the /24 | /48 and its
+/16 | /32 both quiet; at most 1/s of it per /16 | /32). A decoy trip body may carry `request` (Sec-Fetch-Site / -Mode and,
+for a canary, `presentedHeader` / `presentedScheme` from `DecoyGuard::presented($info, $hit)`).
 
 **Long-running servers** (RoadRunner, Swoole / OpenSwoole, FrankenPHP worker mode, ReactPHP, AMPHP): one guard and
 reporter live for many requests and shutdown runs only when the worker exits, so call `$guard->drain(0.5)` (or a

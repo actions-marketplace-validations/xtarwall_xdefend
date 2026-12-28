@@ -185,38 +185,71 @@ module XDefend
     # the same, each [value, basic]: basic = it came in HTTP Basic credentials (a browser caches and resends those on
     # its own, like a cookie)
     def self.credentials_with_basic(headers, names, raw = nil)
+      credentials_presented(headers, names, raw).map { |v, basic| [v, basic] }
+    end
+
+    # the same, each [value, basic, header, scheme] (client.js credentialsOf): header = the configured header name it
+    # came in, ASCII lower-case (a repeated header's raw values too); scheme = "bearer" | "token" | "basic" | "plain"
+    def self.credentials_presented(headers, names, raw = nil)
       values = []
       names.each do |n|
-        values << (headers ? Rules.header_of(headers, n) : "")
+        header = n.to_s.downcase(:ascii)
+        values << [headers ? Rules.header_of(headers, n) : "", header]
         r = raw.is_a?(Hash) ? raw[n.downcase] : nil
-        values.concat(r) if r.is_a?(Array)
+        r.each { |x| values << [x, header] } if r.is_a?(Array)
       end
       out = []
-      values.each do |v|
+      values.each do |v, header|
         next if !v.is_a?(String) || v.empty? || v.length > 4096
         v = Rules.to_u(v)
         m = BEARER.match(v)
         if m
-          out << [Rules.js_trim(m[2]), false]
+          out << [Rules.js_trim(m[2]), false, header, m[1].downcase(:ascii)]
           next
         end
         b = BASIC.match(v)
         if b
           begin
             parts = Rules.jsplit(Rules.atob(b[1]), ":")
-            out << [parts[0], true] << [parts[1..-1].join(":"), true]
+            out << [parts[0], true, header, "basic"] << [parts[1..-1].join(":"), true, header, "basic"]
           rescue ArgumentError
             nil
           end
           next
         end
-        out << [Rules.js_trim(v), false]
+        out << [Rules.js_trim(v), false, header, "plain"]
       end
       out.reject { |x| x[0].empty? }
     end
 
-    # {"decoyId", "kind" => "route" | "canary", "basic" => true (a canary in HTTP Basic credentials: contain then never
-    # evicts or isolates for it unless the request is a same-origin script)} or nil
+    # headers a cross-site page can make a browser send without a preflight the app allows (cookies, the CORS-safelisted
+    # request headers): client.js BROWSER_SENDABLE
+    BROWSER_SENDABLE = %w[cookie accept accept-language content-language content-type].freeze
+
+    # how strongly a canary match proves a scripted use (client.js presentationRank): 0 = a header a browser cannot send on
+    # its own (x-api-key, Bearer / Token, any other header), 1 = a Basic credential, 2 = a cookie / CORS-safelisted
+    # header. The lowest rank wins; a tie keeps the first match in credential_headers order.
+    def self.presentation_rank(scheme, header)
+      return 1 if scheme == "basic"
+      BROWSER_SENDABLE.include?(header) ? 2 : 0
+    end
+
+    # the request info a report carries, with the header + scheme that presented a canary ("presentedHeader" /
+    # "presentedScheme"; a route or honey-record hit carries none): client.js presented(). The Ruby decoy guard is
+    # local-only, so a wrapper that sends touches with XDefend::Console::DecoyReporter calls
+    # reporter.trip(hit["decoyId"], XDefend::DecoyGuard.presented(info, hit)); the console can then tell a scripted canary
+    # use from one a cross-site page can make a browser send. Returns a copy (info itself is never changed).
+    def self.presented(info, hit)
+      return info unless hit.is_a?(Hash) && hit["kind"] == "canary" && hit["header"].is_a?(String)
+      (info || {}).merge("presentedHeader" => hit["header"], "presentedScheme" => hit["scheme"])
+    end
+
+    # {"decoyId", "kind" => "route" | "canary", "header", "scheme", "basic" => true (a canary in HTTP Basic credentials:
+    # contain then never evicts or isolates for it unless the request is a same-origin script), "location"} or nil. A
+    # canary hit's "header" (the configured header that presented it, lower-case) and "scheme" ("bearer" | "token" |
+    # "basic" | "plain") are client.js inspect()'s: every presented credential is checked and the strongest match is
+    # reported (presentation_rank), so a canary also sent in a header a browser cannot send on its own is never reported
+    # as its cookie / Basic copy. Pass them on with DecoyGuard.presented(info, hit).
     def inspect_request(info)
       opt = ->(k) { info[k].nil? ? info[k.to_sym] : info[k] }
       p = DecoyGuard.path_only(opt.call("path").nil? ? opt.call("url") : opt.call("path"))
@@ -236,14 +269,20 @@ module XDefend
       end
       return { "decoyId" => r, "kind" => "route" } unless r.nil?
       unless @canaries.empty?
-        DecoyGuard.credentials_with_basic(opt.call("headers"), @cred_headers, opt.call("raw_headers")).each do |c, basic|
+        best = nil
+        best_rank = 3
+        DecoyGuard.credentials_presented(opt.call("headers"), @cred_headers, opt.call("raw_headers")).each do |c, basic, header, scheme|
           m = @canaries[DecoyGuard.canary_sha256(c)]
           next unless m && m[0]
-          # location only when one was configured: an existing config (no location) gets exactly today's hit
-          hit = basic ? { "decoyId" => m[0], "kind" => "canary", "basic" => true } : { "decoyId" => m[0], "kind" => "canary" }
-          hit["location"] = m[1] unless m[1].nil?
-          return hit
+          rank = DecoyGuard.presentation_rank(scheme, header)
+          next unless rank < best_rank
+          # location only when one was configured: an existing config (no location) gets exactly today's hit fields
+          best = { "decoyId" => m[0], "kind" => "canary", "header" => header, "scheme" => scheme }
+          best["basic"] = true if basic
+          best["location"] = m[1] unless m[1].nil?
+          best_rank = rank
         end
+        return best if best
       end
       nil
     end

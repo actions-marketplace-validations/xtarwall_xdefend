@@ -455,3 +455,108 @@ T::test('XD039C M4: an unreadable pull record never lets an older answer apply, 
         }
     });
 });
+
+// conformance/decoy-uncoalesced-cases.json (W12A item 54; JS: console/test/console-queue.test.js, Python:
+// test_w11b3_decoy_paced_wide_network_quiet_limit): a paced wide network takes at most ~1 quiet-reserve touch a second
+T::test('W12A decoy: a paced wide network takes at most ~1 quiet-reserve touch a second (decoy-uncoalesced-cases.json)', static function (): void {
+    $du = json_decode((string) file_get_contents(__DIR__ . '/../../../conformance/decoy-uncoalesced-cases.json'), true);
+    foreach ($du['cases'] as $c) {
+        $t = 1000000.0;
+        $net = new FakeNet();
+        $d = new DecoyReporter(['reportUrl' => 'https://c.example/d', 'orgId' => CT::ORG, 'tripKey' => CT::trip(), 'transport' => $net,
+            'now' => static function () use (&$t): float {
+                return $t;
+            }, 'sharedState' => false, 'coalesceMs' => $du['defaults']['coalesceMs']]);
+        // the window table filled first (10 /16s x two /24s x 250), sent every 10 touches (each answered before the next,
+        // as the JS replay awaits each; never past the 16-per-/24 outstanding share)
+        $n = 0;
+        for ($w = 0; $w < 10; $w++) {
+            for ($i = 0; $i < 500; $i++) {
+                $d->trip('d', ['ip' => sprintf('10.%d.%d.%d', $w, $i < 250 ? 0 : 1, $i % 250), 'url' => '/x']);
+                if (++$n % 10 === 0) {
+                    T::ok($d->drain(0.5), 'drained');
+                }
+            }
+        }
+        T::ok($d->drain(0.5), 'drained');
+        T::eq(5000, count($net->calls), 'the window table');
+        $k = 0;
+        $flood = static function (int $m) use ($d, &$k): void {
+            for ($j = 0; $j < $m; $j++, $k++) {
+                $d->trip('d', ['ip' => sprintf('10.%d.%d.1', $k % 10, 2 + intdiv($k, 10)), 'url' => '/x']);
+            }
+            T::ok($d->drain(0.5), 'drained');
+        };
+        $flood($c['setupFlood']);
+        $sent = [];
+        for ($i = 0; $i < $c['touches']; $i++) {
+            $t += $c['everyMs'];
+            $flood($c['perStepFlood']);
+            $ip = str_replace(['{i}', '{x}'], [(string) $i, dechex($i)], $c['attacker']);
+            $before = count($net->calls);
+            $d->trip('d', ['ip' => $ip, 'url' => '/x']);
+            T::ok($d->drain(0.5), 'drained');
+            if (count($net->calls) - $before === 1) {
+                $sent[] = $i;
+            }
+        }
+        T::eq($c['sent'], $sent, $c['id']);
+    }
+});
+
+// conformance/decoy-presented-cases.json meta[]: the trip body's request object exactly (console.js requestMeta), or no
+// request key at all; request comes right after source
+T::test('W12A decoy: the trip body request object (decoy-presented-cases.json meta)', static function (): void {
+    $dp = json_decode((string) file_get_contents(__DIR__ . '/../../../conformance/decoy-presented-cases.json'), true);
+    foreach ($dp['meta'] as $c) {
+        $net = new FakeNet();
+        $d = new DecoyReporter(['reportUrl' => 'https://c.example/d', 'orgId' => CT::ORG, 'tripKey' => CT::trip(), 'transport' => $net,
+            'now' => static fn () => CT::$now, 'sharedState' => false, 'coalesceMs' => 0]);
+        $req = ['ip' => '203.0.113.9', 'headers' => $c['headers'], 'method' => 'GET', 'url' => '/x'];
+        foreach (['presentedHeader', 'presentedScheme'] as $f) {
+            if (array_key_exists($f, $c)) {
+                $req[$f] = $c[$f];
+            }
+        }
+        $d->trip('d', $req);
+        T::ok($d->drain(0.5), 'drained');
+        $raw = $net->calls[0]['body'];
+        $b = json_decode($raw, true);
+        if ($c['request'] === null) {
+            T::ok(!array_key_exists('request', $b), $c['id'] . ': no request key');
+            T::eq(['v', 'orgId', 'decoyId', 'tripId', 'observedAt', 'source'], array_keys($b), $c['id']);
+        } else {
+            T::eq($c['request'], $b['request'], $c['id']);
+            T::eq(array_keys($c['request']), array_keys($b['request']), $c['id'] . ': key order');
+            T::eq(['v', 'orgId', 'decoyId', 'tripId', 'observedAt', 'source', 'request'], array_keys($b), $c['id']);
+            T::ok(str_contains($raw, '"request":{'), $c['id'] . ': a JSON object');
+        }
+    }
+});
+
+// forwarding (W12A presentedScheme): the PHP decoy guard is local-only and the live guard never reports a decoy hit, so
+// a wrapper does inspect() -> DecoyGuard::presented() -> DecoyReporter::trip(); the reporter then sends the header + scheme
+// that presented the canary. A route hit carries none.
+T::test('W12A decoy: a canary hit forwarded with DecoyGuard::presented() carries presentedHeader / presentedScheme', static function (): void {
+    $value = 'ck_fwd_canary_value_12345';
+    $g = new \XDefend\DecoyGuard(['routes' => [['decoyId' => 'r1', 'path' => '/admin-old']],
+        'canaries' => [['decoyId' => 'c1', 'sha256' => \XDefend\DecoyGuard::canarySha256($value)]], 'credentialHeaders' => ['Cookie', 'X-Api-Key']]);
+    $net = new FakeNet();
+    $d = new DecoyReporter(['reportUrl' => 'https://c.example/d', 'orgId' => CT::ORG, 'tripKey' => CT::trip(), 'transport' => $net,
+        'now' => static fn () => CT::$now, 'sharedState' => false, 'coalesceMs' => 0]);
+    $info = ['ip' => '203.0.113.9', 'method' => 'GET', 'url' => '/app', 'headers' => ['cookie' => $value, 'x-api-key' => $value, 'sec-fetch-site' => 'cross-site']];
+    $hit = $g->inspect($info);
+    T::eq(['decoyId' => 'c1', 'kind' => 'canary', 'header' => 'x-api-key', 'scheme' => 'plain'], $hit);
+    $d->trip($hit['decoyId'], \XDefend\DecoyGuard::presented($info, $hit));
+    $route = ['ip' => '203.0.113.10', 'method' => 'GET', 'url' => '/admin-old', 'headers' => []];
+    $rhit = $g->inspect($route);
+    T::eq($route, \XDefend\DecoyGuard::presented($route, $rhit), 'a route hit: info unchanged');
+    $d->trip($rhit['decoyId'], \XDefend\DecoyGuard::presented($route, $rhit));
+    T::ok($d->drain(0.5), 'drained');
+    $by = [];
+    foreach ($net->calls as $call) {
+        $by[$call['json']['decoyId']] = $call['json'];
+    }
+    T::eq(['fetchSite' => 'cross-site', 'presentedHeader' => 'x-api-key', 'presentedScheme' => 'plain'], $by['c1']['request']);
+    T::ok(!array_key_exists('request', $by['r1']), 'a route hit: no request key');
+});

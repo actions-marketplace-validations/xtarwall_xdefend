@@ -130,7 +130,7 @@ class TestContain < Minitest::Test
     assert_equal %w[evict isolate rotate], run.call(bearer.merge("referer" => "https://shop.example/a", "host" => "shop.example"), "203.0.113.77")
     assert_equal %w[evict isolate rotate], run.call(bearer, "203.0.113.78")
     assert_equal %w[evict isolate rotate], run.call(basic.merge(SAME), "203.0.113.79")
-    assert_equal({ "decoyId" => "d-canary", "kind" => "canary", "basic" => true }, decoys.inspect_request(req("1.2.3.4", "/", basic)))
+    assert_equal({ "decoyId" => "d-canary", "kind" => "canary", "header" => "authorization", "scheme" => "basic", "basic" => true }, decoys.inspect_request(req("1.2.3.4", "/", basic)))
   end
 
   def test_item4_identities_whole_never_collide_and_over_long_refused
