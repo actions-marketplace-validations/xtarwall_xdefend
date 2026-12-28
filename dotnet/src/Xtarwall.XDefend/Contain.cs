@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -13,7 +14,7 @@ namespace Xtarwall.XDefend;
 internal static class Contain
 {
     internal const int SeenMax = 10000; // per hook: the dedupe table never grows past this (oldest key leaves first)
-    /// <summary>per hook: the calls running at once; past it a call is not started (settable so tests can lower it)</summary>
+    /// <summary>per hook: the calls holding a running slot; past it a call is not started (settable so tests can lower it)</summary>
     internal static int LiveMax = 256;
     /// <summary>all kinds, per guard: the SYNCHRONOUS hooks running at once (each holds a dedicated thread it cannot be
     /// cancelled off); past it a call is not started (settable so tests can lower it)</summary>
@@ -23,6 +24,13 @@ internal static class Contain
     internal static int SyncRotateReserve = 8;
     /// <summary>a rotate still in flight after this long no longer holds its key: a new canary may rotate it again</summary>
     internal const double RotatingTtlMs = 600_000;
+    /// <summary>per hook, calls really unfinished (stalled ones whose slot the 600 s reclaim freed included) stay under
+    /// AliveFactor x LiveMax, and unfinished synchronous hook threads under AliveFactor x SyncMax; at either a hook is
+    /// not started (onError told; the block / tarpit / mark itself still applies: never fail open)</summary>
+    internal const int AliveFactor = 4;
+    private static readonly System.Diagnostics.Stopwatch Mono = System.Diagnostics.Stopwatch.StartNew();
+    /// <summary>a monotonic millisecond reading for slot age</summary>
+    internal static double MonoMs() => Mono.Elapsed.TotalMilliseconds;
     /// <summary>starts one hook task: an async hook on the shared pool, a synchronous one on its own dedicated thread
     /// (LongRunning), so a blocked sync hook never pins ThreadPool threads (settable so a test can make a start fail)</summary>
     internal static Func<Func<Task>, bool, Task> Start = DefaultStart;
@@ -189,9 +197,30 @@ internal static class Contain
         private readonly Dictionary<string, LinkedList<string>> order = new Dictionary<string, LinkedList<string>>();
         private readonly Dictionary<string, double[]> win = new Dictionary<string, double[]>();
         private readonly HashSet<string> rotated = new HashSet<string>();
-        /// <summary>key -> its in-flight mark (the object is the mark's identity; At = when it was taken)</summary>
-        private readonly Dictionary<string, Fly> rotating = new Dictionary<string, Fly>();
+        /// <summary>kind + NUL + key -> its in-flight mark, every kind (the object is the mark's identity; At = when it was
+        /// taken): an evict / isolate still running past DedupeSeconds is not started again either</summary>
+        private readonly Dictionary<string, Fly> inflight = new Dictionary<string, Fly>();
+        private static string Fk(string kind, string key) => kind + "\0" + key;
         private readonly Dictionary<string, int> live = new Dictionary<string, int>();
+        /// <summary>each running call's slot (live, and the sync counts for a sync hook): whoever removes it frees the
+        /// slot (the call's end, or the 600 s reclaim in start), so a late end never frees a slot twice and stalled hooks
+        /// never hold every slot for good</summary>
+        private readonly HashSet<Slot> slots = new HashSet<Slot>();
+
+        private sealed class Slot
+        {
+            internal string Kind;
+            internal double At;
+            internal bool Sync, Other;
+        }
+        /// <summary>per hook: calls really unfinished (+1 at the reservation, -1 only when the task ends or fails to
+        /// start; the reclaim never lowers it); syncAlive = unfinished synchronous hook threads, all kinds</summary>
+        internal readonly Dictionary<string, int> alive = new Dictionary<string, int>();
+        private int syncAlive;
+        /// <summary>the sync evict / isolate threads among syncAlive: under AliveFactor x (SyncMax - SyncRotateReserve), so
+        /// stalled ones never take the alive room kept for a sync rotate (AUTO-SEC-W11A item 14)</summary>
+        private int syncOtherAlive;
+        internal readonly Func<double> slotNow;
         private int running, syncRunning, syncOther; // syncOther = the sync evict / isolate hooks among syncRunning
 
         private sealed class Fly
@@ -199,10 +228,13 @@ internal static class Contain
             internal readonly double At;
             internal Fly(double at) { At = at; }
         }
-        internal int called, deduped, dropped, failed;
+        internal int called, deduped, dropped, failed, rearmed;
 
-        internal Hooks(Trap t, Action<Exception> onErr, Func<double> now)
+        internal Hooks(Trap t, Action<Exception> onErr, Func<double> now) : this(t, onErr, now, now) { }
+
+        internal Hooks(Trap t, Action<Exception> onErr, Func<double> now, Func<double> slotNow)
         {
+            this.slotNow = slotNow ?? now;
             trap = t;
             keys = Table(t.keys);
             comps = Table(t.components);
@@ -259,14 +291,11 @@ internal static class Contain
             bool go = false;
             lock (gate)
             {
-                if (kind == "rotate")
+                if (kind == "rotate" && rotated.Contains(key)) { deduped++; return false; }
+                if (inflight.TryGetValue(Fk(kind, key), out Fly f))
                 {
-                    if (rotated.Contains(key)) { deduped++; return false; }
-                    if (rotating.TryGetValue(key, out Fly f))
-                    {
-                        if (t - f.At < RotatingTtlMs) { deduped++; return false; }
-                        stale = key; // a hung rotate: its mark expired; replaced below only if this call goes ahead
-                    }
+                    if (t - f.At < RotatingTtlMs) { deduped++; return false; }
+                    stale = key; // a hung call: its mark expired; replaced below only if this call goes ahead
                 }
                 if (seen[kind].TryGetValue(key, out double last) && t - last < dedupeMs) { deduped++; return false; }
                 double[] w = win[kind];
@@ -283,12 +312,15 @@ internal static class Contain
                     }
                     seen[kind][key] = t;
                     order[kind].AddLast(key);
-                    if (kind == "rotate") rotating[key] = new Fly(t);
+                    inflight[Fk(kind, key)] = new Fly(t);
+                    if (stale != null) rearmed++;
                     called++;
                     go = true;
                 }
             }
-            if (go && stale != null) onErr(new TimeoutException("live guard: contain rotate for " + stale + " still in flight after " + (long)(RotatingTtlMs / 1000) + "s; its mark expired, so a new canary may rotate it again"));
+            if (go && stale != null) onErr(new TimeoutException(kind == "rotate"
+                ? "live guard: contain rotate for " + stale + " still in flight after " + (long)(RotatingTtlMs / 1000) + "s; its mark expired, so a new canary may rotate it again"
+                : "live guard: contain " + kind + " for " + stale + " still in flight after " + (long)(RotatingTtlMs / 1000) + "s; its mark expired, so it is started again"));
             if (go) return true;
             onErr(new InvalidOperationException("live guard: contain " + kind + " cap (" + (long)perMinute + " a minute) reached; hook not called"));
             return false;
@@ -306,11 +338,9 @@ internal static class Contain
         {
             lock (gate)
             {
-                if (kind == "rotate")
-                {
-                    if (fly == null || (rotating.TryGetValue(key, out Fly cur) && ReferenceEquals(cur, fly))) rotating.Remove(key);
-                    if (ok) rotated.Add(key);
-                }
+                string k = Fk(kind, key);
+                if (fly == null || (inflight.TryGetValue(k, out Fly cur) && ReferenceEquals(cur, fly))) inflight.Remove(k);
+                if (ok && kind == "rotate") rotated.Add(key);
                 if (!ok && countFail) failed++;
             }
         }
@@ -366,20 +396,65 @@ internal static class Contain
             bool sync = Sync(c.Kind);
             bool other = sync && c.Kind != "rotate";
             Fly fly = null;
+            double at;
+            try
+            {
+                at = slotNow(); // read outside the lock (the clock may be app code)
+            }
+            catch (Exception)
+            {
+                at = double.PositiveInfinity; // a broken clock: the slot is held until the call ends, as before
+            }
+            var slot = new Slot { Kind = c.Kind, At = at, Sync = sync, Other = other };
+            var freed = new List<string>();
+            string refuse = null;
             lock (gate)
             {
-                if (live[c.Kind] >= LiveMax)
-                    throw new InvalidOperationException("live guard: " + LiveMax + " contain " + c.Kind + " hooks still running; " + c.Kind + " hook not started");
-                if (sync && syncRunning >= SyncMax)
-                    throw new InvalidOperationException("live guard: " + SyncMax + " synchronous contain hooks still running (each holds its own thread); " + c.Kind + " hook not started");
                 int otherMax = Math.Max(0, SyncMax - Math.Max(0, SyncRotateReserve));
-                if (other && syncOther >= otherMax)
-                    throw new InvalidOperationException("live guard: " + otherMax + " synchronous evict / isolate hooks still running (each holds its own thread; " + (SyncMax - otherMax) + " of the " + SyncMax + " sync slots are kept for rotate); " + c.Kind + " hook not started");
-                live[c.Kind]++;
-                running++;
-                if (sync) syncRunning++;
-                if (other) syncOther++;
-                if (c.Kind == "rotate") rotating.TryGetValue(c.Key, out fly);
+                if (live[c.Kind] >= LiveMax || (sync && syncRunning >= SyncMax) || (other && syncOther >= otherMax))
+                {
+                    // at a cap: calls started RotatingTtlMs ago or more free their slots (they may still be running)
+                    foreach (Slot s in slots.Where(x => at - x.At >= RotatingTtlMs).ToList())
+                    {
+                        free(s);
+                        freed.Add(s.Kind);
+                    }
+                }
+                if (live[c.Kind] >= LiveMax)
+                    refuse = "live guard: " + LiveMax + " contain " + c.Kind + " hooks still running; " + c.Kind + " hook not started";
+                else if (sync && syncRunning >= SyncMax)
+                    refuse = "live guard: " + SyncMax + " synchronous contain hooks still running (each holds its own thread); " + c.Kind + " hook not started";
+                else if (other && syncOther >= otherMax)
+                    refuse = "live guard: " + otherMax + " synchronous evict / isolate hooks still running (each holds its own thread; " + (SyncMax - otherMax) + " of the " + SyncMax + " sync slots are kept for rotate); " + c.Kind + " hook not started";
+                else if (alive.TryGetValue(c.Kind, out int a) && a >= AliveFactor * LiveMax)
+                    refuse = "live guard: " + (AliveFactor * LiveMax) + " contain " + c.Kind + " hook calls still alive (stalled ones included); " + c.Kind + " hook not started (the containment itself still applies)";
+                else if (other && syncOtherAlive >= AliveFactor * otherMax)
+                    refuse = "live guard: " + (AliveFactor * otherMax) + " synchronous evict / isolate hook threads still alive (stalled ones included; the rest of the " + (AliveFactor * SyncMax) + " are kept for rotate); " + c.Kind + " hook not started (the containment itself still applies)";
+                else if (sync && syncAlive >= AliveFactor * SyncMax)
+                    refuse = "live guard: " + (AliveFactor * SyncMax) + " synchronous contain hook threads still alive (stalled ones included); " + c.Kind + " hook not started (the containment itself still applies)";
+                else
+                {
+                    alive[c.Kind] = (alive.TryGetValue(c.Kind, out int a2) ? a2 : 0) + 1;
+                    if (sync) syncAlive++;
+                    if (other) syncOtherAlive++;
+                    live[c.Kind]++;
+                    running++;
+                    if (sync) syncRunning++;
+                    if (other) syncOther++;
+                    slots.Add(slot);
+                    inflight.TryGetValue(Fk(c.Kind, c.Key), out fly);
+                }
+            }
+            // the freed slots are told once per kind (with the count), after the start decision (AUTO-SEC-W11A item 8)
+            Action tellFreed = () =>
+            {
+                foreach (var g in freed.GroupBy(k => k))
+                    onErr(new InvalidOperationException("live guard: " + g.Count() + " contain " + g.Key + " hook call(s) have not returned after " + (long)(RotatingTtlMs / 1000) + " s; their running slots are freed (the calls may still be running)"));
+            };
+            if (refuse != null)
+            {
+                tellFreed();
+                throw new InvalidOperationException(refuse);
             }
             var cts = new CancellationTokenSource();
             Task task;
@@ -396,22 +471,25 @@ internal static class Contain
             {
                 lock (gate)
                 {
-                    live[c.Kind]--;
+                    if (slots.Contains(slot)) free(slot);
+                    unalive(c.Kind, sync, other);
                     running--;
-                    if (sync) syncRunning--;
-                    if (other) syncOther--;
                     Monitor.PulseAll(gate);
                 }
                 cts.Dispose();
+                tellFreed();
                 throw;
             }
-            int settled = 0, timedOut = 0;
+            tellFreed();
+            // one state decides once (REVIEW-XD-PR85: settle vs timeout counted one failure twice): 0 running, 1 ended,
+            // 2 timed out (counted failed by the timer; the late end counts nothing)
+            int state = 0;
             Timer timer = null;
             try
             {
                 timer = new Timer(_ =>
                 {
-                    if (Volatile.Read(ref settled) != 0 || Interlocked.Exchange(ref timedOut, 1) != 0) return;
+                    if (Interlocked.CompareExchange(ref state, 2, 0) != 0) return;
                     lock (gate) failed++;
                     onErr(new TimeoutException("live guard: contain " + c.Kind + " hook still running after " + (long)timeoutMs + "ms; counted failed and its token cancelled"));
                     try { cts.Cancel(); } catch (Exception) { /* disposed: it already ended */ }
@@ -423,23 +501,38 @@ internal static class Contain
             }
             task.ContinueWith(t =>
             {
-                Volatile.Write(ref settled, 1);
+                bool late = Interlocked.CompareExchange(ref state, 1, 0) == 2;
                 timer?.Dispose();
                 bool ok = t.Status == TaskStatus.RanToCompletion;
-                bool late = Volatile.Read(ref timedOut) != 0;
                 if (t.IsFaulted) onErr(t.Exception?.GetBaseException() ?? new InvalidOperationException("live guard: contain " + c.Kind + " hook failed"));
                 else if (t.IsCanceled && !late) onErr(new OperationCanceledException("live guard: contain " + c.Kind + " hook was cancelled"));
                 done(c.Kind, c.Key, fly, ok, !late); // a timed-out call was already counted failed
                 lock (gate)
                 {
-                    live[c.Kind]--;
+                    if (slots.Contains(slot)) free(slot);
+                    unalive(c.Kind, sync, other); // this call really ended: once
                     running--;
-                    if (sync) syncRunning--;
-                    if (other) syncOther--;
                     Monitor.PulseAll(gate);
                 }
                 cts.Dispose();
             }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
+
+        /// <summary>one call really ended or never started (under gate): its alive counts</summary>
+        private void unalive(string kind, bool sync, bool other)
+        {
+            alive[kind]--;
+            if (sync) syncAlive--;
+            if (other) syncOtherAlive--;
+        }
+
+        /// <summary>frees one call's slot (under gate): live and its sync counts</summary>
+        private void free(Slot s)
+        {
+            slots.Remove(s);
+            live[s.Kind]--;
+            if (s.Sync) syncRunning--;
+            if (s.Other) syncOther--;
         }
 
         /// <summary>waits up to ms for every hook started so far to end (tests; never the request path)</summary>
@@ -461,7 +554,22 @@ internal static class Contain
         internal IReadOnlyDictionary<string, object> Stats()
         {
             lock (gate)
-                return new Dictionary<string, object> { ["called"] = called, ["deduped"] = deduped, ["dropped"] = dropped, ["failed"] = failed };
+            {
+                // alive: per kind, calls really unfinished (stalled ones included); saturated: some kind (or the sync-thread
+                // ceiling, or its evict / isolate share) is at its alive ceiling, so new calls of it are not started until
+                // calls return (the block / tarpit / mark still applies). The same shape in every port (decision 11+12 (a)).
+                var al = new Dictionary<string, object>();
+                bool sat = false;
+                foreach (string k in new[] { "evict", "rotate", "isolate" })
+                {
+                    int n = alive.TryGetValue(k, out int v) ? v : 0;
+                    al[k] = n;
+                    if (n >= AliveFactor * LiveMax) sat = true;
+                }
+                int otherMax = Math.Max(0, SyncMax - Math.Max(0, SyncRotateReserve));
+                if (syncAlive >= AliveFactor * SyncMax || (otherMax > 0 && syncOtherAlive >= AliveFactor * otherMax)) sat = true;
+                return new Dictionary<string, object> { ["called"] = called, ["deduped"] = deduped, ["dropped"] = dropped, ["failed"] = failed, ["rearmed"] = rearmed, ["alive"] = al, ["saturated"] = sat };
+            }
         }
     }
 

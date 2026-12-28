@@ -1098,14 +1098,21 @@ app.get("/api/customers/:id", (req, res) => {
   an id that is not a string or number (a UUID object: use `String()`) is not used, and `onError` is told once.
 - **Your hook can fail; the request does not.** Hooks are never awaited on the request path; a throw or a rejection
   goes to `onError` and the request is answered as it would have been. Each hook call runs on its own, so a stalled
-  hook never holds back a later one; at most 256 calls of each hook that have not timed out run at once (stalled evicts
-  never block a rotate; past that a call is not started, counted failed, `onError` told, and its dedupe entry freed so
-  a later hit retries). A hook promise not settled after `trap.hookTimeoutMs` (default 30,000, 10 to 300,000) is
-  counted failed and frees its slot, but it keeps running: a promise cannot be cancelled, so hooks that always hang
-  pile up (up to `maxPerMinute` a minute). Give your hook its own timeout too. A rotate still running holds its key
-  reference for at most 600 s; after that the next canary starts the rotate again (`onError` told) while the earlier
-  call may still be running, and the earlier call's late end never frees the new call's hold. In a Worker the hook promises are handed to
+  hook never holds back a later one; at most 256 calls of each hook are pending at once, timed-out ones included
+  (stalled evicts never block a rotate; past that a call is not started, counted failed, `onError` told, and its dedupe
+  entry freed so a later hit retries). A hook promise not settled after `trap.hookTimeoutMs` (default 30,000, 10 to
+  300,000) is counted failed, but it keeps running and keeps its slot until it settles or for 600 s at most: a promise
+  cannot be cancelled, so a hook that always hangs holds at most 256 slots, and 600 s after a call started its slot is
+  freed (`onError` told; the call itself may still be running), so stalled hooks never stop new containments for good.
+  The real bound on pending calls: at most 1,024 of each hook (4 x 256, stalled ones whose slot was freed included);
+  past that the hook is not started (`onError` told) while the block itself still applies. Slot age runs on a
+  monotonic clock (a wall-clock step never frees slots early).
+  Give your hook its own timeout too. A call still running (evict, rotate or isolate) holds its key for at most 600 s, so a hook running past
+  `dedupeSeconds` is not started again for the same identity, component or key reference meanwhile. After 600 s the next hit starts it
+  again (`onError` told, `contain().hooks.rearmed` counted; same counter in every port) while the earlier call may still
+  be running, and the earlier call's late end never frees the new call's hold. In a Worker the hook promises are handed to
   `waitUntil` before any tarpit delay, so a client that hangs up cannot cancel an evict or a rotate.
+- **Saturation (every port the same):** hooks must use I/O timeouts; past 4 x the slot max still-running calls (4 x 256 per hook kind), that hook kind is not started until calls return (each refusal goes to `onError`); the block / tarpit / mark still applies. `contain().hooks` shows it: `alive` (per kind: evict, rotate, isolate; stalled calls included) and `saturated` (true while a kind is at that ceiling).
 - **Rate-limited.** Each (hook, key) fires at most once per `trap.dedupeSeconds` (default 300; evict is keyed by the
   identity: a SHA-256 of the length-prefixed whole values, the same key the other ports use; stamped when the hook
   starts; isolate by the component), and each hook at most `trap.maxPerMinute` times a minute (default 30; one

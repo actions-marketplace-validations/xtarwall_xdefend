@@ -16,7 +16,9 @@ require "digest"
 #   is over IDENTITY_MAX_BYTES bytes is refused (no identity: nothing evicted or isolated) and reported to on_error.
 #
 # Hooks never run on the request path and run independently: each hook call gets its own Thread, so a stalled hook
-# never holds back a later one. At most LIVE_MAX calls of EACH hook run at once (stalled evicts never block a rotate);
+# never holds back a later one. At most LIVE_MAX calls of EACH hook hold a running slot (stalled evicts never block a
+# rotate; a call still running after ROTATING_MS frees its slot) and at most ALIVE_FACTOR x LIVE_MAX threads are alive
+# at once, stalled ones included (past that a hook is not started; the block itself still applies);
 # a thread cannot be stopped safely in Ruby (Timeout raises into arbitrary code), so give your hook its own timeout. A
 # raise goes to on_error and never changes the answer; a call that cannot start (its running limit reached, or
 # Thread.new raising) is counted failed, frees its dedupe entry (a later hit retries) and goes to on_error.
@@ -29,7 +31,9 @@ module XDefend
     SEEN_MAX = 10_000          # per hook: the dedupe table never grows past this (oldest key leaves first)
     IDENTITY_MAX_BYTES = 4096  # a user_id / session_id longer than this (UTF-8 bytes) is refused, never cut short
     ROTATING_MS = 600_000      # an in-flight rotate holds its key at most this long (as PHP's ROTATING_TTL); then stale
-    LIVE_MAX = 256             # per hook: its threads running at once; past this a call is not started (failed)
+    LIVE_MAX = 256             # per hook: its threads holding a running slot; past this a call is not started (failed)
+    ALIVE_FACTOR = 4           # per hook: threads really alive (reclaimed stalled ones included) stay under 4 x LIVE_MAX;
+                               # at it a hook is not started (on_error told; the block / tarpit / mark still applies)
     HOOKS = %w[identify on_evict on_rotate on_isolate].freeze
     CAMEL = { "identify" => "identify", "on_evict" => "onEvict", "on_rotate" => "onRotate", "on_isolate" => "onIsolate",
               "keys" => "keys", "components" => "components", "isolate_on_route" => "isolateOnRoute",
@@ -221,9 +225,10 @@ module XDefend
     class Hooks
       attr_reader :identify, :keys, :components, :route_isolate
 
-      def initialize(trap, on_error, now)
+      def initialize(trap, on_error, now, slot_now = now)
         @on_error = on_error
         @now = now
+        @slot_clock = slot_now # slot age: monotonic unless the app injected its own clock
         @hooks = { "evict" => Contain.get(trap, "on_evict"), "rotate" => Contain.get(trap, "on_rotate"),
                    "isolate" => Contain.get(trap, "on_isolate") }
         @identify = Contain.get(trap, "identify")
@@ -238,12 +243,19 @@ module XDefend
         @dedupe_ms = Contain.clamp(Contain.get(trap, "dedupe_seconds"), 300, 10, 86_400) * 1000
         @per = @hooks.keys.to_h { |k| [k, { seen: {}, win_at: -Float::INFINITY, win_n: 0 }] }
         @rotated = {}
-        @rotating = {}
+        @inflight = {} # [kind, key] -> this call's own hold (every kind; ROTATING_MS stale bound)
         @type_warned = false
         @lock = Mutex.new
         @live = {} # thread -> kind
+        # thread -> [kind, start ms]: its running slot. Whoever deletes it frees the slot (the call's end, or the 600 s
+        # reclaim in start), so a late return never frees a slot twice and stalled hooks never hold all LIVE_MAX
+        @slots = {}
         @live_n = @hooks.keys.to_h { |k| [k, 0] }
-        @called = @deduped = @dropped = @failed = 0
+        # this hook's threads really alive: +1 at the reservation, -1 only when the thread ends (or never started);
+        # the reclaim never lowers it
+        @alive_n = @hooks.keys.to_h { |k| [k, 0] }
+        @live_max = LIVE_MAX # an ivar so tests can lower it
+        @called = @deduped = @dropped = @failed = @rearmed = 0
         @spawn = ->(&blk) { Thread.new(&blk) } # replaced in tests to prove a start failure is cleaned up
       end
 
@@ -264,8 +276,10 @@ module XDefend
           st = @per[kind]
           last = st[:seen][k]
           # a thread that never returns must not block rotation for good: a hold older than ROTATING_MS is stale
-          held = kind == "rotate" ? @rotating[k] : nil
-          if kind == "rotate" && (@rotated.key?(k) || (held && t - held[:at] < ROTATING_MS))
+          # (every kind: an evict / isolate still running past dedupe_seconds is not started again; a stale hold is
+          # re-armed and counted in "rearmed")
+          held = @inflight[[kind, k]]
+          if (kind == "rotate" && @rotated.key?(k)) || (held && t - held[:at] < ROTATING_MS)
             @deduped += 1
             return false
           end
@@ -282,15 +296,15 @@ module XDefend
             st[:seen].delete(k)
             st[:seen].delete(st[:seen].first[0]) if st[:seen].size >= SEEN_MAX
             st[:seen][k] = t
-            if kind == "rotate"
-              stale = held
-              @rotating[k] = { at: t } # this call's own hold: only it frees it (done compares identity)
-            end
+            stale = held
+            @rearmed += 1 if stale
+            @inflight[[kind, k]] = { at: t } # this call's own hold: only it frees it (done compares identity)
             @called += 1
           end
         end
         if stale
-          @on_error.call(RuntimeError.new("live guard: a contain rotate of this key reference has not returned after #{((t - stale[:at]) / 1000).round} s; started again (the earlier call may still be running)"))
+          what = { "rotate" => "key reference", "evict" => "identity" }.fetch(kind, "component")
+          @on_error.call(RuntimeError.new("live guard: a contain #{kind} of this #{what} has not returned after #{((t - stale[:at]) / 1000).round} s; started again (the earlier call may still be running)"))
         end
         if full
           @on_error.call(RuntimeError.new("live guard: contain #{kind} cap (#{@per_minute} a minute) reached; hook not called"))
@@ -340,26 +354,72 @@ module XDefend
         end
       end
 
+      # order: reclaim (count only), slot cap, alive ceiling, reserve + start; then the freed slots are told ONCE (with
+      # the count). Everything after the reservation is under ensure with a started flag, so a raise, a throw or
+      # Thread#kill can never leak it (AUTO-SEC-W11A item 8)
       def start(kind, key, args)
-        @lock.synchronize do
-          raise RuntimeError, "live guard: #{LIVE_MAX} contain #{kind} hooks still running; #{kind} hook not started" if @live_n[kind] >= LIVE_MAX
-          @live_n[kind] += 1
-        end
-        hold = kind == "rotate" ? @lock.synchronize { @rotating[key.to_s] } : nil # taken just now, on this thread
+        at = slot_now
+        freed = 0
+        refuse = nil
+        reserved = started = false
         th = nil
+        alive_max = ALIVE_FACTOR * @live_max
+        @lock.synchronize do
+          if @live_n[kind] >= @live_max # at the cap: calls started ROTATING_MS ago or more free their slots
+            @slots.delete_if do |_th, (k, t0)|
+              next false unless k == kind && at - t0 >= ROTATING_MS
+
+              @live_n[kind] -= 1
+              freed += 1
+              true
+            end
+          end
+          if @live_n[kind] >= @live_max
+            refuse = "live guard: #{@live_max} contain #{kind} hooks still running; #{kind} hook not started"
+          elsif @alive_n[kind] >= alive_max
+            refuse = "live guard: #{alive_max} contain #{kind} hook calls still alive (stalled ones included); #{kind} hook not started (the containment itself still applies)"
+          else
+            @live_n[kind] += 1
+            @alive_n[kind] += 1
+            reserved = true
+          end
+        end
         begin
+          raise RuntimeError, refuse if refuse
+
+          hold = @lock.synchronize { @inflight[[kind, key.to_s]] } # taken just now, on this thread
           gate = Queue.new
           th = @spawn.call do
             gate.pop # registered in @live first
             run_one(kind, key, args, hold)
           end
           raise RuntimeError, "live guard: contain #{kind} hook not started" unless th.is_a?(Thread)
-          @lock.synchronize { @live[th] = kind }
+
+          @lock.synchronize do
+            @live[th] = kind
+            @slots[th] = [kind, at]
+          end
+          started = true
           gate << true
-        rescue Exception # rubocop:disable Lint/RescueException
-          @lock.synchronize { @live_n[kind] -= 1 }
-          raise
+        ensure
+          if reserved && !started
+            @lock.synchronize do
+              @live.delete(th) if th
+              @slots.delete(th) if th
+              @live_n[kind] -= 1
+              @alive_n[kind] -= 1
+            end
+          end
+          tell_freed(kind, freed)
         end
+      end
+
+      def tell_freed(kind, freed)
+        return if freed.zero?
+
+        @on_error.call(RuntimeError.new("live guard: #{freed} contain #{kind} hook call(s) have not returned after #{ROTATING_MS / 1000} s; their running slots are freed (the calls may still be running)"))
+      rescue Exception # rubocop:disable Lint/RescueException -- a report never undoes a start or leaks a reservation
+        nil
       end
 
       def run_one(kind, key, args, hold = nil)
@@ -378,8 +438,16 @@ module XDefend
         done(kind, key, ok, hold)
       ensure
         @lock.synchronize do
-          @live_n[kind] -= 1 if @live.delete(Thread.current)
+          @alive_n[kind] -= 1 if @live.delete(Thread.current)
+          @live_n[kind] -= 1 if @slots.delete(Thread.current)
         end
+      end
+
+      # the start time of a slot (ms); a broken clock: held until the call ends, as before
+      def slot_now
+        Float(@slot_clock.call)
+      rescue StandardError
+        Float::INFINITY
       end
 
       def not_started(kind, key, err)
@@ -392,10 +460,9 @@ module XDefend
       # ROTATING_MS and was started again never frees the newer call's hold
       def done(kind, key, ok, hold = nil)
         @lock.synchronize do
-          if kind == "rotate"
-            @rotating.delete(key) if hold.nil? || @rotating[key].equal?(hold)
-            @rotated[key] = true if ok
-          end
+          fk = [kind, key.to_s]
+          @inflight.delete(fk) if hold.nil? || @inflight[fk].equal?(hold)
+          @rotated[key] = true if kind == "rotate" && ok
           @failed += 1 unless ok
         end
       end
@@ -412,7 +479,13 @@ module XDefend
       end
 
       def stats
-        @lock.synchronize { { "called" => @called, "deduped" => @deduped, "dropped" => @dropped, "failed" => @failed } }
+        # alive: per kind, calls really unfinished (stalled ones included); saturated: some kind is at its alive ceiling,
+        # so its new calls are not started until calls return. The same shape in every port (decision 11+12 (a)).
+        @lock.synchronize do
+          alive = %w[evict rotate isolate].to_h { |k| [k, @alive_n.fetch(k, 0)] }
+          { "called" => @called, "deduped" => @deduped, "dropped" => @dropped, "failed" => @failed, "rearmed" => @rearmed,
+            "alive" => alive, "saturated" => alive.values.any? { |v| v >= ALIVE_FACTOR * @live_max } }
+        end
       end
     end
 

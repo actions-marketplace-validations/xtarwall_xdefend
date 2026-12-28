@@ -129,10 +129,11 @@ itself. Same rules as the JS / Python / Go guards:
 - **Identities** reach `onEvict` whole; a value over 4096 UTF-8 bytes is refused (reported). The evict dedupe key is
   SHA-256 of the length-prefixed values, the same key as Python's.
 - **Limits:** each (hook, key) at most once per `dedupeSeconds` (300); each hook at most `maxPerMinute` (30) calls a
-  minute; at most 256 calls of EACH hook running at once (stalled evicts never block a rotate); a hook that cannot be
-  started is counted failed, its dedupe entry freed and `onError` told. A rotate still in flight after 600 s no longer
+  minute; at most 256 calls of EACH hook running at once (stalled evicts never block a rotate; a call still running 600 s after it started frees its slot, onError told, so stalled hooks never stop containment for good); a hook that cannot be
+  started is counted failed, its dedupe entry freed and `onError` told. At most 4 x that many calls of each hook are alive at once, stalled ones whose slot was freed included: past that the hook is not started (onError told) while the block itself still applies. Slot age runs on a monotonic clock. A rotate still in flight after 600 s no longer
   holds its key (`onError` told): a new canary may rotate it again. Every hook runs on its own, never on the request
   path; an error goes to `onError` and never changes the answer.
+- **Saturation (every port the same):** hooks must use I/O timeouts; past 4 x the slot max still-running calls (4 x 256 per hook kind), that hook kind is not started until calls return (each refusal goes to `OnError`); the block / tarpit / mark still applies. `ContainStats()["hooks"]` (also counting the synchronous-thread ceiling and its evict / isolate share) shows it: `alive` (per kind: evict, rotate, isolate; stalled calls included) and `saturated` (true while a kind is at that ceiling).
 - **Tarpit:** a decoy route's 404 and an already-blocked source's 403 wait `delayMs` (5000, 0..30000) first, at most
   `maxConcurrent` (32) at once and at most ONE per source (an IPv6 address by its /64, IPv4-mapped as IPv4); no free
   slot = no wait (fail open). A canary's 401 is never delayed.

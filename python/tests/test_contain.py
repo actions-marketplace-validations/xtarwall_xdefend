@@ -3,6 +3,7 @@
 # hook errors never touch the request; per-hook dedupe and per-minute caps; rotate once per process; no hook on a later
 # request from the blocked source; the tarpit is bounded (delay and concurrency), fails open, and a cancel frees the slot.
 import asyncio
+import os
 import threading
 import time
 
@@ -479,7 +480,7 @@ def test_item2_create_task_failure_marks_failed_and_clears_the_rotating_mark():
             g.decide(req("203.0.113.170", "/", {"authorization": "Bearer " + CANARY}))
         finally:
             loop.create_task = real
-        assert g.contain()["hooks"]["failed"] == 1 and not g._contain._rotating and not g._contain._live
+        assert g.contain()["hooks"]["failed"] == 1 and not g._contain._inflight and not g._contain._live
         g.decide(req("203.0.113.171", "/", {"authorization": "Bearer " + CANARY}))
         await g._contain.drain_async(5)
         return n[0]
@@ -681,7 +682,7 @@ def test_item8_async_hook_cancelled_before_it_starts_frees_its_marks():
         await asyncio.sleep(0)
         await asyncio.sleep(0)
         c = g._contain
-        assert c.stats()["failed"] == 1 and not c._rotating and not c._live and "k" not in c._per["rotate"]["seen"]
+        assert c.stats()["failed"] == 1 and not c._inflight and not c._live and "k" not in c._per["rotate"]["seen"]
         g.decide(req("203.0.113.251", "/", {"authorization": "Bearer " + CANARY}))
         await c.drain_async(5)
         return n[0]
@@ -722,7 +723,7 @@ def test_item9_async_hooks_have_a_time_limit(monkeypatch):
         g.decide(req("203.0.113.30", "/", {"authorization": "Bearer " + CANARY}))
         await g._contain.drain_async(5)
         c = g._contain
-        assert c.stats()["failed"] == 1 and not c._rotating and not c._live
+        assert c.stats()["failed"] == 1 and not c._inflight and not c._live
         clock[0] += 301000  # a timed-out rotate is a failed one: retried after the dedupe window, like a raise
         g.decide(req("203.0.113.31", "/", {"authorization": "Bearer " + CANARY}))
         await c.drain_async(5)
@@ -773,7 +774,7 @@ def test_xd026b_identify_raising_a_base_exception_still_rotates_and_frees_rotati
         g.decide(req("198.51.100.40", "/x", {"authorization": "Bearer " + CANARY}))
     settle(g)
     assert rec.plain() == [("rotate", "stripe-live")]
-    assert not g._contain._rotating
+    assert not g._contain._inflight
 
 
 def test_xd026c_m2_a_rotate_thread_that_never_returns_holds_its_key_600_s_at_most():
@@ -887,3 +888,167 @@ def test_forked_child_gets_fresh_tarpit_and_contain_locks():
     while tp.active and time.monotonic() < deadline:
         time.sleep(0.01)
     assert tp.stats()["active"] == 0  # the parent's own wait ended and freed its slot
+
+
+def test_w11a_item2_5_an_evict_still_running_is_not_started_again_and_a_stale_hold_rearms():
+    """W11A items 2 + 5: evict / isolate take the in-flight hold rotate had; a hold older than 600 s re-arms
+    (onError told, stats()["rearmed"] counted, the same counter in every port)."""
+    clock, errors, n = [0.0], [], [0]
+    gate, started = threading.Event(), threading.Semaphore(0)
+
+    def stuck(who, ctx):
+        n[0] += 1
+        started.release()
+        gate.wait(10)
+    g = guard(errors=errors, now=lambda: clock[0], trap={
+        "identify": lambda info: {"user_id": "u", "session_id": "s"}, "on_evict": stuck, "dedupe_seconds": 10})
+
+    def hit(ip):
+        g.decide(req(ip, "/admin/backup.zip", SAME))
+    hit("203.0.113.140")
+    assert started.acquire(timeout=5)
+    clock[0] = 60000.0  # past dedupe_seconds, the first evict still running
+    hit("203.0.113.141")
+    assert n[0] == 1, "no second evict of the same identity while the first is still running"
+    assert g.contain()["hooks"]["rearmed"] == 0
+    clock[0] = 700000.0
+    hit("203.0.113.142")
+    assert started.acquire(timeout=5)
+    assert n[0] == 2 and g.contain()["hooks"]["rearmed"] == 1
+    assert any("contain evict" in str(e) and "has not returned after 700 s; started again" in str(e) for e in errors)
+    gate.set()
+    settle(g)
+
+
+def test_w11a2_stalled_hooks_free_their_slots_after_600s(monkeypatch):
+    """AUTO-SEC-W11A item 1: hooks that never return must not stop containment for good; a late return never frees a
+    slot twice"""
+    from xdefend import contain as cm
+    monkeypatch.setattr(cm, "LIVE_MAX", 2)
+    clock, release, ran, errs = [1000000.0], threading.Event(), [], []
+
+    def evict(who, ctx):
+        ran.append(who["session_id"])
+        release.wait(10)
+
+    g = guard(errors=errs, now=lambda: clock[0], trap={"identify": lambda r: {"session_id": r["headers"].get("x-session")},
+                                                      "on_evict": evict})
+    hit = lambda n, s: g.decide(req("198.18.0.%d" % n, "/admin/backup.zip", dict(SAME, **{"x-session": s})))
+    try:
+        hit(1, "s1")
+        hit(2, "s2")
+        hit(3, "refused")
+        assert any("evict hook not started" in str(e) for e in errs), "2 stalled hooks hold both slots"
+        clock[0] += 600001.0
+        hit(4, "fresh")
+        deadline = time.time() + 2
+        while "fresh" not in ran and time.time() < deadline:
+            time.sleep(0.01)
+        assert "fresh" in ran, "600 s later the stalled calls' slots are freed: a new containment runs"
+        # W11A-3 (c): told once per start, with the count (was one on_error per slot)
+        assert sum("2 contain evict hook call(s) have not returned after 600 s; their running slots are freed" in str(e) for e in errs) == 1
+    finally:
+        release.set()
+    settle(g)
+    c = g._contain
+    assert c._live_n["evict"] == 0 and not c._slots, "the late returns freed nothing twice"
+    release.clear()
+    hit(5, "n1")
+    hit(6, "n2")
+    before = sum("evict hook not started" in str(e) for e in errs)
+    hit(7, "over")
+    try:
+        assert sum("evict hook not started" in str(e) for e in errs) == before + 1, "the cap still holds"
+    finally:
+        release.set()
+    settle(g)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_w11a2_identity_slots_are_free_in_a_forked_child():
+    """item 15 (REVIEW-XD-PR91): identity slots held by the parent's threads must not stay taken in a forked child"""
+    from xdefend import guard as gm
+    g = guard()
+    g._identity_slots = threading.BoundedSemaphore(gm.IDENTITY_THREAD_SLOTS)
+    while g._identity_slots.acquire(False):
+        pass
+    pid = os.fork()
+    if pid == 0:  # pragma: no cover - the child
+        os._exit(0 if g._identity_slots.acquire(False) else 1)
+    _, status = os.waitpid(pid, 0)
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, "the child got the parent's taken identity slots"
+
+
+def test_w11a3_b_alive_ceiling_refuses_the_hook_but_the_block_applies(monkeypatch):
+    """AUTO-SEC-W11A item 5: a reclaimed slot's thread is still alive; at ALIVE_FACTOR * LIVE_MAX alive a hook is not
+    started (reported) while the block for a NEW source still applies; late returns never decrement twice"""
+    from xdefend import contain as cm
+    monkeypatch.setattr(cm, "LIVE_MAX", 2)
+    clock, release, ran, errs, n = [1000000.0], threading.Event(), [], [], [0]
+
+    def evict(who, ctx):
+        ran.append(who["session_id"])
+        release.wait(10)
+
+    g = guard(errors=errs, now=lambda: clock[0], trap={"identify": lambda r: {"session_id": r["headers"].get("x-session")},
+                                                      "on_evict": evict, "max_per_minute": 1000})
+
+    def hit(s):
+        n[0] += 1
+        ip = "198.18.%d.%d" % (n[0] >> 8, n[0] & 255)
+        g.decide(req(ip, "/admin/backup.zip", dict(SAME, **{"x-session": s})))
+        return ip
+
+    def fill(tag):
+        for r in range(4):
+            hit("%s%d-0" % (tag, r))
+            hit("%s%d-1" % (tag, r))
+            clock[0] += 600001.0
+
+    try:
+        fill("a")
+        deadline = time.time() + 3
+        while len(ran) < 8 and time.time() < deadline:
+            time.sleep(0.01)
+        assert len(ran) == 8
+        # W11A-5 (c) (decision 11+12 (a)): the saturated state is visible in stats, per kind
+        assert g.contain()["hooks"]["alive"] == {"evict": 8, "rotate": 0, "isolate": 0}
+        assert g.contain()["hooks"]["saturated"] is True
+        ip = hit("over")
+        time.sleep(0.1)
+        assert "over" not in ran, "8 threads still alive: the hook is not started"
+        assert any("8 contain evict hook calls still alive (stalled ones included); evict hook not started" in str(e) for e in errs)
+        assert g.decide(req(ip, "/"))["respond"]["status"] == 403, "the block for that NEW source still applies"
+    finally:
+        release.set()
+    settle(g)
+    c = g._contain
+    assert c._alive_n["evict"] == 0 and c._live_n["evict"] == 0 and not c._live, "late returns decremented once each"
+    assert g.contain()["hooks"]["alive"] == {"evict": 0, "rotate": 0, "isolate": 0}, "the returns cleared alive"
+    assert g.contain()["hooks"]["saturated"] is False
+
+
+def test_w11a3_d_slot_age_is_monotonic(monkeypatch):
+    """a wall-clock step forward never frees running slots (no injected clock: slot age is time.monotonic)"""
+    from xdefend import contain as cm
+    monkeypatch.setattr(cm, "LIVE_MAX", 2)
+    release, ran, errs = threading.Event(), [], []
+
+    def evict(who, ctx):
+        ran.append(who["session_id"])
+        release.wait(10)
+
+    g = guard(errors=errs, trap={"identify": lambda r: {"session_id": r["headers"].get("x-session")}, "on_evict": evict})
+    hit = lambda n, s: g.decide(req("198.18.0.%d" % n, "/admin/backup.zip", dict(SAME, **{"x-session": s})))
+    try:
+        hit(1, "s1")
+        hit(2, "s2")
+        real = time.time
+        monkeypatch.setattr(time, "time", lambda: real() + 700.0)
+        hit(3, "after-step")
+        time.sleep(0.1)
+        assert "after-step" not in ran, "the wall clock jumped 700 s but no slot is 600 s old on the monotonic clock"
+    finally:
+        monkeypatch.setattr(time, "time", real)
+        release.set()
+    settle(g)

@@ -606,3 +606,119 @@ test("XD026C (REVIEW-XD-PR84 M2): a rotate that never settles holds its key for 
   await hit("198.51.100.114");
   assert.equal(rotations, 2, "rotated once it returned: never again");
 });
+
+test("W11A item 2/5: an evict still running is not started again after dedupeSeconds; a hold older than 600 s re-arms (stats.rearmed)", async (t) => {
+  keepAlive(t);
+  let clock = 0, n = 0;
+  const releases = [], errors = [];
+  const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), now: () => clock, onError: (e) => errors.push(e), trap: {
+    identify: () => ({ userId: "u", sessionId: "s" }), onEvict: () => { n++; return new Promise((r) => releases.push(r)); }, hookTimeoutMs: 300_000, dedupeSeconds: 10 } });
+  const tasks = [];
+  tasks.push(...(await g.decide(req("203.0.113.120", "/admin/backup.zip", sameSite))).tasks);
+  await tick(); await tick();
+  assert.equal(n, 1);
+  clock = 60_000;  // past dedupeSeconds, the first evict still running
+  tasks.push(...(await g.decide(req("203.0.113.121", "/admin/backup.zip", sameSite))).tasks);
+  await tick(); await tick();
+  assert.equal(n, 1, "no second evict of the same identity while the first is still running");
+  assert.equal(g.contain().hooks.rearmed, 0);
+  clock = 700_000;  // the hold is stale (600 s): started again, onError told, counted
+  tasks.push(...(await g.decide(req("203.0.113.122", "/admin/backup.zip", sameSite))).tasks);
+  await tick(); await tick();
+  assert.equal(n, 2);
+  assert.equal(g.contain().hooks.rearmed, 1);
+  assert.ok(errors.some((e) => /contain evict .*has not returned after 700 s; started again/.test(e.message)));
+  for (const r of releases) r();
+  await Promise.all(tasks);
+});
+
+test("W11A item 3: a timed-out JS hook keeps its running slot until its promise settles (at most 256 stalled)", async (t) => {
+  keepAlive(t);
+  const errors = [];
+  const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), onError: (e) => errors.push(e), trap: {
+    identify: (r) => ({ userId: r.headers["x-session"] ?? null, sessionId: r.headers["x-session"] ?? null }), onEvict: () => new Promise(() => {}),
+    hookTimeoutMs: 10, maxPerMinute: 1000 } });
+  const tasks = [];
+  for (let i = 0; i < 256; i++) tasks.push(...(await g.decide(req(`203.0.${114 + (i >> 8)}.${i & 255}`, "/admin/backup.zip", { ...sameSite, "x-session": `t${i}` }))).tasks);
+  await Promise.all(tasks);
+  assert.equal(g.contain().hooks.failed, 256, "all 256 timed out");
+  await Promise.all((await g.decide(req("203.0.120.1", "/admin/backup.zip", { ...sameSite, "x-session": "t-extra" }))).tasks);
+  assert.equal(g.contain().hooks.failed, 257);
+  assert.ok(errors.some((e) => /256 contain evict hooks still running/.test(e.message)), "the 257th is refused while 256 stalled promises still run");
+});
+
+test("W11A-2 (AUTO-SEC-W11A item 1): stalled hooks free their running slots after 600 s, so a new containment acts again; a late settle never frees a slot twice", async (t) => {
+  keepAlive(t);
+  const errors = [], ran = [], releases = [];
+  let clock = 1_000_000;
+  const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), now: () => clock, onError: (e) => errors.push(e.message), trap: {
+    identify: (r) => ({ userId: r.headers["x-session"] ?? null, sessionId: r.headers["x-session"] ?? null }),
+    onEvict: (who) => { ran.push(who.sessionId); return new Promise((r) => releases.push(r)); }, hookTimeoutMs: 10, maxPerMinute: 1000 } });
+  const hit = async (n, session) => Promise.all((await g.decide(req(`198.18.${n >> 8}.${n & 255}`, "/admin/backup.zip", { ...sameSite, "x-session": session }))).tasks);
+  for (let i = 0; i < 256; i++) await hit(i, `s${i}`);
+  await hit(256, "refused-now");
+  assert.ok(!ran.includes("refused-now"), "the 257th is refused while 256 stalled hooks hold every slot");
+  clock += 600_001;
+  await hit(257, "fresh");
+  assert.ok(ran.includes("fresh"), "600 s later the stalled calls' slots are freed: a new containment for another identity runs");
+  // W11A-3 (c): the freed slots are told once per start, with the count (was one onError per slot)
+  assert.equal(errors.filter((e) => /256 contain evict hook call\(s\) have not returned after 600 s; their running slots are freed/.test(e)).length, 1);
+  for (const r of releases.splice(0, 256)) r(); // the 256 stalled promises settle late: their slots are already free
+  await tick(); await tick();
+  for (let i = 0; i < 255; i++) await hit(300 + i, `n${i}`);
+  assert.ok(ran.includes("n254"), "255 more fit next to 'fresh'");
+  await hit(600, "over");
+  assert.ok(!ran.includes("over"), "a late settle freed nothing twice: the 257th running call is refused again");
+  for (const r of releases) r();
+});
+
+test("W11A-3 (b): reclaimed stalled hooks are still counted alive; at 4 x 256 pending a hook is not started (reported) while a block for a NEW source still applies; late settles never double-decrement", async (t) => {
+  keepAlive(t);
+  const errors = [], ran = [], releases = [];
+  let clock = 1_000_000, n = 0;
+  const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), now: () => clock, onError: (e) => errors.push(e.message), trap: {
+    identify: (r) => ({ userId: r.headers["x-session"] ?? null, sessionId: r.headers["x-session"] ?? null }),
+    onEvict: (who) => { ran.push(who.sessionId); return new Promise((r) => releases.push(r)); }, hookTimeoutMs: 10, maxPerMinute: 1000 } });
+  const ipOf = (i) => `198.${18 + (i >> 16)}.${(i >> 8) & 255}.${i & 255}`;
+  const hit = async (session) => { const i = n++; const d = await g.decide(req(ipOf(i), "/admin/backup.zip", { ...sameSite, "x-session": session })); await Promise.all(d.tasks); return ipOf(i); };
+  const fill = async (tag) => { for (let r = 0; r < 4; r++) { for (let i = 0; i < 256; i++) await hit(`${tag}${r}-${i}`); clock += 600_001; } };
+  await fill("a");
+  assert.equal(ran.length, 1024, "4 rounds of 256 stalled hooks, each round's slots reclaimed after 600 s");
+  // W11A-5 (c) (decision 11+12 (a)): the saturated state is visible in stats, per kind
+  assert.deepEqual(g.contain().hooks.alive, { evict: 1024, rotate: 0, isolate: 0 });
+  assert.equal(g.contain().hooks.saturated, true);
+  const overIp = await hit("over");
+  assert.ok(!ran.includes("over"), "1,024 calls still pending: the hook is not started");
+  assert.ok(errors.some((e) => /1024 contain evict hook calls still alive \(stalled ones included\); evict hook not started/.test(e)), "refusal reported");
+  const after = await g.decide(req(overIp, "/"));
+  assert.equal(after.respond && after.respond.status, 403, "the block for that NEW source still applies (never fail open)");
+  for (const r of releases.splice(0)) r();
+  await tick(); await tick();
+  assert.deepEqual(g.contain().hooks.alive, { evict: 0, rotate: 0, isolate: 0 }, "the returns cleared alive");
+  assert.equal(g.contain().hooks.saturated, false, "and saturated");
+  clock += 600_001;
+  await fill("b");
+  assert.equal(ran.filter((x) => x.startsWith("b")).length, 1024, "after the late settles 1,024 fit again");
+  const before = errors.filter((e) => /calls still alive/.test(e)).length;
+  await hit("over2");
+  assert.ok(!ran.includes("over2"), "late settles never decremented twice: the ceiling holds at exactly 1,024");
+  assert.equal(errors.filter((e) => /calls still alive/.test(e)).length, before + 1);
+  for (const r of releases) r();
+});
+
+test("W11A-3 (d): slot age runs on a monotonic clock: a wall-clock step forward never frees running slots", async (t) => {
+  keepAlive(t);
+  const realNow = Date.now; let skew = 0;
+  Date.now = () => realNow() + skew;
+  t.after(() => { Date.now = realNow; });
+  const ran = [], releases = [];
+  const g = createLiveGuard({ mode: "block", contain: true, decoys: await decoys(), onError: () => {}, trap: {
+    identify: (r) => ({ userId: r.headers["x-session"] ?? null, sessionId: r.headers["x-session"] ?? null }),
+    onEvict: (who) => { ran.push(who.sessionId); return new Promise((r) => releases.push(r)); }, hookTimeoutMs: 10, maxPerMinute: 1000 } });
+  const hit = async (i, session) => Promise.all((await g.decide(req(`198.18.${i >> 8}.${i & 255}`, "/admin/backup.zip", { ...sameSite, "x-session": session }))).tasks);
+  for (let i = 0; i < 256; i++) await hit(i, `s${i}`);
+  skew += 700_000;
+  await hit(300, "after-step");
+  assert.ok(!ran.includes("after-step"), "the wall clock jumped 700 s but no slot is 600 s old on the monotonic clock");
+  for (const r of releases) r();
+});

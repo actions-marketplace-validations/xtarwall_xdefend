@@ -14,6 +14,8 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -25,12 +27,15 @@ final class Contain {
     private Contain() {}
 
     static final int SEEN_MAX = 10000; // per hook: the dedupe table never grows past this (oldest key leaves first)
-    /** a rotate still in flight after this long no longer holds its key: a new canary may rotate it again */
+    /** a call still in flight after this long no longer holds its key (every kind): a new hit may run it again */
     static final double ROTATING_TTL_MS = 600_000;
     /** the sync (thread-holding) tarpit cap: default 1, never above this */
     static final int SYNC_MAX_HARD = 8;
-    /** per hook: the calls running at once; past it a call is not started (non-final so tests can lower it) */
+    /** per hook: the calls holding a running slot; past it a call is not started (non-final so tests can lower it) */
     static volatile int liveMax = 256;
+    /** per hook: threads really alive (stalled ones whose slot the 600 s reclaim freed included) stay under
+     *  ALIVE_FACTOR x liveMax; at it a hook is not started (onError told; the block / tarpit / mark still applies) */
+    static final int ALIVE_FACTOR = 4;
     /** makes each hook thread (non-final so a test can make a start fail) */
     static volatile ThreadFactory threads = r -> {
         Thread t = new Thread(r, "xdefend-contain");
@@ -217,13 +222,28 @@ final class Contain {
         private final Map<String, LinkedHashMap<String, Double>> seen = new HashMap<>();
         private final Map<String, double[]> win = new HashMap<>(); // kind -> {windowStart, count}
         private final Set<String> rotated = new HashSet<>();
-        /** key -> its in-flight mark (the object is the mark's identity; at = when it was taken) */
-        private final Map<String, Fly> rotating = new HashMap<>();
+        /** kind + NUL + key -> its in-flight mark, every kind (the object is the mark's identity; at = when it was taken):
+         *  an evict / isolate still running past dedupeSeconds is not started again either */
+        private final Map<String, Fly> inflight = new HashMap<>();
         private final Map<String, Integer> live = new HashMap<>();
         private final Set<Thread> running = new HashSet<>();
-        int called, deduped, dropped, failed;
+        /** each running call's slot in live (thread -> kind + start ms): whoever removes it frees the slot (the call's
+         *  end, or the 600 s reclaim in start), so a late return never frees a slot twice and stalled hooks never hold
+         *  all liveMax for good */
+        private final Map<Thread, Fly> slots = new HashMap<>();
+        private final Map<Thread, String> slotKind = new HashMap<>();
+        /** per hook: threads really alive (+1 at start, -1 only when the thread ends or never starts; never by the reclaim) */
+        final Map<String, Integer> alive = new HashMap<>();
+        /** slot age clock: monotonic (System.nanoTime) unless the app injected its own now */
+        final DoubleSupplier slotNow;
+        int called, deduped, dropped, failed, rearmed;
 
         Hooks(Trap t, Consumer<Throwable> onErr, DoubleSupplier now) {
+            this(t, onErr, now, now);
+        }
+
+        Hooks(Trap t, Consumer<Throwable> onErr, DoubleSupplier now, DoubleSupplier slotNow) {
+            this.slotNow = slotNow;
             trap = t;
             keys = table(t.keys);
             comps = table(t.components);
@@ -262,14 +282,12 @@ final class Contain {
             double t = now.getAsDouble();
             boolean capped, stale = false;
             synchronized (this) {
-                if (kind.equals("rotate")) {
-                    Fly f = rotating.get(key);
-                    if (rotated.contains(key) || (f != null && t - f.at < ROTATING_TTL_MS)) {
-                        deduped++;
-                        return false;
-                    }
-                    stale = f != null; // a hung rotate: its mark expired; replaced below only if this call goes ahead
+                Fly f = inflight.get(fk(kind, key));
+                if ((kind.equals("rotate") && rotated.contains(key)) || (f != null && t - f.at < ROTATING_TTL_MS)) {
+                    deduped++;
+                    return false;
                 }
+                stale = f != null; // a hung call: its mark expired; replaced below only if this call goes ahead
                 LinkedHashMap<String, Double> s = seen.get(kind);
                 Double last = s.get(key);
                 if (last != null && t - last < dedupeMs) {
@@ -292,12 +310,15 @@ final class Contain {
                         it.remove();
                     }
                     s.put(key, t);
-                    if (kind.equals("rotate")) rotating.put(key, new Fly(t));
+                    inflight.put(fk(kind, key), new Fly(t));
+                    if (stale) rearmed++;
                     called++;
                 }
             }
             if (stale && !capped) {
-                onErr.accept(new IllegalStateException("live guard: contain rotate for " + key + " still in flight after " + (long) (ROTATING_TTL_MS / 1000) + "s; its mark expired, so a new canary may rotate it again"));
+                onErr.accept(new IllegalStateException(kind.equals("rotate")
+                        ? "live guard: contain rotate for " + key + " still in flight after " + (long) (ROTATING_TTL_MS / 1000) + "s; its mark expired, so a new canary may rotate it again"
+                        : "live guard: contain " + kind + " for " + key + " still in flight after " + (long) (ROTATING_TTL_MS / 1000) + "s; its mark expired, so it is started again"));
             }
             if (capped) {
                 onErr.accept(new IllegalStateException("live guard: contain " + kind + " cap (" + (long) perMinute + " a minute) reached; hook not called"));
@@ -314,13 +335,14 @@ final class Contain {
             }
         }
 
-        /** a call ended: its own rotate mark goes (fly null = whatever mark the key has; a newer mark taken after this one
-         *  expired stays); ok = rotated for good; failed counted unless already counted */
+        private static String fk(String kind, String key) { return kind + '\0' + key; }
+
+        /** a call ended: its own in-flight mark goes (fly null = whatever mark the key has; a newer mark taken after this
+         *  one expired stays); ok = a rotate rotated for good; failed counted unless already counted */
         private synchronized void done(String kind, String key, Fly fly, boolean ok, boolean countFail) {
-            if (kind.equals("rotate")) {
-                if (fly == null || rotating.get(key) == fly) rotating.remove(key);
-                if (ok) rotated.add(key);
-            }
+            String k = fk(kind, key);
+            if (fly == null || inflight.get(k) == fly) inflight.remove(k);
+            if (ok && kind.equals("rotate")) rotated.add(key);
             if (!ok && countFail) failed++;
         }
 
@@ -362,7 +384,10 @@ final class Contain {
         }
 
         private void start(Call c) {
-            final AtomicBoolean settled = new AtomicBoolean(false), timedOut = new AtomicBoolean(false);
+            // one state decides once (REVIEW-XD-PR85: settle vs timeout counted one failure twice): 0 running, 1 ended,
+            // 2 timed out (counted failed by the timer; the body's late end counts nothing)
+            final AtomicInteger state = new AtomicInteger(0);
+            final AtomicReference<ScheduledFuture<?>> timeout = new AtomicReference<>();
             final Thread[] self = new Thread[1];
             final Fly[] fly = new Fly[1];
             Runnable body = () -> {
@@ -374,46 +399,103 @@ final class Contain {
                 } catch (Throwable e) {
                     onErr.accept(e instanceof RuntimeException ? e : new IllegalStateException("live guard: contain " + c.kind + " hook failed: " + e, e));
                 } finally {
-                    settled.set(true);
-                    done(c.kind, c.key, fly[0], ok, !timedOut.get()); // a timed-out call was already counted failed
+                    boolean first = state.compareAndSet(0, 1);
+                    ScheduledFuture<?> sf = timeout.get();
+                    if (sf != null) sf.cancel(false); // never left in the shared timer queue for up to timeoutMs
+                    done(c.kind, c.key, fly[0], ok, first); // a timed-out call was already counted failed
                     synchronized (this) {
-                        live.put(c.kind, live.get(c.kind) - 1);
-                        running.remove(self[0]);
+                        if (slots.remove(self[0]) != null) live.put(c.kind, live.get(c.kind) - 1);
+                        slotKind.remove(self[0]);
+                        if (running.remove(self[0])) alive.merge(c.kind, -1, Integer::sum); // this thread really ends: once
                         notifyAll();
                     }
                 }
             };
-            Thread th;
-            synchronized (this) {
-                if (live.get(c.kind) >= liveMax) {
-                    throw new IllegalStateException("live guard: " + liveMax + " contain " + c.kind + " hooks still running; " + c.kind + " hook not started");
-                }
-                th = threads.newThread(body);
-                if (th == null) throw new IllegalStateException("live guard: contain " + c.kind + " hook not started: no thread");
-                self[0] = th;
-                if (c.kind.equals("rotate")) fly[0] = rotating.get(c.key);
-                live.put(c.kind, live.get(c.kind) + 1);
-                running.add(th);
+            double at;
+            try {
+                at = slotNow.getAsDouble(); // read outside the lock (the clock may be app code)
+            } catch (Throwable e) {
+                at = Double.POSITIVE_INFINITY; // a broken clock: the slot is held until the call ends, as before
             }
+            Thread th = null;
+            int freed = 0;
+            boolean full;
+            String refuse = null;
+            final int aliveMax = ALIVE_FACTOR * liveMax;
+            synchronized (this) {
+                if (live.get(c.kind) >= liveMax) { // at the cap: calls started ROTATING_TTL_MS ago or more free their slots
+                    for (Iterator<Map.Entry<Thread, Fly>> it = slots.entrySet().iterator(); it.hasNext(); ) {
+                        Map.Entry<Thread, Fly> en = it.next();
+                        if (c.kind.equals(slotKind.get(en.getKey())) && at - en.getValue().at >= ROTATING_TTL_MS) {
+                            it.remove();
+                            live.put(c.kind, live.get(c.kind) - 1);
+                            freed++;
+                        }
+                    }
+                }
+                full = live.get(c.kind) >= liveMax;
+                if (full) {
+                    refuse = "live guard: " + liveMax + " contain " + c.kind + " hooks still running; " + c.kind + " hook not started";
+                } else if (alive.getOrDefault(c.kind, 0) >= aliveMax) {
+                    full = true;
+                    refuse = "live guard: " + aliveMax + " contain " + c.kind + " hook calls still alive (stalled ones included); " + c.kind + " hook not started (the containment itself still applies)";
+                }
+                if (!full) {
+                    th = threads.newThread(body);
+                    if (th != null) {
+                        self[0] = th;
+                        fly[0] = inflight.get(fk(c.kind, c.key));
+                        live.put(c.kind, live.get(c.kind) + 1);
+                        running.add(th);
+                        alive.merge(c.kind, 1, Integer::sum);
+                        slots.put(th, new Fly(at));
+                        slotKind.put(th, c.kind);
+                    }
+                }
+            }
+            final int nFreed = freed;
+            Runnable tellFreed = () -> {
+                if (nFreed > 0) onErr.accept(new IllegalStateException("live guard: " + nFreed + " contain " + c.kind + " hook call(s) have not returned after " + (long) (ROTATING_TTL_MS / 1000) + " s; their running slots are freed (the calls may still be running)"));
+            };
+            if (full) {
+                tellFreed.run();
+                throw new IllegalStateException(refuse);
+            }
+            if (th == null) {
+                tellFreed.run();
+                throw new IllegalStateException("live guard: contain " + c.kind + " hook not started: no thread");
+            }
+            final Thread thr = th;
             try {
                 th.start();
             } catch (Throwable e) {
                 synchronized (this) {
-                    live.put(c.kind, live.get(c.kind) - 1);
-                    running.remove(th);
+                    if (slots.remove(th) != null) live.put(c.kind, live.get(c.kind) - 1);
+                    slotKind.remove(th);
+                    if (running.remove(th)) alive.merge(c.kind, -1, Integer::sum);
                 }
+                tellFreed.run();
                 throw e;
             }
+            tellFreed.run(); // after the start (AUTO-SEC-W11A item 8 ordering)
             try {
-                timer().schedule(() -> {
-                    if (settled.get()) return;
-                    timedOut.set(true);
+                ScheduledFuture<?> sf = timer().schedule(() -> {
+                    if (!state.compareAndSet(0, 2)) return;
                     synchronized (this) {
                         failed++;
                     }
-                    th.interrupt();
-                    onErr.accept(new IllegalStateException("live guard: contain " + c.kind + " hook still running after " + (long) timeoutMs + "ms; counted failed and interrupted"));
+                    thr.interrupt();
+                    // the app's onError never runs on the one shared timer thread (a slow one would stall every hook
+                    // timeout and async tarpit wait)
+                    Throwable e = new IllegalStateException("live guard: contain " + c.kind + " hook still running after " + (long) timeoutMs + "ms; counted failed and interrupted");
+                    try {
+                        CompletableFuture.runAsync(() -> onErr.accept(e));
+                    } catch (Throwable x) {
+                        onErr.accept(e);
+                    }
                 }, (long) timeoutMs, TimeUnit.MILLISECONDS);
+                timeout.set(sf);
+                if (state.get() != 0) sf.cancel(false); // the hook ended before the timer was stored
             } catch (Throwable e) {
                 onErr.accept(new IllegalStateException("live guard: contain hook timer not started: " + e, e)); // the hook still runs
             }
@@ -436,6 +518,18 @@ final class Contain {
             m.put("deduped", deduped);
             m.put("dropped", dropped);
             m.put("failed", failed);
+            m.put("rearmed", rearmed);
+            // alive: per kind, calls really unfinished (stalled ones included); saturated: some kind is at its alive
+            // ceiling, so its new calls are not started until calls return. Same shape in every port (decision 11+12 (a)).
+            Map<String, Object> al = new LinkedHashMap<>();
+            boolean sat = false;
+            for (String k : new String[] {"evict", "rotate", "isolate"}) {
+                int n = alive.getOrDefault(k, 0);
+                al.put(k, n);
+                if (n >= ALIVE_FACTOR * liveMax) sat = true;
+            }
+            m.put("alive", al);
+            m.put("saturated", sat);
             return m;
         }
     }
@@ -505,7 +599,8 @@ final class Contain {
             AtomicBoolean freed = new AtomicBoolean(false);
             ScheduledFuture<?> sf;
             try {
-                sf = timer().schedule(() -> { f.complete(true); }, (long) delayMs, TimeUnit.MILLISECONDS);
+                // completed off the shared timer thread: the app's non-async dependents (thenRun(write)) never run on it
+                sf = timer().schedule(() -> { f.completeAsync(() -> true); }, (long) delayMs, TimeUnit.MILLISECONDS);
             } catch (Throwable e) {
                 release(k, false);
                 return CompletableFuture.completedFuture(false);

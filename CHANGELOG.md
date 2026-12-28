@@ -2,6 +2,61 @@
 
 ## Unreleased
 
+- Contain stats (every port, W11A-5 (c), AUTO-SEC-W11A items 11 + 12, decision (a)): the hooks stats gain `alive` (per
+  kind: evict, rotate, isolate; calls really unfinished, stalled ones included) and `saturated` (true while a kind is at
+  its alive ceiling of 4 x the slot max, so its new calls are not started until calls return; the block / tarpit / mark
+  still applies). JS `contain().hooks.alive` / `.saturated` (typed in index.d.ts), Python / Ruby / JVM / .NET / PHP
+  `"alive"` / `"saturated"` keys, Go `HookStats.Alive` / `.Saturated`, Rust `HookStats::alive` (new `AliveStats`) /
+  `::saturated` (new pub fields: part of the planned 0.7.0 note). PHP reports 0 / false (no hook call outlives the
+  after-response run). Every README gains the line "hooks must use I/O timeouts; past 4 x the slot max still-running
+  calls that hook kind is not started until calls return; the block / tarpit / mark still applies".
+- Contain (.NET, W11A-5 (a), AUTO-SEC-W11A item 14): synchronous evict / isolate threads get their own alive share,
+  AliveFactor x (SyncMax - SyncRotateReserve), so stalled ones reclaimed every 600 s can no longer fill the sync alive
+  ceiling and refuse a sync rotate; AliveFactor x SyncMax stays the overall bound.
+- Contain (PHP, W11A-5 (b), AUTO-SEC-W11A item 15): a queued call counts as superseded only when another live call holds
+  its key (or it was rotated); a re-arming call refused at a full queue no longer leaves the older queued call of that
+  key skipped (its hook ran zero times): the dropped hold is set again and the hook runs once.
+- Rust (W11A-5 (d)): regression test for AUTO-SEC-W11A item 13 with no injected clock (`Options::now = None`).
+
+- Contain (PHP, W11A-4, AUTO-SEC-W11A items 2-4, items 4 + 15): rotate runs once (the 'rotd' mark is written before
+  the 'rot' hold is released, and take() re-checks it after winning 'rot'); a queued evict / isolate holds its claim
+  60 s (Contain::QUEUED_TTL), extended to 600 s when the hook starts (new SharedState::extend()), and onError is told
+  when an in-flight claim suppresses a hit past the dedupe window; the in-process hold stores its owner and start time
+  and re-arms after 600 s (counted 'rearmed', onError; a replaced queued call is skipped); owned claim release is
+  atomic under a short APCu lock (CLAIM_LOCK_BUDGET_NS / CLAIM_LOCK_TTL) and tarpit slot claims (tps: / tpn:) carry
+  owner tokens; the shutdown function is registered once per process (was once per guard). notStarted() takes an
+  optional owner.
+- Contain (every port, W11A items 2 + 5): evict and isolate now take the same in-flight hold rotate had, so a hook
+  still running past `dedupeSeconds` is not started again for the same identity or component (PHP: an owned
+  pool-wide claim with the 600 s TTL, every kind). A hold older than 600 s re-arms (onError told) and the hooks stats
+  gain one counter with the same name in every port: `rearmed` (PHP reports 0: an expired pool-wide claim is dropped
+  by the store's TTL, unseen by the next worker). Go's rotate mark gains the 600 s stale bound the other ports had.
+  Rust: `HookStats` gains the pub field `rearmed` (a struct-literal break; part of the next crate minor, 0.7.0: 0.6.0 already shipped with core 0.1.11).
+- Contain (JS, W11A item 3): a timed-out hook keeps its running slot until its promise settles or, at most, until the
+  600 s reclaim below frees it (was: the slot was freed at the timeout, so stalled promises could pile up unbounded).
+- Contain (every port with a running-call cap: JS, Python, Go, JVM, .NET, Ruby, Rust; W11A-2, AUTO-SEC-W11A item 1):
+  a hook call still running 600 s after it started frees its running slot (onError told once per call: "a contain
+  <kind> hook has not returned after 600 s; its running slot is freed"), so 256 stalled hooks can no longer stop
+  containment of that kind for good (fail-open). The call itself keeps running; a late return never frees a slot twice.
+  PHP has no running-call cap (hooks run after the response in the same worker): unchanged.
+- Contain (JS, Python, Go, Ruby, JVM, .NET, Rust; W11A-3, AUTO-SEC-W11A items 5-10): a hard ceiling on hook calls
+  really still running, which the 600 s reclaim never lowers: at most 4 x 256 (1,024) per hook, stalled ones whose slot
+  was freed included (.NET also: at most 4 x SyncMax unfinished synchronous hook threads). Past it the hook is not
+  started (counted failed, onError: "1024 contain <kind> hook calls still alive (stalled ones included); <kind> hook
+  not started (the containment itself still applies)"); the block / tarpit / mark still applies, so containment never
+  fails open. Freed slots are now told ONCE per start with the count ("N contain <kind> hook call(s) have not returned
+  after 600 s; their running slots are freed"), after the start decision; Ruby releases a reservation on every path
+  (ensure + started flag: a raising on_error, throw or Thread#kill never leaks a slot). Slot age (and Rust's hook
+  timeout sweep) runs on a monotonic clock (performance.now, time.monotonic, time.Since, CLOCK_MONOTONIC,
+  System.nanoTime, Stopwatch, Instant) unless the app injects its own `now`.
+- Contain (Rust, W11A-2 item 6): hook timeout. New `Trap::hook_timeout_ms` (default 30000, 10..300000): a hook call
+  still running past it is reported once (`on_error`) and counted failed, checked lazily on each later containment
+  (a thread cannot be stopped: it keeps running; its late return counts nothing). `Trap` gains a pub field: a
+  struct-literal break for code that builds `Trap { .. }` without `..Default::default()`; part of the next crate minor.
+- Contain (JVM, W11A items 6 + 8): settle vs timeout is decided once (no double-counted failure); the hook's timeout
+  task is cancelled when the hook ends; the timeout's onError and the async tarpit completion no longer run on the
+  shared timer thread. (.NET: the same single-state decision; ContainTests run in a non-parallel collection.)
+
 - Docs: JVM README states the Tomcat `//`-merge assumption for decoy path views; .NET README says to keep decoy routes ASCII (`IgnoreCase` folds `A-Z` only, ASP.NET `OrdinalIgnoreCase` also folds `É`/`é`) and the ASP.NET quick-start now sets `IgnoreCase(true)` (XD048).
 - .NET: `DecoyGuard.Builder().IgnoreCase(true)` (XD045), JavaScript's `ignoreCase` for the decoy routes: ASCII `A-Z`
   folded only, off by default; turn it on for an ASP.NET app (ASP.NET routes case-insensitively, so `/ADMIN-OLD` missed
