@@ -171,6 +171,13 @@ func (g *Guard) InfoFrom(r *http.Request) (info Info, unread string) {
 	} else {
 		info.IP = g.ipFrom(splitHostPort(r.RemoteAddr), strings.Join(r.Header.Values("X-Forwarded-For"), ", "))
 	}
+	// FailClosedUnknownLength (0.1.10 item 21): net/http keeps Transfer-Encoding out of r.Header, so a body of unknown
+	// length (ContentLength -1: chunked, or HTTP/2 with no Content-Length) is marked here; Decide refuses it only under a
+	// slammed body-reading rule
+	info.lengthKnown = r.ContentLength >= 0
+	if g.failClosedUnknownLength && g.inspectBody && r.ContentLength < 0 && r.Body != nil && r.Body != http.NoBody {
+		info.bodyUnread = true
+	}
 	if !g.inspectBody || r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0 {
 		return info, ""
 	}

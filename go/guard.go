@@ -14,6 +14,7 @@ package xdefend
 import (
 	"container/heap"
 	"container/list"
+	"encoding/json"
 	"fmt"
 	"io"
 	"math"
@@ -63,6 +64,8 @@ type Info struct {
 	// bodyUnread (InfoFrom): the body was not read whole (past MaxRead, a content encoding, an unscanned part) or was
 	// read the wrong way, and an operator Disable toggle dropped that mark: a slammed body-reading rule still refuses it
 	bodyUnread bool
+	// lengthKnown (InfoFrom): net/http knew the body's length (r.ContentLength >= 0), whatever r.Header says
+	lengthKnown bool
 }
 
 // Response is the answer the guard gives instead of your handler.
@@ -126,6 +129,10 @@ type Options struct {
 	// bytes it does not decode), refuse it in block mode (403, rule body.unscanned) instead of letting the upload
 	// through. Default off: such a part passes un-scanned and uploads keep working. Does nothing when InspectBody is off.
 	StrictUploads bool
+	// FailClosedUnknownLength (default false, 0.1.10 item 21): under a slammed body-reading rule, a request body with no
+	// Content-Length (chunked, or HTTP/2 with neither header) is treated as not read whole (403, rule body.unscanned):
+	// code that ran before the guard may have read part of it unseen. Does nothing when InspectBody is off.
+	FailClosedUnknownLength bool
 	// Hints: Bool(false) = never print the one-time hint line.
 	Hints *bool
 	// Now: the clock in milliseconds (tests). Default: the wall clock.
@@ -387,42 +394,43 @@ func (h *blockHeap) Pop() interface{} {
 
 // Guard is the live guard. Safe for concurrent use.
 type Guard struct {
-	localMode         Mode
-	allowBlock        bool
-	hints             bool
-	rules             []Rule
-	decoys            *DecoyGuard
-	blockMs           float64
-	rlOn              bool
-	rlMatches         float64
-	rlPerMs           float64
-	rlHoldMs          float64
-	inspectBody       bool
-	maxBody           int
-	maxRead           int
-	maxUpload         int
-	tooLargeOn        bool // body.too-large, body.encoding, body.uninspectable, body.unscanned: on unless disabled
-	encodingOn        bool
-	uninspectOn       bool
-	unscannedOn       bool
-	strictUploads     bool // opt-in, default off: refuse a multipart part the guard could not fully inspect
-	proxyHops         int
-	ipOf              func(*http.Request) string
-	maxSources        float64
-	clock             func() float64
-	onErr             func(error)
-	onEvent           func(Event)
-	identityOf        func(Info) []string
-	eventIdentity     func(Info) *AvadIdentity
-	denySet           map[string]struct{}
-	identityDeny      bool
-	identityTimeoutMs float64
-	trip              *tripConfig                  // response tripwire; nil = off
-	tripWarned        [tripReasonCount]atomic.Bool // the one not_scannable warning per guard per reason (tripReasonNames)
-	lateWarned        atomic.Bool                  // the one late_write_refused warning per guard (a write after done, block mode)
-	contain           *containHooks                // contain hooks; nil = off
-	tarpit            *tarpit                      // contain tarpit; nil = off
-	console           consoleSide                  // reporter, verified console answers, slam (reporter.go)
+	localMode               Mode
+	allowBlock              bool
+	hints                   bool
+	rules                   []Rule
+	decoys                  *DecoyGuard
+	blockMs                 float64
+	rlOn                    bool
+	rlMatches               float64
+	rlPerMs                 float64
+	rlHoldMs                float64
+	inspectBody             bool
+	maxBody                 int
+	maxRead                 int
+	maxUpload               int
+	tooLargeOn              bool // body.too-large, body.encoding, body.uninspectable, body.unscanned: on unless disabled
+	encodingOn              bool
+	uninspectOn             bool
+	unscannedOn             bool
+	strictUploads           bool // opt-in, default off: refuse a multipart part the guard could not fully inspect
+	failClosedUnknownLength bool // opt-in, default off (0.1.10 item 21): a body with no Content-Length is unread under a slammed body rule
+	proxyHops               int
+	ipOf                    func(*http.Request) string
+	maxSources              float64
+	clock                   func() float64
+	onErr                   func(error)
+	onEvent                 func(Event)
+	identityOf              func(Info) []string
+	eventIdentity           func(Info) *AvadIdentity
+	denySet                 map[string]struct{}
+	identityDeny            bool
+	identityTimeoutMs       float64
+	trip                    *tripConfig                  // response tripwire; nil = off
+	tripWarned              [tripReasonCount]atomic.Bool // the one not_scannable warning per guard per reason (tripReasonNames)
+	lateWarned              atomic.Bool                  // the one late_write_refused warning per guard (a write after done, block mode)
+	contain                 *containHooks                // contain hooks; nil = off
+	tarpit                  *tarpit                      // contain tarpit; nil = off
+	console                 consoleSide                  // reporter, verified console answers, slam (reporter.go)
 
 	mu       sync.Mutex
 	lastNow  float64
@@ -440,24 +448,25 @@ type Guard struct {
 func New(o Options) *Guard {
 	G := spec.Guard
 	g := &Guard{
-		localMode:     Observe,
-		allowBlock:    o.AllowBlock == nil || *o.AllowBlock,
-		hints:         o.Hints == nil || *o.Hints,
-		decoys:        o.Decoys,
-		blockMs:       clampOpt(o.BlockSeconds, G.BlockSeconds) * 1000,
-		inspectBody:   o.InspectBody == nil || *o.InspectBody,
-		maxBody:       o.MaxBody,
-		proxyHops:     int(clampInt(o.ProxyHops, G.ProxyHops)),
-		ipOf:          o.IPOf,
-		maxSources:    clampInt(o.MaxSources, G.MaxSources),
-		strictUploads: o.StrictUploads,
-		clock:         o.Now,
-		onErr:         o.OnError,
-		onEvent:       o.OnEvent,
-		blocked:       map[string]float64{},
-		holds:         newOmap[float64](),
-		counts:        newOmap[*window](),
-		nets:          map[string]*omap[struct{}]{},
+		localMode:               Observe,
+		allowBlock:              o.AllowBlock == nil || *o.AllowBlock,
+		hints:                   o.Hints == nil || *o.Hints,
+		decoys:                  o.Decoys,
+		blockMs:                 clampOpt(o.BlockSeconds, G.BlockSeconds) * 1000,
+		inspectBody:             o.InspectBody == nil || *o.InspectBody,
+		maxBody:                 o.MaxBody,
+		proxyHops:               int(clampInt(o.ProxyHops, G.ProxyHops)),
+		ipOf:                    o.IPOf,
+		maxSources:              clampInt(o.MaxSources, G.MaxSources),
+		strictUploads:           o.StrictUploads,
+		failClosedUnknownLength: o.FailClosedUnknownLength,
+		clock:                   o.Now,
+		onErr:                   o.OnError,
+		onEvent:                 o.OnEvent,
+		blocked:                 map[string]float64{},
+		holds:                   newOmap[float64](),
+		counts:                  newOmap[*window](),
+		nets:                    map[string]*omap[struct{}]{},
 	}
 	if o.Mode == Block {
 		g.localMode = Block
@@ -1057,6 +1066,10 @@ func (g *Guard) Decide(info Info) (d Decision) {
 	if slamBody && g.inspectBody && info.bodyUnread {
 		bodyCut = true
 	}
+	// FailClosedUnknownLength on (default off): a body with no Content-Length is unread (guard.js bodyCut)
+	if slamBody && g.inspectBody && g.failClosedUnknownLength && !info.lengthKnown && unknownLength(info.Headers, info.Body) {
+		bodyCut = true
+	}
 	match := func(rs []Rule) *Rule {
 		if isViews {
 			// the middleware's body views: each runs through the rules whole and on its own, never joined to another
@@ -1218,4 +1231,44 @@ func (g *Guard) slamIneffective(info Info, ctx *requestContext, sl []SlamEntry, 
 	}
 	g.onError(errorString("slam_ineffective: body inspection off: a slam on a body-reading rule (" + strings.Join(names, ", ") +
 		") cannot see request bodies on this guard; only the rest of the rule (path, query) is enforced. Turn body inspection on (InspectBody) to enforce it on bodies"))
+}
+
+// unknownLength (FailClosedUnknownLength, 0.1.10 item 21; guard.js unknownLength): no Content-Length header, and a
+// Transfer-Encoding header or a non-empty body (text, bytes, a JSON object with a key or a non-empty array, views).
+func unknownLength(h http.Header, body any) bool {
+	if strings.TrimSpace(headerOf(h, "content-length")) != "" {
+		return false
+	}
+	if strings.TrimSpace(headerOf(h, "transfer-encoding")) != "" {
+		return true
+	}
+	switch b := body.(type) {
+	case nil:
+		return false
+	case string:
+		return b != ""
+	case json.RawMessage:
+		var v any
+		if json.Unmarshal(b, &v) != nil {
+			return len(b) > 0
+		}
+		switch x := v.(type) {
+		case nil:
+			return false
+		case map[string]any:
+			return len(x) > 0
+		case []any:
+			return len(x) > 0
+		case string:
+			return x != ""
+		}
+		return true
+	case []byte:
+		return len(b) > 0
+	case bodyViews:
+		return b.uninspectable || b.unscanned || len(b.views) > 0
+	case *bodyViews:
+		return b != nil && (b.uninspectable || b.unscanned || len(b.views) > 0)
+	}
+	return true
 }
