@@ -1112,6 +1112,7 @@ app.get("/api/customers/:id", (req, res) => {
   again (`onError` told, `contain().hooks.rearmed` counted; same counter in every port) while the earlier call may still
   be running, and the earlier call's late end never frees the new call's hold. In a Worker the hook promises are handed to
   `waitUntil` before any tarpit delay, so a client that hangs up cannot cancel an evict or a rotate.
+- **Saturation (every port the same):** hooks must use I/O timeouts; past 4 x the slot max still-running calls (4 x 256 per hook kind), that hook kind is not started until calls return (each refusal goes to `onError`); the block / tarpit / mark still applies. `contain().hooks` shows it: `alive` (per kind: evict, rotate, isolate; stalled calls included) and `saturated` (true while a kind is at that ceiling).
 - **Rate-limited.** Each (hook, key) fires at most once per `trap.dedupeSeconds` (default 300; evict is keyed by the
   identity: a SHA-256 of the length-prefixed whole values, the same key the other ports use; stamped when the hook
   starts; isolate by the component), and each hook at most `trap.maxPerMinute` times a minute (default 30; one

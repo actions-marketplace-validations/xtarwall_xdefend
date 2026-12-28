@@ -501,6 +501,7 @@ $guard = XDefend\XDefend::create([
   recorded only when the hook returned, and before the in-flight claim is freed (no gap for a second rotate). In one
   process a hold older than 600 s is started again (counted as `rearmed`, told to `onError`). Owned claims (in-flight,
   tarpit slots) are freed only by their owner, under a short per-name APCu lock.
+- **Saturation (every port the same):** hooks must use I/O timeouts (a stalled hook holds the hooks after it in this request's after-response run). Other ports stop starting a hook kind past 4 x 256 still-running calls (the block / tarpit / mark still applies); `contain()['hooks']` carries the same `alive` (per kind) and `saturated` keys, always 0 / false in PHP because no hook call outlives the request's after-response run.
 - **Without APCu under PHP-FPM / mod_php / CGI / LiteSpeed** (many processes, a fresh guard per request), rotate-once,
   dedupe and the caps cannot hold, so a leaked canary sent in a loop would rotate your real key on every request:
   `onRotate` and `onIsolate` are **not called** there unless you set `'allowUnshared' => true` under `'trap'` (you accept

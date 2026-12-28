@@ -337,6 +337,7 @@ guard.honey_read(customer_id, {"method": "GET", "url": request.path, "headers": 
   never block a rotate) marks that call failed, frees its dedupe entry so a later hit retries it, and tells
   `on_error` (a cancelled task: counted failed, no `on_error`). A call still running 600 s after it started frees its
   running slot (`on_error` told; the call itself may still be running), so stalled hooks never stop containment for good. At most 4 x that many calls of each hook are alive at once, stalled ones whose slot was freed included: past that the hook is not started (onError told) while the block itself still applies. Slot age runs on a monotonic clock.
+- **Saturation (every port the same):** hooks must use I/O timeouts; past 4 x the slot max still-running calls (4 x 256 per hook kind), that hook kind is not started until calls return (each refusal goes to `on_error`); the block / tarpit / mark still applies. `contain()["hooks"]` shows it: `alive` (per kind: evict, rotate, isolate; stalled calls included) and `saturated` (true while a kind is at that ceiling).
 - **Tarpit:** `trap["tarpit"]` (`True` or `{"delay_ms": 5000 (max 30000), "max_concurrent": 32 (max 1024)}`) holds a
   decoy route's 404 and an already-blocked source's 403, never a canary's 401, a rule's 403 or a 429. At most **one
   waiting request per source**, keyed as the guard keys a source (an IPv6 address by its /64, an IPv4-mapped IPv6

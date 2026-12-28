@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Contain stats (every port, W11A-5 (c), AUTO-SEC-W11A items 11 + 12, decision (a)): the hooks stats gain `alive` (per
+  kind: evict, rotate, isolate; calls really unfinished, stalled ones included) and `saturated` (true while a kind is at
+  its alive ceiling of 4 x the slot max, so its new calls are not started until calls return; the block / tarpit / mark
+  still applies). JS `contain().hooks.alive` / `.saturated` (typed in index.d.ts), Python / Ruby / JVM / .NET / PHP
+  `"alive"` / `"saturated"` keys, Go `HookStats.Alive` / `.Saturated`, Rust `HookStats::alive` (new `AliveStats`) /
+  `::saturated` (new pub fields: part of the planned 0.7.0 note). PHP reports 0 / false (no hook call outlives the
+  after-response run). Every README gains the line "hooks must use I/O timeouts; past 4 x the slot max still-running
+  calls that hook kind is not started until calls return; the block / tarpit / mark still applies".
+- Contain (.NET, W11A-5 (a), AUTO-SEC-W11A item 14): synchronous evict / isolate threads get their own alive share,
+  AliveFactor x (SyncMax - SyncRotateReserve), so stalled ones reclaimed every 600 s can no longer fill the sync alive
+  ceiling and refuse a sync rotate; AliveFactor x SyncMax stays the overall bound.
+- Contain (PHP, W11A-5 (b), AUTO-SEC-W11A item 15): a queued call counts as superseded only when another live call holds
+  its key (or it was rotated); a re-arming call refused at a full queue no longer leaves the older queued call of that
+  key skipped (its hook ran zero times): the dropped hold is set again and the hook runs once.
+- Rust (W11A-5 (d)): regression test for AUTO-SEC-W11A item 13 with no injected clock (`Options::now = None`).
+
 - Contain (PHP, W11A-4, AUTO-SEC-W11A items 2-4, items 4 + 15): rotate runs once (the 'rotd' mark is written before
   the 'rot' hold is released, and take() re-checks it after winning 'rot'); a queued evict / isolate holds its claim
   60 s (Contain::QUEUED_TTL), extended to 600 s when the hook starts (new SharedState::extend()), and onError is told

@@ -278,6 +278,7 @@ guard.honey_read(params[:id], request.env)
   rotate once per process, and at most `max_per_minute` calls of each hook a minute (default 30). A rotate thread that
   has not returned holds its key reference for at most 600 s; after that the next canary starts the rotate again
   (`on_error` told) and the earlier thread's late end never frees the new call's hold.
+- **Saturation (every port the same):** hooks must use I/O timeouts; past 4 x the slot max still-running calls (4 x 256 per hook kind), that hook kind is not started until calls return (each refusal goes to `on_error`); the block / tarpit / mark still applies. `contain["hooks"]` shows it: `alive` (per kind: evict, rotate, isolate; stalled calls included) and `saturated` (true while a kind is at that ceiling).
 - **The tarpit is a bounded `sleep` on the server thread** before a decoy route's 404 or an already-blocked source's
   403 (default 5,000 ms, at most 30,000). Each wait holds a Puma thread, so at most **1** waits at once unless you set
   `max_concurrent` yourself (at most 1,024); at most one waiting request per source (an IPv6 source by its /64); no
