@@ -154,6 +154,17 @@ final class Globals
         return [$headers, $auth];
     }
 
+    /**
+     * row 78: the server says the request came over HTTP/1.0 or 1.1 (SERVER_PROTOCOL, matched exactly; HTTP/2.0, a
+     * missing value or anything else is no signal). There a request with neither Content-Length nor Transfer-Encoding
+     * has no body at all (RFC 9112 section 6.3), so nothing can have been drained before the guard. Never use a PSR-7
+     * getProtocolVersion(): Nyholm and Guzzle default it to '1.1' whatever the transport was.
+     */
+    public static function h1($protocol): bool
+    {
+        return $protocol === 'HTTP/1.1' || $protocol === 'HTTP/1.0';
+    }
+
     /** the request info from the PHP globals */
     public static function info(XDefend $g): array
     {
@@ -167,7 +178,8 @@ final class Globals
         [$headers, $auth] = self::serverHeaders($server);
         [$ip, $src] = self::ipAndSource($g, $server, $server['REMOTE_ADDR'] ?? null, $headers['x-forwarded-for'] ?? null);
         return ['ipSource' => $src] + self::build($g, (string) ($server['REQUEST_METHOD'] ?? 'GET'), Js::latin1($uri), $headers, $ip, $_POST,
-            Body::flattenFiles($_FILES), static fn () => @fopen('php://input', 'rb'), count($auth) > 1 ? ['authorization' => $auth] : null);
+            Body::flattenFiles($_FILES), static fn () => @fopen('php://input', 'rb'), count($auth) > 1 ? ['authorization' => $auth] : null,
+            self::h1($server['SERVER_PROTOCOL'] ?? null));
     }
 
     /** [ip(), where it came from: 'ipOf' | 'xff' (the proxyHops-th entry) | 'peer' (proxyHops 0, or too few entries)] */
@@ -222,14 +234,14 @@ final class Globals
      * list from Body::flattenFiles (or an adapter); $openInput(): a stream of the raw body (null when there is none);
      * $rawHeaders: every value per header name (decoy canaries are checked in each).
      */
-    public static function build(XDefend $g, string $method, string $url, array $headers, ?string $ip, $post, array $files, ?callable $openInput, ?array $rawHeaders): array
+    public static function build(XDefend $g, string $method, string $url, array $headers, ?string $ip, $post, array $files, ?callable $openInput, ?array $rawHeaders, bool $noBody = false): array
     {
         $info = ['method' => $method, 'url' => $url, 'headers' => $headers, 'ip' => $ip];
         if ($rawHeaders) {
             $info['rawHeaders'] = $rawHeaders;
         }
         try {
-            return self::withBody($g, $info, $headers, $post, $files, $openInput);
+            return self::withBody($g, $info, $headers, $post, $files, $openInput, $noBody);
         } catch (\Throwable $e) {
             // a throw while reading the body (a key PHP cannot hold, a broken stream, a parser error): never a pass
             $g->onError($e);
@@ -238,7 +250,7 @@ final class Globals
         }
     }
 
-    private static function withBody(XDefend $g, array $info, array $headers, $post, array $files, ?callable $openInput): array
+    private static function withBody(XDefend $g, array $info, array $headers, $post, array $files, ?callable $openInput, bool $noBody): array
     {
         [$kind, $enc, $unread] = Body::plan($g, $headers);
         if ($kind === null) {
@@ -350,8 +362,11 @@ final class Globals
         $all = Body::merge($views, $postViews, $fileViews);
         if ($all) {
             $info['views'] = $all;
-        } elseif (!$bad && $noLength && trim((string) $ct) !== '') {
-            $info['lengthUnknown'] = true; // no bytes reached the guard (see $noLength)
+        } elseif (!$bad && $noLength && !$noBody && trim((string) $ct) !== '') {
+            // no bytes reached the guard (see $noLength). $noBody (row 78): the adapter has a trustworthy signal that a
+            // request with no length headers has no body (HTTP/1.x, a seekable PSR-7 body read from offset 0), so the
+            // Content-Type heuristic is not needed and a genuinely empty POST passes
+            $info['lengthUnknown'] = true;
         }
         if ($bad) {
             $info['uninspectable'] = true;
