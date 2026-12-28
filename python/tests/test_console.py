@@ -1632,6 +1632,42 @@ def test_w11b_item22_decoy_windowless_wide_bucket_and_wide_aware_quiet():
     assert _dropped(errs) == {"too many uncoalesced reports": 19 + 19, "too many uncoalesced reports from one wide network": 20}
 
 
+DU = json.load(open(os.path.join(REPO, "conformance", "decoy-uncoalesced-cases.json"), encoding="utf-8"))
+
+
+@pytest.mark.parametrize("case", DU["cases"], ids=[c["id"] for c in DU["cases"]])
+def test_w11b3_decoy_paced_wide_network_quiet_limit(case):
+    """a paced wide network (a touch every 110 ms, each from a fresh /24 | /48) stays quiet but takes at most ~1
+    quiet-reserve touch a second (conformance/decoy-uncoalesced-cases.json; JS twin: console-queue.test.js "W11B-3 decoy")"""
+    t = [1000000.0]
+    ips = []
+    rep, _ = _decoy(lambda url, h, body, to: (ips.append(json.loads(body.decode())["source"]["ip"]), (200, {}, b""))[1],
+                    now=lambda: t[0], coalesce_ms=DU["defaults"]["coalesceMs"])
+    _full_table(rep)
+    k = [0]
+
+    def flood(n):
+        for _ in range(n):
+            rep.trip("d", {"ip": "10.%d.%d.1" % (k[0] % 10, 2 + k[0] // 10), "url": "/x"})
+            k[0] += 1
+        assert rep.drain(5)
+
+    flood(case["setupFlood"])
+    sent = []
+    for i in range(case["touches"]):
+        t[0] += case["everyMs"]
+        flood(case["perStepFlood"])
+        ip = case["attacker"].replace("{i}", str(i)).replace("{x}", "%x" % i)
+        before = len(ips)
+        rep.trip("d", {"ip": ip, "url": "/x"})
+        assert rep.drain(5)
+        if ips[before:] == [ip]:
+            sent.append(i)
+        else:
+            assert ips[before:] == []
+    assert sent == case["sent"]
+
+
 @pytest.mark.parametrize("kind", ["multipart", "json"])
 def test_w11b_item22_asgi_body_shorter_than_its_length_unscanned_under_slammed_body_rule(kind):
     """an outer ASGI middleware consumed the first bytes (the bad form or JSON): the stream ends before Content-Length and

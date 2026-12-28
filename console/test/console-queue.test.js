@@ -4,6 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 // @ts-ignore: plain JS
 import { sourceKeys as coreSourceKeys } from "../../guard.js";  // the core this checkout ships (not exported from index.js)
 // @ts-ignore: plain JS
@@ -352,6 +353,27 @@ test("W11B item 22 decoy: windowless touches are bounded per /16 | /32 too, and 
   const dropped = {};
   for (const e of errs) { const m = /^decoy reporter: (.*); (\d+) dropped$/.exec(e.message); assert.ok(m, e.message); dropped[m[1]] = (dropped[m[1]] ?? 0) + Number(m[2]); }
   assert.deepEqual(dropped, { "too many uncoalesced reports": 19 + 19, "too many uncoalesced reports from one wide network": 20 });
+});
+
+// conformance/decoy-uncoalesced-cases.json (Python twin: test_w11b3_decoy_paced_wide_network_quiet_limit)
+const DU = JSON.parse(readFileSync(new URL("../../conformance/decoy-uncoalesced-cases.json", import.meta.url), "utf8"));
+for (const c of DU.cases) test(`W11B-3 decoy ${c.id}: a paced wide network takes at most ~1 quiet-reserve touch a second (${c.about})`, async () => {
+  let t = 1_000_000;
+  const { d, trips } = decoyRep({ now: () => t, coalesceMs: DU.defaults.coalesceMs });
+  await fullTable(d);
+  let k = 0;
+  const flood = async (n) => { for (let j = 0; j < n; j++, k++) await d.trip("d", { ip: `10.${k % 10}.${2 + Math.floor(k / 10)}.1`, url: "/x" }); };
+  await flood(c.setupFlood);
+  const sent = [];
+  for (let i = 0; i < c.touches; i++) {
+    t += c.everyMs;
+    await flood(c.perStepFlood);
+    const ip = c.attacker.replace("{i}", String(i)).replace("{x}", i.toString(16));
+    const before = trips.length;
+    if (await d.trip("d", { ip, url: "/x" }) === 200) sent.push(i);
+    assert.equal(trips.length - before, sent.at(-1) === i ? 1 : 0);
+  }
+  assert.deepEqual(sent, c.sent);
 });
 
 test("XD035D decoy: the last 16 outstanding slots are kept for networks with none open (a flood of /32s cannot take them all)", async () => {

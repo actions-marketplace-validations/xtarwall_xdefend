@@ -79,9 +79,12 @@ const DECOY_QUIET_SLOTS = 16;
 // touches sent without a window (the window table or a network's share of it full): token buckets [rate per second,
 // burst] per IPv4 /24 | IPv6 /48, per IPv4 /16 | IPv6 /32 (checked first: rotating /24s or /48s inside one wide network
 // share it), in all, and a reserve for a quiet network's first touch (no window, none open, no recent uncoalesced
-// touch, in its /24 | /48 AND its /16 | /32) once the global bucket is empty; at most UNCOALESCED_NETS buckets of each
-// kind (a full one is forgotten; past the cap new networks share one overflow bucket)
+// touch, in its /24 | /48 AND its /16 | /32) once the global bucket is empty, of which one /16 | /32 takes at most
+// UNCOALESCED_QUIET_WIDE (1/s: a paced wide network, a touch every ~110 ms from fresh /24s, stays "quiet" but cannot
+// drain the reserve; W11B-3); at most UNCOALESCED_NETS buckets of each kind (a full one is forgotten; past the cap new
+// networks share one overflow bucket)
 const UNCOALESCED_NET = [2, 4], UNCOALESCED_WIDE = [10, 20], UNCOALESCED_ALL = [50, 50], UNCOALESCED_QUIET = [10, 10], UNCOALESCED_NETS = 1024;
+const UNCOALESCED_QUIET_WIDE = [1, 1];
 const IP_RE = /^[0-9a-fA-F:.]{2,45}$/;
 const v4Keys = (s) => { const o = s.split("."); return [s, `${o[0]}.${o[1]}.${o[2]}.0/24`, `${o[0]}.${o[1]}.0.0/16`]; };
 /** the guard's sourceKeys (guard.js), copied so this package keeps no runtime dependency: the source key and its two
@@ -659,7 +662,7 @@ export function createDecoyReporter(opts) {
   const sweep = (t) => { for (const [k, w] of wins) if (!(t < w.until)) forget(k, w); nextSweep = t + Math.max(coalesceMs / 2, 100); };
   // token buckets for touches sent without a window: { tokens, at } refilled from now()
   const allB = { tokens: UNCOALESCED_ALL[1], at: -Infinity }, quietB = { tokens: UNCOALESCED_QUIET[1], at: -Infinity };
-  const netB = new Map(), wideB = new Map();
+  const netB = new Map(), wideB = new Map(), quietWideB = new Map();
   const refill = (b, [rate, burst], t) => { if (t > b.at) { b.tokens = Math.min(burst, b.tokens + ((t - b.at) / 1000) * rate); b.at = t; } return b.tokens; };
   const bucketOf = (m, rb, net, t) => {
     let b = m.get(net);
@@ -681,8 +684,12 @@ export function createDecoyReporter(opts) {
     const nb = bucketOf(netB, UNCOALESCED_NET, net, t);
     if (refill(nb, UNCOALESCED_NET, t) < 1) { drop("too many uncoalesced reports from one network"); return false; }
     if (refill(allB, UNCOALESCED_ALL, t) >= 1) allB.tokens--;
-    else if (quiet && refill(quietB, UNCOALESCED_QUIET, t) >= 1) quietB.tokens--;
-    else { drop("too many uncoalesced reports"); return false; }
+    else if (quiet && refill(quietB, UNCOALESCED_QUIET, t) >= 1) {
+      // the reserve's share per wide network: a paced /16 | /32 stays quiet (its wide bucket refills between touches)
+      const qb = bucketOf(quietWideB, UNCOALESCED_QUIET_WIDE, wide, t);
+      if (refill(qb, UNCOALESCED_QUIET_WIDE, t) < 1) { drop("too many uncoalesced reports"); return false; }
+      quietB.tokens--; qb.tokens--;
+    } else { drop("too many uncoalesced reports"); return false; }
     nb.tokens--; wb.tokens--;
     return true;
   };

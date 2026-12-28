@@ -33,8 +33,8 @@ Two reporters, each passed into the guard that uses it (dependency injection):
       once, the last 16 only for a network with none open; past that the report is dropped and on_error is called. A
       touch sent without a coalescing window (the window table full) is rate-bounded: 2 a second per IPv4 /24 | IPv6
       /48 (burst 4), 10 a second per IPv4 /16 | IPv6 /32 (burst 20) and 50 a second in all (burst 50), plus 10 a
-      second (burst 10) kept for a quiet network's first touch (quiet: its /16 | /32 quiet too); past that it is
-      dropped (counted, on_error). Source strings are capped as above.
+      second (burst 10) kept for a quiet network's first touch (quiet: its /16 | /32 quiet too; at most 1 a second
+      per /16 | /32); past that it is dropped (counted, on_error). Source strings are capped as above.
 It never contacts the source of a request or anyone else: the only traffic is to the console URL you configure, with
 no environment proxy and no redirect followed. The trip key stays on your server.
 """
@@ -96,9 +96,12 @@ DECOY_QUIET_SLOTS = 16
 # touches sent without a window (the window table or a network's share of it full): token buckets (rate per second,
 # burst) per IPv4 /24 | IPv6 /48, per IPv4 /16 | IPv6 /32 (checked first: rotating /24s or /48s inside one wide network
 # share it), in all, and a reserve for a quiet network's first touch (no window, none open, no recent uncoalesced
-# touch, in its /24 | /48 AND its /16 | /32) once the global bucket is empty; at most _UNCOALESCED_NETS buckets of each
-# kind (a full one is forgotten; past the cap new networks share one overflow bucket)
+# touch, in its /24 | /48 AND its /16 | /32) once the global bucket is empty, of which one /16 | /32 takes at most
+# _UNCOALESCED_QUIET_WIDE (1/s: a paced wide network, a touch every ~110 ms from fresh /24s, stays "quiet" but cannot
+# drain the reserve; W11B-3); at most _UNCOALESCED_NETS buckets of each kind (a full one is forgotten; past the cap new
+# networks share one overflow bucket)
 _UNCOALESCED_NET, _UNCOALESCED_WIDE, _UNCOALESCED_ALL, _UNCOALESCED_QUIET, _UNCOALESCED_NETS = (2, 4), (10, 20), (50, 50), (10, 10), 1024
+_UNCOALESCED_QUIET_WIDE = (1, 1)
 
 # every live reporter, so a forked child (gunicorn / uwsgi preload) gets fresh locks and empty queues: the parent's
 # threads do not exist there, and a lock one of them held at the fork would stay held forever in the child
@@ -1060,7 +1063,7 @@ class DecoyReporter(object):
         self._drops, self._drop_timer = {}, False
         # token buckets [tokens, at] for touches sent without a window (refilled from now())
         self._all_b, self._quiet_b, self._net_b = [float(_UNCOALESCED_ALL[1]), float("-inf")], [float(_UNCOALESCED_QUIET[1]), float("-inf")], {}
-        self._wide_b = {}
+        self._wide_b, self._quiet_wide_b = {}, {}
 
     def _reset_after_fork(self):
         """in a forked child: a fresh lock, no outstanding reports, windows or drop counts (the parent still sends its own)."""
@@ -1137,7 +1140,13 @@ class DecoyReporter(object):
         if self._refill(self._all_b, _UNCOALESCED_ALL, t) >= 1:
             self._all_b[0] -= 1
         elif quiet and self._refill(self._quiet_b, _UNCOALESCED_QUIET, t) >= 1:
+            # the reserve's share per wide network: a paced /16 | /32 stays quiet (its wide bucket refills between touches)
+            qb = self._bucket_of(self._quiet_wide_b, _UNCOALESCED_QUIET_WIDE, wide, t)
+            if self._refill(qb, _UNCOALESCED_QUIET_WIDE, t) < 1:
+                self._drop(self._DROP_WHY[5])
+                return False
             self._quiet_b[0] -= 1
+            qb[0] -= 1
         else:
             self._drop(self._DROP_WHY[5])
             return False
