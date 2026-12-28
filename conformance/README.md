@@ -141,7 +141,8 @@ by `console/test/console-queue.test.js` ("W11B-3 decoy") and `python/tests/test_
 global bucket with flood touches from networks that are never quiet, then sends the case's touches `everyMs` apart.
 `sent` lists the attacker touches that are reported. DU-001 (IPv4 /16) and DU-002 (IPv6 /32): one wide network paced at
 a touch every 110 ms, each from a fresh /24 or /48, takes at most 1 quiet-reserve touch a second (3 of 30). Other ports
-replay it too since W12A (XDEFEND list item 54): Rust (`rust/console/tests/decoy.rs`), Ruby, PHP and .NET. JVM and
+replay it too since W12A (XDEFEND list item 54): Rust (`rust/console/tests/decoy.rs`), Ruby (`ruby/console/test/test_console.rb`), PHP
+(`php/console/tests/ConsoleTest.php`) and .NET (`ConsoleTests.cs`). JVM and
 Go have no windowless path yet (their decoy reporters drop when the window table is full; list item 20), so they do not
 replay it. New ids only. Known limit: the reserve is shared, so ~10+ /16s taking turns can still use it up (only decoy
 telemetry is affected).
