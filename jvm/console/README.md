@@ -65,6 +65,8 @@ cap reach onError at most once a second with a count. `guard.drain(ms)` waits fo
 The default transport puts ONE deadline (`timeoutMs`) over the whole exchange, the body included: a console that sends
 its headers and then stalls the body fails that POST at the timeout (retryable), so it never holds a slot or the next
 pull. A body that is not wanted (not a 200, or a declared length past the cap) is never read.
+A custom `Transport` must honour its `timeout` itself: the reporter calls it on its own thread and cannot cut a
+blocking call off (the .NET reporter, whose transport is a Task, gives up at `timeoutMs` + 1 s).
 
 ## Decoy touches
 

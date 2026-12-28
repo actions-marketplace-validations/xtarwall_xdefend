@@ -22,6 +22,31 @@ public interface ITransport
     Task<TransportReply> PostAsync(string url, IReadOnlyList<KeyValuePair<string, string>> headers, byte[] body, TimeSpan timeout, int maxBody);
 }
 
+/// <summary>
+/// The reporter-side deadline over ANY transport (a custom <see cref="ITransport"/> included): a PostAsync whose task has
+/// not finished by timeout + 1 s counts as unreachable (status 0, retryable) and the reporter moves on; the abandoned
+/// task's late result or failure is observed and dropped. As the JVM reporter's and console.js's leases.
+/// </summary>
+internal static class TransportDeadline
+{
+    internal static readonly TimeSpan Grace = TimeSpan.FromSeconds(1);
+
+    internal static async Task<TransportReply> PostAsync(ITransport transport, string url, IReadOnlyList<KeyValuePair<string, string>> headers, byte[] body, TimeSpan timeout, int maxBody)
+    {
+        Task<TransportReply> task = transport.PostAsync(url, headers, body, timeout, maxBody);
+        if (task == null) return null;
+        try
+        {
+            return await task.WaitAsync(timeout + Grace).ConfigureAwait(false);
+        }
+        catch (TimeoutException) when (!task.IsCompleted)
+        {
+            _ = task.ContinueWith(x => _ = x.Exception, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            throw new TimeoutException("transport gave no answer within " + (long)(timeout + Grace).TotalMilliseconds + " ms");
+        }
+    }
+}
+
 /// <summary>What came back: the status, the headers (lower-case names, every value) and the body bytes read (null = not read).</summary>
 public sealed class TransportReply
 {
@@ -64,7 +89,7 @@ public sealed class TransportReply
 /// never holds a slot or the next pull (the JVM #92 bug). DNS resolution is inside that deadline too (the connect is
 /// cancelled with it).
 /// </summary>
-public sealed class HttpTransport : ITransport
+public sealed class HttpTransport : ITransport, IDisposable
 {
     private readonly HttpClient client;
 
@@ -84,6 +109,10 @@ public sealed class HttpTransport : ITransport
         };
         client = new HttpClient(h, true) { Timeout = Timeout.InfiniteTimeSpan };
     }
+
+    /// <summary>Releases the HttpClient (and its connections). A reporter keeps the transport it was given for its whole
+    /// life; dispose your own HttpTransport only once no reporter uses it.</summary>
+    public void Dispose() => client.Dispose();
 
     public async Task<TransportReply> PostAsync(string url, IReadOnlyList<KeyValuePair<string, string>> headers, byte[] body, TimeSpan timeout, int maxBody)
     {
