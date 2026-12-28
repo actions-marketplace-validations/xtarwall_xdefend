@@ -1650,3 +1650,25 @@ def test_w11b_item22_asgi_body_shorter_than_its_length_unscanned_under_slammed_b
         sent = run_asgi(g.asgi(echo_app), path=b"/pay", method="POST", headers=hdr, body=body)
         assert sent[0]["status"] == want, (kind, slams, length, sent[0])
 
+
+def test_w11b_item13_hung_dns_lookup_is_inside_the_whole_call_deadline(monkeypatch):
+    """getaddrinfo takes no timeout: a hung system resolver must not hold the call past timeout_s (W11B item 13)."""
+    from xdefend_console import _urllib_transport
+    import socket as _socket
+    real, release = _socket.getaddrinfo, threading.Event()
+
+    def hung(host, *a, **k):
+        if host == "hung.invalid":
+            release.wait(3)
+            raise _socket.gaierror("hung")
+        return real(host, *a, **k)
+    monkeypatch.setattr(_socket, "getaddrinfo", hung)
+    try:
+        for url in ("http://hung.invalid:9/api/defend", "https://hung.invalid:9/api/defend"):
+            start = time.monotonic()
+            with pytest.raises(Exception):
+                _urllib_transport(url, {"content-type": "application/json"}, b"{}", 0.3)
+            assert time.monotonic() - start < 1.5, url
+    finally:
+        release.set()
+

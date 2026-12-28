@@ -47,6 +47,7 @@ import json
 import os
 import random
 import re
+import socket
 import threading
 import time
 import uuid
@@ -105,6 +106,8 @@ _LIVE = weakref.WeakSet()
 
 
 def _after_fork_in_child():  # pragma: no cover - runs in the forked child (tested through os.fork)
+    global _DNS_SLOTS
+    _DNS_SLOTS = threading.BoundedSemaphore(_DNS_THREADS)  # the parent's lookup threads do not exist here
     for r in list(_LIVE):
         try:
             r._reset_after_fork()
@@ -216,6 +219,63 @@ class _DeadlineRaw(io.RawIOBase):
             io.RawIOBase.close(self)
 
 
+# the system resolver (getaddrinfo) takes no timeout: each lookup runs on its own daemon thread and the call waits only
+# until the call's deadline. At most _DNS_THREADS lookups at once (a hung resolver holds a slot until it returns); with
+# every slot held a lookup fails at once (unreachable, status 0), so a hung resolver can never pile up threads.
+_DNS_THREADS = 4
+_DNS_SLOTS = threading.BoundedSemaphore(_DNS_THREADS)
+
+
+def _resolve(host, port, deadline):
+    """getaddrinfo(host, port) bounded by the call's deadline (raises TimeoutError past it)"""
+    slots = _DNS_SLOTS
+    if not slots.acquire(False):
+        raise TimeoutError("console call: every DNS lookup slot is held by a hung lookup")
+    out, done = [], threading.Event()
+
+    def look():
+        try:
+            out.append(socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM))
+        except BaseException as e:  # handed to the caller (or dropped when the caller gave up)
+            out.append(e)
+        finally:
+            slots.release()
+            done.set()
+    try:
+        threading.Thread(target=look, name="xdefend-console-dns", daemon=True).start()
+    except BaseException:
+        slots.release()
+        raise
+    if not done.wait(max(0.0, deadline - time.monotonic())):
+        raise TimeoutError("console call deadline passed (DNS lookup)")
+    if isinstance(out[0], BaseException):
+        raise out[0]
+    return out[0]
+
+
+def _deadline_connect(deadline):
+    """socket.create_connection with the lookup and every connect attempt inside the call's deadline"""
+    def connect(address, timeout=None, source_address=None, *a, **k):
+        err = None
+        for af, st, proto, _, sa in _resolve(address[0], address[1], deadline):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("console call deadline passed")
+            sock = socket.socket(af, st, proto)
+            try:
+                sock.settimeout(left)
+                if source_address:
+                    sock.bind(source_address)
+                sock.connect(sa)
+                sock.settimeout(max(0.001, deadline - time.monotonic()))  # the send; each read sets its own (_DeadlineRaw)
+                return sock
+            except OSError as e:
+                err = e
+                sock.close()
+        raise err if err is not None else OSError("getaddrinfo returned nothing for %r" % (address[0],))
+    return connect
+
+
 def _deadline_conn(base, deadline):
     class _Resp(http.client.HTTPResponse):
         def __init__(self, sock, *a, **k):
@@ -224,6 +284,10 @@ def _deadline_conn(base, deadline):
 
     class _Conn(base):
         response_class = _Resp
+
+        def __init__(self, *a, **k):
+            base.__init__(self, *a, **k)
+            self._create_connection = _deadline_connect(deadline)  # HTTPS still wraps with server_hostname=self.host
     return _Conn
 
 
@@ -246,8 +310,8 @@ _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedire
 def _urllib_transport(url, headers, body, timeout_s):
     """POST body; returns (status, headers (lower-case names), body bytes or None when declared over 1 MB). Raises on
     no answer (refused, timed out). No environment proxy, no redirect. timeout_s is ONE deadline for the whole call
-    (connect, send and reading the answer), as console.js's AbortSignal.timeout; only a hung DNS lookup is left to the
-    system resolver."""
+    (DNS lookup, connect, send and reading the answer), as console.js's AbortSignal.timeout: the system resolver runs on
+    a bounded lookup thread the call stops waiting for at the deadline."""
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     req.xd_deadline = time.monotonic() + timeout_s
     try:
