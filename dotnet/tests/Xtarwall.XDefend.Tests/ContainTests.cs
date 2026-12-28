@@ -246,7 +246,11 @@ public sealed class ContainTests : IDisposable
         Contain.SyncRotateReserve = 0;
         var stall = new ManualResetEventSlim();
         var ran = new ConcurrentQueue<string>();
-        var g = Guard(FullTrap().OnEvict((Trap.Id id, Trap.Context ctx) => { ran.Enqueue(id.SessionId); stall.Wait(5000); }));
+        // evict only (no isolate hook, no components, no isolateOnRoute): with SyncMax = 1 a route isolate would race the
+        // evict for the one sync slot (W11A-3 (a))
+        var g = Guard(new Trap()
+            .Identify(i => { i.Headers.TryGetValue("cookie", out string c); return new Trap.Id(null, c != null && c.StartsWith("sid=", StringComparison.Ordinal) ? c.Substring(4) : null); })
+            .OnEvict((Trap.Id id, Trap.Context ctx) => { ran.Enqueue(id.SessionId); stall.Wait(5000); }));
         g.Decide(SameOrigin("/admin-old", "203.0.113.80", "sid=B1"));
         g.Decide(SameOrigin("/admin-old", "203.0.113.81", "sid=B2"));
         Assert.True(Err("synchronous contain hooks still running"));

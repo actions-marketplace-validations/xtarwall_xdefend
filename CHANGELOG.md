@@ -7,9 +7,9 @@
   pool-wide claim with the 600 s TTL, every kind). A hold older than 600 s re-arms (onError told) and the hooks stats
   gain one counter with the same name in every port: `rearmed` (PHP reports 0: an expired pool-wide claim is dropped
   by the store's TTL, unseen by the next worker). Go's rotate mark gains the 600 s stale bound the other ports had.
-  Rust: `HookStats` gains the pub field `rearmed` (a struct-literal break; part of the next crate minor, 0.6.0).
-- Contain (JS, W11A item 3): a timed-out hook keeps its running slot until its promise settles, so at most 256 calls
-  of each hook are pending, stalled ones included (was: 256 not yet timed out, stalled promises could pile up).
+  Rust: `HookStats` gains the pub field `rearmed` (a struct-literal break; part of the next crate minor, 0.7.0: 0.6.0 already shipped with core 0.1.11).
+- Contain (JS, W11A item 3): a timed-out hook keeps its running slot until its promise settles or, at most, until the
+  600 s reclaim below frees it (was: the slot was freed at the timeout, so stalled promises could pile up unbounded).
 - Contain (every port with a running-call cap: JS, Python, Go, JVM, .NET, Ruby, Rust; W11A-2, AUTO-SEC-W11A item 1):
   a hook call still running 600 s after it started frees its running slot (onError told once per call: "a contain
   <kind> hook has not returned after 600 s; its running slot is freed"), so 256 stalled hooks can no longer stop
