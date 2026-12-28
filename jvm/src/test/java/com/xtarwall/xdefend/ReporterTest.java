@@ -412,8 +412,9 @@ class ReporterTest {
             rep.apply(slams("{\"id\":\"" + SLAM_ID + "\",\"seconds\":3600,\"ruleId\":\"money.negative-amount\",\"method\":\"POST\"}"));
             for (String ct : List.of("application/json", "application/x-www-form-urlencoded", "multipart/form-data; boundary=xb")) {
                 for (long cl : new long[] {-1, 40}) {
-                    XDefend.Inspection ins = g.inspect(new XDefend.Request("POST", "/pay").header("content-type", List.of(ct))
-                            .body(new java.io.ByteArrayInputStream(new byte[0]), cl).peer("203.0.113.9"));
+                    XDefend.Request q = new XDefend.Request("POST", "/pay").header("content-type", List.of(ct));
+                    if (cl >= 0) q.header("content-length", List.of(String.valueOf(cl))); // as the servlet container reports it
+                    XDefend.Inspection ins = g.inspect(q.body(new java.io.ByteArrayInputStream(new byte[0]), cl).peer("203.0.113.9"));
                     Response r = g.answer(ins);
                     assertEquals(on ? Integer.valueOf(403) : null, r == null ? null : r.status(), ct + " cl " + cl + " option " + on);
                 }
@@ -425,6 +426,7 @@ class ReporterTest {
             // a whole benign body with its length still passes
             byte[] ok = "{\"amount\":5}".getBytes(StandardCharsets.UTF_8);
             XDefend.Inspection whole = g.inspect(new XDefend.Request("POST", "/pay").header("content-type", List.of("application/json"))
+                    .header("content-length", List.of(String.valueOf(ok.length)))
                     .body(new java.io.ByteArrayInputStream(ok), ok.length).peer("203.0.113.9"));
             assertNull(g.answer(whole), "whole body, option " + on);
         }
