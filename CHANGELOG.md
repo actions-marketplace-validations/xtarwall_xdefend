@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Contain (PHP, W11A-4, AUTO-SEC-W11A items 2-4, items 4 + 15): rotate runs once (the 'rotd' mark is written before
+  the 'rot' hold is released, and take() re-checks it after winning 'rot'); a queued evict / isolate holds its claim
+  60 s (Contain::QUEUED_TTL), extended to 600 s when the hook starts (new SharedState::extend()), and onError is told
+  when an in-flight claim suppresses a hit past the dedupe window; the in-process hold stores its owner and start time
+  and re-arms after 600 s (counted 'rearmed', onError; a replaced queued call is skipped); owned claim release is
+  atomic under a short APCu lock (CLAIM_LOCK_BUDGET_NS / CLAIM_LOCK_TTL) and tarpit slot claims (tps: / tpn:) carry
+  owner tokens; the shutdown function is registered once per process (was once per guard). notStarted() takes an
+  optional owner.
 - Contain (every port, W11A items 2 + 5): evict and isolate now take the same in-flight hold rotate had, so a hook
   still running past `dedupeSeconds` is not started again for the same identity or component (PHP: an owned
   pool-wide claim with the 600 s TTL, every kind). A hold older than 600 s re-arms (onError told) and the hooks stats
