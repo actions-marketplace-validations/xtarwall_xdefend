@@ -1334,8 +1334,8 @@ class Guard(object):
                 if not body_cut and (info.get("unread") or info.get("body") is UNINSPECTABLE or info.get("body_unscanned") is True):
                     body_cut = True  # body_unscanned: a part the scanner could not inspect, with or without strict uploads / views
                 # fail_closed_unknown_length on (default off): a body with no Content-Length is unread (guard.js bodyCut)
-                if not body_cut and self._fail_closed_unknown_length and _unknown_length(info.get("headers"), views if isinstance(views, (list, tuple)) and views else info.get("body")):
-                    body_cut = True
+                if not body_cut and self._fail_closed_unknown_length and (info.get("length_unknown") is True or _unknown_length(info.get("headers"), views if isinstance(views, (list, tuple)) and views else info.get("body"))):
+                    body_cut = True  # length_unknown: an adapter saw a Content-Type, no length and no bytes
             if slam_body and not ib:
                 # body inspection off: the slammed body rule cannot see a body this request carries (warned once per slam)
                 self._slam_ineffective(ctx0, sl, sr)

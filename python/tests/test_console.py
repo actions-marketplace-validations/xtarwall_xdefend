@@ -1578,6 +1578,67 @@ def test_xd035c_asgi_consumed_body_unread_under_slammed_body_rule(ct):
         assert sent[0]["status"] == want, (ct, slams, body, sent[0])
 
 
+# ---- W11D-4 (AUTO-SEC-W11D2 3, 4): a body consumed before the guard with no length headers; a folded length alias ----
+_SLAM_NEG = [{"ruleId": "money.negative-amount", "method": "POST"}]
+
+
+@pytest.mark.parametrize("ct", [_MP_CT, "application/json", "application/x-www-form-urlencoded"])
+def test_w11d4_wsgi_consumed_body_without_length_is_unknown_under_the_option(ct):
+    from test_adapters import wsgi_app
+    import io
+    for on in (True, False):
+        for terminated in (True, False):
+            g = _slam_guard(_SLAM_NEG, on_error=lambda e: None, fail_closed_unknown_length=on)
+            env = {"REQUEST_METHOD": "POST", "PATH_INFO": "/pay", "QUERY_STRING": "", "REMOTE_ADDR": "203.0.113.79", "SCRIPT_NAME": "",
+                   "CONTENT_TYPE": ct, "wsgi.input": io.BytesIO(b"")}
+            if terminated:
+                env["wsgi.input_terminated"] = True  # the server says the stream ends; an earlier layer already read it
+            out = {}
+            list(g.wsgi(wsgi_app)(env, lambda status, headers, exc_info=None: out.update(status=status)))
+            assert out["status"][:3] == ("403" if on else "200"), (ct, on, terminated, out)
+    # no Content-Type, no length: a request without a body is never refused
+    g = _slam_guard(_SLAM_NEG, on_error=lambda e: None, fail_closed_unknown_length=True)
+    env = {"REQUEST_METHOD": "POST", "PATH_INFO": "/pay", "QUERY_STRING": "", "REMOTE_ADDR": "203.0.113.79", "SCRIPT_NAME": "",
+           "wsgi.input": io.BytesIO(b""), "wsgi.input_terminated": True}
+    out = {}
+    list(g.wsgi(wsgi_app)(env, lambda status, headers, exc_info=None: out.update(status=status)))
+    assert out["status"][:3] == "200", out
+
+
+@pytest.mark.parametrize("ct", [_MP_CT, "application/json"])
+def test_w11d4_asgi_consumed_body_without_length_is_unknown_under_the_option(ct):
+    # HTTP/2: no content-length; an outer ASGI middleware took the body and hands on an empty final message
+    from test_adapters import run_asgi, echo_app
+    for on in (True, False):
+        g = _slam_guard(_SLAM_NEG, on_error=lambda e: None, fail_closed_unknown_length=on)
+        sent = run_asgi(g.asgi(echo_app), path=b"/pay", method="POST", body=b"", headers=[("content-type", ct)])
+        assert sent[0]["status"] == (403 if on else 200), (ct, on, sent[0])
+    g = _slam_guard(_SLAM_NEG, on_error=lambda e: None, fail_closed_unknown_length=True)
+    assert run_asgi(g.asgi(echo_app), path=b"/pay", method="POST", body=b"")[0]["status"] == 200  # no evidence
+
+
+def test_w11d4_wsgi_length_comes_only_from_content_length():
+    """a client header "Content_Length" arrives as HTTP_CONTENT_LENGTH: it never makes a body of unknown length known"""
+    from test_adapters import wsgi_app
+    from xdefend.adapters import info_from_environ
+    import io
+    body = b'{"amount":5}'
+    for alias, want in ((True, "403"), (False, "200")):
+        g = _slam_guard(_SLAM_NEG, on_error=lambda e: None, fail_closed_unknown_length=True)
+        env = {"REQUEST_METHOD": "POST", "PATH_INFO": "/pay", "QUERY_STRING": "", "REMOTE_ADDR": "203.0.113.80", "SCRIPT_NAME": "",
+               "CONTENT_TYPE": "application/json", "wsgi.input": io.BytesIO(body)}
+        if alias:
+            env.update({"wsgi.input_terminated": True, "HTTP_CONTENT_LENGTH": str(len(body))})
+        else:
+            env["CONTENT_LENGTH"] = str(len(body))
+        out = {}
+        list(g.wsgi(wsgi_app)(env, lambda status, headers, exc_info=None: out.update(status=status)))
+        assert out["status"][:3] == want, (alias, out)
+    h = info_from_environ(_slam_guard([]), {"REQUEST_METHOD": "POST", "PATH_INFO": "/", "CONTENT_TYPE": "application/json",
+                                            "HTTP_CONTENT_LENGTH": "0", "HTTP_CONTENT_TYPE": "text/plain"})["headers"]
+    assert "content-length" not in h and h["content-type"] == "application/json"
+
+
 # ---- W11C item 18: a trap table full of attacker sources never crowds out rule_slammed for a newly applied slam -------
 def test_w11c_trap_source_cap_never_drops_rule_slammed():
     import xdefend.guard as gmod
