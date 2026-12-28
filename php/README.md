@@ -474,8 +474,9 @@ $guard = XDefend\XDefend::create([
   `try/catch (\Throwable)` (a throw goes to `onError`, never to the visitor). **A stalled hook holds the hooks after it
   and the PHP worker**: give each hook its own short timeout. Under a long-running PSR-15 runtime (RoadRunner, Swoole,
   FrankenPHP worker mode) a shutdown function runs only when the worker exits: call `$guard->runContain()` after
-  sending each response. Each guard object registers its shutdown function once (never once per contained request),
-  so build the guard once per worker (a singleton), not once per request, in a long-running runtime.
+  sending each response. The shutdown function is registered once per PROCESS and runs every guard that still has hook
+  calls waiting (a guard built per request in Octane / RoadRunner adds no shutdown function of its own; it is held only
+  until its calls have run). Still build the guard once per worker (a singleton) in a long-running runtime.
 - **Laravel: bind the guard as a singleton** (as in the Laravel setup above). Laravel resolves a terminable middleware
   again from the container to call `terminate()`; with the guard bound as a singleton that second middleware holds the
   same guard and runs its queued hooks. Without the binding there is no contain configuration at all (the container
@@ -494,8 +495,12 @@ $guard = XDefend\XDefend::create([
   evict dedupe key is a SHA-256 of the length-prefixed values. Dedupe per hook and key (`dedupeSeconds`, default 300),
   a key reference is rotated once (a failed rotate may run again), at most `maxPerMinute` (default 30) calls per hook a
   minute. PHP-FPM / mod_php build the guard afresh per request, so these hold across requests only with the APCu shared
-  store (names hashed, never your references or identities). An in-flight rotate holds its key across the pool for at
-  most 600 s (a worker killed mid-hook never blocks rotation for good); "rotated" is recorded only when the hook returned.
+  store (names hashed, never your references or identities). An in-flight call holds its key across the pool for at
+  most 600 s (a worker killed mid-hook never blocks it for good); a queued evict / isolate holds it only 60 s until its
+  hook starts, and a hit held back by another worker's call past `dedupeSeconds` is told to `onError`. "Rotated" is
+  recorded only when the hook returned, and before the in-flight claim is freed (no gap for a second rotate). In one
+  process a hold older than 600 s is started again (counted as `rearmed`, told to `onError`). Owned claims (in-flight,
+  tarpit slots) are freed only by their owner, under a short per-name APCu lock.
 - **Without APCu under PHP-FPM / mod_php / CGI / LiteSpeed** (many processes, a fresh guard per request), rotate-once,
   dedupe and the caps cannot hold, so a leaked canary sent in a loop would rotate your real key on every request:
   `onRotate` and `onIsolate` are **not called** there unless you set `'allowUnshared' => true` under `'trap'` (you accept
