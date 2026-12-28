@@ -217,6 +217,9 @@ internal static class Contain
         /// start; the reclaim never lowers it); syncAlive = unfinished synchronous hook threads, all kinds</summary>
         internal readonly Dictionary<string, int> alive = new Dictionary<string, int>();
         private int syncAlive;
+        /// <summary>the sync evict / isolate threads among syncAlive: under AliveFactor x (SyncMax - SyncRotateReserve), so
+        /// stalled ones never take the alive room kept for a sync rotate (AUTO-SEC-W11A item 14)</summary>
+        private int syncOtherAlive;
         internal readonly Func<double> slotNow;
         private int running, syncRunning, syncOther; // syncOther = the sync evict / isolate hooks among syncRunning
 
@@ -425,12 +428,15 @@ internal static class Contain
                     refuse = "live guard: " + otherMax + " synchronous evict / isolate hooks still running (each holds its own thread; " + (SyncMax - otherMax) + " of the " + SyncMax + " sync slots are kept for rotate); " + c.Kind + " hook not started";
                 else if (alive.TryGetValue(c.Kind, out int a) && a >= AliveFactor * LiveMax)
                     refuse = "live guard: " + (AliveFactor * LiveMax) + " contain " + c.Kind + " hook calls still alive (stalled ones included); " + c.Kind + " hook not started (the containment itself still applies)";
+                else if (other && syncOtherAlive >= AliveFactor * otherMax)
+                    refuse = "live guard: " + (AliveFactor * otherMax) + " synchronous evict / isolate hook threads still alive (stalled ones included; the rest of the " + (AliveFactor * SyncMax) + " are kept for rotate); " + c.Kind + " hook not started (the containment itself still applies)";
                 else if (sync && syncAlive >= AliveFactor * SyncMax)
                     refuse = "live guard: " + (AliveFactor * SyncMax) + " synchronous contain hook threads still alive (stalled ones included); " + c.Kind + " hook not started (the containment itself still applies)";
                 else
                 {
                     alive[c.Kind] = (alive.TryGetValue(c.Kind, out int a2) ? a2 : 0) + 1;
                     if (sync) syncAlive++;
+                    if (other) syncOtherAlive++;
                     live[c.Kind]++;
                     running++;
                     if (sync) syncRunning++;
@@ -466,7 +472,7 @@ internal static class Contain
                 lock (gate)
                 {
                     if (slots.Contains(slot)) free(slot);
-                    unalive(c.Kind, sync);
+                    unalive(c.Kind, sync, other);
                     running--;
                     Monitor.PulseAll(gate);
                 }
@@ -504,7 +510,7 @@ internal static class Contain
                 lock (gate)
                 {
                     if (slots.Contains(slot)) free(slot);
-                    unalive(c.Kind, sync); // this call really ended: once
+                    unalive(c.Kind, sync, other); // this call really ended: once
                     running--;
                     Monitor.PulseAll(gate);
                 }
@@ -513,10 +519,11 @@ internal static class Contain
         }
 
         /// <summary>one call really ended or never started (under gate): its alive counts</summary>
-        private void unalive(string kind, bool sync)
+        private void unalive(string kind, bool sync, bool other)
         {
             alive[kind]--;
             if (sync) syncAlive--;
+            if (other) syncOtherAlive--;
         }
 
         /// <summary>frees one call's slot (under gate): live and its sync counts</summary>
@@ -547,7 +554,22 @@ internal static class Contain
         internal IReadOnlyDictionary<string, object> Stats()
         {
             lock (gate)
-                return new Dictionary<string, object> { ["called"] = called, ["deduped"] = deduped, ["dropped"] = dropped, ["failed"] = failed, ["rearmed"] = rearmed };
+            {
+                // alive: per kind, calls really unfinished (stalled ones included); saturated: some kind (or the sync-thread
+                // ceiling, or its evict / isolate share) is at its alive ceiling, so new calls of it are not started until
+                // calls return (the block / tarpit / mark still applies). The same shape in every port (decision 11+12 (a)).
+                var al = new Dictionary<string, object>();
+                bool sat = false;
+                foreach (string k in new[] { "evict", "rotate", "isolate" })
+                {
+                    int n = alive.TryGetValue(k, out int v) ? v : 0;
+                    al[k] = n;
+                    if (n >= AliveFactor * LiveMax) sat = true;
+                }
+                int otherMax = Math.Max(0, SyncMax - Math.Max(0, SyncRotateReserve));
+                if (syncAlive >= AliveFactor * SyncMax || (otherMax > 0 && syncOtherAlive >= AliveFactor * otherMax)) sat = true;
+                return new Dictionary<string, object> { ["called"] = called, ["deduped"] = deduped, ["dropped"] = dropped, ["failed"] = failed, ["rearmed"] = rearmed, ["alive"] = al, ["saturated"] = sat };
+            }
         }
     }
 

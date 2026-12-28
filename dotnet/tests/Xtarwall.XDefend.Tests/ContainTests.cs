@@ -295,6 +295,79 @@ public sealed class ContainTests : IDisposable
         Assert.Equal(new[] { "C0", "C1", "C2", "C3" }, ran.OrderBy(x => x).ToArray());
     }
 
+    /// <summary>W11A-5 (a) (AUTO-SEC-W11A item 14): stalled sync evicts reclaimed every 600 s fill only their own share of the
+    /// sync alive ceiling (AliveFactor x (SyncMax - SyncRotateReserve)); a sync rotate still runs, the block still applies</summary>
+    [Fact]
+    public void StalledSyncEvictsAcrossReclaimRoundsNeverTakeTheAliveRoomKeptForRotate()
+    {
+        Contain.SyncMax = 4;
+        Contain.SyncRotateReserve = 1; // other share: 3 running, 4 x 3 = 12 alive; the overall sync bound stays 4 x 4 = 16
+        var stall = new ManualResetEventSlim();
+        var rotated = new ManualResetEventSlim();
+        int evicts = 0;
+        var g = Guard(new Trap().MaxPerMinute(1000).HookTimeoutMs(600_000)
+            .Identify(i => { i.Headers.TryGetValue("cookie", out string c); return new Trap.Id(null, c != null && c.StartsWith("sid=", StringComparison.Ordinal) ? c.Substring(4) : null); })
+            .OnEvict((Trap.Id id, Trap.Context ctx) => { Interlocked.Increment(ref evicts); stall.Wait(10000); })
+            .OnRotate((string r, Trap.Context ctx) => rotated.Set())
+            .Keys(new Dictionary<string, string> { ["c1"] = "stripe-live" }));
+        try
+        {
+            int n = 0;
+            for (int round = 0; round < 7; round++)
+            {
+                for (int i = 0; i < 4; i++, n++) g.Decide(SameOrigin("/admin-old", "203.0.113." + (10 + n), "sid=R" + n));
+                var end = DateTime.UtcNow.AddSeconds(3);
+                int want = Math.Min(12, 3 * (round + 1));
+                while (Volatile.Read(ref evicts) < want && DateTime.UtcNow < end) Thread.Sleep(10);
+                clock += 600_001;
+            }
+            Thread.Sleep(50);
+            Assert.Equal(12, Volatile.Read(ref evicts));
+            Assert.True(Err("12 synchronous evict / isolate hook threads still alive"));
+            var hs = (IReadOnlyDictionary<string, object>)g.ContainStats()["hooks"];
+            Assert.True((bool)hs["saturated"]);
+            Assert.Equal(12, ((IReadOnlyDictionary<string, object>)hs["alive"])["evict"]);
+            Assert.Equal(403, g.Decide(CanaryReq()).Respond.Status); // the block applies, and its SYNC rotate still runs
+            Assert.True(rotated.Wait(2000), "the sync rotate ran while 12 stalled evicts filled their alive share");
+        }
+        finally
+        {
+            stall.Set();
+            Drain(g);
+        }
+        var after = (IReadOnlyDictionary<string, object>)g.ContainStats()["hooks"];
+        Assert.False((bool)after["saturated"]);
+        Assert.Equal(0, ((IReadOnlyDictionary<string, object>)after["alive"])["evict"]);
+    }
+
+    /// <summary>W11A-5 (c) (decision 11+12 (a)): stats show per-kind alive and saturated at the alive ceiling; returns clear it</summary>
+    [Fact]
+    public void StatsShowAliveAndSaturatedAtTheCeilingAndReturnsClearIt()
+    {
+        Contain.LiveMax = 1;
+        var stall = new ManualResetEventSlim();
+        int ran = 0;
+        var g = Guard(new Trap().HookTimeoutMs(300_000)
+            .Identify(i => { i.Headers.TryGetValue("cookie", out string c); return new Trap.Id(null, c != null && c.StartsWith("sid=", StringComparison.Ordinal) ? c.Substring(4) : null); })
+            .OnEvict((Trap.Id id, Trap.Context ctx, CancellationToken ct) => { Interlocked.Increment(ref ran); return Task.Run(() => stall.Wait(10000)); }));
+        IReadOnlyDictionary<string, object> H() => (IReadOnlyDictionary<string, object>)g.ContainStats()["hooks"];
+        Assert.False((bool)H()["saturated"]);
+        for (int r = 0; r < 4; r++)
+        {
+            g.Decide(SameOrigin("/admin-old", "203.0.113." + (130 + r), "sid=D" + r));
+            clock += 600_001;
+        }
+        var end = DateTime.UtcNow.AddSeconds(3);
+        while (Volatile.Read(ref ran) < 4 && DateTime.UtcNow < end) Thread.Sleep(10);
+        Assert.Equal(4, ((IReadOnlyDictionary<string, object>)H()["alive"])["evict"]);
+        Assert.Equal(0, ((IReadOnlyDictionary<string, object>)H()["alive"])["rotate"]);
+        Assert.True((bool)H()["saturated"]);
+        stall.Set();
+        Drain(g);
+        Assert.Equal(0, ((IReadOnlyDictionary<string, object>)H()["alive"])["evict"]);
+        Assert.False((bool)H()["saturated"]);
+    }
+
     /// <summary>W11A-3 (d): without an injected Now, slot age reads a Stopwatch (monotonic), never the wall clock</summary>
     [Fact]
     public void SlotAgeIsMonotonicWithoutAnInjectedClock()
