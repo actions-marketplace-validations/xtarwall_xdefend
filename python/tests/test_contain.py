@@ -945,7 +945,8 @@ def test_w11a2_stalled_hooks_free_their_slots_after_600s(monkeypatch):
         while "fresh" not in ran and time.time() < deadline:
             time.sleep(0.01)
         assert "fresh" in ran, "600 s later the stalled calls' slots are freed: a new containment runs"
-        assert sum("has not returned after 600 s; its running slot is freed" in str(e) for e in errs) == 2
+        # W11A-3 (c): told once per start, with the count (was one on_error per slot)
+        assert sum("2 contain evict hook call(s) have not returned after 600 s; their running slots are freed" in str(e) for e in errs) == 1
     finally:
         release.set()
     settle(g)
@@ -976,3 +977,73 @@ def test_w11a2_identity_slots_are_free_in_a_forked_child():
         os._exit(0 if g._identity_slots.acquire(False) else 1)
     _, status = os.waitpid(pid, 0)
     assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, "the child got the parent's taken identity slots"
+
+
+def test_w11a3_b_alive_ceiling_refuses_the_hook_but_the_block_applies(monkeypatch):
+    """AUTO-SEC-W11A item 5: a reclaimed slot's thread is still alive; at ALIVE_FACTOR * LIVE_MAX alive a hook is not
+    started (reported) while the block for a NEW source still applies; late returns never decrement twice"""
+    from xdefend import contain as cm
+    monkeypatch.setattr(cm, "LIVE_MAX", 2)
+    clock, release, ran, errs, n = [1000000.0], threading.Event(), [], [], [0]
+
+    def evict(who, ctx):
+        ran.append(who["session_id"])
+        release.wait(10)
+
+    g = guard(errors=errs, now=lambda: clock[0], trap={"identify": lambda r: {"session_id": r["headers"].get("x-session")},
+                                                      "on_evict": evict, "max_per_minute": 1000})
+
+    def hit(s):
+        n[0] += 1
+        ip = "198.18.%d.%d" % (n[0] >> 8, n[0] & 255)
+        g.decide(req(ip, "/admin/backup.zip", dict(SAME, **{"x-session": s})))
+        return ip
+
+    def fill(tag):
+        for r in range(4):
+            hit("%s%d-0" % (tag, r))
+            hit("%s%d-1" % (tag, r))
+            clock[0] += 600001.0
+
+    try:
+        fill("a")
+        deadline = time.time() + 3
+        while len(ran) < 8 and time.time() < deadline:
+            time.sleep(0.01)
+        assert len(ran) == 8
+        ip = hit("over")
+        time.sleep(0.1)
+        assert "over" not in ran, "8 threads still alive: the hook is not started"
+        assert any("8 contain evict hook calls still alive (stalled ones included); evict hook not started" in str(e) for e in errs)
+        assert g.decide(req(ip, "/"))["respond"]["status"] == 403, "the block for that NEW source still applies"
+    finally:
+        release.set()
+    settle(g)
+    c = g._contain
+    assert c._alive_n["evict"] == 0 and c._live_n["evict"] == 0 and not c._live, "late returns decremented once each"
+
+
+def test_w11a3_d_slot_age_is_monotonic(monkeypatch):
+    """a wall-clock step forward never frees running slots (no injected clock: slot age is time.monotonic)"""
+    from xdefend import contain as cm
+    monkeypatch.setattr(cm, "LIVE_MAX", 2)
+    release, ran, errs = threading.Event(), [], []
+
+    def evict(who, ctx):
+        ran.append(who["session_id"])
+        release.wait(10)
+
+    g = guard(errors=errs, trap={"identify": lambda r: {"session_id": r["headers"].get("x-session")}, "on_evict": evict})
+    hit = lambda n, s: g.decide(req("198.18.0.%d" % n, "/admin/backup.zip", dict(SAME, **{"x-session": s})))
+    try:
+        hit(1, "s1")
+        hit(2, "s2")
+        real = time.time
+        monkeypatch.setattr(time, "time", lambda: real() + 700.0)
+        hit(3, "after-step")
+        time.sleep(0.1)
+        assert "after-step" not in ran, "the wall clock jumped 700 s but no slot is 600 s old on the monotonic clock"
+    finally:
+        monkeypatch.setattr(time, "time", real)
+        release.set()
+    settle(g)
