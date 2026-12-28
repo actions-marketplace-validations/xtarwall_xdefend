@@ -1584,13 +1584,12 @@ public final class XDefend {
         }
         // W11D-5: no body stream for a request that declares one (consumed upstream, or a custom Request built that way).
         // A declared length over 0 that gave no bytes is unread by default, as a short body is below; a body of unknown
-        // length is unread only under failClosedUnknownLength, only when the adapter says it was consumed (a custom
-        // Request with no body() call has no stream and length -1: a GET, never refused for that), and only when the
-        // request shows a body (a Content-Type or a Transfer-Encoding): a bodyless HTTP/2 request stays allowed
-        if (inspectBody && r.body == null && r.contentLength != 0) {
-            boolean shows = r.headers.containsKey("transfer-encoding") || !Js.trimSet(r.first("content-type"), " \t").isEmpty();
-            if (r.contentLength > 0 || failClosedUnknownLength && r.bodyConsumed && shows) info.bodyUnread = true;
-        }
+        // length is unread only under failClosedUnknownLength and only when the adapter says it was consumed (a custom
+        // Request with no body() call has no stream and length -1: a GET, never refused for that). W11D-6: the consumed
+        // mark ALONE decides, no Content-Type / Transfer-Encoding test (HTTP/2 needs neither, so an attacker omits both);
+        // refusing a genuinely empty consumed POST is the cost the operator opted into with the option
+        if (inspectBody && r.body == null && r.contentLength != 0
+                && (r.contentLength > 0 || failClosedUnknownLength && r.bodyConsumed)) info.bodyUnread = true;
         if (!inspectBody || r.body == null || r.contentLength == 0) return ins;
         String ct = r.first("content-type");
         List<String> ce = r.headers.get("content-encoding");
@@ -1643,13 +1642,12 @@ public final class XDefend {
         // AUTO-SEC-W11D2 5, a body consumed before the guard (an HTTP/2 or HTTP/1 stream an earlier reader drained). A
         // declared length that gave fewer bytes is unread BY DEFAULT (W11D-5, parity with every other port: a slammed body
         // rule refuses a body it could not read whole). Under failClosedUnknownLength (default off), with no length at all,
-        // a body the request shows (a Content-Type or a Transfer-Encoding) that gave no bytes is of unknown length; a
-        // bodyless HTTP/2 request (no Content-Type) stays allowed
+        // a body the request shows (a Content-Type, ANY of its values (W11D-6), or a Transfer-Encoding) that gave no bytes
+        // is of unknown length; a bodyless HTTP/2 request (no Content-Type) stays allowed
         if (ins.seen >= 0) {
             boolean te = r.headers.containsKey("transfer-encoding");
             if (r.contentLength > 0 && ins.seen < r.contentLength) info.bodyUnread = true;
-            else if (failClosedUnknownLength && r.contentLength < 0 && ins.seen == 0
-                    && (te || !Js.trimSet(ct == null ? "" : ct, " \t").isEmpty())) info.lengthUnknown = true;
+            else if (failClosedUnknownLength && r.contentLength < 0 && ins.seen == 0 && (te || anyContentType(r))) info.lengthUnknown = true;
         }
         ins.uninspectable = bv != null && bv.uninspectable;
         if (bv != null && (!bv.views.isEmpty() || bv.uninspectable)) info.body = bv;
@@ -1679,6 +1677,14 @@ public final class XDefend {
         return new InputStream() {
             @Override public int read() throws IOException { throw e; }
         };
+    }
+
+    /** W11D-6: any Content-Type value that is not blank (every value, not only the first: a blank first value never hides
+     *  a real one) */
+    static boolean anyContentType(Request r) {
+        List<String> v = r.headers.get("content-type");
+        if (v != null) for (String c : v) if (c != null && !Js.trimSet(c, " \t").isEmpty()) return true;
+        return false;
     }
 
     private Object[] readPlain(Inspection ins, String kind, String enc, InputStream in, String ct) {

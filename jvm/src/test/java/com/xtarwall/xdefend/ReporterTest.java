@@ -404,7 +404,8 @@ class ReporterTest {
 
     /** W11D-4 (AUTO-SEC-W11D2 5) + W11D-5: a body an earlier reader drained is unread for a slammed body rule: a declared
      *  length that gave fewer bytes BY DEFAULT (parity with every other port), no length at all under
-     *  failClosedUnknownLength only; a bodyless HTTP/2 request (no Content-Type) is never refused */
+     *  failClosedUnknownLength only (any Content-Type value is evidence); a bodyless HTTP/2 request (no Content-Type) is
+     *  never refused */
     @Test
     void drainedBodyIsUnreadDeclaredByDefaultUnknownUnderTheOption() {
         for (boolean on : new boolean[] {true, false}) {
@@ -424,6 +425,11 @@ class ReporterTest {
             XDefend.Inspection bare = g.inspect(new XDefend.Request("POST", "/pay")
                     .body(new java.io.ByteArrayInputStream(new byte[0]), -1).peer("203.0.113.9"));
             assertNull(g.answer(bare), "no evidence, option " + on);
+            // W11D-6: EVERY Content-Type value is evidence, not only the first (a blank first value hid a real second one)
+            XDefend.Inspection two = g.inspect(new XDefend.Request("POST", "/pay").header("content-type", List.of(" ", "application/json"))
+                    .body(new java.io.ByteArrayInputStream(new byte[0]), -1).peer("203.0.113.9"));
+            Response r2 = g.answer(two);
+            assertEquals(on ? Integer.valueOf(403) : null, r2 == null ? null : r2.status(), "blank first Content-Type, option " + on);
             // a whole benign body with its length still passes
             byte[] ok = "{\"amount\":5}".getBytes(StandardCharsets.UTF_8);
             XDefend.Inspection whole = g.inspect(new XDefend.Request("POST", "/pay").header("content-type", List.of("application/json"))
@@ -451,9 +457,10 @@ class ReporterTest {
             r = g.answer(g.inspect(consumed));
             assertEquals(on ? Integer.valueOf(403) : null, r == null ? null : r.status(), "consumed, no length, option " + on);
             assertNull(g.answer(g.inspect(new XDefend.Request("POST", "/pay").peer("203.0.113.9"))), "no body() call, option " + on);
-            // a bodyless HTTP/2 request whose (empty) stream an upstream getReader() took: no Content-Type, no Transfer-Encoding
-            assertNull(g.answer(g.inspect(new XDefend.Request("POST", "/pay").body(null, -1).bodyConsumed().peer("203.0.113.9"))),
-                    "consumed, no evidence, option " + on);
+            // W11D-6 (AUTO-SEC-W11D2 8): consumed with no Content-Type, no Transfer-Encoding (HTTP/2 needs neither): under the
+            // option the consumed mark alone makes it unread (b1e2ad0 let it through); option off, unchanged
+            r = g.answer(g.inspect(new XDefend.Request("POST", "/pay").body(null, -1).bodyConsumed().peer("203.0.113.9")));
+            assertEquals(on ? Integer.valueOf(403) : null, r == null ? null : r.status(), "consumed, no evidence, option " + on);
             assertNull(g.answer(g.inspect(new XDefend.Request("POST", "/pay").body(null, 0).peer("203.0.113.9"))), "no body, option " + on);
         }
     }

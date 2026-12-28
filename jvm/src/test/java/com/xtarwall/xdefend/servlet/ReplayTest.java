@@ -130,6 +130,30 @@ class ReplayTest {
         }
     }
 
+    /** W11D-6 (AUTO-SEC-W11D2 8): getReader() upstream on an HTTP/2 request with no Content-Type, no Transfer-Encoding and
+     *  no length (an attacker omits both headers): under failClosedUnknownLength the consumed mark alone makes it unread
+     *  (403; b1e2ad0 let it through, 200); option off, unchanged (200). The throw is told to onError once per filter */
+    @Test
+    void bodyConsumedWithNoHeaderEvidenceIsUnreadUnderTheOption() throws Exception {
+        Map<String, Function<Object[], Object>> extra = new HashMap<>();
+        extra.put("getInputStream", a -> {
+            throw new IllegalStateException("getReader() has already been called for this request");
+        });
+        extra.put("getProtocol", a -> "HTTP/2.0");
+        extra.put("getContentLengthLong", a -> -1L);
+        extra.put("getContentLength", a -> -1);
+        for (boolean on : new boolean[] {true, false}) {
+            XDefendFilter f = slammed(on);
+            assertEquals(on ? 403 : 200, run(f, req("POST", "/pay", null, new byte[0], false, "UTF-8", extra), r -> {}), "no evidence, option " + on);
+        }
+        // item 4: guard.onError hears of the throw, once per filter
+        List<Throwable> errs = new ArrayList<>();
+        XDefendFilter f = new XDefendFilter(XDefend.create(new Options().hints(false).onError(errs::add)));
+        assertEquals(200, run(f, req("POST", "/pay", null, new byte[0], false, "UTF-8", extra), r -> {}));
+        assertEquals(200, run(f, req("POST", "/pay", null, new byte[0], false, "UTF-8", extra), r -> {}));
+        assertEquals(1, errs.stream().filter(e -> e instanceof IllegalStateException && String.valueOf(e.getMessage()).contains("getInputStream() threw")).count(), errs.toString());
+    }
+
     // ---- #1: a file on filename* alone is a file to the app too (never a parameter) -----------------------------
 
     @Test

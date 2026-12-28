@@ -134,6 +134,11 @@ public class XDefendFilter implements Filter {
 
     /** the request as the guard reads it, with the body charset the app will decode with */
     public static XDefend.Request toRequest(HttpServletRequest r, String charset) throws IOException {
+        return toRequest(r, charset, null);
+    }
+
+    /** the same; consumed is told when getInputStream() throws (an earlier filter took the body with getReader()) */
+    static XDefend.Request toRequest(HttpServletRequest r, String charset, java.util.function.Consumer<IllegalStateException> consumed) throws IOException {
         XDefend.Request q = new XDefend.Request(r.getMethod(), target(r)).peer(r.getRemoteAddr()).nativeRequest(r);
         for (Enumeration<String> names = r.getHeaderNames(); names != null && names.hasMoreElements(); ) {
             String n = names.nextElement();
@@ -147,7 +152,9 @@ public class XDefendFilter implements Filter {
                 in = r.getInputStream();
             } catch (IllegalStateException e) {
                 // an earlier filter called getReader(): the body is gone for the guard; never let it through as if read
-                // (a declared length is unread for a slammed body rule; no length, under failClosedUnknownLength)
+                // (a declared length is unread for a slammed body rule; no length, under failClosedUnknownLength, with no
+                // Content-Type / Transfer-Encoding test: W11D-6)
+                if (consumed != null) consumed.accept(e);
                 return q.body(null, r.getContentLengthLong()).bodyConsumed();
             }
             q.body(in, r.getContentLengthLong());
@@ -235,7 +242,7 @@ public class XDefendFilter implements Filter {
         String charset = effectiveCharset(r, defaultCharset);
         XDefend.Inspection ins;
         try {
-            ins = guard.inspect(toRequest(r, charset));
+            ins = guard.inspect(toRequest(r, charset, this::bodyConsumedUpstream));
         } catch (RuntimeException e) {
             // fail open: inspect catches its own errors, so only an adapter bug lands here; never silently
             guard.onError(e);
@@ -298,6 +305,19 @@ public class XDefendFilter implements Filter {
         }
         if (asyncStarted(r)) t.async(r);
         else t.finish();
+    }
+
+    // W11D-6: an earlier filter called getReader(), so getInputStream() threw and the guard never saw the body. Told to
+    // onError and logged ONCE per filter (a misordered filter chain does it on every request; one warning is enough).
+    private final java.util.concurrent.atomic.AtomicBoolean consumedWarned = new java.util.concurrent.atomic.AtomicBoolean();
+
+    void bodyConsumedUpstream(IllegalStateException e) {
+        if (!consumedWarned.compareAndSet(false, true)) return;
+        String msg = "xdefend: getInputStream() threw (an earlier filter read the body with getReader()), so the guard did not "
+                + "inspect it; register XDefendFilter before any filter that reads the body. Such a body is unread for a "
+                + "slammed body rule (a declared length always; no length, under failClosedUnknownLength)";
+        guard.onError(new IllegalStateException(msg, e));
+        LOG.log(System.Logger.Level.WARNING, msg, e);
     }
 
     // ERROR-dispatch check (tripwire only): a container error page (sendError, or an exception the app threw) runs on an
