@@ -118,6 +118,24 @@
   fields. Reading the fields, and the events the guard hands `on_event`, are unchanged. A `compile_fail` doctest pins it.
 - Go (API note, W11A-5 (c), REVIEW-XD-PR114-R2): `HookStats` gained a map field (`Alive`), so two `HookStats` values can
   no longer be compared with `==` (a compile error for code that did); compare the fields you need.
+- Docs: `docs/RELEASE-RUNBOOK.md`, the release publish order (0.1.10 list items 10, 19, 53). In every ecosystem the core
+  goes out first and its console second. Maven `xdefend-console` keeps its own version line and starts at 0.1.0. The
+  next Rust core is 0.7.0, which adds `Sink::is_live` once #115 lands, and `xdefend-console`'s dependency is raised to
+  it before the console crate is published.
+- Known limits (contain hooks; W11A-5 LOWs, REVIEW-XD-PR114-R2; not fixed, none fails open: the block / tarpit / mark
+  always applies):
+  - PHP: the in-process hold's 600 s re-arm age is read from the `now` clock (wall time), not `hrtime`. A clock jump can
+    re-arm a hold early or late. The hold is per worker, and the pool-wide claim keeps its own store TTL.
+  - .NET / JVM: when the slot clock throws, the slot's start is set to +infinity, so the 600 s reclaim never frees that
+    slot. It is held until its call returns, as before W11A. The alive ceiling (4 x the slot max) still bounds it.
+  - Ruby: if the starting thread is killed (`Thread#kill`) between spawning the hook thread and releasing it, the
+    reservation is returned (`ensure`), but the spawned thread stays parked on its gate with no slot. This is a leaked
+    idle thread, not a leaked slot, and it needs an app that kills its own request threads mid-start.
+  - Python: an async hook is checked against the caps and counted in two separate lock sections, with `create_task` in
+    between. Threads starting the same kind at the same moment can overshoot the cap by at most their own number.
+  - PHP: a hold that is set again after a refused re-arm (W11A-5 (b)) does not restore its dedupe stamp. A hit on the
+    same key inside `dedupeSeconds` can run the hook a second time, in sequence. Evict is idempotent, and rotate stays
+    guarded by `rotated` / 'rotd'.
 - Front-door image (0.1.10 list item 28, REVIEW-XD-PR99 LOWs): a release is also tagged `:<major>.<minor>` (`:0.1`),
   and the READMEs say to pin `:0.1` once it exists (`:0` follows every 0.x release, and under 0.x a minor may break). The
   `HEALTHCHECK` probes `XDEFEND_HOST` when it names one host (a container IP, `::1`, an IPv6-only bind: the container
