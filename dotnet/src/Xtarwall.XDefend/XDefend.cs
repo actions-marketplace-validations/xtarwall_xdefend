@@ -513,9 +513,9 @@ public sealed partial class XDefend
 
     // ---- source keys -------------------------------------------------------------------------------------------------
 
-    internal static readonly Regex IP_RE = new Regex(@"^[0-9a-fA-F:.]{2,45}\z", RX);
-    internal static readonly Regex V4_RE = new Regex(@"^[0-9]{1,3}(?:\.[0-9]{1,3}){3}\z", RX);
-    internal static readonly Regex MAPPED_RE = new Regex(@"^::ffff:([0-9]{1,3}(?:\.[0-9]{1,3}){3})\z", RX);
+    internal static readonly Regex IP_RE = new Regex(@"^[0-9a-fA-F:.]{2,45}\z", RX, Regex.InfiniteMatchTimeout);
+    internal static readonly Regex V4_RE = new Regex(@"^[0-9]{1,3}(?:\.[0-9]{1,3}){3}\z", RX, Regex.InfiniteMatchTimeout);
+    internal static readonly Regex MAPPED_RE = new Regex(@"^::ffff:([0-9]{1,3}(?:\.[0-9]{1,3}){3})\z", RX, Regex.InfiniteMatchTimeout);
 
     private static List<string> v4Keys(string s)
     {
@@ -592,7 +592,7 @@ public sealed partial class XDefend
     /// <summary>0 until the hint line was printed once in this process (Java's AtomicBoolean HINTED)</summary>
     internal static int HINTED;
     internal static volatile TextWriter hintOut = Console.Error;
-    internal static readonly Regex RULE_ID_CHARS = new Regex(@"[^0-9A-Za-z_.:\-]", RX);
+    internal static readonly Regex RULE_ID_CHARS = new Regex(@"[^0-9A-Za-z_.:\-]", RX, Regex.InfiniteMatchTimeout);
 
     internal static void hintOnce(string ruleId, bool blocking)
     {
@@ -1267,7 +1267,7 @@ public sealed partial class XDefend
         public long Size => end - start;
     }
 
-    internal static readonly Regex CHARSET_LABEL = new Regex(@"^[A-Za-z0-9._:+\-]{1,64}\z", RX);
+    internal static readonly Regex CHARSET_LABEL = new Regex(@"^[A-Za-z0-9._:+\-]{1,64}\z", RX, Regex.InfiniteMatchTimeout);
 
     /// <summary>ipFrom: the proxyHops-th X-Forwarded-For entry from the RIGHT when proxyHops is set, else the peer.</summary>
     internal string ipFrom(string peer, string xff)
