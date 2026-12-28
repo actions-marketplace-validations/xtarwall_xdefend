@@ -1901,9 +1901,9 @@ final class XDefend
     /** the console state after a verified answer, for every later request (one locked record in the shared store) */
     /**
      * $carried: the fields the applied answer carried (mode / off / slams / blk). Merged INSIDE the locked update with
-     * what the record holds now (AUTO-SEC-XD039 item 6: two workers applying answers to different fields both stay; the
-     * console reporter's per-field watermarks, checked under its own shared-store lock around this apply, keep an older
-     * answer from overwriting a newer one). Stored with a lifetime ('x', AUTO-SEC-XD039 item 4: APCu would drop a
+     * what the record holds now (AUTO-SEC-XD039 item 6: two workers applying answers to different fields both stay). The
+     * console reporter calls this apply while it holds its pull record's lock, after re-checking there that each field's
+     * stored watermark is still this answer's signed time (W12B-2), so an older answer never overwrites a newer one. Stored with a lifetime ('x', AUTO-SEC-XD039 item 4: APCu would drop a
      * record without one after 60 s), refreshed by every applied answer.
      */
     private function saveConsole(array $carried): void

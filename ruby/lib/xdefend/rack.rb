@@ -437,11 +437,16 @@ module XDefend
         parsed = env.key?("rack.request.form_input") || env.key?("rack.request.form_hash")
         evidence = !env["CONTENT_TYPE"].to_s.strip.empty? || parsed
         # W12B (0.1.10 item 57): the input's position before the guard reads is the server's own record of what was
-        # already read from it. Puma (StringIO / Tempfile / NullIO), WEBrick and Rack::Lint inputs keep it: a body an
-        # earlier reader drained sits at pos > 0, a genuinely empty one at 0 (probed on Puma 8.2: drained chunked and
+        # already read from it. Puma (StringIO / Tempfile / NullIO) and WEBrick inputs keep it: a body an earlier reader
+        # drained sits at pos > 0, a genuinely empty one at 0 (probed on Puma 8.2: drained chunked and
         # Content-Length bodies pos 5 / 8192, empty pos 0). Where the input reports an Integer position it decides alone,
         # with no client header: a drained body is of unknown length, a genuinely empty one is not, and a form Rack
-        # already parsed still counts (server state, not a header). An input with no position keeps the header rule.
+        # already parsed still counts (server state, not a header). An input with no position (Rack::Lint::InputWrapper,
+        # Rack::RewindableInput, Unicorn/Falcon-style streams) keeps the header rule. The signal assumes nothing before
+        # the guard REPLACED rack.input with a fresh empty IO after throwing the body away: mount the guard before body
+        # parsers. A body an earlier reader PARTLY read (pos > 0, bytes left) with no length is already of unknown length
+        # under the option: the tail reaches the guard as views with no length (Reporter#unknown_length?); with a
+        # Content-Length the "short" rule catches it.
         pos0 = begin
           p = input.respond_to?(:pos) ? input.pos : nil
           p.is_a?(Integer) && p >= 0 ? p : nil

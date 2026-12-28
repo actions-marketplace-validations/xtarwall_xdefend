@@ -450,6 +450,21 @@ class TestReporter < Minitest::Test
     end
   end
 
+  # W12B-2 (review PR #120 LOW, a pin: already true on the PR head): a no-length body an earlier reader PARTLY read (pos > 0,
+  # bytes left) gives the guard only its clean tail; with no length it is of unknown length under the option (403 under a
+  # slam, Reporter#unknown_length? on views with no length), unchanged with it off
+  def test_rack_partly_read_body_without_length_is_unknown_under_the_option
+    skip "rack not installed" unless defined?(::Rack)
+    [true, false].each do |on|
+      g, rep = guard(fail_closed_unknown_length: on)
+      rep.apply({ "slam" => [slam(rule: "money.negative-amount", method: "POST")] })
+      app = XDefend::Rack.new(->(_env) { [200, {}, ["ok"]] }, g)
+      e = rack_env('{"amount":-5,"note":"x"}', "application/json", cl: nil)
+      e["rack.input"].read(14) # an earlier reader took the negative amount; the tail is clean JSON-ish text
+      assert_equal(on ? 403 : 200, app.call(e)[0], "partly read, no length, option #{on}")
+    end
+  end
+
   # AUTO-SEC-W11D2 4: a client header "Content_Length" (HTTP_CONTENT_LENGTH) never stands in for the real CONTENT_LENGTH
   def test_rack_length_comes_only_from_content_length
     skip "rack not installed" unless defined?(::Rack)

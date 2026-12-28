@@ -514,3 +514,55 @@ T::test('W12B item 26: a failed shared store is tried again after RETRY_S (a lon
         T::eq(1, $store->read('xdct')['n'] ?? null, 'reads the shared record again (the in-memory one was this process only)');
     });
 });
+
+T::test('W12B-2 (AUTO-SEC-W12B 1): two reporters interleaved between the watermark write and the apply never leave an older answer applied after a newer one', static function (): void {
+    CT::dir(static function (array $st): void {
+        $t = (int) floor(CT::$now / 1000);
+        $qa = [];
+        $qb = [];
+        $netA = new FakeNet(static function () use (&$qa) {
+            return array_shift($qa) ?? [200, [], ''];
+        });
+        $netB = new FakeNet(static function () use (&$qb) {
+            return array_shift($qb) ?? [200, [], ''];
+        });
+        $b = CT::rep($netB, ['sharedState' => $st]);
+        $a = CT::rep($netA, ['sharedState' => $st]);
+        $applied = []; // [mode, signed time] in the order the guard got them
+        $when = ['block' => $t, 'observe' => $t + 60];
+        $b->attach(new \XDefend\Sink(static function ($x) use (&$applied, $when): void {
+            $applied[] = [$x['mode'], $when[$x['mode']]];
+        }, static function (\Throwable $e): void {
+        }));
+        $inA = false;
+        $a->attach(new \XDefend\Sink(static function ($x) use (&$applied, &$inA, $b, $when): void {
+            if (!$inA) {
+                // worker B, holding a NEWER verified answer, runs its whole pull between A's watermark write and A's apply
+                $inA = true;
+                $b->pull();
+                $b->drain(0.05);
+            }
+            $applied[] = [$x['mode'], $when[$x['mode']]];
+        }, static function (\Throwable $e): void {
+        }));
+        CT::$now += 60000;
+        $qa = [CT::answer(['mode' => 'block'], $t)];
+        $qb = [CT::answer(['mode' => 'observe'], $t + 60)];
+        $a->pull();
+        $a->drain(0.05);
+        T::ok($inA, 'A applied its answer');
+        for ($i = 1; $i < count($applied); $i++) {
+            T::ok($applied[$i][1] >= $applied[$i - 1][1], 'an older answer applied after a newer one: ' . json_encode($applied));
+        }
+        // the newer answer comes back on B's next pull and is the one left in force
+        $qb = [CT::answer(['mode' => 'observe'], $t + 60)];
+        $b->pull();
+        $b->drain(0.05);
+        T::eq('observe', end($applied)[0] ?? null, 'the newer policy is the one left applied: ' . json_encode($applied));
+        foreach ($applied as $i => $x) {
+            if ($i > 0) {
+                T::ok($x[1] >= $applied[$i - 1][1], 'ordered: ' . json_encode($applied));
+            }
+        }
+    });
+});
