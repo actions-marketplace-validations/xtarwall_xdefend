@@ -31,8 +31,11 @@ final class Contain {
     static final double ROTATING_TTL_MS = 600_000;
     /** the sync (thread-holding) tarpit cap: default 1, never above this */
     static final int SYNC_MAX_HARD = 8;
-    /** per hook: the calls running at once; past it a call is not started (non-final so tests can lower it) */
+    /** per hook: the calls holding a running slot; past it a call is not started (non-final so tests can lower it) */
     static volatile int liveMax = 256;
+    /** per hook: threads really alive (stalled ones whose slot the 600 s reclaim freed included) stay under
+     *  ALIVE_FACTOR x liveMax; at it a hook is not started (onError told; the block / tarpit / mark still applies) */
+    static final int ALIVE_FACTOR = 4;
     /** makes each hook thread (non-final so a test can make a start fail) */
     static volatile ThreadFactory threads = r -> {
         Thread t = new Thread(r, "xdefend-contain");
@@ -229,9 +232,18 @@ final class Contain {
          *  all liveMax for good */
         private final Map<Thread, Fly> slots = new HashMap<>();
         private final Map<Thread, String> slotKind = new HashMap<>();
+        /** per hook: threads really alive (+1 at start, -1 only when the thread ends or never starts; never by the reclaim) */
+        final Map<String, Integer> alive = new HashMap<>();
+        /** slot age clock: monotonic (System.nanoTime) unless the app injected its own now */
+        final DoubleSupplier slotNow;
         int called, deduped, dropped, failed, rearmed;
 
         Hooks(Trap t, Consumer<Throwable> onErr, DoubleSupplier now) {
+            this(t, onErr, now, now);
+        }
+
+        Hooks(Trap t, Consumer<Throwable> onErr, DoubleSupplier now, DoubleSupplier slotNow) {
+            this.slotNow = slotNow;
             trap = t;
             keys = table(t.keys);
             comps = table(t.components);
@@ -394,20 +406,22 @@ final class Contain {
                     synchronized (this) {
                         if (slots.remove(self[0]) != null) live.put(c.kind, live.get(c.kind) - 1);
                         slotKind.remove(self[0]);
-                        running.remove(self[0]);
+                        if (running.remove(self[0])) alive.merge(c.kind, -1, Integer::sum); // this thread really ends: once
                         notifyAll();
                     }
                 }
             };
             double at;
             try {
-                at = now.getAsDouble(); // read outside the lock (the clock may be app code)
+                at = slotNow.getAsDouble(); // read outside the lock (the clock may be app code)
             } catch (Throwable e) {
                 at = Double.POSITIVE_INFINITY; // a broken clock: the slot is held until the call ends, as before
             }
             Thread th = null;
             int freed = 0;
             boolean full;
+            String refuse = null;
+            final int aliveMax = ALIVE_FACTOR * liveMax;
             synchronized (this) {
                 if (live.get(c.kind) >= liveMax) { // at the cap: calls started ROTATING_TTL_MS ago or more free their slots
                     for (Iterator<Map.Entry<Thread, Fly>> it = slots.entrySet().iterator(); it.hasNext(); ) {
@@ -420,6 +434,12 @@ final class Contain {
                     }
                 }
                 full = live.get(c.kind) >= liveMax;
+                if (full) {
+                    refuse = "live guard: " + liveMax + " contain " + c.kind + " hooks still running; " + c.kind + " hook not started";
+                } else if (alive.getOrDefault(c.kind, 0) >= aliveMax) {
+                    full = true;
+                    refuse = "live guard: " + aliveMax + " contain " + c.kind + " hook calls still alive (stalled ones included); " + c.kind + " hook not started (the containment itself still applies)";
+                }
                 if (!full) {
                     th = threads.newThread(body);
                     if (th != null) {
@@ -427,18 +447,24 @@ final class Contain {
                         fly[0] = inflight.get(fk(c.kind, c.key));
                         live.put(c.kind, live.get(c.kind) + 1);
                         running.add(th);
+                        alive.merge(c.kind, 1, Integer::sum);
                         slots.put(th, new Fly(at));
                         slotKind.put(th, c.kind);
                     }
                 }
             }
-            for (int i = 0; i < freed; i++) {
-                onErr.accept(new IllegalStateException("live guard: a contain " + c.kind + " hook has not returned after " + (long) (ROTATING_TTL_MS / 1000) + " s; its running slot is freed (the call may still be running)"));
-            }
+            final int nFreed = freed;
+            Runnable tellFreed = () -> {
+                if (nFreed > 0) onErr.accept(new IllegalStateException("live guard: " + nFreed + " contain " + c.kind + " hook call(s) have not returned after " + (long) (ROTATING_TTL_MS / 1000) + " s; their running slots are freed (the calls may still be running)"));
+            };
             if (full) {
-                throw new IllegalStateException("live guard: " + liveMax + " contain " + c.kind + " hooks still running; " + c.kind + " hook not started");
+                tellFreed.run();
+                throw new IllegalStateException(refuse);
             }
-            if (th == null) throw new IllegalStateException("live guard: contain " + c.kind + " hook not started: no thread");
+            if (th == null) {
+                tellFreed.run();
+                throw new IllegalStateException("live guard: contain " + c.kind + " hook not started: no thread");
+            }
             final Thread thr = th;
             try {
                 th.start();
@@ -446,10 +472,12 @@ final class Contain {
                 synchronized (this) {
                     if (slots.remove(th) != null) live.put(c.kind, live.get(c.kind) - 1);
                     slotKind.remove(th);
-                    running.remove(th);
+                    if (running.remove(th)) alive.merge(c.kind, -1, Integer::sum);
                 }
+                tellFreed.run();
                 throw e;
             }
+            tellFreed.run(); // after the start (AUTO-SEC-W11A item 8 ordering)
             try {
                 ScheduledFuture<?> sf = timer().schedule(() -> {
                     if (!state.compareAndSet(0, 2)) return;

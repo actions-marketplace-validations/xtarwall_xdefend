@@ -228,7 +228,8 @@ class ContainTest {
         end = System.currentTimeMillis() + 2000;
         while (ran.size() < 2 && System.currentTimeMillis() < end) Thread.sleep(10);
         assertEquals(2, ran.size(), "600 s later the stalled call's slot is freed: a new containment runs " + ran + errors);
-        assertTrue(errors.stream().anyMatch(e -> e.getMessage().contains("has not returned after 600 s; its running slot is freed")));
+        // W11A-3 (c): told once per start, with the count
+        assertTrue(errors.stream().anyMatch(e -> e.getMessage().contains("1 contain evict hook call(s) have not returned after 600 s; their running slots are freed")));
         gate[0].countDown();
         drain(g);
         gate[0] = new CountDownLatch(1);
@@ -240,6 +241,44 @@ class ContainTest {
         assertEquals(3, ran.size(), "the late return freed nothing twice: one slot, one call " + ran);
         gate[0].countDown();
         drain(g);
+    }
+
+    /** W11A-3 (b) (AUTO-SEC-W11A item 9): a reclaimed slot's thread is still alive; at ALIVE_FACTOR x liveMax a hook is
+     *  not started (reported) while the block for a NEW source still applies; late returns never decrement twice */
+    @Test
+    void aliveCeilingRefusesTheHookNotTheBlock() throws Exception {
+        Contain.liveMax = 1;
+        final CountDownLatch gate = new CountDownLatch(1);
+        List<String> ran = java.util.Collections.synchronizedList(new ArrayList<>());
+        Trap t = fullTrap().onIsolate((comp, ctx) -> { })
+            .onEvict((id, ctx) -> { ran.add(id.sessionId()); try { gate.await(10, TimeUnit.SECONDS); } catch (InterruptedException e) { gate.await(10, TimeUnit.SECONDS); } })
+            .hookTimeoutMs(300_000);
+        XDefend g = guard(t);
+        for (int r = 0; r < 4; r++) {
+            g.decide(sameOrigin("/admin-old").ip("203.0.113." + (100 + r)).header("cookie", "sid=C" + r));
+            clock[0] += 600_001;
+        }
+        long end = System.currentTimeMillis() + 3000;
+        while (ran.size() < 4 && System.currentTimeMillis() < end) Thread.sleep(10);
+        assertEquals(4, ran.size(), "4 stalled hooks, each slot reclaimed after 600 s " + ran + errors);
+        g.decide(sameOrigin("/admin-old").ip("203.0.113.120").header("cookie", "sid=OVER"));
+        Thread.sleep(100);
+        assertFalse(ran.contains("OVER"), "4 threads still alive: the hook is not started");
+        assertEquals(1, errors.stream().filter(e -> e.getMessage().contains("4 contain evict hook calls still alive (stalled ones included); evict hook not started")).count(), "" + errors);
+        assertEquals(403, g.decide(Info.of("GET", "/").ip("203.0.113.120")).respond().status(), "the block for that NEW source still applies");
+        gate.countDown();
+        drain(g);
+        synchronized (g.contain) {
+            assertEquals(0, (int) g.contain.alive.getOrDefault("evict", 0), "late returns decremented once each");
+        }
+    }
+
+    /** W11A-3 (d): without an injected now, slot age reads System.nanoTime (monotonic), never the wall clock */
+    @Test
+    void slotAgeIsMonotonicWithoutAnInjectedClock() {
+        XDefend g = XDefend.create(new Options().mode(Mode.BLOCK).decoys(decoys()).contain(true).trap(fullTrap()).onError(errors::add));
+        double mono = System.nanoTime() / 1e6, got = g.contain.slotNow.getAsDouble();
+        assertTrue(Math.abs(got - mono) < 5_000, "slot clock " + got + " vs nanoTime ms " + mono);
     }
 
     @Test
