@@ -1,4 +1,6 @@
 #nullable disable
+using System;
+using System.Collections.Generic;
 using System.Text;
 
 namespace Xtarwall.XDefend;
@@ -95,6 +97,44 @@ public sealed class Event
     /// <see cref="DecoyGuard.CANARY_LOCATIONS"/>; JSON name decoyLocation); "" otherwise. <see cref="Avad.ToAvad"/> exports
     /// it as <c>decoy.placement</c>.</summary>
     public string DecoyLocation { get; private set; } = "";
+
+    /// <summary>a canary <c>decoy_hit</c>: the header that presented the canary, ASCII lower-case (client.js presented();
+    /// <see cref="DecoyGuard.Hit.Header"/>); "" otherwise. The decoy reporter sends it as <c>request.presentedHeader</c>.</summary>
+    public string PresentedHeader { get; private set; } = "";
+
+    /// <summary>a canary <c>decoy_hit</c>: how the canary was presented, "bearer" | "token" | "basic" | "plain"; "" otherwise.
+    /// The decoy reporter sends it as <c>request.presentedScheme</c>.</summary>
+    public string PresentedScheme { get; private set; } = "";
+
+    /// <summary>a <c>decoy_hit</c> (route, canary or honey record): the request's Sec-Fetch-Site, trimmed, ASCII lower-case and
+    /// only "cross-site" | "same-site" | "same-origin" | "none" (JVM withRequestMeta); "" otherwise. The decoy reporter sends
+    /// it as <c>request.fetchSite</c>; never exported to feeds or AVAD.</summary>
+    public string FetchSite { get; private set; } = "";
+
+    /// <summary>a <c>decoy_hit</c>: the request's Sec-Fetch-Mode, trimmed, ASCII lower-case and only "cors" | "navigate" |
+    /// "no-cors" | "same-origin" | "websocket"; "" otherwise. The decoy reporter sends it as <c>request.fetchMode</c>.</summary>
+    public string FetchMode { get; private set; } = "";
+
+    private static readonly HashSet<string> FETCH_SITES = new HashSet<string>(StringComparer.Ordinal) { "cross-site", "same-site", "same-origin", "none" };
+    private static readonly HashSet<string> FETCH_MODES = new HashSet<string>(StringComparer.Ordinal) { "cors", "navigate", "no-cors", "same-origin", "websocket" };
+
+    /// <summary>sets the request's Fetch-Metadata from its raw Sec-Fetch-Site / Sec-Fetch-Mode (allowlisted: only a known
+    /// value reaches the event, so an OnEvent sink never sees free text) on a guard-built decoy_hit before it is emitted</summary>
+    internal Event WithFetchMeta(string site, string mode)
+    {
+        string s = site == null ? "" : DecoyGuard.AsciiLower(Js.jsTrim(site)), m = mode == null ? "" : DecoyGuard.AsciiLower(Js.jsTrim(mode));
+        FetchSite = FETCH_SITES.Contains(s) ? s : "";
+        FetchMode = FETCH_MODES.Contains(m) ? m : "";
+        return this;
+    }
+
+    /// <summary>sets the canary's presenting header and scheme on a guard-built event before it is emitted</summary>
+    internal Event WithPresented(string header, string scheme)
+    {
+        PresentedHeader = header == null ? "" : WellFormed(header);
+        PresentedScheme = scheme == null ? "" : WellFormed(scheme);
+        return this;
+    }
 
     /// <summary>sets the canary location on a guard-built event before it is emitted</summary>
     internal Event WithDecoyLocation(string location)

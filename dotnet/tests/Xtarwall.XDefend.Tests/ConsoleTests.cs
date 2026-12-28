@@ -352,6 +352,179 @@ public class ConsoleTests
         Assert.All(tr.calls.Where(c => c != c0), c => Assert.Equal("/b", c.Json.GetProperty("source").GetProperty("path").GetString()));
     }
 
+    static string Str(Js.JsObject o, string k) => o.get(k) as string;
+
+    /// <summary>the body's keys and string values in order ("k=v"), so a key order difference fails too</summary>
+    static string[] Pairs(JsonElement e) => e.EnumerateObject().Select(p => p.Name + "=" + p.Value.GetString()).ToArray();
+
+    /// <summary>conformance/decoy-uncoalesced-cases.json (JS console-queue.test.js, Python
+    /// test_w11b3_decoy_paced_wide_network_quiet_limit, rust console tests/decoy.rs): a paced wide network (a touch every
+    /// 110 ms, each from a fresh /24 or /48) stays quiet but takes at most ~1 quiet-reserve touch a second (W11B-3, item 54)</summary>
+    [Fact]
+    public void W11B3_DecoyUncoalescedVectorsReplay()
+    {
+        var du = ConformanceTests.O(ConformanceTests.Load("conformance/decoy-uncoalesced-cases.json"));
+        double coalesce = (double)ConformanceTests.O(du.get("defaults")).get("coalesceMs");
+        foreach (object x in ConformanceTests.L(du.get("cases")))
+        {
+            var c = ConformanceTests.O(x);
+            string id = (string)c.get("id");
+            var tr = new FakeTransport();
+            double t = 1_000_000;
+            var dr = new DecoyReporter(new DecoySettings { ReportUrl = "https://c.example/r", OrgId = ORG, TripKey = TRIP_KEY, Transport = tr, CoalesceMs = coalesce, Now = () => t });
+            void Send(string ip) => dr.Trip("d", new DecoyTouch { Ip = ip, Url = "/x" });
+            int Count() { lock (tr.calls) return tr.calls.Count; }
+            // the window table filled: 10 /16s x two /24s x 250 sources (each /16 at its 500 share, 5,000 in all)
+            int n = 0;
+            for (int w = 0; w < 10; w++)
+                for (int v = 0; v < 2; v++)
+                    for (int i = 0; i < 250; i++)
+                    {
+                        Send("10." + w + "." + v + "." + i);
+                        if (++n % 10 == 0) Assert.True(dr.Settle(10000));
+                    }
+            Assert.True(dr.Settle(10000));
+            Assert.Equal(5000, Count());
+            int k = 0;
+            void Flood(int m)
+            {
+                for (int j = 0; j < m; j++, k++) Send("10." + (k % 10) + "." + (2 + k / 10) + ".1");
+                Assert.True(dr.Settle(10000));
+            }
+            Flood((int)(double)c.get("setupFlood"));
+            var sent = new List<int>();
+            for (int i = 0; i < (int)(double)c.get("touches"); i++)
+            {
+                t += (double)c.get("everyMs");
+                Flood((int)(double)c.get("perStepFlood"));
+                string ip = ((string)c.get("attacker")).Replace("{i}", i.ToString(System.Globalization.CultureInfo.InvariantCulture)).Replace("{x}", i.ToString("x"));
+                int before = Count();
+                Send(ip);
+                Assert.True(dr.Settle(10000));
+                if (Count() > before)
+                {
+                    Assert.Equal(before + 1, Count());
+                    lock (tr.calls) Assert.Equal(ip, tr.calls[before].Json.GetProperty("source").GetProperty("ip").GetString());
+                    sent.Add(i);
+                }
+            }
+            Assert.True(ConformanceTests.L(c.get("sent")).Select(v => (int)(double)v).SequenceEqual(sent), id + ": sent " + string.Join(",", sent));
+        }
+    }
+
+    /// <summary>the wide (/16 | /32) bucket is checked first: 10/s (burst 20) per wide network, whatever /24s or /48s the
+    /// touches come from</summary>
+    [Fact]
+    public void W11B3_DecoyUncoalescedWideBucketBoundsRotatingNetworks()
+    {
+        var tr = new FakeTransport();
+        var errs = new List<string>();
+        var dr = new DecoyReporter(new DecoySettings { ReportUrl = "https://c.example/r", OrgId = ORG, TripKey = TRIP_KEY, Transport = tr, CoalesceMs = 60000, Now = () => NOW, OnError = e => { lock (errs) errs.Add(e.Message); } });
+        // 2 /48s x 250 sources (each its own /64): the /32's 500 share full
+        for (int i = 0; i < 500; i++)
+        {
+            dr.Trip("d", new DecoyTouch { Ip = "2001:db8:" + (i / 250).ToString("x") + ":" + (i % 250).ToString("x") + "::1", Url = "/x" });
+            if (i % 10 == 9) Assert.True(dr.Settle(10000));
+        }
+        Assert.True(dr.Settle(10000));
+        Assert.Equal(500, tr.calls.Count);
+        // 40 fresh /48s of that /32 at one instant: a burst of 20
+        for (int i = 0; i < 40; i++) dr.Trip("d", new DecoyTouch { Ip = "2001:db8:" + (100 + i).ToString("x") + "::2", Url = "/x" });
+        Assert.True(dr.Drain(10000));
+        Assert.Equal(520, tr.calls.Count);
+        lock (errs) Assert.Contains("decoy reporter: too many uncoalesced reports from one wide network; 20 dropped", errs);
+    }
+
+    /// <summary>conformance/decoy-presented-cases.json meta[]: the trip body's <c>request</c> object exactly (console.js
+    /// requestMeta, key order included), or no request key at all</summary>
+    [Fact]
+    public void W12A_DecoyPresentedMetaVectorsReplay()
+    {
+        var dp = ConformanceTests.O(ConformanceTests.Load("conformance/decoy-presented-cases.json"));
+        foreach (object x in ConformanceTests.L(dp.get("meta")))
+        {
+            var c = ConformanceTests.O(x);
+            string id = (string)c.get("id");
+            var h = ConformanceTests.O(c.get("headers"));
+            var tr = new FakeTransport();
+            var dr = new DecoyReporter(new DecoySettings { ReportUrl = "https://c.example/r", OrgId = ORG, TripKey = TRIP_KEY, Transport = tr, CoalesceMs = 0, Now = () => NOW });
+            dr.Trip("d", new DecoyTouch
+            {
+                Ip = "203.0.113.9", Url = "/x", FetchSite = Str(h, "sec-fetch-site"), FetchMode = Str(h, "sec-fetch-mode"),
+                PresentedHeader = Str(c, "presentedHeader"), PresentedScheme = Str(c, "presentedScheme"),
+            });
+            Assert.True(dr.Drain(5000));
+            JsonElement body = tr.calls.Single().Json;
+            object want = c.get("request");
+            if (want == null || want == Js.NULL) Assert.False(body.TryGetProperty("request", out _), id);
+            else
+            {
+                var w = ConformanceTests.O(want);
+                Assert.Equal(w.keys.Select((kk, i) => kk + "=" + (string)w.vals[i]).ToArray(), Pairs(body.GetProperty("request")));
+                Assert.Equal("request", body.EnumerateObject().Last().Name);
+            }
+        }
+    }
+
+    /// <summary>a canary hit in the live guard carries the header + scheme that presented it on its decoy_hit event, and the
+    /// decoy reporter fed from OnEvent sends them (client.js presented(info, hit)); a route hit carries none</summary>
+    [Fact]
+    public void W12A_ACanaryHitForwardsPresentedHeaderAndScheme()
+    {
+        var tr = new FakeTransport();
+        var dr = new DecoyReporter(new DecoySettings { ReportUrl = "https://c.example/r", OrgId = ORG, TripKey = TRIP_KEY, Transport = tr, CoalesceMs = 0, Now = () => NOW });
+        var evs = new List<Event>();
+        var g = XDefend.Create(new Options().Mode(Mode.Block).Hints(false).Now(() => 1.0).OnEvent(e => { lock (evs) evs.Add(e); dr.Trip(e); })
+            .Decoys(DecoyGuard.Builder().Route("r", "/admin-old")
+                .Canary("dp-a", DecoyGuard.CanarySha256("ck_dp_alpha_conformance_7Qx")).Canary("dp-b", DecoyGuard.CanarySha256("ck_dp_bravo_conformance_7Qx"))
+                .CredentialHeaders(new[] { "cookie", "X-Api-Key" }).Build()));
+        g.Decide(Xtarwall.XDefend.Info.Of("GET", "/app").Header("cookie", "ck_dp_alpha_conformance_7Qx").Header("x-api-key", "ck_dp_bravo_conformance_7Qx").Ip("198.51.100.7"));
+        g.Decide(Xtarwall.XDefend.Info.Of("GET", "/admin-old").Ip("198.51.100.8"));
+        Assert.True(dr.Drain(5000));
+        lock (evs)
+        {
+            Assert.Equal(2, evs.Count);
+            Assert.Equal(("dp-b", "x-api-key", "plain"), (evs[0].Ref, evs[0].PresentedHeader, evs[0].PresentedScheme));
+            Assert.Equal(("r", "", ""), (evs[1].Ref, evs[1].PresentedHeader, evs[1].PresentedScheme));
+        }
+        var canary = tr.calls.Single(c => c.Json.GetProperty("decoyId").GetString() == "dp-b").Json;
+        Assert.Equal(new[] { "presentedHeader=x-api-key", "presentedScheme=plain" }, Pairs(canary.GetProperty("request")));
+        var route = tr.calls.Single(c => c.Json.GetProperty("decoyId").GetString() == "r").Json;
+        Assert.False(route.TryGetProperty("request", out _));
+    }
+
+    /// <summary>AUTO-SEC-W12A 1: every decoy_hit (canary, route, honey record) carries the request's Sec-Fetch-Site /
+    /// Sec-Fetch-Mode (allowlisted, trimmed, ASCII lower-cased, as JVM withRequestMeta), and Trip(Event) sends them, so a
+    /// coerced cross-site no-cors browser hit reaches the engine as such instead of as block evidence; an unknown value is dropped</summary>
+    [Fact]
+    public void W12A_DecoyHitEventsCarryFetchMetadataToTheReporter()
+    {
+        var tr = new FakeTransport();
+        var dr = new DecoyReporter(new DecoySettings { ReportUrl = "https://c.example/r", OrgId = ORG, TripKey = TRIP_KEY, Transport = tr, CoalesceMs = 0, Now = () => NOW });
+        var evs = new List<Event>();
+        var g = XDefend.Create(new Options().Mode(Mode.Block).Hints(false).Now(() => 1.0).OnEvent(e => { lock (evs) evs.Add(e); dr.Trip(e); })
+            .Decoys(DecoyGuard.Builder().Route("r", "/admin-old").Record("h", "row-9")
+                .Canary("dp-a", DecoyGuard.CanarySha256("ck_dp_alpha_conformance_7Qx")).CredentialHeaders(new[] { "accept" }).Build()));
+        g.Decide(Xtarwall.XDefend.Info.Of("GET", "/app").Header("accept", "ck_dp_alpha_conformance_7Qx")
+            .Header("Sec-Fetch-Site", " Cross-Site ").Header("sec-fetch-mode", "NO-CORS").Ip("198.51.100.7"));
+        g.Decide(Xtarwall.XDefend.Info.Of("GET", "/admin-old").Header("sec-fetch-site", "same-origin").Header("sec-fetch-mode", "evil\nx").Ip("198.51.100.8"));
+        Assert.Equal("h", g.HoneyRead("row-9", Xtarwall.XDefend.Info.Of("GET", "/rows").Header("sec-fetch-site", "same-site").Header("sec-fetch-mode", "cors").Ip("198.51.100.9")));
+        Assert.True(dr.Drain(5000));
+        lock (evs)
+        {
+            Assert.Equal(3, evs.Count);
+            Assert.Equal(("dp-a", "cross-site", "no-cors"), (evs[0].Ref, evs[0].FetchSite, evs[0].FetchMode));
+            Assert.Equal(("r", "same-origin", ""), (evs[1].Ref, evs[1].FetchSite, evs[1].FetchMode));
+            Assert.Equal(("h", "same-site", "cors"), (evs[2].Ref, evs[2].FetchSite, evs[2].FetchMode));
+        }
+        var canary = tr.calls.Single(c => c.Json.GetProperty("decoyId").GetString() == "dp-a").Json;
+        Assert.Equal(new[] { "fetchSite=cross-site", "fetchMode=no-cors", "presentedHeader=accept", "presentedScheme=plain" }, Pairs(canary.GetProperty("request")));
+        var route = tr.calls.Single(c => c.Json.GetProperty("decoyId").GetString() == "r").Json;
+        Assert.Equal(new[] { "fetchSite=same-origin" }, Pairs(route.GetProperty("request")));
+        var honey = tr.calls.Single(c => c.Json.GetProperty("decoyId").GetString() == "h").Json;
+        Assert.Equal(new[] { "fetchSite=same-site", "fetchMode=cors" }, Pairs(honey.GetProperty("request")));
+    }
+
     [Fact]
     public void DecoyOutstandingSharesAndQuietSlots()
     {

@@ -971,6 +971,39 @@ def create_console_reporter(**options):
     return ConsoleReporter(**options)
 
 
+#: a decoy trip's optional request verdict (client/console.js requestMeta, the console's allowlists)
+_FETCH_SITES = frozenset(["cross-site", "same-site", "same-origin", "none"])
+_FETCH_MODES = frozenset(["cors", "navigate", "no-cors", "same-origin", "websocket"])
+_PRESENTED_SCHEMES = frozenset(["basic", "bearer", "token", "plain"])
+_PRESENTED_HEADER = re.compile(r"[a-z0-9-]{1,64}")
+
+
+def _lower_trim(v):
+    if not isinstance(v, str):
+        return ""
+    return "".join(chr(ord(ch) + 32) if "A" <= ch <= "Z" else ch for ch in v.strip())  # JS trim: Unicode whitespace
+
+
+def _request_meta(req):
+    """the request's Sec-Fetch-Site / Sec-Fetch-Mode (a browser sets them, a page cannot change them) and, for a canary,
+    the lowercase header that presented it (req["presentedHeader"]) and its scheme (req["presentedScheme"], only with a
+    header; set by the decoy guard). Known values only, trimmed and lower-cased; anything else is left out (the console
+    refuses a trip with an unknown value); None when nothing is left."""
+    out = {}
+    site = _lower_trim(_header_of(req.get("headers"), "sec-fetch-site"))
+    mode = _lower_trim(_header_of(req.get("headers"), "sec-fetch-mode"))
+    ph, sc = _lower_trim(req.get("presentedHeader")), _lower_trim(req.get("presentedScheme"))
+    if site in _FETCH_SITES:
+        out["fetchSite"] = site
+    if mode in _FETCH_MODES:
+        out["fetchMode"] = mode
+    if _PRESENTED_HEADER.fullmatch(ph):
+        out["presentedHeader"] = ph
+        if sc in _PRESENTED_SCHEMES:
+            out["presentedScheme"] = sc
+    return out or None
+
+
 def _header_of(headers, name):
     if not headers:
         return None
@@ -1274,7 +1307,9 @@ class DecoyReporter(object):
         return _dumps({"v": 1, "orgId": self._org, "decoyId": decoy_id, "tripId": str(uuid.uuid4()), "observedAt": _iso(float(self._now())),
                        "source": _src(ip=req.get("ip") or None, asn=asn if isinstance(asn, (int, float)) and not isinstance(asn, bool) else None,
                                       country=req.get("country") or None, userAgent=_header_of(req.get("headers"), "user-agent") or None,
-                                      method=req.get("method") or None, path=_touch_path(req))})
+                                      method=req.get("method") or None, path=_touch_path(req)),
+                       # the request's Fetch-Metadata and, for a canary, the header + scheme that presented it (left out when empty)
+                       **({"request": m} if (m := _request_meta(req)) else {})})
 
     def _step(self, body, i, spent, step, sent=None):
         """one attempt; True when this report is finished (sent, refused or dropped), False when a retry is queued."""

@@ -51,11 +51,22 @@ public final class DecoyGuard {
         /** a canary configured with a location: where it was planted (one of {@link #CANARY_LOCATIONS}); null otherwise */
         public final String location;
 
+        /** a canary hit: the configured header name that presented it, ASCII-lowercased (client.js inspect() hit.header);
+         *  null for a route */
+        public final String header;
+
+        /** a canary hit: how it was presented, "bearer", "token", "basic" or "plain" (client.js hit.scheme); null for a route */
+        public final String scheme;
+
         Hit(String id, String kind) { this(id, kind, false, null); }
 
         Hit(String id, String kind, boolean basic) { this(id, kind, basic, null); }
 
-        Hit(String id, String kind, boolean basic, String location) { decoyId = id; this.kind = kind; this.basic = basic; this.location = location; }
+        Hit(String id, String kind, boolean basic, String location) { this(id, kind, basic, location, null, null); }
+
+        Hit(String id, String kind, boolean basic, String location, String header, String scheme) {
+            decoyId = id; this.kind = kind; this.basic = basic; this.location = location; this.header = header; this.scheme = scheme;
+        }
     }
 
     /** Builds a DecoyGuard. */
@@ -175,12 +186,18 @@ public final class DecoyGuard {
         return p.isEmpty() ? "/" : p;
     }
 
-    static List<String> credential(String v) {
+    static List<String> credential(String v) { return credential(v, null); }
+
+    /** the keys in one credential header value (a Bearer / Token value, both halves of Basic, or the value); scheme[0]
+     *  (when given) is set to how they were presented, from the same match that yields them: the scheme word
+     *  ASCII-lowercased ("bearer" | "token"), "basic" or "plain" (client.js credentialsOf) */
+    static List<String> credential(String v, String[] scheme) {
         List<String> out = new ArrayList<>();
         if (v == null || v.isEmpty() || v.length() > 4096) return out;
         Matcher m = BEARER.matcher(v);
         if (m.find()) {
             out.add(Js.jsTrim(m.group(2)));
+            if (scheme != null) scheme[0] = Js.asciiLower(m.group(1));
             return out;
         }
         m = BASIC.matcher(v);
@@ -191,10 +208,23 @@ public final class DecoyGuard {
                 out.add(c < 0 ? t : t.substring(0, c));
                 out.add(c < 0 ? "" : t.substring(c + 1));
             }
+            if (scheme != null) scheme[0] = "basic";
             return out;
         }
         out.add(Js.jsTrim(v));
+        if (scheme != null) scheme[0] = "plain";
         return out;
+    }
+
+    /** headers a cross-site page can make a browser send without a preflight the app allows (cookies, the
+     *  CORS-safelisted request headers): client.js BROWSER_SENDABLE */
+    static final List<String> BROWSER_SENDABLE = Collections.unmodifiableList(Arrays.asList("cookie", "accept", "accept-language", "content-language", "content-type"));
+
+    /** how strongly a canary match proves a scripted use (client.js presentationRank): 0 = a header a browser cannot send
+     *  on its own (x-api-key, Bearer / Token, any other header), 1 = a Basic credential, 2 = a cookie / CORS-safelisted
+     *  header. The lowest rank wins; a tie keeps the first match in credentialHeaders order. */
+    static int presentationRank(String scheme, String header) {
+        return "basic".equals(scheme) ? 1 : BROWSER_SENDABLE.contains(header) ? 2 : 0;
     }
 
     List<String> credentials(Info info) {
@@ -233,24 +263,39 @@ public final class DecoyGuard {
             if (rv != null) return new Hit(rv, "route");
         }
         if (!canaries.isEmpty()) {
+            // every presented credential is checked and the strongest match is reported (presentationRank), so a canary
+            // also sent in a header a browser cannot send on its own (x-api-key, Bearer) is never reported as its cookie /
+            // Basic copy; a tie keeps the first match in credentialHeaders order
+            Hit best = null;
+            int bestRank = 3;
             for (String n : cred) {
                 String ln = n.toLowerCase(Locale.ROOT);
+                // the reported name: ASCII-only lowercase, as client.js asciiLower (toLowerCase would fold a Kelvin sign)
+                String header = Js.asciiLower(n);
                 List<String> vals = new ArrayList<>();
                 String joined = info.headers.get(ln);
                 if (joined != null) vals.add(joined);
                 List<String> raw = info.rawHeaders.get(ln);
                 if (raw != null) vals.addAll(raw);
                 for (String v : vals) {
-                    boolean basic = v != null && v.length() <= 4096 && !BEARER.matcher(v).find() && BASIC.matcher(v).find();
-                    for (String c : credential(v)) {
+                    String[] scheme = new String[1];
+                    List<String> keys = credential(v, scheme);
+                    boolean basic = "basic".equals(scheme[0]);
+                    for (String c : keys) {
                         if (c.isEmpty()) continue;
                         String h = canarySha256(c);
                         String id = canaries.get(h);
-                        // location only when one was configured: an existing config gets exactly today's hit
-                        if (id != null) return new Hit(id, "canary", basic, canaryLocations.get(h));
+                        if (id == null) continue;
+                        int rank = presentationRank(scheme[0], header);
+                        if (rank < bestRank) {
+                            // location only when one was configured: an existing config gets exactly today's hit
+                            best = new Hit(id, "canary", basic, canaryLocations.get(h), header, scheme[0]);
+                            bestRank = rank;
+                        }
                     }
                 }
             }
+            if (best != null) return best;
         }
         return null;
     }

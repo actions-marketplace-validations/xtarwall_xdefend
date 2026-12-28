@@ -461,8 +461,8 @@ test("XD026 item 3/7: a cross-site or browser-carried canary rotates but never e
 
 test("XD026 item 3: the decoy guard says when a canary came in HTTP Basic credentials", async () => {
   const dg = await decoys();
-  assert.deepEqual(await dg.inspect({ url: "/x", headers: { authorization: basicOf("user", CANARY) } }), { decoyId: "d-canary", kind: "canary", basic: true });
-  assert.deepEqual(await dg.inspect({ url: "/x", headers: { authorization: `Bearer ${CANARY}` } }), { decoyId: "d-canary", kind: "canary" });
+  assert.deepEqual(await dg.inspect({ url: "/x", headers: { authorization: basicOf("user", CANARY) } }), { decoyId: "d-canary", kind: "canary", header: "authorization", scheme: "basic", basic: true });
+  assert.deepEqual(await dg.inspect({ url: "/x", headers: { authorization: `Bearer ${CANARY}` } }), { decoyId: "d-canary", kind: "canary", header: "authorization", scheme: "bearer" });
 });
 
 test("XD026 item 4: identities reach onEvict whole, never collide, and one over 4,096 bytes is refused (onError told)", async () => {

@@ -247,4 +247,33 @@ public class CanaryLocationTests
             Assert.DoesNotContain("placement", Avad.Map(k => ev.TryGetValue(k, out var x) ? x : null, null, false, null).ToJson(), StringComparison.Ordinal);
         }
     }
+    /// <summary>W12A: conformance/decoy-presented-cases.json guard[]: a canary hit names the header that presented it (ASCII
+    /// lower-case) and its scheme, and the hit is the strongest match (a header a browser cannot send, then Basic, then a
+    /// cookie or a CORS-safelisted header; a tie keeps the first in CredentialHeaders order). Vectors_ReplayWhole compares
+    /// Inspect() without Header / Scheme (HitJson leaves them out: its vectors predate them); these vectors pin them.</summary>
+    [Fact]
+    public void W12A_DecoyPresentedGuardVectorsReplay()
+    {
+        var dp = O(ConformanceTests.Load("conformance/decoy-presented-cases.json"));
+        var guard = L(dp.get("guard"));
+        Assert.True(guard.Count >= 10);
+        foreach (object x in guard)
+        {
+            var c = O(x);
+            string id = (string)c.get("id");
+            var b = DecoyGuard.Builder();
+            foreach (object k in L(O(dp.get("defaults")).get("canaries"))) b.Canary((string)O(k).get("decoyId"), (string)O(k).get("sha256"));
+            if (!IsNull(c.get("credentialHeaders"))) b.CredentialHeaders(L(c.get("credentialHeaders")).Cast<string>());
+            var info = Info.Of("GET", "/app").Ip("203.0.113.9");
+            var hh = O(c.get("headers"));
+            for (int i = 0; i < hh.keys.Count; i++) info.Header(hh.keys[i], (string)hh.vals[i]);
+            DecoyGuard.Hit got = b.Build().Inspect(info);
+            if (IsNull(c.get("hit"))) { Assert.True(got == null, id); continue; }
+            var want = O(c.get("hit"));
+            Assert.True(got != null, id + ": no hit");
+            Assert.Equal("canary", got.Kind);
+            Assert.Equal(((string)want.get("decoyId"), (string)want.get("header"), (string)want.get("scheme")), (got.DecoyId, got.Header, got.Scheme));
+            Assert.Equal(got.Scheme == "basic", got.Basic);
+        }
+    }
 }

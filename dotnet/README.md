@@ -253,6 +253,8 @@ var guard = XDefend.Create(new Options().Reporter(console).Trap(new Trap().Slam(
 
 var decoys = new DecoyReporter(new DecoySettings { ReportUrl = reportUrl, OrgId = orgUuid, TripKey = tripKey });
 // a decoy_hit event carries the decoded path: everything from its first ';' is cut before it is sent
+// it also carries the request's Sec-Fetch-Site / Sec-Fetch-Mode (known values only) and, for a canary, the presenting
+// header + scheme, all sent as the trip's `request` (the console tells a coerced browser from a script by them)
 new Options().OnEvent(e => decoys.Trip(e));   // or decoys.Trip(decoyId, new DecoyTouch { Ip = .., Url = rawTarget, .. })
 ```
 

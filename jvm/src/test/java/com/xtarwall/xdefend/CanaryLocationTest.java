@@ -234,4 +234,71 @@ class CanaryLocationTest {
             assertFalse(Js.jsonStringify(Avad.toAvad(ev, null, false, null)).contains("placement"), String.valueOf(bad));
         }
     }
+
+    /** conformance/decoy-presented-cases.json guard[] (DP-001..010): a decoy guard with defaults.canaries and the case's
+     *  credentialHeaders inspects a GET /app with the case's headers; the hit's decoyId / header / scheme (client.js
+     *  inspect(): the strongest match, a tie keeps credentialHeaders order) or no hit. */
+    @Test void decoyPresentedGuardVectors() throws Exception {
+        Map<String, Object> c = m(AvadTest.plain(Js.jsonParse(new String(Files.readAllBytes(Paths.get("..", "conformance", "decoy-presented-cases.json")), StandardCharsets.UTF_8))));
+        List<Object> guard = l(c.get("guard"));
+        assertEquals(10, guard.size());
+        for (Object o : guard) {
+            Map<String, Object> g = m(o);
+            String id = (String) g.get("id");
+            DecoyGuard.Builder b = DecoyGuard.builder();
+            for (Object k : l(m(c.get("defaults")).get("canaries"))) b.canary((String) m(k).get("decoyId"), (String) m(k).get("sha256"));
+            if (g.get("credentialHeaders") != null) {
+                List<String> names = new ArrayList<>();
+                for (Object n : l(g.get("credentialHeaders"))) names.add((String) n);
+                b.credentialHeaders(names);
+            }
+            Info info = Info.of("GET", "/app");
+            m(g.get("headers")).forEach((k, v) -> info.header(k, (String) v));
+            DecoyGuard.Hit hit = b.build().inspect(info);
+            if (g.get("hit") == null) {
+                assertNull(hit, id);
+                continue;
+            }
+            Map<String, Object> want = m(g.get("hit"));
+            assertTrue(hit != null, id + ": no hit");
+            assertEquals("canary", hit.kind, id);
+            assertEquals(want.get("decoyId"), hit.decoyId, id + ": decoyId");
+            assertEquals(want.get("header"), hit.header, id + ": header");
+            assertEquals(want.get("scheme"), hit.scheme, id + ": scheme");
+            assertEquals("basic".equals(want.get("scheme")), hit.basic, id + ": basic");
+        }
+        // a route hit carries no header or scheme
+        DecoyGuard.Hit r = DecoyGuard.builder().route("r", "/admin-old").build().inspect(Info.of("GET", "/admin-old"));
+        assertEquals("route", r.kind);
+        assertNull(r.header);
+        assertNull(r.scheme);
+    }
+
+    /** the live guard puts the request verdict on its decoy_hit event (DecoyReporter.trip(Event) sends it): a canary hit
+     *  carries the header + scheme that presented it, every decoy hit the known Sec-Fetch-Site / Sec-Fetch-Mode values;
+     *  a route hit and a honey read carry no presented header; an unknown Fetch-Metadata value never reaches the event. */
+    @Test void decoyHitEventCarriesRequestVerdict() {
+        List<Event> events = new ArrayList<>();
+        XDefend g = XDefend.create(new Options().hints(false).mode(Mode.BLOCK)
+                .decoys(DecoyGuard.builder().route("r", "/admin-old").canary("k", DecoyGuard.canarySha256("ck_dp_alpha_conformance_7Qx")).record("h", "row-7").build())
+                .onEvent(e -> { if ("decoy_hit".equals(e.type())) events.add(e); }));
+        g.decide(Info.of("GET", "/app").ip("203.0.113.1").header("authorization", "Bearer ck_dp_alpha_conformance_7Qx")
+                .header("Sec-Fetch-Site", " Cross-Site ").header("sec-fetch-mode", "evil"));
+        g.decide(Info.of("GET", "/admin-old").ip("203.0.113.2").header("sec-fetch-site", "none").header("sec-fetch-mode", "NAVIGATE"));
+        g.honeyRead("row-7", Info.of("GET", "/rows").ip("203.0.113.3"));
+        assertEquals(3, events.size(), events.toString());
+        Event canary = events.get(0), route = events.get(1), honey = events.get(2);
+        assertEquals("k", canary.ref());
+        assertEquals("cross-site", canary.fetchSite());
+        assertEquals("", canary.fetchMode());
+        assertEquals("authorization", canary.presentedHeader());
+        assertEquals("bearer", canary.presentedScheme());
+        assertEquals("none", route.fetchSite());
+        assertEquals("navigate", route.fetchMode());
+        assertEquals("", route.presentedHeader());
+        assertEquals("", route.presentedScheme());
+        assertEquals("h", honey.ref());
+        assertEquals("", honey.fetchSite());
+        assertEquals("", honey.presentedHeader());
+    }
 }

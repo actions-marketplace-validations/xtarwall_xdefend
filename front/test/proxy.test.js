@@ -363,7 +363,7 @@ test("traps: every setting parses (env and files), canary keys hashed and never 
   assert.deepEqual(t.honey, { header: "x-xdefend-honey" });
   assert.equal(await t.guardOptions.decoys.inspect({ url: "/backup.zip", headers: {} }).then((h) => h.decoyId), "backup");
   assert.equal(await t.guardOptions.decoys.inspect({ url: "/wp-admin-old", headers: {} }).then((h) => h.decoyId), "route:/wp-admin-old");
-  assert.deepEqual(await t.guardOptions.decoys.inspect({ url: "/", headers: { "x-token": CANARY } }), { decoyId: "billing", kind: "canary" });
+  assert.deepEqual(await t.guardOptions.decoys.inspect({ url: "/", headers: { "x-token": CANARY } }), { decoyId: "billing", kind: "canary", header: "x-token", scheme: "plain" });
   assert.equal(t.guardOptions.decoys.recordOf("user-4242"), "vip");
   assert.ok(!JSON.stringify(t.summary).includes(CANARY));
   assert.deepEqual((await trapOptions({ XDEFEND_REPEAT_LIMIT: "off" })).guardOptions.rateLimit, false);

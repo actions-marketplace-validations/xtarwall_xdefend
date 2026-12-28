@@ -67,7 +67,11 @@ def test_config_error_names_allowed_values_and_refuses_bool():
 def test_hit_vector(h):
     _gate()
     decoys = create_decoy_guard(routes=h.get("routes") or [], canaries=cfg(h["canaries"]))
-    assert decoys.inspect(dict(h["request"])) == h["inspect"]
+    got = decoys.inspect(dict(h["request"]))
+    if got:  # W12A: header + scheme are pinned by conformance/decoy-presented-cases.json, not by these vectors
+        got.pop("header", None)
+        got.pop("scheme", None)
+    assert got == h["inspect"]
     events = []
     g = create_guard(mode="block", hints=False, decoys=decoys, now=lambda: NOW, on_event=events.append)
     d = g.decide(dict(h["request"]))
@@ -92,7 +96,7 @@ def test_no_location_has_no_location_keys():
     v = "acme_NOLOC_1234567890"
     decoys = create_decoy_guard(canaries=[{"decoyId": "d", "sha256": canary_sha256(v)}])
     req = {"method": "GET", "url": "/", "headers": {"authorization": "Bearer " + v}, "ip": "203.0.113.9"}
-    assert decoys.inspect(dict(req)) == {"decoyId": "d", "kind": "canary"}
+    assert decoys.inspect(dict(req)) == {"decoyId": "d", "kind": "canary", "header": "authorization", "scheme": "bearer"}
     events = []
     create_guard(mode="block", hints=False, decoys=decoys, now=lambda: NOW, on_event=events.append).decide(dict(req))
     assert "decoyLocation" not in events[0]
@@ -133,7 +137,7 @@ def test_mint_canaries_rules():
     # the minted canaries build a decoy guard that names each location on a hit
     decoys = create_decoy_guard(canaries=out["canaries"])
     hit = decoys.inspect({"url": "/", "headers": {"authorization": "Bearer " + out["plant"][2]["value"]}})
-    assert hit == {"decoyId": "acme-log_line", "kind": "canary", "location": "log_line"}
+    assert hit == {"decoyId": "acme-log_line", "kind": "canary", "header": "authorization", "scheme": "bearer", "location": "log_line"}
     bad = [
         (([],), {"prefix": "acme_"}, "non-empty"),
         ((["desktop"],), {"prefix": "acme_"}, "not one of"),

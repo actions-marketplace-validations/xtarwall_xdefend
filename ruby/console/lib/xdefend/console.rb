@@ -25,8 +25,9 @@
 # DecoyReporter: each decoy touch (trip) becomes a signed report to report_url (raw trip key): timeout 5 s, at most 4
 # retries within 20 s (Retry-After honoured, 0-250 ms jitter), at most 100 waiting to retry, 256 outstanding (16 per
 # /24 | /48, 25 per /16 | /32, the last 16 only for a network with none open); repeats of one (decoy, source key) in
-# coalesce_ms are not sent again (5,000 / 312 / 500 windows); a touch sent without a window is rate-bounded (2/s per
-# network burst 4, 50/s in all, 10/s reserve for a quiet network).
+# coalesce_ms are not sent again (5,000 / 312 / 500 windows); a touch sent without a window is rate-bounded (10/s per
+# /16 | /32 burst 20, checked first; 2/s per /24 | /48 burst 4; 50/s in all; a 10/s reserve for a network quiet in its
+# /24 | /48 AND its /16 | /32, at most 1/s of it per /16 | /32).
 #
 # The only traffic is to the URL you configure: no environment proxy, no redirect followed, Accept-Encoding identity
 # (the HMAC covers the bytes as sent), ONE deadline (timeout_ms) over the whole exchange including the body; only a hung
@@ -61,9 +62,17 @@ module XDefend
     DECOY_WIDE_OPEN = MAX_DECOY_OUTSTANDING / 10
     DECOY_QUIET_SLOTS = 16
     UNCOALESCED_NET = [2, 4].freeze
+    UNCOALESCED_WIDE = [10, 20].freeze # per IPv4 /16 | IPv6 /32, checked first (rotating /24s or /48s share it)
     UNCOALESCED_ALL = [50, 50].freeze
     UNCOALESCED_QUIET = [10, 10].freeze
     UNCOALESCED_NETS = 1024
+    # one /16 | /32's share of the quiet reserve: a paced wide network (a touch every ~110 ms from fresh /24s) stays
+    # "quiet" but cannot drain the reserve (W11B-3, console.js UNCOALESCED_QUIET_WIDE)
+    UNCOALESCED_QUIET_WIDE = [1, 1].freeze
+    # a decoy trip's optional request verdict (console.js requestMeta): known values only
+    FETCH_SITES = %w[cross-site same-site same-origin none].freeze
+    FETCH_MODES = %w[cors navigate no-cors same-origin websocket].freeze
+    PRESENTED_SCHEMES = %w[basic bearer token plain].freeze
 
     class << self
       # retry waits are multiplied by this (tests shrink it; the computed waits, budgets and caps are the JS ones)
@@ -145,6 +154,33 @@ module XDefend
         end
       end
       out
+    end
+
+    # a decoy trip's optional request verdict, built exactly like console.js requestMeta: the request's Sec-Fetch-Site /
+    # Sec-Fetch-Mode and, for a canary, the lowercase header that presented it (req["presentedHeader"]) and its scheme
+    # (req["presentedScheme"], only with a header; XDefend::DecoyGuard.presented sets them). Known values only, trimmed
+    # (JS trim) and ASCII lower-cased; anything else left out (the console refuses an unknown value); nil when empty.
+    def request_meta(req)
+      return nil unless req.is_a?(Hash)
+      h = req["headers"]
+      norm = lambda do |v|
+        v.is_a?(String) ? XDefend::Rules.js_trim(XDefend::Rules.to_u(v)).downcase(:ascii) : ""
+      rescue StandardError
+        ""
+      end
+      hv = ->(n) { h.respond_to?(:[]) ? norm.call(XDefend::Rules.header_of(h, n)) : "" }
+      site = hv.call("sec-fetch-site")
+      mode = hv.call("sec-fetch-mode")
+      ph = norm.call(req["presentedHeader"])
+      sc = norm.call(req["presentedScheme"])
+      out = {}
+      out["fetchSite"] = site if FETCH_SITES.include?(site)
+      out["fetchMode"] = mode if FETCH_MODES.include?(mode)
+      if ph.match?(/\A[a-z0-9-]{1,64}\z/)
+        out["presentedHeader"] = ph
+        out["presentedScheme"] = sc if PRESENTED_SCHEMES.include?(sc)
+      end
+      out.empty? ? nil : out
     end
 
     def dumps(obj)
@@ -819,7 +855,9 @@ module XDefend
 
     # XDefend::Console::DecoyReporter.new(report_url:, org_id:, trip_key:, timeout_ms: 5000, transport: nil, now: nil,
     # on_error: nil, max_retries: 4, coalesce_ms: 5000). trip(decoy_id, request) from your decoy route / canary check;
-    # request = {"ip", "asn", "country", "headers", "method", "url" (the raw target), "url_decoded", "path"}.
+    # request = {"ip", "asn", "country", "headers", "method", "url" (the raw target), "url_decoded", "path",
+    # "presentedHeader", "presentedScheme" (a canary hit's, from XDefend::DecoyGuard.presented)}; the body's optional
+    # "request" carries Sec-Fetch-Site / Sec-Fetch-Mode and those two (Console.request_meta).
     class DecoyReporter
       KNOWN = %i[report_url org_id trip_key timeout_ms transport now on_error max_retries coalesce_ms].freeze
       RETRY_BUDGET_MS = 20_000
@@ -827,7 +865,8 @@ module XDefend
       MAX_WAITING = 100
       DROP_WHY = ["too many reports outstanding", "too many reports outstanding from one network",
                   "too many reports outstanding from one wide network", "too many reports waiting to retry",
-                  "too many uncoalesced reports from one network", "too many uncoalesced reports"].freeze
+                  "too many uncoalesced reports from one network", "too many uncoalesced reports",
+                  "too many uncoalesced reports from one wide network"].freeze
 
       def initialize(**given)
         o = Console.options(given, KNOWN, "decoy reporter")
@@ -881,7 +920,7 @@ module XDefend
               @wins[k] = w
               inc(@win_net, net)
               inc(@win_wide, wide)
-            elsif !uncoalesced_ok(net, t)
+            elsif !uncoalesced_ok(net, wide, t)
               return nil
             end
           end
@@ -944,6 +983,8 @@ module XDefend
         @all_b = [UNCOALESCED_ALL[1].to_f, -Float::INFINITY]
         @quiet_b = [UNCOALESCED_QUIET[1].to_f, -Float::INFINITY]
         @net_b = {}
+        @wide_b = {}
+        @quiet_wide_b = {}
       end
 
       def reset_after_fork
@@ -997,20 +1038,34 @@ module XDefend
         b[0]
       end
 
-      def net_bucket(net, t)
-        b = @net_b[net]
+      # the bucket of key in map m (rb: its [rate, burst]); past UNCOALESCED_NETS a full bucket is forgotten, then new keys
+      # share one overflow bucket "*"
+      def bucket_of(m, rb, key, t)
+        b = m[key]
         return b if b
-        @net_b.delete_if { |_, x| refill(x, UNCOALESCED_NET, t) >= UNCOALESCED_NET[1] } if @net_b.size >= UNCOALESCED_NETS
-        net = "*" if @net_b.size >= UNCOALESCED_NETS # past the cap: new networks share one overflow bucket
-        @net_b[net] ||= [UNCOALESCED_NET[1].to_f, t]
+        m.delete_if { |_, x| refill(x, rb, t) >= rb[1] } if m.size >= UNCOALESCED_NETS
+        key = "*" if m.size >= UNCOALESCED_NETS # past the cap: new networks share one overflow bucket
+        m[key] ||= [rb[1].to_f, t]
       end
 
-      # a touch without a window: may it go out now? (takes the tokens when it may)
-      def uncoalesced_ok(net, t)
-        known = @net_b[net]
-        quiet = (@open_net[net] || 0) <= 0 && (@win_net[net] || 0) <= 0 &&
-                (known.nil? || refill(known, UNCOALESCED_NET, t) >= UNCOALESCED_NET[1])
-        nb = net_bucket(net, t)
+      # no window, none open and no recent uncoalesced touch in this network (m: its bucket map)
+      def quiet_in?(m, rb, open, wins, key, t)
+        known = m[key]
+        (open[key] || 0) <= 0 && (wins[key] || 0) <= 0 && (known.nil? || refill(known, rb, t) >= rb[1])
+      end
+
+      # a touch without a window: may it go out now? (takes the tokens only when every check passes; console.js
+      # uncoalescedOk: the wide /16 | /32 bucket first, then the /24 | /48, then all, else the quiet reserve when the
+      # source is quiet in its network AND its wide network, at most UNCOALESCED_QUIET_WIDE of it per wide network)
+      def uncoalesced_ok(net, wide, t)
+        quiet = quiet_in?(@net_b, UNCOALESCED_NET, @open_net, @win_net, net, t) &&
+                quiet_in?(@wide_b, UNCOALESCED_WIDE, @open_wide, @win_wide, wide, t)
+        wb = bucket_of(@wide_b, UNCOALESCED_WIDE, wide, t)
+        if refill(wb, UNCOALESCED_WIDE, t) < 1
+          drop(DROP_WHY[6])
+          return false
+        end
+        nb = bucket_of(@net_b, UNCOALESCED_NET, net, t)
         if refill(nb, UNCOALESCED_NET, t) < 1
           drop(DROP_WHY[4])
           return false
@@ -1018,12 +1073,19 @@ module XDefend
         if refill(@all_b, UNCOALESCED_ALL, t) >= 1
           @all_b[0] -= 1
         elsif quiet && refill(@quiet_b, UNCOALESCED_QUIET, t) >= 1
+          qb = bucket_of(@quiet_wide_b, UNCOALESCED_QUIET_WIDE, wide, t)
+          if refill(qb, UNCOALESCED_QUIET_WIDE, t) < 1
+            drop(DROP_WHY[5])
+            return false
+          end
           @quiet_b[0] -= 1
+          qb[0] -= 1
         else
           drop(DROP_WHY[5])
           return false
         end
         nb[0] -= 1
+        wb[0] -= 1
         true
       end
 
@@ -1065,9 +1127,13 @@ module XDefend
       def body_of(decoy_id, req)
         h = req["headers"]
         ua = h.respond_to?(:[]) ? XDefend::Rules.header_of(h, "user-agent") : nil
-        Console.dumps({ "v" => 1, "orgId" => @org, "decoyId" => decoy_id, "tripId" => SecureRandom.uuid, "observedAt" => Console.iso(now),
-                        "source" => Console.src(ip: req["ip"], asn: req["asn"], country: req["country"], user_agent: ua,
-                                                method: req["method"], path: touch_path(req)) })
+        body = { "v" => 1, "orgId" => @org, "decoyId" => decoy_id, "tripId" => SecureRandom.uuid, "observedAt" => Console.iso(now),
+                 "source" => Console.src(ip: req["ip"], asn: req["asn"], country: req["country"], user_agent: ua,
+                                         method: req["method"], path: touch_path(req)) }
+        # the request's Fetch-Metadata and, for a canary, the header + scheme that presented it (left out when empty)
+        meta = Console.request_meta(req)
+        body["request"] = meta unless meta.nil?
+        Console.dumps(body)
       end
 
       # one attempt: signed afresh (a new t), same body and trip id

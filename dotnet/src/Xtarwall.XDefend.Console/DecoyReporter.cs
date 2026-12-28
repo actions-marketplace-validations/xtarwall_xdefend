@@ -33,7 +33,12 @@ public sealed class DecoySettings
 
 /// <summary>What a decoy touch report carries: the minimal source of the request. <see cref="Url"/> is the RAW request
 /// target (path and query as the server saw them); when you only have an already-decoded path, leave Url empty and set
-/// <see cref="Path"/> (everything from its first ';' is then cut).</summary>
+/// <see cref="Path"/> (everything from its first ';' is then cut).
+/// <para>The optional request verdict (the report's <c>request</c> object, console.js requestMeta): <see cref="FetchSite"/>
+/// / <see cref="FetchMode"/> are the request's raw Sec-Fetch-Site / Sec-Fetch-Mode values, <see cref="PresentedHeader"/> /
+/// <see cref="PresentedScheme"/> the header and scheme that presented a canary (<see cref="DecoyGuard.Hit.Header"/> /
+/// <see cref="DecoyGuard.Hit.Scheme"/>; a route hit or a honey-record read has none). Only known values are sent, trimmed
+/// and ASCII lower-cased; the scheme only with a header.</para></summary>
 public sealed class DecoyTouch
 {
     public string Ip { get; set; } = "";
@@ -44,6 +49,53 @@ public sealed class DecoyTouch
     public string Method { get; set; } = "";
     public string Url { get; set; } = "";
     public string Path { get; set; } = "";
+    /// <summary>the request's Sec-Fetch-Site header as sent (null = absent)</summary>
+    public string FetchSite { get; set; }
+    /// <summary>the request's Sec-Fetch-Mode header as sent (null = absent)</summary>
+    public string FetchMode { get; set; }
+    /// <summary>a canary hit: the header that presented it (null = not a canary hit)</summary>
+    public string PresentedHeader { get; set; }
+    /// <summary>a canary hit: "bearer" | "token" | "basic" | "plain" (sent only with <see cref="PresentedHeader"/>)</summary>
+    public string PresentedScheme { get; set; }
+
+    private static readonly HashSet<string> FETCH_SITES = new HashSet<string>(StringComparer.Ordinal) { "cross-site", "same-site", "same-origin", "none" };
+    private static readonly HashSet<string> FETCH_MODES = new HashSet<string>(StringComparer.Ordinal) { "cors", "navigate", "no-cors", "same-origin", "websocket" };
+    private static readonly HashSet<string> PRESENTED_SCHEMES = new HashSet<string>(StringComparer.Ordinal) { "basic", "bearer", "token", "plain" };
+
+    /// <summary>JS String.prototype.trim's whitespace</summary>
+    private static bool jsSpace(char c) => (c >= '\u0009' && c <= '\u000d') || c == ' ' || c == '\u00a0' || c == '\u1680' || (c >= '\u2000' && c <= '\u200a')
+        || c == '\u2028' || c == '\u2029' || c == '\u202f' || c == '\u205f' || c == '\u3000' || c == '\ufeff';
+
+    /// <summary>trimmed (JS trim) and ASCII lower-cased; "" for null</summary>
+    private static string lowerTrim(string v)
+    {
+        if (v == null) return "";
+        int a = 0, b = v.Length;
+        while (a < b && jsSpace(v[a])) a++;
+        while (b > a && jsSpace(v[b - 1])) b--;
+        char[] o = v.ToCharArray(a, b - a);
+        for (int i = 0; i < o.Length; i++) if (o[i] >= 'A' && o[i] <= 'Z') o[i] = (char)(o[i] + 32);
+        return new string(o);
+    }
+
+    /// <summary>the trip's optional <c>request</c> object exactly as console.js requestMeta builds it (the console refuses an
+    /// unknown key or value): fetchSite, fetchMode, presentedHeader (^[a-z0-9-]{1,64}$), presentedScheme (only with
+    /// presentedHeader); null when nothing is left (the key is then left out)</summary>
+    internal List<KeyValuePair<string, object>> RequestMeta()
+    {
+        string site = lowerTrim(FetchSite), mode = lowerTrim(FetchMode), ph = lowerTrim(PresentedHeader), sc = lowerTrim(PresentedScheme);
+        var m = Wire.Obj();
+        bool any = false;
+        if (FETCH_SITES.Contains(site)) { m.Put("fetchSite", site); any = true; }
+        if (FETCH_MODES.Contains(mode)) { m.Put("fetchMode", mode); any = true; }
+        if (ph.Length >= 1 && ph.Length <= 64 && ph.All(ch => (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-'))
+        {
+            m.Put("presentedHeader", ph);
+            any = true;
+            if (PRESENTED_SCHEMES.Contains(sc)) m.Put("presentedScheme", sc);
+        }
+        return any ? m : null;
+    }
 
     internal string ReportPath()
     {
@@ -80,11 +132,17 @@ public sealed class DecoyReporter
     internal const int MAX_OUTSTANDING = 256, NET_OPEN = MAX_OUTSTANDING / 16, WIDE_OPEN = MAX_OUTSTANDING / 10, QUIET_SLOTS = 16;
     internal const int MAX_WAITING = 100, UNCOALESCED_NETS = 1024;
     internal const double RETRY_BUDGET_MS = 20000, RETRY_MAX_WAIT_MS = 8000;
-    private static readonly double[] U_NET = { 2, 4 }, U_ALL = { 50, 50 }, U_QUIET = { 10, 10 }; // (rate per second, burst)
+    // touches sent without a window: token buckets (rate per second, burst) per /24 | /48, per /16 | /32 (checked first:
+    // rotating /24s or /48s inside one wide network share it), in all, and a reserve for a quiet network's first touch (no
+    // window, none open, no recent uncoalesced touch, in its /24 | /48 AND its /16 | /32) once the global bucket is empty,
+    // of which one /16 | /32 takes at most U_QUIET_WIDE (a paced wide network stays quiet but cannot drain the reserve;
+    // W11B-3). console.js uncoalescedOk.
+    private static readonly double[] U_NET = { 2, 4 }, U_WIDE = { 10, 20 }, U_ALL = { 50, 50 }, U_QUIET = { 10, 10 }, U_QUIET_WIDE = { 1, 1 };
 
     private static readonly string[] DROP_WHY = { "too many reports outstanding", "too many reports outstanding from one network",
         "too many reports outstanding from one wide network", "too many reports waiting to retry",
-        "too many uncoalesced reports from one network", "too many uncoalesced reports" };
+        "too many uncoalesced reports from one network", "too many uncoalesced reports",
+        "too many uncoalesced reports from one wide network" };
 
     private readonly string url, org;
     private readonly byte[] key;
@@ -105,11 +163,13 @@ public sealed class DecoyReporter
     private readonly Dictionary<string, int> openNet = new Dictionary<string, int>(StringComparer.Ordinal), openWide = new Dictionary<string, int>(StringComparer.Ordinal);
     private double nextSweep = double.NegativeInfinity;
     private long gen;
-    private readonly long[] drops = new long[6];
+    private readonly long[] drops = new long[7];
     private bool dropTimer;
     private readonly Bucket allB = new Bucket { tokens = U_ALL[1], at = double.NegativeInfinity };
     private readonly Bucket quietB = new Bucket { tokens = U_QUIET[1], at = double.NegativeInfinity };
     private readonly Dictionary<string, Bucket> netB = new Dictionary<string, Bucket>(StringComparer.Ordinal);
+    private readonly Dictionary<string, Bucket> wideB = new Dictionary<string, Bucket>(StringComparer.Ordinal);
+    private readonly Dictionary<string, Bucket> quietWideB = new Dictionary<string, Bucket>(StringComparer.Ordinal);
 
     private sealed class Win
     {
@@ -188,7 +248,15 @@ public sealed class DecoyReporter
     public void Trip(Event e)
     {
         if (e == null || e.Type != "decoy_hit") return;
-        Trip(e.Ref, new DecoyTouch { Ip = e.Ip, Asn = e.Asn, Country = e.Country, UserAgent = e.UserAgent, Method = e.Method, Path = e.Path });
+        // every decoy_hit carries the allowlisted Fetch-Metadata (Event.FetchSite / FetchMode); a canary hit also the header +
+        // scheme that presented it (Event.PresentedHeader / PresentedScheme)
+        Trip(e.Ref, new DecoyTouch
+        {
+            Ip = e.Ip, Asn = e.Asn, Country = e.Country, UserAgent = e.UserAgent, Method = e.Method, Path = e.Path,
+            FetchSite = e.FetchSite.Length != 0 ? e.FetchSite : null, FetchMode = e.FetchMode.Length != 0 ? e.FetchMode : null,
+            PresentedHeader = e.PresentedHeader.Length != 0 ? e.PresentedHeader : null,
+            PresentedScheme = e.PresentedScheme.Length != 0 ? e.PresentedScheme : null,
+        });
     }
 
     /// <summary>Reports one touch (signed) in the background; returns at once (never calls OnError on this thread).</summary>
@@ -229,7 +297,7 @@ public sealed class DecoyReporter
                     inc(winWide, wide);
                     win = gen;
                 }
-                else if (!uncoalescedOk(net, t)) return;
+                else if (!uncoalescedOk(net, wide, t)) return;
             }
             open++;
             inc(openNet, net);
@@ -246,6 +314,9 @@ public sealed class DecoyReporter
             m.Put("tripId", Wire.Uuid4());
             m.Put("observedAt", Wire.Iso(t));
             m.Put("source", src.Json(false));
+            // the request's Fetch-Metadata and, for a canary, the header + scheme that presented it (left out when empty)
+            List<KeyValuePair<string, object>> meta = tc.RequestMeta();
+            if (meta != null) m.Put("request", meta);
             job.body = Wire.Write(m);
         }
         catch (Exception e)
@@ -259,28 +330,44 @@ public sealed class DecoyReporter
 
     private bool room(string net, string wide) => wins.Count < MAX_SOURCES && get(winNet, net) < NET_SHARE && get(winWide, wide) < WIDE_SHARE;
 
-    /// <summary>(mu held) a touch without a window: may it go out now? (takes the tokens when it may)</summary>
-    private bool uncoalescedOk(string net, double t)
+    /// <summary>(mu held) a touch without a window: may it go out now? (takes the tokens only when every check passes;
+    /// console.js uncoalescedOk)</summary>
+    private bool uncoalescedOk(string net, string wide, double t)
     {
-        bool knownFull = !netB.TryGetValue(net, out Bucket kb) || refill(kb, U_NET, t) >= U_NET[1];
-        bool quiet = get(openNet, net) == 0 && get(winNet, net) == 0 && knownFull;
-        Bucket nb = netBucket(net, t);
+        // quiet only when its wide network is quiet too: rotating /48s (or /24s) inside one /32 (or /16) are not quiet
+        bool quiet = quietIn(netB, U_NET, openNet, winNet, net, t) && quietIn(wideB, U_WIDE, openWide, winWide, wide, t);
+        Bucket wb = bucketOf(wideB, U_WIDE, wide, t);
+        if (refill(wb, U_WIDE, t) < 1) { dropLocked(6); return false; }
+        Bucket nb = bucketOf(netB, U_NET, net, t);
         if (refill(nb, U_NET, t) < 1) { dropLocked(4); return false; }
         if (refill(allB, U_ALL, t) >= 1) allB.tokens -= 1;
-        else if (quiet && refill(quietB, U_QUIET, t) >= 1) quietB.tokens -= 1;
+        else if (quiet && refill(quietB, U_QUIET, t) >= 1)
+        {
+            // the reserve's share per wide network: a paced /16 | /32 stays quiet (its wide bucket refills between touches)
+            Bucket qb = bucketOf(quietWideB, U_QUIET_WIDE, wide, t);
+            if (refill(qb, U_QUIET_WIDE, t) < 1) { dropLocked(5); return false; }
+            quietB.tokens -= 1;
+            qb.tokens -= 1;
+        }
         else { dropLocked(5); return false; }
         nb.tokens -= 1;
+        wb.tokens -= 1;
         return true;
     }
 
-    /// <summary>(mu held) the network's bucket (the overflow bucket "*" past 1,024 networks; a full one is forgotten first)</summary>
-    private Bucket netBucket(string net, double t)
+    /// <summary>(mu held) no window, none open and no recent uncoalesced touch in this network (m: its bucket map; its own
+    /// entry, never the overflow bucket)</summary>
+    private static bool quietIn(Dictionary<string, Bucket> m, double[] rb, Dictionary<string, int> openM, Dictionary<string, int> winM, string net, double t) =>
+        get(openM, net) == 0 && get(winM, net) == 0 && (!m.TryGetValue(net, out Bucket known) || refill(known, rb, t) >= rb[1]);
+
+    /// <summary>(mu held) a network's bucket in m (the overflow bucket "*" past 1,024 networks; a full one is forgotten first)</summary>
+    private static Bucket bucketOf(Dictionary<string, Bucket> m, double[] rb, string net, double t)
     {
-        if (netB.TryGetValue(net, out Bucket b)) return b;
-        if (netB.Count >= UNCOALESCED_NETS)
-            foreach (string full in netB.Where(kv => refill(kv.Value, U_NET, t) >= U_NET[1]).Select(kv => kv.Key).ToList()) netB.Remove(full);
-        string k = netB.Count >= UNCOALESCED_NETS ? "*" : net;
-        if (!netB.TryGetValue(k, out b)) netB[k] = b = new Bucket { tokens = U_NET[1], at = t };
+        if (m.TryGetValue(net, out Bucket b)) return b;
+        if (m.Count >= UNCOALESCED_NETS)
+            foreach (string full in m.Where(kv => refill(kv.Value, rb, t) >= rb[1]).Select(kv => kv.Key).ToList()) m.Remove(full);
+        string k = m.Count >= UNCOALESCED_NETS ? "*" : net;
+        if (!m.TryGetValue(k, out b)) m[k] = b = new Bucket { tokens = rb[1], at = t };
         return b;
     }
 
@@ -408,6 +495,18 @@ public sealed class DecoyReporter
         }
         if (retry) onError(new InvalidOperationException("decoy reporter: report not accepted (status " + status + ")"));
         finish(job);
+    }
+
+    /// <summary>waits at most timeoutMs for every report still outstanding (not for the once-a-second drop report); tests</summary>
+    internal bool Settle(long timeoutMs)
+    {
+        long end = Environment.TickCount64 + Math.Max(0, timeoutMs);
+        while (true)
+        {
+            lock (mu) if (open == 0 && running == (dropTimer ? 1 : 0)) return true;
+            if (Environment.TickCount64 > end) return false;
+            Thread.Sleep(1);
+        }
     }
 
     /// <summary>waits at most timeoutMs for every report still queued, in flight or waiting to retry; true when nothing is left</summary>

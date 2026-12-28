@@ -164,7 +164,56 @@ public final class DecoyReporter {
     /** reports one touch of a {@code decoy_hit} event (its ref is the decoy id); anything else is ignored */
     public void trip(Event e) {
         if (e == null || !"decoy_hit".equals(e.type())) return;
-        trip(e.ref(), new ReportInfo(e.ip(), e.asn(), e.country(), e.userAgent(), e.method(), e.path()));
+        trip(e.ref(), new ReportInfo(e.ip(), e.asn(), e.country(), e.userAgent(), e.method(), e.path())
+                .withRequest(e.fetchSite(), e.fetchMode(), e.presentedHeader(), e.presentedScheme()));
+    }
+
+    private static final List<String> FETCH_SITES = java.util.Arrays.asList("cross-site", "same-site", "same-origin", "none");
+    private static final List<String> FETCH_MODES = java.util.Arrays.asList("cors", "navigate", "no-cors", "same-origin", "websocket");
+    private static final List<String> PRESENTED_SCHEMES = java.util.Arrays.asList("basic", "bearer", "token", "plain");
+
+    private static boolean jsSpace(char r) {
+        return (r >= 0x09 && r <= 0x0D) || r == ' ' || r == 0xA0 || r == 0x1680 || (r >= 0x2000 && r <= 0x200A)
+                || r == 0x2028 || r == 0x2029 || r == 0x202F || r == 0x205F || r == 0x3000 || r == 0xFEFF;
+    }
+
+    /** trimmed as JS String.prototype.trim and ASCII-lower-cased; "" for null (console.js asciiLowerTrim) */
+    static String asciiLowerTrim(String v) {
+        if (v == null) return "";
+        int i = 0, j = v.length();
+        while (i < j && jsSpace(v.charAt(i))) i++;
+        while (j > i && jsSpace(v.charAt(j - 1))) j--;
+        StringBuilder b = new StringBuilder(j - i);
+        for (int k = i; k < j; k++) {
+            char c = v.charAt(k);
+            b.append(c >= 'A' && c <= 'Z' ? (char) (c + 32) : c);
+        }
+        return b.toString();
+    }
+
+    /**
+     * A decoy trip's optional request verdict, exactly as console.js requestMeta: fetchSite (Sec-Fetch-Site: cross-site,
+     * same-site, same-origin, none), fetchMode (Sec-Fetch-Mode: cors, navigate, no-cors, same-origin, websocket),
+     * presentedHeader when it is [a-z0-9-]{1,64}, presentedScheme (basic, bearer, token, plain) only with that header;
+     * values trimmed and lower-cased, anything else left out (the console refuses an unknown key or value); null when
+     * nothing is left, so the body then has no request key. Key order: fetchSite, fetchMode, presentedHeader, presentedScheme.
+     */
+    static Map<String, Object> requestMeta(ReportInfo r) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        String site = asciiLowerTrim(r.fetchSite()), mode = asciiLowerTrim(r.fetchMode());
+        String ph = asciiLowerTrim(r.presentedHeader()), sc = asciiLowerTrim(r.presentedScheme());
+        if (FETCH_SITES.contains(site)) out.put("fetchSite", site);
+        if (FETCH_MODES.contains(mode)) out.put("fetchMode", mode);
+        boolean headerOk = !ph.isEmpty() && ph.length() <= 64;
+        for (int i = 0; headerOk && i < ph.length(); i++) {
+            char c = ph.charAt(i);
+            headerOk = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+        }
+        if (headerOk) {
+            out.put("presentedHeader", ph);
+            if (PRESENTED_SCHEMES.contains(sc)) out.put("presentedScheme", sc);
+        }
+        return out.isEmpty() ? null : out;
     }
 
     /** reports one touch (signed) in the background; returns at once (never calls onError on this thread) */
@@ -224,6 +273,9 @@ public final class DecoyReporter {
             m.put("tripId", Wire.uuid4());
             m.put("observedAt", Wire.iso(now()));
             m.put("source", src.json(false));
+            // the request's Fetch-Metadata and, for a canary, the header + scheme that presented it (left out when empty)
+            Map<String, Object> request = requestMeta(r);
+            if (request != null) m.put("request", request);
             body = Json.write(m);
         } catch (RuntimeException e) {
             synchronized (mu) {

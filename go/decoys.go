@@ -45,10 +45,14 @@ type DecoyOptions struct {
 }
 
 // DecoyHit is a decoy touch: Kind is "route" or "canary". Location: where the canary was planted, only when one was
-// configured ("" otherwise, and always "" for a route).
+// configured ("" otherwise, and always "" for a route). Header / Scheme (a canary only, "" for a route): the lowercase
+// configured header name that presented the canary and how ("bearer", "token", "basic" or "plain"), as client.js
+// inspect() reports them. When a request presents several canaries, the strongest match is reported (presentationRank).
 type DecoyHit struct {
 	DecoyID, Kind string
 	Location      string
+	Header        string
+	Scheme        string
 	// basic: the canary came in HTTP Basic credentials (a browser caches and resends those on its own, like a cookie)
 	basic bool
 }
@@ -148,27 +152,58 @@ func pathOnly(url string) string {
 }
 
 // credential is the key in one credential header value: a bearer / token value, both halves of basic, or the value;
-// basic = it came in HTTP Basic credentials.
-func credential(v string) (keys []string, basic bool) {
+// basic = it came in HTTP Basic credentials; scheme = how it was presented ("bearer" | "token" | "basic" | "plain",
+// from the same match that yields the key, as client.js credentialsOf).
+func credential(v string) (keys []string, basic bool, scheme string) {
 	if v == "" || jsLen(v) > 4096 {
-		return nil, false
+		return nil, false, ""
 	}
 	if m := bearerRe.FindStringSubmatch(v); m != nil {
-		return []string{jsTrim(m[2])}, false
+		return []string{jsTrim(m[2])}, false, asciiLowerStr(m[1])
 	}
 	if m := basicRe.FindStringSubmatch(v); m != nil {
 		if t, err := atob(m[1]); err == nil {
 			parts := strings.Split(t, ":")
-			return []string{parts[0], strings.Join(parts[1:], ":")}, true
+			return []string{parts[0], strings.Join(parts[1:], ":")}, true, "basic"
 		}
-		return nil, false
+		return nil, false, ""
 	}
-	return []string{jsTrim(v)}, false
+	return []string{jsTrim(v)}, false, "plain"
+}
+
+// asciiLowerStr folds ASCII A-Z only (client.js asciiLower; strings.ToLower would also fold the Kelvin sign and others).
+func asciiLowerStr(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + 32
+		}
+	}
+	return string(b)
+}
+
+// browserSendable: headers a cross-site page can make a browser send without a preflight the app allows (cookies, the
+// CORS-safelisted request headers), client.js BROWSER_SENDABLE.
+var browserSendable = map[string]bool{"cookie": true, "accept": true, "accept-language": true, "content-language": true, "content-type": true}
+
+// presentationRank is how strongly a canary match proves a scripted use (client.js presentationRank): 0 = a header a
+// browser cannot send on its own (x-api-key, Bearer / Token, any other header), 1 = a Basic credential, 2 = a cookie /
+// CORS-safelisted header. The lowest rank wins; a tie keeps the first match in CredentialHeaders order.
+func presentationRank(scheme, header string) int {
+	if scheme == "basic" {
+		return 1
+	}
+	if browserSendable[header] {
+		return 2
+	}
+	return 0
 }
 
 type cred struct {
-	key   string
-	basic bool
+	key    string
+	basic  bool
+	header string // the configured header name, ASCII-lowercased
+	scheme string
 }
 
 // headerValues is every value of name in h (as given, lower case, or canonical).
@@ -191,18 +226,19 @@ func headerValues(h http.Header, name string) []string {
 // (RawHeaders): "X-Api-Key: <canary>" repeated with a second value is still the canary to r.Header.Get.
 func (d *DecoyGuard) credentials(info Info) []cred {
 	var out []cred
-	add := func(v string) {
-		keys, basic := credential(v)
+	add := func(v, header string) {
+		keys, basic, scheme := credential(v)
 		for _, k := range keys {
 			if k != "" {
-				out = append(out, cred{k, basic})
+				out = append(out, cred{k, basic, header, scheme})
 			}
 		}
 	}
 	for _, n := range d.cred {
-		add(headerOf(info.Headers, n))
+		h := asciiLowerStr(n)
+		add(headerOf(info.Headers, n), h)
 		for _, v := range headerValues(info.RawHeaders, n) {
-			add(v)
+			add(v, h)
 		}
 	}
 	return out
@@ -234,11 +270,21 @@ func (d *DecoyGuard) Inspect(info Info) *DecoyHit {
 		return &DecoyHit{DecoyID: r, Kind: "route"}
 	}
 	if len(d.canaries) > 0 {
+		// every presented credential is checked and the strongest match is reported (presentationRank), so a canary also
+		// sent in a header a browser cannot send on its own (x-api-key, Bearer) is never reported as its cookie / Basic copy
+		var best *DecoyHit
+		bestRank := 3
 		for _, c := range d.credentials(info) {
 			if m, ok := d.canaries[CanarySHA256(c.key)]; ok {
-				// Location only when one was configured: an existing config (no location) gets exactly today's hit
-				return &DecoyHit{DecoyID: m.id, Kind: "canary", Location: m.location, basic: c.basic}
+				if rank := presentationRank(c.scheme, c.header); rank < bestRank {
+					// Location only when one was configured: an existing config (no location) gets exactly today's hit
+					best = &DecoyHit{DecoyID: m.id, Kind: "canary", Location: m.location, Header: c.header, Scheme: c.scheme, basic: c.basic}
+					bestRank = rank
+				}
 			}
+		}
+		if best != nil {
+			return best
 		}
 	}
 	return nil

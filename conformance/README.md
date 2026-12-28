@@ -141,4 +141,22 @@ by `console/test/console-queue.test.js` ("W11B-3 decoy") and `python/tests/test_
 global bucket with flood touches from networks that are never quiet, then sends the case's touches `everyMs` apart.
 `sent` lists the attacker touches that are reported. DU-001 (IPv4 /16) and DU-002 (IPv6 /32): one wide network paced at
 a touch every 110 ms, each from a fresh /24 or /48, takes at most 1 quiet-reserve touch a second (3 of 30). Other ports
-do not yet have the per-wide-network buckets of item 22; when they do, they replay this file too. New ids only.
+replay it too since W12A (XDEFEND list item 54): Rust (`rust/console/tests/decoy.rs`), Ruby (`ruby/console/test/test_console.rb`), PHP
+(`php/console/tests/ConsoleTest.php`) and .NET (`ConsoleTests.cs`). JVM and
+Go have no windowless path yet (their decoy reporters drop when the window table is full; list item 20), so they do not
+replay it. New ids only. Known limit: the reserve is shared, so ~10+ /16s taking turns can still use it up (only decoy
+telemetry is affected).
+
+# conformance/decoy-presented-cases.json: the header and scheme that presented a canary (decoy guards + reporters)
+
+Hand-written (not generated; W12A, the engine follow-up from engine #42 / W11I-2 and W11I-3). `guard[]` (DP-001..010):
+a decoy guard built with `defaults.canaries` and the case's `credentialHeaders` inspects a request with the case's
+headers; a canary hit names its `header` (lowercase) and `scheme` (`bearer` | `token` | `basic` | `plain`), and the
+strongest match wins (a header a browser cannot send on its own > Basic > cookie or a CORS-safelisted header; a tie keeps
+`credentialHeaders` order), so a cookie or Basic copy never masks an `x-api-key` use. Every path that reports a canary
+hit passes them to the reporter as `presentedHeader` / `presentedScheme`. `meta[]` (DP-101..108): the decoy reporter's
+trip body carries `request` with the console's allowlists (the engine's `parseTripRequest` refuses a trip with any
+unknown key or value): `fetchSite`, `fetchMode`, `presentedHeader` (`^[a-z0-9-]{1,64}$`), `presentedScheme` (only with a
+header), each trimmed and lower-cased, and no `request` key at all when nothing is left. Replayed by
+`test/decoy-presented.test.js`, `console/test/decoy-presented.test.js`, `python/tests/test_console.py` (`test_w12a_*`)
+and each port's decoy tests. The canary-location vectors are unchanged: their `inspect` leaves out header and scheme.

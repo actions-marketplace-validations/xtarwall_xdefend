@@ -163,22 +163,28 @@ final class DecoyGuard
         return $p === '' ? '/' : $p;
     }
 
+    /**
+     * the credential strings the configured headers present, each [value, basic, header, scheme] (client.js
+     * credentialsOf): basic = it came in HTTP Basic credentials; header = the configured header name it came in, ASCII
+     * lower-case (a repeated header's raw values too); scheme = 'bearer' | 'token' | 'basic' | 'plain'
+     */
     private function credentials(?array $headers, ?array $raw): array
     {
         $values = [];
         foreach ($this->credHeaders as $n) {
-            $values[] = Rules::headerOf($headers, $n);
-            $r = $raw[Js::lower($n)] ?? null;
+            $header = Js::lower((string) $n);
+            $values[] = [Rules::headerOf($headers, (string) $n), $header];
+            $r = $raw[Js::lower((string) $n)] ?? null;
             if (is_array($r)) {
                 foreach ($r as $x) {
-                    $values[] = $x;
+                    $values[] = [$x, $header];
                 }
             }
         }
         $ws = '[' . Js::WS_CLASS . ']';
         $out = [];
         $failed = null;
-        foreach ($values as $v) {
+        foreach ($values as [$v, $header]) {
             if (!is_string($v) || $v === '') {
                 continue;
             }
@@ -186,13 +192,13 @@ final class DecoyGuard
                 $v = Js::latin1($v); // header bytes as Node reads them (latin1); never a /u regex on invalid UTF-8
             }
             try {
-                $one = $this->credentialOf($v, $ws, $basic);
+                $one = $this->credentialOf($v, $ws, $basic, $scheme);
             } catch (\Throwable $e) {
                 $failed = $failed ?? $e; // the other values are still checked
                 continue;
             }
             foreach ($one as $x) {
-                $out[] = [$x, $basic]; // basic: it came in HTTP Basic credentials (a browser resends those on its own)
+                $out[] = [$x, $basic, $header, $scheme]; // basic: it came in HTTP Basic credentials (a browser resends those on its own)
             }
         }
         $out = array_values(array_filter($out, static fn ($x) => $x[0] !== ''));
@@ -209,14 +215,16 @@ final class DecoyGuard
     }
 
     /** the credential strings in one header value */
-    private function credentialOf(string $v, string $ws, ?bool &$basic = null): array
+    private function credentialOf(string $v, string $ws, ?bool &$basic = null, ?string &$scheme = null): array
     {
         $basic = false;
+        $scheme = 'plain';
         if (Js::len($v) > 4096) {
             return [];
         }
-        if (Rules::m('~^(?:[bB][eE][aA][rR][eE][rR]|[tT][oO][kK][eE][nN])' . $ws . '+([^\n\r\x{2028}\x{2029}]+)$~uD', $v, $m)) {
-            return [Js::trim($m[1])];
+        if (Rules::m('~^([bB][eE][aA][rR][eE][rR]|[tT][oO][kK][eE][nN])' . $ws . '+([^\n\r\x{2028}\x{2029}]+)$~uD', $v, $m)) {
+            $scheme = Js::lower($m[1]);
+            return [Js::trim($m[2])];
         }
         if (Rules::m('~^[bB][aA][sS][iI][cC]' . $ws . '+([A-Za-z0-9+/=]+)$~uD', $v, $m)) {
             $t = Js::atob($m[1]);
@@ -224,13 +232,50 @@ final class DecoyGuard
                 return [];
             }
             $basic = true;
+            $scheme = 'basic';
             $parts = explode(':', $t);
             return [$parts[0], implode(':', array_slice($parts, 1))];
         }
         return [Js::trim($v)];
     }
 
-    /** ['decoyId' => id, 'kind' => 'route'|'canary', 'basic' => true?, 'location' => configured location?] or null */
+    /** headers a cross-site page can make a browser send without a preflight the app allows: client.js BROWSER_SENDABLE */
+    public const BROWSER_SENDABLE = ['cookie', 'accept', 'accept-language', 'content-language', 'content-type'];
+
+    /**
+     * how strongly a canary match proves a scripted use (client.js presentationRank): 0 = a header a browser cannot send
+     * on its own (x-api-key, Bearer / Token, any other header), 1 = a Basic credential, 2 = a cookie / CORS-safelisted
+     * header. The lowest rank wins; a tie keeps the first match in credentialHeaders order.
+     */
+    public static function presentationRank(string $scheme, string $header): int
+    {
+        return $scheme === 'basic' ? 1 : (in_array($header, self::BROWSER_SENDABLE, true) ? 2 : 0);
+    }
+
+    /**
+     * the request info a report carries, with the header + scheme that presented a canary ('presentedHeader' /
+     * 'presentedScheme'; a route or honey-record hit carries none): client.js presented(). The PHP decoy guard is
+     * local-only, so a wrapper that sends touches with XDefend\Console\DecoyReporter calls
+     * $reporter->trip($hit['decoyId'], DecoyGuard::presented($info, $hit)); the console can then tell a scripted canary
+     * use from one a cross-site page can make a browser send.
+     */
+    public static function presented(array $info, ?array $hit): array
+    {
+        if ($hit === null || ($hit['kind'] ?? null) !== 'canary' || !is_string($hit['header'] ?? null)) {
+            return $info;
+        }
+        $info['presentedHeader'] = $hit['header'];
+        $info['presentedScheme'] = $hit['scheme'] ?? null;
+        return $info;
+    }
+
+    /**
+     * ['decoyId' => id, 'kind' => 'route'|'canary', 'header' => ?, 'scheme' => ?, 'basic' => true?, 'location' =>
+     * configured location?] or null. A canary hit's header (the configured header that presented it, lower-case) and
+     * scheme ('bearer' | 'token' | 'basic' | 'plain') are client.js inspect()'s: every presented credential is checked and
+     * the strongest match is reported (presentationRank), so a canary also sent in a header a browser cannot send on its
+     * own is never reported as its cookie / Basic copy. Pass them on with DecoyGuard::presented($info, $hit).
+     */
     public function inspect(array $info): ?array
     {
         $p = self::pathOnly($info['path'] ?? $info['url'] ?? null);
@@ -260,16 +305,28 @@ final class DecoyGuard
         if ($this->canaries) {
             $h = $info['headers'] ?? null;
             $raw = $info['rawHeaders'] ?? null;
-            foreach ($this->credentials(is_array($h) ? $h : null, is_array($raw) ? $raw : null) as [$c, $basic]) {
+            $best = null;
+            $bestRank = 3;
+            foreach ($this->credentials(is_array($h) ? $h : null, is_array($raw) ? $raw : null) as [$c, $basic, $header, $scheme]) {
                 $m = $this->canaries[self::canarySha256($c)] ?? null;
-                if ($m !== null) {
-                    // location only when one was configured: an existing config (no location) gets exactly today's hit
-                    $hit = $basic ? ['decoyId' => $m[0], 'kind' => 'canary', 'basic' => true] : ['decoyId' => $m[0], 'kind' => 'canary'];
-                    if ($m[1] !== null) {
-                        $hit['location'] = $m[1];
-                    }
-                    return $hit;
+                if ($m === null) {
+                    continue;
                 }
+                $rank = self::presentationRank($scheme, $header);
+                if ($rank < $bestRank) {
+                    // location only when one was configured: an existing config (no location) gets exactly today's hit fields
+                    $best = ['decoyId' => $m[0], 'kind' => 'canary', 'header' => $header, 'scheme' => $scheme];
+                    if ($basic) {
+                        $best['basic'] = true;
+                    }
+                    if ($m[1] !== null) {
+                        $best['location'] = $m[1];
+                    }
+                    $bestRank = $rank;
+                }
+            }
+            if ($best !== null) {
+                return $best;
             }
         }
         return null;
