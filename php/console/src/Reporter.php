@@ -586,7 +586,14 @@ final class Reporter implements \XDefend\Reporter
             $this->onError(new \RuntimeException('console reporter: the shared store is not usable; a console answer was not applied'));
             return;
         }
-        $ok = $this->store->update(self::PULL_RECORD, function (?array $c, bool $unusable = false) use ($t, $j, $isPull, $now): ?array {
+        // two-phase (item 26, AUTO-SEC-XD039C 3-4): the closure only records the watermarks and names what to apply; the
+        // guard gets the answer AFTER the store confirmed the write, so a write that fails after the closure ran (or a
+        // store that failed before it, which runs the closure on this process's memory) never applies an answer
+        // without its stored watermark. A crash between the two loses one answer; the next pull carries it again
+        // (the same time is not older than its own watermark).
+        $apply = [];
+        $ok = $this->store->update(self::PULL_RECORD, function (?array $c, bool $unusable = false) use ($t, $j, $isPull, $now, &$apply): ?array {
+            $apply = [];
             if ($unusable || !empty($c['uw'])) {
                 // the stored watermarks cannot be read: this answer is NOT applied (it may be older than one already
                 // applied); its time becomes the floor for every field so an older answer in flight is refused too,
@@ -615,13 +622,7 @@ final class Reporter implements \XDefend\Reporter
                     $out['blockSeconds'] = $j['blockSeconds'];
                 }
             }
-            if ($out && $this->sink !== null) {
-                try {
-                    $this->sink->apply($out);
-                } catch (\Throwable $e) {
-                    $this->onError($e);
-                }
-            }
+            $apply = $out;
             if ($stale && $isPull && empty($c['rp'])) {
                 // a stale pull answer: pull again in 1 s instead of pullSeconds, once per pull cycle (never chained)
                 $c['rp'] = true;
@@ -637,7 +638,20 @@ final class Reporter implements \XDefend\Reporter
         });
         if (!$ok) {
             // busy past the budget (nothing ran), or the store failed after the closure ran (told by the store)
-            $this->onError(new \RuntimeException('console reporter: the shared store was busy or failed; a console answer may not have been recorded'));
+            $this->onError(new \RuntimeException('console reporter: the shared store was busy or failed; a console answer was not applied'));
+            return;
+        }
+        if ($apply && $this->sink !== null) {
+            if ($this->store->degraded()) {
+                // the store failed before the closure ran: the watermarks are in this process's memory only
+                $this->onError(new \RuntimeException('console reporter: the shared store is not usable; a console answer was not applied'));
+                return;
+            }
+            try {
+                $this->sink->apply($apply);
+            } catch (\Throwable $e) {
+                $this->onError($e);
+            }
         }
     }
 }

@@ -455,3 +455,62 @@ T::test('XD039C M4: an unreadable pull record never lets an older answer apply, 
         }
     });
 });
+
+T::test('W12B item 26: an answer is applied only after its watermark write succeeded (a write failing after the closure applies nothing)', static function (): void {
+    CT::dir(static function (array $st): void {
+        $queue = [];
+        $break = false;
+        $net = new FakeNet(static function () use (&$queue, &$break, $st) {
+            if ($break) {
+                chmod($st['dir'], 0500); // the store's next write (the answer's watermark) fails; reads and the lock still work
+            }
+            return array_shift($queue) ?? [200, [], ''];
+        });
+        $applied = [];
+        $t = (int) floor(CT::$now / 1000);
+        $r = CT::rep($net, ['sharedState' => $st]);
+        $r->attach(new \XDefend\Sink(static function ($a) use (&$applied): void {
+            $applied[] = $a;
+        }, static function (\Throwable $e): void {
+        }));
+        $queue = [CT::answer(['mode' => 'block'], $t)];
+        $r->pull();
+        $r->drain(0.01);
+        T::eq([['mode' => 'block']], $applied, 'a healthy store: applied after the write');
+        CT::$now += 60000;
+        $break = true;
+        $queue = [CT::answer(['mode' => 'observe'], $t + 60)];
+        try {
+            $r->pull();
+            $r->drain(0.01);
+        } finally {
+            chmod($st['dir'], 0700);
+        }
+        T::eq([['mode' => 'block']], $applied, 'the answer whose watermark was not written is not applied');
+        T::ok((bool) array_filter(CT::$errors, static fn ($m) => str_contains($m, 'not applied')), 'told: ' . implode(' | ', CT::$errors));
+    });
+});
+
+T::test('W12B item 26: a failed shared store is tried again after RETRY_S (a long-lived worker backs off, never stops)', static function (): void {
+    CT::dir(static function (array $st): void {
+        $tell = [];
+        $store = new \XDefend\Console\Store(\XDefend\SharedState::fromOption($st), static function (\Throwable $e) use (&$tell): void {
+            $tell[] = $e->getMessage();
+        });
+        T::ok($store->update('xdct', static fn (?array $c) => ['n' => 1]), 'healthy write');
+        chmod($st['dir'], 0500);
+        try {
+            T::eq(false, $store->update('xdct', static fn (?array $c) => ['n' => 2]), 'the write fails after the closure ran');
+        } finally {
+            chmod($st['dir'], 0700);
+        }
+        T::ok($store->degraded(), 'degraded');
+        T::eq(1, count($tell), 'told once');
+        T::ok($store->update('xdct', static fn (?array $c) => ['n' => 3]), 'in memory while degraded');
+        T::ok($store->degraded(), 'still degraded inside RETRY_S');
+        $p = new ReflectionProperty(\XDefend\Console\Store::class, 'retryAt');
+        $p->setValue($store, microtime(true) - 1); // RETRY_S has passed
+        T::ok(!$store->degraded(), 'the shared store is tried again');
+        T::eq(1, $store->read('xdct')['n'] ?? null, 'reads the shared record again (the in-memory one was this process only)');
+    });
+});

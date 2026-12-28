@@ -2592,3 +2592,36 @@ T::test('shared state (0.1.10 item 14): a reader between the two renames (record
         XDefend\SharedState::$forceRecordForTests = null;
     }
 });
+
+T::test('shared state (W12B, PR #116 review LOW :397): a reader that misses the record and its .old while a writer holds the lock waits for it and never reads a silent "no record"', function (): void {
+    XDefend\SharedState::$forceRecordForTests = '00'; // every source in one record
+    try {
+        $dir = xdTmpDir();
+        $errs = [];
+        T::eq(404, xdSharedGuard($dir, $errs)->decide(xdReq('/admin-old', '203.0.113.160'))['respond']['status'] ?? null, 'decoy');
+        $rec = (glob($dir . '/*-r-00.json') ?: [''])[0];
+        $lockf = substr($rec, 0, -strlen('.json')) . '.lock';
+        T::ok(is_file($rec) && is_file($lockf), 'record and lock file written');
+        // the crash-recovery gap: a writer holds LOCK_EX with neither the record nor its .old in place
+        rename($rec, $dir . '/hidden');
+        $h = fopen($lockf, 'c+');
+        T::ok(flock($h, LOCK_EX | LOCK_NB), 'the "writer" holds the lock');
+        try {
+            xdSharedGuard($dir, $errs)->decide(xdReq('/', '203.0.113.160'));
+        } finally {
+            flock($h, LOCK_UN);
+            fclose($h);
+        }
+        T::ok((bool) array_filter($errs, static fn ($m) => str_contains($m, 'missing while a write was in flight')), 'told unusable, not read as no record: ' . implode(' | ', $errs));
+        // the writer done: the record is back, the reader takes LOCK_SH and reads it
+        rename($dir . '/hidden', $rec);
+        $errs = [];
+        T::eq(403, xdSharedGuard($dir, $errs)->decide(xdReq('/', '203.0.113.160'))['respond']['status'] ?? null, 'blocked again');
+        // no writer and no record (only the lock file): a plain "no record", nothing told
+        unlink($rec);
+        T::eq(null, xdSharedGuard($dir, $errs)->decide(xdReq('/', '203.0.113.160'))['respond']['status'] ?? null, 'no record: passes');
+        T::eq([], $errs, 'nothing told for a real "no record"');
+    } finally {
+        XDefend\SharedState::$forceRecordForTests = null;
+    }
+});

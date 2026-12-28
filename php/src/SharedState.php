@@ -387,6 +387,12 @@ final class SharedState
     /** one record's tables, or null when there is nothing or it is unusable (throws only on an unsafe store) */
     public function read(string $rid): ?array
     {
+        return $this->readRecord($rid, false);
+    }
+
+    /** $locked: the caller holds the record's LOCK_EX (update()), so the record or its moved-aside copy is always there */
+    private function readRecord(string $rid, bool $locked): ?array
+    {
         if ($this->backend === 'apcu') {
             return $this->apcuRead($rid);
         }
@@ -411,7 +417,46 @@ final class SharedState
                 return null;
             }
         }
-        return null;
+        if ($locked) {
+            return null; // under our own LOCK_EX a miss is "no record" (a closure returning null leaves only the lock file)
+        }
+        // PR #116 review LOW (SharedState.php:397): three misses in a row while the lock file exists straddled a writer
+        // (the crash-recovery gap: a leftover .old unlinked, the new record not renamed in yet), never "no record" on
+        // their own: wait for the writer with LOCK_SH (non-blocking tries within LOCK_BUDGET_NS, looking again between
+        // tries, as apcuRead does) and read once more under it, where a miss is the truth. Not free in time: unusable
+        // (told), never a silent "nothing here".
+        $h = $this->open($this->file('r-' . $rid . '.lock'));
+        $got = false;
+        $s = null;
+        try {
+            self::retry(function () use ($h, $path, &$got, &$s): bool {
+                if (flock($h, LOCK_SH | LOCK_NB)) {
+                    $got = true;
+                    return true;
+                }
+                $s = $this->readFile($path) ?? $this->readFile($path . '.old');
+                return $s !== null;
+            }, self::LOCK_BUDGET_NS);
+            if ($got) {
+                $s = $this->readFile($path) ?? $this->readFile($path . '.old');
+            }
+        } finally {
+            if ($got) {
+                flock($h, LOCK_UN);
+            }
+            fclose($h);
+        }
+        if ($s === null) {
+            if (!$got) {
+                $this->unusable('xdefend shared state: store record missing while a write was in flight; treated as empty');
+            }
+            return null;
+        }
+        if ($s === '') {
+            $this->unusable('xdefend shared state: store record empty; treated as empty');
+            return null;
+        }
+        return $this->decode($s);
     }
 
     /** read(): rounds of (record, moved-aside record) a reader tries before it reads "nothing" */
@@ -464,7 +509,7 @@ final class SharedState
             if (!$got) {
                 throw new \RuntimeException(self::BUSY);
             }
-            $out = $fn($this->read($rid));
+            $out = $fn($this->readRecord($rid, true));
             if ($out === null) {
                 return; // nothing changed: no rewrite
             }
