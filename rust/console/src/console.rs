@@ -288,11 +288,16 @@ impl Inner {
         if j.get("orgId").and_then(|v| v.as_str()) != Some(self.org.as_str()) {
             return (false, false);
         }
-        let sink = lock(&self.mu).sink.clone();
         // per field: never apply a field older than the newest answer that carried it (a replayed or reordered answer
         // inside the window would roll it back); checked and applied under one lock, so two answers in flight apply in
-        // their signed order; the same signed second re-applies (a re-sent answer is idempotent)
+        // their signed order; the same signed second re-applies (a re-sent answer is idempotent). The sink is read under
+        // that lock (lock order answer_mu -> mu, nowhere the other way) and a time is recorded only for a live sink: an
+        // answer that reached no guard (its guard dropped by a reload) never becomes the floor for the next guard.
         let mut newest = lock(&self.answer_mu);
+        let sink = match lock(&self.mu).sink.clone() {
+            Some(s) if s.is_live() => s,
+            _ => return (false, false),
+        };
         let mut ans: Vec<(String, JsValue)> = Vec::new();
         let (mut carried, mut stale) = (0, false);
         for k in ["mode", "disable", "block", "slam"] {
@@ -315,9 +320,7 @@ impl Inner {
         }
         let applied = !ans.is_empty();
         if applied {
-            if let Some(s) = sink {
-                s.apply(&JsValue::Obj(ans));
-            }
+            sink.apply(&JsValue::Obj(ans));
         }
         (applied || carried == 0, stale)
     }
@@ -804,6 +807,15 @@ impl xdefend::Reporter for ConsoleReporter {
         // a sink whose guard was dropped (a config reload) no longer counts: the reporter re-attaches to the new guard
         if st.sink.as_ref().is_some_and(Sink::is_live) {
             return Err("console reporter: already attached to a live guard (create one reporter per guard)".into());
+        }
+        if st.sink.is_some() {
+            // a re-attach: the new guard starts without the console's mode, blocks and slams, so its first tick pulls at
+            // once (a pull still in flight ends with last_pull already due, so the next tick pulls again for this guard)
+            // and the early re-pull state of the old guard's cycle is dropped. The per-field signed-time floor is kept
+            // (replay protection): the console's current answer is newer than any it signed for the old guard.
+            st.last_pull = f64::NEG_INFINITY;
+            st.repulled = false;
+            st.early_next = false;
         }
         st.sink = Some(sink);
         Ok(())

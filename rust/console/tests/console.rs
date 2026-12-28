@@ -503,3 +503,50 @@ fn a_reporter_re_attaches_once_its_guard_is_dropped() {
     assert_eq!(s[0].get("ruleId").as_deref(), Some("probe.secret-file"), "the new guard reports through it");
     assert!(g2.drain(Duration::from_secs(5)));
 }
+
+#[test]
+fn a_re_attached_reporter_pulls_at_once_and_restores_mode_blocks_and_slams() {
+    // AUTO-SEC-W11B 2: re-attached within pull_seconds, the new guard must not run without the console's policy for up
+    // to a full pull interval: its first tick pulls, and mode, blocks and slams come back
+    let body = format!(
+        r#"{{"orgId":"{}","mode":"block","block":["198.51.100.7"],"blockSeconds":600,"slam":[{{"id":"{}","path":"/admin","method":"GET","seconds":600}}]}}"#,
+        ORG, SLAM
+    );
+    let t = Fake::new(move |s, _| if s.url.ends_with("/pull") { Ok(answer(now_s(), &body)) } else { Ok(Reply { status: 200, ..Default::default() }) });
+    let rep = Arc::new(ConsoleReporter::new(ConsoleOptions { pull_seconds: Some(30.0), ..opts(&t) }).unwrap());
+    let mk = || XDefend::new(Options { reporter: Some(rep.clone()), hints: false, trap: Some(xdefend::Trap { slam: true, ..Default::default() }), ..Default::default() });
+    let g = mk();
+    g.decide(&get("/"));
+    assert!(g.drain(Duration::from_secs(5)));
+    assert_eq!(t.to("/pull").len(), 1);
+    assert_eq!(g.mode(), Mode::Block);
+    drop(g);
+    let g2 = mk();
+    assert_eq!(g2.mode(), Mode::Observe, "a new guard starts without the console's policy");
+    g2.decide(&get("/"));
+    assert!(g2.drain(Duration::from_secs(5)));
+    assert_eq!(t.to("/pull").len(), 2, "the re-attached guard's first tick pulls at once");
+    assert_eq!(g2.mode(), Mode::Block);
+    assert_eq!(g2.slam().slams.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(), ["/admin"]);
+    let blocked = g2.decide(&Info { method: "GET".into(), url: "/".into(), ip: "198.51.100.7".into(), ..Default::default() });
+    assert!(blocked.respond.is_some(), "the console's block list is back");
+    assert!(g2.drain(Duration::from_secs(5)));
+}
+
+#[test]
+fn an_answer_that_reached_no_guard_is_not_the_next_guards_floor() {
+    // AUTO-SEC-W11B 2: an answer applied while no live guard holds the sink must not record its signed time
+    let t = Fake::ok();
+    let rep = Arc::new(ConsoleReporter::new(ConsoleOptions { pull_seconds: Some(0.0), ..opts(&t) }).unwrap());
+    let a = |t: i64, b: &str| {
+        let r = answer(t, &format!(r#"{{"orgId":"{}",{}}}"#, ORG, b));
+        rep.apply_answer(&r.headers, r.body.as_deref().unwrap())
+    };
+    let g = XDefend::new(Options { reporter: Some(rep.clone()), hints: false, ..Default::default() });
+    drop(g);
+    let n = now_s();
+    assert!(!a(n + 2, r#""mode":"observe""#), "no live guard: nothing is applied");
+    let g2 = XDefend::new(Options { reporter: Some(rep.clone()), hints: false, ..Default::default() });
+    assert!(a(n, r#""mode":"block""#), "the dead-sink answer set no floor");
+    assert_eq!(g2.mode(), Mode::Block);
+}
