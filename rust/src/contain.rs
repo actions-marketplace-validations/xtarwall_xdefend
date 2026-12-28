@@ -295,6 +295,9 @@ struct St {
     slots: HashMap<u64, Slot>,
     slot_n: u64,
     running: usize,
+    /// per hook: threads really alive (+1 at the reservation, -1 only when the thread ends or fails to spawn; the
+    /// reclaim never lowers it)
+    alive: HashMap<&'static str, usize>,
     stats: HookStats,
 }
 
@@ -307,6 +310,15 @@ struct Slot {
 
 /// Per hook: the calls running at once; past it a call is not started.
 pub(crate) const LIVE_MAX: usize = 256;
+/// per hook: threads really alive (stalled ones whose slot the 600 s reclaim freed included) stay under
+/// ALIVE_FACTOR x live_max; at it a hook is not started (on_error told; the block / tarpit / mark still applies)
+pub(crate) const ALIVE_FACTOR: usize = 4;
+
+/// a monotonic millisecond reading (slot age): a wall-clock step never frees running slots early
+pub(crate) fn mono_ms() -> f64 {
+    static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    BASE.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0
+}
 
 /// A rotate still in flight after this long (ms) no longer holds its key: a new canary may rotate it again.
 pub(crate) const ROTATING_TTL_MS: f64 = 600_000.0;
@@ -457,13 +469,17 @@ impl Hooks {
                 gone.push(*id);
             }
         }
+        let mut freed = 0usize;
         for id in gone {
             if let Some(s) = st.slots.remove(&id) {
                 if let Some(n) = st.live.get_mut(s.kind) {
                     *n = n.saturating_sub(1);
                 }
-                msgs.push(format!("live guard: a contain {} hook has not returned after {} s; its running slot is freed (the call may still be running)", s.kind, (ROTATING_TTL_MS / 1000.0) as i64));
+                freed += 1;
             }
+        }
+        if freed > 0 {
+            msgs.push(format!("live guard: {} contain {} hook call(s) have not returned after {} s; their running slots are freed (the calls may still be running)", freed, kind, (ROTATING_TTL_MS / 1000.0) as i64));
         }
         msgs
     }
@@ -504,21 +520,22 @@ impl Hooks {
                     None => Vec::new(),
                 };
                 let live = st.live.get(kind).copied().unwrap_or(0);
+                let alive = st.alive.get(kind).copied().unwrap_or(0);
                 let fly = st.inflight.get(&(kind, key.clone())).map(|f| f.1);
                 if live >= self.live_max {
-                    (true, fly, 0, msgs)
+                    (Some(format!("live guard: {} contain {} hooks still running; {} hook not started", self.live_max, kind, kind)), fly, 0, msgs)
+                } else if alive >= ALIVE_FACTOR * self.live_max {
+                    (Some(format!("live guard: {} contain {} hook calls still alive (stalled ones included); {} hook not started (the containment itself still applies)", ALIVE_FACTOR * self.live_max, kind, kind)), fly, 0, msgs)
                 } else {
                     st.live.insert(kind, live + 1);
+                    st.alive.insert(kind, alive + 1);
                     st.running += 1;
                     st.slot_n += 1;
                     let id = st.slot_n;
                     st.slots.insert(id, Slot { kind, at: started_at.unwrap_or(f64::INFINITY), state: state.clone() });
-                    (false, fly, id, msgs)
+                    (None, fly, id, msgs)
                 }
             };
-            for m in &msgs {
-                on_err(m);
-            }
             let not_started = |why: String| {
                 let mut st = self.lock();
                 if let Some(hs) = st.per.get_mut(kind) {
@@ -530,8 +547,11 @@ impl Hooks {
                 drop(st);
                 on_err(&why);
             };
-            if full {
-                not_started(format!("live guard: {} contain {} hooks still running; {} hook not started", self.live_max, kind, kind));
+            if let Some(why) = full {
+                for m in &msgs {
+                    on_err(m);
+                }
+                not_started(why);
                 continue;
             }
             let shared = self.st.clone();
@@ -568,6 +588,9 @@ impl Hooks {
                         *n = n.saturating_sub(1);
                     }
                 }
+                if let Some(n) = st.alive.get_mut(kind) {
+                    *n = n.saturating_sub(1); // this thread really ends: once
+                }
                 st.running -= 1;
                 cv.notify_all();
             });
@@ -579,9 +602,19 @@ impl Hooks {
                             *n = n.saturating_sub(1);
                         }
                     }
+                    if let Some(n) = st.alive.get_mut(kind) {
+                        *n = n.saturating_sub(1);
+                    }
                     st.running -= 1;
                 }
+                for m in &msgs {
+                    on_err(m);
+                }
                 not_started(format!("live guard: contain {} hook not started: {}", kind, e));
+            } else {
+                for m in &msgs {
+                    on_err(m); // the freed slots are told once, after the start (AUTO-SEC-W11A item 8 ordering)
+                }
             }
         }
     }
@@ -682,5 +715,19 @@ impl TarpitGate {
 
     pub(crate) fn stats(&self) -> TarpitStats {
         self.st.lock().unwrap_or_else(|p| p.into_inner()).stats
+    }
+}
+
+#[cfg(test)]
+mod w11a3_tests {
+    /// W11A-3 (d): slot age reads a monotonic clock (Instant), never the wall clock
+    #[test]
+    fn mono_ms_is_monotonic_and_not_wall_time() {
+        let a = super::mono_ms();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let b = super::mono_ms();
+        assert!(b - a >= 4.0 && b - a < 5_000.0, "{} -> {}", a, b);
+        let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as f64;
+        assert!(b < wall / 2.0, "not epoch milliseconds");
     }
 }

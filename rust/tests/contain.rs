@@ -445,7 +445,8 @@ fn w11a2_stalled_hooks_time_out_once_and_free_their_slots_after_600s() {
     t.advance(600_001);
     g.decide(&same_origin("/admin-old", "203.0.113.72", "sid=A3"));
     assert!(ran("A3"), "600 s later the stalled call's slot is freed: a new containment runs");
-    assert!(t.err("has not returned after 600 s; its running slot is freed"));
+    // W11A-3 (c): told once per start, with the count
+    assert!(t.err("1 contain evict hook call(s) have not returned after 600 s; their running slots are freed"));
     let timeouts = |t: &T| t.errors.lock().unwrap().iter().filter(|e| e.contains("still running after 10ms; counted failed")).count();
     assert_eq!(timeouts(&t), 1, "reported once");
     open.store(1, Ordering::SeqCst);
@@ -457,6 +458,60 @@ fn w11a2_stalled_hooks_time_out_once_and_free_their_slots_after_600s() {
     g.decide(&same_origin("/admin-old", "203.0.113.74", "sid=A5"));
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert!(!t.calls().contains(&"evict:A5".to_string()), "the late return freed nothing twice: one slot, one call");
+    open.store(1, Ordering::SeqCst);
+    assert!(g.drain_contain(5000));
+}
+
+/// W11A-3 (b): a reclaimed slot's thread is still alive; at 4 x live_max a hook is not started (reported) while the
+/// block for a NEW source still applies; late returns never decrement twice
+#[test]
+fn w11a3_alive_ceiling_refuses_the_hook_not_the_block() {
+    let t = T::new();
+    let open = Arc::new(AtomicUsize::new(0));
+    let mut tr = t.trap();
+    tr.isolate_on_route = vec![];
+    let (c, o2) = (t.calls.clone(), open.clone());
+    tr.on_evict = Some(Arc::new(move |id: &Identity, _: &xdefend::ContainContext| {
+        c.lock().unwrap().push(format!("evict:{}", id.session_id.clone().unwrap_or_default()));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while o2.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Ok(())
+    }));
+    let mut g = t.guard(tr);
+    g.set_contain_live_max(1);
+    for r in 0..4 {
+        g.decide(&same_origin("/admin-old", &format!("203.0.113.{}", 100 + r), &format!("sid=C{}", r)));
+        t.advance(600_001);
+    }
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while t.calls().iter().filter(|x| x.starts_with("evict:C")).count() < 4 && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(t.calls().iter().filter(|x| x.starts_with("evict:C")).count(), 4, "4 stalled hooks, each slot reclaimed");
+    g.decide(&same_origin("/admin-old", "203.0.113.120", "sid=OVER"));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!t.calls().contains(&"evict:OVER".to_string()), "4 threads still alive: the hook is not started");
+    let n = t.errors.lock().unwrap().iter().filter(|e| e.contains("4 contain evict hook calls still alive (stalled ones included); evict hook not started")).count();
+    assert_eq!(n, 1, "refusal reported");
+    assert_eq!(g.decide(&req("/", "203.0.113.120", &[])).respond.unwrap().status, 403, "the block for that NEW source still applies");
+    open.store(1, Ordering::SeqCst);
+    assert!(g.drain_contain(5000));
+    open.store(0, Ordering::SeqCst);
+    t.advance(600_001);
+    for r in 0..4 {
+        g.decide(&same_origin("/admin-old", &format!("203.0.113.{}", 130 + r), &format!("sid=D{}", r)));
+        t.advance(600_001);
+    }
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while t.calls().iter().filter(|x| x.starts_with("evict:D")).count() < 4 && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(t.calls().iter().filter(|x| x.starts_with("evict:D")).count(), 4, "after the late returns 4 fit again");
+    g.decide(&same_origin("/admin-old", "203.0.113.150", "sid=OVER2"));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!t.calls().contains(&"evict:OVER2".to_string()), "late returns never decremented twice: the ceiling holds at 4");
     open.store(1, Ordering::SeqCst);
     assert!(g.drain_contain(5000));
 }

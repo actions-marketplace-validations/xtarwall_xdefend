@@ -1083,7 +1083,11 @@ impl XDefend {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(m)));
             }
         });
-        c.run(calls, &now, sink); // every call taken (a rotate's in-flight mark included) is started or released
+        // slot age (the 600 s reclaim and the hook timeout sweep) on a monotonic clock: a wall-clock step never frees
+        // running slots early; an injected `now` (tests, a simulated clock) is used for it too
+        let mono = contain::mono_ms;
+        let slot_now: &(dyn Fn() -> f64 + Sync) = if self.clock.is_some() { &now } else { &mono };
+        c.run(calls, slot_now, sink); // every call taken (a rotate's in-flight mark included) is started or released
     }
 
     /// Your code read a row: when `reference` is one of the decoy guard's honey records, the reader's source is blocked
