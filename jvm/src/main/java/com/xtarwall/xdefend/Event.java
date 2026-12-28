@@ -44,6 +44,11 @@ public final class Event {
     // a canary decoy_hit configured with a location only: where it was planted (one of DecoyGuard.CANARY_LOCATIONS;
     // JSON name decoyLocation), "" otherwise. Avad.toAvad exports it as decoy.placement.
     private final String decoyLocation;
+    // a decoy_hit only (W12A presentedScheme): the request's Sec-Fetch-Site / Sec-Fetch-Mode, trimmed and lower-cased and
+    // only a known value (console.js requestMeta allowlists; "" otherwise), and, for a canary, the lowercase header that
+    // presented it and its scheme (DecoyGuard.Hit header / scheme; "" otherwise). DecoyReporter.trip(Event) sends them
+    // as the trip body's request object. Never serialised by Feeds or Avad.
+    private final String fetchSite, fetchMode, presentedHeader, presentedScheme;
 
     Event(String type, String action, String ruleId, String ref, String method, String path,
           String ip, int asn, String country, String userAgent, double timestamp) {
@@ -67,6 +72,7 @@ public final class Event {
         this.reportPath = "";
         this.identity = null;
         this.decoyLocation = "";
+        this.fetchSite = ""; this.fetchMode = ""; this.presentedHeader = ""; this.presentedScheme = "";
     }
 
     private Event(Event e, boolean hasRuleId, boolean hasRef, boolean hasIp, boolean hasAsn) {
@@ -77,6 +83,7 @@ public final class Event {
         this.hasRuleId = hasRuleId; this.hasRef = hasRef; this.hasIp = hasIp; this.hasAsn = hasAsn;
         this.decoyKind = e.decoyKind; this.reportPath = e.reportPath; this.identity = e.identity;
         this.decoyLocation = e.decoyLocation;
+        this.fetchSite = e.fetchSite; this.fetchMode = e.fetchMode; this.presentedHeader = e.presentedHeader; this.presentedScheme = e.presentedScheme;
     }
 
     private Event(Event e, String reason) {
@@ -87,6 +94,7 @@ public final class Event {
         this.hasRuleId = e.hasRuleId; this.hasRef = e.hasRef; this.hasIp = e.hasIp; this.hasAsn = e.hasAsn;
         this.decoyKind = e.decoyKind; this.reportPath = e.reportPath; this.identity = e.identity;
         this.decoyLocation = e.decoyLocation;
+        this.fetchSite = e.fetchSite; this.fetchMode = e.fetchMode; this.presentedHeader = e.presentedHeader; this.presentedScheme = e.presentedScheme;
     }
 
     private Event(Event e, String decoyKind, String reportPath, AvadIdentity identity) {
@@ -99,6 +107,7 @@ public final class Event {
         this.reportPath = reportPath == null ? "" : reportPath;
         this.identity = identity;
         this.decoyLocation = e.decoyLocation;
+        this.fetchSite = e.fetchSite; this.fetchMode = e.fetchMode; this.presentedHeader = e.presentedHeader; this.presentedScheme = e.presentedScheme;
     }
 
     private Event(Event e, String decoyLocation, int marker) {
@@ -109,9 +118,29 @@ public final class Event {
         this.hasRuleId = e.hasRuleId; this.hasRef = e.hasRef; this.hasIp = e.hasIp; this.hasAsn = e.hasAsn;
         this.decoyKind = e.decoyKind; this.reportPath = e.reportPath; this.identity = e.identity;
         this.decoyLocation = decoyLocation == null ? "" : decoyLocation;
+        this.fetchSite = e.fetchSite; this.fetchMode = e.fetchMode; this.presentedHeader = e.presentedHeader; this.presentedScheme = e.presentedScheme;
+    }
+
+    private Event(Event e, String fetchSite, String fetchMode, String presentedHeader, String presentedScheme) {
+        this.type = e.type; this.action = e.action; this.ruleId = e.ruleId; this.ref = e.ref; this.method = e.method;
+        this.path = e.path; this.ip = e.ip; this.asn = e.asn; this.country = e.country; this.userAgent = e.userAgent;
+        this.timestamp = e.timestamp;
+        this.reason = e.reason;
+        this.hasRuleId = e.hasRuleId; this.hasRef = e.hasRef; this.hasIp = e.hasIp; this.hasAsn = e.hasAsn;
+        this.decoyKind = e.decoyKind; this.reportPath = e.reportPath; this.identity = e.identity;
+        this.decoyLocation = e.decoyLocation;
+        this.fetchSite = fetchSite == null ? "" : fetchSite;
+        this.fetchMode = fetchMode == null ? "" : fetchMode;
+        this.presentedHeader = presentedHeader == null ? "" : presentedHeader;
+        this.presentedScheme = presentedScheme == null ? "" : presentedScheme;
     }
 
     Event withDecoyLocation(String location) { return new Event(this, location, 0); }
+
+    /** this decoy_hit with its request verdict fields (package-private: the guard builds every event) */
+    Event withRequestMeta(String fetchSite, String fetchMode, String presentedHeader, String presentedScheme) {
+        return new Event(this, fetchSite, fetchMode, presentedHeader, presentedScheme);
+    }
 
     /** this event with its AVAD fields (package-private: the guard builds every event) */
     Event withAvad(String decoyKind, String reportPath, AvadIdentity identity) { return new Event(this, decoyKind, reportPath, identity); }
@@ -177,6 +206,20 @@ public final class Event {
 
     /** a canary decoy_hit configured with a location: where it was planted; "" otherwise */
     public String decoyLocation() { return decoyLocation; }
+
+    /** a decoy_hit: the request's Sec-Fetch-Site when it is one of cross-site, same-site, same-origin, none (trimmed,
+     *  lower-cased); "" otherwise */
+    public String fetchSite() { return fetchSite; }
+
+    /** a decoy_hit: the request's Sec-Fetch-Mode when it is one of cors, navigate, no-cors, same-origin, websocket
+     *  (trimmed, lower-cased); "" otherwise */
+    public String fetchMode() { return fetchMode; }
+
+    /** a canary decoy_hit: the lowercase configured header that presented the canary; "" otherwise */
+    public String presentedHeader() { return presentedHeader; }
+
+    /** a canary decoy_hit: how the canary was presented ("bearer", "token", "basic" or "plain"); "" otherwise */
+    public String presentedScheme() { return presentedScheme; }
 
     /** the keyed identity {@link Options#eventIdentity} returned for this request, or {@code null} (off, absent, or not a
      *  well-formed keyed hash); never on a {@code response_tripwire} event */

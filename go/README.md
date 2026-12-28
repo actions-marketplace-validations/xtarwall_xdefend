@@ -104,7 +104,10 @@ A canary may carry where it was planted, from a closed list (`env_file, client_b
 db_row, log_line, config_repo, ci_secret`; `xdefend.CanaryLocations`), in `Canary.Location` (a `*string`, nil = none;
 `xdefend.LocationOf("env_file")`). Anything else, `""` included, is a config error: `NewDecoys` panics at start-up,
 `NewDecoysChecked` returns the error. A hit then carries `Location`, the `decoy_hit` event `DecoyLocation`, and
-`ToAVAD` writes `decoy.placement`. `MintCanaries` makes one distinct value per place (the prefix is required, and never
+`ToAVAD` writes `decoy.placement`. A canary hit also carries `Header` (the lowercase configured header that presented
+it) and `Scheme` (`bearer`, `token`, `basic` or `plain`); with several canaries presented, the strongest match is
+reported (a header a browser cannot send on its own beats Basic, which beats a cookie or CORS-safelisted header; a tie
+keeps the `CredentialHeaders` order). `MintCanaries` makes one distinct value per place (the prefix is required, and never
 a real vendor key shape such as `sk_live_` or `AKIA`):
 
 ```go
