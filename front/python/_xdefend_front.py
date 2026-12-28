@@ -20,6 +20,10 @@ def env_key(name):
 
 def build_guard(guard, mode, env, guard_options):
     """the guard: yours, or one from XDEFEND_MODE / XDEFEND_DISABLE (hints off: a function has no console)"""
+    for name in ("response_tripwire", "responseTripwire"):
+        if guard_options.get(name) not in (None, False):
+            raise ValueError("xdefend: the function wrappers refuse %s: they never see the response as it is sent "
+                             "(run the proxy container for the tripwire)" % name)
     if guard is not None:
         return guard
     env = os.environ if env is None else env

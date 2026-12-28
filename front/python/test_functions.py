@@ -55,6 +55,17 @@ MAIN = textwrap.dedent('''
 ''')
 
 
+class Refusals(unittest.TestCase):
+    """no platform package needed: the wrappers never see the response, so a response tripwire passed in code is refused"""
+
+    def test_tripwire_refused(self):
+        from _xdefend_front import build_guard
+        for name in ("response_tripwire", "responseTripwire"):
+            with self.assertRaisesRegex(ValueError, "tripwire"):
+                build_guard(None, "observe", {}, {name: {"markers": ["canary-marker-0001"]}})
+        self.assertIsNotNone(build_guard(None, "observe", {}, {"response_tripwire": None}))
+
+
 @unittest.skipUnless(HAVE_FF, "pip install functions-framework")
 class GcpFunctionsFramework(unittest.TestCase):
     @classmethod
