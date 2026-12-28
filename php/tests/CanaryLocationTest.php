@@ -200,3 +200,60 @@ T::test('W12A canary: presented header and scheme, strongest match (decoy-presen
         T::eq(['decoyId', 'kind', 'header', 'scheme'], array_slice(array_keys($got), 0, 4), $c['id'] . ': key order');
     }
 });
+
+// conformance/decoy-route-canary-cases.json (W13C row 79, list 58): a route hit's fields are unchanged, canaryOf() names
+// the canary the same request presents, and a live guard with a console reporter reports both touches, in order
+T::test('W13C decoy: a route + canary request is reported as both; the live guard reports decoy hits (decoy-route-canary-cases.json)', static function (): void {
+    $rc = json_decode((string) file_get_contents(XDEFEND_REPO . '/conformance/decoy-route-canary-cases.json'), true);
+    $canaries = array_map(static fn ($c) => ['decoyId' => $c['decoyId'], 'sha256' => $c['sha256']], $rc['defaults']['canaries']);
+    $console = new class implements \XDefend\Reporter {
+        public function attach(\XDefend\Sink $sink): void {}
+        public function event(string $ruleId, string $action, array $info): void {}
+        public function trap(string $kind, array $info): void {}
+        public function tick(): void {}
+        public function pull(): void {}
+        public function drain(float $seconds): bool { return true; }
+    };
+    $mk = static fn () => new class {
+        public array $trips = [];
+        public function trip(?string $id, array $req = []): void { $this->trips[] = [$id, $req['presentedHeader'] ?? null, $req['presentedScheme'] ?? null]; }
+    };
+    foreach ($rc['cases'] as $c) {
+        $info = ['method' => 'GET', 'url' => $c['path'], 'headers' => $c['headers'], 'ip' => '203.0.113.9'];
+        $dg = new DecoyGuard(['routes' => $rc['defaults']['routes'], 'canaries' => $canaries]);
+        $got = $dg->inspect($info);
+        if ($c['hit'] === null) {
+            T::eq(null, $got, $c['id']);
+        } elseif ($c['hit']['kind'] === 'route') {
+            T::eq($c['hit'], $got, $c['id'] . ': a route hit is unchanged');
+            $also = $dg->canaryOf($info);
+            T::eq($c['canary'], $also === null ? null : ['decoyId' => $also['decoyId'], 'header' => $also['header'], 'scheme' => $also['scheme']], $c['id'] . ': canary');
+        } else {
+            T::eq($c['hit'], ['decoyId' => $got['decoyId'], 'kind' => $got['kind']], $c['id']);
+        }
+        $rep = $mk();
+        $g = \XDefend\XDefend::create(['reporter' => $console, 'hints' => false, 'rateLimit' => false, 'mode' => 'block',
+            'decoys' => new DecoyGuard(['routes' => $rc['defaults']['routes'], 'canaries' => $canaries, 'reporter' => $rep])]);
+        $d = $g->decide($info);
+        T::eq($c['trips'], $rep->trips, $c['id'] . ': trips');
+        if ($c['hit'] !== null && $c['hit']['kind'] === 'route') {
+            T::eq(404, $d['respond']['status'], $c['id'] . ': the route answer');
+        }
+        $rep2 = $mk();
+        \XDefend\XDefend::create(['hints' => false, 'rateLimit' => false,
+            'decoys' => new DecoyGuard(['routes' => $rc['defaults']['routes'], 'canaries' => $canaries, 'reporter' => $rep2])])->decide($info);
+        T::eq([], $rep2->trips, $c['id'] . ': local-only reports nothing');
+    }
+    // the raw console options still belong to the console package; a reporter needs trip; a throwing one reaches onError
+    foreach ([['reportUrl' => 'https://x'], ['reporter' => new \stdClass()]] as $bad) {
+        $threw = false;
+        try { new DecoyGuard($bad); } catch (\InvalidArgumentException $e) { $threw = true; }
+        T::ok($threw, json_encode(array_keys($bad)));
+    }
+    $errs = [];
+    $boom = new class { public function trip(?string $id, array $req = []): void { throw new \RuntimeException('boom'); } };
+    $dg = new DecoyGuard(['blockSeconds' => 60, 'reporter' => $boom, 'onError' => static function ($e) use (&$errs): void { $errs[] = $e->getMessage(); }]);
+    T::eq(0, $dg->report('d', ['ip' => '203.0.113.7']));
+    T::eq(['boom'], $errs);
+    T::ok($dg->isBlocked('203.0.113.7'), 'the local block holds');
+});

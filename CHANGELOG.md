@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Ruby and PHP live guards report decoy hits (roadmap row 79, list 58): the Ruby and PHP decoy guards take an opt-in
+  `reporter` (`XDefend::Console::DecoyReporter` / `XDefend\Console\DecoyReporter`, or any object with `trip`; default
+  none = local-only, as before), and with a console reporter on the live guard every decoy hit is reported, a canary with
+  `presentedHeader` / `presentedScheme`, as the JavaScript and Python guards do. A decoy route hit that also presents a
+  canary is now reported as both (route, then canary) in Ruby, PHP and Python, with the route's 404 unchanged; new
+  `canary_of` / `canaryOf` on the decoy guard; shared vectors `conformance/decoy-route-canary-cases.json` (RC-001..007,
+  new file). The other ports adopt it later. `php/README.md` console snippet fixed (it now builds every object it uses).
+
 ## 0.1.12 (28 December 2026)
 
 Core 0.1.12 in every registry. Rust: core `xdefend` 0.7.0 (adds `Sink::is_live`; new pub fields on `HookStats`,

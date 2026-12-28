@@ -160,3 +160,45 @@ def test_mint_canaries_rules():
     for args, kw, msg in bad:
         with pytest.raises(ValueError, match=msg):
             mint_canaries(*args, **kw)
+
+
+# conformance/decoy-route-canary-cases.json (W13C row 79, list 58): a route hit's fields are unchanged, canary_of()
+# names the canary the same request presents, and a live guard with a console reporter reports both touches, in order
+def test_w13c_route_canary_vectors():
+    rc = json.load(open(os.path.join(REPO, "conformance", "decoy-route-canary-cases.json"), encoding="utf-8"))
+    canaries = [{"decoyId": c["decoyId"], "sha256": c["sha256"]} for c in rc["defaults"]["canaries"]]
+
+    class Console(object):
+        def attach(self, sink): pass
+        def event(self, *a): pass
+        def tick(self): pass
+        def pull(self): pass
+        def drain(self, *a): return True
+
+    class Trips(object):
+        def __init__(self): self.trips = []
+        def trip(self, did, req): self.trips.append([did, req.get("presentedHeader"), req.get("presentedScheme")])
+
+    for c in rc["cases"]:
+        info = {"method": "GET", "url": c["path"], "headers": c["headers"], "ip": "203.0.113.9"}
+        dg = create_decoy_guard(routes=rc["defaults"]["routes"], canaries=canaries)
+        got = dg.inspect(dict(info))
+        if c["hit"] is None:
+            assert got is None, c["id"]
+        elif c["hit"]["kind"] == "route":
+            assert got == c["hit"], c["id"]
+            also = dg.canary_of(dict(info))
+            assert (None if also is None else {k: also[k] for k in ("decoyId", "header", "scheme")}) == c["canary"], c["id"]
+        else:
+            assert {k: got[k] for k in ("decoyId", "kind")} == c["hit"], c["id"]
+        rep = Trips()
+        g = create_guard(reporter=Console(), hints=False, rate_limit=False, mode="block",
+                         decoys=create_decoy_guard(routes=rc["defaults"]["routes"], canaries=canaries, reporter=rep))
+        d = g.decide(dict(info))
+        assert rep.trips == c["trips"], c["id"]
+        if c["hit"] is not None and c["hit"]["kind"] == "route":
+            assert d["respond"]["status"] == 404, c["id"]
+        rep2 = Trips()
+        create_guard(hints=False, rate_limit=False,
+                     decoys=create_decoy_guard(routes=rc["defaults"]["routes"], canaries=canaries, reporter=rep2)).decide(dict(info))
+        assert rep2.trips == [], c["id"]

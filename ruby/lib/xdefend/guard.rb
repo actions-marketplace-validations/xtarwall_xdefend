@@ -501,6 +501,7 @@ module XDefend
           end
           # on_event (built lazily, outside the lock): a decoy touch, ref = the decoy id, ruleId nil
           emit { with_location(ev("decoy_hit", "blocked", info, nil, hit["decoyId"], hit["kind"].is_a?(String) ? hit["kind"] : nil), hit) }
+          report_decoy(hit, info)
           contain_for(hit["kind"] == "route" ? "decoy_route" : "canary_key", info, hit["decoyId"], hit["kind"], request, hit["basic"] == true) if blocking
           d = { "respond" => (hit["kind"] == "route" ? R["decoyRoute"] : R["decoyCanary"]).dup, "rule" => nil }
           d["tarpit"] = true if blocking && @tarpit && hit["kind"] == "route" # TARPIT: decoy routes only, never a canary's 401
@@ -818,6 +819,22 @@ module XDefend
     def contain_for(reason, info, decoy_id, kind, request, basic = false)
       return if @contain.nil? || mode != "block"
       Contain.contain_for(@contain, now, reason, info, decoy_id, kind, request, basic)
+    rescue StandardError => e
+      on_error(e)
+    end
+
+    # with a console reporter (W13C row 79, as guard.js / python guard.py): each decoy touch goes to the decoy guard's
+    # report (its reporter: XDefend::Console::DecoyReporter), a canary hit with the header + scheme that presented it;
+    # a decoy route hit that also presented a canary is reported as both (the route, then the canary). Local-only mode:
+    # nothing is reported. A reporter error reaches on_error, never the decoy's answer.
+    def report_decoy(hit, info)
+      return unless @reporter && @decoys.respond_to?(:report)
+      also = hit["kind"] == "route" && @decoys.respond_to?(:canary_of) ? @decoys.canary_of(info) : nil
+      [hit, also].each do |h|
+        next unless h.is_a?(Hash) && h["decoyId"]
+        r = h["kind"] == "canary" && h["header"].is_a?(String) ? info.merge("presentedHeader" => h["header"], "presentedScheme" => h["scheme"]) : info
+        fire { @decoys.report(h["decoyId"], r) }
+      end
     rescue StandardError => e
       on_error(e)
     end

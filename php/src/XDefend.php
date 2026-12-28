@@ -2101,6 +2101,35 @@ final class XDefend
     }
 
     /** one reporter call: a throw never reaches the request (onError is told) */
+    /**
+     * with a console reporter (W13C row 79, as guard.js / python guard.py): each decoy touch goes to the decoy guard's
+     * report() (its 'reporter': XDefend\Console\DecoyReporter, which only queues; sent at shutdown), a canary hit with
+     * the header + scheme that presented it (DecoyGuard::presented); a decoy route hit that also presented a canary is
+     * reported as both (the route, then the canary). Local-only mode: nothing is reported. A reporter error reaches
+     * onError, never the decoy's answer.
+     */
+    private function reportDecoy(array $hit, array $info, ?string $ip): void
+    {
+        if ($this->reporter === null || $this->decoys === null) {
+            return;
+        }
+        try {
+            if (is_string($ip) && $ip !== '') {
+                $info['ip'] = $ip;
+            }
+            $also = ($hit['kind'] ?? null) === 'route' ? $this->decoys->canaryOf($info) : null;
+            foreach ([$hit, $also] as $h) {
+                if (!is_array($h) || !is_string($h['decoyId'] ?? null)) {
+                    continue;
+                }
+                $r = DecoyGuard::presented($info, $h);
+                $this->fire(fn () => $this->decoys->report($h['decoyId'], $r));
+            }
+        } catch (\Throwable $e) {
+            $this->onError($e);
+        }
+    }
+
     private function fire(callable $f): void
     {
         try {
@@ -2497,6 +2526,7 @@ final class XDefend
                     // emit on the decoy path, so an early decoy answer never also emits a phantom body.unscanned below.
                     $decoyId = $hit['decoyId'] ?? null;
                     $this->emit(fn () => self::withLocation($this->ev('decoy_hit', 'blocked', $info, null, is_string($decoyId) ? $decoyId : null, is_string($hit['kind'] ?? null) ? $hit['kind'] : null), $hit));
+                    $this->reportDecoy($hit, $info, $ip);
                     $out = ['respond' => self::resp($hit['kind'] === 'route' ? $resp['decoyRoute'] : $resp['decoyCanary']), 'rule' => null];
                     if ($blocking && $this->contain !== null) {
                         // CONTAIN: the request that ITSELF touched the decoy; hooks run after the response

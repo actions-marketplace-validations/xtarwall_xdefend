@@ -160,3 +160,15 @@ unknown key or value): `fetchSite`, `fetchMode`, `presentedHeader` (`^[a-z0-9-]{
 header), each trimmed and lower-cased, and no `request` key at all when nothing is left. Replayed by
 `test/decoy-presented.test.js`, `console/test/decoy-presented.test.js`, `python/tests/test_console.py` (`test_w12a_*`)
 and each port's decoy tests. The canary-location vectors are unchanged: their `inspect` leaves out header and scheme.
+
+# conformance/decoy-route-canary-cases.json: a decoy route hit that also presents a canary (reported as both)
+
+Hand-written (W13C, roadmap row 79, XDEFEND-0.1.10-LIST 58). `cases[]` (RC-001..007): a decoy guard built with
+`defaults.routes` and `defaults.canaries` inspects a GET of the case's path; `hit` is exactly as before (a route hit has
+no canary fields, so the canary-location vectors are unchanged). For a decoy ROUTE hit, `canary` is the canary the same
+request also presents (decoyId, header, scheme; the strongest match, as DP), so the request is no longer reported as a
+route touch only; the answer stays the route's 404. `trips` is what a live guard with a console
+reporter hands the decoy guard's reporter, in order (the route, then the canary with `presentedHeader` /
+`presentedScheme`). Replayed by `ruby/test/test_canary_location.rb`, `php/tests/CanaryLocationTest.php` and
+`python/tests/test_canary_location.py` (`*_route_canary_*`); the other ports adopt it later (W13M), so it is a file of
+its own and no existing vector changed.

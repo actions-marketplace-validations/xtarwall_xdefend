@@ -231,4 +231,63 @@ class TestCanaryLocation < Minitest::Test
     end
   end
 
+  # conformance/decoy-route-canary-cases.json (W13C row 79, list 58): a decoy route hit that also presents a canary
+  # carries it as "canary"; a live guard with a console reporter reports both touches, a canary with presented*
+  class RcTrips
+    attr_reader :trips
+    def initialize = @trips = []
+    def trip(id, req) = @trips << [id, req["presentedHeader"], req["presentedScheme"]]
+  end
+
+  class RcConsole
+    def attach(_s) = nil
+    def event(*) = nil
+    def tick = nil
+    def pull = nil
+    def drain(*) = true
+  end
+
+  def test_w13c_route_canary_vectors
+    rc = JSON.parse(File.read(File.expand_path("../../conformance/decoy-route-canary-cases.json", __dir__)))
+    canaries = rc["defaults"]["canaries"].map { |c| { "decoyId" => c["decoyId"], "sha256" => c["sha256"] } }
+    rc["cases"].each do |c|
+      info = { "method" => "GET", "url" => c["path"], "headers" => c["headers"], "ip" => "203.0.113.9" }
+      got = XDefend.decoys(routes: rc["defaults"]["routes"], canaries: canaries).inspect_request(info.dup)
+      if c["hit"].nil?
+        assert_nil got, c["id"]
+      else
+        assert_equal c["hit"], c["hit"]["kind"] == "route" ? got : got.slice("decoyId", "kind"), c["id"] # a route hit's fields are unchanged
+      end
+      also = XDefend.decoys(routes: rc["defaults"]["routes"], canaries: canaries).canary_of(info.dup)
+      if c["canary"].nil?
+        assert(also.nil? || got.nil? || got["kind"] == "canary", "#{c['id']}: canary")
+      else
+        assert_equal c["canary"], also.slice("decoyId", "header", "scheme"), c["id"]
+      end
+      # the live guard: with a console reporter every touch reaches the decoy guard's reporter, in order
+      rep = RcTrips.new
+      g = XDefend.create(reporter: RcConsole.new, hints: false, rate_limit: false, mode: "block",
+                         decoys: XDefend.decoys(routes: rc["defaults"]["routes"], canaries: canaries, reporter: rep))
+      d = g.decide(info.dup)
+      assert_equal c["trips"], rep.trips, "#{c['id']}: trips"
+      assert_equal 404, d["respond"]["status"], "#{c['id']}: a route hit stays the route's 404" if c["hit"] && c["hit"]["kind"] == "route"
+      # local-only mode (no console reporter): nothing is reported
+      rep2 = RcTrips.new
+      XDefend.create(hints: false, rate_limit: false, decoys: XDefend.decoys(routes: rc["defaults"]["routes"], canaries: canaries, reporter: rep2)).decide(info.dup)
+      assert_equal [], rep2.trips, "#{c['id']}: local-only"
+    end
+  end
+
+  def test_w13c_decoy_reporter_option
+    # the raw console options still belong to the console plug-in; reporter: needs trip
+    assert_raises(ArgumentError) { XDefend.decoys(report_url: "https://x") }
+    assert_raises(ArgumentError) { XDefend.decoys(reporter: Object.new) }
+    # a reporter that raises reaches on_error, never the caller; the local block still holds
+    errs = []
+    bad = Class.new { def trip(*) = raise("boom") }.new
+    dg = XDefend.decoys(routes: [{ "decoyId" => "d", "path" => "/x" }], block_seconds: 60, reporter: bad, on_error: ->(e) { errs << e.message })
+    assert_equal 0, dg.report("d", { "ip" => "203.0.113.7" })
+    assert_equal ["boom"], errs
+    assert dg.blocked?("203.0.113.7")
+  end
 end
