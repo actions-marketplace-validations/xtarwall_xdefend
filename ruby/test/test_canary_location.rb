@@ -304,4 +304,32 @@ class TestCanaryLocation < Minitest::Test
       assert_includes errs, "canary boom", klass.name
     end
   end
+  # W13C-F (REVIEW-XD-PR124 LOWs): honey_read reports only with a console reporter (as decide); a block_ip raise
+  # never skips the report
+  def test_w13cf_honey_read_reports_only_with_a_console_reporter
+    info = { "method" => "GET", "url" => "/orders/7", "headers" => {}, "ip" => "203.0.113.9" }
+    rep = RcTrips.new
+    g = XDefend.create(reporter: RcConsole.new, hints: false, rate_limit: false, mode: "block",
+                       decoys: XDefend.decoys(records: [{ "ref" => "r1", "decoyId" => "honey-1" }], reporter: rep))
+    assert_equal({ "decoyId" => "honey-1" }, g.honey_read("r1", info.dup))
+    assert_equal [["honey-1", nil, nil]], rep.trips
+    # local-only (no console reporter on the live guard): nothing is reported; the decoy guard's own block still holds
+    rep2 = RcTrips.new
+    dg2 = XDefend.decoys(records: [{ "ref" => "r1", "decoyId" => "honey-1" }], block_seconds: 60, reporter: rep2)
+    g2 = XDefend.create(hints: false, rate_limit: false, decoys: dg2)
+    assert_equal({ "decoyId" => "honey-1" }, g2.honey_read("r1", info.dup))
+    assert_equal [], rep2.trips, "local-only reports nothing"
+    assert dg2.blocked?("203.0.113.9"), "the decoy guard's local block holds"
+  end
+
+  def test_w13cf_honey_read_block_ip_raise_still_reports
+    rep = RcTrips.new
+    errs = []
+    g = XDefend.create(reporter: RcConsole.new, hints: false, rate_limit: false, mode: "block", on_error: ->(e) { errs << e.message },
+                       decoys: XDefend.decoys(records: [{ "ref" => "r1", "decoyId" => "honey-1" }], reporter: rep))
+    g.define_singleton_method(:block_ip) { |*| raise "block boom" }
+    assert_equal({ "decoyId" => "honey-1" }, g.honey_read("r1", { "method" => "GET", "url" => "/o", "headers" => {}, "ip" => "203.0.113.9" }))
+    assert_equal [["honey-1", nil, nil]], rep.trips
+    assert_includes errs, "block boom"
+  end
 end

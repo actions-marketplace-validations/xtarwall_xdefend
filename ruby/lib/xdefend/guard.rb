@@ -870,8 +870,16 @@ module XDefend
         request ||= env
       end
       info = (info || {}).each_with_object({}) { |(k, v), h| h[k.to_s] = v }
-      @lock.synchronize { block_ip(info["ip"], @block_ms) }
-      @decoys.report(id, info)
+      begin
+        @lock.synchronize { block_ip(info["ip"], @block_ms) }
+      rescue StandardError => e
+        on_error(e) # the touch is decided: a bookkeeping error never skips the report or the contain hooks
+      end
+      if @reporter
+        fire { @decoys.report(id, info) } # with a console reporter (as decide and python guard.py honey_read)
+      elsif @decoys.respond_to?(:report_local, true)
+        @decoys.send(:report_local, info) # local-only: the decoy guard's own block only, nothing is reported
+      end
       contain_for("honey_record", info, id, "record", request)
       { "decoyId" => id }
     rescue StandardError => e
