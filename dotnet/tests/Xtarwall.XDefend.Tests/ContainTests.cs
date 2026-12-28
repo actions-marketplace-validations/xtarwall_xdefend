@@ -327,7 +327,7 @@ public sealed class ContainTests : IDisposable
             var hs = (IReadOnlyDictionary<string, object>)g.ContainStats()["hooks"];
             Assert.True((bool)hs["saturated"]);
             Assert.Equal(12, ((IReadOnlyDictionary<string, object>)hs["alive"])["evict"]);
-            Assert.Equal(403, g.Decide(CanaryReq()).Respond.Status); // the block applies, and its SYNC rotate still runs
+            Assert.Equal(401, g.Decide(CanaryReq()).Respond.Status); // the canary is refused (401, as every canary test), and its SYNC rotate still runs
             Assert.True(rotated.Wait(2000), "the sync rotate ran while 12 stalled evicts filled their alive share");
         }
         finally
