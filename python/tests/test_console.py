@@ -353,10 +353,10 @@ def test_slam_decision_conformance(c):
     rep = _Sink()
     trap = {} if o.get("slam") is False else dict({"slam": True}, **({"case_sensitive_paths": True} if o.get("caseSensitivePaths") else {}))
     g = create_guard(reporter=rep, trap=trap, hints=False, rate_limit=False, allow_block=o.get("allowBlock") is not False,
-                     strict_uploads=o.get("strictUploads") is True)
+                     strict_uploads=o.get("strictUploads") is True, fail_closed_unknown_length=o.get("failClosedUnknownLength") is True)
     rep.sink["apply"]({"slam": c["slams"]})
     req = c["request"]
-    info = {"method": req["method"], "url": req["url"], "headers": {"user-agent": "slam-conformance/1"}, "ip": CASES["defaults"]["ip"]}
+    info = {"method": req["method"], "url": req["url"], "headers": dict({"user-agent": "slam-conformance/1"}, **req.get("headers", {})), "ip": CASES["defaults"]["ip"]}
     if "body" in req:
         info["body"] = req["body"]  # a string = raw text, an object = a parsed body (cut at max_body)
     if req.get("bodyShape"):
