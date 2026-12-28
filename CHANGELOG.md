@@ -7,7 +7,8 @@
   slammed body-reading rule refuses it (403); before, only with `failClosedUnknownLength(true)`. The servlet filter no
   longer lets a request through uninspected when an earlier filter called `getReader()` (`getInputStream()` throws
   IllegalStateException): the body is marked consumed (new `XDefend.Request.bodyConsumed()`), unread for a slammed
-  body rule when a length was declared, and under `failClosedUnknownLength` when none was. A Request with no body
+  body rule when a length was declared, and under `failClosedUnknownLength` when none was and a Content-Type or
+  Transfer-Encoding shows a body (a bodyless HTTP/2 request stays allowed). A Request with no body
   stream and a declared length over 0 is unread the same way.
 - PHP (W11D-5, REVIEW-XD-PR118 finding 1, AUTO-SEC-W11D2 6): with a client `Content_Length` header (HTTP_CONTENT_LENGTH)
   present, the Symfony / Laravel / PSR-15 adapters take content-length only from the real CONTENT_LENGTH (or drop it),

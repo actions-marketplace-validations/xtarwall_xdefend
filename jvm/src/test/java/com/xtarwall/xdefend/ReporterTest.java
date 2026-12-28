@@ -451,6 +451,9 @@ class ReporterTest {
             r = g.answer(g.inspect(consumed));
             assertEquals(on ? Integer.valueOf(403) : null, r == null ? null : r.status(), "consumed, no length, option " + on);
             assertNull(g.answer(g.inspect(new XDefend.Request("POST", "/pay").peer("203.0.113.9"))), "no body() call, option " + on);
+            // a bodyless HTTP/2 request whose (empty) stream an upstream getReader() took: no Content-Type, no Transfer-Encoding
+            assertNull(g.answer(g.inspect(new XDefend.Request("POST", "/pay").body(null, -1).bodyConsumed().peer("203.0.113.9"))),
+                    "consumed, no evidence, option " + on);
             assertNull(g.answer(g.inspect(new XDefend.Request("POST", "/pay").body(null, 0).peer("203.0.113.9"))), "no body, option " + on);
         }
     }

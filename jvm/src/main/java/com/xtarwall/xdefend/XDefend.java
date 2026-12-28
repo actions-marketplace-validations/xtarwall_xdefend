@@ -1584,10 +1584,13 @@ public final class XDefend {
         }
         // W11D-5: no body stream for a request that declares one (consumed upstream, or a custom Request built that way).
         // A declared length over 0 that gave no bytes is unread by default, as a short body is below; a body of unknown
-        // length is unread only under failClosedUnknownLength, and only when the adapter says it was consumed (a custom
-        // Request with no body() call has no stream and length -1: a GET, never refused for that)
-        if (inspectBody && r.body == null && r.contentLength != 0
-                && (r.contentLength > 0 || failClosedUnknownLength && r.bodyConsumed)) info.bodyUnread = true;
+        // length is unread only under failClosedUnknownLength, only when the adapter says it was consumed (a custom
+        // Request with no body() call has no stream and length -1: a GET, never refused for that), and only when the
+        // request shows a body (a Content-Type or a Transfer-Encoding): a bodyless HTTP/2 request stays allowed
+        if (inspectBody && r.body == null && r.contentLength != 0) {
+            boolean shows = r.headers.containsKey("transfer-encoding") || !Js.trimSet(r.first("content-type"), " \t").isEmpty();
+            if (r.contentLength > 0 || failClosedUnknownLength && r.bodyConsumed && shows) info.bodyUnread = true;
+        }
         if (!inspectBody || r.body == null || r.contentLength == 0) return ins;
         String ct = r.first("content-type");
         List<String> ce = r.headers.get("content-encoding");
