@@ -2331,6 +2331,9 @@ final class XDefend
     private static function unknownLength(array $info): bool
     {
         try {
+            if (($info['lengthUnknown'] ?? null) === true) {
+                return true; // an adapter saw a Content-Type, no length and no bytes (a body drained before the guard)
+            }
             $h = is_array($info['headers'] ?? null) ? $info['headers'] : null;
             if (trim(Rules::headerOf($h, 'transfer-encoding'), " \t") !== '') {
                 return true;

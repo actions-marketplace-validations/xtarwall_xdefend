@@ -706,3 +706,86 @@ T::test('XD039C L4: reportPath works in a fresh process where no guard was built
     $out = (string) shell_exec(escapeshellarg(PHP_BINARY) . ' -n -r ' . escapeshellarg($code) . ' 2>&1');
     T::eq('/wp-admin/setup.php', $out);
 });
+
+T::test('reporter W11D-4: a body drained before the guard with no length headers is unknown under failClosedUnknownLength only (AUTO-SEC-W11D2 3, 5)', static function (): void {
+    $open = static function (string $bytes): callable {
+        return static function () use ($bytes) {
+            $fh = fopen('php://memory', 'w+');
+            fwrite($fh, $bytes);
+            rewind($fh);
+            return $fh;
+        };
+    };
+    foreach ([true, false] as $on) {
+        foreach (['application/json', 'application/x-www-form-urlencoded', 'multipart/form-data; boundary=xb'] as $ct) {
+            [$g, $rep] = RT::guard(['failClosedUnknownLength' => $on]);
+            $rep->apply(['slam' => [RT::slam(null, 'money.negative-amount', 'POST')]]);
+            $info = \XDefend\Globals::build($g, 'POST', '/pay', ['content-type' => $ct, 'user-agent' => 'x'], '203.0.113.9', null, [], $open(''), null);
+            T::eq($on ? 403 : 200, RT::status($g->decide($info)), "$ct drained, option " . var_export($on, true));
+            $info = \XDefend\Globals::build($g, 'POST', '/pay', ['content-type' => $ct, 'user-agent' => 'x'], '203.0.113.9', null, [], null, null);
+            T::eq($on ? 403 : 200, RT::status($g->decide($info)), "$ct no input, option " . var_export($on, true));
+        }
+        // no Content-Type, nothing read: a request without a body is never refused
+        [$g, $rep] = RT::guard(['failClosedUnknownLength' => $on]);
+        $rep->apply(['slam' => [RT::slam(null, 'money.negative-amount', 'POST')]]);
+        $info = \XDefend\Globals::build($g, 'POST', '/pay', ['user-agent' => 'x'], '203.0.113.9', null, [], $open(''), null);
+        T::eq(200, RT::status($g->decide($info)), 'no evidence');
+    }
+});
+
+T::test('reporter W11D-4: the length comes only from CONTENT_LENGTH, never a client HTTP_CONTENT_LENGTH (AUTO-SEC-W11D2 4)', static function (): void {
+    [$h] = \XDefend\Globals::serverHeaders(['CONTENT_TYPE' => 'application/json', 'HTTP_CONTENT_LENGTH' => '12', 'HTTP_CONTENT_TYPE' => 'text/plain', 'HTTP_USER_AGENT' => 'x']);
+    T::ok(!isset($h['content-length']), 'serverHeaders drops the alias length');
+    T::eq('application/json', $h['content-type'] ?? null, 'serverHeaders keeps the real type');
+    [$h] = \XDefend\Globals::serverHeaders(['CONTENT_LENGTH' => '12', 'HTTP_CONTENT_LENGTH' => '12']);
+    T::eq('12', $h['content-length'] ?? null, 'the real length is kept');
+    T::ok(!isset(\XDefend\Globals::dropAliasLength(['content-length' => '12'], ['HTTP_CONTENT_LENGTH' => '12'])['content-length']), 'framework bag: forged alias dropped');
+    T::eq('12', \XDefend\Globals::dropAliasLength(['content-length' => '12'], ['HTTP_CONTENT_LENGTH' => '12', 'CONTENT_LENGTH' => '12'])['content-length'] ?? null, 'framework bag: real length kept');
+    T::eq('12', \XDefend\Globals::dropAliasLength(['content-length' => '12'], [])['content-length'] ?? null, 'framework bag: no server params (ReactPHP, RoadRunner) kept');
+    $body = '{"amount":5}';
+    foreach ([[['CONTENT_TYPE' => 'application/json', 'HTTP_CONTENT_LENGTH' => (string) strlen($body)], 403], [['CONTENT_TYPE' => 'application/json', 'CONTENT_LENGTH' => (string) strlen($body)], 200]] as [$server, $want]) {
+        [$g, $rep] = RT::guard(['failClosedUnknownLength' => true]);
+        $rep->apply(['slam' => [RT::slam(null, 'money.negative-amount', 'POST')]]);
+        [$h] = \XDefend\Globals::serverHeaders($server);
+        $info = \XDefend\Globals::build($g, 'POST', '/pay', $h, '203.0.113.9', null, [], static function () use ($body) {
+            $fh = fopen('php://memory', 'w+');
+            fwrite($fh, $body);
+            rewind($fh);
+            return $fh;
+        }, null);
+        T::eq($want, RT::status($g->decide($info)), json_encode(array_keys($server)));
+    }
+});
+
+T::test('reporter W11D-4: PSR-15 a drained non-seekable body with no length headers is unknown under failClosedUnknownLength only (AUTO-SEC-W11D2 5)', static function (): void {
+    if (!fw_need('Nyholm\\Psr7\\Factory\\Psr17Factory') || !fw_need('Psr\\Http\\Server\\MiddlewareInterface')) {
+        return;
+    }
+    $f = new \Nyholm\Psr7\Factory\Psr17Factory();
+    $h = new class($f) implements \Psr\Http\Server\RequestHandlerInterface {
+        private $f;
+
+        public function __construct($f)
+        {
+            $this->f = $f;
+        }
+
+        public function handle(\Psr\Http\Message\ServerRequestInterface $r): \Psr\Http\Message\ResponseInterface
+        {
+            return $this->f->createResponse(200);
+        }
+    };
+    foreach ([true, false] as $on) {
+        [$g, $rep] = RT::guard(['failClosedUnknownLength' => $on]);
+        $rep->apply(['slam' => [RT::slam(null, 'money.negative-amount', 'POST')]]);
+        $mw = new \XDefend\Psr15\Middleware($g, $f, $f);
+        // HTTP/2 (no Content-Length), the stream already drained by an earlier reader: no bytes reach the guard
+        $req = $f->createServerRequest('POST', 'http://127.0.0.1/pay', ['REMOTE_ADDR' => '203.0.113.9'])
+            ->withHeader('Content-Type', 'application/json')->withBody(fr_gen_stream(0));
+        T::eq($on ? 403 : 200, $mw->process($req, $h)->getStatusCode(), 'drained, option ' . var_export($on, true));
+        // a forged Content_Length alias folded into the PSR-7 headers (no real CONTENT_LENGTH) never makes it known
+        $req = $f->createServerRequest('POST', 'http://127.0.0.1/pay', ['REMOTE_ADDR' => '203.0.113.9', 'HTTP_CONTENT_LENGTH' => '12'])
+            ->withHeader('Content-Type', 'application/json')->withHeader('Content-Length', '12')->withBody($f->createStream('{"amount":5}'));
+        T::eq($on ? 403 : 200, $mw->process($req, $h)->getStatusCode(), 'alias length, option ' . var_export($on, true));
+    }
+});

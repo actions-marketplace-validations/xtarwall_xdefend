@@ -27,7 +27,7 @@ final class RequestInfo
             $uri = $r->getRequestUri();
         }
         $multi = $r->headers->all();
-        $headers = Globals::nodeHeaders($multi);
+        $headers = Globals::dropAliasLength(Globals::nodeHeaders($multi), $r->server->all());
         $raw = [];
         foreach ($multi as $n => $vals) {
             $raw[Js::lower((string) $n)] = array_map(static fn ($v) => Js::latin1((string) $v), (array) $vals);

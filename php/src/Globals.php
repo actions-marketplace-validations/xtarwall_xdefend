@@ -96,11 +96,28 @@ final class Globals
      * FPM rewrites), else PHP_AUTH_USER / PHP_AUTH_PW (mod_php Basic) rebuilt as Basic, else PHP_AUTH_DIGEST.
      * [headers, every Authorization value found (for the decoy canaries)]
      */
+    /**
+     * AUTO-SEC-W11D2 4: a framework header bag built from $_SERVER-style params (Symfony ServerBag, a PSR-7 request made
+     * from globals) folds a client header "Content_Length" (HTTP_CONTENT_LENGTH) into content-length. Only that forged
+     * fingerprint (HTTP_CONTENT_LENGTH present, the real CONTENT_LENGTH absent) drops it: servers whose params carry
+     * neither (ReactPHP, RoadRunner, Swoole) keep the header they parsed.
+     */
+    public static function dropAliasLength(array $headers, array $server): array
+    {
+        $real = $server['CONTENT_LENGTH'] ?? null;
+        if (isset($server['HTTP_CONTENT_LENGTH']) && !(is_string($real) && $real !== '') && !is_int($real)) {
+            unset($headers['content-length']);
+        }
+        return $headers;
+    }
+
     public static function serverHeaders(array $server): array
     {
         $headers = [];
         foreach ($server as $k => $v) {
-            if (is_string($k) && strncmp($k, 'HTTP_', 5) === 0 && is_string($v)) {
+            // a client header "Content_Length" / "Content_Type" folds to HTTP_CONTENT_LENGTH / HTTP_CONTENT_TYPE: the
+            // length and type come only from the real CONTENT_LENGTH / CONTENT_TYPE (AUTO-SEC-W11D2 4)
+            if (is_string($k) && strncmp($k, 'HTTP_', 5) === 0 && is_string($v) && $k !== 'HTTP_CONTENT_LENGTH' && $k !== 'HTTP_CONTENT_TYPE') {
                 $headers[Js::lower(str_replace('_', '-', substr($k, 5)))] = Js::latin1($v);
             }
         }
@@ -226,6 +243,10 @@ final class Globals
         $short = false; // no input, or fewer bytes than Content-Length: unread for a slammed body rule (bodyUnread)
         $ct = $headers['content-type'] ?? '';
         $cl = Body::contentLength($headers['content-length'] ?? null);
+        // failClosedUnknownLength (AUTO-SEC-W11D2 3, 5): no Content-Length and no Transfer-Encoding, yet a Content-Type
+        // says the request has a body; when no bytes reach the guard (an earlier reader drained it: a non-seekable PSR-7
+        // stream, HTTP/2) the body is of unknown length (a flag the core reads only with the option on)
+        $noLength = trim((string) ($headers['content-length'] ?? ''), " \t") === '' && trim((string) ($headers['transfer-encoding'] ?? ''), " \t") === '';
         if ($unread === null) {
             if ($kind === 'multipart') {
                 $scan = Body::startMultipart($ct, $g->maxRead, $g->maxUpload);
@@ -321,6 +342,8 @@ final class Globals
         $all = Body::merge($views, $postViews, $fileViews);
         if ($all) {
             $info['views'] = $all;
+        } elseif (!$bad && $noLength && trim((string) $ct) !== '') {
+            $info['lengthUnknown'] = true; // no bytes reached the guard (see $noLength)
         }
         if ($bad) {
             $info['uninspectable'] = true;
