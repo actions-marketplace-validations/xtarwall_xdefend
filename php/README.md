@@ -154,8 +154,15 @@ record is picked by the HMAC of its own address (its IPv4 /32 or IPv6 /64, never
 spread over every record, a request reads one small record and a change rewrites one. A writer takes that record's own
 lock file with a non-blocking `flock` retried with backoff for about 1 ms after a rule match and about 25 ms after a decoy
 touch (a record still busy then: the change is kept for this request only and `onError` is told once; a busy store
-never holds a request longer than that), writes a temp file in the same folder, checks every byte landed and `rename()`s it over the record, so a
-reader sees the old record or the new one, never half of one. A request that cannot change anything (a match with
+never holds a request longer than that), writes a temp file in the same folder, checks every byte landed, moves the
+record aside (`…-r-<xx>.json.old`), renames the temp file to the record's name and unlinks the old one, so a reader
+sees the old record or the new one, never half of one (a reader that comes in between the two renames reads the
+moved-aside record). Since 0.1.10 the file store never renames a file OVER an existing one: ext4 (its default
+`auto_da_alloc`) flushes a file renamed over another before the rename, and on NVMe-disk Linux VMs (some cloud VM
+types, some GitHub runners) that made a decoy hit take 7-9 ms, tail past 100 ms, while clean requests were unaffected.
+A rename to a free name and an unlink are metadata only. The APCu backend below still renames its small per-record
+freshness-counter file over the old one on every write, so on such a VM it can show the same stall on writes: the file
+backend is the one to use there. A request that cannot change anything (a match with
 `rateLimit => false`, a source already blocked) writes nothing. With every record full, a clean request and a decoy hit
 each take well under 2 ms (median of 21 fresh guards in `tests/SharedStateTest.php`; 0.22 ms and 0.63 ms on the test
 Mac with 64 entries per table in every record). So a decoy route's first touch is

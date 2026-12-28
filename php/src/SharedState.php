@@ -16,8 +16,11 @@ namespace XDefend;
  *   lock file, in a per-user 0700 folder under sys_get_temp_dir() (or the folder you name), every file 0600. A writer
  *   takes its record's lock with LOCK_NB and a bounded retry with backoff (about 1 ms in all for a rule match, about
  *   25 ms for a decoy block; a busy record = the change is kept in this request only, fail open), writes a temp file in
- *   the same folder, checks every byte landed, then rename()s it over the record, so a reader (no lock needed) sees
- *   the old record or the new one, never half of one.
+ *   the same folder, checks every byte landed, then moves the record aside (`-r-<xx>.json.old`), renames the temp file
+ *   to the record's name and unlinks the old one: never a rename OVER an existing file, which ext4 turns into a flush
+ *   of the new file (auto_da_alloc) that stalled decoy hits 7-9 ms, tail 119 ms, on NVMe-disk Linux VMs (XDefend
+ *   0.1.10 items 7 + 14, XD029P). A reader (no lock needed) sees the old record or the new one, never half of one: in
+ *   the moment between the two renames it reads the moved-aside old record (see read()).
  * - APCu ONLY when you opt in (`['backend' => 'apcu']` or XDEFEND_SHARED_STATE=apcu): one APCu key per record (256 at
  *   most), with its own TTL. APCu memory belongs to the PHP-FPM master and is shared by ALL pools it forks (other users'
  *   pools included), so use APCu only when the whole PHP-FPM master (every pool) serves this one app; each
@@ -388,6 +391,29 @@ final class SharedState
             return $this->apcuRead($rid);
         }
         $path = $this->file('r-' . $rid . '.json');
+        // a writer moves the record aside, renames the new one in, then unlinks the old one (replace() with $aside): a
+        // record missing in that moment is read from its moved-aside copy (the previous record, whole), and a reader that
+        // misses both (the writer finished in between) looks again; a record never written has neither (nor a lock file)
+        for ($try = 0; $try < self::READ_TRIES; $try++) {
+            foreach ([$path, $path . '.old'] as $p) {
+                $s = $this->readFile($p);
+                if ($s !== null) {
+                    return $this->decode($s);
+                }
+            }
+            if (!file_exists($this->file('r-' . $rid . '.lock'))) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /** read(): rounds of (record, moved-aside record) a reader tries before it reads "nothing" */
+    private const READ_TRIES = 3;
+
+    /** one store file's bytes; null when it is not there (or was renamed away between the check and the open) */
+    private function readFile(string $path): ?string
+    {
         clearstatcache(true, $path);
         if (is_link($path)) {
             throw new \RuntimeException('xdefend shared state: the store file is a symlink; not used');
@@ -397,11 +423,16 @@ final class SharedState
         }
         $h = @fopen($path, 'rb');
         if ($h === false) {
-            return null; // renamed away between the check and the open: nothing to read this time
+            return null;
         }
         try {
+            $f = fstat($h);
+            $l = @lstat($path);
+            if (!$f || !$l || $f['ino'] !== $l['ino'] || $f['dev'] !== $l['dev']) {
+                return null; // renamed (aside, or in) between the open and the check: a timing matter, looked at again
+            }
             $this->checkHandle($h, $path);
-            return $this->decode(self::slurp($h));
+            return self::slurp($h);
         } finally {
             fclose($h);
         }
@@ -431,7 +462,7 @@ final class SharedState
             if ($out === null) {
                 return; // nothing changed: no rewrite
             }
-            $this->replace($this->file('r-' . $rid . '.json'), self::encode($out));
+            $this->replace($this->file('r-' . $rid . '.json'), self::encode($out), true);
             if (self::$sweepEvery <= 1 || random_int(1, self::$sweepEvery) === 1) {
                 $this->sweep();
             }
@@ -464,6 +495,45 @@ final class SharedState
         }
     }
 
+    /** replace() with $aside: $path aside, $tmp in, the old one unlinked; never a rename onto an existing name */
+    private function swapIn(string $tmp, string $path): void
+    {
+        $old = $path . '.old';
+        clearstatcache(true, $path);
+        clearstatcache(true, $old);
+        if (is_link($old) || (file_exists($old) && !@unlink($old))) {
+            throw new \RuntimeException('xdefend shared state: cannot clear the moved-aside store file');
+        }
+        if (is_link($path)) {
+            throw new \RuntimeException('xdefend shared state: the store file is a symlink; not used');
+        }
+        $moved = file_exists($path);
+        if ($moved && !self::rename($path, $old)) {
+            throw new \RuntimeException('xdefend shared state: cannot move the store file aside');
+        }
+        if (!self::rename($tmp, $path)) {
+            if ($moved) {
+                self::rename($old, $path); // the old record back where it was (read from .old meanwhile); nothing new written
+            }
+            throw new \RuntimeException('xdefend shared state: cannot replace the store file');
+        }
+        if ($moved) {
+            @unlink($old);
+        }
+    }
+
+    /** test hook: when an array, each store rename appends [from, to, whether `to` existed] (no effect otherwise) */
+    public static ?array $renamesForTests = null;
+
+    private static function rename(string $from, string $to): bool
+    {
+        if (self::$renamesForTests !== null) {
+            clearstatcache(true, $to);
+            self::$renamesForTests[] = [basename($from), basename($to), file_exists($to)];
+        }
+        return @rename($from, $to);
+    }
+
     /** unlink this namespace's temp files older than TMP_AGE (left by a worker killed between write and rename) */
     private function sweep(): void
     {
@@ -476,8 +546,15 @@ final class SharedState
         }
     }
 
-    /** write $data to a temp file in the store folder, check every byte, then rename() it over $path */
-    private function replace(string $path, string $data): void
+    /**
+     * write $data to a temp file in the store folder, check every byte, then rename() it over $path; with $aside (the
+     * file backend's records) never over an existing file: $path is first renamed to $path.old (a leftover .old, from a
+     * worker killed between the renames, is unlinked first: $path is newer), the temp file renamed to $path, and $path.old
+     * unlinked. Renames to a free name and unlinks are metadata only; a rename over an existing file makes ext4 flush the
+     * new file first (auto_da_alloc), 7-9 ms per decoy hit on NVMe-disk VMs (0.1.10 items 7 + 14). The APCu counter file
+     * keeps the plain rename (its reader reads a missing file as "no counter yet", see fileCount()).
+     */
+    private function replace(string $path, string $data, bool $aside = false): void
     {
         $tmp = $this->dir . DIRECTORY_SEPARATOR . 'xdefend-' . $this->ns . '-tmp-' . bin2hex(random_bytes(8));
         $old = umask(0077);
@@ -500,7 +577,9 @@ final class SharedState
             }
             fclose($h);
             $h = null;
-            if (!@rename($tmp, $path)) {
+            if ($aside) {
+                $this->swapIn($tmp, $path);
+            } elseif (!self::rename($tmp, $path)) {
                 throw new \RuntimeException('xdefend shared state: cannot replace the store file');
             }
             $ok = true;
