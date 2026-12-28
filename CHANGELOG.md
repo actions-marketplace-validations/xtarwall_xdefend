@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Rust actix-web, `fail_closed_unknown_length` (XDEFEND list 57): a body an earlier middleware took on HTTP/2 is now
+  refused under a slammed body rule whatever the headers say (actix-http always hands an HTTP/2 request a payload, so a
+  missing one means it was consumed); before, an HTTP/2 client that sent neither Content-Type nor Transfer-Encoding
+  passed. Rust tower / axum, same option: a body that ended before the guard read it without an exact size hint of 0
+  (a drained HTTP/2 `Incoming` passed on; hyper gives an empty request that proof) is refused the same way. A body that
+  proves 0, HTTP/1.x and the option off keep the header rule. The JVM generic path keeps the header rule: the servlet
+  API has no signal that tells a drained body from an empty one (`rust/README.md`, `jvm/README.md` say why).
+- Docs (response tripwire residuals, Go / Rust / JVM / Worker): each remaining limit is written as a known limit with
+  why and the test that pins it (Go `Check` is never silent, JVM async goes live with `async`, the Worker's
+  `onTimeout` open / closed choice and its `scan_timeout` event).
+
 ## 0.1.12 (28 December 2026)
 
 Core 0.1.12 in every registry. Rust: core `xdefend` 0.7.0 (adds `Sink::is_live`; new pub fields on `HookStats`,

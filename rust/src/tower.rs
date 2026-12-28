@@ -221,6 +221,13 @@ where
     let has_body = !body.is_end_stream();
     let head = head_of(&parts, has_body, ip_of, guard);
     let mut ins = Inspection::new(guard.clone(), head, Some(multer_reader));
+    // W13B (list 57): a body that ended before the guard read it, yet whose size hint does not prove 0 bytes, was consumed
+    // by an earlier layer (hyper's Incoming proves an empty body with an exact hint of 0: an HTTP/1 request with neither
+    // length header, or an HTTP/2 HEADERS frame that ended the stream; a drained HTTP/2 Incoming passed on keeps an
+    // unknown hint). Strictly tighter than the header rule, which still applies to a body that proves 0
+    if !has_body && body.size_hint().exact() != Some(0) {
+        ins.body_taken_upstream();
+    }
     let (mut ended, mut err, mut trailers): (bool, Option<BoxError>, Option<HeaderMap>) = (!has_body, None, None);
     if ins.wants_body() {
         loop {

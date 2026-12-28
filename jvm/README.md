@@ -237,6 +237,15 @@ paths never carry `;params`. Guide: [console/README.md](console/README.md).
 
 **`failClosedUnknownLength(true)`** (opt-in, default off; 0.1.10 item 21): with it on, while a slammed body-reading rule is active, a request body with no Content-Length (a `Transfer-Encoding` header, or a non-empty body with neither header, as HTTP/2 can send) is treated as not read whole and refused (403, rule `body.unscanned`), so a chunked body that earlier code may have partly read never passes as inspected. Use it when the guard cannot be mounted outermost; clients that send such bodies to a slammed route get 403 until the slam ends. Off, nothing changes. The same switch and the same answers in all 8 ports (shared vectors `ul-*` in `conformance/slam-cases.json`). A `Transfer-Encoding` header counts as an unknown length even when a Content-Length is also sent (RFC 9112: Transfer-Encoding wins), and a Content-Length counts only as plain ASCII digits (space or tab around them allowed): a sign, a list, other digits or a line break make it unknown too.
 
+**A body consumed before the guard (list 57).** The Servlet filter knows when an earlier filter called `getReader()`
+(its `getInputStream()` then throws): that consumed mark alone decides under the option. A body an earlier filter read
+whole through `getInputStream()` leaves no mark, and the servlet API has no signal that tells it from a body that was
+empty from the start: `ServletInputStream.isFinished()` is true for both (Tomcat's HTTP/2 stream answers it from the
+stream state, the same for a request whose HEADERS frame ended the stream and for a drained one), and on HTTP/2 the
+length is -1 for both. So the generic path keeps the header rule: no length, no bytes and a Content-Type or
+Transfer-Encoding = unknown length. Known limit: an HTTP/2 body drained that way and sent with neither header passes;
+put the filter first in the chain so nothing reads the body before it.
+
 ## Contain hooks and tarpit (opt-in, default off)
 
 Opt-in, off by default: nothing runs unless contain is on, the guard's OWN mode is block (allow-block not false) and

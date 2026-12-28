@@ -78,5 +78,9 @@ name = "actix_drained"
 required-features = ["actix"]
 
 [[test]]
+name = "tower_drained"
+required-features = ["tower"]
+
+[[test]]
 name = "axum_ip"
 required-features = ["axum"]
