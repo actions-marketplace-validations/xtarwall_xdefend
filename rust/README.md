@@ -220,7 +220,7 @@ let guarded = xdefend::tower::XDefendLayer::new(o).tripwire().layer(app);
 - FAIL OPEN: an error inside the tripwire delivers the original response (`on_error` told).
 - The actix-web middleware runs the same tripwire (the tower `.tripwire()` rules above: holding, event streams, reasons,
   hidden request headers), and also scans the page actix renders for an inner service's `Err` (`e.error_response()`:
-  rendered once, and exactly the scanned rendering is delivered: a marker is refused 403 with a blocked event, observe mode records it, a clean error keeps its page). **Error type change:** with the tripwire on, that `Err` reaches middleware outside the guard as `xdefend::actix::Replayed` (the scanned page) or `xdefend::actix::Blocked` (refused), so `e.as_error::<MyErr>()` no longer matches directly; use `xdefend::actix::original_error(&e).as_error::<MyErr>()` (works with the tripwire on or off) or `cause()` on either type, and never render the cause again (that page is unscanned). **Streaming in block mode:** a streaming body that is not `text/event-stream` is held until `max_scan` bytes arrived or the stream ended, so a long-poll, NDJSON progress feed or token stream sent as `application/json` sends no head until then (as the tower layer always did); serve such routes as `text/event-stream`, or without the tripwire. Residual: the `on_timeout` option has no effect (the crate never waits on a timer).
+  rendered once, and exactly the scanned rendering is delivered: a marker is refused 403 with a blocked event, observe mode records it, a clean error keeps its page). **Error type change:** with the tripwire on, that `Err` reaches middleware outside the guard as `xdefend::actix::Replayed` (the scanned page) or `xdefend::actix::Blocked` (refused), so `e.as_error::<MyErr>()` no longer matches directly; use `xdefend::actix::original_error(&e).as_error::<MyErr>()` (works with the tripwire on or off) or `cause()` on either type, and never render the cause again (that page is unscanned). **Streaming in block mode:** a streaming body that is not `text/event-stream` is held until `max_scan` bytes arrived or the stream ended, so a long-poll, NDJSON progress feed or token stream sent as `application/json` sends no head until then (as the tower layer always did); serve such routes as `text/event-stream`, or without the tripwire. Known limit: the `on_timeout` option has no effect (the crate never waits on a timer; the tower and actix scans are bounded by `max_scan` bytes); tested in `tests/actix_tripwire.rs`.
 
 ## Contain hooks and tarpit (opt-in, default off)
 
@@ -309,7 +309,9 @@ guard read it WITHOUT that proof (a drained HTTP/2 `Incoming` passed on) is refu
 headers say (`tests/tower_drained.rs`). A body that does prove 0 keeps the header rule (an ended body with a
 Content-Length over 0, or with a Content-Type and neither length header, is unread), because a layer that read the body
 and passed on an empty one (`Body::empty()`, an empty `Full`) gives the same proof. Known limit: such a layer outside
-the tower guard, on HTTP/2 with neither header, passes; mount the guard outermost.
+the tower guard, on HTTP/2 with neither header, passes; mount the guard outermost. The cost under the option: a body
+wrapper outside the guard that forwards `is_end_stream` but not `size_hint` makes a genuinely empty request look
+consumed, so it is refused while a body rule is slammed (the same trade W11D-6 accepted for the servlet path).
 
 ## Canary locations (optional)
 

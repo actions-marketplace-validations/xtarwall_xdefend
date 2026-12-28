@@ -117,7 +117,10 @@ by a timeout, so a timeout page answered by a dispatch is delivered and still co
 `not_scannable` event (reason `async`): an async `dispatch()` (what is held is decided first; with the filter
 registered for ASYNC the dispatched response is scanned again by a nested wrapper, not tested on a real container),
 non-blocking output (`setWriteListener`), and an async context the
-guard did not hand out. There is no reactive (WebFlux) adapter.
+guard did not hand out (`TripwireAsyncXd022Test`). Known limit, and why: a `dispatch()` runs outside this filter call;
+non-blocking output is written only when the container's `isReady()` says so, and holding it would break that contract
+and stall the app's write loop; an async context the app started on its own wrappers writes past the guard's wrapper.
+Each is delivered with the event every time (fail open, never silent). There is no reactive (WebFlux) adapter.
 
 The filter reads the raw request target (and the path the container routes on: `;params` stripped, decoded, dot
 segments resolved), every header value, the peer address (or the `proxyHops`-th `X-Forwarded-For` entry from the right;
@@ -241,8 +244,8 @@ paths never carry `;params`. Guide: [console/README.md](console/README.md).
 (its `getInputStream()` then throws): that consumed mark alone decides under the option. A body an earlier filter read
 whole through `getInputStream()` leaves no mark, and the servlet API has no signal that tells it from a body that was
 empty from the start: `ServletInputStream.isFinished()` is true for both (Tomcat's HTTP/2 stream answers it from the
-stream state, the same for a request whose HEADERS frame ended the stream and for a drained one), and on HTTP/2 the
-length is -1 for both. So the generic path keeps the header rule: no length, no bytes and a Content-Type or
+stream state, the same for a request whose HEADERS frame ended the stream and for a drained one), and in Tomcat (source
+read 29 Dec) the HTTP/2 length is -1 for both; Jetty and Undertow were not checked. So the generic path keeps the header rule: no length, no bytes and a Content-Type or
 Transfer-Encoding = unknown length. Known limit: an HTTP/2 body drained that way and sent with neither header passes;
 put the filter first in the chain so nothing reads the body before it.
 
