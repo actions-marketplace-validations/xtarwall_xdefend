@@ -72,16 +72,24 @@ export function createHoneytokens({ secret, previous = [] } = {}) {
   function scan(headers, target) {
     for (const [name, v] of Object.entries(headers || {})) {
       for (const one of Array.isArray(v) ? v : [v]) {
-        const hit = check(typeof one === "string" ? one : String(one ?? ""));
+        const s = typeof one === "string" ? one : String(one ?? "");
+        const hit = check(s) || check(basicCredential(s));
         if (hit) return { ...hit, where: `header:${String(name).toLowerCase().slice(0, 64)}` };
       }
     }
-    let t = String(target ?? "");
-    if (t.includes("%")) { try { t = decodeURIComponent(t); } catch { /* the raw target is searched */ } }
-    const hit = check(t);
+    const hit = check(pctDecode(String(target ?? "")));
     return hit ? { ...hit, where: "target" } : null;
   }
   return { check, scan };
+}
+
+/** every valid %XX escape decoded on its own (a key is ASCII), so one malformed escape elsewhere in the target cannot
+ *  stop the decode and hide a percent-encoded key; a malformed escape is left as it is */
+const pctDecode = (t) => (t.includes("%") ? t.replace(/%([0-9A-Fa-f]{2})/g, (_, x) => String.fromCharCode(parseInt(x, 16))) : t);
+/** the decoded user:password of an `Authorization: Basic` value (some OpenAI-compatible gateways take the key there), or "" */
+function basicCredential(s) {
+  const m = /^\s*basic\s+([A-Za-z0-9+/_-]+={0,2})\s*$/i.exec(s.length > SCAN_CAP ? s.slice(0, SCAN_CAP) : s);
+  return m ? Buffer.from(m[1], "base64").toString("latin1") : "";
 }
 
 /** client and SDK headers worth keeping (never a credential header: authorization, x-api-key, cookie are left out) */
@@ -94,15 +102,20 @@ const clean = (v) => String(v ?? "").replace(/[^ -~]/g, "").slice(0, 256);
  * What the proxy knows about the caller who presented a honeytoken. Header VALUES are kept only for PICK; every header
  * NAME is kept in the order sent (a client library's signature), never a credential's value.
  * @param {import("node:http").IncomingMessage} req
- * @param {{ receivedAt: number, connectedAt?: number, requestsOnConnection?: number, ja4Header?: string|null }} t
+ * @param {{ receivedAt: number, connectedAt?: number, requestsOnConnection?: number, ja4Header?: string|null, check?: (s: string) => object|null }} t
+ *   `check` (the detector's): a kept value carrying a minted key is logged as "[redacted]"
  */
+const secretIn = (t, val) => { try { return typeof t.check === "function" && !!t.check(val); } catch { return true; } };
 export function fingerprint(req, t) {
   const raw = Array.isArray(req.rawHeaders) ? req.rawHeaders : [];
   const order = [];
   for (let i = 0; i < raw.length && order.length < 64; i += 2) order.push(clean(raw[i]).toLowerCase().slice(0, 64));
   const headers = {};
   for (const [k, v] of Object.entries(req.headers || {})) {
-    if (PICK.includes(k) || PICK_PREFIX.some((p) => k.startsWith(p))) headers[k] = clean(Array.isArray(v) ? v.join(", ") : v);
+    if (PICK.includes(k) || PICK_PREFIX.some((p) => k.startsWith(p))) {
+      const val = Array.isArray(v) ? v.join(", ") : String(v ?? "");
+      headers[k] = secretIn(t, val) ? "[redacted]" : clean(val);   // a minted key carried in a kept header is never logged
+    }
   }
   const s = req.socket || {};
   let tls = null;
@@ -115,7 +128,7 @@ export function fingerprint(req, t) {
     headers,
     http: clean(req.httpVersion),
     tls,
-    ja4: ja4v ? clean(Array.isArray(ja4v) ? ja4v[0] : ja4v).slice(0, 64) : null,
+    ja4: ja4v ? (secretIn(t, String(Array.isArray(ja4v) ? ja4v[0] : ja4v)) ? "[redacted]" : clean(Array.isArray(ja4v) ? ja4v[0] : ja4v).slice(0, 64)) : null,
     timing: {
       receivedAt: new Date(t.receivedAt).toISOString(),
       connectionAgeMs: Number.isFinite(t.connectedAt) ? Math.max(0, t.receivedAt - t.connectedAt) : null,

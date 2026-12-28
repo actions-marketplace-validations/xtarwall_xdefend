@@ -4,6 +4,7 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import net from "node:net";
 import { randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -25,6 +26,12 @@ async function upstream() {
   const srv = http.createServer((req, res) => {
     req.resume();
     req.on("end", () => { seen.push({ url: req.url, headers: req.headers }); res.end("from the upstream"); });
+  });
+  // a WebSocket upgrade that reaches the upstream is recorded and answered 101 (so "never reached" is really checked)
+  srv.on("upgrade", (req, socket) => {
+    socket.on("error", () => {});
+    seen.push({ url: req.url, headers: req.headers, upgrade: true });
+    socket.end("HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\n\r\n");
   });
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
   servers.push(() => new Promise((r) => { srv.closeAllConnections(); srv.close(() => r()); }));
@@ -185,4 +192,65 @@ test("the xdefend-front command starts with XDEFEND_HONEYTOKEN_SECRET set (not t
   });
   child.kill("SIGTERM");
   assert.equal(line.honeytokens, true);
+});
+
+/** a hand-written Upgrade request on a raw socket: the whole answer as text (Node's client keeps only one content-type) */
+function rawUpgrade(port, path, headers) {
+  return new Promise((resolve, reject) => {
+    const sock = net.connect(port, "127.0.0.1");
+    let text = "";
+    sock.on("data", (c) => { text += c; if (/^HTTP\/1\.1 101/.test(text) && text.includes("\r\n\r\n")) sock.destroy(); });
+    sock.on("close", () => resolve(text));
+    sock.on("error", reject);
+    const lines = Object.entries({ host: "127.0.0.1", connection: "Upgrade", upgrade: "websocket", "sec-websocket-version": "13", "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==", ...headers }).map(([k, v]) => `${k}: ${v}\r\n`).join("");
+    sock.write(`GET ${path} HTTP/1.1\r\n${lines}\r\n`);
+  });
+}
+
+test("proxy: a minted key on a WebSocket Upgrade (Bearer, or OpenAI Realtime's Sec-WebSocket-Protocol) is answered 401 with ONE JSON content-type, logged once, never reaches the upstream", async () => {
+  const up = await upstream();
+  const { port, logs } = await front({ upstream: up.url, mode: "observe", honeytokens: { secret: SECRET } });
+  const o = mintHoneytoken("openai", SECRET), o2 = mintHoneytoken("openai", SECRET);
+  assert.match(await rawUpgrade(port, "/v1/realtime", { authorization: `Bearer ${realOpenAI()}` }), /^HTTP\/1\.1 101/, "a key we did not mint is tunnelled as normal");
+  for (const [h, k] of [[{ authorization: `Bearer ${o.key}` }, o], [{ "sec-websocket-protocol": `realtime, openai-insecure-api-key.${o2.key}, openai-beta.realtime-v1` }, o2]]) {
+    const r = await rawUpgrade(port, "/v1/realtime?model=gpt-4o-realtime-preview", h);
+    assert.match(r, /^HTTP\/1\.1 401 /);
+    assert.equal((r.match(/^content-type:/gim) || []).length, 1, "one content-type");
+    assert.match(r, /^content-type: application\/json\r$/im);
+    assert.equal(JSON.parse(r.slice(r.indexOf("\r\n\r\n") + 4)).error.code, "invalid_api_key");
+  }
+  assert.equal(up.seen.length, 1, "only the unminted upgrade reached the upstream");
+  const hits = logs.filter((l) => l.xdefend === "decoy_hit");
+  assert.equal(logs.length, 2, "one decoy_hit line per hit, no decision line");
+  assert.deepEqual(hits.map((x) => x.token), [{ kind: "openai", id: o.id, where: "header:authorization" }, { kind: "openai", id: o2.id, where: "header:sec-websocket-protocol" }]);
+  assert.equal(hits[0].path, "/v1/realtime");
+  const all = JSON.stringify(logs);
+  for (const k of [o.key, o2.key]) assert.ok(!all.includes(k.slice(8, 60)), "the key never appears in the log");
+});
+
+test("fingerprint: a minted key carried in a kept client header (user-agent, accept) is redacted, never logged", async () => {
+  const up = await upstream();
+  const { port, logs } = await front({ upstream: up.url, mode: "observe", honeytokens: { secret: SECRET } });
+  const o = mintHoneytoken("openai", SECRET);
+  const r = await send(port, { path: "/v1/models", headers: { "user-agent": o.key, accept: `text/plain, ${o.key}`, "x-stainless-lang": "python" } });
+  assert.equal(r.status, 401);
+  assert.equal(up.seen.length, 0);
+  const [h] = logs.filter((l) => l.xdefend === "decoy_hit");
+  assert.equal(h.fingerprint.headers["user-agent"], "[redacted]");
+  assert.equal(h.fingerprint.headers.accept, "[redacted]");
+  assert.equal(h.fingerprint.headers["x-stainless-lang"], "python", "other client headers kept");
+  assert.ok(!JSON.stringify(logs).includes(o.key.slice(8, 40)), "the key never appears in the log");
+});
+
+test("detect: one malformed % escape in the query cannot hide a percent-encoded key; a key inside Authorization: Basic is found", () => {
+  const h = createHoneytokens({ secret: SECRET });
+  const o = mintHoneytoken("openai", SECRET), a = mintHoneytoken("anthropic", SECRET);
+  const enc = o.key.replace(/-/g, "%2D");
+  assert.equal(h.scan({}, `/v1/models?x=%ZZ&k=${enc}`)?.id, o.id, "a bad escape elsewhere does not stop the decode");
+  assert.equal(h.scan({}, `/v1/models?k=${enc}&y=%E0%A4%A`)?.id, o.id, "a truncated escape after the key too");
+  const basic = (u, p) => `Basic ${Buffer.from(`${u}:${p}`).toString("base64")}`;
+  assert.deepEqual(h.scan({ authorization: basic("user", a.key) }, "/"), { kind: "anthropic", id: a.id, where: "header:authorization" });
+  assert.deepEqual(h.scan({ authorization: basic(o.key, "") }, "/"), { kind: "openai", id: o.id, where: "header:authorization" });
+  assert.equal(h.scan({ authorization: basic("user", realAnthropic()) }, "/"), null, "a real key in Basic passes");
+  assert.equal(h.scan({ authorization: "Basic !!not-base64!!" }, "/"), null);
 });

@@ -184,6 +184,21 @@ export function createProxy(opts = {}) {
     res.end(r.text);
   }
 
+  /** AGENT HONEYTOKENS, shared by onRequest and onUpgrade, run before anything is forwarded: a minted fake AI-model key
+   *  in a header or the target is found, fingerprinted and logged as one decoy_hit line; the caller answers it as the
+   *  vendor answers a bad key. Returns the hit or null (feature off, no key, or an error: fails open). */
+  function honeytokenHit(req, target, ip) {
+    if (!htok) return null;
+    let hit = null;
+    try { hit = htok.scan(req.headers, target); } catch (e) { onError(e); return null; }   // fail open
+    if (!hit) return null;
+    const c = conns.get(req.socket);
+    let fp = null;
+    try { fp = fingerprint(req, { receivedAt: Date.now(), connectedAt: c?.at, requestsOnConnection: c?.n, ja4Header, check: htok.check }); } catch (e) { onError(e); }
+    if (log) { try { log({ t: new Date().toISOString(), xdefend: "decoy_hit", trap: "honeytoken", token: { kind: hit.kind, id: hit.id, where: hit.where }, status: 401, method: String(req.method || "GET").slice(0, 16), path: logPath(target), ip: ip ?? null, fingerprint: fp }); } catch { /* never break a request */ } }
+    return hit;
+  }
+
   async function onRequest(req, res) {
     try {
       const target = req.url || "";
@@ -194,19 +209,8 @@ export function createProxy(opts = {}) {
       }
       if (req.method === "CONNECT" || !target.startsWith("/") || !safePath(target)) { answer(res, { status: 400, text: "Bad Request" }, { connection: "close" }); return; }
       const ip = clientIp(req);
-      if (htok) {
-        // a minted fake AI-model key: answered as the vendor answers a bad key, never forwarded, one decoy_hit line
-        let hit = null;
-        try { hit = htok.scan(req.headers, target); } catch (e) { onError(e); hit = null; }   // fail open
-        if (hit) {
-          const c = conns.get(req.socket);
-          let fp = null;
-          try { fp = fingerprint(req, { receivedAt: Date.now(), connectedAt: c?.at, requestsOnConnection: c?.n, ja4Header }); } catch (e) { onError(e); }
-          if (log) { try { log({ t: new Date().toISOString(), xdefend: "decoy_hit", trap: "honeytoken", token: { kind: hit.kind, id: hit.id, where: hit.where }, status: 401, method: String(req.method || "GET").slice(0, 16), path: logPath(target), ip: ip ?? null, fingerprint: fp }); } catch { /* never break a request */ } }
-          answer(res, honeytokenAnswer(hit.kind), hasBody(req) ? { connection: "close" } : {});
-          return;
-        }
-      }
+      const hit = honeytokenHit(req, target, ip);
+      if (hit) { answer(res, honeytokenAnswer(hit.kind), hasBody(req) ? { connection: "close" } : {}); return; }
       const info = { method: req.method, url: target, headers: req.headers, ip, body: undefined };
       let peek = null, views;
       // every body is read (GET too, any Content-Type): the client never decides whether the rules see it
@@ -449,6 +453,9 @@ export function createProxy(opts = {}) {
       const token = String(req.headers.upgrade ?? "").trim().toLowerCase();
       if (!target.startsWith("/") || !safePath(target) || req.method !== "GET" || token !== "websocket" || hasBody(req)) { rawAnswer(socket, { status: 400, text: "Bad Request" }); return; }
       const ip = clientIp(req);
+      // a minted key on the handshake (Authorization, or OpenAI Realtime's Sec-WebSocket-Protocol): 401, never tunnelled
+      const hit = honeytokenHit(req, target, ip);
+      if (hit) { rawAnswer(socket, honeytokenAnswer(hit.kind)); return; }
       const info = { method: req.method, url: target, headers: req.headers, ip };
       const d = await guard.decide(info, { inspectBody: false, maxBody: MAX_BODY });
       logDecision(log, d, info);
@@ -579,7 +586,11 @@ function headerLines(raw, dropHop, dropName = null) {
 function rawAnswer(socket, r) {
   if (!socket.writable) { socket.destroy(); return; }
   const body = String(r.text || "");
-  let h = `content-type: text/plain\r\ncontent-length: ${Buffer.byteLength(body)}\r\nconnection: close\r\n`;
-  for (const [k, v] of Object.entries(r.headers || {})) h += `${k}: ${v}\r\n`;
+  // r.headers replace the default content-type (one of each name); content-length and connection are always ours
+  const hs = { "content-type": "text/plain" };
+  for (const [k, v] of Object.entries(r.headers || {})) { const n = String(k).toLowerCase(); if (n !== "content-length" && n !== "connection") hs[n] = String(v).replace(/[\r\n]/g, ""); }
+  let h = "";
+  for (const [k, v] of Object.entries(hs)) h += `${k}: ${v}\r\n`;
+  h += `content-length: ${Buffer.byteLength(body)}\r\nconnection: close\r\n`;
   socket.end(statusLine(r.status, http.STATUS_CODES[r.status]) + h + "\r\n" + body);
 }
