@@ -106,8 +106,9 @@ _LIVE = weakref.WeakSet()
 
 
 def _after_fork_in_child():  # pragma: no cover - runs in the forked child (tested through os.fork)
-    global _DNS_SLOTS
+    global _DNS_SLOTS, _DNS_LOCK, _DNS_INFLIGHT
     _DNS_SLOTS = threading.BoundedSemaphore(_DNS_THREADS)  # the parent's lookup threads do not exist here
+    _DNS_LOCK, _DNS_INFLIGHT = threading.Lock(), {}
     for r in list(_LIVE):
         try:
             r._reset_after_fork()
@@ -220,37 +221,71 @@ class _DeadlineRaw(io.RawIOBase):
 
 
 # the system resolver (getaddrinfo) takes no timeout: each lookup runs on its own daemon thread and the call waits only
-# until the call's deadline. At most _DNS_THREADS lookups at once (a hung resolver holds a slot until it returns); with
-# every slot held a lookup fails at once (unreachable, status 0), so a hung resolver can never pile up threads.
+# until the call's deadline. Calls to the same (host, port) share ONE in-flight lookup (a burst of reports and the policy
+# pull to a slow but healthy resolver cost one thread, so the pull is never starved by its own events); at most
+# _DNS_THREADS distinct lookups at once (a hung resolver holds a slot until it returns) and a call waits for a slot only
+# up to its deadline (then unreachable, status 0), so a hung resolver can never pile up threads. A lookup older than
+# _DNS_JOIN_S is not joined any more (a new call starts a fresh one when a slot is free).
 _DNS_THREADS = 4
+_DNS_JOIN_S = 30.0
 _DNS_SLOTS = threading.BoundedSemaphore(_DNS_THREADS)
+_DNS_LOCK = threading.Lock()
+_DNS_INFLIGHT = {}  # (host, port) -> _Lookup
+
+
+class _Lookup(object):
+    __slots__ = ("done", "out", "started")
+
+    def __init__(self):
+        self.done, self.out, self.started = threading.Event(), None, time.monotonic()
+
+
+def _joinable(lk):
+    return lk is not None and time.monotonic() - lk.started <= _DNS_JOIN_S
 
 
 def _resolve(host, port, deadline):
-    """getaddrinfo(host, port) bounded by the call's deadline (raises TimeoutError past it)"""
-    slots = _DNS_SLOTS
-    if not slots.acquire(False):
-        raise TimeoutError("console call: every DNS lookup slot is held by a hung lookup")
-    out, done = [], threading.Event()
+    """getaddrinfo(host, port) bounded by the call's deadline (raises TimeoutError past it); shares an in-flight lookup"""
+    key = (host, port)
+    slots, lock, inflight = _DNS_SLOTS, _DNS_LOCK, _DNS_INFLIGHT
+    with lock:
+        lk = inflight.get(key)
+    if not _joinable(lk):
+        if not slots.acquire(True, max(0.0, deadline - time.monotonic())):
+            raise TimeoutError("console call deadline passed (every DNS lookup slot is held)")
+        with lock:
+            lk = inflight.get(key)
+            if _joinable(lk):  # another call started this lookup while we waited for a slot
+                slots.release()
+            else:
+                lk = _Lookup()
+                inflight[key] = lk
 
-    def look():
-        try:
-            out.append(socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM))
-        except BaseException as e:  # handed to the caller (or dropped when the caller gave up)
-            out.append(e)
-        finally:
-            slots.release()
-            done.set()
-    try:
-        threading.Thread(target=look, name="xdefend-console-dns", daemon=True).start()
-    except BaseException:
-        slots.release()
-        raise
-    if not done.wait(max(0.0, deadline - time.monotonic())):
+                def look(lk=lk):
+                    try:
+                        lk.out = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+                    except BaseException as e:  # handed to the callers (or dropped when they gave up)
+                        lk.out = e
+                    finally:
+                        with lock:
+                            if inflight.get(key) is lk:
+                                del inflight[key]
+                        slots.release()
+                        lk.done.set()
+                try:
+                    threading.Thread(target=look, name="xdefend-console-dns", daemon=True).start()
+                except BaseException:
+                    del inflight[key]
+                    slots.release()
+                    raise
+    if not lk.done.wait(max(0.0, deadline - time.monotonic())):
         raise TimeoutError("console call deadline passed (DNS lookup)")
-    if isinstance(out[0], BaseException):
-        raise out[0]
-    return out[0]
+    out = lk.out
+    if isinstance(out, BaseException):
+        if isinstance(out, OSError):  # each waiter raises its own copy (one exception object, many threads)
+            out = type(out)(*out.args)
+        raise out
+    return out
 
 
 def _deadline_connect(deadline):

@@ -1672,3 +1672,56 @@ def test_w11b_item13_hung_dns_lookup_is_inside_the_whole_call_deadline(monkeypat
     finally:
         release.set()
 
+
+
+def test_w11b2_slow_healthy_resolver_16_events_and_a_pull_all_get_through(monkeypatch):
+    """AUTO-SEC-W11B 1: a slow but healthy resolver and a burst of 16 reports must not take every DNS lookup slot so the
+    policy pull fails at once: calls to the same (host, port) share one in-flight lookup and wait up to their deadline."""
+    from xdefend_console import _urllib_transport
+    import socket as _socket
+
+    class Ok(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("content-length", "0") or 0))
+            self.send_response(200)
+            self.send_header("content-length", "0")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Ok)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_address[1]
+    real, lookups = _socket.getaddrinfo, []
+
+    def slow(host, *a, **k):
+        if host == "slow.test":
+            lookups.append(host)
+            time.sleep(0.4)
+            return real("127.0.0.1", *a, **k)
+        return real(host, *a, **k)
+    monkeypatch.setattr(_socket, "getaddrinfo", slow)
+    results, lock = {}, threading.Lock()
+
+    def call(name, path):
+        try:
+            st = _urllib_transport("http://slow.test:%d%s" % (port, path), {"content-type": "application/json"}, b"{}", 3.0)[0]
+        except Exception as e:  # noqa: BLE001 - recorded for the assertion
+            st = repr(e)
+        with lock:
+            results[name] = st
+    try:
+        events = [threading.Thread(target=call, args=("event%d" % i, "/api/defend/events")) for i in range(16)]
+        for t in events:
+            t.start()
+        time.sleep(0.1)  # the burst holds its lookups when the pull starts
+        pull = threading.Thread(target=call, args=("pull", "/api/defend/pull"))
+        pull.start()
+        for t in events + [pull]:
+            t.join(10)
+        assert results.get("pull") == 200, results.get("pull")
+        assert all(results.get("event%d" % i) == 200 for i in range(16)), results
+        assert len(lookups) <= 2, len(lookups)  # one shared lookup per (host, port), not one per call
+    finally:
+        srv.shutdown()
+        srv.server_close()
