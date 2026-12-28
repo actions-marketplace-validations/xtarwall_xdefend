@@ -2,6 +2,56 @@
 
 ## Unreleased
 
+- W12B (0.1.10 items 56, 57). PHP console: a console answer reaches the guard only after its watermark write is
+  confirmed (two-phase); a store write failing after the update ran, or a store failing before it, applies nothing and
+  tells `onError`. The apply itself runs under the pull record's lock and only for the fields whose stored watermark is
+  still that answer's time, so two workers can never leave an older policy applied after a newer one (W12B-2). PHP file store: a reader that misses a record and its moved-aside copy while the record's lock file
+  exists waits for the writer (LOCK_SH, within the read lock budget) and reads again; still busy = unusable (told),
+  never a silent "no record". Ruby Rack, `fail_closed_unknown_length`: where `rack.input` reports its position (Puma,
+  WEBrick, StringIO / Tempfile inputs), the position before the guard reads decides alone: a body an earlier reader
+  drained (pos > 0) is of unknown length even with no Content-Type, and a genuinely empty one (pos 0) is no longer
+  refused for carrying a Content-Type; a form Rack already parsed still counts; an input with no position keeps the
+  header rule (mount the guard before body parsers: the signal assumes nothing before it replaced `rack.input`). The other ports keep the header rule (no trustworthy "nothing was ever read" signal: see the PR).
+- Decoys, all 8 ports (W12A, the engine follow-up from engine #42, W11I-2 / W11I-3): a canary hit now names the header
+  that presented it and its scheme (`header`, `scheme`: `bearer` | `token` | `basic` | `plain`; `basic` and `location`
+  are kept), and the strongest match wins (a header a browser cannot send on its own > Basic > cookie or a
+  CORS-safelisted header; a tie keeps `credentialHeaders` order), so a canary also sent as a cookie or Basic copy is
+  never reported as that weaker copy. Where a guard hands canary hits to a decoy reporter it now passes them as
+  `presentedHeader` / `presentedScheme`: JS live guard + `express()` / `worker()`, Python live guard, JVM and .NET
+  `decoy_hit` events (`DecoyReporter.trip(Event)`; every JVM and .NET `decoy_hit`, route, canary and honey record, also
+  carries the allowlisted Sec-Fetch-Site / Sec-Fetch-Mode: .NET `FetchSite` / `FetchMode`, JVM `fetchSite()` / `fetchMode()`), Rust
+  `DecoyTouch::from_hit`. JS, Python, Ruby and PHP export `presented(info, hit)` for wrappers that call `inspect()`
+  then report (the Ruby and PHP live guards never report a hit; Go has no decoy reporter). Every decoy reporter's trip
+  body carries `request` (`fetchSite`, `fetchMode` from the request's Fetch-Metadata, `presentedHeader`,
+  `presentedScheme`; known values only, left out when empty), which the
+  console seals and reads for its block / review verdict; a console without it still accepts the trip. New shared
+  vectors `conformance/decoy-presented-cases.json` (DP-001..010, DP-101..108). Hit shape note: code that compares a
+  canary hit for exact equality sees the two new keys. Release note: new public fields (Rust `DecoyHit`, `DecoyTouch`)
+  need a minor bump of the Rust core and console; the JVM console calls new core API (`ReportInfo.withRequest`,
+  `Event.fetchSite()`), so the core is released first and the console's `xdefend.version` raised to it.
+- Decoy reporters, Rust, Ruby, PHP and .NET (W12A, XDEFEND list 54): the wide-network buckets of item 22 (JS + Python
+  since W11B-3): touches sent without a window are also bounded per IPv4 /16 | IPv6 /32 (10 a second, burst 20, checked
+  first), a network is quiet only when its /16 | /32 is quiet too, and one /16 | /32 takes at most 1 a second of the
+  quiet reserve; they replay DU-001 / DU-002. JVM and Go have no windowless path yet (list item 20).
+- Known limit (decoy reporters, REVIEW-XD-PR115-R2, XDEFEND list 55): the quiet reserve is shared, so about 10 or more
+  /16s (or /32s) taking turns, each within its own 1 a second, can still use up the whole 10 a second reserve while a
+  flood keeps the global bucket empty. Only decoy telemetry is affected; a further step (a share per /8 or ASN) is not
+  planned.
+
+- JVM (W11D-5, REVIEW-XD-PR118 findings 2 + 3, AUTO-SEC-W11D2 5): a declared body that arrives short (fewer bytes than its
+  Content-Length: a stream an earlier reader drained) is now marked unread BY DEFAULT, as in the 7 other ports, so a
+  slammed body-reading rule refuses it (403); before, only with `failClosedUnknownLength(true)`. The servlet filter no
+  longer lets a request through uninspected when an earlier filter called `getReader()` (`getInputStream()` throws
+  IllegalStateException): the body is marked consumed (new `XDefend.Request.bodyConsumed()`), unread for a slammed
+  body rule when a length was declared, and under `failClosedUnknownLength` when none was, on the consumed mark alone
+  (W11D-6: no Content-Type / Transfer-Encoding test, since HTTP/2 needs neither; refusing a genuinely empty consumed
+  POST is the cost the option opts into), and the first such throw is told to `onError` and logged once per filter. On
+  the generic path (a stream that gave 0 bytes, no length) the header heuristic stays and now reads EVERY Content-Type
+  value, not only the first. A Request with no body stream and a declared length over 0 is unread the same way.
+- PHP (W11D-5, REVIEW-XD-PR118 finding 1, AUTO-SEC-W11D2 6): with a client `Content_Length` header (HTTP_CONTENT_LENGTH)
+  present, the Symfony / Laravel / PSR-15 adapters take content-length only from the real CONTENT_LENGTH (or drop it),
+  whichever key the framework folded last; a forged length can no longer hide a drained declared body.
+
 - Contain stats (every port, W11A-5 (c), AUTO-SEC-W11A items 11 + 12, decision (a)): the hooks stats gain `alive` (per
   kind: evict, rotate, isolate; calls really unfinished, stalled ones included) and `saturated` (true while a kind is at
   its alive ceiling of 4 x the slot max, so its new calls are not started until calls return; the block / tarpit / mark

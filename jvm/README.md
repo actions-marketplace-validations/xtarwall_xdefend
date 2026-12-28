@@ -181,7 +181,11 @@ A canary can say where it was planted, so a hit names the place that leaked (doc
 `client_bundle`, `html_comment`, `api_response`, `db_row`, `log_line`, `config_repo`, `ci_secret`; null = none);
 anything else, or one sha256 given two different locations, makes `build()` throw `IllegalArgumentException` at
 start-up. A hit then carries `location`, the `decoy_hit` event `decoyLocation()` and `Avad.toAvad` `decoy.placement`.
-No location = exactly the output of before.
+No location = exactly the output of before. A canary hit also carries `header` (the lowercase configured header that
+presented it) and `scheme` (`bearer`, `token`, `basic` or `plain`); with several canaries presented, the strongest match
+is reported (a header a browser cannot send on its own beats Basic, which beats a cookie or CORS-safelisted header; a tie
+keeps the `credentialHeaders` order). The `decoy_hit` event carries `presentedHeader()` / `presentedScheme()` (a canary)
+and the known `fetchSite()` / `fetchMode()` (Sec-Fetch-Site / Sec-Fetch-Mode) for the console plug-in's DecoyReporter.
 
 ```java
 // once, in a setup script: one distinct value per place; the prefix is required and never a real vendor key shape
@@ -230,6 +234,8 @@ share, keeps one slot for the pull, and reports decoy touches with `DecoyReporte
 paths never carry `;params`. Guide: [console/README.md](console/README.md).
 
 **Mount the guard outermost** (0.1.10 item 21): before any middleware, filter or handler code that reads the request body. An in-app guard sees only the body bytes still unread when it runs. A chunked body (no Content-Length) that earlier code partly read cannot be told from a short body: the guard inspects only the rest and has no way to know bytes are missing, so a slammed body-reading rule cannot refuse it either.
+
+**`failClosedUnknownLength(true)`** (opt-in, default off; 0.1.10 item 21): with it on, while a slammed body-reading rule is active, a request body with no Content-Length (a `Transfer-Encoding` header, or a non-empty body with neither header, as HTTP/2 can send) is treated as not read whole and refused (403, rule `body.unscanned`), so a chunked body that earlier code may have partly read never passes as inspected. Use it when the guard cannot be mounted outermost; clients that send such bodies to a slammed route get 403 until the slam ends. Off, nothing changes. The same switch and the same answers in all 8 ports (shared vectors `ul-*` in `conformance/slam-cases.json`). A `Transfer-Encoding` header counts as an unknown length even when a Content-Length is also sent (RFC 9112: Transfer-Encoding wins), and a Content-Length counts only as plain ASCII digits (space or tab around them allowed): a sign, a list, other digits or a line break make it unknown too.
 
 ## Contain hooks and tarpit (opt-in, default off)
 

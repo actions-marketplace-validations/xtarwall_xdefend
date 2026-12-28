@@ -19,9 +19,14 @@ const WIDE_OPEN: usize = MAX_OUTSTANDING / 10; // 25 from one /16 | /32
 /// the last QUIET_SLOTS outstanding slots take only a touch from a network with none open
 const QUIET_SLOTS: usize = 16;
 // touches sent without a window (the window table or a network's share of it full): token buckets (rate per second,
-// burst) per /24 | /48, in all, and a reserve for a quiet network's first touch once the global bucket is empty; at most
-// UNCOALESCED_NETS network buckets (a full one is forgotten; past the cap new networks share one overflow bucket)
+// burst) per /24 | /48, per /16 | /32 (checked first: rotating /24s or /48s inside one wide network share it), in all,
+// and a reserve for a quiet network's first touch (no window, none open, no recent uncoalesced touch, in its /24 | /48
+// AND its /16 | /32) once the global bucket is empty, of which one /16 | /32 takes at most UNCOALESCED_QUIET_WIDE (a
+// paced wide network stays quiet but cannot drain the reserve; W11B-3); at most UNCOALESCED_NETS buckets of each kind (a
+// full one is forgotten; past the cap new networks share one overflow bucket). console.js uncoalescedOk.
 const UNCOALESCED_NET: (f64, f64) = (2.0, 4.0);
+const UNCOALESCED_WIDE: (f64, f64) = (10.0, 20.0);
+const UNCOALESCED_QUIET_WIDE: (f64, f64) = (1.0, 1.0);
 const UNCOALESCED_ALL: (f64, f64) = (50.0, 50.0);
 const UNCOALESCED_QUIET: (f64, f64) = (10.0, 10.0);
 const UNCOALESCED_NETS: usize = 1024;
@@ -29,13 +34,14 @@ const RETRY_BUDGET_MS: f64 = 20000.0;
 const RETRY_MAX_WAIT_MS: f64 = 8000.0;
 const MAX_WAITING: usize = 100;
 
-const DROP_WHY: [&str; 6] = [
+const DROP_WHY: [&str; 7] = [
     "too many reports outstanding",
     "too many reports outstanding from one network",
     "too many reports outstanding from one wide network",
     "too many reports waiting to retry",
     "too many uncoalesced reports from one network",
     "too many uncoalesced reports",
+    "too many uncoalesced reports from one wide network",
 ];
 
 /// Options for `DecoyReporter::new`. `report_url`, `org_id` and `trip_key` are required (from the decoy mint response).
@@ -63,6 +69,11 @@ pub struct DecoyOptions {
 /// What a decoy touch report carries: the minimal source of the request. `url` is the RAW request target (path and
 /// query as the server saw them); when you only have an already-decoded path, leave `url` empty and set `path`
 /// (everything from its first ';' is then cut).
+///
+/// The optional request verdict (the report's `request` object, console.js requestMeta): `fetch_site` / `fetch_mode` are
+/// the request's raw Sec-Fetch-Site / Sec-Fetch-Mode values (`from_info` fills them), `presented_header` /
+/// `presented_scheme` the header and scheme that presented a canary (`presented(&hit)` fills them; a route hit or a
+/// honey-record read has none). Only known values are sent, trimmed and ASCII lower-cased; the scheme only with a header.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DecoyTouch {
     pub ip: String,
@@ -72,6 +83,64 @@ pub struct DecoyTouch {
     pub method: String,
     pub url: String,
     pub path: String,
+    pub fetch_site: Option<String>,
+    pub fetch_mode: Option<String>,
+    pub presented_header: Option<String>,
+    pub presented_scheme: Option<String>,
+}
+
+/// One header of the guard's Info as Node reads it (a repeated header joined with ", "), or None.
+fn joined_header(info: &xdefend::Info, name: &str) -> Option<String> {
+    if let Some((_, v)) = info.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+        return Some(v.clone());
+    }
+    let raw: Vec<&str> = info.raw_headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()).collect();
+    if raw.is_empty() {
+        None
+    } else {
+        Some(raw.join(", "))
+    }
+}
+
+/// JS String.prototype.trim's whitespace
+fn js_space(c: char) -> bool {
+    matches!(c as u32, 0x09..=0x0D | 0x20 | 0xA0 | 0x1680 | 0x2000..=0x200A | 0x2028 | 0x2029 | 0x202F | 0x205F | 0x3000 | 0xFEFF)
+}
+
+fn lower_trim(v: Option<&str>) -> String {
+    v.unwrap_or("").trim_matches(js_space).to_ascii_lowercase()
+}
+
+const FETCH_SITES: [&str; 4] = ["cross-site", "same-site", "same-origin", "none"];
+const FETCH_MODES: [&str; 5] = ["cors", "navigate", "no-cors", "same-origin", "websocket"];
+const PRESENTED_SCHEMES: [&str; 4] = ["basic", "bearer", "token", "plain"];
+
+/// The trip's optional `request` object, exactly as console.js requestMeta builds it (the console refuses an unknown key
+/// or value): fetchSite, fetchMode, presentedHeader (^[a-z0-9-]{1,64}$), presentedScheme (only with presentedHeader);
+/// None when nothing is left (the key is then left out).
+fn request_meta(t: &DecoyTouch) -> Option<JsValue> {
+    let site = lower_trim(t.fetch_site.as_deref());
+    let mode = lower_trim(t.fetch_mode.as_deref());
+    let ph = lower_trim(t.presented_header.as_deref());
+    let sc = lower_trim(t.presented_scheme.as_deref());
+    let mut out: Vec<(&str, JsValue)> = Vec::new();
+    if FETCH_SITES.contains(&site.as_str()) {
+        out.push(("fetchSite", s(&site)));
+    }
+    if FETCH_MODES.contains(&mode.as_str()) {
+        out.push(("fetchMode", s(&mode)));
+    }
+    if (1..=64).contains(&ph.len()) && ph.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+        out.push(("presentedHeader", s(&ph)));
+        if PRESENTED_SCHEMES.contains(&sc.as_str()) {
+            out.push(("presentedScheme", s(&sc)));
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(obj(out))
+    }
 }
 
 impl DecoyTouch {
@@ -85,7 +154,28 @@ impl DecoyTouch {
             method: info.method.clone(),
             url: info.url.clone(),
             path: String::new(),
+            fetch_site: joined_header(info, "sec-fetch-site"),
+            fetch_mode: joined_header(info, "sec-fetch-mode"),
+            presented_header: None,
+            presented_scheme: None,
         }
+    }
+
+    /// The touch of a request the guard saw, with the header and scheme that presented a canary hit (client.js
+    /// presented(info, hit)); a route hit carries none.
+    pub fn from_hit(info: &xdefend::Info, hit: &xdefend::DecoyHit) -> DecoyTouch {
+        DecoyTouch::from_info(info).presented(hit)
+    }
+
+    /// This touch with a canary hit's header and scheme (presentedHeader / presentedScheme); unchanged for a route hit.
+    pub fn presented(mut self, hit: &xdefend::DecoyHit) -> DecoyTouch {
+        if hit.kind == "canary" {
+            if let Some(h) = &hit.header {
+                self.presented_header = Some(h.clone());
+                self.presented_scheme = hit.scheme.map(String::from);
+            }
+        }
+        self
     }
 
     fn report_path(&self) -> String {
@@ -101,8 +191,9 @@ impl DecoyTouch {
 /// again (at most 5,000 pairs in that window, at most 312 from one IPv4 /24 or IPv6 /48 and 500 from one /16 or /32; a
 /// source that is not an IP is never coalesced). Outstanding reports (queued, in flight or retrying): at most 256, at
 /// most 16 from one /24 | /48 and 25 from one /16 | /32 (every non-IP source one bucket), the last 16 slots only for a
-/// network with none open. A touch past a full window table is sent uncoalesced, rate-bounded (2/s burst 4 per network,
-/// 50/s in all, a 10/s reserve for a quiet network). Each report is retried at most 4 times within 20 s (backoff 1..8 s,
+/// network with none open. A touch past a full window table is sent uncoalesced, rate-bounded (10/s burst 20 per /16 |
+/// /32, checked first, 2/s burst 4 per /24 | /48, 50/s in all, a 10/s reserve for a quiet network's first touch of which
+/// one /16 | /32 takes at most 1/s). Each report is retried at most 4 times within 20 s (backoff 1..8 s,
 /// Retry-After honoured, 0-250 ms jitter; at most 100 waiting to retry), re-signed each attempt with the same trip id.
 /// A touch dropped at any cap is counted and reaches on_error at most once a second, never from `trip`.
 pub struct DecoyReporter {
@@ -133,11 +224,13 @@ struct DSt {
     open_wide: HashMap<String, usize>,
     next_sweep: f64,
     gen: u64,
-    drops: [u64; 6],
+    drops: [u64; 7],
     drop_timer: bool,
     all_b: Bucket,
     quiet_b: Bucket,
     net_b: HashMap<String, Bucket>,
+    wide_b: HashMap<String, Bucket>,
+    quiet_wide_b: HashMap<String, Bucket>,
 }
 
 struct DInner {
@@ -199,18 +292,28 @@ impl DSt {
         self.next_sweep = t + (coalesce_ms / 2.0).max(100.0);
     }
 
-    /// The network's bucket key (the overflow bucket "*" past UNCOALESCED_NETS networks).
-    fn net_bucket(&mut self, net: &str, t: f64) -> String {
-        if self.net_b.contains_key(net) {
-            return net.to_string();
-        }
-        if self.net_b.len() >= UNCOALESCED_NETS {
-            self.net_b.retain(|_, b| refill(b, UNCOALESCED_NET, t) < UNCOALESCED_NET.1);
-        }
-        let key = if self.net_b.len() >= UNCOALESCED_NETS { "*".to_string() } else { net.to_string() };
-        self.net_b.entry(key.clone()).or_insert(Bucket { tokens: UNCOALESCED_NET.1, at: t });
-        key
+}
+
+/// A network's bucket key in m (a full bucket is forgotten first; the overflow bucket "*" past UNCOALESCED_NETS).
+fn bucket_of(m: &mut HashMap<String, Bucket>, rb: (f64, f64), net: &str, t: f64) -> String {
+    if m.contains_key(net) {
+        return net.to_string();
     }
+    if m.len() >= UNCOALESCED_NETS {
+        m.retain(|_, b| refill(b, rb, t) < rb.1);
+    }
+    let key = if m.len() >= UNCOALESCED_NETS { "*".to_string() } else { net.to_string() };
+    m.entry(key.clone()).or_insert(Bucket { tokens: rb.1, at: t });
+    key
+}
+
+/// No window, none open and no recent uncoalesced touch in this network (m: its bucket map; its own entry, never "*").
+fn quiet_in(m: &mut HashMap<String, Bucket>, rb: (f64, f64), open: &HashMap<String, usize>, wins: &HashMap<String, usize>, net: &str, t: f64) -> bool {
+    let known_full = match m.get_mut(net) {
+        None => true,
+        Some(b) => refill(b, rb, t) >= rb.1,
+    };
+    get(open, net) == 0 && get(wins, net) == 0 && known_full
 }
 
 impl DecoyReporter {
@@ -251,11 +354,13 @@ impl DecoyReporter {
                     open_wide: HashMap::new(),
                     next_sweep: f64::NEG_INFINITY,
                     gen: 0,
-                    drops: [0; 6],
+                    drops: [0; 7],
                     drop_timer: false,
                     all_b: Bucket { tokens: UNCOALESCED_ALL.1, at: f64::NEG_INFINITY },
                     quiet_b: Bucket { tokens: UNCOALESCED_QUIET.1, at: f64::NEG_INFINITY },
                     net_b: HashMap::new(),
+                    wide_b: HashMap::new(),
+                    quiet_wide_b: HashMap::new(),
                 }),
             }),
         })
@@ -264,6 +369,21 @@ impl DecoyReporter {
     /// Reports one touch (signed) in the background; returns at once (the status reaches no caller).
     pub fn trip(&self, decoy_id: &str, touch: &DecoyTouch) {
         self.inner.trip(decoy_id, touch);
+    }
+
+    /// Waits at most timeout for every report still outstanding (not for the once-a-second drop report); tests.
+    #[doc(hidden)]
+    pub fn settle(&self, timeout: Duration) -> bool {
+        let end = Instant::now() + timeout;
+        loop {
+            if lock(&self.inner.mu).open == 0 && self.inner.sender.pending() == 0 {
+                return true;
+            }
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// Waits at most timeout for every report still queued, in flight or waiting to retry; true when nothing is left.
@@ -342,28 +462,41 @@ impl DInner {
         }
     }
 
-    /// A touch without a window: may it go out now? (takes the tokens when it may)
-    fn uncoalesced_ok(self: &Arc<Self>, st: &mut DSt, net: &str, t: f64) -> bool {
-        let known_full = match st.net_b.get_mut(net) {
-            None => true,
-            Some(b) => refill(b, UNCOALESCED_NET, t) >= UNCOALESCED_NET.1,
-        };
-        let quiet = get(&st.open_net, net) == 0 && get(&st.win_net, net) == 0 && known_full;
-        let nk = st.net_bucket(net, t);
-        let nb_tokens = refill(st.net_b.get_mut(&nk).expect("bucket"), UNCOALESCED_NET, t);
-        if nb_tokens < 1.0 {
+    /// A touch without a window: may it go out now? (takes the tokens only when every check passes; console.js
+    /// uncoalescedOk)
+    fn uncoalesced_ok(self: &Arc<Self>, st: &mut DSt, net: &str, wide: &str, t: f64) -> bool {
+        // quiet only when its wide network is quiet too: rotating /48s (or /24s) inside one /32 (or /16) are not quiet
+        let quiet = quiet_in(&mut st.net_b, UNCOALESCED_NET, &st.open_net, &st.win_net, net, t) && quiet_in(&mut st.wide_b, UNCOALESCED_WIDE, &st.open_wide, &st.win_wide, wide, t);
+        let wk = bucket_of(&mut st.wide_b, UNCOALESCED_WIDE, wide, t);
+        if refill(st.wide_b.get_mut(&wk).expect("bucket"), UNCOALESCED_WIDE, t) < 1.0 {
+            self.drop_locked(st, 6);
+            return false;
+        }
+        let nk = bucket_of(&mut st.net_b, UNCOALESCED_NET, net, t);
+        if refill(st.net_b.get_mut(&nk).expect("bucket"), UNCOALESCED_NET, t) < 1.0 {
             self.drop_locked(st, 4);
             return false;
         }
         if refill(&mut st.all_b, UNCOALESCED_ALL, t) >= 1.0 {
             st.all_b.tokens -= 1.0;
         } else if quiet && refill(&mut st.quiet_b, UNCOALESCED_QUIET, t) >= 1.0 {
+            // the reserve's share per wide network: a paced /16 | /32 stays quiet (its wide bucket refills between touches)
+            let qk = bucket_of(&mut st.quiet_wide_b, UNCOALESCED_QUIET_WIDE, wide, t);
+            let qb = st.quiet_wide_b.get_mut(&qk).expect("bucket");
+            if refill(qb, UNCOALESCED_QUIET_WIDE, t) < 1.0 {
+                self.drop_locked(st, 5);
+                return false;
+            }
+            qb.tokens -= 1.0;
             st.quiet_b.tokens -= 1.0;
         } else {
             self.drop_locked(st, 5);
             return false;
         }
         if let Some(b) = st.net_b.get_mut(&nk) {
+            b.tokens -= 1.0;
+        }
+        if let Some(b) = st.wide_b.get_mut(&wk) {
             b.tokens -= 1.0;
         }
         true
@@ -426,7 +559,7 @@ impl DInner {
                 inc(&mut st.win_net, &net);
                 inc(&mut st.win_wide, &wide);
                 win = Some(g);
-            } else if !self.uncoalesced_ok(&mut st, &net, t) {
+            } else if !self.uncoalesced_ok(&mut st, &net, &wide, t) {
                 return;
             }
         }
@@ -434,15 +567,19 @@ impl DInner {
         inc(&mut st.open_net, &net);
         inc(&mut st.open_wide, &wide);
         drop(st);
-        let body = obj(vec![
+        let mut fields = vec![
             ("v", JsValue::Num(1.0)),
             ("orgId", s(&self.org)),
             ("decoyId", s(decoy_id)),
             ("tripId", s(&uuid4())),
             ("observedAt", s(&iso(t))),
             ("source", source(&touch.ip, touch.asn, touch.country.as_deref(), &touch.user_agent, &touch.method, &touch.report_path(), false)),
-        ])
-        .stringify();
+        ];
+        // the request's Fetch-Metadata and, for a canary, the header + scheme that presented it (left out when empty)
+        if let Some(m) = request_meta(touch) {
+            fields.push(("request", m));
+        }
+        let body = obj(fields).stringify();
         let job = Arc::new(Job { body, net, wide, key: k, win, sent: Mutex::new(false) });
         self.go(0.0, move |me| me.step(job, 0, 0.0));
     }

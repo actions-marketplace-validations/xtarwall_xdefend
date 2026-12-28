@@ -317,6 +317,10 @@ guard = XDefend.create(mode: :observe, reporter: reporter, trap: { slam: true })
 
 **Mount the guard outermost** (0.1.10 item 21): before any middleware, filter or handler code that reads the request body. An in-app guard sees only the body bytes still unread when it runs. A chunked body (no Content-Length) that earlier code partly read cannot be told from a short body: the guard inspects only the rest and has no way to know bytes are missing, so a slammed body-reading rule cannot refuse it either.
 
+**`fail_closed_unknown_length: true`** (opt-in, default off; 0.1.10 item 21): with it on, while a slammed body-reading rule is active, a request body with no Content-Length (a `Transfer-Encoding` header, or a non-empty body with neither header, as HTTP/2 can send) is treated as not read whole and refused (403, rule `body.unscanned`), so a chunked body that earlier code may have partly read never passes as inspected. Use it when the guard cannot be mounted outermost; clients that send such bodies to a slammed route get 403 until the slam ends. Off, nothing changes. The same switch and the same answers in all 8 ports (shared vectors `ul-*` in `conformance/slam-cases.json`). A `Transfer-Encoding` header counts as an unknown length even when a Content-Length is also sent (RFC 9112: Transfer-Encoding wins), and a Content-Length counts only as plain ASCII digits (space or tab around them allowed): a sign, a list, other digits or a line break make it unknown too.
+
+Where `rack.input` reports a position (Puma, WEBrick), that position decides under the option instead of the headers: a body an earlier reader drained or partly read (position above 0, no length) is of unknown length and a genuinely empty one is not. This assumes no middleware before the guard replaces `rack.input` with a fresh empty IO after reading the body, so mount the guard before body parsers. An input with no position (Rack::Lint, Rack::RewindableInput, Unicorn/Falcon-style streams) keeps the header rule.
+
 ## Tests
 
 ```sh

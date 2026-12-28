@@ -94,14 +94,16 @@ func TestSlamConformance(t *testing.T) {
 		Decisions []struct {
 			ID      string
 			Options struct {
-				CaseSensitivePaths bool
-				AllowBlock         *bool
-				Slam               *bool
-				StrictUploads      bool
+				CaseSensitivePaths      bool
+				AllowBlock              *bool
+				Slam                    *bool
+				StrictUploads           bool
+				FailClosedUnknownLength bool
 			}
 			Slams   []map[string]any
 			Request struct {
 				Method, URL string
+				Headers     map[string]string
 				Body        json.RawMessage
 				Unscanned   bool
 				BodyShape   string
@@ -130,13 +132,16 @@ func TestSlamConformance(t *testing.T) {
 	for _, d := range c.Decisions {
 		rep := &fakeReporter{}
 		trap := &Trap{Slam: d.Options.Slam == nil || *d.Options.Slam, CaseSensitivePaths: d.Options.CaseSensitivePaths}
-		g := New(Options{Reporter: rep, Trap: trap, Hints: Bool(false), RateLimit: &RateLimit{Off: true}, AllowBlock: d.Options.AllowBlock, StrictUploads: d.Options.StrictUploads})
+		g := New(Options{Reporter: rep, Trap: trap, Hints: Bool(false), RateLimit: &RateLimit{Off: true}, AllowBlock: d.Options.AllowBlock, StrictUploads: d.Options.StrictUploads, FailClosedUnknownLength: d.Options.FailClosedUnknownLength})
 		sl := make([]any, len(d.Slams))
 		for i, s := range d.Slams {
 			sl[i] = s
 		}
 		rep.apply(map[string]any{"slam": sl})
 		info := Info{Method: d.Request.Method, URL: d.Request.URL, Headers: http.Header{"user-agent": {"slam-conformance/1"}}, IP: "203.0.113.9"}
+		for k, v := range d.Request.Headers {
+			info.Headers[k] = []string{v}
+		}
 		if b := d.Request.Body; len(b) > 0 {
 			// a string = raw text; an object = a body the app parsed (json.RawMessage keeps its key order, as JS does)
 			var str string

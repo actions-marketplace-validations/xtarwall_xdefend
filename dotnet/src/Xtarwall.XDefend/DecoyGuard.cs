@@ -59,12 +59,35 @@ public sealed class DecoyGuard
         /// null otherwise</summary>
         public readonly string Location;
 
+        /// <summary>a canary: the configured header that presented it, ASCII lower-case (client.js inspect() <c>header</c>);
+        /// null for a route. The guard puts it on the <c>decoy_hit</c> event (<see cref="Event.PresentedHeader"/>).</summary>
+        public readonly string Header;
+
+        /// <summary>a canary: how it was presented, "bearer" | "token" | "basic" | "plain" (client.js <c>scheme</c>); null for
+        /// a route</summary>
+        public readonly string Scheme;
+
         internal Hit(string id, string kind) : this(id, kind, false, null) { }
 
         internal Hit(string id, string kind, bool basic) : this(id, kind, basic, null) { }
 
-        internal Hit(string id, string kind, bool basic, string location) { DecoyId = id; Kind = kind; Basic = basic; Location = location; }
+        internal Hit(string id, string kind, bool basic, string location) : this(id, kind, basic, location, null, null) { }
+
+        internal Hit(string id, string kind, bool basic, string location, string header, string scheme)
+        {
+            DecoyId = id; Kind = kind; Basic = basic; Location = location; Header = header; Scheme = scheme;
+        }
     }
+
+    /// <summary>headers a cross-site page can make a browser send without a preflight the app allows (cookies, the
+    /// CORS-safelisted request headers): client.js BROWSER_SENDABLE</summary>
+    private static readonly HashSet<string> BROWSER_SENDABLE = new HashSet<string>(StringComparer.Ordinal)
+        { "cookie", "accept", "accept-language", "content-language", "content-type" };
+
+    /// <summary>how strongly a canary match proves a scripted use (client.js presentationRank): 0 = a header a browser
+    /// cannot send on its own (x-api-key, Bearer / Token, any other header), 1 = a Basic credential, 2 = a cookie /
+    /// CORS-safelisted header. The lowest rank wins; a tie keeps the first match in CredentialHeaders order.</summary>
+    internal static int PresentationRank(string scheme, string header) => scheme == "basic" ? 1 : BROWSER_SENDABLE.Contains(header) ? 2 : 0;
 
     /// <summary>Builds a DecoyGuard (start one with <see cref="DecoyGuard.Builder"/>).</summary>
     public sealed class Setup
@@ -270,24 +293,41 @@ public sealed class DecoyGuard
         }
         if (canaries.Count != 0)
         {
+            // every presented credential is checked and the strongest match is reported (PresentationRank), so a canary
+            // also sent in a header a browser cannot send on its own (x-api-key, Bearer) is never reported as its cookie /
+            // Basic copy; a tie keeps the first match
+            Hit best = null;
+            int bestRank = 3;
             foreach (string n in cred)
             {
                 string ln = n.ToLowerInvariant();
+                string header = AsciiLower(n);
                 var vals = new List<string>();
                 if (info.headers.TryGetValue(ln, out var hv) && hv != null) vals.Add(hv);
                 if (info.rawHeaders.TryGetValue(ln, out var raw) && raw != null) vals.AddRange(raw);
                 foreach (string v in vals)
                 {
-                    bool basic = v != null && v.Length <= 4096 && !BEARER.Match(v).Success && BASIC.Match(v).Success;
+                    if (v == null || v.Length == 0 || v.Length > 4096) continue;
+                    Match bm = BEARER.Match(v);
+                    string scheme = bm.Success ? (string.Equals(bm.Groups[1].Value, "token", StringComparison.OrdinalIgnoreCase) ? "token" : "bearer")
+                        : BASIC.Match(v).Success ? "basic" : "plain";
+                    bool basic = scheme == "basic";
                     foreach (string c in credential(v))
                     {
                         if (c.Length == 0) continue;
                         string h = CanarySha256(c);
-                        // location only when one was configured: an existing config gets exactly today's hit
-                        if (canaries.TryGetValue(h, out var id) && id != null) return new Hit(id, "canary", basic, canaryLocations.TryGetValue(h, out var loc) ? loc : null);
+                        if (!canaries.TryGetValue(h, out var id) || id == null) continue;
+                        int rank = PresentationRank(scheme, header);
+                        if (rank < bestRank)
+                        {
+                            // location only when one was configured: an existing config gets exactly today's hit fields
+                            best = new Hit(id, "canary", basic, canaryLocations.TryGetValue(h, out var loc) ? loc : null, header, scheme);
+                            bestRank = rank;
+                        }
                     }
                 }
             }
+            if (best != null) return best;
         }
         return null;
     }

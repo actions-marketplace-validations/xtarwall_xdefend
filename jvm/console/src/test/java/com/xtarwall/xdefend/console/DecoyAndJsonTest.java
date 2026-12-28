@@ -74,6 +74,74 @@ class DecoyAndJsonTest {
         assertEquals("/api", ((Map<?, ?>) f.calls.get(0).json.get("source")).get("path"));
     }
 
+    /** conformance/decoy-presented-cases.json meta[] (DP-101..108): trip("d", req with the case's headers +
+     *  presentedHeader / presentedScheme) sends the body's request object exactly as console.js requestMeta builds it
+     *  (known values only, trimmed and lower-cased, key order fetchSite, fetchMode, presentedHeader, presentedScheme,
+     *  after source), or no request key at all when nothing is left (the console refuses an unknown key or value). */
+    @Test
+    @SuppressWarnings("unchecked")
+    void decoyPresentedMetaVectors() throws Exception {
+        Map<String, Object> c = (Map<String, Object>) Json.parse(new String(java.nio.file.Files.readAllBytes(
+                java.nio.file.Paths.get("..", "..", "conformance", "decoy-presented-cases.json")), StandardCharsets.UTF_8));
+        List<Object> meta = (List<Object>) c.get("meta");
+        assertEquals(8, meta.size());
+        Fake f = new Fake();
+        DecoyReporter d = new DecoyReporter(settings(f));
+        int i = 0;
+        for (Object o : meta) {
+            Map<String, Object> m = (Map<String, Object>) o;
+            String id = (String) m.get("id");
+            Map<String, Object> h = (Map<String, Object>) m.get("headers");
+            // one source per case (no coalescing across cases)
+            ReportInfo r = new ReportInfo("198.51.100." + (++i), 0, "", "t/1", "GET", "/app")
+                    .withRequest((String) h.get("sec-fetch-site"), (String) h.get("sec-fetch-mode"), (String) m.get("presentedHeader"), (String) m.get("presentedScheme"));
+            f.calls.clear();
+            d.trip("d", r);
+            assertTrue(d.drain(5000), id);
+            assertEquals(1, f.calls.size(), id);
+            Fake.Call call = f.calls.get(0);
+            Object want = m.get("request");
+            if (want == null) {
+                assertTrue(!call.json.containsKey("request"), id + ": no request key: " + call.body);
+                continue;
+            }
+            assertEquals(want, call.json.get("request"), id + ": " + call.body);
+            assertTrue(call.body.indexOf("\"source\"") < call.body.indexOf("\"request\""), id + ": request after source");
+            // the key order inside request: as the vector lists them
+            int at = -1;
+            for (String k : ((Map<String, Object>) want).keySet()) {
+                int p = call.body.indexOf("\"" + k + "\"");
+                assertTrue(p > at, id + ": key order " + call.body);
+                at = p;
+            }
+        }
+        assertTrue(errs.isEmpty(), errs.toString());
+    }
+
+    /** a live guard with a canary + this reporter on its decoy_hit events: the canary hit's header + scheme (and the known
+     *  Sec-Fetch-Site) reach the trip body's request; a route hit with no Fetch-Metadata sends no request key */
+    @Test
+    void canaryHitForwardsPresentedHeaderAndScheme() {
+        Fake f = new Fake();
+        DecoyReporter d = new DecoyReporter(settings(f));
+        XDefend g = XDefend.create(new Options().hints(false).mode(Mode.BLOCK)
+                .decoys(DecoyGuard.builder().route("decoy-admin", "/old-admin")
+                        .canary("dp-b", DecoyGuard.canarySha256("ck_dp_bravo_conformance_7Qx")).build())
+                .onEvent(e -> d.trip(e)));
+        // DP-005's shape: the cookie listed first never masks x-api-key (here the cookie carries no canary at all)
+        g.decide(Info.of("GET", "/app").ip("203.0.113.20").header("x-api-key", "ck_dp_bravo_conformance_7Qx")
+                .header("Sec-Fetch-Site", "Same-Origin"));
+        g.decide(Info.of("GET", "/old-admin").ip("203.0.113.21"));
+        assertTrue(d.drain(5000));
+        assertEquals(2, f.calls.size());
+        Fake.Call canary = f.calls.get(0).json.get("decoyId").equals("dp-b") ? f.calls.get(0) : f.calls.get(1);
+        Fake.Call route = canary == f.calls.get(0) ? f.calls.get(1) : f.calls.get(0);
+        assertEquals(Map.of("fetchSite", "same-origin", "presentedHeader", "x-api-key", "presentedScheme", "plain"), canary.json.get("request"), canary.body);
+        assertEquals("decoy-admin", route.json.get("decoyId"));
+        assertTrue(!route.json.containsKey("request"), route.body);
+        assertTrue(errs.isEmpty(), errs.toString());
+    }
+
     @Test
     void decoyOutstandingCap() throws Exception {
         Fake f = new Fake();

@@ -33,6 +33,9 @@ public final class Info {
     /** the adapter did not read the body whole (past maxRead, a content encoding, a part it could not inspect) or read it
      *  the wrong way, and an operator disable toggle dropped that mark: a slammed body-reading rule still refuses it */
     boolean bodyUnread;
+    /** failClosedUnknownLength (AUTO-SEC-W11D2 5): the adapter saw body evidence (a Content-Type, a Transfer-Encoding) with
+     *  no Content-Length and got no bytes (an earlier reader drained an HTTP/2 stream): read by the core only with the option on */
+    boolean lengthUnknown;
 
     private Info() {}
 

@@ -693,6 +693,18 @@ def _body_declared(headers):
     return (n is not None and n > 0) or bool(isinstance(te, str) and te.strip())
 
 
+def _mark_length_unknown(info, headers, views):
+    """fail_closed_unknown_length (AUTO-SEC-W11D2 3): no Content-Length and no Transfer-Encoding, yet a Content-Type says
+    the request has a body, and no bytes reached the guard (an earlier reader consumed it: HTTP/2, an upstream parser):
+    the body is of unknown length. Only a flag: the guard reads it only with the option on."""
+    if views is UNINSPECTABLE or views:
+        return
+    if str(headers.get("content-length") or "").strip(" \t") or str(headers.get("transfer-encoding") or "").strip(" \t"):
+        return
+    if str(headers.get("content-type") or "").strip():
+        info["length_unknown"] = True
+
+
 def _set_body(info, views, unread, unscanned=False):
     if views is UNINSPECTABLE:
         info["body"] = UNINSPECTABLE
@@ -864,6 +876,8 @@ def asgi_middleware(guard, app):
                     if not body and _body_declared(headers):
                         unscanned = True  # as above: a declared body that gave no bytes was never scanned
             _set_body(info, views, unread, unscanned)
+            if kind:
+                _mark_length_unknown(info, headers, views)
             d = guard.decide(info)
         except Exception as e:  # fail open
             guard._on_error(e)
@@ -905,7 +919,9 @@ def _headers_from_environ(env):
     # the WSGI server already merged repeated headers into one HTTP_* value (most join them with ",")
     h = {}
     for k, v in env.items():
-        if k.startswith("HTTP_"):
+        # a client header "Content_Length" / "Content_Type" folds to HTTP_CONTENT_LENGTH / HTTP_CONTENT_TYPE: the length
+        # and type come only from the real CONTENT_LENGTH / CONTENT_TYPE (AUTO-SEC-W11D2 4)
+        if k.startswith("HTTP_") and k not in ("HTTP_CONTENT_LENGTH", "HTTP_CONTENT_TYPE"):
             h[k[5:].replace("_", "-").lower()] = v
     if env.get("CONTENT_TYPE"):
         h["content-type"] = env["CONTENT_TYPE"]
@@ -1018,6 +1034,8 @@ def info_from_environ(guard, env, read_body=None, read_all=None):
                 data, whole = got
                 views, unread, unscanned = body_info_opaque(kind, enc, data, whole, headers.get("content-type"), guard._max_read)
     _set_body(info, views, unread, unscanned)
+    if kind:
+        _mark_length_unknown(info, headers, views)
     return info
 
 

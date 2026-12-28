@@ -296,3 +296,37 @@ fn no_location_and_no_injection() {
     let ev = { let mut ev = e.clone(); ev.decoy_kind = Some("honey".into()); ev };
     assert!(!to_avad(&ev, &AvadOptions::default()).to_json().contains("placement"));
 }
+
+// W12A: conformance/decoy-presented-cases.json guard[]: a canary hit names the header that presented it (ASCII lower-case)
+// and its scheme, and the hit is the strongest match (a header a browser cannot send, then Basic, then a cookie or a
+// CORS-safelisted header; a tie keeps the first in credential_headers order). The canary-location replay above compares
+// inspect() without header / scheme (its vectors predate them); these vectors pin them.
+#[test]
+fn w12a_decoy_presented_guard_vectors_replay() {
+    let p = concat!(env!("CARGO_MANIFEST_DIR"), "/../conformance/decoy-presented-cases.json");
+    let dp = json_parse(&std::fs::read_to_string(p).expect("conformance/decoy-presented-cases.json is in the repo")).unwrap();
+    let canaries: Vec<Canary> = dp.get("defaults").unwrap().get("canaries").unwrap().as_array().unwrap().iter().map(|c| Canary { decoy_id: st(c.get("decoyId")).unwrap(), sha256: st(c.get("sha256")).unwrap(), location: None }).collect();
+    let guard = dp.get("guard").unwrap().as_array().unwrap();
+    assert!(guard.len() >= 10);
+    for c in guard {
+        let id = st(c.get("id")).unwrap();
+        let cred = c.get("credentialHeaders").map(|v| v.as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect::<Vec<_>>());
+        let d = DecoyGuard::new(DecoyOptions { canaries: canaries.clone(), credential_headers: cred, ..Default::default() });
+        let headers = c.get("headers").unwrap().as_object().unwrap().iter().map(|(k, v)| (k.to_lowercase(), v.as_str().unwrap().to_string())).collect();
+        let got = d.inspect(&Info { method: "GET".into(), url: "/app".into(), headers, ip: "203.0.113.9".into(), ..Default::default() });
+        match c.get("hit") {
+            Some(JsValue::Null) | None => assert!(got.is_none(), "{}: {:?}", id, got),
+            Some(want) => {
+                let g = got.unwrap_or_else(|| panic!("{}: no hit", id));
+                assert_eq!(g.kind, "canary", "{}", id);
+                assert_eq!(
+                    (g.decoy_id.as_str(), g.header.as_deref(), g.scheme),
+                    (st(want.get("decoyId")).unwrap().as_str(), st(want.get("header")).as_deref(), st(want.get("scheme")).as_deref()),
+                    "{}",
+                    id
+                );
+                assert_eq!(g.basic, g.scheme == Some("basic"), "{}: basic only for a Basic credential", id);
+            }
+        }
+    }
+}

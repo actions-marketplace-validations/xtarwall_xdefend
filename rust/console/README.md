@@ -69,7 +69,10 @@ already attached to a live guard" (it fails loudly; no guard runs without its re
 ## Decoy touches
 
 `DecoyReporter` sends one signed report per decoy touch to the report URL from your decoy mint response. It signs with
-header `x-xtarwall-signature` and the RAW trip key. The body is `v, orgId, decoyId, tripId, observedAt, source`.
+header `x-xtarwall-signature` and the RAW trip key. The body is `v, orgId, decoyId, tripId, observedAt, source`, then
+an optional `request` object (left out when empty): the request's `fetchSite` / `fetchMode` (Sec-Fetch-Site /
+Sec-Fetch-Mode, known values only) and, for a canary, `presentedHeader` / `presentedScheme` (the header and scheme that
+presented it, from `DecoyHit::header` / `scheme`).
 
 ```rust,no_run
 # let info = xdefend::Info::default();
@@ -80,7 +83,8 @@ let decoys = xdefend_console::DecoyReporter::new(xdefend_console::DecoyOptions {
     ..Default::default()
 })
 .unwrap();
-// where your decoy guard reports a hit:
+// where your decoy guard reports a hit (`hit` from DecoyGuard::inspect; from_hit adds a canary's header + scheme):
+// decoys.trip(&hit.decoy_id, &xdefend_console::DecoyTouch::from_hit(&info, &hit));
 decoys.trip("decoy-id", &xdefend_console::DecoyTouch::from_info(&info));
 ```
 
@@ -90,8 +94,9 @@ Caps:
   are held, 312 per /24 or /48 and 500 per /16 or /32.
 - At most 256 reports outstanding, 16 per /24 or /48 and 25 per /16 or /32. The last 16 slots go only to a network with
   none open.
-- A touch past a full window table is sent uncoalesced, rate-bounded: 2/s (burst 4) per network, 50/s in all, plus a
-  10/s reserve for a quiet network.
+- A touch past a full window table is sent uncoalesced, rate-bounded: 10/s (burst 20) per /16 or /32 (checked first),
+  2/s (burst 4) per /24 or /48, 50/s in all, plus a 10/s reserve for a quiet network's first touch (its /16 or /32
+  quiet too), of which one /16 or /32 takes at most 1/s.
 - At most 4 retries within 20 s, honouring Retry-After, with the same trip id. At most 100 reports wait to retry.
 
 ## Tests

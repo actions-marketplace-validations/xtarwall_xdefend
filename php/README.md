@@ -254,7 +254,8 @@ guard object lives across requests there and already keeps the tables.
   A source whose 429 hold is refused at a cap keeps its own repeat-match window, so that source (and only it) still
   gets 429 while its window is at the `matches` threshold, with `Retry-After` set to when it drops below. There is no
   shared bucket for a record or a network: a full hold table never turns away an unrelated clean visitor.
-- **Never turns the guard off:** a record file over 256 KiB, unreadable or corrupt is treated as empty (`onError` told
+- **Never turns the guard off:** a record file over 256 KiB, empty (a record is never written empty, so an empty one is
+  what an OS crash can leave of a delayed-allocation write), unreadable or corrupt is treated as empty (`onError` told
   once a day) and the next write replaces it. A temp file left by a worker killed mid-write is swept after 5 minutes. If
   the default folder is refused (on a shared host another local user can pre-create `/tmp/xdefend-<your uid>`), a
   second default (`xdefend-<uid>-<hash of the app root>`) is used, then `~/.cache/xdefend` in your own home folder
@@ -575,6 +576,10 @@ $reporter = new XDefend\Console\Reporter(['consoleUrl' => 'https://<your console
 $guard = XDefend\XDefend::create(['reporter' => $reporter, 'trap' => ['slam' => true], 'sharedState' => true]);
 $decoys = new XDefend\Console\DecoyReporter(['reportUrl' => 'https://<your console>/...', 'orgId' => '<uuid>', 'tripKey' => '<base64url>']);
 $decoys->trip('decoy-id', ['ip' => $ip, 'headers' => $headers, 'method' => 'GET', 'url' => $_SERVER['REQUEST_URI']]);
+// the live guard never reports a hit itself: a wrapper that checks canaries reports with presented(), and passes the
+// request's headers (Sec-Fetch-Site / Sec-Fetch-Mode) so the console can tell a coerced browser from a script
+$info = ['ip' => $ip, 'headers' => $headers, 'method' => $_SERVER['REQUEST_METHOD'], 'url' => $_SERVER['REQUEST_URI']];
+if (($hit = $decoyGuard->inspect($info)) !== null) $decoys->trip($hit['decoyId'], XDefend\DecoyGuard::presented($info, $hit));
 ```
 
 Requires `xtarwall/xdefend` >= 0.1.11 and ext-curl. The guard's calls only queue; the reporter sends at **shutdown,
@@ -590,14 +595,18 @@ gate (one pull per `pullSeconds` for the whole app), the answer watermarks, the 
 a rule, action and source is sent, repeats inside `coalesceMs` are counted there and sent later as one batch), the retry
 queue (same event id) and the drop counts, each under its record lock with no network call inside it. Caps: 5,000
 sources waiting, 312 per /24 | /48 and 500 per /16 | /32, 256 trap events, 256 retries; decoys: 256 outstanding (16 per
-/24 | /48, 25 per /16 | /32, the last 16 for quiet networks), 5,000 coalescing windows, windowless touches 2/s per
-network (burst 4), 50/s in all, 10/s quiet reserve.
+/24 | /48, 25 per /16 | /32, the last 16 for quiet networks), 5,000 coalescing windows, windowless touches 10/s per
+/16 | /32 (burst 20, checked first), 2/s per /24 | /48 (burst 4), 50/s in all, 10/s quiet reserve (the /24 | /48 and its
+/16 | /32 both quiet; at most 1/s of it per /16 | /32). A decoy trip body may carry `request` (Sec-Fetch-Site / -Mode and,
+for a canary, `presentedHeader` / `presentedScheme` from `DecoyGuard::presented($info, $hit)`).
 
 **Long-running servers** (RoadRunner, Swoole / OpenSwoole, FrankenPHP worker mode, ReactPHP, AMPHP): one guard and
 reporter live for many requests and shutdown runs only when the worker exits, so call `$guard->drain(0.5)` (or a
 timer) after each response; `sharedState` may stay off there (state lives in the object).
 
 **Register the guard first** (0.1.10 item 21; `prepend.php` already runs before the app). PHP itself reads the whole request body before any PHP code runs, and the guard reads `php://input` from its start, so code that ran earlier cannot hide part of a body from it; a multipart body is read from what PHP parsed. The other ports' guards see only the bytes still unread when they run, so there mounting them outermost matters.
+
+**`'failClosedUnknownLength' => true`** (opt-in, default off; 0.1.10 item 21): with it on, while a slammed body-reading rule is active, a request body with no Content-Length (a `Transfer-Encoding` header, or a non-empty body with neither header, as HTTP/2 can send) is treated as not read whole and refused (403, rule `body.unscanned`), so a chunked body that earlier code may have partly read never passes as inspected. Use it when the guard cannot be mounted outermost; clients that send such bodies to a slammed route get 403 until the slam ends. Off, nothing changes. The same switch and the same answers in all 8 ports (shared vectors `ul-*` in `conformance/slam-cases.json`). A `Transfer-Encoding` header counts as an unknown length even when a Content-Length is also sent (RFC 9112: Transfer-Encoding wins), and a Content-Length counts only as plain ASCII digits (space or tab around them allowed): a sign, a list, other digits or a line break make it unknown too.
 
 ## How it reads the body
 

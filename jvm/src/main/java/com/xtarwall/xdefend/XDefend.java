@@ -8,6 +8,7 @@ import java.io.InputStream;
 import java.io.PrintStream;
 import java.io.SequenceInputStream;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -101,7 +102,7 @@ public final class XDefend {
     // ---- options in force --------------------------------------------------------------------------------------------
 
     final Mode localMode;
-    final boolean allowBlock, hints, inspectBody, rlOn, tooLargeOn, encodingOn, uninspectOn, unscannedOn, strictUploads;
+    final boolean allowBlock, hints, inspectBody, rlOn, tooLargeOn, encodingOn, uninspectOn, unscannedOn, strictUploads, failClosedUnknownLength;
     final List<Rules.Rule> rules = new ArrayList<>();
     final DecoyGuard decoys;
     /** contain hooks (null = off) and the contain tarpit (null = off); see {@link Trap} */
@@ -183,6 +184,7 @@ public final class XDefend {
         uninspectOn = !off.contains(UNINSPECTABLE);
         unscannedOn = !off.contains(UNSCANNED);
         strictUploads = o.strictUploads;
+        failClosedUnknownLength = o.failClosedUnknownLength;
         for (Rules.Rule r : Rules.ALL) if (!off.contains(r.id)) rules.add(r);
         rlOn = !o.rateLimitOff;
         rlMatches = clamp(o.rlMatches, RL_MATCHES);
@@ -374,6 +376,34 @@ public final class XDefend {
             return null;
         }
         return new AvadIdentity(r.kind(), r.hash(), r.hashKeyId());
+    }
+
+    static final List<String> FETCH_SITES = Collections.unmodifiableList(Arrays.asList("cross-site", "same-site", "same-origin", "none"));
+    static final List<String> FETCH_MODES = Collections.unmodifiableList(Arrays.asList("cors", "navigate", "no-cors", "same-origin", "websocket"));
+    static final List<String> PRESENTED_SCHEMES = Collections.unmodifiableList(Arrays.asList("basic", "bearer", "token", "plain"));
+
+    /** trimmed (JS whitespace) and ASCII-lower-cased; "" for null (console.js asciiLowerTrim) */
+    static String asciiLowerTrim(String v) { return v == null ? "" : Js.asciiLower(Js.jsTrim(v)); }
+
+    /** ^[a-z0-9-]{1,64}$, by hand */
+    static boolean presentedHeaderOk(String h) {
+        if (h.isEmpty() || h.length() > 64) return false;
+        for (int i = 0; i < h.length(); i++) {
+            char c = h.charAt(i);
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return false;
+        }
+        return true;
+    }
+
+    /** a decoy_hit with its request verdict, built as console.js requestMeta: Sec-Fetch-Site / Sec-Fetch-Mode trimmed,
+     *  lower-cased and only a known value; the presented header only when it is [a-z0-9-]{1,64} after that, its scheme
+     *  only with it and only a known one. Only allowlisted values reach the event (an onEvent sink never sees free text). */
+    static Event withRequestMeta(Event e, Info info, String presentedHeader, String presentedScheme) {
+        String site = asciiLowerTrim(info.headers.get("sec-fetch-site")), mode = asciiLowerTrim(info.headers.get("sec-fetch-mode"));
+        String ph = asciiLowerTrim(presentedHeader), sc = asciiLowerTrim(presentedScheme);
+        boolean keepHeader = presentedHeaderOk(ph);
+        return e.withRequestMeta(FETCH_SITES.contains(site) ? site : "", FETCH_MODES.contains(mode) ? mode : "",
+                keepHeader ? ph : "", keepHeader && PRESENTED_SCHEMES.contains(sc) ? sc : "");
     }
 
     Event buildEvent(String type, String action, String ruleId, String ref, Info info) {
@@ -1006,6 +1036,55 @@ public final class XDefend {
     // ---- decide ------------------------------------------------------------------------------------------------------
 
     /** the body views an adapter hands decide: each checked whole and on its own; uninspectable = read the wrong way */
+    /** failClosedUnknownLength (0.1.10 item 21; guard.js unknownLength; W11D-3 order): a Transfer-Encoding header = unknown, even with a Content-Length (RFC 9112); else a Content-Length counts only as ASCII digits 0-9 (space / tab around them allowed), anything else = unknown, with or without a body; else a non-empty body
+     *  (text, bytes, a JSON object with a key or a non-empty array, views). Never throws. */
+    static boolean unknownLength(Info info) {
+        if (info.lengthUnknown) return true; // an adapter saw body evidence, no length and no bytes (a drained stream)
+        try {
+            if (!ows(info.headers.get("transfer-encoding")).isEmpty()) return true;
+            String cl = ows(info.headers.get("content-length"));
+            if (!cl.isEmpty()) {
+                for (int i = 0; i < cl.length(); i++) {
+                    char c = cl.charAt(i);
+                    if (c < '0' || c > '9') return true;
+                }
+                return false;
+            }
+            Object b = info.body;
+            if (b == null) return false;
+            if (b instanceof BodyViews) return ((BodyViews) b).uninspectable || !((BodyViews) b).views.isEmpty();
+            if (b instanceof byte[]) return ((byte[]) b).length > 0;
+            if (b instanceof Info.JsonText) {
+                String t = ((Info.JsonText) b).text;
+                try {
+                    return nonEmptyDoc(Js.jsonParse(t));
+                } catch (Exception e) {
+                    return !t.isEmpty();
+                }
+            }
+            return nonEmptyDoc(b);
+        } catch (RuntimeException e) {
+            return true;
+        }
+    }
+
+    private static boolean nonEmptyDoc(Object v) {
+        if (v == null || v == Js.NULL) return false;
+        if (v instanceof String) return !((String) v).isEmpty();
+        if (v instanceof Js.JsObject) return ((Js.JsObject) v).size() > 0;
+        if (v instanceof java.util.Map) return !((java.util.Map<?, ?>) v).isEmpty();
+        if (v instanceof java.util.Collection) return !((java.util.Collection<?>) v).isEmpty();
+        return true;
+    }
+
+    private static String ows(String s) {
+        if (s == null) return "";
+        int a = 0, z = s.length();
+        while (a < z && (s.charAt(a) == ' ' || s.charAt(a) == '\t')) a++;
+        while (z > a && (s.charAt(z - 1) == ' ' || s.charAt(z - 1) == '\t')) z--;
+        return s.substring(a, z);
+    }
+
     static final class BodyViews {
         final List<Object> views;
         final boolean uninspectable;
@@ -1077,7 +1156,8 @@ public final class XDefend {
                 blockIp(i.ip, blockMs);
             }
             final Info fi = i;
-            emit(() -> buildEvent("decoy_hit", "blocked", "", id, fi, "honey"));
+            // a honey read carries the reading request's Fetch-Metadata, never a presented header / scheme
+            emit(() -> withRequestMeta(buildEvent("decoy_hit", "blocked", "", id, fi, "honey"), fi, null, null));
             if (mode() == Mode.BLOCK) containFor("honey_record", i, id, "record", false);
             return id;
         } catch (RuntimeException | StackOverflowError e) {
@@ -1170,8 +1250,12 @@ public final class XDefend {
                 final String decoyKind = hit.kind;
                 // decoyLocation: a canary only, and only a value on the list (checked again here: nothing else reaches an event)
                 final String loc = "canary".equals(hit.kind) && hit.location != null && DecoyGuard.CANARY_LOCATIONS.contains(hit.location) ? hit.location : null;
-                emit(() -> loc == null ? buildEvent("decoy_hit", "blocked", "", decoyId, info, decoyKind)
-                        : buildEvent("decoy_hit", "blocked", "", decoyId, info, decoyKind).withDecoyLocation(loc));
+                // the request verdict (Fetch-Metadata; for a canary, the header + scheme that presented it) rides on the
+                // event for DecoyReporter.trip(Event), as guard.js passes presented(info, hit) to decoys.report
+                final boolean canaryHit = "canary".equals(hit.kind);
+                final String ph = canaryHit ? hit.header : null, ps = canaryHit ? hit.scheme : null;
+                emit(() -> withRequestMeta(loc == null ? buildEvent("decoy_hit", "blocked", "", decoyId, info, decoyKind)
+                        : buildEvent("decoy_hit", "blocked", "", decoyId, info, decoyKind).withDecoyLocation(loc), info, ph, ps));
                 if (blocking) containFor(hit.kind.equals("route") ? "decoy_route" : "canary_key", info, decoyId, hit.kind, hit.basic);
                 // TARPIT: decoy routes only, never a canary's 401
                 if (hit.kind.equals("route")) return new Decision(DECOY_ROUTE, null, blocking && tarpit != null);
@@ -1238,6 +1322,8 @@ public final class XDefend {
         boolean bodyCut = false;
         if (slamBody && inspectBody && !isViews && info.body != null) bodyCut = Rules.context(info, true, maxBody).truncated;
         if (slamBody && inspectBody && info.bodyUnread) bodyCut = true;
+        // failClosedUnknownLength on (default off): a body of unknown length is unread (guard.js bodyCut)
+        if (slamBody && inspectBody && failClosedUnknownLength && unknownLength(info)) bodyCut = true;
         Rules.Rule r = null;
         boolean forced = false;
         if (!blocking && !forcedRules.isEmpty()) {
@@ -1319,6 +1405,7 @@ public final class XDefend {
         final Map<String, List<String>> headers = new LinkedHashMap<>();
         InputStream body;
         long contentLength = -1;
+        boolean bodyConsumed;
         Object native_;
         String charset;
         final List<String> pathViews = new ArrayList<>();
@@ -1359,6 +1446,13 @@ public final class XDefend {
         /** the body stream and its declared length (-1 unknown, 0 = no body) */
         public Request body(InputStream in, long contentLength) { body = in; this.contentLength = contentLength; return this; }
 
+        /**
+         * the body was consumed before the guard (a servlet getReader() called upstream, so getInputStream() throws):
+         * pass body(null, declared length) with this. A declared length over 0 is then unread for a slammed body rule
+         * (as a short body is); with no length, only under failClosedUnknownLength (W11D-5)
+         */
+        public Request bodyConsumed() { bodyConsumed = true; return this; }
+
         /** the framework's request object, handed to Options.ipOf */
         public Request nativeRequest(Object r) { native_ = r; return this; }
 
@@ -1385,6 +1479,7 @@ public final class XDefend {
         List<BodyPart> parts;
         boolean tarpit;
         boolean partUnscanned; // a multipart part the scanner could not fully inspect, or a read that failed part way
+        long seen = -1; // bytes the guard got from the body stream (-1 = not read to its end: past the cap, a read error)
 
         /** true = the answer from {@link XDefend#answer} should go out after one tarpit wait (see Decision#tarpit) */
         public boolean tarpit() { return tarpit; }
@@ -1521,6 +1616,14 @@ public final class XDefend {
             List<String> xff = r.headers.get("x-forwarded-for");
             info.ip(ipFrom(stripPort(r.peer), xff == null ? "" : String.join(", ", xff)));
         }
+        // W11D-5: no body stream for a request that declares one (consumed upstream, or a custom Request built that way).
+        // A declared length over 0 that gave no bytes is unread by default, as a short body is below; a body of unknown
+        // length is unread only under failClosedUnknownLength and only when the adapter says it was consumed (a custom
+        // Request with no body() call has no stream and length -1: a GET, never refused for that). W11D-6: the consumed
+        // mark ALONE decides, no Content-Type / Transfer-Encoding test (HTTP/2 needs neither, so an attacker omits both);
+        // refusing a genuinely empty consumed POST is the cost the operator opted into with the option
+        if (inspectBody && r.body == null && r.contentLength != 0
+                && (r.contentLength > 0 || failClosedUnknownLength && r.bodyConsumed)) info.bodyUnread = true;
         if (!inspectBody || r.body == null || r.contentLength == 0) return ins;
         String ct = r.first("content-type");
         List<String> ce = r.headers.get("content-encoding");
@@ -1567,6 +1670,18 @@ public final class XDefend {
             onError(e); // fail open: the body is put back whatever happened
             bv = null;
             unread = "";
+            // failClosedUnknownLength on (default off): a body the guard failed to read is unread for a slammed body rule
+            if (failClosedUnknownLength) info.bodyUnread = true;
+        }
+        // AUTO-SEC-W11D2 5, a body consumed before the guard (an HTTP/2 or HTTP/1 stream an earlier reader drained). A
+        // declared length that gave fewer bytes is unread BY DEFAULT (W11D-5, parity with every other port: a slammed body
+        // rule refuses a body it could not read whole). Under failClosedUnknownLength (default off), with no length at all,
+        // a body the request shows (a Content-Type, ANY of its values (W11D-6), or a Transfer-Encoding) that gave no bytes
+        // is of unknown length; a bodyless HTTP/2 request (no Content-Type) stays allowed
+        if (ins.seen >= 0) {
+            boolean te = r.headers.containsKey("transfer-encoding");
+            if (r.contentLength > 0 && ins.seen < r.contentLength) info.bodyUnread = true;
+            else if (failClosedUnknownLength && r.contentLength < 0 && ins.seen == 0 && (te || anyContentType(r))) info.lengthUnknown = true;
         }
         ins.uninspectable = bv != null && bv.uninspectable;
         if (bv != null && (!bv.views.isEmpty() || bv.uninspectable)) info.body = bv;
@@ -1598,6 +1713,14 @@ public final class XDefend {
         };
     }
 
+    /** W11D-6: any Content-Type value that is not blank (every value, not only the first: a blank first value never hides
+     *  a real one) */
+    static boolean anyContentType(Request r) {
+        List<String> v = r.headers.get("content-type");
+        if (v != null) for (String c : v) if (c != null && !Js.trimSet(c, " \t").isEmpty()) return true;
+        return false;
+    }
+
     private Object[] readPlain(Inspection ins, String kind, String enc, InputStream in, String ct) {
         byte[] buf = new byte[Math.min(maxRead + 1, 64 << 10)];
         int n = 0;
@@ -1617,6 +1740,7 @@ public final class XDefend {
         }
         byte[] data = java.util.Arrays.copyOf(buf, n);
         boolean whole = err == null && n <= maxRead;
+        if (whole) ins.seen = n;
         ins.head = data;
         ins.whole = whole;
         ins.replay = new SequenceInputStream(new ByteArrayInputStream(data), rest);
@@ -1650,6 +1774,7 @@ public final class XDefend {
             ins.partUnscanned = true;
         }
         ins.replay = new SequenceInputStream(sp.reader(), rest);
+        if (!over && !ins.partUnscanned) ins.seen = scan.seen;
         if (over) return new Object[] {new BodyViews(null, false), (strictUploads && !tooLargeOn && unscannedOn) ? "unscanned" : "too-large"}; // stopped at maxUpload: strict + body.too-large off still fails closed (F5 sibling)
         scan.feed(buf, 0, true);
         if (scan.seen == 0) return new Object[] {new BodyViews(null, false), ""};

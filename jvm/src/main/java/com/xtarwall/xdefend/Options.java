@@ -26,6 +26,7 @@ public final class Options {
     int proxyHops;
     int maxSources;
     boolean strictUploads;
+    boolean failClosedUnknownLength;
     boolean hints = true;
     DoubleSupplier now;
     Consumer<Throwable> onError;
@@ -106,6 +107,14 @@ public final class Options {
      * through. Default off: such a part passes un-scanned and uploads keep working. Does nothing when inspectBody is off.
      */
     public Options strictUploads(boolean b) { strictUploads = b; return this; }
+
+    /**
+     * Fail closed on an unknown length (default false, 0.1.10 item 21): while a slammed body-reading rule is active, a
+     * request body whose length nothing declares (a Transfer-Encoding header, even with a Content-Length; a
+     * Content-Length that is not plain ASCII digits; or a non-empty body with neither header, as HTTP/2 can send) is
+     * treated as not read whole (403, rule body.unscanned): code that ran before the guard may have consumed part of it.
+     */
+    public Options failClosedUnknownLength(boolean b) { failClosedUnknownLength = b; return this; }
 
     /** false = never print the one-time hint line. */
     public Options hints(boolean b) { hints = b; return this; }

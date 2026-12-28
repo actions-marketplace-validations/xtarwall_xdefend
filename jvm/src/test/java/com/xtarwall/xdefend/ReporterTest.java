@@ -115,13 +115,18 @@ class ReporterTest {
             Fake rep = new Fake();
             Options o = new Options().reporter(rep).hints(false).rateLimitOff()
                     .trap(new Trap().slam(!Boolean.FALSE.equals(op.get("slam"))).caseSensitivePaths(Boolean.TRUE.equals(op.get("caseSensitivePaths"))))
-                    .strictUploads(Boolean.TRUE.equals(op.get("strictUploads")));
+                    .strictUploads(Boolean.TRUE.equals(op.get("strictUploads")))
+                    .failClosedUnknownLength(Boolean.TRUE.equals(op.get("failClosedUnknownLength")));
             if (Boolean.FALSE.equals(op.get("allowBlock"))) o.allowBlock(false);
             XDefend g = XDefend.create(o);
             Map<String, Object> ans = new LinkedHashMap<>();
             ans.put("slam", toJava(d.get("slams")));
             rep.sink.apply(ans);
             Info info = Info.of((String) rq.get("method"), (String) rq.get("url")).header("user-agent", "slam-conformance/1").ip("203.0.113.9");
+            if (rq.get("headers") instanceof Js.JsObject) { // request.headers (ul-* vectors)
+                Js.JsObject hs = (Js.JsObject) rq.get("headers");
+                for (String k : hs.keys) info.header(k, (String) hs.get(k));
+            }
             Object body = rq.get("body");
             if (body instanceof String) info.body((String) body);
             else if (body != null) info.jsonBody(Js.jsonStringify(body)); // a parsed body, its key order kept
@@ -395,6 +400,69 @@ class ReporterTest {
         XDefend.Inspection ins3 = g.inspect(new XDefend.Request("POST", "/pay").header("content-type", List.of("application/octet-stream"))
                 .body(new java.io.ByteArrayInputStream(txt), txt.length).peer("203.0.113.9"));
         assertNull(g.answer(ins3));
+    }
+
+    /** W11D-4 (AUTO-SEC-W11D2 5) + W11D-5: a body an earlier reader drained is unread for a slammed body rule: a declared
+     *  length that gave fewer bytes BY DEFAULT (parity with every other port), no length at all under
+     *  failClosedUnknownLength only (any Content-Type value is evidence); a bodyless HTTP/2 request (no Content-Type) is
+     *  never refused */
+    @Test
+    void drainedBodyIsUnreadDeclaredByDefaultUnknownUnderTheOption() {
+        for (boolean on : new boolean[] {true, false}) {
+            Fake rep = new Fake();
+            XDefend g = XDefend.create(new Options().reporter(rep).hints(false).failClosedUnknownLength(on).trap(new Trap().slam(true)));
+            rep.apply(slams("{\"id\":\"" + SLAM_ID + "\",\"seconds\":3600,\"ruleId\":\"money.negative-amount\",\"method\":\"POST\"}"));
+            for (String ct : List.of("application/json", "application/x-www-form-urlencoded", "multipart/form-data; boundary=xb")) {
+                for (long cl : new long[] {-1, 40}) {
+                    XDefend.Request q = new XDefend.Request("POST", "/pay").header("content-type", List.of(ct));
+                    if (cl >= 0) q.header("content-length", List.of(String.valueOf(cl))); // as the servlet container reports it
+                    XDefend.Inspection ins = g.inspect(q.body(new java.io.ByteArrayInputStream(new byte[0]), cl).peer("203.0.113.9"));
+                    Response r = g.answer(ins);
+                    assertEquals(on || cl > 0 ? Integer.valueOf(403) : null, r == null ? null : r.status(), ct + " cl " + cl + " option " + on);
+                }
+            }
+            // a bodyless HTTP/2 request: no Content-Type, no length, no bytes
+            XDefend.Inspection bare = g.inspect(new XDefend.Request("POST", "/pay")
+                    .body(new java.io.ByteArrayInputStream(new byte[0]), -1).peer("203.0.113.9"));
+            assertNull(g.answer(bare), "no evidence, option " + on);
+            // W11D-6: EVERY Content-Type value is evidence, not only the first (a blank first value hid a real second one)
+            XDefend.Inspection two = g.inspect(new XDefend.Request("POST", "/pay").header("content-type", List.of(" ", "application/json"))
+                    .body(new java.io.ByteArrayInputStream(new byte[0]), -1).peer("203.0.113.9"));
+            Response r2 = g.answer(two);
+            assertEquals(on ? Integer.valueOf(403) : null, r2 == null ? null : r2.status(), "blank first Content-Type, option " + on);
+            // a whole benign body with its length still passes
+            byte[] ok = "{\"amount\":5}".getBytes(StandardCharsets.UTF_8);
+            XDefend.Inspection whole = g.inspect(new XDefend.Request("POST", "/pay").header("content-type", List.of("application/json"))
+                    .header("content-length", List.of(String.valueOf(ok.length)))
+                    .body(new java.io.ByteArrayInputStream(ok), ok.length).peer("203.0.113.9"));
+            assertNull(g.answer(whole), "whole body, option " + on);
+        }
+    }
+
+    /** W11D-5 (REVIEW-XD-PR118 LOW, XDefend.java:1577): a Request with no body stream that declares a length (consumed
+     *  upstream) is unread for a slammed body rule: a length over 0 by default; no length only when the adapter marks it
+     *  consumed and failClosedUnknownLength is on; a plain request with no body() call (a GET) is never refused */
+    @Test
+    void noBodyStreamWithADeclaredLengthIsUnread() {
+        for (boolean on : new boolean[] {true, false}) {
+            Fake rep = new Fake();
+            XDefend g = XDefend.create(new Options().reporter(rep).hints(false).failClosedUnknownLength(on).trap(new Trap().slam(true)));
+            rep.apply(slams("{\"id\":\"" + SLAM_ID + "\",\"seconds\":3600,\"ruleId\":\"money.negative-amount\",\"method\":\"POST\"}"));
+            XDefend.Request declared = new XDefend.Request("POST", "/pay").header("content-type", List.of("application/json"))
+                    .header("content-length", List.of("40")).body(null, 40).peer("203.0.113.9");
+            Response r = g.answer(g.inspect(declared));
+            assertEquals(Integer.valueOf(403), r == null ? null : r.status(), "declared 40, no stream, option " + on);
+            XDefend.Request consumed = new XDefend.Request("POST", "/pay").header("content-type", List.of("application/json"))
+                    .header("transfer-encoding", List.of("chunked")).body(null, -1).bodyConsumed().peer("203.0.113.9");
+            r = g.answer(g.inspect(consumed));
+            assertEquals(on ? Integer.valueOf(403) : null, r == null ? null : r.status(), "consumed, no length, option " + on);
+            assertNull(g.answer(g.inspect(new XDefend.Request("POST", "/pay").peer("203.0.113.9"))), "no body() call, option " + on);
+            // W11D-6 (AUTO-SEC-W11D2 8): consumed with no Content-Type, no Transfer-Encoding (HTTP/2 needs neither): under the
+            // option the consumed mark alone makes it unread (b1e2ad0 let it through); option off, unchanged
+            r = g.answer(g.inspect(new XDefend.Request("POST", "/pay").body(null, -1).bodyConsumed().peer("203.0.113.9")));
+            assertEquals(on ? Integer.valueOf(403) : null, r == null ? null : r.status(), "consumed, no evidence, option " + on);
+            assertNull(g.answer(g.inspect(new XDefend.Request("POST", "/pay").body(null, 0).peer("203.0.113.9"))), "no body, option " + on);
+        }
     }
 
     @Test

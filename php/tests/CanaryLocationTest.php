@@ -88,7 +88,13 @@ T::test('canary location: every hit vector replays through the real guard (inspe
     $c = canary_loc_cases();
     foreach ($c['hits'] as $h) {
         $decoys = new DecoyGuard(['routes' => $h['routes'] ?? [], 'canaries' => canary_loc_cfg($h['canaries'])]);
-        T::eq($h['inspect'], $decoys->inspect($h['request']), $h['id'] . ': inspect');
+        // the vectors predate the canary hit's header / scheme (pinned by conformance/decoy-presented-cases.json): compared
+        // without them
+        $got = $decoys->inspect($h['request']);
+        if ($got !== null) {
+            unset($got['header'], $got['scheme']);
+        }
+        T::eq($h['inspect'], $got, $h['id'] . ': inspect');
         $events = [];
         $d = canary_loc_guard($decoys, $events)->decide($h['request']);
         $r = $d['respond'] ?? null;
@@ -115,7 +121,7 @@ T::test('canary location: no location = no location keys on the hit, the event o
     $v = 'acme_NOLOC_1234567890';
     $decoys = new DecoyGuard(['canaries' => [['decoyId' => 'd', 'sha256' => DecoyGuard::canarySha256($v)]]]);
     $req = ['method' => 'GET', 'url' => '/', 'headers' => ['authorization' => 'Bearer ' . $v], 'ip' => '203.0.113.9'];
-    T::eq(['decoyId' => 'd', 'kind' => 'canary'], $decoys->inspect($req));
+    T::eq(['decoyId' => 'd', 'kind' => 'canary', 'header' => 'authorization', 'scheme' => 'bearer'], $decoys->inspect($req));
     $events = [];
     canary_loc_guard($decoys, $events)->decide($req);
     T::ok(!array_key_exists('decoyLocation', $events[0]), 'no decoyLocation');
@@ -145,7 +151,7 @@ T::test('canary location: DecoyGuard::mintCanaries rules', static function (): v
     T::eq(5 + 16, strlen(DecoyGuard::mintCanaries(['db_row'], ['prefix' => 'intk_', 'length' => 16])['plant'][0]['value']));
     T::eq(5 + 128, strlen(DecoyGuard::mintCanaries(['db_row'], ['prefix' => 'intk_', 'length' => 128])['plant'][0]['value']));
     $hit = (new DecoyGuard(['canaries' => $out['canaries']]))->inspect(['url' => '/', 'headers' => ['authorization' => 'Bearer ' . $out['plant'][2]['value']]]);
-    T::eq(['decoyId' => 'acme-log_line', 'kind' => 'canary', 'location' => 'log_line'], $hit);
+    T::eq(['decoyId' => 'acme-log_line', 'kind' => 'canary', 'header' => 'authorization', 'scheme' => 'bearer', 'location' => 'log_line'], $hit);
     $bad = [
         [[], ['prefix' => 'acme_'], 'non-empty'],
         [['desktop'], ['prefix' => 'acme_'], 'not one of'],
@@ -167,5 +173,30 @@ T::test('canary location: DecoyGuard::mintCanaries rules', static function (): v
     foreach ($bad as [$locs, $o, $want]) {
         $msg = canary_loc_throws(static fn () => DecoyGuard::mintCanaries($locs, $o), json_encode([$locs, $o]));
         T::ok(str_contains($msg, $want), json_encode([$locs, $o]) . ': ' . $msg);
+    }
+});
+
+// conformance/decoy-presented-cases.json guard[] (W12A presentedScheme): a GET /app with the case's headers; the canary
+// hit's decoyId, header (lower-case) and scheme, the strongest match winning (client.js presentationRank), or no hit
+T::test('W12A canary: presented header and scheme, strongest match (decoy-presented-cases.json guard)', static function (): void {
+    $dp = json_decode((string) file_get_contents(XDEFEND_REPO . '/conformance/decoy-presented-cases.json'), true);
+    $canaries = [];
+    foreach ($dp['defaults']['canaries'] as $c) {
+        T::eq($c['sha256'], DecoyGuard::canarySha256($c['value']), 'the listed value');
+        $canaries[] = ['decoyId' => $c['decoyId'], 'sha256' => $c['sha256']];
+    }
+    foreach ($dp['guard'] as $c) {
+        $o = ['canaries' => $canaries];
+        if (array_key_exists('credentialHeaders', $c)) {
+            $o['credentialHeaders'] = $c['credentialHeaders'];
+        }
+        $got = (new DecoyGuard($o))->inspect(['method' => 'GET', 'url' => '/app', 'headers' => $c['headers'], 'ip' => '203.0.113.9']);
+        if ($c['hit'] === null) {
+            T::eq(null, $got, $c['id']);
+            continue;
+        }
+        T::eq($c['hit'], ['decoyId' => $got['decoyId'] ?? null, 'header' => $got['header'] ?? null, 'scheme' => $got['scheme'] ?? null], $c['id']);
+        T::eq('canary', $got['kind'], $c['id']);
+        T::eq(['decoyId', 'kind', 'header', 'scheme'], array_slice(array_keys($got), 0, 4), $c['id'] . ': key order');
     }
 });

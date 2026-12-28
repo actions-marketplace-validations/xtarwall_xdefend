@@ -353,10 +353,10 @@ def test_slam_decision_conformance(c):
     rep = _Sink()
     trap = {} if o.get("slam") is False else dict({"slam": True}, **({"case_sensitive_paths": True} if o.get("caseSensitivePaths") else {}))
     g = create_guard(reporter=rep, trap=trap, hints=False, rate_limit=False, allow_block=o.get("allowBlock") is not False,
-                     strict_uploads=o.get("strictUploads") is True)
+                     strict_uploads=o.get("strictUploads") is True, fail_closed_unknown_length=o.get("failClosedUnknownLength") is True)
     rep.sink["apply"]({"slam": c["slams"]})
     req = c["request"]
-    info = {"method": req["method"], "url": req["url"], "headers": {"user-agent": "slam-conformance/1"}, "ip": CASES["defaults"]["ip"]}
+    info = {"method": req["method"], "url": req["url"], "headers": dict({"user-agent": "slam-conformance/1"}, **req.get("headers", {})), "ip": CASES["defaults"]["ip"]}
     if "body" in req:
         info["body"] = req["body"]  # a string = raw text, an object = a parsed body (cut at max_body)
     if req.get("bodyShape"):
@@ -1578,6 +1578,67 @@ def test_xd035c_asgi_consumed_body_unread_under_slammed_body_rule(ct):
         assert sent[0]["status"] == want, (ct, slams, body, sent[0])
 
 
+# ---- W11D-4 (AUTO-SEC-W11D2 3, 4): a body consumed before the guard with no length headers; a folded length alias ----
+_SLAM_NEG = [{"ruleId": "money.negative-amount", "method": "POST"}]
+
+
+@pytest.mark.parametrize("ct", [_MP_CT, "application/json", "application/x-www-form-urlencoded"])
+def test_w11d4_wsgi_consumed_body_without_length_is_unknown_under_the_option(ct):
+    from test_adapters import wsgi_app
+    import io
+    for on in (True, False):
+        for terminated in (True, False):
+            g = _slam_guard(_SLAM_NEG, on_error=lambda e: None, fail_closed_unknown_length=on)
+            env = {"REQUEST_METHOD": "POST", "PATH_INFO": "/pay", "QUERY_STRING": "", "REMOTE_ADDR": "203.0.113.79", "SCRIPT_NAME": "",
+                   "CONTENT_TYPE": ct, "wsgi.input": io.BytesIO(b"")}
+            if terminated:
+                env["wsgi.input_terminated"] = True  # the server says the stream ends; an earlier layer already read it
+            out = {}
+            list(g.wsgi(wsgi_app)(env, lambda status, headers, exc_info=None: out.update(status=status)))
+            assert out["status"][:3] == ("403" if on else "200"), (ct, on, terminated, out)
+    # no Content-Type, no length: a request without a body is never refused
+    g = _slam_guard(_SLAM_NEG, on_error=lambda e: None, fail_closed_unknown_length=True)
+    env = {"REQUEST_METHOD": "POST", "PATH_INFO": "/pay", "QUERY_STRING": "", "REMOTE_ADDR": "203.0.113.79", "SCRIPT_NAME": "",
+           "wsgi.input": io.BytesIO(b""), "wsgi.input_terminated": True}
+    out = {}
+    list(g.wsgi(wsgi_app)(env, lambda status, headers, exc_info=None: out.update(status=status)))
+    assert out["status"][:3] == "200", out
+
+
+@pytest.mark.parametrize("ct", [_MP_CT, "application/json"])
+def test_w11d4_asgi_consumed_body_without_length_is_unknown_under_the_option(ct):
+    # HTTP/2: no content-length; an outer ASGI middleware took the body and hands on an empty final message
+    from test_adapters import run_asgi, echo_app
+    for on in (True, False):
+        g = _slam_guard(_SLAM_NEG, on_error=lambda e: None, fail_closed_unknown_length=on)
+        sent = run_asgi(g.asgi(echo_app), path=b"/pay", method="POST", body=b"", headers=[("content-type", ct)])
+        assert sent[0]["status"] == (403 if on else 200), (ct, on, sent[0])
+    g = _slam_guard(_SLAM_NEG, on_error=lambda e: None, fail_closed_unknown_length=True)
+    assert run_asgi(g.asgi(echo_app), path=b"/pay", method="POST", body=b"")[0]["status"] == 200  # no evidence
+
+
+def test_w11d4_wsgi_length_comes_only_from_content_length():
+    """a client header "Content_Length" arrives as HTTP_CONTENT_LENGTH: it never makes a body of unknown length known"""
+    from test_adapters import wsgi_app
+    from xdefend.adapters import info_from_environ
+    import io
+    body = b'{"amount":5}'
+    for alias, want in ((True, "403"), (False, "200")):
+        g = _slam_guard(_SLAM_NEG, on_error=lambda e: None, fail_closed_unknown_length=True)
+        env = {"REQUEST_METHOD": "POST", "PATH_INFO": "/pay", "QUERY_STRING": "", "REMOTE_ADDR": "203.0.113.80", "SCRIPT_NAME": "",
+               "CONTENT_TYPE": "application/json", "wsgi.input": io.BytesIO(body)}
+        if alias:
+            env.update({"wsgi.input_terminated": True, "HTTP_CONTENT_LENGTH": str(len(body))})
+        else:
+            env["CONTENT_LENGTH"] = str(len(body))
+        out = {}
+        list(g.wsgi(wsgi_app)(env, lambda status, headers, exc_info=None: out.update(status=status)))
+        assert out["status"][:3] == want, (alias, out)
+    h = info_from_environ(_slam_guard([]), {"REQUEST_METHOD": "POST", "PATH_INFO": "/", "CONTENT_TYPE": "application/json",
+                                            "HTTP_CONTENT_LENGTH": "0", "HTTP_CONTENT_TYPE": "text/plain"})["headers"]
+    assert "content-length" not in h and h["content-type"] == "application/json"
+
+
 # ---- W11C item 18: a trap table full of attacker sources never crowds out rule_slammed for a newly applied slam -------
 def test_w11c_trap_source_cap_never_drops_rule_slammed():
     import xdefend.guard as gmod
@@ -1867,3 +1928,62 @@ def test_w11b2_two_hung_names_fill_the_shared_slots_and_the_pull_still_resolves(
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+# ---- W12A: the header + scheme that presented a canary, and the trip's request verdict ------------------------------
+DP = json.load(open(os.path.join(REPO, "conformance", "decoy-presented-cases.json"), encoding="utf-8"))
+_DP_CANARIES = [{"decoyId": c["decoyId"], "sha256": c["sha256"]} for c in DP["defaults"]["canaries"]]
+
+
+@pytest.mark.parametrize("case", DP["guard"], ids=lambda c: c["id"])
+def test_w12a_decoy_hit_names_header_and_scheme(case):
+    """conformance/decoy-presented-cases.json guard[] (JS twin: test/decoy-presented.test.js): the strongest match wins"""
+    kw = {"credential_headers": case["credentialHeaders"]} if "credentialHeaders" in case else {}
+    hit = create_decoy_guard(canaries=_DP_CANARIES, **kw).inspect({"method": "GET", "url": "/app", "headers": dict(case["headers"])})
+    assert ({"decoyId": hit["decoyId"], "header": hit.get("header"), "scheme": hit.get("scheme")} if hit else None) == case["hit"]
+
+
+@pytest.mark.parametrize("case", DP["meta"], ids=lambda c: c["id"])
+def test_w12a_decoy_trip_request_meta(case):
+    """conformance/decoy-presented-cases.json meta[] (JS twin: console/test/decoy-presented.test.js)"""
+    bodies = []
+    rep, _ = _decoy(lambda url, h, body, to: (bodies.append(json.loads(body.decode())), (200, {}, b""))[1], coalesce_ms=0)
+    req = {"ip": "203.0.113.9", "method": "GET", "url": "/app", "headers": dict(case["headers"])}
+    for k in ("presentedHeader", "presentedScheme"):
+        if k in case:
+            req[k] = case[k]
+    rep.trip("d", req)
+    assert rep.drain(5)
+    assert len(bodies) == 1
+    if case["request"] is None:
+        assert "request" not in bodies[0]
+    else:
+        assert bodies[0]["request"] == case["request"]
+
+
+def test_w12a_live_guard_hands_presented_header_and_scheme_to_the_reporter():
+    """a canary hit's presentedHeader / presentedScheme reach the decoy reporter; a route hit carries none"""
+    trips = []
+
+    class Rep:
+        def trip(self, decoy_id, req):
+            trips.append((decoy_id, req.get("presentedHeader"), req.get("presentedScheme")))
+            return None
+
+    class Live:
+        def attach(self, a): pass
+        def event(self, *a, **k): pass
+        def tick(self, *a, **k): pass
+        def pull(self, *a, **k): pass
+        def drain(self, *a, **k): return True
+
+    decoys = create_decoy_guard(canaries=_DP_CANARIES, routes=[{"decoyId": "r1", "path": "/old-admin"}], reporter=Rep())
+    g = create_guard(mode="block", hints=False, decoys=decoys, reporter=Live())
+    v = DP["defaults"]["canaries"]
+    g.decide({"method": "GET", "url": "/app", "ip": "203.0.113.5", "headers": {"authorization": "Bearer " + v[0]["value"], "x-api-key": v[1]["value"]}})
+    g.decide({"method": "GET", "url": "/old-admin", "ip": "203.0.113.6", "headers": {}})
+    for _ in range(100):
+        if len(trips) >= 2:
+            break
+        time.sleep(0.01)
+    assert trips == [("dp-a", "authorization", "bearer"), ("r1", None, None)]

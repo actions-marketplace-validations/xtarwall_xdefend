@@ -305,7 +305,7 @@ final class Middleware implements MiddlewareInterface
         if (!is_string($uri) || $uri === '') {
             $uri = $request->getRequestTarget();
         }
-        $headers = Globals::nodeHeaders($request->getHeaders());
+        $headers = Globals::dropAliasLength(Globals::nodeHeaders($request->getHeaders()), $server);
         $raw = [];
         foreach ($request->getHeaders() as $n => $vals) {
             $raw[Js::lower((string) $n)] = array_map(static fn ($v) => Js::latin1((string) $v), $vals);

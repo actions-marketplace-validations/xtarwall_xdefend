@@ -85,7 +85,7 @@ public sealed partial class XDefend
     // ---- options in force --------------------------------------------------------------------------------------------
 
     internal readonly Mode localMode;
-    internal readonly bool allowBlock, hints, inspectBody, rlOn, tooLargeOn, encodingOn, uninspectOn, unscannedOn, strictUploads;
+    internal readonly bool allowBlock, hints, inspectBody, rlOn, tooLargeOn, encodingOn, uninspectOn, unscannedOn, strictUploads, failClosedUnknownLength;
     internal readonly List<Rules.Rule> rules = new List<Rules.Rule>();
     internal readonly DecoyGuard decoys;
     /// <summary>contain hooks (null = off) and the contain tarpit (null = off); see <see cref="Trap"/></summary>
@@ -156,6 +156,7 @@ public sealed partial class XDefend
         uninspectOn = !off.Contains(UNINSPECTABLE);
         unscannedOn = !off.Contains(UNSCANNED);
         strictUploads = o.strictUploads;
+        failClosedUnknownLength = o.failClosedUnknownLength;
         foreach (Rules.Rule r in global::Xtarwall.XDefend.Rules.ALL) if (!off.Contains(r.id)) rules.Add(r);
         rlOn = !o.rateLimitOff;
         bodyReadMs = o.bodyReadSeconds < 0 || double.IsNaN(o.bodyReadSeconds) ? 0 : o.bodyReadSeconds * 1000;
@@ -925,7 +926,7 @@ public sealed partial class XDefend
             {
                 blockIp(i.ip, blockMs);
             }
-            emit(() => buildEvent("decoy_hit", "blocked", null, id, i, "honey"));
+            emit(() => withFetchMeta(buildEvent("decoy_hit", "blocked", null, id, i, "honey"), i));
             if (Mode == Mode.Block) ContainFor("honey_record", i, id, "record", false);
             return id;
         }
@@ -986,6 +987,15 @@ public sealed partial class XDefend
         return new Decision(Mode == Mode.Block && uninspectOn ? BLOCKED : null, UNINSPECTABLE);
     }
 
+    /// <summary>a decoy_hit with the request's Sec-Fetch-Site / Sec-Fetch-Mode (JVM withRequestMeta, console.js requestMeta):
+    /// allowlisted on the event, so the decoy reporter can tell a coerced cross-site browser hit from a scripted one</summary>
+    private static Event withFetchMeta(Event ev, Info info)
+    {
+        info.headers.TryGetValue("sec-fetch-site", out string site);
+        info.headers.TryGetValue("sec-fetch-mode", out string mode);
+        return ev.WithFetchMeta(site, mode);
+    }
+
     private Decision decideOrThrow(Info info)
     {
         IReporter rep = reporter;
@@ -1024,8 +1034,15 @@ public sealed partial class XDefend
                 string decoyId = hit.DecoyId, decoyKind = hit.Kind;
                 // decoyLocation: a canary only, and only a value on the list (checked again here: nothing else reaches an event)
                 string decoyLoc = hit.Kind == "canary" ? DecoyGuard.ListedLocation(hit.Location) : null;
-                emit(() => decoyLoc == null ? buildEvent("decoy_hit", "blocked", null, decoyId, info, decoyKind)
-                    : buildEvent("decoy_hit", "blocked", null, decoyId, info, decoyKind).WithDecoyLocation(decoyLoc));
+                // a canary: the header + scheme that presented it (client.js presented(info, hit)), for the decoy reporter
+                string presentedHeader = hit.Kind == "canary" ? hit.Header : null, presentedScheme = hit.Kind == "canary" ? hit.Scheme : null;
+                emit(() =>
+                {
+                    Event ev = withFetchMeta(buildEvent("decoy_hit", "blocked", null, decoyId, info, decoyKind), info);
+                    if (decoyLoc != null) ev = ev.WithDecoyLocation(decoyLoc);
+                    if (presentedHeader != null) ev = ev.WithPresented(presentedHeader, presentedScheme);
+                    return ev;
+                });
                 if (blocking) ContainFor(hit.Kind == "route" ? "decoy_route" : "canary_key", info, decoyId, hit.Kind, hit.Basic);
                 // TARPIT: decoy routes only, never a canary's 401
                 if (hit.Kind == "route") return new Decision(DECOY_ROUTE, null, blocking && tarpit != null);

@@ -279,7 +279,9 @@ test("XD031D M2: Express: a body no parser consumed is unread under a slammed bo
   assert.equal(await run({ headers: json, body: {}, readableEnded: true }), 403, "stream read elsewhere, then a parser's {}");
   assert.equal(await run({ headers: json, body: Object.create(null), readableEnded: true }), 403, "multer's null-prototype {} for a file-only form");
   assert.equal(await run({ headers: { "content-type": "multipart/form-data; boundary=x", "transfer-encoding": "chunked" }, body: {}, readableEnded: true }), 403, "chunked, read elsewhere");
-  assert.equal(await run({ headers: { ...json, "content-length": "1" }, body: {}, readableEnded: false }), "next", "a 1-byte body holds nothing a rule reads");
+  // PR #116 review LOW: a 1-2 byte {} counts as read only when its stream ENDED (Express 5's parse); never read = unread
+  assert.equal(await run({ headers: { ...json, "content-length": "1" }, body: {}, readableEnded: false }), 403, "a 1-byte body nobody read");
+  assert.equal(await run({ headers: { ...json, "content-length": "1" }, body: {}, readableEnded: true }), "next", "a 1-byte body a parser read");
   assert.equal(await run({ headers: json, body: { amount: 5 } }), "next", "parsed body");
   assert.equal(await run({ headers: json, body: { amount: -5 } }), 403, "parsed and matched");
   assert.equal(await run({ headers: { "content-length": "0" }, body: undefined }), "next", "no body");
@@ -407,4 +409,44 @@ test("W11C item 18: 5,000 attacker sources in the trap table never crowd out rul
   assert.deepEqual(f.traps.filter((t) => t.kind === "rule_slammed").map((t) => t.ref), [id, id2], "the new slam's notice is sent");
   assert.equal((await g.decide(req("10.200.0.1", "/admin"))).respond?.status, 403, "blocking is unaffected");
   assert.equal(f.traps.filter((t) => t.kind === "slam_blocked").length, 4999, "a new attacker source is still capped");
+});
+
+test("failClosedUnknownLength (0.1.10 item 21): off by default; on, a body with no Content-Length is unread under a slammed body rule", async () => {
+  const run = async (opts, headers, body, slam = true) => {
+    const { r, answer } = fakeReporter();
+    const g = createLiveGuard({ reporter: r, trap: { slam: true }, hints: false, rateLimit: false, ...opts });
+    if (slam) answer({ slam: [{ id: randomUUID(), seconds: 60, ruleId: "money.negative-amount", method: "POST" }] });
+    // through the Express adapter: req.body is what express.json() produced
+    const out = await new Promise((resolve) => {
+      const res = { statusCode: 200, setHeader() {}, end() { resolve(this.statusCode); } };
+      const rq = { method: "POST", originalUrl: "/pay", url: "/pay", headers: { "user-agent": "t", ...headers }, socket: { remoteAddress: "203.0.113.9" }, body, _body: true };
+      g.express()(rq, res, () => resolve(200));
+    });
+    return out;
+  };
+  const chunked = { "transfer-encoding": "chunked" };
+  assert.equal(await run({}, chunked, { amount: 5 }), 200, "off by default");
+  assert.equal(await run({ failClosedUnknownLength: true }, chunked, { amount: 5 }), 403);
+  assert.equal(await run({ failClosedUnknownLength: true }, chunked, { amount: 5 }, false), 200, "no slam: nothing changes");
+  assert.equal(await run({ failClosedUnknownLength: true }, { "content-length": "12" }, { amount: 5 }), 200);
+  assert.equal(await run({ failClosedUnknownLength: true }, {}, { amount: 5 }), 403, "a body with neither header (HTTP/2)");
+  assert.equal(await run({ failClosedUnknownLength: true }, {}, {}), 200, "no body");
+  assert.equal(await run({ failClosedUnknownLength: true, inspectBody: false }, chunked, { amount: 5 }), 200, "body inspection off: never refused for it");
+});
+
+test("W11D-3 (AUTO-SEC-W11D2 1): Transfer-Encoding wins over Content-Length; a malformed Content-Length is an unknown length", async () => {
+  const run = async (headers, body) => {
+    const { r, answer } = fakeReporter();
+    const g = createLiveGuard({ reporter: r, trap: { slam: true }, hints: false, rateLimit: false, failClosedUnknownLength: true });
+    answer({ slam: [{ id: randomUUID(), seconds: 60, ruleId: "money.negative-amount", method: "POST" }] });
+    return new Promise((resolve) => {
+      const res = { statusCode: 200, setHeader() {}, end() { resolve(this.statusCode); } };
+      const rq = { method: "POST", originalUrl: "/pay", url: "/pay", headers: { "user-agent": "t", ...headers }, socket: { remoteAddress: "203.0.113.9" }, body, _body: true };
+      g.express()(rq, res, () => resolve(200));
+    });
+  };
+  assert.equal(await run({ "transfer-encoding": "chunked", "content-length": "12" }, { amount: 5 }), 403, "TE + CL: TE wins");
+  for (const v of ["abc", "-12", "+12", "12, 12", "\u0661\u0662", "12\n"]) assert.equal(await run({ "content-length": v }, { amount: 5 }), 403, JSON.stringify(v));
+  assert.equal(await run({ "content-length": "abc" }, {}), 403, "a malformed length with no body is still unknown");
+  for (const v of [" 12\t", "0", "99999999999999999999999"]) assert.equal(await run({ "content-length": v }, { amount: 5 }), 200, JSON.stringify(v));
 });

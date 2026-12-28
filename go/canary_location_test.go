@@ -346,3 +346,69 @@ func TestMintCanaries(t *testing.T) {
 		}
 	}
 }
+
+// TestDecoyPresentedGuardVectors replays guard[] of ../conformance/decoy-presented-cases.json (DP-001..010): a decoy
+// guard with defaults.canaries and the case's credentialHeaders inspects a GET /app with the case's headers; the hit's
+// decoyId / Header / Scheme (client.js inspect(): the strongest match, a tie keeps credentialHeaders order) or no hit.
+// The Go port has no decoy reporter (go/console/console.go: decoy touches are not reported), so meta[] (DP-101..108)
+// has nothing to replay here.
+func TestDecoyPresentedGuardVectors(t *testing.T) {
+	var c struct {
+		Defaults struct {
+			Canaries []struct {
+				DecoyID string `json:"decoyId"`
+				SHA256  string `json:"sha256"`
+			} `json:"canaries"`
+		} `json:"defaults"`
+		Guard []struct {
+			ID                string            `json:"id"`
+			CredentialHeaders []string          `json:"credentialHeaders"`
+			Headers           map[string]string `json:"headers"`
+			Hit               *struct {
+				DecoyID string `json:"decoyId"`
+				Header  string `json:"header"`
+				Scheme  string `json:"scheme"`
+			} `json:"hit"`
+		} `json:"guard"`
+	}
+	if err := json.Unmarshal(repoFile(t, "conformance/decoy-presented-cases.json"), &c); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Guard) != 10 {
+		t.Fatalf("guard cases: %d, want 10", len(c.Guard))
+	}
+	var cs []Canary
+	for _, k := range c.Defaults.Canaries {
+		cs = append(cs, Canary{DecoyID: k.DecoyID, SHA256: k.SHA256})
+	}
+	for _, g := range c.Guard {
+		d := NewDecoys(DecoyOptions{Canaries: cs, CredentialHeaders: g.CredentialHeaders})
+		hd := http.Header{}
+		for k, v := range g.Headers {
+			hd[k] = []string{v}
+		}
+		hit := d.Inspect(Info{Method: "GET", URL: "/app", Headers: hd, RawHeaders: hd})
+		if g.Hit == nil {
+			if hit != nil {
+				t.Errorf("%s: hit %+v, want none", g.ID, hit)
+			}
+			continue
+		}
+		if hit == nil {
+			t.Errorf("%s: no hit, want %+v", g.ID, *g.Hit)
+			continue
+		}
+		if hit.Kind != "canary" || hit.DecoyID != g.Hit.DecoyID || hit.Header != g.Hit.Header || hit.Scheme != g.Hit.Scheme {
+			t.Errorf("%s: hit %s/%s/%s/%s, want canary/%s/%s/%s", g.ID, hit.Kind, hit.DecoyID, hit.Header, hit.Scheme, g.Hit.DecoyID, g.Hit.Header, g.Hit.Scheme)
+		}
+		if hit.basic != (g.Hit.Scheme == "basic") {
+			t.Errorf("%s: basic %v with scheme %s", g.ID, hit.basic, hit.Scheme)
+		}
+	}
+	// a route hit carries no header or scheme
+	r := NewDecoys(DecoyOptions{Routes: []DecoyRoute{{DecoyID: "r", Path: "/admin-old"}}, Canaries: cs}).
+		Inspect(Info{Method: "GET", URL: "/admin-old", Headers: http.Header{"x-api-key": {"ck_dp_alpha_conformance_7Qx"}}})
+	if r == nil || r.Kind != "route" || r.Header != "" || r.Scheme != "" {
+		t.Errorf("route hit %+v", r)
+	}
+}

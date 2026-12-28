@@ -108,11 +108,14 @@ public class ReporterTests
             var rep = new Fake();
             var o = new Options().Reporter(rep).Hints(false).RateLimitOff()
                 .Trap(new Trap().Slam(!(op.get("slam") is bool sl && !sl)).CaseSensitivePaths(op.get("caseSensitivePaths") is bool csp && csp))
-                .StrictUploads(op.get("strictUploads") is bool su && su);
+                .StrictUploads(op.get("strictUploads") is bool su && su)
+                .FailClosedUnknownLength(op.get("failClosedUnknownLength") is bool fu && fu);
             if (op.get("allowBlock") is bool ab && !ab) o.AllowBlock(false);
             XDefend g = XDefend.Create(o);
             rep.sink.Apply(new Dictionary<string, object> { ["slam"] = ToNet(d.get("slams")) });
             Info info = Info.Of(ConformanceTests.S(rq.get("method")), ConformanceTests.S(rq.get("url"))).Header("user-agent", "slam-conformance/1").Ip("203.0.113.9");
+            if (rq.get("headers") is Js.JsObject hs) // request.headers (ul-* vectors)
+                foreach (string k in hs.keys) info.Header(k, ConformanceTests.S(hs.get(k)));
             object body = rq.get("body");
             if (body is string bs) info.Body(bs);
             else if (body != null && body != Js.NULL) info.JsonBody(Js.jsonStringify(body)); // a parsed body, its key order kept
@@ -404,6 +407,34 @@ public class ReporterTests
         XDefend g2 = XDefend.Create(new Options().Hints(false));
         Assert.Null(g2.Answer(Post(g2, "application/octet-stream", bin)));
         Assert.Null(g.Answer(Post(g, "application/octet-stream", Encoding.UTF8.GetBytes("{\"amount\":5}"))));
+    }
+
+    /// <summary>W11D-4 (AUTO-SEC-W11D2 3, confirm, no fix): a body an earlier reader drained (an HTTP/2 stream with no
+    /// Content-Length, or fewer bytes than its Content-Length) is unread for a slammed body rule with
+    /// FailClosedUnknownLength on, and already with it off (.NET counts an unknown length as declared)</summary>
+    [Fact]
+    public void DrainedBodyIsUnreadUnderASlammedBodyRule()
+    {
+        foreach (bool on in new[] { true, false })
+        {
+            var rep = new Fake();
+            XDefend g = XDefend.Create(new Options().Reporter(rep).Hints(false).FailClosedUnknownLength(on).Trap(new Trap().Slam(true)));
+            rep.Apply(Slams(RULE_SLAM));
+            foreach (string ct in new[] { "application/json", "multipart/form-data; boundary=xb" })
+            {
+                foreach (long cl in new long[] { -1, 40 })
+                {
+                    var q = new XDefend.Request("POST", "/pay").Header("content-type", new[] { ct });
+                    if (cl >= 0) q.Header("content-length", new[] { cl.ToString() });
+                    Response r = g.Answer(g.Inspect(q.Body(new MemoryStream(Array.Empty<byte>()), cl).Peer("203.0.113.9")));
+                    Assert.True(r != null && r.Status == 403, ct + " cl " + cl + " option " + on);
+                }
+            }
+            byte[] ok = Encoding.UTF8.GetBytes("{\"amount\":5}");
+            // a whole body with its Content-Length header (as Kestrel reports it) still passes
+            Assert.Null(g.Answer(g.Inspect(new XDefend.Request("POST", "/pay").Header("content-type", new[] { "application/json" })
+                .Header("content-length", new[] { ok.Length.ToString() }).Body(new MemoryStream(ok), ok.Length).Peer("203.0.113.9"))));
+        }
     }
 
     [Fact]

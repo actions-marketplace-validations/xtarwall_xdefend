@@ -19,8 +19,16 @@ import threading
 import time
 import weakref
 
-from .rules import SPEC, RULES, RULE_IDS, CONSOLE_TOGGLES, match_rules, request_context, js_len, js_slice, is_absolute_target, absolute_path_search, whatwg_path_search, lenient_decode
+from .rules import header_of, SPEC, RULES, RULE_IDS, CONSOLE_TOGGLES, match_rules, request_context, js_len, js_slice, is_absolute_target, absolute_path_search, whatwg_path_search, lenient_decode
 from .adapters import UNINSPECTABLE
+
+
+def _presented(info, hit):
+    """decoys.presented, copied (no import cycle): the report info of a canary hit carries the header + scheme that
+    presented it (presentedHeader / presentedScheme); a route hit carries none."""
+    if not hit or hit.get("kind") != "canary" or not isinstance(hit.get("header"), str):
+        return info
+    return {**(info or {}), "presentedHeader": hit["header"], "presentedScheme": hit.get("scheme")}
 
 # the closed canary location list (decoys.py CANARY_LOCATIONS; this file keeps its own copy, so a custom decoys object
 # cannot put free text into an event: decoyLocation is copied only when it is on this list)
@@ -408,6 +416,28 @@ def slam_absolute_split(url):
 SLAM_BODY_RULES = ("ssrf.metadata-host", "money.negative-amount")
 
 
+def _unknown_length(headers, body):
+    """fail_closed_unknown_length (0.1.10 item 21, guard.js unknownLength; W11D-3 order): a Transfer-Encoding header =
+    unknown, even with a Content-Length (RFC 9112); else a Content-Length counts only as ASCII digits 0-9 (space / tab
+    around them allowed), anything else = unknown, with or without a body; else a non-empty body (text, bytes, a dict
+    with a key, a non-empty list / views). Never raises."""
+    try:
+        if str(header_of(headers, "transfer-encoding")).strip(" \t"):
+            return True
+        cl = str(header_of(headers, "content-length")).strip(" \t")
+        if cl:
+            return not all("0" <= c <= "9" for c in cl)
+        if body is None:
+            return False
+        if isinstance(body, (list, tuple)):
+            return any(v is not None and (not hasattr(v, "__len__") or len(v) > 0) for v in body)
+        if isinstance(body, (str, bytes, bytearray, dict)):
+            return len(body) > 0
+        return True
+    except Exception:
+        return True
+
+
 def _parse_slams(lst, t, case_sensitive):
     """the slam list of a verified console answer, bounded again here (guard.js parseSlams): at most SLAM_MAX, uuid
     ids, a known rule id and/or a refused-if-broad path, the one method proven (HEAD read as GET), each for 1 s to a
@@ -528,7 +558,7 @@ class Guard(object):
         self._reporter = rep
         known = {"mode", "allow_block", "allowBlock", "disable", "rules", "decoys", "block_seconds", "blockSeconds", "rate_limit", "rateLimit",
                  "inspect_body", "inspectBody", "max_body", "maxBody", "max_read", "maxRead", "max_upload", "maxUpload", "ip_of", "ipOf", "proxy_hops", "proxyHops", "max_sources", "maxSources",
-                 "strict_uploads", "strictUploads", "hints", "now", "on_error", "onError",
+                 "strict_uploads", "strictUploads", "fail_closed_unknown_length", "failClosedUnknownLength", "hints", "now", "on_error", "onError",
                  "on_event", "onEvent", "deny_list", "denyList", "identity_of", "identityOf", "identity_timeout_ms", "identityTimeoutMs", "event_identity", "eventIdentity",
                  "response_tripwire", "responseTripwire", "contain", "trap", "reporter"}
         unknown = [k for k in o if k not in known]
@@ -552,6 +582,8 @@ class Guard(object):
         self._encoding_on = ENCODING_ID not in off
         self._unscanned_on = UNSCANNED_ID not in off
         self._strict_uploads = _opt(o, "strict_uploads", "strictUploads") is True  # opt-in, default off
+        # opt-in, default off (0.1.10 item 21): under a slammed body-reading rule, a body with no Content-Length is unread
+        self._fail_closed_unknown_length = _opt(o, "fail_closed_unknown_length", "failClosedUnknownLength") is True
         self._decoys = _opt(o, "decoys")
         self._block_ms = _clamp(_opt(o, "block_seconds", "blockSeconds"), G["blockSeconds"]) * 1000
         rl = _opt(o, "rate_limit", "rateLimit")
@@ -1198,7 +1230,7 @@ class Guard(object):
                     # on_event sink (built lazily, outside the lock): a decoy touch, ref = the decoy id, ruleId None
                     self._emit(lambda: _with_location(self._ev("decoy_hit", "blocked", info, rule_id=None, ref=hit.get("decoyId"), decoy_kind=hit.get("kind")), hit))
                     if self._reporter is not None and callable(getattr(self._decoys, "report", None)):
-                        self._fire(lambda: self._decoys.report(hit.get("decoyId"), info))  # local-only mode: nothing is reported
+                        self._fire(lambda: self._decoys.report(hit.get("decoyId"), _presented(info, hit)))  # local-only mode: nothing is reported
                     if blocking:
                         self._contain_for("decoy_route" if hit["kind"] == "route" else "canary_key", info, hit.get("decoyId"), hit["kind"], hit.get("basic") is True)
                     d = {"respond": dict(R["decoyRoute"] if hit["kind"] == "route" else R["decoyCanary"]), "rule": None}
@@ -1309,6 +1341,9 @@ class Guard(object):
                 # working, never a slammed body rule's bypass): refused as guard.js bodyCut does
                 if not body_cut and (info.get("unread") or info.get("body") is UNINSPECTABLE or info.get("body_unscanned") is True):
                     body_cut = True  # body_unscanned: a part the scanner could not inspect, with or without strict uploads / views
+                # fail_closed_unknown_length on (default off): a body with no Content-Length is unread (guard.js bodyCut)
+                if not body_cut and self._fail_closed_unknown_length and (info.get("length_unknown") is True or _unknown_length(info.get("headers"), views if isinstance(views, (list, tuple)) and views else info.get("body"))):
+                    body_cut = True  # length_unknown: an adapter saw a Content-Type, no length and no bytes
             if slam_body and not ib:
                 # body inspection off: the slammed body rule cannot see a body this request carries (warned once per slam)
                 self._slam_ineffective(ctx0, sl, sr)

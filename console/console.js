@@ -578,6 +578,27 @@ function headerOf(headers, name) {
   const v = headers[name] ?? headers[name.toLowerCase()];
   return Array.isArray(v) ? v[0] : v;
 }
+/** a decoy trip's optional request verdict (the engine's requestMeta and parseTripRequest allowlists): the request's
+ *  Sec-Fetch-Site / Sec-Fetch-Mode (a browser sets them and a page cannot change them) and, for a canary, the lowercase
+ *  header that presented it (req.presentedHeader) and its scheme (req.presentedScheme, only with a header; set by the
+ *  decoy guard). Known values only, trimmed and lower-cased; anything else is left out (the console refuses a trip with
+ *  an unknown value), and undefined when nothing is left. */
+const FETCH_SITES = new Set(["cross-site", "same-site", "same-origin", "none"]);
+const FETCH_MODES = new Set(["cors", "navigate", "no-cors", "same-origin", "websocket"]);
+const PRESENTED_SCHEMES = new Set(["basic", "bearer", "token", "plain"]);
+const asciiLowerTrim = (v) => (typeof v === "string" ? v.trim().replace(/[A-Z]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 32)) : "");
+export function requestMeta(req) {
+  const out = {};
+  const site = asciiLowerTrim(headerOf(req?.headers, "sec-fetch-site")), mode = asciiLowerTrim(headerOf(req?.headers, "sec-fetch-mode"));
+  const ph = asciiLowerTrim(req?.presentedHeader), sc = asciiLowerTrim(req?.presentedScheme);
+  if (FETCH_SITES.has(site)) out.fetchSite = site;
+  if (FETCH_MODES.has(mode)) out.fetchMode = mode;
+  if (/^[a-z0-9-]{1,64}$/.test(ph)) {
+    out.presentedHeader = ph;
+    if (PRESENTED_SCHEMES.has(sc)) out.presentedScheme = sc;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
 const UTF8_DEC = new TextDecoder();
 /** guard.js / rules.js lenientDecode, copied (no runtime dependency): each run of well-formed %XX escapes decoded as
  *  UTF-8 (a bad sequence becomes U+FFFD), a malformed escape kept as is */
@@ -754,6 +775,8 @@ export function createDecoyReporter(opts) {
         ip: cut(req.ip, 64), asn: typeof req.asn === "number" ? req.asn : undefined, country: cut(req.country, 8),
         userAgent: cut(headerOf(req.headers, "user-agent"), 512), method: cut(req.method, 16), path: touchPath(req).slice(0, 512),
       },
+      // the request's Fetch-Metadata and, for a canary, the header + scheme that presented it (requestMeta; left out when empty)
+      request: requestMeta(req),
     });
     // one attempt: signed afresh (a new t), same body and trip id, so the console records the touch once
     async function attempt() {

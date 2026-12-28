@@ -69,6 +69,9 @@ class TestCanaryLocation < Minitest::Test
     CASES["hits"].each do |h|
       decoys = XDefend.decoys(routes: h["routes"] || [], canaries: cfg(h["canaries"]))
       got = decoys.inspect_request(h["request"].dup)
+      # the vectors predate the canary hit's header / scheme (pinned by conformance/decoy-presented-cases.json): compared
+      # without them
+      got = got.reject { |k, _| %w[header scheme].include?(k) } if got
       h["inspect"].nil? ? assert_nil(got, h["id"]) : assert_equal(h["inspect"], got, "#{h['id']}: inspect")
       events = []
       d = guard(decoys, events).decide(h["request"].dup)
@@ -101,7 +104,7 @@ class TestCanaryLocation < Minitest::Test
     v = "acme_NOLOC_1234567890"
     decoys = XDefend.decoys(canaries: [{ "decoyId" => "d", "sha256" => XDefend::DecoyGuard.canary_sha256(v) }])
     req = { "method" => "GET", "url" => "/", "headers" => { "authorization" => "Bearer #{v}" }, "ip" => "203.0.113.9" }
-    assert_equal({ "decoyId" => "d", "kind" => "canary" }, decoys.inspect_request(req.dup))
+    assert_equal({ "decoyId" => "d", "kind" => "canary", "header" => "authorization", "scheme" => "bearer" }, decoys.inspect_request(req.dup))
     events = []
     guard(decoys, events).decide(req.dup)
     refute events[0].key?("decoyLocation")
@@ -151,7 +154,7 @@ class TestCanaryLocation < Minitest::Test
     assert_equal 5 + 128, XDefend.mint_canaries(["db_row"], prefix: "intk_", length: 128)["plant"][0]["value"].length
     decoys = XDefend.decoys(canaries: out["canaries"])
     hit = decoys.inspect_request({ "url" => "/", "headers" => { "authorization" => "Bearer #{out['plant'][2]['value']}" } })
-    assert_equal({ "decoyId" => "acme-log_line", "kind" => "canary", "location" => "log_line" }, hit)
+    assert_equal({ "decoyId" => "acme-log_line", "kind" => "canary", "header" => "authorization", "scheme" => "bearer", "location" => "log_line" }, hit)
     [
       [[], { prefix: "acme_" }, "non-empty"],
       [["desktop"], { prefix: "acme_" }, "not one of"],
@@ -187,11 +190,11 @@ class TestCanaryLocation < Minitest::Test
       def sha256 = @sha
       def location = "log_line"
     end
-    assert_equal({ "decoyId" => "d2", "kind" => "canary" }, XDefend.decoys(canaries: [two.new("d2", sha)]).inspect_request(req.dup))
-    assert_equal({ "decoyId" => "d3", "kind" => "canary", "location" => "env_file" },
+    assert_equal({ "decoyId" => "d2", "kind" => "canary", "header" => "authorization", "scheme" => "bearer" }, XDefend.decoys(canaries: [two.new("d2", sha)]).inspect_request(req.dup))
+    assert_equal({ "decoyId" => "d3", "kind" => "canary", "header" => "authorization", "scheme" => "bearer", "location" => "env_file" },
                  XDefend.decoys(canaries: [three.new("d3", sha, "env_file")]).inspect_request(req.dup))
-    assert_equal({ "decoyId" => "d3", "kind" => "canary" }, XDefend.decoys(canaries: [three.new("d3", sha, nil)]).inspect_request(req.dup))
-    assert_equal({ "decoyId" => "d-reader", "kind" => "canary", "location" => "log_line" },
+    assert_equal({ "decoyId" => "d3", "kind" => "canary", "header" => "authorization", "scheme" => "bearer" }, XDefend.decoys(canaries: [three.new("d3", sha, nil)]).inspect_request(req.dup))
+    assert_equal({ "decoyId" => "d-reader", "kind" => "canary", "header" => "authorization", "scheme" => "bearer", "location" => "log_line" },
                  XDefend.decoys(canaries: [reader.new(sha)]).inspect_request(req.dup))
     assert_raises(ArgumentError) { XDefend.decoys(canaries: [three.new("d3", sha, "desktop")]) } # the location is still checked
     [42, "a" * 64, nil, Object.new].each do |bad|
@@ -204,7 +207,28 @@ class TestCanaryLocation < Minitest::Test
       def [](k) = @h[k]
       def key?(k) = @h.key?(k)
     end
-    assert_equal({ "decoyId" => "d-hl", "kind" => "canary" },
+    assert_equal({ "decoyId" => "d-hl", "kind" => "canary", "header" => "authorization", "scheme" => "bearer" },
                  XDefend.decoys(canaries: [hashlike.new({ "decoyId" => "d-hl", "sha256" => sha })]).inspect_request(req.dup))
   end
+
+  # conformance/decoy-presented-cases.json guard[] (W12A presentedScheme): a GET /app with the case's headers; the canary
+  # hit's decoyId, header (lower-case) and scheme, the strongest match winning (client.js presentationRank), or no hit
+  def test_w12a_presented_header_and_scheme_vectors
+    dp = JSON.parse(File.read(File.expand_path("../../conformance/decoy-presented-cases.json", __dir__)))
+    canaries = dp["defaults"]["canaries"].map { |c| { "decoyId" => c["decoyId"], "sha256" => c["sha256"] } }
+    dp["defaults"]["canaries"].each { |c| assert_equal c["sha256"], XDefend::DecoyGuard.canary_sha256(c["value"]) }
+    dp["guard"].each do |c|
+      opts = { canaries: canaries }
+      opts[:credential_headers] = c["credentialHeaders"] if c.key?("credentialHeaders")
+      got = XDefend.decoys(**opts).inspect_request({ "method" => "GET", "url" => "/app", "headers" => c["headers"], "ip" => "203.0.113.9" })
+      if c["hit"].nil?
+        assert_nil got, c["id"]
+      else
+        assert_equal c["hit"], got.slice("decoyId", "header", "scheme"), c["id"]
+        assert_equal "canary", got["kind"], c["id"]
+        assert_equal %w[decoyId kind header scheme], got.keys.first(4), "#{c['id']}: key order"
+      end
+    end
+  end
+
 end

@@ -40,7 +40,8 @@ Pass the decoy guard to `create_guard(decoys=...)`: its routes are checked only 
   `coalesce_ms` (5000; 0 = every touch) are not sent again (the console already has that touch); at most 5,000 (decoy,
   source) pairs in that window, 312 from one IPv4 /24 or IPv6 /48 and 500 from one /16 or /32 (past that a touch is
   sent without coalescing, rate-bounded: 2/s per /24 | /48 with a burst of 4, 50/s in all with a burst of 50, plus
-  10/s kept for a quiet network's first touch, at most 1/s of them per /16 | /32, dropped past that); at most 16 outstanding from one /24 | /48 and 25
+  10/s kept for a quiet network's first touch, at most 1/s of them per /16 | /32, dropped past that;
+  known limit: ~10+ /16s taking turns can still use up the shared reserve, decoy telemetry only); at most 16 outstanding from one /24 | /48 and 25
   from one /16 | /32 (with `coalesce_ms` 0 too), the last 16 of the 256 slots only for a network with none open; a non-IP source is never coalesced with
   another. Drops reach `on_error` at most once a second with a count, from the sender thread (never the request
   thread). The touch path is built from the raw target with `;params` (raw or encoded `%3B` / `%253B`) cut before

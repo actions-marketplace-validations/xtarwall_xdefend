@@ -11,6 +11,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.xtarwall.xdefend.DecoyGuard;
 import com.xtarwall.xdefend.Mode;
 import com.xtarwall.xdefend.Options;
+import com.xtarwall.xdefend.ReportInfo;
+import com.xtarwall.xdefend.Reporter;
+import com.xtarwall.xdefend.Trap;
 import com.xtarwall.xdefend.XDefend;
 import jakarta.servlet.AsyncContext;
 import jakarta.servlet.AsyncListener;
@@ -85,6 +88,70 @@ class ReplayTest {
         StringBuilder b = new StringBuilder();
         for (String p : parts) b.append("--XyZ\r\n").append(p).append("\r\n");
         return b.append("--XyZ--\r\n").toString();
+    }
+
+    // ---- W11D-5 (REVIEW-XD-PR118 finding 3): getReader() called upstream, getInputStream() throws ------------------
+
+    /** a guard with a slam on a body-reading rule (money.negative-amount, POST), the console answer applied directly */
+    static XDefendFilter slammed(boolean failClosedUnknownLength) {
+        Reporter.Sink[] sink = {null};
+        Reporter rep = new Reporter() {
+            @Override public void attach(Reporter.Sink s) { sink[0] = s; }
+
+            @Override public void event(String ruleId, String action, ReportInfo info) {}
+
+            @Override public void tick() {}
+
+            @Override public void pull() {}
+
+            @Override public boolean drain(long timeoutMs) { return true; }
+        };
+        XDefend g = XDefend.create(new Options().reporter(rep).hints(false).failClosedUnknownLength(failClosedUnknownLength).trap(new Trap().slam(true)));
+        sink[0].apply(Map.of("slam", List.of(Map.of("id", "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b", "seconds", 3600.0,
+                "ruleId", "money.negative-amount", "method", "POST"))));
+        return new XDefendFilter(g);
+    }
+
+    /** an earlier filter called getReader(), so getInputStream() throws IllegalStateException: the body is unread for the
+     *  slammed body rule (a declared length by default; chunked, no length, under failClosedUnknownLength), never let
+     *  through uninspected by the adapter-error catch */
+    @Test
+    void bodyConsumedByGetReaderUpstreamIsUnreadUnderASlam() throws Exception {
+        byte[] body = "{\"amount\":5}".getBytes(StandardCharsets.UTF_8);
+        Map<String, Function<Object[], Object>> extra = new HashMap<>();
+        extra.put("getInputStream", a -> {
+            throw new IllegalStateException("getReader() has already been called for this request");
+        });
+        for (boolean on : new boolean[] {true, false}) {
+            assertEquals(403, run(slammed(on), req("POST", "/pay", "application/json", body, false, "UTF-8", extra), r -> {}), "declared length, option " + on);
+            assertEquals(on ? 403 : 200, run(slammed(on), req("POST", "/pay", "application/json", body, true, "UTF-8", extra), r -> {}), "chunked, option " + on);
+            // the same request with its stream intact passes (a benign body)
+            assertEquals(200, run(slammed(on), req("POST", "/pay", "application/json", body, false, "UTF-8", null), r -> {}), "intact, option " + on);
+        }
+    }
+
+    /** W11D-6 (AUTO-SEC-W11D2 8): getReader() upstream on an HTTP/2 request with no Content-Type, no Transfer-Encoding and
+     *  no length (an attacker omits both headers): under failClosedUnknownLength the consumed mark alone makes it unread
+     *  (403; b1e2ad0 let it through, 200); option off, unchanged (200). The throw is told to onError once per filter */
+    @Test
+    void bodyConsumedWithNoHeaderEvidenceIsUnreadUnderTheOption() throws Exception {
+        Map<String, Function<Object[], Object>> extra = new HashMap<>();
+        extra.put("getInputStream", a -> {
+            throw new IllegalStateException("getReader() has already been called for this request");
+        });
+        extra.put("getProtocol", a -> "HTTP/2.0");
+        extra.put("getContentLengthLong", a -> -1L);
+        extra.put("getContentLength", a -> -1);
+        for (boolean on : new boolean[] {true, false}) {
+            XDefendFilter f = slammed(on);
+            assertEquals(on ? 403 : 200, run(f, req("POST", "/pay", null, new byte[0], false, "UTF-8", extra), r -> {}), "no evidence, option " + on);
+        }
+        // item 4: guard.onError hears of the throw, once per filter
+        List<Throwable> errs = new ArrayList<>();
+        XDefendFilter f = new XDefendFilter(XDefend.create(new Options().hints(false).onError(errs::add)));
+        assertEquals(200, run(f, req("POST", "/pay", null, new byte[0], false, "UTF-8", extra), r -> {}));
+        assertEquals(200, run(f, req("POST", "/pay", null, new byte[0], false, "UTF-8", extra), r -> {}));
+        assertEquals(1, errs.stream().filter(e -> e instanceof IllegalStateException && String.valueOf(e.getMessage()).contains("getInputStream() threw")).count(), errs.toString());
     }
 
     // ---- #1: a file on filename* alone is a file to the app too (never a parameter) -----------------------------
