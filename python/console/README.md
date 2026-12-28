@@ -55,7 +55,7 @@ Pass the decoy guard to `create_guard(decoys=...)`: its routes are checked only 
 - It never sits in the request path: work goes to a background sender (started on first use and again after a fork),
   and a forked child (gunicorn / uwsgi preload) starts with fresh locks and empty queues,
   every call has one deadline for the whole call, reading the answer included, as `AbortSignal.timeout` in JS
-  (`timeout_ms`, 3 s; decoy 5 s; only a hung DNS lookup is left to the system resolver), at most `max_in_flight` (16) run at once: events
+  (`timeout_ms`, 3 s; decoy 5 s; a hung DNS lookup included: see the last section), at most `max_in_flight` (16) run at once: events
   and trap events share `max_in_flight - 1` slots in one queue (a finishing call hands its slot to the next; nothing
   spins while the console is slow) and the pull keeps the last one, so a flood of events never delays a policy update
   (with `max_in_flight=1` the pull goes to the head of the queue); a `429`/`5xx`/unreachable console is retried at most
@@ -65,3 +65,26 @@ Pass the decoy guard to `create_guard(decoys=...)`: its routes are checked only 
 
 Tests: `python -m pytest` in `python/` runs them with the guard (`tests/test_console.py`, a fake console that checks
 every signature, plus one loopback server for the real timeout).
+
+## A hung DNS lookup and the whole-call deadline, per port
+
+The system resolver (`getaddrinfo`) takes no timeout, so each port's real behaviour is stated here:
+
+- **JS**: the built-in `fetch` rejects at `timeoutMs` (`AbortSignal.timeout`), though Node's lookup thread stays busy
+  until the resolver returns. The decoy reporter also races each attempt against `timeoutMs`, and the console
+  reporter's slots are leases reclaimed after `timeoutMs` + 1 s, so a `fetch` that ignores its signal never holds a
+  slot. Bounded.
+- **Python**: each lookup runs on one of at most 4 lookup threads; the call stops waiting at its deadline (status 0).
+  With all 4 held by a hung resolver, a lookup fails at once. Bounded.
+- **Go**: `net/http`'s resolver follows the request's `Client.Timeout`. Bounded.
+- **.NET**: `HttpTransport`'s cancellation token covers the lookup, and the reporter bounds every transport,
+  a custom `ITransport` included, at `timeoutMs` + 1 s. Bounded.
+- **JVM**: the default transport waits at most `timeoutMs` for the whole exchange, lookup included; the
+  `HttpClient` thread may stay busy until the resolver returns. Bounded for the caller.
+- **Rust**: `ureq` resolves with the system resolver, which the deadline cannot interrupt: a hung lookup holds that
+  sender thread until the resolver returns. NOT bounded.
+- **PHP**: curl's `CURLOPT_TIMEOUT_MS` covers the lookup only when libcurl has an asynchronous resolver (threaded or
+  c-ares; `curl_version()['features'] & CURL_VERSION_ASYNCHDNS`, true in most builds). A build with the synchronous
+  resolver blocks until the resolver returns. Bounded only with an asynchronous resolver.
+- **Ruby**: `Net::HTTP`'s `open_timeout` does not reliably interrupt `getaddrinfo` (Ruby 3.3 made name resolution
+  interruptible; not tested here): a hung lookup can hold that sender thread until the resolver returns. NOT bounded.
