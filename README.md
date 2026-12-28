@@ -933,7 +933,7 @@ cannot change), with no change to the app:
 XDEFEND_UPSTREAM=http://127.0.0.1:8000 npx -p @xtarwall/xdefend xdefend-front
 
 # container image: ghcr.io/xtarwall/xdefend-front from 0.1.11 (linux/amd64 and linux/arm64)
-docker run -p 8080:8080 -e XDEFEND_UPSTREAM=http://your-app:8000 -e XDEFEND_MODE=observe ghcr.io/xtarwall/xdefend-front:0
+docker run -p 8080:8080 -e XDEFEND_UPSTREAM=http://your-app:8000 -e XDEFEND_MODE=observe ghcr.io/xtarwall/xdefend-front:0.1   # :0.1 = newest 0.1.x (:0 follows every 0.x, which may break)
 
 # or build the image from a checkout today
 docker build -f front/proxy/Dockerfile -t xdefend-front .

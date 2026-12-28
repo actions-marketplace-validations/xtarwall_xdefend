@@ -118,6 +118,16 @@
   fields. Reading the fields, and the events the guard hands `on_event`, are unchanged. A `compile_fail` doctest pins it.
 - Go (API note, W11A-5 (c), REVIEW-XD-PR114-R2): `HookStats` gained a map field (`Alive`), so two `HookStats` values can
   no longer be compared with `==` (a compile error for code that did); compare the fields you need.
+- Front-door image (0.1.10 list item 28, REVIEW-XD-PR99 LOWs): a release is also tagged `:<major>.<minor>` (`:0.1`),
+  and the READMEs now point at `:0.1` (`:0` follows every 0.x release, and under 0.x a minor may break). The
+  `HEALTHCHECK` probes `XDEFEND_HOST` when it names one host (a container IP, `::1`, an IPv6-only bind: the container
+  reported unhealthy before), else `127.0.0.1`. The image workflow's pull-request paths now list every file the image
+  copies in (`front/**`, the library files, `package.json`, `LICENSE`, `NOTICE`), so such a PR gets the arm64 build and
+  smoke too. New `front/test/image.test.js` (in `npm run test:front`) checks all three without Docker.
+  `front/test/package.test.js` now starts the installed `xdefend-front` by its own shebang on POSIX.
+- Correction to the 0.1.11 note on `release-front-image.yml`: besides a `vX.Y.Z` tag, a maintainer's manual run
+  (`workflow_dispatch` with `push` ticked) from any other ref also pushes, but only `:dev-<short sha>` (never
+  `:<version>`, `:0.1` or `:0`).
 
 ## 0.1.11 (27 December 2026)
 
