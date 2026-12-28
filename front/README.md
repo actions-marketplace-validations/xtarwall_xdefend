@@ -42,7 +42,9 @@ and decoys, in your own process or container, under your control. Run both.
 In observe mode nothing is blocked, so each piece writes **one JSON line per rule match** (stdout, CloudWatch, Workers
 logs): time, rule id, observed or blocked, method, the path **without its query**, and the client IP. Never headers,
 never bodies. Nothing is sent anywhere: the lines stay in your own logs. `XDEFEND_LOG=off` (proxy) or `log: false`
-turns them off.
+turns them off. One exception, opt-in: an [agent honeytoken](#agent-honeytokens-fake-ai-model-api-keys-proxy-only-off-by-default)
+hit is answered `401` in observe mode too, and its `decoy_hit` line carries header names and the values of client and
+SDK headers (never a credential).
 
 ## Client IP: read this before block mode
 

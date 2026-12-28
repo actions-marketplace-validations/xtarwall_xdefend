@@ -170,3 +170,19 @@ test("mint command: `xdefend-front mint-honeytoken openai` prints kind, id and k
   const line = execFileSync(process.execPath, [bin, "mint-honeytoken", "anthropic"], { encoding: "utf8", env: { PATH: process.env.PATH, XDEFEND_HONEYTOKEN_SECRET: SECRET } });
   assert.equal(JSON.parse(line).kind, "anthropic");
 });
+
+test("the xdefend-front command starts with XDEFEND_HONEYTOKEN_SECRET set (not taken for a trap-setting typo) and says honeytokens are on", async () => {
+  const { spawn } = await import("node:child_process");
+  const bin = fileURLToPath(new URL("../server.js", import.meta.url));
+  const child = spawn(process.execPath, [bin], { env: { PATH: process.env.PATH, XDEFEND_UPSTREAM: "http://127.0.0.1:9", XDEFEND_HOST: "127.0.0.1", XDEFEND_PORT: "0",
+    XDEFEND_HONEYTOKEN_SECRET: SECRET, XDEFEND_HONEYTOKEN_PREVIOUS: OTHER }, stdio: ["ignore", "pipe", "pipe"] });
+  let out = "", err = "";
+  child.stderr.on("data", (c) => { err += c; });
+  const line = await new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(`no listening line; stderr=${err}`)), 10_000);
+    child.stdout.on("data", (c) => { out += c; const m = /^\{.*"xdefend":"listening".*\}$/m.exec(out); if (m) { clearTimeout(t); resolve(JSON.parse(m[0])); } });
+    child.on("exit", (code) => { clearTimeout(t); reject(new Error(`exited ${code}; stderr=${err}`)); });
+  });
+  child.kill("SIGTERM");
+  assert.equal(line.honeytokens, true);
+});
