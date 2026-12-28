@@ -59,6 +59,7 @@ function xcGuard(array $trap, array &$errs, array $o = []): XDefend
 function xcScheduled(callable $fn): array
 {
     $runs = [];
+    Contain::resetForTests(); // the after-response runner is registered once per PROCESS: each test captures its own
     Contain::$scheduler = static function (callable $r) use (&$runs): void {
         $runs[] = $r;
     };
@@ -662,4 +663,286 @@ T::test('W11A item 2: an evict still in flight in one worker is not started agai
     } finally {
         SharedState::$apcuFake = null;
     }
+});
+
+/** a fake APCu with callbacks: onFetch($k) after a fetch (before its value is returned), onAdd($k) before an add, onDelete($k) after a delete */
+final class XcHookApcu
+{
+    public XdFakeApcu $in;
+    public $onFetch = null;
+    public $onAdd = null;
+    public $onDelete = null;
+
+    public function __construct()
+    {
+        $this->in = new XdFakeApcu();
+    }
+
+    public function fetch(string $k)
+    {
+        $v = $this->in->fetch($k);
+        if ($this->onFetch !== null) {
+            ($this->onFetch)($k);
+        }
+        return $v;
+    }
+
+    public function store(string $k, $v, int $ttl): bool
+    {
+        return $this->in->store($k, $v, $ttl);
+    }
+
+    public function add(string $k, $v, int $ttl): bool
+    {
+        if ($this->onAdd !== null) {
+            ($this->onAdd)($k);
+        }
+        return $this->in->add($k, $v, $ttl);
+    }
+
+    public function delete(string $k): bool
+    {
+        $r = $this->in->delete($k);
+        if ($this->onDelete !== null) {
+            ($this->onDelete)($k);
+        }
+        return $r;
+    }
+
+    public function inc(string $k, int $ttl)
+    {
+        return $this->in->inc($k, $ttl);
+    }
+}
+
+/** runs $fn($fake, $pool) with a hooked fake APCu and a pool option, cleaned up after */
+function xcPool(callable $fn): void
+{
+    $dir = sys_get_temp_dir() . '/xdefend-w11a4-' . bin2hex(random_bytes(4));
+    mkdir($dir, 0700);
+    $fake = new XcHookApcu();
+    SharedState::$apcuFake = $fake;
+    try {
+        $fn($fake, ['sharedState' => ['backend' => 'apcu', 'dir' => $dir]]);
+    } finally {
+        SharedState::$apcuFake = null;
+        foreach (glob($dir . '/*') ?: [] as $f) {
+            @unlink($f);
+        }
+        @rmdir($dir);
+    }
+}
+
+function xcCanaryReq(string $ip): array
+{
+    return xcReq($ip, '/x', ['authorization' => 'Bearer ' . XC_CANARY, 'cookie' => 'a=1']); // a canary: rotate only
+}
+
+T::test('W11A-4 (a): a successful rotate writes rotd BEFORE it frees rot (no gap for a second rotate)', static function (): void {
+    xcPool(static function (XcHookApcu $fake, array $pool): void {
+        $calls = [];
+        $errs = [];
+        $fired = false;
+        $fake->onDelete = static function (string $k) use (&$fired, &$calls, &$errs, $pool, $fake): void {
+            if ($fired || strpos($k, ':c:rot:rotate:') === false) {
+                return;
+            }
+            $fired = true; // worker B, right after A freed its in-flight claim (A's hook ran past dedupeSeconds)
+            foreach (array_keys($fake->in->data) as $d) {
+                if (strpos($d, ':c:dd:rotate:') !== false) {
+                    unset($fake->in->data[$d]);
+                }
+            }
+            $b = xcGuard(xcTrap($calls), $errs, $pool);
+            $b->decide(xcCanaryReq('198.51.100.81'));
+            $b->runContain();
+        };
+        xcScheduled(static function () use (&$calls, &$errs, $pool): void {
+            $a = xcGuard(xcTrap($calls), $errs, $pool);
+            $a->decide(xcCanaryReq('198.51.100.80'));
+            $a->runContain();
+        });
+        T::eq(true, $fired, 'A freed its claim');
+        T::eq(['rotate'], xcKinds($calls), 'the key reference is rotated once, never again in the gap');
+    });
+});
+
+T::test('W11A-4 (a): take() re-checks rotd after winning rot (rotated by another worker in between: deduped)', static function (): void {
+    xcPool(static function (XcHookApcu $fake, array $pool): void {
+        $calls = [];
+        $errs = [];
+        $adds = 0;
+        $a = null;
+        xcScheduled(static function () use (&$calls, &$errs, &$adds, &$a, $fake, $pool): void {
+            $a = xcGuard(xcTrap($calls), $errs, $pool);
+            $fake->onAdd = static function (string $k) use (&$adds, &$a, $fake): void {
+                if (strpos($k, ':c:rot:rotate:') !== false && ++$adds === 2) {
+                    $a->runContain(); // B checked rotd (none) and is about to claim rot: A rotates and finishes now
+                    foreach (array_keys($fake->in->data) as $d) {
+                        if (strpos($d, ':c:dd:rotate:') !== false) {
+                            unset($fake->in->data[$d]); // past dedupeSeconds
+                        }
+                    }
+                }
+            };
+            $a->decide(xcCanaryReq('198.51.100.82')); // A claims rot (add 1), queued
+            $b = xcGuard(xcTrap($calls), $errs, $pool);
+            $b->decide(xcCanaryReq('198.51.100.83')); // B: add 2
+            $b->runContain();
+            T::eq(1, $b->contain()['hooks']['deduped'], 'B counted deduped');
+        });
+        T::eq(2, $adds, 'B tried to claim after A started');
+        T::eq(['rotate'], xcKinds($calls), 'rotated once');
+        T::eq([], array_values(array_filter(array_keys($fake->in->data), static fn ($k) => strpos($k, ':c:rot:') !== false)), 'B released the claim it won');
+    });
+});
+
+T::test('W11A-4 (c): the in-process hold expires after ROTATING_TTL (re-armed, counted, told); done() frees only its own hold', static function (): void {
+    $t = 0.0;
+    $errs = [];
+    $c = null;
+    $inSecond = null;
+    $n = 0;
+    $c = new Contain(['onEvict' => static function () use (&$t, &$c, &$inSecond, &$n): void {
+        if (++$n === 2) { // the re-armed call, after the stale one's done()
+            $t += 11000; // past dedupeSeconds
+            $inSecond = $c->take('evict', 'k');
+        }
+    }, 'dedupeSeconds' => 10, 'maxPerMinute' => 1000], static function ($e) use (&$errs): void {
+        $errs[] = $e->getMessage();
+    }, static function () use (&$t): float {
+        return $t;
+    }, null);
+    xcScheduled(static function () use (&$t, $c, &$errs, &$inSecond): void {
+        T::eq(true, $c->take('evict', 'k'));
+        $c->queue('evict', 'k', [[], []]); // queued; this worker never calls run() for a long time
+        $t = 11000.0;
+        T::eq(false, $c->take('evict', 'k'), 'held while it is younger than ROTATING_TTL (dedupe past)');
+        $t = Contain::ROTATING_TTL * 1000 + 1.0;
+        T::eq(true, $c->take('evict', 'k'), 'a hold older than ROTATING_TTL is stale: started again');
+        $c->queue('evict', 'k', [[], []]);
+        T::eq(1, $c->stats()['rearmed'], 'counted rearmed');
+        T::eq(1, count(array_filter($errs, static fn ($m) => strpos($m, 'has not returned after 600 s; started again') !== false)), 'told');
+        T::eq(2, $c->run());
+        T::eq(false, $inSecond, "the stale call's done() left the newer call's hold in place");
+    });
+});
+
+T::test('W11A-4 (b): a queued evict holds its key QUEUED_TTL only (extended at start); suppression past dedupe is told; a claim lost while queued is not run', static function (): void {
+    xcPool(static function (XcHookApcu $fake, array $pool): void {
+        $calls = [];
+        $errs = [];
+        $ttlOf = static function (string $part) use ($fake): array {
+            $out = [];
+            foreach ($fake->in->ttls as $k => $ttl) {
+                if (strpos($k, $part) !== false && array_key_exists($k, $fake->in->data)) {
+                    $out[] = $ttl;
+                }
+            }
+            return $out;
+        };
+        $expire = static function (int $below) use ($fake): void { // time passes: entries with a shorter TTL are gone
+            foreach ($fake->in->ttls as $k => $ttl) {
+                if (strpos($k, ':c:') !== false && $ttl > 0 && $ttl < $below) {
+                    unset($fake->in->data[$k]);
+                }
+            }
+        };
+        $msgs = static function () use (&$errs): int {
+            return count(array_filter($errs, static fn ($e) => strpos($e->getMessage(), 'still in flight in another worker') !== false));
+        };
+        $req = static fn (string $ip): array => xcReq($ip, '/admin/backup.zip', ['x-user' => 'u1'] + XC_SAME);
+        $inHook = [];
+        xcScheduled(static function () use (&$calls, &$errs, &$inHook, $pool, $ttlOf, $expire, $msgs, $req): void {
+            $a = xcGuard(xcTrap($calls, ['isolateOnRoute' => []]), $errs, $pool);
+            $a->decide($req('203.0.113.70')); // queued in worker A, never started (yet)
+            T::eq([Contain::QUEUED_TTL], $ttlOf(':c:rot:evict:'), 'a queued evict holds its key QUEUED_TTL');
+            $expire(Contain::ROTATING_TTL); // QUEUED_TTL passed
+            $trapB = xcTrap($calls, ['isolateOnRoute' => [], 'onEvict' => static function ($who) use (&$calls, &$errs, &$inHook, $a, $pool, $ttlOf, $expire, $msgs, $req): void {
+                $calls[] = ['evict', $who, null];
+                $inHook['ttl'] = $ttlOf(':c:rot:evict:');
+                $expire(Contain::ROTATING_TTL); // dedupeSeconds passed, B still running
+                $c = xcGuard(xcTrap($calls, ['isolateOnRoute' => []]), $errs, $pool);
+                $c->decide($req('203.0.113.72'));
+                $inHook['takeMsgs'] = $msgs();
+                $inHook['aRan'] = $a->runContain(); // A's queued call finds B holding the key
+                $inHook['startMsgs'] = $msgs();
+                $inHook['aDeduped'] = $a->contain()['hooks']['deduped'];
+            }]);
+            $b = xcGuard($trapB, $errs, $pool);
+            $b->decide($req('203.0.113.71'));
+            $b->runContain();
+        });
+        T::eq(['evict'], xcKinds($calls), 'B (the hit after QUEUED_TTL) evicted; C and A did not start a second one');
+        T::eq([Contain::ROTATING_TTL], $inHook['ttl'] ?? null, 'extended to ROTATING_TTL when the hook started');
+        T::eq(1, $inHook['takeMsgs'] ?? null, 'C suppressed past dedupeSeconds by an in-flight claim: told');
+        T::eq(0, $inHook['aRan'] ?? null, "A's queued call was not run (another worker holds the key now)");
+        T::eq(2, $inHook['startMsgs'] ?? null, 'told');
+        T::eq(1, $inHook['aDeduped'] ?? null, 'counted deduped');
+        T::eq([], $ttlOf(':c:rot:evict:'), 'no claim left');
+    });
+});
+
+T::test('W11A-4 (d): an owned release is atomic (a claim taken in the gap after the owner check is never freed by the old owner)', static function (): void {
+    xcPool(static function (XcHookApcu $fake, array $pool): void {
+        $s = SharedState::fromOption($pool['sharedState'] + ['namespace' => 'atom']);
+        T::eq(true, $s->claim('rot:x', 600, 'owner-a'));
+        $bGot = null;
+        $fake->onFetch = static function (string $k) use (&$bGot, $fake, $s): void {
+            if ($bGot !== null || strpos($k, ':c:rot:x') === false) {
+                return;
+            }
+            unset($fake->in->data[$k]); // A's claim expires right after A's owner check...
+            $bGot = $s->claim('rot:x', 600, 'owner-b'); // ...and worker B claims the name
+        };
+        $s->release('rot:x', 'owner-a');
+        T::ok($bGot !== null, 'B tried in the gap');
+        T::ok(!$bGot || $s->has('rot:x'), "B's claim is either refused (the name is locked) or still held");
+        $fake->onFetch = null;
+        T::eq(true, $s->claim('rot:x', 600, 'owner-c'), 'free again after the release');
+    });
+});
+
+T::test('W11A-4 (d): tarpit slot claims carry an owner token (a wait stalled past its TTL never frees the slot another worker took)', static function (): void {
+    xcPool(static function (XcHookApcu $fake, array $pool): void {
+        $calls = [];
+        $errs = [];
+        $retaken = [];
+        Contain::$sleeper = static function () use ($fake, &$retaken): void {
+            foreach (array_keys($fake->in->data) as $k) {
+                if (strpos($k, ':c:tps:') !== false || strpos($k, ':c:tpn:') !== false) {
+                    $fake->in->data[$k] = 'other-worker'; // this wait stalled past its TTL; another worker took the slots
+                    $retaken[] = $k;
+                }
+            }
+        };
+        try {
+            $g = xcGuard(xcTrap($calls, ['tarpit' => ['delayMs' => 5]]), $errs, $pool);
+            T::eq(true, $g->tarpit('198.51.100.90'), 'waited');
+        } finally {
+            Contain::$sleeper = null;
+        }
+        T::eq(2, count($retaken), 'a source claim and a slot claim');
+        foreach ($retaken as $k) {
+            T::eq('other-worker', $fake->in->data[$k] ?? null, 'the other worker keeps its claim');
+        }
+    });
+});
+
+T::test('W11A-4 (e): ONE after-response registration per process, for every guard (a guard built per request: Octane / RoadRunner)', static function (): void {
+    $calls = [];
+    $errs = [];
+    $runs = xcScheduled(static function () use (&$calls, &$errs): void {
+        for ($i = 0; $i < 3; $i++) { // a fresh guard per request, never runContain(): the runner at exit serves them all
+            $g = xcGuard(xcTrap($calls, ['isolateOnRoute' => []]), $errs);
+            $g->decide(xcReq('203.0.113.9' . $i, '/admin/backup.zip', ['x-user' => 'p' . $i] + XC_SAME));
+        }
+        unset($g); // a guard dropped by the app keeps its waiting calls until they run
+        gc_collect_cycles();
+    });
+    T::eq(1, count($runs), 'one shutdown function in the process, never one per guard');
+    $runs[0]();
+    T::eq(['evict', 'evict', 'evict'], xcKinds($calls), 'every guard\'s waiting call ran');
+    $runs[0]();
+    T::eq(3, count($calls), 'nothing runs twice');
 });

@@ -29,8 +29,9 @@ namespace XDefend;
  * live in the guard object, which PHP-FPM / mod_php build afresh per request: with the APCu shared store
  * ('sharedState' => ['backend' => 'apcu'], APCu 5.1.22 or later, apc.use_request_time=0) they hold across requests;
  * without it they hold per request only (told once to onError; see the tarpit and allowUnshared below). The
- * after-response runner is registered once per guard object: bind the guard once per worker (a singleton) in a
- * long-running runtime.
+ * after-response runner is registered ONCE PER PROCESS (a static flag): it runs every guard that still has hook calls
+ * waiting (a guard is listed only while it has some), so a guard built per request in Octane / RoadRunner never adds
+ * a shutdown function per request (0.1.10 item 4).
  *
  * The tarpit: one bounded usleep per tarpitted answer (a decoy route's 404, an already-blocked source's 403). Every
  * wait occupies a PHP worker, and a cap per process caps nothing under FPM, so the wait count and the one-wait-per-
@@ -50,7 +51,9 @@ final class Contain
     public const SEEN_MAX = 10000;          // per hook: the in-process dedupe table never grows past this
     public const IDENTITY_MAX_BYTES = 4096; // a userId / sessionId longer than this (bytes) is refused, never cut short
     public const PENDING_MAX = 256;         // hook calls waiting for the after-response run (a long-running worker)
-    public const ROTATING_TTL = 600;        // seconds an in-flight rotate holds its key across the pool (APCu)
+    public const ROTATING_TTL = 600;        // seconds an in-flight call holds its key (across the pool with APCu; in-process)
+    public const QUEUED_TTL = 60;           // seconds a QUEUED evict / isolate holds its key across the pool; extended to
+                                            // ROTATING_TTL when the hook starts (a hook that never starts frees it soon)
     public const PROBES = 8;                // tarpit pool slots tried per wait (from a random start), never maxConcurrent
     /** PHP SAPIs that run many processes, each building the guard afresh per request */
     public const MULTI_PROCESS_SAPIS = ['fpm-fcgi', 'apache2handler', 'cgi-fcgi', 'cgi', 'litespeed', 'apache2filter'];
@@ -79,7 +82,9 @@ final class Contain
     private array $rotated = [];
     private array $rotating = [];
     private array $pending = [];
-    private bool $scheduled = false; // the after-response runner is registered (once per guard; run() never resets it)
+    /** @var array<int, self> guards with hook calls waiting (held only while they have some), run by the one runner */
+    private static array $waiting = [];
+    private static bool $registered = false; // the after-response runner is registered (once per process)
     private bool $unshared = false;  // a multi-process SAPI with no APCu store
     private bool $allowUnshared = false;
     private bool $typeWarned = false;
@@ -87,6 +92,7 @@ final class Contain
     private int $deduped = 0;
     private int $dropped = 0;
     private int $failed = 0;
+    private int $rearmed = 0;
     /** @var callable */
     private $onError;
     /** @var callable */
@@ -386,7 +392,11 @@ final class Contain
         }
         $t = (float) ($this->now)();
         $st = &$this->per[$kind];
-        if (($kind === 'rotate' && isset($this->rotated[$key])) || isset($this->rotating[$kind . "\0" . $key])) {
+        $hk = $kind . "\0" . $key;
+        // this process's own hold ['owner', 'at'] lasts ROTATING_TTL at most: a call queued and never run (a long-running
+        // worker that never calls runContain()) or a hook that never returns must not block its key for good
+        $held = $this->rotating[$hk] ?? null;
+        if (($kind === 'rotate' && isset($this->rotated[$key])) || ($held !== null && $t - $held['at'] < self::ROTATING_TTL * 1000)) {
             $this->deduped++;
             return false;
         }
@@ -396,7 +406,7 @@ final class Contain
             return false;
         }
         $claims = [];
-        $owner = null;
+        $owner = bin2hex(random_bytes(16)); // this call's token: its in-process hold and its pool-wide claim
         if ($this->store !== null) {
             try {
                 // a key reference rotated once stays rotated while APCu lives ('rotd', written only when the hook
@@ -406,13 +416,28 @@ final class Contain
                 // worker past dedupeSeconds is not started again either) carries this worker's owner token: done()
                 // frees it only while it is still ours (a hook past ROTATING_TTL never frees the claim another worker
                 // took since; 0.1.10 item 1)
-                $owner = bin2hex(random_bytes(16));
+                // an evict / isolate holds it only QUEUED_TTL while it waits for the after-response run (extended at
+                // start: W11A-4 (b)), so one that never starts stops suppressing that key soon after dedupeSeconds
                 $n = $this->shared('rot', $kind, $key);
-                if (($kind === 'rotate' && $this->store->has($this->shared('rotd', $kind, $key))) || !$this->store->claim($n, self::ROTATING_TTL, $owner)) {
+                if ($kind === 'rotate' && $this->store->has($this->shared('rotd', $kind, $key))) {
                     $this->deduped++;
                     return false;
                 }
+                if (!$this->store->claim($n, $kind === 'rotate' ? self::ROTATING_TTL : self::QUEUED_TTL, $owner)) {
+                    $this->deduped++;
+                    if (!$this->store->has($this->shared('dd', $kind, $key))) {
+                        $this->err(new \RuntimeException($this->inFlightMsg($kind)));
+                    }
+                    return false;
+                }
                 $claims[] = [$n, $owner];
+                if ($kind === 'rotate' && $this->store->has($this->shared('rotd', $kind, $key))) {
+                    // rotated by another worker between the check above and our claim (it writes 'rotd' BEFORE it
+                    // frees 'rot'): rotate once (W11A-4 (a))
+                    $this->release($claims);
+                    $this->deduped++;
+                    return false;
+                }
                 $n = $this->shared('dd', $kind, $key);
                 if (!$this->store->claim($n, (int) ceil($this->dedupeMs / 1000))) {
                     $this->release($claims);
@@ -449,9 +474,25 @@ final class Contain
             unset($st['seen'][array_key_first($st['seen'])]); // never array_shift: it renumbers numeric keys
         }
         $st['seen'][$key] = $t;
-        $this->rotating[$kind . "\0" . $key] = $owner ?? true; // the owner token of the pool-wide claim (true = none taken)
+        $this->rotating[$hk] = ['owner' => $owner, 'at' => $t];
         $this->called++;
+        if ($held !== null) {
+            // stale hold: started again (W11A-4 (c), as every port's rearm); the earlier call frees only its own hold
+            $this->rearmed++;
+            $this->err(new \RuntimeException("live guard: a contain $kind of this " . self::what($kind) . ' has not returned after '
+                . (int) round(($t - $held['at']) / 1000) . ' s; started again (the earlier call may still be queued or running)'));
+        }
         return true;
+    }
+
+    private static function what(string $kind): string
+    {
+        return $kind === 'rotate' ? 'key reference' : ($kind === 'evict' ? 'identity' : 'component');
+    }
+
+    private function inFlightMsg(string $kind): string
+    {
+        return "live guard: a contain $kind of this " . self::what($kind) . ' is still in flight in another worker past dedupeSeconds; not started again (freed when that call ends, or after ' . self::ROTATING_TTL . ' s)';
     }
 
     /** @param array<string|array{0: string, 1: string}> $names a name, or [name, owner token] for an owned claim */
@@ -513,30 +554,24 @@ final class Contain
     /** queue one hook call for the after-response run (scheduled on the first call, BEFORE identify or any wait) */
     public function queue(string $kind, string $key, array $args): void
     {
+        $owner = $this->rotating[$kind . "\0" . $key]['owner'] ?? null; // the token take() gave this call
         if (count($this->pending) >= self::PENDING_MAX) {
-            $this->notStarted($kind, $key, new \RuntimeException('live guard: ' . self::PENDING_MAX . " contain hook calls already waiting; $kind hook not started"));
+            $this->notStarted($kind, $key, new \RuntimeException('live guard: ' . self::PENDING_MAX . " contain hook calls already waiting; $kind hook not started"), $owner);
             return;
         }
-        $this->pending[] = [$kind, $key, $args];
+        $this->pending[] = [$kind, $key, $args, $owner];
         $this->schedule();
     }
 
     private function schedule(): void
     {
-        if ($this->scheduled) {
+        self::$waiting[spl_object_id($this)] = $this; // held while it has calls waiting (a collected guard would leave its claims)
+        if (self::$registered) {
             return;
         }
-        $this->scheduled = true;
-        $run = function (): void {
-            if ($this->pending && self::$scheduler === null) {
-                // the visitor gets the answer first (PHP-FPM / LiteSpeed); nothing else here can wait on the hooks
-                if (function_exists('fastcgi_finish_request')) {
-                    @fastcgi_finish_request();
-                } elseif (function_exists('litespeed_finish_request')) {
-                    @litespeed_finish_request();
-                }
-            }
-            $this->run();
+        self::$registered = true;
+        $run = static function (): void {
+            self::runAll();
         };
         try {
             if (self::$scheduler !== null) {
@@ -545,23 +580,55 @@ final class Contain
                 register_shutdown_function($run);
             }
         } catch (\Throwable $e) {
-            $this->scheduled = false;
+            self::$registered = false;
             $this->err($e);
         }
+    }
+
+    /** the after-response runner (one per process): every guard with hook calls waiting, until none is left */
+    private static function runAll(): void
+    {
+        $finished = false;
+        while (self::$waiting) {
+            if (!$finished && self::$scheduler === null) {
+                $finished = true;
+                // the visitor gets the answer first (PHP-FPM / LiteSpeed); nothing else here can wait on the hooks
+                if (function_exists('fastcgi_finish_request')) {
+                    @fastcgi_finish_request();
+                } elseif (function_exists('litespeed_finish_request')) {
+                    @litespeed_finish_request();
+                }
+            }
+            $id = array_key_first(self::$waiting);
+            $g = self::$waiting[$id];
+            unset(self::$waiting[$id]);
+            $g->run();
+        }
+    }
+
+    /** for tests: forget the process-wide registration and the waiting guards */
+    public static function resetForTests(): void
+    {
+        self::$registered = false;
+        self::$waiting = [];
     }
 
     /** run every queued hook call now, rotate -> isolate -> evict; returns how many ran. Never throws. */
     public function run(): int
     {
-        // $this->scheduled stays true: the runner registered once keeps serving this guard, so a long-running worker
-        // calling run() after every response never piles up shutdown functions
+        // the runner registered once per process keeps serving every guard, so a long-running worker calling run()
+        // after every response (or building a guard per request) never piles up shutdown functions
         $order = ['rotate' => 0, 'isolate' => 1, 'evict' => 2];
         $n = 0;
         while ($this->pending) {
             $batch = $this->pending;
             $this->pending = [];
             usort($batch, static fn ($a, $b) => $order[$a[0]] <=> $order[$b[0]]);
-            foreach ($batch as [$kind, $key, $args]) {
+            foreach ($batch as $entry) {
+                [$kind, $key, $args, $owner] = $entry + [3 => null];
+                if (!$this->start($kind, $key, $owner)) {
+                    continue;
+                }
                 $t = (float) ($this->now)();
                 if (isset($this->per[$kind]['seen'][$key])) {
                     $this->per[$kind]['seen'][$key] = $t; // stamped when it starts
@@ -573,43 +640,81 @@ final class Contain
                 } catch (\Throwable $e) {
                     $this->err($e);
                 }
-                $this->done($kind, $key, $ok);
+                $this->done($kind, $key, $ok, $owner);
                 $n++;
             }
         }
+        unset(self::$waiting[spl_object_id($this)]);
         return $n;
     }
 
-    public function notStarted(string $kind, string $key, \Throwable $e): void
+    /**
+     * at hook start: the pool-wide claim becomes ROTATING_TTL from now (still ours, or taken again when gone); held by
+     * another worker = not started (deduped, onError). The store failing = the hook runs (never fails open).
+     */
+    private function start(string $kind, string $key, ?string $owner): bool
+    {
+        if ($this->store === null || $owner === null) {
+            return true;
+        }
+        $n = $this->shared('rot', $kind, $key);
+        try {
+            $mine = $this->store->extend($n, self::ROTATING_TTL, $owner);
+            $rotd = $mine && $kind === 'rotate' && $this->store->has($this->shared('rotd', $kind, $key));
+        } catch (\Throwable $e) {
+            $this->err($e);
+            return true;
+        }
+        if ($mine && !$rotd) {
+            return true;
+        }
+        $this->deduped++;
+        $this->dropHold($kind, $key, $owner);
+        if ($rotd) {
+            $this->release([[$n, $owner]]); // rotated by another worker while this one waited: rotate once
+        } else {
+            $this->err(new \RuntimeException($this->inFlightMsg($kind)));
+        }
+        return false;
+    }
+
+    /** frees this process's hold of (kind, key) only while it is still the hold of the call with $owner */
+    private function dropHold(string $kind, string $key, ?string $owner): void
+    {
+        $hk = $kind . "\0" . $key;
+        if (isset($this->rotating[$hk]) && $this->rotating[$hk]['owner'] === $owner) {
+            unset($this->rotating[$hk]);
+        }
+    }
+
+    public function notStarted(string $kind, string $key, \Throwable $e, ?string $owner = null): void
     {
         unset($this->per[$kind]['seen'][$key]);
         if ($this->store !== null) {
             $this->release([$this->shared('dd', $kind, $key)]);
         }
-        $this->done($kind, $key, false);
+        $this->done($kind, $key, false, $owner ?? ($this->rotating[$kind . "\0" . $key]['owner'] ?? null));
         $this->err($e);
     }
 
-    private function done(string $kind, string $key, bool $ok): void
+    private function done(string $kind, string $key, bool $ok, ?string $owner): void
     {
-        $owner = $this->rotating[$kind . "\0" . $key] ?? null;
-        unset($this->rotating[$kind . "\0" . $key]);
-        if ($this->store !== null && is_string($owner)) {
-            // done: a failed call may run again. Only OUR claim is freed: past ROTATING_TTL another worker may hold it
-            // now; a token with no matching entry (the store failed when it was taken) is a no-op release
-            $this->release([[$this->shared('rot', $kind, $key), $owner]]);
+        $this->dropHold($kind, $key, $owner); // only this call's own hold: a call started again since keeps its own
+        if ($kind === 'rotate' && $ok) {
+            $this->rotated[$key] = true;
         }
-        if ($kind === 'rotate') {
-            if ($ok) {
-                $this->rotated[$key] = true;
-                if ($this->store !== null) {
-                    try {
-                        $this->store->claim($this->shared('rotd', $kind, $key), 0);
-                    } catch (\Throwable $e) {
-                        $this->err($e);
-                    }
+        if ($this->store !== null && $owner !== null) {
+            if ($kind === 'rotate' && $ok) {
+                // 'rotd' FIRST, then 'rot' is freed: no gap in which another worker sees neither (W11A-4 (a))
+                try {
+                    $this->store->claim($this->shared('rotd', $kind, $key), 0);
+                } catch (\Throwable $e) {
+                    $this->err($e);
                 }
             }
+            // done: a failed call may run again. Only OUR claim is freed: past ROTATING_TTL another worker may hold it
+            // now; a token with no matching entry (gone, or the store failed when it was taken) is a no-op release
+            $this->release([[$this->shared('rot', $kind, $key), $owner]]);
         }
         if (!$ok) {
             $this->failed++;
@@ -672,10 +777,10 @@ final class Contain
 
     public function stats(): array
     {
-        // rearmed: same key as every port. A PHP hook runs to its end inside one worker, and a pool-wide in-flight claim
-        // older than ROTATING_TTL is dropped by the store's TTL, unseen by the next worker, so it stays 0 here.
+        // rearmed: same key as every port: this process's hold of a key found older than ROTATING_TTL and started again
+        // (a pool-wide claim that old is dropped by the store's TTL, unseen by the next worker)
         return ['called' => $this->called, 'deduped' => $this->deduped, 'dropped' => $this->dropped, 'failed' => $this->failed,
-            'rearmed' => 0, 'pending' => count($this->pending)];
+            'rearmed' => $this->rearmed, 'pending' => count($this->pending)];
     }
 
     // ---- tarpit ---------------------------------------------------------------------------------------------------
@@ -725,12 +830,14 @@ final class Contain
                     // across the whole pool: one wait per source key, at most max (1 unless set) at once; each claim
                     // carries a TTL, so a worker killed mid-wait frees its slot by itself
                     $ttl = (int) ceil($d / 1000) + 2;
+                    // owned claims: a wait stalled past its TTL never frees the slot another worker took since (W11A-4 (d))
+                    $tok = bin2hex(random_bytes(16));
                     $ok = true;
                     if ($key !== null) {
                         $n = 'tps:' . $this->store->hashKey('tarpit' . "\0" . $key);
-                        $ok = $this->store->claim($n, $ttl);
+                        $ok = $this->store->claim($n, $ttl, $tok);
                         if ($ok) {
-                            $claims[] = $n;
+                            $claims[] = [$n, $tok];
                         }
                     }
                     if ($ok) {
@@ -739,8 +846,8 @@ final class Contain
                         $start = $max > self::PROBES ? random_int(0, $max - 1) : 0;
                         for ($j = 0, $tries = min($max, self::PROBES); $j < $tries; $j++) {
                             $i = ($start + $j) % $max;
-                            if ($this->store->claim('tpn:' . $i, $ttl)) {
-                                $claims[] = 'tpn:' . $i;
+                            if ($this->store->claim('tpn:' . $i, $ttl, $tok)) {
+                                $claims[] = ['tpn:' . $i, $tok];
                                 $took = true;
                                 break;
                             }

@@ -519,14 +519,46 @@ final class SharedState
      * The name is the caller's (hashed with hashKey() where it holds a key); it lives under this store's namespace.
      * $owner (a random token): the entry carries it and release($name, $owner) frees it only for that owner, so a
      * worker whose claim expired while it was still working never frees the claim another worker took since
-     * (XDefend 0.1.10 item 1). Same check-then-delete as the record lock (APCu has no compare-and-delete for strings).
+     * (XDefend 0.1.10 item 1). An owned claim, its release and extend() run under a short per-name APCu lock (APCu has
+     * no compare-and-delete for strings), so an entry that expires between the owner check and the delete can never be
+     * re-taken in that gap and then freed by the old owner (W11A-4 (d)). Lock busy past CLAIM_LOCK_BUDGET_NS (a worker
+     * died inside those few microseconds; the lock lives CLAIM_LOCK_TTL s): an owned claim is refused (someone is
+     * claiming or freeing that very name right now).
      */
     public function claim(string $name, int $ttl, ?string $owner = null): bool
     {
         if ($this->backend !== 'apcu') {
             throw new \LogicException('xdefend shared state: claim() needs the APCu backend');
         }
-        return (bool) self::apcu('add', $this->apcuName('c:' . $name), $owner ?? 1, max(0, $ttl));
+        $n = $this->apcuName('c:' . $name);
+        if ($owner === null) {
+            return (bool) self::apcu('add', $n, 1, max(0, $ttl));
+        }
+        return $this->claimLocked($name, static fn (): bool => (bool) self::apcu('add', $n, $owner, max(0, $ttl)), static fn (): bool => false);
+    }
+
+    /**
+     * contain: keep an owned claim for $ttl seconds from now: true when it is (still, or again) $owner's; false when
+     * another owner holds it. A gone entry is taken again. Lock busy: the same steps without the lock (never drops a
+     * call that may act)
+     */
+    public function extend(string $name, int $ttl, string $owner): bool
+    {
+        if ($this->backend !== 'apcu') {
+            throw new \LogicException('xdefend shared state: extend() needs the APCu backend');
+        }
+        $n = $this->apcuName('c:' . $name);
+        $step = static function () use ($n, $ttl, $owner): bool {
+            $cur = self::apcu('fetch', $n);
+            if ($cur === null) {
+                return (bool) self::apcu('add', $n, $owner, max(0, $ttl));
+            }
+            if (is_string($cur) && hash_equals($owner, $cur)) {
+                return (bool) self::apcu('store', $n, $owner, max(0, $ttl));
+            }
+            return false;
+        };
+        return $this->claimLocked($name, $step, $step);
     }
 
     /** contain: whether a named entry is held now */
@@ -535,20 +567,48 @@ final class SharedState
         return $this->backend === 'apcu' && self::apcu('fetch', $this->apcuName('c:' . $name)) !== null;
     }
 
-    /** contain: give a claimed entry back; with $owner, only when the entry is still that owner's claim */
+    /** contain: give a claimed entry back; with $owner, only when the entry is still that owner's claim (atomic, locked) */
     public function release(string $name, ?string $owner = null): void
     {
         if ($this->backend !== 'apcu') {
             return;
         }
         $n = $this->apcuName('c:' . $name);
-        if ($owner !== null) {
+        if ($owner === null) {
+            self::apcu('delete', $n);
+            return;
+        }
+        $step = static function () use ($n, $owner): bool {
             $cur = self::apcu('fetch', $n);
             if (!is_string($cur) || !hash_equals($owner, $cur)) {
-                return; // expired and taken by another worker (or gone): not ours to free
+                return false; // expired and taken by another worker (or gone): not ours to free
+            }
+            self::apcu('delete', $n);
+            return true;
+        };
+        // lock busy: check-then-delete as before 0.1.10 W11A-4 (never leaves our own claim held until its TTL)
+        $this->claimLocked($name, $step, $step);
+    }
+
+    public const CLAIM_LOCK_BUDGET_NS = 2000000;
+    public const CLAIM_LOCK_TTL = 1;
+
+    /** runs $fn under the per-name claim lock; $busy when the lock is not had within CLAIM_LOCK_BUDGET_NS */
+    private function claimLocked(string $name, callable $fn, callable $busy): bool
+    {
+        $l = $this->apcuName('L:' . hash('sha256', $name));
+        $tok = bin2hex(random_bytes(8));
+        if (!self::retry(static fn (): bool => (bool) self::apcu('add', $l, $tok, self::CLAIM_LOCK_TTL), self::CLAIM_LOCK_BUDGET_NS)) {
+            return $busy();
+        }
+        try {
+            return $fn();
+        } finally {
+            $cur = self::apcu('fetch', $l);
+            if (is_string($cur) && hash_equals($tok, $cur)) {
+                self::apcu('delete', $l);
             }
         }
-        self::apcu('delete', $n);
     }
 
     /** contain: raise a named counter (created at 1 with $ttl seconds); null when APCu cannot count it */
