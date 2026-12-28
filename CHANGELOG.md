@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- Decoys, all 8 ports (W12A, the engine follow-up from engine #42, W11I-2 / W11I-3): a canary hit now names the header
+  that presented it and its scheme (`header`, `scheme`: `bearer` | `token` | `basic` | `plain`; `basic` and `location`
+  are kept), and the strongest match wins (a header a browser cannot send on its own > Basic > cookie or a
+  CORS-safelisted header; a tie keeps `credentialHeaders` order), so a canary also sent as a cookie or Basic copy is
+  never reported as that weaker copy. The live guards, middleware and `express()` / `worker()` pass them to the decoy
+  reporter as `presentedHeader` / `presentedScheme` (JS and Python also export `presented(info, hit)` for wrappers that
+  call `inspect()` then `report()`). Every decoy reporter's trip body carries `request` (`fetchSite`, `fetchMode` from
+  the request's Fetch-Metadata, `presentedHeader`, `presentedScheme`; known values only, left out when empty), which the
+  console seals and reads for its block / review verdict; a console without it still accepts the trip. New shared
+  vectors `conformance/decoy-presented-cases.json` (DP-001..010, DP-101..108). Hit shape note: code that compares a
+  canary hit for exact equality sees the two new keys.
+- Decoy reporters, Rust, Ruby, PHP and .NET (W12A, XDEFEND list 54): the wide-network buckets of item 22 (JS + Python
+  since W11B-3): touches sent without a window are also bounded per IPv4 /16 | IPv6 /32 (10 a second, burst 20, checked
+  first), a network is quiet only when its /16 | /32 is quiet too, and one /16 | /32 takes at most 1 a second of the
+  quiet reserve; they replay DU-001 / DU-002. JVM and Go have no windowless path yet (list item 20).
+- Known limit (decoy reporters, REVIEW-XD-PR115-R2, XDEFEND list 55): the quiet reserve is shared, so about 10 or more
+  /16s (or /32s) taking turns, each within its own 1 a second, can still use up the whole 10 a second reserve while a
+  flood keeps the global bucket empty. Only decoy telemetry is affected; a further step (a share per /8 or ASN) is not
+  planned.
+
 - JVM (W11D-5, REVIEW-XD-PR118 findings 2 + 3, AUTO-SEC-W11D2 5): a declared body that arrives short (fewer bytes than its
   Content-Length: a stream an earlier reader drained) is now marked unread BY DEFAULT, as in the 7 other ports, so a
   slammed body-reading rule refuses it (403); before, only with `failClosedUnknownLength(true)`. The servlet filter no
