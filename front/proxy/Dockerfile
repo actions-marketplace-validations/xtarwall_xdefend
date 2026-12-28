@@ -20,7 +20,7 @@ RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack 
 # are no dependencies. Files stay owned by root, so the process cannot rewrite them.
 COPY package.json index.js guard.js rules.js client.js feeds.js identity.js avad.js LICENSE NOTICE ./
 COPY front/shared.js front/traps.js front/traps-core.js front/server.js front/
-COPY front/proxy/proxy.js front/proxy/server.js front/proxy/
+COPY front/proxy/proxy.js front/proxy/server.js front/proxy/honeytokens.js front/proxy/
 COPY front/auth/auth.js front/auth/server.js front/auth/
 
 LABEL org.opencontainers.image.source="https://github.com/xtarwall/xdefend" \
