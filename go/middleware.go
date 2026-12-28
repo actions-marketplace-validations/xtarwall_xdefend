@@ -178,6 +178,12 @@ func (g *Guard) InfoFrom(r *http.Request) (info Info, unread string) {
 	if g.failClosedUnknownLength && g.inspectBody && r.ContentLength < 0 && r.Body != nil && r.Body != http.NoBody {
 		info.bodyUnread = true
 	}
+	// AUTO-SEC-W11D2 3 (W11D-4): an earlier handler drained the body and left nil / http.NoBody while the request still
+	// says it has one (net/http sets ContentLength 0 for a request with no body, so any other value is a body the guard
+	// never gets): unread under the option
+	if g.failClosedUnknownLength && g.inspectBody && r.ContentLength != 0 && (r.Body == nil || r.Body == http.NoBody) {
+		info.bodyUnread = true
+	}
 	if !g.inspectBody || r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0 {
 		return info, ""
 	}

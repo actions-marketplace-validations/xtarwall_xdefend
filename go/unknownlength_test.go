@@ -40,3 +40,37 @@ func TestFailClosedUnknownLengthMiddleware(t *testing.T) {
 		t.Fatalf("with a Content-Length: %d", c)
 	}
 }
+
+// W11D-4 (AUTO-SEC-W11D2 3): an earlier handler drained the body and left http.NoBody (or nil) with the request's
+// ContentLength unchanged: unread under the option only; a bodyless request (ContentLength 0) is never refused
+func TestFailClosedUnknownLengthDrainedBody(t *testing.T) {
+	run := func(on bool, cl int64, nilBody bool) int {
+		rep := &fakeReporter{}
+		g := New(Options{Reporter: rep, Trap: &Trap{Slam: true}, Hints: Bool(false), RateLimit: &RateLimit{Off: true}, FailClosedUnknownLength: on})
+		rep.apply(map[string]any{"slam": []any{map[string]any{"id": "6f1c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b", "seconds": 3600, "ruleId": "money.negative-amount", "method": "POST"}}})
+		r := httptest.NewRequest("POST", "/pay", nil)
+		r.Header.Set("Content-Type", "application/json")
+		r.RemoteAddr = "203.0.113.9:1234"
+		r.ContentLength = cl
+		r.Body = http.NoBody
+		if nilBody {
+			r.Body = nil
+		}
+		w := httptest.NewRecorder()
+		g.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })).ServeHTTP(w, r)
+		return w.Code
+	}
+	for _, cl := range []int64{-1, 12} {
+		for _, nb := range []bool{false, true} {
+			if c := run(true, cl, nb); c != 403 {
+				t.Fatalf("drained (cl %d, nil %v) under the option: %d, want 403", cl, nb, c)
+			}
+			if c := run(false, cl, nb); c != 200 {
+				t.Fatalf("drained (cl %d, nil %v) option off: %d, want 200 (unchanged)", cl, nb, c)
+			}
+		}
+	}
+	if c := run(true, 0, false); c != 200 {
+		t.Fatalf("a bodyless request: %d", c)
+	}
+}
