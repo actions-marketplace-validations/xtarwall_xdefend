@@ -223,3 +223,181 @@ fn past_a_full_window_share_touches_go_out_uncoalesced_but_rate_bounded() {
     assert!(r.drain(Duration::from_secs(5)));
     assert_eq!(t.bodies().len(), 312 + 5);
 }
+
+fn conformance(name: &str) -> JsValue {
+    let p = format!("{}/../../conformance/{}", env!("CARGO_MANIFEST_DIR"), name);
+    JsValue::parse(&std::fs::read_to_string(&p).expect("the conformance file is in the repo")).unwrap()
+}
+
+fn num(v: &JsValue, k: &str) -> usize {
+    v.get(k).and_then(|x| x.as_f64()).unwrap() as usize
+}
+
+// conformance/decoy-uncoalesced-cases.json (JS: console/test/console-queue.test.js, Python:
+// test_w11b3_decoy_paced_wide_network_quiet_limit): a paced wide network (a touch every 110 ms, each from a fresh /24 or
+// /48) stays quiet but takes at most ~1 quiet-reserve touch a second (W11B-3, item 54)
+#[test]
+fn w11b3_decoy_uncoalesced_vectors_replay() {
+    let du = conformance("decoy-uncoalesced-cases.json");
+    let coalesce = du.get("defaults").unwrap().get("coalesceMs").unwrap().as_f64().unwrap();
+    for c in du.get("cases").unwrap().as_array().unwrap() {
+        let id = c.get("id").unwrap().as_str().unwrap();
+        let t = Fake::new(&[]);
+        let clock = Arc::new(Mutex::new(1_000_000.0f64));
+        let ck = clock.clone();
+        let r = DecoyReporter::new(DecoyOptions {
+            report_url: "https://decoys.example/report".into(),
+            org_id: ORG.into(),
+            trip_key: KEY.into(),
+            coalesce_ms: Some(coalesce),
+            transport: Some(t.clone()),
+            now: Some(Arc::new(move || *ck.lock().unwrap())),
+            ..Default::default()
+        })
+        .unwrap();
+        let send = |ip: &str| r.trip("d", &DecoyTouch { ip: ip.into(), url: "/x".into(), ..Default::default() });
+        // the window table filled: 10 /16s x two /24s x 250 sources (each /16 at its 500 share, 5,000 in all)
+        let mut n = 0;
+        for w in 0..10 {
+            for v in 0..2 {
+                for i in 0..250 {
+                    send(&format!("10.{}.{}.{}", w, v, i));
+                    n += 1;
+                    if n % 10 == 0 {
+                        assert!(r.settle(Duration::from_secs(10)));
+                    }
+                }
+            }
+        }
+        assert!(r.settle(Duration::from_secs(10)));
+        assert_eq!(t.bodies().len(), 5000, "{}: every table touch sent", id);
+        let mut k = 0usize;
+        let mut flood = |m: usize| {
+            for _ in 0..m {
+                send(&format!("10.{}.{}.1", k % 10, 2 + k / 10));
+                k += 1;
+            }
+            assert!(r.settle(Duration::from_secs(10)));
+        };
+        flood(num(c, "setupFlood"));
+        let mut sent = Vec::new();
+        for i in 0..num(c, "touches") {
+            *clock.lock().unwrap() += c.get("everyMs").unwrap().as_f64().unwrap();
+            flood(num(c, "perStepFlood"));
+            let ip = c.get("attacker").unwrap().as_str().unwrap().replace("{i}", &i.to_string()).replace("{x}", &format!("{:x}", i));
+            let before = t.bodies().len();
+            send(&ip);
+            assert!(r.settle(Duration::from_secs(10)));
+            let b = t.bodies();
+            if b.len() > before {
+                assert_eq!(b.len(), before + 1);
+                assert_eq!(b[before].get("source").unwrap().get("ip").unwrap().as_str(), Some(ip.as_str()));
+                sent.push(i);
+            }
+        }
+        let want: Vec<usize> = c.get("sent").unwrap().as_array().unwrap().iter().map(|x| x.as_f64().unwrap() as usize).collect();
+        assert_eq!(sent, want, "{}", id);
+    }
+}
+
+// the wide (/16 | /32) bucket is checked first: 10/s (burst 20) per wide network, whatever /24s or /48s the touches come from
+#[test]
+fn w11b3_decoy_uncoalesced_wide_bucket_bounds_rotating_networks() {
+    let t = Fake::new(&[]);
+    let errs = Arc::new(Mutex::new(Vec::new()));
+    let r = rep(&t, 60000.0, &errs);
+    for i in 0..500 {
+        // 2 /48s x 250 sources (each its own /64): the /32's 500 share full
+        r.trip("d", &touch(&format!("2001:db8:{:x}:{:x}::1", i / 250, i % 250)));
+        if i % 10 == 9 {
+            assert!(r.settle(Duration::from_secs(10)));
+        }
+    }
+    assert!(r.settle(Duration::from_secs(10)));
+    assert_eq!(t.bodies().len(), 500);
+    // 40 fresh /48s of that /32, at one instant: a burst of 20 (the per-/48 burst of 4 never binds: one touch each)
+    for i in 0..40 {
+        r.trip("d", &touch(&format!("2001:db8:{:x}::2", 100 + i)));
+    }
+    assert!(r.drain(Duration::from_secs(10)));
+    assert_eq!(t.bodies().len(), 520);
+    std::thread::sleep(Duration::from_millis(1100));
+    assert!(errs.lock().unwrap().iter().any(|m| m.contains("too many uncoalesced reports from one wide network; 20 dropped")), "{:?}", errs.lock().unwrap());
+}
+
+// conformance/decoy-presented-cases.json meta[]: the trip body's `request` object exactly (console.js requestMeta), or no
+// request key at all
+#[test]
+fn w12a_decoy_presented_meta_vectors_replay() {
+    let dp = conformance("decoy-presented-cases.json");
+    let errs = Arc::new(Mutex::new(Vec::new()));
+    for c in dp.get("meta").unwrap().as_array().unwrap() {
+        let id = c.get("id").unwrap().as_str().unwrap();
+        let h = c.get("headers").unwrap();
+        let st = |v: Option<&JsValue>| v.and_then(|x| x.as_str()).map(String::from);
+        let t = Fake::new(&[]);
+        let r = rep(&t, 0.0, &errs);
+        r.trip(
+            "d",
+            &DecoyTouch {
+                ip: "203.0.113.9".into(),
+                url: "/x".into(),
+                fetch_site: st(h.get("sec-fetch-site")),
+                fetch_mode: st(h.get("sec-fetch-mode")),
+                presented_header: st(c.get("presentedHeader")),
+                presented_scheme: st(c.get("presentedScheme")),
+                ..Default::default()
+            },
+        );
+        assert!(r.drain(Duration::from_secs(5)));
+        let b = t.bodies();
+        let keys: Vec<String> = b[0].as_object().unwrap().iter().map(|(k, _)| k.clone()).collect();
+        match c.get("request") {
+            Some(JsValue::Null) | None => assert!(b[0].get("request").is_none(), "{}: {:?}", id, keys),
+            Some(want) => {
+                assert_eq!(b[0].get("request").unwrap().stringify(), want.stringify(), "{}", id);
+                assert_eq!(keys.last().map(String::as_str), Some("request"), "{}: request after source", id);
+            }
+        }
+    }
+}
+
+// a canary hit in the guard forwards the header + scheme that presented it to the reporter (client.js presented(info, hit))
+#[test]
+fn w12a_a_canary_hit_forwards_presented_header_and_scheme() {
+    let g = xdefend::DecoyGuard::new(xdefend::DecoyOptions {
+        routes: vec![xdefend::DecoyRoute { decoy_id: "r".into(), path: "/admin-old".into() }],
+        canaries: vec![
+            xdefend::Canary { decoy_id: "dp-a".into(), sha256: xdefend::canary_sha256("ck_dp_alpha_conformance_7Qx"), location: None },
+            xdefend::Canary { decoy_id: "dp-b".into(), sha256: xdefend::canary_sha256("ck_dp_bravo_conformance_7Qx"), location: None },
+        ],
+        credential_headers: Some(vec!["cookie".into(), "X-Api-Key".into()]),
+        ..Default::default()
+    });
+    let info = xdefend::Info {
+        method: "GET".into(),
+        url: "/app".into(),
+        ip: "198.51.100.7".into(),
+        headers: vec![("cookie".into(), "ck_dp_alpha_conformance_7Qx".into()), ("x-api-key".into(), "ck_dp_bravo_conformance_7Qx".into()), ("sec-fetch-site".into(), " Cross-Site".into())],
+        ..Default::default()
+    };
+    let hit = g.inspect(&info).unwrap();
+    assert_eq!((hit.decoy_id.as_str(), hit.header.as_deref(), hit.scheme), ("dp-b", Some("x-api-key"), Some("plain")));
+    let touch = DecoyTouch::from_hit(&info, &hit);
+    assert_eq!((touch.presented_header.as_deref(), touch.presented_scheme.as_deref(), touch.fetch_site.as_deref()), (Some("x-api-key"), Some("plain"), Some(" Cross-Site")));
+    let t = Fake::new(&[]);
+    let errs = Arc::new(Mutex::new(Vec::new()));
+    let r = rep(&t, 0.0, &errs);
+    r.trip(&hit.decoy_id, &touch);
+    // a route hit carries no presented fields (and here no Fetch-Metadata: no request key)
+    let route = xdefend::Info { method: "GET".into(), url: "/admin-old".into(), ip: "198.51.100.8".into(), ..Default::default() };
+    let rh = g.inspect(&route).unwrap();
+    assert_eq!((rh.kind, rh.header.as_deref(), rh.scheme), ("route", None, None));
+    r.trip(&rh.decoy_id, &DecoyTouch::from_hit(&route, &rh));
+    assert!(r.drain(Duration::from_secs(5)));
+    let b = t.bodies();
+    let canary = b.iter().find(|x| x.get("decoyId").unwrap().as_str() == Some("dp-b")).unwrap();
+    assert_eq!(canary.get("request").unwrap().stringify(), r#"{"fetchSite":"cross-site","presentedHeader":"x-api-key","presentedScheme":"plain"}"#);
+    let routed = b.iter().find(|x| x.get("decoyId").unwrap().as_str() == Some("r")).unwrap();
+    assert!(routed.get("request").is_none());
+}

@@ -1025,8 +1025,15 @@ public sealed partial class XDefend
                 string decoyId = hit.DecoyId, decoyKind = hit.Kind;
                 // decoyLocation: a canary only, and only a value on the list (checked again here: nothing else reaches an event)
                 string decoyLoc = hit.Kind == "canary" ? DecoyGuard.ListedLocation(hit.Location) : null;
-                emit(() => decoyLoc == null ? buildEvent("decoy_hit", "blocked", null, decoyId, info, decoyKind)
-                    : buildEvent("decoy_hit", "blocked", null, decoyId, info, decoyKind).WithDecoyLocation(decoyLoc));
+                // a canary: the header + scheme that presented it (client.js presented(info, hit)), for the decoy reporter
+                string presentedHeader = hit.Kind == "canary" ? hit.Header : null, presentedScheme = hit.Kind == "canary" ? hit.Scheme : null;
+                emit(() =>
+                {
+                    Event ev = buildEvent("decoy_hit", "blocked", null, decoyId, info, decoyKind);
+                    if (decoyLoc != null) ev = ev.WithDecoyLocation(decoyLoc);
+                    if (presentedHeader != null) ev = ev.WithPresented(presentedHeader, presentedScheme);
+                    return ev;
+                });
                 if (blocking) ContainFor(hit.Kind == "route" ? "decoy_route" : "canary_key", info, decoyId, hit.Kind, hit.Basic);
                 // TARPIT: decoy routes only, never a canary's 401
                 if (hit.Kind == "route") return new Decision(DECOY_ROUTE, null, blocking && tarpit != null);

@@ -59,7 +59,7 @@ pub struct DecoyOptions {
 }
 
 /// A decoy touch: kind is "route" or "canary".
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DecoyHit {
     pub decoy_id: String,
     pub kind: &'static str,
@@ -67,6 +67,28 @@ pub struct DecoyHit {
     pub basic: bool,
     /// a canary configured with a location: where it was planted (one of `CANARY_LOCATIONS`); None otherwise
     pub location: Option<&'static str>,
+    /// a canary: the configured header that presented it, ASCII lower-case (client.js inspect() `header`); None for a
+    /// route. Pass it on to the decoy reporter (xdefend-console `DecoyTouch::presented`).
+    pub header: Option<String>,
+    /// a canary: how it was presented, "bearer" | "token" | "basic" | "plain" (client.js `scheme`); None for a route
+    pub scheme: Option<&'static str>,
+}
+
+/// Headers a cross-site page can make a browser send without a preflight the app allows (cookies, the CORS-safelisted
+/// request headers): client.js BROWSER_SENDABLE.
+const BROWSER_SENDABLE: [&str; 5] = ["cookie", "accept", "accept-language", "content-language", "content-type"];
+
+/// How strongly a canary match proves a scripted use (client.js presentationRank): 0 = a header a browser cannot send on
+/// its own (x-api-key, Bearer / Token, any other header), 1 = a Basic credential, 2 = a cookie / CORS-safelisted header.
+/// The lowest rank wins; a tie keeps the first match in credential_headers order.
+fn presentation_rank(scheme: &str, header: &str) -> u8 {
+    if scheme == "basic" {
+        1
+    } else if BROWSER_SENDABLE.contains(&header) {
+        2
+    } else {
+        0
+    }
 }
 
 /// Your decoys. Safe for concurrent use.
@@ -224,26 +246,48 @@ impl DecoyGuard {
             }
         }
         if let Some(id) = r {
-            return Some(DecoyHit { decoy_id: id.clone(), kind: "route", basic: false, location: None });
+            return Some(DecoyHit { decoy_id: id.clone(), kind: "route", ..Default::default() });
         }
         if !self.canaries.is_empty() {
             let r = cred_res();
+            // every presented credential is checked and the strongest match is reported (presentation_rank), so a canary
+            // also sent in a header a browser cannot send on its own (x-api-key, Bearer) is never reported as its cookie /
+            // Basic copy; a tie keeps the first match
+            let mut best: Option<DecoyHit> = None;
+            let mut best_rank = 3u8;
             for n in &self.cred {
+                let header = n.to_ascii_lowercase();
                 let n = n.to_lowercase();
                 let mut vals: Vec<&str> = vec![header_of(&info.headers, &n)];
                 vals.extend(info.raw_headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(&n)).map(|(_, v)| v.as_str()));
                 for v in vals {
-                    let basic = !v.is_empty() && js_len(v) <= 4096 && !r.bearer.is_match(v) && r.basic.is_match(v);
+                    if v.is_empty() || js_len(v) > 4096 {
+                        continue;
+                    }
+                    let scheme: &'static str = match r.bearer.captures(v) {
+                        Some(m) if m.get(1).is_some_and(|x| x.as_str().eq_ignore_ascii_case("token")) => "token",
+                        Some(_) => "bearer",
+                        None if r.basic.is_match(v) => "basic",
+                        None => "plain",
+                    };
+                    let basic = scheme == "basic";
                     for c in credential(v) {
                         if c.is_empty() {
                             continue;
                         }
                         if let Some((id, location)) = self.canaries.get(&canary_sha256(&c)) {
-                            // location only when one was configured: an existing config gets exactly today's hit
-                            return Some(DecoyHit { decoy_id: id.clone(), kind: "canary", basic, location: *location });
+                            let rank = presentation_rank(scheme, &header);
+                            if rank < best_rank {
+                                // location only when one was configured: an existing config gets exactly today's hit
+                                best = Some(DecoyHit { decoy_id: id.clone(), kind: "canary", basic, location: *location, header: Some(header.clone()), scheme: Some(scheme) });
+                                best_rank = rank;
+                            }
                         }
                     }
                 }
+            }
+            if best.is_some() {
+                return best;
             }
         }
         None
