@@ -1011,6 +1011,9 @@ def test_w11a3_b_alive_ceiling_refuses_the_hook_but_the_block_applies(monkeypatc
         while len(ran) < 8 and time.time() < deadline:
             time.sleep(0.01)
         assert len(ran) == 8
+        # W11A-5 (c) (decision 11+12 (a)): the saturated state is visible in stats, per kind
+        assert g.contain()["hooks"]["alive"] == {"evict": 8, "rotate": 0, "isolate": 0}
+        assert g.contain()["hooks"]["saturated"] is True
         ip = hit("over")
         time.sleep(0.1)
         assert "over" not in ran, "8 threads still alive: the hook is not started"
@@ -1021,6 +1024,8 @@ def test_w11a3_b_alive_ceiling_refuses_the_hook_but_the_block_applies(monkeypatc
     settle(g)
     c = g._contain
     assert c._alive_n["evict"] == 0 and c._live_n["evict"] == 0 and not c._live, "late returns decremented once each"
+    assert g.contain()["hooks"]["alive"] == {"evict": 0, "rotate": 0, "isolate": 0}, "the returns cleared alive"
+    assert g.contain()["hooks"]["saturated"] is False
 
 
 def test_w11a3_d_slot_age_is_monotonic(monkeypatch):

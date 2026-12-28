@@ -653,8 +653,12 @@ class Contain(object):
 
     def stats(self):
         with self._lock:
+            # alive: per kind, calls really unfinished (stalled ones included); saturated: some kind is at its alive
+            # ceiling, so its new calls are not started until calls return. Same shape in every port (decision 11+12 (a)).
+            alive = {k: self._alive_n.get(k, 0) for k in ("evict", "rotate", "isolate")}
             return {"called": self.called, "deduped": self.deduped, "dropped": self.dropped, "failed": self.failed,
-                    "rearmed": self.rearmed}
+                    "rearmed": self.rearmed, "alive": alive,
+                    "saturated": any(n >= ALIVE_FACTOR * LIVE_MAX for n in alive.values())}
 
 
 def identity_key(sid, uid):
