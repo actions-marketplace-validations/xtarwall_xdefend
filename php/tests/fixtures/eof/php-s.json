@@ -90,6 +90,7 @@
   }
  },
  "not_captured": {
+  "h1/h10 POST, Content-Type, no length, bytes after the headers (trailing-bytes)": "php -S 8.5.12 refuses the whole request as Malformed HTTP request before PHP runs (captured 2026-12-29), so no row: the guard never sees it",
   "RoadRunner / Swoole / ReactPHP (PSR-7)": "not installed here; their bodies are seekable buffers, the seekable signal applies",
   "php-fpm behind nginx / Apache": "not installed here; nginx passes SERVER_PROTOCOL HTTP/2.0 on h2 (no signal) and a CONTENT_LENGTH for buffered bodies"
  }

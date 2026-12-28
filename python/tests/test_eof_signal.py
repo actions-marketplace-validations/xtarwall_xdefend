@@ -95,8 +95,33 @@ EXPECT = {
     "uvicorn--h1-post-cl0": (200, 200),
     "uvicorn--h1-post-ct-nolength": (200, 200),
     "uvicorn--h10-post-ct-nolength": (200, 200),
+    # adversarial: 15 body bytes after the headers with no length header; every server handed the app 0 bytes (RFC 9112 6.3)
+    "gunicorn--h1-post-ct-nolength-trailing-bytes": (200, 200),
+    "gunicorn--h10-post-ct-nolength-trailing-bytes": (200, 200),
+    "hypercorn-asgi--h1-post-ct-nolength-trailing-bytes": (200, 200),
+    "hypercorn-asgi--h10-post-ct-nolength-trailing-bytes": (200, 200),
+    "hypercorn-starlette-drained--h1-post-ct-nolength-trailing-bytes": (200, 200),
+    "hypercorn-starlette-drained--h10-post-ct-nolength-trailing-bytes": (200, 200),
+    "hypercorn-wsgi--h1-post-ct-nolength-trailing-bytes": (200, 200),
+    "hypercorn-wsgi--h10-post-ct-nolength-trailing-bytes": (200, 200),
+    "uvicorn--h1-post-ct-nolength-trailing-bytes": (200, 200),
+    "uvicorn--h10-post-ct-nolength-trailing-bytes": (200, 200),
 }
 WAS_403 = ("h1-post-ct-nolength", "h10-post-ct-nolength")
+
+
+def test_eof_signal_trailing_bytes_never_reach_the_app():
+    """the adversarial h1 / h1.0 captures: bytes after the blank line with no length header are not a body; every server
+    hands the app nothing (WSGI body empty or unread, ASGI one empty final message), so the trusted signal is safe"""
+    names = [n for n in CASES if n.endswith("-post-ct-nolength-trailing-bytes")]
+    assert len(names) == 10
+    for n in names:
+        c = CASES[n]
+        if c["kind"] == "wsgi":
+            assert c["body"] in ("", None), n
+        else:
+            assert c["messages"] == [{"type": "http.request", "body": "", "more_body": False}], n
+            assert c["scope"]["http_version"] in ("1.0", "1.1"), n
 
 
 @pytest.mark.parametrize("name", sorted(CASES))

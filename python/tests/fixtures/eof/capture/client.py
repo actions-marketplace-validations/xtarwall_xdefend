@@ -10,6 +10,10 @@ H1 = [
     ("h1-post-chunked", b"POST /pay HTTP/1.1\r\nHost: x\r\nX-Cap-Case: h1-post-chunked\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nf\r\n{\"amount\":-500}\r\n0\r\n\r\n"),
     ("h1-post-cl0", b"POST /pay HTTP/1.1\r\nHost: x\r\nX-Cap-Case: h1-post-cl0\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
     ("h10-post-ct-nolength", b"POST /pay HTTP/1.0\r\nHost: x\r\nX-Cap-Case: h10-post-ct-nolength\r\nContent-Type: application/json\r\n\r\n"),
+    # adversarial: no length header, yet body bytes after the blank line (RFC 9112 6.3: a request has no body here, so the
+    # server must hand the app 0 bytes, never read to close)
+    ("h1-post-ct-nolength-trailing-bytes", b"POST /pay HTTP/1.1\r\nHost: x\r\nX-Cap-Case: h1-post-ct-nolength-trailing-bytes\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"amount\":-500}"),
+    ("h10-post-ct-nolength-trailing-bytes", b"POST /pay HTTP/1.0\r\nHost: x\r\nX-Cap-Case: h10-post-ct-nolength-trailing-bytes\r\nContent-Type: application/json\r\n\r\n{\"amount\":-500}"),
 ]
 
 
