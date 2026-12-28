@@ -453,13 +453,18 @@ Hand the SAME list to every guard you run as `identityList`, with that guard's `
 in block mode and recorded in observe mode, like `denyList`. With `quarantine: true` (or `{ seconds }`), `eventIdentity`
 and your own `mode: "block"`, the request that itself touched a decoy route or presented a canary puts its keyed hash on
 the list, after the same browser checks the contain hooks use, so a cross-site page cannot get a real user refused.
+With `quarantine` on, `eventIdentity` MUST hash a credential the client has to hold (the session token or API key value
+itself), never an id it can name (a user id header, an unverified JWT `sub`): otherwise one anonymous request to a decoy
+could get any named user refused by every guard. `identityOf` on the refusing guards must hash the same credential.
 The list keeps its own bounds: at most `maxEntries` tokens, every entry expires and none lives past `maxTtlSeconds`.
-`snapshot()` / `load()` share it with another process through your own storage. `applySignedOrder(body, header)` takes
-a full list from your console, signed with an order key (`t=<s>,v1=<hex>`, 300 s window, your org, newer than the last
+`snapshot()` / `load()` share it with another process through your own storage. `applySignedOrder(body, header)`: your
+code passes it a full list your console produced, signed with an order key (`t=<s>,v1=<hex>`, 300 s window, your org, newer than the last
 one); anything that does not verify is dropped and the list keeps its last state. A broken list fails open (`onError`
 is told). `remove(token)` is the one-step release. Every action the guard starts (`key_rotate`, `session_kill`,
 `component_isolate`, `identity_quarantine`) is also told to you as an `onEvent` event of type `response`, which
-`toAvad` maps to an AVAD `class: "response"` event with `action.taken` and `action.mode`. Shared vectors:
+`toAvad` maps to an AVAD `class: "response"` event with `action.taken` and `action.mode`. The front door takes the list
+through `createProxy({ guardOptions: { identityList, identityOf } })` in your own process; the ready-made front door
+image cannot load a list yet, and the console reporter does not fetch identity orders yet. Shared vectors:
 `conformance/avad-l2-l3-cases.json` (`node scripts/gen-avad-l2-l3-cases.mjs`). The other ports do not have the shared
 list yet.
 

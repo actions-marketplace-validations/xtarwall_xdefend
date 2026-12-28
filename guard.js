@@ -1034,6 +1034,8 @@ export function createLiveGuard(opts = {}) {
   // identityList that can add(), eventIdentity, and the app's OWN mode "block", the keyed identity hash of the request
   // that ITSELF touched a decoy route or presented a canary goes on the shared list for `seconds` (default 3600, the
   // list caps it), with the same browser checks evict uses (a cross-site page can never get a real user quarantined).
+  // eventIdentity MUST then hash a credential the client has to hold (the session token or API key value), never an id
+  // it can name (a user id header, an unverified JWT sub): else one anonymous decoy touch gets a named user refused.
   const quarantineSeconds = o.quarantine === true ? 3600 : o.quarantine && typeof o.quarantine === "object" ? clamp(o.quarantine.seconds, 3600, 1, 604_800) : 0;
   if (quarantineSeconds && !(identityList && typeof identityList.add === "function")) throw new Error("live guard: quarantine needs an identityList from createIdentityList()");
   if (quarantineSeconds && !(typeof o.eventIdentity === "function")) throw new Error("live guard: quarantine needs eventIdentity (the keyed identity hash it puts on the list)");

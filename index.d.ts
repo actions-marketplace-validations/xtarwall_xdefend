@@ -220,7 +220,8 @@ export interface LiveGuardBaseOptions {
    *  is refused (block mode) or recorded (observe mode), like denyList. */
   identityList?: IdentityList;
   /** with identityList + eventIdentity + mode "block": the keyed hash of the request that touched a decoy route or
-   *  presented a canary goes on identityList for `seconds` (default 3600). Off by default. */
+   *  presented a canary goes on identityList for `seconds` (default 3600). Off by default. eventIdentity MUST then hash a
+   *  credential the client has to hold (session token, API key value), never an id it can name. */
   quarantine?: boolean | { seconds?: number };
   /** how long (ms) a promise returned by identityOf may take before it is bounded and treated as no identity (fail open,
    *  onError told). Default 50, clamped to [1, 5000]. A synchronous identityOf is never timed. */
