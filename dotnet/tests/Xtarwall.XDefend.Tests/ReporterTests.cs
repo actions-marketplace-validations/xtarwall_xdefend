@@ -424,12 +424,16 @@ public class ReporterTests
             {
                 foreach (long cl in new long[] { -1, 40 })
                 {
-                    Response r = g.Answer(g.Inspect(new XDefend.Request("POST", "/pay").Header("content-type", new[] { ct })
-                        .Body(new MemoryStream(Array.Empty<byte>()), cl).Peer("203.0.113.9")));
+                    var q = new XDefend.Request("POST", "/pay").Header("content-type", new[] { ct });
+                    if (cl >= 0) q.Header("content-length", new[] { cl.ToString() });
+                    Response r = g.Answer(g.Inspect(q.Body(new MemoryStream(Array.Empty<byte>()), cl).Peer("203.0.113.9")));
                     Assert.True(r != null && r.Status == 403, ct + " cl " + cl + " option " + on);
                 }
             }
-            Assert.Null(g.Answer(Post(g, "application/json", Encoding.UTF8.GetBytes("{\"amount\":5}"))));
+            byte[] ok = Encoding.UTF8.GetBytes("{\"amount\":5}");
+            // a whole body with its Content-Length header (as Kestrel reports it) still passes
+            Assert.Null(g.Answer(g.Inspect(new XDefend.Request("POST", "/pay").Header("content-type", new[] { "application/json" })
+                .Header("content-length", new[] { ok.Length.ToString() }).Body(new MemoryStream(ok), ok.Length).Peer("203.0.113.9"))));
         }
     }
 
