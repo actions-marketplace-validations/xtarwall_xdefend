@@ -1087,7 +1087,7 @@ impl XDefend {
         // running slots early; an injected `now` (tests, a simulated clock) is used for it too
         let mono = contain::mono_ms;
         let slot_now: &(dyn Fn() -> f64 + Sync) = if self.clock.is_some() { &now } else { &mono };
-        c.run(calls, slot_now, sink); // every call taken (a rotate's in-flight mark included) is started or released
+        c.run(calls, &now, slot_now, sink); // every call taken (a rotate's in-flight mark included) is started or released
     }
 
     /// Your code read a row: when `reference` is one of the decoy guard's honey records, the reader's source is blocked

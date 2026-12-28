@@ -507,11 +507,14 @@ impl Hooks {
     }
 
     /// Starts each call on its own thread: a stalled hook never holds back a later one. Never panics.
-    pub(crate) fn run(&self, calls: Vec<Call>, now: &(dyn Fn() -> f64 + Sync), on_err: Arc<dyn Fn(&str) + Send + Sync>) {
+    pub(crate) fn run(&self, calls: Vec<Call>, now: &(dyn Fn() -> f64 + Sync), slot_now: &(dyn Fn() -> f64 + Sync), on_err: Arc<dyn Fn(&str) + Send + Sync>) {
         for c in calls {
             let (kind, key) = (c.kind, c.key.clone());
             // a panicking clock never unwinds out of contain_for: the slot is then held until the call ends
-            let started_at = std::panic::catch_unwind(std::panic::AssertUnwindSafe(now)).ok();
+            // two clock domains, never mixed (AUTO-SEC-W11A item 13): the slot age (reclaim + timeout sweep) on slot_now
+            // (monotonic unless injected), the dedupe stamp on the guard clock `now`
+            let started_at = std::panic::catch_unwind(std::panic::AssertUnwindSafe(slot_now)).ok();
+            let stamp_at = std::panic::catch_unwind(std::panic::AssertUnwindSafe(now)).ok();
             let state = Arc::new(std::sync::atomic::AtomicU8::new(0));
             let (full, fly, slot, msgs) = {
                 let mut st = self.lock();
@@ -562,7 +565,7 @@ impl Hooks {
                 {
                     let mut st = shared.0.lock().unwrap_or_else(|p| p.into_inner());
                     if let Some(hs) = st.per.get_mut(kind) {
-                        if let (Some(v), Some(at)) = (hs.seen.get_mut(&k2), started_at) {
+                        if let (Some(v), Some(at)) = (hs.seen.get_mut(&k2), stamp_at) {
                             *v = at; // the dedupe time is stamped when the hook starts
                         }
                     }
