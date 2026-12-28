@@ -23,6 +23,14 @@
 - Docs (response tripwire residuals, Go / Rust / JVM / Worker): each remaining limit is written as a known limit with
   why and the test that pins it (Go `Check` is never silent, JVM async goes live with `async`, the Worker's
   `onTimeout` open / closed choice and its `scan_timeout` event).
+- Ruby and PHP live guards report decoy hits (roadmap row 79, list 58): the Ruby and PHP decoy guards take an opt-in
+  `reporter` (`XDefend::Console::DecoyReporter` / `XDefend\Console\DecoyReporter`, or any object with `trip`; default
+  none = local-only, as before), and with a console reporter on the live guard every decoy hit is reported, a canary with
+  `presentedHeader` / `presentedScheme`, as the JavaScript and Python guards do. A decoy route hit that also presents a
+  canary is now reported as both (route, then canary) in Ruby, PHP and Python, with the route's 404 unchanged; new
+  `canary_of` / `canaryOf` on the decoy guard; shared vectors `conformance/decoy-route-canary-cases.json` (RC-001..007,
+  new file). The route is always reported first and a canary check that fails reaches onError / on_error; a honey
+  record read is reported too, only with a console reporter. The other ports adopt it later. `php/README.md` console snippet fixed (it now builds every object it uses).
 
 ## 0.1.12 (28 December 2026)
 

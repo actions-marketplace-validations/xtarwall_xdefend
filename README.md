@@ -1356,8 +1356,12 @@ Each port's own README has the full detail; the residuals below are copied from 
   `offload`, and the Python-only `file` (an app that sends a pathsend anyway), `async` and
   `unscanned` (a body sent before the head). Compression: Django lists `GZipMiddleware` ABOVE `XDefendMiddleware` (with
   the tripwire on, the middleware refuses to start otherwise). Under ASGI the middleware runs async, so a Django async
-  streaming response is held in block mode (up to `maxScan`) and counted in observe mode. Left: under WSGI a block-mode
-  async streaming response is delivered with `not_scannable` (`async`); `on_timeout` has no effect.
+  streaming response is held in block mode (up to `maxScan`) and counted in observe mode. Known limit (kept on purpose,
+  W13C): under WSGI a block-mode async streaming response is delivered with `not_scannable` (`async`), every time, because
+  the synchronous middleware cannot await the stream, and pulling its first chunks through a second event loop would
+  split one async generator across loops (a database cursor or lock bound to the first loop breaks); run Django under
+  ASGI, where it is held and refused. `on_timeout` has no effect. Fail-open choice (Rules 2): a response the Python
+  guard cannot scan is delivered, never refused on that ground alone, and always emits a `not_scannable` event.
 - **Go** — `xdefend.New(xdefend.Options{ResponseTripwire: &xdefend.ResponseTripwire{Markers: []string{...}}})`, then
   `g.Middleware`. Scans as UTF-8, in the Content-Type charset (ISO-8859-1 / US-ASCII, windows-1252, UTF-16, UTF-32) and
   as UTF-16 after a byte-order mark; any other named charset is read as UTF-8 only. `Flush()` in block mode scans what is
@@ -1404,16 +1408,19 @@ Each port's own README has the full detail; the residuals below are copied from 
   body (PSR-15) or the Response before it is sent (Laravel, Symfony), as UTF-8 and in the declared charset. Compression:
   mount `ob_gzhandler` / compression OUTSIDE the guard. `prepend.php` turns it on from the environment
   (`XDEFEND_TRIPWIRE_MARKERS` or `_FILE`, `XDEFEND_TRIPWIRE_MAX_SCAN`, `XDEFEND_TRIPWIRE_ON_TIMEOUT`, the front door's
-  rules). Left: `getallheaders()` still shows the client's `Range` / `Accept-Encoding`; a plain `flush()` without
-  `ob_flush()` does not release held bytes in block mode; an app that removes the guard's buffer
+  rules). Known limits (kept on purpose, W13C, each with why): `getallheaders()` still shows the client's `Range` /
+  `Accept-Encoding` (PHP builds it from the request as received and gives no way to rewrite it; the guard hides them
+  from `$_SERVER` and asks for `identity`); a plain `flush()` without `ob_flush()` does not release held bytes in block
+  mode (the bytes stay in the guard's buffer, so this fails safe: later, never unscanned); an app that removes the guard's buffer
   (`while (ob_get_level()) ob_end_clean(); readfile($f);`) sends what follows unscanned, with a `not_scannable` event
-  (use PSR-15 / Laravel / Symfony for download routes); a non-readable PSR-15 body, or one whose read throws, is
-  `not_scannable` (`stream`) (a marker in the head read before the throw is refused in block mode; a non-seekable one is scanned with no StreamFactory, a non-seekable event stream counted as
+  (PHP has no hook once an output buffer is gone; use PSR-15 / Laravel / Symfony for download routes); a non-readable
+  PSR-15 body, or one whose read throws, is `not_scannable` (`stream`) (the guard cannot read it without consuming it) (a marker in the head read before the throw is refused in block mode; a non-seekable one is scanned with no StreamFactory, a non-seekable event stream counted as
   it is read; what an app writes through `php://output` or its own `ob_start` callback passes the guard's buffer); mount error middleware INSIDE the guard so error pages are scanned. A Symfony / Laravel
   `StreamedResponse` is scanned: its callback runs inside the guard's buffer (block mode holds the first `maxScan` bytes
   and refuses before anything is sent), judged by the headers and status it has when the callback runs. After a
   refusal, output the app writes later is discarded (the body is exactly `Forbidden`). A charset, `Content-Encoding` or
-  offload header staged after the first write still counts at the decision. A clean 206 / `Content-Range` body is
+  offload header staged after the first write still counts at the decision. Fail-open choice (Rules 2): a response the
+  PHP guard cannot scan is delivered, never refused on that ground alone, and always emits a `not_scannable` event. A clean 206 / `Content-Range` body is
   `not_scannable` (`partial`), as is an offloaded one (`offload`); block mode hides `Range` / `If-Range` /
   `Accept-Charset`, removes charset parameters from `Accept` and asks for `identity`.
 - **Ruby** — `use XDefend::Rack, response_tripwire: { markers: [...] }` (Rack, Rails, Sinatra). Holds the body's parts

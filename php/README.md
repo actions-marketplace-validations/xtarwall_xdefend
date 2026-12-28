@@ -573,14 +573,17 @@ apply to them and they never use its room), and, only with `'trap' => ['slam' =>
 
 ```php
 $reporter = new XDefend\Console\Reporter(['consoleUrl' => 'https://<your console>', 'orgId' => '<uuid>', 'tripKey' => '<base64url>']);
-$guard = XDefend\XDefend::create(['reporter' => $reporter, 'trap' => ['slam' => true], 'sharedState' => true]);
-$decoys = new XDefend\Console\DecoyReporter(['reportUrl' => 'https://<your console>/...', 'orgId' => '<uuid>', 'tripKey' => '<base64url>']);
-$decoys->trip('decoy-id', ['ip' => $ip, 'headers' => $headers, 'method' => 'GET', 'url' => $_SERVER['REQUEST_URI']]);
-// the live guard never reports a hit itself: a wrapper that checks canaries reports with presented(), and passes the
-// request's headers (Sec-Fetch-Site / Sec-Fetch-Mode) so the console can tell a coerced browser from a script
-$decoyGuard = new XDefend\DecoyGuard(['canaries' => $out['canaries']]); // as in "Canary locations" above
-$info = ['ip' => $ip, 'headers' => $headers, 'method' => $_SERVER['REQUEST_METHOD'], 'url' => $_SERVER['REQUEST_URI']];
-if (($hit = $decoyGuard->inspect($info)) !== null) $decoys->trip($hit['decoyId'], XDefend\DecoyGuard::presented($info, $hit));
+$decoyReporter = new XDefend\Console\DecoyReporter(['reportUrl' => 'https://<your console>/...', 'orgId' => '<uuid>', 'tripKey' => '<base64url>']);
+$out = XDefend\DecoyGuard::mintCanaries(['env_file'], ['prefix' => 'acme']); // plant $out['plant'] values, then throw them away
+$decoyGuard = new XDefend\DecoyGuard([
+    'routes' => [['decoyId' => 'd-old-admin', 'path' => '/admin-old']],
+    'canaries' => $out['canaries'],
+    'reporter' => $decoyReporter, // opt-in: without it the decoy guard answers locally and sends nothing
+]);
+$guard = XDefend\XDefend::create(['reporter' => $reporter, 'decoys' => $decoyGuard, 'trap' => ['slam' => true], 'sharedState' => true]);
+// with a console reporter the live guard reports every decoy hit itself: a canary with DecoyGuard::presented() (the
+// header + scheme that presented it) and the request's Sec-Fetch-Site / Sec-Fetch-Mode, so the console can tell a
+// coerced browser from a script; a decoy route hit that also presents a canary is reported as both (the answer stays 404)
 ```
 
 Requires `xtarwall/xdefend` >= 0.1.12 and ext-curl. The guard's calls only queue; the reporter sends at **shutdown,
@@ -599,7 +602,8 @@ sources waiting, 312 per /24 | /48 and 500 per /16 | /32, 256 trap events, 256 r
 /24 | /48, 25 per /16 | /32, the last 16 for quiet networks), 5,000 coalescing windows, windowless touches 10/s per
 /16 | /32 (burst 20, checked first), 2/s per /24 | /48 (burst 4), 50/s in all, 10/s quiet reserve (the /24 | /48 and its
 /16 | /32 both quiet; at most 1/s of it per /16 | /32). A decoy trip body may carry `request` (Sec-Fetch-Site / -Mode and,
-for a canary, `presentedHeader` / `presentedScheme` from `DecoyGuard::presented($info, $hit)`).
+for a canary, `presentedHeader` / `presentedScheme` from `DecoyGuard::presented($info, $hit)`). Your own decoy check
+outside the live guard calls `$decoyReporter->trip($hit['decoyId'], XDefend\DecoyGuard::presented($info, $hit))`.
 
 **Long-running servers** (RoadRunner, Swoole / OpenSwoole, FrankenPHP worker mode, ReactPHP, AMPHP): one guard and
 reporter live for many requests and shutdown runs only when the worker exits, so call `$guard->drain(0.5)` (or a
