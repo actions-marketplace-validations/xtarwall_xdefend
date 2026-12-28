@@ -804,7 +804,7 @@ T::test('W11A-4 (c): the in-process hold expires after ROTATING_TTL (re-armed, c
     $inSecond = null;
     $n = 0;
     $c = new Contain(['onEvict' => static function () use (&$t, &$c, &$inSecond, &$n): void {
-        if (++$n === 2) { // the re-armed call, after the stale one's done()
+        if (++$n === 1) { // the re-armed call (the stale one is skipped: superseded)
             $t += 11000; // past dedupeSeconds
             $inSecond = $c->take('evict', 'k');
         }
@@ -813,7 +813,7 @@ T::test('W11A-4 (c): the in-process hold expires after ROTATING_TTL (re-armed, c
     }, static function () use (&$t): float {
         return $t;
     }, null);
-    xcScheduled(static function () use (&$t, $c, &$errs, &$inSecond): void {
+    xcScheduled(static function () use (&$t, $c, &$errs, &$inSecond, &$n): void {
         T::eq(true, $c->take('evict', 'k'));
         $c->queue('evict', 'k', [[], []]); // queued; this worker never calls run() for a long time
         $t = 11000.0;
@@ -823,9 +823,31 @@ T::test('W11A-4 (c): the in-process hold expires after ROTATING_TTL (re-armed, c
         $c->queue('evict', 'k', [[], []]);
         T::eq(1, $c->stats()['rearmed'], 'counted rearmed');
         T::eq(1, count(array_filter($errs, static fn ($m) => strpos($m, 'has not returned after 600 s; started again') !== false)), 'told');
-        T::eq(2, $c->run());
-        T::eq(false, $inSecond, "the stale call's done() left the newer call's hold in place");
+        T::eq(1, $c->run(), 'only the newer call runs (the stale queued one is superseded)');
+        T::eq(false, $inSecond, "the stale call's skip left the newer call's hold in place");
+        T::eq(1, $n);
     });
+});
+
+T::test('W11A-4 (c): without a store a re-armed rotate never runs twice (the stale queued call is superseded)', static function (): void {
+    $t = 0.0;
+    $rotates = 0;
+    $c = new Contain(['onRotate' => static function () use (&$rotates): void {
+        $rotates++;
+    }, 'dedupeSeconds' => 10, 'maxPerMinute' => 1000], static function (): void {
+    }, static function () use (&$t): float {
+        return $t;
+    }, null);
+    xcScheduled(static function () use (&$t, $c): void {
+        T::eq(true, $c->take('rotate', 'stripe-live'));
+        $c->queue('rotate', 'stripe-live', ['stripe-live', []]);
+        $t = Contain::ROTATING_TTL * 1000 + 1.0;
+        T::eq(true, $c->take('rotate', 'stripe-live'), 're-armed');
+        $c->queue('rotate', 'stripe-live', ['stripe-live', []]);
+        $c->run();
+    });
+    T::eq(1, $rotates, 'the key reference is rotated once');
+    T::eq(1, $c->stats()['deduped'], 'the superseded call counted deduped');
 });
 
 T::test('W11A-4 (b): a queued evict holds its key QUEUED_TTL only (extended at start); suppression past dedupe is told; a claim lost while queued is not run', static function (): void {

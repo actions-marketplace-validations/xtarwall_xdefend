@@ -654,6 +654,15 @@ final class Contain
      */
     private function start(string $kind, string $key, ?string $owner): bool
     {
+        $hk = $kind . "\0" . $key;
+        if ($owner !== null && (($this->rotating[$hk]['owner'] ?? null) !== $owner || ($kind === 'rotate' && isset($this->rotated[$key])))) {
+            // superseded: re-armed past ROTATING_TTL (the newer call runs; told then) or rotated since: never twice
+            $this->deduped++;
+            if ($this->store !== null) {
+                $this->release([[$this->shared('rot', $kind, $key), $owner]]);
+            }
+            return false;
+        }
         if ($this->store === null || $owner === null) {
             return true;
         }
