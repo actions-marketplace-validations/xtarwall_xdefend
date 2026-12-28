@@ -409,6 +409,30 @@ public class ReporterTests
         Assert.Null(g.Answer(Post(g, "application/octet-stream", Encoding.UTF8.GetBytes("{\"amount\":5}"))));
     }
 
+    /// <summary>W11D-4 (AUTO-SEC-W11D2 3, confirm, no fix): a body an earlier reader drained (an HTTP/2 stream with no
+    /// Content-Length, or fewer bytes than its Content-Length) is unread for a slammed body rule with
+    /// FailClosedUnknownLength on, and already with it off (.NET counts an unknown length as declared)</summary>
+    [Fact]
+    public void DrainedBodyIsUnreadUnderASlammedBodyRule()
+    {
+        foreach (bool on in new[] { true, false })
+        {
+            var rep = new Fake();
+            XDefend g = XDefend.Create(new Options().Reporter(rep).Hints(false).FailClosedUnknownLength(on).Trap(new Trap().Slam(true)));
+            rep.Apply(Slams(RULE_SLAM));
+            foreach (string ct in new[] { "application/json", "multipart/form-data; boundary=xb" })
+            {
+                foreach (long cl in new long[] { -1, 40 })
+                {
+                    Response r = g.Answer(g.Inspect(new XDefend.Request("POST", "/pay").Header("content-type", new[] { ct })
+                        .Body(new MemoryStream(Array.Empty<byte>()), cl).Peer("203.0.113.9")));
+                    Assert.True(r != null && r.Status == 403, ct + " cl " + cl + " option " + on);
+                }
+            }
+            Assert.Null(g.Answer(Post(g, "application/json", Encoding.UTF8.GetBytes("{\"amount\":5}"))));
+        }
+    }
+
     [Fact]
     public void SlamIneffectiveWarnsOnce()
     {

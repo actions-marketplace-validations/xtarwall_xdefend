@@ -1010,6 +1010,7 @@ public final class XDefend {
     /** failClosedUnknownLength (0.1.10 item 21; guard.js unknownLength; W11D-3 order): a Transfer-Encoding header = unknown, even with a Content-Length (RFC 9112); else a Content-Length counts only as ASCII digits 0-9 (space / tab around them allowed), anything else = unknown, with or without a body; else a non-empty body
      *  (text, bytes, a JSON object with a key or a non-empty array, views). Never throws. */
     static boolean unknownLength(Info info) {
+        if (info.lengthUnknown) return true; // an adapter saw body evidence, no length and no bytes (a drained stream)
         try {
             if (!ows(info.headers.get("transfer-encoding")).isEmpty()) return true;
             String cl = ows(info.headers.get("content-length"));
@@ -1436,6 +1437,7 @@ public final class XDefend {
         List<BodyPart> parts;
         boolean tarpit;
         boolean partUnscanned; // a multipart part the scanner could not fully inspect, or a read that failed part way
+        long seen = -1; // bytes the guard got from the body stream (-1 = not read to its end: past the cap, a read error)
 
         /** true = the answer from {@link XDefend#answer} should go out after one tarpit wait (see Decision#tarpit) */
         public boolean tarpit() { return tarpit; }
@@ -1618,6 +1620,17 @@ public final class XDefend {
             onError(e); // fail open: the body is put back whatever happened
             bv = null;
             unread = "";
+            // failClosedUnknownLength on (default off): a body the guard failed to read is unread for a slammed body rule
+            if (failClosedUnknownLength) info.bodyUnread = true;
+        }
+        // failClosedUnknownLength on (default off), AUTO-SEC-W11D2 5: a body consumed before the guard (an HTTP/2 stream an
+        // earlier reader drained). A declared length that gave fewer bytes is unread; with no length at all, a body the
+        // request shows (a Content-Type or a Transfer-Encoding) that gave no bytes is of unknown length. A bodyless HTTP/2
+        // request (no Content-Type) stays allowed
+        if (failClosedUnknownLength && ins.seen >= 0) {
+            boolean te = r.headers.containsKey("transfer-encoding");
+            if (r.contentLength > 0 && ins.seen < r.contentLength) info.bodyUnread = true;
+            else if (r.contentLength < 0 && ins.seen == 0 && (te || !Js.trimSet(ct == null ? "" : ct, " \t").isEmpty())) info.lengthUnknown = true;
         }
         ins.uninspectable = bv != null && bv.uninspectable;
         if (bv != null && (!bv.views.isEmpty() || bv.uninspectable)) info.body = bv;
@@ -1668,6 +1681,7 @@ public final class XDefend {
         }
         byte[] data = java.util.Arrays.copyOf(buf, n);
         boolean whole = err == null && n <= maxRead;
+        if (whole) ins.seen = n;
         ins.head = data;
         ins.whole = whole;
         ins.replay = new SequenceInputStream(new ByteArrayInputStream(data), rest);
@@ -1701,6 +1715,7 @@ public final class XDefend {
             ins.partUnscanned = true;
         }
         ins.replay = new SequenceInputStream(sp.reader(), rest);
+        if (!over && !ins.partUnscanned) ins.seen = scan.seen;
         if (over) return new Object[] {new BodyViews(null, false), (strictUploads && !tooLargeOn && unscannedOn) ? "unscanned" : "too-large"}; // stopped at maxUpload: strict + body.too-large off still fails closed (F5 sibling)
         scan.feed(buf, 0, true);
         if (scan.seen == 0) return new Object[] {new BodyViews(null, false), ""};

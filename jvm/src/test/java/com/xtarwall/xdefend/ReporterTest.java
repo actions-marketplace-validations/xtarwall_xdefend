@@ -402,6 +402,34 @@ class ReporterTest {
         assertNull(g.answer(ins3));
     }
 
+    /** W11D-4 (AUTO-SEC-W11D2 5): an HTTP/2 body an earlier reader drained (no length, or fewer bytes than its length) is
+     *  unread under failClosedUnknownLength only; a bodyless HTTP/2 request (no Content-Type) is never refused */
+    @Test
+    void drainedBodyIsUnreadUnderFailClosedUnknownLengthOnly() {
+        for (boolean on : new boolean[] {true, false}) {
+            Fake rep = new Fake();
+            XDefend g = XDefend.create(new Options().reporter(rep).hints(false).failClosedUnknownLength(on).trap(new Trap().slam(true)));
+            rep.apply(slams("{\"id\":\"" + SLAM_ID + "\",\"seconds\":3600,\"ruleId\":\"money.negative-amount\",\"method\":\"POST\"}"));
+            for (String ct : List.of("application/json", "application/x-www-form-urlencoded", "multipart/form-data; boundary=xb")) {
+                for (long cl : new long[] {-1, 40}) {
+                    XDefend.Inspection ins = g.inspect(new XDefend.Request("POST", "/pay").header("content-type", List.of(ct))
+                            .body(new java.io.ByteArrayInputStream(new byte[0]), cl).peer("203.0.113.9"));
+                    Response r = g.answer(ins);
+                    assertEquals(on ? Integer.valueOf(403) : null, r == null ? null : r.status(), ct + " cl " + cl + " option " + on);
+                }
+            }
+            // a bodyless HTTP/2 request: no Content-Type, no length, no bytes
+            XDefend.Inspection bare = g.inspect(new XDefend.Request("POST", "/pay")
+                    .body(new java.io.ByteArrayInputStream(new byte[0]), -1).peer("203.0.113.9"));
+            assertNull(g.answer(bare), "no evidence, option " + on);
+            // a whole benign body with its length still passes
+            byte[] ok = "{\"amount\":5}".getBytes(StandardCharsets.UTF_8);
+            XDefend.Inspection whole = g.inspect(new XDefend.Request("POST", "/pay").header("content-type", List.of("application/json"))
+                    .body(new java.io.ByteArrayInputStream(ok), ok.length).peer("203.0.113.9"));
+            assertNull(g.answer(whole), "whole body, option " + on);
+        }
+    }
+
     @Test
     void slamIneffectiveWarnsOnce() {
         Fake rep = new Fake();
