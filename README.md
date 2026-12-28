@@ -997,7 +997,9 @@ never applied, whatever the console sends; in local-only mode there is no consol
   cut at `maxBody` under such a slam is refused in any mode (403, rule `body.unscanned`), and while any slammed rule
   covers a request a raw query past 8,192 characters is refused (403) rather than read cut. A body the guard was not
   handed whole is unread too: in Express, a request with a body (Content-Length > 0 or Transfer-Encoding) that no
-  parser consumed (`req.body` undefined, or Express 4's empty `{}` for a type its parser skips); in the built-in Worker
+  parser consumed (`req.body` undefined, or an empty `{}` with no Express 4 `req._body`: Express 4's default for a type its
+  parser skips, or a stream something else read first, such as busboy or multer, even when the stream has ended; only a
+  declared body of 1-2 bytes, Express 5's literal `{}`, counts as read); in the built-in Worker
   with `workerInspectBody`, a body that is not JSON, past `maxBody`, content-encoded, in a charset other than UTF-8 /
   ASCII (or two charsets), or with two Content-Type values.
 - **Body inspection off = the body half of a body rule is not enforced.** With body inspection off (the built-in
@@ -1013,6 +1015,8 @@ never applied, whatever the console sends; in local-only mode there is no consol
 - It acts only inside your process, on requests to your own app. It never contacts the source or anyone else.
 
 `guard.trap()` returns `{ slam, slams }`: whether slams are switched on, and the slams in force now.
+
+**Mount the guard outermost** (0.1.10 item 21): before any middleware that reads the raw request stream. The JavaScript core takes the body your parser produced (Express: mount it after `express.json()` / `express.urlencoded()` and before busboy, multer or anything else that reads the stream; a body it was not handed whole is unread, see above). An in-app guard sees only the body bytes still unread when it runs. A chunked body (no Content-Length) that earlier code partly read cannot be told from a short body: the guard inspects only the rest and has no way to know bytes are missing, so a slammed body-reading rule cannot refuse it either. A body with a Content-Length that gives the guard no bytes at all is unread (refused under a slammed body-reading rule).
 
 ## Contain (opt-in, off by default)
 

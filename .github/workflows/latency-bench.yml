@@ -58,6 +58,18 @@ jobs:
         run: cargo run --release -q -- --out "$RUNNER_TEMP/results-rust.json"
       - name: PHP (the runner's php)
         run: php -v | head -1 && php bench/latency/php_bench.php --out "$RUNNER_TEMP/results-php.json"
+      # 0.1.10 items 7 + 14: a decoy hit's file-store write, the base branch's php/src and this tree's, on this SAME runner
+      # (the ext4 flush-on-replace stall shows only on some runners' disks: compare the two lines, not across runs)
+      - name: PHP decoy-hit write path (file store; base vs this tree)
+        env:
+          BASE: ${{ github.base_ref || 'main' }}
+        run: |
+          git fetch --no-tags --depth=1 origin "refs/heads/$BASE"
+          mkdir -p "$RUNNER_TEMP/base" && git archive FETCH_HEAD php/src php/resources | tar -x -C "$RUNNER_TEMP/base"
+          for i in 1 2; do
+            php bench/latency/php_decoy_write.php --src "$RUNNER_TEMP/base/php/src" --label "base ($BASE)"
+            php bench/latency/php_decoy_write.php --label "this tree"
+          done
       - name: Ruby (the runner's ruby)
         run: ruby -v && ruby bench/latency/rb_bench.rb --out "$RUNNER_TEMP/results-ruby.json"
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0

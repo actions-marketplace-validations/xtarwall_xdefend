@@ -273,7 +273,13 @@ test("XD031D M2: Express: a body no parser consumed is unread under a slammed bo
   for (const [name, r] of Object.entries(cases)) assert.equal(await run(r), 403, name);
   // read by a parser: Express 4 sets req._body, Express 5 ends the stream; a request with no body is never unread
   assert.equal(await run({ headers: json, body: {}, _body: true }), "next", "express 4 parsed {}");
-  assert.equal(await run({ headers: json, body: {}, readableEnded: true }), "next", "express 5 parsed {}");
+  assert.equal(await run({ headers: { ...json, "content-length": "2" }, body: {}, readableEnded: true }), "next", "express 5 parsed {}");
+  // 0.1.10 item 20: the stream ENDED because something else read it (busboy / multer / a manual read), then a parser left
+  // {} with no req._body: the guard never saw those bytes, so it is unread (Express 4 and 5 alike)
+  assert.equal(await run({ headers: json, body: {}, readableEnded: true }), 403, "stream read elsewhere, then a parser's {}");
+  assert.equal(await run({ headers: json, body: Object.create(null), readableEnded: true }), 403, "multer's null-prototype {} for a file-only form");
+  assert.equal(await run({ headers: { "content-type": "multipart/form-data; boundary=x", "transfer-encoding": "chunked" }, body: {}, readableEnded: true }), 403, "chunked, read elsewhere");
+  assert.equal(await run({ headers: { ...json, "content-length": "1" }, body: {}, readableEnded: false }), "next", "a 1-byte body holds nothing a rule reads");
   assert.equal(await run({ headers: json, body: { amount: 5 } }), "next", "parsed body");
   assert.equal(await run({ headers: json, body: { amount: -5 } }), 403, "parsed and matched");
   assert.equal(await run({ headers: { "content-length": "0" }, body: undefined }), "next", "no body");

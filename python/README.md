@@ -189,6 +189,8 @@ guard = create_guard(mode="observe", decoys=decoys, reporter=create_console_repo
   The decisions are checked against `conformance/slam-cases.json`, recorded from the JavaScript guard.
 - An identity deny-list hit is never reported (on_event only).
 
+**Mount the guard outermost** (0.1.10 item 21): before any middleware, filter or handler code that reads the request body. An in-app guard sees only the body bytes still unread when it runs. A chunked body (no Content-Length) that earlier code partly read cannot be told from a short body: the guard inspects only the rest and has no way to know bytes are missing, so a slammed body-reading rule cannot refuse it either. A body with a Content-Length that gives the guard no bytes at all is unread (refused under a slammed body-reading rule).
+
 ## Feeds: an `on_event` sink and SIEM / identity formatters
 
 Both features below are **opt-in and OFF by default**: a guard with no `on_event`, `deny_list` or `identity_of` behaves

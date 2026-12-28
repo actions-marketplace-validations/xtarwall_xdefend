@@ -2514,3 +2514,66 @@ T::test('XD020 20: sharedAddress() answers the same on every supported PHP (8.2+
     T::ok(XDefend\XDefend::sharedAddress('::ffff:10.0.0.1') && XDefend\XDefend::sharedAddress('::ffff:a00:1'),
         'IPv4-mapped private stays shared in both spellings');
 });
+
+// 0.1.10 items 7 + 14 (XD029P): ext4 flushes a file renamed OVER an existing one (auto_da_alloc): 7-9 ms decoy hits on
+// NVMe-disk VMs. The file backend never renames onto an existing name now; a reader in between reads the old record.
+T::test('shared state (0.1.10 item 14): a decoy hit on an existing record never renames onto an existing file; the block still reaches the next request', function (): void {
+    $dir = xdTmpDir();
+    $errs = [];
+    XDefend\SharedState::$forceRecordForTests = '00'; // every write lands on the one existing record
+    try {
+        xdSharedGuard($dir, $errs)->decide(xdReq('/admin-old', '203.0.113.140')); // the record exists now
+        XDefend\SharedState::$renamesForTests = [];
+        T::eq(404, xdSharedGuard($dir, $errs)->decide(xdReq('/admin-old', '203.0.113.141'))['respond']['status'] ?? null, 'decoy');
+        T::eq(404, xdSharedGuard($dir, $errs)->decide(xdReq('/admin-old', '203.0.113.142'))['respond']['status'] ?? null, 'another decoy');
+        $log = XDefend\SharedState::$renamesForTests;
+    } finally {
+        XDefend\SharedState::$renamesForTests = null;
+        XDefend\SharedState::$forceRecordForTests = null;
+    }
+    T::ok(count($log) >= 2, 'the store was written (' . count($log) . ' renames)');
+    T::eq([], array_values(array_filter($log, static fn (array $r): bool => $r[2])), 'no rename onto an existing name');
+    XDefend\SharedState::$forceRecordForTests = '00';
+    try {
+        foreach (['203.0.113.140', '203.0.113.141', '203.0.113.142'] as $ip) {
+            T::eq(403, xdSharedGuard($dir, $errs)->decide(xdReq('/', $ip))['respond']['status'] ?? null, "$ip blocked on its next request");
+        }
+    } finally {
+        XDefend\SharedState::$forceRecordForTests = null;
+    }
+    T::eq([], glob($dir . '/*.old') ?: [], 'no moved-aside file left');
+    T::eq([], glob($dir . '/*-tmp-*') ?: [], 'no temp file left');
+    foreach (glob($dir . '/*-r-*.json') ?: [] as $f) {
+        T::eq(0600, fileperms($f) & 0777, 'record 0600');
+    }
+    T::eq([], $errs, 'nothing to report');
+});
+
+T::test('shared state (0.1.10 item 14): a reader between the two renames (record moved aside, new one not in yet) still reads the block; a leftover .old from a killed writer is cleared by the next write', function (): void {
+    XDefend\SharedState::$forceRecordForTests = '00'; // every source in one record
+    try {
+        $dir = xdTmpDir();
+        $errs = [];
+        T::eq(404, xdSharedGuard($dir, $errs)->decide(xdReq('/admin-old', '203.0.113.150'))['respond']['status'] ?? null, 'decoy');
+        $rec = (glob($dir . '/*-r-00.json') ?: [''])[0];
+        T::ok(is_file($rec), 'record written');
+        rename($rec, $rec . '.old'); // the moment between the writer's two renames (or a writer killed there)
+        T::eq(403, xdSharedGuard($dir, $errs)->decide(xdReq('/', '203.0.113.150'))['respond']['status'] ?? null, 'still blocked from the moved-aside record');
+        // the next write starts from the moved-aside record and leaves one record, no .old
+        T::eq(404, xdSharedGuard($dir, $errs)->decide(xdReq('/admin-old', '203.0.113.151'))['respond']['status'] ?? null, 'another decoy');
+        T::ok(is_file($rec) && !is_file($rec . '.old'), 'record back in place, .old gone');
+        T::eq(403, xdSharedGuard($dir, $errs)->decide(xdReq('/', '203.0.113.150'))['respond']['status'] ?? null, 'first block survived the write');
+        // a stale .old beside a newer record: the record wins, and the next write clears the .old
+        file_put_contents($rec . '.old', '{"v":2,"b":{}}');
+        chmod($rec . '.old', 0600);
+        T::eq(403, xdSharedGuard($dir, $errs)->decide(xdReq('/', '203.0.113.150'))['respond']['status'] ?? null, 'the record, not the stale .old, is read');
+        T::eq(404, xdSharedGuard($dir, $errs)->decide(xdReq('/admin-old', '203.0.113.152'))['respond']['status'] ?? null, 'a write to that record');
+        T::ok(!is_file($rec . '.old'), 'stale .old cleared');
+        foreach (['203.0.113.150', '203.0.113.151', '203.0.113.152'] as $ip) {
+            T::eq(403, xdSharedGuard($dir, $errs)->decide(xdReq('/', $ip))['respond']['status'] ?? null, "$ip blocked");
+        }
+        T::eq([], $errs, 'nothing to report');
+    } finally {
+        XDefend\SharedState::$forceRecordForTests = null;
+    }
+});

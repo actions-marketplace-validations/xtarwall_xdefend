@@ -254,6 +254,8 @@ g := xdefend.New(xdefend.Options{Reporter: rep, Trap: &xdefend.Trap{Slam: true}}
 - **Not yet in Go:** decoy touches are answered locally but not reported to a console (the JavaScript and Python decoy
   reporters do that).
 
+**Mount the guard outermost** (0.1.10 item 21): before any middleware, filter or handler code that reads the request body. An in-app guard sees only the body bytes still unread when it runs. A chunked body (no Content-Length) that earlier code partly read cannot be told from a short body: the guard inspects only the rest and has no way to know bytes are missing, so a slammed body-reading rule cannot refuse it either. A body with a Content-Length that gives the guard no bytes at all is unread (refused under a slammed body-reading rule).
+
 ## Licence
 
 See `LICENSE` and `NOTICE` in this folder.

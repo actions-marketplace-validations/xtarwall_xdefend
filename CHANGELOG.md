@@ -100,6 +100,17 @@
 
 - JSR: `avad.js` (imported by `index.js` since the AVAD mapper) is now in `jsr.json`'s publish list; without it the JSR
   package of 0.1.11 could not be published (npm already shipped it through `package.json` `files`).
+- PHP file shared store (0.1.10 items 7 + 14, W11D): a write never renames a file OVER the record any more. ext4
+  (default `auto_da_alloc`) flushes a file renamed over another first, which made a decoy hit take 7-9 ms (tail past
+  100 ms) on NVMe-disk Linux VMs. The record is moved aside (`…-r-<xx>.json.old`), the temp file renamed in to the free
+  name and the old one unlinked; a reader in between reads the moved-aside record, and a `.old` left by a killed writer
+  is cleared by the next write. The APCu backend's counter file still renames over (README says so).
+  `bench/latency/php_decoy_write.php` times it; the Latency bench job runs it for the base branch and the PR on one runner.
+- JavaScript Express (0.1.10 item 20, W11D): an empty `{}` with no `req._body` is unread even when the stream has ended
+  (busboy, multer or a manual read consumed it, then the JSON parser left `{}`), so a slammed body-reading rule refuses it
+  (403) instead of counting it read-and-empty. A declared body of 1-2 bytes (Express 5's literal `{}`) still counts as read.
+- Docs (0.1.10 item 21, W11D): every port's README says to mount the guard outermost; a chunked body that earlier code
+  partly read cannot be detected by an in-app guard.
 
 ## 0.1.11 (27 December 2026)
 

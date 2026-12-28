@@ -229,6 +229,8 @@ exact body, your org, the newest signed answer per field), coalesces on the guar
 share, keeps one slot for the pull, and reports decoy touches with `DecoyReporter` (`onEvent(decoys::trip)`). Reported
 paths never carry `;params`. Guide: [console/README.md](console/README.md).
 
+**Mount the guard outermost** (0.1.10 item 21): before any middleware, filter or handler code that reads the request body. An in-app guard sees only the body bytes still unread when it runs. A chunked body (no Content-Length) that earlier code partly read cannot be told from a short body: the guard inspects only the rest and has no way to know bytes are missing, so a slammed body-reading rule cannot refuse it either.
+
 ## Contain hooks and tarpit (opt-in, default off)
 
 Opt-in, off by default: nothing runs unless contain is on, the guard's OWN mode is block (allow-block not false) and
