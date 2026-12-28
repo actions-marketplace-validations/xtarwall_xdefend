@@ -2117,17 +2117,30 @@ final class XDefend
             if (is_string($ip) && $ip !== '') {
                 $info['ip'] = $ip;
             }
-            $also = ($hit['kind'] ?? null) === 'route' ? $this->decoys->canaryOf($info) : null;
-            foreach ([$hit, $also] as $h) {
-                if (!is_array($h) || !is_string($h['decoyId'] ?? null)) {
-                    continue;
+            // the confirmed touch first: a canary check that throws (attacker-controlled credential headers) never
+            // suppresses it (python guard.py: the route, then canary_of in its own try)
+            $this->reportOne($hit, $info);
+            if (($hit['kind'] ?? null) === 'route') {
+                $also = null;
+                try {
+                    $also = $this->decoys->canaryOf($info);
+                } catch (\Throwable $e) {
+                    $this->onError($e);
                 }
-                $r = DecoyGuard::presented($info, $h);
-                $this->fire(fn () => $this->decoys->report($h['decoyId'], $r));
+                $this->reportOne($also, $info);
             }
         } catch (\Throwable $e) {
             $this->onError($e);
         }
+    }
+
+    private function reportOne($h, array $info): void
+    {
+        if (!is_array($h) || !is_string($h['decoyId'] ?? null)) {
+            return;
+        }
+        $r = DecoyGuard::presented($info, $h);
+        $this->fire(fn () => $this->decoys->report($h['decoyId'], $r));
     }
 
     private function fire(callable $f): void

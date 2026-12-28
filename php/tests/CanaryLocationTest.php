@@ -257,3 +257,40 @@ T::test('W13C decoy: a route + canary request is reported as both; the live guar
     T::eq(['boom'], $errs);
     T::ok($dg->isBlocked('203.0.113.7'), 'the local block holds');
 });
+
+// W13C-F (REVIEW-XD-PR124 MEDIUM 1): a canary check that throws never suppresses the confirmed route report
+function w13cfConsole(): \XDefend\Reporter
+{
+    return new class implements \XDefend\Reporter {
+        public function attach(\XDefend\Sink $sink): void {}
+        public function event(string $ruleId, string $action, array $info): void {}
+        public function trap(string $kind, array $info): void {}
+        public function tick(): void {}
+        public function pull(): void {}
+        public function drain(float $seconds): bool { return true; }
+    };
+}
+
+function w13cfTrips(): object
+{
+    return new class {
+        public array $trips = [];
+        public function trip(?string $id, array $req = []): void { $this->trips[] = [$id, $req['presentedHeader'] ?? null, $req['presentedScheme'] ?? null]; }
+    };
+}
+
+T::test('W13C-F decoy: a throwing canaryOf still reports the route hit first (onError is told)', static function (): void {
+    $rep = w13cfTrips();
+    $dg = new DecoyGuard(['routes' => [['decoyId' => 'rc-route', 'path' => '/admin-old']],
+        'canaries' => [['decoyId' => 'rc-key', 'sha256' => DecoyGuard::canarySha256('canary-value-w13cf-0001')]], 'reporter' => $rep]);
+    // the real canaryOf throws: a credential header name whose string form throws (as a parse error on hostile headers)
+    $p = new \ReflectionProperty(DecoyGuard::class, 'credHeaders');
+    $p->setValue($dg, [new class { public function __toString(): string { throw new \RuntimeException('canary boom'); } }]);
+    $errs = [];
+    $g = \XDefend\XDefend::create(['reporter' => w13cfConsole(), 'hints' => false, 'rateLimit' => false, 'mode' => 'block', 'decoys' => $dg,
+        'onError' => static function ($e) use (&$errs): void { $errs[] = $e->getMessage(); }]);
+    $d = $g->decide(['method' => 'GET', 'url' => '/admin-old', 'headers' => ['authorization' => 'Bearer x'], 'ip' => '203.0.113.9']);
+    T::eq(404, $d['respond']['status'], 'the route answer');
+    T::eq([['rc-route', null, null]], $rep->trips, 'the route trip still arrives');
+    T::ok(in_array('canary boom', $errs, true), 'onError is told: ' . json_encode($errs));
+});
