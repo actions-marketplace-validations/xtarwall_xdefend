@@ -684,6 +684,9 @@ test("W11A-3 (b): reclaimed stalled hooks are still counted alive; at 4 x 256 pe
   const fill = async (tag) => { for (let r = 0; r < 4; r++) { for (let i = 0; i < 256; i++) await hit(`${tag}${r}-${i}`); clock += 600_001; } };
   await fill("a");
   assert.equal(ran.length, 1024, "4 rounds of 256 stalled hooks, each round's slots reclaimed after 600 s");
+  // W11A-5 (c) (decision 11+12 (a)): the saturated state is visible in stats, per kind
+  assert.deepEqual(g.contain().hooks.alive, { evict: 1024, rotate: 0, isolate: 0 });
+  assert.equal(g.contain().hooks.saturated, true);
   const overIp = await hit("over");
   assert.ok(!ran.includes("over"), "1,024 calls still pending: the hook is not started");
   assert.ok(errors.some((e) => /1024 contain evict hook calls still alive \(stalled ones included\); evict hook not started/.test(e)), "refusal reported");
@@ -691,6 +694,8 @@ test("W11A-3 (b): reclaimed stalled hooks are still counted alive; at 4 x 256 pe
   assert.equal(after.respond && after.respond.status, 403, "the block for that NEW source still applies (never fail open)");
   for (const r of releases.splice(0)) r();
   await tick(); await tick();
+  assert.deepEqual(g.contain().hooks.alive, { evict: 0, rotate: 0, isolate: 0 }, "the returns cleared alive");
+  assert.equal(g.contain().hooks.saturated, false, "and saturated");
   clock += 600_001;
   await fill("b");
   assert.equal(ran.filter((x) => x.startsWith("b")).length, 1024, "after the late settles 1,024 fit again");

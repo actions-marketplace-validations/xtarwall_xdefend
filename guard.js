@@ -795,10 +795,11 @@ function makeContain(c, onError, now, slotNow = now) {
   let asyncWarned = false, typeWarned = false;
   // a hook promise that has not settled after hookTimeoutMs (default 30 s) is counted failed, but it keeps its running
   // slot until it settles or for CONTAIN_ROTATING_MS at most (a promise cannot be cancelled: give your hook its own
-  // timeout too): stalled hooks never use up the slots for good, so a NEW containment always acts again (one onError
-  // per start that freed slots, with the count; the stalled promise itself may still be pending). `alive` counts the
-  // promises really pending (decremented only when one settles, never by the reclaim): at CONTAIN_ALIVE_FACTOR x
-  // CONTAIN_LIVE_MAX a hook is not started (onError told; the block / tarpit / mark is decided elsewhere and still applies)
+  // I/O timeouts too): stalled hooks free their running slots after that (one onError per start that freed slots, with
+  // the count; the stalled promise itself may still be pending). `alive` counts the promises really pending
+  // (decremented only when one settles, never by the reclaim): at CONTAIN_ALIVE_FACTOR x CONTAIN_LIVE_MAX of one hook
+  // kind, that hook is NOT started until calls return (onError told; stats.saturated true, stats.alive[kind] shows it).
+  // The block / tarpit / mark is decided elsewhere and always still applies.
   const hookTimeoutMs = clamp(c.hookTimeoutMs, 30_000, 10, 300_000);
   const live = Object.create(null), slots = Object.create(null), alive = Object.create(null);
   for (const kind of Object.keys(hooks)) { live[kind] = 0; slots[kind] = new Set(); alive[kind] = 0; }
@@ -901,7 +902,13 @@ function makeContain(c, onError, now, slotNow = now) {
     return Object.freeze(id);
   }
   return { call, identity, hasEvict: !!hooks.evict, hasIdentify: !!identify, routeIsolates: (d) => routeIsolate.has(d), keyFor: (d) => keys.get(d) ?? null, componentFor: (d) => comps.get(d) ?? null,
-    stats: () => ({ called, deduped, dropped, failed, rearmed }) };
+    // alive: per kind, calls really unfinished (stalled ones included); saturated: some kind is at its alive ceiling, so
+    // its new calls are not started until calls return. The same shape in every port (decision 11+12 (a)).
+    stats: () => {
+      const a = { evict: alive.evict ?? 0, rotate: alive.rotate ?? 0, isolate: alive.isolate ?? 0 };
+      const saturated = Object.values(a).some((n) => n >= CONTAIN_ALIVE_FACTOR * CONTAIN_LIVE_MAX);
+      return { called, deduped, dropped, failed, rearmed, alive: a, saturated };
+    } };
 }
 
 /**

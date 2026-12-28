@@ -403,7 +403,7 @@ export interface LiveGuard {
    *  IPv6 address by its /64). Resolves false at once when off, no slot is free or that source already waits. */
   tarpit(signal?: AbortSignal, source?: string): Promise<boolean>;
   /** whether contain is on, the tarpit's counters and the hooks' counters */
-  contain(): { on: boolean; tarpit: null | { active: number; applied: number; skipped: number; peak: number; delayMs: number; maxConcurrent: number }; hooks: null | { called: number; deduped: number; dropped: number; failed: number; rearmed: number } };
+  contain(): { on: boolean; tarpit: null | { active: number; applied: number; skipped: number; peak: number; delayMs: number; maxConcurrent: number }; hooks: null | { called: number; deduped: number; dropped: number; failed: number; rearmed: number; alive: { evict: number; rotate: number; isolate: number }; saturated: boolean } };
   /** the ids of the rules this guard checks */
   rules: string[];
 }
