@@ -152,32 +152,56 @@ def _path_only(url):
 def _credentials_of(headers, names, raw=None):
     """the credentials in each named header: the value the guard was given (Node-style, repeats joined with ", ") AND
     every raw value of a repeated header (info["raw_headers"], kept by the ASGI adapter): Starlette's headers.get()
-    hands the app the FIRST value, so "x-api-key: <canary>" sent twice is still the canary. Each is (value, basic):
-    basic = it came in HTTP Basic credentials (a browser caches and resends those on its own, like a cookie)."""
+    hands the app the FIRST value, so "x-api-key: <canary>" sent twice is still the canary. Each is (value, basic,
+    header, scheme): basic = it came in HTTP Basic credentials (a browser caches and resends those on its own, like a
+    cookie); header = the lowercase header name it came in; scheme = "bearer" | "token" | "basic" | "plain"."""
     out = []
     values = []
     for n in names:
-        values.append(header_of(headers, n) if headers else "")
+        h = _ascii_lower(str(n))
+        values.append((h, header_of(headers, n) if headers else ""))
         if isinstance(raw, dict):
             r = raw.get(n.lower())
-            values.extend(r if isinstance(r, (list, tuple)) else [])
-    for v in values:
+            values.extend((h, x) for x in (r if isinstance(r, (list, tuple)) else []))
+    for h, v in values:
         if not isinstance(v, str) or len(v) == 0 or len(v) > 4096:
             continue
         m = _BEARER.match(v)
         if m:
-            out.append((js_trim(m.group(2)), False))
+            out.append((js_trim(m.group(2)), False, h, _ascii_lower(m.group(1))))
             continue
         b = _BASIC.match(v)
         if b:
             try:
                 parts = atob(b.group(1)).split(":")
-                out.extend([(parts[0], True), (":".join(parts[1:]), True)])
+                out.extend([(parts[0], True, h, "basic"), (":".join(parts[1:]), True, h, "basic")])
             except ValueError:
                 pass
             continue
-        out.append((js_trim(v), False))
+        out.append((js_trim(v), False, h, "plain"))
     return [x for x in out if len(x[0]) > 0]
+
+
+def _ascii_lower(s):
+    return "".join(chr(ord(ch) + 32) if "A" <= ch <= "Z" else ch for ch in s)
+
+
+#: headers a cross-site page can make a browser send without a preflight the app allows (client.js BROWSER_SENDABLE)
+_BROWSER_SENDABLE = frozenset(["cookie", "accept", "accept-language", "content-language", "content-type"])
+
+
+def _presentation_rank(scheme, header):
+    """client.js presentationRank: 0 = a header a browser cannot send on its own, 1 = Basic, 2 = cookie / CORS-safelisted;
+    the lowest wins, a tie keeps the first match in credential_headers order."""
+    return 1 if scheme == "basic" else 2 if header in _BROWSER_SENDABLE else 0
+
+
+def presented(info, hit):
+    """client.js presented(): the report info of a canary hit with the header + scheme that presented it
+    (presentedHeader / presentedScheme); a route hit carries none."""
+    if not hit or hit.get("kind") != "canary" or not isinstance(hit.get("header"), str):
+        return info
+    return {**(info or {}), "presentedHeader": hit["header"], "presentedScheme": hit.get("scheme")}
 
 
 
@@ -243,8 +267,10 @@ class DecoyGuard(object):
         return time.time() * 1000
 
     def inspect(self, info):
-        """{"decoyId", "kind": "route"|"canary"} or None; a canary that came in HTTP Basic credentials also has
-        "basic": True (contain then never evicts or isolates for it unless the request is a same-origin script)."""
+        """{"decoyId", "kind": "route"|"canary"} or None; a canary hit also has "header" (lowercase) and "scheme" ("bearer" |
+        "token" | "basic" | "plain": pass them on with presented(info, hit) before report(); the live guard does), and one
+        that came in HTTP Basic credentials "basic": True (contain then never evicts or isolates for it unless the
+        request is a same-origin script)."""
         p = _path_only(info.get("path") if info.get("path") is not None else info.get("url"))
         r = self._routes.get(p)
         if r is None and len(p) > 1 and p.endswith("/"):
@@ -264,14 +290,22 @@ class DecoyGuard(object):
         if r is not None:
             return {"decoyId": r, "kind": "route"}
         if self._canaries:
-            for c, basic in _credentials_of(info.get("headers"), self._cred_headers, info.get("raw_headers")):
+            # every presented credential is checked and the strongest match reported (_presentation_rank), so a canary
+            # also sent in a header a browser cannot send (x-api-key, Bearer) is never reported as its cookie / Basic copy
+            best, best_rank = None, 3
+            for c, basic, header, scheme in _credentials_of(info.get("headers"), self._cred_headers, info.get("raw_headers")):
                 m = self._canaries.get(canary_sha256(c))
-                if m and m[0]:
-                    # location only when one was configured: an existing config (no location) gets exactly today's hit
-                    hit = {"decoyId": m[0], "kind": "canary", "basic": True} if basic else {"decoyId": m[0], "kind": "canary"}
+                rank = _presentation_rank(scheme, header) if m and m[0] else 3
+                if rank < best_rank:
+                    # location only when one was configured: an existing config (no location) gets exactly today's fields
+                    best = {"decoyId": m[0], "kind": "canary", "header": header, "scheme": scheme}
+                    if basic:
+                        best["basic"] = True
                     if m[1] is not None:
-                        hit["location"] = m[1]
-                    return hit
+                        best["location"] = m[1]
+                    best_rank = rank
+            if best:
+                return best
         return None
 
     def is_blocked(self, ip):

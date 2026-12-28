@@ -121,19 +121,34 @@ function refuseNonCanonicalRoute(path) {
 }
 function asciiLower(s) { return s.replace(/[A-Z]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 32)); }
 /** the credential strings a request presents in the configured headers (Bearer value, Basic user and password); each
- *  [value, basic]: basic = it came in HTTP Basic credentials (a browser caches and resends those on its own). */
+ *  [value, basic, header, scheme]: basic = it came in HTTP Basic credentials (a browser caches and resends those on its
+ *  own); header = the lowercase header name it came in; scheme = "bearer" | "token" | "basic" | "plain". */
 function credentialsOf(headers, names) {
   const out = [];
   for (const n of names) {
-    const v = headerOf(headers, n);
+    const v = headerOf(headers, n), header = asciiLower(String(n));
     if (typeof v !== "string" || v.length === 0 || v.length > 4096) continue;
     const m = /^(Bearer|Token)\s+(.+)$/i.exec(v);
-    if (m) { out.push([m[2].trim(), false]); continue; }
+    if (m) { out.push([m[2].trim(), false, header, asciiLower(m[1])]); continue; }
     const b = /^Basic\s+([A-Za-z0-9+/=]+)$/i.exec(v);
-    if (b) { try { const [u, ...rest] = atob(b[1]).split(":"); out.push([u, true], [rest.join(":"), true]); } catch { /* not base64 */ } continue; }
-    out.push([v.trim(), false]);
+    if (b) { try { const [u, ...rest] = atob(b[1]).split(":"); out.push([u, true, header, "basic"], [rest.join(":"), true, header, "basic"]); } catch { /* not base64 */ } continue; }
+    out.push([v.trim(), false, header, "plain"]);
   }
   return out.filter((x) => x[0].length > 0);
+}
+/** headers a cross-site page can make a browser send without a preflight the app allows (cookies, the CORS-safelisted
+ *  request headers): the engine's BROWSER_SENDABLE_HEADERS, kept inline so this file has no imports. */
+const BROWSER_SENDABLE = new Set(["cookie", "accept", "accept-language", "content-language", "content-type"]);
+/** how strongly a canary match proves a scripted use (the engine's W11I-3 rank): 0 = a header a browser cannot send on
+ *  its own (x-api-key, Bearer / Token, any other header), 1 = a Basic credential, 2 = a cookie / CORS-safelisted header.
+ *  The lowest rank wins; a tie keeps the first match in credentialHeaders order. */
+function presentationRank(scheme, header) { return scheme === "basic" ? 1 : BROWSER_SENDABLE.has(header) ? 2 : 0; }
+/** the request info a report carries, with the header + scheme that presented a canary (presentedHeader /
+ *  presentedScheme; a route hit carries none): the console reporter sends them so the console can tell a scripted
+ *  canary use from one a cross-site page can make a browser send. For wrappers that call inspect() then report(). */
+export function presented(info, hit) {
+  if (!hit || hit.kind !== "canary" || typeof hit.header !== "string") return info;
+  return { ...info, presentedHeader: hit.header, presentedScheme: hit.scheme };
 }
 
 /**
@@ -194,8 +209,10 @@ export function createDecoyGuard(opts = {}) {
   const blocked = new Map(); // ip -> until (ms)
 
   /** basic: true = the canary came in HTTP Basic credentials (contain then never evicts or isolates for it unless the
-   *  request is a same-origin script). location: where the canary was planted, only when configured.
-   *  @returns {Promise<{decoyId: string, kind: "route"|"canary", basic?: true, location?: string} | null>} */
+   *  request is a same-origin script). location: where the canary was planted, only when configured. header / scheme:
+   *  the lowercase header that presented the canary and how ("bearer" | "token" | "basic" | "plain"); pass them on with
+   *  presented(info, hit) before report() (express(), worker() and the live guard do).
+   *  @returns {Promise<{decoyId: string, kind: "route"|"canary", header?: string, scheme?: string, basic?: true, location?: string} | null>} */
   async function inspect(req) {
     const p = pathOnly(req.path ?? req.url);
     // each RAW segment's path parameter (";jsessionid=x", "%3Btoken=y") cut before matching: "/a;x=1" and "/a%3Bx" reach
@@ -208,16 +225,21 @@ export function createDecoyGuard(opts = {}) {
       ?? (canonRoutes.size ? routeOf(canonRoutes, canonicalPath(p, ignoreCase)) ?? (ignoreCase && c !== p ? routeOf(canonRoutes, asciiLower(c)) : undefined) : undefined);
     if (r) return { decoyId: r, kind: "route" };
     if (canaries.size) {
-      for (const [c, basic] of credentialsOf(req.headers, credHeaders)) {
+      // every presented credential is checked and the strongest match is reported (presentationRank), so a canary also
+      // sent in a header a browser cannot send on its own (x-api-key, Bearer) is never reported as its cookie / Basic copy
+      let best = null, bestRank = 3;
+      for (const [c, basic, header, scheme] of credentialsOf(req.headers, credHeaders)) {
         const m = canaries.get(await canarySha256(c));
-        if (m) {
-          // location only when one was configured: an existing config (no location) gets exactly today's hit
-          const hit = { decoyId: m.decoyId, kind: "canary" };
-          if (basic) hit.basic = true;
-          if (m.location !== undefined) hit.location = m.location;
-          return hit;
+        const rank = m ? presentationRank(scheme, header) : 3;
+        if (rank < bestRank) {
+          // location only when one was configured: an existing config (no location) gets exactly today's hit fields
+          best = { decoyId: m.decoyId, kind: "canary", header, scheme };
+          if (basic) best.basic = true;
+          if (m.location !== undefined) best.location = m.location;
+          bestRank = rank;
         }
       }
+      if (best) return best;
     }
     return null;
   }
@@ -258,7 +280,7 @@ export function createDecoyGuard(opts = {}) {
       if (isBlocked(info.ip)) { res.statusCode = 403; res.end("Forbidden"); return; }
       inspect(info).then((hit) => {
         if (!hit) { next(); return; }
-        report(hit.decoyId, info).catch(onError);
+        report(hit.decoyId, presented(info, hit)).catch(onError);
         res.statusCode = hit.kind === "route" ? 404 : 401;
         res.setHeader?.("content-type", "text/plain");
         res.end(hit.kind === "route" ? "Not Found" : "Unauthorized");
@@ -272,7 +294,7 @@ export function createDecoyGuard(opts = {}) {
       if (isBlocked(info.ip)) return new Response("Forbidden", { status: 403 });
       const hit = await inspect(info);
       if (!hit) return handler(request, env, ctx);
-      const p = report(hit.decoyId, info).catch(onError);
+      const p = report(hit.decoyId, presented(info, hit)).catch(onError);
       if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(p);
       return hit.kind === "route" ? new Response("Not Found", { status: 404 }) : new Response("Unauthorized", { status: 401 });
     };
