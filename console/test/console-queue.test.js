@@ -4,6 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 // @ts-ignore: plain JS
 import { sourceKeys as coreSourceKeys } from "../../guard.js";  // the core this checkout ships (not exported from index.js)
 // @ts-ignore: plain JS
@@ -269,9 +270,9 @@ test("XD035 decoy: per-network shares of the window (312 / 500) and of the outst
   for (let i = 0; i < 70; i++) await n.d.trip("d", { ip: `198.51.101.${i}`, url: "/x" });
   assert.equal(n.trips.length, 250 + 70, "repeats of a source coalesce; another /24 has its own share");
   for (let c = 2; c < 10; c++) for (let i = 0; i < 100; i++) await n.d.trip("d", { ip: `198.51.${100 + c}.${i}`, url: "/x" });
-  assert.equal(n.trips.length, 320 + 180 + 7 * 4, "past the /16's 500 pairs a touch is sent uncoalesced, 4 at once per /24 (XD035D)");
+  assert.equal(n.trips.length, 320 + 180 + 20, "past the /16's 500 pairs a touch is sent uncoalesced, 4 at once per /24 (XD035D) and 20 at once per /16 (W11B item 22)");
   await sleep(1100);
-  assert.deepEqual(n.errs.map((e) => e.message), ["decoy reporter: too many uncoalesced reports from one network; 592 dropped"]);
+  assert.deepEqual(n.errs.map((e) => e.message).sort(), ["decoy reporter: too many uncoalesced reports from one network; 304 dropped", "decoy reporter: too many uncoalesced reports from one wide network; 296 dropped"]);
   let open; const opened = new Promise((x) => { open = x; });
   const o = decoyRep({ coalesceMs: 0, fetch: async () => { await opened; return new Response("{}"); } });
   const ps = [];
@@ -311,13 +312,13 @@ test("XD035D decoy: touches sent without a window are rate-bounded (2/s per netw
   assert.equal(trips.length, 5050, "the global bucket bounds the windowless flood");
   assert.equal(await d.trip("d", { ip: "203.0.113.50", url: "/x" }), 200, "a quiet network's first touch goes (the quiet reserve)");
   assert.equal(await d.trip("d", { ip: "203.0.113.51", url: "/x" }), 0, "its next touch is no longer quiet: the global bucket is empty");
-  for (let i = 0; i < 20; i++) await d.trip("d", { ip: `198.18.${i}.1`, url: "/x" });
-  assert.equal(trips.length, 5051 + 9, "the quiet reserve holds 10 first touches");
+  for (let i = 0; i < 20; i++) await d.trip("d", { ip: `100.${64 + i}.0.1`, url: "/x" });
+  assert.equal(trips.length, 5051 + 9, "the quiet reserve holds 10 first touches (each from its own quiet /16, W11B item 22)");
   t += 1000;  // one second: 50 more in all, 2 more per network, 10 more quiet first touches
   const before = trips.length;
   for (let r = 0; r < 10; r++) for (let w = 0; w < 10; w++) for (const v of [0, 1]) await d.trip("d", { ip: `10.${w}.${v}.${250 + r % 5}`, url: "/x" });
   assert.equal(trips.length - before, 50, "a second later: the global bucket's 50 again");
-  for (let i = 0; i < 20; i++) await d.trip("d", { ip: `198.19.${i}.1`, url: "/x" });
+  for (let i = 0; i < 20; i++) await d.trip("d", { ip: `100.${84 + i}.0.1`, url: "/x" });
   assert.equal(trips.length - before, 60, "and 10 quiet first touches: at most 60 windowless touches a second");
   // a single network past its bucket: 4 at once (a fresh /24 while the global bucket has tokens)
   t += 2000;
@@ -329,6 +330,50 @@ test("XD035D decoy: touches sent without a window are rate-bounded (2/s per netw
   for (const e of errs) { const m = /^decoy reporter: (.*); (\d+) dropped$/.exec(e.message); assert.ok(m, e.message); dropped[m[1]] = (dropped[m[1]] ?? 0) + Number(m[2]); }
   // second flood: the first 10 /24s had 1 token left (+2), spend 3 in the global 50 and are then empty for 7 rounds (70)
   assert.deepEqual(dropped, { "too many uncoalesced reports": 150 + 1 + 11 + 80 + 10, "too many uncoalesced reports from one network": 70 + 6 });
+});
+
+test("W11B item 22 decoy: windowless touches are bounded per /16 | /32 too, and rotating /24s or /48s inside one wide network are not quiet", async () => {
+  let t = 1_000_000;
+  const { d, trips, errs } = decoyRep({ now: () => t });
+  await fullTable(d);
+  // drain the global bucket with first touches from 50 quiet /16s
+  for (let i = 0; i < 50; i++) await d.trip("d", { ip: `100.${64 + i}.0.1`, url: "/x" });
+  assert.equal(trips.length, 5050);
+  // rotating /48s inside one /32 (and /24s inside one /16): only the first is quiet; the rest cannot drain the reserve
+  for (let i = 0; i < 20; i++) await d.trip("d", { ip: `2001:db8:${i.toString(16)}::1`, url: "/x" });
+  for (let i = 0; i < 20; i++) await d.trip("d", { ip: `198.18.${i}.1`, url: "/x" });
+  assert.equal(trips.length, 5052, "one quiet first touch per wide network");
+  assert.equal(await d.trip("d", { ip: "203.0.113.50", url: "/x" }), 200, "a really quiet network's first touch still goes");
+  // the wide bucket: 10/s (burst 20) per /16 | /32, whatever /24s or /48s the touches come from
+  t += 2000;  // inside the table's 5 s windows: still windowless
+  const b = trips.length;
+  for (let i = 0; i < 40; i++) await d.trip("d", { ip: `2001:db8:${(i % 40).toString(16)}::2`, url: "/x" });
+  assert.equal(trips.length - b, 20, "one /32: a burst of 20 across 40 /48s");
+  await sleep(1100);
+  const dropped = {};
+  for (const e of errs) { const m = /^decoy reporter: (.*); (\d+) dropped$/.exec(e.message); assert.ok(m, e.message); dropped[m[1]] = (dropped[m[1]] ?? 0) + Number(m[2]); }
+  assert.deepEqual(dropped, { "too many uncoalesced reports": 19 + 19, "too many uncoalesced reports from one wide network": 20 });
+});
+
+// conformance/decoy-uncoalesced-cases.json (Python twin: test_w11b3_decoy_paced_wide_network_quiet_limit)
+const DU = JSON.parse(readFileSync(new URL("../../conformance/decoy-uncoalesced-cases.json", import.meta.url), "utf8"));
+for (const c of DU.cases) test(`W11B-3 decoy ${c.id}: a paced wide network takes at most ~1 quiet-reserve touch a second (${c.about})`, async () => {
+  let t = 1_000_000;
+  const { d, trips } = decoyRep({ now: () => t, coalesceMs: DU.defaults.coalesceMs });
+  await fullTable(d);
+  let k = 0;
+  const flood = async (n) => { for (let j = 0; j < n; j++, k++) await d.trip("d", { ip: `10.${k % 10}.${2 + Math.floor(k / 10)}.1`, url: "/x" }); };
+  await flood(c.setupFlood);
+  const sent = [];
+  for (let i = 0; i < c.touches; i++) {
+    t += c.everyMs;
+    await flood(c.perStepFlood);
+    const ip = c.attacker.replace("{i}", String(i)).replace("{x}", i.toString(16));
+    const before = trips.length;
+    if (await d.trip("d", { ip, url: "/x" }) === 200) sent.push(i);
+    assert.equal(trips.length - before, sent.at(-1) === i ? 1 : 0);
+  }
+  assert.deepEqual(sent, c.sent);
 });
 
 test("XD035D decoy: the last 16 outstanding slots are kept for networks with none open (a flood of /32s cannot take them all)", async () => {
@@ -356,3 +401,12 @@ test("XD035 decoy: the touch path is built from the raw target; ';params' (raw o
   await d.trip("d", { ip: "203.0.113.9", path: "/a;token=x/S3CR3T/.env" });
   assert.deepEqual(trips.map((x) => x.source.path), ["/a/.env", "/a/.env", "/a/.env", "/a/.env", "/a/.env", "/a"]);
 });
+
+test("W11B item 13 decoy: a fetch that ignores its signal (a hung DNS lookup) still ends the attempt at timeoutMs and frees its slot", async () => {
+  const { d, errs } = decoyRep({ timeoutMs: 100, maxRetries: 0, fetch: () => new Promise(() => {}) });
+  const start = Date.now();
+  assert.equal(await d.trip("d", { ip: "203.0.113.9", url: "/x" }), 0, "unreachable: status 0");
+  assert.ok(Date.now() - start < 1000, "bounded by timeoutMs");
+  assert.ok(errs.some((e) => /no answer within 100 ms/.test(e.message)), errs.map((e) => e.message).join("; "));
+});
+

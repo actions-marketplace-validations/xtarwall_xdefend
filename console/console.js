@@ -41,8 +41,9 @@
 //       default 5 s), at most 4 retries within about 20 seconds, at most 100 reports waiting to retry and 256
 //       outstanding (the last 16 only for a network with none open); past that the report is dropped and onError is
 //       called. A touch sent without a coalescing window (the window table full) is rate-bounded: 2 a second per
-//       IPv4 /24 | IPv6 /48 (burst 4) and 50 a second in all (burst 50), plus 10 a second (burst 10) kept for a quiet
-//       network's first touch; past that it is dropped (counted, onError).
+//       IPv4 /24 | IPv6 /48 (burst 4), 10 a second per IPv4 /16 | IPv6 /32 (burst 20) and 50 a second in all (burst
+//       50), plus 10 a second (burst 10) kept for a quiet network's first touch (quiet: its /16 | /32 quiet too);
+//       past that it is dropped (counted, onError).
 // It never contacts the attacker or anyone else: the only traffic is to the console URL you configure. The trip key
 // stays on your server: never ship it to a browser.
 
@@ -76,10 +77,14 @@ const DECOY_NET_OPEN = MAX_DECOY_OUTSTANDING / 16, DECOY_WIDE_OPEN = Math.floor(
 /** the last DECOY_QUIET_SLOTS outstanding slots take only a touch from a network with none open */
 const DECOY_QUIET_SLOTS = 16;
 // touches sent without a window (the window table or a network's share of it full): token buckets [rate per second,
-// burst] per IPv4 /24 | IPv6 /48, in all, and a reserve for a quiet network's first touch (no window, none open, no
-// recent uncoalesced touch) once the global bucket is empty; at most UNCOALESCED_NETS network buckets (a full one is
-// forgotten; past the cap new networks share one overflow bucket)
-const UNCOALESCED_NET = [2, 4], UNCOALESCED_ALL = [50, 50], UNCOALESCED_QUIET = [10, 10], UNCOALESCED_NETS = 1024;
+// burst] per IPv4 /24 | IPv6 /48, per IPv4 /16 | IPv6 /32 (checked first: rotating /24s or /48s inside one wide network
+// share it), in all, and a reserve for a quiet network's first touch (no window, none open, no recent uncoalesced
+// touch, in its /24 | /48 AND its /16 | /32) once the global bucket is empty, of which one /16 | /32 takes at most
+// UNCOALESCED_QUIET_WIDE (1/s: a paced wide network, a touch every ~110 ms from fresh /24s, stays "quiet" but cannot
+// drain the reserve; W11B-3); at most UNCOALESCED_NETS buckets of each kind (a full one is forgotten; past the cap new
+// networks share one overflow bucket)
+const UNCOALESCED_NET = [2, 4], UNCOALESCED_WIDE = [10, 20], UNCOALESCED_ALL = [50, 50], UNCOALESCED_QUIET = [10, 10], UNCOALESCED_NETS = 1024;
+const UNCOALESCED_QUIET_WIDE = [1, 1];
 const IP_RE = /^[0-9a-fA-F:.]{2,45}$/;
 const v4Keys = (s) => { const o = s.split("."); return [s, `${o[0]}.${o[1]}.${o[2]}.0/24`, `${o[0]}.${o[1]}.0.0/16`]; };
 /** the guard's sourceKeys (guard.js), copied so this package keeps no runtime dependency: the source key and its two
@@ -618,8 +623,9 @@ function pathOnly(url) {
  * that is not an IP is never coalesced (two such sources are never taken for one). Outstanding reports (queued, in
  * flight or retrying): at most 256, at most 16 from one /24 | /48 and 25 from one /16 | /32 (every non-IP source one
  * bucket), with coalesceMs 0 too; the last 16 slots take only a network with none open. A touch past the window table
- * (or its network's share) is sent without a window, rate-bounded: 2/s per /24 | /48 (burst 4), 50/s in all (burst
- * 50), and 10/s (burst 10) kept for a quiet network's first touch. A touch dropped at any cap is counted; the counts
+ * (or its network's share) is sent without a window, rate-bounded: 2/s per /24 | /48 (burst 4), 10/s per /16 | /32
+ * (burst 20), 50/s in all (burst 50), and 10/s (burst 10) kept for a quiet network's first touch (its /16 | /32 quiet
+ * too). A touch dropped at any cap is counted; the counts
  * reach onError at most once a second, never from inside trip() (the request path). A report that never got an answer
  * frees its pair (the next touch is sent).
  * @param {{ reportUrl: string, orgId: string, tripKey: string, timeoutMs?: number, fetch?: typeof fetch, now?: () => number,
@@ -656,27 +662,35 @@ export function createDecoyReporter(opts) {
   const sweep = (t) => { for (const [k, w] of wins) if (!(t < w.until)) forget(k, w); nextSweep = t + Math.max(coalesceMs / 2, 100); };
   // token buckets for touches sent without a window: { tokens, at } refilled from now()
   const allB = { tokens: UNCOALESCED_ALL[1], at: -Infinity }, quietB = { tokens: UNCOALESCED_QUIET[1], at: -Infinity };
-  const netB = new Map();
+  const netB = new Map(), wideB = new Map(), quietWideB = new Map();
   const refill = (b, [rate, burst], t) => { if (t > b.at) { b.tokens = Math.min(burst, b.tokens + ((t - b.at) / 1000) * rate); b.at = t; } return b.tokens; };
-  const netBucket = (net, t) => {
-    let b = netB.get(net);
+  const bucketOf = (m, rb, net, t) => {
+    let b = m.get(net);
     if (b) return b;
-    if (netB.size >= UNCOALESCED_NETS) for (const [n, x] of netB) if (refill(x, UNCOALESCED_NET, t) >= UNCOALESCED_NET[1]) netB.delete(n);
-    if (netB.size >= UNCOALESCED_NETS) net = "*";  // past the cap: new networks share one overflow bucket
-    b = netB.get(net);
-    if (!b) { b = { tokens: UNCOALESCED_NET[1], at: t }; netB.set(net, b); }
+    if (m.size >= UNCOALESCED_NETS) for (const [n, x] of m) if (refill(x, rb, t) >= rb[1]) m.delete(n);
+    if (m.size >= UNCOALESCED_NETS) net = "*";  // past the cap: new networks share one overflow bucket
+    b = m.get(net);
+    if (!b) { b = { tokens: rb[1], at: t }; m.set(net, b); }
     return b;
   };
-  /** a touch without a window: may it go out now? (takes the tokens when it may) */
-  const uncoalescedOk = (net, t) => {
-    const known = netB.get(net);
-    const quiet = !(openNet.get(net) > 0) && !(winNet.get(net) > 0) && (!known || refill(known, UNCOALESCED_NET, t) >= UNCOALESCED_NET[1]);
-    const nb = netBucket(net, t);
+  /** no window, none open and no recent uncoalesced touch in this network (m: its bucket map) */
+  const quietIn = (m, rb, open, wins, net, t) => { const known = m.get(net); return !(open.get(net) > 0) && !(wins.get(net) > 0) && (!known || refill(known, rb, t) >= rb[1]); };
+  /** a touch without a window: may it go out now? (takes the tokens only when every check passes) */
+  const uncoalescedOk = (net, wide, t) => {
+    // quiet only when its wide network is quiet too: rotating /48s (or /24s) inside one /32 (or /16) are not quiet
+    const quiet = quietIn(netB, UNCOALESCED_NET, openNet, winNet, net, t) && quietIn(wideB, UNCOALESCED_WIDE, openWide, winWide, wide, t);
+    const wb = bucketOf(wideB, UNCOALESCED_WIDE, wide, t);
+    if (refill(wb, UNCOALESCED_WIDE, t) < 1) { drop("too many uncoalesced reports from one wide network"); return false; }
+    const nb = bucketOf(netB, UNCOALESCED_NET, net, t);
     if (refill(nb, UNCOALESCED_NET, t) < 1) { drop("too many uncoalesced reports from one network"); return false; }
     if (refill(allB, UNCOALESCED_ALL, t) >= 1) allB.tokens--;
-    else if (quiet && refill(quietB, UNCOALESCED_QUIET, t) >= 1) quietB.tokens--;
-    else { drop("too many uncoalesced reports"); return false; }
-    nb.tokens--;
+    else if (quiet && refill(quietB, UNCOALESCED_QUIET, t) >= 1) {
+      // the reserve's share per wide network: a paced /16 | /32 stays quiet (its wide bucket refills between touches)
+      const qb = bucketOf(quietWideB, UNCOALESCED_QUIET_WIDE, wide, t);
+      if (refill(qb, UNCOALESCED_QUIET_WIDE, t) < 1) { drop("too many uncoalesced reports"); return false; }
+      quietB.tokens--; qb.tokens--;
+    } else { drop("too many uncoalesced reports"); return false; }
+    nb.tokens--; wb.tokens--;
     return true;
   };
   // touches dropped at a cap: counted, told to onError at most once a second with the count, never from inside trip()
@@ -722,7 +736,7 @@ export function createDecoyReporter(opts) {
       if (wins.size < MAX_SOURCES && (winNet.get(net) ?? 0) < NET_SHARE && (winWide.get(wide) ?? 0) < WIDE_SHARE) {
         w = { until: t + coalesceMs, net, wide };
         wins.set(k, w); inc(winNet, net); inc(winWide, wide);
-      } else if (!uncoalescedOk(net, t)) return 0;
+      } else if (!uncoalescedOk(net, wide, t)) return 0;
     }
     open++; inc(openNet, net); inc(openWide, wide);
     let status = 0;
@@ -745,12 +759,17 @@ export function createDecoyReporter(opts) {
     async function attempt() {
       const t = Math.floor(now() / 1000);
       const mac = hex(await crypto.subtle.sign("HMAC", await key(), enc.encode(`${t}.${body}`)));
+      let th = null;
       try {
         const signal = typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined;
-        const res = await doFetch(o.reportUrl, { method: "POST", headers: { "content-type": "application/json", [DECOY_SIGNATURE_HEADER]: `t=${t},v1=${mac}` }, body, signal });
+        // the whole attempt ends at timeoutMs even when the fetch ignores its signal or its DNS lookup hangs (a custom
+        // fetch, a resolver that never answers): this reporter has no slot leases, so a never-settling fetch would
+        // otherwise hold an outstanding slot forever (W11B item 13)
+        const deadline = new Promise((_, no) => { th = setTimeout(() => no(new Error(`decoy reporter: no answer within ${timeoutMs} ms`)), timeoutMs); });
+        const res = await Promise.race([doFetch(o.reportUrl, { method: "POST", headers: { "content-type": "application/json", [DECOY_SIGNATURE_HEADER]: `t=${t},v1=${mac}` }, body, signal }), deadline]);
         const ra = Number(typeof res.headers?.get === "function" ? res.headers.get("retry-after") : NaN);
         return { status: res.status, retryAfterMs: Number.isFinite(ra) && ra >= 0 ? ra * 1000 : null };
-      } catch (e) { onError(e); return { status: 0, retryAfterMs: null }; }
+      } catch (e) { onError(e); return { status: 0, retryAfterMs: null }; } finally { if (th !== null) clearTimeout(th); }
     }
     let r = await attempt(), spent = 0;
     for (let i = 0; i < maxRetries && (r.status === 429 || r.status === 0 || r.status >= 500); i++) {

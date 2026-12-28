@@ -147,6 +147,33 @@
   (`workflow_dispatch` with `push` ticked) from any other ref also pushes, but only `:dev-<short sha>` (never
   `:<version>`, `:0.1` or `:0`).
 
+- Console reporters (W11B item 22, JS + Python identical): the decoy reporter's windowless rate gets a per-IPv4-/16 or
+  IPv6-/32 bucket, checked first, and a quiet reserve that knows about wide networks, so one wide network can no longer
+  spend the whole share. Python ASGI: a body shorter than its `Content-Length` is left unscanned (multipart and plain),
+  as WSGI and Go already did.
+- Decoy reporters, quiet reserve per wide network (W11B-3, review of item 22; JS + Python, shared vectors
+  `conformance/decoy-uncoalesced-cases.json` DU-001 / DU-002): one IPv4 /16 or IPv6 /32 takes at most 1 quiet-reserve
+  touch a second (bucket 1/s, burst 1). A wide network paced at a touch every ~110 ms, each from a fresh /24 or /48,
+  stays "quiet" (its 10/s wide bucket refills between touches) and used to take every one of those touches from the
+  reserve; now 3 of 30.
+- Rust console reporter docs (W11B-3): on a config reload, drop the old guard before building the new one (README and
+  the `ConsoleReporter` doc comment). Python DNS bullet in the six console READMEs brought up to date with W11B-2.
+- Console reporters, hung DNS lookup (W11B item 13): the Python console transport bounds the system resolver by the
+  call's one deadline (bounded lookup threads); the JS decoy reporter ends each attempt at `timeoutMs` even when `fetch`
+  ignores its signal. Every console README states its port's real behaviour on a hung lookup (Rust and Ruby are not
+  bounded; PHP only with an async resolver).
+- Console reporters, Python DNS slots (W11B-2, AUTO-SEC-W11B 1): calls to the same (host, port) share one in-flight
+  lookup, a call waits for a lookup slot up to its deadline (it used to fail at once), and one name holds at most 2 of
+  the 4 slots; the policy pull also has one reserved slot of its own. A burst of reports to a slow but healthy resolver
+  no longer makes the policy pull fail, and names the resolver hangs on (decoy `report_url`s) cannot take the slots the
+  console's pull needs.
+- .NET console reporters (W11B item 25): any `ITransport` is bounded at timeout + 1 s (then status 0); `HttpTransport`
+  is `IDisposable`. JVM README documents the custom `Transport` contract.
+- Rust console reporter (W11B item 23, W11B-2 AUTO-SEC-W11B 2): a reporter re-attaches to a new guard once its old guard
+  is dropped (a config reload no longer panics; new core `Sink::is_live`). On re-attach its first tick pulls at once, so
+  the new guard gets the console's mode, blocks and slams back without waiting a pull interval; the per-field signed-time
+  floor is kept, and an answer that reached no live guard no longer sets it.
+
 ## 0.1.11 (27 December 2026)
 
 Core 0.1.11 in every registry; the Rust crate is 0.6.0 (`Canary`, `DecoyHit` and `Event` gained a field, `mint` feature).

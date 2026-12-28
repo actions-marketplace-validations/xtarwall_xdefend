@@ -314,7 +314,7 @@ public sealed class ConsoleReporter : IReporter, ITrapReporter
                 new KeyValuePair<string, string>("content-type", "application/json"),
                 new KeyValuePair<string, string>(SIGNATURE_HEADER, "t=" + t.ToString(CultureInfo.InvariantCulture) + ",v1=" + Wire.Sign(key, t, body)),
             };
-            TransportReply r = await transport.PostAsync(url, h, body, timeout, MAX_ANSWER).ConfigureAwait(false);
+            TransportReply r = await TransportDeadline.PostAsync(transport, url, h, body, timeout, MAX_ANSWER).ConfigureAwait(false);
             if (r == null) return 0;
             if (r.Status == 200 && r.Body != null)
             {

@@ -32,8 +32,9 @@ Two reporters, each passed into the guard that uses it (dependency injection):
       about 20 seconds, at most 100 reports waiting to retry and 256 outstanding (queued + in flight + retrying) at
       once, the last 16 only for a network with none open; past that the report is dropped and on_error is called. A
       touch sent without a coalescing window (the window table full) is rate-bounded: 2 a second per IPv4 /24 | IPv6
-      /48 (burst 4) and 50 a second in all (burst 50), plus 10 a second (burst 10) kept for a quiet network's first
-      touch; past that it is dropped (counted, on_error). Source strings are capped as above.
+      /48 (burst 4), 10 a second per IPv4 /16 | IPv6 /32 (burst 20) and 50 a second in all (burst 50), plus 10 a
+      second (burst 10) kept for a quiet network's first touch (quiet: its /16 | /32 quiet too; at most 1 a second
+      per /16 | /32); past that it is dropped (counted, on_error). Source strings are capped as above.
 It never contacts the source of a request or anyone else: the only traffic is to the console URL you configure, with
 no environment proxy and no redirect followed. The trip key stays on your server.
 """
@@ -46,6 +47,7 @@ import json
 import os
 import random
 import re
+import socket
 import threading
 import time
 import uuid
@@ -92,10 +94,14 @@ DECOY_NET_OPEN, DECOY_WIDE_OPEN = MAX_DECOY_OUTSTANDING // 16, MAX_DECOY_OUTSTAN
 #: the last DECOY_QUIET_SLOTS outstanding slots take only a touch from a network with none open
 DECOY_QUIET_SLOTS = 16
 # touches sent without a window (the window table or a network's share of it full): token buckets (rate per second,
-# burst) per IPv4 /24 | IPv6 /48, in all, and a reserve for a quiet network's first touch (no window, none open, no
-# recent uncoalesced touch) once the global bucket is empty; at most _UNCOALESCED_NETS network buckets (a full one is
-# forgotten; past the cap new networks share one overflow bucket)
-_UNCOALESCED_NET, _UNCOALESCED_ALL, _UNCOALESCED_QUIET, _UNCOALESCED_NETS = (2, 4), (50, 50), (10, 10), 1024
+# burst) per IPv4 /24 | IPv6 /48, per IPv4 /16 | IPv6 /32 (checked first: rotating /24s or /48s inside one wide network
+# share it), in all, and a reserve for a quiet network's first touch (no window, none open, no recent uncoalesced
+# touch, in its /24 | /48 AND its /16 | /32) once the global bucket is empty, of which one /16 | /32 takes at most
+# _UNCOALESCED_QUIET_WIDE (1/s: a paced wide network, a touch every ~110 ms from fresh /24s, stays "quiet" but cannot
+# drain the reserve; W11B-3); at most _UNCOALESCED_NETS buckets of each kind (a full one is forgotten; past the cap new
+# networks share one overflow bucket)
+_UNCOALESCED_NET, _UNCOALESCED_WIDE, _UNCOALESCED_ALL, _UNCOALESCED_QUIET, _UNCOALESCED_NETS = (2, 4), (10, 20), (50, 50), (10, 10), 1024
+_UNCOALESCED_QUIET_WIDE = (1, 1)
 
 # every live reporter, so a forked child (gunicorn / uwsgi preload) gets fresh locks and empty queues: the parent's
 # threads do not exist there, and a lock one of them held at the fork would stay held forever in the child
@@ -103,6 +109,10 @@ _LIVE = weakref.WeakSet()
 
 
 def _after_fork_in_child():  # pragma: no cover - runs in the forked child (tested through os.fork)
+    global _DNS_SLOTS, _DNS_PULL_SLOT, _DNS_LOCK, _DNS_INFLIGHT, _DNS_HELD
+    _DNS_SLOTS = threading.BoundedSemaphore(_DNS_THREADS)  # the parent's lookup threads do not exist here
+    _DNS_PULL_SLOT = threading.BoundedSemaphore(1)
+    _DNS_LOCK, _DNS_INFLIGHT, _DNS_HELD = threading.Lock(), {}, {}
     for r in list(_LIVE):
         try:
             r._reset_after_fork()
@@ -214,7 +224,131 @@ class _DeadlineRaw(io.RawIOBase):
             io.RawIOBase.close(self)
 
 
-def _deadline_conn(base, deadline):
+# the system resolver (getaddrinfo) takes no timeout: each lookup runs on its own daemon thread and the call waits only
+# until the call's deadline. Calls to the same (host, port) share ONE in-flight lookup (a burst of reports and the policy
+# pull to a slow but healthy resolver cost one thread, so the pull is never starved by its own events); at most
+# _DNS_THREADS lookups at once (a hung resolver holds a slot until it returns) and a call waits for a slot only up to its
+# deadline (then unreachable, status 0), so a hung resolver can never pile up threads. A lookup older than _DNS_JOIN_S
+# is not joined any more (a new call starts a fresh one when a slot is free), but one (host, port) never holds more than
+# _DNS_PER_KEY slots: a name the resolver hangs on (a decoy report_url, say) cannot take the slots the console's own
+# host needs for its pull (past the cap a call joins the newest lookup for its name). The policy pull also has one
+# reserved slot of its own (_DNS_PULL_SLOT): with every shared slot held (several hung names) it still resolves.
+_DNS_THREADS = 4
+_DNS_PER_KEY = 2
+_DNS_JOIN_S = 30.0
+_DNS_SLOTS = threading.BoundedSemaphore(_DNS_THREADS)
+_DNS_PULL_SLOT = threading.BoundedSemaphore(1)
+_DNS_LOCK = threading.Lock()
+_DNS_INFLIGHT = {}  # (host, port) -> newest _Lookup
+_DNS_HELD = {}  # (host, port) -> slots its lookups hold
+
+
+class _Lookup(object):
+    __slots__ = ("done", "out", "started")
+
+    def __init__(self):
+        self.done, self.out, self.started = threading.Event(), None, time.monotonic()
+
+
+def _join_or_none(key):
+    """under _DNS_LOCK: the in-flight lookup this call should wait on, or None to start one"""
+    lk = _DNS_INFLIGHT.get(key)
+    if lk is None:
+        return None
+    if time.monotonic() - lk.started <= _DNS_JOIN_S or _DNS_HELD.get(key, 0) >= _DNS_PER_KEY:
+        return lk
+    return None
+
+
+def _resolve(host, port, deadline, pull=False):
+    """getaddrinfo(host, port) bounded by the call's deadline (raises TimeoutError past it); shares an in-flight lookup.
+    pull = the policy pull: with every shared slot held it waits on its own reserved slot instead."""
+    key = (host, port)
+    lock, inflight, held = _DNS_LOCK, _DNS_INFLIGHT, _DNS_HELD
+    with lock:
+        lk = _join_or_none(key)
+    if lk is None:
+        slots = _DNS_SLOTS
+        if pull and slots.acquire(False):
+            pass  # a shared slot was free
+        else:
+            if pull:
+                slots = _DNS_PULL_SLOT
+            if not slots.acquire(True, max(0.0, deadline - time.monotonic())):
+                raise TimeoutError("console call deadline passed (every DNS lookup slot is held)")
+        with lock:
+            lk = _join_or_none(key)
+            if lk is not None:  # another call started this lookup (or hit the cap) while we waited for a slot
+                slots.release()
+            else:
+                lk = _Lookup()
+                inflight[key] = lk
+                held[key] = held.get(key, 0) + 1
+
+                def look(lk=lk, slots=slots):
+                    try:
+                        lk.out = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+                    except BaseException as e:  # handed to the callers (or dropped when they gave up)
+                        lk.out = e
+                    finally:
+                        with lock:
+                            if inflight.get(key) is lk:
+                                del inflight[key]
+                            n = held.get(key, 1) - 1
+                            if n > 0:
+                                held[key] = n
+                            else:
+                                held.pop(key, None)
+                        slots.release()
+                        lk.done.set()
+                try:
+                    threading.Thread(target=look, name="xdefend-console-dns", daemon=True).start()
+                except BaseException:
+                    del inflight[key]
+                    n = held.get(key, 1) - 1
+                    if n > 0:
+                        held[key] = n
+                    else:
+                        held.pop(key, None)
+                    slots.release()
+                    raise
+    if not lk.done.wait(max(0.0, deadline - time.monotonic())):
+        raise TimeoutError("console call deadline passed (DNS lookup)")
+    out = lk.out
+    if isinstance(out, BaseException):
+        if isinstance(out, OSError):  # each waiter raises its own copy (one exception object, many threads)
+            try:
+                out = type(out)(*out.args)
+            except Exception:  # an OSError subclass with another constructor: raise the shared one
+                pass
+        raise out
+    return out
+
+
+def _deadline_connect(deadline, pull=False):
+    """socket.create_connection with the lookup and every connect attempt inside the call's deadline"""
+    def connect(address, timeout=None, source_address=None, *a, **k):
+        err = None
+        for af, st, proto, _, sa in _resolve(address[0], address[1], deadline, pull):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("console call deadline passed")
+            sock = socket.socket(af, st, proto)
+            try:
+                sock.settimeout(left)
+                if source_address:
+                    sock.bind(source_address)
+                sock.connect(sa)
+                sock.settimeout(max(0.001, deadline - time.monotonic()))  # the send; each read sets its own (_DeadlineRaw)
+                return sock
+            except OSError as e:
+                err = e
+                sock.close()
+        raise err if err is not None else OSError("getaddrinfo returned nothing for %r" % (address[0],))
+    return connect
+
+
+def _deadline_conn(base, deadline, pull=False):
     class _Resp(http.client.HTTPResponse):
         def __init__(self, sock, *a, **k):
             http.client.HTTPResponse.__init__(self, sock, *a, **k)
@@ -222,12 +356,16 @@ def _deadline_conn(base, deadline):
 
     class _Conn(base):
         response_class = _Resp
+
+        def __init__(self, *a, **k):
+            base.__init__(self, *a, **k)
+            self._create_connection = _deadline_connect(deadline, pull)  # HTTPS still wraps with server_hostname=self.host
     return _Conn
 
 
 class _DeadlineHTTP(urllib.request.HTTPHandler):
     def http_open(self, req):
-        return self.do_open(_deadline_conn(http.client.HTTPConnection, req.xd_deadline), req)
+        return self.do_open(_deadline_conn(http.client.HTTPConnection, req.xd_deadline, getattr(req, "xd_pull", False)), req)
 
 
 class _DeadlineHTTPS(urllib.request.HTTPSHandler):
@@ -235,7 +373,7 @@ class _DeadlineHTTPS(urllib.request.HTTPSHandler):
         kw = {"context": self._context}
         if hasattr(self, "_check_hostname"):  # Python < 3.12 passes it along; 3.12+ dropped it
             kw["check_hostname"] = self._check_hostname
-        return self.do_open(_deadline_conn(http.client.HTTPSConnection, req.xd_deadline), req, **kw)
+        return self.do_open(_deadline_conn(http.client.HTTPSConnection, req.xd_deadline, getattr(req, "xd_pull", False)), req, **kw)
 
 
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _DeadlineHTTP, _DeadlineHTTPS)
@@ -244,10 +382,11 @@ _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedire
 def _urllib_transport(url, headers, body, timeout_s):
     """POST body; returns (status, headers (lower-case names), body bytes or None when declared over 1 MB). Raises on
     no answer (refused, timed out). No environment proxy, no redirect. timeout_s is ONE deadline for the whole call
-    (connect, send and reading the answer), as console.js's AbortSignal.timeout; only a hung DNS lookup is left to the
-    system resolver."""
+    (DNS lookup, connect, send and reading the answer), as console.js's AbortSignal.timeout: the system resolver runs on
+    a bounded lookup thread the call stops waiting for at the deadline."""
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     req.xd_deadline = time.monotonic() + timeout_s
+    req.xd_pull = urlsplit(url).path.endswith("/api/defend/pull")  # the pull's reserved DNS slot
     try:
         res = _OPENER.open(req, timeout=timeout_s)
     except urllib.error.HTTPError as e:
@@ -924,6 +1063,7 @@ class DecoyReporter(object):
         self._drops, self._drop_timer = {}, False
         # token buckets [tokens, at] for touches sent without a window (refilled from now())
         self._all_b, self._quiet_b, self._net_b = [float(_UNCOALESCED_ALL[1]), float("-inf")], [float(_UNCOALESCED_QUIET[1]), float("-inf")], {}
+        self._wide_b, self._quiet_wide_b = {}, {}
 
     def _reset_after_fork(self):
         """in a forked child: a fresh lock, no outstanding reports, windows or drop counts (the parent still sends its own)."""
@@ -964,43 +1104,60 @@ class DecoyReporter(object):
             b[1] = t
         return b[0]
 
-    def _net_bucket(self, net, t):
-        b = self._net_b.get(net)
+    def _bucket_of(self, m, rb, net, t):
+        b = m.get(net)
         if b is not None:
             return b
-        if len(self._net_b) >= _UNCOALESCED_NETS:
-            for n, x in list(self._net_b.items()):
-                if self._refill(x, _UNCOALESCED_NET, t) >= _UNCOALESCED_NET[1]:
-                    del self._net_b[n]
-        if len(self._net_b) >= _UNCOALESCED_NETS:
+        if len(m) >= _UNCOALESCED_NETS:
+            for n, x in list(m.items()):
+                if self._refill(x, rb, t) >= rb[1]:
+                    del m[n]
+        if len(m) >= _UNCOALESCED_NETS:
             net = "*"  # past the cap: new networks share one overflow bucket
-        b = self._net_b.get(net)
+        b = m.get(net)
         if b is None:
-            b = self._net_b[net] = [float(_UNCOALESCED_NET[1]), t]
+            b = m[net] = [float(rb[1]), t]
         return b
 
-    def _uncoalesced_ok(self, net, t):
-        """a touch without a window: may it go out now? (takes the tokens when it may)"""
-        known = self._net_b.get(net)
-        quiet = (self._open_net.get(net, 0) <= 0 and self._win_net.get(net, 0) <= 0
-                 and (known is None or self._refill(known, _UNCOALESCED_NET, t) >= _UNCOALESCED_NET[1]))
-        nb = self._net_bucket(net, t)
+    def _quiet_in(self, m, rb, open_, wins, net, t):
+        """no window, none open and no recent uncoalesced touch in this network (m: its bucket map)"""
+        known = m.get(net)
+        return open_.get(net, 0) <= 0 and wins.get(net, 0) <= 0 and (known is None or self._refill(known, rb, t) >= rb[1])
+
+    def _uncoalesced_ok(self, net, wide, t):
+        """a touch without a window: may it go out now? (takes the tokens only when every check passes)"""
+        # quiet only when its wide network is quiet too: rotating /48s (or /24s) inside one /32 (or /16) are not quiet
+        quiet = (self._quiet_in(self._net_b, _UNCOALESCED_NET, self._open_net, self._win_net, net, t)
+                 and self._quiet_in(self._wide_b, _UNCOALESCED_WIDE, self._open_wide, self._win_wide, wide, t))
+        wb = self._bucket_of(self._wide_b, _UNCOALESCED_WIDE, wide, t)
+        if self._refill(wb, _UNCOALESCED_WIDE, t) < 1:
+            self._drop(self._DROP_WHY[6])
+            return False
+        nb = self._bucket_of(self._net_b, _UNCOALESCED_NET, net, t)
         if self._refill(nb, _UNCOALESCED_NET, t) < 1:
             self._drop(self._DROP_WHY[4])
             return False
         if self._refill(self._all_b, _UNCOALESCED_ALL, t) >= 1:
             self._all_b[0] -= 1
         elif quiet and self._refill(self._quiet_b, _UNCOALESCED_QUIET, t) >= 1:
+            # the reserve's share per wide network: a paced /16 | /32 stays quiet (its wide bucket refills between touches)
+            qb = self._bucket_of(self._quiet_wide_b, _UNCOALESCED_QUIET_WIDE, wide, t)
+            if self._refill(qb, _UNCOALESCED_QUIET_WIDE, t) < 1:
+                self._drop(self._DROP_WHY[5])
+                return False
             self._quiet_b[0] -= 1
+            qb[0] -= 1
         else:
             self._drop(self._DROP_WHY[5])
             return False
         nb[0] -= 1
+        wb[0] -= 1
         return True
 
     _DROP_WHY = ("too many reports outstanding", "too many reports outstanding from one network",
                  "too many reports outstanding from one wide network", "too many reports waiting to retry",
-                 "too many uncoalesced reports from one network", "too many uncoalesced reports")
+                 "too many uncoalesced reports from one network", "too many uncoalesced reports",
+                 "too many uncoalesced reports from one wide network")
 
     def _drop(self, why):
         """count one dropped touch; the first drop of a quiet spell arms one report a second later on the sender thread,
@@ -1081,7 +1238,7 @@ class DecoyReporter(object):
                     self._wins[k] = w
                     self._inc(self._win_net, net)
                     self._inc(self._win_wide, wide)
-                elif not self._uncoalesced_ok(net, t):
+                elif not self._uncoalesced_ok(net, wide, t):
                     return None
             self._open += 1
             self._inc(self._open_net, net)

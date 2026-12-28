@@ -352,7 +352,7 @@ public sealed class DecoyReporter
         };
         try
         {
-            TransportReply r = await transport.PostAsync(url, h, body, timeout, 0).ConfigureAwait(false);
+            TransportReply r = await TransportDeadline.PostAsync(transport, url, h, body, timeout, 0).ConfigureAwait(false);
             if (r == null) return (0, -1);
             double ra = -1;
             string v = r.First("retry-after");

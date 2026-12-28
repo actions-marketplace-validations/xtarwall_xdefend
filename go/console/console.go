@@ -5,6 +5,9 @@
 //	rep, err := console.New(console.Options{ConsoleURL: "https://console.example", OrgID: org, TripKey: key})
 //	g := xdefend.New(xdefend.Options{Reporter: rep})
 //
+// A hung DNS lookup is inside each call's deadline: net/http's resolver follows the request's Client.Timeout
+// (console/README.md has every port's behaviour).
+//
 // What it does:
 //
 //   - each rule match the guard hands over becomes a minimal signed event (rule id, action, count, method, path
