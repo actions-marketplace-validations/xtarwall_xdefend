@@ -578,6 +578,7 @@ $decoys = new XDefend\Console\DecoyReporter(['reportUrl' => 'https://<your conso
 $decoys->trip('decoy-id', ['ip' => $ip, 'headers' => $headers, 'method' => 'GET', 'url' => $_SERVER['REQUEST_URI']]);
 // the live guard never reports a hit itself: a wrapper that checks canaries reports with presented(), and passes the
 // request's headers (Sec-Fetch-Site / Sec-Fetch-Mode) so the console can tell a coerced browser from a script
+$decoyGuard = new XDefend\DecoyGuard(['canaries' => $out['canaries']]); // as in "Canary locations" above
 $info = ['ip' => $ip, 'headers' => $headers, 'method' => $_SERVER['REQUEST_METHOD'], 'url' => $_SERVER['REQUEST_URI']];
 if (($hit = $decoyGuard->inspect($info)) !== null) $decoys->trip($hit['decoyId'], XDefend\DecoyGuard::presented($info, $hit));
 ```

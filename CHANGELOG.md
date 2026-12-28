@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## 0.1.12 (28 December 2026)
+
+Core 0.1.12 in every registry. Rust: core `xdefend` 0.7.0 (adds `Sink::is_live`; new pub fields on `HookStats`,
+`DecoyHit` and `DecoyTouch`, the new `Trap::hook_timeout_ms` field and `Event` becoming `#[non_exhaustive]` are API
+breaks, listed below); `xdefend-console` needs `xdefend` 0.7.0. JVM: the console plug-in calls new core API
+(`ReportInfo.withRequest`, `Event.fetchSite()`), so publish the core 0.1.12 first; Maven `com.xtarwall:xdefend-console`
+is 0.1.1 and needs the core 0.1.12. .NET: `Xtarwall.XDefend.Console` reads the new `Event` request fields and needs
+`Xtarwall.XDefend` 0.1.12. The npm console plug-in `@xtarwall/xdefend-console` is 0.1.4.
+
+- Known limit (decoy reporters, XDEFEND list 54): JVM and Go have no wide-network (/16 | /32) bucket yet (no windowless
+  path, list item 20); the other six ports have it.
+- Known limit (`failClosedUnknownLength`, XDEFEND list 57): with no container signal for "already at end of body before
+  the first read", the JVM generic servlet path, Python, PHP and Rust still use the request headers to tell a body an
+  earlier reader drained from a genuinely empty one of unknown length. Ruby Rack uses the input's position where it has
+  one.
+- Known limit (decoys, XDEFEND list 58): the Ruby and PHP live guards never send a canary or decoy hit to a reporter
+  (a wrapper calls `DecoyGuard.presented(info, hit)` and the reporter's `trip`; telemetry only, nothing is let through),
+  and a request that hits a decoy route and also presents a canary is reported as a route hit only. Docs: the PHP README
+  console snippet now creates the `$decoyGuard` it uses.
+
 - W12B (0.1.10 items 56, 57). PHP console: a console answer reaches the guard only after its watermark write is
   confirmed (two-phase); a store write failing after the update ran, or a store failing before it, applies nothing and
   tells `onError`. The apply itself runs under the pull record's lock and only for the fields whose stored watermark is
