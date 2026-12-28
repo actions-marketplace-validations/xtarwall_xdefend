@@ -146,10 +146,11 @@ def test_eof_signal_wsgi_server_protocol_exact(proto, signal):
         assert out["status"][:3] == ("200" if signal or not on else "403"), (proto, on)
     # a declared length or a Transfer-Encoding is never overridden by the signal
     g = _slam_guard(_SLAM_NEG, on_error=lambda e: None, fail_closed_unknown_length=True)
-    for extra in ({"CONTENT_LENGTH": "15"}, {"HTTP_TRANSFER_ENCODING": "chunked"}):
+    # 413: a declared 15-byte body that gave 0 bytes was not read whole; 403: a Transfer-Encoding is an unknown length
+    for extra, want in (({"CONTENT_LENGTH": "15"}, "413"), ({"HTTP_TRANSFER_ENCODING": "chunked"}, "403")):
         out = {}
         list(g.wsgi(wsgi_app)(dict(env, **extra, **{"wsgi.input": io.BytesIO(b"")}), lambda status, headers, exc_info=None: out.update(status=status)))
-        assert out["status"][:3] in ("403", "413"), (proto, extra)  # 413: a declared body shorter than its length
+        assert out["status"][:3] == want, (proto, extra)
 
 
 @pytest.mark.parametrize("ver,signal", [("1.1", True), ("1.0", True), ("2", False), ("3", False), ("HTTP/1.1", False),
