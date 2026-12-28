@@ -395,7 +395,7 @@ public class ConsoleTests
         Assert.True(dr.Drain(5000), "the stalled report is given up at timeout + 1 s, so drain finishes");
         Assert.True(sw.ElapsedMilliseconds < 4000, sw.ElapsedMilliseconds.ToString());
         lock (errs) Assert.Contains(errs, m => m.Contains("no answer within 1100 ms"));
-        var rep = new ConsoleReporter(new ConsoleSettings { ConsoleUrl = "https://c.example", OrgId = ORG, TripKey = TRIP_KEY, Transport = tr, TimeoutMs = 100, PullSeconds = 0, OnError = e => { lock (errs) errs.Add("console: " + e.Message); } });
+        var rep = new ConsoleReporter(new ConsoleSettings { ConsoleUrl = "https://c.example", OrgId = ORG, TripKey = TRIP_KEY, Transport = tr, TimeoutMs = 100, PullSeconds = 3600, OnError = e => { lock (errs) errs.Add("console: " + e.Message); } }); // PullSeconds 0 = never: Pull() would be a no-op
         sw.Restart();
         rep.Pull();
         Assert.True(rep.Drain(5000), "the stalled pull is given up at timeout + 1 s");
