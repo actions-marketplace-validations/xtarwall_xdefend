@@ -15,6 +15,7 @@ const NPM = process.platform === "win32" ? "npm.cmd" : "npm";
 const FRONT_FILES = [
   "front/server.js", "front/shared.js", "front/traps.js", "front/traps-core.js",
   "front/proxy/proxy.js", "front/proxy/server.js", "front/auth/auth.js", "front/auth/server.js",
+  "front/aws-lambda/index.js", "front/aws-lambda/index.d.ts", "front/aws-lambda/forwarder.js",
 ];
 const cleanups = [];
 after(async () => { for (const c of cleanups.reverse()) await c(); });
@@ -27,7 +28,7 @@ test("npm pack lists the front-door command and every file it imports, and no te
   const [info] = JSON.parse(npm(["pack", "--dry-run", "--json", "--ignore-scripts"], ROOT));
   const paths = info.files.map((f) => f.path);
   for (const f of [...FRONT_FILES, "index.js", "guard.js", "rules.js", "package.json"]) assert.ok(paths.includes(f), `${f} missing from the package`);
-  assert.deepEqual(paths.filter((p) => /^front\/(?:test|aws-lambda|azure|cloudflare|gcp)\//.test(p) || /Dockerfile/.test(p)), [], "only the proxy and forward-auth pieces ship");
+  assert.deepEqual(paths.filter((p) => /^front\/(?:test|azure|cloudflare|gcp)\//.test(p) || /Dockerfile/.test(p)), [], "only the proxy, forward-auth and AWS Lambda pieces ship");
 });
 
 test("the packed tarball installs offline and `xdefend-front` guards a local upstream (health, one pass, one block)", async () => {
@@ -90,4 +91,32 @@ test("the packed tarball installs offline and `xdefend-front` guards a local ups
   child.kill("SIGTERM");
   const { code } = await exited;
   assert.equal(code, 0, "clean stop on SIGTERM");
+});
+
+test("the packed tarball's AWS Lambda front door imports by its package path and guards a Lambda event (pass, block, forwarder export)", () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "xdefend-lambda-pkg-")));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const [info] = JSON.parse(npm(["pack", "--json", "--ignore-scripts", "--pack-destination", dir], ROOT));
+  const app = join(dir, "app");
+  mkdirSync(app);
+  npm(["init", "-y"], app);
+  npm(["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", join(dir, info.filename)], app);
+  // a stand-in Lambda: the handler as a customer writes it, against the installed package only (no path into this checkout)
+  const script = `
+    import { withXDefend, createEdgeHandler } from "@xtarwall/xdefend/front/aws-lambda";
+    import * as fwd from "@xtarwall/xdefend/front/aws-lambda/forwarder";
+    const ev = (path) => ({ version: "2.0", rawPath: path, rawQueryString: "", headers: { host: "x.lambda-url.us-east-1.on.aws" },
+      requestContext: { http: { method: "GET", path, protocol: "HTTP/1.1", sourceIp: "203.0.113.20" } }, isBase64Encoded: false });
+    let ran = 0;
+    const h = withXDefend(async () => { ran++; return { statusCode: 200, body: "hello from the handler" }; }, { mode: "block", log: false });
+    const ok = await h(ev("/hello"), {});
+    const blocked = await h(ev("/.env"), {});
+    const edge = createEdgeHandler({ mode: "block", log: false });
+    const cf = (uri) => ({ Records: [{ cf: { config: { eventType: "viewer-request" }, request: { clientIp: "203.0.113.40", method: "GET", uri, querystring: "", headers: {} } } }] });
+    const edgeOk = await edge(cf("/a.jpg")), edgeBlocked = await edge(cf("/.env"));
+    console.log(JSON.stringify({ ok: ok.statusCode, okBody: ok.body, blocked: blocked.statusCode, ran, edgeOk: edgeOk.uri, edgeBlocked: edgeBlocked.status, fwd: typeof fwd.handler }));
+  `;
+  const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], { cwd: app, encoding: "utf8", env: { PATH: process.env.PATH, XDEFEND_UPSTREAM: "http://127.0.0.1:9" } });
+  const r = JSON.parse(out.trim().split("\n").pop());
+  assert.deepEqual(r, { ok: 200, okBody: "hello from the handler", blocked: 403, ran: 1, edgeOk: "/a.jpg", edgeBlocked: "403", fwd: "function" });
 });

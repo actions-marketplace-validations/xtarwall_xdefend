@@ -16,9 +16,11 @@ request goes through); block answers a match `403` before it reaches your app, a
 origin forwarder are proxies: they open connections to the **one** upstream you configure, and to nothing else. They
 live here in `front/`, apart from the library files. From the next tagged release, the reverse proxy and forward-auth
 ship in the npm package as the `xdefend-front` command, but `import "@xtarwall/xdefend"` never loads them: the library
-you import still has no network code. They also ship as the image `ghcr.io/xtarwall/xdefend-front`. For the cloud
-adapters (Lambda, Cloud Functions, Azure Functions, the Worker), copy the file you need next to `@xtarwall/xdefend`
-(keep `front/shared.js`, `front/traps.js` and `front/traps-core.js` beside it).
+you import still has no network code. They also ship as the image `ghcr.io/xtarwall/xdefend-front`. From the next
+tagged release the AWS Lambda adapter ships in the npm package too: `import { withXDefend } from
+"@xtarwall/xdefend/front/aws-lambda"` (types included; the forwarder is `@xtarwall/xdefend/front/aws-lambda/forwarder`).
+For the other cloud adapters (Cloud Functions, Azure Functions, the Worker), copy the file you need next to
+`@xtarwall/xdefend` (keep `front/shared.js`, `front/traps.js` and `front/traps-core.js` beside it).
 
 **It complements a cloud WAF; it does not replace one.** AWS WAF, Google Cloud Armor, Azure WAF and Cloudflare's WAF
 filter at the network edge with managed rule sets, bot controls and DDoS protection. XDefend adds XDefend's own rules
@@ -337,7 +339,7 @@ Examples, each a `docker compose` with the proxy, XDefend and a stand-in app, in
 **Node.js Lambda behind API Gateway (REST or HTTP API), a function URL, or an ALB:**
 
 ```js
-import { withXDefend } from "./front/aws-lambda/index.js";   // next to @xtarwall/xdefend in your bundle
+import { withXDefend } from "@xtarwall/xdefend/front/aws-lambda";   // npm i @xtarwall/xdefend (or copy front/aws-lambda/index.js)
 export const handler = withXDefend(async (event, context) => {
   return { statusCode: 200, body: "hello" };
 }, { mode: "block" });                                        // or XDEFEND_MODE in the environment
@@ -346,8 +348,9 @@ export const handler = withXDefend(async (event, context) => {
 A match in block mode gets `403` in the event's own response shape (ALB with multi-value headers too); your handler
 never runs. Async handlers only.
 
-**Any backend (EC2, ECS, on-premises, another cloud, any language): the origin forwarder.** Deploy
-`front/aws-lambda/forwarder.js` (handler `forwarder.handler`) behind API Gateway, an ALB or a function URL, with
+**Any backend (EC2, ECS, on-premises, another cloud, any language): the origin forwarder.** Deploy a one-line
+`forwarder.mjs` (`export { handler } from "@xtarwall/xdefend/front/aws-lambda/forwarder";`, handler
+`forwarder.handler`) or the file `front/aws-lambda/forwarder.js` itself behind API Gateway, an ALB or a function URL, with
 `XDEFEND_UPSTREAM=https://your-backend.example.com`. It guards, then forwards what passes to that origin and returns its
 answer (redirects passed back, binary bodies base64, cookies per event shape). Lambda's payload limits apply (6 MB),
 so for large uploads or streaming use the container in ECS / Fargate / App Runner instead. On an HTTP API stage other
@@ -357,7 +360,7 @@ than `$default`, the path API Gateway hands over starts with the stage name, and
 itself; the handler only returns the request or a `403`:
 
 ```js
-import { createEdgeHandler } from "./front/aws-lambda/index.js";
+import { createEdgeHandler } from "@xtarwall/xdefend/front/aws-lambda";
 export const handler = createEdgeHandler({ mode: "block" });  // Lambda@Edge has no environment variables: options in code
 ```
 
@@ -438,6 +441,11 @@ first 64 KB from a clone; `XDEFEND_INSPECT_BODY=0` turns it off; `XDEFEND_MAX_BO
   client forwarding header reaching any origin or handler;
 - the Lambda adapters on fixture events shaped after AWS's documented examples (REST, HTTP API, ALB single and
   multi-value, CloudFront viewer request) with a fake `fetch`;
+- the Lambda adapters inside AWS's own Lambda Node.js 22 runtime image with the Runtime Interface Emulator, installed
+  from the packed npm tarball (`scripts/front-lambda-rie.sh`, CI job `lambda-emulator`; no AWS account):
+  `withXDefend` passes an HTTP API event and answers a `/.env` probe and a SQL injection probe `403` without running
+  the handler, the origin forwarder forwards a pass to a stand-in origin on a local docker network and never a probe,
+  and the Lambda@Edge handler hands a request back or answers `403`;
 - the Cloud Functions and Azure Functions (v3, v4) wrappers on fake requests;
 - the Worker with a fake `fetch`;
 - `front/test/auth.test.js`: forward-auth with each proxy's header shape (allow, block, observe), checks from an
@@ -454,6 +462,7 @@ get `403`; an encoded dot segment, a double slash and a path parameter are denie
 the stand-in app (`examples/front/app.py`) reports that none of the routing-override headers reached it; last,
 with XDefend stopped, each proxy answers its fail-closed status (nginx and Traefik `500`, Caddy `502`, Envoy `403`).
 
-**Not tested by us against real cloud accounts:** the Lambda deployments, Lambda@Edge on a real distribution, Cloud
+**Not tested by us against real cloud accounts:** the Lambda deployments behind real API Gateway, function URLs
+and ALBs (the emulator run above is AWS's runtime, not its front ends), Lambda@Edge on a real distribution, Cloud
 Run, Container Apps, App Service, Azure Functions hosting and Cloudflare deployment. The deploy examples are starting
 points to adapt, and the client-IP notes for each platform should be checked on yours.

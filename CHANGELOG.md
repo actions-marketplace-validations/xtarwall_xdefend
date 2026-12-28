@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Front door: the AWS Lambda adapter ships in the npm package (`@xtarwall/xdefend/front/aws-lambda`, with types, and
+  `@xtarwall/xdefend/front/aws-lambda/forwarder`); `import "@xtarwall/xdefend"` still loads no network code. CI runs
+  `withXDefend`, the origin forwarder and Lambda@Edge from the packed tarball inside AWS's Lambda Node.js 22 runtime
+  image with the Runtime Interface Emulator (`scripts/front-lambda-rie.sh`; no AWS account).
+
 ## 0.1.12 (28 December 2026)
 
 Core 0.1.12 in every registry. Rust: core `xdefend` 0.7.0 (adds `Sink::is_live`; new pub fields on `HookStats`,

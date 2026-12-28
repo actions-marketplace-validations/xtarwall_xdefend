@@ -38,6 +38,11 @@
       "types": "./index.d.ts",
       "default": "./index.js"
     },
+    "./front/aws-lambda": {
+      "types": "./front/aws-lambda/index.d.ts",
+      "default": "./front/aws-lambda/index.js"
+    },
+    "./front/aws-lambda/forwarder": "./front/aws-lambda/forwarder.js",
     "./package.json": "./package.json"
   },
   "files": [
@@ -57,6 +62,9 @@
     "front/proxy/server.js",
     "front/auth/auth.js",
     "front/auth/server.js",
+    "front/aws-lambda/index.js",
+    "front/aws-lambda/index.d.ts",
+    "front/aws-lambda/forwarder.js",
     "front/README.md",
     "README.md",
     "LICENSE",

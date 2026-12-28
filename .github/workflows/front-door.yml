@@ -43,3 +43,18 @@ jobs:
         run: docker build -f front/proxy/Dockerfile -t xdefend-front:ci .
       - name: Smoke it (non-root, no package manager, read-only root, no capabilities, block mode in front of a stand-in app)
         run: scripts/front-image-smoke.sh xdefend-front:ci
+
+  lambda-emulator:
+    # the AWS Lambda front door, from the packed npm tarball, inside AWS's own Lambda Node.js 22 runtime image with the
+    # Runtime Interface Emulator: no AWS account, ports on 127.0.0.1 only (scripts/front-lambda-rie.sh)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      - name: withXDefend, the origin forwarder and Lambda@Edge in the Lambda runtime image (RIE)
+        run: scripts/front-lambda-rie.sh
