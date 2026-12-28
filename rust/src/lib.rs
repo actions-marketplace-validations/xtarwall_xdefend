@@ -110,6 +110,37 @@ pub(crate) enum View {
     Doc(JsValue),
 }
 
+/// fail_closed_unknown_length (0.1.10 item 21; guard.js unknownLength; W11D-3 order): a Transfer-Encoding header = unknown, even with a Content-Length (RFC 9112);
+/// else a Content-Length counts only as ASCII digits 0-9 (space / tab around them allowed), anything else = unknown, with or without a body; else a non-empty body
+/// (text, bytes, a JSON object with a key or a non-empty array, views).
+fn unknown_length(info: &Info) -> bool {
+    let ows = |n: &str| rules::header_of(&info.headers, n).trim_matches([' ', '\t']);
+    if !ows("transfer-encoding").is_empty() {
+        return true;
+    }
+    let cl = ows("content-length");
+    if !cl.is_empty() {
+        return !cl.bytes().all(|b| b.is_ascii_digit());
+    }
+    fn doc(v: &JsValue) -> bool {
+        match v {
+            JsValue::Null => false,
+            JsValue::Str(s) => !s.is_empty(),
+            JsValue::Arr(a) => !a.is_empty(),
+            JsValue::Obj(o) => !o.is_empty(),
+            _ => true,
+        }
+    }
+    match &info.body {
+        Body::None => false,
+        Body::Text(s) => !s.is_empty(),
+        Body::Bytes(b) => !b.is_empty(),
+        Body::Json(s) => json::json_parse(s).map_or(!s.is_empty(), |v| doc(&v)),
+        Body::Value(v) => doc(v),
+        Body::Views(bv) => bv.uninspectable || bv.unread || !bv.views.is_empty(),
+    }
+}
+
 /// What the guard needs to know about one request.
 #[derive(Clone, Debug, Default)]
 pub struct Info {
@@ -212,6 +243,11 @@ pub struct Options {
     /// bytes it does not decode), refuse it in block mode (403, rule body.unscanned) instead of letting the upload
     /// through. Default off: such a part passes un-scanned and uploads keep working. Does nothing when inspect_body is off.
     pub strict_uploads: bool,
+    /// fail closed on an unknown length (default false, 0.1.10 item 21): while a slammed body-reading rule is active, a
+    /// request body whose length nothing declares (a Transfer-Encoding header, even with a Content-Length; a Content-Length
+    /// that is not plain ASCII digits; or a non-empty body with neither header, as HTTP/2 can send) is treated as not read
+    /// whole (403, rule body.unscanned): code that ran before the guard may have consumed part of it unseen
+    pub fail_closed_unknown_length: bool,
     /// false = never print the one-time hint line
     pub hints: bool,
     /// the clock in milliseconds (tests); default: the wall clock
@@ -279,6 +315,7 @@ impl Default for Options {
             proxy_hops: 0,
             max_sources: 0,
             strict_uploads: false,
+            fail_closed_unknown_length: false,
             hints: true,
             now: None,
             on_error: None,
@@ -514,6 +551,7 @@ pub struct XDefend {
     pub(crate) uninspect_on: bool,
     pub(crate) unscanned_on: bool,
     pub(crate) strict_uploads: bool,
+    pub(crate) fail_closed_unknown_length: bool,
     pub(crate) proxy_hops: usize,
     max_sources: f64,
     clock: Option<Arc<dyn Fn() -> f64 + Send + Sync>>,
@@ -674,6 +712,7 @@ impl XDefend {
             uninspect_on: !off(UNINSPECTABLE_ID),
             unscanned_on: !off(UNSCANNED_ID),
             strict_uploads: o.strict_uploads,
+            fail_closed_unknown_length: o.fail_closed_unknown_length,
             proxy_hops: clamp_int(o.proxy_hops, g.proxy_hops) as usize,
             max_sources,
             clock: o.now.clone(),
@@ -1397,6 +1436,8 @@ impl XDefend {
                 Some(bv) => bv.unread,
                 None => rules::body_truncated(&info.body, self.max_body),
             };
+            // fail_closed_unknown_length on (default off): a body of unknown length is unread (guard.js bodyCut)
+            body_cut = body_cut || (self.fail_closed_unknown_length && unknown_length(info));
         }
         let mut r: Option<&'static Rule> = None;
         let mut forced = false;

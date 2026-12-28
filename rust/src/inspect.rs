@@ -130,6 +130,9 @@ pub struct Inspection {
     content_length: Option<u64>,
     /// the request declared a body (has_body and a Content-Length that is not 0)
     declared: bool,
+    /// fail_closed_unknown_length on (AUTO-SEC-W11D2 3): no body stream reached the guard (an earlier layer drained it and
+    /// handed on an ended body) although the request shows one: a Content-Length over 0, or a Content-Type with no length
+    drained: bool,
     replay: Replay,
 }
 
@@ -159,6 +162,7 @@ impl Inspection {
             failed: false,
             content_length: None,
             declared: false,
+            drained: false,
             replay: Replay { chunks: VecDeque::new(), spool: None },
         };
         let r = catch_unwind(AssertUnwindSafe(|| ins.plan(head, reader)));
@@ -197,6 +201,13 @@ impl Inspection {
         let content_length: Option<u64> = values("content-length").first().and_then(|v| v.trim().parse().ok());
         self.content_length = content_length;
         if !g.inspect_body || !head.has_body || content_length == Some(0) {
+            // fail_closed_unknown_length on (default off): an ended body with a Content-Length over 0, or with no length
+            // header at all and a Content-Type, was consumed before the guard (unread for a slammed body rule); a request
+            // with neither has no body
+            if g.inspect_body && !head.has_body && g.fail_closed_unknown_length {
+                let some = |n: &str| values(n).iter().any(|v| !v.trim_matches([' ', '\t']).is_empty());
+                self.drained = content_length.is_some_and(|n| n > 0) || (!some("content-length") && !some("transfer-encoding") && some("content-type"));
+            }
             return;
         }
         self.declared = true;
@@ -313,7 +324,7 @@ impl Inspection {
         if read_error {
             g.on_error("xdefend: the request body failed while the guard read it");
         }
-        let mut views = BodyViews { views: Vec::new(), uninspectable: self.uninspectable, unread: false };
+        let mut views = BodyViews { views: Vec::new(), uninspectable: self.uninspectable, unread: self.drained };
         let mut unread = self.unread;
         // a body shorter than its known Content-Length was never fully scanned (XD035C/D)
         let short = |n: u64| ended && !read_error && self.content_length.is_some_and(|cl| n < cl);

@@ -29,6 +29,7 @@ public sealed class Options
     internal int proxyHops;
     internal int maxSources;
     internal bool strictUploads;
+    internal bool failClosedUnknownLength;
     internal double bodyReadSeconds = 300;
     internal double minBodyRate = 240; // bytes/second, matching Kestrel's own MinRequestBodyDataRate default
     internal double bodyRateGraceSeconds = 5;
@@ -128,6 +129,14 @@ public sealed class Options
     /// through. Default off: such a part passes un-scanned and uploads keep working. Does nothing when InspectBody is off.
     /// </summary>
     public Options StrictUploads(bool b) { strictUploads = b; return this; }
+
+    /// <summary>
+    /// Fail closed on an unknown length (default false, 0.1.10 item 21): while a slammed body-reading rule is active, a
+    /// request body whose length nothing declares (a Transfer-Encoding header, even with a Content-Length; a
+    /// Content-Length that is not plain ASCII digits; or a non-empty body with neither header, as HTTP/2 can send) is
+    /// treated as not read whole (403, rule body.unscanned): code that ran before the guard may have consumed part of it.
+    /// </summary>
+    public Options FailClosedUnknownLength(bool b) { failClosedUnknownLength = b; return this; }
 
     /// <summary>
     /// Block mode, ASP.NET middleware: the longest the guard waits for the next bytes of the body it inspects (default

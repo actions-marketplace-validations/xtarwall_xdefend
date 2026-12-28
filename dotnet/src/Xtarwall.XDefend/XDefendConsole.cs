@@ -11,6 +11,55 @@ namespace Xtarwall.XDefend;
 /// network code: answers reach the guard through the reporter's <see cref="ReporterSink"/>.</summary>
 public sealed partial class XDefend
 {
+    /// <summary>FailClosedUnknownLength (0.1.10 item 21; guard.js unknownLength; W11D-3 order): a Transfer-Encoding header = unknown, even with a Content-Length (RFC 9112); else a Content-Length counts only as ASCII digits 0-9 (space / tab around them allowed), anything else = unknown, with or without a body; else a non-empty body
+    /// (text, bytes, a JSON object with a key or a non-empty array, views). Never throws.</summary>
+    internal static bool UnknownLength(Info info)
+    {
+        try
+        {
+            if (Ows(info.headers.TryGetValue("transfer-encoding", out var te) ? te : null).Length > 0) return true;
+            string cl = Ows(info.headers.TryGetValue("content-length", out var c0) ? c0 : null);
+            if (cl.Length > 0)
+            {
+                foreach (char c in cl) if (c < '0' || c > '9') return true;
+                return false;
+            }
+            object b = info.body;
+            if (b == null) return false;
+            if (b is BodyViews bv) return bv.uninspectable || bv.views.Count > 0;
+            if (b is byte[] bytes) return bytes.Length > 0;
+            if (b is Info.JsonText jt)
+            {
+                try { return NonEmptyDoc(Js.jsonParse(jt.text)); }
+                catch (Exception) { return jt.text.Length > 0; }
+            }
+            return NonEmptyDoc(b);
+        }
+        catch (Exception)
+        {
+            return true;
+        }
+    }
+
+    private static bool NonEmptyDoc(object v)
+    {
+        if (v == null || v == Js.NULL) return false;
+        if (v is string s) return s.Length > 0;
+        if (v is Js.JsObject o) return o.size() > 0;
+        if (v is System.Collections.IDictionary d) return d.Count > 0;
+        if (v is System.Collections.ICollection col) return col.Count > 0;
+        return true;
+    }
+
+    private static string Ows(string s)
+    {
+        if (s == null) return "";
+        int a = 0, z = s.Length;
+        while (a < z && (s[a] == ' ' || s[a] == '\t')) a++;
+        while (z > a && (s[z - 1] == ' ' || s[z - 1] == '\t')) z--;
+        return s.Substring(a, z - a);
+    }
+
     internal static readonly double[] CONSOLE_BLOCK_SECONDS = Spec.clamp(Spec.at("guard"), "consoleBlockSeconds");
     internal static readonly HashSet<string> CONSOLE_TOGGLES = new HashSet<string>(Spec.strings(Spec.at("constants").get("consoleToggles")), StringComparer.Ordinal);
 
@@ -400,6 +449,8 @@ public sealed partial class XDefend
         bool bodyCut = false;
         if (slamBody && inspectBody && !isViews && info.body != null) bodyCut = RulesT.context(info, true, maxBody).truncated;
         if (slamBody && inspectBody && info.bodyUnread) bodyCut = true;
+        // FailClosedUnknownLength on (default off): a body of unknown length is unread (guard.js bodyCut)
+        if (slamBody && inspectBody && failClosedUnknownLength && UnknownLength(info)) bodyCut = true;
         RulesT.Rule r = null;
         bool forced = false;
         if (!blocking && forcedRules.Count != 0)

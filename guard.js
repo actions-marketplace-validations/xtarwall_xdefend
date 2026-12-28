@@ -587,7 +587,9 @@ export function slamAbsoluteSplit(url) {
   return read(w) !== read(after);
 }
 /** the rules that read the request body (rules.json "procedure" names the body): a slam on one of them applies the
- *  block-mode body refusals in observe mode too (a body it could not read whole is refused, never waved through). */
+ *  block-mode body refusals in observe mode too (a body it could not read whole is refused, never waved through).
+ *  A rule added here that can match a body of 2 bytes or fewer must also change expressBodyUnread, which keeps a parsed
+ *  1-2 byte {} as read (PR #116 review LOW). */
 export const SLAM_BODY_RULES = Object.freeze(["ssrf.metadata-host", "money.negative-amount"]);
 
 // ---- request bodies the built-in Worker / Express middleware did not read whole (a slammed body rule refuses them) ----
@@ -625,7 +627,28 @@ async function workerReadPrefix(stream, max) {
  *  undefined (Express 5, or no parser before the guard), or an empty {} that no Express 4 parser read (no req._body):
  *  Express 4's body-parser default for a type it does not take, also when the stream has ENDED because something else
  *  read it (busboy / multer / a manual read, then the JSON parser's {}: 0.1.10 item 20). Only a declared body of 1-2
- *  bytes keeps an empty {} as read: Express 5's parse of a literal "{}" sets no req._body, and no rule matches 2 bytes. */
+ *  bytes whose stream ENDED keeps an empty {} as read: Express 5's parse of a literal "{}" sets no req._body, and no
+ *  rule in SLAM_BODY_RULES matches 2 bytes; a stream nobody read (readableEnded not true) stays unread. */
+/** failClosedUnknownLength (0.1.10 item 21): true when the request carries a body whose length nothing declares. The
+ *  same rule in every port (W11D-3, AUTO-SEC-W11D2 1): a Transfer-Encoding header = unknown, even with a Content-Length
+ *  (RFC 9112: Transfer-Encoding wins); else a Content-Length counts only as ASCII digits 0-9 (space / tab around them
+ *  allowed), anything else (a sign, a list, other digits, a line break) = unknown, with or without a body; else (neither
+ *  header) a non-empty body handed to the guard (a non-empty string, an object with a key, a non-empty array or byte
+ *  view) = unknown. Never throws. */
+function owsTrim(v) { return String(v ?? "").replace(/^[ \t]+|[ \t]+$/g, ""); }
+function unknownLength(header, body) {
+  try {
+    if (owsTrim(header("transfer-encoding"))) return true;
+    const cl = owsTrim(header("content-length"));
+    if (cl) return !/^[0-9]+$/.test(cl);
+    if (body === undefined || body === null) return false;
+    if (typeof body === "string") return body.length > 0;
+    if (ArrayBuffer.isView(body)) return body.byteLength > 0;
+    if (Array.isArray(body)) return body.length > 0;
+    if (typeof body === "object") return Object.keys(body).length > 0;
+    return true;
+  } catch { return true; }
+}
 function expressBodyUnread(req) {
   try {
     const h = req.headers || {};
@@ -637,7 +660,9 @@ function expressBodyUnread(req) {
     if (b === undefined || b === null) return true;
     if (req._body === true) return false;
     if (!(typeof b === "object" && !Array.isArray(b) && !ArrayBuffer.isView(b) && Object.keys(b).length === 0)) return false;
-    return !(Number.isFinite(cl) && cl > 0 && cl <= 2);
+    // PR #116 review LOW: only a stream that ENDED (Express 5's parse of a literal "{}") keeps a 1-2 byte {} as read; a
+    // stream nobody read at all (a skipped content type) stays unread
+    return !(req.readableEnded === true && Number.isFinite(cl) && cl > 0 && cl <= 2);
   } catch { return true; }
 }
 /** the slam list of a verified console answer, bounded again here: at most SLAM_MAX, uuid ids, a known rule id and/or
@@ -949,6 +974,9 @@ export function createLiveGuard(opts = {}) {
   const allowBlock = o.allowBlock !== false;
   const hints = o.hints !== false;   // local-only mode: one console.info line per process (hintOnce); false = never
   const strictUploads = o.strictUploads === true;   // opt-in, default off: see GUARD.strictUploads and info.unscanned below
+  // opt-in, default off (0.1.10 item 21): under a slammed body-reading rule, a body with no Content-Length (chunked, or
+  // HTTP/2 with neither header) is treated as not read whole: an earlier reader may have consumed part of it unseen
+  const failClosedUnknownLength = o.failClosedUnknownLength === true;
   const off = new Set(o.disable || []);
   const rules = (o.rules || RULES).filter((r) => !off.has(r.id));
   const decoys = o.decoys || null;
@@ -1467,7 +1495,9 @@ export function createLiveGuard(opts = {}) {
       // cut = the guard cut the body at maxBody or could not read it as text (ctx.truncated), or the caller did not read
       // it whole: info.bodyTruncated (front/ adapters: past maxBody, still content-encoded, a charset it cannot decode,
       // two Content-Type values; the built-in Worker: past maxBody or not read)
-      const bodyCut = slamBody && (ctx.truncated === true || info.bodyTruncated === true);
+      // failClosedUnknownLength on (default off): a body with no Content-Length is marked unread as info.bodyTruncated is
+      const bodyCut = slamBody && (ctx.truncated === true || info.bodyTruncated === true ||
+        (failClosedUnknownLength && !!(bodyOpt && bodyOpt.inspectBody) && unknownLength((n) => ctx.header(n), info.body)));
       const unscannedHit = !!(strictUploads && info.unscanned);
       let r = null, forced = false;
       if (!blocking && sr.size) { r = matchRules(ctx, rules.filter((x) => sr.has(x.id))); forced = !!r; }

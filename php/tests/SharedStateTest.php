@@ -417,6 +417,21 @@ T::test('shared state: a corrupt store recovers on the next write (file backend)
     T::eq('file', $g->sharedState(), 'oversized: store still on');
 });
 
+T::test('shared state: an empty record file is unusable (onError told), never read silently as no record (PR #116 LOW)', function (): void {
+    XDefend\SharedState::resetToldForTests();
+    $dir = xdTmpDir();
+    $errs = [];
+    xdSharedGuard($dir, $errs)->decide(xdReq('/', '203.0.113.72'));
+    $rid = xdRecord($dir, 'fix', '203.0.113.72');
+    $state = $dir . '/xdefend-' . substr(hash('sha256', 'fix'), 0, 24) . '-r-' . $rid . '.json';
+    file_put_contents($state, '');
+    $errs = [];
+    $g = xdSharedGuard($dir, $errs);
+    T::eq(null, $g->decide(xdReq('/', '203.0.113.72'))['respond'], 'clean request passes');
+    T::eq(1, count(array_filter($errs, static fn ($m) => strpos($m, 'treated as empty') !== false)), 'told once');
+    T::eq('file', $g->sharedState(), 'store still on');
+});
+
 /** what an APCu test reads and writes: the fake's arrays, or the real extension (APCu loaded with apc.enable_cli=1) */
 final class XdApcuView
 {

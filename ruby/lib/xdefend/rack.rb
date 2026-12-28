@@ -230,6 +230,9 @@ module XDefend
         h = {}
         env.each do |k, v|
           next unless k.is_a?(String) && k.start_with?("HTTP_") && v.is_a?(String)
+          # a client header "Content_Length" / "Content_Type" folds to HTTP_CONTENT_LENGTH / HTTP_CONTENT_TYPE (Rack
+          # forbids both keys): the length and type come only from env["CONTENT_LENGTH"] / env["CONTENT_TYPE"]
+          next if k == "HTTP_CONTENT_LENGTH" || k == "HTTP_CONTENT_TYPE"
           h[k[5..-1].tr("_", "-").downcase] = Rules.latin1(v)
         end
         h["content-type"] = Rules.latin1(env["CONTENT_TYPE"]) if env["CONTENT_TYPE"].is_a?(String) && !env["CONTENT_TYPE"].empty?
@@ -427,8 +430,15 @@ module XDefend
         return if kind.nil?
         cl = Body.int(env["CONTENT_LENGTH"])
         declared = (cl && cl.positive?) || !headers["transfer-encoding"].to_s.empty?
+        # fail_closed_unknown_length (AUTO-SEC-W11D2 3): no Content-Length and no Transfer-Encoding, yet the request says
+        # it has a body (a Content-Type, or a form Rack already parsed): a body an earlier reader consumed (HTTP/2, an
+        # upstream parser) that gave the guard no bytes is of unknown length (read by the core only with the option on)
+        nolen = env["CONTENT_LENGTH"].to_s.strip.empty? && headers["transfer-encoding"].to_s.strip.empty?
+        evidence = !env["CONTENT_TYPE"].to_s.strip.empty? || env.key?("rack.request.form_input") ||
+                   env.key?("rack.request.form_hash")
         if input.nil?
           info["body_unread"] = true if declared # a declared body with no input: never read (a slammed body rule refuses it)
+          info["length_unknown"] = true if nolen && evidence
           return
         end
         ct = headers["content-type"]
@@ -474,6 +484,8 @@ module XDefend
           info["body"] = UNINSPECTABLE
         elsif views && !views.empty?
           info["views"] = views
+        elsif nolen && evidence
+          info["length_unknown"] = true # no bytes reached the guard (see above)
         end
         info["unread"] = unread if unread
       end

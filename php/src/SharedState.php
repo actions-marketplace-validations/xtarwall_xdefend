@@ -398,6 +398,12 @@ final class SharedState
             foreach ([$path, $path . '.old'] as $p) {
                 $s = $this->readFile($p);
                 if ($s !== null) {
+                    if ($s === '') {
+                        // PR #116 review LOW: a record is never written empty (encode() always writes {"v":..}), so an
+                        // empty record file (a delayed-allocation file after an OS crash) is unusable, never "no record"
+                        $this->unusable('xdefend shared state: store record empty; treated as empty');
+                        return null;
+                    }
                     return $this->decode($s);
                 }
             }

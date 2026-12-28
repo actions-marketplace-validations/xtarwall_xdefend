@@ -598,6 +598,28 @@ module XDefend
     end
 
     # a body handed to decide that the slammed body rule cannot read whole: cut at max_body, too deep, a cycle
+    # fail_closed_unknown_length (0.1.10 item 21; guard.js unknownLength; W11D-3 order): a Transfer-Encoding header =
+    # unknown, even with a Content-Length (RFC 9112); else a Content-Length counts only as ASCII digits 0-9 (space / tab
+    # around them allowed), anything else = unknown, with or without a body; else a non-empty body (text, a Hash with a
+    # key, a non-empty Array, views), or info["length_unknown"] (the Rack adapter: body evidence, no length, no bytes).
+    # Never raises.
+    def unknown_length?(info)
+      # an adapter saw body evidence with no length header and no bytes (a body consumed before the guard)
+      return true if info["length_unknown"] == true
+      h = info["headers"]
+      return true unless Rules.header_of(h, "transfer-encoding").to_s.gsub(/\A[ \t]+|[ \t]+\z/, "").empty?
+      cl = Rules.header_of(h, "content-length").to_s.gsub(/\A[ \t]+|[ \t]+\z/, "")
+      return !cl.match?(/\A[0-9]+\z/) unless cl.empty?
+      v = info["views"]
+      return true if v.is_a?(Array) && v.any? { |x| !x.nil? && !(x.respond_to?(:empty?) && x.empty?) }
+      b = info["body"]
+      return false if b.nil?
+      return !b.empty? if b.is_a?(String) || b.is_a?(Hash) || b.is_a?(Array)
+      true
+    rescue StandardError
+      true
+    end
+
     def body_cut?(info)
       return false if info["views"].is_a?(Array) && !info["views"].empty?
       b = info["body"]

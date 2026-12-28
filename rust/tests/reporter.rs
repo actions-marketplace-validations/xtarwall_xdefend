@@ -116,7 +116,7 @@ fn slam_conformance() {
         let flag = |k: &str| matches!(o.get(k), Some(JsValue::Bool(true)));
         let rep = Arc::new(Fake::default());
         let trap = Trap { slam: !matches!(o.get("slam"), Some(JsValue::Bool(false))), case_sensitive_paths: flag("caseSensitivePaths"), ..Default::default() };
-        let g = XDefend::new(Options { trap: Some(trap), allow_block: !matches!(o.get("allowBlock"), Some(JsValue::Bool(false))), strict_uploads: flag("strictUploads"), ..opts(&rep) });
+        let g = XDefend::new(Options { trap: Some(trap), allow_block: !matches!(o.get("allowBlock"), Some(JsValue::Bool(false))), strict_uploads: flag("strictUploads"), fail_closed_unknown_length: flag("failClosedUnknownLength"), ..opts(&rep) });
         let slams = json_stringify(d.get("slams").unwrap());
         rep.apply(&format!("{{\"slam\":{}}}", slams));
         let rq = d.get("request").unwrap();
@@ -127,6 +127,14 @@ fn slam_conformance() {
             ip: "203.0.113.9".into(),
             ..Default::default()
         };
+        // request.headers: added to the request's headers (W11D-2 / W11D-3 ul-* vectors)
+        if let Some(JsValue::Obj(hs)) = rq.get("headers") {
+            for (k, v) in hs {
+                if let JsValue::Str(s) = v {
+                    info.headers.push((k.clone(), s.clone()));
+                }
+            }
+        }
         match rq.get("body") {
             Some(JsValue::Str(s)) => info.body = Body::Text(s.clone()), // raw text
             Some(v) => info.body = Body::Json(json_stringify(v)),       // a body the app parsed, JS key order kept
@@ -481,5 +489,33 @@ fn core_has_no_network_code() {
     let deps = toml.split("[dependencies]").nth(1).unwrap().split("\n[").next().unwrap();
     for b in ["reqwest", "ureq", "hyper", "isahc", "curl", "surf", "attohttpc", "xdefend-console"] {
         assert!(!deps.lines().any(|l| l.trim_start().starts_with(b)), "core depends on {}", b);
+    }
+}
+
+/// W11D-4 (AUTO-SEC-W11D2 3): a body an earlier layer drained (the guard gets an ended body: has_body false, or no bytes)
+/// is unread under fail_closed_unknown_length; with the option off only the already-declared cases are (unchanged)
+#[test]
+fn drained_body_is_unread_under_fail_closed_unknown_length() {
+    fn drained(g: &Arc<XDefend>, headers: &[(&str, &str)], has_body: bool) -> Option<u16> {
+        let headers = headers.iter().map(|(k, v)| (k.to_string(), v.as_bytes().to_vec())).collect();
+        let head = RequestHead { method: "POST".into(), target: "/pay".into(), headers, peer: "203.0.113.9".into(), ip: None, has_body };
+        let mut ins = Inspection::new(g.clone(), head, None);
+        ins.finish(true, false).0.respond.map(|r| r.status)
+    }
+    for on in [true, false] {
+        let rep = Arc::new(Fake::default());
+        let g = slammed(&rep, Options { fail_closed_unknown_length: on, ..opts(&rep) });
+        let want = if on { Some(403) } else { None };
+        for ct in ["application/json", "multipart/form-data; boundary=XB"] {
+            // the stream ended before the guard (an outer layer handed on an empty body)
+            assert_eq!(drained(&g, &[("content-type", ct)], false), want, "{ct} no length, ended, option {on}");
+            assert_eq!(drained(&g, &[("content-type", ct), ("content-length", "40")], false), want, "{ct} length 40, ended, option {on}");
+            // confirm (no fix): a live HTTP/2 stream (has_body) that gives no bytes is unread in any case
+            assert_eq!(drained(&g, &[("content-type", ct)], true), Some(403), "{ct} live stream, no bytes, option {on}");
+        }
+        // a request with no body evidence: never refused
+        assert_eq!(drained(&g, &[], false), None, "no evidence, option {on}");
+        assert_eq!(drained(&g, &[("content-type", "application/json"), ("content-length", "0")], false), None, "length 0, option {on}");
+        assert_eq!(post(&g, "application/json", br#"{"amount":5}"#, &[], true, false).0, None, "a whole body, option {on}");
     }
 }

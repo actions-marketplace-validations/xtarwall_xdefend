@@ -92,10 +92,12 @@ class TestReporter < Minitest::Test
     SLAMS["decisions"].each do |c|
       o = c["options"]
       g, rep = guard(slam: o["slam"] != false, case_sensitive_paths: o["caseSensitivePaths"] == true,
-                     allow_block: o["allowBlock"] != false, strict_uploads: o["strictUploads"] == true)
+                     allow_block: o["allowBlock"] != false, strict_uploads: o["strictUploads"] == true,
+                     fail_closed_unknown_length: o["failClosedUnknownLength"] == true)
       rep.apply({ "slam" => c["slams"] })
       r = c["request"]
       info = req(r["method"], r["url"])
+      info["headers"] = info["headers"].merge(r["headers"]) if r["headers"]
       info["body"] = r["body"] if r.key?("body")
       info["body"] = shape(r["bodyShape"]) if r["bodyShape"]
       info["unread"] = "unscanned" if r["unscanned"] # the Rack adapter's mark for a part it could not read
@@ -389,6 +391,47 @@ class TestReporter < Minitest::Test
     assert(errors.any? { |e| e.message == "boom" })
     g2, = guard
     assert_equal 200, XDefend::Rack.new(->(_env) { [200, {}, ["ok"]] }, g2).call(rack_env(bin, "application/octet-stream"))[0]
+  end
+
+  # AUTO-SEC-W11D2 3: a body consumed before the guard (HTTP/2, an upstream parser) with no length headers is of unknown
+  # length under fail_closed_unknown_length (403 under a slammed body rule); the same request with the option off passes
+  def test_rack_consumed_body_without_length_is_unknown_under_the_option
+    skip "rack not installed" unless defined?(::Rack)
+    ok = ->(_env) { [200, {}, ["ok"]] }
+    [true, false].each do |on|
+      g, rep = guard(fail_closed_unknown_length: on)
+      rep.apply({ "slam" => [slam(rule: "money.negative-amount", method: "POST")] })
+      app = XDefend::Rack.new(ok, g)
+      want = on ? 403 : 200
+      assert_equal want, app.call(rack_env("", "application/json", cl: nil))[0], "consumed json, option #{on}"
+      assert_equal want, app.call(rack_env("", "application/x-www-form-urlencoded", cl: nil, input: false))[0], "no input, option #{on}"
+      assert_equal want, app.call(rack_env("", "multipart/form-data; boundary=XyZ", cl: nil))[0], "multipart consumed, option #{on}"
+      parsed = rack_env("", "", cl: nil)
+      parsed.delete("CONTENT_TYPE")
+      parsed["rack.request.form_hash"] = { "amount" => "5" }
+      assert_equal want, app.call(parsed)[0], "form already parsed, option #{on}"
+      # no body evidence (no Content-Type, nothing parsed): a request without a body is never refused
+      bare = rack_env("", "", cl: nil)
+      bare.delete("CONTENT_TYPE")
+      assert_equal 200, app.call(bare)[0], "no evidence, option #{on}"
+    end
+  end
+
+  # AUTO-SEC-W11D2 4: a client header "Content_Length" (HTTP_CONTENT_LENGTH) never stands in for the real CONTENT_LENGTH
+  def test_rack_length_comes_only_from_content_length
+    skip "rack not installed" unless defined?(::Rack)
+    g, rep = guard(fail_closed_unknown_length: true)
+    rep.apply({ "slam" => [slam(rule: "money.negative-amount", method: "POST")] })
+    app = XDefend::Rack.new(->(_env) { [200, {}, ["ok"]] }, g)
+    env = rack_env('{"amount":5}', "application/json", cl: nil)
+    env["HTTP_CONTENT_LENGTH"] = "12"
+    assert_equal 403, app.call(env)[0], "alias length"
+    info = XDefend::Rack::Adapter.info(g, rack_env("", "application/json", cl: nil).merge("HTTP_CONTENT_LENGTH" => "0", "HTTP_CONTENT_TYPE" => "text/plain"))
+    assert_nil info["headers"]["content-length"]
+    assert_equal "application/json", info["headers"]["content-type"]
+    g2, rep2 = guard(fail_closed_unknown_length: true)
+    rep2.apply({ "slam" => [slam(rule: "money.negative-amount", method: "POST")] })
+    assert_equal 200, XDefend::Rack.new(->(_env) { [200, {}, ["ok"]] }, g2).call(rack_env('{"amount":5}', "application/json"))[0], "real length"
   end
 
   def test_response_tripwire_hit_reaches_the_reporter

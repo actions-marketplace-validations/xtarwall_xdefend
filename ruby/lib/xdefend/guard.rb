@@ -197,7 +197,8 @@ module XDefend
     "maxBody" => :max_body, "max_read" => :max_read, "maxRead" => :max_read, "max_upload" => :max_upload,
     "maxUpload" => :max_upload, "ip_of" => :ip_of, "ipOf" => :ip_of, "proxy_hops" => :proxy_hops, "proxyHops" => :proxy_hops,
     "max_sources" => :max_sources, "maxSources" => :max_sources, "strict_uploads" => :strict_uploads,
-    "strictUploads" => :strict_uploads, "hints" => :hints, "now" => :now, "on_error" => :on_error,
+    "strictUploads" => :strict_uploads, "fail_closed_unknown_length" => :fail_closed_unknown_length,
+    "failClosedUnknownLength" => :fail_closed_unknown_length, "hints" => :hints, "now" => :now, "on_error" => :on_error,
     "onError" => :on_error, "on_event" => :on_event, "onEvent" => :on_event, "deny_list" => :deny_list,
     "denyList" => :deny_list, "identity_of" => :identity_of, "identityOf" => :identity_of,
     "event_identity" => :event_identity, "eventIdentity" => :event_identity,
@@ -275,6 +276,8 @@ module XDefend
       @encoding_on = !off.include?(ENCODING_ID)
       @unscanned_on = !off.include?(UNSCANNED_ID)
       @strict_uploads = o[:strict_uploads] == true # opt-in, default off
+      # opt-in, default off (0.1.10 item 21): under a slammed body-reading rule, a body with no Content-Length is unread
+      @fail_closed_unknown_length = o[:fail_closed_unknown_length] == true
       @decoys = o[:decoys]
       @block_ms = XDefend.clamp(o[:block_seconds], G["blockSeconds"]) * 1000
       rl = o[:rate_limit]
@@ -531,7 +534,9 @@ module XDefend
       return sa if sa
       slam_closed = slam_covers # the slammed rules are known: fail closed only while one covers this request
       forced_body = !blocking && slam_body
-      body_cut = slam_body && ib && (body_cut?(info) || body_unread?(info))
+      # fail_closed_unknown_length on (default off): a body with no Content-Length is unread (guard.js bodyCut)
+      body_cut = slam_body && ib && (body_cut?(info) || body_unread?(info) ||
+                                     (@fail_closed_unknown_length && unknown_length?(info)))
       r = nil
       forced = false
       begin
