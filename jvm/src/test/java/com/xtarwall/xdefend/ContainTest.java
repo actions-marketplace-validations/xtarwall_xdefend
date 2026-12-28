@@ -318,7 +318,23 @@ class ContainTest {
             throw new RuntimeException("rotate down");
         });
         XDefend g = guard(t);
+        // a hook thread reads the clock when it starts (started(): the 300 s dedupe counts from the start). Under load
+        // the first one started after the jump below, so the canary past the TTL fell inside the dedupe and never
+        // rotated (CI flake, W13B-2). Every hook thread here starts 20 ms late, and the clock moves only once the
+        // first rotate is running
+        java.util.concurrent.ThreadFactory direct = Contain.threads;
+        Contain.threads = r -> direct.newThread(() -> {
+            try {
+                Thread.sleep(20);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            r.run();
+        });
         g.decide(canaryReq());
+        long running = System.currentTimeMillis() + 5000;
+        while (n.get() < 1 && System.currentTimeMillis() < running) Thread.sleep(5);
+        assertEquals(1, n.get(), "the first rotate is running before the clock moves");
         clock[0] += 400_000;
         g.decide(canaryReq().ip("198.51.100.40")); // in flight, under the 600 s TTL: no second rotate
         Thread.sleep(50);
