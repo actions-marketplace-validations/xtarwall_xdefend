@@ -587,7 +587,9 @@ export function slamAbsoluteSplit(url) {
   return read(w) !== read(after);
 }
 /** the rules that read the request body (rules.json "procedure" names the body): a slam on one of them applies the
- *  block-mode body refusals in observe mode too (a body it could not read whole is refused, never waved through). */
+ *  block-mode body refusals in observe mode too (a body it could not read whole is refused, never waved through).
+ *  A rule added here that can match a body of 2 bytes or fewer must also change expressBodyUnread, which keeps a parsed
+ *  1-2 byte {} as read (PR #116 review LOW). */
 export const SLAM_BODY_RULES = Object.freeze(["ssrf.metadata-host", "money.negative-amount"]);
 
 // ---- request bodies the built-in Worker / Express middleware did not read whole (a slammed body rule refuses them) ----
@@ -625,7 +627,8 @@ async function workerReadPrefix(stream, max) {
  *  undefined (Express 5, or no parser before the guard), or an empty {} that no Express 4 parser read (no req._body):
  *  Express 4's body-parser default for a type it does not take, also when the stream has ENDED because something else
  *  read it (busboy / multer / a manual read, then the JSON parser's {}: 0.1.10 item 20). Only a declared body of 1-2
- *  bytes keeps an empty {} as read: Express 5's parse of a literal "{}" sets no req._body, and no rule matches 2 bytes. */
+ *  bytes whose stream ENDED keeps an empty {} as read: Express 5's parse of a literal "{}" sets no req._body, and no
+ *  rule in SLAM_BODY_RULES matches 2 bytes; a stream nobody read (readableEnded not true) stays unread. */
 /** failClosedUnknownLength (0.1.10 item 21): true when the request carries a body whose length nothing declares. The
  *  same rule in every port (W11D-3, AUTO-SEC-W11D2 1): a Transfer-Encoding header = unknown, even with a Content-Length
  *  (RFC 9112: Transfer-Encoding wins); else a Content-Length counts only as ASCII digits 0-9 (space / tab around them
@@ -657,7 +660,9 @@ function expressBodyUnread(req) {
     if (b === undefined || b === null) return true;
     if (req._body === true) return false;
     if (!(typeof b === "object" && !Array.isArray(b) && !ArrayBuffer.isView(b) && Object.keys(b).length === 0)) return false;
-    return !(Number.isFinite(cl) && cl > 0 && cl <= 2);
+    // PR #116 review LOW: only a stream that ENDED (Express 5's parse of a literal "{}") keeps a 1-2 byte {} as read; a
+    // stream nobody read at all (a skipped content type) stays unread
+    return !(req.readableEnded === true && Number.isFinite(cl) && cl > 0 && cl <= 2);
   } catch { return true; }
 }
 /** the slam list of a verified console answer, bounded again here: at most SLAM_MAX, uuid ids, a known rule id and/or
