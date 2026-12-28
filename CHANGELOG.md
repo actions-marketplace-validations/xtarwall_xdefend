@@ -11,6 +11,10 @@
   presenting one (any header or the target) is answered 401 with the vendor's bad-key answer, never forwarded, and
   logged as one `decoy_hit` line with the caller's fingerprint (header order, client/SDK headers, HTTP version, TLS facts,
   JA4 from a header you trust, connection timing), never the key. Real-shaped keys we did not mint pass untouched.
+  The scan also runs on WebSocket upgrade handshakes (`Authorization`, OpenAI Realtime's `Sec-WebSocket-Protocol`:
+  401, never tunnelled), reads the credential inside `Authorization: Basic`, decodes each `%XX` escape of the target on
+  its own, and a kept fingerprint header that carries the key is logged as `[redacted]`. The Python function wrappers
+  refuse `response_tripwire` (they never see the response).
 - Front door: the AWS Lambda adapter ships in the npm package (`@xtarwall/xdefend/front/aws-lambda`, with types, and
   `@xtarwall/xdefend/front/aws-lambda/forwarder`); `import "@xtarwall/xdefend"` still loads no network code. CI runs
   `withXDefend`, the origin forwarder and Lambda@Edge from the packed tarball inside AWS's Lambda Node.js 22 runtime

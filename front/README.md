@@ -219,7 +219,8 @@ settings (a typo such as `XDEFEND_TRIPWIRE_MARKER`) stops it too, naming it. Not
 
 The function wrappers refuse the tripwire, honey records and strict uploads because they hand the request to your code
 in the same process: they never see the response as it is sent, and the platform has parsed the body before them. Run the
-proxy container for those. The Node wrappers also take `opts.env` (an object with the same names) in place of
+proxy container for those. The Python wrappers also refuse `response_tripwire` passed in code (`ValueError` when the
+function is wrapped). The Node wrappers also take `opts.env` (an object with the same names) in place of
 `process.env`; `guardOptions` passed in code still win over the environment.
 
 The image: official Node 24 LTS slim (Debian), pinned by digest, runs as the `node` user, no `npm install` (no dependencies),
@@ -244,9 +245,11 @@ npx xdefend-front mint-honeytoken openai      # or anthropic: prints {"kind","id
 - **Nothing is stored.** Each key carries a 128-bit HMAC-SHA256 tag under your secret over its random bytes; every byte
   looks random (no fixed marker). A real key, a guessed one, or one minted under another secret fails the tag and is
   forwarded untouched. Rotate with `XDEFEND_HONEYTOKEN_PREVIOUS` (old secrets, comma-separated, still honoured).
-- **Where it looks:** every request header value (`Authorization: Bearer`, `x-api-key`, `api-key`, cookies, any other)
-  and the request target (query string, URL-decoded), the first 16 KB of each. Not request bodies, not upgrade
-  (WebSocket) requests.
+- **Where it looks:** every request header value (`Authorization: Bearer`, the decoded credential of
+  `Authorization: Basic`, `x-api-key`, `api-key`, cookies, `Sec-WebSocket-Protocol` as OpenAI Realtime sends it, any
+  other) and the request target (query string, each valid `%XX` escape decoded on its own), the first 16 KB of each, on
+  ordinary requests and on WebSocket upgrade handshakes alike (a hit on a handshake is answered `401` and never
+  tunnelled). Not request bodies.
 - **The fingerprint:** header names in the order sent (a client library's signature), the values of client and SDK
   headers only (`user-agent`, `accept*`, `x-stainless-*`, `anthropic-version`, `openai-organization`, ...; never
   `authorization`, `x-api-key` or `cookie`), the HTTP version, TLS protocol / cipher / ALPN / SNI when the proxy itself
@@ -271,8 +274,9 @@ Or without Docker: `XDEFEND_FRONT_MODE=auth XDEFEND_AUTH_PROXY=caddy XDEFEND_TRU
 (from the next tagged release), or from a checkout `XDEFEND_AUTH_PROXY=caddy XDEFEND_TRUSTED_PROXIES=loopback node front/auth/server.js`.
 
 **What it checks: the path, the query, the headers and the decoys. Not the body.** Proxies do not send the request
-body to an auth endpoint, so body rules (SQL injection or SSRF in a JSON body, and so on) never run in this mode. For
-those, use the [reverse proxy](#reverse-proxy-any-host) or an in-app version.
+body to an auth endpoint, so body rules (SSRF in a JSON body, for example) never run in this mode. For those, use the
+[reverse proxy](#reverse-proxy-any-host) or an in-app version. (The `sqli.*` rules read the URL only, path and query, so
+they run here too.)
 
 | Setting | Meaning |
 |---|---|
@@ -527,8 +531,8 @@ first 64 KB from a clone; `XDEFEND_INSPECT_BODY=0` turns it off; `XDEFEND_MAX_BO
 - the Python wrappers through the real Functions Framework (`functions_framework.create_app` and its Flask test
   client) and with `azure-functions`' own `HttpRequest` / `HttpResponse` (sync, async, the request passed by keyword
   as the worker does); the Go wrappers over a real `net/http` server (CI job `function-wrappers`): a pass with the
-  forwarding rewrite, a 70 KB body handed on whole, and a `/.env` probe, a SQL injection probe and a cloud-metadata URL
-  in a JSON body answered `403` without running the function;
+  forwarding rewrite, a 70 KB body handed on whole, and a `/.env` probe, a SQL injection probe in the query and a
+  cloud-metadata URL in a JSON body answered `403` without running the function;
 - the Worker with a fake `fetch`;
 - `front/test/auth.test.js`: forward-auth with each proxy's header shape (allow, block, observe), checks from an
   untrusted address, another proxy's header a client added, missing or doubled headers, routing-override headers
