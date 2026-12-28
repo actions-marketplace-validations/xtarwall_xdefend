@@ -33,6 +33,8 @@ final class DecoyGuard
     private $now;
     /** @var callable */
     private $onError;
+    /** @var object|null the decoy reporter (trip), or null: local-only */
+    private $reporter = null;
     private array $blocked = [];
 
     public static function create(array $o = []): self
@@ -43,11 +45,18 @@ final class DecoyGuard
     public function __construct(array $o = [])
     {
         Rules::load();
-        $given = array_values(array_intersect(array_keys(array_filter($o, static fn ($v) => $v !== null)), ['reportUrl', 'orgId', 'tripKey', 'fetch', 'reporter']));
+        $given = array_values(array_intersect(array_keys(array_filter($o, static fn ($v) => $v !== null)), ['reportUrl', 'orgId', 'tripKey', 'fetch']));
         if ($given) {
-            throw new \InvalidArgumentException('xdefend: ' . implode(', ', $given) . ': the PHP decoy guard is local-only (no console reporter); leave them out');
+            throw new \InvalidArgumentException('xdefend: ' . implode(', ', $given) . ": belong to the console package: pass 'reporter' => new XDefend\\Console\\DecoyReporter([...]) (xtarwall/xdefend-console), or leave them out to answer decoys locally");
         }
-        $unknown = array_diff(array_keys($o), ['routes', 'canaries', 'records', 'credentialHeaders', 'blockSeconds', 'now', 'onError']);
+        // 'reporter' (opt-in, default none = local-only): XDefend\Console\DecoyReporter or any object with trip($decoyId,
+        // $request); report() hands each touch to it (python decoys.py, W13C row 79)
+        $rep = $o['reporter'] ?? null;
+        if ($rep !== null && !(is_object($rep) && method_exists($rep, 'trip'))) {
+            throw new \InvalidArgumentException('decoy guard: reporter must be XDefend\Console\DecoyReporter (an object with trip)');
+        }
+        $this->reporter = $rep;
+        $unknown = array_diff(array_keys($o), ['routes', 'canaries', 'records', 'credentialHeaders', 'blockSeconds', 'now', 'onError', 'reporter']);
         if ($unknown) {
             throw new \InvalidArgumentException('xdefend: unknown option(s): ' . implode(', ', $unknown));
         }
@@ -302,6 +311,16 @@ final class DecoyGuard
         if ($r !== null) {
             return ['decoyId' => $r, 'kind' => 'route'];
         }
+        return $this->canaryOf($info);
+    }
+
+    /**
+     * the canary hit a request presents (the strongest match, inspect()'s fields), whatever its path, or null. The live
+     * guard asks it for a decoy ROUTE hit (W13C row 79): a route + canary request is reported as both (the route, then
+     * the canary with presented()), and the answer stays the route's 404.
+     */
+    public function canaryOf(array $info): ?array
+    {
         if ($this->canaries) {
             $h = $info['headers'] ?? null;
             $raw = $info['rawHeaders'] ?? null;
@@ -344,8 +363,26 @@ final class DecoyGuard
         return true;
     }
 
-    /** one touch: blocks the source locally (blockSeconds). Returns 0: nothing is sent (local-only). */
+    /**
+     * one touch: blocks the source locally (blockSeconds), then hands it to the reporter (when one was given), which only
+     * queues it (sent at shutdown, after the response). Returns 0. A reporter that throws reaches onError, never the caller.
+     */
     public function report(string $decoyId, array $info = []): int
+    {
+        try {
+            return $this->reportLocal($info);
+        } finally {
+            if ($this->reporter !== null) {
+                try {
+                    $this->reporter->trip($decoyId, $info);
+                } catch (\Throwable $e) {
+                    ($this->onError)($e);
+                }
+            }
+        }
+    }
+
+    private function reportLocal(array $info): int
     {
         $ip = $info['ip'] ?? null;
         if (is_string($ip) && $ip !== '' && $this->blockMs) {

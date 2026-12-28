@@ -1231,6 +1231,15 @@ class Guard(object):
                     self._emit(lambda: _with_location(self._ev("decoy_hit", "blocked", info, rule_id=None, ref=hit.get("decoyId"), decoy_kind=hit.get("kind")), hit))
                     if self._reporter is not None and callable(getattr(self._decoys, "report", None)):
                         self._fire(lambda: self._decoys.report(hit.get("decoyId"), _presented(info, hit)))  # local-only mode: nothing is reported
+                        # a decoy route hit that also presented a canary is reported as both (W13C row 79): the canary next
+                        also = None
+                        if hit.get("kind") == "route" and callable(getattr(self._decoys, "canary_of", None)):
+                            try:
+                                also = self._decoys.canary_of(info)
+                            except Exception as e:
+                                self._on_error(e)
+                        if also and also.get("decoyId"):
+                            self._fire(lambda: self._decoys.report(also.get("decoyId"), _presented(info, also)))
                     if blocking:
                         self._contain_for("decoy_route" if hit["kind"] == "route" else "canary_key", info, hit.get("decoyId"), hit["kind"], hit.get("basic") is True)
                     d = {"respond": dict(R["decoyRoute"] if hit["kind"] == "route" else R["decoyCanary"]), "rule": None}

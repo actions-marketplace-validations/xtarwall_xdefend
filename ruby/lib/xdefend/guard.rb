@@ -501,6 +501,7 @@ module XDefend
           end
           # on_event (built lazily, outside the lock): a decoy touch, ref = the decoy id, ruleId nil
           emit { with_location(ev("decoy_hit", "blocked", info, nil, hit["decoyId"], hit["kind"].is_a?(String) ? hit["kind"] : nil), hit) }
+          report_decoy(hit, info)
           contain_for(hit["kind"] == "route" ? "decoy_route" : "canary_key", info, hit["decoyId"], hit["kind"], request, hit["basic"] == true) if blocking
           d = { "respond" => (hit["kind"] == "route" ? R["decoyRoute"] : R["decoyCanary"]).dup, "rule" => nil }
           d["tarpit"] = true if blocking && @tarpit && hit["kind"] == "route" # TARPIT: decoy routes only, never a canary's 401
@@ -822,6 +823,33 @@ module XDefend
       on_error(e)
     end
 
+    # with a console reporter (W13C row 79, as guard.js / python guard.py): each decoy touch goes to the decoy guard's
+    # report (its reporter: XDefend::Console::DecoyReporter), a canary hit with the header + scheme that presented it;
+    # a decoy route hit that also presented a canary is reported as both (the route, then the canary). Local-only mode:
+    # nothing is reported. A reporter error reaches on_error, never the decoy's answer.
+    def report_decoy(hit, info)
+      return unless @reporter && @decoys.respond_to?(:report)
+      # the confirmed touch first: a canary check that raises (a hostile credential header, a Regexp timeout) never
+      # suppresses it (python guard.py: the route, then canary_of in its own try)
+      report_one(hit, info)
+      return unless hit["kind"] == "route" && @decoys.respond_to?(:canary_of)
+      also = begin
+        @decoys.canary_of(info)
+      rescue StandardError => e # Rules::TIMEOUT_ERROR is a StandardError: on_error is told, never silent
+        on_error(e)
+        nil
+      end
+      report_one(also, info)
+    rescue StandardError => e
+      on_error(e)
+    end
+
+    def report_one(h, info)
+      return unless h.is_a?(Hash) && h["decoyId"]
+      r = h["kind"] == "canary" && h["header"].is_a?(String) ? info.merge("presentedHeader" => h["header"], "presentedScheme" => h["scheme"]) : info
+      fire { @decoys.report(h["decoyId"], r) }
+    end
+
     public
 
     # your code read a row: when ref is one of the decoy guard's honey records, the reader's source is blocked (as a
@@ -842,8 +870,16 @@ module XDefend
         request ||= env
       end
       info = (info || {}).each_with_object({}) { |(k, v), h| h[k.to_s] = v }
-      @lock.synchronize { block_ip(info["ip"], @block_ms) }
-      @decoys.report(id, info)
+      begin
+        @lock.synchronize { block_ip(info["ip"], @block_ms) }
+      rescue StandardError => e
+        on_error(e) # the touch is decided: a bookkeeping error never skips the report or the contain hooks
+      end
+      if @reporter
+        fire { @decoys.report(id, info) } # with a console reporter (as decide and python guard.py honey_read)
+      elsif @decoys.respond_to?(:report_local, true)
+        @decoys.send(:report_local, info) # local-only: the decoy guard's own block only, nothing is reported
+      end
       contain_for("honey_record", info, id, "record", request)
       { "decoyId" => id }
     rescue StandardError => e

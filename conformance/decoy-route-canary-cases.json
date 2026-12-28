@@ -1,0 +1,182 @@
+{
+ "format": "xdefend-decoy-route-canary",
+ "formatVersion": 1,
+ "defaults": {
+  "note": "W13C row 79 (XDEFEND-0.1.10-LIST 58). guard: a decoy guard built with routes [{decoyId \"rc-route\", path \"/admin-old\"}] and the two canaries of decoy-presented-cases.json (decoyId + sha256; default credentialHeaders); inspect a GET of the case's path with the case's headers. hit = the hit's decoyId and kind (null = no hit); inspect's hit is exactly as before (a route hit carries no canary fields); canary = for a decoy ROUTE hit, the canary the same request also presents (the strongest match: decoyId, header, scheme; null = none or not a route hit). trips = what a live guard with a console reporter hands the decoy guard's reporter, in order: [decoyId, presentedHeader, presentedScheme] (null = not set). The answer is unchanged: a route hit is the route's 404 even with a canary. Replayed by Ruby, PHP and Python; the other ports adopt it later (W13M).",
+  "routes": [
+   {
+    "decoyId": "rc-route",
+    "path": "/admin-old"
+   }
+  ],
+  "canaries": [
+   {
+    "decoyId": "dp-a",
+    "value": "ck_dp_alpha_conformance_7Qx",
+    "sha256": "bc329b0c711305862b65fb8bcf735a24dfbbcaef3e31577cd654fb0b697d0ec1"
+   },
+   {
+    "decoyId": "dp-b",
+    "value": "ck_dp_bravo_conformance_7Qx",
+    "sha256": "03b2058194c3008c4c08b4a38353678526b86f576ab6e39143a6dc09321e1705"
+   }
+  ]
+ },
+ "cases": [
+  {
+   "id": "RC-001",
+   "about": "a decoy route, no credential: the route only",
+   "path": "/admin-old",
+   "headers": {},
+   "hit": {
+    "decoyId": "rc-route",
+    "kind": "route"
+   },
+   "canary": null,
+   "trips": [
+    [
+     "rc-route",
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "id": "RC-002",
+   "about": "a decoy route that also presents a canary in x-api-key: reported as both",
+   "path": "/admin-old",
+   "headers": {
+    "x-api-key": "ck_dp_alpha_conformance_7Qx"
+   },
+   "hit": {
+    "decoyId": "rc-route",
+    "kind": "route"
+   },
+   "canary": {
+    "decoyId": "dp-a",
+    "header": "x-api-key",
+    "scheme": "plain"
+   },
+   "trips": [
+    [
+     "rc-route",
+     null,
+     null
+    ],
+    [
+     "dp-a",
+     "x-api-key",
+     "plain"
+    ]
+   ]
+  },
+  {
+   "id": "RC-003",
+   "about": "a decoy route (trailing slash) with a Bearer canary: reported as both",
+   "path": "/admin-old/",
+   "headers": {
+    "authorization": "Bearer ck_dp_bravo_conformance_7Qx"
+   },
+   "hit": {
+    "decoyId": "rc-route",
+    "kind": "route"
+   },
+   "canary": {
+    "decoyId": "dp-b",
+    "header": "authorization",
+    "scheme": "bearer"
+   },
+   "trips": [
+    [
+     "rc-route",
+     null,
+     null
+    ],
+    [
+     "dp-b",
+     "authorization",
+     "bearer"
+    ]
+   ]
+  },
+  {
+   "id": "RC-004",
+   "about": "a decoy route with a credential that is not a canary: the route only",
+   "path": "/admin-old",
+   "headers": {
+    "x-api-key": "ck_dp_charlie_not_a_canary_7Qx"
+   },
+   "hit": {
+    "decoyId": "rc-route",
+    "kind": "route"
+   },
+   "canary": null,
+   "trips": [
+    [
+     "rc-route",
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "id": "RC-005",
+   "about": "a canary on a real path: the canary only (unchanged)",
+   "path": "/app",
+   "headers": {
+    "x-api-key": "ck_dp_alpha_conformance_7Qx"
+   },
+   "hit": {
+    "decoyId": "dp-a",
+    "kind": "canary"
+   },
+   "canary": null,
+   "trips": [
+    [
+     "dp-a",
+     "x-api-key",
+     "plain"
+    ]
+   ]
+  },
+  {
+   "id": "RC-006",
+   "about": "a decoy route with two canaries: the strongest one rides along (x-api-key beats Basic)",
+   "path": "/admin-old",
+   "headers": {
+    "authorization": "Basic dXNlcjpja19kcF9icmF2b19jb25mb3JtYW5jZV83UXg=",
+    "x-api-key": "ck_dp_alpha_conformance_7Qx"
+   },
+   "hit": {
+    "decoyId": "rc-route",
+    "kind": "route"
+   },
+   "canary": {
+    "decoyId": "dp-a",
+    "header": "x-api-key",
+    "scheme": "plain"
+   },
+   "trips": [
+    [
+     "rc-route",
+     null,
+     null
+    ],
+    [
+     "dp-a",
+     "x-api-key",
+     "plain"
+    ]
+   ]
+  },
+  {
+   "id": "RC-007",
+   "about": "neither: no hit, nothing reported",
+   "path": "/app",
+   "headers": {},
+   "hit": null,
+   "canary": null,
+   "trips": []
+  }
+ ]
+}

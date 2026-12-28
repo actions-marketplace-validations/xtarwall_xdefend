@@ -289,6 +289,12 @@ class DecoyGuard(object):
                 r = self._canon.get(k[:-1])
         if r is not None:
             return {"decoyId": r, "kind": "route"}
+        return self.canary_of(info)
+
+    def canary_of(self, info):
+        """the canary hit a request presents (the strongest match, inspect()'s fields), whatever its path, or None. The
+        live guard asks it for a decoy ROUTE hit (W13C row 79): a route + canary request is reported as both (the route,
+        then the canary with presented()), and the answer stays the route's 404."""
         if self._canaries:
             # every presented credential is checked and the strongest match reported (_presentation_rank), so a canary
             # also sent in a header a browser cannot send (x-api-key, Bearer) is never reported as its cookie / Basic copy
