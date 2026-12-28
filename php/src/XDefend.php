@@ -416,6 +416,8 @@ final class XDefend
                 $this->onError($e);
             }
             $this->emit(fn () => $this->ev('decoy_hit', $blocking ? 'blocked' : 'observed', $info, null, $id, 'honey'));
+            // with a console reporter the honey-record touch is reported too (python guard.py honey_read); local-only: nothing
+            $this->reportDecoy(['decoyId' => $id, 'kind' => 'record'], $info, is_string($ip) ? $ip : null);
             if ($blocking) {
                 $this->containFor('honey_record', $info, $ip, $id, 'record', false);
             }

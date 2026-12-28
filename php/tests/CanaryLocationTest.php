@@ -294,3 +294,20 @@ T::test('W13C-F decoy: a throwing canaryOf still reports the route hit first (on
     T::eq([['rc-route', null, null]], $rep->trips, 'the route trip still arrives');
     T::ok(in_array('canary boom', $errs, true), 'onError is told: ' . json_encode($errs));
 });
+
+// W13C-F (REVIEW-XD-PR124 MEDIUM 2): honeyRead reports the honey-record touch with a console reporter, nothing local-only
+T::test('W13C-F decoy: honeyRead reports the record touch with a console reporter; local-only reports nothing', static function (): void {
+    $info = ['method' => 'GET', 'url' => '/orders/7', 'headers' => [], 'ip' => '203.0.113.9'];
+    $rep = w13cfTrips();
+    $g = \XDefend\XDefend::create(['reporter' => w13cfConsole(), 'hints' => false, 'rateLimit' => false, 'mode' => 'block',
+        'decoys' => new DecoyGuard(['records' => [['ref' => 'r1', 'decoyId' => 'honey-1']], 'reporter' => $rep])]);
+    T::eq(['decoyId' => 'honey-1'], $g->honeyRead('r1', $info));
+    T::eq([['honey-1', null, null]], $rep->trips, 'exactly one record trip');
+    T::eq(null, $g->honeyRead('not-a-record', $info));
+    T::eq(1, count($rep->trips), 'a non-record reports nothing');
+    $rep2 = w13cfTrips();
+    $g2 = \XDefend\XDefend::create(['hints' => false, 'rateLimit' => false,
+        'decoys' => new DecoyGuard(['records' => [['ref' => 'r1', 'decoyId' => 'honey-1']], 'reporter' => $rep2])]);
+    T::eq(['decoyId' => 'honey-1'], $g2->honeyRead('r1', $info));
+    T::eq([], $rep2->trips, 'local-only reports nothing');
+});
