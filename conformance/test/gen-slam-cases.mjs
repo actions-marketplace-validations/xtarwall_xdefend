@@ -32,6 +32,7 @@ const slamPathCases = [];
 for (const p of PATHS) for (const cs of [false, true]) slamPathCases.push({ input: p, caseSensitive: cs, expect: slamPath(p, cs) });
 
 // [id, slams, request {method, url}, options]
+const M = [{ ruleId: "money.negative-amount", method: "POST" }], UL = { failClosedUnknownLength: true };
 const D = [
   ["exact-get", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/admin" }],
   ["head-is-get", [{ path: "/admin", method: "GET" }], { method: "HEAD", url: "/admin" }],
@@ -159,6 +160,24 @@ const D = [
   ["body-cycle-other-slam", [{ ruleId: "probe.secret-file", method: "POST" }], { method: "POST", url: "/pay", bodyShape: "cycle" }],
   ["body-deep-slam", [{ ruleId: "money.negative-amount", method: "POST" }], { method: "POST", url: "/pay", bodyShape: "deep" }],
   ["body-deep-ssrf-slam", [{ ruleId: "ssrf.metadata-host", method: "POST" }], { method: "POST", url: "/pay", bodyShape: "deep" }],
+  // W11D-2 (0.1.10 item 21): failClosedUnknownLength (default off). request.headers are added to the request's headers.
+  // With it on, under a slammed body-reading rule, a body with no Content-Length (a Transfer-Encoding header, or a
+  // non-empty body with neither header) is unread: 403 body.unscanned. Off, or a Content-Length, or no body: as before
+  ...[
+    ["ul-chunked-slam", M, { headers: { "transfer-encoding": "chunked" }, body: '{"amount":5}' }, UL],
+    ["ul-chunked-flag-off", M, { headers: { "transfer-encoding": "chunked" }, body: '{"amount":5}' }],
+    ["ul-chunked-no-body-slam", M, { headers: { "transfer-encoding": "chunked" } }, UL],
+    ["ul-content-length-slam", M, { headers: { "content-length": "12" }, body: '{"amount":5}' }, UL],
+    ["ul-no-length-text-slam", M, { body: '{"amount":5}' }, UL],
+    ["ul-no-length-object-slam", M, { body: { amount: 5 } }, UL],
+    ["ul-no-length-object-ssrf-slam", [{ ruleId: "ssrf.metadata-host", method: "POST" }], { body: { amount: 5 } }, UL],
+    ["ul-no-body-slam", M, {}, UL],
+    ["ul-empty-object-slam", M, { body: {} }, UL],
+    ["ul-empty-text-slam", M, { body: "" }, UL],
+    ["ul-chunked-no-slam", [], { headers: { "transfer-encoding": "chunked" }, body: '{"amount":5}' }, UL],
+    ["ul-chunked-other-slam", [{ ruleId: "probe.secret-file", method: "POST" }], { headers: { "transfer-encoding": "chunked" }, body: '{"amount":5}' }, UL],
+    ["ul-chunked-other-method", [{ ruleId: "money.negative-amount", method: "PUT" }], { headers: { "transfer-encoding": "chunked" }, body: '{"amount":5}' }, UL],
+  ].map(([id, sl, r, o]) => [id, sl, { method: "POST", url: "/pay", ...r }, o]),
 ];
 
 /** request.bodyShape: "cycle" = { amount: 5, self: <itself> }; "deep" = { a: { a: ... { amount: -5 } } }, 20000 levels */
@@ -173,9 +192,9 @@ async function decide(slams, req, opt = {}) {
   let sink = null;
   const reporter = { attach(s) { sink = s; }, event() {}, tick() {}, pull() {}, drain: async () => {} };
   const trap = opt.slam === false ? {} : { slam: true, ...(opt.caseSensitivePaths ? { caseSensitivePaths: true } : {}) };
-  const g = createLiveGuard({ reporter, trap, hints: false, rateLimit: false, allowBlock: opt.allowBlock !== false, strictUploads: opt.strictUploads === true });
+  const g = createLiveGuard({ reporter, trap, hints: false, rateLimit: false, allowBlock: opt.allowBlock !== false, strictUploads: opt.strictUploads === true, ...(opt.failClosedUnknownLength ? { failClosedUnknownLength: true } : {}) });
   sink.apply({ slam: slams.map((s) => ({ id: ID, seconds: 3600, ...s })) });
-  const info = { method: req.method, url: req.url, headers: { "user-agent": "slam-conformance/1" }, ip: "203.0.113.9" };
+  const info = { method: req.method, url: req.url, headers: { "user-agent": "slam-conformance/1", ...(req.headers || {}) }, ip: "203.0.113.9" };
   if (req.body !== undefined) info.body = req.body;
   if (req.bodyShape) info.body = bodyOfShape(req.bodyShape);
   if (req.unscanned) info.unscanned = true;
@@ -189,7 +208,7 @@ export async function generate() {
     decisions.push({ id, options, slams: slams.map((s) => ({ id: ID, seconds: 3600, ...s })), request, expect: await decide(slams, request, options) });
   }
   return { format: "xdefend-slam-conformance", formatVersion: 1,
-    defaults: { mode: "observe", hints: false, rateLimit: false, ip: "203.0.113.9", note: "a fresh guard per decision case with trap.slam on (unless options.slam is false) and a reporter; the case's slams go to the guard as ONE verified console answer { slam: [...] }; expect.status is 200 when the request goes through; options.caseSensitivePaths / options.allowBlock / options.strictUploads as named; request.body is the body handed to decide (a string = raw text, an object = a parsed body; maxBody 16384); request.bodyShape = a parsed body JSON cannot hold, built by the runner (cycle = { amount: 5, self: <the same object> }; deep = { a: { a: ... { amount: -5 } } } nested 20000 levels); request.unscanned = a body the adapter could not read (JS info.unscanned, a Go / Python adapter's uninspectable or unscanned body)" },
+    defaults: { mode: "observe", hints: false, rateLimit: false, ip: "203.0.113.9", note: "a fresh guard per decision case with trap.slam on (unless options.slam is false) and a reporter; the case's slams go to the guard as ONE verified console answer { slam: [...] }; expect.status is 200 when the request goes through; options.caseSensitivePaths / options.allowBlock / options.strictUploads / options.failClosedUnknownLength as named; request.headers (when present) are added to the request's headers (lower-case names); request.body is the body handed to decide (a string = raw text, an object = a parsed body; maxBody 16384); request.bodyShape = a parsed body JSON cannot hold, built by the runner (cycle = { amount: 5, self: <the same object> }; deep = { a: { a: ... { amount: -5 } } } nested 20000 levels); request.unscanned = a body the adapter could not read (JS info.unscanned, a Go / Python adapter's uninspectable or unscanned body)" },
     slamPath: slamPathCases, decisions };
 }
 

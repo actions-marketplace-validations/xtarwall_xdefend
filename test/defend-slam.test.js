@@ -408,3 +408,26 @@ test("W11C item 18: 5,000 attacker sources in the trap table never crowd out rul
   assert.equal((await g.decide(req("10.200.0.1", "/admin"))).respond?.status, 403, "blocking is unaffected");
   assert.equal(f.traps.filter((t) => t.kind === "slam_blocked").length, 4999, "a new attacker source is still capped");
 });
+
+test("failClosedUnknownLength (0.1.10 item 21): off by default; on, a body with no Content-Length is unread under a slammed body rule", async () => {
+  const run = async (opts, headers, body, slam = true) => {
+    const { r, answer } = fakeReporter();
+    const g = createLiveGuard({ reporter: r, trap: { slam: true }, hints: false, rateLimit: false, ...opts });
+    if (slam) answer({ slam: [{ id: randomUUID(), seconds: 60, ruleId: "money.negative-amount", method: "POST" }] });
+    // through the Express adapter: req.body is what express.json() produced
+    const out = await new Promise((resolve) => {
+      const res = { statusCode: 200, setHeader() {}, end() { resolve(this.statusCode); } };
+      const rq = { method: "POST", originalUrl: "/pay", url: "/pay", headers: { "user-agent": "t", ...headers }, socket: { remoteAddress: "203.0.113.9" }, body, _body: true };
+      g.express()(rq, res, () => resolve(200));
+    });
+    return out;
+  };
+  const chunked = { "transfer-encoding": "chunked" };
+  assert.equal(await run({}, chunked, { amount: 5 }), 200, "off by default");
+  assert.equal(await run({ failClosedUnknownLength: true }, chunked, { amount: 5 }), 403);
+  assert.equal(await run({ failClosedUnknownLength: true }, chunked, { amount: 5 }, false), 200, "no slam: nothing changes");
+  assert.equal(await run({ failClosedUnknownLength: true }, { "content-length": "12" }, { amount: 5 }), 200);
+  assert.equal(await run({ failClosedUnknownLength: true }, {}, { amount: 5 }), 403, "a body with neither header (HTTP/2)");
+  assert.equal(await run({ failClosedUnknownLength: true }, {}, {}), 200, "no body");
+  assert.equal(await run({ failClosedUnknownLength: true, inspectBody: false }, chunked, { amount: 5 }), 200, "body inspection off: never refused for it");
+});

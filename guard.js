@@ -626,6 +626,21 @@ async function workerReadPrefix(stream, max) {
  *  Express 4's body-parser default for a type it does not take, also when the stream has ENDED because something else
  *  read it (busboy / multer / a manual read, then the JSON parser's {}: 0.1.10 item 20). Only a declared body of 1-2
  *  bytes keeps an empty {} as read: Express 5's parse of a literal "{}" sets no req._body, and no rule matches 2 bytes. */
+/** failClosedUnknownLength (0.1.10 item 21): true when the request carries a body whose length nothing declares: no
+ *  Content-Length header, and a Transfer-Encoding header or a non-empty body handed to the guard (a non-empty string,
+ *  an object with a key, a non-empty array or byte view). The same predicate in every port. Never throws. */
+function unknownLength(header, body) {
+  try {
+    if (String(header("content-length") ?? "").trim()) return false;
+    if (String(header("transfer-encoding") ?? "").trim()) return true;
+    if (body === undefined || body === null) return false;
+    if (typeof body === "string") return body.length > 0;
+    if (ArrayBuffer.isView(body)) return body.byteLength > 0;
+    if (Array.isArray(body)) return body.length > 0;
+    if (typeof body === "object") return Object.keys(body).length > 0;
+    return true;
+  } catch { return true; }
+}
 function expressBodyUnread(req) {
   try {
     const h = req.headers || {};
@@ -949,6 +964,9 @@ export function createLiveGuard(opts = {}) {
   const allowBlock = o.allowBlock !== false;
   const hints = o.hints !== false;   // local-only mode: one console.info line per process (hintOnce); false = never
   const strictUploads = o.strictUploads === true;   // opt-in, default off: see GUARD.strictUploads and info.unscanned below
+  // opt-in, default off (0.1.10 item 21): under a slammed body-reading rule, a body with no Content-Length (chunked, or
+  // HTTP/2 with neither header) is treated as not read whole: an earlier reader may have consumed part of it unseen
+  const failClosedUnknownLength = o.failClosedUnknownLength === true;
   const off = new Set(o.disable || []);
   const rules = (o.rules || RULES).filter((r) => !off.has(r.id));
   const decoys = o.decoys || null;
@@ -1467,7 +1485,9 @@ export function createLiveGuard(opts = {}) {
       // cut = the guard cut the body at maxBody or could not read it as text (ctx.truncated), or the caller did not read
       // it whole: info.bodyTruncated (front/ adapters: past maxBody, still content-encoded, a charset it cannot decode,
       // two Content-Type values; the built-in Worker: past maxBody or not read)
-      const bodyCut = slamBody && (ctx.truncated === true || info.bodyTruncated === true);
+      // failClosedUnknownLength on (default off): a body with no Content-Length is marked unread as info.bodyTruncated is
+      const bodyCut = slamBody && (ctx.truncated === true || info.bodyTruncated === true ||
+        (failClosedUnknownLength && !!(bodyOpt && bodyOpt.inspectBody) && unknownLength((n) => ctx.header(n), info.body)));
       const unscannedHit = !!(strictUploads && info.unscanned);
       let r = null, forced = false;
       if (!blocking && sr.size) { r = matchRules(ctx, rules.filter((x) => sr.has(x.id))); forced = !!r; }

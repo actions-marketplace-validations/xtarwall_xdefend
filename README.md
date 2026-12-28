@@ -1018,6 +1018,8 @@ never applied, whatever the console sends; in local-only mode there is no consol
 
 **Mount the guard outermost** (0.1.10 item 21): before any middleware that reads the raw request stream. The JavaScript core takes the body your parser produced (Express: mount it after `express.json()` / `express.urlencoded()` and before busboy, multer or anything else that reads the stream; a body it was not handed whole is unread, see above). An in-app guard sees only the body bytes still unread when it runs. A chunked body (no Content-Length) that earlier code partly read cannot be told from a short body: the guard inspects only the rest and has no way to know bytes are missing, so a slammed body-reading rule cannot refuse it either. A body with a Content-Length that gives the guard no bytes at all is unread (refused under a slammed body-reading rule).
 
+**`failClosedUnknownLength: true`** (opt-in, default off; 0.1.10 item 21): with it on, while a slammed body-reading rule is active, a request body with no Content-Length (a `Transfer-Encoding` header, or a non-empty body with neither header, as HTTP/2 can send) is treated as not read whole and refused (403, rule `body.unscanned`), so a chunked body that earlier code may have partly read never passes as inspected. Use it when the guard cannot be mounted outermost; clients that send such bodies to a slammed route get 403 until the slam ends. Off, nothing changes. The same switch and the same answers in all 8 ports (shared vectors `ul-*` in `conformance/slam-cases.json`).
+
 ## Contain (opt-in, off by default)
 
 **Contain hooks: opt-in, off by default. The guard only calls your code; it never ends a session, rotates a key or
