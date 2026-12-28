@@ -244,6 +244,19 @@ pub struct HookStats {
     pub failed: u64,
     /// calls started again over an in-flight hold older than 600 s (a hook that never returned), every kind
     pub rearmed: u64,
+    /// per kind, the calls really unfinished (stalled ones whose slot the 600 s reclaim freed included)
+    pub alive: AliveStats,
+    /// true while some kind is at its alive ceiling (4 x the slot max): its new calls are not started until calls
+    /// return (the block / tarpit / mark still applies). The same shape in every port (decision 11+12 (a)).
+    pub saturated: bool,
+}
+
+/// Per hook kind, the calls really unfinished (`HookStats::alive`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AliveStats {
+    pub evict: u64,
+    pub rotate: u64,
+    pub isolate: u64,
 }
 
 /// The tarpit's counters (`XDefend::contain`).
@@ -638,7 +651,12 @@ impl Hooks {
     }
 
     pub(crate) fn stats(&self) -> HookStats {
-        self.lock().stats
+        let st = self.lock();
+        let mut s = st.stats;
+        let n = |k: &str| st.alive.get(k).copied().unwrap_or(0);
+        s.alive = AliveStats { evict: n("evict") as u64, rotate: n("rotate") as u64, isolate: n("isolate") as u64 };
+        s.saturated = ["evict", "rotate", "isolate"].iter().any(|k| n(k) >= ALIVE_FACTOR * self.live_max);
+        s
     }
 }
 

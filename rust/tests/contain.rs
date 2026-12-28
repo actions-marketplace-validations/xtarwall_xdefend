@@ -490,6 +490,10 @@ fn w11a3_alive_ceiling_refuses_the_hook_not_the_block() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert_eq!(t.calls().iter().filter(|x| x.starts_with("evict:C")).count(), 4, "4 stalled hooks, each slot reclaimed");
+    // W11A-5 (c) (decision 11+12 (a)): the saturated state is visible in stats, per kind
+    let hs = g.contain().hooks.unwrap();
+    assert_eq!(hs.alive, xdefend::AliveStats { evict: 4, rotate: 0, isolate: 0 });
+    assert!(hs.saturated);
     g.decide(&same_origin("/admin-old", "203.0.113.120", "sid=OVER"));
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert!(!t.calls().contains(&"evict:OVER".to_string()), "4 threads still alive: the hook is not started");
@@ -498,6 +502,9 @@ fn w11a3_alive_ceiling_refuses_the_hook_not_the_block() {
     assert_eq!(g.decide(&req("/", "203.0.113.120", &[])).respond.unwrap().status, 403, "the block for that NEW source still applies");
     open.store(1, Ordering::SeqCst);
     assert!(g.drain_contain(5000));
+    let hs = g.contain().hooks.unwrap();
+    assert_eq!(hs.alive, xdefend::AliveStats::default(), "the returns cleared alive");
+    assert!(!hs.saturated);
     open.store(0, Ordering::SeqCst);
     t.advance(600_001);
     for r in 0..4 {
@@ -514,4 +521,29 @@ fn w11a3_alive_ceiling_refuses_the_hook_not_the_block() {
     assert!(!t.calls().contains(&"evict:OVER2".to_string()), "late returns never decremented twice: the ceiling holds at 4");
     open.store(1, Ordering::SeqCst);
     assert!(g.drain_contain(5000));
+}
+
+/// W11A-5 (d) (AUTO-SEC-W11A item 13 regression): with NO injected clock (`Options::now = None`) the dedupe stamp at hook
+/// start stays on the guard clock: the same identity from a second IP, after the first hook returned, is deduped once
+#[test]
+fn w11a5_no_injected_clock_dedupes_the_same_identity_from_two_ips() {
+    let t = T::new();
+    let mut tr = t.trap();
+    tr.isolate_on_route = vec![];
+    let e = t.errors.clone();
+    let g = XDefend::new(Options {
+        mode: Mode::Block,
+        decoys: Some(Arc::new(decoys())),
+        contain: true,
+        trap: Some(tr),
+        on_error: Some(Arc::new(move |m: &str| e.lock().unwrap().push(m.to_string()))),
+        ..Default::default()
+    });
+    g.decide(&same_origin("/admin-old", "203.0.113.200", "sid=X"));
+    assert!(g.drain_contain(5000));
+    g.decide(&same_origin("/admin-old", "203.0.113.201", "sid=X"));
+    assert!(g.drain_contain(5000));
+    let evicts = t.calls().iter().filter(|c| c.starts_with("evict:X")).count();
+    assert_eq!(evicts, 1, "one evict: {:?} {:?}", t.calls(), t.errors.lock().unwrap());
+    assert_eq!(g.contain().hooks.unwrap().deduped, 1);
 }

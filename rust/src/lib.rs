@@ -39,7 +39,7 @@ pub mod actix;
 #[cfg(feature = "tower")]
 pub mod tower;
 
-pub use contain::{identity_key, ContainContext, ContainStats, HookResult, HookStats, Identity, Tarpit, TarpitPermit, TarpitStats, Trap, IDENTITY_MAX_BYTES};
+pub use contain::{identity_key, AliveStats, ContainContext, ContainStats, HookResult, HookStats, Identity, Tarpit, TarpitPermit, TarpitStats, Trap, IDENTITY_MAX_BYTES};
 pub use decoys::{canary_sha256, Canary, DecoyGuard, DecoyHit, DecoyOptions, DecoyRoute, HoneyRecord, MintOptions, MintedCanaries, PlantedCanary, CANARY_LOCATIONS};
 #[cfg(feature = "mint")]
 pub use decoys::mint_canaries;
