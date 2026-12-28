@@ -141,8 +141,17 @@ public class XDefendFilter implements Filter {
         }
         q.bodyCharset(charset);
         for (String v : pathViews(r.getRequestURI())) q.pathView(v);
-        if (hasBody(r)) q.body(r.getInputStream(), r.getContentLengthLong());
-        else q.body(null, 0);
+        if (hasBody(r)) {
+            InputStream in;
+            try {
+                in = r.getInputStream();
+            } catch (IllegalStateException e) {
+                // an earlier filter called getReader(): the body is gone for the guard; never let it through as if read
+                // (a declared length is unread for a slammed body rule; no length, under failClosedUnknownLength)
+                return q.body(null, r.getContentLengthLong()).bodyConsumed();
+            }
+            q.body(in, r.getContentLengthLong());
+        } else q.body(null, 0);
         return q;
     }
 

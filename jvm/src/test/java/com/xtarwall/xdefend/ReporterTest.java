@@ -402,10 +402,11 @@ class ReporterTest {
         assertNull(g.answer(ins3));
     }
 
-    /** W11D-4 (AUTO-SEC-W11D2 5): an HTTP/2 body an earlier reader drained (no length, or fewer bytes than its length) is
-     *  unread under failClosedUnknownLength only; a bodyless HTTP/2 request (no Content-Type) is never refused */
+    /** W11D-4 (AUTO-SEC-W11D2 5) + W11D-5: a body an earlier reader drained is unread for a slammed body rule: a declared
+     *  length that gave fewer bytes BY DEFAULT (parity with every other port), no length at all under
+     *  failClosedUnknownLength only; a bodyless HTTP/2 request (no Content-Type) is never refused */
     @Test
-    void drainedBodyIsUnreadUnderFailClosedUnknownLengthOnly() {
+    void drainedBodyIsUnreadDeclaredByDefaultUnknownUnderTheOption() {
         for (boolean on : new boolean[] {true, false}) {
             Fake rep = new Fake();
             XDefend g = XDefend.create(new Options().reporter(rep).hints(false).failClosedUnknownLength(on).trap(new Trap().slam(true)));
@@ -416,7 +417,7 @@ class ReporterTest {
                     if (cl >= 0) q.header("content-length", List.of(String.valueOf(cl))); // as the servlet container reports it
                     XDefend.Inspection ins = g.inspect(q.body(new java.io.ByteArrayInputStream(new byte[0]), cl).peer("203.0.113.9"));
                     Response r = g.answer(ins);
-                    assertEquals(on ? Integer.valueOf(403) : null, r == null ? null : r.status(), ct + " cl " + cl + " option " + on);
+                    assertEquals(on || cl > 0 ? Integer.valueOf(403) : null, r == null ? null : r.status(), ct + " cl " + cl + " option " + on);
                 }
             }
             // a bodyless HTTP/2 request: no Content-Type, no length, no bytes
@@ -429,6 +430,28 @@ class ReporterTest {
                     .header("content-length", List.of(String.valueOf(ok.length)))
                     .body(new java.io.ByteArrayInputStream(ok), ok.length).peer("203.0.113.9"));
             assertNull(g.answer(whole), "whole body, option " + on);
+        }
+    }
+
+    /** W11D-5 (REVIEW-XD-PR118 LOW, XDefend.java:1577): a Request with no body stream that declares a length (consumed
+     *  upstream) is unread for a slammed body rule: a length over 0 by default; no length only when the adapter marks it
+     *  consumed and failClosedUnknownLength is on; a plain request with no body() call (a GET) is never refused */
+    @Test
+    void noBodyStreamWithADeclaredLengthIsUnread() {
+        for (boolean on : new boolean[] {true, false}) {
+            Fake rep = new Fake();
+            XDefend g = XDefend.create(new Options().reporter(rep).hints(false).failClosedUnknownLength(on).trap(new Trap().slam(true)));
+            rep.apply(slams("{\"id\":\"" + SLAM_ID + "\",\"seconds\":3600,\"ruleId\":\"money.negative-amount\",\"method\":\"POST\"}"));
+            XDefend.Request declared = new XDefend.Request("POST", "/pay").header("content-type", List.of("application/json"))
+                    .header("content-length", List.of("40")).body(null, 40).peer("203.0.113.9");
+            Response r = g.answer(g.inspect(declared));
+            assertEquals(Integer.valueOf(403), r == null ? null : r.status(), "declared 40, no stream, option " + on);
+            XDefend.Request consumed = new XDefend.Request("POST", "/pay").header("content-type", List.of("application/json"))
+                    .header("transfer-encoding", List.of("chunked")).body(null, -1).bodyConsumed().peer("203.0.113.9");
+            r = g.answer(g.inspect(consumed));
+            assertEquals(on ? Integer.valueOf(403) : null, r == null ? null : r.status(), "consumed, no length, option " + on);
+            assertNull(g.answer(g.inspect(new XDefend.Request("POST", "/pay").peer("203.0.113.9"))), "no body() call, option " + on);
+            assertNull(g.answer(g.inspect(new XDefend.Request("POST", "/pay").body(null, 0).peer("203.0.113.9"))), "no body, option " + on);
         }
     }
 

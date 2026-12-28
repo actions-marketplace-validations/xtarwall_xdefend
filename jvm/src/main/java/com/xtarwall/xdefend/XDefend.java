@@ -1371,6 +1371,7 @@ public final class XDefend {
         final Map<String, List<String>> headers = new LinkedHashMap<>();
         InputStream body;
         long contentLength = -1;
+        boolean bodyConsumed;
         Object native_;
         String charset;
         final List<String> pathViews = new ArrayList<>();
@@ -1410,6 +1411,13 @@ public final class XDefend {
 
         /** the body stream and its declared length (-1 unknown, 0 = no body) */
         public Request body(InputStream in, long contentLength) { body = in; this.contentLength = contentLength; return this; }
+
+        /**
+         * the body was consumed before the guard (a servlet getReader() called upstream, so getInputStream() throws):
+         * pass body(null, declared length) with this. A declared length over 0 is then unread for a slammed body rule
+         * (as a short body is); with no length, only under failClosedUnknownLength (W11D-5)
+         */
+        public Request bodyConsumed() { bodyConsumed = true; return this; }
 
         /** the framework's request object, handed to Options.ipOf */
         public Request nativeRequest(Object r) { native_ = r; return this; }
@@ -1574,6 +1582,12 @@ public final class XDefend {
             List<String> xff = r.headers.get("x-forwarded-for");
             info.ip(ipFrom(stripPort(r.peer), xff == null ? "" : String.join(", ", xff)));
         }
+        // W11D-5: no body stream for a request that declares one (consumed upstream, or a custom Request built that way).
+        // A declared length over 0 that gave no bytes is unread by default, as a short body is below; a body of unknown
+        // length is unread only under failClosedUnknownLength, and only when the adapter says it was consumed (a custom
+        // Request with no body() call has no stream and length -1: a GET, never refused for that)
+        if (inspectBody && r.body == null && r.contentLength != 0
+                && (r.contentLength > 0 || failClosedUnknownLength && r.bodyConsumed)) info.bodyUnread = true;
         if (!inspectBody || r.body == null || r.contentLength == 0) return ins;
         String ct = r.first("content-type");
         List<String> ce = r.headers.get("content-encoding");
@@ -1623,14 +1637,16 @@ public final class XDefend {
             // failClosedUnknownLength on (default off): a body the guard failed to read is unread for a slammed body rule
             if (failClosedUnknownLength) info.bodyUnread = true;
         }
-        // failClosedUnknownLength on (default off), AUTO-SEC-W11D2 5: a body consumed before the guard (an HTTP/2 stream an
-        // earlier reader drained). A declared length that gave fewer bytes is unread; with no length at all, a body the
-        // request shows (a Content-Type or a Transfer-Encoding) that gave no bytes is of unknown length. A bodyless HTTP/2
-        // request (no Content-Type) stays allowed
-        if (failClosedUnknownLength && ins.seen >= 0) {
+        // AUTO-SEC-W11D2 5, a body consumed before the guard (an HTTP/2 or HTTP/1 stream an earlier reader drained). A
+        // declared length that gave fewer bytes is unread BY DEFAULT (W11D-5, parity with every other port: a slammed body
+        // rule refuses a body it could not read whole). Under failClosedUnknownLength (default off), with no length at all,
+        // a body the request shows (a Content-Type or a Transfer-Encoding) that gave no bytes is of unknown length; a
+        // bodyless HTTP/2 request (no Content-Type) stays allowed
+        if (ins.seen >= 0) {
             boolean te = r.headers.containsKey("transfer-encoding");
             if (r.contentLength > 0 && ins.seen < r.contentLength) info.bodyUnread = true;
-            else if (r.contentLength < 0 && ins.seen == 0 && (te || !Js.trimSet(ct == null ? "" : ct, " \t").isEmpty())) info.lengthUnknown = true;
+            else if (failClosedUnknownLength && r.contentLength < 0 && ins.seen == 0
+                    && (te || !Js.trimSet(ct == null ? "" : ct, " \t").isEmpty())) info.lengthUnknown = true;
         }
         ins.uninspectable = bv != null && bv.uninspectable;
         if (bv != null && (!bv.views.isEmpty() || bv.uninspectable)) info.body = bv;
