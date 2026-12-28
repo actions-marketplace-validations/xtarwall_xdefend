@@ -254,7 +254,8 @@ guard object lives across requests there and already keeps the tables.
   A source whose 429 hold is refused at a cap keeps its own repeat-match window, so that source (and only it) still
   gets 429 while its window is at the `matches` threshold, with `Retry-After` set to when it drops below. There is no
   shared bucket for a record or a network: a full hold table never turns away an unrelated clean visitor.
-- **Never turns the guard off:** a record file over 256 KiB, unreadable or corrupt is treated as empty (`onError` told
+- **Never turns the guard off:** a record file over 256 KiB, empty (a record is never written empty, so an empty one is
+  what an OS crash can leave of a delayed-allocation write), unreadable or corrupt is treated as empty (`onError` told
   once a day) and the next write replaces it. A temp file left by a worker killed mid-write is swept after 5 minutes. If
   the default folder is refused (on a shared host another local user can pre-create `/tmp/xdefend-<your uid>`), a
   second default (`xdefend-<uid>-<hash of the app root>`) is used, then `~/.cache/xdefend` in your own home folder
