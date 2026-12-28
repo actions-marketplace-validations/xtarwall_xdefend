@@ -174,3 +174,31 @@ def test_eof_signal_asgi_http_version_exact(ver, signal):
 
         asyncio.run(g.asgi(echo_app)(scope, receive, send))
         assert sent[0]["status"] == (200 if signal or not on else 403), (ver, on)
+
+
+# event translators make up http_version "1.1" (checked in source: Mangum 0.22.0 API Gateway v1/v2, ALB and Lambda@Edge
+# handlers put "aws.event" / "aws.context" in the scope; azure-functions 2.4.0 _http_asgi.py puts "azure_functions.*"),
+# so the version did not come from an HTTP/1 parser and a drained h2 body would pass as "no body": no signal there
+@pytest.mark.parametrize("marker,on,want", [
+    ({"aws.event": {"version": "2.0", "headers": {"content-type": "application/json"}}, "aws.context": object()}, True, 403),
+    ({"aws.event": {"version": "2.0", "headers": {"content-type": "application/json"}}, "aws.context": object()}, False, 200),
+    ({"azure_functions.invocation_id": "inv-1", "azure_functions.function_name": "pay"}, True, 403),
+    ({"azure_functions.invocation_id": "inv-1", "azure_functions.function_name": "pay"}, False, 200),
+    ({}, True, 200),  # control: the same scope from a real server's parser keeps the signal
+])
+def test_eof_signal_asgi_event_translator_gives_no_signal(marker, on, want):
+    g = _slam_guard(_SLAM_NEG, on_error=lambda e: None, fail_closed_unknown_length=on)
+    scope = dict({"type": "http", "http_version": "1.1", "method": "POST", "path": "/pay", "raw_path": b"/pay",
+                  "query_string": b"", "headers": [(b"content-type", b"application/json")], "client": ("203.0.113.78", 5000)},
+                 **marker)
+    msgs = [{"type": "http.request", "body": b"", "more_body": False}]
+    sent = []
+
+    async def receive():
+        return msgs.pop(0) if msgs else {"type": "http.disconnect"}
+
+    async def send(m):
+        sent.append(m)
+
+    asyncio.run(g.asgi(echo_app)(scope, receive, send))
+    assert sent[0]["status"] == want, (marker, on)
