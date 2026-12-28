@@ -2,6 +2,88 @@
 
 ## Unreleased
 
+- Python and PHP: a trustworthy "no body" signal for `fail_closed_unknown_length` / `failClosedUnknownLength` (roadmap
+  row 78, list 57). On HTTP/1.0 and 1.1 (WSGI `SERVER_PROTOCOL`, ASGI `http_version`, PHP `SERVER_PROTOCOL` from
+  `$_SERVER`, the Symfony / Laravel server bag or the PSR-7 server params, matched exactly) a request with neither
+  Content-Length nor Transfer-Encoding has no body (RFC 9112), and in PHP a seekable PSR-7 body is read from its first
+  byte, so a genuinely empty POST with a `Content-Type` is no longer refused under the option. With no signal (HTTP/2 and
+  3, a drained non-seekable PSR-7 stream) the `Content-Type` rule stays; the first ASGI `receive()` and PSR-7
+  `getSize() === 0` are not trusted (a Starlette middleware that streamed the body, and a pipe-backed stream, look the
+  same as an empty request). Option off: nothing changes. Real-server captures (gunicorn, uvicorn, hypercorn ASGI and
+  WSGI, hypercorn with a draining Starlette middleware, `php -S`) replayed in CI; per-server table in both READMEs.
+- Python, same option: no HTTP/1 signal from ASGI event translators that hard-code `http_version` `1.1` (Mangum on AWS
+  Lambda: a scope with `aws.*` keys; the Azure Functions ASGI bridge: `azure_functions.*` keys), so a drained h2 body
+  behind them is still refused under the option. READMEs: the HTTP/1 premise is qualified (a server that parsed the
+  framing), Go-fronted PHP hosts (RoadRunner, FrankenPHP) and Lambda WSGI bridges are covered, and adversarial captures
+  (no length header, bytes after the headers) show every Python server hands the app 0 bytes and `php -S` refuses it.
+- Rust actix-web, `fail_closed_unknown_length` (XDEFEND list 57): a body an earlier middleware took on HTTP/2 is now
+  refused under a slammed body rule whatever the headers say, unless a `Content-Length: 0` declares no body
+  (actix-http always hands an HTTP/2 request a payload, so a missing one means it was consumed); before, an HTTP/2
+  client that sent neither Content-Type nor Transfer-Encoding passed. Rust tower / axum, same option, on HTTP/2 or
+  later: a body that ended before the guard read it without an exact size hint of 0 (a drained HTTP/2 `Incoming`
+  passed on; hyper gives an empty request that proof) is refused the same way, unless a `Content-Length: 0` declares
+  no body. A body that proves 0 (a tower body), HTTP/1.x on both adapters and the option off keep the header rule. The
+  JVM generic path keeps the header rule: the servlet API has no signal that tells a drained body from an empty one
+  (`rust/README.md`, `jvm/README.md` say why).
+- Rust tower: the guard's own `ReplayBody` now carries the original body's exact-0 size hint, so a second xdefend guard
+  nested inside the first no longer refuses a genuinely empty request under the option (never derived from "the
+  replay ended", so a drained body is not laundered past an inner guard). The tower "consumed" check runs on HTTP/2 or
+  later only, so a base body that ends without proving 0 (`lambda_http`'s `Body::Empty`) no longer makes an empty
+  HTTP/1 request look consumed.
+- Known limit (Rust tower, list 57): a body-size limit between a draining layer and the guard forges the exact-0 proof
+  (`http_body_util::Limited`, as tower-http's `RequestBodyLimitLayer` uses, reports exact 0 once its budget is spent),
+  so a drained HTTP/2 body of exactly the limit passes. Mount the guard outside any `RequestBodyLimitLayer`, or
+  outermost (axum's `DefaultBodyLimit` is not affected). Pinned in `rust/tests/tower_drained.rs`.
+- Docs (response tripwire residuals, Go / Rust / JVM / Worker): each remaining limit is written as a known limit with
+  why and the test that pins it (Go `Check` is never silent, JVM async goes live with `async`, the Worker's
+  `onTimeout` open / closed choice and its `scan_timeout` event).
+- Front door: Python and Go wrappers for Google Cloud Functions and Azure Functions (`front/python/xdefend_gcp.py`,
+  `xdefend_azure.py`; Go module `github.com/xtarwall/xdefend/front/go`, packages `gcp` and `azure`), on the ports' own
+  guards. Tested through the Python Functions Framework, azure-functions' request types and a net/http server (CI job
+  `function-wrappers`); not yet run on real cloud accounts.
+- Front door: agent honeytokens on the proxy (off unless `XDEFEND_HONEYTOKEN_SECRET` is set). `xdefend-front
+  mint-honeytoken openai|anthropic` mints a fake AI-model API key carrying an HMAC tag under your secret; a request
+  presenting one (any header or the target) is answered 401 with the vendor's bad-key answer, never forwarded, and
+  logged as one `decoy_hit` line with the caller's fingerprint (header order, client/SDK headers, HTTP version, TLS facts,
+  JA4 from a header you trust, connection timing), never the key. Real-shaped keys we did not mint pass untouched.
+  The scan also runs on WebSocket upgrade handshakes (`Authorization`, OpenAI Realtime's `Sec-WebSocket-Protocol`:
+  401, never tunnelled), reads the credential inside `Authorization: Basic`, decodes each `%XX` escape of the target on
+  its own, and a kept fingerprint header that carries the key is logged as `[redacted]`. The Python function wrappers
+  refuse `response_tripwire` (they never see the response).
+- Front door: the AWS Lambda adapter ships in the npm package (`@xtarwall/xdefend/front/aws-lambda`, with types, and
+  `@xtarwall/xdefend/front/aws-lambda/forwarder`); `import "@xtarwall/xdefend"` still loads no network code. CI runs
+  `withXDefend`, the origin forwarder and Lambda@Edge from the packed tarball inside AWS's Lambda Node.js 22 runtime
+  image with the Runtime Interface Emulator (`scripts/front-lambda-rie.sh`; no AWS account).
+- Ruby and PHP live guards report decoy hits (roadmap row 79, list 58): the Ruby and PHP decoy guards take an opt-in
+  `reporter` (`XDefend::Console::DecoyReporter` / `XDefend\Console\DecoyReporter`, or any object with `trip`; default
+  none = local-only, as before), and with a console reporter on the live guard every decoy hit is reported, a canary with
+  `presentedHeader` / `presentedScheme`, as the JavaScript and Python guards do. A decoy route hit that also presents a
+  canary is now reported as both (route, then canary) in Ruby, PHP and Python, with the route's 404 unchanged; new
+  `canary_of` / `canaryOf` on the decoy guard; shared vectors `conformance/decoy-route-canary-cases.json` (RC-001..007,
+  new file). The route is always reported first and a canary check that fails reaches onError / on_error; a honey
+  record read is reported too, only with a console reporter. The other ports adopt it later. `php/README.md` console snippet fixed (it now builds every object it uses).
+
+## 0.1.12 (28 December 2026)
+
+Core 0.1.12 in every registry. Rust: core `xdefend` 0.7.0 (adds `Sink::is_live`; new pub fields on `HookStats`,
+`DecoyHit` and `DecoyTouch`, the new `Trap::hook_timeout_ms` field and `Event` becoming `#[non_exhaustive]` are API
+breaks, listed below); `xdefend-console` needs `xdefend` 0.7.0. JVM: the console plug-in calls new core API
+(`ReportInfo.withRequest`, `Event.fetchSite()`), so publish the core 0.1.12 first; Maven `com.xtarwall:xdefend-console`
+is 0.1.1 and needs the core 0.1.12. .NET: `Xtarwall.XDefend.Console` reads the new `Event` request fields and needs
+`Xtarwall.XDefend` 0.1.12. The Ruby and PHP console plug-ins need the core 0.1.12 (CI keeps their floor at the core
+version). The npm console plug-in `@xtarwall/xdefend-console` is 0.1.4.
+
+- Known limit (decoy reporters, XDEFEND list 54): JVM and Go have no wide-network (/16 | /32) bucket yet (no windowless
+  path, list item 20); the other six ports have it.
+- Known limit (`failClosedUnknownLength`, XDEFEND list 57): with no container signal for "already at end of body before
+  the first read", the JVM generic servlet path, Python, PHP and Rust still use the request headers to tell a body an
+  earlier reader drained from a genuinely empty one of unknown length. Ruby Rack uses the input's position where it has
+  one.
+- Known limit (decoys, XDEFEND list 58): the Ruby and PHP live guards never send a canary or decoy hit to a reporter
+  (a wrapper calls `DecoyGuard.presented(info, hit)` and the reporter's `trip`; telemetry only, nothing is let through),
+  and a request that hits a decoy route and also presents a canary is reported as a route hit only. Docs: the PHP README
+  console snippet now creates the `$decoyGuard` it uses.
+
 - W12B (0.1.10 items 56, 57). PHP console: a console answer reaches the guard only after its watermark write is
   confirmed (two-phase); a store write failing after the update ran, or a store failing before it, applies nothing and
   tells `onError`. The apply itself runs under the pull record's lock and only for the fields whose stored watermark is

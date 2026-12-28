@@ -376,8 +376,8 @@ class TestConsole < Minitest::Test
     end
   end
 
-  # forwarding (W12A presentedScheme): the Ruby decoy guard is local-only and the live guard never reports a decoy hit,
-  # so a wrapper does inspect_request -> DecoyGuard.presented -> DecoyReporter#trip; the reporter then sends the header
+  # forwarding (W12A presentedScheme): a wrapper outside the live guard (which reports hits itself since W13C)
+  # does inspect_request -> DecoyGuard.presented -> DecoyReporter#trip; the reporter then sends the header
   # + scheme that presented the canary. A route hit carries none.
   def test_w12a_canary_hit_forwards_presented_header_and_scheme
     value = "ck_fwd_canary_value_12345"

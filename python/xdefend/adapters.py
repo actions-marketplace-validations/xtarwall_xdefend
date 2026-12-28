@@ -693,13 +693,39 @@ def _body_declared(headers):
     return (n is not None and n > 0) or bool(isinstance(te, str) and te.strip())
 
 
-def _mark_length_unknown(info, headers, views):
+# the protocol values a real server reports for HTTP/1.0 and 1.1 (WSGI SERVER_PROTOCOL, ASGI scope http_version), matched
+# exactly: anything else (HTTP/2, "2", "3", missing) is no signal. Event translators make the value up instead of parsing
+# HTTP/1 framing: Mangum (AWS Lambda; API Gateway v1/v2, ALB, Lambda@Edge) and the Azure Functions ASGI bridge hard-code
+# "1.1" while the request may have come over h2, so a scope that carries their keys ("aws.*", "azure_functions.*") is no
+# signal either (the Content-Type rule stays). WSGI translators (apig-wsgi, serverless-wsgi) always set CONTENT_LENGTH
+# from the body, so the Content-Length path covers them.
+_H1_WSGI = ("HTTP/1.0", "HTTP/1.1")
+_H1_ASGI = ("1.0", "1.1")
+_ASGI_TRANSLATOR_PREFIXES = ("aws.", "azure_functions.")
+
+
+def _asgi_h1(scope):
+    """the scope's http_version is HTTP/1.0 or 1.1 as a server's own HTTP/1 parser reported it (not an event translator)"""
+    if scope.get("http_version") not in _H1_ASGI:
+        return False
+    return not any(isinstance(k, str) and k.startswith(_ASGI_TRANSLATOR_PREFIXES) for k in scope)
+
+
+def _mark_length_unknown(info, headers, views, h1=False):
     """fail_closed_unknown_length (AUTO-SEC-W11D2 3): no Content-Length and no Transfer-Encoding, yet a Content-Type says
     the request has a body, and no bytes reached the guard (an earlier reader consumed it: HTTP/2, an upstream parser):
-    the body is of unknown length. Only a flag: the guard reads it only with the option on."""
+    the body is of unknown length. Only a flag: the guard reads it only with the option on.
+    h1 (row 78): the server says the request came over HTTP/1.0 or 1.1. There a request with neither header has no body
+    at all (RFC 9112 section 6.3), so nothing can have been consumed before the guard: a trustworthy "no body" signal
+    that replaces the Content-Type heuristic (a genuinely empty POST with a Content-Type passes). HTTP/2 and 3 frame the
+    body without either header and have no such rule, so there the heuristic stays (the first ASGI receive is no signal:
+    an outer Starlette middleware that streamed the body hands on the same empty final message as a truly empty
+    request, see tests/fixtures/eof)."""
     if views is UNINSPECTABLE or views:
         return
     if str(headers.get("content-length") or "").strip(" \t") or str(headers.get("transfer-encoding") or "").strip(" \t"):
+        return
+    if h1:
         return
     if str(headers.get("content-type") or "").strip():
         info["length_unknown"] = True
@@ -877,7 +903,7 @@ def asgi_middleware(guard, app):
                         unscanned = True  # as above: a declared body that gave no bytes was never scanned
             _set_body(info, views, unread, unscanned)
             if kind:
-                _mark_length_unknown(info, headers, views)
+                _mark_length_unknown(info, headers, views, _asgi_h1(scope))
             d = guard.decide(info)
         except Exception as e:  # fail open
             guard._on_error(e)
@@ -1035,7 +1061,7 @@ def info_from_environ(guard, env, read_body=None, read_all=None):
                 views, unread, unscanned = body_info_opaque(kind, enc, data, whole, headers.get("content-type"), guard._max_read)
     _set_body(info, views, unread, unscanned)
     if kind:
-        _mark_length_unknown(info, headers, views)
+        _mark_length_unknown(info, headers, views, env.get("SERVER_PROTOCOL") in _H1_WSGI)
     return info
 
 

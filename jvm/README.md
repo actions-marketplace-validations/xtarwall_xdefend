@@ -12,12 +12,12 @@ On Maven Central as `com.xtarwall:xdefend`:
 <dependency>
   <groupId>com.xtarwall</groupId>
   <artifactId>xdefend</artifactId>
-  <version>0.1.11</version>
+  <version>0.1.12</version>
 </dependency>
 ```
 
 ```kotlin
-implementation("com.xtarwall:xdefend:0.1.11") // Gradle
+implementation("com.xtarwall:xdefend:0.1.12") // Gradle
 ```
 
 Or build it from `jvm/` with `mvn install`.
@@ -117,7 +117,10 @@ by a timeout, so a timeout page answered by a dispatch is delivered and still co
 `not_scannable` event (reason `async`): an async `dispatch()` (what is held is decided first; with the filter
 registered for ASYNC the dispatched response is scanned again by a nested wrapper, not tested on a real container),
 non-blocking output (`setWriteListener`), and an async context the
-guard did not hand out. There is no reactive (WebFlux) adapter.
+guard did not hand out (`TripwireAsyncXd022Test`). Known limit, and why: a `dispatch()` runs outside this filter call;
+non-blocking output is written only when the container's `isReady()` says so, and holding it would break that contract
+and stall the app's write loop; an async context the app started on its own wrappers writes past the guard's wrapper.
+Each is delivered with the event every time (fail open, never silent). There is no reactive (WebFlux) adapter.
 
 The filter reads the raw request target (and the path the container routes on: `;params` stripped, decoded, dot
 segments resolved), every header value, the peer address (or the `proxyHops`-th `X-Forwarded-For` entry from the right;
@@ -225,8 +228,8 @@ talks to the network. With a reporter set (`new Options().reporter(r)`):
 never imports the console plug-in and opens no sockets.
 
 **The console plug-in** is the separate artifact `com.xtarwall:xdefend-console` (`jvm/console/`, package
-`com.xtarwall.xdefend.console`, JDK `java.net.http` only, no proxy, no redirects; it needs this core at 0.1.11 or later,
-the first release with the `Reporter` interface):
+`com.xtarwall.xdefend.console`, JDK `java.net.http` only, no proxy, no redirects; it needs this core at 0.1.12 or later:
+`Reporter` since 0.1.11, `ReportInfo.withRequest` and `Event.fetchSite()` since 0.1.12):
 `XDefend.create(new Options().reporter(new Console(new Console.Settings().consoleUrl(url).orgId(org).tripKey(key))))`.
 It signs events, pulls and trap events, verifies console answers (one signature header, ±300 s, 1 MB, HMAC over the
 exact body, your org, the newest signed answer per field), coalesces on the guard's source key with the two-tier network
@@ -236,6 +239,15 @@ paths never carry `;params`. Guide: [console/README.md](console/README.md).
 **Mount the guard outermost** (0.1.10 item 21): before any middleware, filter or handler code that reads the request body. An in-app guard sees only the body bytes still unread when it runs. A chunked body (no Content-Length) that earlier code partly read cannot be told from a short body: the guard inspects only the rest and has no way to know bytes are missing, so a slammed body-reading rule cannot refuse it either.
 
 **`failClosedUnknownLength(true)`** (opt-in, default off; 0.1.10 item 21): with it on, while a slammed body-reading rule is active, a request body with no Content-Length (a `Transfer-Encoding` header, or a non-empty body with neither header, as HTTP/2 can send) is treated as not read whole and refused (403, rule `body.unscanned`), so a chunked body that earlier code may have partly read never passes as inspected. Use it when the guard cannot be mounted outermost; clients that send such bodies to a slammed route get 403 until the slam ends. Off, nothing changes. The same switch and the same answers in all 8 ports (shared vectors `ul-*` in `conformance/slam-cases.json`). A `Transfer-Encoding` header counts as an unknown length even when a Content-Length is also sent (RFC 9112: Transfer-Encoding wins), and a Content-Length counts only as plain ASCII digits (space or tab around them allowed): a sign, a list, other digits or a line break make it unknown too.
+
+**A body consumed before the guard (list 57).** The Servlet filter knows when an earlier filter called `getReader()`
+(its `getInputStream()` then throws): that consumed mark alone decides under the option. A body an earlier filter read
+whole through `getInputStream()` leaves no mark, and the servlet API has no signal that tells it from a body that was
+empty from the start: `ServletInputStream.isFinished()` is true for both (Tomcat's HTTP/2 stream answers it from the
+stream state, the same for a request whose HEADERS frame ended the stream and for a drained one), and in Tomcat (source
+read 29 Dec) the HTTP/2 length is -1 for both; Jetty and Undertow were not checked. So the generic path keeps the header rule: no length, no bytes and a Content-Type or
+Transfer-Encoding = unknown length. Known limit: an HTTP/2 body drained that way and sent with neither header passes;
+put the filter first in the chain so nothing reads the body before it.
 
 ## Contain hooks and tarpit (opt-in, default off)
 

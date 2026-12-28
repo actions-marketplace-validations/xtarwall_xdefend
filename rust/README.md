@@ -220,7 +220,7 @@ let guarded = xdefend::tower::XDefendLayer::new(o).tripwire().layer(app);
 - FAIL OPEN: an error inside the tripwire delivers the original response (`on_error` told).
 - The actix-web middleware runs the same tripwire (the tower `.tripwire()` rules above: holding, event streams, reasons,
   hidden request headers), and also scans the page actix renders for an inner service's `Err` (`e.error_response()`:
-  rendered once, and exactly the scanned rendering is delivered: a marker is refused 403 with a blocked event, observe mode records it, a clean error keeps its page). **Error type change:** with the tripwire on, that `Err` reaches middleware outside the guard as `xdefend::actix::Replayed` (the scanned page) or `xdefend::actix::Blocked` (refused), so `e.as_error::<MyErr>()` no longer matches directly; use `xdefend::actix::original_error(&e).as_error::<MyErr>()` (works with the tripwire on or off) or `cause()` on either type, and never render the cause again (that page is unscanned). **Streaming in block mode:** a streaming body that is not `text/event-stream` is held until `max_scan` bytes arrived or the stream ended, so a long-poll, NDJSON progress feed or token stream sent as `application/json` sends no head until then (as the tower layer always did); serve such routes as `text/event-stream`, or without the tripwire. Residual: the `on_timeout` option has no effect (the crate never waits on a timer).
+  rendered once, and exactly the scanned rendering is delivered: a marker is refused 403 with a blocked event, observe mode records it, a clean error keeps its page). **Error type change:** with the tripwire on, that `Err` reaches middleware outside the guard as `xdefend::actix::Replayed` (the scanned page) or `xdefend::actix::Blocked` (refused), so `e.as_error::<MyErr>()` no longer matches directly; use `xdefend::actix::original_error(&e).as_error::<MyErr>()` (works with the tripwire on or off) or `cause()` on either type, and never render the cause again (that page is unscanned). **Streaming in block mode:** a streaming body that is not `text/event-stream` is held until `max_scan` bytes arrived or the stream ended, so a long-poll, NDJSON progress feed or token stream sent as `application/json` sends no head until then (as the tower layer always did); serve such routes as `text/event-stream`, or without the tripwire. Known limit: the `on_timeout` option has no effect (the crate never waits on a timer; the tower and actix scans are bounded by `max_scan` bytes).
 
 ## Contain hooks and tarpit (opt-in, default off)
 
@@ -298,6 +298,32 @@ at once (queue the work for your own thread or task). The ready-made one is `xde
 **Mount the guard outermost** (0.1.10 item 21): before any middleware, filter or handler code that reads the request body. An in-app guard sees only the body bytes still unread when it runs. A chunked body (no Content-Length) that earlier code partly read cannot be told from a short body: the guard inspects only the rest and has no way to know bytes are missing, so a slammed body-reading rule cannot refuse it either.
 
 **`fail_closed_unknown_length: true`** (opt-in, default off; 0.1.10 item 21): with it on, while a slammed body-reading rule is active, a request body with no Content-Length (a `Transfer-Encoding` header, or a non-empty body with neither header, as HTTP/2 can send) is treated as not read whole and refused (403, rule `body.unscanned`), so a chunked body that earlier code may have partly read never passes as inspected. Use it when the guard cannot be mounted outermost; clients that send such bodies to a slammed route get 403 until the slam ends. Off, nothing changes. The same switch and the same answers in all 8 ports (shared vectors `ul-*` in `conformance/slam-cases.json`). A `Transfer-Encoding` header counts as an unknown length even when a Content-Length is also sent (RFC 9112: Transfer-Encoding wins), and a Content-Length counts only as plain ASCII digits (space or tab around them allowed): a sign, a list, other digits or a line break make it unknown too.
+
+**A body consumed before the guard (list 57), per adapter.** actix-web: actix-http hands every HTTP/2 request a
+payload, even one whose HEADERS frame ended the stream, so a missing payload on HTTP/2 means an earlier middleware took
+it; with the option on it is refused under a slammed body rule whatever the headers say, unless a `Content-Length: 0`
+declares no body (`tests/actix_drained.rs`). On HTTP/1.x a request with no Content-Length and no Transfer-Encoding has
+no body (RFC 9112), so the header rule is exact there. tower / axum / hyper, on HTTP/2 or later: hyper's `Incoming`
+proves an empty body with an exact `size_hint` of 0 (an HTTP/2 HEADERS frame that ended the stream), so a body that
+ended before the guard read it WITHOUT that proof (a drained HTTP/2 `Incoming` passed on) is refused under the option
+whatever the headers say, unless a `Content-Length: 0` declares no body (`tests/tower_drained.rs`). On HTTP/1.x the
+tower adapter keeps the header rule alone, as actix does. A body that does prove 0 keeps the header rule (an ended
+body with a Content-Length over 0, or with a Content-Type and neither length header, is unread), because a layer that
+read the body and passed on an empty one (`Body::empty()`, an empty `Full`) gives the same proof. A second xdefend
+guard nested inside the first (a global layer plus a `route_layer`) sees the proof only when the original body gave
+it. Known limits:
+- A layer that reads the body and passes on an empty one, outside the tower guard, on HTTP/2 with neither header,
+  passes; mount the guard outermost.
+- A body-size limit between a draining layer and the guard forges the proof: `http_body_util::Limited` (what
+  tower-http's `RequestBodyLimitLayer` wraps a request in when it has no Content-Length) reports an exact size hint of
+  0 once its budget is spent, whatever the inner body says. A drained HTTP/2 body of exactly the limit then looks empty
+  and passes. No body-level fix exists (a spent `Limited` cannot be told from a truly empty body): mount the guard
+  outside any `RequestBodyLimitLayer`, or outermost. axum's `DefaultBodyLimit` is not affected (it limits at
+  extraction, it does not wrap the body). Pinned in `tests/tower_drained.rs`.
+- The cost under the option, on HTTP/2: a body that ends without proving 0 makes a genuinely empty request look
+  consumed, so it is refused while a body rule is slammed (the same trade W11D-6 accepted for the servlet path). Such
+  bodies: a wrapper outside the guard that forwards `is_end_stream` but not `size_hint` (`http_body_util::MapFrame`),
+  and base bodies such as `lambda_http`'s `Body::Empty`. On HTTP/1.x they are never refused for this.
 
 ## Canary locations (optional)
 

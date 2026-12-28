@@ -342,7 +342,12 @@ final class Middleware implements MiddlewareInterface
         }
         $files = [];
         self::flatFiles($request->getUploadedFiles(), '', $files);
-        $info = Globals::build($g, $request->getMethod(), Js::latin1($uri), $headers, $ip, $request->getParsedBody(), $files, $open, $raw);
+        // row 78: a trustworthy "no body" signal for a request with no length headers: SERVER_PROTOCOL HTTP/1.x from the
+        // server params (never getProtocolVersion(), which PSR-7 factories default to '1.1'), or a seekable body, which
+        // the guard read from offset 0 (whatever an earlier reader took, it saw every byte). getSize() === 0 alone is no
+        // signal: a non-seekable pipe-backed stream reports 0 with bytes in it, and after it was drained
+        $info = Globals::build($g, $request->getMethod(), Js::latin1($uri), $headers, $ip, $request->getParsedBody(), $files, $open, $raw,
+            Globals::h1($server['SERVER_PROTOCOL'] ?? null) || ($open !== null && $body->isSeekable()));
         $info['ipSource'] = $ipSource;
         if ($temp !== null) {
             rewind($temp); // the app reads the copy from its first byte

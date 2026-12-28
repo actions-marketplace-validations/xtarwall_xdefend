@@ -67,18 +67,18 @@ impl Sent {
 type Answer = Box<dyn Fn(&Sent, usize) -> Result<Reply, String> + Send + Sync>;
 
 /// Records every POST and answers with `f(sent, n)` (n = how many POSTs to that URL came before). `gate`: while closed,
-/// event POSTs wait (to fill the slots).
+/// event POSTs wait (to fill the slots); `let_through(n)` lets exactly n of them past a closed gate (open, gated POSTs).
 struct Fake {
     sent: Mutex<Vec<Sent>>,
     f: Answer,
-    gate: Arc<(Mutex<bool>, Condvar)>,
+    gate: Arc<(Mutex<(bool, usize)>, Condvar)>,
     active: AtomicUsize,
     peak: AtomicUsize,
 }
 
 impl Fake {
     fn new(f: impl Fn(&Sent, usize) -> Result<Reply, String> + Send + Sync + 'static) -> Arc<Fake> {
-        Arc::new(Fake { sent: Mutex::new(Vec::new()), f: Box::new(f), gate: Arc::new((Mutex::new(true), Condvar::new())), active: AtomicUsize::new(0), peak: AtomicUsize::new(0) })
+        Arc::new(Fake { sent: Mutex::new(Vec::new()), f: Box::new(f), gate: Arc::new((Mutex::new((true, 0)), Condvar::new())), active: AtomicUsize::new(0), peak: AtomicUsize::new(0) })
     }
     fn ok() -> Arc<Fake> {
         Fake::new(|_, _| Ok(Reply { status: 200, ..Default::default() }))
@@ -87,10 +87,15 @@ impl Fake {
         self.sent.lock().unwrap().iter().filter(|s| s.url.ends_with(path)).cloned().collect()
     }
     fn close(&self) {
-        *self.gate.0.lock().unwrap() = false;
+        self.gate.0.lock().unwrap().0 = false;
     }
     fn open(&self) {
-        *self.gate.0.lock().unwrap() = true;
+        self.gate.0.lock().unwrap().0 = true;
+        self.gate.1.notify_all();
+    }
+    /// Lets exactly n gated POSTs (waiting now or arriving later) past the closed gate, one permit each.
+    fn let_through(&self, n: usize) {
+        self.gate.0.lock().unwrap().1 += n;
         self.gate.1.notify_all();
     }
     fn wait_for(&self, path: &str, n: usize) -> Vec<Sent> {
@@ -117,11 +122,15 @@ impl Transport for Fake {
             let a = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(a, Ordering::SeqCst);
             let (m, cv) = &*self.gate;
-            let mut open = m.lock().unwrap();
-            while !*open {
-                open = cv.wait(open).unwrap();
+            let mut g = m.lock().unwrap();
+            while !g.0 {
+                if g.1 > 0 {
+                    g.1 -= 1;
+                    break;
+                }
+                g = cv.wait(g).unwrap();
             }
-            drop(open);
+            drop(g);
             self.active.fetch_sub(1, Ordering::SeqCst);
         }
         (self.f)(&s, n)
@@ -378,6 +387,14 @@ fn the_pull_keeps_its_own_slot_and_waiting_work_gets_slots_in_order() {
     assert_eq!(t.to("/event").len(), 2, "events take max_in_flight - 1 slots");
     rep.pull();
     assert_eq!(t.wait_for("/pull", 1).len(), 1, "the pull never waits behind events");
+    // the slots are handed off in FIFO order, but a thread can be preempted between taking its slot and reaching the
+    // transport, so with the gate wide open the next waiting entry could overtake it (CI flake, W13B-2). Let the two
+    // stalled POSTs end only: their slots go to the next two in the FIFO, which then wait at the closed gate, so the
+    // last two cannot hold a slot (or reach the transport) before both are recorded
+    t.let_through(2);
+    assert_eq!(t.wait_for("/event", 4).len(), 4, "the two freed slots went to the next two waiting entries");
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(t.to("/event").len(), 4, "nothing else holds a slot while those two are stalled");
     t.open();
     assert!(rep.drain(Duration::from_secs(5)));
     let order: Vec<String> = t.to("/event").iter().map(|s| s.json().get("source").unwrap().get("ip").unwrap().as_str().unwrap().to_string()).collect();

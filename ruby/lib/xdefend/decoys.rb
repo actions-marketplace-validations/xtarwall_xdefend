@@ -18,7 +18,7 @@ module XDefend
     WS = Rules::WS_CLASS
     BEARER = Regexp.new("\\A((?:[bB][eE][aA][rR][eE][rR]|[tT][oO][kK][eE][nN]))#{WS}+([^\\n\\r\\u2028\\u2029]+)\\z")
     BASIC = Regexp.new("\\A[bB][aA][sS][iI][cC]#{WS}+([A-Za-z0-9+/=]+)\\z")
-    REPORTER_OPTIONS = %w[report_url reportUrl org_id orgId trip_key tripKey fetch reporter].freeze
+    REPORTER_OPTIONS = %w[report_url reportUrl org_id orgId trip_key tripKey fetch].freeze
 
     # WHERE a canary was planted (operator config, never read from a request), so a hit says where the value was stolen
     # from. A closed list, the same as client.js CANARY_LOCATIONS (docs/CANARY-LOCATIONS.md): anything else is refused
@@ -85,10 +85,14 @@ module XDefend
       Digest::SHA256.hexdigest(value.to_s.dup.force_encoding(Encoding::UTF_8).b)
     end
 
-    def initialize(routes: nil, canaries: nil, records: nil, credential_headers: nil, block_seconds: 0, now: nil, on_error: nil, **o)
+    # reporter: (opt-in, default none = local-only) XDefend::Console::DecoyReporter.new(...) from the xdefend-console gem,
+    # or any object answering trip(decoy_id, request): report() hands each touch to it (python decoys.py, W13C row 79)
+    def initialize(routes: nil, canaries: nil, records: nil, credential_headers: nil, block_seconds: 0, now: nil, on_error: nil, reporter: nil, **o)
       given = o.keys.map(&:to_s) & REPORTER_OPTIONS
-      raise ArgumentError, "xdefend: #{given.join(', ')}: the Ruby decoy guard is local-only; leave them out" unless given.empty?
+      raise ArgumentError, "xdefend: #{given.join(', ')}: belong to the console plug-in: pass reporter: XDefend::Console::DecoyReporter.new(report_url:, org_id:, trip_key:) (gem xdefend-console), or leave them out to answer decoys locally" unless given.empty?
       raise ArgumentError, "xdefend: unknown option(s): #{o.keys.join(', ')}" unless o.empty?
+      raise ArgumentError, "decoy guard: reporter must be XDefend::Console::DecoyReporter.new(...) (an object with trip)" unless reporter.nil? || reporter.respond_to?(:trip)
+      @reporter = reporter
       g = ->(h, k) { h[k] || h[k.to_sym] }
       (routes || []).each { |r| DecoyGuard.refuse_non_canonical_route(g.call(r, "path")) }
       @routes = (routes || []).map { |r| [g.call(r, "path"), g.call(r, "decoyId")] }.to_h
@@ -268,6 +272,18 @@ module XDefend
         r = @canon[k[0..-2]] if r.nil? && k.length > 1 && k.end_with?("/")
       end
       return { "decoyId" => r, "kind" => "route" } unless r.nil?
+      canary_hit(opt)
+    end
+
+    # the canary hit a request presents (the strongest match, inspect_request's fields), whatever its path, or nil. The
+    # live guard asks it for a decoy ROUTE hit (W13C row 79): a route + canary request is reported as both (the route,
+    # then the canary with presented), and the answer stays the route's 404.
+    def canary_of(info)
+      canary_hit(->(k) { info[k].nil? ? info[k.to_sym] : info[k] })
+    end
+
+    # the strongest canary match among the presented credentials, or nil (inspect_request)
+    private def canary_hit(opt)
       unless @canaries.empty?
         best = nil
         best_rank = 3
@@ -300,8 +316,21 @@ module XDefend
       end
     end
 
-    # one touch: blocks the source locally (block_seconds). Returns 0: nothing is sent (local-only).
-    def report(_decoy_id, info = nil)
+    # one touch: blocks the source locally (block_seconds), then hands it to the reporter (when one was given), which
+    # queues it and returns at once. Returns 0. A reporter that raises reaches on_error, never the caller.
+    def report(decoy_id, info = nil)
+      report_local(info)
+    ensure
+      if @reporter
+        begin
+          @reporter.trip(decoy_id, info || {})
+        rescue StandardError => e
+          @on_error.call(e)
+        end
+      end
+    end
+
+    private def report_local(info)
       ip = info && (info["ip"] || info[:ip])
       if ip && @block_ms > 0
         @lock.synchronize do

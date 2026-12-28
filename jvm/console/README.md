@@ -2,14 +2,15 @@
 
 The optional plug-in that connects the XDefend JVM guard (`com.xtarwall:xdefend`) to your Xtarwall console. It is the
 ONLY XDefend JVM code that talks to the network; the guard itself has none. JDK only (`java.net.http`), Java 17+.
-**It needs `com.xtarwall:xdefend` 0.1.11 or later** (the first core release with the `Reporter` interface; 0.1.10 and
-older have none, so pin the core at 0.1.11+ if you declare it yourself).
+**It needs `com.xtarwall:xdefend` 0.1.12 or later** (0.1.11 brought the `Reporter` interface; 0.1.12 adds
+`ReportInfo.withRequest` and `Event.fetchSite()` / `fetchMode()`, which the plug-in calls, so pin the core at 0.1.12+ if
+you declare it yourself).
 
 ```xml
 <dependency>
   <groupId>com.xtarwall</groupId>
   <artifactId>xdefend-console</artifactId>
-  <version>0.1.0</version>
+  <version>0.1.1</version>
 </dependency>
 ```
 

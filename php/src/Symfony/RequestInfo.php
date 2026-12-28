@@ -51,7 +51,9 @@ final class RequestInfo
             }
             return $res;
         };
-        $info = Globals::build($g, $r->getRealMethod(), Js::latin1($uri), $headers, $ip, $r->request->all(), $files, $open, $raw);
+        // row 78: SERVER_PROTOCOL HTTP/1.x = a request with no length headers has no body (Globals::h1)
+        $info = Globals::build($g, $r->getRealMethod(), Js::latin1($uri), $headers, $ip, $r->request->all(), $files, $open, $raw,
+            Globals::h1($r->server->get('SERVER_PROTOCOL')));
         $info['ipSource'] = $ipSource;
         if (!$g->ipOf && $g->proxyHops <= 0) {
             // the shared-store ambiguity check judges the framework's peer (REMOTE_ADDR), never getClientIp(), and a

@@ -22,16 +22,17 @@ use XDefend::Rack, XDefend.create(mode: :observe, reporter: reporter, trap: { sl
   `on_error`, `now`, `transport`.
 - **DecoyReporter**: `trip(decoy_id, {"ip", "headers", "method", "url", ...})` from your decoy route or canary check
   sends a signed touch to `report_url` (retries within 20 s, coalesced per decoy and source, bounded per network).
-  The Ruby live guard never reports a hit itself; a wrapper that checks canaries reports with `presented` and the
-  request's headers (Sec-Fetch-Site / Sec-Fetch-Mode), else the trip carries no `request` and the console always blocks:
-  `info = {"ip" => ip, "headers" => headers, "method" => m, "url" => url}; hit = decoy_guard.inspect_request(info);
-  reporter.trip(hit["decoyId"], XDefend::DecoyGuard.presented(info, hit)) if hit`.
+  Give it to the decoy guard (`XDefend.decoys(routes:, canaries:, reporter: decoy_reporter)`) and, with a console
+  `Reporter` on the live guard, every decoy hit is reported by the guard itself: a canary with `presented` (the header +
+  scheme that presented it) and the request's Sec-Fetch-Site / Sec-Fetch-Mode; a decoy route hit that also presents a
+  canary is reported as both (the answer stays 404). Your own check outside the guard calls
+  `reporter.trip(hit["decoyId"], XDefend::DecoyGuard.presented(info, hit))`.
 - Never in the request path: the guard's calls only queue work for background threads; bounded queues, coalescing and
   per-network shares (5,000 sources, 312 per /24 | /48, 500 per /16 | /32); the pull never waits behind events. No
   environment proxy, no redirects, one deadline (`timeout_ms`) over each whole call (only DNS is left to the system
   resolver: see the last section). Pre-forking servers (Puma cluster, Unicorn): a forked child starts with empty queues.
 
-Requires the core gem with the reporter API (`xdefend` >= 0.1.11). Apache-2.0.
+Requires the core gem with the reporter API (`xdefend` >= 0.1.12). Apache-2.0.
 
 ## A hung DNS lookup and the whole-call deadline, per port
 

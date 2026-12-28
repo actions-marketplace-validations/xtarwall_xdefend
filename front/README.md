@@ -16,9 +16,11 @@ request goes through); block answers a match `403` before it reaches your app, a
 origin forwarder are proxies: they open connections to the **one** upstream you configure, and to nothing else. They
 live here in `front/`, apart from the library files. From the next tagged release, the reverse proxy and forward-auth
 ship in the npm package as the `xdefend-front` command, but `import "@xtarwall/xdefend"` never loads them: the library
-you import still has no network code. They also ship as the image `ghcr.io/xtarwall/xdefend-front`. For the cloud
-adapters (Lambda, Cloud Functions, Azure Functions, the Worker), copy the file you need next to `@xtarwall/xdefend`
-(keep `front/shared.js`, `front/traps.js` and `front/traps-core.js` beside it).
+you import still has no network code. They also ship as the image `ghcr.io/xtarwall/xdefend-front`. From the next
+tagged release the AWS Lambda adapter ships in the npm package too: `import { withXDefend } from
+"@xtarwall/xdefend/front/aws-lambda"` (types included; the forwarder is `@xtarwall/xdefend/front/aws-lambda/forwarder`).
+For the other cloud adapters (Cloud Functions, Azure Functions, the Worker), copy the file you need next to
+`@xtarwall/xdefend` (keep `front/shared.js`, `front/traps.js` and `front/traps-core.js` beside it).
 
 **It complements a cloud WAF; it does not replace one.** AWS WAF, Google Cloud Armor, Azure WAF and Cloudflare's WAF
 filter at the network edge with managed rule sets, bot controls and DDoS protection. XDefend adds XDefend's own rules
@@ -26,11 +28,13 @@ and decoys, in your own process or container, under your control. Run both.
 
 | Piece | Where | What it is |
 |---|---|---|
-| [`proxy/`](#reverse-proxy-any-host) | any host that runs a container or Node 20+ | reverse proxy + Dockerfile + compose example |
+| [`proxy/`](#reverse-proxy-any-host) | any host that runs a container or Node 20+ | reverse proxy + Dockerfile + compose example; [agent honeytokens](#agent-honeytokens-fake-ai-model-api-keys-proxy-only-off-by-default) |
 | [`auth/`](#forward-auth-the-proxy-you-already-run-asks) | behind nginx, Traefik, Caddy or Envoy (tested in CI); another proxy works only if it sends one of these four header shapes | a check endpoint your proxy asks before it forwards (same image, `XDEFEND_FRONT_MODE=auth`) |
 | [`aws-lambda/`](#aws) | AWS Lambda, API Gateway, ALB, CloudFront | `withXDefend(handler)`, an origin forwarder, a Lambda@Edge handler |
-| [`gcp/`](#google-cloud) | Cloud Run, Cloud Functions, GKE | the proxy container as a sidecar; `withXDefend(fn)` for Node functions |
-| [`azure/`](#azure) | Container Apps, App Service, Azure Functions | the proxy container; `withXDefend(handler)` for Node functions (v3 and v4) |
+| [`gcp/`](#google-cloud) | Cloud Run, Cloud Functions, GKE | the proxy container as a sidecar; `withXDefend(fn)` for Node functions; Python and Go wrappers (`python/`, `go/`) |
+| [`azure/`](#azure) | Container Apps, App Service, Azure Functions | the proxy container; `withXDefend(handler)` for Node functions (v3 and v4); Python and Go wrappers (`python/`, `go/`) |
+| [`python/`](#python-and-go-function-wrappers) | Cloud Functions (Functions Framework), Azure Functions | `xdefend_gcp.with_xdefend`, `xdefend_azure.with_xdefend` on the `xdefend` PyPI package |
+| [`go/`](#python-and-go-function-wrappers) | Cloud Functions (Go), Azure Functions custom handlers | `gcp.WithXDefend`, `azure.WithXDefend` on the Go port |
 | [`cloudflare/`](#cloudflare-workers) | Cloudflare Workers | a Worker that guards and forwards to any origin |
 
 ## What every piece logs
@@ -38,7 +42,9 @@ and decoys, in your own process or container, under your control. Run both.
 In observe mode nothing is blocked, so each piece writes **one JSON line per rule match** (stdout, CloudWatch, Workers
 logs): time, rule id, observed or blocked, method, the path **without its query**, and the client IP. Never headers,
 never bodies. Nothing is sent anywhere: the lines stay in your own logs. `XDEFEND_LOG=off` (proxy) or `log: false`
-turns them off.
+turns them off. One exception, opt-in: an [agent honeytoken](#agent-honeytokens-fake-ai-model-api-keys-proxy-only-off-by-default)
+hit is answered `401` in observe mode too, and its `decoy_hit` line carries header names and the values of client and
+SDK headers (never a credential).
 
 ## Client IP: read this before block mode
 
@@ -213,11 +219,45 @@ settings (a typo such as `XDEFEND_TRIPWIRE_MARKER`) stops it too, naming it. Not
 
 The function wrappers refuse the tripwire, honey records and strict uploads because they hand the request to your code
 in the same process: they never see the response as it is sent, and the platform has parsed the body before them. Run the
-proxy container for those. The Node wrappers also take `opts.env` (an object with the same names) in place of
+proxy container for those. The Python wrappers also refuse `response_tripwire` passed in code (`ValueError` when the
+function is wrapped). The Node wrappers also take `opts.env` (an object with the same names) in place of
 `process.env`; `guardOptions` passed in code still win over the environment.
 
 The image: official Node 24 LTS slim (Debian), pinned by digest, runs as the `node` user, no `npm install` (no dependencies),
 a `HEALTHCHECK` on the health path.
+
+### Agent honeytokens: fake AI-model API keys (proxy only, off by default)
+
+Plant a fake OpenAI- or Anthropic-shaped API key where an intruder or a rogue agent hunts for keys (a `.env` in a
+repository, a CI variable, a config file, an unused vault entry). When anyone presents it to **your** proxy (the front
+door in front of your own AI gateway, or any app), the request is answered `401` with the vendor's own bad-key answer,
+**never forwarded**, and one line is logged:
+
+```json
+{"xdefend":"decoy_hit","trap":"honeytoken","token":{"kind":"openai","id":"3f9a0c1d2e4b","where":"header:authorization"},"status":401,"method":"POST","path":"/v1/chat/completions","ip":"203.0.113.9","fingerprint":{"headerOrder":["host","user-agent","x-stainless-lang","authorization"],"headers":{"user-agent":"OpenAI/Python 1.55.0","x-stainless-lang":"python"},"http":"1.1","tls":null,"ja4":null,"timing":{"receivedAt":"...","connectionAgeMs":12,"requestsOnConnection":1}}}
+```
+
+```sh
+export XDEFEND_HONEYTOKEN_SECRET="$(openssl rand -base64 48)"    # 32+ characters; keep it like any secret
+npx xdefend-front mint-honeytoken openai      # or anthropic: prints {"kind","id","key"}; note where you plant each id
+```
+
+- **Nothing is stored.** Each key carries a 128-bit HMAC-SHA256 tag under your secret over its random bytes; every byte
+  looks random (no fixed marker). A real key, a guessed one, or one minted under another secret fails the tag and is
+  forwarded untouched. Rotate with `XDEFEND_HONEYTOKEN_PREVIOUS` (old secrets, comma-separated, still honoured).
+- **Where it looks:** every request header value (`Authorization: Bearer`, the decoded credential of
+  `Authorization: Basic`, `x-api-key`, `api-key`, cookies, `Sec-WebSocket-Protocol` as OpenAI Realtime sends it, any
+  other) and the request target (query string, each valid `%XX` escape decoded on its own), the first 16 KB of each, on
+  ordinary requests and on WebSocket upgrade handshakes alike (a hit on a handshake is answered `401` and never
+  tunnelled). Not request bodies.
+- **The fingerprint:** header names in the order sent (a client library's signature), the values of client and SDK
+  headers only (`user-agent`, `accept*`, `x-stainless-*`, `anthropic-version`, `openai-organization`, ...; never
+  `authorization`, `x-api-key` or `cookie`), the HTTP version, TLS protocol / cipher / ALPN / SNI when the proxy itself
+  terminates TLS, and the connection's age and request count. JA4: Node cannot see a TLS ClientHello, so set
+  `XDEFEND_HONEYTOKEN_JA4_HEADER` to the header a front end you run writes it into (for example a load balancer that
+  computes JA4), and only when that front end overwrites any client-sent copy. The key is never logged: its kind and
+  id are.
+- It answers in observe and block mode alike (a presented honeytoken is never a false positive under your own secret).
 
 ## Forward-auth: the proxy you already run asks
 
@@ -234,8 +274,9 @@ Or without Docker: `XDEFEND_FRONT_MODE=auth XDEFEND_AUTH_PROXY=caddy XDEFEND_TRU
 (from the next tagged release), or from a checkout `XDEFEND_AUTH_PROXY=caddy XDEFEND_TRUSTED_PROXIES=loopback node front/auth/server.js`.
 
 **What it checks: the path, the query, the headers and the decoys. Not the body.** Proxies do not send the request
-body to an auth endpoint, so body rules (SQL injection or SSRF in a JSON body, and so on) never run in this mode. For
-those, use the [reverse proxy](#reverse-proxy-any-host) or an in-app version.
+body to an auth endpoint, so body rules (SSRF in a JSON body, for example) never run in this mode. For those, use the
+[reverse proxy](#reverse-proxy-any-host) or an in-app version. (The `sqli.*` rules read the URL only, path and query, so
+they run here too.)
 
 | Setting | Meaning |
 |---|---|
@@ -337,7 +378,7 @@ Examples, each a `docker compose` with the proxy, XDefend and a stand-in app, in
 **Node.js Lambda behind API Gateway (REST or HTTP API), a function URL, or an ALB:**
 
 ```js
-import { withXDefend } from "./front/aws-lambda/index.js";   // next to @xtarwall/xdefend in your bundle
+import { withXDefend } from "@xtarwall/xdefend/front/aws-lambda";   // npm i @xtarwall/xdefend (or copy front/aws-lambda/index.js)
 export const handler = withXDefend(async (event, context) => {
   return { statusCode: 200, body: "hello" };
 }, { mode: "block" });                                        // or XDEFEND_MODE in the environment
@@ -346,8 +387,9 @@ export const handler = withXDefend(async (event, context) => {
 A match in block mode gets `403` in the event's own response shape (ALB with multi-value headers too); your handler
 never runs. Async handlers only.
 
-**Any backend (EC2, ECS, on-premises, another cloud, any language): the origin forwarder.** Deploy
-`front/aws-lambda/forwarder.js` (handler `forwarder.handler`) behind API Gateway, an ALB or a function URL, with
+**Any backend (EC2, ECS, on-premises, another cloud, any language): the origin forwarder.** Deploy a one-line
+`forwarder.mjs` (`export { handler } from "@xtarwall/xdefend/front/aws-lambda/forwarder";`, handler
+`forwarder.handler`) or the file `front/aws-lambda/forwarder.js` itself behind API Gateway, an ALB or a function URL, with
 `XDEFEND_UPSTREAM=https://your-backend.example.com`. It guards, then forwards what passes to that origin and returns its
 answer (redirects passed back, binary bodies base64, cookies per event shape). Lambda's payload limits apply (6 MB),
 so for large uploads or streaming use the container in ECS / Fargate / App Runner instead. On an HTTP API stage other
@@ -357,7 +399,7 @@ than `$default`, the path API Gateway hands over starts with the stage name, and
 itself; the handler only returns the request or a `403`:
 
 ```js
-import { createEdgeHandler } from "./front/aws-lambda/index.js";
+import { createEdgeHandler } from "@xtarwall/xdefend/front/aws-lambda";
 export const handler = createEdgeHandler({ mode: "block" });  // Lambda@Edge has no environment variables: options in code
 ```
 
@@ -400,6 +442,48 @@ app.http("api", { handler: withXDefend(async (request, context) => ({ body: "hel
 v4 bodies are read from `request.clone()` (the first `maxBody` bytes only), so your handler still gets the whole body. For a v3 function, wrap the
 `(context, req)` handler the same way; a blocked request gets its answer in `context.res`.
 
+## Python and Go function wrappers
+
+The same front door for functions written in Python or Go, on the ports' own guards (same rules, decoys and body
+policy as the in-app guards): a match in block mode is answered and your function never runs; the body the guard read
+is put back; client forwarding headers are removed (X-Forwarded-Proto kept) and X-Forwarded-For / X-Real-IP set to the
+IP the guard used. Mode from `XDEFEND_MODE`, rules off from `XDEFEND_DISABLE`.
+
+```python
+# Google Cloud Functions (Python): pip install xdefend functions-framework; copy front/python/xdefend_gcp.py and _xdefend_front.py
+import functions_framework
+from xdefend_gcp import with_xdefend
+
+@functions_framework.http
+@with_xdefend(mode="block")          # right under @http; trust_proxy=2 behind an external Application Load Balancer
+def hello(request):
+    return "hello"
+
+# Azure Functions (Python, v1 or v2 model, sync or async): pip install xdefend azure-functions; copy xdefend_azure.py and _xdefend_front.py
+import azure.functions as func
+from xdefend_azure import with_xdefend
+app = func.FunctionApp()
+
+@app.route(route="hello")
+@with_xdefend(mode="block")          # the request is found among the arguments; the signature is kept for the worker
+def hello(req: func.HttpRequest) -> func.HttpResponse:
+    return func.HttpResponse("hello")
+```
+
+```go
+// Google Cloud Functions (Go) and Azure Functions custom handlers ("enableForwardingHttpRequest": true)
+import (
+	xdgcp "github.com/xtarwall/xdefend/front/go/gcp"
+	xdaz "github.com/xtarwall/xdefend/front/go/azure"
+)
+func init() { functions.HTTP("Hello", xdgcp.WithXDefend(hello, nil)) }        // right-most X-Forwarded-For entry
+// http.HandleFunc("/api/hello", xdaz.WithXDefend(hello, nil))                // right-most entry, ":port" dropped
+```
+
+Client IP: Cloud Functions read the right-most X-Forwarded-For entry (Google's front end appends the caller;
+`trust_proxy` / `ProxyHops` 2 behind an external load balancer, or `XDEFEND_TRUST_PROXY`); Azure reads the right-most
+entry and drops its `:port`. The Go module `github.com/xtarwall/xdefend/front/go` is tagged `front/go/vX.Y.Z` at release.
+
 ## Cloudflare Workers
 
 [`cloudflare/worker.js`](cloudflare/worker.js) guards, then forwards to `XDEFEND_ORIGIN` (any host, any language). With
@@ -438,7 +522,17 @@ first 64 KB from a clone; `XDEFEND_INSPECT_BODY=0` turns it off; `XDEFEND_MAX_BO
   client forwarding header reaching any origin or handler;
 - the Lambda adapters on fixture events shaped after AWS's documented examples (REST, HTTP API, ALB single and
   multi-value, CloudFront viewer request) with a fake `fetch`;
+- the Lambda adapters inside AWS's own Lambda Node.js 22 runtime image with the Runtime Interface Emulator, installed
+  from the packed npm tarball (`scripts/front-lambda-rie.sh`, CI job `lambda-emulator`; no AWS account):
+  `withXDefend` passes an HTTP API event and answers a `/.env` probe and a SQL injection probe `403` without running
+  the handler, the origin forwarder forwards a pass to a stand-in origin on a local docker network and never a probe,
+  and the Lambda@Edge handler hands a request back or answers `403`;
 - the Cloud Functions and Azure Functions (v3, v4) wrappers on fake requests;
+- the Python wrappers through the real Functions Framework (`functions_framework.create_app` and its Flask test
+  client) and with `azure-functions`' own `HttpRequest` / `HttpResponse` (sync, async, the request passed by keyword
+  as the worker does); the Go wrappers over a real `net/http` server (CI job `function-wrappers`): a pass with the
+  forwarding rewrite, a 70 KB body handed on whole, and a `/.env` probe, a SQL injection probe in the query and a
+  cloud-metadata URL in a JSON body answered `403` without running the function;
 - the Worker with a fake `fetch`;
 - `front/test/auth.test.js`: forward-auth with each proxy's header shape (allow, block, observe), checks from an
   untrusted address, another proxy's header a client added, missing or doubled headers, routing-override headers
@@ -454,6 +548,8 @@ get `403`; an encoded dot segment, a double slash and a path parameter are denie
 the stand-in app (`examples/front/app.py`) reports that none of the routing-override headers reached it; last,
 with XDefend stopped, each proxy answers its fail-closed status (nginx and Traefik `500`, Caddy `502`, Envoy `403`).
 
-**Not tested by us against real cloud accounts:** the Lambda deployments, Lambda@Edge on a real distribution, Cloud
-Run, Container Apps, App Service, Azure Functions hosting and Cloudflare deployment. The deploy examples are starting
+**Not tested by us against real cloud accounts:** the Lambda deployments behind real API Gateway, function URLs
+and ALBs (the emulator run above is AWS's runtime, not its front ends), Lambda@Edge on a real distribution, Cloud
+Run, Container Apps, App Service, Azure Functions hosting (Node, Python and Go custom handlers; the Azure Functions
+Core Tools host was not run either), Cloud Functions hosting for Python and Go, and Cloudflare deployment. The deploy examples are starting
 points to adapt, and the client-IP notes for each platform should be checked on yours.

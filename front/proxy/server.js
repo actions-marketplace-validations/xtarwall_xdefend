@@ -67,6 +67,9 @@ try {
     guardOptions: { disable: parseList(env.XDEFEND_DISABLE), ...traps.guardOptions },
     tripwire: traps.tripwire,
     honey: traps.honey,
+    // agent honeytokens: off unless XDEFEND_HONEYTOKEN_SECRET is set (32+ characters); _PREVIOUS = older secrets still honoured
+    honeytokens: env.XDEFEND_HONEYTOKEN_SECRET ? { secret: env.XDEFEND_HONEYTOKEN_SECRET, previous: parseList(env.XDEFEND_HONEYTOKEN_PREVIOUS),
+      ja4Header: env.XDEFEND_HONEYTOKEN_JA4_HEADER || undefined } : null,
     onError: (e) => console.error(`xdefend: ${e && e.message ? e.message : e}`),
   });
 } catch (e) {
@@ -77,7 +80,7 @@ try {
 const port = num(env.XDEFEND_PORT, num(env.PORT, 8080));
 const host = env.XDEFEND_HOST || "0.0.0.0";
 proxy.server.listen(port, host, () => {
-  console.log(JSON.stringify({ t: new Date().toISOString(), xdefend: "listening", port: proxy.server.address().port, upstream: proxy.upstream, mode: proxy.guard.mode(), traps: traps.summary }));
+  console.log(JSON.stringify({ t: new Date().toISOString(), xdefend: "listening", port: proxy.server.address().port, upstream: proxy.upstream, mode: proxy.guard.mode(), traps: traps.summary, honeytokens: !!env.XDEFEND_HONEYTOKEN_SECRET }));
 });
 
 let stopping = false;

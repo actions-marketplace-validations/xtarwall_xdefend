@@ -279,7 +279,7 @@ new Options().OnEvent(e => decoys.Trip(e));   // or decoys.Trip(decoyId, new Dec
   trickles its body is cut off at `TimeoutMs`, default 3 s), at most 1 MB + 1 byte read. Pass your own `ITransport` to
   replace it. Settings are checked: https only (plain http only to localhost / 127.0.0.1 / [::1]), no user-info, an org
   UUID, a trip key of at least 32 bytes; `Attach` refuses a second guard.
-- Needs the core with the `IReporter` API (`Xtarwall.XDefend` 0.1.11 or later).
+- Needs the core with the `IReporter` API and the `Event` request fields (`Xtarwall.XDefend` 0.1.12 or later).
 
 **Mount the guard outermost** (0.1.10 item 21): before any middleware, filter or handler code that reads the request body. An in-app guard sees only the body bytes still unread when it runs. A chunked body (no Content-Length) that earlier code partly read cannot be told from a short body: the guard inspects only the rest and has no way to know bytes are missing, so a slammed body-reading rule cannot refuse it either.
 

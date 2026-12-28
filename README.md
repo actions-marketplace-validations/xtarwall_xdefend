@@ -661,12 +661,12 @@ On Maven Central as `com.xtarwall:xdefend`:
 <dependency>
   <groupId>com.xtarwall</groupId>
   <artifactId>xdefend</artifactId>
-  <version>0.1.11</version>
+  <version>0.1.12</version>
 </dependency>
 ```
 
 ```kotlin
-implementation("com.xtarwall:xdefend:0.1.11") // Gradle
+implementation("com.xtarwall:xdefend:0.1.12") // Gradle
 ```
 
 Or build it from `jvm/` with `mvn install`.
@@ -1343,7 +1343,10 @@ Each port's own README has the full detail; the residuals below are copied from 
   A clean, non-empty body in an undecodable charset gets `reason: "charset"`, a clean 206 / `Content-Range` body
   `reason: "partial"`, a delivered response with an `X-Accel-Redirect` / `X-Sendfile` / `X-LiteSpeed-Location` /
   `X-Lighttpd-Send-File` header `reason: "offload"` (its own body still scanned). Left: in `express()`, `req.rawHeaders` / `req.headersDistinct` keep the
-  client's `Range` / `Accept-Encoding`; a Worker scan is bounded to 1 s (`scan_timeout`). Details below.
+  client's `Range` / `Accept-Encoding`; a Worker scan is bounded to 1 s (`scan_timeout`). Fail open or fail closed
+  is your explicit choice there: `onTimeout: "open"` (the default: a slow scan never takes the site down) delivers a
+  timed-out response unscanned, `"closed"` refuses it with `403` like a hit, and every timeout emits a
+  `response_tripwire` event with reason `scan_timeout` in both (`test/defend-tripwire.test.js`). Details below.
 - **Python** — `create_guard(response_tripwire={"markers": [...]})`, then `guard.asgi(app)` or `guard.wsgi(app)`; in
   Django `settings.XDEFEND = {"response_tripwire": {"markers": [...]}}` with `XDefendMiddleware`. Scans what ASGI
   `send` carries, the WSGI body iterable (and the legacy `write()`), Django's `content` or first `streaming_content`
@@ -1353,8 +1356,12 @@ Each port's own README has the full detail; the residuals below are copied from 
   `offload`, and the Python-only `file` (an app that sends a pathsend anyway), `async` and
   `unscanned` (a body sent before the head). Compression: Django lists `GZipMiddleware` ABOVE `XDefendMiddleware` (with
   the tripwire on, the middleware refuses to start otherwise). Under ASGI the middleware runs async, so a Django async
-  streaming response is held in block mode (up to `maxScan`) and counted in observe mode. Left: under WSGI a block-mode
-  async streaming response is delivered with `not_scannable` (`async`); `on_timeout` has no effect.
+  streaming response is held in block mode (up to `maxScan`) and counted in observe mode. Known limit (kept on purpose,
+  W13C): under WSGI a block-mode async streaming response is delivered with `not_scannable` (`async`), every time, because
+  the synchronous middleware cannot await the stream, and pulling its first chunks through a second event loop would
+  split one async generator across loops (a database cursor or lock bound to the first loop breaks); run Django under
+  ASGI, where it is held and refused. `on_timeout` has no effect. Fail-open choice (Rules 2): a response the Python
+  guard cannot scan is delivered, never refused on that ground alone, and always emits a `not_scannable` event.
 - **Go** — `xdefend.New(xdefend.Options{ResponseTripwire: &xdefend.ResponseTripwire{Markers: []string{...}}})`, then
   `g.Middleware`. Scans as UTF-8, in the Content-Type charset (ISO-8859-1 / US-ASCII, windows-1252, UTF-16, UTF-32) and
   as UTF-16 after a byte-order mark; any other named charset is read as UTF-8 only. `Flush()` in block mode scans what is
@@ -1366,8 +1373,11 @@ Each port's own README has the full detail; the residuals below are copied from 
   `pass, w2, r2, done := g.CheckWrap(w, r)`, then `defer done()` (always, even with the tripwire off: it also closes
   the spooled copy of a large multipart body) and run the handler on `w2` / `r2` (the same scan as `Middleware`); write
   the whole response, error pages included, before `done` runs (echo: `if err := next(c); err != nil { c.Error(err) };
-  return nil`). Call `done` only after the handler has finished writing: `done` sends any status the handler left deferred, and in block mode `w2` is then finished, so a later `WriteHeader` / `Write` / `Flush` (also after a panicking handler's `done`) is never delivered (`Write` returns `xdefend.ErrWriteAfterDone`; one response_tripwire event with action `late_write_refused` per response, one `OnError` warning per guard); mount a recovery middleware inside the guard. In block mode a panicking handler's staged headers (Content-Encoding, Set-Cookie, offload headers ...) are dropped (observe mode keeps them, as without the tripwire). In block mode a panicking handler with nothing yet on the wire gets a bodyless 500 committed on `w` (never an implicit empty 200; a client disconnect, `http.ErrAbortHandler`, gets none); echo: keep `c.Response().Writer = w2` on a panic unwind too (never hand the plain `w` back): an outer `Recover`'s page is then refused (one `late_write_refused` event) and the client keeps that bodyless 500, while a page written on the plain writer is never scanned and would deliver a panic message that carries a decoy value with no event (the doc comment on `CheckWrap` has the lines). `done` must be the deferred function itself (`defer done()`, never `defer func() { done() }()`: wrapped, its `recover()` sees no panic and the half-written page goes out under a 200). With `Middleware`, a recovery middleware mounted outside the guard answers a panic on the plain writer, unscanned: mount it inside the guard, or never echo the panic value. Observe mode still scans, records and forwards a late write. Left: plain `Check` cannot see the response, so with the option set every request it lets through
-  gets a not_scannable event with reason `"unscanned"` (and one `OnError` warning); `OnTimeout` has no effect.
+  return nil`). Call `done` only after the handler has finished writing: `done` sends any status the handler left deferred, and in block mode `w2` is then finished, so a later `WriteHeader` / `Write` / `Flush` (also after a panicking handler's `done`) is never delivered (`Write` returns `xdefend.ErrWriteAfterDone`; one response_tripwire event with action `late_write_refused` per response, one `OnError` warning per guard); mount a recovery middleware inside the guard. In block mode a panicking handler's staged headers (Content-Encoding, Set-Cookie, offload headers ...) are dropped (observe mode keeps them, as without the tripwire). In block mode a panicking handler with nothing yet on the wire gets a bodyless 500 committed on `w` (never an implicit empty 200; a client disconnect, `http.ErrAbortHandler`, gets none); echo: keep `c.Response().Writer = w2` on a panic unwind too (never hand the plain `w` back): an outer `Recover`'s page is then refused (one `late_write_refused` event) and the client keeps that bodyless 500, while a page written on the plain writer is never scanned and would deliver a panic message that carries a decoy value with no event (the doc comment on `CheckWrap` has the lines). `done` must be the deferred function itself (`defer done()`, never `defer func() { done() }()`: wrapped, its `recover()` sees no panic and the half-written page goes out under a 200). With `Middleware`, a recovery middleware mounted outside the guard answers a panic on the plain writer, unscanned: mount it inside the guard, or never echo the panic value. Observe mode still scans, records and forwards a late write. Known limit, by design: plain `Check` returns its
+  decision before the handler runs and never holds the `ResponseWriter`, so it cannot see the response; with the option
+  set every request it lets through gets a not_scannable event with reason `"unscanned"` (and one `OnError` warning),
+  never a silent pass (`go/tripwire_rf2_test.go` `TestTripwireCheckIsNeverSilent`); scan with `CheckWrap` or
+  `Middleware`. `OnTimeout` has no effect: the Go scan is bounded by `MaxScan` bytes, never by a timer.
 - **Java / Kotlin (Jakarta Servlet)** — `XDefend.create(new Options().mode(Mode.BLOCK).responseTripwire(List.of(...)))`
   in an `XDefendFilter`. Scans the servlet output stream and writer (the writer encodes straight into the byte path, so a
   flush, a reset or the end sees exactly what was printed), as UTF-8 and in the response's charset; a flush
@@ -1387,22 +1397,30 @@ Each port's own README has the full detail; the residuals below are copied from 
   listener added before `doFilter` returns), and observe mode counts and records it when the cycle completes;
   an async `dispatch()`, non-blocking output (`setWriteListener`) and an async context the guard did not hand out go
   live with `not_scannable` reason `async` (what is held is decided first, and a delivered marker is recorded when the
-  cycle completes). No reactive (WebFlux) adapter exists.
+  cycle completes; `TripwireAsyncXd022Test`). Known limit, and why: a `dispatch()` hands the response to another
+  dispatch the container runs outside this filter call (registered for `ASYNC`, the filter sees that dispatch as its own
+  request); non-blocking output is written only when the container's `isReady()` says so, and holding it would break
+  that contract and stall the app's write loop; an async context the app started on its own wrappers
+  (`startAsync(req, res)`) writes past the guard's wrapper. Each is delivered with the event every time (fail open,
+  never silent, Rules 2). No reactive (WebFlux) adapter exists.
 - **PHP** — `XDefend::create(['responseTripwire' => ['markers' => [...]]])`; plain PHP via `Globals::guard([...])` first
   in `index.php`, or the PSR-15 / Laravel / Symfony adapters. Scans an output buffer (plain PHP), the handler's response
   body (PSR-15) or the Response before it is sent (Laravel, Symfony), as UTF-8 and in the declared charset. Compression:
   mount `ob_gzhandler` / compression OUTSIDE the guard. `prepend.php` turns it on from the environment
   (`XDEFEND_TRIPWIRE_MARKERS` or `_FILE`, `XDEFEND_TRIPWIRE_MAX_SCAN`, `XDEFEND_TRIPWIRE_ON_TIMEOUT`, the front door's
-  rules). Left: `getallheaders()` still shows the client's `Range` / `Accept-Encoding`; a plain `flush()` without
-  `ob_flush()` does not release held bytes in block mode; an app that removes the guard's buffer
+  rules). Known limits (kept on purpose, W13C, each with why): `getallheaders()` still shows the client's `Range` /
+  `Accept-Encoding` (PHP builds it from the request as received and gives no way to rewrite it; the guard hides them
+  from `$_SERVER` and asks for `identity`); a plain `flush()` without `ob_flush()` does not release held bytes in block
+  mode (the bytes stay in the guard's buffer, so this fails safe: later, never unscanned); an app that removes the guard's buffer
   (`while (ob_get_level()) ob_end_clean(); readfile($f);`) sends what follows unscanned, with a `not_scannable` event
-  (use PSR-15 / Laravel / Symfony for download routes); a non-readable PSR-15 body, or one whose read throws, is
-  `not_scannable` (`stream`) (a marker in the head read before the throw is refused in block mode; a non-seekable one is scanned with no StreamFactory, a non-seekable event stream counted as
+  (PHP has no hook once an output buffer is gone; use PSR-15 / Laravel / Symfony for download routes); a non-readable
+  PSR-15 body, or one whose read throws, is `not_scannable` (`stream`) (the guard cannot read it without consuming it) (a marker in the head read before the throw is refused in block mode; a non-seekable one is scanned with no StreamFactory, a non-seekable event stream counted as
   it is read; what an app writes through `php://output` or its own `ob_start` callback passes the guard's buffer); mount error middleware INSIDE the guard so error pages are scanned. A Symfony / Laravel
   `StreamedResponse` is scanned: its callback runs inside the guard's buffer (block mode holds the first `maxScan` bytes
   and refuses before anything is sent), judged by the headers and status it has when the callback runs. After a
   refusal, output the app writes later is discarded (the body is exactly `Forbidden`). A charset, `Content-Encoding` or
-  offload header staged after the first write still counts at the decision. A clean 206 / `Content-Range` body is
+  offload header staged after the first write still counts at the decision. Fail-open choice (Rules 2): a response the
+  PHP guard cannot scan is delivered, never refused on that ground alone, and always emits a `not_scannable` event. A clean 206 / `Content-Range` body is
   `not_scannable` (`partial`), as is an offloaded one (`offload`); block mode hides `Range` / `If-Range` /
   `Accept-Charset`, removes charset parameters from `Accept` and asks for `identity`.
 - **Ruby** — `use XDefend::Rack, response_tripwire: { markers: [...] }` (Rack, Rails, Sinatra). Holds the body's parts
@@ -1429,7 +1447,8 @@ Each port's own README has the full detail; the residuals below are copied from 
   parameters from `Accept` and asks for `identity`. The actix-web middleware (`xdefend::actix::XDefend`) runs the same
   scan on any `MessageBody`, streaming bodies included (held up to `max_scan`, never more), and on the page actix
   renders for an inner service's `Err` (`e.error_response()`, called once: a marker is refused 403, a clean
-  error is answered with exactly the rendering that was scanned). Left: `on_timeout` has no effect.
+  error is answered with exactly the rendering that was scanned; `rust/tests/actix_tripwire.rs`). Known limit:
+  `on_timeout` has no effect, as the tower and actix scans are bounded by `max_scan` bytes, never by a timer.
 - **.NET (ASP.NET Core)** — `builder.Services.AddXDefend(o => o.Mode(Mode.Block).ResponseTripwire(new[] { ... }))`.
   Scans `Response.Body`, `Response.BodyWriter`, `SendFileAsync` and `CompleteAsync` (and error pages written by an
   exception handler inside the guard), as UTF-8 and in a charset .NET decodes (UTF-16, UTF-32, ISO-8859-1); an explicit

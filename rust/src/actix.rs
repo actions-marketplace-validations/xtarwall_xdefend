@@ -124,6 +124,14 @@ where
                 has_body,
             };
             let mut ins = Inspection::new(guard.clone(), head, Some(actix_reader));
+            // W13B (list 57, row 78): actix-http hands EVERY HTTP/2 request a Payload::H2, even one whose HEADERS frame
+            // ended the stream (h2/dispatcher.rs), so Payload::None on HTTP/2 can only mean an earlier middleware took the
+            // payload: a trustworthy "consumed before the guard" signal that needs no header evidence (an HTTP/2 client
+            // can omit Content-Type and Transfer-Encoding). HTTP/1.x keeps the header rule (no length and no
+            // Transfer-Encoding = no body by RFC 9112).
+            if matches!(payload, Payload::None) && req.version() >= actix_web::http::Version::HTTP_2 {
+                ins.body_taken_upstream();
+            }
             let (mut ended, mut err): (bool, Option<PayloadError>) = (!has_body, None);
             if ins.wants_body() {
                 loop {

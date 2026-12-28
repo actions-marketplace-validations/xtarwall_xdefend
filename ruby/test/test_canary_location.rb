@@ -231,4 +231,105 @@ class TestCanaryLocation < Minitest::Test
     end
   end
 
+  # conformance/decoy-route-canary-cases.json (W13C row 79, list 58): a decoy route hit that also presents a canary
+  # carries it as "canary"; a live guard with a console reporter reports both touches, a canary with presented*
+  class RcTrips
+    attr_reader :trips
+    def initialize = @trips = []
+    def trip(id, req) = @trips << [id, req["presentedHeader"], req["presentedScheme"]]
+  end
+
+  class RcConsole
+    def attach(_s) = nil
+    def event(*) = nil
+    def tick = nil
+    def pull = nil
+    def drain(*) = true
+  end
+
+  def test_w13c_route_canary_vectors
+    rc = JSON.parse(File.read(File.expand_path("../../conformance/decoy-route-canary-cases.json", __dir__)))
+    canaries = rc["defaults"]["canaries"].map { |c| { "decoyId" => c["decoyId"], "sha256" => c["sha256"] } }
+    rc["cases"].each do |c|
+      info = { "method" => "GET", "url" => c["path"], "headers" => c["headers"], "ip" => "203.0.113.9" }
+      got = XDefend.decoys(routes: rc["defaults"]["routes"], canaries: canaries).inspect_request(info.dup)
+      if c["hit"].nil?
+        assert_nil got, c["id"]
+      else
+        assert_equal c["hit"], c["hit"]["kind"] == "route" ? got : got.slice("decoyId", "kind"), c["id"] # a route hit's fields are unchanged
+      end
+      also = XDefend.decoys(routes: rc["defaults"]["routes"], canaries: canaries).canary_of(info.dup)
+      if c["canary"].nil?
+        assert(also.nil? || got.nil? || got["kind"] == "canary", "#{c['id']}: canary")
+      else
+        assert_equal c["canary"], also.slice("decoyId", "header", "scheme"), c["id"]
+      end
+      # the live guard: with a console reporter every touch reaches the decoy guard's reporter, in order
+      rep = RcTrips.new
+      g = XDefend.create(reporter: RcConsole.new, hints: false, rate_limit: false, mode: "block",
+                         decoys: XDefend.decoys(routes: rc["defaults"]["routes"], canaries: canaries, reporter: rep))
+      d = g.decide(info.dup)
+      assert_equal c["trips"], rep.trips, "#{c['id']}: trips"
+      assert_equal 404, d["respond"]["status"], "#{c['id']}: a route hit stays the route's 404" if c["hit"] && c["hit"]["kind"] == "route"
+      # local-only mode (no console reporter): nothing is reported
+      rep2 = RcTrips.new
+      XDefend.create(hints: false, rate_limit: false, decoys: XDefend.decoys(routes: rc["defaults"]["routes"], canaries: canaries, reporter: rep2)).decide(info.dup)
+      assert_equal [], rep2.trips, "#{c['id']}: local-only"
+    end
+  end
+
+  def test_w13c_decoy_reporter_option
+    # the raw console options still belong to the console plug-in; reporter: needs trip
+    assert_raises(ArgumentError) { XDefend.decoys(report_url: "https://x") }
+    assert_raises(ArgumentError) { XDefend.decoys(reporter: Object.new) }
+    # a reporter that raises reaches on_error, never the caller; the local block still holds
+    errs = []
+    bad = Class.new { def trip(*) = raise("boom") }.new
+    dg = XDefend.decoys(routes: [{ "decoyId" => "d", "path" => "/x" }], block_seconds: 60, reporter: bad, on_error: ->(e) { errs << e.message })
+    assert_equal 0, dg.report("d", { "ip" => "203.0.113.7" })
+    assert_equal ["boom"], errs
+    assert dg.blocked?("203.0.113.7")
+  end
+  # W13C-F (REVIEW-XD-PR124 MEDIUM 3): a canary check that raises (a Regexp timeout included) never suppresses the route report
+  def test_w13cf_raising_canary_of_still_reports_the_route_first
+    [XDefend::Rules::TIMEOUT_ERROR, RuntimeError].each do |klass|
+      rep = RcTrips.new
+      dg = XDefend.decoys(routes: [{ "decoyId" => "rc-route", "path" => "/admin-old" }], reporter: rep)
+      dg.define_singleton_method(:canary_of) { |_| raise klass, "canary boom" }
+      errs = []
+      g = XDefend.create(reporter: RcConsole.new, hints: false, rate_limit: false, mode: "block", decoys: dg, on_error: ->(e) { errs << e.message })
+      d = g.decide({ "method" => "GET", "url" => "/admin-old", "headers" => { "authorization" => "Bearer x" }, "ip" => "203.0.113.9" })
+      assert_equal 404, d["respond"]["status"], klass.name
+      assert_equal [["rc-route", nil, nil]], rep.trips, "#{klass.name}: the route trip still arrives"
+      assert_includes errs, "canary boom", klass.name
+    end
+  end
+  # W13C-F (REVIEW-XD-PR124 LOWs): honey_read reports only with a console reporter (as decide); a block_ip raise
+  # never skips the report
+  def test_w13cf_honey_read_reports_only_with_a_console_reporter
+    info = { "method" => "GET", "url" => "/orders/7", "headers" => {}, "ip" => "203.0.113.9" }
+    rep = RcTrips.new
+    g = XDefend.create(reporter: RcConsole.new, hints: false, rate_limit: false, mode: "block",
+                       decoys: XDefend.decoys(records: [{ "ref" => "r1", "decoyId" => "honey-1" }], reporter: rep))
+    assert_equal({ "decoyId" => "honey-1" }, g.honey_read("r1", info.dup))
+    assert_equal [["honey-1", nil, nil]], rep.trips
+    # local-only (no console reporter on the live guard): nothing is reported; the decoy guard's own block still holds
+    rep2 = RcTrips.new
+    dg2 = XDefend.decoys(records: [{ "ref" => "r1", "decoyId" => "honey-1" }], block_seconds: 60, reporter: rep2)
+    g2 = XDefend.create(hints: false, rate_limit: false, decoys: dg2)
+    assert_equal({ "decoyId" => "honey-1" }, g2.honey_read("r1", info.dup))
+    assert_equal [], rep2.trips, "local-only reports nothing"
+    assert dg2.blocked?("203.0.113.9"), "the decoy guard's local block holds"
+  end
+
+  def test_w13cf_honey_read_block_ip_raise_still_reports
+    rep = RcTrips.new
+    errs = []
+    g = XDefend.create(reporter: RcConsole.new, hints: false, rate_limit: false, mode: "block", on_error: ->(e) { errs << e.message },
+                       decoys: XDefend.decoys(records: [{ "ref" => "r1", "decoyId" => "honey-1" }], reporter: rep))
+    g.define_singleton_method(:block_ip) { |*| raise "block boom" }
+    assert_equal({ "decoyId" => "honey-1" }, g.honey_read("r1", { "method" => "GET", "url" => "/o", "headers" => {}, "ip" => "203.0.113.9" }))
+    assert_equal [["honey-1", nil, nil]], rep.trips
+    assert_includes errs, "block boom"
+  end
 end
