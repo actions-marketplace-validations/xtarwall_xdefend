@@ -22,6 +22,9 @@ internal static class Rules
 {
     // ---- the .NET regex layer ----------------------------------------------------------------------------------------
 
+    // every NonBacktracking regex in the package is built with Regex.InfiniteMatchTimeout: the engine is linear, and a host
+    // REGEX_DEFAULT_MATCH_TIMEOUT would otherwise throw into failClosed, which follows mode and toggle, so a slam could be
+    // ignored in observe mode (REVIEW-XD-PR113 LOW; ConformanceTests.NonBacktrackingRegexesIgnoreTheHostTimeout)
     internal const RegexOptions OPTS = RegexOptions.NonBacktracking | RegexOptions.CultureInvariant;
 
     /// <summary>
@@ -31,7 +34,7 @@ internal static class Rules
     internal const char NON_WORD = '¤';
 
     /// <summary>matches when the character after the leading space is a .NET \b word character</summary>
-    static readonly Regex WORD_PROBE = new Regex("^ \\b", OPTS);
+    static readonly Regex WORD_PROBE = new Regex("^ \\b", OPTS, Regex.InfiniteMatchTimeout);
 
     static bool boundaryWord(char c) => WORD_PROBE.IsMatch(" " + c);
 
@@ -61,7 +64,7 @@ internal static class Rules
         for (int c = 0; c <= 0xFFFF; c++) sb.Append(' ').Append((char)c);
         string probe = sb.ToString();
         var t = new bool[0x10000];
-        var r = new Regex(" \\b", OPTS);
+        var r = new Regex(" \\b", OPTS, Regex.InfiniteMatchTimeout);
         for (Match m = r.Match(probe); m.Success; m = m.NextMatch())
         {
             if ((m.Index & 1) == 0) t[m.Index >> 1] = true;
@@ -176,7 +179,7 @@ internal static class Rules
                     if (c >= 0x80 && boundaryWord(c)) throw new InvalidOperationException("xdefend: a \\b pattern spells a .NET word character U+" + ((int)c).ToString("X4", CultureInfo.InvariantCulture) + ": " + src);
                 }
             }
-            regex = new Regex(net, OPTS);
+            regex = new Regex(net, OPTS, Regex.InfiniteMatchTimeout);
         }
 
         string view(string s) => wordB ? mapWordChars(s) : s;

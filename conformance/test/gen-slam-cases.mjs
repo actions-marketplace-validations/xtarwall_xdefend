@@ -24,7 +24,9 @@ const PATHS = ["/admin", "/Admin/", "/a/../admin", "/a/..;/admin", "/admin;jsess
   // XD031: whitespace exactly as JS \s reads it (U+FEFF and \v are whitespace; U+0085 and U+001C..U+001F are not), and
   // the length cap in UTF-16 units (an astral character counts 2): 127 astral + "/" + "x" = 256 units, + "xx" = 257
   "/a\uFEFFb", "/a\u000Bb", "/a\u00A0b", "/a\u3000b", "/a\u0085b", "/a\u001Cb", "/a\u001Fb",
-  "/" + "\u{1F600}".repeat(127) + "x", "/" + "\u{1F600}".repeat(127) + "xx", "/a/..;/../b", "/a/;/../b"];
+  "/" + "\u{1F600}".repeat(127) + "x", "/" + "\u{1F600}".repeat(127) + "xx", "/a/..;/../b", "/a/;/../b",
+  // W11C 17: an encoded ';' (once and twice) is not a ;params cut
+  "/admin%3B%2Fx", "/admin%253B%2Fx"];
 
 const slamPathCases = [];
 for (const p of PATHS) for (const cs of [false, true]) slamPathCases.push({ input: p, caseSensitive: cs, expect: slamPath(p, cs) });
@@ -49,6 +51,9 @@ const D = [
   ["raw-params-encoded-slash", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/admin;%2Fx" }],
   ["raw-params-literal-dots", [{ path: "/api/admin", method: "GET" }], { method: "GET", url: "/api/x/..%3B/../../admin;%2Fx" }],
   ["raw-params-literal-encoded-dots", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/a%3Bb%2F..%2Fadmin;%2Fx" }],
+  // W11C 17: an ENCODED ';' (once, then twice) is a path character, not a ;params cut: every port reads it as the oracle does
+  ["raw-params-encoded-semicolon", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/admin%3B%2Fx" }],
+  ["raw-params-double-encoded-semicolon", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/admin%253B%2Fx" }],
   ["backslash", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/x\\..\\admin" }],
   ["encoded", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/%61dmin" }],
   ["encoded-dots", [{ path: "/admin", method: "GET" }], { method: "GET", url: "/x/%2e%2e/admin" }],

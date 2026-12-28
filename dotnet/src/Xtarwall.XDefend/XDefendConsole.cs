@@ -171,7 +171,8 @@ public sealed partial class XDefend
                     seen[1]++;
                     return;
                 }
-                if (seen == null && trapSeen.size() >= SlamCore.TRAP_SOURCES)
+                // rule_slammed is never crowded out by attacker sources (bounded by the slam list, once per id)
+                if (seen == null && kind != "rule_slammed" && trapSeen.size() >= SlamCore.TRAP_SOURCES)
                 {
                     trapSeen.tryFirst(out string f, out double[] fv);
                     if (t - fv[0] < SlamCore.TRAP_COALESCE_MS)

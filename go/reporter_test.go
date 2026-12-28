@@ -493,6 +493,47 @@ func TestTrapSourceDropsToldOncePerSecond(t *testing.T) {
 	}
 }
 
+// W11C item 18: a trap table full of attacker sources never crowds out rule_slammed for a newly applied slam.
+func TestTrapSourceCapNeverDropsRuleSlammed(t *testing.T) {
+	rep := &fakeReporter{}
+	now := 1_000_000.0
+	g := New(Options{Reporter: rep, Trap: &Trap{Slam: true}, Hints: Bool(false), RateLimit: &RateLimit{Off: true},
+		Now: func() float64 { return now }, OnError: func(error) {}})
+	rep.apply(map[string]any{"slam": []any{map[string]any{"id": slamID, "seconds": 600.0, "path": "/admin", "method": "GET"}}})
+	ip := func(i int) string {
+		return "10." + strconv.Itoa(i>>16&255) + "." + strconv.Itoa(i>>8&255) + "." + strconv.Itoa(i&255)
+	}
+	for i := 0; i < trapSources+10; i++ {
+		g.Decide(Info{Method: "GET", URL: "/admin", IP: ip(i)})
+	}
+	count := func(kind string) (n int, refs []string) {
+		rep.mu.Lock()
+		defer rep.mu.Unlock()
+		for i, k := range rep.kinds {
+			if k == kind {
+				n++
+				refs = append(refs, rep.traps[i].Ref)
+			}
+		}
+		return
+	}
+	if n, _ := count("slam_blocked"); n != trapSources-1 {
+		t.Fatalf("the table is full: %d slam_blocked, want %d (the first rule_slammed holds one slot)", n, trapSources-1)
+	}
+	const id2 = "7a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d"
+	rep.apply(map[string]any{"slam": []any{map[string]any{"id": slamID, "seconds": 600.0, "path": "/admin", "method": "GET"},
+		map[string]any{"id": id2, "seconds": 600.0, "path": "/export", "method": "GET"}}})
+	if n, refs := count("rule_slammed"); n != 2 || refs[1] != id2 {
+		t.Fatalf("the new slam's rule_slammed is sent: %d %v", n, refs)
+	}
+	if r := g.Decide(Info{Method: "GET", URL: "/admin", IP: "10.200.0.1"}); r.Respond == nil || r.Respond.Status != 403 {
+		t.Fatalf("blocking is unaffected: %+v", r)
+	}
+	if n, _ := count("slam_blocked"); n != trapSources-1 {
+		t.Fatalf("a new attacker source is still capped: %d", n)
+	}
+}
+
 // bodyOfShape builds request.bodyShape: "cycle" = {amount: 5, self: <itself>}; "deep" = {a: {a: ... {amount: -5}}},
 // 20000 levels (gen-slam-cases.mjs bodyOfShape)
 func bodyOfShape(shape string) any {

@@ -1096,7 +1096,7 @@ final class Rules
     {
         $twice = Js::lenientDecode($p);
         foreach ($twice === $p ? [$p] : [$p, $twice] as $v) {
-            foreach (preg_split('/[\/\\\\]/', $v) as $seg) {
+            foreach (self::split('/[\/\\\\]/', $v) as $seg) { // a PCRE error throws RegexError, never a silent no-match
                 if (substr($seg, 0, 1) === '.' && !in_array(self::lowerUnicode($seg), self::$C['dotSegmentOk'], true)) {
                     return true;
                 }

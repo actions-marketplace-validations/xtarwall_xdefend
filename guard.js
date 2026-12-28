@@ -1231,7 +1231,8 @@ export function createLiveGuard(opts = {}) {
     if (!reporter || typeof reporter.trap !== "function") return null;
     const t = now(), k = `${kind}|${sourceKey(info.ip) ?? "-"}|${ref ?? "-"}`, s = trapSeen.get(k);
     if (s && t - s.at < TRAP_COALESCE_MS) { s.n++; return null; }
-    if (!s && trapSeen.size >= TRAP_SOURCES) {
+    // rule_slammed is never crowded out by attacker sources (bounded by the slam list, once per id): W11C item 18
+    if (!s && kind !== "rule_slammed" && trapSeen.size >= TRAP_SOURCES) {
       const [ok, ov] = trapSeen.entries().next().value;
       if (t - ov.at < TRAP_COALESCE_MS) {
         // counted, and told at most once a second with the count: never one onError per dropped event

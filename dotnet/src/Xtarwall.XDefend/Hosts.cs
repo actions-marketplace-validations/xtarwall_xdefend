@@ -193,7 +193,7 @@ internal static class Hosts
         return sum + last;
     }
 
-    internal static readonly Regex V4_TAIL = new Regex(@":([0-9]{1,3}(?:\.[0-9]{1,3}){3})\z", RX);
+    internal static readonly Regex V4_TAIL = new Regex(@":([0-9]{1,3}(?:\.[0-9]{1,3}){3})\z", RX, Regex.InfiniteMatchTimeout);
 
     internal static List<string> splitNonEmpty(string s, string sep)
     {
@@ -322,7 +322,7 @@ internal static class Hosts
         return false;
     }
 
-    internal static readonly Regex PORT_END = new Regex(@":[0-9]{1,5}\z", RX);
+    internal static readonly Regex PORT_END = new Regex(@":[0-9]{1,5}\z", RX, Regex.InfiniteMatchTimeout);
 
     private static bool arrayEquals(int[] a, int[] b)
     {

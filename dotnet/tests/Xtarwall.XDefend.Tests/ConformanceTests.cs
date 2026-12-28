@@ -347,4 +347,30 @@ public class ConformanceTests
                 hits.Add("assembly reference: " + r.Name);
         Assert.True(hits.Count == 0, "network code in the library: " + string.Join("; ", hits));
     }
+
+    /// <summary>
+    /// Every NonBacktracking regex in the core passes Regex.InfiniteMatchTimeout (REVIEW-XD-PR113 LOW): the engine is linear,
+    /// and a host REGEX_DEFAULT_MATCH_TIMEOUT (read once, process-wide, so not settable here) would otherwise throw into
+    /// failClosed. No pattern-string static Regex call either (it would take the host default too).
+    /// </summary>
+    [Fact]
+    public void NonBacktrackingRegexesIgnoreTheHostTimeout()
+    {
+        var hits = new List<string>();
+        var statics = new System.Text.RegularExpressions.Regex(@"\bRegex\.(IsMatch|Match|Matches|Replace|Split|Count|EnumerateMatches)\(");
+        foreach (var f in Directory.EnumerateFiles(Path.Combine(Root(), "dotnet", "src", "Xtarwall.XDefend"), "*.cs", SearchOption.AllDirectories))
+        {
+            string text = File.ReadAllText(f);
+            bool nb = text.Contains("RegexOptions.NonBacktracking", StringComparison.Ordinal);
+            string[] lines = text.Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string l = lines[i];
+                if (nb && l.Contains("new Regex(", StringComparison.Ordinal) && !l.Contains("Regex.InfiniteMatchTimeout", StringComparison.Ordinal))
+                    hits.Add(Path.GetFileName(f) + ":" + (i + 1));
+                if (statics.IsMatch(l)) hits.Add(Path.GetFileName(f) + ":" + (i + 1) + " (static call)");
+            }
+        }
+        Assert.True(hits.Count == 0, "a regex without Regex.InfiniteMatchTimeout: " + string.Join("; ", hits));
+    }
 }

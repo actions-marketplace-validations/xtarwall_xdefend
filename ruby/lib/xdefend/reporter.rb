@@ -498,7 +498,8 @@ module XDefend
           s[1] += 1
           next
         end
-        if s.nil? && @trap_seen.size >= TRAP_SOURCES
+        # rule_slammed is never crowded out by attacker sources (bounded by the slam list, once per id)
+        if s.nil? && kind != "rule_slammed" && @trap_seen.size >= TRAP_SOURCES
           fk, fv = @trap_seen.first
           if t - fv[0] < TRAP_COALESCE_MS
             # counted, and told at most once a second: never one on_error per dropped event on the request path
@@ -530,7 +531,7 @@ module XDefend
       sl = active_slams(st)
       rules = @rule_list
       rules = rules.reject { |x| st.off[x.id] } if sl.empty? && !st.off.empty?
-      return [nil, rules, [], false] if sl.empty?
+      return [nil, rules, [], false, false] if sl.empty?
       url = info["url"].is_a?(String) && !info["url"].empty? ? Rules.to_u(info["url"]) : "/"
       ctx = Rules.request_context(info.merge("body" => nil), inspect_body: false)
       m = ctx.method
@@ -549,19 +550,25 @@ module XDefend
       cut = Slam.unreadable?(url)
       cut = true if !cut && sl.any?(&:path) && Slam.absolute_split?(url)
       sp = cut ? nil : sl.find { |s| s.path && s.rule_id.nil? && Slam.method_hit?(s, m) && Slam.fold_hit?(form_of.call, s) }
-      return [slam_blocked(info, url, sp&.id), nil, nil, false] if cut || sp
+      return [slam_blocked(info, url, sp&.id), nil, nil, false, true] if cut || sp
       sr = {}
       sl.each do |s|
         next if s.rule_id.nil? || !Slam.method_hit?(s, m)
         next if s.path && !Slam.fold_hit?(form_of.call, s)
         sr[s.rule_id] = true
       end
-      return [slam_blocked(info, url, nil), nil, nil, false] if !sr.empty? && (Slam.query_long?(url) || Slam.absolute_split?(url))
+      # a query the adapter could not read whole (Rack params deeper than the guard walks, xdefend.query_uninspectable)
+      # is refused like a long one while a slammed rule covers the request: that rule never matches on a reading it
+      # could not compute (REVIEW-XD-PR97 LOW 2)
+      if !sr.empty? && (Slam.query_long?(url) || Slam.absolute_split?(url) || info["xdefend.query_uninspectable"] == true)
+        return [slam_blocked(info, url, nil), nil, nil, false, true]
+      end
       slam_body = Slam::BODY_RULES.any? { |id| sr[id] }
       slam_ineffective(info, sl, sr) if slam_body && !ib
       forced = @rule_list.select { |x| sr[x.id] }
       rules = rules.reject { |x| st.off[x.id] && !sr[x.id] } unless st.off.empty?
-      [nil, rules, blocking ? [] : forced, slam_body]
+      # 5th: a slammed rule covers this request (any mode): a regex timeout then refuses it (decide)
+      [nil, rules, blocking ? [] : forced, slam_body, !sr.empty?]
     end
 
     def slam_blocked(info, url, ref)

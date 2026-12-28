@@ -21,7 +21,7 @@ internal static class Body
     /// <summary>Java's ASCII \b after a word character, for a yes/no find only (never inside a case-insensitive scope)</summary>
     private const string WB = @"(?:[^0-9A-Za-z_]|\z)";
 
-    internal static Regex re(string src) => new Regex(src, RegexOptions.NonBacktracking | RegexOptions.CultureInvariant);
+    internal static Regex re(string src) => new Regex(src, RegexOptions.NonBacktracking | RegexOptions.CultureInvariant, Regex.InfiniteMatchTimeout);
 
     internal static readonly Regex JSON_CT = re(@"^(?i:application/(?:[!#$&^_.+0-9a-z-]*\+)?json)" + WB);
     internal static readonly Regex FORM_CT = re(@"^(?i:application/x-www-form-urlencoded)" + WB);

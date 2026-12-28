@@ -388,3 +388,17 @@ test("XD035 2: reportPath cuts each raw segment at a raw or encoded ';' before d
   assert.equal(reportPath(""), "/");
   assert.equal(reportPath("/caf%C3%A9/x"), "/caf/x", "non-ASCII dropped by the event path shape");
 });
+
+test("W11C item 18: 5,000 attacker sources in the trap table never crowd out rule_slammed for a newly applied slam", async () => {
+  const f = fakeReporter();
+  const g = createLiveGuard({ reporter: f.r, trap: { slam: true }, rateLimit: false });
+  const id = randomUUID();
+  f.answer({ slam: [{ id, path: "/admin", method: "GET", seconds: 600 }] });
+  for (let i = 0; i < 4999; i++) await g.decide(req(`10.${(i >> 8) & 255}.${i & 255}.1`, "/admin"));
+  assert.equal(f.traps.filter((t) => t.kind === "slam_blocked").length, 4999, "the table is full: 4,999 sources + the first rule_slammed");
+  const id2 = randomUUID();
+  f.answer({ slam: [{ id, path: "/admin", method: "GET", seconds: 600 }, { id: id2, path: "/export", method: "GET", seconds: 600 }] });
+  assert.deepEqual(f.traps.filter((t) => t.kind === "rule_slammed").map((t) => t.ref), [id, id2], "the new slam's notice is sent");
+  assert.equal((await g.decide(req("10.200.0.1", "/admin"))).respond?.status, 403, "blocking is unaffected");
+  assert.equal(f.traps.filter((t) => t.kind === "slam_blocked").length, 4999, "a new attacker source is still capped");
+});

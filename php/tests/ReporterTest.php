@@ -8,6 +8,7 @@ declare(strict_types=1);
 
 use XDefend\Reporter;
 use XDefend\Sink;
+use XDefend\Rules;
 use XDefend\Slam;
 use XDefend\XDefend;
 
@@ -271,6 +272,30 @@ T::test('reporter: trap events: rule_slammed once per id, slam_blocked coalesced
     T::eq(3, $rep->traps[2][1]['count'], 'the two coalesced repeats ride along');
 });
 
+T::test('reporter: a trap table full of attacker sources never crowds out rule_slammed for a newly applied slam (W11C item 18)', static function (): void {
+    [$g, $rep] = RT::guard(['now' => static function () { return 1e12; }, 'onError' => static function ($e): void {}]);
+    $one = RT::slam('/admin', null, 'GET', 600);
+    $rep->apply(['slam' => [$one]]);
+    for ($i = 0; $i < XDefend::TRAP_SOURCES + 10; $i++) {
+        $g->decide(['method' => 'GET', 'url' => '/admin', 'headers' => ['user-agent' => 't'], 'ip' => '10.' . (($i >> 8) & 255) . '.' . ($i & 255) . '.1']);
+    }
+    $blocked = static function () use ($rep): int {
+        return count(array_filter($rep->traps, static function ($x) { return $x[0] === 'slam_blocked'; }));
+    };
+    T::eq(XDefend::TRAP_SOURCES - 1, $blocked(), 'the table is full: the first rule_slammed holds one slot');
+    $id2 = '7a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d';
+    $rep->apply(['slam' => [$one, RT::slam('/export', null, 'GET', 600, $id2)]]);
+    $refs = [];
+    foreach ($rep->traps as $x) {
+        if ($x[0] === 'rule_slammed') {
+            $refs[] = $x[1]['ref'];
+        }
+    }
+    T::eq([RT::SLAM_ID, $id2], $refs, "the new slam's notice is sent");
+    T::eq(403, RT::status($g->decide(RT::req('GET', '/admin', ['ip' => '10.200.0.1']))), 'blocking is unaffected');
+    T::eq(XDefend::TRAP_SOURCES - 1, $blocked(), 'a new attacker source is still capped');
+});
+
 T::test('reporter: reported paths are built from the raw target with ;params cut (raw and encoded), never decoded across', static function (): void {
     T::eq('/a/.env', Slam::reportPath('/a;token=x%2FS3CR3T/.env?x=1'));
     T::eq('/admin', Slam::reportPath('/admin%3Bjsessionid=abc'));
@@ -329,6 +354,56 @@ T::test('reporter: an engine error or an unreadable request under a slammed rule
     // no slam: an engine error in observe mode with the toggle off passes, as before
     [$g] = RT::guard(['disable' => ['body.uninspectable']]);
     T::eq(200, RT::status($g->decide(RT::req('GET', "/x\xff"))));
+});
+
+// REVIEW-XD-PR113 MEDIUM 2 + LOW 1: an engine error under a slammed rule is refused in any mode AND, in block mode, counts
+// toward the rate limit like any refused match (as Ruby), so repeated errors reach 429; it reaches onError only, never the
+// reporter (as Ruby). A raw invalid UTF-8 byte in the target makes the /u rule patterns fail (RegexError in matchInfo).
+T::test('reporter: an engine error under a slammed rule counts toward the rate limit in block mode, never reported', static function (): void {
+    $rl = ['matches' => 2, 'perSeconds' => 60, 'holdSeconds' => 60];
+    foreach ([['block', [403, 403, 429]], ['observe', [403, 403, 403]]] as [$mode, $want]) {
+        [$g, $rep] = RT::guard(['mode' => $mode, 'rateLimit' => $rl, 'disable' => ['body.uninspectable'], 'onError' => static function ($e): void {}]);
+        $rep->apply(['slam' => [RT::slam(null, 'probe.secret-file')]]);
+        $got = [];
+        for ($i = 0; $i < 3; $i++) {
+            $got[] = RT::status($g->decide(RT::req('GET', "/x\xff")));
+        }
+        T::eq($want, $got, $mode . ': repeated engine errors under a slam');
+        T::eq([], array_values(array_filter($rep->events, static fn ($e) => $e[0] === 'body.uninspectable')), $mode . ': never reported');
+    }
+});
+
+// REVIEW-XD-PR113 LOW 1: failClosed (an error outside the rule matching, here a PCRE backtrack-limit error in the slam
+// stage's request context) counts toward the rate limit in block mode too, under a slam and without one
+T::test('reporter: failClosed counts toward the rate limit in block mode (slam stage PCRE error; plain failClosed)', static function (): void {
+    $rl = ['matches' => 2, 'perSeconds' => 60, 'holdSeconds' => 60];
+    $saved = [Rules::$P['overlong'], ini_get('pcre.jit')];
+    Rules::$P['overlong'] = '~(a+)+$~'; // backtracks past pcre.backtrack_limit on a run of a's ending in another byte
+    ini_set('pcre.jit', '0');
+    try {
+        $url = '/' . str_repeat('a', 40) . '!';
+        foreach ([['block', [403, 403, 429]], ['observe', [403, 403, 403]]] as [$mode, $want]) {
+            $errs = [];
+            [$g, $rep] = RT::guard(['mode' => $mode, 'rateLimit' => $rl, 'disable' => ['body.uninspectable'],
+                'onError' => static function ($e) use (&$errs): void { $errs[] = $e; }]);
+            $rep->apply(['slam' => [RT::slam(null, 'probe.secret-file')]]);
+            $got = [];
+            for ($i = 0; $i < 3; $i++) {
+                $got[] = RT::status($g->decide(RT::req('GET', $url)));
+            }
+            T::eq($want, $got, $mode . ': repeated slam-stage engine errors');
+            T::ok($errs && $errs[0] instanceof \XDefend\RegexError, $mode . ': the engine error reached onError');
+        }
+    } finally {
+        Rules::$P['overlong'] = $saved[0];
+        ini_set('pcre.jit', (string) $saved[1]);
+    }
+    // no slam: failClosed's 403 in block mode (body.uninspectable on) counts as well
+    [$g] = RT::guard(['mode' => 'block', 'rateLimit' => $rl]);
+    $fc = new \ReflectionMethod($g, 'failClosed');
+    $info = RT::req('GET', '/x');
+    T::eq([403, 403], [RT::status($fc->invoke($g, '203.0.113.9', $info)), RT::status($fc->invoke($g, '203.0.113.9', $info))]);
+    T::eq(429, RT::status($g->decide($info)), 'two failClosed refusals reach the limit');
 });
 
 T::test('reporter: the method limits a slam; a path slam denies in block and observe; unreadable targets refused', static function (): void {

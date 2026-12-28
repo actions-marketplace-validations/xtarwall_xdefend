@@ -1573,3 +1573,29 @@ def test_xd035c_asgi_consumed_body_unread_under_slammed_body_rule(ct):
         sent = run_asgi(g.asgi(echo_app), path=b"/pay", method="POST", body=body,
                            headers=[("content-type", ct), ("content-length", str(len(body) or n))])
         assert sent[0]["status"] == want, (ct, slams, body, sent[0])
+
+
+# ---- W11C item 18: a trap table full of attacker sources never crowds out rule_slammed for a newly applied slam -------
+def test_w11c_trap_source_cap_never_drops_rule_slammed():
+    import xdefend.guard as gmod
+    traps = []
+
+    class Rep(_Sink):
+        def trap(self, kind, info):
+            traps.append((kind, info["ref"]))
+
+    rep = Rep()
+    g = create_guard(reporter=rep, trap={"slam": True}, hints=False, rate_limit=False, now=lambda: 1e12,
+                     on_error=lambda e: None)
+    one = {"id": SLAM_ID, "seconds": 600, "path": "/admin", "method": "GET"}
+    rep.sink["apply"]({"slam": [one]})
+    for i in range(gmod.TRAP_SOURCES + 10):
+        g.decide({"method": "GET", "url": "/admin", "headers": {}, "ip": "10.%d.%d.1" % (i >> 8 & 255, i & 255)})
+    blocked = lambda: len([t for t in traps if t[0] == "slam_blocked"])  # noqa: E731
+    assert blocked() == gmod.TRAP_SOURCES - 1  # the table is full: the first rule_slammed holds one slot
+    id2 = "7a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d"
+    rep.sink["apply"]({"slam": [one, {"id": id2, "seconds": 600, "path": "/export", "method": "GET"}]})
+    assert [r for k, r in traps if k == "rule_slammed"] == [SLAM_ID, id2]  # the new slam's notice is sent
+    d = g.decide({"method": "GET", "url": "/admin", "headers": {}, "ip": "10.200.0.1"})
+    assert d["respond"] and d["respond"]["status"] == 403  # blocking is unaffected
+    assert blocked() == gmod.TRAP_SOURCES - 1  # a new attacker source is still capped
