@@ -31,8 +31,10 @@ and decoys, in your own process or container, under your control. Run both.
 | [`proxy/`](#reverse-proxy-any-host) | any host that runs a container or Node 20+ | reverse proxy + Dockerfile + compose example; [agent honeytokens](#agent-honeytokens-fake-ai-model-api-keys-proxy-only-off-by-default) |
 | [`auth/`](#forward-auth-the-proxy-you-already-run-asks) | behind nginx, Traefik, Caddy or Envoy (tested in CI); another proxy works only if it sends one of these four header shapes | a check endpoint your proxy asks before it forwards (same image, `XDEFEND_FRONT_MODE=auth`) |
 | [`aws-lambda/`](#aws) | AWS Lambda, API Gateway, ALB, CloudFront | `withXDefend(handler)`, an origin forwarder, a Lambda@Edge handler |
-| [`gcp/`](#google-cloud) | Cloud Run, Cloud Functions, GKE | the proxy container as a sidecar; `withXDefend(fn)` for Node functions |
-| [`azure/`](#azure) | Container Apps, App Service, Azure Functions | the proxy container; `withXDefend(handler)` for Node functions (v3 and v4) |
+| [`gcp/`](#google-cloud) | Cloud Run, Cloud Functions, GKE | the proxy container as a sidecar; `withXDefend(fn)` for Node functions; Python and Go wrappers (`python/`, `go/`) |
+| [`azure/`](#azure) | Container Apps, App Service, Azure Functions | the proxy container; `withXDefend(handler)` for Node functions (v3 and v4); Python and Go wrappers (`python/`, `go/`) |
+| [`python/`](#python-and-go-function-wrappers) | Cloud Functions (Functions Framework), Azure Functions | `xdefend_gcp.with_xdefend`, `xdefend_azure.with_xdefend` on the `xdefend` PyPI package |
+| [`go/`](#python-and-go-function-wrappers) | Cloud Functions (Go), Azure Functions custom handlers | `gcp.WithXDefend`, `azure.WithXDefend` on the Go port |
 | [`cloudflare/`](#cloudflare-workers) | Cloudflare Workers | a Worker that guards and forwards to any origin |
 
 ## What every piece logs
@@ -434,6 +436,48 @@ app.http("api", { handler: withXDefend(async (request, context) => ({ body: "hel
 v4 bodies are read from `request.clone()` (the first `maxBody` bytes only), so your handler still gets the whole body. For a v3 function, wrap the
 `(context, req)` handler the same way; a blocked request gets its answer in `context.res`.
 
+## Python and Go function wrappers
+
+The same front door for functions written in Python or Go, on the ports' own guards (same rules, decoys and body
+policy as the in-app guards): a match in block mode is answered and your function never runs; the body the guard read
+is put back; client forwarding headers are removed (X-Forwarded-Proto kept) and X-Forwarded-For / X-Real-IP set to the
+IP the guard used. Mode from `XDEFEND_MODE`, rules off from `XDEFEND_DISABLE`.
+
+```python
+# Google Cloud Functions (Python): pip install xdefend functions-framework; copy front/python/xdefend_gcp.py and _xdefend_front.py
+import functions_framework
+from xdefend_gcp import with_xdefend
+
+@functions_framework.http
+@with_xdefend(mode="block")          # right under @http; trust_proxy=2 behind an external Application Load Balancer
+def hello(request):
+    return "hello"
+
+# Azure Functions (Python, v1 or v2 model, sync or async): pip install xdefend azure-functions; copy xdefend_azure.py and _xdefend_front.py
+import azure.functions as func
+from xdefend_azure import with_xdefend
+app = func.FunctionApp()
+
+@app.route(route="hello")
+@with_xdefend(mode="block")          # the request is found among the arguments; the signature is kept for the worker
+def hello(req: func.HttpRequest) -> func.HttpResponse:
+    return func.HttpResponse("hello")
+```
+
+```go
+// Google Cloud Functions (Go) and Azure Functions custom handlers ("enableForwardingHttpRequest": true)
+import (
+	xdgcp "github.com/xtarwall/xdefend/front/go/gcp"
+	xdaz "github.com/xtarwall/xdefend/front/go/azure"
+)
+func init() { functions.HTTP("Hello", xdgcp.WithXDefend(hello, nil)) }        // right-most X-Forwarded-For entry
+// http.HandleFunc("/api/hello", xdaz.WithXDefend(hello, nil))                // right-most entry, ":port" dropped
+```
+
+Client IP: Cloud Functions read the right-most X-Forwarded-For entry (Google's front end appends the caller;
+`trust_proxy` / `ProxyHops` 2 behind an external load balancer, or `XDEFEND_TRUST_PROXY`); Azure reads the right-most
+entry and drops its `:port`. The Go module `github.com/xtarwall/xdefend/front/go` is tagged `front/go/vX.Y.Z` at release.
+
 ## Cloudflare Workers
 
 [`cloudflare/worker.js`](cloudflare/worker.js) guards, then forwards to `XDEFEND_ORIGIN` (any host, any language). With
@@ -478,6 +522,11 @@ first 64 KB from a clone; `XDEFEND_INSPECT_BODY=0` turns it off; `XDEFEND_MAX_BO
   the handler, the origin forwarder forwards a pass to a stand-in origin on a local docker network and never a probe,
   and the Lambda@Edge handler hands a request back or answers `403`;
 - the Cloud Functions and Azure Functions (v3, v4) wrappers on fake requests;
+- the Python wrappers through the real Functions Framework (`functions_framework.create_app` and its Flask test
+  client) and with `azure-functions`' own `HttpRequest` / `HttpResponse` (sync, async, the request passed by keyword
+  as the worker does); the Go wrappers over a real `net/http` server (CI job `function-wrappers`): a pass with the
+  forwarding rewrite, a 70 KB body handed on whole, and a `/.env` probe, a SQL injection probe and a cloud-metadata URL
+  in a JSON body answered `403` without running the function;
 - the Worker with a fake `fetch`;
 - `front/test/auth.test.js`: forward-auth with each proxy's header shape (allow, block, observe), checks from an
   untrusted address, another proxy's header a client added, missing or doubled headers, routing-override headers
@@ -495,5 +544,6 @@ with XDefend stopped, each proxy answers its fail-closed status (nginx and Traef
 
 **Not tested by us against real cloud accounts:** the Lambda deployments behind real API Gateway, function URLs
 and ALBs (the emulator run above is AWS's runtime, not its front ends), Lambda@Edge on a real distribution, Cloud
-Run, Container Apps, App Service, Azure Functions hosting and Cloudflare deployment. The deploy examples are starting
+Run, Container Apps, App Service, Azure Functions hosting (Node, Python and Go custom handlers; the Azure Functions
+Core Tools host was not run either), Cloud Functions hosting for Python and Go, and Cloudflare deployment. The deploy examples are starting
 points to adapt, and the client-IP notes for each platform should be checked on yours.

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Front door: Python and Go wrappers for Google Cloud Functions and Azure Functions (`front/python/xdefend_gcp.py`,
+  `xdefend_azure.py`; Go module `github.com/xtarwall/xdefend/front/go`, packages `gcp` and `azure`), on the ports' own
+  guards. Tested through the Python Functions Framework, azure-functions' request types and a net/http server (CI job
+  `function-wrappers`); not yet run on real cloud accounts.
 - Front door: agent honeytokens on the proxy (off unless `XDEFEND_HONEYTOKEN_SECRET` is set). `xdefend-front
   mint-honeytoken openai|anthropic` mints a fake AI-model API key carrying an HMAC tag under your secret; a request
   presenting one (any header or the target) is answered 401 with the vendor's bad-key answer, never forwarded, and
