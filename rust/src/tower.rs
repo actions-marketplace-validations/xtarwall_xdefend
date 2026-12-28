@@ -103,6 +103,11 @@ pub struct ReplayBody<B> {
     err: Option<BoxError>,
     rest: Option<Pin<Box<B>>>,
     trailers: Option<HeaderMap>,
+    /// the original body itself proved 0 bytes (ended with an exact size hint of 0) before the guard read it: only then
+    /// does this body give that proof on, so a nested guard does not take a genuinely empty request for a consumed one.
+    /// Never derived from "the replay ended": an outer guard with the option off would launder a drained body past an
+    /// inner guard with it on
+    zero: bool,
 }
 
 impl<B> HttpBody for ReplayBody<B>
@@ -141,7 +146,11 @@ where
     }
 
     fn size_hint(&self) -> SizeHint {
-        SizeHint::default()
+        if self.zero {
+            SizeHint::with_exact(0)
+        } else {
+            SizeHint::default()
+        }
     }
 }
 
@@ -221,11 +230,16 @@ where
     let has_body = !body.is_end_stream();
     let head = head_of(&parts, has_body, ip_of, guard);
     let mut ins = Inspection::new(guard.clone(), head, Some(multer_reader));
-    // W13B (list 57): a body that ended before the guard read it, yet whose size hint does not prove 0 bytes, was consumed
-    // by an earlier layer (hyper's Incoming proves an empty body with an exact hint of 0: an HTTP/1 request with neither
-    // length header, or an HTTP/2 HEADERS frame that ended the stream; a drained HTTP/2 Incoming passed on keeps an
-    // unknown hint). Strictly tighter than the header rule, which still applies to a body that proves 0
-    if !has_body && body.size_hint().exact() != Some(0) {
+    // W13B (list 57): on HTTP/2 or later, a body that ended before the guard read it, yet whose size hint does not prove
+    // 0 bytes, was consumed by an earlier layer (hyper's Incoming proves an empty HTTP/2 body with an exact hint of 0 when
+    // the HEADERS frame ended the stream; a drained HTTP/2 Incoming passed on keeps an unknown hint). Strictly tighter
+    // than the header rule, which still applies to a body that proves 0. HTTP/1.x keeps the header rule alone, as on
+    // actix: a body there has a Content-Length or a Transfer-Encoding (RFC 9112), so nothing is lost, and base bodies
+    // that end without proving 0 (lambda_http's Body::Empty) no longer make an empty HTTP/1 request look consumed.
+    // Known limit: http_body_util::Limited (tower-http RequestBodyLimitLayer) reports an exact 0 once its budget is
+    // spent, so it forges the proof when it sits between a draining layer and the guard (rust/README.md)
+    let zero = !has_body && body.size_hint().exact() == Some(0);
+    if parts.version >= http::Version::HTTP_2 && !has_body && !zero {
         ins.body_taken_upstream();
     }
     let (mut ended, mut err, mut trailers): (bool, Option<BoxError>, Option<HeaderMap>) = (!has_body, None, None);
@@ -309,7 +323,7 @@ where
     }
     let replay = ins.into_replay();
     let rest = if ended || err.is_some() { None } else { Some(body) };
-    let mut req = Request::from_parts(parts, ReplayBody { replay, err, rest, trailers });
+    let mut req = Request::from_parts(parts, ReplayBody { replay, err, rest, trailers, zero });
     req.extensions_mut().insert::<Report>(report);
     Pre::Pass(Box::new(req), trip)
 }
