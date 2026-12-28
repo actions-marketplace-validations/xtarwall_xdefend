@@ -188,7 +188,7 @@ T::test('contain: identities whole (SHA-256 length-prefixed key), over 4096 byte
         $g->decide(xcReq('203.0.113.43', '/admin/backup.zip', ['x-user' => 'u2'] + XC_SAME));
         $g->decide(xcReq('203.0.113.44', '/admin/backup.zip', ['x-user' => 'u3'] + XC_SAME)); // past the cap
         $g->runContain();
-        T::eq(['called' => 2, 'deduped' => 1, 'dropped' => 1, 'failed' => 0, 'rearmed' => 0, 'pending' => 0], $g->contain()['hooks']);
+        T::eq(['called' => 2, 'deduped' => 1, 'dropped' => 1, 'failed' => 0, 'rearmed' => 0, 'pending' => 0, 'alive' => ['evict' => 0, 'rotate' => 0, 'isolate' => 0], 'saturated' => false], $g->contain()['hooks']);
     });
     T::eq(['evict', 'evict'], xcKinds($calls));
     T::eq(['u1', 'u2'], [$calls[0][1]['userId'], $calls[1][1]['userId']]);
@@ -967,4 +967,37 @@ T::test('W11A-4 (e): ONE after-response registration per process, for every guar
     T::eq(['evict', 'evict', 'evict'], xcKinds($calls), 'every guard\'s waiting call ran');
     $runs[0]();
     T::eq(3, count($calls), 'nothing runs twice');
+});
+
+T::test('W11A-5 (b) (AUTO-SEC-W11A item 15): a re-arm refused at a full queue never leaves the queued call of that key run zero times', static function (): void {
+    $t = 0.0;
+    $ran = [];
+    $c = new Contain(['onEvict' => static function ($ids) use (&$ran): void {
+        $ran[] = $ids['sessionId'];
+    }, 'dedupeSeconds' => 10, 'maxPerMinute' => 1000], static function (): void {
+    }, static function () use (&$t): float {
+        return $t;
+    }, null);
+    xcScheduled(static function () use (&$t, $c): void {
+        for ($i = 0; $i < Contain::PENDING_MAX; $i++) {
+            T::eq(true, $c->take('evict', "k$i"));
+            $c->queue('evict', "k$i", [['userId' => null, 'sessionId' => "k$i"], []]);
+        }
+        T::eq(Contain::PENDING_MAX, $c->stats()['pending']);
+        $t = Contain::ROTATING_TTL * 1000 + 1.0;
+        T::eq(true, $c->take('evict', 'k7'), 're-armed past ROTATING_TTL');
+        $c->queue('evict', 'k7', [['userId' => null, 'sessionId' => 'k7'], []]); // refused: the queue is full
+        T::eq(Contain::PENDING_MAX, $c->run());
+    });
+    T::eq(1, count(array_filter($ran, static fn ($s) => $s === 'k7')), "the queued call of k7 ran exactly once (never zero, never twice)");
+    T::eq(Contain::PENDING_MAX, count($ran));
+});
+
+T::test('W11A-5 (c): contain stats carry per-kind alive and saturated in the same shape as every port', static function (): void {
+    $c = new Contain(['onEvict' => static function (): void {
+    }], static function (): void {
+    }, static fn (): float => 0.0, null);
+    $s = $c->stats();
+    T::eq(['evict' => 0, 'rotate' => 0, 'isolate' => 0], $s['alive']);
+    T::eq(false, $s['saturated']);
 });

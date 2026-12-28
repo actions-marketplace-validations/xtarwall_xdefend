@@ -655,13 +655,21 @@ final class Contain
     private function start(string $kind, string $key, ?string $owner): bool
     {
         $hk = $kind . "\0" . $key;
-        if ($owner !== null && (($this->rotating[$hk]['owner'] ?? null) !== $owner || ($kind === 'rotate' && isset($this->rotated[$key])))) {
-            // superseded: re-armed past ROTATING_TTL (the newer call runs; told then) or rotated since: never twice
+        $holder = $this->rotating[$hk]['owner'] ?? null;
+        if ($owner !== null && (($holder !== null && $holder !== $owner) || ($kind === 'rotate' && isset($this->rotated[$key])))) {
+            // superseded ONLY when another live call holds the key (re-armed past ROTATING_TTL: the newer call runs; told
+            // then) or it was rotated since: never twice. Same-kind calls run in queue order (usort is stable), so an
+            // older call always runs before a newer one of the same key.
             $this->deduped++;
             if ($this->store !== null) {
                 $this->release([[$this->shared('rot', $kind, $key), $owner]]);
             }
             return false;
+        }
+        if ($owner !== null && $holder === null) {
+            // the hold is gone (a re-arming call refused at a full queue dropped it, AUTO-SEC-W11A item 15): this call
+            // still owns the key, so its hold is set again and it runs (never zero times)
+            $this->rotating[$hk] = ['owner' => $owner, 'at' => (float) ($this->now)()];
         }
         if ($this->store === null || $owner === null) {
             return true;
@@ -789,7 +797,10 @@ final class Contain
         // rearmed: same key as every port: this process's hold of a key found older than ROTATING_TTL and started again
         // (a pool-wide claim that old is dropped by the store's TTL, unseen by the next worker)
         return ['called' => $this->called, 'deduped' => $this->deduped, 'dropped' => $this->dropped, 'failed' => $this->failed,
-            'rearmed' => $this->rearmed, 'pending' => count($this->pending)];
+            'rearmed' => $this->rearmed, 'pending' => count($this->pending),
+            // alive / saturated: the same shape as every port (decision 11+12 (a)). PHP runs each hook to its end in this
+            // request's after-response run (no thread or task outlives it), so nothing is left unfinished: always 0 / false
+            'alive' => ['evict' => 0, 'rotate' => 0, 'isolate' => 0], 'saturated' => false];
     }
 
     // ---- tarpit ---------------------------------------------------------------------------------------------------
