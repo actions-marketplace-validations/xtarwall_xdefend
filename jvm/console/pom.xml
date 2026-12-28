@@ -4,7 +4,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>com.xtarwall</groupId>
   <artifactId>xdefend-console</artifactId>
-  <version>0.1.0</version>
+  <version>0.1.1</version>
   <packaging>jar</packaging>
   <name>XDefend console plug-in for the JVM</name>
   <description>The Xtarwall console plug-in for the XDefend JVM guard (com.xtarwall:xdefend): signed events, pulls, slam trap events and decoy touches to your console, verified console answers back. The only XDefend JVM code that talks to the network. JDK only (java.net.http), no proxy, no redirects. Guide: https://github.com/xtarwall/xdefend/blob/main/jvm/console/README.md</description>
@@ -37,10 +37,10 @@
   <properties>
     <maven.compiler.release>17</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-    <!-- the guard this plug-in reports for: the first core release that carries the Reporter interface (0.1.10 and older
-         on Maven Central have none). CI builds and installs jvm/ first and tests against that build, and fails when this
+    <!-- the guard this plug-in reports for: the oldest core with the API it calls (Reporter since 0.1.11; ReportInfo.withRequest and
+         Event.fetchSite() since 0.1.12). CI builds and installs jvm/ first and tests against that build, and fails when this
          is older than jvm/pom.xml's version. -->
-    <xdefend.version>0.1.11</xdefend.version>
+    <xdefend.version>0.1.12</xdefend.version>
   </properties>
 
   <dependencies>
