@@ -479,7 +479,13 @@ module XDefend
       end
 
       def stats
-        @lock.synchronize { { "called" => @called, "deduped" => @deduped, "dropped" => @dropped, "failed" => @failed, "rearmed" => @rearmed } }
+        # alive: per kind, calls really unfinished (stalled ones included); saturated: some kind is at its alive ceiling,
+        # so its new calls are not started until calls return. The same shape in every port (decision 11+12 (a)).
+        @lock.synchronize do
+          alive = %w[evict rotate isolate].to_h { |k| [k, @alive_n.fetch(k, 0)] }
+          { "called" => @called, "deduped" => @deduped, "dropped" => @dropped, "failed" => @failed, "rearmed" => @rearmed,
+            "alive" => alive, "saturated" => alive.values.any? { |v| v >= ALIVE_FACTOR * @live_max } }
+        end
       end
     end
 

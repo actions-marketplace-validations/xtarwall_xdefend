@@ -417,6 +417,9 @@ class TestContain < Minitest::Test
       clock[0] += 600_001.0
     end
     Timeout.timeout(5) { 8.times { ran.pop } }
+    # W11A-5 (c) (decision 11+12 (a)): the saturated state is visible in stats, per kind
+    assert_equal({ "evict" => 8, "rotate" => 0, "isolate" => 0 }, g.contain["hooks"]["alive"])
+    assert_equal true, g.contain["hooks"]["saturated"]
     ip = hit.call("over")
     sleep 0.1
     assert ran.empty?, "8 threads still alive: the hook is not started"
@@ -427,6 +430,8 @@ class TestContain < Minitest::Test
     c = g.instance_variable_get(:@contain)
     assert_equal 0, c.instance_variable_get(:@alive_n)["evict"], "late returns decremented once each"
     assert_equal 0, c.instance_variable_get(:@live_n)["evict"]
+    assert_equal({ "evict" => 0, "rotate" => 0, "isolate" => 0 }, g.contain["hooks"]["alive"], "the returns cleared alive")
+    assert_equal false, g.contain["hooks"]["saturated"]
   end
 
   # W11A-3 (c) (AUTO-SEC-W11A item 8): an on_error that raises a non-StandardError while freed slots are reported never
