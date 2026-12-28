@@ -591,6 +591,8 @@ network (burst 4), 50/s in all, 10/s quiet reserve.
 reporter live for many requests and shutdown runs only when the worker exits, so call `$guard->drain(0.5)` (or a
 timer) after each response; `sharedState` may stay off there (state lives in the object).
 
+**Register the guard first** (0.1.10 item 21; `prepend.php` already runs before the app). PHP itself reads the whole request body before any PHP code runs, and the guard reads `php://input` from its start, so code that ran earlier cannot hide part of a body from it; a multipart body is read from what PHP parsed. The other ports' guards see only the bytes still unread when they run, so there mounting them outermost matters.
+
 ## How it reads the body
 
 The one rule: the guard inspects exactly what your app will read. Verified under `php -S` (PHP 8.5; the CI runs 8.2 and

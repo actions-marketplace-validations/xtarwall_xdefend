@@ -294,6 +294,8 @@ Your own reporter implements `attach`, `event`, `tick`, `pull`, `drain` (and opt
 at once (queue the work for your own thread or task). The ready-made one is `xdefend_console::ConsoleReporter`
 (rust/console, see its README); it also has `DecoyReporter` for signed decoy-touch reports.
 
+**Mount the guard outermost** (0.1.10 item 21): before any middleware, filter or handler code that reads the request body. An in-app guard sees only the body bytes still unread when it runs. A chunked body (no Content-Length) that earlier code partly read cannot be told from a short body: the guard inspects only the rest and has no way to know bytes are missing, so a slammed body-reading rule cannot refuse it either.
+
 ## Canary locations (optional)
 
 A canary can say where it was planted, so a hit names the place that leaked (docs/CANARY-LOCATIONS.md). `Canary {

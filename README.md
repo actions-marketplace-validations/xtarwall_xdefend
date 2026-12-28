@@ -1016,6 +1016,8 @@ never applied, whatever the console sends; in local-only mode there is no consol
 
 `guard.trap()` returns `{ slam, slams }`: whether slams are switched on, and the slams in force now.
 
+**Mount the guard outermost** (0.1.10 item 21): before any middleware that reads the raw request stream. The JavaScript core takes the body your parser produced (Express: mount it after `express.json()` / `express.urlencoded()` and before busboy, multer or anything else that reads the stream; a body it was not handed whole is unread, see above). An in-app guard sees only the body bytes still unread when it runs. A chunked body (no Content-Length) that earlier code partly read cannot be told from a short body: the guard inspects only the rest and has no way to know bytes are missing, so a slammed body-reading rule cannot refuse it either. A body with a Content-Length that gives the guard no bytes at all is unread (refused under a slammed body-reading rule).
+
 ## Contain (opt-in, off by default)
 
 **Contain hooks: opt-in, off by default. The guard only calls your code; it never ends a session, rotates a key or

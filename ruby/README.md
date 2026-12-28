@@ -314,6 +314,8 @@ guard = XDefend.create(mode: :observe, reporter: reporter, trap: { slam: true })
   (403 body.unscanned), also when an operator toggle dropped that answer. `trap: { case_sensitive_paths: true }` keeps
   case. Trap events (`rule_slammed` once per slam, `slam_blocked`) are coalesced one per (kind, source, slam) a minute.
 
+**Mount the guard outermost** (0.1.10 item 21): before any middleware, filter or handler code that reads the request body. An in-app guard sees only the body bytes still unread when it runs. A chunked body (no Content-Length) that earlier code partly read cannot be told from a short body: the guard inspects only the rest and has no way to know bytes are missing, so a slammed body-reading rule cannot refuse it either.
+
 ## Tests
 
 ```sh
