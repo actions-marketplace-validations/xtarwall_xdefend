@@ -622,8 +622,10 @@ async function workerReadPrefix(stream, max) {
 }
 /** Express / node:http: true when the request carries a body (Content-Length > 0, or a Transfer-Encoding; on HTTP/2,
  *  which needs neither, any request whose stream did not end with its headers) that no body parser consumed: req.body
- *  undefined (Express 5, or no parser before the guard), or an empty {} the parser left without reading the stream
- *  (Express 4's body-parser for a type it does not take: no req._body, stream not ended). */
+ *  undefined (Express 5, or no parser before the guard), or an empty {} that no Express 4 parser read (no req._body):
+ *  Express 4's body-parser default for a type it does not take, also when the stream has ENDED because something else
+ *  read it (busboy / multer / a manual read, then the JSON parser's {}: 0.1.10 item 20). Only a declared body of 1-2
+ *  bytes keeps an empty {} as read: Express 5's parse of a literal "{}" sets no req._body, and no rule matches 2 bytes. */
 function expressBodyUnread(req) {
   try {
     const h = req.headers || {};
@@ -633,8 +635,9 @@ function expressBodyUnread(req) {
     if (!((Number.isFinite(cl) && cl > 0) || te || h2)) return false;
     const b = req.body;
     if (b === undefined || b === null) return true;
-    if (req._body === true || req.readableEnded === true) return false;
-    return typeof b === "object" && !Array.isArray(b) && !ArrayBuffer.isView(b) && Object.keys(b).length === 0;
+    if (req._body === true) return false;
+    if (!(typeof b === "object" && !Array.isArray(b) && !ArrayBuffer.isView(b) && Object.keys(b).length === 0)) return false;
+    return !(Number.isFinite(cl) && cl > 0 && cl <= 2);
   } catch { return true; }
 }
 /** the slam list of a verified console answer, bounded again here: at most SLAM_MAX, uuid ids, a known rule id and/or
