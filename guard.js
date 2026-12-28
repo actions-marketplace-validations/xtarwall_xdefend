@@ -667,7 +667,9 @@ const CONTAIN_HOOKS = ["identify", "onEvict", "onRotate", "onIsolate"];
 const CONTAIN_SEEN_MAX = 10_000;   // per hook: the dedupe table never grows past this (oldest key leaves first)
 const CONTAIN_IDENTITY_MAX_BYTES = 4096;  // a userId / sessionId longer than this (UTF-8 bytes) is refused, never cut short
 const CONTAIN_ROTATING_MS = 600_000; // an in-flight rotate holds its key at most this long (as PHP's ROTATING_TTL)
-const CONTAIN_LIVE_MAX = 256;      // per hook: its calls still running; past this a call is not started (failed, retried later)
+const CONTAIN_LIVE_MAX = 256;      // per hook: its calls holding a running slot; past this a call is not started (failed, retried later)
+const CONTAIN_ALIVE_FACTOR = 4;    // per hook: calls really still pending (reclaimed stalled ones included); at 4 x CONTAIN_LIVE_MAX
+                                   // a call is not started (the block / tarpit / mark itself still applies: never fail open)
 const utf8 = new TextEncoder();
 /** SHA-256 of bytes as lower-case hex, synchronous (the evict dedupe key is taken on the request path, and this file
  *  imports nothing from node: so it runs unchanged in a Worker). */
@@ -769,8 +771,10 @@ function makeTarpit(cfg) {
 /** the app's contain hooks: each called with frozen, null-prototype arguments of documented fields only (ctx strings
  *  capped; the identity whole), never awaited on the request path, deduped per (hook, key) for dedupeSeconds and
  *  capped per hook per minute (one hook's flood never uses up another's room); at most CONTAIN_LIVE_MAX calls of each
- *  hook running at once. A throw, a rejection or a timeout goes to onError; the request is unaffected. */
-function makeContain(c, onError, now) {
+ *  hook hold a running slot, and at most CONTAIN_ALIVE_FACTOR x that many are pending at once, stalled ones whose slot
+ *  was reclaimed after CONTAIN_ROTATING_MS included. A throw, a rejection or a timeout goes to onError; the request is
+ *  unaffected. slotNow = the clock for slot age (monotonic unless the app injected its own `now`). */
+function makeContain(c, onError, now, slotNow = now) {
   const hooks = Object.assign(Object.create(null), { evict: c.onEvict || null, rotate: c.onRotate || null, isolate: c.onIsolate || null });
   const identify = c.identify || null;
   const table = (v) => new Map((v && typeof v === "object" ? Object.entries(v) : []).filter(([k, x]) => typeof k === "string" && typeof x === "string" && x.length > 0 && x.length <= 256).slice(0, 1000));
@@ -791,19 +795,22 @@ function makeContain(c, onError, now) {
   let asyncWarned = false, typeWarned = false;
   // a hook promise that has not settled after hookTimeoutMs (default 30 s) is counted failed, but it keeps its running
   // slot until it settles or for CONTAIN_ROTATING_MS at most (a promise cannot be cancelled: give your hook its own
-  // timeout too): stalled hooks never use up the slots for good, so a NEW containment always acts again (onError told
-  // once per freed slot; the stalled promise itself may still be pending)
+  // timeout too): stalled hooks never use up the slots for good, so a NEW containment always acts again (one onError
+  // per start that freed slots, with the count; the stalled promise itself may still be pending). `alive` counts the
+  // promises really pending (decremented only when one settles, never by the reclaim): at CONTAIN_ALIVE_FACTOR x
+  // CONTAIN_LIVE_MAX a hook is not started (onError told; the block / tarpit / mark is decided elsewhere and still applies)
   const hookTimeoutMs = clamp(c.hookTimeoutMs, 30_000, 10, 300_000);
-  const live = Object.create(null), slots = Object.create(null);
-  for (const kind of Object.keys(hooks)) { live[kind] = 0; slots[kind] = new Set(); }
+  const live = Object.create(null), slots = Object.create(null), alive = Object.create(null);
+  for (const kind of Object.keys(hooks)) { live[kind] = 0; slots[kind] = new Set(); alive[kind] = 0; }
   /** frees the running slots of this hook's calls started CONTAIN_ROTATING_MS ago or more (whoever removes a call's
-   *  record decrements `live`, so a late settle never frees a slot twice) */
+   *  record decrements `live`, so a late settle never frees a slot twice); returns how many it freed (told later) */
   function reclaim(kind, t) {
+    let n = 0;
     for (const rec of slots[kind]) {
       if (t - rec.at < CONTAIN_ROTATING_MS) continue;
-      slots[kind].delete(rec); live[kind]--;
-      onError(new Error(`live guard: a contain ${kind} hook has not returned after ${Math.round(CONTAIN_ROTATING_MS / 1000)} s; its running slot is freed (the call may still be running)`));
+      slots[kind].delete(rec); live[kind]--; n++;
     }
+    return n;
   }
   const perMinute = clamp(c.maxPerMinute, 30, 1, 1000), dedupeMs = clamp(c.dedupeSeconds, 300, 10, 86_400) * 1000;
   const per = Object.create(null);
@@ -832,11 +839,17 @@ function makeContain(c, onError, now) {
     called++;
     const free = () => { if (inflight[kind].get(k) === mine) inflight[kind].delete(k); };
     const fail = (e, keep = false) => { if (!keep) free(); failed++; onError(e); };
-    // this hook's running limit: stalled evicts never block a rotate; a call not started frees its dedupe entry
-    if (live[kind] >= CONTAIN_LIVE_MAX) reclaim(kind, t);
-    if (live[kind] >= CONTAIN_LIVE_MAX) { st.seen.delete(k); fail(new Error(`live guard: ${CONTAIN_LIVE_MAX} contain ${kind} hooks still running; ${kind} hook not started`)); return null; }
-    live[kind]++;
-    const slot = { at: t };
+    // this hook's running limit: stalled evicts never block a rotate; a call not started frees its dedupe entry. Order:
+    // reclaim (count only), slot cap, alive ceiling, start; the freed slots are told once, after the start decision
+    const ts = slotNow();
+    const freed = live[kind] >= CONTAIN_LIVE_MAX ? reclaim(kind, ts) : 0;
+    const tellFreed = () => { if (freed > 0) onError(new Error(`live guard: ${freed} contain ${kind} hook call(s) have not returned after ${Math.round(CONTAIN_ROTATING_MS / 1000)} s; their running slots are freed (the calls may still be running)`)); };
+    const aliveMax = CONTAIN_ALIVE_FACTOR * CONTAIN_LIVE_MAX;
+    if (live[kind] >= CONTAIN_LIVE_MAX) { tellFreed(); st.seen.delete(k); fail(new Error(`live guard: ${CONTAIN_LIVE_MAX} contain ${kind} hooks still running; ${kind} hook not started`)); return null; }
+    if (alive[kind] >= aliveMax) { tellFreed(); st.seen.delete(k); fail(new Error(`live guard: ${aliveMax} contain ${kind} hook calls still alive (stalled ones included); ${kind} hook not started (the containment itself still applies)`)); return null; }
+    live[kind]++; alive[kind]++;
+    tellFreed();
+    const slot = { at: ts };
     slots[kind].add(slot);
     const release = () => { if (slots[kind].delete(slot)) live[kind]--; };
     let settled = false, timer = null;
@@ -856,7 +869,7 @@ function makeContain(c, onError, now) {
       if (timer && typeof timer === "object" && typeof timer.unref === "function") timer.unref();
       // each call runs on its own (a stalled hook never holds back another); its dedupe time is stamped when it starts
       Promise.resolve().then(() => { if (st.seen.has(k)) st.seen.set(k, now()); return f(...args); })
-        .then(() => finish(true), (e) => finish(false, e)).then(resolve, resolve);
+        .then(() => { alive[kind]--; finish(true); }, (e) => { alive[kind]--; finish(false, e); }).then(resolve, resolve);
     });
   }
   /** the app's identify(req), read on the hit request only; a throw = no identity (logged). It must return a
@@ -1022,7 +1035,9 @@ export function createLiveGuard(opts = {}) {
   for (const h of CONTAIN_HOOKS) if (tp && tp[h] !== undefined && tp[h] !== null && typeof tp[h] !== "function") throw new Error(`live guard: trap.${h} must be a function`);
   const wantsContain = !!(tp && (CONTAIN_HOOKS.some((h) => typeof tp[h] === "function") || (tp.tarpit !== undefined && tp.tarpit !== null && tp.tarpit !== false)));
   const containOn = o.contain === true && localMode === "block" && allowBlock;
-  const contain = containOn && tp ? makeContain(tp, onError, () => now()) : null;
+  // slot age (the 600 s reclaim) on a monotonic clock: a wall-clock step never frees running slots early; an injected
+  // `now` (tests, a simulated clock) is used for it too
+  const contain = containOn && tp ? makeContain(tp, onError, () => now(), o.now ? () => now() : () => performance.now()) : null;
   const tarpit = containOn && tp && tp.tarpit && typeof tp.tarpit === "object" ? makeTarpit(tp.tarpit) : containOn && tp && tp.tarpit === true ? makeTarpit(true) : null;
   if (wantsContain && !containOn) onError(new Error(`live guard: contain hooks / tarpit are configured but off (they need contain: true, mode: "block" and allowBlock not false); nothing will be called`));
   // the source IP: req.ip (Express with "trust proxy" set), else the socket peer (plain node:http with no proxy). Behind

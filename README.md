@@ -1104,6 +1104,9 @@ app.get("/api/customers/:id", (req, res) => {
   300,000) is counted failed, but it keeps running and keeps its slot until it settles or for 600 s at most: a promise
   cannot be cancelled, so a hook that always hangs holds at most 256 slots, and 600 s after a call started its slot is
   freed (`onError` told; the call itself may still be running), so stalled hooks never stop new containments for good.
+  The real bound on pending calls: at most 1,024 of each hook (4 x 256, stalled ones whose slot was freed included);
+  past that the hook is not started (`onError` told) while the block itself still applies. Slot age runs on a
+  monotonic clock (a wall-clock step never frees slots early).
   Give your hook its own timeout too. A call still running (evict, rotate or isolate) holds its key for at most 600 s, so a hook running past
   `dedupeSeconds` is not started again for the same identity, component or key reference meanwhile. After 600 s the next hit starts it
   again (`onError` told, `contain().hooks.rearmed` counted; same counter in every port) while the earlier call may still
