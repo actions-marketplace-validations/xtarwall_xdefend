@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Python and PHP: a trustworthy "no body" signal for `fail_closed_unknown_length` / `failClosedUnknownLength` (roadmap
+  row 78, list 57). On HTTP/1.0 and 1.1 (WSGI `SERVER_PROTOCOL`, ASGI `http_version`, PHP `SERVER_PROTOCOL` from
+  `$_SERVER`, the Symfony / Laravel server bag or the PSR-7 server params, matched exactly) a request with neither
+  Content-Length nor Transfer-Encoding has no body (RFC 9112), and in PHP a seekable PSR-7 body is read from its first
+  byte, so a genuinely empty POST with a `Content-Type` is no longer refused under the option. With no signal (HTTP/2 and
+  3, a drained non-seekable PSR-7 stream) the `Content-Type` rule stays; the first ASGI `receive()` and PSR-7
+  `getSize() === 0` are not trusted (a Starlette middleware that streamed the body, and a pipe-backed stream, look the
+  same as an empty request). Option off: nothing changes. Real-server captures (gunicorn, uvicorn, hypercorn ASGI and
+  WSGI, hypercorn with a draining Starlette middleware, `php -S`) replayed in CI; per-server table in both READMEs.
 - Ruby and PHP live guards report decoy hits (roadmap row 79, list 58): the Ruby and PHP decoy guards take an opt-in
   `reporter` (`XDefend::Console::DecoyReporter` / `XDefend\Console\DecoyReporter`, or any object with `trip`; default
   none = local-only, as before), and with a console reporter on the live guard every decoy hit is reported, a canary with
