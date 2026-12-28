@@ -106,9 +106,9 @@ _LIVE = weakref.WeakSet()
 
 
 def _after_fork_in_child():  # pragma: no cover - runs in the forked child (tested through os.fork)
-    global _DNS_SLOTS, _DNS_LOCK, _DNS_INFLIGHT
+    global _DNS_SLOTS, _DNS_LOCK, _DNS_INFLIGHT, _DNS_HELD
     _DNS_SLOTS = threading.BoundedSemaphore(_DNS_THREADS)  # the parent's lookup threads do not exist here
-    _DNS_LOCK, _DNS_INFLIGHT = threading.Lock(), {}
+    _DNS_LOCK, _DNS_INFLIGHT, _DNS_HELD = threading.Lock(), {}, {}
     for r in list(_LIVE):
         try:
             r._reset_after_fork()
@@ -223,14 +223,18 @@ class _DeadlineRaw(io.RawIOBase):
 # the system resolver (getaddrinfo) takes no timeout: each lookup runs on its own daemon thread and the call waits only
 # until the call's deadline. Calls to the same (host, port) share ONE in-flight lookup (a burst of reports and the policy
 # pull to a slow but healthy resolver cost one thread, so the pull is never starved by its own events); at most
-# _DNS_THREADS distinct lookups at once (a hung resolver holds a slot until it returns) and a call waits for a slot only
-# up to its deadline (then unreachable, status 0), so a hung resolver can never pile up threads. A lookup older than
-# _DNS_JOIN_S is not joined any more (a new call starts a fresh one when a slot is free).
+# _DNS_THREADS lookups at once (a hung resolver holds a slot until it returns) and a call waits for a slot only up to its
+# deadline (then unreachable, status 0), so a hung resolver can never pile up threads. A lookup older than _DNS_JOIN_S
+# is not joined any more (a new call starts a fresh one when a slot is free), but one (host, port) never holds more than
+# _DNS_PER_KEY slots: a name the resolver hangs on (a decoy report_url, say) cannot take the slots the console's own
+# host needs for its pull (past the cap a call joins the newest lookup for its name).
 _DNS_THREADS = 4
+_DNS_PER_KEY = 2
 _DNS_JOIN_S = 30.0
 _DNS_SLOTS = threading.BoundedSemaphore(_DNS_THREADS)
 _DNS_LOCK = threading.Lock()
-_DNS_INFLIGHT = {}  # (host, port) -> _Lookup
+_DNS_INFLIGHT = {}  # (host, port) -> newest _Lookup
+_DNS_HELD = {}  # (host, port) -> slots its lookups hold
 
 
 class _Lookup(object):
@@ -240,26 +244,33 @@ class _Lookup(object):
         self.done, self.out, self.started = threading.Event(), None, time.monotonic()
 
 
-def _joinable(lk):
-    return lk is not None and time.monotonic() - lk.started <= _DNS_JOIN_S
+def _join_or_none(key):
+    """under _DNS_LOCK: the in-flight lookup this call should wait on, or None to start one"""
+    lk = _DNS_INFLIGHT.get(key)
+    if lk is None:
+        return None
+    if time.monotonic() - lk.started <= _DNS_JOIN_S or _DNS_HELD.get(key, 0) >= _DNS_PER_KEY:
+        return lk
+    return None
 
 
 def _resolve(host, port, deadline):
     """getaddrinfo(host, port) bounded by the call's deadline (raises TimeoutError past it); shares an in-flight lookup"""
     key = (host, port)
-    slots, lock, inflight = _DNS_SLOTS, _DNS_LOCK, _DNS_INFLIGHT
+    slots, lock, inflight, held = _DNS_SLOTS, _DNS_LOCK, _DNS_INFLIGHT, _DNS_HELD
     with lock:
-        lk = inflight.get(key)
-    if not _joinable(lk):
+        lk = _join_or_none(key)
+    if lk is None:
         if not slots.acquire(True, max(0.0, deadline - time.monotonic())):
             raise TimeoutError("console call deadline passed (every DNS lookup slot is held)")
         with lock:
-            lk = inflight.get(key)
-            if _joinable(lk):  # another call started this lookup while we waited for a slot
+            lk = _join_or_none(key)
+            if lk is not None:  # another call started this lookup (or hit the cap) while we waited for a slot
                 slots.release()
             else:
                 lk = _Lookup()
                 inflight[key] = lk
+                held[key] = held.get(key, 0) + 1
 
                 def look(lk=lk):
                     try:
@@ -270,12 +281,22 @@ def _resolve(host, port, deadline):
                         with lock:
                             if inflight.get(key) is lk:
                                 del inflight[key]
+                            n = held.get(key, 1) - 1
+                            if n > 0:
+                                held[key] = n
+                            else:
+                                held.pop(key, None)
                         slots.release()
                         lk.done.set()
                 try:
                     threading.Thread(target=look, name="xdefend-console-dns", daemon=True).start()
                 except BaseException:
                     del inflight[key]
+                    n = held.get(key, 1) - 1
+                    if n > 0:
+                        held[key] = n
+                    else:
+                        held.pop(key, None)
                     slots.release()
                     raise
     if not lk.done.wait(max(0.0, deadline - time.monotonic())):
@@ -283,7 +304,10 @@ def _resolve(host, port, deadline):
     out = lk.out
     if isinstance(out, BaseException):
         if isinstance(out, OSError):  # each waiter raises its own copy (one exception object, many threads)
-            out = type(out)(*out.args)
+            try:
+                out = type(out)(*out.args)
+            except Exception:  # an OSError subclass with another constructor: raise the shared one
+                pass
         raise out
     return out
 

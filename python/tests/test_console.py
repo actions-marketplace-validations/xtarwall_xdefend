@@ -1689,7 +1689,9 @@ def test_w11b2_slow_healthy_resolver_16_events_and_a_pull_all_get_through(monkey
 
         def log_message(self, *a):
             pass
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Ok)
+    class Srv(http.server.ThreadingHTTPServer):
+        request_queue_size = 64  # 17 connects at once: the default backlog (5) drops some on macOS (EINVAL / reset)
+    srv = Srv(("127.0.0.1", 0), Ok)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     port = srv.server_address[1]
     real, lookups = _socket.getaddrinfo, []
@@ -1723,5 +1725,50 @@ def test_w11b2_slow_healthy_resolver_16_events_and_a_pull_all_get_through(monkey
         assert all(results.get("event%d" % i) == 200 for i in range(16)), results
         assert len(lookups) <= 2, len(lookups)  # one shared lookup per (host, port), not one per call
     finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_w11b2_a_hung_name_cannot_take_the_slots_the_console_pull_needs(monkeypatch):
+    """AUTO-SEC-W11B 1: past _DNS_JOIN_S a call starts a fresh lookup, but one (host, port) the resolver hangs on (a decoy
+    report_url, say) holds at most _DNS_PER_KEY slots, so a pull to the console's own (healthy) host still resolves."""
+    import xdefend_console as xc
+    import socket as _socket
+
+    class Ok(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("content-length", "0") or 0))
+            self.send_response(200)
+            self.send_header("content-length", "0")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Ok)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_address[1]
+    real, release, hung = _socket.getaddrinfo, threading.Event(), []
+
+    def resolver(host, *a, **k):
+        if host == "hung.test":
+            hung.append(host)
+            release.wait(20)
+            raise _socket.gaierror(8, "hung")
+        if host == "console.test":
+            return real("127.0.0.1", *a, **k)
+        return real(host, *a, **k)
+    monkeypatch.setattr(_socket, "getaddrinfo", resolver)
+    monkeypatch.setattr(xc, "_DNS_JOIN_S", 0.0)  # every lookup is stale at once: each call would start a fresh one
+    try:
+        for _ in range(8):  # a burst of decoy reports to the hung name, each giving up quickly
+            try:
+                xc._urllib_transport("http://hung.test:%d/r" % port, {}, b"{}", 0.15)
+            except Exception:  # noqa: BLE001 - unreachable (status 0) is the expected outcome
+                pass
+        assert len(hung) <= getattr(xc, "_DNS_PER_KEY", 2), len(hung)
+        st = xc._urllib_transport("http://console.test:%d/api/defend/pull" % port, {"content-type": "application/json"}, b"{}", 2.0)[0]
+        assert st == 200, st
+    finally:
+        release.set()
         srv.shutdown()
         srv.server_close()
