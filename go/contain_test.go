@@ -843,6 +843,11 @@ func TestContainW11A3AliveCeilingRefusesTheHookNotTheBlock(t *testing.T) {
 			t.Fatalf("8 stalled hooks should have started: %v", errs.l)
 		}
 	}
+	// W11A-5 (c) (decision 11+12 (a)): the saturated state is visible in stats, per kind
+	if h := g.Contain().Hooks; !h.Saturated || h.Alive["evict"] != 8 || h.Alive["rotate"] != 0 || h.Alive["isolate"] != 0 {
+		close(release)
+		t.Fatalf("stats at the ceiling: saturated %v alive %v", h.Saturated, h.Alive)
+	}
 	ip := hit("over")
 	select {
 	case s := <-ran:
@@ -865,6 +870,9 @@ func TestContainW11A3AliveCeilingRefusesTheHookNotTheBlock(t *testing.T) {
 	g.contain.mu.Unlock()
 	if alive != 0 || live != 0 || slots != 0 {
 		t.Fatalf("late returns decremented once each: alive %d live %d slots %d", alive, live, slots)
+	}
+	if h := g.Contain().Hooks; h.Saturated || h.Alive["evict"] != 0 {
+		t.Fatalf("the returns cleared it: saturated %v alive %v", h.Saturated, h.Alive)
 	}
 }
 

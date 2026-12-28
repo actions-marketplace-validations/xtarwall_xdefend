@@ -96,7 +96,14 @@ type TarpitStats struct {
 }
 
 // Rearmed counts calls started again over an in-flight hold older than 600 s (a hook that never returned).
-type HookStats struct{ Called, Deduped, Dropped, Failed, Rearmed int }
+// Alive is, per kind ("evict", "rotate", "isolate"), the calls really unfinished (stalled ones included); Saturated is
+// true while some kind is at its alive ceiling (containAliveFactor x containLiveMax), so its new calls are not started
+// until calls return (the block / tarpit / mark still applies). The same shape in every port (decision 11+12 (a)).
+type HookStats struct {
+	Called, Deduped, Dropped, Failed, Rearmed int
+	Alive                                     map[string]int
+	Saturated                                 bool
+}
 
 // ContainStats is Guard.Contain(): whether contain is on, and the tarpit's and the hooks' counters (nil when off).
 type ContainStats struct {
@@ -497,6 +504,12 @@ func (c *containHooks) stats() *HookStats {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s := c.st
+	s.Alive = map[string]int{"evict": c.alive["evict"], "rotate": c.alive["rotate"], "isolate": c.alive["isolate"]}
+	for _, n := range s.Alive {
+		if n >= containAliveFactor*containLiveMax {
+			s.Saturated = true
+		}
+	}
 	return &s
 }
 
