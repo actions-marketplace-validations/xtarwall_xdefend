@@ -248,10 +248,12 @@ public sealed class DecoyReporter
     public void Trip(Event e)
     {
         if (e == null || e.Type != "decoy_hit") return;
-        // a canary hit carries the header + scheme that presented it (Event.PresentedHeader / PresentedScheme)
+        // every decoy_hit carries the allowlisted Fetch-Metadata (Event.FetchSite / FetchMode); a canary hit also the header +
+        // scheme that presented it (Event.PresentedHeader / PresentedScheme)
         Trip(e.Ref, new DecoyTouch
         {
             Ip = e.Ip, Asn = e.Asn, Country = e.Country, UserAgent = e.UserAgent, Method = e.Method, Path = e.Path,
+            FetchSite = e.FetchSite.Length != 0 ? e.FetchSite : null, FetchMode = e.FetchMode.Length != 0 ? e.FetchMode : null,
             PresentedHeader = e.PresentedHeader.Length != 0 ? e.PresentedHeader : null,
             PresentedScheme = e.PresentedScheme.Length != 0 ? e.PresentedScheme : null,
         });

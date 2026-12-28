@@ -926,7 +926,7 @@ public sealed partial class XDefend
             {
                 blockIp(i.ip, blockMs);
             }
-            emit(() => buildEvent("decoy_hit", "blocked", null, id, i, "honey"));
+            emit(() => withFetchMeta(buildEvent("decoy_hit", "blocked", null, id, i, "honey"), i));
             if (Mode == Mode.Block) ContainFor("honey_record", i, id, "record", false);
             return id;
         }
@@ -987,6 +987,15 @@ public sealed partial class XDefend
         return new Decision(Mode == Mode.Block && uninspectOn ? BLOCKED : null, UNINSPECTABLE);
     }
 
+    /// <summary>a decoy_hit with the request's Sec-Fetch-Site / Sec-Fetch-Mode (JVM withRequestMeta, console.js requestMeta):
+    /// allowlisted on the event, so the decoy reporter can tell a coerced cross-site browser hit from a scripted one</summary>
+    private static Event withFetchMeta(Event ev, Info info)
+    {
+        info.headers.TryGetValue("sec-fetch-site", out string site);
+        info.headers.TryGetValue("sec-fetch-mode", out string mode);
+        return ev.WithFetchMeta(site, mode);
+    }
+
     private Decision decideOrThrow(Info info)
     {
         IReporter rep = reporter;
@@ -1029,7 +1038,7 @@ public sealed partial class XDefend
                 string presentedHeader = hit.Kind == "canary" ? hit.Header : null, presentedScheme = hit.Kind == "canary" ? hit.Scheme : null;
                 emit(() =>
                 {
-                    Event ev = buildEvent("decoy_hit", "blocked", null, decoyId, info, decoyKind);
+                    Event ev = withFetchMeta(buildEvent("decoy_hit", "blocked", null, decoyId, info, decoyKind), info);
                     if (decoyLoc != null) ev = ev.WithDecoyLocation(decoyLoc);
                     if (presentedHeader != null) ev = ev.WithPresented(presentedHeader, presentedScheme);
                     return ev;

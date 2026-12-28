@@ -493,6 +493,38 @@ public class ConsoleTests
         Assert.False(route.TryGetProperty("request", out _));
     }
 
+    /// <summary>AUTO-SEC-W12A 1: every decoy_hit (canary, route, honey record) carries the request's Sec-Fetch-Site /
+    /// Sec-Fetch-Mode (allowlisted, trimmed, ASCII lower-cased, as JVM withRequestMeta), and Trip(Event) sends them, so a
+    /// coerced cross-site no-cors browser hit reaches the engine as such instead of as block evidence; an unknown value is dropped</summary>
+    [Fact]
+    public void W12A_DecoyHitEventsCarryFetchMetadataToTheReporter()
+    {
+        var tr = new FakeTransport();
+        var dr = new DecoyReporter(new DecoySettings { ReportUrl = "https://c.example/r", OrgId = ORG, TripKey = TRIP_KEY, Transport = tr, CoalesceMs = 0, Now = () => NOW });
+        var evs = new List<Event>();
+        var g = XDefend.Create(new Options().Mode(Mode.Block).Hints(false).Now(() => 1.0).OnEvent(e => { lock (evs) evs.Add(e); dr.Trip(e); })
+            .Decoys(DecoyGuard.Builder().Route("r", "/admin-old").Record("h", "row-9")
+                .Canary("dp-a", DecoyGuard.CanarySha256("ck_dp_alpha_conformance_7Qx")).CredentialHeaders(new[] { "accept" }).Build()));
+        g.Decide(Xtarwall.XDefend.Info.Of("GET", "/app").Header("accept", "ck_dp_alpha_conformance_7Qx")
+            .Header("Sec-Fetch-Site", " Cross-Site ").Header("sec-fetch-mode", "NO-CORS").Ip("198.51.100.7"));
+        g.Decide(Xtarwall.XDefend.Info.Of("GET", "/admin-old").Header("sec-fetch-site", "same-origin").Header("sec-fetch-mode", "evil\nx").Ip("198.51.100.8"));
+        Assert.Equal("h", g.HoneyRead("row-9", Xtarwall.XDefend.Info.Of("GET", "/rows").Header("sec-fetch-site", "same-site").Header("sec-fetch-mode", "cors").Ip("198.51.100.9")));
+        Assert.True(dr.Drain(5000));
+        lock (evs)
+        {
+            Assert.Equal(3, evs.Count);
+            Assert.Equal(("dp-a", "cross-site", "no-cors"), (evs[0].Ref, evs[0].FetchSite, evs[0].FetchMode));
+            Assert.Equal(("r", "same-origin", ""), (evs[1].Ref, evs[1].FetchSite, evs[1].FetchMode));
+            Assert.Equal(("h", "same-site", "cors"), (evs[2].Ref, evs[2].FetchSite, evs[2].FetchMode));
+        }
+        var canary = tr.calls.Single(c => c.Json.GetProperty("decoyId").GetString() == "dp-a").Json;
+        Assert.Equal(new[] { "fetchSite=cross-site", "fetchMode=no-cors", "presentedHeader=accept", "presentedScheme=plain" }, Pairs(canary.GetProperty("request")));
+        var route = tr.calls.Single(c => c.Json.GetProperty("decoyId").GetString() == "r").Json;
+        Assert.Equal(new[] { "fetchSite=same-origin" }, Pairs(route.GetProperty("request")));
+        var honey = tr.calls.Single(c => c.Json.GetProperty("decoyId").GetString() == "h").Json;
+        Assert.Equal(new[] { "fetchSite=same-site", "fetchMode=cors" }, Pairs(honey.GetProperty("request")));
+    }
+
     [Fact]
     public void DecoyOutstandingSharesAndQuietSlots()
     {

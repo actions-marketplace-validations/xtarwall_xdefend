@@ -576,6 +576,10 @@ $reporter = new XDefend\Console\Reporter(['consoleUrl' => 'https://<your console
 $guard = XDefend\XDefend::create(['reporter' => $reporter, 'trap' => ['slam' => true], 'sharedState' => true]);
 $decoys = new XDefend\Console\DecoyReporter(['reportUrl' => 'https://<your console>/...', 'orgId' => '<uuid>', 'tripKey' => '<base64url>']);
 $decoys->trip('decoy-id', ['ip' => $ip, 'headers' => $headers, 'method' => 'GET', 'url' => $_SERVER['REQUEST_URI']]);
+// the live guard never reports a hit itself: a wrapper that checks canaries reports with presented(), and passes the
+// request's headers (Sec-Fetch-Site / Sec-Fetch-Mode) so the console can tell a coerced browser from a script
+$info = ['ip' => $ip, 'headers' => $headers, 'method' => $_SERVER['REQUEST_METHOD'], 'url' => $_SERVER['REQUEST_URI']];
+if (($hit = $decoyGuard->inspect($info)) !== null) $decoys->trip($hit['decoyId'], XDefend\DecoyGuard::presented($info, $hit));
 ```
 
 Requires `xtarwall/xdefend` >= 0.1.11 and ext-curl. The guard's calls only queue; the reporter sends at **shutdown,

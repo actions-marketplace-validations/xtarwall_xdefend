@@ -8,7 +8,8 @@
   CORS-safelisted header; a tie keeps `credentialHeaders` order), so a canary also sent as a cookie or Basic copy is
   never reported as that weaker copy. Where a guard hands canary hits to a decoy reporter it now passes them as
   `presentedHeader` / `presentedScheme`: JS live guard + `express()` / `worker()`, Python live guard, JVM and .NET
-  `decoy_hit` events (`DecoyReporter.trip(Event)`; .NET events carry no headers, so no Fetch-Metadata there), Rust
+  `decoy_hit` events (`DecoyReporter.trip(Event)`; every JVM and .NET `decoy_hit`, route, canary and honey record, also
+  carries the allowlisted Sec-Fetch-Site / Sec-Fetch-Mode: .NET `FetchSite` / `FetchMode`, JVM `fetchSite()` / `fetchMode()`), Rust
   `DecoyTouch::from_hit`. JS, Python, Ruby and PHP export `presented(info, hit)` for wrappers that call `inspect()`
   then report (the Ruby and PHP live guards never report a hit; Go has no decoy reporter). Every decoy reporter's trip
   body carries `request` (`fetchSite`, `fetchMode` from the request's Fetch-Metadata, `presentedHeader`,
