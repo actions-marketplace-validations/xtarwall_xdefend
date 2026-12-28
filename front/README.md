@@ -96,7 +96,9 @@ example puts it in front of a Python app: `docker compose -f front/proxy/docker-
 The image runs as the non-root user `node`, carries no Node package manager (npm, npx and corepack are removed; the Debian
 base keeps its own apt/dpkg), takes its settings from environment variables
 only (nothing secret is built in), works with a read-only root file system, and has a `HEALTHCHECK` on
-`XDEFEND_HEALTH_PATH`. Each release image is built for both platforms, smoke-tested by its pushed digest, and has a
+`XDEFEND_HEALTH_PATH` (it probes `XDEFEND_HOST` when that names one host, such as a container IP or `::1`, else
+`127.0.0.1`; from the next release). Tags: `:<version>` (fixed) and `:0` (follows every 0.x release, and under 0.x a
+minor release may break); from the next release also `:0.1` (the newest 0.1.x: pin that rather than `:0`). Each release image is built for both platforms, smoke-tested by its pushed digest, and has a
 build provenance attestation: `gh attestation verify oci://ghcr.io/xtarwall/xdefend-front:<version> --repo xtarwall/xdefend`.
 
 | Variable | Default | |
@@ -414,6 +416,9 @@ first 64 KB from a clone; `XDEFEND_INSPECT_BODY=0` turns it off; `XDEFEND_MAX_BO
   chunked), 8 MB bodies streamed both ways byte for byte, header handling, client IP trust off by default and on when
   told, absolute-form and `CONNECT` refused, health, `502` / `504`, a WebSocket handshake tunnelled (not a full
   WebSocket client) and `h2c` refused, graceful close, `server.js` from the environment;
+- the image wiring without Docker (`front/test/image.test.js`): every file the Dockerfile copies in is in the image
+  workflow's pull-request paths, a release is tagged `:<version>`, `:0.1` and `:0`, and the `HEALTHCHECK` probe reaches
+  a server bound to `127.0.0.1` or, with `XDEFEND_HOST=::1`, to `::1`;
 - the trap settings (`front/traps-core.js`, read through `front/traps.js` in Node): each one parsed from env and from files, each bad value refused without echoing
   a key or marker, the ranges equal to the library's, and through the proxy: a decoy route `404` and never forwarded,
   then `403` for its source; a canary key `401` (observe mode too, blocking nothing); the tripwire refusing a marked

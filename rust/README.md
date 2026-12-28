@@ -240,10 +240,11 @@ itself. Same rules as the JS / Python / Go guards:
 - **Identities** reach `on_evict` whole; a value over 4096 UTF-8 bytes is refused (reported). The evict dedupe key is
   SHA-256 of the length-prefixed values, the same key as Python's.
 - **Limits:** each (hook, key) at most once per `dedupe_seconds` (300); each hook at most `max_per_minute` (30) calls a
-  minute; at most 256 calls of EACH hook running at once (stalled evicts never block a rotate); a hook that cannot be
-  started is counted failed, its dedupe entry freed and `on_error` told. A rotate still in flight after 600 s no longer
+  minute; at most 256 calls of EACH hook running at once (stalled evicts never block a rotate; a call still running 600 s after it started frees its slot, onError told, so stalled hooks never stop containment for good); a hook that cannot be
+  started is counted failed, its dedupe entry freed and `on_error` told. At most 4 x that many calls of each hook are alive at once, stalled ones whose slot was freed included: past that the hook is not started (onError told) while the block itself still applies. Slot age runs on a monotonic clock. A rotate still in flight after 600 s no longer
   holds its key (`on_error` told): a new canary may rotate it again. Every hook runs on its own, never on the request
   path; an error goes to `on_error` and never changes the answer.
+- **Saturation (every port the same):** hooks must use I/O timeouts; past 4 x the slot max still-running calls (4 x 256 per hook kind), that hook kind is not started until calls return (each refusal goes to `on_error`); the block / tarpit / mark still applies. `contain().hooks` (`alive: AliveStats`, `saturated`) shows it: `alive` (per kind: evict, rotate, isolate; stalled calls included) and `saturated` (true while a kind is at that ceiling).
 - **Tarpit:** a decoy route's 404 and an already-blocked source's 403 wait `delay_ms` (5000, 0..30000) first, at most
   `max_concurrent` (32) at once and at most ONE per source (an IPv6 address by its /64, IPv4-mapped as IPv4); no free
   slot = no wait (fail open). A canary's 401 is never delayed.
@@ -293,6 +294,8 @@ The crate has no network code. To report to an Xtarwall console, plug in a `Repo
 Your own reporter implements `attach`, `event`, `tick`, `pull`, `drain` (and optionally `trap`); every call must return
 at once (queue the work for your own thread or task). The ready-made one is `xdefend_console::ConsoleReporter`
 (rust/console, see its README); it also has `DecoyReporter` for signed decoy-touch reports.
+
+**Mount the guard outermost** (0.1.10 item 21): before any middleware, filter or handler code that reads the request body. An in-app guard sees only the body bytes still unread when it runs. A chunked body (no Content-Length) that earlier code partly read cannot be told from a short body: the guard inspects only the rest and has no way to know bytes are missing, so a slammed body-reading rule cannot refuse it either.
 
 ## Canary locations (optional)
 

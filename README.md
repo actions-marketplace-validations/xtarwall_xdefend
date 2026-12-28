@@ -933,7 +933,7 @@ cannot change), with no change to the app:
 XDEFEND_UPSTREAM=http://127.0.0.1:8000 npx -p @xtarwall/xdefend xdefend-front
 
 # container image: ghcr.io/xtarwall/xdefend-front from 0.1.11 (linux/amd64 and linux/arm64)
-docker run -p 8080:8080 -e XDEFEND_UPSTREAM=http://your-app:8000 -e XDEFEND_MODE=observe ghcr.io/xtarwall/xdefend-front:0
+docker run -p 8080:8080 -e XDEFEND_UPSTREAM=http://your-app:8000 -e XDEFEND_MODE=observe ghcr.io/xtarwall/xdefend-front:0   # :0 follows every 0.x (a minor may break); :0.1 from the next release
 
 # or build the image from a checkout today
 docker build -f front/proxy/Dockerfile -t xdefend-front .
@@ -997,7 +997,9 @@ never applied, whatever the console sends; in local-only mode there is no consol
   cut at `maxBody` under such a slam is refused in any mode (403, rule `body.unscanned`), and while any slammed rule
   covers a request a raw query past 8,192 characters is refused (403) rather than read cut. A body the guard was not
   handed whole is unread too: in Express, a request with a body (Content-Length > 0 or Transfer-Encoding) that no
-  parser consumed (`req.body` undefined, or Express 4's empty `{}` for a type its parser skips); in the built-in Worker
+  parser consumed (`req.body` undefined, or an empty `{}` with no Express 4 `req._body`: Express 4's default for a type its
+  parser skips, or a stream something else read first, such as busboy or multer, even when the stream has ended; only a
+  declared body of 1-2 bytes, Express 5's literal `{}`, counts as read); in the built-in Worker
   with `workerInspectBody`, a body that is not JSON, past `maxBody`, content-encoded, in a charset other than UTF-8 /
   ASCII (or two charsets), or with two Content-Type values.
 - **Body inspection off = the body half of a body rule is not enforced.** With body inspection off (the built-in
@@ -1013,6 +1015,8 @@ never applied, whatever the console sends; in local-only mode there is no consol
 - It acts only inside your process, on requests to your own app. It never contacts the source or anyone else.
 
 `guard.trap()` returns `{ slam, slams }`: whether slams are switched on, and the slams in force now.
+
+**Mount the guard outermost** (0.1.10 item 21): before any middleware that reads the raw request stream. The JavaScript core takes the body your parser produced (Express: mount it after `express.json()` / `express.urlencoded()` and before busboy, multer or anything else that reads the stream; a body it was not handed whole is unread, see above). An in-app guard sees only the body bytes still unread when it runs. A chunked body (no Content-Length) that earlier code partly read cannot be told from a short body: the guard inspects only the rest and has no way to know bytes are missing, so a slammed body-reading rule cannot refuse it either. A body with a Content-Length that gives the guard no bytes at all is unread (refused under a slammed body-reading rule).
 
 ## Contain (opt-in, off by default)
 
@@ -1098,14 +1102,21 @@ app.get("/api/customers/:id", (req, res) => {
   an id that is not a string or number (a UUID object: use `String()`) is not used, and `onError` is told once.
 - **Your hook can fail; the request does not.** Hooks are never awaited on the request path; a throw or a rejection
   goes to `onError` and the request is answered as it would have been. Each hook call runs on its own, so a stalled
-  hook never holds back a later one; at most 256 calls of each hook that have not timed out run at once (stalled evicts
-  never block a rotate; past that a call is not started, counted failed, `onError` told, and its dedupe entry freed so
-  a later hit retries). A hook promise not settled after `trap.hookTimeoutMs` (default 30,000, 10 to 300,000) is
-  counted failed and frees its slot, but it keeps running: a promise cannot be cancelled, so hooks that always hang
-  pile up (up to `maxPerMinute` a minute). Give your hook its own timeout too. A rotate still running holds its key
-  reference for at most 600 s; after that the next canary starts the rotate again (`onError` told) while the earlier
-  call may still be running, and the earlier call's late end never frees the new call's hold. In a Worker the hook promises are handed to
+  hook never holds back a later one; at most 256 calls of each hook are pending at once, timed-out ones included
+  (stalled evicts never block a rotate; past that a call is not started, counted failed, `onError` told, and its dedupe
+  entry freed so a later hit retries). A hook promise not settled after `trap.hookTimeoutMs` (default 30,000, 10 to
+  300,000) is counted failed, but it keeps running and keeps its slot until it settles or for 600 s at most: a promise
+  cannot be cancelled, so a hook that always hangs holds at most 256 slots, and 600 s after a call started its slot is
+  freed (`onError` told; the call itself may still be running), so stalled hooks never stop new containments for good.
+  The real bound on pending calls: at most 1,024 of each hook (4 x 256, stalled ones whose slot was freed included);
+  past that the hook is not started (`onError` told) while the block itself still applies. Slot age runs on a
+  monotonic clock (a wall-clock step never frees slots early).
+  Give your hook its own timeout too. A call still running (evict, rotate or isolate) holds its key for at most 600 s, so a hook running past
+  `dedupeSeconds` is not started again for the same identity, component or key reference meanwhile. After 600 s the next hit starts it
+  again (`onError` told, `contain().hooks.rearmed` counted; same counter in every port) while the earlier call may still
+  be running, and the earlier call's late end never frees the new call's hold. In a Worker the hook promises are handed to
   `waitUntil` before any tarpit delay, so a client that hangs up cannot cancel an evict or a rotate.
+- **Saturation (every port the same):** hooks must use I/O timeouts; past 4 x the slot max still-running calls (4 x 256 per hook kind), that hook kind is not started until calls return (each refusal goes to `onError`); the block / tarpit / mark still applies. `contain().hooks` shows it: `alive` (per kind: evict, rotate, isolate; stalled calls included) and `saturated` (true while a kind is at that ceiling).
 - **Rate-limited.** Each (hook, key) fires at most once per `trap.dedupeSeconds` (default 300; evict is keyed by the
   identity: a SHA-256 of the length-prefixed whole values, the same key the other ports use; stamped when the hook
   starts; isolate by the component), and each hook at most `trap.maxPerMinute` times a minute (default 30; one

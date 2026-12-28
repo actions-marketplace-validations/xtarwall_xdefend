@@ -10,7 +10,13 @@ using Xunit;
 
 namespace Xtarwall.XDefend.Tests;
 
+/// <summary>W11A item 8 (REVIEW-XD-PR85): ContainTests change the process-wide statics Contain.LiveMax / Contain.Start, so
+/// the class runs alone (xUnit runs other classes in parallel; any class that triggers contain could flake).</summary>
+[CollectionDefinition("ContainStatics", DisableParallelization = true)]
+public sealed class ContainStaticsCollection { }
+
 /// <summary>CONTAIN hooks + tarpit (issue #24 part 3), mirroring python/tests/test_contain.py.</summary>
+[Collection("ContainStatics")]
 public sealed class ContainTests : IDisposable
 {
     const string CANARY = "sk_live_canary_value_1";
@@ -201,6 +207,174 @@ public sealed class ContainTests : IDisposable
         Assert.True(Err("contain evict hooks still running"));
         stall.Set();
         Drain(g);
+    }
+
+    /// <summary>W11A-2 (AUTO-SEC-W11A item 1): hooks that never return must not stop containment for good; a late end
+    /// never frees a slot twice</summary>
+    [Fact]
+    public void StalledHooksFreeTheirRunningSlotsAfter600s()
+    {
+        Contain.LiveMax = 1;
+        var stall = new ManualResetEventSlim();
+        var ran = new ConcurrentQueue<string>();
+        var g = Guard(FullTrap().OnEvict((Trap.Id id, Trap.Context ctx) => { ran.Enqueue(id.SessionId); stall.Wait(5000); }));
+        g.Decide(SameOrigin("/admin-old", "203.0.113.70", "sid=A1"));
+        g.Decide(SameOrigin("/admin-old", "203.0.113.71", "sid=A2")); // the one slot is held: refused
+        Assert.True(Err("contain evict hooks still running"));
+        clock += 600_001;
+        g.Decide(SameOrigin("/admin-old", "203.0.113.72", "sid=A3"));
+        var end = DateTime.UtcNow.AddSeconds(2);
+        while (ran.Count < 2 && DateTime.UtcNow < end) Thread.Sleep(10);
+        Assert.Equal(new[] { "A1", "A3" }, ran.ToArray());
+        Assert.True(Err("contain evict hook call(s) have not returned after 600 s; their running slots are freed")); // W11A-3 (c): once, with the count
+        stall.Set();
+        Drain(g);
+        stall.Reset();
+        g.Decide(SameOrigin("/admin-old", "203.0.113.73", "sid=A4"));
+        g.Decide(SameOrigin("/admin-old", "203.0.113.74", "sid=A5"));
+        Thread.Sleep(200);
+        Assert.Equal(new[] { "A1", "A3", "A4" }, ran.ToArray()); // the late end freed nothing twice: one slot, one call
+        stall.Set();
+        Drain(g);
+    }
+
+    /// <summary>W11A-2: the same for the synchronous-hook thread cap (stalled sync evicts must not hold it for good)</summary>
+    [Fact]
+    public void StalledSyncHooksFreeTheSyncCapAfter600s()
+    {
+        Contain.SyncMax = 1;
+        Contain.SyncRotateReserve = 0;
+        var stall = new ManualResetEventSlim();
+        var ran = new ConcurrentQueue<string>();
+        // evict only (no isolate hook, no components, no isolateOnRoute): with SyncMax = 1 a route isolate would race the
+        // evict for the one sync slot (W11A-3 (a))
+        var g = Guard(new Trap()
+            .Identify(i => { i.Headers.TryGetValue("cookie", out string c); return new Trap.Id(null, c != null && c.StartsWith("sid=", StringComparison.Ordinal) ? c.Substring(4) : null); })
+            .OnEvict((Trap.Id id, Trap.Context ctx) => { ran.Enqueue(id.SessionId); stall.Wait(5000); }));
+        g.Decide(SameOrigin("/admin-old", "203.0.113.80", "sid=B1"));
+        g.Decide(SameOrigin("/admin-old", "203.0.113.81", "sid=B2"));
+        Assert.True(Err("synchronous contain hooks still running"));
+        clock += 600_001;
+        g.Decide(SameOrigin("/admin-old", "203.0.113.82", "sid=B3"));
+        var end = DateTime.UtcNow.AddSeconds(2);
+        while (ran.Count < 2 && DateTime.UtcNow < end) Thread.Sleep(10);
+        Assert.Equal(new[] { "B1", "B3" }, ran.ToArray());
+        stall.Set();
+        Drain(g);
+    }
+
+    /// <summary>W11A-3 (b) (AUTO-SEC-W11A item 10): a reclaimed slot's call is still unfinished; at AliveFactor x LiveMax
+    /// a hook is not started (reported) while the block for a NEW source still applies; late ends never decrement twice</summary>
+    [Fact]
+    public void AliveCeilingRefusesTheHookNotTheBlock()
+    {
+        Contain.LiveMax = 1;
+        var stall = new ManualResetEventSlim();
+        var ran = new ConcurrentQueue<string>();
+        var g = Guard(new Trap()
+            .Identify(i => { i.Headers.TryGetValue("cookie", out string c); return new Trap.Id(null, c != null && c.StartsWith("sid=", StringComparison.Ordinal) ? c.Substring(4) : null); })
+            .OnEvict((Trap.Id id, Trap.Context ctx) => { ran.Enqueue(id.SessionId); stall.Wait(10000); })
+            .HookTimeoutMs(300_000));
+        for (int r = 0; r < 4; r++)
+        {
+            g.Decide(SameOrigin("/admin-old", "203.0.113." + (100 + r), "sid=C" + r));
+            clock += 600_001;
+        }
+        var end = DateTime.UtcNow.AddSeconds(3);
+        while (ran.Count < 4 && DateTime.UtcNow < end) Thread.Sleep(10);
+        Assert.Equal(4, ran.Count);
+        g.Decide(SameOrigin("/admin-old", "203.0.113.120", "sid=OVER"));
+        Thread.Sleep(100);
+        Assert.DoesNotContain("OVER", ran);
+        Assert.Equal(1, errors.Count(e => e.Message.Contains("4 contain evict hook calls still alive (stalled ones included); evict hook not started")));
+        Assert.Equal(403, g.Decide(Info.Of("GET", "/").Ip("203.0.113.120")).Respond.Status);
+        stall.Set();
+        Drain(g);
+        lock (g.contain) { } // happens-before for the read below (the continuation writes under the hooks' own gate)
+        Assert.Equal(0, g.contain.alive["evict"]); // late ends decremented once each
+        Assert.Equal(new[] { "C0", "C1", "C2", "C3" }, ran.OrderBy(x => x).ToArray());
+    }
+
+    /// <summary>W11A-5 (a) (AUTO-SEC-W11A item 14): stalled sync evicts reclaimed every 600 s fill only their own share of the
+    /// sync alive ceiling (AliveFactor x (SyncMax - SyncRotateReserve)); a sync rotate still runs, the block still applies</summary>
+    [Fact]
+    public void StalledSyncEvictsAcrossReclaimRoundsNeverTakeTheAliveRoomKeptForRotate()
+    {
+        Contain.SyncMax = 4;
+        Contain.SyncRotateReserve = 1; // other share: 3 running, 4 x 3 = 12 alive; the overall sync bound stays 4 x 4 = 16
+        var stall = new ManualResetEventSlim();
+        var rotated = new ManualResetEventSlim();
+        int evicts = 0;
+        var g = Guard(new Trap().MaxPerMinute(1000).HookTimeoutMs(600_000)
+            .Identify(i => { i.Headers.TryGetValue("cookie", out string c); return new Trap.Id(null, c != null && c.StartsWith("sid=", StringComparison.Ordinal) ? c.Substring(4) : null); })
+            .OnEvict((Trap.Id id, Trap.Context ctx) => { Interlocked.Increment(ref evicts); stall.Wait(10000); })
+            .OnRotate((string r, Trap.Context ctx) => rotated.Set())
+            .Keys(new Dictionary<string, string> { ["c1"] = "stripe-live" }));
+        try
+        {
+            int n = 0;
+            for (int round = 0; round < 7; round++)
+            {
+                for (int i = 0; i < 4; i++, n++) g.Decide(SameOrigin("/admin-old", "203.0.113." + (10 + n), "sid=R" + n));
+                var end = DateTime.UtcNow.AddSeconds(3);
+                int want = Math.Min(12, 3 * (round + 1));
+                while (Volatile.Read(ref evicts) < want && DateTime.UtcNow < end) Thread.Sleep(10);
+                clock += 600_001;
+            }
+            Thread.Sleep(50);
+            Assert.Equal(12, Volatile.Read(ref evicts));
+            Assert.True(Err("12 synchronous evict / isolate hook threads still alive"));
+            var hs = (IReadOnlyDictionary<string, object>)g.ContainStats()["hooks"];
+            Assert.True((bool)hs["saturated"]);
+            Assert.Equal(12, ((IReadOnlyDictionary<string, object>)hs["alive"])["evict"]);
+            Assert.Equal(401, g.Decide(CanaryReq()).Respond.Status); // the canary is refused (401, as every canary test), and its SYNC rotate still runs
+            Assert.True(rotated.Wait(2000), "the sync rotate ran while 12 stalled evicts filled their alive share");
+        }
+        finally
+        {
+            stall.Set();
+            Drain(g);
+        }
+        var after = (IReadOnlyDictionary<string, object>)g.ContainStats()["hooks"];
+        Assert.False((bool)after["saturated"]);
+        Assert.Equal(0, ((IReadOnlyDictionary<string, object>)after["alive"])["evict"]);
+    }
+
+    /// <summary>W11A-5 (c) (decision 11+12 (a)): stats show per-kind alive and saturated at the alive ceiling; returns clear it</summary>
+    [Fact]
+    public void StatsShowAliveAndSaturatedAtTheCeilingAndReturnsClearIt()
+    {
+        Contain.LiveMax = 1;
+        var stall = new ManualResetEventSlim();
+        int ran = 0;
+        var g = Guard(new Trap().HookTimeoutMs(300_000)
+            .Identify(i => { i.Headers.TryGetValue("cookie", out string c); return new Trap.Id(null, c != null && c.StartsWith("sid=", StringComparison.Ordinal) ? c.Substring(4) : null); })
+            .OnEvict((Trap.Id id, Trap.Context ctx, CancellationToken ct) => { Interlocked.Increment(ref ran); return Task.Run(() => stall.Wait(10000)); }));
+        IReadOnlyDictionary<string, object> H() => (IReadOnlyDictionary<string, object>)g.ContainStats()["hooks"];
+        Assert.False((bool)H()["saturated"]);
+        for (int r = 0; r < 4; r++)
+        {
+            g.Decide(SameOrigin("/admin-old", "203.0.113." + (130 + r), "sid=D" + r));
+            clock += 600_001;
+        }
+        var end = DateTime.UtcNow.AddSeconds(3);
+        while (Volatile.Read(ref ran) < 4 && DateTime.UtcNow < end) Thread.Sleep(10);
+        Assert.Equal(4, ((IReadOnlyDictionary<string, object>)H()["alive"])["evict"]);
+        Assert.Equal(0, ((IReadOnlyDictionary<string, object>)H()["alive"])["rotate"]);
+        Assert.True((bool)H()["saturated"]);
+        stall.Set();
+        Drain(g);
+        Assert.Equal(0, ((IReadOnlyDictionary<string, object>)H()["alive"])["evict"]);
+        Assert.False((bool)H()["saturated"]);
+    }
+
+    /// <summary>W11A-3 (d): without an injected Now, slot age reads a Stopwatch (monotonic), never the wall clock</summary>
+    [Fact]
+    public void SlotAgeIsMonotonicWithoutAnInjectedClock()
+    {
+        var g = XDefend.Create(new Options().Mode(Mode.Block).Decoys(Decoys()).Contain(true).Trap(FullTrap()).OnError(e => errors.Enqueue(e)));
+        double got = g.contain.slotNow(), mono = Contain.MonoMs();
+        Assert.True(Math.Abs(got - mono) < 5_000, "slot clock " + got + " vs Stopwatch ms " + mono);
     }
 
     [Fact]
@@ -449,5 +623,34 @@ public sealed class ContainTests : IDisposable
         await first;
         Assert.False(await Guard(FullTrap().Tarpit(0, 1)).TarpitAsync("192.0.2.12"));
         Assert.False(await XDefend.Create(new Options()).TarpitAsync("192.0.2.13"));
+    }
+
+    [Fact]
+    public void W11AAnEvictStillRunningIsNotStartedAgainAndAStaleHoldRearms()
+    {
+        int n = 0;
+        var release = new ManualResetEventSlim();
+        var g = Guard(FullTrap().IsolateOnRoute(new string[0]).OnEvict((Trap.Id id, Trap.Context ctx) =>
+        {
+            Interlocked.Increment(ref n);
+            release.Wait(5000);
+        }));
+        g.Decide(SameOrigin("/admin-old"));
+        var until = DateTime.UtcNow.AddSeconds(2);
+        while (Volatile.Read(ref n) < 1 && DateTime.UtcNow < until) Thread.Sleep(5);
+        clock += 400_000; // past DedupeSeconds (300), under the 600 s hold
+        g.Decide(SameOrigin("/admin-old", "203.0.113.6"));
+        Thread.Sleep(50);
+        Assert.Equal(1, Volatile.Read(ref n));
+        Assert.Equal(0, ((IReadOnlyDictionary<string, object>)g.ContainStats()["hooks"])["rearmed"]);
+        clock += 201_000;
+        g.Decide(SameOrigin("/admin-old", "203.0.113.7"));
+        until = DateTime.UtcNow.AddSeconds(2);
+        while (Volatile.Read(ref n) < 2 && DateTime.UtcNow < until) Thread.Sleep(5);
+        Assert.Equal(2, Volatile.Read(ref n));
+        Assert.Equal(1, ((IReadOnlyDictionary<string, object>)g.ContainStats()["hooks"])["rearmed"]);
+        Assert.Contains(errors, e => e.Message.Contains("contain evict") && e.Message.Contains("still in flight after 600s"));
+        release.Set();
+        Drain(g);
     }
 }

@@ -200,7 +200,9 @@ public final class XDefend {
             if (o.trap.wants() && !on) {
                 onError(new IllegalStateException("live guard: contain hooks / tarpit are configured but off (they need contain(true), mode BLOCK and allowBlock not false); nothing will be called"));
             } else if (on) {
-                ch = new Contain.Hooks(o.trap, this::onError, this::stamp);
+                // slot age (the 600 s reclaim) on a monotonic clock: a wall-clock step never frees running slots early;
+                // an injected now (tests, a simulated clock) is used for it too
+                ch = new Contain.Hooks(o.trap, this::onError, this::stamp, o.now != null ? this::stamp : () -> System.nanoTime() / 1e6);
                 if (o.trap.tarpit) tp = new Contain.Tarpit(o.trap.tarpitDelayMs, o.trap.tarpitMaxConcurrent, o.trap.tarpitSyncMax);
             }
         }

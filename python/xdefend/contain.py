@@ -13,8 +13,9 @@ itself. No network code and no dependency.
 
 Hooks never run on the request path and run independently of each other: each hook call gets its own daemon thread (a
 coroutine hook on a running event loop gets its own task there; with no loop it is run with asyncio.run on its thread),
-so a stalled hook never holds back a later one. At most LIVE_MAX calls of EACH hook run at once (stalled evicts never
-block a rotate); a coroutine hook gets HOOK_TIMEOUT_S seconds, then it is cancelled and counted failed (a sync hook
+so a stalled hook never holds back a later one. At most LIVE_MAX calls of EACH hook hold a running slot (stalled evicts never
+block a rotate; a call still running after ROTATING_MS frees its slot) and at most ALIVE_FACTOR * LIVE_MAX are alive
+at once, stalled ones included (past that a hook is not started; the block itself still applies); a coroutine hook gets HOOK_TIMEOUT_S seconds, then it is cancelled and counted failed (a sync hook
 cannot be stopped: give it your own timeout). A raise goes to on_error and never changes the answer; a thread / task
 that cannot be started, or one cancelled before it ran, marks the call failed, frees its dedupe entry (so a later hit
 retries) and goes to on_error. The tarpit: one bounded wait per tarpitted answer (a decoy route's 404, an
@@ -74,7 +75,9 @@ def _drive(aw):
 SEEN_MAX = 10000  # per hook: the dedupe table never grows past this (oldest key leaves first)
 IDENTITY_MAX_BYTES = 4096  # a user_id / session_id longer than this (UTF-8 bytes) is refused, never cut short
 ROTATING_MS = 600000  # an in-flight rotate holds its key at most this long (as PHP's ROTATING_TTL); then it is stale
-LIVE_MAX = 256  # per hook: its threads / tasks running at once; past this a call is not started (failed, retried later)
+LIVE_MAX = 256  # per hook: its threads / tasks holding a running slot; past this a call is not started (failed, retried later)
+ALIVE_FACTOR = 4  # per hook: threads / tasks really alive (reclaimed stalled ones included); at ALIVE_FACTOR * LIVE_MAX a
+#                   call is not started (on_error told; the block / tarpit / mark itself still applies: never fail open)
 HOOK_TIMEOUT_S = 30.0  # a coroutine hook running longer is cancelled (failed, on_error told)
 _NONPRINT = re.compile(r"[^!-~]")
 
@@ -331,8 +334,9 @@ class Contain(object):
     """the app's contain hooks: deduped per (hook, key) for dedupe_seconds, capped per hook per minute (one hook's flood
     never uses up another's room), never run on the request path; a raise goes to on_error."""
 
-    def __init__(self, trap, on_error, now):
+    def __init__(self, trap, on_error, now, slot_now=None):
         self._on_error, self._now = on_error, now
+        self._slot_now = slot_now or now  # slot age: monotonic unless the app injected its own clock
         self.hooks = {"evict": _get(trap, "on_evict"), "rotate": _get(trap, "on_rotate"), "isolate": _get(trap, "on_isolate")}
         self.identify = _get(trap, "identify")
         self.keys, self.components = _table(_get(trap, "keys")), _table(_get(trap, "components"))
@@ -343,25 +347,33 @@ class Contain(object):
         self.per_minute = _clamp(_get(trap, "max_per_minute"), 30, 1, 1000)
         self.dedupe_ms = _clamp(_get(trap, "dedupe_seconds"), 300, 10, 86400) * 1000
         self._per = {k: {"seen": {}, "win_at": float("-inf"), "win_n": 0} for k in self.hooks}
-        # a key reference is rotated at most ONCE per process (marked only after the hook returns cleanly); `rotating`
-        # stops two concurrent hits from running the same rotate twice
-        # (key -> this call's own hold {"at"}; a hold older than ROTATING_MS is stale: a hung sync hook must not block
-        # rotation for good; a call frees only its OWN hold)
-        self._rotated, self._rotating = set(), {}
+        # a key reference is rotated at most ONCE per process (marked only after the hook returns cleanly); `_inflight`
+        # stops two concurrent hits from running the same hook for the same key twice, every kind (an evict / isolate
+        # still running past dedupe_seconds is not started again either)
+        # ((kind, key) -> this call's own hold {"at"}; a hold older than ROTATING_MS is stale: a hung sync hook must not
+        # block the key for good, the next hit re-arms it and `rearmed` counts it; a call frees only its own hold)
+        self._rotated, self._inflight = set(), {}
         self._async_warned = self._type_warned = False
         self._lock = threading.Lock()
         self._live = {}         # running thread / task -> its hook kind (strong refs; drain() waits on them in tests)
         self._live_n = {k: 0 for k in self.hooks}
-        self.called = self.deduped = self.dropped = self.failed = 0
+        # running thread / task -> (kind, start ms): its running slot. Whoever pops it frees the slot (the call's end, or
+        # the 600 s reclaim below), so a late return never frees a slot twice and stalled hooks never hold all LIVE_MAX
+        self._slots = {}
+        # this hook's threads / tasks really alive: +1 with `_live`, -1 only when the call ends (never by the reclaim)
+        self._alive_n = {k: 0 for k in self.hooks}
+        self.called = self.deduped = self.dropped = self.failed = self.rearmed = 0
         _LIVE.add(self)
 
     def _after_fork(self):  # pragma: no cover - runs in the forked child (tested through os.fork)
         """in a forked child: no hook of the parent's runs here (its threads and tasks are gone), so its running slots
-        are free; dedupe entries, rotated keys and the in-flight rotate holds (finite, ROTATING_MS) stay as the parent
+        are free; dedupe entries, rotated keys and the in-flight holds (finite, ROTATING_MS) stay as the parent
         left them, so a fork never makes the child repeat a hook the parent is still running"""
         self._lock = threading.Lock()
         self._live = {}
         self._live_n = {k: 0 for k in self.hooks}
+        self._slots = {}
+        self._alive_n = {k: 0 for k in self.hooks}
 
     @property
     def has_evict(self):
@@ -376,8 +388,8 @@ class Contain(object):
         with self._lock:
             st = self._per[kind]
             last = st["seen"].get(k)
-            held = self._rotating.get(k) if kind == "rotate" else None
-            if kind == "rotate" and (k in self._rotated or (held is not None and t - held["at"] < ROTATING_MS)):
+            held = self._inflight.get((kind, k))
+            if (kind == "rotate" and k in self._rotated) or (held is not None and t - held["at"] < ROTATING_MS):
                 self.deduped += 1
                 return False
             if last is not None and t - last < self.dedupe_ms:
@@ -392,28 +404,30 @@ class Contain(object):
                 if len(st["seen"]) >= SEEN_MAX:
                     st["seen"].pop(next(iter(st["seen"])))
                 st["seen"][k] = t
-                if kind == "rotate":
-                    stale = held
-                    self._rotating[k] = {"at": t}
+                stale = held
+                if stale is not None:
+                    self.rearmed += 1
+                self._inflight[(kind, k)] = {"at": t}
                 self.called += 1
             else:
                 self.dropped += 1
         if stale is not None:
-            self._on_error(RuntimeError("live guard: a contain rotate of this key reference has not returned after %d s; started again (the earlier call may still be running)" % round((t - stale["at"]) / 1000.0)))
+            what = {"rotate": "key reference", "evict": "identity"}.get(kind, "component")
+            self._on_error(RuntimeError("live guard: a contain %s of this %s has not returned after %d s; started again (the earlier call may still be running)" % (kind, what, round((t - stale["at"]) / 1000.0))))
         if full:
             self._on_error(RuntimeError("live guard: contain %s cap (%d a minute) reached; hook not called" % (kind, self.per_minute)))
             return False
         return True
 
     def _done(self, kind, key, ok, hold=None):
-        """hold = the call's own rotate hold (None = taken but never started: freed as is); a call started again after
-        ROTATING_MS never frees the newer call's hold."""
+        """hold = the call's own in-flight hold (None = taken but never started: freed as is); a call started again
+        after ROTATING_MS never frees the newer call's hold."""
         with self._lock:
-            if kind == "rotate":
-                if hold is None or self._rotating.get(key) is hold:
-                    self._rotating.pop(key, None)
-                if ok:
-                    self._rotated.add(key)
+            fk = (kind, str(key))
+            if hold is None or self._inflight.get(fk) is hold:
+                self._inflight.pop(fk, None)
+            if kind == "rotate" and ok:
+                self._rotated.add(key)
             if not ok:
                 self.failed += 1
 
@@ -485,14 +499,49 @@ class Contain(object):
     def _full(self, kind):
         return RuntimeError("live guard: %d contain %s hooks still running; %s hook not started" % (LIVE_MAX, kind, kind))
 
+    def _too_alive(self, kind):
+        return RuntimeError("live guard: %d contain %s hook calls still alive (stalled ones included); %s hook not started (the containment itself still applies)" % (ALIVE_FACTOR * LIVE_MAX, kind, kind))
+
+    def _reclaim(self, kind):
+        """at the cap only: frees the running slots of this hook's calls started ROTATING_MS ago or more (they may still
+        be running and stay counted in `_alive_n`), so stalled hooks never stop new containments for good; returns how
+        many it freed (told once, after the start decision)"""
+        try:
+            t = float(self._slot_now())
+        except Exception:
+            return 0
+        freed = 0
+        with self._lock:
+            if self._live_n[kind] < LIVE_MAX:
+                return 0
+            for x, (k, at) in list(self._slots.items()):
+                if k == kind and t - at >= ROTATING_MS:
+                    del self._slots[x]
+                    self._live_n[kind] -= 1
+                    freed += 1
+        return freed
+
     def _start(self, loop, kind, key, args):
+        """order: reclaim (count only), slot cap, alive ceiling, reserve + start; the freed slots are told once
+        afterwards (a raising on_error can never leak a reservation)"""
+        freed = self._reclaim(kind)
+        try:
+            self._start_one(loop, kind, key, args)
+        finally:
+            if freed:
+                self._on_error(RuntimeError("live guard: %d contain %s hook call(s) have not returned after %d s; their running slots are freed (the calls may still be running)" % (freed, kind, ROTATING_MS // 1000)))
+
+    def _start_one(self, loop, kind, key, args):
         f = self.hooks[kind]
+        at = self._slot_at()  # read outside the lock (the clock may be app code)
         with self._lock:  # the hold take() made just now, on this thread
-            hold = self._rotating.get(str(key)) if kind == "rotate" else None
+            hold = self._inflight.get((kind, str(key)))
         if loop is not None and _is_coroutine_fn(f):
             with self._lock:  # checked first, so a refused call never creates a coroutine
                 if self._live_n[kind] >= LIVE_MAX:
                     raise self._full(kind)
+                if self._alive_n[kind] >= ALIVE_FACTOR * LIVE_MAX:
+                    raise self._too_alive(kind)
             coro = self._run_async(kind, key, args)
             try:
                 task = loop.create_task(coro)
@@ -501,26 +550,41 @@ class Contain(object):
                 raise
             with self._lock:  # the task has not run yet (nothing awaited since create_task)
                 self._live_n[kind] += 1
+                self._alive_n[kind] += 1
                 self._live[task] = kind
+                self._slots[task] = (kind, at)
             task.add_done_callback(lambda t, kind=kind, key=key, hold=hold: self._task_done(kind, key, t, hold))
             return
         th = threading.Thread(target=self._run_thread, args=(kind, key, args, hold), name="xdefend-contain", daemon=True)
         with self._lock:  # check and take one of this hook's LIVE_MAX slots under one lock
             if self._live_n[kind] >= LIVE_MAX:
                 raise self._full(kind)
+            if self._alive_n[kind] >= ALIVE_FACTOR * LIVE_MAX:
+                raise self._too_alive(kind)
             self._live_n[kind] += 1
+            self._alive_n[kind] += 1
             self._live[th] = kind
+            self._slots[th] = (kind, at)
         try:
             th.start()
         except BaseException:
             self._forget(th)
             raise
 
+    def _slot_at(self):
+        try:
+            return float(self._slot_now())
+        except Exception:  # a broken clock: the slot is held until the call ends, as before
+            return float("inf")
+
     def _forget(self, x):
         with self._lock:
-            kind = self._live.pop(x, None)
-            if kind is not None:
-                self._live_n[kind] -= 1
+            k = self._live.pop(x, None)
+            if k is not None:
+                self._alive_n[k] -= 1
+            slot = self._slots.pop(x, None)
+            if slot is not None:
+                self._live_n[slot[0]] -= 1
 
     def _task_done(self, kind, key, task, hold=None):
         """a hook task finished, raised, timed out or was cancelled (also before it ever ran): all bookkeeping here."""
@@ -589,7 +653,12 @@ class Contain(object):
 
     def stats(self):
         with self._lock:
-            return {"called": self.called, "deduped": self.deduped, "dropped": self.dropped, "failed": self.failed}
+            # alive: per kind, calls really unfinished (stalled ones included); saturated: some kind is at its alive
+            # ceiling, so its new calls are not started until calls return. Same shape in every port (decision 11+12 (a)).
+            alive = {k: self._alive_n.get(k, 0) for k in ("evict", "rotate", "isolate")}
+            return {"called": self.called, "deduped": self.deduped, "dropped": self.dropped, "failed": self.failed,
+                    "rearmed": self.rearmed, "alive": alive,
+                    "saturated": any(n >= ALIVE_FACTOR * LIVE_MAX for n in alive.values())}
 
 
 def identity_key(sid, uid):

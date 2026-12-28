@@ -132,3 +132,13 @@ canonical form. `routeChecks` in `decoy-path-cases.json` lists `[route, refused]
 port and the front door (`XDEFEND_DECOY_ROUTES`, which stores `/a/` as `/a` after the check) replay it. The route `/` is
 canonical but refused too (XD045: it traps every visitor of the homepage), with an error that starts
 `decoy guard: route "/" is the site root`.
+
+# conformance/decoy-uncoalesced-cases.json: the decoy reporter's windowless rate (console reporters)
+
+Hand-written (not generated): the answers the decoy reporters give to touches sent without a coalescing window, replayed
+by `console/test/console-queue.test.js` ("W11B-3 decoy") and `python/tests/test_console.py`
+(`test_w11b3_decoy_paced_wide_network_quiet_limit`). The setup (`defaults.note`) fills the window table, drains the
+global bucket with flood touches from networks that are never quiet, then sends the case's touches `everyMs` apart.
+`sent` lists the attacker touches that are reported. DU-001 (IPv4 /16) and DU-002 (IPv6 /32): one wide network paced at
+a touch every 110 ms, each from a fresh /24 or /48, takes at most 1 quiet-reserve touch a second (3 of 30). Other ports
+do not yet have the per-wide-network buckets of item 22; when they do, they replay this file too. New ids only.

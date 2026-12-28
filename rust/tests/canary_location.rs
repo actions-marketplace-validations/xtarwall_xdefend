@@ -168,18 +168,17 @@ fn canary_location_vectors_replay() {
     for (name, v) in mapper {
         let e = v.get("ev").unwrap();
         // a typed Event cannot hold a non-string decoyLocation (the non-string case): absent, dropped just the same
-        let ev = Event {
-            kind: st(e.get("type")).unwrap_or_default(),
-            action: st(e.get("action")).unwrap_or_default(),
-            rule_id: st(e.get("ruleId")),
-            ref_id: st(e.get("ref")),
-            method: st(e.get("method")).unwrap_or_default(),
-            path: st(e.get("path")).unwrap_or_default(),
-            ip: st(e.get("ip")),
-            timestamp: e.get("timestamp").and_then(|t| t.as_f64()).unwrap_or(f64::NAN),
-            decoy_kind: st(e.get("decoyKind")),
-            decoy_location: st(e.get("decoyLocation")),
-            ..Default::default()
+        let ev = {
+            let mut ev = Event::new(st(e.get("type")).unwrap_or_default(), st(e.get("action")).unwrap_or_default());
+            ev.rule_id = st(e.get("ruleId"));
+            ev.ref_id = st(e.get("ref"));
+            ev.method = st(e.get("method")).unwrap_or_default();
+            ev.path = st(e.get("path")).unwrap_or_default();
+            ev.ip = st(e.get("ip"));
+            ev.timestamp = e.get("timestamp").and_then(|t| t.as_f64()).unwrap_or(f64::NAN);
+            ev.decoy_kind = st(e.get("decoyKind"));
+            ev.decoy_location = st(e.get("decoyLocation"));
+            ev
         };
         let got = to_avad(&ev, &AvadOptions { id: v.get("opts").and_then(|o| st(o.get("id"))), identity: None });
         assert!(same(&got, v.get("avad").unwrap()), "{}: {}", name, got.to_json());
@@ -291,9 +290,9 @@ fn no_location_and_no_injection() {
     // Rust has no custom decoys object: a hit's location is a `&'static str` taken from the decoy guard's own list, and
     // the guard checks it against the list again. Free text can still reach to_avad through a hand-built Event: dropped.
     for bad in ["env_file\u{202e}", "ENV_FILE", "", "desktop\"}"] {
-        let ev = Event { decoy_location: Some(bad.into()), ..e.clone() };
+        let ev = { let mut ev = e.clone(); ev.decoy_location = Some(bad.into()); ev };
         assert!(!to_avad(&ev, &AvadOptions::default()).to_json().contains("placement"), "{:?}", bad);
     }
-    let ev = Event { decoy_kind: Some("honey".into()), ..e.clone() };
+    let ev = { let mut ev = e.clone(); ev.decoy_kind = Some("honey".into()); ev };
     assert!(!to_avad(&ev, &AvadOptions::default()).to_json().contains("placement"));
 }

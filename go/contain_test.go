@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -710,3 +711,182 @@ func TestContainStalledEvictsNeverBlockRotate(t *testing.T) {
 		t.Fatal("rotate still runs while evicts are stalled")
 	}
 }
+
+// W11A items 2 + 5: an evict still running past DedupeSeconds is not started again for that identity; a hold older
+// than 600 s re-arms (OnError told, Hooks.Rearmed counted), the same as every other port.
+func TestContainW11AInFlightHoldEveryKindAndRearmed(t *testing.T) {
+	var mu sync.Mutex
+	now := 1e6
+	clock := func() float64 { mu.Lock(); defer mu.Unlock(); return now }
+	adv := func(ms float64) { mu.Lock(); now += ms; mu.Unlock() }
+	var nmu sync.Mutex
+	n := 0
+	started, release := make(chan struct{}, 4), make(chan struct{})
+	errs := &ctErrs{}
+	g := ctGuard(&Trap{Identify: func(Info) Identity { return Identity{UserID: "u", SessionID: "s"} },
+		OnEvict: func(Identity, ContainContext) error {
+			nmu.Lock()
+			n++
+			nmu.Unlock()
+			started <- struct{}{}
+			<-release
+			return nil
+		},
+		DedupeSeconds: Num(10)}, errs, func(o *Options) { o.Now = clock })
+	hit := func(ip string) { g.Decide(ctInfo(ip, "/admin/backup.zip", ctWho(nil))) }
+	hit("203.0.113.140")
+	<-started
+	adv(60000) // past DedupeSeconds, the first evict still running
+	hit("203.0.113.141")
+	if nmu.Lock(); n != 1 {
+		nmu.Unlock()
+		t.Fatalf("a second evict of the same identity started while the first still runs")
+	}
+	nmu.Unlock()
+	if r := g.Contain().Hooks.Rearmed; r != 0 {
+		t.Fatalf("rearmed = %d", r)
+	}
+	adv(640000) // the hold is stale (600 s)
+	hit("203.0.113.142")
+	<-started
+	if r := g.Contain().Hooks.Rearmed; r != 1 {
+		t.Fatalf("rearmed = %d, want 1", r)
+	}
+	if errs.has("contain evict of this identity has not returned after 700 s; started again") != 1 {
+		t.Fatalf("OnError not told: %v", errs.l)
+	}
+	close(release)
+	settle(g)
+}
+
+// W11A-2 (AUTO-SEC-W11A item 1): hooks that never return must not stop containment for good: 600 s after a call
+// started, its running slot is freed (OnError told), and a late return never frees a slot twice.
+func TestContainW11A2StalledHooksFreeTheirSlotsAfter600s(t *testing.T) {
+	old := containLiveMax
+	containLiveMax = 2
+	defer func() { containLiveMax = old }()
+	var mu sync.Mutex
+	now := 1e6
+	clock := func() float64 { mu.Lock(); defer mu.Unlock(); return now }
+	release, ran := make(chan struct{}), make(chan string, 16)
+	errs := &ctErrs{}
+	g := ctGuard(&Trap{Identify: func(i Info) Identity { return Identity{SessionID: i.Headers.Get("X-Session")} },
+		OnEvict: func(w Identity, _ ContainContext) error { ran <- w.SessionID; <-release; return nil }}, errs, func(o *Options) { o.Now = clock })
+	hit := func(n int, s string) {
+		g.Decide(ctInfo("198.18.0."+strconv.Itoa(n), "/admin/backup.zip", ctWho(map[string]string{"X-Session": s})))
+	}
+	hit(1, "s1")
+	hit(2, "s2")
+	hit(3, "refused")
+	if errs.has("evict hook not started") != 1 {
+		t.Fatalf("2 stalled hooks hold both slots: %v", errs.l)
+	}
+	mu.Lock()
+	now += 600001
+	mu.Unlock()
+	hit(4, "fresh")
+	got := map[string]bool{}
+	for deadline := time.After(2 * time.Second); !got["fresh"]; {
+		select {
+		case s := <-ran:
+			got[s] = true
+		case <-deadline:
+			close(release)
+			t.Fatalf("600 s later a new containment must run: %v %v", got, errs.l)
+		}
+	}
+	if n := errs.has("2 contain evict hook call(s) have not returned after 600 s; their running slots are freed"); n != 1 {
+		t.Fatalf("W11A-3 (c): one OnError per start, with the count: %d", n)
+	}
+	close(release)
+	settle(g)
+	g.contain.mu.Lock()
+	live, slots := g.contain.live["evict"], len(g.contain.slots)
+	g.contain.mu.Unlock()
+	if live != 0 || slots != 0 {
+		t.Fatalf("the late returns freed nothing twice: live %d slots %d", live, slots)
+	}
+}
+
+// W11A-3 (b): a reclaimed slot's goroutine still runs; at containAliveFactor * containLiveMax a hook is not started
+// (reported) while the block for a NEW source still applies; late returns never decrement twice (AUTO-SEC-W11A item 6)
+func TestContainW11A3AliveCeilingRefusesTheHookNotTheBlock(t *testing.T) {
+	old := containLiveMax
+	containLiveMax = 2
+	defer func() { containLiveMax = old }()
+	var mu sync.Mutex
+	now := 1e6
+	clock := func() float64 { mu.Lock(); defer mu.Unlock(); return now }
+	release, ran := make(chan struct{}), make(chan string, 64)
+	errs := &ctErrs{}
+	g := ctGuard(&Trap{Identify: func(i Info) Identity { return Identity{SessionID: i.Headers.Get("X-Session")} }, MaxPerMinute: ctF(1000),
+		OnEvict: func(w Identity, _ ContainContext) error { ran <- w.SessionID; <-release; return nil }}, errs, func(o *Options) { o.Now = clock })
+	n := 0
+	hit := func(s string) string {
+		n++
+		ip := "198.18.0." + strconv.Itoa(n)
+		g.Decide(ctInfo(ip, "/admin/backup.zip", ctWho(map[string]string{"X-Session": s})))
+		return ip
+	}
+	for r := 0; r < 4; r++ {
+		hit("a" + strconv.Itoa(r) + "-0")
+		hit("a" + strconv.Itoa(r) + "-1")
+		mu.Lock()
+		now += 600001
+		mu.Unlock()
+	}
+	for i := 0; i < 8; i++ {
+		select {
+		case <-ran:
+		case <-time.After(2 * time.Second):
+			close(release)
+			t.Fatalf("8 stalled hooks should have started: %v", errs.l)
+		}
+	}
+	// W11A-5 (c) (decision 11+12 (a)): the saturated state is visible in stats, per kind
+	if h := g.Contain().Hooks; !h.Saturated || h.Alive["evict"] != 8 || h.Alive["rotate"] != 0 || h.Alive["isolate"] != 0 {
+		close(release)
+		t.Fatalf("stats at the ceiling: saturated %v alive %v", h.Saturated, h.Alive)
+	}
+	ip := hit("over")
+	select {
+	case s := <-ran:
+		close(release)
+		t.Fatalf("8 goroutines still running: %q must not start", s)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if errs.has("8 contain evict hook calls still alive (stalled ones included); evict hook not started") != 1 {
+		close(release)
+		t.Fatalf("refusal reported once: %v", errs.l)
+	}
+	if d := g.Decide(ctInfo(ip, "/", nil)); d.Respond == nil || d.Respond.Status != 403 {
+		close(release)
+		t.Fatalf("the block for that NEW source still applies: %+v", d)
+	}
+	close(release)
+	settle(g)
+	g.contain.mu.Lock()
+	alive, live, slots := g.contain.alive["evict"], g.contain.live["evict"], len(g.contain.slots)
+	g.contain.mu.Unlock()
+	if alive != 0 || live != 0 || slots != 0 {
+		t.Fatalf("late returns decremented once each: alive %d live %d slots %d", alive, live, slots)
+	}
+	if h := g.Contain().Hooks; h.Saturated || h.Alive["evict"] != 0 {
+		t.Fatalf("the returns cleared it: saturated %v alive %v", h.Saturated, h.Alive)
+	}
+}
+
+// W11A-3 (d): no injected clock: slot age is monotonic, so a wall-clock step never frees running slots
+func TestContainW11A3SlotAgeIsMonotonic(t *testing.T) {
+	a := containMonoMs()
+	time.Sleep(5 * time.Millisecond)
+	if b := containMonoMs(); b-a < 4 || b-a > 5000 {
+		t.Fatalf("monotonic ms clock: %v -> %v", a, b)
+	}
+	c := newContain(&Trap{OnEvict: func(Identity, ContainContext) error { return nil }}, func(error) {}, func() float64 { return 1e15 })
+	if c.slotNow() > 1e12 {
+		t.Fatal("without an injected Options.Now, slot age must not read the wall clock")
+	}
+}
+
+func ctF(v float64) *float64 { return &v }

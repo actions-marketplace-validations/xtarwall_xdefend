@@ -1156,9 +1156,12 @@ def test_xd035_decoy_network_shares_and_drops_once_a_second():
             if i % 10 == 9:
                 rep.drain(5)
     assert len(rep._wins) == 500  # one /16 holds at most 500
-    assert len(sent) == 316 + 100 + 88 + 4 + 7 * 4  # past the /16's 500 pairs: uncoalesced, 4 at once per /24
+    # past the /16's 500 pairs: uncoalesced, 4 at once per /24 and 20 at once per /16 (4 spent above; W11B item 22)
+    assert len(sent) == 316 + 100 + 88 + 4 + 3 * 4
     time.sleep(1.1)
-    assert _dropped(errs) == {"too many uncoalesced reports from one network": 4 + 8 + 7 * 96}
+    # the /24 that spends the /16's last token loses the rest of its touches to the /16 bucket (checked first)
+    assert _dropped(errs) == {"too many uncoalesced reports from one network": 4 + 8 + 2 * 96,
+                              "too many uncoalesced reports from one wide network": 96 + 4 * 100}
     release = threading.Event()
 
     def stuck(*a):
@@ -1233,14 +1236,14 @@ def test_xd035d_decoy_windowless_touches_are_rate_bounded():
     rep.trip("d", {"ip": "203.0.113.51", "url": "/x"})  # its next is no longer quiet: the global bucket is empty
     assert rep.drain(5) and len(sent) == 5051
     for i in range(20):
-        rep.trip("d", {"ip": "198.18.%d.1" % i, "url": "/x"})
-    assert rep.drain(5) and len(sent) == 5051 + 9  # the quiet reserve holds 10 first touches
+        rep.trip("d", {"ip": "100.%d.0.1" % (64 + i), "url": "/x"})
+    assert rep.drain(5) and len(sent) == 5051 + 9  # the quiet reserve holds 10 first touches (each its own quiet /16)
     t[0] += 1000  # one second: 50 more in all, 2 more per network, 10 more quiet first touches
     before = len(sent)
     flood()
     assert len(sent) - before == 50
     for i in range(20):
-        rep.trip("d", {"ip": "198.19.%d.1" % i, "url": "/x"})
+        rep.trip("d", {"ip": "100.%d.0.1" % (84 + i), "url": "/x"})
     assert rep.drain(5) and len(sent) - before == 60  # at most 60 windowless touches a second
     t[0] += 2000
     b2 = len(sent)
@@ -1599,3 +1602,268 @@ def test_w11c_trap_source_cap_never_drops_rule_slammed():
     d = g.decide({"method": "GET", "url": "/admin", "headers": {}, "ip": "10.200.0.1"})
     assert d["respond"] and d["respond"]["status"] == 403  # blocking is unaffected
     assert blocked() == gmod.TRAP_SOURCES - 1  # a new attacker source is still capped
+
+
+def test_w11b_item22_decoy_windowless_wide_bucket_and_wide_aware_quiet():
+    # JS twin: console-queue.test.js "W11B item 22 decoy"
+    t = [1000000.0]
+    sent = []
+    rep, errs = _decoy(lambda url, h, body, to: (sent.append(1), (200, {}, b""))[1], now=lambda: t[0])
+    _full_table(rep)
+    for i in range(50):  # drain the global bucket with first touches from 50 quiet /16s
+        rep.trip("d", {"ip": "100.%d.0.1" % (64 + i), "url": "/x"})
+    assert rep.drain(5) and len(sent) == 5050
+    # rotating /48s inside one /32 (and /24s inside one /16): only the first is quiet; the rest cannot drain the reserve
+    for i in range(20):
+        rep.trip("d", {"ip": "2001:db8:%x::1" % i, "url": "/x"})
+    for i in range(20):
+        rep.trip("d", {"ip": "198.18.%d.1" % i, "url": "/x"})
+    assert rep.drain(5) and len(sent) == 5052  # one quiet first touch per wide network
+    rep.trip("d", {"ip": "203.0.113.50", "url": "/x"})
+    assert rep.drain(5) and len(sent) == 5053  # a really quiet network's first touch still goes
+    t[0] += 2000  # inside the table's 5 s windows: still windowless
+    b = len(sent)
+    for i in range(40):
+        rep.trip("d", {"ip": "2001:db8:%x::2" % i, "url": "/x"})
+    assert rep.drain(5) and len(sent) - b == 20  # one /32: a burst of 20 across 40 /48s
+    deadline = time.monotonic() + 5
+    while sum(_dropped(errs).values()) < 58 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert _dropped(errs) == {"too many uncoalesced reports": 19 + 19, "too many uncoalesced reports from one wide network": 20}
+
+
+DU = json.load(open(os.path.join(REPO, "conformance", "decoy-uncoalesced-cases.json"), encoding="utf-8"))
+
+
+@pytest.mark.parametrize("case", DU["cases"], ids=[c["id"] for c in DU["cases"]])
+def test_w11b3_decoy_paced_wide_network_quiet_limit(case):
+    """a paced wide network (a touch every 110 ms, each from a fresh /24 | /48) stays quiet but takes at most ~1
+    quiet-reserve touch a second (conformance/decoy-uncoalesced-cases.json; JS twin: console-queue.test.js "W11B-3 decoy")"""
+    t = [1000000.0]
+    ips = []
+    rep, _ = _decoy(lambda url, h, body, to: (ips.append(json.loads(body.decode())["source"]["ip"]), (200, {}, b""))[1],
+                    now=lambda: t[0], coalesce_ms=DU["defaults"]["coalesceMs"])
+    _full_table(rep)
+    k = [0]
+
+    def flood(n):
+        for _ in range(n):
+            rep.trip("d", {"ip": "10.%d.%d.1" % (k[0] % 10, 2 + k[0] // 10), "url": "/x"})
+            k[0] += 1
+        assert rep.drain(5)
+
+    flood(case["setupFlood"])
+    sent = []
+    for i in range(case["touches"]):
+        t[0] += case["everyMs"]
+        flood(case["perStepFlood"])
+        ip = case["attacker"].replace("{i}", str(i)).replace("{x}", "%x" % i)
+        before = len(ips)
+        rep.trip("d", {"ip": ip, "url": "/x"})
+        assert rep.drain(5)
+        if ips[before:] == [ip]:
+            sent.append(i)
+        else:
+            assert ips[before:] == []
+    assert sent == case["sent"]
+
+
+@pytest.mark.parametrize("kind", ["multipart", "json"])
+def test_w11b_item22_asgi_body_shorter_than_its_length_unscanned_under_slammed_body_rule(kind):
+    """an outer ASGI middleware consumed the first bytes (the bad form or JSON): the stream ends before Content-Length and
+    the guard saw only a benign rest, so a slammed body rule refuses it (WSGI and Go already do; W11B item 22)."""
+    from test_adapters import run_asgi, echo_app
+    if kind == "multipart":
+        first, rest, ct = _mp("-5"), _mp("5"), _MP_CT
+    else:
+        first, rest, ct = b'{"amount": -5}', b'{"amount": 5}', "application/json"
+    slam = [{"ruleId": "money.negative-amount", "method": "POST"}]
+    for slams, body, length, want in ((slam, rest, len(first) + len(rest), 403),  # short: only the rest reached the guard
+                                      (slam, rest, len(rest), 200),  # whole benign body under the slam: scanned, passes
+                                      ([], rest, len(first) + len(rest), 200)):  # no slam: nothing changes
+        g = _slam_guard(slams, on_error=lambda e: None)
+        hdr = [("content-type", ct), ("content-length", str(length))]
+        sent = run_asgi(g.asgi(echo_app), path=b"/pay", method="POST", headers=hdr, body=body)
+        assert sent[0]["status"] == want, (kind, slams, length, sent[0])
+
+
+def test_w11b_item13_hung_dns_lookup_is_inside_the_whole_call_deadline(monkeypatch):
+    """getaddrinfo takes no timeout: a hung system resolver must not hold the call past timeout_s (W11B item 13)."""
+    from xdefend_console import _urllib_transport
+    import socket as _socket
+    real, release = _socket.getaddrinfo, threading.Event()
+
+    def hung(host, *a, **k):
+        if host == "hung.invalid":
+            release.wait(3)
+            raise _socket.gaierror("hung")
+        return real(host, *a, **k)
+    monkeypatch.setattr(_socket, "getaddrinfo", hung)
+    try:
+        for url in ("http://hung.invalid:9/api/defend", "https://hung.invalid:9/api/defend"):
+            start = time.monotonic()
+            with pytest.raises(Exception):
+                _urllib_transport(url, {"content-type": "application/json"}, b"{}", 0.3)
+            assert time.monotonic() - start < 1.5, url
+    finally:
+        release.set()
+
+
+
+def test_w11b2_slow_healthy_resolver_16_events_and_a_pull_all_get_through(monkeypatch):
+    """AUTO-SEC-W11B 1: a slow but healthy resolver and a burst of 16 reports must not take every DNS lookup slot so the
+    policy pull fails at once: calls to the same (host, port) share one in-flight lookup and wait up to their deadline."""
+    from xdefend_console import _urllib_transport
+    import socket as _socket
+
+    class Ok(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("content-length", "0") or 0))
+            self.send_response(200)
+            self.send_header("content-length", "0")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    class Srv(http.server.ThreadingHTTPServer):
+        request_queue_size = 64  # 17 connects at once: the default backlog (5) drops some on macOS (EINVAL / reset)
+    srv = Srv(("127.0.0.1", 0), Ok)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_address[1]
+    real, lookups = _socket.getaddrinfo, []
+
+    def slow(host, *a, **k):
+        if host == "slow.test":
+            lookups.append(host)
+            time.sleep(0.4)
+            return real("127.0.0.1", *a, **k)
+        return real(host, *a, **k)
+    monkeypatch.setattr(_socket, "getaddrinfo", slow)
+    results, lock = {}, threading.Lock()
+
+    def call(name, path):
+        try:
+            st = _urllib_transport("http://slow.test:%d%s" % (port, path), {"content-type": "application/json"}, b"{}", 3.0)[0]
+        except Exception as e:  # noqa: BLE001 - recorded for the assertion
+            st = repr(e)
+        with lock:
+            results[name] = st
+    try:
+        events = [threading.Thread(target=call, args=("event%d" % i, "/api/defend/events")) for i in range(16)]
+        for t in events:
+            t.start()
+        time.sleep(0.1)  # the burst holds its lookups when the pull starts
+        pull = threading.Thread(target=call, args=("pull", "/api/defend/pull"))
+        pull.start()
+        for t in events + [pull]:
+            t.join(10)
+        assert results.get("pull") == 200, results.get("pull")
+        assert all(results.get("event%d" % i) == 200 for i in range(16)), results
+        assert len(lookups) <= 2, len(lookups)  # one shared lookup per (host, port), not one per call
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_w11b2_a_hung_name_cannot_take_the_slots_the_console_pull_needs(monkeypatch):
+    """AUTO-SEC-W11B 1: past _DNS_JOIN_S a call starts a fresh lookup, but one (host, port) the resolver hangs on (a decoy
+    report_url, say) holds at most _DNS_PER_KEY slots, so a pull to the console's own (healthy) host still resolves."""
+    import xdefend_console as xc
+    import socket as _socket
+
+    class Ok(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("content-length", "0") or 0))
+            self.send_response(200)
+            self.send_header("content-length", "0")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Ok)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_address[1]
+    real, release, hung = _socket.getaddrinfo, threading.Event(), []
+
+    def resolver(host, *a, **k):
+        if host == "hung.test":
+            hung.append(host)
+            release.wait(20)
+            raise _socket.gaierror(8, "hung")
+        if host == "console.test":
+            return real("127.0.0.1", *a, **k)
+        return real(host, *a, **k)
+    monkeypatch.setattr(_socket, "getaddrinfo", resolver)
+    monkeypatch.setattr(xc, "_DNS_JOIN_S", 0.0)  # every lookup is stale at once: each call would start a fresh one
+    try:
+        for _ in range(8):  # a burst of decoy reports to the hung name, each giving up quickly
+            try:
+                xc._urllib_transport("http://hung.test:%d/r" % port, {}, b"{}", 0.15)
+            except Exception:  # noqa: BLE001 - unreachable (status 0) is the expected outcome
+                pass
+        assert len(hung) <= getattr(xc, "_DNS_PER_KEY", 2), len(hung)
+        st = xc._urllib_transport("http://console.test:%d/api/defend/pull" % port, {"content-type": "application/json"}, b"{}", 2.0)[0]
+        assert st == 200, st
+    finally:
+        release.set()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_w11b2_two_hung_names_fill_the_shared_slots_and_the_pull_still_resolves(monkeypatch):
+    """AUTO-SEC-W11B 1: two names the resolver hangs on hold 2 shared slots each (all 4); the policy pull has a reserved
+    slot of its own, so a pull to the console's healthy host still resolves and answers."""
+    import xdefend_console as xc
+    import socket as _socket
+
+    class Ok(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("content-length", "0") or 0))
+            self.send_response(200)
+            self.send_header("content-length", "0")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Ok)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_address[1]
+    real, release, hung = _socket.getaddrinfo, threading.Event(), []
+
+    def resolver(host, *a, **k):
+        if host in ("hung1.test", "hung2.test"):
+            hung.append(host)
+            release.wait(20)
+            raise _socket.gaierror(8, "hung")
+        if host == "console.test":
+            return real("127.0.0.1", *a, **k)
+        return real(host, *a, **k)
+    monkeypatch.setattr(_socket, "getaddrinfo", resolver)
+    monkeypatch.setattr(xc, "_DNS_JOIN_S", 0.0)
+    end = time.monotonic() + 5
+    while getattr(xc, "_DNS_HELD", None) and time.monotonic() < end:  # an earlier test's released lookups still ending
+        time.sleep(0.01)
+    try:
+        for name in ("hung1.test", "hung2.test"):
+            for _ in range(4):
+                try:
+                    xc._urllib_transport("http://%s:%d/r" % (name, port), {}, b"{}", 0.15)
+                except Exception:  # noqa: BLE001 - unreachable (status 0) is the expected outcome
+                    pass
+        assert len(hung) == 4, (hung, xc._DNS_HELD)  # every shared slot is held by a hung lookup
+        st = xc._urllib_transport("http://console.test:%d/api/defend/pull" % port, {"content-type": "application/json"}, b"{}", 2.0)[0]
+        assert st == 200, st
+    finally:
+        release.set()
+    try:
+        end = time.monotonic() + 5  # every slot comes back once the hung lookups end (the pull took none twice)
+        while (xc._DNS_HELD or xc._DNS_SLOTS._value != xc._DNS_THREADS) and time.monotonic() < end:
+            time.sleep(0.01)
+        assert xc._DNS_SLOTS._value == xc._DNS_THREADS and xc._DNS_PULL_SLOT._value == 1, (xc._DNS_SLOTS._value, xc._DNS_HELD)
+        st = xc._urllib_transport("http://console.test:%d/api/defend/pull" % port, {}, b"{}", 2.0)
+        assert st[0] == 200  # a pull while a shared slot is free uses (and gives back) only that one
+        time.sleep(0.05)
+        assert xc._DNS_SLOTS._value == xc._DNS_THREADS, xc._DNS_SLOTS._value
+    finally:
+        srv.shutdown()
+        srv.server_close()

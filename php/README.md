@@ -154,8 +154,15 @@ record is picked by the HMAC of its own address (its IPv4 /32 or IPv6 /64, never
 spread over every record, a request reads one small record and a change rewrites one. A writer takes that record's own
 lock file with a non-blocking `flock` retried with backoff for about 1 ms after a rule match and about 25 ms after a decoy
 touch (a record still busy then: the change is kept for this request only and `onError` is told once; a busy store
-never holds a request longer than that), writes a temp file in the same folder, checks every byte landed and `rename()`s it over the record, so a
-reader sees the old record or the new one, never half of one. A request that cannot change anything (a match with
+never holds a request longer than that), writes a temp file in the same folder, checks every byte landed, moves the
+record aside (`…-r-<xx>.json.old`), renames the temp file to the record's name and unlinks the old one, so a reader
+sees the old record or the new one, never half of one (a reader that comes in between the two renames reads the
+moved-aside record). Since 0.1.10 the file store never renames a file OVER an existing one: ext4 (its default
+`auto_da_alloc`) flushes a file renamed over another before the rename, and on NVMe-disk Linux VMs (some cloud VM
+types, some GitHub runners) that made a decoy hit take 7-9 ms, tail past 100 ms, while clean requests were unaffected.
+A rename to a free name and an unlink are metadata only. The APCu backend below still renames its small per-record
+freshness-counter file over the old one on every write, so on such a VM it can show the same stall on writes: the file
+backend is the one to use there. A request that cannot change anything (a match with
 `rateLimit => false`, a source already blocked) writes nothing. With every record full, a clean request and a decoy hit
 each take well under 2 ms (median of 21 fresh guards in `tests/SharedStateTest.php`; 0.22 ms and 0.63 ms on the test
 Mac with 64 entries per table in every record). So a decoy route's first touch is
@@ -474,8 +481,9 @@ $guard = XDefend\XDefend::create([
   `try/catch (\Throwable)` (a throw goes to `onError`, never to the visitor). **A stalled hook holds the hooks after it
   and the PHP worker**: give each hook its own short timeout. Under a long-running PSR-15 runtime (RoadRunner, Swoole,
   FrankenPHP worker mode) a shutdown function runs only when the worker exits: call `$guard->runContain()` after
-  sending each response. Each guard object registers its shutdown function once (never once per contained request),
-  so build the guard once per worker (a singleton), not once per request, in a long-running runtime.
+  sending each response. The shutdown function is registered once per PROCESS and runs every guard that still has hook
+  calls waiting (a guard built per request in Octane / RoadRunner adds no shutdown function of its own; it is held only
+  until its calls have run). Still build the guard once per worker (a singleton) in a long-running runtime.
 - **Laravel: bind the guard as a singleton** (as in the Laravel setup above). Laravel resolves a terminable middleware
   again from the container to call `terminate()`; with the guard bound as a singleton that second middleware holds the
   same guard and runs its queued hooks. Without the binding there is no contain configuration at all (the container
@@ -494,8 +502,13 @@ $guard = XDefend\XDefend::create([
   evict dedupe key is a SHA-256 of the length-prefixed values. Dedupe per hook and key (`dedupeSeconds`, default 300),
   a key reference is rotated once (a failed rotate may run again), at most `maxPerMinute` (default 30) calls per hook a
   minute. PHP-FPM / mod_php build the guard afresh per request, so these hold across requests only with the APCu shared
-  store (names hashed, never your references or identities). An in-flight rotate holds its key across the pool for at
-  most 600 s (a worker killed mid-hook never blocks rotation for good); "rotated" is recorded only when the hook returned.
+  store (names hashed, never your references or identities). An in-flight call holds its key across the pool for at
+  most 600 s (a worker killed mid-hook never blocks it for good); a queued evict / isolate holds it only 60 s until its
+  hook starts, and a hit held back by another worker's call past `dedupeSeconds` is told to `onError`. "Rotated" is
+  recorded only when the hook returned, and before the in-flight claim is freed (no gap for a second rotate). In one
+  process a hold older than 600 s is started again (counted as `rearmed`, told to `onError`). Owned claims (in-flight,
+  tarpit slots) are freed only by their owner, under a short per-name APCu lock.
+- **Saturation (every port the same):** hooks must use I/O timeouts (a stalled hook holds the hooks after it in this request's after-response run). Other ports stop starting a hook kind past 4 x 256 still-running calls (the block / tarpit / mark still applies); `contain()['hooks']` carries the same `alive` (per kind) and `saturated` keys, always 0 / false in PHP because no hook call outlives the request's after-response run.
 - **Without APCu under PHP-FPM / mod_php / CGI / LiteSpeed** (many processes, a fresh guard per request), rotate-once,
   dedupe and the caps cannot hold, so a leaked canary sent in a loop would rotate your real key on every request:
   `onRotate` and `onIsolate` are **not called** there unless you set `'allowUnshared' => true` under `'trap'` (you accept
@@ -583,6 +596,8 @@ network (burst 4), 50/s in all, 10/s quiet reserve.
 **Long-running servers** (RoadRunner, Swoole / OpenSwoole, FrankenPHP worker mode, ReactPHP, AMPHP): one guard and
 reporter live for many requests and shutdown runs only when the worker exits, so call `$guard->drain(0.5)` (or a
 timer) after each response; `sharedState` may stay off there (state lives in the object).
+
+**Register the guard first** (0.1.10 item 21; `prepend.php` already runs before the app). PHP itself reads the whole request body before any PHP code runs, and the guard reads `php://input` from its start, so code that ran earlier cannot hide part of a body from it; a multipart body is read from what PHP parsed. The other ports' guards see only the bytes still unread when they run, so there mounting them outermost matters.
 
 ## How it reads the body
 

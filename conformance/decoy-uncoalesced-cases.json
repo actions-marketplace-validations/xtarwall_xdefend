@@ -1,0 +1,32 @@
+{
+ "format": "xdefend-decoy-uncoalesced",
+ "formatVersion": 1,
+ "defaults": {
+  "coalesceMs": 60000,
+  "note": "a fresh decoy reporter (coalesceMs 60000, every report answered 200 at once) on a fake clock starting at 1000000 ms; the window table is filled first (10 /16s x two /24s of 250 sources: 10.w.0.0-249 and 10.w.1.0-249, w 0..9, decoy \"d\"), so every later touch is sent without a window; then setupFlood flood touches at the same instant drain the global bucket; then each of the case's touches: the clock moves on everyMs, perStepFlood flood touches go first (keeping the global bucket empty), then the attacker's touch (wait until it is answered before the next one). Flood touch k (counted from 0 across setup and steps) comes from 10.(k mod 10).(2 + floor(k / 10)).1: a fresh /24 inside a table /16 that holds windows, so never quiet. attacker: {i} = the touch's index in decimal, {x} = in lower-case hex. sent = the indexes of the attacker touches that are reported (the rest are dropped as \"too many uncoalesced reports\")."
+ },
+ "cases": [
+  {
+   "id": "DU-001",
+   "item": "W11B-3 (review of item 22)",
+   "about": "one IPv4 /16 paced at a touch every 110 ms, each from a fresh /24: it stays quiet (its 10/s wide bucket refills between touches) but takes at most 1 quiet-reserve touch a second",
+   "setupFlood": 60,
+   "perStepFlood": 8,
+   "everyMs": 110,
+   "attacker": "198.18.{i}.1",
+   "touches": 30,
+   "sent": [0, 10, 20]
+  },
+  {
+   "id": "DU-002",
+   "item": "W11B-3 (review of item 22)",
+   "about": "one IPv6 /32 paced at a touch every 110 ms, each from a fresh /48: the same 1 quiet-reserve touch a second",
+   "setupFlood": 60,
+   "perStepFlood": 8,
+   "everyMs": 110,
+   "attacker": "2001:db8:{x}::1",
+   "touches": 30,
+   "sent": [0, 10, 20]
+  }
+ ]
+}

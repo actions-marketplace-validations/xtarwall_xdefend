@@ -68,6 +68,12 @@ pub struct Sink {
 }
 
 impl Sink {
+    /// Whether the guard that handed this sink over still exists. Once it is gone the reporter may be attached to a new
+    /// guard (a config reload builds a new `XDefend` with the same reporter).
+    pub fn is_live(&self) -> bool {
+        self.shared.strong_count() > 0
+    }
+
     /// Applies the fields of an answer the reporter has already verified (the decoded JSON object: mode, disable,
     /// block, blockSeconds, slam; anything else is ignored). Safe to call from any thread; a panic inside is reported
     /// to the guard's `on_error`. Nothing happens once the guard is gone.

@@ -189,6 +189,8 @@ guard = create_guard(mode="observe", decoys=decoys, reporter=create_console_repo
   The decisions are checked against `conformance/slam-cases.json`, recorded from the JavaScript guard.
 - An identity deny-list hit is never reported (on_event only).
 
+**Mount the guard outermost** (0.1.10 item 21): before any middleware, filter or handler code that reads the request body. An in-app guard sees only the body bytes still unread when it runs. A chunked body (no Content-Length) that earlier code partly read cannot be told from a short body: the guard inspects only the rest and has no way to know bytes are missing, so a slammed body-reading rule cannot refuse it either. A body with a Content-Length that gives the guard no bytes at all is unread (refused under a slammed body-reading rule).
+
 ## Feeds: an `on_event` sink and SIEM / identity formatters
 
 Both features below are **opt-in and OFF by default**: a guard with no `on_event`, `deny_list` or `identity_of` behaves
@@ -335,7 +337,9 @@ guard.honey_read(customer_id, {"method": "GET", "url": request.path, "headers": 
   stopped, so give one that calls a network its own timeout. A thread or task that cannot be started, one cancelled
   before it ran, or one over the limit of 256 running calls of the same hook (`LIVE_MAX`, per hook: stalled evicts
   never block a rotate) marks that call failed, frees its dedupe entry so a later hit retries it, and tells
-  `on_error` (a cancelled task: counted failed, no `on_error`).
+  `on_error` (a cancelled task: counted failed, no `on_error`). A call still running 600 s after it started frees its
+  running slot (`on_error` told; the call itself may still be running), so stalled hooks never stop containment for good. At most 4 x that many calls of each hook are alive at once, stalled ones whose slot was freed included: past that the hook is not started (onError told) while the block itself still applies. Slot age runs on a monotonic clock.
+- **Saturation (every port the same):** hooks must use I/O timeouts; past 4 x the slot max still-running calls (4 x 256 per hook kind), that hook kind is not started until calls return (each refusal goes to `on_error`); the block / tarpit / mark still applies. `contain()["hooks"]` shows it: `alive` (per kind: evict, rotate, isolate; stalled calls included) and `saturated` (true while a kind is at that ceiling).
 - **Tarpit:** `trap["tarpit"]` (`True` or `{"delay_ms": 5000 (max 30000), "max_concurrent": 32 (max 1024)}`) holds a
   decoy route's 404 and an already-blocked source's 403, never a canary's 401, a rule's 403 or a 429. At most **one
   waiting request per source**, keyed as the guard keys a source (an IPv6 address by its /64, an IPv4-mapped IPv6

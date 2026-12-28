@@ -47,6 +47,11 @@ def _after_fork_in_child():  # pragma: no cover - runs in the forked child (test
             g._lock = threading.RLock()
         except Exception:
             pass
+        try:  # the parent's identify threads do not exist in the child: their slots are free (REVIEW-XD-PR91, item 15)
+            if getattr(g, "_identity_slots", None) is not None:
+                g._identity_slots = threading.BoundedSemaphore(IDENTITY_THREAD_SLOTS)
+        except Exception:
+            pass
 
 
 if hasattr(os, "register_at_fork"):
@@ -659,7 +664,10 @@ class Guard(object):
         tcfg = _trap_get(tp, "tarpit")
         wants = bool(tp) and (any(_trap_get(tp, h) is not None for h in HOOKS) or (tcfg is not None and tcfg is not False))
         contain_on = _opt(o, "contain") is True and self._local_mode == "block" and self._allow_block
-        self._contain = Contain(tp, self._on_error, self._now) if contain_on and tp else None
+        # contain slot age (the 600 s reclaim) on a monotonic clock: a wall-clock step never frees running slots early;
+        # an injected `now` (tests, a simulated clock) is used for it too
+        slot_now = self._now if _opt(o, "now") else (lambda: time.monotonic() * 1000)
+        self._contain = Contain(tp, self._on_error, self._now, slot_now) if contain_on and tp else None
         self._tarpit = Tarpit(tcfg, source_key) if contain_on and (tcfg is True or isinstance(tcfg, dict)) else None
         if wants and not contain_on:
             self._on_error(RuntimeError('live guard: contain hooks / tarpit are configured but off (they need contain=True, mode="block" and allow_block not False); nothing will be called'))

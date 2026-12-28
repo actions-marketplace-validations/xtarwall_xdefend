@@ -359,17 +359,55 @@ public class ConsoleTests
         var stall = new TaskCompletionSource<TransportReply>(TaskCreationOptions.RunContinuationsAsynchronously);
         tr.handler = c => stall.Task;
         var errs = new List<string>();
-        var dr = new DecoyReporter(new DecoySettings { ReportUrl = "https://c.example/r", OrgId = ORG, TripKey = TRIP_KEY, Transport = tr, CoalesceMs = 0, OnError = e => { lock (errs) errs.Add(e.Message); } });
+        var dr = new DecoyReporter(new DecoySettings { ReportUrl = "https://c.example/r", OrgId = ORG, TripKey = TRIP_KEY, Transport = tr, CoalesceMs = 0, TimeoutMs = 30000, OnError = e => { lock (errs) errs.Add(e.Message); } });
         for (int i = 0; i < 40; i++) dr.Trip("d", new DecoyTouch { Ip = "198.51.100." + (i + 1) }); // one /24: 16 outstanding
         Until(() => tr.calls.Count == 16);
         for (int n = 0; n < 300; n++) dr.Trip("d", new DecoyTouch { Ip = "10." + (n / 200) + "." + n % 200 + ".1" }); // many /24s: 25 per /16
+        Until(() => { lock (tr.calls) return tr.calls.Count == 16 + 25 + 25; }); // 25 from 10.0/16 and 25 from 10.1/16
         Thread.Sleep(200);
-        int before;
-        lock (tr.calls) before = tr.calls.Count;
-        Assert.True(before <= 256);
+        lock (tr.calls) Assert.Equal(16 + 25 + 25, tr.calls.Count); // W11B item 25: the per-network shares exactly
+        // fill to 240 from fresh /24s (25 per /16), then the last 16 slots take only a network with none open
+        for (int n = 0; n < 174; n++) dr.Trip("d", new DecoyTouch { Ip = "20." + (n / 25) + "." + (n % 25) + ".1" });
+        Until(() => { lock (tr.calls) return tr.calls.Count == 240; });
+        dr.Trip("d", new DecoyTouch { Ip = "20.0.0.2" }); // its /24 has one open: not quiet, refused in the quiet slots
+        Thread.Sleep(200);
+        lock (tr.calls) Assert.Equal(240, tr.calls.Count);
+        for (int n = 0; n < 17; n++) dr.Trip("d", new DecoyTouch { Ip = "30." + n + ".0.1" }); // quiet networks: 16 slots
+        Until(() => { lock (tr.calls) return tr.calls.Count == 256; });
+        Thread.Sleep(200);
+        lock (tr.calls) Assert.Equal(256, tr.calls.Count); // the 17th: past the 256 outstanding
         stall.SetResult(new TransportReply(200, null, null));
         Assert.True(dr.Drain(10000));
         Until(() => { lock (errs) return errs.Any(m => m.Contains("from one network")); }, 3000);
+    }
+
+    // ---- W11B item 25: the reporter bounds a custom ITransport that never answers (timeout + 1 s, status 0) -----------
+
+    [Fact]
+    public void CustomTransportThatNeverAnswersIsCutAtTimeoutPlusOneSecond()
+    {
+        var tr = new FakeTransport();
+        tr.handler = c => new TaskCompletionSource<TransportReply>().Task; // never completes
+        var errs = new List<string>();
+        var dr = new DecoyReporter(new DecoySettings { ReportUrl = "https://c.example/r", OrgId = ORG, TripKey = TRIP_KEY, Transport = tr, TimeoutMs = 100, MaxRetries = 0, CoalesceMs = 0, OnError = e => { lock (errs) errs.Add(e.Message); } });
+        var sw = Stopwatch.StartNew();
+        dr.Trip("d", new DecoyTouch { Ip = "203.0.113.9" });
+        Assert.True(dr.Drain(5000), "the stalled report is given up at timeout + 1 s, so drain finishes");
+        Assert.True(sw.ElapsedMilliseconds < 4000, sw.ElapsedMilliseconds.ToString());
+        lock (errs) Assert.Contains(errs, m => m.Contains("no answer within 1100 ms"));
+        var rep = new ConsoleReporter(new ConsoleSettings { ConsoleUrl = "https://c.example", OrgId = ORG, TripKey = TRIP_KEY, Transport = tr, TimeoutMs = 100, PullSeconds = 3600, OnError = e => { lock (errs) errs.Add("console: " + e.Message); } }); // PullSeconds 0 = never: Pull() would be a no-op
+        sw.Restart();
+        rep.Pull();
+        Assert.True(rep.Drain(5000), "the stalled pull is given up at timeout + 1 s");
+        Assert.True(sw.ElapsedMilliseconds < 4000, sw.ElapsedMilliseconds.ToString());
+        lock (errs) Assert.Contains(errs, m => m.StartsWith("console: ", StringComparison.Ordinal) && m.Contains("no answer within 1100 ms"));
+    }
+
+    [Fact]
+    public void HttpTransportIsDisposable()
+    {
+        using var t = new HttpTransport(TimeSpan.FromSeconds(1));
+        Assert.IsAssignableFrom<IDisposable>(t);
     }
 
     // ---- core fixes of the same review (REVIEW-XD-PR95 LOWs) -----------------------------------------------------------

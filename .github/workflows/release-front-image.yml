@@ -1,4 +1,4 @@
-# XDefend front-door image: ghcr.io/xtarwall/xdefend-front:<version> and :0 (the reverse proxy and forward-auth check,
+# XDefend front-door image: ghcr.io/xtarwall/xdefend-front:<version>, :<major>.<minor> and :<major> (the reverse proxy and forward-auth check,
 # front/proxy/Dockerfile). The same pattern as XWatch's release-image.yml.
 #
 #   pull_request (these paths)  build the image for linux/amd64 and linux/arm64 on native runners and smoke it
@@ -7,11 +7,11 @@
 #   push of a tag vX.Y.Z        the same; then each platform is built again on its native runner, pushed BY DIGEST (no
 #                               tag), pulled back by that digest and smoked again, so the bytes that ship are the bytes
 #                               that were tested. The publish job joins the two digests into one multi-platform index
-#                               (docker buildx imagetools create, no rebuild, no QEMU), tags it :<version> and :0, and
+#                               (docker buildx imagetools create, no rebuild, no QEMU), tags it :<version>, :0.1 and :0, and
 #                               attests that index. A :<version> that already exists in GHCR is never overwritten.
 #                               Only vX.Y.Z tags: the moving `v1` tag of the XDefend check action never starts this.
 #   workflow_dispatch           build + smoke. With `push` ticked: from a vX.Y.Z tag ref, the release path above; from any
-#                               other ref, only :dev-<short sha> is pushed (never :<version> or :0).
+#                               other ref, only :dev-<short sha> is pushed (never :<version>, :0.1 or :0).
 #
 # pull_request only, never pull_request_target. Write permissions live on push-platform and publish alone, which run
 # only on a tag push or a ticked dispatch.
@@ -26,9 +26,18 @@ on:
         type: boolean
         default: false
   pull_request:
-    paths:
-      - front/proxy/Dockerfile
-      - front/proxy/Dockerfile.dockerignore
+    paths:   # what the image runs (every file front/proxy/Dockerfile copies in; front/test/image.test.js checks it) + the build
+      - front/**
+      - package.json
+      - index.js
+      - guard.js
+      - rules.js
+      - client.js
+      - feeds.js
+      - identity.js
+      - avad.js
+      - LICENSE
+      - NOTICE
       - scripts/front-image-smoke.sh
       - .github/workflows/release-front-image.yml
 permissions:
@@ -158,7 +167,7 @@ jobs:
             refs/tags/v*)
               [ "$GITHUB_REF_NAME" = "v$v" ] || { echo "::error::tag $GITHUB_REF_NAME does not match package.json $v"; exit 1; }
               if docker buildx imagetools inspect "$IMAGE:$v" >/dev/null 2>&1; then echo "::error::$IMAGE:$v already exists; a released version is never replaced"; exit 1; fi
-              { echo "release=true"; echo "version=$v"; echo "tags=-t $IMAGE:$v -t $IMAGE:${v%%.*}"; } >> "$GITHUB_OUTPUT" ;;
+              { echo "release=true"; echo "version=$v"; echo "tags=-t $IMAGE:$v -t $IMAGE:${v%.*} -t $IMAGE:${v%%.*}"; } >> "$GITHUB_OUTPUT" ;;
             *)
               dev="dev-${GITHUB_SHA::12}"
               echo "::notice::not a vX.Y.Z tag ref ($GITHUB_REF): pushing $IMAGE:$dev only"

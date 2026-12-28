@@ -48,7 +48,10 @@ test("the packed tarball installs offline and `xdefend-front` guards a local ups
   await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
   cleanups.push(() => new Promise((r) => { upstream.closeAllConnections(); upstream.close(() => r()); }));
 
-  const child = spawn(process.execPath, [bin], {
+  // POSIX: run the linked bin itself, so its shebang and exec bit are what start it (as `npx xdefend-front` does);
+  // Windows has no shebangs (npm links a .cmd shim there), so node runs the file
+  const [cmd, args] = process.platform === "win32" ? [process.execPath, [bin]] : [bin, []];
+  const child = spawn(cmd, args, {
     cwd: app,
     env: { PATH: process.env.PATH, XDEFEND_UPSTREAM: `http://127.0.0.1:${upstream.address().port}`, XDEFEND_MODE: "block", XDEFEND_HOST: "127.0.0.1", XDEFEND_PORT: "0" },
     stdio: ["ignore", "pipe", "pipe"],

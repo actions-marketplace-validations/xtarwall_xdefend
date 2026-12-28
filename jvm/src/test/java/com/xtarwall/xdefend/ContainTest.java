@@ -209,6 +209,85 @@ class ContainTest {
         drain(g);
     }
 
+    /** W11A-2 (AUTO-SEC-W11A item 1): hooks that never return must not stop containment for good; a late return never
+     *  frees a slot twice */
+    @Test
+    void stalledHooksFreeTheirRunningSlotsAfter600s() throws Exception {
+        Contain.liveMax = 1;
+        final CountDownLatch[] gate = {new CountDownLatch(1)};
+        List<String> ran = java.util.Collections.synchronizedList(new ArrayList<>());
+        Trap t = fullTrap().onEvict((id, ctx) -> { ran.add(id.sessionId()); gate[0].await(5, TimeUnit.SECONDS); });
+        XDefend g = guard(t);
+        g.decide(sameOrigin("/admin-old").ip("203.0.113.70").header("cookie", "sid=A1"));
+        g.decide(sameOrigin("/admin-old").ip("203.0.113.71").header("cookie", "sid=A2")); // the one slot is held: refused
+        long end = System.currentTimeMillis() + 2000;
+        while (ran.size() < 1 && System.currentTimeMillis() < end) Thread.sleep(10);
+        assertTrue(errors.stream().anyMatch(e -> e.getMessage().contains("contain evict hooks still running")));
+        clock[0] += 600_001;
+        g.decide(sameOrigin("/admin-old").ip("203.0.113.72").header("cookie", "sid=A3"));
+        end = System.currentTimeMillis() + 2000;
+        while (ran.size() < 2 && System.currentTimeMillis() < end) Thread.sleep(10);
+        assertEquals(2, ran.size(), "600 s later the stalled call's slot is freed: a new containment runs " + ran + errors);
+        // W11A-3 (c): told once per start, with the count
+        assertTrue(errors.stream().anyMatch(e -> e.getMessage().contains("1 contain evict hook call(s) have not returned after 600 s; their running slots are freed")));
+        gate[0].countDown();
+        drain(g);
+        gate[0] = new CountDownLatch(1);
+        g.decide(sameOrigin("/admin-old").ip("203.0.113.73").header("cookie", "sid=A4"));
+        g.decide(sameOrigin("/admin-old").ip("203.0.113.74").header("cookie", "sid=A5"));
+        end = System.currentTimeMillis() + 2000;
+        while (ran.size() < 3 && System.currentTimeMillis() < end) Thread.sleep(10);
+        Thread.sleep(100);
+        assertEquals(3, ran.size(), "the late return freed nothing twice: one slot, one call " + ran);
+        gate[0].countDown();
+        drain(g);
+    }
+
+    /** W11A-3 (b) (AUTO-SEC-W11A item 9): a reclaimed slot's thread is still alive; at ALIVE_FACTOR x liveMax a hook is
+     *  not started (reported) while the block for a NEW source still applies; late returns never decrement twice */
+    @Test
+    void aliveCeilingRefusesTheHookNotTheBlock() throws Exception {
+        Contain.liveMax = 1;
+        final CountDownLatch gate = new CountDownLatch(1);
+        List<String> ran = java.util.Collections.synchronizedList(new ArrayList<>());
+        Trap t = fullTrap().onIsolate((comp, ctx) -> { })
+            .onEvict((id, ctx) -> { ran.add(id.sessionId()); try { gate.await(10, TimeUnit.SECONDS); } catch (InterruptedException e) { gate.await(10, TimeUnit.SECONDS); } })
+            .hookTimeoutMs(300_000);
+        XDefend g = guard(t);
+        for (int r = 0; r < 4; r++) {
+            g.decide(sameOrigin("/admin-old").ip("203.0.113." + (100 + r)).header("cookie", "sid=C" + r));
+            clock[0] += 600_001;
+        }
+        long end = System.currentTimeMillis() + 3000;
+        while (ran.size() < 4 && System.currentTimeMillis() < end) Thread.sleep(10);
+        assertEquals(4, ran.size(), "4 stalled hooks, each slot reclaimed after 600 s " + ran + errors);
+        // W11A-5 (c) (decision 11+12 (a)): the saturated state is visible in stats, per kind
+        Map<?, ?> hs = (Map<?, ?>) g.contain().get("hooks");
+        assertEquals(Map.of("evict", 4, "rotate", 0, "isolate", 0), hs.get("alive"));
+        assertEquals(true, hs.get("saturated"));
+        g.decide(sameOrigin("/admin-old").ip("203.0.113.120").header("cookie", "sid=OVER"));
+        Thread.sleep(100);
+        assertFalse(ran.contains("OVER"), "4 threads still alive: the hook is not started");
+        assertEquals(1, errors.stream().filter(e -> e.getMessage().contains("4 contain evict hook calls still alive (stalled ones included); evict hook not started")).count(), "" + errors);
+        assertEquals(403, g.decide(Info.of("GET", "/").ip("203.0.113.120")).respond().status(), "the block for that NEW source still applies");
+        gate.countDown();
+        drain(g);
+        synchronized (g.contain) {
+            assertEquals(0, (int) g.contain.alive.getOrDefault("evict", 0), "late returns decremented once each");
+        }
+        Map<?, ?> after = (Map<?, ?>) g.contain().get("hooks");
+        assertEquals(Map.of("evict", 0, "rotate", 0, "isolate", 0), after.get("alive"), "the returns cleared alive");
+        assertEquals(false, after.get("saturated"));
+    }
+
+    /** W11A-3 (d): without an injected now, slot age reads System.nanoTime (monotonic), never the wall clock */
+    @Test
+    void slotAgeIsMonotonicWithoutAnInjectedClock() {
+        XDefend g = XDefend.create(new Options().mode(Mode.BLOCK).decoys(decoys()).contain(true).trap(fullTrap()).onError(errors::add));
+        double mono = System.nanoTime() / 1e6, got = g.contain.slotNow.getAsDouble();
+        assertTrue(Math.abs(got - mono) < 5_000, "slot clock " + got + " vs nanoTime ms " + mono);
+    }
+
     @Test
     void aThreadStartFailureMarksFailedFreesDedupeAndRetries() throws Exception {
         Contain.threads = r -> { throw new OutOfMemoryError("unable to create native thread"); };
@@ -376,5 +455,67 @@ class ContainTest {
         List<Boolean> r = new ArrayList<>();
         r.add(XDefend.create().tarpit("192.0.2.13"));
         assertEquals(List.of(false), r);
+    }
+
+    @Test
+    void w11aAnEvictStillRunningIsNotStartedAgainAndAStaleHoldRearms() throws Exception {
+        AtomicInteger n = new AtomicInteger();
+        CountDownLatch release = new CountDownLatch(1);
+        Trap t = fullTrap().isolateOnRoute(List.of()).onEvict((id, ctx) -> {
+            n.incrementAndGet();
+            try {
+                release.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                // a hook that ignores interrupts
+            }
+        });
+        XDefend g = guard(t);
+        g.decide(sameOrigin("/admin-old"));
+        long until = System.currentTimeMillis() + 2000;
+        while (n.get() < 1 && System.currentTimeMillis() < until) Thread.sleep(5);
+        clock[0] += 400_000; // past dedupeSeconds (300), under the 600 s hold
+        g.decide(sameOrigin("/admin-old").ip("203.0.113.6"));
+        Thread.sleep(50);
+        assertEquals(1, n.get(), "no second evict of the same identity while the first is still running");
+        assertEquals(0, ((Map<?, ?>) g.contain().get("hooks")).get("rearmed"));
+        clock[0] += 201_000;
+        g.decide(sameOrigin("/admin-old").ip("203.0.113.7"));
+        until = System.currentTimeMillis() + 2000;
+        while (n.get() < 2 && System.currentTimeMillis() < until) Thread.sleep(5);
+        assertEquals(2, n.get());
+        assertEquals(1, ((Map<?, ?>) g.contain().get("hooks")).get("rearmed"));
+        assertTrue(errors.stream().anyMatch(e -> e.getMessage().contains("contain evict") && e.getMessage().contains("still in flight after 600s")), errors.toString());
+        release.countDown();
+        drain(g);
+    }
+
+    @Test
+    void w11aAHookThatEndsCancelsItsTimeoutAndATimeoutNeverRunsOnErrorOnTheTimerThread() throws Exception {
+        java.util.concurrent.BlockingQueue<Runnable> q = Contain.timer().getQueue();
+        int before = q.size();
+        XDefend g = guard(fullTrap().hookTimeoutMs(600_000));
+        g.decide(canaryReq());
+        drain(g);
+        Thread.sleep(20);
+        assertEquals(before, q.size(), "the ended hook's timeout task left the shared timer queue");
+        List<String> where = new CopyOnWriteArrayList<>();
+        CountDownLatch release = new CountDownLatch(1);
+        Trap t = fullTrap().hookTimeoutMs(100).onRotate((ref, ctx) -> {
+            try {
+                release.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                // interrupted at the timeout
+            }
+        });
+        XDefend g2 = XDefend.create(new Options().mode(Mode.BLOCK).decoys(decoys()).contain(true).trap(t).now(() -> clock[0])
+                .onError(e -> { if (e.getMessage() != null && e.getMessage().contains("still running after")) where.add(Thread.currentThread().getName()); }));
+        g2.decide(canaryReq().ip("198.51.100.90"));
+        long until = System.currentTimeMillis() + 3000;
+        while (where.isEmpty() && System.currentTimeMillis() < until) Thread.sleep(10);
+        release.countDown();
+        drain(g2);
+        assertEquals(1, where.size());
+        assertNotEquals("xdefend-contain-timer", where.get(0), "a slow onError must not stall every hook timeout and tarpit wait");
+        assertEquals(1, ((Map<?, ?>) g2.contain().get("hooks")).get("failed"), "a timed-out call is counted failed once");
     }
 }

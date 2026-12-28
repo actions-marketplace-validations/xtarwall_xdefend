@@ -229,6 +229,8 @@ exact body, your org, the newest signed answer per field), coalesces on the guar
 share, keeps one slot for the pull, and reports decoy touches with `DecoyReporter` (`onEvent(decoys::trip)`). Reported
 paths never carry `;params`. Guide: [console/README.md](console/README.md).
 
+**Mount the guard outermost** (0.1.10 item 21): before any middleware, filter or handler code that reads the request body. An in-app guard sees only the body bytes still unread when it runs. A chunked body (no Content-Length) that earlier code partly read cannot be told from a short body: the guard inspects only the rest and has no way to know bytes are missing, so a slammed body-reading rule cannot refuse it either.
+
 ## Contain hooks and tarpit (opt-in, default off)
 
 Opt-in, off by default: nothing runs unless contain is on, the guard's OWN mode is block (allow-block not false) and
@@ -247,10 +249,11 @@ itself. Same rules as the JS / Python / Go guards:
 - **Identities** reach `onEvict` whole; a value over 4096 UTF-8 bytes is refused (reported). The evict dedupe key is
   SHA-256 of the length-prefixed values, the same key as Python's.
 - **Limits:** each (hook, key) at most once per `dedupeSeconds` (300); each hook at most `maxPerMinute` (30) calls a
-  minute; at most 256 calls of EACH hook running at once (stalled evicts never block a rotate); a hook that cannot be
-  started is counted failed, its dedupe entry freed and `onError` told. A rotate still in flight after 600 s no longer
+  minute; at most 256 calls of EACH hook running at once (stalled evicts never block a rotate; a call still running 600 s after it started frees its slot, onError told, so stalled hooks never stop containment for good); a hook that cannot be
+  started is counted failed, its dedupe entry freed and `onError` told. At most 4 x that many calls of each hook are alive at once, stalled ones whose slot was freed included: past that the hook is not started (onError told) while the block itself still applies. Slot age runs on a monotonic clock. A rotate still in flight after 600 s no longer
   holds its key (`onError` told): a new canary may rotate it again. Every hook runs on its own, never on the request
   path; an error goes to `onError` and never changes the answer.
+- **Saturation (every port the same):** hooks must use I/O timeouts; past 4 x the slot max still-running calls (4 x 256 per hook kind), that hook kind is not started until calls return (each refusal goes to `onError`); the block / tarpit / mark still applies. `contain().get("hooks")` shows it: `alive` (per kind: evict, rotate, isolate; stalled calls included) and `saturated` (true while a kind is at that ceiling).
 - **Tarpit:** a decoy route's 404 and an already-blocked source's 403 wait `delayMs` (5000, 0..30000) first, at most
   `maxConcurrent` (32) at once and at most ONE per source (an IPv6 address by its /64, IPv4-mapped as IPv4); no free
   slot = no wait (fail open). A canary's 401 is never delayed.

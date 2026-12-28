@@ -754,6 +754,13 @@ class _Replay(object):
         return await self.receive()
 
 
+def _asgi_short(headers, seen, ended):
+    """the body ended (no more_body) before its Content-Length: an outer middleware read the first bytes and the guard
+    saw only the rest, never the whole body (as WSGI's spool_stream short and Go's shortOfLength): unscanned"""
+    n = _int(headers.get("content-length"))
+    return bool(ended) and seen > 0 and n is not None and seen < n
+
+
 async def _asgi_multipart(scan, replay, receive):
     """every message into the strict parser and a spool the app is replayed from; past max_upload the guard stops
     (the spool, then the live messages, go to the app) and the body is "too-large"."""
@@ -822,7 +829,7 @@ def asgi_middleware(guard, app):
                     unread = "unscanned"
             elif scan is not None:
                 views, unread = await _asgi_multipart(scan, replay, receive)
-                unscanned = bool(scan.unscanned)
+                unscanned = bool(scan.unscanned) or _asgi_short(headers, scan.seen, replay.ended)
                 if not scan.seen and _body_declared(headers):
                     unscanned = True  # a declared body that gave no bytes (an outer middleware took it): never scanned
                 # strict uploads, enabled-aware so the downstream gate cannot drop the block (F5). A part the guard could
@@ -853,6 +860,7 @@ def asgi_middleware(guard, app):
                         ended = not msg.get("more_body", False)
                         more = not ended and len(body) <= cap
                     views, unread, unscanned = body_info_opaque(kind, enc, body, ended, headers.get("content-type"), cap)
+                    unscanned = unscanned or _asgi_short(headers, len(body), ended)
                     if not body and _body_declared(headers):
                         unscanned = True  # as above: a declared body that gave no bytes was never scanned
             _set_body(info, views, unread, unscanned)

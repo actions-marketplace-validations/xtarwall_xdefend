@@ -364,3 +364,186 @@ async fn tarpit_waits_and_a_dropped_future_frees_the_slot() {
     let _ = h.await;
     assert_eq!(g.contain().tarpit.unwrap().active, 0);
 }
+
+/// W11A items 2 + 5: an evict still running past dedupe_seconds is not started again for that identity; a hold older
+/// than 600 s re-arms (on_error told, HookStats::rearmed counted), the same as every other port.
+#[test]
+fn w11a_an_evict_still_running_is_not_started_again_and_a_stale_hold_rearms() {
+    let t = T::new();
+    let n = Arc::new(AtomicUsize::new(0));
+    let open = Arc::new(AtomicUsize::new(0));
+    let mut tr = t.trap();
+    tr.isolate_on_route = vec![];
+    let (n2, o2) = (n.clone(), open.clone());
+    tr.on_evict = Some(Arc::new(move |_: &Identity, _: &xdefend::ContainContext| {
+        n2.fetch_add(1, Ordering::SeqCst);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while o2.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(())
+    }));
+    let g = t.guard(tr);
+    let wait_for = |want: usize| {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while n.load(Ordering::SeqCst) < want && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    g.decide(&same_origin("/admin-old", "203.0.113.5", "sid=S1"));
+    wait_for(1);
+    t.advance(400_000); // past dedupe_seconds (300), under the 600 s hold
+    g.decide(&same_origin("/admin-old", "203.0.113.6", "sid=S1"));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(n.load(Ordering::SeqCst), 1, "no second evict of the same identity while the first is still running");
+    assert_eq!(g.contain().hooks.map(|h| h.rearmed), Some(0));
+    t.advance(201_000);
+    g.decide(&same_origin("/admin-old", "203.0.113.7", "sid=S1"));
+    wait_for(2);
+    assert_eq!(n.load(Ordering::SeqCst), 2);
+    assert_eq!(g.contain().hooks.map(|h| h.rearmed), Some(1));
+    assert!(t.err("contain evict for"));
+    open.store(1, Ordering::SeqCst);
+    assert!(g.drain_contain(5000));
+}
+
+/// W11A-2 (AUTO-SEC-W11A item 1 + item 6): a hook still running past hook_timeout_ms is reported once and counted
+/// failed (lazy sweep on a later containment); 600 s after it started its running slot is freed, so stalled hooks never
+/// stop containment for good; its late return counts nothing and frees nothing twice.
+#[test]
+fn w11a2_stalled_hooks_time_out_once_and_free_their_slots_after_600s() {
+    let t = T::new();
+    let open = Arc::new(AtomicUsize::new(0));
+    let mut tr = t.trap();
+    tr.isolate_on_route = vec![];
+    tr.hook_timeout_ms = Some(10.0);
+    let (c, o2) = (t.calls.clone(), open.clone());
+    tr.on_evict = Some(Arc::new(move |id: &Identity, _: &xdefend::ContainContext| {
+        c.lock().unwrap().push(format!("evict:{}", id.session_id.clone().unwrap_or_default()));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while o2.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Ok(())
+    }));
+    let mut g = t.guard(tr);
+    g.set_contain_live_max(1);
+    let ran = |s: &str| {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !t.calls().contains(&format!("evict:{}", s)) && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        t.calls().contains(&format!("evict:{}", s))
+    };
+    g.decide(&same_origin("/admin-old", "203.0.113.70", "sid=A1"));
+    assert!(ran("A1"));
+    t.advance(50);
+    g.decide(&same_origin("/admin-old", "203.0.113.71", "sid=A2")); // the sweep reports A1; the one slot is held
+    assert!(t.err("contain evict hook still running after 10ms; counted failed"), "the stalled hook is reported");
+    assert!(t.err("contain evict hooks still running"), "A2 refused");
+    assert_eq!(g.contain().hooks.map(|h| h.failed), Some(2), "A1 timed out + A2 not started");
+    t.advance(600_001);
+    g.decide(&same_origin("/admin-old", "203.0.113.72", "sid=A3"));
+    assert!(ran("A3"), "600 s later the stalled call's slot is freed: a new containment runs");
+    // W11A-3 (c): told once per start, with the count
+    assert!(t.err("1 contain evict hook call(s) have not returned after 600 s; their running slots are freed"));
+    let timeouts = |t: &T| t.errors.lock().unwrap().iter().filter(|e| e.contains("still running after 10ms; counted failed")).count();
+    assert_eq!(timeouts(&t), 1, "reported once");
+    open.store(1, Ordering::SeqCst);
+    assert!(g.drain_contain(5000));
+    assert_eq!(g.contain().hooks.map(|h| h.failed), Some(2), "A1's late return counts nothing");
+    open.store(0, Ordering::SeqCst);
+    g.decide(&same_origin("/admin-old", "203.0.113.73", "sid=A4"));
+    assert!(ran("A4"));
+    g.decide(&same_origin("/admin-old", "203.0.113.74", "sid=A5"));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!t.calls().contains(&"evict:A5".to_string()), "the late return freed nothing twice: one slot, one call");
+    open.store(1, Ordering::SeqCst);
+    assert!(g.drain_contain(5000));
+}
+
+/// W11A-3 (b): a reclaimed slot's thread is still alive; at 4 x live_max a hook is not started (reported) while the
+/// block for a NEW source still applies; late returns never decrement twice
+#[test]
+fn w11a3_alive_ceiling_refuses_the_hook_not_the_block() {
+    let t = T::new();
+    let open = Arc::new(AtomicUsize::new(0));
+    let mut tr = t.trap();
+    tr.isolate_on_route = vec![];
+    let (c, o2) = (t.calls.clone(), open.clone());
+    tr.on_evict = Some(Arc::new(move |id: &Identity, _: &xdefend::ContainContext| {
+        c.lock().unwrap().push(format!("evict:{}", id.session_id.clone().unwrap_or_default()));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while o2.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Ok(())
+    }));
+    let mut g = t.guard(tr);
+    g.set_contain_live_max(1);
+    for r in 0..4 {
+        g.decide(&same_origin("/admin-old", &format!("203.0.113.{}", 100 + r), &format!("sid=C{}", r)));
+        t.advance(600_001);
+    }
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while t.calls().iter().filter(|x| x.starts_with("evict:C")).count() < 4 && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(t.calls().iter().filter(|x| x.starts_with("evict:C")).count(), 4, "4 stalled hooks, each slot reclaimed");
+    // W11A-5 (c) (decision 11+12 (a)): the saturated state is visible in stats, per kind
+    let hs = g.contain().hooks.unwrap();
+    assert_eq!(hs.alive, xdefend::AliveStats { evict: 4, rotate: 0, isolate: 0 });
+    assert!(hs.saturated);
+    g.decide(&same_origin("/admin-old", "203.0.113.120", "sid=OVER"));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!t.calls().contains(&"evict:OVER".to_string()), "4 threads still alive: the hook is not started");
+    let n = t.errors.lock().unwrap().iter().filter(|e| e.contains("4 contain evict hook calls still alive (stalled ones included); evict hook not started")).count();
+    assert_eq!(n, 1, "refusal reported");
+    assert_eq!(g.decide(&req("/", "203.0.113.120", &[])).respond.unwrap().status, 403, "the block for that NEW source still applies");
+    open.store(1, Ordering::SeqCst);
+    assert!(g.drain_contain(5000));
+    let hs = g.contain().hooks.unwrap();
+    assert_eq!(hs.alive, xdefend::AliveStats::default(), "the returns cleared alive");
+    assert!(!hs.saturated);
+    open.store(0, Ordering::SeqCst);
+    t.advance(600_001);
+    for r in 0..4 {
+        g.decide(&same_origin("/admin-old", &format!("203.0.113.{}", 130 + r), &format!("sid=D{}", r)));
+        t.advance(600_001);
+    }
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while t.calls().iter().filter(|x| x.starts_with("evict:D")).count() < 4 && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(t.calls().iter().filter(|x| x.starts_with("evict:D")).count(), 4, "after the late returns 4 fit again");
+    g.decide(&same_origin("/admin-old", "203.0.113.150", "sid=OVER2"));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!t.calls().contains(&"evict:OVER2".to_string()), "late returns never decremented twice: the ceiling holds at 4");
+    open.store(1, Ordering::SeqCst);
+    assert!(g.drain_contain(5000));
+}
+
+/// W11A-5 (d) (AUTO-SEC-W11A item 13 regression): with NO injected clock (`Options::now = None`) the dedupe stamp at hook
+/// start stays on the guard clock: the same identity from a second IP, after the first hook returned, is deduped once
+#[test]
+fn w11a5_no_injected_clock_dedupes_the_same_identity_from_two_ips() {
+    let t = T::new();
+    let mut tr = t.trap();
+    tr.isolate_on_route = vec![];
+    let e = t.errors.clone();
+    let g = XDefend::new(Options {
+        mode: Mode::Block,
+        decoys: Some(Arc::new(decoys())),
+        contain: true,
+        trap: Some(tr),
+        on_error: Some(Arc::new(move |m: &str| e.lock().unwrap().push(m.to_string()))),
+        ..Default::default()
+    });
+    g.decide(&same_origin("/admin-old", "203.0.113.200", "sid=X"));
+    assert!(g.drain_contain(5000));
+    g.decide(&same_origin("/admin-old", "203.0.113.201", "sid=X"));
+    assert!(g.drain_contain(5000));
+    let evicts = t.calls().iter().filter(|c| c.starts_with("evict:X")).count();
+    assert_eq!(evicts, 1, "one evict: {:?} {:?}", t.calls(), t.errors.lock().unwrap());
+    assert_eq!(g.contain().hooks.unwrap().deduped, 1);
+}
