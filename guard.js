@@ -1024,7 +1024,20 @@ export function createLiveGuard(opts = {}) {
     // of string values; the deny-list holds opaque strings in the same form.
     if (seen > 0 && denySet.size === 0) throw new Error("live guard: denyList must be an iterable of non-empty strings (received a non-empty list with no valid string tokens)");
   }
-  const identityDeny = !!(identityOf && denySet && denySet.size);
+  // SHARED IDENTITY LIST (opt-in, default OFF; identity-list.js): the SAME list object handed to every guard you run (the
+  // in-app guard, the front door) so an identity one guard caught is refused by the others. Read through identityOf,
+  // exactly like denyList (opaque tokens only); a throw inside the list fails open (onError told). Only an object with
+  // has() is taken; anything else is refused here, loudly.
+  if (o.identityList !== undefined && o.identityList !== null && (typeof o.identityList !== "object" || typeof o.identityList.has !== "function")) throw new Error("live guard: identityList must be a list from createIdentityList()");
+  const identityList = o.identityList && typeof o.identityList.has === "function" ? o.identityList : null;
+  // QUARANTINE (opt-in, default OFF; AVAD 0.2 §6 identity_quarantine): with quarantine: true (or { seconds }), an
+  // identityList that can add(), eventIdentity, and the app's OWN mode "block", the keyed identity hash of the request
+  // that ITSELF touched a decoy route or presented a canary goes on the shared list for `seconds` (default 3600, the
+  // list caps it), with the same browser checks evict uses (a cross-site page can never get a real user quarantined).
+  const quarantineSeconds = o.quarantine === true ? 3600 : o.quarantine && typeof o.quarantine === "object" ? clamp(o.quarantine.seconds, 3600, 1, 604_800) : 0;
+  if (quarantineSeconds && !(identityList && typeof identityList.add === "function")) throw new Error("live guard: quarantine needs an identityList from createIdentityList()");
+  if (quarantineSeconds && !(typeof o.eventIdentity === "function")) throw new Error("live guard: quarantine needs eventIdentity (the keyed identity hash it puts on the list)");
+  const identityDeny = !!(identityOf && ((denySet && denySet.size) || identityList));
   // eventIdentity (opt-in, default OFF; open agent-defence spec AVAD 0.2 §4.2): a SYNC operator function that returns
   // the request's identity as an already-KEYED hash, { kind, hash, hash_key_id } (hash = HMAC-SHA-256 lower-case hex,
   // computed by YOUR code with node:crypto's synchronous createHmac("sha256", key).update(value).digest("hex"); the
@@ -1338,7 +1351,9 @@ export function createLiveGuard(opts = {}) {
     c.method = capStr(info.method, 16); c.path = pathOf(info.url); c.at = now();
     const ctx = Object.freeze(c);
     const canary = kind === "canary";
-    if (canary) { const ref = contain.keyFor(decoyId); if (ref) push(contain.call("rotate", ref, [ref, ctx])); }
+    // every action the guard starts is told to the owner as a response event on onEvent (AVAD 0.2 §6 "an owner alert")
+    const told = (q, taken) => { if (q) { tasks.push(q); responseEvent(info, taken, tasks); } };
+    if (canary) { const ref = contain.keyFor(decoyId); if (ref) told(contain.call("rotate", ref, [ref, ctx]), "key_rotate"); }
     // a route hit or a honey read acts only for a same-origin script request (never a cross-site link, image,
     // prefetch or form, which carries a real user's cookies). A canary always rotates (above); it isolates or evicts
     // only for a same-origin script request, or for a request with no browser marks at all (no Sec-Fetch-*, Origin,
@@ -1355,9 +1370,32 @@ export function createLiveGuard(opts = {}) {
     const known = id.sessionId !== null || id.userId !== null;
     // a route or honey isolate also needs a verified identity: Sec-Fetch-* is anyone's to send from curl, so the
     // same-origin check alone would let an anonymous client switch a component off
-    if (wantIsolate && (canary || known)) push(contain.call("isolate", comp, [comp, ctx]));
+    if (wantIsolate && (canary || known)) told(contain.call("isolate", comp, [comp, ctx]), "component_isolate");
     // nothing to end without a session or a user; one evict per identity per dedupeSeconds
-    if (contain.hasEvict && known) push(contain.call("evict", identityKey(id.sessionId, id.userId), [id, ctx]));
+    if (contain.hasEvict && known) told(contain.call("evict", identityKey(id.sessionId, id.userId), [id, ctx]), "session_kill");
+  }
+  /** one AVAD response event (type "response", `taken` = the §6 action) on onEvent, with the same request's fields. */
+  function responseEvent(info, taken, tasks, extra) {
+    emitEvent(() => {
+      let c = null; try { c = requestContext(info, { inspectBody: false }); } catch { /* fail open */ }
+      const p = c ? ((c.path.startsWith("/") ? c.path : "/").replace(/[^!-~]/g, "").slice(0, 512) || "/") : "/";
+      return { type: "response", action: taken, ruleId: null, ref: null, method: c ? c.method : String(info.method || "").toUpperCase(), path: p, ip: info.ip, asn: info.asn, country: info.country, userAgent: c ? c.header("user-agent").slice(0, 512) : uaOf(info.headers), timestamp: now(), ...(extra || {}) };
+    }, tasks, info);
+  }
+  /** QUARANTINE: the keyed identity hash of THIS request (eventIdentity) on the shared list, after the same browser
+   *  checks evict uses. Fails open: a throw or a bad shape = nothing added (onError told). */
+  function quarantineFor(info, kind, basic, tasks) {
+    try {
+      const h = info.headers, canary = kind === "canary";
+      if (!sameOriginScript(h) && !(canary && !basic && !present(h, "cookie") && !browserMarked(h))) return;
+      const r = eventIdentity(info);
+      if (r === null || r === undefined) return;
+      if (typeof r.then === "function") { onError(new Error("live guard: eventIdentity returned a promise; nothing quarantined")); return; }
+      const hash = r && typeof r.hash === "string" ? r.hash : "";
+      if (!/^[0-9a-f]{64}$/.test(hash)) { onError(new Error("live guard: eventIdentity hash is not a 64-hex keyed hash; nothing quarantined")); return; }
+      if (identityList.add(hash, quarantineSeconds) !== true) return;
+      responseEvent(info, "identity_quarantine", tasks, { expires: now() + quarantineSeconds * 1000 });
+    } catch (e) { onError(e); }
   }
   /** one tarpit delay (block mode, contain on): fails open, an error = no delay. */
   async function pause(signal, source) {
@@ -1430,6 +1468,7 @@ export function createLiveGuard(opts = {}) {
           }, tasks, info);
           if (reporter) { const t = fire(() => decoys.report(hit.decoyId, presented(info, hit))); if (t) tasks.push(t); }  // local-only mode: nothing is reported
           if (blocking) containFor(hit.kind === "route" ? "decoy_route" : "canary_key", info, hit.decoyId, hit.kind, tasks, raw, hit.basic === true);
+          if (blocking && quarantineSeconds) quarantineFor(info, hit.kind, hit.basic === true, tasks);
           const d = { respond: respond(hit.kind === "route" ? R.decoyRoute : R.decoyCanary), tasks, rule: null };
           if (blocking && tarpit && hit.kind === "route") d.tarpit = true;  // TARPIT: decoy routes only, never a canary's 401
           return d;
@@ -1445,7 +1484,7 @@ export function createLiveGuard(opts = {}) {
         try {
           const raw = await raceIdentity(identityOf(info), identityTimeoutMs);
           if (raw === IDENTITY_TIMEOUT) onError(new Error(`live guard: identityOf timed out after ${identityTimeoutMs}ms`));  // fail open
-          else hit = identityHit(raw, denySet);
+          else hit = (!!denySet && identityHit(raw, denySet)) || (!!identityList && identityHit(raw, identityList));
         } catch (e) { onError(e); hit = false; }
         if (hit) {
           const action = blocking ? "blocked" : "observed";

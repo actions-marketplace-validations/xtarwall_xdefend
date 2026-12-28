@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- JavaScript + front door: one opaque-token identity list shared by every guard (`createIdentityList`, guard options `identityList` and `quarantine`, both off by default; signed console orders, snapshot / load, entry cap and lifetime cap), response events for every contain action and quarantine (`type: "response"`, mapped by `toAvad` to AVAD `class: "response"`), shared vectors `conformance/avad-l2-l3-cases.json`. Row 55 (other ports: next card).
+
 - Python and PHP: a trustworthy "no body" signal for `fail_closed_unknown_length` / `failClosedUnknownLength` (roadmap
   row 78, list 57). On HTTP/1.0 and 1.1 (WSGI `SERVER_PROTOCOL`, ASGI `http_version`, PHP `SERVER_PROTOCOL` from
   `$_SERVER`, the Symfony / Laravel server bag or the PSR-7 server params, matched exactly) a request with neither

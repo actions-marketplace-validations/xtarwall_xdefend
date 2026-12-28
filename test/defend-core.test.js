@@ -11,7 +11,7 @@ import { createLiveGuard } from "../guard.js";
 import { createDecoyGuard, canarySha256 } from "../client.js";
 import { FIXTURES, ORDINARY } from "./defend-fixtures.js";
 
-const CORE = ["guard.js", "rules.js", "client.js"];
+const CORE = ["guard.js", "rules.js", "client.js", "identity-list.js"];
 const NETWORK = /\bfetch\s*\(|\.fetch\s*\(|globalThis\s*\.\s*fetch|\bXMLHttpRequest\b|\bWebSocket\b|\bsendBeacon\b|\bEventSource\b|\bimport\s*\(|\brequire\s*\(|["']node:(?:http|https|http2|net|tls|dgram|dns|child_process)["']|["'](?:http|https|net|tls|dgram|dns)["']/;
 
 test("the core files carry no network code: no network call, no network module, imports only each other", () => {

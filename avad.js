@@ -57,6 +57,9 @@ export function avadIdentityBlock(id) {
  *  value is dropped, so the wire carries only these names, never free text. docs/CANARY-LOCATIONS.md. */
 export const AVAD_PLACEMENTS = Object.freeze(["env_file", "client_bundle", "html_comment", "api_response", "db_row", "log_line", "config_repo", "ci_secret"]);
 
+/** the closed §6 response list (AVAD 0.2). */
+export const AVAD_RESPONSES = Object.freeze(["session_kill", "key_rotate", "component_isolate", "identity_quarantine", "serve_decoys", "path_slam", "request_refuse", "source_refuse"]);
+
 const DECOY_SIGNAL = Object.freeze({ route: "decoy.route_touched", canary: "decoy.canary_used", honey: "decoy.honey_read" });
 
 /** the §3.1 signal, its class and the decoy block for one guard event. */
@@ -84,6 +87,13 @@ export function avadSignal(ev) {
   }
   if (type === "slam_blocked") return { signal: "x-xtarwall.slam_blocked", class: "context", decoy: null };
   if (type === "identity_denied") return { signal: "x-xtarwall.identity_denied", class: "context", decoy: null };
+  // an action the guard started (AVAD 0.2 §6, level 2/3): response.<action>, class response; an action outside the
+  // closed §6 list goes out as x-xtarwall.response_<name> (context), never as a spec response it is not
+  if (type === "response") {
+    if (AVAD_RESPONSES.includes(ev.action)) return { signal: `response.${ev.action}`, class: "response", decoy: null };
+    const a = avadInert(String(ev.action ?? ""), AVAD_CAPS.label).replace(/[^a-z0-9_]/g, "") || "unknown";
+    return { signal: `x-xtarwall.response_${a}`, class: "context", decoy: null };
+  }
   const t = avadInert(type, AVAD_CAPS.label).replace(/[^a-z0-9_]/g, "") || "unknown";
   return { signal: `x-xtarwall.${t}`, class: "context", decoy: null };
 }
@@ -119,6 +129,12 @@ export function toAvad(ev, opts = {}) {
   const identity = avadIdentityBlock(o.identity !== undefined ? o.identity : e.identity);
   if (identity) out.identity = identity;
   if (decoy) out.decoy = decoy;
+  if (cls === "response") {
+    // action.taken + action.mode (§4.1, required for class response); the guard only acts on its own ("auto");
+    // action.expires (optional) when the action has a time limit
+    out.action = { taken: e.action, mode: "auto" };
+    if (Number.isFinite(e.expires)) out.action.expires = avadTime(e.expires);
+  }
   const method = avadInert(e.method, AVAD_CAPS.method).replace(/[a-z]/g, (c) => c.toUpperCase());  // ASCII only: every port agrees
   out.http = { ...(method ? { method } : {}), path: avadPath(typeof e.reportPath === "string" ? e.reportPath : e.path) };
   const source = {};

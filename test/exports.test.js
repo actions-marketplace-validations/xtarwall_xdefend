@@ -21,7 +21,7 @@ test("the package has no dependencies and imports only its own files", () => {
   for (const f of LIBRARY) {
     const src = readFileSync(new URL(`../${f}`, import.meta.url), "utf8");
     for (const m of src.matchAll(/^\s*(?:import|export)\b[^"'\n]*?from\s*["']([^"']+)["']/gm)) {
-      assert.match(m[1], /^\.\/(?:guard|rules|client|feeds|identity|avad)\.js$/, `${f} imports ${m[1]}`);
+      assert.match(m[1], /^\.\/(?:guard|rules|client|feeds|identity|avad|identity-list)\.js$/, `${f} imports ${m[1]}`);
     }
   }
 });

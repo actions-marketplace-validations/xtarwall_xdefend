@@ -216,6 +216,12 @@ export interface LiveGuardBaseOptions {
   /** the opaque identity tokens to block, read once at create time (an iterable of non-empty strings, never a bare
    *  string). A non-empty list that yields no valid string token throws at createLiveGuard time (fail loud, not silent). */
   denyList?: Iterable<string>;
+  /** the SAME list from createIdentityList() handed to every guard you run (off by default): an identityOf token on it
+   *  is refused (block mode) or recorded (observe mode), like denyList. */
+  identityList?: IdentityList;
+  /** with identityList + eventIdentity + mode "block": the keyed hash of the request that touched a decoy route or
+   *  presented a canary goes on identityList for `seconds` (default 3600). Off by default. */
+  quarantine?: boolean | { seconds?: number };
   /** how long (ms) a promise returned by identityOf may take before it is bounded and treated as no identity (fail open,
    *  onError told). Default 50, clamped to [1, 5000]. A synchronous identityOf is never timed. */
   identityTimeoutMs?: number;
@@ -470,3 +476,20 @@ export declare function toEcs(event: GuardEvent, opts?: FeedOptions): Record<str
 export declare function toSiemEvent(event: GuardEvent, opts?: FeedOptions): Record<string, string | number>;
 /** the columns a toSiemEvent row carries, in a stable order */
 export declare const SIEM_COLUMNS: readonly string[];
+
+/** One opaque-token identity list shared by every guard you run (identity-list.js). */
+export interface IdentityList {
+  readonly format: string;
+  add(token: string, ttlSeconds?: number): boolean;
+  has(token: string): boolean;
+  remove(token: string): boolean;
+  readonly size: number;
+  snapshot(): { format: string; entries: { token: string; expires: number }[] };
+  load(snapshot: { format: string; entries: { token: string; expires: number }[] }): number;
+  applySignedOrder(rawBody: string, header: string): Promise<{ ok: true; applied: number } | { ok: false; reason: string }>;
+}
+export declare function createIdentityList(opts?: { maxEntries?: number; maxTtlSeconds?: number; defaultTtlSeconds?: number; orgId?: string; orderKey?: string; now?: () => number }): IdentityList;
+export declare function isIdentityToken(t: unknown): boolean;
+export declare const IDENTITY_LIST_FORMAT: string;
+export declare const IDENTITY_LIST_LIMITS: { readonly [k: string]: unknown };
+export declare const AVAD_RESPONSES: readonly string[];

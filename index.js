@@ -13,4 +13,6 @@ export { toOcsf, toEcs, toSiemEvent, feedSeverity, describeFeedEvent, SIEM_COLUM
 export { hashIdentity, avadIdentity } from "./identity.js";
 // Pure mapper (no network code; not imported by guard.js): one onEvent event -> one AVAD 0.2 event (open agent-defence
 // spec, level 1). See avad.js.
-export { toAvad, avadInert, AVAD_SPEC, AVAD_CAPS } from "./avad.js";
+export { toAvad, avadInert, AVAD_SPEC, AVAD_CAPS, AVAD_RESPONSES } from "./avad.js";
+// One opaque-token identity list shared by every guard you run (off by default; no network code; not imported by guard.js).
+export { createIdentityList, isIdentityToken, IDENTITY_LIST_FORMAT, IDENTITY_LIST_LIMITS } from "./identity-list.js";

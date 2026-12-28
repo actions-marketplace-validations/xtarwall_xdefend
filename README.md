@@ -447,6 +447,29 @@ the event's `decoyLocation`, and AVAD's optional `decoy.placement`. `mintCanarie
 per location; the value is never stored, only its sha256. No location = exactly as before. See
 [docs/CANARY-LOCATIONS.md](docs/CANARY-LOCATIONS.md).
 
+**One identity list across guards (JavaScript package and front door, off by default).** `createIdentityList()` builds
+one list of opaque identity tokens (the 64-hex HMAC-SHA-256 that `hashIdentity` makes; a raw id or email is refused).
+Hand the SAME list to every guard you run as `identityList`, with that guard's `identityOf`: a token on it is refused
+in block mode and recorded in observe mode, like `denyList`. With `quarantine: true` (or `{ seconds }`), `eventIdentity`
+and your own `mode: "block"`, the request that itself touched a decoy route or presented a canary puts its keyed hash on
+the list, after the same browser checks the contain hooks use, so a cross-site page cannot get a real user refused.
+The list keeps its own bounds: at most `maxEntries` tokens, every entry expires and none lives past `maxTtlSeconds`.
+`snapshot()` / `load()` share it with another process through your own storage. `applySignedOrder(body, header)` takes
+a full list from your console, signed with an order key (`t=<s>,v1=<hex>`, 300 s window, your org, newer than the last
+one); anything that does not verify is dropped and the list keeps its last state. A broken list fails open (`onError`
+is told). `remove(token)` is the one-step release. Every action the guard starts (`key_rotate`, `session_kill`,
+`component_isolate`, `identity_quarantine`) is also told to you as an `onEvent` event of type `response`, which
+`toAvad` maps to an AVAD `class: "response"` event with `action.taken` and `action.mode`. Shared vectors:
+`conformance/avad-l2-l3-cases.json` (`node scripts/gen-avad-l2-l3-cases.mjs`). The other ports do not have the shared
+list yet.
+
+```js
+import { createLiveGuard, createIdentityList } from "@xtarwall/xdefend";
+const ids = createIdentityList({ maxEntries: 10000, maxTtlSeconds: 86400 });
+const app = createLiveGuard({ mode: "block", decoys, identityList: ids, quarantine: { seconds: 3600 }, eventIdentity, identityOf });
+// the front door in the same process: createProxy({ ..., guardOptions: { identityList: ids, identityOf } })
+```
+
 Not claimed: L2 (session kill and key rotation as AVAD responses, signed reports and orders, an owner alert on every
 action) and L3 (cross-guard quarantine, the evidence chain, packs and an offline verifier). Paths the guard does not see
 (background workers, direct database connections) still honour a stolen token until your app revokes it.
