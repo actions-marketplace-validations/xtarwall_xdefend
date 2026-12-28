@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- W12B (0.1.10 items 56, 57). PHP console: a console answer reaches the guard only after its watermark write is
+  confirmed (two-phase); a store write failing after the update ran, or a store failing before it, applies nothing and
+  tells `onError`. PHP file store: a reader that misses a record and its moved-aside copy while the record's lock file
+  exists waits for the writer (LOCK_SH, within the read lock budget) and reads again; still busy = unusable (told),
+  never a silent "no record". Ruby Rack, `fail_closed_unknown_length`: where `rack.input` reports its position (Puma,
+  WEBrick, StringIO / Tempfile inputs), the position before the guard reads decides alone: a body an earlier reader
+  drained (pos > 0) is of unknown length even with no Content-Type, and a genuinely empty one (pos 0) is no longer
+  refused for carrying a Content-Type; a form Rack already parsed still counts; an input with no position keeps the
+  header rule. The other ports keep the header rule (no trustworthy "nothing was ever read" signal: see the PR).
+
 - JVM (W11D-5, REVIEW-XD-PR118 findings 2 + 3, AUTO-SEC-W11D2 5): a declared body that arrives short (fewer bytes than its
   Content-Length: a stream an earlier reader drained) is now marked unread BY DEFAULT, as in the 7 other ports, so a
   slammed body-reading rule refuses it (403); before, only with `failClosedUnknownLength(true)`. The servlet filter no

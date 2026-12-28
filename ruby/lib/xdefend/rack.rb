@@ -434,8 +434,21 @@ module XDefend
         # it has a body (a Content-Type, or a form Rack already parsed): a body an earlier reader consumed (HTTP/2, an
         # upstream parser) that gave the guard no bytes is of unknown length (read by the core only with the option on)
         nolen = env["CONTENT_LENGTH"].to_s.strip.empty? && headers["transfer-encoding"].to_s.strip.empty?
-        evidence = !env["CONTENT_TYPE"].to_s.strip.empty? || env.key?("rack.request.form_input") ||
-                   env.key?("rack.request.form_hash")
+        parsed = env.key?("rack.request.form_input") || env.key?("rack.request.form_hash")
+        evidence = !env["CONTENT_TYPE"].to_s.strip.empty? || parsed
+        # W12B (0.1.10 item 57): the input's position before the guard reads is the server's own record of what was
+        # already read from it. Puma (StringIO / Tempfile / NullIO), WEBrick and Rack::Lint inputs keep it: a body an
+        # earlier reader drained sits at pos > 0, a genuinely empty one at 0 (probed on Puma 8.2: drained chunked and
+        # Content-Length bodies pos 5 / 8192, empty pos 0). Where the input reports an Integer position it decides alone,
+        # with no client header: a drained body is of unknown length, a genuinely empty one is not, and a form Rack
+        # already parsed still counts (server state, not a header). An input with no position keeps the header rule.
+        pos0 = begin
+          p = input.respond_to?(:pos) ? input.pos : nil
+          p.is_a?(Integer) && p >= 0 ? p : nil
+        rescue StandardError
+          nil
+        end
+        evidence = pos0.positive? || parsed unless pos0.nil?
         if input.nil?
           info["body_unread"] = true if declared # a declared body with no input: never read (a slammed body rule refuses it)
           info["length_unknown"] = true if nolen && evidence
