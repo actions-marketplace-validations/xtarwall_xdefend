@@ -19,8 +19,10 @@ The system resolver (`getaddrinfo`) takes no timeout, so each port's real behavi
   until the resolver returns. The decoy reporter also races each attempt against `timeoutMs`, and the console
   reporter's slots are leases reclaimed after `timeoutMs` + 1 s, so a `fetch` that ignores its signal never holds a
   slot. Bounded.
-- **Python**: each lookup runs on one of at most 4 lookup threads; the call stops waiting at its deadline (status 0).
-  With all 4 held by a hung resolver, a lookup fails at once. Bounded.
+- **Python**: calls to the same (host, port) share one in-flight lookup; a call waits for a lookup slot up to its own
+  deadline, and stops waiting for the lookup at that deadline (status 0). One name holds at most 2 of the 4 shared
+  slots, and the policy pull has one reserved slot of its own (at most 5 lookup threads), so names a resolver hangs
+  on cannot take the slot the pull needs. Bounded.
 - **Go**: `net/http`'s resolver follows the request's `Client.Timeout`. Bounded.
 - **.NET**: `HttpTransport`'s cancellation token covers the lookup, and the reporter bounds every transport,
   a custom `ITransport` included, at `timeoutMs` + 1 s. Bounded.

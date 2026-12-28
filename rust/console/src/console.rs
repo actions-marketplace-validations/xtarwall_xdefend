@@ -48,7 +48,9 @@ pub struct ConsoleOptions {
 }
 
 /// The console reporter: pass it as `xdefend::Options::reporter`. One reporter per live guard: once that guard is dropped
-/// (a config reload) the same reporter attaches to the new one.
+/// (a config reload) the same reporter attaches to the new one. On a reload, drop the old guard BEFORE building the new
+/// one: building the new guard while the old one is still alive panics with "live guard: console reporter: already
+/// attached to a live guard" (it fails loudly; no guard runs without its reporter).
 ///
 /// ```no_run
 /// use std::sync::Arc;

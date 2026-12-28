@@ -50,6 +50,13 @@
   IPv6-/32 bucket, checked first, and a quiet reserve that knows about wide networks, so one wide network can no longer
   spend the whole share. Python ASGI: a body shorter than its `Content-Length` is left unscanned (multipart and plain),
   as WSGI and Go already did.
+- Decoy reporters, quiet reserve per wide network (W11B-3, review of item 22; JS + Python, shared vectors
+  `conformance/decoy-uncoalesced-cases.json` DU-001 / DU-002): one IPv4 /16 or IPv6 /32 takes at most 1 quiet-reserve
+  touch a second (bucket 1/s, burst 1). A wide network paced at a touch every ~110 ms, each from a fresh /24 or /48,
+  stays "quiet" (its 10/s wide bucket refills between touches) and used to take every one of those touches from the
+  reserve; now 3 of 30.
+- Rust console reporter docs (W11B-3): on a config reload, drop the old guard before building the new one (README and
+  the `ConsoleReporter` doc comment). Python DNS bullet in the six console READMEs brought up to date with W11B-2.
 - Console reporters, hung DNS lookup (W11B item 13): the Python console transport bounds the system resolver by the
   call's one deadline (bounded lookup threads); the JS decoy reporter ends each attempt at `timeoutMs` even when `fetch`
   ignores its signal. Every console README states its port's real behaviour on a hung lookup (Rust and Ruby are not
