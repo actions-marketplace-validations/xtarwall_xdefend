@@ -69,6 +69,8 @@ const MAPPER = {
 async function runHit(h, n) {
   const decoys = newDecoys({ routes: h.routes || [], canaries: cfg(h.canaries) });
   const inspect = await decoys.inspect({ method: h.request.method, url: h.request.url, headers: h.request.headers, ip: h.request.ip });
+  // W12A: the header + scheme a canary hit also names are pinned by conformance/decoy-presented-cases.json, not here
+  if (inspect) { delete inspect.header; delete inspect.scheme; }
   const events = [];
   const g = newGuard({ mode: "block", hints: false, decoys, now: () => NOW, onEvent: (e) => events.push(e) });
   const d = await g.decide({ ...h.request });

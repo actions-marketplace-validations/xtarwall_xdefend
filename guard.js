@@ -174,6 +174,12 @@ let hinted = false;
 // test/canary-location.test.js keeps the copies equal): a decoy guard's hit.location is copied into the event only
 // when it is a canary hit and the value is on this list (a custom decoys object can never inject free text)
 const CANARY_LOCATIONS = Object.freeze(["env_file", "client_bundle", "html_comment", "api_response", "db_row", "log_line", "config_repo", "ci_secret"]);
+/** client.js presented(), copied so this file keeps no import of client.js: the report info of a canary hit carries
+ *  the header + scheme that presented it (presentedHeader / presentedScheme); a route hit carries none. */
+function presented(info, hit) {
+  if (!hit || hit.kind !== "canary" || typeof hit.header !== "string") return info;
+  return { ...info, presentedHeader: hit.header, presentedScheme: hit.scheme };
+}
 export const CANARY_LOCATIONS_GUARD = CANARY_LOCATIONS;
 
 const XSHIELD_LINE = "XShield from xtarwall.com is the paid, hosted product that uses XDefend, adding XGuard's proof, decoy alerts at any hour, a console and signed evidence packs (early access).";
@@ -1422,7 +1428,7 @@ export function createLiveGuard(opts = {}) {
             if (hit.kind === "canary" && CANARY_LOCATIONS.includes(hit.location)) ev.decoyLocation = hit.location;
             return ev;
           }, tasks, info);
-          if (reporter) { const t = fire(() => decoys.report(hit.decoyId, info)); if (t) tasks.push(t); }  // local-only mode: nothing is reported
+          if (reporter) { const t = fire(() => decoys.report(hit.decoyId, presented(info, hit))); if (t) tasks.push(t); }  // local-only mode: nothing is reported
           if (blocking) containFor(hit.kind === "route" ? "decoy_route" : "canary_key", info, hit.decoyId, hit.kind, tasks, raw, hit.basic === true);
           const d = { respond: respond(hit.kind === "route" ? R.decoyRoute : R.decoyCanary), tasks, rule: null };
           if (blocking && tarpit && hit.kind === "route") d.tarpit = true;  // TARPIT: decoy routes only, never a canary's 401

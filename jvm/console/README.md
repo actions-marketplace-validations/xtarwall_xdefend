@@ -78,7 +78,10 @@ The JVM decoy guard answers a touch locally and emits a `decoy_hit` event; `Deco
 within `coalesceMs` (5000; 0..60000; 0 = every touch) are not sent again; at most 5,000 (decoy, source) pairs are held in
 that window, at most 312 from one IPv4 /24 or IPv6 /48 and 500 from one IPv4 /16 or IPv6 /32. A source that is not an
 IP address is keyed on its own ip, ASN, country and user agent (different ones are never coalesced together) and counts
-as one network in every share. The path is cut at the query and at the first `;` (the event's path is decoded, so
+as one network in every share. A report carries a `request` object only when there is something in it: the known
+Sec-Fetch-Site / Sec-Fetch-Mode values and, for a canary, the header and scheme that presented it (the event's
+`fetchSite()`, `fetchMode()`, `presentedHeader()`, `presentedScheme()`; `ReportInfo.withRequest(...)` when you call
+`trip(decoyId, info)` yourself). The path is cut at the query and at the first `;` (the event's path is decoded, so
 nothing of a param is sent). Drops at any cap reach onError once a second with a count, from the reporter's own
 thread (never the request thread):
 

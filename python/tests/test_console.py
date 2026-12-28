@@ -1928,3 +1928,62 @@ def test_w11b2_two_hung_names_fill_the_shared_slots_and_the_pull_still_resolves(
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+# ---- W12A: the header + scheme that presented a canary, and the trip's request verdict ------------------------------
+DP = json.load(open(os.path.join(REPO, "conformance", "decoy-presented-cases.json"), encoding="utf-8"))
+_DP_CANARIES = [{"decoyId": c["decoyId"], "sha256": c["sha256"]} for c in DP["defaults"]["canaries"]]
+
+
+@pytest.mark.parametrize("case", DP["guard"], ids=lambda c: c["id"])
+def test_w12a_decoy_hit_names_header_and_scheme(case):
+    """conformance/decoy-presented-cases.json guard[] (JS twin: test/decoy-presented.test.js): the strongest match wins"""
+    kw = {"credential_headers": case["credentialHeaders"]} if "credentialHeaders" in case else {}
+    hit = create_decoy_guard(canaries=_DP_CANARIES, **kw).inspect({"method": "GET", "url": "/app", "headers": dict(case["headers"])})
+    assert ({"decoyId": hit["decoyId"], "header": hit.get("header"), "scheme": hit.get("scheme")} if hit else None) == case["hit"]
+
+
+@pytest.mark.parametrize("case", DP["meta"], ids=lambda c: c["id"])
+def test_w12a_decoy_trip_request_meta(case):
+    """conformance/decoy-presented-cases.json meta[] (JS twin: console/test/decoy-presented.test.js)"""
+    bodies = []
+    rep, _ = _decoy(lambda url, h, body, to: (bodies.append(json.loads(body.decode())), (200, {}, b""))[1], coalesce_ms=0)
+    req = {"ip": "203.0.113.9", "method": "GET", "url": "/app", "headers": dict(case["headers"])}
+    for k in ("presentedHeader", "presentedScheme"):
+        if k in case:
+            req[k] = case[k]
+    rep.trip("d", req)
+    assert rep.drain(5)
+    assert len(bodies) == 1
+    if case["request"] is None:
+        assert "request" not in bodies[0]
+    else:
+        assert bodies[0]["request"] == case["request"]
+
+
+def test_w12a_live_guard_hands_presented_header_and_scheme_to_the_reporter():
+    """a canary hit's presentedHeader / presentedScheme reach the decoy reporter; a route hit carries none"""
+    trips = []
+
+    class Rep:
+        def trip(self, decoy_id, req):
+            trips.append((decoy_id, req.get("presentedHeader"), req.get("presentedScheme")))
+            return None
+
+    class Live:
+        def attach(self, a): pass
+        def event(self, *a, **k): pass
+        def tick(self, *a, **k): pass
+        def pull(self, *a, **k): pass
+        def drain(self, *a, **k): return True
+
+    decoys = create_decoy_guard(canaries=_DP_CANARIES, routes=[{"decoyId": "r1", "path": "/old-admin"}], reporter=Rep())
+    g = create_guard(mode="block", hints=False, decoys=decoys, reporter=Live())
+    v = DP["defaults"]["canaries"]
+    g.decide({"method": "GET", "url": "/app", "ip": "203.0.113.5", "headers": {"authorization": "Bearer " + v[0]["value"], "x-api-key": v[1]["value"]}})
+    g.decide({"method": "GET", "url": "/old-admin", "ip": "203.0.113.6", "headers": {}})
+    for _ in range(100):
+        if len(trips) >= 2:
+            break
+        time.sleep(0.01)
+    assert trips == [("dp-a", "authorization", "bearer"), ("r1", None, None)]

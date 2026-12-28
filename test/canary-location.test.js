@@ -40,7 +40,10 @@ test("every config vector is built or refused at config time, as recorded", () =
 test("every hit vector replays through the real guard: inspect, the answer, the event and its AVAD event", async () => {
   for (const h of CASES.hits) {
     const decoys = createDecoyGuard({ routes: h.routes || [], canaries: cfg(h.canaries) });
-    assert.deepEqual(await decoys.inspect({ ...h.request }), h.inspect, `${h.id}: inspect`);
+    // W12A: a canary hit also names its header + scheme (pinned by conformance/decoy-presented-cases.json), not part of these vectors
+    const got = await decoys.inspect({ ...h.request });
+    if (got) { delete got.header; delete got.scheme; }
+    assert.deepEqual(got, h.inspect, `${h.id}: inspect`);
     const events = [];
     const g = createLiveGuard({ mode: "block", hints: false, decoys, now: () => 1766800000000, onEvent: (e) => events.push(e) });
     const d = await g.decide({ ...h.request });
@@ -57,7 +60,7 @@ test("no location = today's behaviour: the hit, the event and the AVAD event car
   const v = "sk_live_NOLOC_1234567890";
   const decoys = createDecoyGuard({ canaries: [{ decoyId: "d", sha256: await canarySha256(v) }] });
   const hit = await decoys.inspect({ url: "/", headers: { authorization: `Bearer ${v}` } });
-  assert.deepEqual(Object.keys(hit), ["decoyId", "kind"]);
+  assert.deepEqual(Object.keys(hit), ["decoyId", "kind", "header", "scheme"]);  // W12A: header + scheme, still no location
   const events = [];
   const g = createLiveGuard({ decoys, onEvent: (e) => events.push(e) });
   await g.decide({ method: "GET", url: "/", headers: { authorization: `Bearer ${v}` }, ip: "203.0.113.7" });

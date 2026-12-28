@@ -22,6 +22,10 @@ use XDefend::Rack, XDefend.create(mode: :observe, reporter: reporter, trap: { sl
   `on_error`, `now`, `transport`.
 - **DecoyReporter**: `trip(decoy_id, {"ip", "headers", "method", "url", ...})` from your decoy route or canary check
   sends a signed touch to `report_url` (retries within 20 s, coalesced per decoy and source, bounded per network).
+  The Ruby live guard never reports a hit itself; a wrapper that checks canaries reports with `presented` and the
+  request's headers (Sec-Fetch-Site / Sec-Fetch-Mode), else the trip carries no `request` and the console always blocks:
+  `info = {"ip" => ip, "headers" => headers, "method" => m, "url" => url}; hit = decoy_guard.inspect_request(info);
+  reporter.trip(hit["decoyId"], XDefend::DecoyGuard.presented(info, hit)) if hit`.
 - Never in the request path: the guard's calls only queue work for background threads; bounded queues, coalescing and
   per-network shares (5,000 sources, 312 per /24 | /48, 500 per /16 | /32); the pull never waits behind events. No
   environment proxy, no redirects, one deadline (`timeout_ms`) over each whole call (only DNS is left to the system

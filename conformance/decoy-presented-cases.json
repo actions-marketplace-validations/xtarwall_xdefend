@@ -1,0 +1,238 @@
+{
+ "format": "xdefend-decoy-presented",
+ "formatVersion": 1,
+ "defaults": {
+  "note": "guard: a decoy guard built with these two canaries (decoyId, sha256; the value is listed so a port can build the request, never passed to the guard) and the case's credentialHeaders (absent = the default authorization, x-api-key); inspect a GET of /app with the case's headers (names as given); hit = the canary hit's decoyId, header (lowercase) and scheme, or null for no hit; the hit is the strongest match (0 = a header a browser cannot send on its own, 1 = Basic, 2 = cookie or a CORS-safelisted header: accept, accept-language, content-language, content-type), a tie keeps the first match in credentialHeaders order. meta: a decoy reporter's trip(decoyId \"d\", req) with the case's request headers and presentedHeader / presentedScheme (absent = not set); request = the trip body's request object exactly, or null when the body has no request key (the console refuses a trip with an unknown request key or value).",
+  "canaries": [
+   {
+    "decoyId": "dp-a",
+    "value": "ck_dp_alpha_conformance_7Qx",
+    "sha256": "bc329b0c711305862b65fb8bcf735a24dfbbcaef3e31577cd654fb0b697d0ec1"
+   },
+   {
+    "decoyId": "dp-b",
+    "value": "ck_dp_bravo_conformance_7Qx",
+    "sha256": "03b2058194c3008c4c08b4a38353678526b86f576ab6e39143a6dc09321e1705"
+   }
+  ]
+ },
+ "guard": [
+  {
+   "id": "DP-001",
+   "about": "a canary in x-api-key, as is",
+   "headers": {
+    "x-api-key": "ck_dp_alpha_conformance_7Qx"
+   },
+   "hit": {
+    "decoyId": "dp-a",
+    "header": "x-api-key",
+    "scheme": "plain"
+   }
+  },
+  {
+   "id": "DP-002",
+   "about": "a Bearer canary in Authorization",
+   "headers": {
+    "authorization": "Bearer ck_dp_alpha_conformance_7Qx"
+   },
+   "hit": {
+    "decoyId": "dp-a",
+    "header": "authorization",
+    "scheme": "bearer"
+   }
+  },
+  {
+   "id": "DP-003",
+   "about": "a Token canary, scheme word in any case",
+   "headers": {
+    "authorization": "TOKEN ck_dp_bravo_conformance_7Qx"
+   },
+   "hit": {
+    "decoyId": "dp-b",
+    "header": "authorization",
+    "scheme": "token"
+   }
+  },
+  {
+   "id": "DP-004",
+   "about": "a canary as the Basic password",
+   "headers": {
+    "authorization": "Basic dXNlcjpja19kcF9hbHBoYV9jb25mb3JtYW5jZV83UXg="
+   },
+   "hit": {
+    "decoyId": "dp-a",
+    "header": "authorization",
+    "scheme": "basic"
+   }
+  },
+  {
+   "id": "DP-005",
+   "about": "strongest match, not first: a cookie copy listed first never masks x-api-key",
+   "credentialHeaders": [
+    "cookie",
+    "x-api-key"
+   ],
+   "headers": {
+    "cookie": "ck_dp_alpha_conformance_7Qx",
+    "x-api-key": "ck_dp_bravo_conformance_7Qx"
+   },
+   "hit": {
+    "decoyId": "dp-b",
+    "header": "x-api-key",
+    "scheme": "plain"
+   }
+  },
+  {
+   "id": "DP-006",
+   "about": "a header a browser cannot send beats a Basic credential listed first",
+   "headers": {
+    "authorization": "Basic Y2tfZHBfYWxwaGFfY29uZm9ybWFuY2VfN1F4Ong=",
+    "x-api-key": "ck_dp_bravo_conformance_7Qx"
+   },
+   "hit": {
+    "decoyId": "dp-b",
+    "header": "x-api-key",
+    "scheme": "plain"
+   }
+  },
+  {
+   "id": "DP-007",
+   "about": "Basic beats a CORS-safelisted header listed first",
+   "credentialHeaders": [
+    "content-type",
+    "authorization"
+   ],
+   "headers": {
+    "content-type": "ck_dp_alpha_conformance_7Qx",
+    "authorization": "Basic dTpja19kcF9icmF2b19jb25mb3JtYW5jZV83UXg="
+   },
+   "hit": {
+    "decoyId": "dp-b",
+    "header": "authorization",
+    "scheme": "basic"
+   }
+  },
+  {
+   "id": "DP-008",
+   "about": "a tie keeps the first match in credentialHeaders order",
+   "headers": {
+    "authorization": "Bearer ck_dp_alpha_conformance_7Qx",
+    "x-api-key": "ck_dp_bravo_conformance_7Qx"
+   },
+   "hit": {
+    "decoyId": "dp-a",
+    "header": "authorization",
+    "scheme": "bearer"
+   }
+  },
+  {
+   "id": "DP-009",
+   "about": "a configured header name in mixed case is reported lowercase",
+   "credentialHeaders": [
+    "X-Api-Key"
+   ],
+   "headers": {
+    "x-api-key": "ck_dp_bravo_conformance_7Qx"
+   },
+   "hit": {
+    "decoyId": "dp-b",
+    "header": "x-api-key",
+    "scheme": "plain"
+   }
+  },
+  {
+   "id": "DP-010",
+   "about": "no canary presented: no hit",
+   "headers": {
+    "authorization": "Bearer not-a-canary",
+    "x-api-key": "nope"
+   },
+   "hit": null
+  }
+ ],
+ "meta": [
+  {
+   "id": "DP-101",
+   "about": "a canary hit's header and scheme, no Fetch-Metadata",
+   "headers": {},
+   "presentedHeader": "x-api-key",
+   "presentedScheme": "plain",
+   "request": {
+    "presentedHeader": "x-api-key",
+    "presentedScheme": "plain"
+   }
+  },
+  {
+   "id": "DP-102",
+   "about": "Fetch-Metadata and the presented fields are trimmed and lower-cased",
+   "headers": {
+    "sec-fetch-site": " Cross-Site ",
+    "sec-fetch-mode": "NAVIGATE"
+   },
+   "presentedHeader": "Cookie",
+   "presentedScheme": " Plain",
+   "request": {
+    "fetchSite": "cross-site",
+    "fetchMode": "navigate",
+    "presentedHeader": "cookie",
+    "presentedScheme": "plain"
+   }
+  },
+  {
+   "id": "DP-103",
+   "about": "a route hit with no Fetch-Metadata: no request key at all",
+   "headers": {},
+   "request": null
+  },
+  {
+   "id": "DP-104",
+   "about": "an unknown Sec-Fetch-Site is left out, a known mode kept",
+   "headers": {
+    "sec-fetch-site": "evil",
+    "sec-fetch-mode": "cors"
+   },
+   "request": {
+    "fetchMode": "cors"
+   }
+  },
+  {
+   "id": "DP-105",
+   "about": "a header name outside [a-z0-9-] is left out, and its scheme with it",
+   "headers": {},
+   "presentedHeader": "x api key",
+   "presentedScheme": "bearer",
+   "request": null
+  },
+  {
+   "id": "DP-106",
+   "about": "an unknown scheme is left out, the header kept",
+   "headers": {},
+   "presentedHeader": "authorization",
+   "presentedScheme": "digest",
+   "request": {
+    "presentedHeader": "authorization"
+   }
+  },
+  {
+   "id": "DP-107",
+   "about": "a header name over 64 characters is left out",
+   "headers": {},
+   "presentedHeader": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "presentedScheme": "plain",
+   "request": null
+  },
+  {
+   "id": "DP-108",
+   "about": "a scheme with no header is left out",
+   "headers": {
+    "sec-fetch-site": "none",
+    "sec-fetch-mode": "same-origin"
+   },
+   "presentedScheme": "basic",
+   "request": {
+    "fetchSite": "none",
+    "fetchMode": "same-origin"
+   }
+  }
+ ]
+}

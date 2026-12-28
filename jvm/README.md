@@ -181,7 +181,11 @@ A canary can say where it was planted, so a hit names the place that leaked (doc
 `client_bundle`, `html_comment`, `api_response`, `db_row`, `log_line`, `config_repo`, `ci_secret`; null = none);
 anything else, or one sha256 given two different locations, makes `build()` throw `IllegalArgumentException` at
 start-up. A hit then carries `location`, the `decoy_hit` event `decoyLocation()` and `Avad.toAvad` `decoy.placement`.
-No location = exactly the output of before.
+No location = exactly the output of before. A canary hit also carries `header` (the lowercase configured header that
+presented it) and `scheme` (`bearer`, `token`, `basic` or `plain`); with several canaries presented, the strongest match
+is reported (a header a browser cannot send on its own beats Basic, which beats a cookie or CORS-safelisted header; a tie
+keeps the `credentialHeaders` order). The `decoy_hit` event carries `presentedHeader()` / `presentedScheme()` (a canary)
+and the known `fetchSite()` / `fetchMode()` (Sec-Fetch-Site / Sec-Fetch-Mode) for the console plug-in's DecoyReporter.
 
 ```java
 // once, in a setup script: one distinct value per place; the prefix is required and never a real vendor key shape

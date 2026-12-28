@@ -307,6 +307,101 @@ class TestConsole < Minitest::Test
     assert rep.drain(3)
   end
 
+  CONFORMANCE = File.expand_path("../../../conformance", __dir__)
+
+  # conformance/decoy-uncoalesced-cases.json (W12A item 54; JS: console/test/console-queue.test.js, Python:
+  # test_w11b3_decoy_paced_wide_network_quiet_limit): a paced wide network takes at most ~1 quiet-reserve touch a second
+  def test_w12a_decoy_paced_wide_network_quiet_limit
+    du = JSON.parse(File.read(File.join(CONFORMANCE, "decoy-uncoalesced-cases.json")))
+    du["cases"].each do |c|
+      t = 1_000_000.0
+      f = Fake.new
+      d = decoy(f, now: -> { t }, coalesce_ms: du["defaults"]["coalesceMs"])
+      # the window table filled first (10 /16s x two /24s x 250); drained every 10 touches (each answered before the
+      # next, as the JS replay awaits each; never past the 16-per-/24 outstanding share)
+      n = 0
+      10.times do |w|
+        500.times do |i|
+          d.trip("d", { "ip" => "10.#{w}.#{i < 250 ? 0 : 1}.#{i % 250}", "url" => "/x" })
+          n += 1
+          assert d.drain(3) if (n % 10).zero?
+        end
+      end
+      assert d.drain(3)
+      assert_equal 5000, f.calls.length
+      k = 0
+      flood = lambda do |m|
+        m.times do
+          d.trip("d", { "ip" => "10.#{k % 10}.#{2 + (k / 10)}.1", "url" => "/x" })
+          k += 1
+        end
+        assert d.drain(3)
+      end
+      flood.call(c["setupFlood"])
+      sent = []
+      c["touches"].times do |i|
+        t += c["everyMs"]
+        flood.call(c["perStepFlood"])
+        ip = c["attacker"].sub("{i}", i.to_s).sub("{x}", i.to_s(16))
+        before = f.calls.length
+        d.trip("d", { "ip" => ip, "url" => "/x" })
+        assert d.drain(3)
+        sent << i if f.calls.length - before == 1
+      end
+      assert_equal c["sent"], sent, c["id"]
+    end
+  end
+
+  # conformance/decoy-presented-cases.json meta[]: the trip body's request object, exactly (console.js requestMeta), or
+  # no request key at all; request comes right after source
+  def test_w12a_decoy_request_meta_vectors
+    dp = JSON.parse(File.read(File.join(CONFORMANCE, "decoy-presented-cases.json")))
+    dp["meta"].each do |c|
+      f = Fake.new
+      d = decoy(f, coalesce_ms: 0)
+      req = { "ip" => "203.0.113.9", "headers" => c["headers"], "method" => "GET", "url" => "/x" }
+      req["presentedHeader"] = c["presentedHeader"] if c.key?("presentedHeader")
+      req["presentedScheme"] = c["presentedScheme"] if c.key?("presentedScheme")
+      d.trip("d", req)
+      assert d.drain(3)
+      body = f.calls[0][:body]
+      if c["request"].nil?
+        refute body.key?("request"), c["id"]
+        assert_equal %w[v orgId decoyId tripId observedAt source], body.keys, c["id"]
+      else
+        assert_equal c["request"], body["request"], c["id"]
+        assert_equal c["request"].keys, body["request"].keys, "#{c['id']}: key order"
+        assert_equal %w[v orgId decoyId tripId observedAt source request], body.keys, c["id"]
+      end
+    end
+  end
+
+  # forwarding (W12A presentedScheme): the Ruby decoy guard is local-only and the live guard never reports a decoy hit,
+  # so a wrapper does inspect_request -> DecoyGuard.presented -> DecoyReporter#trip; the reporter then sends the header
+  # + scheme that presented the canary. A route hit carries none.
+  def test_w12a_canary_hit_forwards_presented_header_and_scheme
+    value = "ck_fwd_canary_value_12345"
+    g = XDefend.decoys(routes: [{ "decoyId" => "r1", "path" => "/admin-old" }],
+                       canaries: [{ "decoyId" => "c1", "sha256" => XDefend::DecoyGuard.canary_sha256(value) }],
+                       credential_headers: %w[Cookie X-Api-Key])
+    f = Fake.new
+    d = decoy(f, coalesce_ms: 0)
+    info = { "ip" => "203.0.113.9", "method" => "GET", "url" => "/app",
+             "headers" => { "cookie" => value, "x-api-key" => value, "sec-fetch-site" => "cross-site" } }
+    hit = g.inspect_request(info)
+    assert_equal({ "decoyId" => "c1", "kind" => "canary", "header" => "x-api-key", "scheme" => "plain" }, hit)
+    d.trip(hit["decoyId"], XDefend::DecoyGuard.presented(info, hit))
+    route = { "ip" => "203.0.113.10", "method" => "GET", "url" => "/admin-old", "headers" => {} }
+    rhit = g.inspect_request(route)
+    assert_same route, XDefend::DecoyGuard.presented(route, rhit)
+    d.trip(rhit["decoyId"], XDefend::DecoyGuard.presented(route, rhit))
+    assert d.drain(3)
+    by = f.calls.map { |x| x[:body] }.to_h { |b| [b["decoyId"], b] }
+    assert_equal({ "fetchSite" => "cross-site", "presentedHeader" => "x-api-key", "presentedScheme" => "plain" }, by["c1"]["request"])
+    refute by["r1"].key?("request")
+    refute info.key?("presentedHeader"), "presented copies the info, never changes it"
+  end
+
   def test_core_dependency_not_older_than_core
     spec = Gem::Specification.load(File.expand_path("../xdefend-console.gemspec", __dir__))
     dep = spec.dependencies.find { |x| x.name == "xdefend" }

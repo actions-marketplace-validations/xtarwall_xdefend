@@ -22,6 +22,14 @@ import weakref
 from .rules import header_of, SPEC, RULES, RULE_IDS, CONSOLE_TOGGLES, match_rules, request_context, js_len, js_slice, is_absolute_target, absolute_path_search, whatwg_path_search, lenient_decode
 from .adapters import UNINSPECTABLE
 
+
+def _presented(info, hit):
+    """decoys.presented, copied (no import cycle): the report info of a canary hit carries the header + scheme that
+    presented it (presentedHeader / presentedScheme); a route hit carries none."""
+    if not hit or hit.get("kind") != "canary" or not isinstance(hit.get("header"), str):
+        return info
+    return {**(info or {}), "presentedHeader": hit["header"], "presentedScheme": hit.get("scheme")}
+
 # the closed canary location list (decoys.py CANARY_LOCATIONS; this file keeps its own copy, so a custom decoys object
 # cannot put free text into an event: decoyLocation is copied only when it is on this list)
 CANARY_LOCATIONS_GUARD = ("env_file", "client_bundle", "html_comment", "api_response", "db_row", "log_line", "config_repo", "ci_secret")
@@ -1222,7 +1230,7 @@ class Guard(object):
                     # on_event sink (built lazily, outside the lock): a decoy touch, ref = the decoy id, ruleId None
                     self._emit(lambda: _with_location(self._ev("decoy_hit", "blocked", info, rule_id=None, ref=hit.get("decoyId"), decoy_kind=hit.get("kind")), hit))
                     if self._reporter is not None and callable(getattr(self._decoys, "report", None)):
-                        self._fire(lambda: self._decoys.report(hit.get("decoyId"), info))  # local-only mode: nothing is reported
+                        self._fire(lambda: self._decoys.report(hit.get("decoyId"), _presented(info, hit)))  # local-only mode: nothing is reported
                     if blocking:
                         self._contain_for("decoy_route" if hit["kind"] == "route" else "canary_key", info, hit.get("decoyId"), hit["kind"], hit.get("basic") is True)
                     d = {"respond": dict(R["decoyRoute"] if hit["kind"] == "route" else R["decoyCanary"]), "rule": None}
