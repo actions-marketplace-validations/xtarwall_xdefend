@@ -409,13 +409,16 @@ SLAM_BODY_RULES = ("ssrf.metadata-host", "money.negative-amount")
 
 
 def _unknown_length(headers, body):
-    """fail_closed_unknown_length (0.1.10 item 21, guard.js unknownLength): no Content-Length header, and a
-    Transfer-Encoding header or a non-empty body (text, bytes, a dict with a key, a non-empty list / views). Never raises."""
+    """fail_closed_unknown_length (0.1.10 item 21, guard.js unknownLength; W11D-3 order): a Transfer-Encoding header =
+    unknown, even with a Content-Length (RFC 9112); else a Content-Length counts only as ASCII digits 0-9 (space / tab
+    around them allowed), anything else = unknown, with or without a body; else a non-empty body (text, bytes, a dict
+    with a key, a non-empty list / views). Never raises."""
     try:
-        if str(header_of(headers, "content-length")).strip():
-            return False
-        if str(header_of(headers, "transfer-encoding")).strip():
+        if str(header_of(headers, "transfer-encoding")).strip(" \t"):
             return True
+        cl = str(header_of(headers, "content-length")).strip(" \t")
+        if cl:
+            return not all("0" <= c <= "9" for c in cl)
         if body is None:
             return False
         if isinstance(body, (list, tuple)):

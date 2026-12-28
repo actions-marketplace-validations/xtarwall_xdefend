@@ -1233,14 +1233,21 @@ func (g *Guard) slamIneffective(info Info, ctx *requestContext, sl []SlamEntry, 
 		") cannot see request bodies on this guard; only the rest of the rule (path, query) is enforced. Turn body inspection on (InspectBody) to enforce it on bodies"))
 }
 
-// unknownLength (FailClosedUnknownLength, 0.1.10 item 21; guard.js unknownLength): no Content-Length header, and a
-// Transfer-Encoding header or a non-empty body (text, bytes, a JSON object with a key or a non-empty array, views).
+// unknownLength (FailClosedUnknownLength, 0.1.10 item 21; guard.js unknownLength; W11D-3 order): a Transfer-Encoding
+// header = unknown, even with a Content-Length (RFC 9112); else a Content-Length counts only as ASCII digits 0-9 (space /
+// tab around them allowed), anything else = unknown, with or without a body; else a non-empty body (text, bytes, a JSON
+// object with a key or a non-empty array, views).
 func unknownLength(h http.Header, body any) bool {
-	if strings.TrimSpace(headerOf(h, "content-length")) != "" {
-		return false
-	}
-	if strings.TrimSpace(headerOf(h, "transfer-encoding")) != "" {
+	if strings.Trim(headerOf(h, "transfer-encoding"), " \t") != "" {
 		return true
+	}
+	if cl := strings.Trim(headerOf(h, "content-length"), " \t"); cl != "" {
+		for i := 0; i < len(cl); i++ {
+			if cl[i] < '0' || cl[i] > '9' {
+				return true
+			}
+		}
+		return false
 	}
 	switch b := body.(type) {
 	case nil:
