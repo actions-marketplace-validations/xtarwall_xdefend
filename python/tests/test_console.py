@@ -1156,9 +1156,12 @@ def test_xd035_decoy_network_shares_and_drops_once_a_second():
             if i % 10 == 9:
                 rep.drain(5)
     assert len(rep._wins) == 500  # one /16 holds at most 500
-    assert len(sent) == 316 + 100 + 88 + 4 + 7 * 4  # past the /16's 500 pairs: uncoalesced, 4 at once per /24
+    # past the /16's 500 pairs: uncoalesced, 4 at once per /24 and 20 at once per /16 (4 spent above; W11B item 22)
+    assert len(sent) == 316 + 100 + 88 + 4 + 3 * 4
     time.sleep(1.1)
-    assert _dropped(errs) == {"too many uncoalesced reports from one network": 4 + 8 + 7 * 96}
+    # the /24 that spends the /16's last token loses the rest of its touches to the /16 bucket (checked first)
+    assert _dropped(errs) == {"too many uncoalesced reports from one network": 4 + 8 + 2 * 96,
+                              "too many uncoalesced reports from one wide network": 96 + 4 * 100}
     release = threading.Event()
 
     def stuck(*a):
@@ -1233,14 +1236,14 @@ def test_xd035d_decoy_windowless_touches_are_rate_bounded():
     rep.trip("d", {"ip": "203.0.113.51", "url": "/x"})  # its next is no longer quiet: the global bucket is empty
     assert rep.drain(5) and len(sent) == 5051
     for i in range(20):
-        rep.trip("d", {"ip": "198.18.%d.1" % i, "url": "/x"})
-    assert rep.drain(5) and len(sent) == 5051 + 9  # the quiet reserve holds 10 first touches
+        rep.trip("d", {"ip": "100.%d.0.1" % (64 + i), "url": "/x"})
+    assert rep.drain(5) and len(sent) == 5051 + 9  # the quiet reserve holds 10 first touches (each its own quiet /16)
     t[0] += 1000  # one second: 50 more in all, 2 more per network, 10 more quiet first touches
     before = len(sent)
     flood()
     assert len(sent) - before == 50
     for i in range(20):
-        rep.trip("d", {"ip": "198.19.%d.1" % i, "url": "/x"})
+        rep.trip("d", {"ip": "100.%d.0.1" % (84 + i), "url": "/x"})
     assert rep.drain(5) and len(sent) - before == 60  # at most 60 windowless touches a second
     t[0] += 2000
     b2 = len(sent)
@@ -1599,3 +1602,31 @@ def test_w11c_trap_source_cap_never_drops_rule_slammed():
     d = g.decide({"method": "GET", "url": "/admin", "headers": {}, "ip": "10.200.0.1"})
     assert d["respond"] and d["respond"]["status"] == 403  # blocking is unaffected
     assert blocked() == gmod.TRAP_SOURCES - 1  # a new attacker source is still capped
+
+
+def test_w11b_item22_decoy_windowless_wide_bucket_and_wide_aware_quiet():
+    # JS twin: console-queue.test.js "W11B item 22 decoy"
+    t = [1000000.0]
+    sent = []
+    rep, errs = _decoy(lambda url, h, body, to: (sent.append(1), (200, {}, b""))[1], now=lambda: t[0])
+    _full_table(rep)
+    for i in range(50):  # drain the global bucket with first touches from 50 quiet /16s
+        rep.trip("d", {"ip": "100.%d.0.1" % (64 + i), "url": "/x"})
+    assert rep.drain(5) and len(sent) == 5050
+    # rotating /48s inside one /32 (and /24s inside one /16): only the first is quiet; the rest cannot drain the reserve
+    for i in range(20):
+        rep.trip("d", {"ip": "2001:db8:%x::1" % i, "url": "/x"})
+    for i in range(20):
+        rep.trip("d", {"ip": "198.18.%d.1" % i, "url": "/x"})
+    assert rep.drain(5) and len(sent) == 5052  # one quiet first touch per wide network
+    rep.trip("d", {"ip": "203.0.113.50", "url": "/x"})
+    assert rep.drain(5) and len(sent) == 5053  # a really quiet network's first touch still goes
+    t[0] += 2000  # inside the table's 5 s windows: still windowless
+    b = len(sent)
+    for i in range(40):
+        rep.trip("d", {"ip": "2001:db8:%x::2" % i, "url": "/x"})
+    assert rep.drain(5) and len(sent) - b == 20  # one /32: a burst of 20 across 40 /48s
+    deadline = time.monotonic() + 5
+    while sum(_dropped(errs).values()) < 58 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert _dropped(errs) == {"too many uncoalesced reports": 19 + 19, "too many uncoalesced reports from one wide network": 20}

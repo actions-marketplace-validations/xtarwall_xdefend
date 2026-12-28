@@ -32,8 +32,9 @@ Two reporters, each passed into the guard that uses it (dependency injection):
       about 20 seconds, at most 100 reports waiting to retry and 256 outstanding (queued + in flight + retrying) at
       once, the last 16 only for a network with none open; past that the report is dropped and on_error is called. A
       touch sent without a coalescing window (the window table full) is rate-bounded: 2 a second per IPv4 /24 | IPv6
-      /48 (burst 4) and 50 a second in all (burst 50), plus 10 a second (burst 10) kept for a quiet network's first
-      touch; past that it is dropped (counted, on_error). Source strings are capped as above.
+      /48 (burst 4), 10 a second per IPv4 /16 | IPv6 /32 (burst 20) and 50 a second in all (burst 50), plus 10 a
+      second (burst 10) kept for a quiet network's first touch (quiet: its /16 | /32 quiet too); past that it is
+      dropped (counted, on_error). Source strings are capped as above.
 It never contacts the source of a request or anyone else: the only traffic is to the console URL you configure, with
 no environment proxy and no redirect followed. The trip key stays on your server.
 """
@@ -92,10 +93,11 @@ DECOY_NET_OPEN, DECOY_WIDE_OPEN = MAX_DECOY_OUTSTANDING // 16, MAX_DECOY_OUTSTAN
 #: the last DECOY_QUIET_SLOTS outstanding slots take only a touch from a network with none open
 DECOY_QUIET_SLOTS = 16
 # touches sent without a window (the window table or a network's share of it full): token buckets (rate per second,
-# burst) per IPv4 /24 | IPv6 /48, in all, and a reserve for a quiet network's first touch (no window, none open, no
-# recent uncoalesced touch) once the global bucket is empty; at most _UNCOALESCED_NETS network buckets (a full one is
-# forgotten; past the cap new networks share one overflow bucket)
-_UNCOALESCED_NET, _UNCOALESCED_ALL, _UNCOALESCED_QUIET, _UNCOALESCED_NETS = (2, 4), (50, 50), (10, 10), 1024
+# burst) per IPv4 /24 | IPv6 /48, per IPv4 /16 | IPv6 /32 (checked first: rotating /24s or /48s inside one wide network
+# share it), in all, and a reserve for a quiet network's first touch (no window, none open, no recent uncoalesced
+# touch, in its /24 | /48 AND its /16 | /32) once the global bucket is empty; at most _UNCOALESCED_NETS buckets of each
+# kind (a full one is forgotten; past the cap new networks share one overflow bucket)
+_UNCOALESCED_NET, _UNCOALESCED_WIDE, _UNCOALESCED_ALL, _UNCOALESCED_QUIET, _UNCOALESCED_NETS = (2, 4), (10, 20), (50, 50), (10, 10), 1024
 
 # every live reporter, so a forked child (gunicorn / uwsgi preload) gets fresh locks and empty queues: the parent's
 # threads do not exist there, and a lock one of them held at the fork would stay held forever in the child
@@ -924,6 +926,7 @@ class DecoyReporter(object):
         self._drops, self._drop_timer = {}, False
         # token buckets [tokens, at] for touches sent without a window (refilled from now())
         self._all_b, self._quiet_b, self._net_b = [float(_UNCOALESCED_ALL[1]), float("-inf")], [float(_UNCOALESCED_QUIET[1]), float("-inf")], {}
+        self._wide_b = {}
 
     def _reset_after_fork(self):
         """in a forked child: a fresh lock, no outstanding reports, windows or drop counts (the parent still sends its own)."""
@@ -964,27 +967,36 @@ class DecoyReporter(object):
             b[1] = t
         return b[0]
 
-    def _net_bucket(self, net, t):
-        b = self._net_b.get(net)
+    def _bucket_of(self, m, rb, net, t):
+        b = m.get(net)
         if b is not None:
             return b
-        if len(self._net_b) >= _UNCOALESCED_NETS:
-            for n, x in list(self._net_b.items()):
-                if self._refill(x, _UNCOALESCED_NET, t) >= _UNCOALESCED_NET[1]:
-                    del self._net_b[n]
-        if len(self._net_b) >= _UNCOALESCED_NETS:
+        if len(m) >= _UNCOALESCED_NETS:
+            for n, x in list(m.items()):
+                if self._refill(x, rb, t) >= rb[1]:
+                    del m[n]
+        if len(m) >= _UNCOALESCED_NETS:
             net = "*"  # past the cap: new networks share one overflow bucket
-        b = self._net_b.get(net)
+        b = m.get(net)
         if b is None:
-            b = self._net_b[net] = [float(_UNCOALESCED_NET[1]), t]
+            b = m[net] = [float(rb[1]), t]
         return b
 
-    def _uncoalesced_ok(self, net, t):
-        """a touch without a window: may it go out now? (takes the tokens when it may)"""
-        known = self._net_b.get(net)
-        quiet = (self._open_net.get(net, 0) <= 0 and self._win_net.get(net, 0) <= 0
-                 and (known is None or self._refill(known, _UNCOALESCED_NET, t) >= _UNCOALESCED_NET[1]))
-        nb = self._net_bucket(net, t)
+    def _quiet_in(self, m, rb, open_, wins, net, t):
+        """no window, none open and no recent uncoalesced touch in this network (m: its bucket map)"""
+        known = m.get(net)
+        return open_.get(net, 0) <= 0 and wins.get(net, 0) <= 0 and (known is None or self._refill(known, rb, t) >= rb[1])
+
+    def _uncoalesced_ok(self, net, wide, t):
+        """a touch without a window: may it go out now? (takes the tokens only when every check passes)"""
+        # quiet only when its wide network is quiet too: rotating /48s (or /24s) inside one /32 (or /16) are not quiet
+        quiet = (self._quiet_in(self._net_b, _UNCOALESCED_NET, self._open_net, self._win_net, net, t)
+                 and self._quiet_in(self._wide_b, _UNCOALESCED_WIDE, self._open_wide, self._win_wide, wide, t))
+        wb = self._bucket_of(self._wide_b, _UNCOALESCED_WIDE, wide, t)
+        if self._refill(wb, _UNCOALESCED_WIDE, t) < 1:
+            self._drop(self._DROP_WHY[6])
+            return False
+        nb = self._bucket_of(self._net_b, _UNCOALESCED_NET, net, t)
         if self._refill(nb, _UNCOALESCED_NET, t) < 1:
             self._drop(self._DROP_WHY[4])
             return False
@@ -996,11 +1008,13 @@ class DecoyReporter(object):
             self._drop(self._DROP_WHY[5])
             return False
         nb[0] -= 1
+        wb[0] -= 1
         return True
 
     _DROP_WHY = ("too many reports outstanding", "too many reports outstanding from one network",
                  "too many reports outstanding from one wide network", "too many reports waiting to retry",
-                 "too many uncoalesced reports from one network", "too many uncoalesced reports")
+                 "too many uncoalesced reports from one network", "too many uncoalesced reports",
+                 "too many uncoalesced reports from one wide network")
 
     def _drop(self, why):
         """count one dropped touch; the first drop of a quiet spell arms one report a second later on the sender thread,
@@ -1081,7 +1095,7 @@ class DecoyReporter(object):
                     self._wins[k] = w
                     self._inc(self._win_net, net)
                     self._inc(self._win_wide, wide)
-                elif not self._uncoalesced_ok(net, t):
+                elif not self._uncoalesced_ok(net, wide, t):
                     return None
             self._open += 1
             self._inc(self._open_net, net)
