@@ -9,7 +9,8 @@ Core 0.1.12 in every registry. Rust: core `xdefend` 0.7.0 (adds `Sink::is_live`;
 breaks, listed below); `xdefend-console` needs `xdefend` 0.7.0. JVM: the console plug-in calls new core API
 (`ReportInfo.withRequest`, `Event.fetchSite()`), so publish the core 0.1.12 first; Maven `com.xtarwall:xdefend-console`
 is 0.1.1 and needs the core 0.1.12. .NET: `Xtarwall.XDefend.Console` reads the new `Event` request fields and needs
-`Xtarwall.XDefend` 0.1.12. The npm console plug-in `@xtarwall/xdefend-console` is 0.1.4.
+`Xtarwall.XDefend` 0.1.12. The Ruby and PHP console plug-ins need the core 0.1.12 (CI keeps their floor at the core
+version). The npm console plug-in `@xtarwall/xdefend-console` is 0.1.4.
 
 - Known limit (decoy reporters, XDEFEND list 54): JVM and Go have no wide-network (/16 | /32) bucket yet (no windowless
   path, list item 20); the other six ports have it.

@@ -583,7 +583,7 @@ $info = ['ip' => $ip, 'headers' => $headers, 'method' => $_SERVER['REQUEST_METHO
 if (($hit = $decoyGuard->inspect($info)) !== null) $decoys->trip($hit['decoyId'], XDefend\DecoyGuard::presented($info, $hit));
 ```
 
-Requires `xtarwall/xdefend` >= 0.1.11 and ext-curl. The guard's calls only queue; the reporter sends at **shutdown,
+Requires `xtarwall/xdefend` >= 0.1.12 and ext-curl. The guard's calls only queue; the reporter sends at **shutdown,
 after the response** (`fastcgi_finish_request()` first under PHP-FPM, `litespeed_finish_request()` under LiteSpeed;
 `'finishRequest' => false` turns that off), within ONE deadline (`timeoutMs`, default 3 s, over connect, TLS and the
 whole answer). curl never uses a proxy (http_proxy / https_proxy / ALL_PROXY ignored), never follows a redirect, speaks

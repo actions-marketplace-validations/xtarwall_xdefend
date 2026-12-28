@@ -26,8 +26,8 @@ Publish each line in order: the core, wait until the registry serves it, then th
 |---|---|---|---|
 | npm / JSR | `@xtarwall/xdefend` | `@xtarwall/xdefend-console` | peer `^0.1.2` (`console/package.json`) |
 | PyPI | `xdefend` | `xdefend-console` | `xdefend>=0.1.10` (`python/console/pyproject.toml`) |
-| RubyGems | `xdefend` | `xdefend-console` | `>= 0.1.11` (`CORE_REQUIREMENT`, `ruby/console/lib/xdefend/console/version.rb`) |
-| Packagist | `xtarwall/xdefend` (via the `vX.Y.Z` tag and `php-split`) | `xtarwall/xdefend-console` | `>=0.1.11 <0.2` (`php/console/composer.json`) |
+| RubyGems | `xdefend` | `xdefend-console` | `>= 0.1.12` (`CORE_REQUIREMENT`, `ruby/console/lib/xdefend/console/version.rb`) |
+| Packagist | `xtarwall/xdefend` (via the `vX.Y.Z` tag and `php-split`) | `xtarwall/xdefend-console` | `>=0.1.12 <0.2` (`php/console/composer.json`) |
 | Maven Central | `com.xtarwall:xdefend` | `com.xtarwall:xdefend-console` | `xdefend.version` 0.1.12 (`jvm/console/pom.xml`; CI fails when it is older than `jvm/pom.xml`) |
 | NuGet | `Xtarwall.XDefend` | `Xtarwall.XDefend.Console` | `XDefendCoreMinVersion` 0.1.12; the console's ProjectReference packs the core's current `Version` as the dependency |
 | crates.io | `xdefend` | `xdefend-console` | `xdefend = { version = "0.7.0" }` (`rust/console/Cargo.toml`): see section 3 |
