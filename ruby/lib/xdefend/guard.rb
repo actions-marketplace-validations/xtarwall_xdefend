@@ -356,7 +356,10 @@ module XDefend
       tcfg = Contain.get(tp, "tarpit")
       wants = !tp.nil? && (Contain::HOOKS.any? { |h| !Contain.get(tp, h).nil? } || (!tcfg.nil? && tcfg != false))
       contain_on = o[:contain] == true && @local_mode == "block" && @allow_block
-      @contain = contain_on && tp ? Contain::Hooks.new(tp, method(:on_error), method(:now)) : nil
+      # contain slot age (the 600 s reclaim) on a monotonic clock: a wall-clock step never frees running slots early;
+      # an injected `now` (tests, a simulated clock) is used for it too
+      slot_now = o[:now].respond_to?(:call) ? method(:now) : -> { Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) }
+      @contain = contain_on && tp ? Contain::Hooks.new(tp, method(:on_error), method(:now), slot_now) : nil
       @tarpit = contain_on && (tcfg == true || tcfg.is_a?(Hash)) ? Contain::Tarpit.new(tcfg, XDefend.method(:source_key)) : nil
       on_error(RuntimeError.new('live guard: contain hooks / tarpit are configured but off (they need contain: true, mode: :block and allow_block not false); nothing will be called')) if wants && !contain_on
       # CONSOLE (opt-in): reporter: from the xdefend-console gem, trap: { slam: true } for slams (reporter.rb)

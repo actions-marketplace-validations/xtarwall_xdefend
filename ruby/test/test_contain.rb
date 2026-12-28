@@ -378,11 +378,110 @@ class TestContain < Minitest::Test
     seen = []
     Timeout.timeout(5) { seen << ran.pop until seen.include?("fresh") }
     assert_includes seen, "fresh", "600 s later a new containment runs"
-    assert_equal 256, errors.count { |e| e.message.include?("has not returned after 600 s; its running slot is freed") }
+    # W11A-3 (c): told once per start, with the count (was one on_error per slot)
+    assert_equal 1, errors.count { |e| e.message.include?("256 contain evict hook call(s) have not returned after 600 s; their running slots are freed") }
     257.times { release << true }
     assert g.drain_contain
     c = g.instance_variable_get(:@contain)
     assert_equal 0, c.instance_variable_get(:@live_n)["evict"], "the late returns freed nothing twice"
     assert_empty c.instance_variable_get(:@slots)
+  end
+
+  def stalling_guard(errors, clock_ref, ran, release, on_error: nil)
+    g = guard({ identify: ->(r) { { session_id: r["headers"]["x-session"] } }, on_evict: lambda { |w, _c|
+      ran << w["session_id"]
+      release.pop
+    }, max_per_minute: 1000 }, errors, now: -> { clock_ref[0] }, **(on_error ? { on_error: on_error } : {}))
+    g.instance_variable_get(:@contain).instance_variable_set(:@live_max, 2)
+    g
+  end
+
+  # W11A-3 (b) (AUTO-SEC-W11A item 7): a reclaimed slot's thread is still alive; at 4 x the slot max a hook is not
+  # started (reported) while the block for a NEW source still applies; late returns never decrement twice
+  def test_w11a3_alive_ceiling_refuses_the_hook_not_the_block
+    clock = [1_000_000.0]
+    errors = []
+    ran = Queue.new
+    release = Queue.new
+    g = stalling_guard(errors, clock, ran, release)
+    n = 0
+    hit = lambda do |s|
+      n += 1
+      ip = "198.18.0.#{n}"
+      g.decide(req(ip, "/admin/backup.zip", SAME.merge("x-session" => s)))
+      ip
+    end
+    4.times do |r|
+      hit.call("a#{r}-0")
+      hit.call("a#{r}-1")
+      clock[0] += 600_001.0
+    end
+    Timeout.timeout(5) { 8.times { ran.pop } }
+    ip = hit.call("over")
+    sleep 0.1
+    assert ran.empty?, "8 threads still alive: the hook is not started"
+    assert_equal 1, errors.count { |e| e.message.include?("8 contain evict hook calls still alive (stalled ones included); evict hook not started") }
+    assert_equal 403, g.decide(req(ip, "/"))["respond"]["status"], "the block for that NEW source still applies"
+    8.times { release << true }
+    assert g.drain_contain
+    c = g.instance_variable_get(:@contain)
+    assert_equal 0, c.instance_variable_get(:@alive_n)["evict"], "late returns decremented once each"
+    assert_equal 0, c.instance_variable_get(:@live_n)["evict"]
+  end
+
+  # W11A-3 (c) (AUTO-SEC-W11A item 8): an on_error that raises a non-StandardError while freed slots are reported never
+  # leaks the reservation (the hook is started first, the report comes after, under ensure)
+  def test_w11a3_raising_on_error_on_the_freed_report_never_leaks_a_slot
+    clock = [1_000_000.0]
+    errors = []
+    ran = Queue.new
+    release = Queue.new
+    boom = lambda do |e|
+      errors << e
+      raise Exception, "on_error blew up" if e.message.include?("have not returned after 600 s") # rubocop:disable Lint/RaiseException
+    end
+    g = stalling_guard(errors, clock, ran, release, on_error: boom)
+    g.decide(req("198.18.1.1", "/admin/backup.zip", SAME.merge("x-session" => "s1")))
+    g.decide(req("198.18.1.2", "/admin/backup.zip", SAME.merge("x-session" => "s2")))
+    clock[0] += 600_001.0
+    g.decide(req("198.18.1.3", "/admin/backup.zip", SAME.merge("x-session" => "fresh")))
+    seen = []
+    Timeout.timeout(5) { seen << ran.pop until seen.include?("fresh") }
+    3.times { release << true }
+    assert g.drain_contain
+    c = g.instance_variable_get(:@contain)
+    assert_equal 0, c.instance_variable_get(:@live_n)["evict"], "no reservation leaked"
+    assert_equal 0, c.instance_variable_get(:@alive_n)["evict"]
+    assert_equal 0, c.stats[:failed] || c.stats["failed"], "the started hook is not counted failed"
+  end
+
+  # W11A-3 (d): no injected clock: slot age is monotonic, so a wall-clock step never frees running slots
+  def test_w11a3_slot_age_is_monotonic
+    ran = Queue.new
+    release = Queue.new
+    g = guard({ identify: ->(r) { { session_id: r["headers"]["x-session"] } }, on_evict: lambda { |w, _c|
+      ran << w["session_id"]
+      release.pop
+    } }, [])
+    g.instance_variable_get(:@contain).instance_variable_set(:@live_max, 2)
+    g.decide(req("198.18.2.1", "/admin/backup.zip", SAME.merge("x-session" => "s1")))
+    g.decide(req("198.18.2.2", "/admin/backup.zip", SAME.merge("x-session" => "s2")))
+    Timeout.timeout(5) { 2.times { ran.pop } }
+    skew = [700_000.0]
+    Process.singleton_class.prepend(Module.new do
+      define_method(:clock_gettime) do |id, *rest|
+        v = super(id, *rest)
+        id == Process::CLOCK_REALTIME && v.is_a?(Float) ? v + skew[0] : v
+      end
+    end)
+    begin
+      g.decide(req("198.18.2.3", "/admin/backup.zip", SAME.merge("x-session" => "after-step")))
+      sleep 0.1
+      assert ran.empty?, "the wall clock jumped 700 s but no slot is 600 s old on the monotonic clock"
+    ensure
+      skew[0] = 0.0
+      3.times { release << true }
+    end
+    assert g.drain_contain
   end
 end
