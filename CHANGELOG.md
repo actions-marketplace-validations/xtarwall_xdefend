@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Python and PHP: a trustworthy "no body" signal for `fail_closed_unknown_length` / `failClosedUnknownLength` (roadmap
+  row 78, list 57). On HTTP/1.0 and 1.1 (WSGI `SERVER_PROTOCOL`, ASGI `http_version`, PHP `SERVER_PROTOCOL` from
+  `$_SERVER`, the Symfony / Laravel server bag or the PSR-7 server params, matched exactly) a request with neither
+  Content-Length nor Transfer-Encoding has no body (RFC 9112), and in PHP a seekable PSR-7 body is read from its first
+  byte, so a genuinely empty POST with a `Content-Type` is no longer refused under the option. With no signal (HTTP/2 and
+  3, a drained non-seekable PSR-7 stream) the `Content-Type` rule stays; the first ASGI `receive()` and PSR-7
+  `getSize() === 0` are not trusted (a Starlette middleware that streamed the body, and a pipe-backed stream, look the
+  same as an empty request). Option off: nothing changes. Real-server captures (gunicorn, uvicorn, hypercorn ASGI and
+  WSGI, hypercorn with a draining Starlette middleware, `php -S`) replayed in CI; per-server table in both READMEs.
+- Python, same option: no HTTP/1 signal from ASGI event translators that hard-code `http_version` `1.1` (Mangum on AWS
+  Lambda: a scope with `aws.*` keys; the Azure Functions ASGI bridge: `azure_functions.*` keys), so a drained h2 body
+  behind them is still refused under the option. READMEs: the HTTP/1 premise is qualified (a server that parsed the
+  framing), Go-fronted PHP hosts (RoadRunner, FrankenPHP) and Lambda WSGI bridges are covered, and adversarial captures
+  (no length header, bytes after the headers) show every Python server hands the app 0 bytes and `php -S` refuses it.
 - Rust actix-web, `fail_closed_unknown_length` (XDEFEND list 57): a body an earlier middleware took on HTTP/2 is now
   refused under a slammed body rule whatever the headers say, unless a `Content-Length: 0` declares no body
   (actix-http always hands an HTTP/2 request a payload, so a missing one means it was consumed); before, an HTTP/2

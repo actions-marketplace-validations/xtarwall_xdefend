@@ -857,3 +857,118 @@ T::test('reporter W11D-4: PSR-15 a drained non-seekable body with no length head
         T::eq($on ? 403 : 200, $mw->process($req, $h)->getStatusCode(), 'alias length, option ' . var_export($on, true));
     }
 });
+
+T::test('reporter row 78: a trustworthy "no body" signal replaces the Content-Type heuristic under failClosedUnknownLength (HTTP/1.x SERVER_PROTOCOL, a seekable PSR-7 body); no signal keeps it', static function (): void {
+    $open = static function (string $bytes): callable {
+        return static function () use ($bytes) {
+            $fh = fopen('php://memory', 'w+');
+            fwrite($fh, $bytes);
+            rewind($fh);
+            return $fh;
+        };
+    };
+    $guard = static function (bool $on): array {
+        [$g, $rep] = RT::guard(['failClosedUnknownLength' => $on]);
+        $rep->apply(['slam' => [RT::slam(null, 'money.negative-amount', 'POST')]]);
+        return [$g, $rep];
+    };
+    T::ok(\XDefend\Globals::h1('HTTP/1.1') && \XDefend\Globals::h1('HTTP/1.0'), 'h1: exact HTTP/1.x');
+    foreach (['HTTP/2.0', 'HTTP/2', 'HTTP/3', 'http/1.1', 'HTTP/1.1 ', '1.1', '', null, 1.1] as $p) {
+        T::ok(!\XDefend\Globals::h1($p), 'h1: no signal for ' . var_export($p, true));
+    }
+    // the php -S captures (tests/fixtures/eof/php-s.json), replayed through Globals::info ($_SERVER; php://input is empty
+    // in the CLI, as it was for every no-body capture) and, for the ones with a body, through build with the captured bytes
+    $fx = json_decode((string) file_get_contents(__DIR__ . '/fixtures/eof/php-s.json'), true);
+    // [option on, option off]; before row 78 the two no-length POSTs with a Content-Type were [403, 200]
+    $want = ['h1-get-nobody' => [200, 200], 'h1-post-ct-nolength' => [200, 200], 'h10-post-ct-nolength' => [200, 200],
+        'h1-post-cl0' => [200, 200], 'h1-post-cl' => [403, 403], 'h1-post-chunked' => [403, 403]];
+    $saved = $_SERVER;
+    try {
+        foreach ($fx['cases'] as $name => $c) {
+            $what = explode('--', $name)[1];
+            foreach ([true, false] as $i => $on) {
+                [$g] = $guard($on);
+                if ($c['input'] === '') {
+                    $_SERVER = $c['server'] + ['REMOTE_ADDR' => '203.0.113.78'];
+                    $info = \XDefend\Globals::info($g);
+                } else {
+                    [$h] = \XDefend\Globals::serverHeaders($c['server']);
+                    $info = \XDefend\Globals::build($g, $c['server']['REQUEST_METHOD'], $c['server']['REQUEST_URI'], $h, '203.0.113.78', [], [],
+                        $open($c['input']), null, \XDefend\Globals::h1($c['server']['SERVER_PROTOCOL'] ?? null));
+                }
+                T::eq($want[$what][$i], RT::status($g->decide($info)), "$name option " . var_export($on, true));
+            }
+        }
+        // no signal (HTTP/2.0 behind nginx, a missing or odd SERVER_PROTOCOL): the heuristic stays
+        foreach (['HTTP/2.0', null, 'http/1.1'] as $p) {
+            foreach ([true, false] as $on) {
+                [$g] = $guard($on);
+                $_SERVER = ['REQUEST_METHOD' => 'POST', 'REQUEST_URI' => '/pay', 'CONTENT_TYPE' => 'application/json', 'REMOTE_ADDR' => '203.0.113.78'];
+                if ($p !== null) {
+                    $_SERVER['SERVER_PROTOCOL'] = $p;
+                }
+                T::eq($on ? 403 : 200, RT::status($g->decide(\XDefend\Globals::info($g))), 'globals ' . var_export($p, true) . ' option ' . var_export($on, true));
+            }
+        }
+    } finally {
+        $_SERVER = $saved;
+    }
+    // build: the signal never overrides a declared length or a Transfer-Encoding
+    foreach ([['content-length' => '15'], ['transfer-encoding' => 'chunked']] as $extra) {
+        [$g] = $guard(true);
+        $info = \XDefend\Globals::build($g, 'POST', '/pay', ['content-type' => 'application/json'] + $extra, '203.0.113.78', null, [], $open(''), null, true);
+        T::ok(RT::status($g->decide($info)) !== 200, 'declared ' . json_encode($extra));
+    }
+    // Symfony / Laravel: SERVER_PROTOCOL from the server bag
+    if (fw_need('Symfony\\Component\\HttpFoundation\\Request')) {
+        foreach ([['HTTP/1.1', 200], ['HTTP/1.0', 200], ['HTTP/2.0', 403], [null, 403]] as [$p, $want]) {
+            [$g] = $guard(true);
+            $server = ['REQUEST_METHOD' => 'POST', 'REQUEST_URI' => '/pay', 'CONTENT_TYPE' => 'application/json', 'REMOTE_ADDR' => '203.0.113.78'];
+            if ($p !== null) {
+                $server['SERVER_PROTOCOL'] = $p;
+            }
+            $r = new \Symfony\Component\HttpFoundation\Request([], [], [], [], [], $server, '');
+            T::eq($want, RT::status($g->decide(\XDefend\Symfony\RequestInfo::build($g, $r))), 'symfony ' . var_export($p, true));
+        }
+    }
+    // PSR-15: a seekable body is read from offset 0 (empty = no body); SERVER_PROTOCOL from the server params, never
+    // getProtocolVersion(); a non-seekable stream's getSize() 0 is no signal (a pipe reports 0 with bytes in it)
+    if (fw_need('Nyholm\\Psr7\\Factory\\Psr17Factory') && fw_need('Psr\\Http\\Server\\MiddlewareInterface')) {
+        $f = new \Nyholm\Psr7\Factory\Psr17Factory();
+        $h = new class($f) implements \Psr\Http\Server\RequestHandlerInterface {
+            private $f;
+
+            public function __construct($f)
+            {
+                $this->f = $f;
+            }
+
+            public function handle(\Psr\Http\Message\ServerRequestInterface $r): \Psr\Http\Message\ResponseInterface
+            {
+                return $this->f->createResponse(200);
+            }
+        };
+        $pipe = static function () use ($f) {
+            $s = $f->createStreamFromResource(popen('printf x', 'r'));
+            $s->getContents(); // drained by an earlier reader
+            return $s;
+        };
+        $rows = [
+            ['seekable empty', [], static fn () => $f->createStream(''), '1.1', [200, 200]],
+            ['seekable empty, protocol 2', [], static fn () => $f->createStream(''), '2', [200, 200]],
+            ['non-seekable drained, HTTP/1.1', ['SERVER_PROTOCOL' => 'HTTP/1.1'], static fn () => fr_gen_stream(0), '1.1', [200, 200]],
+            ['non-seekable drained, HTTP/2.0', ['SERVER_PROTOCOL' => 'HTTP/2.0'], static fn () => fr_gen_stream(0), '2', [403, 200]],
+            ['non-seekable drained, getProtocolVersion 1.1 only', [], static fn () => fr_gen_stream(0), '1.1', [403, 200]],
+            ['drained pipe, getSize 0', [], $pipe, '1.1', [403, 200]],
+        ];
+        foreach ($rows as [$label, $server, $body, $pv, $want]) {
+            foreach ([true, false] as $i => $on) {
+                [$g] = $guard($on);
+                $mw = new \XDefend\Psr15\Middleware($g, $f, $f);
+                $req = $f->createServerRequest('POST', 'http://127.0.0.1/pay', $server + ['REMOTE_ADDR' => '203.0.113.78'])
+                    ->withProtocolVersion($pv)->withHeader('Content-Type', 'application/json')->withBody($body());
+                T::eq($want[$i], $mw->process($req, $h)->getStatusCode(), "psr-15 $label option " . var_export($on, true));
+            }
+        }
+    }
+});

@@ -1,0 +1,1614 @@
+{
+ "_about": "what real servers hand a WSGI / ASGI app, captured once on 2026-12-29 (macOS, Python 3.14) by capture/apps.py + capture/client.py and replayed in CI by test_eof_signal.py. Never re-captured in CI.",
+ "cases": {
+  "gunicorn--h1-get-nobody": {
+   "body": "",
+   "environ": {
+    "HTTP_CONNECTION": "close",
+    "HTTP_HOST": "x",
+    "HTTP_X_CAP_CASE": "gunicorn--h1-get-nobody",
+    "PATH_INFO": "/pay",
+    "QUERY_STRING": "",
+    "RAW_URI": "/pay",
+    "REQUEST_METHOD": "GET",
+    "SCRIPT_NAME": "",
+    "SERVER_PROTOCOL": "HTTP/1.1",
+    "wsgi.input_terminated": true,
+    "wsgi.multithread": false,
+    "wsgi.url_scheme": "http"
+   },
+   "input_type": "gunicorn.http.body.Body",
+   "kind": "wsgi"
+  },
+  "gunicorn--h1-post-chunked": {
+   "body": "{\"amount\":-500}",
+   "environ": {
+    "CONTENT_TYPE": "application/json",
+    "HTTP_CONNECTION": "close",
+    "HTTP_HOST": "x",
+    "HTTP_TRANSFER_ENCODING": "chunked",
+    "HTTP_X_CAP_CASE": "gunicorn--h1-post-chunked",
+    "PATH_INFO": "/pay",
+    "QUERY_STRING": "",
+    "RAW_URI": "/pay",
+    "REQUEST_METHOD": "POST",
+    "SCRIPT_NAME": "",
+    "SERVER_PROTOCOL": "HTTP/1.1",
+    "wsgi.input_terminated": true,
+    "wsgi.multithread": false,
+    "wsgi.url_scheme": "http"
+   },
+   "input_type": "gunicorn.http.body.Body",
+   "kind": "wsgi"
+  },
+  "gunicorn--h1-post-cl": {
+   "body": "{\"amount\":-500}",
+   "environ": {
+    "CONTENT_LENGTH": "15",
+    "CONTENT_TYPE": "application/json",
+    "HTTP_CONNECTION": "close",
+    "HTTP_HOST": "x",
+    "HTTP_X_CAP_CASE": "gunicorn--h1-post-cl",
+    "PATH_INFO": "/pay",
+    "QUERY_STRING": "",
+    "RAW_URI": "/pay",
+    "REQUEST_METHOD": "POST",
+    "SCRIPT_NAME": "",
+    "SERVER_PROTOCOL": "HTTP/1.1",
+    "wsgi.input_terminated": true,
+    "wsgi.multithread": false,
+    "wsgi.url_scheme": "http"
+   },
+   "input_type": "gunicorn.http.body.Body",
+   "kind": "wsgi"
+  },
+  "gunicorn--h1-post-cl0": {
+   "body": "",
+   "environ": {
+    "CONTENT_LENGTH": "0",
+    "CONTENT_TYPE": "application/json",
+    "HTTP_CONNECTION": "close",
+    "HTTP_HOST": "x",
+    "HTTP_X_CAP_CASE": "gunicorn--h1-post-cl0",
+    "PATH_INFO": "/pay",
+    "QUERY_STRING": "",
+    "RAW_URI": "/pay",
+    "REQUEST_METHOD": "POST",
+    "SCRIPT_NAME": "",
+    "SERVER_PROTOCOL": "HTTP/1.1",
+    "wsgi.input_terminated": true,
+    "wsgi.multithread": false,
+    "wsgi.url_scheme": "http"
+   },
+   "input_type": "gunicorn.http.body.Body",
+   "kind": "wsgi"
+  },
+  "gunicorn--h1-post-ct-nolength": {
+   "body": "",
+   "environ": {
+    "CONTENT_TYPE": "application/json",
+    "HTTP_CONNECTION": "close",
+    "HTTP_HOST": "x",
+    "HTTP_X_CAP_CASE": "gunicorn--h1-post-ct-nolength",
+    "PATH_INFO": "/pay",
+    "QUERY_STRING": "",
+    "RAW_URI": "/pay",
+    "REQUEST_METHOD": "POST",
+    "SCRIPT_NAME": "",
+    "SERVER_PROTOCOL": "HTTP/1.1",
+    "wsgi.input_terminated": true,
+    "wsgi.multithread": false,
+    "wsgi.url_scheme": "http"
+   },
+   "input_type": "gunicorn.http.body.Body",
+   "kind": "wsgi"
+  },
+  "gunicorn--h1-post-ct-nolength-trailing-bytes": {
+   "body": "",
+   "environ": {
+    "CONTENT_TYPE": "application/json",
+    "HTTP_CONNECTION": "close",
+    "HTTP_HOST": "x",
+    "HTTP_X_CAP_CASE": "gunicorn--h1-post-ct-nolength-trailing-bytes",
+    "PATH_INFO": "/pay",
+    "QUERY_STRING": "",
+    "RAW_URI": "/pay",
+    "REQUEST_METHOD": "POST",
+    "SCRIPT_NAME": "",
+    "SERVER_PROTOCOL": "HTTP/1.1",
+    "wsgi.input_terminated": true,
+    "wsgi.multithread": false,
+    "wsgi.url_scheme": "http"
+   },
+   "input_type": "gunicorn.http.body.Body",
+   "kind": "wsgi"
+  },
+  "gunicorn--h10-post-ct-nolength": {
+   "body": "",
+   "environ": {
+    "CONTENT_TYPE": "application/json",
+    "HTTP_HOST": "x",
+    "HTTP_X_CAP_CASE": "gunicorn--h10-post-ct-nolength",
+    "PATH_INFO": "/pay",
+    "QUERY_STRING": "",
+    "RAW_URI": "/pay",
+    "REQUEST_METHOD": "POST",
+    "SCRIPT_NAME": "",
+    "SERVER_PROTOCOL": "HTTP/1.0",
+    "wsgi.input_terminated": true,
+    "wsgi.multithread": false,
+    "wsgi.url_scheme": "http"
+   },
+   "input_type": "gunicorn.http.body.Body",
+   "kind": "wsgi"
+  },
+  "gunicorn--h10-post-ct-nolength-trailing-bytes": {
+   "body": "",
+   "environ": {
+    "CONTENT_TYPE": "application/json",
+    "HTTP_HOST": "x",
+    "HTTP_X_CAP_CASE": "gunicorn--h10-post-ct-nolength-trailing-bytes",
+    "PATH_INFO": "/pay",
+    "QUERY_STRING": "",
+    "RAW_URI": "/pay",
+    "REQUEST_METHOD": "POST",
+    "SCRIPT_NAME": "",
+    "SERVER_PROTOCOL": "HTTP/1.0",
+    "wsgi.input_terminated": true,
+    "wsgi.multithread": false,
+    "wsgi.url_scheme": "http"
+   },
+   "input_type": "gunicorn.http.body.Body",
+   "kind": "wsgi"
+  },
+  "hypercorn-asgi--h1-get-nobody": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "hypercorn-asgi--h1-get-nobody"
+     ],
+     [
+      "connection",
+      "close"
+     ]
+    ],
+    "http_version": "1.1",
+    "method": "GET",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "hypercorn-asgi--h1-post-chunked": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "{\"amount\":-500}",
+     "more_body": true,
+     "type": "http.request"
+    },
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "hypercorn-asgi--h1-post-chunked"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "transfer-encoding",
+      "chunked"
+     ],
+     [
+      "connection",
+      "close"
+     ]
+    ],
+    "http_version": "1.1",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "hypercorn-asgi--h1-post-cl": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "{\"amount\":-500}",
+     "more_body": true,
+     "type": "http.request"
+    },
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "hypercorn-asgi--h1-post-cl"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "content-length",
+      "15"
+     ],
+     [
+      "connection",
+      "close"
+     ]
+    ],
+    "http_version": "1.1",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "hypercorn-asgi--h1-post-cl0": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "hypercorn-asgi--h1-post-cl0"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "content-length",
+      "0"
+     ],
+     [
+      "connection",
+      "close"
+     ]
+    ],
+    "http_version": "1.1",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "hypercorn-asgi--h1-post-ct-nolength": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "hypercorn-asgi--h1-post-ct-nolength"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "connection",
+      "close"
+     ]
+    ],
+    "http_version": "1.1",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "hypercorn-asgi--h1-post-ct-nolength-trailing-bytes": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "hypercorn-asgi--h1-post-ct-nolength-trailing-bytes"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "connection",
+      "close"
+     ]
+    ],
+    "http_version": "1.1",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "hypercorn-asgi--h10-post-ct-nolength": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "hypercorn-asgi--h10-post-ct-nolength"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "http_version": "1.0",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "hypercorn-asgi--h10-post-ct-nolength-trailing-bytes": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "hypercorn-asgi--h10-post-ct-nolength-trailing-bytes"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "http_version": "1.0",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "hypercorn-asgi--h2-get-nobody": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "hypercorn-asgi--h2-get-nobody"
+     ]
+    ],
+    "http_version": "2",
+    "method": "GET",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "hypercorn-asgi--h2-post-cl": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "{\"amount\":-500}",
+     "more_body": true,
+     "type": "http.request"
+    },
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "content-length",
+      "15"
+     ],
+     [
+      "x-cap-case",
+      "hypercorn-asgi--h2-post-cl"
+     ]
+    ],
+    "http_version": "2",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "hypercorn-asgi--h2-post-ct-data-nolength": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "{\"amount\":-500}",
+     "more_body": true,
+     "type": "http.request"
+    },
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "x-cap-case",
+      "hypercorn-asgi--h2-post-ct-data-nolength"
+     ]
+    ],
+    "http_version": "2",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "hypercorn-asgi--h2-post-ct-endstream": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "x-cap-case",
+      "hypercorn-asgi--h2-post-ct-endstream"
+     ]
+    ],
+    "http_version": "2",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "hypercorn-asgi--h2-post-nothing-data": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "{\"amount\":-500}",
+     "more_body": true,
+     "type": "http.request"
+    },
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "hypercorn-asgi--h2-post-nothing-data"
+     ]
+    ],
+    "http_version": "2",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "hypercorn-starlette-drained--h1-get-nobody": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "hypercorn-starlette-drained--h1-get-nobody"
+     ],
+     [
+      "connection",
+      "close"
+     ]
+    ],
+    "http_version": "1.1",
+    "method": "GET",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "hypercorn-starlette-drained--h1-post-chunked": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "hypercorn-starlette-drained--h1-post-chunked"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "transfer-encoding",
+      "chunked"
+     ],
+     [
+      "connection",
+      "close"
+     ]
+    ],
+    "http_version": "1.1",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "hypercorn-starlette-drained--h1-post-cl": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "hypercorn-starlette-drained--h1-post-cl"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "content-length",
+      "15"
+     ],
+     [
+      "connection",
+      "close"
+     ]
+    ],
+    "http_version": "1.1",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "hypercorn-starlette-drained--h1-post-cl0": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "hypercorn-starlette-drained--h1-post-cl0"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "content-length",
+      "0"
+     ],
+     [
+      "connection",
+      "close"
+     ]
+    ],
+    "http_version": "1.1",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "hypercorn-starlette-drained--h1-post-ct-nolength": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "hypercorn-starlette-drained--h1-post-ct-nolength"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "connection",
+      "close"
+     ]
+    ],
+    "http_version": "1.1",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "hypercorn-starlette-drained--h1-post-ct-nolength-trailing-bytes": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "hypercorn-starlette-drained--h1-post-ct-nolength-trailing-bytes"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "connection",
+      "close"
+     ]
+    ],
+    "http_version": "1.1",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "hypercorn-starlette-drained--h10-post-ct-nolength": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "hypercorn-starlette-drained--h10-post-ct-nolength"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "http_version": "1.0",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "hypercorn-starlette-drained--h10-post-ct-nolength-trailing-bytes": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "hypercorn-starlette-drained--h10-post-ct-nolength-trailing-bytes"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "http_version": "1.0",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "hypercorn-starlette-drained--h2-get-nobody": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "hypercorn-starlette-drained--h2-get-nobody"
+     ]
+    ],
+    "http_version": "2",
+    "method": "GET",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "hypercorn-starlette-drained--h2-post-cl": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "content-length",
+      "15"
+     ],
+     [
+      "x-cap-case",
+      "hypercorn-starlette-drained--h2-post-cl"
+     ]
+    ],
+    "http_version": "2",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "hypercorn-starlette-drained--h2-post-ct-data-nolength": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "x-cap-case",
+      "hypercorn-starlette-drained--h2-post-ct-data-nolength"
+     ]
+    ],
+    "http_version": "2",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "hypercorn-starlette-drained--h2-post-ct-endstream": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "x-cap-case",
+      "hypercorn-starlette-drained--h2-post-ct-endstream"
+     ]
+    ],
+    "http_version": "2",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "hypercorn-starlette-drained--h2-post-nothing-data": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "hypercorn-starlette-drained--h2-post-nothing-data"
+     ]
+    ],
+    "http_version": "2",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "hypercorn-wsgi--h1-get-nobody": {
+   "body": null,
+   "environ": {
+    "HTTP_CONNECTION": "close",
+    "HTTP_HOST": "x",
+    "HTTP_X_CAP_CASE": "hypercorn-wsgi--h1-get-nobody",
+    "PATH_INFO": "/pay",
+    "QUERY_STRING": "",
+    "REQUEST_METHOD": "GET",
+    "SCRIPT_NAME": "",
+    "SERVER_PROTOCOL": "HTTP/1.1",
+    "wsgi.multithread": true,
+    "wsgi.url_scheme": "http"
+   },
+   "input_type": "_io.BytesIO",
+   "kind": "wsgi"
+  },
+  "hypercorn-wsgi--h1-post-chunked": {
+   "body": null,
+   "environ": {
+    "CONTENT_TYPE": "application/json",
+    "HTTP_CONNECTION": "close",
+    "HTTP_HOST": "x",
+    "HTTP_TRANSFER_ENCODING": "chunked",
+    "HTTP_X_CAP_CASE": "hypercorn-wsgi--h1-post-chunked",
+    "PATH_INFO": "/pay",
+    "QUERY_STRING": "",
+    "REQUEST_METHOD": "POST",
+    "SCRIPT_NAME": "",
+    "SERVER_PROTOCOL": "HTTP/1.1",
+    "wsgi.multithread": true,
+    "wsgi.url_scheme": "http"
+   },
+   "input_type": "_io.BytesIO",
+   "kind": "wsgi"
+  },
+  "hypercorn-wsgi--h1-post-cl": {
+   "body": "{\"amount\":-500}",
+   "environ": {
+    "CONTENT_LENGTH": "15",
+    "CONTENT_TYPE": "application/json",
+    "HTTP_CONNECTION": "close",
+    "HTTP_HOST": "x",
+    "HTTP_X_CAP_CASE": "hypercorn-wsgi--h1-post-cl",
+    "PATH_INFO": "/pay",
+    "QUERY_STRING": "",
+    "REQUEST_METHOD": "POST",
+    "SCRIPT_NAME": "",
+    "SERVER_PROTOCOL": "HTTP/1.1",
+    "wsgi.multithread": true,
+    "wsgi.url_scheme": "http"
+   },
+   "input_type": "_io.BytesIO",
+   "kind": "wsgi"
+  },
+  "hypercorn-wsgi--h1-post-cl0": {
+   "body": "",
+   "environ": {
+    "CONTENT_LENGTH": "0",
+    "CONTENT_TYPE": "application/json",
+    "HTTP_CONNECTION": "close",
+    "HTTP_HOST": "x",
+    "HTTP_X_CAP_CASE": "hypercorn-wsgi--h1-post-cl0",
+    "PATH_INFO": "/pay",
+    "QUERY_STRING": "",
+    "REQUEST_METHOD": "POST",
+    "SCRIPT_NAME": "",
+    "SERVER_PROTOCOL": "HTTP/1.1",
+    "wsgi.multithread": true,
+    "wsgi.url_scheme": "http"
+   },
+   "input_type": "_io.BytesIO",
+   "kind": "wsgi"
+  },
+  "hypercorn-wsgi--h1-post-ct-nolength": {
+   "body": null,
+   "environ": {
+    "CONTENT_TYPE": "application/json",
+    "HTTP_CONNECTION": "close",
+    "HTTP_HOST": "x",
+    "HTTP_X_CAP_CASE": "hypercorn-wsgi--h1-post-ct-nolength",
+    "PATH_INFO": "/pay",
+    "QUERY_STRING": "",
+    "REQUEST_METHOD": "POST",
+    "SCRIPT_NAME": "",
+    "SERVER_PROTOCOL": "HTTP/1.1",
+    "wsgi.multithread": true,
+    "wsgi.url_scheme": "http"
+   },
+   "input_type": "_io.BytesIO",
+   "kind": "wsgi"
+  },
+  "hypercorn-wsgi--h1-post-ct-nolength-trailing-bytes": {
+   "body": null,
+   "environ": {
+    "CONTENT_TYPE": "application/json",
+    "HTTP_CONNECTION": "close",
+    "HTTP_HOST": "x",
+    "HTTP_X_CAP_CASE": "hypercorn-wsgi--h1-post-ct-nolength-trailing-bytes",
+    "PATH_INFO": "/pay",
+    "QUERY_STRING": "",
+    "REQUEST_METHOD": "POST",
+    "SCRIPT_NAME": "",
+    "SERVER_PROTOCOL": "HTTP/1.1",
+    "wsgi.multithread": true,
+    "wsgi.url_scheme": "http"
+   },
+   "input_type": "_io.BytesIO",
+   "kind": "wsgi"
+  },
+  "hypercorn-wsgi--h10-post-ct-nolength": {
+   "body": null,
+   "environ": {
+    "CONTENT_TYPE": "application/json",
+    "HTTP_HOST": "x",
+    "HTTP_X_CAP_CASE": "hypercorn-wsgi--h10-post-ct-nolength",
+    "PATH_INFO": "/pay",
+    "QUERY_STRING": "",
+    "REQUEST_METHOD": "POST",
+    "SCRIPT_NAME": "",
+    "SERVER_PROTOCOL": "HTTP/1.0",
+    "wsgi.multithread": true,
+    "wsgi.url_scheme": "http"
+   },
+   "input_type": "_io.BytesIO",
+   "kind": "wsgi"
+  },
+  "hypercorn-wsgi--h10-post-ct-nolength-trailing-bytes": {
+   "body": null,
+   "environ": {
+    "CONTENT_TYPE": "application/json",
+    "HTTP_HOST": "x",
+    "HTTP_X_CAP_CASE": "hypercorn-wsgi--h10-post-ct-nolength-trailing-bytes",
+    "PATH_INFO": "/pay",
+    "QUERY_STRING": "",
+    "REQUEST_METHOD": "POST",
+    "SCRIPT_NAME": "",
+    "SERVER_PROTOCOL": "HTTP/1.0",
+    "wsgi.multithread": true,
+    "wsgi.url_scheme": "http"
+   },
+   "input_type": "_io.BytesIO",
+   "kind": "wsgi"
+  },
+  "hypercorn-wsgi--h2-get-nobody": {
+   "body": null,
+   "environ": {
+    "HTTP_HOST": "x",
+    "HTTP_X_CAP_CASE": "hypercorn-wsgi--h2-get-nobody",
+    "PATH_INFO": "/pay",
+    "QUERY_STRING": "",
+    "REQUEST_METHOD": "GET",
+    "SCRIPT_NAME": "",
+    "SERVER_PROTOCOL": "HTTP/2",
+    "wsgi.multithread": true,
+    "wsgi.url_scheme": "http"
+   },
+   "input_type": "_io.BytesIO",
+   "kind": "wsgi"
+  },
+  "hypercorn-wsgi--h2-post-cl": {
+   "body": "{\"amount\":-500}",
+   "environ": {
+    "CONTENT_LENGTH": "15",
+    "CONTENT_TYPE": "application/json",
+    "HTTP_HOST": "x",
+    "HTTP_X_CAP_CASE": "hypercorn-wsgi--h2-post-cl",
+    "PATH_INFO": "/pay",
+    "QUERY_STRING": "",
+    "REQUEST_METHOD": "POST",
+    "SCRIPT_NAME": "",
+    "SERVER_PROTOCOL": "HTTP/2",
+    "wsgi.multithread": true,
+    "wsgi.url_scheme": "http"
+   },
+   "input_type": "_io.BytesIO",
+   "kind": "wsgi"
+  },
+  "hypercorn-wsgi--h2-post-ct-data-nolength": {
+   "body": null,
+   "environ": {
+    "CONTENT_TYPE": "application/json",
+    "HTTP_HOST": "x",
+    "HTTP_X_CAP_CASE": "hypercorn-wsgi--h2-post-ct-data-nolength",
+    "PATH_INFO": "/pay",
+    "QUERY_STRING": "",
+    "REQUEST_METHOD": "POST",
+    "SCRIPT_NAME": "",
+    "SERVER_PROTOCOL": "HTTP/2",
+    "wsgi.multithread": true,
+    "wsgi.url_scheme": "http"
+   },
+   "input_type": "_io.BytesIO",
+   "kind": "wsgi"
+  },
+  "hypercorn-wsgi--h2-post-ct-endstream": {
+   "body": null,
+   "environ": {
+    "CONTENT_TYPE": "application/json",
+    "HTTP_HOST": "x",
+    "HTTP_X_CAP_CASE": "hypercorn-wsgi--h2-post-ct-endstream",
+    "PATH_INFO": "/pay",
+    "QUERY_STRING": "",
+    "REQUEST_METHOD": "POST",
+    "SCRIPT_NAME": "",
+    "SERVER_PROTOCOL": "HTTP/2",
+    "wsgi.multithread": true,
+    "wsgi.url_scheme": "http"
+   },
+   "input_type": "_io.BytesIO",
+   "kind": "wsgi"
+  },
+  "hypercorn-wsgi--h2-post-nothing-data": {
+   "body": null,
+   "environ": {
+    "HTTP_HOST": "x",
+    "HTTP_X_CAP_CASE": "hypercorn-wsgi--h2-post-nothing-data",
+    "PATH_INFO": "/pay",
+    "QUERY_STRING": "",
+    "REQUEST_METHOD": "POST",
+    "SCRIPT_NAME": "",
+    "SERVER_PROTOCOL": "HTTP/2",
+    "wsgi.multithread": true,
+    "wsgi.url_scheme": "http"
+   },
+   "input_type": "_io.BytesIO",
+   "kind": "wsgi"
+  },
+  "uvicorn--h1-get-nobody": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "uvicorn--h1-get-nobody"
+     ],
+     [
+      "connection",
+      "close"
+     ]
+    ],
+    "http_version": "1.1",
+    "method": "GET",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "uvicorn--h1-post-chunked": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "{\"amount\":-500}",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "uvicorn--h1-post-chunked"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "transfer-encoding",
+      "chunked"
+     ],
+     [
+      "connection",
+      "close"
+     ]
+    ],
+    "http_version": "1.1",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "uvicorn--h1-post-cl": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "{\"amount\":-500}",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "uvicorn--h1-post-cl"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "content-length",
+      "15"
+     ],
+     [
+      "connection",
+      "close"
+     ]
+    ],
+    "http_version": "1.1",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "uvicorn--h1-post-cl0": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "uvicorn--h1-post-cl0"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "content-length",
+      "0"
+     ],
+     [
+      "connection",
+      "close"
+     ]
+    ],
+    "http_version": "1.1",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "uvicorn--h1-post-ct-nolength": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "uvicorn--h1-post-ct-nolength"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "connection",
+      "close"
+     ]
+    ],
+    "http_version": "1.1",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "uvicorn--h1-post-ct-nolength-trailing-bytes": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "uvicorn--h1-post-ct-nolength-trailing-bytes"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ],
+     [
+      "connection",
+      "close"
+     ]
+    ],
+    "http_version": "1.1",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "uvicorn--h10-post-ct-nolength": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "uvicorn--h10-post-ct-nolength"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "http_version": "1.0",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  },
+  "uvicorn--h10-post-ct-nolength-trailing-bytes": {
+   "kind": "asgi",
+   "messages": [
+    {
+     "body": "",
+     "more_body": false,
+     "type": "http.request"
+    }
+   ],
+   "scope": {
+    "headers": [
+     [
+      "host",
+      "x"
+     ],
+     [
+      "x-cap-case",
+      "uvicorn--h10-post-ct-nolength-trailing-bytes"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "http_version": "1.0",
+    "method": "POST",
+    "path": "/pay",
+    "query_string": "",
+    "raw_path": "/pay",
+    "type": "http"
+   }
+  }
+ },
+ "not_captured": {
+  "daphne": "not installed here (ASGI h2 needs TLS + twisted extras)",
+  "uvicorn h2": "uvicorn has no HTTP/2",
+  "waitress": "not installed here (WSGI, HTTP/1.x only; same RFC 9112 rule applies via SERVER_PROTOCOL)"
+ },
+ "servers": {
+  "gunicorn": "gunicorn -w 1 apps:wsgi (HTTP/1.x only)",
+  "hypercorn-asgi": "hypercorn apps:asgi (HTTP/1.1 + h2c prior knowledge)",
+  "hypercorn-starlette-drained": "hypercorn apps:drained: a Starlette BaseHTTPMiddleware streams the body to the end, then the inner ASGI app records what it receives",
+  "hypercorn-wsgi": "hypercorn apps:wsgi (HTTP/1.1 + h2c)",
+  "uvicorn": "uvicorn apps:asgi (h11, HTTP/1.x only)"
+ },
+ "trailing_bytes": "h1/h10-post-ct-nolength-trailing-bytes (added 2026-12-29, same servers and versions): no length header, 15 body bytes after the blank line. Every server handed the app 0 bytes (RFC 9112 6.3); hypercorn then answered 400 on the connection (the leftover bytes parse as a bad next request), after the app had run. php -S 8.5.12 refuses the whole request as 'Malformed HTTP request' before PHP runs, so it has no php-s.json row.",
+ "versions": {
+  "gunicorn": "27.0.1",
+  "h2": "4.4.1",
+  "hypercorn": "0.18.0",
+  "starlette": "1.11.2",
+  "uvicorn": "0.58.0"
+ }
+}
