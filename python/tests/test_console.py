@@ -1630,3 +1630,23 @@ def test_w11b_item22_decoy_windowless_wide_bucket_and_wide_aware_quiet():
     while sum(_dropped(errs).values()) < 58 and time.monotonic() < deadline:
         time.sleep(0.02)
     assert _dropped(errs) == {"too many uncoalesced reports": 19 + 19, "too many uncoalesced reports from one wide network": 20}
+
+
+@pytest.mark.parametrize("kind", ["multipart", "json"])
+def test_w11b_item22_asgi_body_shorter_than_its_length_unscanned_under_slammed_body_rule(kind):
+    """an outer ASGI middleware consumed the first bytes (the bad form or JSON): the stream ends before Content-Length and
+    the guard saw only a benign rest, so a slammed body rule refuses it (WSGI and Go already do; W11B item 22)."""
+    from test_adapters import run_asgi, echo_app
+    if kind == "multipart":
+        first, rest, ct = _mp("-5"), _mp("5"), _MP_CT
+    else:
+        first, rest, ct = b'{"amount": -5}', b'{"amount": 5}', "application/json"
+    slam = [{"ruleId": "money.negative-amount", "method": "POST"}]
+    for slams, body, length, want in ((slam, rest, len(first) + len(rest), 403),  # short: only the rest reached the guard
+                                      (slam, rest, len(rest), 200),  # whole benign body under the slam: scanned, passes
+                                      ([], rest, len(first) + len(rest), 200)):  # no slam: nothing changes
+        g = _slam_guard(slams, on_error=lambda e: None)
+        hdr = [("content-type", ct), ("content-length", str(length))]
+        sent = run_asgi(g.asgi(echo_app), path=b"/pay", method="POST", headers=hdr, body=body)
+        assert sent[0]["status"] == want, (kind, slams, length, sent[0])
+
