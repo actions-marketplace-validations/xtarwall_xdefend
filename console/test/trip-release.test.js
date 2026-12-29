@@ -1,0 +1,125 @@
+// W13U-x6: the reporter's trip-release sender (the `send` an engine TripBuffer plugs into), against a fake console.
+// Wire: POST <console>/api/defend/trip-release, header x-xtarwall-defend-org = body.orgId (lowercase), signature over the
+// exact body bytes, body {v:1, orgId, kind:"trip_release", bufferId, trip:{seq, action, sourceKeySha256,
+// source:{ip, asn, country}}, rows} and nothing else; 429 retried after retryAfterSeconds; 401 = re-pull the trip key.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
+import { createConsoleReporter } from "../index.js";
+import { defendKey, signAnswer, DEFEND_SIGNATURE_HEADER } from "./console-helpers.js";
+
+const ORG = "0b7c6c2e-6c55-4b8e-9d0e-2f3a4b5c6d7e";
+const TRIP = Buffer.from(Array.from({ length: 32 }, (_, i) => i)).toString("base64url");
+const KEY = defendKey(Buffer.from(TRIP, "base64url"));
+const BUF = "1d2c3b4a-5e6f-4a8b-9c0d-1e2f3a4b5c6d";
+const SK = "a".repeat(64);
+const release = (over = {}) => ({ orgId: ORG, bufferId: BUF, trip: { seq: 7, action: "defend.incident_opened", sourceKeySha256: SK, source: { ip: "203.0.113.7", asn: 64500, country: "NL", userAgent: "x" } },
+  rows: [{ at: "2026-12-29T08:00:00.000Z", ip: "203.0.113.7", method: "GET", path: "/admin", status: 200, bytes: 10, userAgent: null, user: null, sessionSha: null, provenance: "trip_buffer" }], ...over });
+
+/** a fake console: checks every signature, answers from `answers` (status or [status, json]), signed with KEY. */
+function fakeConsole(answers) {
+  const calls = [];
+  const fetch = async (url, init) => {
+    const raw = Buffer.from(init.body);
+    const m = /^t=(\d+),v1=([0-9a-f]{64})$/.exec(init.headers[DEFEND_SIGNATURE_HEADER] || "");
+    const ok = !!m && createHmac("sha256", KEY).update(`${m[1]}.`).update(raw).digest("hex") === m[2];
+    calls.push({ url, headers: init.headers, raw, ok });
+    const a = answers.length > 1 ? answers.shift() : answers[0];
+    const [status, json] = Array.isArray(a) ? a : [a, a === 200 ? { orgId: ORG, bufferId: BUF, at: new Date().toISOString(), status: "recorded", releaseId: "r-1" } : { error: "x" }];
+    const body = JSON.stringify(json);
+    return new Response(body, { status, headers: { "content-type": "application/json", [DEFEND_SIGNATURE_HEADER]: signAnswer(KEY, Date.now(), body) } });
+  };
+  return { calls, fetch };
+}
+const make = (c, over = {}) => createConsoleReporter({ consoleUrl: "https://console.invalid", orgId: ORG, tripKey: TRIP, pullSeconds: 0, fetch: c.fetch, ...over });
+
+test("off by default: tripRelease rejects and makes no network call", async () => {
+  const c = fakeConsole([200]);
+  const r = make(c);
+  await assert.rejects(r.tripRelease(release()), /trip release is off/);
+  assert.equal(c.calls.length, 0);
+});
+
+test("on: one signed POST with the org header and exactly the allow-listed body", async () => {
+  const c = fakeConsole([200]);
+  const r = make(c, { tripRelease: true });
+  const out = await r.tripRelease(release());
+  assert.deepEqual(out, { releaseId: "r-1" });
+  assert.equal(c.calls.length, 1);
+  const k = c.calls[0];
+  assert.equal(k.url, "https://console.invalid/api/defend/trip-release");
+  assert.ok(k.ok, "signature over the exact raw body bytes");
+  assert.equal(k.headers["x-xtarwall-defend-org"], ORG);
+  assert.equal(k.headers["content-type"], "application/json");
+  const b = JSON.parse(k.raw.toString("utf8"));
+  assert.deepEqual(Object.keys(b), ["v", "orgId", "kind", "bufferId", "trip", "rows"]);
+  assert.deepEqual(b, { v: 1, orgId: ORG, kind: "trip_release", bufferId: BUF, trip: { seq: 7, action: "defend.incident_opened", sourceKeySha256: SK, source: { ip: "203.0.113.7", asn: 64500, country: "NL" } }, rows: release().rows });
+});
+
+test("an upper-case release orgId is sent lower-case; another org is refused before sending", async () => {
+  const c = fakeConsole([200]);
+  const r = make(c, { tripRelease: true });
+  await r.tripRelease(release({ orgId: ORG.toUpperCase() }));
+  assert.equal(JSON.parse(c.calls[0].raw).orgId, ORG);
+  await assert.rejects(r.tripRelease(release({ orgId: "00000000-0000-4000-8000-000000000000" })), /refused before sending/);
+  assert.equal(c.calls.length, 1);
+});
+
+test("a bad shape is refused before sending", async () => {
+  const c = fakeConsole([200]);
+  const r = make(c, { tripRelease: true });
+  const bad = [
+    release({ bufferId: "nope" }), release({ rows: {} }),
+    release({ trip: { ...release().trip, seq: 0 } }), release({ trip: { ...release().trip, seq: 1.5 } }),
+    release({ trip: { ...release().trip, action: "defend.other" } }), release({ trip: { ...release().trip, sourceKeySha256: 5 } }),
+    release({ trip: { ...release().trip, source: { ip: "", asn: null, country: null } } }),
+    release({ trip: { ...release().trip, source: { ip: "1.2.3.4", asn: "64500", country: null } } }),
+    release({ trip: { ...release().trip, source: { ip: "1.2.3.4", asn: null, country: 1 } } }),
+    null,
+  ];
+  for (const x of bad) await assert.rejects(r.tripRelease(x), /refused before sending/);
+  assert.equal(c.calls.length, 0);
+});
+
+test("429: waits retryAfterSeconds, re-signs and sends the same body bytes", async () => {
+  const c = fakeConsole([[429, { status: "busy", retryAfterSeconds: 60 }], 200]);
+  const waits = [];
+  const r = make(c, { tripRelease: true, sleep: async (ms) => { waits.push(ms); } });
+  assert.deepEqual(await r.tripRelease(release()), { releaseId: "r-1" });
+  assert.deepEqual(waits, [60_000]);
+  assert.equal(c.calls.length, 2);
+  assert.ok(c.calls.every((k) => k.ok));
+  assert.deepEqual(c.calls[1].raw, c.calls[0].raw);
+});
+
+test("429 every time: rejects after 3 retries (the TripBuffer keeps its rows)", async () => {
+  const c = fakeConsole([[429, { retryAfterSeconds: 1 }]]);
+  const r = make(c, { tripRelease: true, sleep: async () => {} });
+  await assert.rejects(r.tripRelease(release()), /status 429/);
+  assert.equal(c.calls.length, 4);
+});
+
+test("401: no retry, rejects saying the trip key must be re-pulled", async () => {
+  const c = fakeConsole([401]);
+  const r = make(c, { tripRelease: true, sleep: async () => {} });
+  await assert.rejects(r.tripRelease(release()), /re-pull the trip key/);
+  assert.equal(c.calls.length, 1);
+});
+
+test("400 / 404 / 413 / 503 / unreachable / a 200 that does not verify: rejects, never resolves", async () => {
+  for (const s of [400, 404, 413, 503]) {
+    const c = fakeConsole([s]);
+    await assert.rejects(make(c, { tripRelease: true, sleep: async () => {} }).tripRelease(release()), new RegExp(`status ${s}`));
+    assert.equal(c.calls.length, 1);
+  }
+  await assert.rejects(make({ fetch: async () => { throw new Error("down"); } }, { tripRelease: true }).tripRelease(release()), /unreachable/);
+  const forged = { fetch: async () => new Response(JSON.stringify({ orgId: ORG, status: "recorded", releaseId: "r-1" }), { status: 200, headers: { [DEFEND_SIGNATURE_HEADER]: `t=${Math.floor(Date.now() / 1000)},v1=${"0".repeat(64)}` } }) };
+  await assert.rejects(make(forged, { tripRelease: true }).tripRelease(release()), /did not verify/);
+});
+
+test("too big: refused before sending", async () => {
+  const c = fakeConsole([200]);
+  const rows = Array.from({ length: 40 }, () => ({ path: "/" + "x".repeat(100_000) }));
+  await assert.rejects(make(c, { tripRelease: true }).tripRelease(release({ rows })), /too big/);
+  assert.equal(c.calls.length, 0);
+});

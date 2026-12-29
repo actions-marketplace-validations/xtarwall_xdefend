@@ -145,6 +145,7 @@ export function createConsoleReporter(opts) {
   if (tripBytes.length < 32) throw new Error("console reporter: tripKey must be at least 32 bytes (base64url, from the console)");
   const base = o.consoleUrl.replace(/\/+$/, "");
   const eventUrl = `${base}/api/defend/event`, pullUrl = `${base}/api/defend/pull`, trapUrl = `${base}/api/defend/trap`;
+  const tripReleaseUrl = `${base}/api/defend/trip-release`;
   const pullMs = clamp(o.pullSeconds, 30, 0, 3600) * 1000;
   const timeoutMs = clamp(o.timeoutMs, 3000, 100, 30_000);
   const maxInFlight = Math.max(1, Math.floor(clamp(o.maxInFlight, 16, 1, 256)));  // a whole number, as Python's
@@ -569,7 +570,91 @@ export function createConsoleReporter(opts) {
     },
     /** optional; the guard calls it only when present (older guards never do). Slam events only. */
     trap,
+    /** W13U-x6: send one TripBuffer release (the engine TripBuffer's `send`); off unless tripRelease: true. Resolves
+     *  { releaseId } once the console recorded it; rejects on every other outcome (so the buffer keeps its rows). */
+    tripRelease: makeTripRelease({ on: o.tripRelease === true, url: tripReleaseUrl, orgId: o.orgId.toLowerCase(), now, doFetch, key,
+      dropKey: () => { keyP = null; }, sleep: typeof o.sleep === "function" ? o.sleep : later, timeoutMs: Math.max(timeoutMs, 15_000) }),
   });
+}
+
+// ---- W13U-x6: TripBuffer releases ------------------------------------------------------------------------------------
+/** the org header the console reads before the body (it must equal body.orgId, lower-case). */
+const DEFEND_ORG_HEADER = "x-xtarwall-defend-org";
+/** below the console's release body cap (3.8 MB answers 413). */
+const TRIP_RELEASE_MAX_BYTES = 3_700_000;
+const TRIP_RELEASE_ACTIONS = new Set(["defend.incident_opened", "decoy.tripped"]);
+const TRIP_RELEASE_RETRIES = 3;
+const isObj = (x) => !!x && typeof x === "object" && !Array.isArray(x);
+/** the release body, built from an allow-list (anything else in the release is dropped); throws on a bad shape. */
+function tripReleaseBody(r, orgId) {
+  const bad = (w) => { throw new Error(`console reporter: trip release refused before sending: ${w}`); };
+  if (!isObj(r)) bad("the release must be an object");
+  if (typeof r.orgId !== "string" || r.orgId.toLowerCase() !== orgId) bad("orgId is not this reporter's organization");
+  if (typeof r.bufferId !== "string" || !UUID.test(r.bufferId)) bad("bufferId must be a lower-case uuid");
+  const t = r.trip;
+  if (!isObj(t)) bad("trip must be an object");
+  if (!Number.isSafeInteger(t.seq) || t.seq < 1) bad("trip.seq must be a whole number of at least 1");
+  if (typeof t.action !== "string" || !TRIP_RELEASE_ACTIONS.has(t.action)) bad("trip.action must be defend.incident_opened or decoy.tripped");
+  if (typeof t.sourceKeySha256 !== "string" || !/^[0-9a-f]{64}$/.test(t.sourceKeySha256)) bad("trip.sourceKeySha256 must be 64 hex characters");
+  const s = t.source;
+  if (!isObj(s) || typeof s.ip !== "string" || !s.ip) bad("trip.source.ip must be an address");
+  const asn = s.asn ?? null, country = s.country ?? null;
+  if (!(asn === null || Number.isSafeInteger(asn))) bad("trip.source.asn must be a whole number or null");
+  if (!(country === null || typeof country === "string")) bad("trip.source.country must be a string or null");
+  if (!Array.isArray(r.rows)) bad("rows must be an array");
+  return { v: 1, orgId, kind: "trip_release", bufferId: r.bufferId, trip: { seq: t.seq, action: t.action, sourceKeySha256: t.sourceKeySha256, source: { ip: s.ip, asn, country } }, rows: r.rows };
+}
+function makeTripRelease(c) {
+  let chain = Promise.resolve();  // one release in flight per reporter (the console takes 2 bodies per address at once)
+  /** a signed answer of ours, or null. */
+  async function verified(res) {
+    const m = /^t=(\d{1,12}),v1=([0-9a-f]{64})$/.exec(res.headers?.get?.(DEFEND_SIGNATURE_HEADER) || "");
+    if (!m || Math.abs(c.now() / 1000 - Number(m[1])) > TOLERANCE_S) return null;
+    const text = await res.text();
+    if (text.length > 1_000_000) return null;
+    if (!(await crypto.subtle.verify("HMAC", await c.key(), hexToBytes(m[2]), enc.encode(`${m[1]}.${text}`)))) return null;
+    let j; try { j = JSON.parse(text); } catch { return null; }
+    return isObj(j) && j.orgId === c.orgId ? j : null;
+  }
+  /** seconds to wait after a 429: the answer's retryAfterSeconds, else Retry-After, else 1 (1 to 60). */
+  async function retryAfter(res) {
+    let s = NaN;
+    try { const text = await res.text(); if (text.length <= 64_000) s = Number(JSON.parse(text)?.retryAfterSeconds); } catch { /* no body */ }
+    if (!Number.isFinite(s)) s = Number(res.headers?.get?.("retry-after"));
+    return clamp(Number.isFinite(s) ? s : 1, 1, 1, 60);
+  }
+  async function go(bytes) {
+    for (let i = 0; ; i++) {
+      const t = Math.floor(c.now() / 1000);
+      const pre = enc.encode(`${t}.`);
+      const msg = new Uint8Array(pre.length + bytes.length); msg.set(pre); msg.set(bytes, pre.length);
+      const mac = hex(await crypto.subtle.sign("HMAC", await c.key(), msg));
+      const signal = typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(c.timeoutMs) : undefined;
+      let res;
+      try {
+        res = await c.doFetch(c.url, { method: "POST", headers: { "content-type": "application/json", [DEFEND_ORG_HEADER]: c.orgId, [DEFEND_SIGNATURE_HEADER]: `t=${t},v1=${mac}` }, body: bytes, signal });
+      } catch (e) { throw new Error(`console reporter: trip release not sent (console unreachable: ${e instanceof Error ? e.message : String(e)})`); }
+      if (res.status === 200) {
+        const j = await verified(res);
+        if (!j || j.status !== "recorded" || typeof j.releaseId !== "string") throw new Error("console reporter: trip release answer did not verify (not counted as recorded)");
+        return { releaseId: j.releaseId };
+      }
+      if (res.status === 429 && i < TRIP_RELEASE_RETRIES) { await c.sleep((await retryAfter(res)) * 1000); continue; }
+      if (res.status === 401) {
+        c.dropKey();
+        throw new Error("console reporter: trip release refused (status 401): the trip key was rotated or is wrong; re-pull the trip key from the console");
+      }
+      throw new Error(`console reporter: trip release not recorded (status ${res.status})`);
+    }
+  }
+  return async function tripRelease(release) {
+    if (!c.on) throw new Error("console reporter: trip release is off (set tripRelease: true to send TripBuffer releases)");
+    const bytes = enc.encode(JSON.stringify(tripReleaseBody(release, c.orgId)));
+    if (bytes.length > TRIP_RELEASE_MAX_BYTES) throw new Error(`console reporter: trip release refused before sending: too big (${bytes.length} bytes, at most ${TRIP_RELEASE_MAX_BYTES})`);
+    const p = chain.then(() => go(bytes));
+    chain = p.catch(() => {});
+    return p;
+  };
 }
 
 function headerOf(headers, name) {
