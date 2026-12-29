@@ -567,3 +567,22 @@ fn an_answer_that_reached_no_guard_is_not_the_next_guards_floor() {
     assert!(a(n, r#""mode":"block""#), "the dead-sink answer set no floor");
     assert_eq!(g2.mode(), Mode::Block);
 }
+
+#[test]
+fn a_pull_answer_carries_rising_and_a_pull_without_it_clears_the_rules() {
+    // W13U-x5: the reporter forwards a verified answer's rising list; a verified PULL answer without it = no rules
+    let reply = Arc::new(Mutex::new(Reply::default()));
+    let r2 = reply.clone();
+    let t = Fake::new(move |_, _| Ok(r2.lock().unwrap().clone()));
+    let g = guard(ConsoleReporter::new(ConsoleOptions { pull_seconds: Some(30.0), coalesce_ms: Some(0.0), ..opts(&t) }).unwrap(), true);
+    let with = format!(r#"{{"orgId":"{}","rising":[{{"id":"g2.v1.sqli-tautology","match":["sqli.tautology"],"action":"block"}}]}}"#, ORG);
+    *reply.lock().unwrap() = answer(now_s(), &with);
+    g.pull();
+    assert!(g.drain(Duration::from_secs(5)));
+    assert_eq!(g.rising().iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["g2.v1.sqli-tautology"]);
+    std::thread::sleep(Duration::from_millis(1100)); // a later signed second (never older than the answer that carried rising)
+    *reply.lock().unwrap() = answer(now_s(), &format!(r#"{{"orgId":"{}","mode":"observe"}}"#, ORG));
+    g.pull();
+    assert!(g.drain(Duration::from_secs(5)));
+    assert!(g.rising().is_empty(), "a pull answer without rising must clear the rules");
+}

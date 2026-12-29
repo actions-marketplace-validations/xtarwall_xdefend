@@ -39,6 +39,11 @@ already attached to a live guard" (it fails loudly; no guard runs without its re
   country 8, userAgent 512, method 16, path 512).
 - Every `pull_seconds` (default 30; 0 = never): a signed pull to `<console>/api/defend/pull`.
 - Each slam action (`rule_slammed` / `slam_blocked`): a signed event to `<console>/api/defend/trap`.
+- TripBuffer releases (`ConsoleOptions::trip_release`, default off): `reporter.trip_release(&rel)` POSTs
+  `{v:1, orgId, kind:"trip_release", bufferId, trip:{seq, action, sourceKeySha256, source:{ip, asn, country}}, rows}`
+  (nothing else) to `<console>/api/defend/trip-release` with the org id (lower case) in `x-xtarwall-defend-org` and the
+  signature over the exact body bytes. A 429 is retried up to 3 times after its `retryAfterSeconds`; a 401 means the trip
+  key was rotated (re-pull it). It returns the release id only when the console recorded it and an error otherwise.
 - Signature: header `x-xtarwall-defend-signature: t=<unix s>,v1=<hex HMAC-SHA256(K, "<t>.<body>")>`, with
   K = HMAC-SHA256(trip key, `"dh-defend-v1"`).
 - Answers: any 200 may carry one. It is applied only when there is exactly one signature header, it is signed within

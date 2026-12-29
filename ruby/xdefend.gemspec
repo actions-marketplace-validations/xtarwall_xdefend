@@ -11,7 +11,7 @@ Gem::Specification.new do |s|
                   "JavaScript reference. Observe or block. Nothing leaves the process."
   s.authors = ["Xtarwall"]
   s.license = "Apache-2.0"
-  s.homepage = "https://github.com/xtarwall/xdefend/tree/main/ruby"
+  s.homepage = "https://xtarwall.com/defend/"
   s.files = Dir["lib/**/*.rb"] + ["lib/xdefend/rules.json", "README.md", "LICENSE", "NOTICE"]
   s.require_paths = ["lib"]
   s.required_ruby_version = ">= 3.1"

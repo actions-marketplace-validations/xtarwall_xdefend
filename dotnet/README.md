@@ -242,6 +242,15 @@ never the paths below it. A slammed rule blocks in observe mode too; a slammed b
 past the path cap) is refused. `guard.Slam()` shows the slams in force, `guard.ConsoleDisabled()` the console toggles,
 `guard.Pull()` / `guard.Drain(ms)` reach the reporter, and `guard.Local` is true without one.
 
+Rising rules (as guard.js and every port; `conformance/rising-cases.json` replayed whole in `RisingTests`): the `rising`
+list of a verified pull answer. A request a listed guard rule matches is reported once more under the rising rule id
+(`g2.v1.<slug>`). A rule whose action is exactly `block` also blocks it (403, observe mode too), never with
+`.AllowBlock(false)`. A block rule also covers a guard rule the org switched off in the console, in observe and block
+mode alike (as a slam does). One matched request gets at most 8 rising tags (`RisingCore.TAGS_MAX`, the first ones in
+the list). Each pull replaces the list; a pull without the field, a value that is not a list, an id that does
+not fit `g2.v1.<slug>` (at most 64 characters) and guard rules this version does not ship all mean no rule.
+`guard.Rising()` returns the rules in force (`RisingCore.Parse` is the same read).
+
 ### The console plug-in: `Xtarwall.XDefend.Console`
 
 ```csharp
@@ -279,7 +288,7 @@ new Options().OnEvent(e => decoys.Trip(e));   // or decoys.Trip(decoyId, new Dec
   trickles its body is cut off at `TimeoutMs`, default 3 s), at most 1 MB + 1 byte read. Pass your own `ITransport` to
   replace it. Settings are checked: https only (plain http only to localhost / 127.0.0.1 / [::1]), no user-info, an org
   UUID, a trip key of at least 32 bytes; `Attach` refuses a second guard.
-- Needs the core with the `IReporter` API and the `Event` request fields (`Xtarwall.XDefend` 0.1.12 or later).
+- Needs the core with the `IReporter` API and the `Event` request fields (`Xtarwall.XDefend` 0.1.13 or later).
 
 **Mount the guard outermost** (0.1.10 item 21): before any middleware, filter or handler code that reads the request body. An in-app guard sees only the body bytes still unread when it runs. A chunked body (no Content-Length) that earlier code partly read cannot be told from a short body: the guard inspects only the rest and has no way to know bytes are missing, so a slammed body-reading rule cannot refuse it either.
 

@@ -47,6 +47,12 @@ Pass the decoy guard to `create_guard(decoys=...)`: its routes are checked only 
   thread). The touch path is built from the raw target with `;params` (raw or encoded `%3B` / `%253B`) cut before
   decoding: `/a;token=x%2FS3CR3T/.env` is sent as `/a/.env`. Every source string is cut
   before it is sent: ip 64, country 8, user agent 512, method 16, path 512 characters.
+- **TripBuffer releases** (`trip_release=True`, default off): `reporter.trip_release(release)` POSTs
+  `{v:1, orgId, kind:"trip_release", bufferId, trip:{seq, action, sourceKeySha256, source:{ip, asn, country}}, rows}`
+  (nothing else) to `<console>/api/defend/trip-release` with the org id (lower case) in `x-xtarwall-defend-org` and the
+  signature over the exact body bytes. A 429 is retried up to 3 times after its `retryAfterSeconds`; a 401 means the trip
+  key was rotated (re-pull it). It returns `{"releaseId": ...}` only when the console recorded the release and raises
+  otherwise. Off, it raises and sends nothing.
 - **Answers** apply only when `x-xtarwall-defend-signature` verifies (HMAC-SHA256 over the exact body, within 5 minutes,
   key `HMAC-SHA256(trip key, "dh-defend-v1")`), the body is at most 1 MB, it names your org; each field it carries (mode,
   toggles, block list with its seconds, slam list) applies only when its signed time is not older than the newest
@@ -66,6 +72,17 @@ Pass the decoy guard to `create_guard(decoys=...)`: its routes are checked only 
 
 Tests: `python -m pytest` in `python/` runs them with the guard (`tests/test_console.py`, a fake console that checks
 every signature, plus one loopback server for the real timeout).
+
+## Link this terminal's sign-in approval (`xdefend login`)
+
+`npx @xtarwall/xdefend-console login` (Python: `python -m xdefend_console login`, or the `xdefend` command of the
+xdefend-console dist) links this terminal's sign-in approval to your Xtarwall console account in the browser, with a device code. Nothing is stored on this machine. It prints the sign-in page and
+a short code to type there (never a link that carries the code), waits while you approve it in the browser, then prints
+the console's notice and the Privacy Policy link. It sends only the product name: no email, git config, host name, user
+name or anything else about your machine, and it stores nothing on disk. The console is `https://console.xtarwall.com`
+unless `XDEFEND_CONSOLE_URL` says otherwise (https only; plain http just for localhost, 127.0.0.1 or [::1]). Exit codes:
+`0` approved and linked, `1` not linked (sign-in not open yet, the code expired or was not valid, too many tries), `2` off-line,
+error or bad arguments. The reporters never import `login.py`.
 
 ## A hung DNS lookup and the whole-call deadline, per port
 

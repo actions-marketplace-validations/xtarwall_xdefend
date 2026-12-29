@@ -373,7 +373,13 @@ public class ExportersTests
         Assert.Contains("127.0.0.1:" + col.Port, Errs());
     }
 
-    // a server that accepts and never reads: the write is cut at the one deadline, flush and close return
+    // a server that accepts and never reads: the write is cut at the one deadline, flush and close return. The deadline is
+    // per send (connect + handshake + write, as the JVM and JavaScript exporters). Nothing here measures wall time: the batch
+    // is formatted before the deadline starts, so a stopwatch round Flush measured formatting on a loaded runner (4731 ms with
+    // four batches, then 2752 ms with one). Instead it proves the cut by its outcome: the server never reads and the batch
+    // (~6 MB) is above the send buffers, so only the deadline can end the write; the error is the deadline's own text (thrown
+    // only once its token fired); every event failed; one connection was made. Flush and Close must return at all: a write
+    // with no deadline would block forever, so the 30 s wait is a hang detector, not a margin.
     [Fact]
     public void SyslogWriteHasOneDeadline()
     {
@@ -381,24 +387,39 @@ public class ExportersTests
         l.Server.ReceiveBufferSize = 1024;
         l.Start();
         int port = ((IPEndPoint)l.LocalEndpoint).Port;
-        Socket keep = null;
-        var t = new Thread(() => { try { keep = l.AcceptSocket(); } catch (Exception) { /* test end */ } }) { IsBackground = true };
+        var kept = new List<Socket>();
+        int accepted = 0;
+        var t = new Thread(() =>
+        {
+            try
+            {
+                while (true)
+                {
+                    var c = l.AcceptSocket();
+                    lock (kept) kept.Add(c);
+                    Interlocked.Increment(ref accepted);
+                }
+            }
+            catch (Exception) { /* test end */ }
+        }) { IsBackground = true };
         t.Start();
         string big = new string('x', 2048);
         var x = Exporters.Syslog(new SyslogExporterOptions
         {
             Host = "127.0.0.1", Port = port, PlainTcp = true, Timeout = TimeSpan.FromMilliseconds(500), BatchSize = 1000, MaxQueue = 5000, OnError = Err,
-            Describe = (ev, p) => big, Fields = (ev, p) => M("a", big, "b", big, "c", big, "d", big),
+            FlushInterval = TimeSpan.FromMinutes(1), // no periodic flush splits the batch while it is pushed
+            Describe = (ev, p) => big, Fields = (ev, p) => M("a", big, "b", big, "c", big, "d", big, "e", big, "f", big, "g", big, "h", big),
         });
-        for (int i = 0; i < 4000; i++) x.Push(Ev());
-        var sw = Stopwatch.StartNew();
-        x.Flush();
-        x.Close();
-        Assert.True(sw.ElapsedMilliseconds < 4 * 500 + 2000, "flush + close bounded: " + sw.ElapsedMilliseconds);
-        Assert.True(x.Stats.Failed > 0, x.Stats.ToString());
+        for (int i = 0; i < 1000; i++) x.Push(Ev());
+        var done = System.Threading.Tasks.Task.Run(() => { x.Flush(); x.Close(); });
+        Assert.True(done.Wait(TimeSpan.FromSeconds(30)), "flush + close never returned: the write has no deadline");
+        Assert.True(x.Stats.Failed == 1000 && x.Stats.Sent == 0, x.Stats.ToString());
         Assert.Contains("timed out after 500 ms (127.0.0.1:" + port + ")", Errs());
-        keep?.Dispose();
+        Assert.DoesNotContain("write to 127.0.0.1:" + port + " failed", Errs());
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref accepted) >= 1, TimeSpan.FromSeconds(30)), "the server never saw the connection");
+        Assert.Equal(1, Volatile.Read(ref accepted));
         l.Stop();
+        lock (kept) foreach (var c in kept) c.Dispose();
     }
 
     [Fact]

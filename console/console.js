@@ -145,6 +145,7 @@ export function createConsoleReporter(opts) {
   if (tripBytes.length < 32) throw new Error("console reporter: tripKey must be at least 32 bytes (base64url, from the console)");
   const base = o.consoleUrl.replace(/\/+$/, "");
   const eventUrl = `${base}/api/defend/event`, pullUrl = `${base}/api/defend/pull`, trapUrl = `${base}/api/defend/trap`;
+  const tripReleaseUrl = `${base}/api/defend/trip-release`;
   const pullMs = clamp(o.pullSeconds, 30, 0, 3600) * 1000;
   const timeoutMs = clamp(o.timeoutMs, 3000, 100, 30_000);
   const maxInFlight = Math.max(1, Math.floor(clamp(o.maxInFlight, 16, 1, 256)));  // a whole number, as Python's
@@ -169,12 +170,12 @@ export function createConsoleReporter(opts) {
   // newest answer only, PER FIELD: each of mode, disable, block (with its blockSeconds) and slam keeps the signed time
   // of the newest answer that carried it; an answer's field older than that is dropped (a reordered or replayed older
   // answer never rolls it back), the fields it carries that are not older are applied, and only those advance
-  const FRESH_FIELDS = ["mode", "disable", "block", "slam"];
-  const newest = { mode: -Infinity, disable: -Infinity, block: -Infinity, slam: -Infinity };
+  const FRESH_FIELDS = ["mode", "disable", "block", "slam", "rising"];
+  const newest = { mode: -Infinity, disable: -Infinity, block: -Infinity, slam: -Infinity, rising: -Infinity };
   /** verify a console answer (signature over the exact body, inside +-5 minutes, our org) and hand the guard each field
    *  that is not older than the newest answer that carried it. Resolves to { stale } (a carried field was dropped as
    *  older), or null when the answer was refused. */
-  async function applyAnswer(res, held) {
+  async function applyAnswer(res, held, pull = false) {
     const sig = typeof res.headers?.get === "function" ? res.headers.get(DEFEND_SIGNATURE_HEADER) : null;
     const m = /^t=(\d{1,12}),v1=([0-9a-f]{64})$/.exec(sig || "");
     if (!m) return null;
@@ -187,6 +188,8 @@ export function createConsoleReporter(opts) {
     if (!ok) return null;
     let j; try { j = JSON.parse(text); } catch { return null; }
     if (!j || typeof j !== "object" || j.orgId !== o.orgId) return null;
+    // W13U-x5: a verified PULL answer without `rising` (an older console) = no rising rules (an event answer never carries it)
+    if (pull && !Object.prototype.hasOwnProperty.call(j, "rising")) j = { ...j, rising: [] };
     // the async checks above can finish out of order, so the compares, the records and the apply run here in one
     // synchronous step (no await between them); the same signed second re-applies (a re-sent answer is idempotent)
     const out = {}; let stale = false, carried = 0;
@@ -212,8 +215,9 @@ export function createConsoleReporter(opts) {
     try {
       const mac = hex(await crypto.subtle.sign("HMAC", await key(), enc.encode(`${t}.${body}`)));
       const signal = typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined;
-      const res = await doFetch(url, { method: "POST", headers: { "content-type": "application/json", [DEFEND_SIGNATURE_HEADER]: `t=${t},v1=${mac}` }, body, signal });
-      if (res.status === 200) { try { const a = await applyAnswer(res, held); if (a && onAnswer) onAnswer(a); } catch (e) { onError(e); } }
+      // W13U-x6M: redirect "manual": a 3xx is never followed (the signed body and headers never go to another host)
+      const res = await doFetch(url, { method: "POST", headers: { "content-type": "application/json", [DEFEND_SIGNATURE_HEADER]: `t=${t},v1=${mac}` }, body, signal, redirect: "manual" });
+      if (res.status === 200) { try { const a = await applyAnswer(res, held, obj.kind === "pull"); if (a && onAnswer) onAnswer(a); } catch (e) { onError(e); } }
       return res.status;
     } catch (e) { onError(e); return 0; }
   }
@@ -569,7 +573,209 @@ export function createConsoleReporter(opts) {
     },
     /** optional; the guard calls it only when present (older guards never do). Slam events only. */
     trap,
+    /** W13U-x6: send one TripBuffer release (the engine TripBuffer's `send`); off unless tripRelease: true. Resolves
+     *  { releaseId, dropped } once the console recorded it (dropped = malformed rows left out); rejects on every other outcome (so the buffer keeps its rows). */
+    tripRelease: makeTripRelease({ on: o.tripRelease === true, url: tripReleaseUrl, orgId: o.orgId.toLowerCase(), now, doFetch, key,
+      dropKey: () => { keyP = null; }, sleep: typeof o.sleep === "function" ? o.sleep : later, timeoutMs: Math.max(timeoutMs, 15_000),
+      deadlineMs: clamp(o.tripReleaseDeadlineMs, 120_000, 100, 600_000) }),
   });
+}
+
+// ---- W13U-x6: TripBuffer releases ------------------------------------------------------------------------------------
+/** the org header the console reads before the body (it must equal body.orgId, lower-case). */
+const DEFEND_ORG_HEADER = "x-xtarwall-defend-org";
+/** below the console's release body cap (3.8 MB answers 413). */
+const TRIP_RELEASE_MAX_BYTES = 3_700_000;
+const TRIP_RELEASE_ACTIONS = new Set(["defend.incident_opened", "decoy.tripped"]);
+const TRIP_RELEASE_RETRIES = 3;
+const isObj = (x) => !!x && typeof x === "object" && !Array.isArray(x);
+/** W13U-x6F/x6G (AUTO-SEC W13UX6 3-5): one buffered row, mapped through an explicit allow-list (anything else is dropped).
+ *  The attacker-controlled strings (method, path, userAgent, user) are cut to their caps by code point, never refused; the
+ *  path first gets touchPath's req.path handling (everything from its first ';' cut, then pathOnly), since a buffered path
+ *  may already be decoded and an encoded '/' inside a parameter cannot be told from a boundary. A row still malformed after
+ *  that (not an object, a bad at/ip/sessionSha/status/bytes/provenance, a string field of the wrong type) is null: the
+ *  caller drops it alone and counts it, so one hostile request never blocks the release. Absent nullable fields are null. */
+const TRIP_ROW_CAPS = { at: 40, ip: 64, method: 16, path: 512, userAgent: 300, user: 128 };
+const TRIP_ROW_MAX = 10_000;  // the console's per-release row cap
+const TRIP_PROVENANCE = new Set(["trip_buffer", "customer_logs"]);
+const cpLen = (s) => { let n = 0; for (const _ of s) n++; return n; };
+/** s cut to at most n code points (stops at n: the input may be megabytes). */
+const cpCut = (s, n) => { let i = 0, k = 0; for (const ch of s) { if (k === n) return s.slice(0, i); i += ch.length; k++; } return s; };
+/** W13U-x6H (AUTO-SEC W13UX6 8): [path, cut] for a buffered row's path, the same whatever form it came in (a raw
+ *  request target or an already-decoded path, as the guard matched it): absolute form resolved, query and fragment cut,
+ *  decoded ONCE, then cut from its first ';' (or a still-encoded %3B, %253B ...: a nested parameter never leaves the
+ *  server), printable ASCII only. cut = the cut dropped later segments (counted as pathCut).
+ *  W13U-x6J (AUTO-SEC W13UX6 9): the cut after decoding also takes the first '?' or '#' and their still-encoded or
+ *  nested forms (%3F, %253F, %23 ...): '/a%3Ftoken=S3CR3T' decodes to a query that would otherwise be kept.
+ *  W13U-x6L (AUTO-SEC W13UX6 11): order fixed: right after the one decode every character outside '!'..'~' is stripped,
+ *  THEN the path is cut at its first ';', '?' or '#', and at the first '%' still left (a still-encoded character after one
+ *  decode is never needed in a reported path, and '%' + a hidden byte + '3B' can no longer turn into a '%3B' the cut
+ *  missed). Nothing is removed after the cut, so the cut sees exactly what is sent. */
+const TRIP_PATH_CUT = /[;?#%]/;
+function tripRowPath(p) {
+  let s = p || "/";
+  if (/^https?:\/\//i.test(s)) { try { s = new URL(s).pathname; } catch { s = "/"; } }
+  const q = s.search(/[?#]/);
+  if (q >= 0) s = s.slice(0, q);
+  s = lenientDecode(s).replace(/[^!-~]/g, "");
+  const i = s.search(TRIP_PATH_CUT);
+  const cut = i >= 0 && s.indexOf("/", i) >= 0;
+  if (i >= 0) s = s.slice(0, i);
+  return [s.startsWith("/") ? s : "/", cut];
+}
+function tripRow(x) {
+  if (!isObj(x)) return null;
+  const val = (k) => x[k] ?? null;
+  const req = (k) => { const v = val(k); return typeof v === "string" && v !== "" && cpLen(v) <= TRIP_ROW_CAPS[k] ? v : undefined; };
+  const cut = (k) => { const v = val(k); return v === null ? null : typeof v === "string" ? cpCut(v, TRIP_ROW_CAPS[k]) : undefined; };
+  const int = (k, max) => { const v = val(k); return v === null || (Number.isSafeInteger(v) && v >= 0 && v <= max) ? v : undefined; };
+  const p = val("path");
+  const path = p === null ? null : typeof p === "string" ? cpCut(tripRowPath(p)[0], TRIP_ROW_CAPS.path) : undefined;
+  const sha = val("sessionSha");
+  const sessionSha = sha === null || (typeof sha === "string" && /^[0-9a-f]{64}$/.test(sha)) ? sha : undefined;
+  const prov = x.provenance ?? "trip_buffer";
+  const row = { at: req("at"), ip: req("ip"), method: cut("method"), path, status: int("status", 999), bytes: int("bytes", 1e15), userAgent: cut("userAgent"),
+    user: cut("user"), sessionSha, provenance: TRIP_PROVENANCE.has(prov) ? prov : undefined };
+  return Object.values(row).includes(undefined) ? null : row;
+}
+/** { body, dropped }: the release body, built from an allow-list (anything else in the release is dropped), and how many
+ *  malformed rows were dropped; throws on a bad release shape. */
+function tripReleaseBody(r, orgId) {
+  const bad = (w) => { throw new Error(`console reporter: trip release refused before sending: ${w}`); };
+  if (!isObj(r)) bad("the release must be an object");
+  if (typeof r.orgId !== "string" || r.orgId.toLowerCase() !== orgId) bad("orgId is not this reporter's organization");
+  if (typeof r.bufferId !== "string" || !UUID.test(r.bufferId)) bad("bufferId must be a lower-case uuid");
+  const t = r.trip;
+  if (!isObj(t)) bad("trip must be an object");
+  if (!Number.isSafeInteger(t.seq) || t.seq < 1) bad("trip.seq must be a whole number of at least 1");
+  if (typeof t.action !== "string" || !TRIP_RELEASE_ACTIONS.has(t.action)) bad("trip.action must be defend.incident_opened or decoy.tripped");
+  if (typeof t.sourceKeySha256 !== "string" || !/^[0-9a-f]{64}$/.test(t.sourceKeySha256)) bad("trip.sourceKeySha256 must be 64 hex characters");
+  const s = t.source;
+  if (!isObj(s) || typeof s.ip !== "string" || !s.ip) bad("trip.source.ip must be an address");
+  const asn = s.asn ?? null, country = s.country ?? null;
+  if (!(asn === null || Number.isSafeInteger(asn))) bad("trip.source.asn must be a whole number or null");
+  if (!(country === null || typeof country === "string")) bad("trip.source.country must be a string or null");
+  if (!Array.isArray(r.rows)) bad("rows must be an array");
+  if (r.rows.length > TRIP_ROW_MAX) bad(`at most ${TRIP_ROW_MAX} rows per release`);
+  const rows = [];
+  let dropped = 0;  // W13U-x6G: malformed rows, dropped alone
+  let pathCut = 0;  // W13U-x6H: kept rows whose path cut dropped later segments
+  for (const x of r.rows) { const row = tripRow(x); if (row) { rows.push(row); if (typeof x.path === "string" && tripRowPath(x.path)[1]) pathCut++; } else dropped++; }
+  return { body: { v: 1, orgId, kind: "trip_release", bufferId: r.bufferId, trip: { seq: t.seq, action: t.action, sourceKeySha256: t.sourceKeySha256, source: { ip: s.ip, asn, country } }, rows }, dropped, pathCut };
+}
+/** W13U-x6F (AUTO-SEC W13UX6 2): releases outstanding (queued or in flight) per reporter, by count and by body bytes;
+ *  past either a release is rejected at once (the TripBuffer keeps its rows). */
+const TRIP_RELEASE_MAX_OUTSTANDING = 8;
+const TRIP_RELEASE_MAX_OUTSTANDING_BYTES = 8_000_000;
+/** W13U-x6J (AUTO-SEC W13UX6 10): a hold still unsettled this long after the release's deadline plus its transport
+ *  timeout is reclaimed (a transport that never settles cannot keep its slot forever). */
+const TRIP_RELEASE_HOLD_GRACE_MS = 5000;
+class TripDeadline extends Error {}
+function makeTripRelease(c) {
+  let chain = Promise.resolve();  // one release in flight per reporter (the console takes 2 bodies per address at once)
+  let outstanding = 0, outstandingBytes = 0;
+  const holds = new Set();  // W13U-x6J: live holds { bytes, reclaimAt (reporter clock), freed }
+  /** gives the slot back, once per hold: a late settlement after a reclaim frees nothing twice. */
+  const free = (h) => { if (h.freed) return; h.freed = true; holds.delete(h); outstanding--; outstandingBytes -= h.bytes; };
+  /** p, or a rejection once the wall-clock deadline passes. The timer is NOT unref'd: a caller is always awaiting it, and an
+   *  unref'd one let Node 20 and 22 empty their event loop while a hung transport was awaited (the deadline never fired); it is
+   *  cleared the moment p settles, so it holds a process at most until the deadline. */
+  function by(deadline, p) {
+    const left = deadline - Date.now();
+    if (left <= 0) { Promise.resolve(p).catch(() => {}); return Promise.reject(new TripDeadline()); }
+    let timer;
+    const t = new Promise((_, rej) => { timer = setTimeout(() => rej(new TripDeadline()), left); });
+    return Promise.race([p, t]).finally(() => clearTimeout(timer));
+  }
+  /** a signed answer of ours, or null. */
+  async function verified(res, deadline, track) {
+    const m = /^t=(\d{1,12}),v1=([0-9a-f]{64})$/.exec(res.headers?.get?.(DEFEND_SIGNATURE_HEADER) || "");
+    if (!m || Math.abs(c.now() / 1000 - Number(m[1])) > TOLERANCE_S) return null;
+    const text = await by(deadline, track(res.text()));
+    if (typeof text !== "string" || text.length > 1_000_000) return null;
+    if (!(await crypto.subtle.verify("HMAC", await c.key(), hexToBytes(m[2]), enc.encode(`${m[1]}.${text}`)))) return null;
+    let j; try { j = JSON.parse(text); } catch { return null; }
+    return isObj(j) && j.orgId === c.orgId ? j : null;
+  }
+  /** seconds to wait after a 429: the answer's retryAfterSeconds, else Retry-After, else 1 (1 to 60). */
+  async function retryAfter(res, deadline, track) {
+    let s = NaN;
+    try { const text = await by(deadline, track(res.text())); if (text.length <= 64_000) s = Number(JSON.parse(text)?.retryAfterSeconds); } catch (e) { if (e instanceof TripDeadline) throw e; }
+    if (!Number.isFinite(s)) s = Number(res.headers?.get?.("retry-after"));
+    return clamp(Number.isFinite(s) ? s : 1, 1, 1, 60);
+  }
+  async function go(bytes, bufferId, deadline, track) {
+    for (let i = 0; ; i++) {
+      const t = Math.floor(c.now() / 1000);
+      const pre = enc.encode(`${t}.`);
+      const msg = new Uint8Array(pre.length + bytes.length); msg.set(pre); msg.set(bytes, pre.length);
+      const mac = hex(await crypto.subtle.sign("HMAC", await c.key(), msg));
+      const left = Math.max(1, Math.min(c.timeoutMs, deadline - Date.now()));
+      const signal = typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(left) : undefined;
+      let res;
+      try {
+        // W13U-x6M: redirect "manual": a 307/308 never re-sends the signed release (visitor IPs, user, user agent,
+        // sessionSha) or the org and signature headers to another host; any 3xx = not recorded (as Go, Python, Rust)
+        res = await by(deadline, track(c.doFetch(c.url, { method: "POST", headers: { "content-type": "application/json", [DEFEND_ORG_HEADER]: c.orgId, [DEFEND_SIGNATURE_HEADER]: `t=${t},v1=${mac}` }, body: bytes, signal, redirect: "manual" })));
+      } catch (e) {
+        if (e instanceof TripDeadline) throw e;
+        throw new Error(`console reporter: trip release not sent (console unreachable: ${e instanceof Error ? e.message : String(e)})`);
+      }
+      if (res.status === 200) {
+        const j = await verified(res, deadline, track);
+        // W13U-x6F (AUTO-SEC W13UX6 1): the signed answer must name the buffer we sent and a release id
+        if (!j || j.status !== "recorded" || j.bufferId !== bufferId || typeof j.releaseId !== "string" || j.releaseId === "") throw new Error("console reporter: trip release answer did not verify (not counted as recorded)");
+        return { releaseId: j.releaseId };
+      }
+      if (res.status === 429 && i < TRIP_RELEASE_RETRIES) {
+        const ms = (await retryAfter(res, deadline, track)) * 1000;
+        if (Date.now() + ms >= deadline) throw new TripDeadline();
+        await by(deadline, c.sleep(ms));
+        continue;
+      }
+      if (res.status === 401) {
+        c.dropKey();
+        throw new Error("console reporter: trip release refused (status 401): the trip key was rotated or is wrong; re-pull the trip key from the console");
+      }
+      throw new Error(`console reporter: trip release not recorded (status ${res.status})`);
+    }
+  }
+  return async function tripRelease(release) {
+    if (!c.on) throw new Error("console reporter: trip release is off (set tripRelease: true to send TripBuffer releases)");
+    // W13U-x6J (AUTO-SEC W13UX6 10): reclaim holds past their bound, lazily here (no timer to depend on), before the caps
+    const nowMs = c.now();
+    for (const h of holds) if (nowMs >= h.reclaimAt) free(h);
+    const { body, dropped, pathCut } = tripReleaseBody(release, c.orgId);
+    const bytes = enc.encode(JSON.stringify(body));
+    if (bytes.length > TRIP_RELEASE_MAX_BYTES) throw new Error(`console reporter: trip release refused before sending: too big (${bytes.length} bytes, at most ${TRIP_RELEASE_MAX_BYTES})`);
+    if (outstanding + 1 > TRIP_RELEASE_MAX_OUTSTANDING || outstandingBytes + bytes.length > TRIP_RELEASE_MAX_OUTSTANDING_BYTES) {
+      throw new Error(`console reporter: trip release not sent: too many releases outstanding (at most ${TRIP_RELEASE_MAX_OUTSTANDING} and ${TRIP_RELEASE_MAX_OUTSTANDING_BYTES} bytes)`);
+    }
+    outstanding++; outstandingBytes += bytes.length;
+    // W13U-x6H (AUTO-SEC W13UX6 7): the slot is held by the call AND by every transport promise it started (the post and
+    // each body read); a caller that gives up at the deadline leaves the abandoned post holding it until that settles,
+    // so late posts can never pile up past the caps. W13U-x6J (10): bounded: reclaimed at the next call once the
+    // deadline + the transport timeout (it never runs past the deadline) + a grace have passed; each holder lets go once.
+    const hold = { bytes: bytes.length, reclaimAt: nowMs + c.deadlineMs + Math.min(c.timeoutMs, c.deadlineMs) + TRIP_RELEASE_HOLD_GRACE_MS, freed: false };
+    holds.add(hold);
+    let holders = 0;
+    const holder = () => { holders++; let done = false; return () => { if (done) return; done = true; if (--holders === 0) free(hold); }; };
+    const unhold = holder();
+    const track = (q) => { Promise.resolve(q).finally(holder()).catch(() => {}); return q; };
+    const deadline = Date.now() + c.deadlineMs;  // wall clock, from the call: the queue wait counts too
+    const prev = chain;
+    const p = (async () => {
+      try {
+        await by(deadline, prev);  // a release ahead of us that overran is passed by wall clock, never waited on forever
+        return { ...(await go(bytes, body.bufferId, deadline, track)), dropped, pathCut };
+      } catch (e) {
+        if (e instanceof TripDeadline) throw new Error(`console reporter: trip release not recorded: no answer by the deadline (${c.deadlineMs} ms)`);
+        throw e;
+      } finally { unhold(); }
+    })();
+    chain = p.catch(() => {});
+    return p;
+  };
 }
 
 function headerOf(headers, name) {
@@ -789,7 +995,7 @@ export function createDecoyReporter(opts) {
         // fetch, a resolver that never answers): this reporter has no slot leases, so a never-settling fetch would
         // otherwise hold an outstanding slot forever (W11B item 13)
         const deadline = new Promise((_, no) => { th = setTimeout(() => no(new Error(`decoy reporter: no answer within ${timeoutMs} ms`)), timeoutMs); });
-        const res = await Promise.race([doFetch(o.reportUrl, { method: "POST", headers: { "content-type": "application/json", [DECOY_SIGNATURE_HEADER]: `t=${t},v1=${mac}` }, body, signal }), deadline]);
+        const res = await Promise.race([doFetch(o.reportUrl, { method: "POST", headers: { "content-type": "application/json", [DECOY_SIGNATURE_HEADER]: `t=${t},v1=${mac}` }, body, signal, redirect: "manual" }), deadline]);
         const ra = Number(typeof res.headers?.get === "function" ? res.headers.get("retry-after") : NaN);
         return { status: res.status, retryAfterMs: Number.isFinite(ra) && ra >= 0 ? ra * 1000 : null };
       } catch (e) { onError(e); return { status: 0, retryAfterMs: null }; } finally { if (th !== null) clearTimeout(th); }
@@ -805,7 +1011,8 @@ export function createDecoyReporter(opts) {
       spent += wait;
       r = await attempt();
     }
-    if (r.status === 429 || r.status === 0 || r.status >= 500) onError(new Error(`decoy reporter: report not accepted (status ${r.status})`));
+    // a 3xx is never followed (redirect: "manual") and never counts as accepted (not retried: the answer is the same)
+    if (r.status === 429 || r.status === 0 || r.status >= 500 || (r.status >= 300 && r.status < 400)) onError(new Error(`decoy reporter: report not accepted (status ${r.status})`));
     return r.status;
   }
   return Object.freeze({ trip });

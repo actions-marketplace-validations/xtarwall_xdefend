@@ -45,6 +45,7 @@ mod console;
 mod decoy;
 mod sender;
 mod transport;
+mod trip_release;
 mod wire;
 
 /// OTLP/HTTP logs and syslog RFC 5424 over TLS exporters (cargo feature `exporters`, default off).
@@ -54,4 +55,7 @@ pub mod exporters;
 pub use console::{ConsoleOptions, ConsoleReporter};
 pub use decoy::{DecoyOptions, DecoyReporter, DecoyTouch};
 pub use transport::{HttpTransport, Reply, Transport};
+pub use trip_release::{
+    TripRelease, TripReleaseSent, TripReleaseSource, TripReleaseTrip, DEFEND_ORG_HEADER,
+};
 pub use wire::{DECOY_SIGNATURE_HEADER, DEFEND_KEY_CONTEXT, MAX_ANSWER, SIGNATURE_HEADER, TOLERANCE_SECONDS};

@@ -12,12 +12,12 @@ On Maven Central as `com.xtarwall:xdefend`:
 <dependency>
   <groupId>com.xtarwall</groupId>
   <artifactId>xdefend</artifactId>
-  <version>0.1.12</version>
+  <version>0.1.13</version>
 </dependency>
 ```
 
 ```kotlin
-implementation("com.xtarwall:xdefend:0.1.12") // Gradle
+implementation("com.xtarwall:xdefend:0.1.13") // Gradle
 ```
 
 Or build it from `jvm/` with `mvn install`.
@@ -222,6 +222,14 @@ talks to the network. With a reporter set (`new Options().reporter(r)`):
   slam (`slam_ineffective`), never refused.
 - trap events (`rule_slammed` once per slam id, `slam_blocked`) go to `TrapReporter.trap`, one per (kind, source, slam)
   a minute with a count, at most 5,000 sources a minute (drops reach onError at most once a second).
+- rising rules (as guard.js and every port; `conformance/rising-cases.json` replayed whole in `RisingTest`): the
+  `rising` list of a verified pull answer. A request a listed guard rule matches is reported once more under the rising
+  rule id (`g2.v1.<slug>`). A rule whose action is exactly `block` also blocks it (403, observe mode too), never with
+  `allowBlock(false)`. A block rule also covers a guard rule the org switched off in the console, in observe and block
+  mode alike (as a slam does). One matched request gets at most 8 rising tags (`Rising.TAGS_MAX`, the first ones in the
+  list). Each pull replaces the list; a pull without the field, a value that is not a list, an id that
+  does not fit `g2.v1.<slug>` (at most 64 characters) and guard rules this version does not ship all mean no rule.
+  `guard.rising()` returns the rules in force.
 - `guard.slam()`, `guard.consoleDisabled()`, `guard.local()`, `guard.pull()` and `guard.drain(ms)` read and drive it.
 
 `conformance/slam-cases.json` (written from the JS guard) is replayed whole in `ReporterTest`, with a test that the core

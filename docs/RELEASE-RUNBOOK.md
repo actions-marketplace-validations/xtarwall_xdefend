@@ -26,10 +26,10 @@ Publish each line in order: the core, wait until the registry serves it, then th
 |---|---|---|---|
 | npm / JSR | `@xtarwall/xdefend` | `@xtarwall/xdefend-console` | peer `^0.1.2` (`console/package.json`) |
 | PyPI | `xdefend` | `xdefend-console` | `xdefend>=0.1.10` (`python/console/pyproject.toml`) |
-| RubyGems | `xdefend` | `xdefend-console` | `>= 0.1.12` (`CORE_REQUIREMENT`, `ruby/console/lib/xdefend/console/version.rb`) |
-| Packagist | `xtarwall/xdefend` (via the `vX.Y.Z` tag and `php-split`) | `xtarwall/xdefend-console` | `>=0.1.12 <0.2` (`php/console/composer.json`) |
-| Maven Central | `com.xtarwall:xdefend` | `com.xtarwall:xdefend-console` | `xdefend.version` 0.1.12 (`jvm/console/pom.xml`; CI fails when it is older than `jvm/pom.xml`) |
-| NuGet | `Xtarwall.XDefend` | `Xtarwall.XDefend.Console` | `XDefendCoreMinVersion` 0.1.12; the console's ProjectReference packs the core's current `Version` as the dependency |
+| RubyGems | `xdefend` | `xdefend-console` | `>= 0.1.13` (`CORE_REQUIREMENT`, `ruby/console/lib/xdefend/console/version.rb`) |
+| Packagist | `xtarwall/xdefend` (via the `vX.Y.Z` tag and `php-split`) | `xtarwall/xdefend-console` | `>=0.1.13 <0.2` (`php/console/composer.json`) |
+| Maven Central | `com.xtarwall:xdefend` | `com.xtarwall:xdefend-console` | `xdefend.version` 0.1.13 (`jvm/console/pom.xml`; CI fails when it is older than `jvm/pom.xml`) |
+| NuGet | `Xtarwall.XDefend` | `Xtarwall.XDefend.Console` | `XDefendCoreMinVersion` 0.1.13; the console's ProjectReference packs the core's current `Version` as the dependency |
 | crates.io | `xdefend` | `xdefend-console` | `xdefend = { version = "0.7.0" }` (`rust/console/Cargo.toml`): see section 3 |
 | Go | `github.com/xtarwall/xdefend/go` | none: `go/console` is a package inside the same module | no ordering step |
 
@@ -44,14 +44,14 @@ Each console has its own version, which is not bumped along with the core. A con
   item 19). It was briefly `0.1.9` (the core's number at the time). It must not be published under the core's number.
 - PyPI, RubyGems, NuGet, crates.io and Packagist consoles also start at `0.1.0`. The npm console is already past it
   (`0.1.3`).
-- A console that is already on its registry and changed since gets its own bump: in 0.1.12 the npm console goes to
+- A console that is already on its registry and changed since gets its own bump: in 0.1.13 (set for 0.1.12, which did not publish them) the npm console goes to
   `0.1.4` and the Maven console to `0.1.1` (registries refuse a second upload of a version). A console not yet on its
   registry keeps `0.1.0` for its first upload.
 
 ## 3. Rust crates (crates.io)
 
 The Rust crates are versioned on their own: core `xdefend` 0.6.0 shipped with the 0.1.11 release, and 0.7.0 ships with
-0.1.12 (steps 1 and 2 below are done in the 0.1.12 version bump).
+0.1.13 (it was set for 0.1.12 but not published then; steps 1 and 2 below were done in the 0.1.12 version bump).
 
 **Publish order for the next Rust release (0.1.10 list items 10 and 53):**
 

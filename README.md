@@ -160,7 +160,7 @@ What it reads, and its limits:
   certificates and Keynote files use those extensions. If your
   app serves a dot-path of its own, leave the rule out with `disable: ["probe.secret-file"]`.
 
-Licence: Apache-2.0. Homepage: <https://xtarwall.com/security/>.
+Licence: Apache-2.0. Homepage: <https://xtarwall.com/defend/>.
 
 ## What it checks
 
@@ -714,12 +714,12 @@ On Maven Central as `com.xtarwall:xdefend`:
 <dependency>
   <groupId>com.xtarwall</groupId>
   <artifactId>xdefend</artifactId>
-  <version>0.1.12</version>
+  <version>0.1.13</version>
 </dependency>
 ```
 
 ```kotlin
-implementation("com.xtarwall:xdefend:0.1.12") // Gradle
+implementation("com.xtarwall:xdefend:0.1.13") // Gradle
 ```
 
 Or build it from `jvm/` with `mvn install`.
@@ -1004,6 +1004,20 @@ the reverse proxy and forward-auth only as the `xdefend-front` command: `import 
 so the library you import still has no network code. They complement a cloud WAF (AWS WAF, Google Cloud Armor, Azure WAF, Cloudflare WAF); they do not replace
 one. Setup for each platform, the client-IP setting to make before block mode, and what is and is not tested:
 [front/README.md](front/README.md). The deploy examples have not been run against real cloud accounts.
+
+## Rising rules
+
+**Rising rules: sent by your console, read only from a verified pull.**
+
+When your org turns on rising rules in the Xtarwall console, each pull answer carries the attack types rising across the shared brain this week. Each rule names the guard rules that see that attack.
+
+- A request one of those guard rules matches is reported twice: once under the guard rule and once under the rising rule id (`g2.v1.<slug>`). Nothing else changes.
+- A rule only blocks when your org also allowed rising blocks in the console. Then a matching request gets 403 even in observe mode. With `allowBlock: false` a rising rule never blocks.
+- A rising block rule also covers a guard rule your org switched off in the console, in observe and block mode alike (as a slam does). A rising observe rule never turns a switched-off rule back on.
+- One matched request gets at most 8 rising tags (the first ones in the list).
+- Known limits: only the decision's matched rule is tagged (a rising rule for a rule that also matched later is not), and on the front door's later body views only slammed rules are tried again, not rising block rules.
+- Each pull replaces the whole list. A pull without the field, a value that is not a list, an id that does not fit `g2.v1.<slug>` and guard rules this version does not ship all mean no rule.
+- `guard.rising()` returns the rules in force. The shared test vectors are in `conformance/rising-cases.json`.
 
 ## Slam
 

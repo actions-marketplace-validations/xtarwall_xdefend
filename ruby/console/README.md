@@ -32,7 +32,7 @@ use XDefend::Rack, XDefend.create(mode: :observe, reporter: reporter, trap: { sl
   environment proxy, no redirects, one deadline (`timeout_ms`) over each whole call (only DNS is left to the system
   resolver: see the last section). Pre-forking servers (Puma cluster, Unicorn): a forked child starts with empty queues.
 
-Requires the core gem with the reporter API (`xdefend` >= 0.1.12). Apache-2.0.
+Requires the core gem with the reporter API (`xdefend` >= 0.1.13). Apache-2.0.
 
 ## A hung DNS lookup and the whole-call deadline, per port
 

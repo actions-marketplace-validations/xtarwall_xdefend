@@ -857,11 +857,13 @@ public final class XDefend {
         if (j == null) return;
         List<Slam.Entry> fresh = new ArrayList<>();
         int refused = 0;
+        Throwable risingErr = null;
         synchronized (applyLock) {
             Console.State old = cstate;
             Mode mode = old.mode;
             Set<String> off = old.off;
             List<Slam.Entry> slams = old.slams;
+            List<Rising.Rule> rising = old.rising;
             Object m = j.get("mode");
             if ("observe".equals(m)) mode = Mode.OBSERVE;
             else if ("block".equals(m)) mode = Mode.BLOCK;
@@ -896,10 +898,21 @@ public final class XDefend {
                 }
                 slams = Collections.unmodifiableList(lst);
             }
-            cstate = new Console.State(mode, off, slams);
+            // RISING (W13U-x5), last so a bad value never stops the fields above: the list replaces the old one; anything
+            // that is not a list, or a throw while reading it, = no rules (never the old list)
+            if (j.containsKey("rising")) {
+                try {
+                    rising = Rising.parse(j.get("rising"));
+                } catch (RuntimeException | StackOverflowError e) {
+                    rising = Collections.emptyList();
+                    risingErr = e;
+                }
+            }
+            cstate = new Console.State(mode, off, slams, rising);
         }
         // reported after the locks: a slow or re-entrant onError never stalls or deadlocks requests
         if (refused > 0) onError(new IllegalStateException("live guard: block table full of longer blocks; " + refused + " console blocks not added"));
+        if (risingErr != null) onError(new IllegalStateException("live guard: reading the rising rules: " + risingErr, risingErr));
         for (Slam.Entry e : fresh) trapEvent("rule_slammed", null, e.path, e.id);
     }
 
@@ -1033,6 +1046,9 @@ public final class XDefend {
         fire(() -> ok[0] = rep.drain(timeoutMs));
         return ok[0];
     }
+
+    /** The rising rules in force (W13U-x5), from the last verified answer carrying "rising"; immutable. */
+    public List<Rising.Rule> rising() { return cstate.rising; }
 
     /** Whether slams are switched on (Trap.slam) and the slams in force now. */
     public Slam.State slam() { return new Slam.State(slamOn, activeSlams(cstate)); }
@@ -1422,8 +1438,11 @@ public final class XDefend {
         for (Rules.Rule x : rules) if (sr.contains(x.id)) forcedRules.add(x);
         List<Rules.Rule> active = rules;
         if (!st.off.isEmpty()) {
+            // a rising block rule's ids are exempt from the console's disable list in BOTH modes, as slammed rules are (W13U-x5d)
+            Set<String> rbAll = Rising.blockIds(st.rising, allowBlock);
             active = new ArrayList<>();
-            for (Rules.Rule x : rules) if (!st.off.contains(x.id) || sr.contains(x.id)) active.add(x);
+            for (Rules.Rule x : rules)
+                if (!st.off.contains(x.id) || sr.contains(x.id) || (rbAll != null && rbAll.contains(x.id))) active.add(x);
         }
         final boolean isViews = info.body instanceof BodyViews && inspectBody;
         final BodyViews bv = isViews ? (BodyViews) info.body : null;
@@ -1440,6 +1459,17 @@ public final class XDefend {
         if (!blocking && !forcedRules.isEmpty()) {
             r = matchBody(info, bv, forcedRules);
             forced = r != null;
+        }
+        // RISING block rules (W13U-x5): tried first, as a slammed rule is, so an earlier rule's observe-only match never
+        // hides them; they block in observe mode too (an org's allow-block choice), never with allowBlock false
+        Set<String> risingBlock = r == null && !blocking ? Rising.blockIds(st.rising, allowBlock) : null;
+        if (risingBlock != null) {
+            List<Rules.Rule> rr = new ArrayList<>();
+            for (Rules.Rule x : rules) if (risingBlock.contains(x.id)) rr.add(x);
+            if (!rr.isEmpty()) {
+                r = matchBody(info, bv, rr);
+                forced = r != null;
+            }
         }
         if (r == null) {
             r = matchBody(info, bv, active);
@@ -1469,6 +1499,11 @@ public final class XDefend {
             final String rid = r.id;
             emit(() -> buildEvent("rule_match", action, rid, "", info));
             report(rid, action, info, ctx0);
+            // RISING tags (W13U-x5): one more event per rising rule that lists the matched rule, ruleId = the rising id
+            for (String tag : Rising.tags(st.rising, rid)) {
+                emit(() -> buildEvent("rule_match", action, tag, "", info));
+                report(tag, action, info, ctx0);
+            }
         }
         if (forced || bodyRefused) return new Decision(BLOCKED, r.id, false, forcedBody);
         if (!blocking) return new Decision(null, r.id, false, forcedBody);

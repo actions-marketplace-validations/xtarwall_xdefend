@@ -6,7 +6,7 @@ events and decoy touches to your Xtarwall Shield console, pulls the console's si
 the answers whose signature verifies.
 
 Plain JavaScript, no dependencies, Web Crypto and `fetch`. One source file (`console.js`) plus a re-exporting
-`index.js`. Licence: Apache-2.0. Homepage: <https://xtarwall.com/security/>.
+`index.js`. Licence: Apache-2.0. Homepage: <https://xtarwall.com/defend/>.
 
 ## Why a separate package
 
@@ -54,6 +54,12 @@ events, pulls, answers and decoy reports carry signed telemetry that must not cr
   `blocked`, a count, the method, the path **without the query string**, the source IP (and ASN and country on a
   Worker), the user agent and the time. No body, no query string, no cookies, no other headers.
 - **Pull**: every `pullSeconds` (default 30; `0` = never), a signed request to `<consoleUrl>/api/defend/pull`.
+- **TripBuffer releases** (`tripRelease: true`, default off): `reporter.tripRelease(release)` is the `send` of an
+  engine TripBuffer. It POSTs `{v:1, orgId, kind:"trip_release", bufferId, trip:{seq, action, sourceKeySha256,
+  source:{ip, asn, country}}, rows}` (nothing else) to `<console>/api/defend/trip-release` with the org id (lower case) in
+  `x-xtarwall-defend-org` and the signature over the exact body bytes. A 429 is retried up to 3 times after its
+  `retryAfterSeconds`; a 401 means the trip key was rotated (re-pull it). It resolves `{ releaseId }` only when the
+  console recorded the release and rejects otherwise, so the buffer keeps its rows. Off, it rejects and sends nothing.
 - **Answers**: applied only if the `x-xtarwall-defend-signature` header verifies (HMAC-SHA256 over the exact body,
   within 5 minutes, with the key `HMAC-SHA256(trip key, "dh-defend-v1")`), the answer names your organization, and then
   each field it carries (mode, toggles, block list with its seconds, slam list) applies only when its signed time is
@@ -110,6 +116,17 @@ ended may never fire; the reporter keeps no promise of its own timers and keeps 
 event, trap event, `tick()` or full-table check sends what a dead timer would have sent (an entry's batch or close, a
 trap event's retry, the drop report). `drain(timeoutMs = 5000)` (tests, a graceful shutdown) resolves `true` when
 nothing is left, `false` at its deadline.
+
+## Link this terminal's sign-in approval (`xdefend login`)
+
+`npx @xtarwall/xdefend-console login` (Python: `python -m xdefend_console login`, or the `xdefend` command of the
+xdefend-console dist) links this terminal's sign-in approval to your Xtarwall console account in the browser, with a device code. Nothing is stored on this machine. It prints the sign-in page and
+a short code to type there (never a link that carries the code), waits while you approve it in the browser, then prints
+the console's notice and the Privacy Policy link. It sends only the product name: no email, git config, host name, user
+name or anything else about your machine, and it stores nothing on disk. The console is `https://console.xtarwall.com`
+unless `XDEFEND_CONSOLE_URL` says otherwise (https only; plain http just for localhost, 127.0.0.1 or [::1]). Exit codes:
+`0` approved and linked, `1` not linked (sign-in not open yet, the code expired or was not valid, too many tries), `2` off-line,
+error or bad arguments. `login.js` is not imported by `index.js`, so the reporters never load it.
 
 ## Tests
 

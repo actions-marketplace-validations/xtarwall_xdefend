@@ -29,6 +29,7 @@ final class Loop
                 proc_terminate(self::$proc, 9);
             }
             @unlink(self::$log);
+            @unlink(self::$log . '.otlp');
         });
         for ($i = 0; $i < 100; $i++) {
             $c = @fsockopen('127.0.0.1', $port, $en, $es, 0.1);
