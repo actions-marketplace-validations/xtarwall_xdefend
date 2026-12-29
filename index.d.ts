@@ -276,8 +276,10 @@ export interface GuardEvent {
    *  (decoy, rule, slam and identity events; never a response tripwire) */
   identity?: AvadIdentity;
   /** a rule match (observe or block, including body.unscanned), a decoy / canary touch, a slam block, an identity
-   *  deny-list hit, or a response tripwire (a planted marker in an outgoing response) */
-  type: "rule_match" | "decoy_hit" | "slam_blocked" | "identity_denied" | "response_tripwire";
+   *  deny-list hit, a response tripwire (a planted marker in an outgoing response), or a response (an action the guard
+   *  took once its hook succeeded: action is then "session_kill" | "key_rotate" | "component_isolate" |
+   *  "identity_quarantine"; the feeds rate it High, an alert) */
+  type: "rule_match" | "decoy_hit" | "slam_blocked" | "identity_denied" | "response_tripwire" | "response";
   /** "observed" = recorded, the request / response went through; "blocked" = answered 403 (a decoy and a slam are always
    *  blocked; an identity hit and a response tripwire are blocked in block mode, observed in observe mode). "not_scannable"
    *  occurs ONLY for a response tripwire: the outgoing body could not be (fully) scanned — see `reason` — so it was
@@ -286,7 +288,9 @@ export interface GuardEvent {
    *  response tripwire from the Go guard (CheckWrap / Middleware, block mode) or the JVM filter (after an async timeout
    *  or I/O error decided the response, block mode): the app wrote after the guard had finished
    *  the response, and nothing of that write was sent; Informational (the feeds rate it "info"), once per response. */
-  action: "observed" | "blocked" | "not_scannable" | "late_write_refused";
+  action: "observed" | "blocked" | "not_scannable" | "late_write_refused" | "session_kill" | "key_rotate" | "component_isolate" | "identity_quarantine";
+  /** a response event's expiry (ms epoch), e.g. when an identity_quarantine lets go */
+  expires?: number;
   /** the matched rule id (rule_match, or a slammed rule); null for a decoy hit, a path-only slam, an identity hit or a
    *  response tripwire */
   ruleId: string | null;

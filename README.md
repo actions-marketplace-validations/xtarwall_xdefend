@@ -472,7 +472,9 @@ is told). `remove(token)` is the one-step release: a tombstone held for `maxTtlS
 release brings the identity back. Every action
 the guard starts (`key_rotate`, `session_kill`,
 `component_isolate`, `identity_quarantine`) is also told to you, once its hook succeeded, as an `onEvent` event of type `response`, which
-`toAvad` maps to an AVAD `class: "response"` event with `action.taken` and `action.mode`. The front door takes the list
+`toAvad` maps to an AVAD `class: "response"` event with `action.taken` and `action.mode`, and the feeds formatters
+rate High as an alert (OCSF `is_alert`, ECS `event.kind` alert with `xdefend.response`: the action, its expiry and the
+keyed hash). The front door takes the list
 through `createProxy({ guardOptions: { identityList, identityOf } })` in your own process; the ready-made front door
 image cannot load a list yet, and the console reporter does not fetch identity orders yet. Shared vectors:
 `conformance/avad-l2-l3-cases.json` (`node scripts/gen-avad-l2-l3-cases.mjs`). Python has the same list, quarantine and

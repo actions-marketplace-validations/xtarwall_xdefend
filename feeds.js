@@ -6,7 +6,10 @@
 //
 // The event every formatter takes (exactly the PII-light fields the guard already hands `onEvent`, never a body and
 // never a query string):
-//   { type: "rule_match" | "decoy_hit" | "slam_blocked" | "identity_denied" | "response_tripwire",
+//   { type: "rule_match" | "decoy_hit" | "slam_blocked" | "identity_denied" | "response_tripwire" | "response",
+//                              // response: an action the guard took (action = session_kill | key_rotate |
+//                              //   component_isolate | identity_quarantine), with expires? (ms) and identity? { kind,
+//                              //   hash, hash_key_id }; High, an alert
 //     action: "observed" | "blocked" | "not_scannable" | "late_write_refused",
 //                              // not_scannable: ONLY a response_tripwire whose outgoing body could not be (fully)
 //                              //   scanned (see reason); delivered unscanned, a warning
@@ -34,6 +37,8 @@ const PRODUCT = Object.freeze({ name: "XDefend", vendor: "Xtarwall", url: "https
 /** severity level for an event: a block is weightier than an observe; a decoy touch or a proved-path slam is highest.
  *  Never above Low/Informational for an un-acted (observe) rule match — XDefend does not claim a match is real. */
 export function feedSeverity(ev) {
+  // a response is an action the guard took after a near-certain trigger (its hook succeeded): High, an alert
+  if (ev.type === "response") return "high";
   if (ev.type === "decoy_hit" || ev.type === "slam_blocked") return "high";
   // a response tripwire fired on an outgoing data dump carrying a planted marker: a refused leak is highest, a recorded
   // one (observe) weightier than an ordinary observe match. A not_scannable tripwire found NO marker (the body could not
@@ -53,9 +58,26 @@ const OCSF_SEV_NAME = Object.freeze({ info: "Informational", low: "Low", medium:
 // XWatch's Sentinel severity mapping, reused verbatim so the two tools' rows line up.
 const SENTINEL_SEV = Object.freeze({ critical: "High", high: "High", medium: "Medium", low: "Low", info: "Informational" });
 
+// response events (type "response"): the action the guard took, its expiry and the keyed identity hash it acted on
+const RESPONSE_TEXT = Object.freeze({ session_kill: "ended the session", key_rotate: "rotated the exposed key", component_isolate: "isolated the component", identity_quarantine: "quarantined the identity" });
+const responseAction = (ev) => (typeof ev.action === "string" ? ev.action.replace(/[^A-Za-z0-9_.:-]/g, "").slice(0, 64) : "") || "?";
+// a Date can hold at most 8.64e15 ms either side of the epoch; anything else is not an expiry
+const responseExpires = (ev) => (typeof ev.expires === "number" && Number.isFinite(ev.expires) && Math.abs(ev.expires) <= 8.64e15 ? ev.expires : null);
+function responseIdentity(ev) {
+  const i = ev.identity;
+  if (!i || typeof i !== "object" || typeof i.hash !== "string" || !/^[0-9a-f]{64}$/.test(i.hash)) return null;
+  return { ...(typeof i.kind === "string" ? { kind: i.kind } : {}), hash: i.hash, ...(typeof i.hash_key_id === "string" ? { hash_key_id: i.hash_key_id } : {}) };
+}
+const isAlertEvent = (ev) => ev.action === "blocked" || ev.type === "response";
+
 /** a short, body-free sentence describing the event (used as the OCSF/ECS message and the Sentinel row's Message). */
 export function describeFeedEvent(ev) {
   const where = `${ev.method || "?"} ${ev.path || "/"}`;
+  if (ev.type === "response") {
+    const act = responseAction(ev), x = responseExpires(ev);
+    const text = Object.prototype.hasOwnProperty.call(RESPONSE_TEXT, act) ? `: ${RESPONSE_TEXT[act]}` : "";
+    return `Took response action ${act}${text}${x !== null ? ` until ${new Date(x).toISOString()}` : ""} (${where}).`;
+  }
   if (ev.type === "decoy_hit") return `Blocked a request that touched decoy ${ev.ref ?? "?"} (${where}).`;
   if (ev.type === "slam_blocked") return `Blocked a request to a path Xtarwall proved for your organisation${ev.ruleId ? ` (rule ${ev.ruleId})` : ""} (${where}).`;
   if (ev.type === "response_tripwire") {
@@ -101,7 +123,7 @@ export function toOcsf(ev, opts = {}) {
   const sev = feedSeverity(ev);
   const pr = product(opts);
   const t = ms(ev);
-  const isAlert = ev.action === "blocked";
+  const isAlert = isAlertEvent(ev);
   const uid = eventUid(ev);
   const out = {
     activity_id: 1,
@@ -154,6 +176,8 @@ export function toOcsf(ev, opts = {}) {
       action: ev.action,
       ...(ev.ref ? { ref: ev.ref } : {}),
       ...(opts.repoId ? { repo: opts.repoId } : {}),
+      ...(ev.type === "response" && responseExpires(ev) !== null ? { expires: responseExpires(ev) } : {}),
+      ...(ev.type === "response" && responseIdentity(ev) ? { identity: responseIdentity(ev) } : {}),
     },
   };
   return out;
@@ -168,7 +192,7 @@ export function toOcsf(ev, opts = {}) {
 export function toEcs(ev, opts = {}) {
   const sev = feedSeverity(ev);
   const pr = product(opts);
-  const isAlert = ev.action === "blocked";
+  const isAlert = isAlertEvent(ev);
   return {
     "@timestamp": new Date(ms(ev)).toISOString(),
     message: describeFeedEvent(ev),
@@ -194,6 +218,12 @@ export function toEcs(ev, opts = {}) {
     ...(ev.userAgent ? { user_agent: { original: ev.userAgent } } : {}),
     observer: { vendor: pr.vendor, product: pr.name, type: "waf", ...(pr.version ? { version: pr.version } : {}) },
     tags: [ev.type, ev.action],
+    // a response's expiry and the keyed identity hash it acted on, in XDefend's own ECS field set
+    ...(ev.type === "response" ? { xdefend: { response: {
+      action: responseAction(ev),
+      ...(responseExpires(ev) !== null ? { expires: new Date(responseExpires(ev)).toISOString() } : {}),
+      ...(responseIdentity(ev) ? { identity: responseIdentity(ev) } : {}),
+    } } } : {}),
   };
 }
 
