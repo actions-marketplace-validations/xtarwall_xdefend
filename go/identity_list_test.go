@@ -680,3 +680,16 @@ func TestIdentityListNeverPrintsTheOrderKey(t *testing.T) {
 		t.Errorf("the printed list should still name its origin: %s", out)
 	}
 }
+
+// Applied counts the distinct tokens of an order that are on the list, not the rows it carried.
+func TestIdentityOrderAppliedCountsTokensOnTheList(t *testing.T) {
+	l := ilList(t, IdentityListOptions{OrgID: "org-t", OrderKey: "test-order-key-not-a-secret"})
+	s := strconv.FormatInt(time.Now().Unix(), 10)
+	row := `{"token":"` + ilH("dup") + `","ttlSeconds":600}`
+	body := `{"orgId":"org-t","issuedAt":` + s + `,"identities":[` + row + `,` + row + `,{"token":"not-a-token"}]}`
+	m := hmac.New(sha256.New, []byte("test-order-key-not-a-secret"))
+	m.Write([]byte(s + "." + body))
+	if r := l.ApplySignedOrder(body, "t="+s+",v1="+hex.EncodeToString(m.Sum(nil))); !r.OK || r.Applied != 1 || l.Size() != 1 {
+		t.Errorf("order with one token twice: %+v, size %d", r, l.Size())
+	}
+}

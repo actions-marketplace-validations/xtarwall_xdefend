@@ -86,8 +86,8 @@ func (o IdentityListOptions) GoString() string { return o.String() }
 // Format prints String for every verb (%v, %+v, %#v, %s, %q, %d, %x ...), so no verb reaches the order key.
 func (o IdentityListOptions) Format(f fmt.State, verb rune) { _, _ = io.WriteString(f, o.String()) }
 
-// IdentityOrderResult is what ApplySignedOrder returns: OK with Applied (tokens taken), or not OK with Reason
-// ("not_configured", "bad_body", "bad_signature", "stale", "wrong_org", "replay", "error").
+// IdentityOrderResult is what ApplySignedOrder returns: OK with Applied (distinct tokens of the order now on the list),
+// or not OK with Reason ("not_configured", "bad_body", "bad_signature", "stale", "wrong_org", "replay", "error").
 type IdentityOrderResult struct {
 	OK      bool
 	Applied int
@@ -749,5 +749,13 @@ func (l *IdentityList) ApplySignedOrder(rawBody, header string) (res IdentityOrd
 		}
 	}
 	l.lastOrderAt = issued
-	return IdentityOrderResult{OK: true, Applied: len(tk)}
+	// applied = the distinct tokens of this order now on the list (a duplicate or a token with no room is not counted;
+	// AUTO-SEC-W13M 18, as PHP and Ruby)
+	on := map[string]bool{}
+	for _, x := range tk {
+		if e := l.entries[x.token]; e != nil && e.order > t {
+			on[x.token] = true
+		}
+	}
+	return IdentityOrderResult{OK: true, Applied: len(on)}
 }
