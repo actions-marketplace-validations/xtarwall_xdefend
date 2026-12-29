@@ -110,11 +110,11 @@ final class XE
         $dir = sys_get_temp_dir() . '/xde-' . bin2hex(random_bytes(4));
         mkdir($dir, 0700);
         $cnf = $dir . '/x.cnf';
-        file_put_contents($cnf, "[req]\ndistinguished_name = dn\n[dn]\n[ca]\nbasicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\nsubjectKeyIdentifier = hash\n"
+        file_put_contents($cnf, "[req]\ndefault_bits = 2048\ndistinguished_name = dn\n[dn]\n[ca]\nbasicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\nsubjectKeyIdentifier = hash\n"
             . "[srv]\nbasicConstraints = CA:FALSE\nkeyUsage = critical,digitalSignature,keyEncipherment\nextendedKeyUsage = serverAuth\nsubjectAltName = DNS:localhost,IP:127.0.0.1\n"
             . "[cli]\nbasicConstraints = CA:FALSE\nkeyUsage = critical,digitalSignature,keyEncipherment\nextendedKeyUsage = clientAuth\nsubjectAltName = DNS:localhost,IP:127.0.0.1\n");
         $mk = static function (string $cn, string $ext, $caCert, $caKey, int $serial) use ($cnf): array {
-            $k = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1', 'config' => $cnf]);
+            $k = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1', 'private_key_bits' => 2048, 'config' => $cnf] /* PHP 8.2 checks the bits even for EC */);
             $csr = openssl_csr_new(['commonName' => $cn], $k, ['config' => $cnf, 'digest_alg' => 'sha256']);
             $c = openssl_csr_sign($csr, $caCert, $caKey ?? $k, 2, ['config' => $cnf, 'digest_alg' => 'sha256', 'x509_extensions' => $ext], $serial);
             openssl_x509_export($c, $pem);
