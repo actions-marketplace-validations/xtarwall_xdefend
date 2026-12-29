@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Response events (JavaScript + Python reference): a `response` event carries only the verified identity the action used. `identity_quarantine` names the `quarantineIdentity` token it put on the list; `session_kill`, `key_rotate` and `component_isolate` carry no identity, because the `eventIdentity` telemetry hash may come from a client-sent id. Other events keep the opt-in telemetry identity. The shared response feeds golden is updated to match.
 - Exporters (JavaScript + Python): every formatter, the default ones and your `describe` / `severity` / `fields`, gets the path cut from the raw request target (`reportPath`), so a path parameter such as `;jsessionid=...` never reaches a SIEM; your event object is not changed.
 - Python console plug-in: the same opt-in exporters in `xdefend_console.exporters` (OTLP/HTTP logs, syslog RFC 5424 over TLS; same queue, TLS and egress rules, same syslog bytes as JavaScript). Tested against local endpoints.
 - Console plug-in: opt-in network exporters `@xtarwall/xdefend-console/exporters` (off by default): OpenTelemetry logs over OTLP/HTTP and syslog RFC 5424 over TLS (certificate always verified). Bounded queue that drops and never blocks, no retries, no redirects, plain http / TCP only to loopback, errors name the host only. Tested against local endpoints.

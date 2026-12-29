@@ -1003,7 +1003,9 @@ class Guard(object):
         decoded = info.get("url_decoded") is True
         if isinstance(url, str) and (_RAW_PARAM.search(_raw_path_of(url)) or (decoded and ";" in url)):
             ev["reportPath"] = report_path(url, decoded)
-        if self._event_identity is not None and ev_type != "response_tripwire":
+        # a response event (AUTO-SEC-W13M 22) never gets the event_identity telemetry hash (it may hash a client-sent id):
+        # it carries only the verified identity the action itself used (identity_quarantine's), else none
+        if self._event_identity is not None and ev_type not in ("response_tripwire", "response"):
             self._with_identity(ev, info)
         return ev
 

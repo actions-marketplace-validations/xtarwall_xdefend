@@ -104,7 +104,30 @@ test("contain actions are told as response events (owner alert on every action)"
   assert.deepEqual(rotated, ["stripe-live"]); assert.deepEqual(evicted, ["s-A"]);
   const taken = events.filter((e) => e.type === "response").map((e) => e.action).sort();
   assert.deepEqual(taken, ["key_rotate", "session_kill"]);
-  for (const e of events.filter((x) => x.type === "response")) { const a = toAvad(e); assert.equal(a.class, "response"); assert.equal(a.identity.hash, hash("s-A")); }
+  // AUTO-SEC-W13M 22: rotate and evict used no keyed identity (evict keys on identify()'s raw ids, never sent), so their
+  // response events carry none; eventIdentity's telemetry hash (maybe client-named) is never put on a response event
+  for (const e of events.filter((x) => x.type === "response")) { const a = toAvad(e); assert.equal(a.class, "response"); assert.equal("identity" in e, false); assert.equal(a.identity, undefined); }
+});
+
+test("AUTO-SEC 22: response events carry only the verified identity the action used, never eventIdentity's", async () => {
+  const decoys = createDecoyGuard({ routes: [{ decoyId: "old-admin", path: "/admin-old" }] });
+  const ids = createIdentityList();
+  const events = [], isolated = [], evicted = [];
+  const named = () => ({ kind: "user", hash: "e".repeat(64), hash_key_id: "k1" });      // telemetry, client-nameable
+  const verified = () => ({ kind: "session", hash: "f".repeat(64), hash_key_id: "k1" }); // the quarantine hook
+  const g = createLiveGuard({ mode: "block", contain: true, decoys, identityList: ids, eventIdentity: named, quarantine: true, quarantineIdentity: verified, onEvent: (e) => events.push(e), hints: false,
+    trap: { components: { "old-admin": "admin-panel" }, isolateOnRoute: ["old-admin"], identify: (r) => ({ userId: null, sessionId: r.headers["x-session"] ?? null }), onIsolate: (c) => { isolated.push(c); }, onEvict: (id) => { evicted.push(id.sessionId); } } });
+  const d = await g.decide({ method: "GET", url: "/admin-old", headers: { "x-session": "s-B", ...SCRIPT }, ip: "198.51.100.13" });
+  await Promise.all(d.tasks || []);
+  assert.deepEqual(isolated, ["admin-panel"]); assert.deepEqual(evicted, ["s-B"]);
+  const resp = events.filter((e) => e.type === "response");
+  assert.deepEqual(resp.map((e) => e.action).sort(), ["component_isolate", "identity_quarantine", "session_kill"]);
+  for (const e of resp) {
+    if (e.action === "identity_quarantine") assert.equal(e.identity.hash, "f".repeat(64));
+    else assert.equal("identity" in e, false, `${e.action} carries no identity`);
+  }
+  // the non-response events keep the opt-in telemetry identity
+  assert.equal(events.find((e) => e.type === "decoy_hit").identity.hash, "e".repeat(64));
 });
 
 // ---- W13M-2: AUTO-SEC-W13M 1-3 and the three LOWs ----
