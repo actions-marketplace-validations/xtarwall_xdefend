@@ -46,7 +46,7 @@ export interface ConsoleReporter {
    *  <console>/api/defend/trap; any other kind is ignored */
   /** W13U-x6: one signed release to <console>/api/defend/trip-release (header x-xtarwall-defend-org, 429 retried up to 3
    *  times after retryAfterSeconds); resolves once recorded, rejects on anything else (401: re-pull the trip key) */
-  tripRelease(release: TripRelease): Promise<{ releaseId: string; dropped: number }>;
+  tripRelease(release: TripRelease): Promise<{ releaseId: string; dropped: number; pathCut: number }>;
   trap(kind: "rule_slammed" | "slam_blocked", info: { ip?: string; asn?: number; country?: string; userAgent?: string; method?: string; path?: string | null; ref?: string | null; count?: number }): Promise<number> | undefined;
 }
 

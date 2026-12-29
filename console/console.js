@@ -600,6 +600,22 @@ const TRIP_PROVENANCE = new Set(["trip_buffer", "customer_logs"]);
 const cpLen = (s) => { let n = 0; for (const _ of s) n++; return n; };
 /** s cut to at most n code points (stops at n: the input may be megabytes). */
 const cpCut = (s, n) => { let i = 0, k = 0; for (const ch of s) { if (k === n) return s.slice(0, i); i += ch.length; k++; } return s; };
+/** W13U-x6H (AUTO-SEC W13UX6 8): [path, cut] for a buffered row's path, the same whatever form it came in (a raw
+ *  request target or an already-decoded path, as the guard matched it): absolute form resolved, query and fragment cut,
+ *  decoded ONCE, then cut from its first ';' (or a still-encoded %3B, %253B ...: a nested parameter never leaves the
+ *  server), printable ASCII only. cut = the cut dropped later segments (counted as pathCut). */
+const TRIP_PATH_CUT = /;|%(?:25)*3b/i;
+function tripRowPath(p) {
+  let s = p || "/";
+  if (/^https?:\/\//i.test(s)) { try { s = new URL(s).pathname; } catch { s = "/"; } }
+  const q = s.search(/[?#]/);
+  if (q >= 0) s = s.slice(0, q);
+  s = lenientDecode(s);
+  const m = TRIP_PATH_CUT.exec(s);
+  const cut = m !== null && s.indexOf("/", m.index) >= 0;
+  if (m) s = s.slice(0, m.index);
+  return [(s.startsWith("/") ? s : "/").replace(/[^!-~]/g, "") || "/", cut];
+}
 function tripRow(x) {
   if (!isObj(x)) return null;
   const val = (k) => x[k] ?? null;
@@ -607,7 +623,7 @@ function tripRow(x) {
   const cut = (k) => { const v = val(k); return v === null ? null : typeof v === "string" ? cpCut(v, TRIP_ROW_CAPS[k]) : undefined; };
   const int = (k, max) => { const v = val(k); return v === null || (Number.isSafeInteger(v) && v >= 0 && v <= max) ? v : undefined; };
   const p = val("path");
-  const path = p === null ? null : typeof p === "string" ? cpCut(pathOnly(p.split(";", 1)[0]), TRIP_ROW_CAPS.path) : undefined;
+  const path = p === null ? null : typeof p === "string" ? cpCut(tripRowPath(p)[0], TRIP_ROW_CAPS.path) : undefined;
   const sha = val("sessionSha");
   const sessionSha = sha === null || (typeof sha === "string" && /^[0-9a-f]{64}$/.test(sha)) ? sha : undefined;
   const prov = x.provenance ?? "trip_buffer";
@@ -636,8 +652,9 @@ function tripReleaseBody(r, orgId) {
   if (r.rows.length > TRIP_ROW_MAX) bad(`at most ${TRIP_ROW_MAX} rows per release`);
   const rows = [];
   let dropped = 0;  // W13U-x6G: malformed rows, dropped alone
-  for (const x of r.rows) { const row = tripRow(x); if (row) rows.push(row); else dropped++; }
-  return { body: { v: 1, orgId, kind: "trip_release", bufferId: r.bufferId, trip: { seq: t.seq, action: t.action, sourceKeySha256: t.sourceKeySha256, source: { ip: s.ip, asn, country } }, rows }, dropped };
+  let pathCut = 0;  // W13U-x6H: kept rows whose path cut dropped later segments
+  for (const x of r.rows) { const row = tripRow(x); if (row) { rows.push(row); if (typeof x.path === "string" && tripRowPath(x.path)[1]) pathCut++; } else dropped++; }
+  return { body: { v: 1, orgId, kind: "trip_release", bufferId: r.bufferId, trip: { seq: t.seq, action: t.action, sourceKeySha256: t.sourceKeySha256, source: { ip: s.ip, asn, country } }, rows }, dropped, pathCut };
 }
 /** W13U-x6F (AUTO-SEC W13UX6 2): releases outstanding (queued or in flight) per reporter, by count and by body bytes;
  *  past either a release is rejected at once (the TripBuffer keeps its rows). */
@@ -656,23 +673,23 @@ function makeTripRelease(c) {
     return Promise.race([p, t]).finally(() => clearTimeout(timer));
   }
   /** a signed answer of ours, or null. */
-  async function verified(res, deadline) {
+  async function verified(res, deadline, track) {
     const m = /^t=(\d{1,12}),v1=([0-9a-f]{64})$/.exec(res.headers?.get?.(DEFEND_SIGNATURE_HEADER) || "");
     if (!m || Math.abs(c.now() / 1000 - Number(m[1])) > TOLERANCE_S) return null;
-    const text = await by(deadline, res.text());
+    const text = await by(deadline, track(res.text()));
     if (typeof text !== "string" || text.length > 1_000_000) return null;
     if (!(await crypto.subtle.verify("HMAC", await c.key(), hexToBytes(m[2]), enc.encode(`${m[1]}.${text}`)))) return null;
     let j; try { j = JSON.parse(text); } catch { return null; }
     return isObj(j) && j.orgId === c.orgId ? j : null;
   }
   /** seconds to wait after a 429: the answer's retryAfterSeconds, else Retry-After, else 1 (1 to 60). */
-  async function retryAfter(res, deadline) {
+  async function retryAfter(res, deadline, track) {
     let s = NaN;
-    try { const text = await by(deadline, res.text()); if (text.length <= 64_000) s = Number(JSON.parse(text)?.retryAfterSeconds); } catch (e) { if (e instanceof TripDeadline) throw e; }
+    try { const text = await by(deadline, track(res.text())); if (text.length <= 64_000) s = Number(JSON.parse(text)?.retryAfterSeconds); } catch (e) { if (e instanceof TripDeadline) throw e; }
     if (!Number.isFinite(s)) s = Number(res.headers?.get?.("retry-after"));
     return clamp(Number.isFinite(s) ? s : 1, 1, 1, 60);
   }
-  async function go(bytes, bufferId, deadline) {
+  async function go(bytes, bufferId, deadline, track) {
     for (let i = 0; ; i++) {
       const t = Math.floor(c.now() / 1000);
       const pre = enc.encode(`${t}.`);
@@ -682,19 +699,19 @@ function makeTripRelease(c) {
       const signal = typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(left) : undefined;
       let res;
       try {
-        res = await by(deadline, c.doFetch(c.url, { method: "POST", headers: { "content-type": "application/json", [DEFEND_ORG_HEADER]: c.orgId, [DEFEND_SIGNATURE_HEADER]: `t=${t},v1=${mac}` }, body: bytes, signal }));
+        res = await by(deadline, track(c.doFetch(c.url, { method: "POST", headers: { "content-type": "application/json", [DEFEND_ORG_HEADER]: c.orgId, [DEFEND_SIGNATURE_HEADER]: `t=${t},v1=${mac}` }, body: bytes, signal })));
       } catch (e) {
         if (e instanceof TripDeadline) throw e;
         throw new Error(`console reporter: trip release not sent (console unreachable: ${e instanceof Error ? e.message : String(e)})`);
       }
       if (res.status === 200) {
-        const j = await verified(res, deadline);
+        const j = await verified(res, deadline, track);
         // W13U-x6F (AUTO-SEC W13UX6 1): the signed answer must name the buffer we sent and a release id
         if (!j || j.status !== "recorded" || j.bufferId !== bufferId || typeof j.releaseId !== "string" || j.releaseId === "") throw new Error("console reporter: trip release answer did not verify (not counted as recorded)");
         return { releaseId: j.releaseId };
       }
       if (res.status === 429 && i < TRIP_RELEASE_RETRIES) {
-        const ms = (await retryAfter(res, deadline)) * 1000;
+        const ms = (await retryAfter(res, deadline, track)) * 1000;
         if (Date.now() + ms >= deadline) throw new TripDeadline();
         await by(deadline, c.sleep(ms));
         continue;
@@ -708,23 +725,29 @@ function makeTripRelease(c) {
   }
   return async function tripRelease(release) {
     if (!c.on) throw new Error("console reporter: trip release is off (set tripRelease: true to send TripBuffer releases)");
-    const { body, dropped } = tripReleaseBody(release, c.orgId);
+    const { body, dropped, pathCut } = tripReleaseBody(release, c.orgId);
     const bytes = enc.encode(JSON.stringify(body));
     if (bytes.length > TRIP_RELEASE_MAX_BYTES) throw new Error(`console reporter: trip release refused before sending: too big (${bytes.length} bytes, at most ${TRIP_RELEASE_MAX_BYTES})`);
     if (outstanding + 1 > TRIP_RELEASE_MAX_OUTSTANDING || outstandingBytes + bytes.length > TRIP_RELEASE_MAX_OUTSTANDING_BYTES) {
       throw new Error(`console reporter: trip release not sent: too many releases outstanding (at most ${TRIP_RELEASE_MAX_OUTSTANDING} and ${TRIP_RELEASE_MAX_OUTSTANDING_BYTES} bytes)`);
     }
     outstanding++; outstandingBytes += bytes.length;
+    // W13U-x6H (AUTO-SEC W13UX6 7): the slot is held by the call AND by every transport promise it started (the post and
+    // each body read); a caller that gives up at the deadline leaves the abandoned post holding it until that settles,
+    // so late posts can never pile up past the caps
+    let holders = 1;
+    const unhold = () => { if (--holders === 0) { outstanding--; outstandingBytes -= bytes.length; } };
+    const track = (q) => { holders++; Promise.resolve(q).finally(unhold).catch(() => {}); return q; };
     const deadline = Date.now() + c.deadlineMs;  // wall clock, from the call: the queue wait counts too
     const prev = chain;
     const p = (async () => {
       try {
         await by(deadline, prev);  // a release ahead of us that overran is passed by wall clock, never waited on forever
-        return { ...(await go(bytes, body.bufferId, deadline)), dropped };
+        return { ...(await go(bytes, body.bufferId, deadline, track)), dropped, pathCut };
       } catch (e) {
         if (e instanceof TripDeadline) throw new Error(`console reporter: trip release not recorded: no answer by the deadline (${c.deadlineMs} ms)`);
         throw e;
-      } finally { outstanding--; outstandingBytes -= bytes.length; }
+      } finally { unhold(); }
     })();
     chain = p.catch(() => {});
     return p;
