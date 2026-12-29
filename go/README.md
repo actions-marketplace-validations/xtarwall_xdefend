@@ -312,6 +312,28 @@ g := xdefend.New(xdefend.Options{Reporter: rep, Trap: &xdefend.Trap{Slam: true}}
 
 **`Options{FailClosedUnknownLength: true}`** (opt-in, default off; 0.1.10 item 21): with it on, while a slammed body-reading rule is active, a request body with no Content-Length (a `Transfer-Encoding` header, or a non-empty body with neither header, as HTTP/2 can send) is treated as not read whole and refused (403, rule `body.unscanned`), so a chunked body that earlier code may have partly read never passes as inspected. Use it when the guard cannot be mounted outermost; clients that send such bodies to a slammed route get 403 until the slam ends. Off, nothing changes. The same switch and the same answers in all 8 ports (shared vectors `ul-*` in `conformance/slam-cases.json`). A `Transfer-Encoding` header counts as an unknown length even when a Content-Length is also sent (RFC 9112: Transfer-Encoding wins), and a Content-Length counts only as plain ASCII digits (space or tab around them allowed): a sign, a list, other digits or a line break make it unknown too.
 
+## Exporters: OTLP logs and syslog over TLS (opt-in, default OFF)
+
+`github.com/xtarwall/xdefend/go/console` sends the guard's events to an OpenTelemetry collector or a syslog server,
+the same way as the JavaScript and Python exporters. Nothing is sent unless you build one and push from `OnEvent`:
+
+```go
+otlp, err := console.NewOtlpLogExporter(console.OtlpOptions{Endpoint: "https://collector:4318/v1/logs",
+	Headers: map[string]string{"Authorization": "Bearer " + token}})
+sys, err := console.NewSyslogExporter(console.SyslogOptions{Host: "siem.example"}) // RFC 5424 over TLS, port 6514
+opts.OnEvent = func(ev xdefend.Event) { otlp.Push(ev); sys.Push(ev) }
+defer otlp.Close()
+```
+
+- A bounded queue (`MaxQueue`, default 1000): `Push` never blocks; a full queue drops the new event (counted in
+  `Stats()`, `OnError` told at most once a second). One send at a time; a failed batch is dropped, never retried.
+- Egress only to the endpoint you give: redirects are refused, `HTTP_PROXY` and `HTTPS_PROXY` are ignored, the
+  certificate is always verified (`RootCAs` for a private CA) and plain http or TCP is accepted only for localhost,
+  127.0.0.1 or ::1.
+- By default a record carries only type, action, ruleId, method, path, ip, timestamp, expires and identity.hash, with the
+  path cut from the raw target (`ReportPath`). Errors name the host only, never a header, a token or a query string.
+- `FormatSyslog` gives the same bytes as the JavaScript `formatSyslog` for the shared test records (strings, field names and severities); number formatting and a false or missing type can still differ.
+
 ## Licence
 
 See `LICENSE` and `NOTICE` in this folder.

@@ -92,3 +92,24 @@ test("runner fails closed: a requested port with no report, a port missing evide
   assert.equal(empty.status, 1); assert.match(empty.stderr, /go: failed .*l2-/);
   assert.equal(go("--ports", "pyhton").status, 1);
 });
+
+// W13U-x2: the other ports report through scripts/avad-port.mjs; each runner's output is read by name, a skip or a
+// failure is never a pass, and a vector the port never marked is false (the runner then fails closed)
+test("avad-port parsers: go -json, libtest, php run.php, minitest -v, surefire, trx", async () => {
+  const p = await import("../scripts/avad-port.mjs");
+  const go = ['{"Action":"pass","Test":"TestA"}', '{"Action":"fail","Test":"TestB/sub-1"}', '{"Action":"skip","Test":"TestC"}', '{"Action":"output","Test":"TestD"}', "not json"].join("\n");
+  assert.deepEqual(p.parseGoJson(go), { TestA: true, "TestB/sub-1": false, TestC: false });
+  assert.deepEqual(p.parseLibtest("test a_b ... ok\ntest c ... FAILED\ntest d ... ignored\n", "contain"), { "contain::a_b": true, "contain::c": false, "contain::d": false });
+  assert.deepEqual(p.parsePhp("ok   contain: one; two (0.01s)\nFAIL identity list: x (y)\n     msg\n"), { "contain: one; two": true, "identity list: x (y)": false });
+  assert.deepEqual(p.parseMinitest("TestX#test_a = 0.00 s = .\nTestX#test_b = 0.10 s = F\nTestX#test_c = 0.00 s = S\n"), { "TestX#test_a": true, "TestX#test_b": false, "TestX#test_c": false });
+  const sf = '<testcase name="a()" classname="com.x.IdentityListTest" time="0"/><testcase name="b" classname="com.x.ContainTest"><failure/></testcase><testcase name="c" classname="com.x.ContainTest"><skipped/></testcase>';
+  assert.deepEqual(p.parseSurefire(sf), { "IdentityListTest#a": true, "ContainTest#b": false, "ContainTest#c": false });
+  const trx = '<UnitTestResult testName="Xtarwall.XDefend.Tests.ContainTests.OffByDefault" outcome="Passed"><UnitTestResult testName="Xtarwall.XDefend.Tests.IdentityListTests.Orders" outcome="Failed"><UnitTestResult testName="N.C.Skipped" outcome="NotExecuted">';
+  assert.deepEqual(p.parseTrx(trx), { "ContainTests.OffByDefault": true, "IdentityListTests.Orders": false, "C.Skipped": false });
+  assert.ok(p.caseIds().length >= 40);
+});
+
+test("every port test the checklist names is in that port's form (the runner fails a renamed test as missing)", () => {
+  const form = { go: /^Test\w+(\/\S+)?$/, rust: /^\w+::\w+$/, php: /^(contain|identity list): /, ruby: /^Test\w+#test_\w+$/, jvm: /^\w+Test#\w+$/, dotnet: /^\w+Tests\.\w+$/ };
+  for (const m of loadChecklist().musts) for (const [port, re] of Object.entries(form)) for (const t of m[port]?.tests || []) assert.match(t, re, `${m.id} ${port}`);
+});
