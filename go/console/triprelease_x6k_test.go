@@ -96,7 +96,7 @@ func TestX6KItem7AbandonedPostKeepsItsSlotUntilItReturns(t *testing.T) {
 	}
 }
 
-// item 10: a post that never returns is reclaimed (lazily, at the next release) after deadline + client timeout + 1 s;
+// item 10: a post that never returns is reclaimed (lazily, at the next release) after deadline + client timeout + 5 s;
 // its late return never takes the counts below zero
 func TestX6KItem10NeverReturningPostReclaimedAfterTheBound(t *testing.T) {
 	f := newTrFake(t, 200)
@@ -108,11 +108,11 @@ func TestX6KItem10NeverReturningPostReclaimedAfterTheBound(t *testing.T) {
 	trEightHung(t, r)
 	trRefusedAtOnce(t, r, "9th")
 	mu.Lock()
-	skew = 12 * time.Second // short of 300 ms + 15 s + 1 s for every hold (the 8 calls take about 2.4 s)
+	skew = 12 * time.Second // short of 300 ms + 15 s + 5 s for every hold (the 8 calls take about 2.4 s)
 	mu.Unlock()
 	trRefusedAtOnce(t, r, "before the bound")
 	mu.Lock()
-	skew = deadline + 15*time.Second + time.Second + 100*time.Millisecond
+	skew = deadline + 15*time.Second + 5*time.Second + 100*time.Millisecond
 	mu.Unlock()
 	if id, _, _, err := r.TripRelease(trRelease()); err != nil || id != "r-1" {
 		t.Fatalf("after the bound: %q %v", id, err)

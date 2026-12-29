@@ -384,7 +384,7 @@ func (r *Reporter) TripRelease(rel TripRelease) (string, int, int, error) {
 // relHold (W13U-x6K, AUTO-SEC W13UX6 7 + 10): one release's share of the outstanding caps. The caller and every
 // goroutine still holding its body or connection are its holders; the share drops when the last holder lets go (each
 // holder once), so an abandoned post keeps it until the post returns. A post that never returns is reclaimed lazily, at
-// the next TripRelease, once the share is older than the deadline + the client timeout + 1 s, so it cannot fill the caps
+// the next TripRelease, once the share is older than the deadline + the client timeout + 5 s, so it cannot fill the caps
 // for good; a release after the reclaim (a late return) changes nothing.
 type relHold struct {
 	n       int
@@ -393,7 +393,7 @@ type relHold struct {
 	freed   bool
 }
 
-const tripReleaseHoldGrace = time.Second
+const tripReleaseHoldGrace = 5 * time.Second // as JS and Python (W13U-x6J)
 
 func (r *Reporter) relClock() time.Time {
 	if r.relNow != nil {

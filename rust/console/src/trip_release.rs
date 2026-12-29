@@ -23,7 +23,7 @@ const MAX_OUTSTANDING_BYTES: usize = 8_000_000;
 const ROW_MAX: usize = 10_000; // the console's per-release row cap
 
 /// W13U-x6K (AUTO-SEC W13UX6 10): a share whose post never returns is reclaimed after the deadline + the timeout + this
-const HOLD_GRACE: Duration = Duration::from_secs(1);
+const HOLD_GRACE: Duration = Duration::from_secs(5); // as JS and Python (W13U-x6J)
 
 /// the one-in-flight gate (taken with a deadline) and the outstanding shares (W13U-x6K: shared with the post threads)
 #[derive(Default)]
@@ -802,7 +802,7 @@ mod x6k_tests {
         assert_eq!(go(&g, &tr, &rel(&["/admin"])).unwrap().release_id, "r-1");
     }
 
-    /// item 10: a post that never returns is reclaimed (lazily, at the next release) after deadline + timeout + 1 s; its
+    /// item 10: a post that never returns is reclaimed (lazily, at the next release) after deadline + timeout + 5 s; its
     /// late return never takes the counts below zero
     #[test]
     fn x6k_item10_never_returning_post_reclaimed_after_the_bound() {
@@ -811,9 +811,9 @@ mod x6k_tests {
         let g = Gate::default();
         eight_hung(&g, &tr);
         refused_at_once(&g, &tr, "9th");
-        *lock(&g.skew) = Duration::from_secs(12); // short of 300 ms + 15 s + 1 s for every share (8 calls take ~2.4 s)
+        *lock(&g.skew) = Duration::from_secs(12); // short of 300 ms + 15 s + 5 s for every share (8 calls take ~2.4 s)
         refused_at_once(&g, &tr, "before the bound");
-        *lock(&g.skew) = DEADLINE + Duration::from_secs(16) + Duration::from_millis(100);
+        *lock(&g.skew) = DEADLINE + Duration::from_secs(20) + Duration::from_millis(100);
         assert_eq!(go(&g, &tr, &rel(&["/admin"])).unwrap().release_id, "r-1");
         assert_eq!(out(&g), (0, 0, 0));
         h.open(); // the 8 posts return late, after their reclaim
