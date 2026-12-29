@@ -4,7 +4,7 @@
     "type": "library",
     "license": "Apache-2.0",
     "keywords": ["security", "waf", "middleware", "psr-15", "laravel", "symfony", "wordpress", "ssrf", "sql-injection", "xss", "honeypot", "canary", "decoy", "appsec"],
-    "homepage": "https://xtarwall.com/security/",
+    "homepage": "https://xtarwall.com/defend/",
     "support": {
         "issues": "https://github.com/xtarwall/xdefend/issues",
         "source": "https://github.com/xtarwall/xdefend"

@@ -12,7 +12,7 @@ Gem::Specification.new do |s|
                   "with no proxy and no redirects, one deadline per call."
   s.authors = ["Xtarwall"]
   s.license = "Apache-2.0"
-  s.homepage = "https://github.com/xtarwall/xdefend/tree/main/ruby/console"
+  s.homepage = "https://xtarwall.com/defend/"
   s.files = Dir["lib/**/*.rb"] + ["README.md", "LICENSE", "NOTICE"]
   s.require_paths = ["lib"]
   s.required_ruby_version = ">= 3.1"

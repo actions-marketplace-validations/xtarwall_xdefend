@@ -6,7 +6,7 @@ events and decoy touches to your Xtarwall Shield console, pulls the console's si
 the answers whose signature verifies.
 
 Plain JavaScript, no dependencies, Web Crypto and `fetch`. One source file (`console.js`) plus a re-exporting
-`index.js`. Licence: Apache-2.0. Homepage: <https://xtarwall.com/security/>.
+`index.js`. Licence: Apache-2.0. Homepage: <https://xtarwall.com/defend/>.
 
 ## Why a separate package
 

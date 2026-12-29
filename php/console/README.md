@@ -5,7 +5,7 @@ network code. `XDefend\Console\Reporter` sends signed, minimal rule-match events
 (mode, toggles, blocks, slams), applied only after their signature, time window and org verify;
 `XDefend\Console\DecoyReporter` sends signed decoy touch reports.
 
-Requires `xtarwall/xdefend` >= 0.1.12, PHP 8.2+ and ext-curl. Usage, caps, the shared-store behaviour under PHP-FPM
+Requires `xtarwall/xdefend` >= 0.1.13, PHP 8.2+ and ext-curl. Usage, caps, the shared-store behaviour under PHP-FPM
 and the note for long-running servers: the "Console reporting and slam" section of the core README
 (https://github.com/xtarwall/xdefend/blob/main/php/README.md).
 
