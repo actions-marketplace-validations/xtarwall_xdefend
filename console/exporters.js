@@ -1,6 +1,8 @@
 // @xtarwall/xdefend-console/exporters: opt-in network exporters for the guard's events (row 67). OFF by default: nothing
-// is sent unless you build an exporter and call push(ev) from your guard's onEvent. No dependencies (node:net, node:tls
-// and the global fetch of Node 20+).
+// is sent unless you build an exporter and call push(ev) from your guard's onEvent. No dependencies (node:net, node:tls,
+// node:http, node:https). Process-wide settings never widen egress or turn TLS checks off: the OTLP request uses its own
+// agent with no proxy (NODE_USE_ENV_PROXY / HTTP(S)_PROXY ignored) and rejectUnauthorized: true
+// (NODE_TLS_REJECT_UNAUTHORIZED=0 ignored).
 //
 //   createOtlpLogExporter({ endpoint })  OpenTelemetry logs, OTLP/HTTP JSON, POST to the exact endpoint you give
 //                                        (https://collector:4318/v1/logs). Redirects are refused.
@@ -20,6 +22,8 @@
 import { connect as tlsConnect } from "node:tls";
 import { connect as netConnect } from "node:net";
 import { hostname as osHostname } from "node:os";
+import { request as httpRequest, Agent as HttpAgent } from "node:http";
+import { request as httpsRequest, Agent as HttpsAgent } from "node:https";
 
 const LIMITS = Object.freeze({ maxQueue: [1, 100_000, 1000], batchSize: [1, 1000, 100], flushMs: [10, 60_000, 1000], timeoutMs: [100, 60_000, 5000] });
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
@@ -121,7 +125,18 @@ export function createOtlpLogExporter(opts = {}) {
     headers[k.toLowerCase()] = v;
   }
   const timeoutMs = clampInt(o.timeoutMs, LIMITS.timeoutMs);
-  const doFetch = typeof o.fetch === "function" ? o.fetch : globalThis.fetch;
+  // the default transport: node:http(s) with its OWN agent (no proxy, certificate always verified, nothing kept alive);
+  // the response body is never read (destroyed at the status line), so a collector cannot make us buffer a large body.
+  // A caller-supplied `fetch` (tests, a custom transport) is used as given.
+  const tlsUrl = u.protocol === "https:";
+  const agent = tlsUrl ? new HttpsAgent({ keepAlive: false, rejectUnauthorized: true, minVersion: "TLSv1.2" }) : new HttpAgent({ keepAlive: false });
+  const nodePost = (target, { headers: hd, body, signal }) => new Promise((resolve, reject) => {
+    const req = (tlsUrl ? httpsRequest : httpRequest)(u, { method: "POST", headers: { ...hd, "content-length": Buffer.byteLength(body) }, agent, rejectUnauthorized: true, signal });
+    req.once("response", (res) => { const status = res.statusCode; res.destroy(); resolve({ status, arrayBuffer: async () => new ArrayBuffer(0) }); });
+    req.once("error", reject);
+    req.end(body);
+  });
+  const doFetch = typeof o.fetch === "function" ? o.fetch : nodePost;
   const service = inert(o.serviceName || "xdefend", 128) || "xdefend";
   const url = u.href;
   const attr = (k, v) => ({ key: k, value: typeof v === "number" ? (Number.isInteger(v) ? { intValue: String(v) } : { doubleValue: v }) : typeof v === "boolean" ? { boolValue: v } : { stringValue: inert(v, 1024) } });

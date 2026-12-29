@@ -6,7 +6,8 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { createServer as createTlsServer } from "node:tls";
-import { spawnSync } from "node:child_process";
+import { spawnSync, spawn } from "node:child_process";
+import { createServer as createHttpsServer } from "node:https";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -162,3 +163,54 @@ test("formatters see the cut reportPath, never the raw path with a path paramete
     assert.equal(seen.at(-1), "/admin-old");
   } finally { srv.close(); }
 });
+
+// REVIEW-XD-PR130 LOW: the JS OTLP exporter ignores process-wide proxy and TLS settings (egress only to the endpoint,
+// TLS always verified). Run in a child process with the environment under test.
+const EXPORTERS = new URL("../exporters.js", import.meta.url).href;
+function childPush(endpoint, env) {
+  const code = `import { createOtlpLogExporter } from ${JSON.stringify(EXPORTERS)};
+    const errs = []; const x = createOtlpLogExporter({ endpoint: process.argv[1], timeoutMs: 2000, onError: (e) => errs.push(String(e.message)) });
+    x.push({ type: "decoy_hit", path: "/", timestamp: 1767000000000 }); await x.flush();
+    console.log(JSON.stringify({ stats: x.stats, errs }));`;
+  return new Promise((resolve) => {
+    const c = spawn(process.execPath, ["--input-type=module", "-e", code, endpoint], { env: { ...process.env, NO_PROXY: "", no_proxy: "", ...env } });
+    let out = "";
+    const kill = setTimeout(() => c.kill("SIGKILL"), 8000);
+    c.stdout.on("data", (d) => { out += d; });
+    c.on("close", () => { clearTimeout(kill); try { resolve(JSON.parse(out.trim().split("\n").pop())); } catch { resolve({ out }); } });
+  });
+}
+
+test("OTLP: NODE_USE_ENV_PROXY + HTTP(S)_PROXY never reroute the export (egress only to the endpoint)", async () => {
+  let proxied = 0, direct = 0;
+  const proxy = createServer((req, res) => { proxied++; res.end("{}"); });
+  proxy.on("connect", (req, sock) => { proxied++; sock.end("HTTP/1.1 502 Bad Gateway\r\n\r\n"); });
+  const pp = await listen(proxy);
+  const srv = createServer((req, res) => { req.resume(); req.on("end", () => { direct++; res.end("{}"); }); });
+  const port = await listen(srv);
+  try {
+    const r = await childPush(`http://127.0.0.1:${port}/v1/logs`, { NODE_USE_ENV_PROXY: "1", HTTP_PROXY: `http://127.0.0.1:${pp}`, HTTPS_PROXY: `http://127.0.0.1:${pp}`, http_proxy: `http://127.0.0.1:${pp}`, https_proxy: `http://127.0.0.1:${pp}` });
+    assert.equal(proxied, 0, JSON.stringify(r));
+    assert.equal(direct, 1, JSON.stringify(r));
+    assert.equal(r.stats.sent, 1);
+  } finally { proxy.closeAllConnections?.(); srv.closeAllConnections?.(); proxy.close(); srv.close(); }
+});
+
+test("OTLP: NODE_TLS_REJECT_UNAUTHORIZED=0 never turns certificate checks off", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "xd-otlp-"));
+  try {
+    const r0 = spawnSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1", "-keyout", join(dir, "k.pem"), "-out", join(dir, "c.pem")], { encoding: "utf8" });
+    if (r0.status !== 0) { t.skip("openssl not available"); return; }
+    let got = 0;
+    const srv = createHttpsServer({ key: readFileSync(join(dir, "k.pem")), cert: readFileSync(join(dir, "c.pem")) }, (req, res) => { got++; req.resume(); res.end("{}"); });
+    srv.on("tlsClientError", () => {});
+    const port = await listen(srv);
+    try {
+      const r = await childPush(`https://127.0.0.1:${port}/v1/logs`, { NODE_TLS_REJECT_UNAUTHORIZED: "0" });
+      assert.equal(got, 0, JSON.stringify(r));
+      assert.equal(r.stats.failed, 1);
+      assert.ok(r.errs.length >= 1 && !/SECRET/.test(r.errs[0]));
+    } finally { srv.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
