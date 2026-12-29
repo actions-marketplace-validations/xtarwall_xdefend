@@ -458,8 +458,11 @@ public sealed partial class XDefend
         List<RulesT.Rule> active = rules;
         if (st.off.Count != 0)
         {
+            // a rising block rule's ids are exempt from the console's disable list in BOTH modes, as slammed rules are (W13U-x5d)
+            HashSet<string> rbAll = RisingCore.BlockIds(st.rising, allowBlock);
             active = new List<RulesT.Rule>();
-            foreach (RulesT.Rule x in rules) if (!st.off.Contains(x.id) || sr.Contains(x.id)) active.Add(x);
+            foreach (RulesT.Rule x in rules)
+                if (!st.off.Contains(x.id) || sr.Contains(x.id) || (rbAll != null && rbAll.Contains(x.id))) active.Add(x);
         }
         bool isViews = info.body is BodyViews && inspectBody;
         BodyViews bvw = isViews ? (BodyViews)info.body : null;

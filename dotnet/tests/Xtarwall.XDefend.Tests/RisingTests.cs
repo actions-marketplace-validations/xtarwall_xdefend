@@ -25,7 +25,8 @@ public class RisingTests
         var l = ConformanceTests.O(c.get("limits"));
         Assert.Equal(RisingCore.MAX, (int)(double)l.get("maxRules"));
         Assert.Equal(RisingCore.ID_MAX, (int)(double)l.get("maxIdLength"));
-        Assert.Equal(ConformanceTests.S(l.get("idPattern")), RisingCore.ID_PATTERN);
+        Assert.Equal(RisingCore.TAGS_MAX, (int)(double)l.get("maxTagsPerRequest"));
+        Assert.Equal(RisingCore.ID_PATTERN, ConformanceTests.S(l.get("idPattern")));
         Assert.True(ConformanceTests.L(c.get("parse")).Count >= 10 && ConformanceTests.L(c.get("decide")).Count >= 8, "rising-cases.json too small");
     }
 
@@ -66,7 +67,10 @@ public class RisingTests
             if (op != null && ConformanceTests.S(op.get("mode")) == "block") o.Mode(Mode.Block);
             if (op != null && op.get("allowBlock") is bool ab && !ab) o.AllowBlock(false);
             XDefend g = XDefend.Create(o);
-            rep.sink.Apply(new Dictionary<string, object> { ["rising"] = ReporterTests.ToNet(d.get("rising")) });
+            var ans = new Dictionary<string, object> { ["rising"] = ReporterTests.ToNet(d.get("rising")) };
+            // the rules the org switched off in its console (W13U-x5F)
+            if (d.get("disable") != null) ans["disable"] = ReporterTests.ToNet(d.get("disable"));
+            rep.sink.Apply(ans);
             Decision dec = g.Decide(Info.Of(ConformanceTests.S(rq.get("method")), ConformanceTests.S(rq.get("url")))
                 .Header("user-agent", ConformanceTests.S(d0.get("userAgent"))).Ip(ConformanceTests.S(d0.get("ip"))));
             int status = dec.Respond == null ? 200 : dec.Respond.Status;

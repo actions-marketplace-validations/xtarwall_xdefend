@@ -40,6 +40,8 @@ public static class RisingCore
     public const int MAX = 64;
     /// <summary>An id longer than this is ignored (the console's column).</summary>
     public const int ID_MAX = 64;
+    /// <summary>The most rising tags (extra events) one matched request gets: the first ones, in list order.</summary>
+    public const int TAGS_MAX = 8;
     /// <summary>The brain's rising rule id pattern.</summary>
     public const string ID_PATTERN = "^g2\\.v1\\.[a-z0-9](?:[a-z0-9-]{0,78}[a-z0-9])?$";
     // the same pattern anchored at the very end (.NET's '$' also matches before a final line feed)
@@ -90,6 +92,7 @@ public static class RisingCore
                 @out.Add(x.Id);
                 break;
             }
+            if (@out.Count == TAGS_MAX) break;
         }
         return @out;
     }
