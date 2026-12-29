@@ -108,90 +108,85 @@ func wholeOf(v any) (int64, bool) {
 	return 0, false
 }
 
-// tripRowOf maps one row through the allow-list (anything else is dropped): every field type-checked and length-capped
-// (in code points), the path cut by tripPathOnly, sessionSha 64 lower-case hex; a non-object row or a bad field refuses.
-func tripRowOf(x any, i int) (tripRow, error) {
+// tripCutRunes is s cut to at most n code points (by byte index, so it stops at n and never rewrites the bytes).
+func tripCutRunes(s string, n int) string {
+	i := 0
+	for k := 0; k < n && i < len(s); k++ {
+		_, w := utf8.DecodeRuneInString(s[i:])
+		i += w
+	}
+	return s[:i]
+}
+
+// tripRowOf maps one row through the allow-list (anything else is dropped), sessionSha 64 lower-case hex. W13U-x6G
+// (AUTO-SEC W13UX6 4-5): the attacker-controlled strings (method, path, userAgent, user) are cut to their caps by code
+// point, never refused; the path first gets touchPath's req.path handling (cut from its first ';', then tripPathOnly). A
+// row still malformed after that (not an object, a bad at/ip/sessionSha/status/bytes/provenance, a string field of the
+// wrong type) is !ok: the caller drops it alone and counts it, so one hostile request never blocks the release.
+func tripRowOf(x any) (tripRow, bool) {
 	m, ok := x.(map[string]any)
 	if !ok {
-		return tripRow{}, refusedBeforeSending(fmt.Sprintf("rows[%d] must be an object", i))
+		return tripRow{}, false
 	}
-	bad := func(k, want string) error {
-		return refusedBeforeSending(fmt.Sprintf("rows[%d].%s must be %s", i, k, want))
-	}
-	text := func(k string, required bool) (*string, error) {
-		v, present := m[k]
-		if (!present || v == nil) && !required {
-			return nil, nil
+	good := true
+	required := func(k string) string {
+		s, ok := m[k].(string)
+		if !ok || s == "" || utf8.RuneCountInString(s) > tripRowCaps[k] {
+			good = false
 		}
-		s, ok := v.(string)
-		if !ok || (required && s == "") || utf8.RuneCountInString(s) > tripRowCaps[k] {
-			return nil, bad(k, fmt.Sprintf("a string of at most %d characters", tripRowCaps[k]))
-		}
-		return &s, nil
+		return s
 	}
-	whole := func(k string, hi int64) (*int64, error) {
+	str := func(k string) (string, bool) {
 		v, present := m[k]
 		if !present || v == nil {
-			return nil, nil
+			return "", false
+		}
+		s, ok := v.(string)
+		if !ok {
+			good = false
+		}
+		return s, ok
+	}
+	cut := func(k string) *string {
+		s, ok := str(k)
+		if !ok {
+			return nil
+		}
+		s = tripCutRunes(s, tripRowCaps[k])
+		return &s
+	}
+	whole := func(k string, hi int64) *int64 {
+		v, present := m[k]
+		if !present || v == nil {
+			return nil
 		}
 		n, ok := wholeOf(v)
 		if !ok || n < 0 || n > hi {
-			return nil, bad(k, fmt.Sprintf("a whole number 0..%d or null", hi))
+			good = false
+			return nil
 		}
-		return &n, nil
+		return &n
 	}
-	var e tripRow
-	var err error
-	var at, ip *string
-	if at, err = text("at", true); err != nil {
-		return e, err
-	}
-	if ip, err = text("ip", true); err != nil {
-		return e, err
-	}
-	e.At, e.IP = *at, *ip
-	if e.Method, err = text("method", false); err != nil {
-		return e, err
-	}
-	if v, present := m["path"]; present && v != nil {
-		s, ok := v.(string)
-		if !ok {
-			return e, bad("path", "a string or null")
-		}
-		p := tripPathOnly(s)
-		if utf8.RuneCountInString(p) > tripRowCaps["path"] {
-			return e, bad("path", fmt.Sprintf("at most %d characters", tripRowCaps["path"]))
-		}
+	e := tripRow{At: required("at"), IP: required("ip"), Method: cut("method"), Status: whole("status", 999), Bytes: whole("bytes", 1e15),
+		UserAgent: cut("userAgent"), User: cut("user"), Provenance: "trip_buffer"}
+	if s, ok := str("path"); ok {
+		p := tripCutRunes(tripPathOnly(strings.SplitN(s, ";", 2)[0]), tripRowCaps["path"])
 		e.Path = &p
 	}
-	if e.Status, err = whole("status", 999); err != nil {
-		return e, err
-	}
-	if e.Bytes, err = whole("bytes", 1e15); err != nil {
-		return e, err
-	}
-	if e.UserAgent, err = text("userAgent", false); err != nil {
-		return e, err
-	}
-	if e.User, err = text("user", false); err != nil {
-		return e, err
-	}
-	if v, present := m["sessionSha"]; present && v != nil {
-		s, ok := v.(string)
-		if !ok || !hex64Re.MatchString(s) {
-			return e, bad("sessionSha", "64 lower-case hex characters or null")
+	if s, ok := str("sessionSha"); ok {
+		if !hex64Re.MatchString(s) {
+			good = false
 		}
 		e.SessionSha = &s
 	}
-	e.Provenance = "trip_buffer"
 	if v, present := m["provenance"]; present && v != nil {
 		s, _ := v.(string)
 		if s != "trip_buffer" && s != "customer_logs" {
-			return e, bad("provenance", "trip_buffer or customer_logs")
+			good = false
 		}
 		e.Provenance = s
 	}
-	return e, nil
+	return e, good
 }
 
 var tripRawParamRe = regexp.MustCompile(`(?i);|%(?:25)*3b`)
@@ -268,51 +263,52 @@ func refusedBeforeSending(why string) error {
 	return errors.New("console reporter: trip release refused before sending: " + why)
 }
 
-func (r *Reporter) tripReleaseBody(rel TripRelease) ([]byte, error) {
+func (r *Reporter) tripReleaseBody(rel TripRelease) ([]byte, int, error) {
 	if strings.ToLower(rel.OrgID) != r.org {
-		return nil, refusedBeforeSending("orgId is not this reporter's organization")
+		return nil, 0, refusedBeforeSending("orgId is not this reporter's organization")
 	}
 	if !uuidRe.MatchString(rel.BufferID) {
-		return nil, refusedBeforeSending("bufferId must be a lower-case uuid")
+		return nil, 0, refusedBeforeSending("bufferId must be a lower-case uuid")
 	}
 	t := rel.Trip
 	if t.Seq < 1 || t.Seq > maxSafeInt {
-		return nil, refusedBeforeSending("trip.seq must be a whole number of at least 1")
+		return nil, 0, refusedBeforeSending("trip.seq must be a whole number of at least 1")
 	}
 	if t.Action != "defend.incident_opened" && t.Action != "decoy.tripped" {
-		return nil, refusedBeforeSending("trip.action must be defend.incident_opened or decoy.tripped")
+		return nil, 0, refusedBeforeSending("trip.action must be defend.incident_opened or decoy.tripped")
 	}
 	if !hex64Re.MatchString(t.SourceKeySha256) {
-		return nil, refusedBeforeSending("trip.sourceKeySha256 must be 64 hex characters")
+		return nil, 0, refusedBeforeSending("trip.sourceKeySha256 must be 64 hex characters")
 	}
 	if t.Source.IP == "" {
-		return nil, refusedBeforeSending("trip.source.ip must be an address")
+		return nil, 0, refusedBeforeSending("trip.source.ip must be an address")
 	}
 	if t.Source.ASN != nil && (*t.Source.ASN > maxSafeInt || *t.Source.ASN < -maxSafeInt) {
-		return nil, refusedBeforeSending("trip.source.asn must be a whole number or null")
+		return nil, 0, refusedBeforeSending("trip.source.asn must be a whole number or null")
 	}
 	if rel.Rows == nil {
-		return nil, refusedBeforeSending("rows must be an array")
+		return nil, 0, refusedBeforeSending("rows must be an array")
 	}
 	if len(rel.Rows) > tripRowMax {
-		return nil, refusedBeforeSending(fmt.Sprintf("at most %d rows per release", tripRowMax))
+		return nil, 0, refusedBeforeSending(fmt.Sprintf("at most %d rows per release", tripRowMax))
 	}
-	rows := make([]tripRow, len(rel.Rows))
-	for i, x := range rel.Rows {
-		e, err := tripRowOf(x, i)
-		if err != nil {
-			return nil, err
+	rows := make([]tripRow, 0, len(rel.Rows))
+	dropped := 0 // W13U-x6G: malformed rows, dropped alone
+	for _, x := range rel.Rows {
+		if e, ok := tripRowOf(x); ok {
+			rows = append(rows, e)
+		} else {
+			dropped++
 		}
-		rows[i] = e
 	}
 	b, err := marshal(tripReleaseBody{V: 1, OrgID: r.org, Kind: "trip_release", BufferID: rel.BufferID, Trip: t, Rows: rows})
 	if err != nil {
-		return nil, refusedBeforeSending(err.Error())
+		return nil, 0, refusedBeforeSending(err.Error())
 	}
 	if len(b) > tripReleaseMaxBytes {
-		return nil, refusedBeforeSending(fmt.Sprintf("too big (%d bytes, at most %d)", len(b), tripReleaseMaxBytes))
+		return nil, 0, refusedBeforeSending(fmt.Sprintf("too big (%d bytes, at most %d)", len(b), tripReleaseMaxBytes))
 	}
-	return b, nil
+	return b, dropped, nil
 }
 
 // retryAfterSeconds: the 429 answer's retryAfterSeconds, else Retry-After, else 1 (1 to 60).
@@ -367,14 +363,23 @@ func (r *Reporter) verifiedAnswer(h http.Header, body []byte) map[string]any {
 // (Options.TripReleaseDeadline, default 120 s): the queue wait, each attempt with its body read (run on its own
 // goroutine, so a RoundTripper that ignores the context cannot hold it) and every 429 backoff; at most 8 releases and
 // 8,000,000 body bytes outstanding per reporter (past either it returns an error at once).
-func (r *Reporter) TripRelease(rel TripRelease) (string, error) {
+// It returns the release id and how many malformed rows were dropped (W13U-x6G).
+func (r *Reporter) TripRelease(rel TripRelease) (string, int, error) {
 	if !r.tripRelease {
-		return "", errors.New("console reporter: trip release is off (set Options.TripRelease to send TripBuffer releases)")
+		return "", 0, errors.New("console reporter: trip release is off (set Options.TripRelease to send TripBuffer releases)")
 	}
-	body, err := r.tripReleaseBody(rel)
+	body, dropped, err := r.tripReleaseBody(rel)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
+	id, err := r.tripReleaseSend(rel, body)
+	if err != nil {
+		return "", 0, err
+	}
+	return id, dropped, nil
+}
+
+func (r *Reporter) tripReleaseSend(rel TripRelease, body []byte) (string, error) {
 	r.relCountMu.Lock()
 	if r.relOut+1 > tripReleaseMaxOutstanding || r.relOutBytes+len(body) > tripReleaseMaxOutstandingBytes {
 		r.relCountMu.Unlock()
