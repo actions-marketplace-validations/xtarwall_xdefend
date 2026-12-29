@@ -83,10 +83,15 @@ T::test('identity list: response events map to AVAD class response (avad-l2-l3 v
 });
 
 T::test('identity list: response feed rows match the feeds.js golden', static function (): void {
-    $rows = json_decode((string) file_get_contents(XDEFEND_REPO . '/python/tests/fixtures/response_feed_golden.json'), true, 512, JSON_THROW_ON_ERROR);
+    $raw = (string) file_get_contents(XDEFEND_REPO . '/python/tests/fixtures/response_feed_golden.json');
+    $rows = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+    $objs = json_decode($raw, false, 512, JSON_THROW_ON_ERROR);
     T::ok(count($rows) >= 8, 'golden read whole');
     foreach ($rows as $i => $r) {
         $ev = $r['ev'];
+        foreach (['ocsf' => 'toOcsf', 'ecs' => 'toEcs', 'siem' => 'toSiemEvent'] as $k => $fn) { // byte for byte, nested key order and {} included
+            T::eq(json_encode($objs[$i]->$k, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), json_encode(Feeds::$fn($ev), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), "row $i $k bytes");
+        }
         T::eq('high', Feeds::feedSeverity($ev), "row $i");
         T::eq($r['message'], Feeds::describeFeedEvent($ev), "row $i");
         foreach (['ocsf' => Feeds::toOcsf($ev), 'ecs' => Feeds::toEcs($ev), 'siem' => Feeds::toSiemEvent($ev)] as $k => $got) {
@@ -116,6 +121,21 @@ T::test('identity list: JSON and header traps match JavaScript', static function
     $body = '{"orgId":"org-1","issuedAt":' . $ts . ',"identities":[]}';
     T::eq(['ok' => true, 'applied' => 0], $lst->applySignedOrder($body, "\u{00A0}\u{FEFF}" . il_sign($key, $ts, $body) . "\u{3000}\f"), 'the JS whitespace set is trimmed');
     T::eq(['ok' => false, 'reason' => 'bad_signature'], $lst->applySignedOrder($body, il_sign($key, $ts + 1, $body) . "\0"), 'a NUL is not whitespace');
+    // a forked worker's in-memory list takes a fresh origin unless one was given (AUTO-SEC 8; pcntl is not in php -n)
+    $mem = IdentityList::create();
+    $named = IdentityList::create(['originId' => 'worker-1']);
+    $o0 = $mem->origin();
+    foreach ([$mem, $named] as $x) {
+        (new \ReflectionProperty($x, 'pid'))->setValue($x, -1);
+    }
+    T::ok($mem->origin() !== $o0, 'fresh origin after a fork');
+    T::eq('worker-1', $named->origin());
+    // a local catch never evicts a live console entry (AUTO-SEC 15)
+    $start = 1767000000000;
+    $full = IdentityList::create(['maxEntries' => 1, 'orgId' => 'org-1', 'orderKey' => $key, 'now' => static fn () => $start]);
+    $ob = '{"orgId":"org-1","issuedAt":1767000000,"identities":[{"token":"' . str_repeat('b', 64) . '","ttlSeconds":60}]}';
+    T::eq(['ok' => true, 'applied' => 1], $full->applySignedOrder($ob, il_sign($key, 1767000000, $ob)));
+    T::ok(!$full->add(str_repeat('a', 64), 600) && $full->has(str_repeat('b', 64)));
     foreach ([['orderKey' => 'short'], ['originId' => 'bad origin'], ['orgId' => ''], ['bogus' => 1]] as $bad) {
         try {
             IdentityList::create($bad);
@@ -169,6 +189,14 @@ T::test('identity list: in the shared store every worker (a new object per reque
     $again = IdentityList::create(['sharedState' => ['dir' => $dir, 'namespace' => 'full']]);
     T::eq(IdentityList::SHARED_MAX_ENTRIES, $again->size(), 'the cap is kept and the record written');
     T::ok($again->has(hash('sha256', 't' . IdentityList::SHARED_MAX_ENTRIES)), 'the newest catch made room');
+    $t0 = hrtime(true);
+    for ($i = 0; $i < 20; $i++) {
+        $again->hasAny([hash('sha256', "t$i"), str_repeat('f', 64)]);
+    }
+    echo '     (one identity check on a full shared list: ' . round((hrtime(true) - $t0) / 20 / 1e6, 2) . " ms)\n";
+    // the record lives as long as its latest entry (APCu TTL, AUTO-SEC 13)
+    $rec = json_decode((string) file_get_contents(glob("$dir/*full*identity-list.json")[0] ?? glob("$dir/*identity-list.json")[0]), true);
+    T::ok(($rec['x'] ?? 0) >= 86000, 'record TTL covers the latest expiry: ' . json_encode($rec['x'] ?? null));
     // an unusable record never throws into the guard: the list reads as empty (onError told)
     foreach (glob("$dir/*identity-list.json") ?: [] as $f) {
         file_put_contents($f, '{not json');

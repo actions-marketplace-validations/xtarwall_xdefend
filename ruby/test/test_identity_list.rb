@@ -98,6 +98,16 @@ class TestIdentityList < Minitest::Test
     body = "{\"orgId\":\"org-1\",\"issuedAt\":#{ts},\"identities\":[]}"
     assert_equal({ "ok" => true, "applied" => 0 }, lst.apply_signed_order(body, " ﻿#{sign(KEY_O, ts, body)}　"))
     assert_equal({ "ok" => false, "reason" => "bad_signature" }, lst.apply_signed_order(body, "#{sign(KEY_O, ts + 1, body)}\0"))
+    refute_includes lst.inspect, KEY_O
+    refute_includes lst.to_s, KEY_O
+    # a local catch never evicts a live console entry (AUTO-SEC-W13M 15)
+    clock = [CASES["startMs"]]
+    full = XDefend.create_identity_list(max_entries: 1, org_id: "org-1", order_key: KEY_O, now: -> { clock[0] })
+    s = CASES["startMs"] / 1000
+    ob = "{\"orgId\":\"org-1\",\"issuedAt\":#{s},\"identities\":[{\"token\":\"#{'b' * 64}\",\"ttlSeconds\":60}]}"
+    assert_equal({ "ok" => true, "applied" => 1 }, full.apply_signed_order(ob, sign(KEY_O, s, ob)))
+    refute full.add("a" * 64, 600)
+    assert full.has?("b" * 64)
     assert_raises(ArgumentError) { XDefend.create_identity_list(order_key: "short") }
     assert_raises(ArgumentError) { XDefend.create_identity_list(origin_id: "bad origin") }
   end

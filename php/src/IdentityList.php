@@ -71,6 +71,8 @@ final class IdentityList
     private ?int $lastOrderAt = null;
     private int $generation = 0;
     private ?SharedState $store;
+    /** the process that made this list (an in-memory list in a forked CLI worker takes a fresh origin, AUTO-SEC 8) */
+    private int $pid;
     /** @var callable|null */
     private $onError;
 
@@ -118,6 +120,7 @@ final class IdentityList
         $this->orgId = $org;
         $this->originGiven = $origin !== null;
         $this->origin = $origin ?? self::randomOrigin();
+        $this->pid = (int) getmypid();
         $this->store = SharedState::fromOption($o['sharedState'] ?? null);
         if ($this->store !== null) {
             $this->store->setReporter(fn (\Throwable $e) => $this->tell($e));
@@ -158,7 +161,10 @@ final class IdentityList
         }
         return $this->tx(function () use ($token, $ttlSeconds): bool {
             $t = $this->t();
-            $this->entry($token, $t);
+            if (!$this->entry($token, $t, true)) {
+                $this->tell(new \RuntimeException('identity list: full of live console entries; a local catch never evicts one (not added)'));
+                return false;
+            }
             $d = $this->tombs[$token] ?? null;
             $e = &$this->entries[$token];
             $e[0] = max($e[0], $t + $this->ttlOf($ttlSeconds) * 1000);
@@ -183,6 +189,31 @@ final class IdentityList
                     return true;
                 }
                 unset($this->entries[$token]); // expired: gone from this copy (as identity-list.js has())
+                return false;
+            }, false);
+        } catch (\Throwable $e) {
+            $this->tell($e);
+            return false;
+        }
+    }
+
+    /** true when any of $tokens is on the list: ONE read of the shared store for all of them (the guard's identityOf
+     *  check, AUTO-SEC-W13M 16). Never throws. */
+    public function hasAny(array $tokens): bool
+    {
+        $tokens = array_values(array_filter($tokens, static fn ($x) => self::isToken($x)));
+        if ($tokens === []) {
+            return false;
+        }
+        try {
+            return $this->tx(function () use ($tokens): bool {
+                $t = $this->t();
+                foreach ($tokens as $k) {
+                    $e = $this->entries[$k] ?? null;
+                    if ($e !== null && self::expiry($e) > $t) {
+                        return true;
+                    }
+                }
                 return false;
             }, false);
         } catch (\Throwable $e) {
@@ -436,7 +467,7 @@ final class IdentityList
                 }
                 $this->lastOrderAt = $ts;
                 return ['ok' => true, 'applied' => count($take)];
-            }, true);
+            }, true, ['ok' => false, 'reason' => 'store'], 250000000);
         } catch (\Throwable $e) {
             return ['ok' => false, 'reason' => 'error'];
         }
@@ -449,9 +480,16 @@ final class IdentityList
      * exclusive lock and written back. The store failing = $fn runs over the state this request already holds and the
      * change stays in this request (onError told): fail open.
      */
-    private function tx(callable $fn, bool $write)
+    private function tx(callable $fn, bool $write, $failed = null, int $budgetNs = SharedState::DECOY_LOCK_BUDGET_NS)
     {
         if ($this->store === null) {
+            $pid = (int) getmypid();
+            if ($pid !== $this->pid) { // forked (pcntl_fork, Swoole workers): each worker its own origin unless given
+                $this->pid = $pid;
+                if (!$this->originGiven) {
+                    $this->origin = self::randomOrigin();
+                }
+            }
             return $fn();
         }
         if (!$write) {
@@ -476,19 +514,37 @@ final class IdentityList
                 }
                 $done = true;
                 return $this->export();
-            }, SharedState::DECOY_LOCK_BUDGET_NS);
+            }, $budgetNs);
+            $stored = true;
         } catch (\Throwable $e) {
             $this->tell($e);
+            $stored = false;
         }
         if ($err !== null) {
             throw $err;
+        }
+        if (!$stored && $failed !== null) {
+            return $failed; // AUTO-SEC-W13M 14: a change the store did not keep is reported as not made (add, orders)
         }
         return $done ? $out : $fn();
     }
 
     private function export(): array
     {
-        return ['il' => ['origin' => $this->origin, 'generation' => $this->generation, 'orderAt' => $this->lastOrderAt,
+        $t = $this->t();
+        $last = 0;
+        foreach ($this->entries as $e) {
+            $last = max($last, self::expiry($e));
+        }
+        foreach ($this->tombs as $x) {
+            $last = max($last, $x[1]);
+        }
+        $left = max(0, ($last - $t) / 1000);
+        if ($this->lastOrderAt !== null) {
+            $left = max($left, 2 * self::LIMITS['orderSkewSeconds']); // the replay watermark outlives the skew window
+        }
+        // 'x' = seconds the record must live (SharedState::ttl: the APCu TTL), AUTO-SEC-W13M 13
+        return ['x' => (int) ceil($left), 'il' => ['origin' => $this->origin, 'generation' => $this->generation, 'orderAt' => $this->lastOrderAt,
             'e' => $this->entries === [] ? new \stdClass() : $this->entries, 't' => $this->tombs === [] ? new \stdClass() : $this->tombs]];
     }
 
@@ -576,35 +632,45 @@ final class IdentityList
         }
     }
 
-    private function makeRoom($t): void
+    /** at the cap the soonest expiry makes room; for a local catch never an entry the console's order holds
+     *  (AUTO-SEC-W13M 15): false = no room */
+    private function makeRoom($t, bool $local = false): bool
     {
         if (count($this->entries) < $this->maxEntries) {
-            return;
+            return true;
         }
         $this->purge($t);
         if (count($this->entries) < $this->maxEntries) {
-            return;
+            return true;
         }
         $worst = null;
         $w = INF;
         foreach ($this->entries as $k => $e) {
+            if ($local && $e[2] > $t) {
+                continue;
+            }
             $x = self::expiry($e);
             if ($x < $w) {
                 $w = $x;
                 $worst = $k;
             }
         }
-        if ($worst !== null) {
-            unset($this->entries[$worst]);
+        if ($worst === null) {
+            return false;
         }
+        unset($this->entries[$worst]);
+        return true;
     }
 
-    private function entry(string $token, $t): void
+    private function entry(string $token, $t, bool $local = false): bool
     {
         if (!isset($this->entries[$token])) {
-            $this->makeRoom($t);
+            if (!$this->makeRoom($t, $local)) {
+                return false;
+            }
             $this->entries[$token] = [0, 0, 0];
         }
+        return true;
     }
 
     private function tomb(string $token, $at, $until, $t): void

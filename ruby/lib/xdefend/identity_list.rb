@@ -1,7 +1,6 @@
 # frozen_string_literal: true
 
 require "json"
-require "openssl"
 require "securerandom"
 
 module XDefend
@@ -125,6 +124,12 @@ module XDefend
       FORMAT
     end
 
+    # never shows the order key (or the tokens): origin and counts only
+    def inspect
+      "#<XDefend::IdentityList origin=#{@origin} entries=#{@entries.size} releases=#{@tombs.size} max_entries=#{@max_entries}>"
+    end
+    alias to_s inspect
+
     # this list's origin id: its snapshots carry it and load takes only its own
     def origin
       forked
@@ -138,7 +143,9 @@ module XDefend
 
       sync do
         t = @now.call
-        e = entry(token, t)
+        e = entry(token, t, local: true)
+        next false if e.nil? # full of live console entries: a local catch never evicts one
+
         d = @tombs[token]
         e[0] = [e[0], t + (ttl_of(ttl_seconds) * 1000)].max
         e[1] = [e[1], t, d ? d[0] + 1 : 0].max
@@ -322,7 +329,7 @@ module XDefend
       now_s = (sync { @now.call } / 1000).floor
       return { "ok" => false, "reason" => "stale" } if (now_s - ts).abs > LIMITS["order_skew_seconds"]
 
-      want = OpenSSL::HMAC.hexdigest("SHA256", @order_key.b, "#{m[1]}.".b + body.b)
+      want = Identity.hash_identity(@order_key, "#{m[1]}.#{body}") # HMAC-SHA-256 over the UTF-8 bytes (no openssl in the core gem)
       return { "ok" => false, "reason" => "bad_signature" } unless IdentityList.same_hex?(want, m[2])
 
       j = begin
@@ -402,21 +409,27 @@ module XDefend
       @tombs.delete_if { |_, x| x[1] <= t }
     end
 
-    def make_room(t)
-      return if @entries.size < @max_entries
+    # at the cap the soonest expiry makes room; for a local catch (local: true) never an entry the console's order
+    # holds (AUTO-SEC-W13M 15): false = no room
+    def make_room(t, local = false)
+      return true if @entries.size < @max_entries
 
       purge(t)
-      return if @entries.size < @max_entries
+      return true if @entries.size < @max_entries
 
-      worst = @entries.min_by { |_, e| expiry(e) }
-      @entries.delete(worst[0]) if worst
+      pool = local ? @entries.reject { |_, e| e[2] > t } : @entries
+      worst = pool.min_by { |_, e| expiry(e) }
+      return false unless worst
+
+      @entries.delete(worst[0])
+      true
     end
 
-    def entry(token, t)
+    def entry(token, t, local: false)
       e = @entries[token]
       return e if e
+      return nil unless make_room(t, local)
 
-      make_room(t)
       @entries[token] = [0, 0, 0]
     end
 

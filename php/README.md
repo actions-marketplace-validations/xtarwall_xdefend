@@ -424,7 +424,11 @@ $list->applySignedOrder($rawBody, $header); // ['ok' => true, 'applied' => n] or
   A record is capped at 256 KB, so a list in the store holds at most `IdentityList::SHARED_MAX_ENTRIES` (1000) tokens
   and as many releases (`maxEntries` above that is lowered, `onError` told). The store failing (busy past its lock budget,
   an unusable record) fails open: the change is kept in that request only, `onError` is told, and an unusable record
-  reads as empty until the next write replaces it. Under plain CLI (RoadRunner, Swoole, workers, tests) there is no
+  reads as empty until the next write replaces it; a catch the store did not keep returns false (no quarantine event)
+  and an order it did not keep returns `reason: store`, so your console sends it again. The record lives as long as its
+  latest entry or release (and at least 600 s after an order, so a replay stays refused). One identity check on a full
+  shared list costs about 0.9 ms (one read for every token `identityOf` returns). A local catch never pushes out an
+  identity your console's order holds: at the cap it is refused and `onError` told. Under plain CLI (RoadRunner, Swoole, workers, tests) there is no
   store unless you ask for one, and the list is that process's own, in memory.
 - **Quarantine** puts the keyed hash of the request that itself touched a decoy route, presented a canary or read a
   honey record on the list for `seconds` (default 3600; the list caps it). It needs `'quarantineIdentity'` (its own

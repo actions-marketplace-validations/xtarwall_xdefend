@@ -75,6 +75,26 @@ final class Identity
     /** hit() against a shared IdentityList (or any object with has()): the same scan, the same cap */
     public static function hitList($v, object $list): bool
     {
+        if ($list instanceof IdentityList) { // one store read for every token; non-tokens never reach the store
+            if (is_string($v)) {
+                return $list->hasAny([$v]);
+            }
+            if (!is_array($v) && !($v instanceof \stdClass)) {
+                return false;
+            }
+            $want = [];
+            $seen = 0;
+            foreach ($v as $x) {
+                if ($seen >= self::IDENTITY_SCAN_CAP) {
+                    break;
+                }
+                $seen++;
+                if (IdentityList::isToken($x)) {
+                    $want[] = $x;
+                }
+            }
+            return $list->hasAny($want);
+        }
         if (is_string($v)) {
             return $v !== '' && $list->has($v) === true;
         }
