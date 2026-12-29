@@ -17,6 +17,8 @@ import java.util.regex.Pattern;
 public final class Rising {
     /** the most rising rules a guard keeps from one answer */
     public static final int MAX = 64;
+    /** the most rising tags (extra events) one matched request gets: the first ones, in list order */
+    public static final int TAGS_MAX = 8;
     /** an id longer than this is ignored (the console's column) */
     public static final int ID_MAX = 64;
     /** the brain's rising rule id pattern */
@@ -76,7 +78,11 @@ public final class Rising {
     static List<String> tags(List<Rule> rising, String id) {
         if (rising.isEmpty()) return Collections.emptyList();
         List<String> out = new ArrayList<>();
-        for (Rule x : rising) if (x.match.contains(id)) out.add(x.id);
+        for (Rule x : rising) {
+            if (!x.match.contains(id)) continue;
+            out.add(x.id);
+            if (out.size() == TAGS_MAX) break;
+        }
         return out;
     }
 

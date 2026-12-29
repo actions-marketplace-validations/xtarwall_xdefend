@@ -225,7 +225,9 @@ talks to the network. With a reporter set (`new Options().reporter(r)`):
 - rising rules (as guard.js and every port; `conformance/rising-cases.json` replayed whole in `RisingTest`): the
   `rising` list of a verified pull answer. A request a listed guard rule matches is reported once more under the rising
   rule id (`g2.v1.<slug>`). A rule whose action is exactly `block` also blocks it (403, observe mode too), never with
-  `allowBlock(false)`. Each pull replaces the list; a pull without the field, a value that is not a list, an id that
+  `allowBlock(false)`. A block rule also covers a guard rule the org switched off in the console, in observe and block
+  mode alike (as a slam does). One matched request gets at most 8 rising tags (`Rising.TAGS_MAX`, the first ones in the
+  list). Each pull replaces the list; a pull without the field, a value that is not a list, an id that
   does not fit `g2.v1.<slug>` (at most 64 characters) and guard rules this version does not ship all mean no rule.
   `guard.rising()` returns the rules in force.
 - `guard.slam()`, `guard.consoleDisabled()`, `guard.local()`, `guard.pull()` and `guard.drain(ms)` read and drive it.

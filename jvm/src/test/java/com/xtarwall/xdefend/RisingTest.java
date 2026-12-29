@@ -35,6 +35,7 @@ class RisingTest {
         Js.JsObject c = cases(), l = (Js.JsObject) c.get("limits");
         assertEquals(Rising.MAX, (int) (double) (Double) l.get("maxRules"));
         assertEquals(Rising.ID_MAX, (int) (double) (Double) l.get("maxIdLength"));
+        assertEquals(Rising.TAGS_MAX, (int) (double) (Double) l.get("maxTagsPerRequest"));
         assertEquals(l.get("idPattern"), Rising.ID_PATTERN);
         assertTrue(((List<?>) c.get("parse")).size() >= 10 && ((List<?>) c.get("decide")).size() >= 8, "rising-cases.json too small");
     }
@@ -71,6 +72,8 @@ class RisingTest {
             XDefend g = XDefend.create(o);
             Map<String, Object> ans = new LinkedHashMap<>();
             ans.put("rising", ReporterTest.toJava(d.get("rising")));
+            // the rules the org switched off in its console (W13U-x5F)
+            if (d.get("disable") != null) ans.put("disable", ReporterTest.toJava(d.get("disable")));
             rep.sink.apply(ans);
             Decision dec = g.decide(Info.of((String) rq.get("method"), (String) rq.get("url"))
                     .header("user-agent", (String) d0.get("userAgent")).ip((String) d0.get("ip")));

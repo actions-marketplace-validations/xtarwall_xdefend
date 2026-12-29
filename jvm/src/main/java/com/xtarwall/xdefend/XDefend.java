@@ -1438,8 +1438,11 @@ public final class XDefend {
         for (Rules.Rule x : rules) if (sr.contains(x.id)) forcedRules.add(x);
         List<Rules.Rule> active = rules;
         if (!st.off.isEmpty()) {
+            // a rising block rule's ids are exempt from the console's disable list in BOTH modes, as slammed rules are (W13U-x5d)
+            Set<String> rbAll = Rising.blockIds(st.rising, allowBlock);
             active = new ArrayList<>();
-            for (Rules.Rule x : rules) if (!st.off.contains(x.id) || sr.contains(x.id)) active.add(x);
+            for (Rules.Rule x : rules)
+                if (!st.off.contains(x.id) || sr.contains(x.id) || (rbAll != null && rbAll.contains(x.id))) active.add(x);
         }
         final boolean isViews = info.body instanceof BodyViews && inspectBody;
         final BodyViews bv = isViews ? (BodyViews) info.body : null;
