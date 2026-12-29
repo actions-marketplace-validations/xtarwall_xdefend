@@ -21,3 +21,11 @@ ureq = { version = "2.12", default-features = false, features = ["tls"] }
 hmac = "0.12"
 sha2 = "0.10"
 getrandom = "0.2"
+# the exporters (feature `exporters`, default off): the rustls and webpki-roots versions ureq above already pulls in
+rustls = { version = "0.23.19", default-features = false, features = ["ring", "logging", "std", "tls12"], optional = true }
+webpki-roots = { version = "0.26", optional = true }
+
+[features]
+default = []
+# OTLP/HTTP logs + syslog RFC 5424 over TLS exporters (src/exporters.rs); off by default, so nothing new is compiled in
+exporters = ["dep:rustls", "dep:webpki-roots"]
