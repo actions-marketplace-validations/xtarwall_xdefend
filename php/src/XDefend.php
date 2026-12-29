@@ -24,7 +24,8 @@ final class XDefend
     private const CONSOLE_OPTIONS = ['consoleUrl', 'orgId', 'tripKey', 'fetch'];
     private const KNOWN = ['mode', 'allowBlock', 'disable', 'decoys', 'blockSeconds', 'rateLimit', 'inspectBody', 'maxBody', 'maxRead',
         'maxUpload', 'ipOf', 'proxyHops', 'maxSources', 'strictUploads', 'failClosedUnknownLength', 'hints', 'now', 'onError',
-        'onEvent', 'eventIdentity', 'denyList', 'identityOf', 'identityTimeoutMs', 'responseTripwire', 'sharedState', 'trap', 'contain', 'reporter'];
+        'onEvent', 'eventIdentity', 'denyList', 'identityOf', 'identityTimeoutMs', 'responseTripwire', 'sharedState', 'trap', 'contain', 'reporter',
+        'identityList', 'quarantine', 'quarantineIdentity'];
     // identityOf's result is bounded by this many ms in the async ports (guard.js IDENTITY_TIMEOUT_MS). PHP has no
     // async/threads, so identityOf is called synchronously and this is accepted for PARITY only (clamped, never raced).
     private const IDENTITY_TIMEOUT_MS = ['default' => 50, 'min' => 1, 'max' => 5000];
@@ -216,6 +217,13 @@ final class XDefend
     /** @var callable|null eventIdentity: returns the request's identity as an already-keyed hash (null = feature off) */
     private $eventIdentity = null;
     private bool $identityDeny = false;
+    /** the shared IdentityList (identityList option), or null */
+    private ?object $identityList = null;
+    /** quarantine seconds (0 = off) and whether it is on (the guard's own block mode, allowBlock not false) */
+    private int $quarantineS = 0;
+    private bool $quarantineOn = false;
+    /** @var callable|null quarantineIdentity: the keyed hash of a server-verified credential */
+    private $quarantineIdentity = null;
     private float $identityTimeoutMs;
 
     public static function create(#[\SensitiveParameter] array $options = []): self
@@ -326,7 +334,46 @@ final class XDefend
             }
             $this->denySet = $set;
         }
-        $this->identityDeny = $this->identityOf !== null && $this->denySet !== null && $this->denySet !== [];
+        // ONE IDENTITY LIST ACROSS GUARDS (opt-in, default OFF; IdentityList.php, row 55): the list from
+        // IdentityList::create() handed to every guard you run (with PHP's shared store it is the same list in every
+        // worker); an identityOf token on it is refused (block mode) or recorded (observe mode), like denyList. A list
+        // that throws fails OPEN (onError told).
+        $il = $o['identityList'] ?? null;
+        if ($il !== null && !(is_object($il) && method_exists($il, 'has'))) {
+            throw new \InvalidArgumentException('xdefend: identityList must be a list from IdentityList::create()');
+        }
+        $this->identityList = $il;
+        // QUARANTINE (opt-in, default OFF; AVAD 0.2 section 6 identity_quarantine, as guard.js): with 'quarantine' =>
+        // true (or ['seconds' => n]), an identityList that can add(), quarantineIdentity and the app's OWN mode 'block'
+        // (allowBlock not false), the keyed hash of the request that ITSELF touched a decoy route, presented a canary or
+        // read a honey record goes on the list for `seconds` (default 3600, the list caps it), after the same browser
+        // checks evict uses. A console that switches the mode to block never switches quarantine on. quarantineIdentity
+        // is its OWN hook, never eventIdentity (which may hash a client-sent, unverified id for telemetry): it returns
+        // the keyed hash of a credential your server VERIFIED and the client has to hold (the session token or API key
+        // value), never an id the client can name. Without it quarantine is refused here.
+        $qv = $o['quarantine'] ?? null;
+        if ($qv === true) {
+            $this->quarantineS = 3600;
+        } elseif (is_array($qv)) {
+            $sv = $qv['seconds'] ?? null;
+            $this->quarantineS = is_int($sv) || (is_float($sv) && is_finite($sv)) ? (int) min(604800, max(1, floor((float) $sv))) : 3600;
+        }
+        if ($this->quarantineS > 0 && !(is_object($il) && method_exists($il, 'add') && method_exists($il, 'expiresAt'))) {
+            throw new \InvalidArgumentException('xdefend: quarantine needs an identityList from IdentityList::create()');
+        }
+        $qi = $o['quarantineIdentity'] ?? null;
+        if ($qi !== null && !is_callable($qi)) {
+            throw new \InvalidArgumentException('xdefend: quarantineIdentity must be a function');
+        }
+        if ($this->quarantineS > 0 && $qi === null) {
+            throw new \InvalidArgumentException('xdefend: quarantine needs quarantineIdentity (the keyed hash of a server-verified credential; eventIdentity is never used to quarantine)');
+        }
+        $this->quarantineIdentity = $qi;
+        $this->quarantineOn = $this->quarantineS > 0 && $this->localMode === 'block' && $this->allowBlock;
+        if ($this->quarantineS > 0 && !$this->quarantineOn) {
+            $this->onError(new \RuntimeException('live guard: quarantine is configured but off (it needs mode: block and allowBlock not false); nothing will be quarantined'));
+        }
+        $this->identityDeny = $this->identityOf !== null && (($this->denySet !== null && $this->denySet !== []) || $il !== null);
         $this->identityTimeoutMs = self::clamp($o['identityTimeoutMs'] ?? null, self::IDENTITY_TIMEOUT_MS);
 
         $this->heap = new \SplMinHeap();
@@ -420,6 +467,9 @@ final class XDefend
             $this->reportDecoy(['decoyId' => $id, 'kind' => 'record'], $info, is_string($ip) ? $ip : null);
             if ($blocking) {
                 $this->containFor('honey_record', $info, $ip, $id, 'record', false);
+                if ($this->quarantineOn) {
+                    $this->quarantineFor($info, 'record', false);
+                }
             }
             return ['decoyId' => $id];
         } catch (\Throwable $e) {
@@ -434,7 +484,69 @@ final class XDefend
             return;
         }
         try {
-            $this->contain->containFor($reason, $info, $ip, $decoyId, $kind, $info['request'] ?? null, $basic);
+            $this->contain->containFor($reason, $info, $ip, $decoyId, $kind, $info['request'] ?? null, $basic,
+                fn (string $taken): callable => fn () => $this->responseEvent($info, $taken));
+        } catch (\Throwable $e) {
+            $this->onError($e); // never changes the answer
+        }
+    }
+
+    /**
+     * every action the guard took is told to the owner as a 'response' event on onEvent (AVAD 0.2 section 6 "an owner
+     * alert"), only once it SUCCEEDED (a hook that threw took no action). A quarantine event names its own token (the
+     * one put on the list) and when the list really lets go.
+     */
+    private function responseEvent(array $info, string $taken, $expires = null, ?array $identity = null): void
+    {
+        $this->emit(function () use ($info, $taken, $expires, $identity): array {
+            $e = $this->ev('response', $taken, $info);
+            if ($expires !== null) {
+                $e['expires'] = $expires;
+            }
+            if ($identity !== null) {
+                $e['identity'] = $identity;
+            }
+            return $e;
+        });
+    }
+
+    /** QUARANTINE: the keyed hash of THIS request (quarantineIdentity) on the shared list, after the same browser checks
+     *  evict uses. Fails open: a throw or a bad shape = nothing added (onError told). */
+    private function quarantineFor(array $info, string $kind, bool $basic): void
+    {
+        try {
+            $h = $info['headers'] ?? null;
+            $canary = $kind === 'canary';
+            if (!Contain::sameOriginScript($h) && !($canary && !$basic && !Contain::present($h, 'cookie') && !Contain::browserMarked($h))) {
+                return;
+            }
+            $r = ($this->quarantineIdentity)($info);
+            if ($r === null) {
+                return;
+            }
+            $hv = is_array($r) ? ($r['hash'] ?? null) : null;
+            $ok = is_array($r) && is_string($r['kind'] ?? null) && $r['kind'] !== '' && is_string($r['hash_key_id'] ?? null)
+                && $r['hash_key_id'] !== '' && IdentityList::isToken($hv);
+            if (!$ok) {
+                $this->onError(new \RuntimeException('live guard: quarantineIdentity must return [kind, hash, hash_key_id] with hash = 64 lower-case hex (a keyed HMAC-SHA-256 of a server-verified credential), synchronously; nothing quarantined'));
+                return;
+            }
+            if ($this->identityList->add($hv, $this->quarantineS) !== true) {
+                return;
+            }
+            $expires = null;
+            try {
+                $x = $this->identityList->expiresAt($hv);
+                if (is_int($x) || (is_float($x) && is_finite($x))) {
+                    $expires = $x;
+                }
+            } catch (\Throwable $e) {
+                $this->onError($e);
+            }
+            if ($expires === null) {
+                $expires = (int) floor($this->now()) + $this->quarantineS * 1000;
+            }
+            $this->responseEvent($info, 'identity_quarantine', $expires, ['kind' => $r['kind'], 'hash' => $hv, 'hash_key_id' => $r['hash_key_id']]);
         } catch (\Throwable $e) {
             $this->onError($e); // never changes the answer
         }
@@ -2543,6 +2655,9 @@ final class XDefend
                     $this->emit(fn () => self::withLocation($this->ev('decoy_hit', 'blocked', $info, null, is_string($decoyId) ? $decoyId : null, is_string($hit['kind'] ?? null) ? $hit['kind'] : null), $hit));
                     $this->reportDecoy($hit, $info, $ip);
                     $out = ['respond' => self::resp($hit['kind'] === 'route' ? $resp['decoyRoute'] : $resp['decoyCanary']), 'rule' => null];
+                    if ($blocking && $this->quarantineOn) {
+                        $this->quarantineFor($info, (string) $hit['kind'], ($hit['basic'] ?? false) === true);
+                    }
                     if ($blocking && $this->contain !== null) {
                         // CONTAIN: the request that ITSELF touched the decoy; hooks run after the response
                         $this->containFor($hit['kind'] === 'route' ? 'decoy_route' : 'canary_key', $info, $ip, $decoyId, (string) $hit['kind'], ($hit['basic'] ?? false) === true);
@@ -2565,7 +2680,9 @@ final class XDefend
             if ($this->identityDeny) {
                 $found = false;
                 try {
-                    $found = Identity::hit(($this->identityOf)($info), $this->denySet);
+                    $raw = ($this->identityOf)($info);
+                    $found = ($this->denySet !== null && $this->denySet !== [] && Identity::hit($raw, $this->denySet))
+                        || ($this->identityList !== null && Identity::hitList($raw, $this->identityList));
                 } catch (\Throwable $e) {
                     $this->onError($e); // fail OPEN: fall through to the ordinary rule checks
                     $found = false;

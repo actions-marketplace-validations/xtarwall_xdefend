@@ -60,6 +60,48 @@ final class Identity
         return ['kind' => $kind, 'hash' => self::hashIdentity($secret, $value), 'hash_key_id' => $keyId];
     }
 
+    /** hit() against a shared IdentityList (or any object with has()): the same scan, the same cap */
+    public static function hitList($v, object $list): bool
+    {
+        if ($list instanceof IdentityList) { // one store read for every token; non-tokens never reach the store
+            if (is_string($v)) {
+                return $list->hasAny([$v]);
+            }
+            if (!is_array($v) && !($v instanceof \stdClass)) {
+                return false;
+            }
+            $want = [];
+            $seen = 0;
+            foreach ($v as $x) {
+                if ($seen >= self::IDENTITY_SCAN_CAP) {
+                    break;
+                }
+                $seen++;
+                if (IdentityList::isToken($x)) {
+                    $want[] = $x;
+                }
+            }
+            return $list->hasAny($want);
+        }
+        if (is_string($v)) {
+            return $v !== '' && $list->has($v) === true;
+        }
+        if (!is_array($v) && !($v instanceof \stdClass)) {
+            return false;
+        }
+        $seen = 0;
+        foreach ($v as $x) {
+            if ($seen >= self::IDENTITY_SCAN_CAP) {
+                break;
+            }
+            $seen++;
+            if (is_string($x) && $x !== '' && $list->has($x) === true) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * True when any opaque token in what identityOf returned (a string, or an array of strings — list or assoc, whose
      * VALUES are scanned) is on the deny-set. Membership is tested DURING iteration and short-circuits on the first
