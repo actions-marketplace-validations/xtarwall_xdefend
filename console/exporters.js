@@ -8,6 +8,16 @@
 //                                        (https://collector:4318/v1/logs). Redirects are refused.
 //   createSyslogExporter({ host })       syslog RFC 5424 over TLS (RFC 5425 octet-counting framing, port 6514),
 //                                        certificate always verified (pass `ca` for a private CA).
+//   createSecurityHubExporter({ region, accountId, credentials })   AWS Security Hub BatchImportFindings (ASFF),
+//                                        signed with SigV4 here (no SDK). Credentials only from the caller.
+//   createGoogleSccExporter({ source, serviceAccount })   Google Security Command Center findings (v2), OAuth 2.0
+//                                        service-account JWT bearer flow (RS256). Key material only from the caller.
+//   createSentinelExporter({ endpoint, dcrImmutableId, streamName, tenantId, clientId, clientSecret })
+//                                        Microsoft Sentinel through the Azure Monitor Logs Ingestion API (DCR), OAuth 2.0
+//                                        client credentials.
+// The three cloud exporters talk to exactly two hosts each, both fixed when you build them: the token host (or none for
+// AWS) and the API host. Nothing is read from the environment, files or instance metadata. Tokens are cached until a
+// minute before they expire; a failed token request is not repeated for 30 s (batches in that window are dropped).
 //
 // Every exporter: a bounded queue (maxQueue, default 1000): push() never blocks and never throws; a full queue DROPS the
 // new event (counted, onError told at most once a second). One send in flight at a time; a failed send drops that
@@ -24,6 +34,7 @@ import { connect as netConnect } from "node:net";
 import { hostname as osHostname } from "node:os";
 import { request as httpRequest, Agent as HttpAgent } from "node:http";
 import { request as httpsRequest, Agent as HttpsAgent } from "node:https";
+import { createHash, createHmac, createPrivateKey, sign as cryptoSign, randomBytes, randomUUID } from "node:crypto";
 
 const LIMITS = Object.freeze({ maxQueue: [1, 100_000, 1000], batchSize: [1, 1000, 100], flushMs: [10, 60_000, 1000], timeoutMs: [100, 60_000, 5000] });
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
@@ -64,7 +75,13 @@ function makeQueue(o, name, send) {
     const batch = q.splice(0, batchSize);
     stats.queued = q.length;
     inflight = (async () => {
-      try { await send(batch); stats.sent += batch.length; }
+      try {
+        // a cloud exporter may report part of a batch refused or undelivered ({ refused, why }): counted, told, never retried
+        const r = await send(batch);
+        const refused = r && Number.isInteger(r.refused) ? Math.min(batch.length, Math.max(0, r.refused)) : 0;
+        stats.sent += batch.length - refused; stats.failed += refused;
+        if (refused) onError(new Error(`${name}: ${refused} of ${batch.length} event(s) not accepted (${r.why ? inert(r.why, 200) : "refused by the service"}); not retried`));
+      }
       catch (e) { stats.failed += batch.length; onError(new Error(`${name}: send failed, ${batch.length} event(s) dropped (${e && e.code ? e.code : e && e.message ? inert(e.message, 200) : "error"})`)); }
     })();
     try { await inflight; } finally { inflight = null; }
@@ -212,4 +229,290 @@ export function createSyslogExporter(opts = {}) {
   const qd = makeQueue(o, name, async (batch) => { try { await send(batch); } catch (e) { if (sock) { sock.destroy(); sock = null; } throw e; } });
   const close = async () => { await qd.close(); if (sock) { const s = sock; sock = null; await new Promise((r) => { s.end(r); setTimeout(r, 200).unref?.(); }); } };
   return Object.freeze({ kind: "syslog", push: qd.push, flush: qd.flush, close, stats: qd.stats });
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Cloud exporters (W13U-x1): AWS Security Hub, Google Security Command Center, Microsoft Sentinel.
+
+const BODY_CAP = 65536;
+const SAFE_TOKEN = /^[\x21-\x7e]{1,8192}$/;
+const isoTime = (ts) => { const d = new Date(ts); return Number.isNaN(d.getTime()) ? new Date().toISOString() : d.toISOString(); };
+const flatFields = (f) => Object.entries(f || {}).filter(([, v]) => v !== null && v !== undefined && typeof v !== "object");
+
+/** POST with its own agent (no proxy, certificate always verified, no redirects followed, response read up to 64 KiB).
+ *  Resolves { status, text }; every failure becomes an error that names the host only. */
+function makePoster() {
+  const agents = { "https:": new HttpsAgent({ keepAlive: false, rejectUnauthorized: true, minVersion: "TLSv1.2" }), "http:": new HttpAgent({ keepAlive: false }) };
+  return (u, headers, body, timeoutMs) => new Promise((resolve, reject) => {
+    let done = false;
+    const ac = new AbortController();
+    const finish = (fn, v) => { if (done) return; done = true; clearTimeout(t); fn(v); };
+    const t = setTimeout(() => { ac.abort(); finish(reject, new Error(`timed out after ${timeoutMs} ms (${u.host})`)); }, timeoutMs);
+    let req;
+    try {
+      req = (u.protocol === "https:" ? httpsRequest : httpRequest)(u, { method: "POST", headers: { ...headers, "content-length": Buffer.byteLength(body) }, agent: agents[u.protocol], rejectUnauthorized: true, signal: ac.signal });
+    } catch { finish(reject, new Error(`request to ${u.host} failed`)); return; }
+    req.once("response", (res) => {
+      const chunks = []; let n = 0;
+      res.on("data", (c) => { n += c.length; if (n > BODY_CAP) { res.destroy(); finish(reject, new Error(`response from ${u.host} too large`)); } else chunks.push(c); });
+      res.once("end", () => finish(resolve, { status: res.statusCode, text: Buffer.concat(chunks).toString("utf8") }));
+      res.once("error", () => finish(reject, new Error(`request to ${u.host} failed`)));
+    });
+    req.once("error", () => finish(reject, new Error(`request to ${u.host} failed`)));
+    req.end(body);
+  });
+}
+
+/** cached bearer token: renewed a minute before expiry; after a failed request no new one for cooldownMs */
+function makeTokenCache(fetchToken, cooldownMs = 30_000) {
+  let tok = null, exp = 0, failedAt = -Infinity, pending = null;
+  return {
+    async get() {
+      const now = Date.now();
+      if (tok && now < exp) return tok;
+      if (now - failedAt < cooldownMs) throw new Error("token request skipped for 30 s after a failure");
+      if (!pending) pending = (async () => {
+        try { const r = await fetchToken(); tok = r.token; exp = Date.now() + Math.max(0, r.expiresIn - 60) * 1000; return tok; }
+        catch (e) { failedAt = Date.now(); tok = null; throw e; }
+        finally { pending = null; }
+      })();
+      return pending;
+    },
+    drop() { tok = null; exp = 0; },
+  };
+}
+
+/** read an OAuth token response: { access_token, expires_in }; never echoes the body */
+function readToken(r, host) {
+  if (r.status < 200 || r.status > 299) throw new Error(`token request to ${host}: HTTP ${r.status}`);
+  let j; try { j = JSON.parse(r.text); } catch { throw new Error(`token response from ${host} is not JSON`); }
+  if (!j || typeof j.access_token !== "string" || !SAFE_TOKEN.test(j.access_token)) throw new Error(`token response from ${host} has no usable access_token`);
+  const ei = Number(j.expires_in);
+  return { token: j.access_token, expiresIn: Number.isFinite(ei) ? Math.min(86_400, Math.max(60, ei)) : 3600 };
+}
+
+const httpError = (r, host) => new Error(`HTTP ${r.status} from ${host}`);
+const checkStr = (v, re, name, what) => { if (typeof v !== "string" || !re.test(v)) throw new Error(`${name}: ${what}`); return v; };
+const noCtl = /^[^\r\n\0]{1,4096}$/;
+
+// --- AWS Signature Version 4 ---------------------------------------------------------------------------------------
+const sha256hex = (d) => createHash("sha256").update(d).digest("hex");
+const hmac = (k, d) => createHmac("sha256", k).update(d).digest();
+const rfc3986 = (s) => encodeURIComponent(s).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+
+/**
+ * Sign one request with AWS Signature Version 4 (header form). Every header you pass is signed (plus host and
+ * x-amz-date, and x-amz-security-token when a session token is given). Returns the headers to send (lower-case names,
+ * including authorization), the canonical request, the string to sign and the signature. Pure: no clock unless `date`
+ * is left out, no network.
+ * @param {{ method: string, url: string, headers?: Record<string,string>, body?: string|Buffer, region: string,
+ *   service: string, accessKeyId: string, secretAccessKey: string, sessionToken?: string, date?: Date }} p
+ */
+export function signV4(p) {
+  const u = new URL(p.url);
+  const date = p.date instanceof Date ? p.date : new Date();
+  const amzDate = date.toISOString().replace(/[-:]/g, "").replace(/\.\d+/, "");
+  const day = amzDate.slice(0, 8);
+  const h = {};
+  for (const [k, v] of Object.entries(p.headers || {})) h[k.toLowerCase()] = String(v).trim().replace(/\s+/g, " ");
+  if (!h.host) h.host = u.host;
+  h["x-amz-date"] = amzDate;
+  if (p.sessionToken) h["x-amz-security-token"] = p.sessionToken;
+  const names = Object.keys(h).sort();
+  // non-S3 services: each path segment URI-encoded once more (the URL parser already encoded it once)
+  const path = u.pathname.split("/").map((seg) => rfc3986(seg)).join("/") || "/";
+  const query = [...u.searchParams].map(([k, v]) => [rfc3986(k), rfc3986(v)]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0)).map(([k, v]) => `${k}=${v}`).join("&");
+  const signedHeaders = names.join(";");
+  const canonicalRequest = [p.method.toUpperCase(), path, query, names.map((n) => `${n}:${h[n]}`).join("\n") + "\n", signedHeaders, sha256hex(p.body ?? "")].join("\n");
+  const scope = `${day}/${p.region}/${p.service}/aws4_request`;
+  const stringToSign = ["AWS4-HMAC-SHA256", amzDate, scope, sha256hex(canonicalRequest)].join("\n");
+  const kSigning = hmac(hmac(hmac(hmac(`AWS4${p.secretAccessKey}`, day), p.region), p.service), "aws4_request");
+  const signature = createHmac("sha256", kSigning).update(stringToSign).digest("hex");
+  const authorization = `AWS4-HMAC-SHA256 Credential=${p.accessKeyId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
+  return { headers: { ...h, authorization }, canonicalRequest, stringToSign, signature };
+}
+
+const ASFF_SEV = { critical: "CRITICAL", high: "HIGH", medium: "MEDIUM", low: "LOW", info: "INFORMATIONAL" };
+
+/**
+ * AWS Security Hub: BatchImportFindings (POST /findings/import) with findings in the AWS Security Finding Format,
+ * signed with SigV4 (service "securityhub"). Off until built. Credentials come only from you: an object
+ * { accessKeyId, secretAccessKey, sessionToken? } or a function returning one (sync or async) for rotating keys;
+ * nothing is read from the environment, files or instance metadata. At most 100 findings per request.
+ * @param {{ region: string, accountId: string, credentials: object|Function, endpoint?: string, productArn?: string,
+ *   resourceId?: string, resourceType?: string, partition?: string, serviceName?: string, maxQueue?: number,
+ *   batchSize?: number, flushMs?: number, timeoutMs?: number, onError?: Function, describe?: Function,
+ *   severity?: Function, fields?: Function }} opts
+ */
+export function createSecurityHubExporter(opts = {}) {
+  const o = opts || {};
+  const name = "security hub exporter";
+  const region = checkStr(o.region, /^[a-z]{2}(-[a-z]+)+-\d{1,2}$/, name, "region must be an AWS region name (us-east-1)");
+  const account = checkStr(o.accountId, /^\d{12}$/, name, "accountId must be the 12-digit AWS account id");
+  const partition = o.partition === undefined ? "aws" : checkStr(o.partition, /^aws(-[a-z]+){0,2}$/, name, "partition must be aws, aws-cn or aws-us-gov");
+  const getCreds = typeof o.credentials === "function" ? o.credentials : null;
+  const checkCreds = (c) => {
+    if (!c || typeof c !== "object" || typeof c.accessKeyId !== "string" || !/^[A-Z0-9]{4,128}$/.test(c.accessKeyId)
+      || typeof c.secretAccessKey !== "string" || !/^[\x21-\x7e]{1,256}$/.test(c.secretAccessKey)
+      || (c.sessionToken !== undefined && c.sessionToken !== null && (typeof c.sessionToken !== "string" || !/^[\x21-\x7e]{1,8192}$/.test(c.sessionToken)))) throw new Error(`${name}: credentials are not valid (accessKeyId, secretAccessKey, optional sessionToken)`);
+    return { accessKeyId: c.accessKeyId, secretAccessKey: c.secretAccessKey, sessionToken: c.sessionToken || undefined };
+  };
+  const fixed = getCreds ? null : checkCreds(o.credentials);
+  const base = checkUrl(o.endpoint || `https://securityhub.${region}.amazonaws.com${partition === "aws-cn" ? ".cn" : ""}`, name);
+  const target = new URL("/findings/import", base.origin);
+  const productArn = o.productArn === undefined ? `arn:${partition}:securityhub:${region}:${account}:product/${account}/default`
+    : checkStr(o.productArn, /^arn:aws(-[a-z]+){0,2}:securityhub:[a-z0-9-]{1,32}:\d{12}:product\/[A-Za-z0-9._\/-]{1,200}$/, name, "productArn is not a Security Hub product ARN");
+  const service = inert(o.serviceName || "xdefend", 128) || "xdefend";
+  const resourceId = inert(o.resourceId || `xdefend/${service}`, 512) || "xdefend";
+  const resourceType = printUs(o.resourceType || "Other", 256, "Other");
+  const timeoutMs = clampInt(o.timeoutMs, LIMITS.timeoutMs);
+  const post = makePoster();
+  const finding = (r) => {
+    const t = isoTime(r.ts);
+    const label = ASFF_SEV[r.sev] || "LOW";
+    const kind = printUs(r.fields.type || "event", 64, "event").replace(/\//g, "_");
+    const types = [`Unusual Behaviors/Application/${kind}`];
+    const pf = {};
+    for (const [k, v] of flatFields(r.fields).slice(0, 49)) pf[`xdefend/${inert(k, 100)}`] = inert(v, 2048);
+    pf["xdefend/service"] = service;
+    const title = inert(r.msg, 256) || "xdefend event";
+    return { SchemaVersion: "2018-10-08", Id: `xdefend/${randomUUID()}`, ProductArn: productArn, GeneratorId: `xdefend/${kind}`, AwsAccountId: account,
+      Types: types, CreatedAt: t, UpdatedAt: t, Severity: { Label: label }, FindingProviderFields: { Severity: { Label: label }, Types: types },
+      Title: title, Description: inert(r.msg, 1024) || title, Resources: [{ Type: resourceType, Id: resourceId, Partition: partition, Region: region }], ProductFields: pf };
+  };
+  const send = async (batch) => {
+    let c;
+    if (getCreds) { let raw; try { raw = await getCreds(); } catch { throw new Error("credentials callback failed"); } c = checkCreds(raw); } else c = fixed;
+    const body = JSON.stringify({ Findings: batch.map(finding) });
+    const signed = signV4({ method: "POST", url: target.href, headers: { "content-type": "application/json" }, body, region, service: "securityhub", ...c });
+    const r = await post(target, signed.headers, body, timeoutMs);
+    if (r.status < 200 || r.status > 299) throw httpError(r, target.host);
+    let j = null; try { j = JSON.parse(r.text); } catch { /* counted as accepted: the service said 2xx */ }
+    const failed = j && Number.isInteger(j.FailedCount) ? j.FailedCount : 0;
+    return failed ? { refused: failed, why: `${failed} finding(s) refused by ${target.host}` } : undefined;
+  };
+  const qo = { ...o, batchSize: Math.min(100, clampInt(o.batchSize, LIMITS.batchSize)) };
+  const { push, flush, close, stats } = makeQueue(qo, name, send);
+  return Object.freeze({ kind: "securityhub", push, flush, close, stats });
+}
+
+// --- Google Security Command Center --------------------------------------------------------------------------------
+const b64url = (b) => Buffer.from(b).toString("base64").replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
+const SCC_SEV = { critical: "CRITICAL", high: "HIGH", medium: "MEDIUM", low: "LOW", info: "LOW" };
+
+/**
+ * Google Security Command Center: one finding per event (findings.create, API v2,
+ * POST /v2/organizations/{org}/sources/{source}/locations/{location}/findings?findingId=...), with an access token from
+ * the OAuth 2.0 service-account flow (an RS256 JWT exchanged at the token URL). Off until built. Pass the service-account
+ * key itself (the parsed JSON object or its text) as `serviceAccount`; it is never read from a file path or the
+ * environment. The key's own token_uri is ignored: the signed JWT only ever goes to `tokenUrl`.
+ * @param {{ source: string, serviceAccount: object|string, location?: string, endpoint?: string, tokenUrl?: string,
+ *   resourceName?: string, serviceName?: string, maxQueue?: number, batchSize?: number, flushMs?: number,
+ *   timeoutMs?: number, onError?: Function, describe?: Function, severity?: Function, fields?: Function }} opts
+ */
+export function createGoogleSccExporter(opts = {}) {
+  const o = opts || {};
+  const name = "google scc exporter";
+  const source = checkStr(o.source, /^organizations\/\d{1,30}\/sources\/\d{1,30}$/, name, "source must be organizations/<id>/sources/<id>");
+  const location = o.location === undefined ? "global" : checkStr(o.location, /^[a-z0-9-]{1,40}$/, name, "location is not valid");
+  let sa = o.serviceAccount;
+  if (typeof sa === "string") { if (!/^\s*\{/.test(sa)) throw new Error(`${name}: serviceAccount must be the key JSON itself (object or text), not a path`); try { sa = JSON.parse(sa); } catch { throw new Error(`${name}: serviceAccount is not valid JSON`); } }
+  if (!sa || typeof sa !== "object") throw new Error(`${name}: serviceAccount (the key JSON object) is required`);
+  const email = checkStr(sa.client_email, /^[^\s@]{1,128}@[A-Za-z0-9.-]{1,253}$/, name, "serviceAccount.client_email is not valid");
+  let key;
+  try { key = createPrivateKey({ key: String(sa.private_key), format: "pem" }); } catch { throw new Error(`${name}: serviceAccount.private_key is not a PEM private key`); }
+  if (key.asymmetricKeyType !== "rsa") throw new Error(`${name}: serviceAccount.private_key must be an RSA key`);
+  const kid = typeof sa.private_key_id === "string" && /^[A-Za-z0-9]{1,128}$/.test(sa.private_key_id) ? sa.private_key_id : undefined;
+  const tokenUrl = checkUrl(o.tokenUrl || "https://oauth2.googleapis.com/token", name);
+  const base = checkUrl(o.endpoint || "https://securitycenter.googleapis.com", name);
+  const findingsUrl = `${base.origin}/v2/${source}/locations/${location}/findings`;
+  const service = inert(o.serviceName || "xdefend", 128) || "xdefend";
+  const resourceName = inert(o.resourceName || `//xdefend/${service}`, 1024) || "//xdefend";
+  const timeoutMs = clampInt(o.timeoutMs, LIMITS.timeoutMs);
+  const post = makePoster();
+  const tokens = makeTokenCache(async () => {
+    const iat = Math.floor(Date.now() / 1000);
+    const head = b64url(JSON.stringify(kid ? { alg: "RS256", typ: "JWT", kid } : { alg: "RS256", typ: "JWT" }));
+    const claims = b64url(JSON.stringify({ iss: email, scope: "https://www.googleapis.com/auth/cloud-platform", aud: tokenUrl.href, iat, exp: iat + 3600 }));
+    const jwt = `${head}.${claims}.${b64url(cryptoSign("sha256", Buffer.from(`${head}.${claims}`), key))}`;
+    const body = new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion: jwt }).toString();
+    return readToken(await post(tokenUrl, { "content-type": "application/x-www-form-urlencoded" }, body, timeoutMs), tokenUrl.host);
+  });
+  const finding = (r) => {
+    const props = {};
+    for (const [k, v] of flatFields(r.fields).slice(0, 50)) props[inert(k, 100)] = typeof v === "string" ? inert(v, 1024) : v;
+    return { state: "ACTIVE", resourceName, category: `XDEFEND_${printUs(r.fields.type || "event", 48, "EVENT").toUpperCase().replace(/[^A-Z0-9_]/g, "_")}`,
+      eventTime: isoTime(r.ts), severity: SCC_SEV[r.sev] || "LOW", findingClass: "THREAT", description: inert(r.msg, 1024), sourceProperties: props };
+  };
+  const send = async (batch) => {
+    const deadline = Date.now() + timeoutMs * 2;
+    const tok = await tokens.get();
+    for (let i = 0; i < batch.length; i++) {
+      try {
+        if (Date.now() > deadline) throw new Error(`batch deadline passed (${base.host})`);
+        const u = new URL(`${findingsUrl}?findingId=${randomBytes(16).toString("hex")}`);
+        const r = await post(u, { "content-type": "application/json", authorization: `Bearer ${tok}` }, JSON.stringify(finding(batch[i])), timeoutMs);
+        if (r.status === 401) tokens.drop();
+        if (r.status < 200 || r.status > 299) throw httpError(r, base.host);
+      } catch (e) {
+        // the rest of this batch is dropped (never retried); what was already created counts as sent
+        if (i === 0) throw e;
+        return { refused: batch.length - i, why: e && e.message ? e.message : "error" };
+      }
+    }
+    return undefined;
+  };
+  const qo = { ...o, batchSize: Math.min(20, clampInt(o.batchSize, [1, 1000, 20])) };
+  const { push, flush, close, stats } = makeQueue(qo, name, send);
+  return Object.freeze({ kind: "googlescc", push, flush, close, stats });
+}
+
+// --- Microsoft Sentinel (Azure Monitor Logs Ingestion API) ---------------------------------------------------------
+const RESERVED_COLUMNS = new Set(["TimeGenerated", "Severity", "Message"]);
+
+/**
+ * Microsoft Sentinel through the Azure Monitor Logs Ingestion API: POST
+ * {endpoint}/dataCollectionRules/{dcrImmutableId}/streams/{streamName}?api-version=2023-01-01 with a JSON array of
+ * records (TimeGenerated, Severity, Message and the event fields, names made column-safe), token from the Microsoft
+ * Entra client-credentials flow ({authority}/{tenantId}/oauth2/v2.0/token, scope https://monitor.azure.com//.default).
+ * Off until built. The client secret comes only from you. A batch over 1 MB is dropped (the API limit).
+ * @param {{ endpoint: string, dcrImmutableId: string, streamName: string, tenantId: string, clientId: string,
+ *   clientSecret: string, authority?: string, scope?: string, maxQueue?: number, batchSize?: number, flushMs?: number,
+ *   timeoutMs?: number, onError?: Function, describe?: Function, severity?: Function, fields?: Function }} opts
+ */
+export function createSentinelExporter(opts = {}) {
+  const o = opts || {};
+  const name = "sentinel exporter";
+  const base = checkUrl(o.endpoint, name);
+  const dcr = checkStr(o.dcrImmutableId, /^dcr-[0-9a-f]{32}$/, name, "dcrImmutableId must look like dcr-<32 hex>");
+  const stream = checkStr(o.streamName, /^(Custom|Microsoft)-[A-Za-z0-9_]{1,100}$/, name, "streamName must be Custom-<name> or Microsoft-<name>");
+  const tenant = checkStr(o.tenantId, /^[A-Za-z0-9.-]{1,64}$/, name, "tenantId is not valid");
+  const clientId = checkStr(o.clientId, /^[A-Za-z0-9-]{1,64}$/, name, "clientId is not valid");
+  if (typeof o.clientSecret !== "string" || !noCtl.test(o.clientSecret)) throw new Error(`${name}: clientSecret is required`);
+  const secret = o.clientSecret;
+  const scope = o.scope === undefined ? "https://monitor.azure.com//.default" : checkStr(o.scope, /^https:\/\/[A-Za-z0-9.-]{1,253}\/{1,2}\.default$/, name, "scope must be https://<audience>/.default");
+  const authority = checkUrl(o.authority || "https://login.microsoftonline.com", name);
+  const tokenUrl = new URL(`/${tenant}/oauth2/v2.0/token`, authority.origin);
+  const target = new URL(`/dataCollectionRules/${dcr}/streams/${stream}?api-version=2023-01-01`, base.origin);
+  const timeoutMs = clampInt(o.timeoutMs, LIMITS.timeoutMs);
+  const post = makePoster();
+  const tokens = makeTokenCache(async () => {
+    const body = new URLSearchParams({ grant_type: "client_credentials", client_id: clientId, client_secret: secret, scope }).toString();
+    return readToken(await post(tokenUrl, { "content-type": "application/x-www-form-urlencoded" }, body, timeoutMs), tokenUrl.host);
+  });
+  const record = (r) => {
+    const rec = { TimeGenerated: isoTime(r.ts), Severity: r.sev, Message: inert(r.msg, 2048) };
+    for (const [k, v] of flatFields(r.fields)) { const c = inert(k, 64).replace(/[^A-Za-z0-9_]/g, "_"); if (c && !RESERVED_COLUMNS.has(c) && !(c in rec)) rec[c] = typeof v === "string" ? inert(v, 2048) : v; }
+    return rec;
+  };
+  const send = async (batch) => {
+    const body = JSON.stringify(batch.map(record));
+    if (Buffer.byteLength(body) > 1_000_000) throw new Error(`batch over 1 MB (${base.host}); lower batchSize`);
+    const tok = await tokens.get();
+    const r = await post(target, { "content-type": "application/json", authorization: `Bearer ${tok}` }, body, timeoutMs);
+    if (r.status === 401) tokens.drop();
+    if (r.status < 200 || r.status > 299) throw httpError(r, target.host);
+  };
+  const { push, flush, close, stats } = makeQueue(o, name, send);
+  return Object.freeze({ kind: "sentinel", push, flush, close, stats });
 }

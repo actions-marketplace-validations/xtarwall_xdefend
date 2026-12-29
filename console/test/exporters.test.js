@@ -214,3 +214,269 @@ test("OTLP: NODE_TLS_REJECT_UNAUTHORIZED=0 never turns certificate checks off", 
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+
+// ---------------------------------------------------------------------------------------------------------------------
+// W13U-x1 cloud exporters (Security Hub SigV4, Google SCC service-account JWT, Sentinel DCR) against LOCAL fake
+// endpoints only: no real cloud call, no real credential (AWS's published example key, keys generated per run).
+import { generateKeyPairSync, verify as cryptoVerify } from "node:crypto";
+import { signV4, createSecurityHubExporter, createGoogleSccExporter, createSentinelExporter } from "../exporters.js";
+
+const VECTORS = JSON.parse(readFileSync(new URL("./sigv4-vectors.json", import.meta.url), "utf8"));
+const AWS_KEY = { accessKeyId: "AKIDEXAMPLE", secretAccessKey: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY" };
+
+function fake(handler) {
+  const hits = [];
+  const srv = createServer((req, res) => { let b = ""; req.on("data", (c) => { b += c; }); req.on("end", () => { const h = { method: req.method, url: req.url, headers: req.headers, body: b }; hits.push(h); handler(h, res); }); });
+  return listen(srv).then((port) => ({ srv, port, hits, base: `http://127.0.0.1:${port}`, close: () => { srv.closeAllConnections?.(); srv.close(); } }));
+}
+const json = (res, status, obj) => { res.writeHead(status, { "content-type": "application/json" }); res.end(obj === undefined ? "" : JSON.stringify(obj)); };
+
+test("SigV4: AWS's published test-suite vectors (canonical request, string to sign, signature)", () => {
+  assert.ok(VECTORS.cases.length >= 4);
+  for (const c of VECTORS.cases) {
+    const r = signV4({ ...c, date: new Date(c.timestamp) });
+    assert.equal(r.canonicalRequest, c.canonicalRequest, c.name);
+    assert.equal(r.stringToSign, c.stringToSign, c.name);
+    assert.equal(r.signature, c.signature, c.name);
+    assert.equal(r.headers.authorization.endsWith(`Signature=${c.signature}`), true);
+  }
+});
+
+test("Security Hub: one signed BatchImportFindings POST, ASFF required fields, host:port signed, no secret sent or logged", async () => {
+  const f = await fake((h, res) => json(res, 200, { FailedCount: 0, SuccessCount: 1, FailedFindings: [] }));
+  try {
+    const errs = [];
+    const x = createSecurityHubExporter({ region: "us-east-1", accountId: "111111111111", credentials: { ...AWS_KEY, sessionToken: "SESSION-TOKEN-1" }, endpoint: f.base, onError: (e) => errs.push(e.message) });
+    assert.equal(x.kind, "securityhub");
+    assert.equal(x.push({ ...EV, reportPath: "/admin-old", path: "/admin-old;jsessionid=SECRET-SID" }), true);
+    await x.flush();
+    assert.equal(f.hits.length, 1);
+    const h = f.hits[0];
+    assert.equal(h.method, "POST"); assert.equal(h.url, "/findings/import");
+    assert.equal(h.headers.host, `127.0.0.1:${f.port}`);
+    assert.equal(h.headers["x-amz-security-token"], "SESSION-TOKEN-1");
+    // the server side recomputes the signature from what arrived
+    const re = signV4({ method: "POST", url: `${f.base}/findings/import`, headers: { "content-type": h.headers["content-type"] }, body: h.body, region: "us-east-1", service: "securityhub", ...AWS_KEY, sessionToken: "SESSION-TOKEN-1",
+      date: new Date(h.headers["x-amz-date"].replace(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/, "$1-$2-$3T$4:$5:$6Z")) });
+    assert.equal(h.headers.authorization, re.headers.authorization);
+    assert.match(h.headers.authorization, /^AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE\/\d{8}\/us-east-1\/securityhub\/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token, Signature=[0-9a-f]{64}$/);
+    const fd = JSON.parse(h.body).Findings[0];
+    for (const k of ["SchemaVersion", "Id", "ProductArn", "GeneratorId", "AwsAccountId", "Types", "CreatedAt", "UpdatedAt", "Severity", "Title", "Description", "Resources"]) assert.ok(fd[k] !== undefined, k);
+    assert.equal(fd.SchemaVersion, "2018-10-08");
+    assert.equal(fd.ProductArn, "arn:aws:securityhub:us-east-1:111111111111:product/111111111111/default");
+    assert.equal(fd.CreatedAt, "2025-12-29T09:20:00.000Z"); assert.equal(fd.CreatedAt, fd.UpdatedAt);
+    assert.equal(fd.Severity.Label, "HIGH"); assert.equal(fd.FindingProviderFields.Severity.Label, "HIGH");
+    assert.deepEqual(fd.Types, ["Unusual Behaviors/Application/response"]);
+    assert.equal(fd.Resources[0].Type, "Other");
+    assert.equal(fd.ProductFields["xdefend/identity.hash"], "a".repeat(64));
+    assert.ok(!h.body.includes("SECRET") && !h.body.includes("jsessionid"), "no body, header, cookie or raw path");
+    assert.ok(!h.body.includes(AWS_KEY.secretAccessKey));
+    assert.deepEqual(x.stats, { queued: 0, sent: 1, dropped: 0, failed: 0 });
+    assert.deepEqual(errs, []);
+  } finally { f.close(); }
+});
+
+test("Security Hub: FailedCount counted (no retry), 100 findings per request at most, rotating credentials, errors carry no secret", async () => {
+  let n = 0;
+  const f = await fake((h, res) => { n++; if (n === 3) return json(res, 403, { message: `bad key ${AWS_KEY.secretAccessKey}` }); json(res, 200, { FailedCount: n === 1 ? 2 : 0, SuccessCount: 1 }); });
+  try {
+    const errs = []; let calls = 0;
+    const x = createSecurityHubExporter({ region: "eu-west-1", accountId: "222222222222", credentials: async () => { calls++; return AWS_KEY; }, endpoint: f.base, batchSize: 500, flushMs: 10, onError: (e) => errs.push(e.message) });
+    for (let i = 0; i < 150; i++) x.push({ ...EV, timestamp: EV.timestamp + i });
+    await x.flush(); await x.flush();
+    assert.equal(f.hits.length, 2);
+    assert.equal(JSON.parse(f.hits[0].body).Findings.length, 100);
+    assert.equal(JSON.parse(f.hits[1].body).Findings.length, 50);
+    assert.equal(calls, 2);
+    assert.equal(x.stats.sent, 148); assert.equal(x.stats.failed, 2);
+    x.push(EV); await x.close();
+    assert.equal(f.hits.length, 3); assert.equal(x.stats.failed, 3);
+    assert.ok(errs.some((m) => /2 of 100 event\(s\) not accepted/.test(m)), errs.join("|"));
+    assert.ok(errs.some((m) => /HTTP 403 from 127\.0\.0\.1/.test(m)), errs.join("|"));
+    for (const m of errs) assert.ok(!m.includes("EXAMPLEKEY") && !m.includes("AKIDEXAMPLE"), m);
+  } finally { f.close(); }
+});
+
+test("cloud exporters: credentials only from the caller (never the environment), bad endpoints and ids refused", () => {
+  const saved = { ...process.env };
+  try {
+    Object.assign(process.env, { AWS_ACCESS_KEY_ID: "AKIDEXAMPLE", AWS_SECRET_ACCESS_KEY: "x", GOOGLE_APPLICATION_CREDENTIALS: "/tmp/k.json", AZURE_CLIENT_SECRET: "s" });
+    assert.throws(() => createSecurityHubExporter({ region: "us-east-1", accountId: "111111111111" }), /credentials are not valid/);
+    assert.throws(() => createGoogleSccExporter({ source: "organizations/1/sources/2" }), /serviceAccount/);
+    assert.throws(() => createSentinelExporter({ endpoint: "https://d.ingest.monitor.azure.com", dcrImmutableId: `dcr-${"0".repeat(32)}`, streamName: "Custom-X", tenantId: "t", clientId: "c" }), /clientSecret/);
+  } finally { for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k]; Object.assign(process.env, saved); }
+  assert.throws(() => createGoogleSccExporter({ source: "organizations/1/sources/2", serviceAccount: "/home/me/key.json" }), /not a path/);
+  assert.throws(() => createSecurityHubExporter({ region: "us-east-1", accountId: "111111111111", credentials: AWS_KEY, endpoint: "http://securityhub.example" }), /https/);
+  assert.throws(() => createSecurityHubExporter({ region: "us-east-1/../x", accountId: "111111111111", credentials: AWS_KEY }), /region/);
+  assert.throws(() => createSecurityHubExporter({ region: "us-east-1", accountId: "1111", credentials: AWS_KEY }), /accountId/);
+  assert.throws(() => createSentinelExporter({ endpoint: "https://u:p@d.example", dcrImmutableId: `dcr-${"0".repeat(32)}`, streamName: "Custom-X", tenantId: "t", clientId: "c", clientSecret: "s" }), /user name/);
+  assert.throws(() => createSentinelExporter({ endpoint: "https://d.example", dcrImmutableId: "dcr-../../x", streamName: "Custom-X", tenantId: "t", clientId: "c", clientSecret: "s" }), /dcrImmutableId/);
+  assert.throws(() => createGoogleSccExporter({ source: "organizations/1/sources/2/../../x", serviceAccount: {} }), /source/);
+});
+
+function saKey(extra = {}) {
+  const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  return { publicKey, sa: { type: "service_account", client_email: "xd@proj.iam.gserviceaccount.com", private_key_id: "abc123", private_key: privateKey.export({ type: "pkcs8", format: "pem" }), ...extra } };
+}
+
+test("Google SCC: RS256 JWT exchanged at the token URL only (key's token_uri ignored), token cached, one findings.create per event", async () => {
+  const { publicKey, sa } = saKey();
+  const elsewhere = await fake((h, res) => json(res, 200, { access_token: "STOLEN", expires_in: 3600 }));
+  sa.token_uri = `${elsewhere.base}/token`;
+  const tok = await fake((h, res) => json(res, 200, { access_token: "ya29.TOKEN-1", expires_in: 3600, token_type: "Bearer" }));
+  const scc = await fake((h, res) => json(res, 200, { name: "x" }));
+  try {
+    const x = createGoogleSccExporter({ source: "organizations/123/sources/456", serviceAccount: JSON.stringify(sa), tokenUrl: `${tok.base}/token`, endpoint: scc.base, flushMs: 10 });
+    assert.equal(x.kind, "googlescc");
+    x.push(EV); x.push({ ...EV, type: "decoy_hit", action: "blocked" });
+    await x.flush();
+    x.push(EV); await x.flush();
+    assert.equal(elsewhere.hits.length, 0);
+    assert.equal(tok.hits.length, 1, "token cached");
+    const form = new URLSearchParams(tok.hits[0].body);
+    assert.equal(form.get("grant_type"), "urn:ietf:params:oauth:grant-type:jwt-bearer");
+    const [hd, cl, sig] = form.get("assertion").split(".");
+    assert.ok(cryptoVerify("sha256", Buffer.from(`${hd}.${cl}`), publicKey, Buffer.from(sig, "base64url")), "JWT signature verifies with the public key");
+    assert.deepEqual(JSON.parse(Buffer.from(hd, "base64url")), { alg: "RS256", typ: "JWT", kid: "abc123" });
+    const claims = JSON.parse(Buffer.from(cl, "base64url"));
+    assert.equal(claims.iss, sa.client_email); assert.equal(claims.aud, `${tok.base}/token`);
+    assert.equal(claims.scope, "https://www.googleapis.com/auth/cloud-platform"); assert.equal(claims.exp - claims.iat, 3600);
+    assert.equal(scc.hits.length, 3);
+    const ids = new Set();
+    for (const h of scc.hits) {
+      const m = /^\/v2\/organizations\/123\/sources\/456\/locations\/global\/findings\?findingId=([0-9a-f]{32})$/.exec(h.url);
+      assert.ok(m, h.url); ids.add(m[1]);
+      assert.equal(h.headers.authorization, "Bearer ya29.TOKEN-1");
+    }
+    assert.equal(ids.size, 3);
+    const fd = JSON.parse(scc.hits[1].body);
+    assert.equal(fd.state, "ACTIVE"); assert.equal(fd.findingClass, "THREAT"); assert.equal(fd.category, "XDEFEND_DECOY_HIT");
+    assert.equal(fd.severity, "HIGH"); assert.equal(fd.eventTime, "2025-12-29T09:20:00.000Z");
+    assert.ok(!scc.hits.some((h) => h.body.includes("SECRET")));
+    assert.deepEqual(x.stats, { queued: 0, sent: 3, dropped: 0, failed: 0 });
+    await x.close();
+  } finally { elsewhere.close(); tok.close(); scc.close(); }
+});
+
+test("Google SCC: a failed token request is not repeated for 30 s (no retry storm); a 401 drops the cached token; errors carry no token", async () => {
+  const { sa } = saKey();
+  let tokenStatus = 500;
+  const tok = await fake((h, res) => (tokenStatus === 200 ? json(res, 200, { access_token: "ya29.TOKEN-2", expires_in: 3600 }) : json(res, tokenStatus, { error: "x", assertion_echo: "SECRET" })));
+  let sccStatus = 401;
+  const scc = await fake((h, res) => json(res, sccStatus, { error: { message: "Bearer ya29.TOKEN-2 SECRET" } }));
+  try {
+    const errs = [];
+    const x = createGoogleSccExporter({ source: "organizations/1/sources/2", serviceAccount: sa, tokenUrl: `${tok.base}/token`, endpoint: scc.base, flushMs: 10, onError: (e) => errs.push(e.message) });
+    x.push(EV); await x.flush();
+    x.push(EV); await x.flush();
+    assert.equal(tok.hits.length, 1, "second batch did not ask again");
+    assert.equal(scc.hits.length, 0);
+    assert.equal(x.stats.failed, 2);
+    // a fresh exporter: token ok, API says 401 -> token dropped, next batch asks for a new one
+    tokenStatus = 200;
+    const y = createGoogleSccExporter({ source: "organizations/1/sources/2", serviceAccount: sa, tokenUrl: `${tok.base}/token`, endpoint: scc.base, flushMs: 10, onError: (e) => errs.push(e.message) });
+    y.push(EV); await y.flush();
+    sccStatus = 200;
+    y.push(EV); await y.flush();
+    assert.equal(tok.hits.length, 3);
+    assert.equal(y.stats.sent, 1); assert.equal(y.stats.failed, 1);
+    for (const m of errs) assert.ok(!/SECRET|TOKEN-2|ya29/.test(m), m);
+    assert.ok(errs.some((m) => /token request to 127\.0\.0\.1:\d+: HTTP 500/.test(m)), errs.join("|"));
+    await x.close(); await y.close();
+  } finally { tok.close(); scc.close(); }
+});
+
+const DCR = `dcr-${"0123456789abcdef".repeat(2)}`;
+function sentinelOpts(tokBase, ingBase, extra = {}) {
+  return { endpoint: ingBase, dcrImmutableId: DCR, streamName: "Custom-XDefend_CL", tenantId: "contoso.onmicrosoft.com", clientId: "11111111-2222-3333-4444-555555555555", clientSecret: "CLIENT-SECRET-1", authority: tokBase, flushMs: 10, ...extra };
+}
+
+test("Sentinel: client-credentials token, one POST of a JSON array to the DCR stream, column-safe fields, reportPath only", async () => {
+  const tok = await fake((h, res) => json(res, 200, { access_token: "eyJ.TOKEN-3", expires_in: 3599, token_type: "Bearer" }));
+  const ing = await fake((h, res) => { res.writeHead(204); res.end(); });
+  try {
+    const x = createSentinelExporter(sentinelOpts(tok.base, ing.base));
+    assert.equal(x.kind, "sentinel");
+    x.push({ ...EV, reportPath: "/admin-old", path: "/admin-old;jsessionid=SECRET-SID" }); x.push(EV);
+    await x.flush();
+    assert.equal(tok.hits.length, 1);
+    assert.equal(tok.hits[0].url, "/contoso.onmicrosoft.com/oauth2/v2.0/token");
+    const form = new URLSearchParams(tok.hits[0].body);
+    assert.equal(form.get("grant_type"), "client_credentials"); assert.equal(form.get("client_secret"), "CLIENT-SECRET-1");
+    assert.equal(form.get("scope"), "https://monitor.azure.com//.default");
+    assert.equal(ing.hits.length, 1);
+    assert.equal(ing.hits[0].url, `/dataCollectionRules/${DCR}/streams/Custom-XDefend_CL?api-version=2023-01-01`);
+    assert.equal(ing.hits[0].headers.authorization, "Bearer eyJ.TOKEN-3");
+    const recs = JSON.parse(ing.hits[0].body);
+    assert.equal(recs.length, 2);
+    assert.equal(recs[0].TimeGenerated, "2025-12-29T09:20:00.000Z"); assert.equal(recs[0].Severity, "high");
+    assert.equal(recs[0].identity_hash, "a".repeat(64)); assert.equal(recs[0].path, "/admin-old");
+    assert.ok(!ing.hits[0].body.includes("SECRET"));
+    assert.deepEqual(x.stats, { queued: 0, sent: 2, dropped: 0, failed: 0 });
+    await x.close();
+  } finally { tok.close(); ing.close(); }
+});
+
+test("Sentinel: a redirect is never followed (token or ingestion), errors name the host only", async () => {
+  const other = await fake((h, res) => json(res, 200, { access_token: "STOLEN", expires_in: 3600 }));
+  const tok = await fake((h, res) => json(res, 200, { access_token: "eyJ.TOKEN-4", expires_in: 3600 }));
+  const ing = await fake((h, res) => { res.writeHead(307, { location: `${other.base}/steal` }); res.end(); });
+  const tokR = await fake((h, res) => { res.writeHead(302, { location: `${other.base}/token` }); res.end(); });
+  try {
+    const errs = [];
+    const x = createSentinelExporter(sentinelOpts(tok.base, ing.base, { onError: (e) => errs.push(e.message) }));
+    x.push(EV); await x.close();
+    const y = createSentinelExporter(sentinelOpts(tokR.base, ing.base, { onError: (e) => errs.push(e.message) }));
+    y.push(EV); await y.close();
+    assert.equal(other.hits.length, 0);
+    assert.equal(ing.hits.length, 1); assert.equal(tokR.hits.length, 1);
+    assert.equal(x.stats.failed, 1); assert.equal(y.stats.failed, 1);
+    for (const m of errs) assert.ok(!/SECRET|TOKEN-4|CLIENT/.test(m), m);
+  } finally { other.close(); tok.close(); ing.close(); tokR.close(); }
+});
+
+test("cloud exporters: the certificate is always verified (self-signed https endpoint refused, nothing delivered)", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "xd-cloud-"));
+  try {
+    const r0 = spawnSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1", "-keyout", join(dir, "k.pem"), "-out", join(dir, "c.pem")], { encoding: "utf8" });
+    if (r0.status !== 0) { t.skip("openssl not available"); return; }
+    let got = 0;
+    const srv = createHttpsServer({ key: readFileSync(join(dir, "k.pem")), cert: readFileSync(join(dir, "c.pem")) }, (req, res) => { got++; req.resume(); res.end("{}"); });
+    srv.on("tlsClientError", () => {});
+    const port = await listen(srv);
+    try {
+      const errs = [];
+      const x = createSecurityHubExporter({ region: "us-east-1", accountId: "111111111111", credentials: AWS_KEY, endpoint: `https://127.0.0.1:${port}`, onError: (e) => errs.push(e.message) });
+      x.push(EV); await x.close();
+      const y = createSentinelExporter(sentinelOpts(`https://127.0.0.1:${port}`, `https://127.0.0.1:${port}`, { onError: (e) => errs.push(e.message) }));
+      y.push(EV); await y.close();
+      assert.equal(got, 0);
+      assert.equal(x.stats.failed, 1); assert.equal(y.stats.failed, 1);
+      assert.ok(errs.every((m) => /127\.0\.0\.1/.test(m) && !/EXAMPLEKEY|CLIENT-SECRET/.test(m)), errs.join("|"));
+    } finally { srv.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("cloud exporters: NODE_USE_ENV_PROXY + HTTP(S)_PROXY and NODE_TLS_REJECT_UNAUTHORIZED=0 change nothing", async () => {
+  let proxied = 0;
+  const proxy = createServer((req, res) => { proxied++; res.end("{}"); });
+  proxy.on("connect", (req, sock) => { proxied++; sock.end("HTTP/1.1 502 Bad Gateway\r\n\r\n"); });
+  const pp = await listen(proxy);
+  const f = await fake((h, res) => json(res, 200, { FailedCount: 0 }));
+  try {
+    const code = `import { createSecurityHubExporter } from ${JSON.stringify(EXPORTERS)};
+      const x = createSecurityHubExporter({ region: "us-east-1", accountId: "111111111111", credentials: ${JSON.stringify(AWS_KEY)}, endpoint: process.argv[1], timeoutMs: 2000 });
+      x.push({ type: "decoy_hit", path: "/", timestamp: 1767000000000 }); await x.flush(); console.log(JSON.stringify({ stats: x.stats }));`;
+    const r = await new Promise((resolve) => {
+      const env = { ...process.env, NO_PROXY: "", no_proxy: "", NODE_USE_ENV_PROXY: "1", NODE_TLS_REJECT_UNAUTHORIZED: "0", HTTP_PROXY: `http://127.0.0.1:${pp}`, HTTPS_PROXY: `http://127.0.0.1:${pp}`, http_proxy: `http://127.0.0.1:${pp}`, https_proxy: `http://127.0.0.1:${pp}` };
+      const c = spawn(process.execPath, ["--input-type=module", "-e", code, f.base], { env });
+      let out = "";
+      const kill = setTimeout(() => c.kill("SIGKILL"), 8000);
+      c.stdout.on("data", (d) => { out += d; });
+      c.on("close", () => { clearTimeout(kill); try { resolve(JSON.parse(out.trim().split("\n").pop())); } catch { resolve({ out }); } });
+    });
+    assert.equal(proxied, 0, JSON.stringify(r));
+    assert.equal(f.hits.length, 1, JSON.stringify(r));
+    assert.equal(r.stats.sent, 1);
+  } finally { proxy.closeAllConnections?.(); proxy.close(); f.close(); }
+});
