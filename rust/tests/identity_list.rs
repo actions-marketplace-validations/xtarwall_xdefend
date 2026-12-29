@@ -84,7 +84,7 @@ fn identity_sequences_replay() {
     let c = cases();
     let start = c.get("startMs").unwrap().as_f64().unwrap();
     let seqs = c.get("sequences").unwrap().as_array().unwrap();
-    assert!(seqs.len() >= 18, "only {} sequences", seqs.len());
+    assert!(seqs.len() >= 20, "only {} sequences", seqs.len());
     for s in seqs {
         replay(start, s);
     }
@@ -95,7 +95,7 @@ fn identity_orders_replay() {
     let c = cases();
     let start = c.get("startMs").unwrap().as_f64().unwrap();
     let ords = c.get("orders").unwrap().as_array().unwrap();
-    assert!(ords.len() >= 19, "only {} orders", ords.len());
+    assert!(ords.len() >= 20, "only {} orders", ords.len());
     for s in ords {
         replay(start, s);
     }
@@ -138,7 +138,7 @@ fn capped_list() -> IdentityList {
     .unwrap()
 }
 
-// 07:16 decision (AUTO-SEC-W13M 15), until the shared vector "seq-local-full-keeps-orders" lands: a local catch evicts
+// 07:16 decision (AUTO-SEC-W13M 15), also the shared vector "seq-local-full-keeps-orders": a local catch evicts
 // only a local catch, never a live console order; with only console orders left, the new local catch is refused.
 #[test]
 fn local_full_keeps_orders() {

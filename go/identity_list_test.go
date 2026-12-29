@@ -160,28 +160,8 @@ func TestIdentityListTokens(t *testing.T) {
 
 func TestIdentityListSequences(t *testing.T) {
 	f := loadL2L3(t)
-	if len(f.Sequences) < 17 {
+	if len(f.Sequences) < 20 {
 		t.Fatalf("only %d sequences", len(f.Sequences))
-	}
-	for _, c := range f.Sequences {
-		t.Run(c.ID, func(t *testing.T) { replayL2L3(t, f.StartMs, c) })
-	}
-}
-
-// TestIdentityListSequences3d replays the two W13M-3d eviction vectors (a live console-order entry is never evicted,
-// on a local add or an order) from a port-local copy; delete it with go/testdata/identity-list-3d-sequences.json once
-// PR #130 merges and the root conformance file carries them.
-func TestIdentityListSequences3d(t *testing.T) {
-	raw, err := os.ReadFile("testdata/identity-list-3d-sequences.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var f l2l3File
-	if err := json.Unmarshal(raw, &f); err != nil {
-		t.Fatal(err)
-	}
-	if len(f.Sequences) != 2 {
-		t.Fatalf("want 2 sequences, got %d", len(f.Sequences))
 	}
 	for _, c := range f.Sequences {
 		t.Run(c.ID, func(t *testing.T) { replayL2L3(t, f.StartMs, c) })
@@ -190,7 +170,7 @@ func TestIdentityListSequences3d(t *testing.T) {
 
 func TestIdentityListOrders(t *testing.T) {
 	f := loadL2L3(t)
-	if len(f.Orders) < 19 {
+	if len(f.Orders) < 20 {
 		t.Fatalf("only %d orders", len(f.Orders))
 	}
 	for _, c := range f.Orders {
