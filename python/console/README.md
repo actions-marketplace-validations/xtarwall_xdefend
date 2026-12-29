@@ -91,3 +91,29 @@ The system resolver (`getaddrinfo`) takes no timeout, so each port's real behavi
   resolver blocks until the resolver returns. Bounded only with an asynchronous resolver.
 - **Ruby**: `Net::HTTP`'s `open_timeout` does not reliably interrupt `getaddrinfo` (Ruby 3.3 made name resolution
   interruptible; not tested here): a hung lookup can hold that sender thread until the resolver returns. NOT bounded.
+
+## Network exporters (opt-in, off by default)
+
+`xdefend_console.exporters` ships the guard's events to your log pipeline; nothing is sent until you build an exporter
+and call `push(ev)` from the guard's `on_event`. `create_otlp_log_exporter(endpoint, headers=...)` posts OpenTelemetry
+logs (OTLP/HTTP JSON) to the exact URL you give, redirects refused. `create_syslog_exporter(host, port=6514, ca_file=...)`
+sends syslog RFC 5424 over TLS (RFC 5425 framing) with the certificate always verified; plain TCP (`tls=False`) only to
+localhost, 127.0.0.1 or ::1. Both keep a bounded queue (`max_queue`, default 1000): `push` never blocks or raises, a full
+queue drops the new event (counted in `stats`, `on_error` told at most once a second) and a failed send drops its batch
+(no retry). Errors name the host only. Records match the JavaScript exporter (`console/exporters.js`); pass
+`describe=describe_feed_event, severity=feed_severity, fields=to_siem_event` from `xdefend.feeds` for richer records.
+
+Three cloud exporters use the same queue: `create_security_hub_exporter(region, account_id, credentials=...)` (AWS
+Security Hub `BatchImportFindings`, ASFF, signed with SigV4 by `sign_v4`, tested against the published AWS SigV4 test
+vectors), `create_google_scc_exporter(source, service_account=...)` (Google Security Command Center findings, API v2,
+token from the OAuth 2.0 service account flow; RS256 is signed in pure Python because the standard library has no
+RSA, byte for byte equal to OpenSSL) and `create_sentinel_exporter(endpoint, dcr_immutable_id, stream_name, tenant_id,
+client_id, client_secret)` (Microsoft Sentinel through the Azure Monitor Logs Ingestion API, client credentials).
+Credentials and keys come only from you (a dict, the key JSON text or a callable for rotating AWS keys; never a file
+path or an environment variable). Each talks only to the token host and the API host fixed when you build it, with
+redirects refused, environment proxies ignored and certificates always verified. A failed token request is not
+repeated for 30 seconds. Each request has one overall deadline (`timeout_ms`; the name lookup is not bounded by it).
+Field names become valid property keys and columns (letters, digits and underscores, a letter first; `identity.hash`
+becomes `identity_hash`). One Security Command Center finding refused with a 4xx does not drop the rest of the batch,
+and a Sentinel batch is split into requests under 1 MB (only a single record over 1 MB is dropped and counted). Errors
+name the host and the HTTP status only. Same records and rules as the JavaScript exporters; see `console/README.md`.

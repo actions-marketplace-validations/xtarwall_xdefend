@@ -285,6 +285,32 @@ new Options().OnEvent(e => decoys.Trip(e));   // or decoys.Trip(decoyId, new Dec
 
 **`.FailClosedUnknownLength(true)`** (opt-in, default off; 0.1.10 item 21): with it on, while a slammed body-reading rule is active, a request body with no Content-Length (a `Transfer-Encoding` header, or a non-empty body with neither header, as HTTP/2 can send) is treated as not read whole and refused (403, rule `body.unscanned`), so a chunked body that earlier code may have partly read never passes as inspected. Use it when the guard cannot be mounted outermost; clients that send such bodies to a slammed route get 403 until the slam ends. Off, nothing changes. The same switch and the same answers in all 8 ports (shared vectors `ul-*` in `conformance/slam-cases.json`). A `Transfer-Encoding` header counts as an unknown length even when a Content-Length is also sent (RFC 9112: Transfer-Encoding wins), and a Content-Length counts only as plain ASCII digits (space or tab around them allowed): a sign, a list, other digits or a line break make it unknown too.
 
+## Exporters: OTLP logs and syslog over TLS (opt-in, default OFF)
+
+`Xtarwall.XDefend.Console.Exporters` (in the Xtarwall.XDefend.Console package) sends the guard's events to an
+OpenTelemetry collector or a syslog server, the same way as the JavaScript, Python, Go, Ruby and JVM exporters. No new
+dependency (HttpClient, Socket, SslStream). Nothing is sent unless you build one and push from `OnEvent`:
+
+```csharp
+var otlp = Exporters.Otlp(new OtlpExporterOptions { Endpoint = "https://collector:4318/v1/logs",
+    Headers = new Dictionary<string, string> { ["Authorization"] = "Bearer " + token } });
+var sys = Exporters.Syslog(new SyslogExporterOptions { Host = "siem.example" }); // RFC 5424 over TLS, port 6514
+var guard = XDefend.Create(new Options().OnEvent(ev => { otlp.Push(ev); sys.Push(ev); }));
+// at shutdown: otlp.Close(); sys.Close();
+```
+
+- A bounded queue (`MaxQueue`, default 1000) and one background sender thread: `Push` never blocks; a full queue drops
+  the new event (counted in `Stats`, `OnError` told at most once a second). A failed batch is dropped, never retried.
+- Egress only to the endpoint you give: no proxy, redirects never followed, the certificate and host name always
+  verified and plain http or TCP accepted only for localhost, 127.0.0.1 or ::1. `CaCertificates` trusts a private CA for
+  that exporter only (never the system trust).
+- One total deadline (`Timeout`, default 5 s): the OTLP request including connect and TLS, and the syslog connect,
+  handshake and write (the socket is closed when it passes). The collector's response body is never read.
+- By default a record carries only type, action, ruleId, method, path, ip, timestamp, expires and identity.hash, with the
+  path cut from the raw target (`ReportPath`). Your `Describe`, `Severity` and `Fields` functions get that cut path as
+  their second argument: use it, not `ev.Path`. Errors name the host only, never a header, a token or a query string.
+- `Exporters.FormatSyslog` gives the same bytes (UTF-8) as the JavaScript `formatSyslog` for the same record.
+
 ## Events and the identity deny-list (both opt-in, default off)
 
 ### OnEvent: one event per security decision
@@ -337,3 +363,11 @@ var guard = XDefend.Create(new Options()
 - Read `Info.HeaderValues(name)` for any header that can repeat: `Info.Headers` holds the joined form (`"A, B"`).
 - At most 1024 returned values are examined per request: return the value your app authenticates with first.
 - Skip empty values before hashing (`HashIdentity("")` throws, and a throw lets the request through).
+
+## Shared identity list, quarantine and response events (opt-in, off by default)
+
+`IdentityList` is one list of keyed identity hashes (64 lower-case hex, from `Identity.HashIdentity`) that every guard you run can share. Hand the same list to each guard with `Options.IdentityList(list)` next to `IdentityOf`: a listed identity is refused like a `DenyList` entry. The list is thread safe (one lock), never holds a raw identity, caps every entry at `MaxTtlSeconds` and takes your console's signed orders with `ApplySignedOrder(rawBody, header)` (HMAC-SHA-256, 300 s window, replay refused, constant-time compare). A local catch never pushes out a live console-ordered identity: when the list is full of those, the catch is refused and `OnError` is told. `SnapshotJson()` / `Load(json)` are a restart cache for this process only (same `OriginId`).
+
+`Options.Quarantine(true)` (or `Quarantine(seconds)`) with `QuarantineIdentity(info => new AvadIdentity(kind, hash, keyId))` puts the keyed hash of a server-verified credential on the list when that request itself touched a decoy route, presented a canary or read a honey record. It runs only in your own `Mode.Block` with `AllowBlock`, with the same browser checks the evict hook uses; the guard refuses to build without the list or the hook. Every action the guard takes (session_kill, key_rotate, component_isolate, identity_quarantine) reaches `OnEvent` as a `response` event once its hook succeeded. Its request fields are read on the request thread when the action is taken (the hook's thread only stamps the time), and it names only the identity the action used: the token a quarantine put on the list, while a session_kill, key_rotate or component_isolate event carries no identity and never the `EventIdentity` telemetry value; `Avad.ToAvad` maps it to class `response` and the feed formatters write it as a High alert.
+
+Tested against `conformance/avad-l2-l3-cases.json` (12 tokens, 18 sequences, 19 orders, 5 responses) and 10 of the 11 rows in `python/tests/fixtures/response_feed_golden.json` (the row with a null action is skipped: `Event.Action` is a string).

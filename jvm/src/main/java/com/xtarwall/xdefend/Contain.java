@@ -197,8 +197,12 @@ final class Contain {
     static final class Call {
         final String kind, key;
         final Runnable0 run;
+        /** run once, after the hook returned in time (never after a throw or a timeout): the response event */
+        final Runnable then;
 
-        Call(String kind, String key, Runnable0 run) { this.kind = kind; this.key = key; this.run = run; }
+        Call(String kind, String key, Runnable0 run) { this(kind, key, run, null); }
+
+        Call(String kind, String key, Runnable0 run, Runnable then) { this.kind = kind; this.key = key; this.run = run; this.then = then; }
     }
 
     @FunctionalInterface
@@ -408,6 +412,14 @@ final class Contain {
                         slotKind.remove(self[0]);
                         if (running.remove(self[0])) alive.merge(c.kind, -1, Integer::sum); // this thread really ends: once
                         notifyAll();
+                    }
+                    // the hook SUCCEEDED in time: tell the owner (a failed, refused or timed-out hook took no action)
+                    if (ok && first && c.then != null) {
+                        try {
+                            c.then.run();
+                        } catch (Throwable e) {
+                            onErr.accept(e);
+                        }
                     }
                 }
             };

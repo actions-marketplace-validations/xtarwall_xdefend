@@ -79,6 +79,10 @@ public final class Avad {
     public static final List<String> PLACEMENTS = java.util.Collections.unmodifiableList(java.util.Arrays.asList(
             "env_file", "client_bundle", "html_comment", "api_response", "db_row", "log_line", "config_repo", "ci_secret"));
 
+    /** the closed section 6 response list (AVAD 0.2) */
+    public static final List<String> RESPONSES = java.util.Collections.unmodifiableList(java.util.Arrays.asList(
+            "session_kill", "key_rotate", "component_isolate", "identity_quarantine", "serve_decoys", "path_slam", "request_refuse", "source_refuse"));
+
     private static Map<String, Object> decoy(String kind, String id) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("kind", kind); m.put("id", id);
@@ -106,6 +110,18 @@ public final class Avad {
                 return new Object[] {"x-xtarwall.response_unscanned", "context", null};
             case "slam_blocked": return new Object[] {"x-xtarwall.slam_blocked", "context", null};
             case "identity_denied": return new Object[] {"x-xtarwall.identity_denied", "context", null};
+            case "response": {
+                // an action the guard started (AVAD 0.2 section 6, level 2/3): response.<action>, class response; an action
+                // outside the closed section 6 list goes out as x-xtarwall.response_<name> (context), never as a spec response
+                if (action != null && RESPONSES.contains(action)) return new Object[] {"response." + action, "response", null};
+                String in = inert(action == null ? "" : action, LABEL);
+                StringBuilder b = new StringBuilder();
+                for (int i = 0; i < in.length(); i++) {
+                    char c = in.charAt(i);
+                    if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') b.append(c);
+                }
+                return new Object[] {"x-xtarwall.response_" + (b.length() == 0 ? "unknown" : b), "context", null};
+            }
             default: {
                 String in = inert(t, LABEL);
                 StringBuilder b = new StringBuilder();
@@ -183,6 +199,7 @@ public final class Avad {
         m.put("userAgent", ev.userAgent());
         m.put("timestamp", ev.timestamp());
         if (!ev.reason().isEmpty()) m.put("reason", ev.reason());
+        if (Double.isFinite(ev.expires())) m.put("expires", ev.expires());
         AvadIdentity i = ev.identity();
         if (i != null) {
             Map<String, Object> im = new LinkedHashMap<>();
@@ -221,6 +238,16 @@ public final class Avad {
             Object loc = e.get("decoyLocation");
             if ("canary".equals(d.get("kind")) && "canary".equals(str(e.get("decoyKind"))) && loc instanceof String && PLACEMENTS.contains(loc)) d.put("placement", loc);
             out.put("decoy", d);
+        }
+        if ("response".equals(sig[1])) {
+            // action.taken + action.mode (section 4.1, required for class response); the guard acts on its own ("auto");
+            // action.expires (optional) when the action has a time limit
+            Map<String, Object> act = new LinkedHashMap<>();
+            act.put("taken", e.get("action"));
+            act.put("mode", "auto");
+            Object x = e.get("expires");
+            if (x instanceof Number && Double.isFinite(((Number) x).doubleValue())) act.put("expires", time(((Number) x).doubleValue()));
+            out.put("action", act);
         }
         String method = inert(str(e.get("method")), 16);
         StringBuilder mb = new StringBuilder(method.length());

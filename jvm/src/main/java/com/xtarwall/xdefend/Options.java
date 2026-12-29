@@ -38,6 +38,9 @@ public final class Options {
     Trap trap;
     Reporter reporter;
     Iterable<String> denyList;
+    IdentityList identityList;
+    Double quarantine;
+    Function<Info, AvadIdentity> quarantineIdentity;
     Double identityTimeoutMs;
     boolean tripSet;
     List<String> tripMarkers;
@@ -191,6 +194,35 @@ public final class Options {
      * intended default-OFF state and does not throw.
      */
     public Options denyList(Iterable<String> tokens) { denyList = tokens; return this; }
+
+    /**
+     * SHARED IDENTITY LIST (opt-in, default OFF): the SAME {@link IdentityList} handed to every guard you run, so an
+     * identity one guard caught (or your console ordered) is refused by the others. Read through {@link #identityOf},
+     * exactly like {@link #denyList} (opaque tokens only); an error inside the list fails open (onError told).
+     */
+    public Options identityList(IdentityList list) { identityList = list; return this; }
+
+    /**
+     * QUARANTINE (opt-in, default OFF; AVAD 0.2 section 6 identity_quarantine): with quarantine(true) (3600 s) or
+     * quarantine(seconds) (1..604800; the list caps it at its maxTtlSeconds), an {@link #identityList}, a
+     * {@link #quarantineIdentity} and the app's OWN mode BLOCK (allowBlock not false), the keyed identity hash of the
+     * request that ITSELF touched a decoy route, presented a canary or read a honey record goes on the shared list, with
+     * the same browser checks evict uses. A console that switches the mode to block never switches quarantine on.
+     * Without an identityList or a quarantineIdentity the guard refuses to build.
+     */
+    public Options quarantine(boolean on) { quarantine = on ? 3600.0 : null; return this; }
+
+    /** {@link #quarantine(boolean)} for {@code seconds} (1..604800; NaN = 3600). */
+    public Options quarantine(double seconds) { quarantine = seconds; return this; }
+
+    /**
+     * The keyed hash of a credential your server VERIFIED and the client has to hold (the session token or API key value,
+     * hashed with {@link Identity#hashIdentity}), for quarantine only. Never an id the client can name (eventIdentity may
+     * hash a client-sent, unverified id for telemetry and is never used to quarantine), else one anonymous decoy touch gets
+     * a named user refused. Synchronous; a throw or a value that is not a well-formed keyed hash = nothing quarantined
+     * (onError told). Header names in {@link Info#headers} are lower case.
+     */
+    public Options quarantineIdentity(Function<Info, AvadIdentity> f) { quarantineIdentity = f; return this; }
 
     /** How long {@link #identityOf} may run on the request path (default 50 ms, clamped to 1..5000); a timeout fails OPEN. */
     public Options identityTimeoutMs(double ms) { identityTimeoutMs = ms; return this; }

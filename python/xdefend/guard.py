@@ -560,7 +560,8 @@ class Guard(object):
                  "inspect_body", "inspectBody", "max_body", "maxBody", "max_read", "maxRead", "max_upload", "maxUpload", "ip_of", "ipOf", "proxy_hops", "proxyHops", "max_sources", "maxSources",
                  "strict_uploads", "strictUploads", "fail_closed_unknown_length", "failClosedUnknownLength", "hints", "now", "on_error", "onError",
                  "on_event", "onEvent", "deny_list", "denyList", "identity_of", "identityOf", "identity_timeout_ms", "identityTimeoutMs", "event_identity", "eventIdentity",
-                 "response_tripwire", "responseTripwire", "contain", "trap", "reporter"}
+                 "response_tripwire", "responseTripwire", "contain", "trap", "reporter",
+                 "identity_list", "identityList", "quarantine", "quarantine_identity", "quarantineIdentity"}
         unknown = [k for k in o if k not in known]
         if unknown:
             raise TypeError("xdefend: unknown option(s): " + ", ".join(sorted(unknown)))
@@ -658,7 +659,38 @@ class Guard(object):
             if seen > 0 and len(deny_set) == 0:
                 raise ValueError("live guard: deny_list must be an iterable of non-empty strings (received a non-empty list with no valid string tokens)")
             self._deny_set = deny_set
-        self._identity_deny = bool(self._identity_of and self._deny_set)
+        # ONE IDENTITY LIST ACROSS GUARDS (opt-in, default OFF; identity_list.py, row 55): the SAME list from
+        # create_identity_list() handed to every guard you run; an identity_of token on it is refused (block mode) or
+        # recorded (observe mode), like deny_list. A list that raises fails OPEN (on_error told).
+        il = _opt(o, "identity_list", "identityList")
+        if il is not None and not callable(getattr(il, "has", None)):
+            raise ValueError("live guard: identity_list must be a list from create_identity_list()")
+        self._identity_list = il
+        # QUARANTINE (opt-in, default OFF; AVAD 0.2 section 6 identity_quarantine, as guard.js): with quarantine=True (or
+        # {"seconds": n}), an identity_list that can add(), quarantine_identity and the app's OWN mode "block" (allow_block
+        # not False), the keyed hash of the request that ITSELF touched a decoy route, presented a canary or read a honey
+        # record goes on the list for `seconds` (default 3600, the list caps it), after the same browser checks evict uses.
+        # A console that switches the mode to block never switches quarantine on. quarantine_identity is its OWN hook,
+        # never event_identity (which may hash a client-sent, unverified id for telemetry): it returns the keyed hash of a
+        # credential your server VERIFIED and the client has to hold (the session token or API key value), never an id
+        # the client can name. Without it quarantine is refused at build time.
+        qv = _opt(o, "quarantine")
+        if qv is True:
+            self._quarantine_s = 3600
+        elif isinstance(qv, dict):
+            sv = qv.get("seconds")
+            self._quarantine_s = min(604_800, max(1, math.floor(sv))) if isinstance(sv, (int, float)) and not isinstance(sv, bool) and math.isfinite(sv) else 3600
+        else:
+            self._quarantine_s = 0
+        if self._quarantine_s and not (il is not None and callable(getattr(il, "add", None))):
+            raise ValueError("live guard: quarantine needs an identity_list from create_identity_list()")
+        qi = _opt(o, "quarantine_identity", "quarantineIdentity")
+        if qi is not None and not callable(qi):
+            raise ValueError("live guard: quarantine_identity must be callable")
+        if self._quarantine_s and not callable(qi):
+            raise ValueError("live guard: quarantine needs quarantine_identity (the keyed hash of a server-verified credential; event_identity is never used to quarantine)")
+        self._quarantine_identity = qi
+        self._identity_deny = bool(self._identity_of and (self._deny_set or il is not None))
         # the awaited (coroutine) identity_of is bounded by this many ms (fail open on timeout); clamped to [min, max].
         self._identity_timeout_ms = _clamp(_opt(o, "identity_timeout_ms", "identityTimeoutMs"), IDENTITY_TIMEOUT_MS)
         self._identity_slots = threading.BoundedSemaphore(IDENTITY_THREAD_SLOTS) if self._identity_deny else None
@@ -703,6 +735,9 @@ class Guard(object):
         self._tarpit = Tarpit(tcfg, source_key) if contain_on and (tcfg is True or isinstance(tcfg, dict)) else None
         if wants and not contain_on:
             self._on_error(RuntimeError('live guard: contain hooks / tarpit are configured but off (they need contain=True, mode="block" and allow_block not False); nothing will be called'))
+        self._quarantine_on = bool(self._quarantine_s) and self._local_mode == "block" and self._allow_block
+        if self._quarantine_s and not self._quarantine_on:
+            self._on_error(RuntimeError('live guard: quarantine is configured but off (it needs mode="block" and allow_block not False); nothing will be quarantined'))
         # the reporter gets the only way to apply an answer, once, here; it is never exposed on the guard
         if self._reporter is not None:
             self._reporter.attach({"apply": self._apply_safely, "on_error": self._on_error})
@@ -968,7 +1003,9 @@ class Guard(object):
         decoded = info.get("url_decoded") is True
         if isinstance(url, str) and (_RAW_PARAM.search(_raw_path_of(url)) or (decoded and ";" in url)):
             ev["reportPath"] = report_path(url, decoded)
-        if self._event_identity is not None and ev_type != "response_tripwire":
+        # a response event (AUTO-SEC-W13M 22) never gets the event_identity telemetry hash (it may hash a client-sent id):
+        # it carries only the verified identity the action itself used (identity_quarantine's), else none
+        if self._event_identity is not None and ev_type not in ("response_tripwire", "response"):
             self._with_identity(ev, info)
         return ev
 
@@ -1242,6 +1279,8 @@ class Guard(object):
                             self._fire(lambda: self._decoys.report(also.get("decoyId"), _presented(info, also)))
                     if blocking:
                         self._contain_for("decoy_route" if hit["kind"] == "route" else "canary_key", info, hit.get("decoyId"), hit["kind"], hit.get("basic") is True)
+                    if blocking and self._quarantine_on:
+                        self._quarantine_for(info, hit["kind"], hit.get("basic") is True)
                     d = {"respond": dict(R["decoyRoute"] if hit["kind"] == "route" else R["decoyCanary"]), "rule": None}
                     if blocking and self._tarpit is not None and hit["kind"] == "route":
                         d["tarpit"] = True  # TARPIT: decoy routes only, never a canary's 401
@@ -1260,7 +1299,7 @@ class Guard(object):
                     if raw is _IDENTITY_TIMEOUT:
                         self._on_error(RuntimeError("live guard: identityOf unavailable (timed out after %dms, or no free worker slot); failing open" % self._identity_timeout_ms))  # fail open
                     else:
-                        found = _identity_hit(raw, self._deny_set)
+                        found = (bool(self._deny_set) and _identity_hit(raw, self._deny_set)) or (self._identity_list is not None and _identity_hit(raw, self._identity_list))
                 except Exception as e:
                     self._on_error(e)
                     found = False
@@ -1422,7 +1461,63 @@ class Guard(object):
             return
         try:
             from .contain import contain_for
-            contain_for(self._contain, self._on_error, self._now, reason, info, decoy_id, kind, info.get("request"), basic)
+            contain_for(self._contain, self._on_error, self._now, reason, info, decoy_id, kind, info.get("request"), basic,
+                        told=lambda taken: (lambda: self._response_event(info, taken)))
+        except Exception as e:  # never changes the answer
+            self._on_error(e)
+
+    def _response_event(self, info, taken, expires=None, identity=None):
+        """every action the guard took is told to the owner as a response event on on_event (AVAD 0.2 section 6 "an
+        owner alert"), only once it SUCCEEDED (a hook that raised or timed out took no action). A quarantine event names
+        its own token (the one put on the list) and when the list really lets go."""
+        def build():
+            ev = self._ev("response", taken, info, None, None)
+            if expires is not None:
+                ev["expires"] = expires
+            if identity is not None:
+                ev["identity"] = identity
+            return ev
+        self._emit(build)
+
+    def _quarantine_for(self, info, kind, basic):
+        """QUARANTINE: the keyed hash of THIS request (quarantine_identity) on the shared list, after the same browser
+        checks evict uses. Fails open: a raise or a bad shape = nothing added (on_error told)."""
+        try:
+            from .contain import same_origin_script, browser_marked, _present
+            h = info.get("headers")
+            canary = kind == "canary"
+            if not same_origin_script(h) and not (canary and not basic and not _present(h, "cookie") and not browser_marked(h)):
+                return
+            r = self._quarantine_identity(info)
+            if r is None:
+                return
+            if hasattr(r, "__await__"):
+                try:
+                    r.close()
+                except Exception:
+                    pass
+                self._on_error(RuntimeError("live guard: quarantine_identity returned a coroutine; it must return a keyed hash synchronously; nothing quarantined"))
+                return
+            hv = r.get("hash") if isinstance(r, dict) else None
+            ok = (isinstance(r, dict) and isinstance(r.get("kind"), str) and r["kind"] != "" and isinstance(r.get("hash_key_id"), str)
+                  and r["hash_key_id"] != "" and isinstance(hv, str) and re.fullmatch(r"[0-9a-f]{64}", hv) is not None)
+            if not ok:
+                self._on_error(ValueError("live guard: quarantine_identity must return {kind, hash, hash_key_id} with hash = 64 lower-case hex (a keyed HMAC-SHA-256 of a server-verified credential); nothing quarantined"))
+                return
+            if self._identity_list.add(hv, self._quarantine_s) is not True:
+                # the hash is valid here: a refusal means the list is full of live console-order entries
+                self._on_error(RuntimeError("live guard: the identity list is full of console-ordered identities; this catch was not quarantined (raise max_entries)"))
+                return
+            expires = None
+            try:
+                x = self._identity_list.expires_at(hv) if callable(getattr(self._identity_list, "expires_at", None)) else None
+                if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x):
+                    expires = x
+            except Exception as e:
+                self._on_error(e)
+            if expires is None:
+                expires = self._now() + self._quarantine_s * 1000
+            self._response_event(info, "identity_quarantine", expires, {"kind": r["kind"], "hash": hv, "hash_key_id": r["hash_key_id"]})
         except Exception as e:  # never changes the answer
             self._on_error(e)
 
@@ -1443,6 +1538,8 @@ class Guard(object):
             if self._reporter is not None and callable(getattr(self._decoys, "report", None)):
                 self._fire(lambda: self._decoys.report(did, info))  # local-only mode: nothing is reported
             self._contain_for("honey_record", info, did, "record")
+            if self._quarantine_on and self.mode() == "block":
+                self._quarantine_for(info, "record", False)
             return {"decoyId": did}
         except Exception as e:
             self._on_error(e)

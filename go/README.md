@@ -184,6 +184,54 @@ g.HoneyRead(customerID, r, "")
   the answer.
 - `g.Contain()` returns whether contain is on and the tarpit's and hooks' counters. No network code, no dependency.
 
+## Shared identity list and quarantine (opt-in, default OFF)
+
+One opaque-token identity list that every guard you run can share, the Go port of the JavaScript `createIdentityList`
+(it replays the shared vectors `conformance/avad-l2-l3-cases.json`: tokens, 18 list sequences, 19 signed orders, 5
+AVAD response mappings). Nothing changes unless you build a list and hand the SAME `*IdentityList` to each guard:
+
+```go
+list, err := xdefend.NewIdentityList(xdefend.IdentityListOptions{
+    OrgID: "your-org", OrderKey: os.Getenv("XDEFEND_ORDER_KEY"), // only for signed console orders
+    OriginID: "web-1",                                           // stable and unique per worker: restores its cache
+})
+g := xdefend.New(xdefend.Options{
+    Mode: xdefend.Block, Decoys: decoys, IdentityList: list,
+    IdentityOf: func(i xdefend.Info) []string { return []string{sessionTokenHash(i)} },
+    Quarantine: &xdefend.Quarantine{Seconds: 3600},
+    QuarantineIdentity: func(i xdefend.Info) *xdefend.AvadIdentity { return verifiedSessionHash(i) },
+})
+```
+
+- **What it holds:** only keyed hashes (64 lower-case hex, `HashIdentity`); anything else is refused. At most
+  `MaxEntries` tokens (default 10000), none longer than `MaxTtlSeconds` (default 86400, at most 604800). A token
+  that needs room evicts the local catch that expires soonest and never a token your console ordered: when only
+  console orders are left, `Add` returns false (quarantine tells `OnError`). Safe to share between goroutines (one
+  lock per list).
+- **Refusing:** an `IdentityOf` token on the list is refused in block mode (403, rule `identity.denied`) and recorded
+  in observe mode, like `DenyList`. A list that panics fails open.
+- **Across guards:** your console's signed order is the ONLY cross-guard path. `ApplySignedOrder(rawBody, header)`
+  checks the header `t=<unix s>,v1=<hex HMAC-SHA-256(OrderKey, t + "." + rawBody)>` (constant-time), your org, a 300 s
+  window and refuses a replay (an `issuedAt` at or below the last one applied), so an older order never undoes a newer
+  one. On any failure the list keeps its last verified state. The signed order wins over an earlier local release.
+- **Restart cache:** `Snapshot()` (json.Marshal it) and `Load(json)` restore THIS list after a restart: only its own
+  `OriginID`, merged (an empty or older copy erases nothing), each copy at most once (its `generation`), and a release
+  (`Remove`) keeps a tombstone for `MaxTtlSeconds` so no older copy brings the identity back.
+- **Quarantine** (AVAD 0.2 section 6 `identity_quarantine`): with `Quarantine`, `QuarantineIdentity` and your OWN
+  `Mode: Block` (`AllowBlock` not false), the request that itself touched a decoy route, presented a canary or read a
+  honey record (`HoneyRead`) goes on the list, after the same browser checks the evict hook uses. A console switching
+  the mode to block never turns it on (`OnError` is told at `New`). `QuarantineIdentity` must hash a credential your
+  server verified and the client has to hold (the session token or API key value), never an id the client can name:
+  otherwise one anonymous decoy touch could lock out a named user. `EventIdentity` is never used to quarantine.
+  `New` panics when `Quarantine` is set without a list or without `QuarantineIdentity`.
+- **Response events:** every action the guard took reaches `OnEvent` as `Type: "response"` (`session_kill`,
+  `key_rotate`, `component_isolate` once that contain hook returned without an error; `identity_quarantine` with
+  `Expires` and the listed `Identity`). A response event names only the verified identity the action used (the
+  `QuarantineIdentity` hash on `identity_quarantine`); the telemetry `EventIdentity` never fills it. They may arrive on a hook's goroutine, so `OnEvent` must be safe for concurrent
+  calls. `ToAVAD` maps them to AVAD class `response` (`AvadResponses`), and `ToOCSF` / `ToECS` / `ToSIEMEvent` format
+  them as High alerts (golden `python/tests/fixtures/response_feed_golden.json`, 10 of its 11 cases: the one whose
+  action is JSON null cannot be a Go `Event`).
+
 ## Console reporting and slam (opt-in, default OFF)
 
 The guard package has no network code. Reporting to an XShield console comes from the sub-package
@@ -263,6 +311,28 @@ g := xdefend.New(xdefend.Options{Reporter: rep, Trap: &xdefend.Trap{Slam: true}}
 **Mount the guard outermost** (0.1.10 item 21): before any middleware, filter or handler code that reads the request body. An in-app guard sees only the body bytes still unread when it runs. A chunked body (no Content-Length) that earlier code partly read cannot be told from a short body: the guard inspects only the rest and has no way to know bytes are missing, so a slammed body-reading rule cannot refuse it either. A body with a Content-Length that gives the guard no bytes at all is unread (refused under a slammed body-reading rule).
 
 **`Options{FailClosedUnknownLength: true}`** (opt-in, default off; 0.1.10 item 21): with it on, while a slammed body-reading rule is active, a request body with no Content-Length (a `Transfer-Encoding` header, or a non-empty body with neither header, as HTTP/2 can send) is treated as not read whole and refused (403, rule `body.unscanned`), so a chunked body that earlier code may have partly read never passes as inspected. Use it when the guard cannot be mounted outermost; clients that send such bodies to a slammed route get 403 until the slam ends. Off, nothing changes. The same switch and the same answers in all 8 ports (shared vectors `ul-*` in `conformance/slam-cases.json`). A `Transfer-Encoding` header counts as an unknown length even when a Content-Length is also sent (RFC 9112: Transfer-Encoding wins), and a Content-Length counts only as plain ASCII digits (space or tab around them allowed): a sign, a list, other digits or a line break make it unknown too.
+
+## Exporters: OTLP logs and syslog over TLS (opt-in, default OFF)
+
+`github.com/xtarwall/xdefend/go/console` sends the guard's events to an OpenTelemetry collector or a syslog server,
+the same way as the JavaScript and Python exporters. Nothing is sent unless you build one and push from `OnEvent`:
+
+```go
+otlp, err := console.NewOtlpLogExporter(console.OtlpOptions{Endpoint: "https://collector:4318/v1/logs",
+	Headers: map[string]string{"Authorization": "Bearer " + token}})
+sys, err := console.NewSyslogExporter(console.SyslogOptions{Host: "siem.example"}) // RFC 5424 over TLS, port 6514
+opts.OnEvent = func(ev xdefend.Event) { otlp.Push(ev); sys.Push(ev) }
+defer otlp.Close()
+```
+
+- A bounded queue (`MaxQueue`, default 1000): `Push` never blocks; a full queue drops the new event (counted in
+  `Stats()`, `OnError` told at most once a second). One send at a time; a failed batch is dropped, never retried.
+- Egress only to the endpoint you give: redirects are refused, `HTTP_PROXY` and `HTTPS_PROXY` are ignored, the
+  certificate is always verified (`RootCAs` for a private CA) and plain http or TCP is accepted only for localhost,
+  127.0.0.1 or ::1.
+- By default a record carries only type, action, ruleId, method, path, ip, timestamp, expires and identity.hash, with the
+  path cut from the raw target (`ReportPath`). Errors name the host only, never a header, a token or a query string.
+- `FormatSyslog` gives the same bytes as the JavaScript `formatSyslog` for the shared test records (strings, field names and severities); number formatting and a false or missing type can still differ.
 
 ## Licence
 

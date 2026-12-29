@@ -216,6 +216,19 @@ export interface LiveGuardBaseOptions {
   /** the opaque identity tokens to block, read once at create time (an iterable of non-empty strings, never a bare
    *  string). A non-empty list that yields no valid string token throws at createLiveGuard time (fail loud, not silent). */
   denyList?: Iterable<string>;
+  /** the SAME list from createIdentityList() handed to every guard you run (off by default): an identityOf token on it
+   *  is refused (block mode) or recorded (observe mode), like denyList. */
+  identityList?: IdentityList;
+  /** with identityList + quarantineIdentity + your OWN mode "block" (allowBlock not false): the keyed hash of the
+   *  request that itself touched a decoy route, presented a canary or read a honey record goes on identityList for
+   *  `seconds` (default 3600, capped by the list's maxTtlSeconds). Off by default. A console that switches the mode to
+   *  block never switches quarantine on; configured but off = onError told once at create time. */
+  quarantine?: boolean | { seconds?: number };
+  /** required by quarantine (refused at create time without it), never eventIdentity: a SYNC function returning the
+   *  keyed hash { kind, hash, hash_key_id } of a credential your server VERIFIED and the client has to hold (the session
+   *  token or API key value), never an id the client can name (a user id header, an unverified JWT sub). Anything else
+   *  (null, a promise, a wrong shape) quarantines nothing (onError told). */
+  quarantineIdentity?: (info: RequestInfo) => AvadIdentity | null | undefined;
   /** how long (ms) a promise returned by identityOf may take before it is bounded and treated as no identity (fail open,
    *  onError told). Default 50, clamped to [1, 5000]. A synchronous identityOf is never timed. */
   identityTimeoutMs?: number;
@@ -263,8 +276,10 @@ export interface GuardEvent {
    *  (decoy, rule, slam and identity events; never a response tripwire) */
   identity?: AvadIdentity;
   /** a rule match (observe or block, including body.unscanned), a decoy / canary touch, a slam block, an identity
-   *  deny-list hit, or a response tripwire (a planted marker in an outgoing response) */
-  type: "rule_match" | "decoy_hit" | "slam_blocked" | "identity_denied" | "response_tripwire";
+   *  deny-list hit, a response tripwire (a planted marker in an outgoing response), or a response (an action the guard
+   *  took once its hook succeeded: action is then "session_kill" | "key_rotate" | "component_isolate" |
+   *  "identity_quarantine"; the feeds rate it High, an alert) */
+  type: "rule_match" | "decoy_hit" | "slam_blocked" | "identity_denied" | "response_tripwire" | "response";
   /** "observed" = recorded, the request / response went through; "blocked" = answered 403 (a decoy and a slam are always
    *  blocked; an identity hit and a response tripwire are blocked in block mode, observed in observe mode). "not_scannable"
    *  occurs ONLY for a response tripwire: the outgoing body could not be (fully) scanned — see `reason` — so it was
@@ -273,7 +288,9 @@ export interface GuardEvent {
    *  response tripwire from the Go guard (CheckWrap / Middleware, block mode) or the JVM filter (after an async timeout
    *  or I/O error decided the response, block mode): the app wrote after the guard had finished
    *  the response, and nothing of that write was sent; Informational (the feeds rate it "info"), once per response. */
-  action: "observed" | "blocked" | "not_scannable" | "late_write_refused";
+  action: "observed" | "blocked" | "not_scannable" | "late_write_refused" | "session_kill" | "key_rotate" | "component_isolate" | "identity_quarantine";
+  /** a response event's expiry (ms epoch), e.g. when an identity_quarantine lets go */
+  expires?: number;
   /** the matched rule id (rule_match, or a slammed rule); null for a decoy hit, a path-only slam, an identity hit or a
    *  response tripwire */
   ruleId: string | null;
@@ -470,3 +487,44 @@ export declare function toEcs(event: GuardEvent, opts?: FeedOptions): Record<str
 export declare function toSiemEvent(event: GuardEvent, opts?: FeedOptions): Record<string, string | number>;
 /** the columns a toSiemEvent row carries, in a stable order */
 export declare const SIEM_COLUMNS: readonly string[];
+
+/** One opaque-token identity list shared by every guard you run (identity-list.js). */
+export interface IdentityList {
+  readonly format: string;
+  add(token: string, ttlSeconds?: number): boolean;
+  has(token: string): boolean;
+  /** this list's origin id: its snapshots carry it and load() takes only its own (give a stable originId, unique per
+   *  worker, to restore after a restart) */
+  readonly origin: string;
+  /** when the token comes off the list (ms epoch), or null when it is not on it */
+  expiresAt(token: string): number | null;
+  /** one-step release; keeps a tombstone for maxTtlSeconds so no copy made before the release brings it back */
+  remove(token: string): boolean;
+  readonly size: number;
+  /** a LOCAL restart cache of this list (its catches, releases and the last console order with its issuedAt); each
+   *  call is numbered above any generation this list made or loaded */
+  snapshot(): IdentityListSnapshot;
+  /** restore this list's OWN snapshot by merging (nothing held is erased). Throws (nothing changed) on a bad format,
+   *  another origin, or a generation not above one this list made or loaded. The only cross-guard path is
+   *  applySignedOrder. */
+  load(snapshot: IdentityListSnapshot): number;
+  /** your console's signed full list; sequenced per org by issuedAt (an equal or older one is a replay and dropped).
+   *  load() your restart cache BEFORE accepting orders: a list that has applied none accepts any valid order in the
+   *  300 s window once. */
+  applySignedOrder(rawBody: string, header: string): Promise<{ ok: true; applied: number } | { ok: false; reason: string }>;
+}
+export interface IdentityListSnapshot {
+  format: string;
+  origin: string;
+  generation: number;
+  entries: { token: string; expires: number; at: number }[];
+  removed?: { token: string; at: number; until: number }[];
+  /** issuedAt (unix s) of the last console order applied, or null */
+  orderAt?: number | null;
+  orders?: { token: string; expires: number }[];
+}
+export declare function createIdentityList(opts?: { maxEntries?: number; maxTtlSeconds?: number; defaultTtlSeconds?: number; orgId?: string; orderKey?: string; originId?: string; now?: () => number }): IdentityList;
+export declare function isIdentityToken(t: unknown): boolean;
+export declare const IDENTITY_LIST_FORMAT: string;
+export declare const IDENTITY_LIST_LIMITS: { readonly [k: string]: unknown };
+export declare const AVAD_RESPONSES: readonly string[];

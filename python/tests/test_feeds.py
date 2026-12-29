@@ -207,3 +207,18 @@ def test_response_tripwire_events_match_node_golden_byte_for_byte():
         assert json.dumps(to_ocsf(ev)) == json.dumps(r["ocsf"]), i
         assert json.dumps(to_ecs(ev)) == json.dumps(r["ecs"]), i
         assert json.dumps(to_siem_event(ev)) == json.dumps(r["siem"]), i
+
+
+def test_response_events_match_node_golden_byte_for_byte():
+    # AUTO-SEC-W13M 11: the guard's "response" events (an action it took) in every formatter: High, an alert (OCSF
+    # is_alert, ECS kind alert / type denied), the action named, expiry and keyed hash where the format has room
+    rows = json.load(open(os.path.join(os.path.dirname(FIX), "response_feed_golden.json"), encoding="utf-8"))
+    assert len(rows) >= 8
+    for i, r in enumerate(rows):
+        ev = r["ev"]
+        assert feed_severity(ev) == r["severity"] == "high", i
+        assert describe_feed_event(ev) == r["message"], i
+        assert json.dumps(to_ocsf(ev)) == json.dumps(r["ocsf"]), i
+        assert json.dumps(to_ecs(ev)) == json.dumps(r["ecs"]), i
+        assert json.dumps(to_siem_event(ev)) == json.dumps(r["siem"]), i
+        assert r["ocsf"]["is_alert"] is True and r["ecs"]["event"]["kind"] == "alert" and r["ecs"]["event"]["type"] != ["allowed"]

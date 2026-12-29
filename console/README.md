@@ -153,3 +153,73 @@ The system resolver (`getaddrinfo`) takes no timeout, so each port's real behavi
   resolver blocks until the resolver returns. Bounded only with an asynchronous resolver.
 - **Ruby**: `Net::HTTP`'s `open_timeout` does not reliably interrupt `getaddrinfo` (Ruby 3.3 made name resolution
   interruptible; not tested here): a hung lookup can hold that sender thread until the resolver returns. NOT bounded.
+
+## Network exporters (opt-in, off by default)
+
+`@xtarwall/xdefend-console/exporters` ships the guard's events to your log pipeline. Nothing is sent until you build an
+exporter and call `push(ev)` from the guard's `onEvent`.
+
+- `createOtlpLogExporter({ endpoint, headers })`: OpenTelemetry logs over OTLP/HTTP (JSON) to the exact URL you give
+  (`https://collector:4318/v1/logs`). Redirects are refused, so events never go anywhere else.
+- `createSyslogExporter({ host, port, ca })`: syslog RFC 5424 over TLS (RFC 5425 framing, port 6514). The certificate is
+  always verified; pass `ca` for a private CA. Plain TCP (`tls: false`) only to localhost, 127.0.0.1 or ::1.
+
+Both keep a bounded queue (`maxQueue`, default 1000): `push` never blocks or throws, a full queue drops the new event
+(counted in `stats`, `onError` told at most once a second) and a failed send drops its batch (no retry, so a dead
+collector never grows memory). Errors name the host only, never a header value, token or event. By default a record
+carries an allow-list of fields (type, action, rule, decoy, method, path, ip, times, keyed identity hash); pass the
+formatters of `@xtarwall/xdefend` for richer records. Plain http only to loopback hosts, as for the console URL.
+
+```js
+import { createLiveGuard, describeFeedEvent, feedSeverity, toSiemEvent } from "@xtarwall/xdefend";
+import { createOtlpLogExporter } from "@xtarwall/xdefend-console/exporters";
+const otlp = createOtlpLogExporter({ endpoint: "https://collector.internal:4318/v1/logs", headers: { authorization: `Bearer ${process.env.OTLP_TOKEN}` },
+  describe: describeFeedEvent, severity: feedSeverity, fields: toSiemEvent, onError: console.error });
+const guard = createLiveGuard({ onEvent: (ev) => otlp.push(ev) });
+```
+
+### Cloud security services
+
+Three more exporters send the same records to cloud security services. Each is off until you build it and uses the
+same bounded queue, so `push` never blocks and a failed send is dropped, never retried.
+
+- `createSecurityHubExporter({ region, accountId, credentials })`: AWS Security Hub `BatchImportFindings` with
+  findings in the AWS Security Finding Format (ASFF), at most 100 per request. Requests are signed with AWS Signature
+  Version 4 inside this package (no AWS SDK); the signer `signV4` is exported and tested against the published AWS
+  SigV4 test vectors. `credentials` is `{ accessKeyId, secretAccessKey, sessionToken }` or a function returning that
+  (for keys that rotate). Findings Security Hub refuses (`FailedCount`) are counted as failed.
+- `createGoogleSccExporter({ source: "organizations/ORG/sources/SRC", serviceAccount })`: Google Security Command
+  Center, one `findings.create` (API v2, location `global` by default) per event. The access token comes from the
+  OAuth 2.0 service account flow (an RS256 JWT sent to `https://oauth2.googleapis.com/token`). Pass the key JSON
+  itself (object or text); a file path is refused and the key's own `token_uri` is ignored. One finding refused with a
+  4xx (400, 409, 413 and the like) counts as one failed event and the rest of the batch still goes; a 401, 403, 429,
+  5xx, network error or the batch deadline stops the batch (the rest counted as failed, never retried).
+- `createSentinelExporter({ endpoint, dcrImmutableId, streamName, tenantId, clientId, clientSecret })`: Microsoft
+  Sentinel through the Azure Monitor Logs Ingestion API (a data collection rule and its stream, api-version
+  2023-01-01). The token comes from the Microsoft Entra client credentials flow. Records carry `TimeGenerated`,
+  `Severity`, `Message` and the event fields with column-safe names (`identity.hash` becomes `identity_hash`). A batch
+  is split into requests under 1 MB (the API limit); only a single record over 1 MB on its own is dropped and counted.
+  A failed request stops the batch: it and the requests after it count as failed (never retried).
+
+What holds for all three:
+
+- Credentials and keys come only from you. Nothing is read from environment variables, files or instance metadata.
+- Each one talks to two hosts fixed when you build it: the token host (`tokenUrl` or `authority`; none for AWS) and
+  the API host (`endpoint`). Redirects are refused, environment proxies are ignored and certificates are always
+  verified (`NODE_TLS_REJECT_UNAUTHORIZED=0` changes nothing). Plain http only to localhost, 127.0.0.1 or [::1].
+- Tokens are cached until a minute before they expire. A failed token request is not repeated for 30 seconds. A 401
+  drops the cached token so the next batch asks for a new one.
+- Field names become valid property keys and columns: only letters, digits and underscores, a letter first (else an
+  `f_` prefix), at most 255 characters for Security Command Center and 45 for Sentinel; a name that clashes with one
+  already used gets `_2`, `_3` and so on, so nothing is overwritten.
+- Errors name the host and the HTTP status only, never a key, a token or a response body.
+- Tests use local fake endpoints only; no test calls a real cloud service. The request shapes follow the published
+  API references (Security Hub BatchImportFindings, Security Command Center v2 findings.create and the Logs
+  Ingestion API tutorial).
+
+```js
+import { createSecurityHubExporter } from "@xtarwall/xdefend-console/exporters";
+const hub = createSecurityHubExporter({ region: "us-east-1", accountId: "111111111111",
+  credentials: async () => myCredentialStore.current(), onError: console.error });
+const guard = createLiveGuard({ onEvent: (ev) => hub.push(ev) });
+```

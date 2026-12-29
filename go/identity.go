@@ -113,7 +113,7 @@ func (g *Guard) identityDeniedToken(info Info) bool {
 			g.onError(res.err)
 			return false
 		}
-		return identityHit(res.tokens, g.denySet)
+		return (len(g.denySet) > 0 && identityHit(res.tokens, g.denySet)) || g.identityListHit(res.tokens)
 	case <-timer.C:
 		g.onError(fmt.Errorf("live guard: identityOf timed out after %dms", int(g.identityTimeoutMs)))
 		return false

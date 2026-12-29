@@ -143,6 +143,18 @@ public sealed class Event
         return this;
     }
 
+    /// <summary>a <c>response</c> event's expiry (ms since the epoch: when an identity_quarantine comes off the list), or
+    /// null when it has none</summary>
+    public double? Expires { get; private set; }
+
+    /// <summary>sets a response event's expiry (null = none) and the verified keyed identity it acted on (or null), before it is emitted</summary>
+    internal Event WithResponse(double? expires, AvadIdentity identity)
+    {
+        Expires = expires;
+        Identity = identity;
+        return this;
+    }
+
     /// <summary>sets the AVAD fields on a guard-built event before it is emitted</summary>
     internal Event WithAvad(string decoyKind, string reportPath, AvadIdentity identity)
     {
@@ -183,7 +195,14 @@ public sealed class Event
     public string UserAgent { get; }
 
     /// <summary>milliseconds since the epoch, from the guard's own clock</summary>
-    public double Timestamp { get; }
+    public double Timestamp { get; private set; }
+
+    /// <summary>stamps a response event built on the request thread when its contain hook returned, before it is emitted</summary>
+    internal Event WithTimestamp(double timestamp)
+    {
+        Timestamp = timestamp;
+        return this;
+    }
 
     /// <inheritdoc/>
     public override string ToString()

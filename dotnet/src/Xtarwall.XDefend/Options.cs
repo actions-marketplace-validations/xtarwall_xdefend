@@ -41,6 +41,9 @@ public sealed class Options
     internal Func<Info, CancellationToken, IReadOnlyList<string>> identityOf;
     internal Func<Info, object> eventIdentity;
     internal IEnumerable<string> denyList;
+    internal IdentityList identityList;
+    internal double? quarantine;
+    internal Func<Info, AvadIdentity> quarantineIdentity;
     internal double? identityTimeoutMs;
     internal bool tripSet;
     internal IEnumerable<string> tripMarkers;
@@ -223,6 +226,30 @@ public sealed class Options
     /// guard is built; an absent or empty one is the default-OFF state.
     /// </summary>
     public Options DenyList(IEnumerable<string> tokens) { denyList = tokens; return this; }
+
+    /// <summary>SHARED IDENTITY LIST (opt-in, default OFF): the SAME <see cref="Xtarwall.XDefend.IdentityList"/> handed to
+    /// every guard you run, so an identity one guard caught (or your console ordered) is refused by the others. Read
+    /// through <see cref="IdentityOf(Func{Info, IReadOnlyList{string}})"/> exactly like <see cref="DenyList"/> (opaque
+    /// tokens only); an error inside the list fails open (OnError told).</summary>
+    public Options IdentityList(IdentityList list) { identityList = list; return this; }
+
+    /// <summary>QUARANTINE (opt-in, default OFF; AVAD 0.2 section 6 identity_quarantine): with Quarantine(true) (3600 s) or
+    /// Quarantine(seconds) (1..604800; the list caps it at its MaxTtlSeconds), an IdentityList, a QuarantineIdentity and the
+    /// app's OWN mode Block (AllowBlock not false), the keyed identity hash of the request that ITSELF touched a decoy route,
+    /// presented a canary or read a honey record goes on the shared list, with the same browser checks evict uses. A console
+    /// that switches the mode to block never switches quarantine on. Without an IdentityList or a QuarantineIdentity the guard
+    /// refuses to build.</summary>
+    public Options Quarantine(bool on) { quarantine = on ? 3600 : (double?)null; return this; }
+
+    /// <summary><see cref="Quarantine(bool)"/> for <paramref name="seconds"/> (1..604800; NaN = 3600).</summary>
+    public Options Quarantine(double seconds) { quarantine = seconds; return this; }
+
+    /// <summary>The keyed hash of a credential your server VERIFIED and the client has to hold (the session token or API key
+    /// value, hashed with Identity.HashIdentity), for quarantine only. Never an id the client can name (EventIdentity may hash
+    /// a client-sent, unverified id for telemetry and is never used to quarantine), else one anonymous decoy touch gets a
+    /// named user refused. Synchronous; a throw or a value that is not a well-formed keyed hash = nothing quarantined
+    /// (OnError told). Header names in Info.Headers are lower case.</summary>
+    public Options QuarantineIdentity(Func<Info, AvadIdentity> f) { quarantineIdentity = f; return this; }
 
     /// <summary>How long IdentityOf may run on the request path (default 50 ms, clamped to 1..5000); a timeout fails OPEN.</summary>
     public Options IdentityTimeoutMs(double ms) { identityTimeoutMs = ms; return this; }

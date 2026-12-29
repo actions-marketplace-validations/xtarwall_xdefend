@@ -851,7 +851,8 @@ function makeContain(c, onError, now, slotNow = now) {
   const per = Object.create(null);
   for (const kind of Object.keys(hooks)) per[kind] = { seen: new Map(), winAt: -Infinity, winN: 0 };
   let called = 0, deduped = 0, dropped = 0, failed = 0, rearmed = 0;
-  /** call one hook (dedupe + cap first); the returned promise never rejects. null = not called. */
+  /** call one hook (dedupe + cap first); the returned promise never rejects and resolves true only when the hook
+   *  returned in time (false = it threw, rejected or timed out). null = not called. */
   function call(kind, key, args) {
     const f = hooks[kind];
     if (!f) return null;
@@ -900,11 +901,11 @@ function makeContain(c, onError, now, slotNow = now) {
     };
     let timedOut = false;
     return new Promise((resolve) => {
-      timer = setTimeout(() => { timedOut = true; finish(false, new Error(`live guard: contain ${kind} hook timed out after ${hookTimeoutMs} ms; counted failed`)); resolve(); }, hookTimeoutMs);
+      timer = setTimeout(() => { timedOut = true; finish(false, new Error(`live guard: contain ${kind} hook timed out after ${hookTimeoutMs} ms; counted failed`)); resolve(false); }, hookTimeoutMs);
       if (timer && typeof timer === "object" && typeof timer.unref === "function") timer.unref();
       // each call runs on its own (a stalled hook never holds back another); its dedupe time is stamped when it starts
       Promise.resolve().then(() => { if (st.seen.has(k)) st.seen.set(k, now()); return f(...args); })
-        .then(() => { alive[kind]--; finish(true); }, (e) => { alive[kind]--; finish(false, e); }).then(resolve, resolve);
+        .then(() => { alive[kind]--; finish(true); return !timedOut; }, (e) => { alive[kind]--; finish(false, e); return false; }).then(resolve, () => resolve(false));
     });
   }
   /** the app's identify(req), read on the hit request only; a throw = no identity (logged). It must return a
@@ -957,6 +958,8 @@ function makeContain(c, onError, now, slotNow = now) {
  *   identityOf?: (info: any) => (string | string[] | object | null | Promise<string | string[] | object | null>),
  *   denyList?: Iterable<string>, identityTimeoutMs?: number,
  *   eventIdentity?: (info: any) => ({ kind: string, hash: string, hash_key_id: string } | null),
+ *   identityList?: any, quarantine?: boolean | { seconds?: number },
+ *   quarantineIdentity?: (info: any) => ({ kind: string, hash: string, hash_key_id: string } | null),
  *   responseTripwire?: { markers: Iterable<string>, maxScan?: number, onTimeout?: "open" | "closed" } | false,
  *   now?: () => number, onError?: (e: unknown) => void }} opts
  */
@@ -1024,7 +1027,30 @@ export function createLiveGuard(opts = {}) {
     // of string values; the deny-list holds opaque strings in the same form.
     if (seen > 0 && denySet.size === 0) throw new Error("live guard: denyList must be an iterable of non-empty strings (received a non-empty list with no valid string tokens)");
   }
-  const identityDeny = !!(identityOf && denySet && denySet.size);
+  // SHARED IDENTITY LIST (opt-in, default OFF; identity-list.js): the SAME list object handed to every guard you run (the
+  // in-app guard, the front door) so an identity one guard caught is refused by the others. Read through identityOf,
+  // exactly like denyList (opaque tokens only); a throw inside the list fails open (onError told). Only an object with
+  // has() is taken; anything else is refused here, loudly.
+  if (o.identityList !== undefined && o.identityList !== null && (typeof o.identityList !== "object" || typeof o.identityList.has !== "function")) throw new Error("live guard: identityList must be a list from createIdentityList()");
+  const identityList = o.identityList && typeof o.identityList.has === "function" ? o.identityList : null;
+  // QUARANTINE (opt-in, default OFF; AVAD 0.2 §6 identity_quarantine): with quarantine: true (or { seconds }), an
+  // identityList that can add(), quarantineIdentity, and the app's OWN mode "block" (allowBlock not false), the keyed
+  // identity hash of the request that ITSELF touched a decoy route, presented a canary or read a honey record goes on
+  // the shared list for `seconds` (default 3600, the list caps it), with the same browser checks evict uses (a
+  // cross-site page can never get a real user quarantined). A console that switches the mode to block never switches
+  // quarantine on (the console can only turn it down), exactly like contain.
+  // quarantineIdentity is its OWN hook, never eventIdentity (which may hash a client-sent, unverified id for telemetry):
+  // it returns the keyed hash of a credential your server VERIFIED and the client has to hold (the session token or API
+  // key value), never an id the client can name, else one anonymous decoy touch gets a named user refused. Without it
+  // quarantine is refused at build time.
+  const quarantineSeconds = o.quarantine === true ? 3600 : o.quarantine && typeof o.quarantine === "object" ? clamp(o.quarantine.seconds, 3600, 1, 604_800) : 0;
+  if (quarantineSeconds && !(identityList && typeof identityList.add === "function")) throw new Error("live guard: quarantine needs an identityList from createIdentityList()");
+  if (o.quarantineIdentity !== undefined && o.quarantineIdentity !== null && typeof o.quarantineIdentity !== "function") throw new Error("live guard: quarantineIdentity must be a function");
+  if (quarantineSeconds && typeof o.quarantineIdentity !== "function") throw new Error("live guard: quarantine needs quarantineIdentity (the keyed hash of a server-verified credential; eventIdentity is never used to quarantine)");
+  const quarantineIdentity = typeof o.quarantineIdentity === "function" ? o.quarantineIdentity : null;
+  const quarantineOn = quarantineSeconds > 0 && localMode === "block" && allowBlock;
+  if (quarantineSeconds && !quarantineOn) onError(new Error(`live guard: quarantine is configured but off (it needs mode: "block" and allowBlock not false); nothing will be quarantined`));
+  const identityDeny = !!(identityOf && ((denySet && denySet.size) || identityList));
   // eventIdentity (opt-in, default OFF; open agent-defence spec AVAD 0.2 §4.2): a SYNC operator function that returns
   // the request's identity as an already-KEYED hash, { kind, hash, hash_key_id } (hash = HMAC-SHA-256 lower-case hex,
   // computed by YOUR code with node:crypto's synchronous createHmac("sha256", key).update(value).digest("hex"); the
@@ -1107,7 +1133,13 @@ export function createLiveGuard(opts = {}) {
    *  request field (e.g. the user-agent header) is read on the match path; when one is, the event is built lazily
    *  INSIDE fire's try, so a throw while building it is caught (onError told) and can never flip decide's response open.
    *  The event is frozen so the sink cannot mutate it into another call. */
-  const emitEvent = (build, tasks, info) => { if (!onEvent) return; const q = fire(() => onEvent(Object.freeze(withIdentity(withReportPath(build(), info), info)))); if (q) tasks.push(q); };
+  // verifiedOnly (response events, AUTO-SEC-W13M 22): never the eventIdentity telemetry hash (it may hash a client-sent id);
+  // the event carries only the verified identity the action itself used (identity_quarantine's), else none
+  const emitEvent = (build, tasks, info, verifiedOnly = false) => {
+    if (!onEvent) return;
+    const q = fire(() => { const ev = withReportPath(build(), info); return onEvent(Object.freeze(verifiedOnly ? ev : withIdentity(ev, info))); });
+    if (q) tasks.push(q);
+  };
   /** when the raw target carries a path parameter (';jsessionid=', '%3Btoken='), add `reportPath`: the path cut from the
    *  RAW target exactly as the console reporter gets it, so toAvad exports that and never the decoded `path` (which keeps
    *  the parameter, as before). Absent otherwise, so ordinary events keep their shape. */
@@ -1117,7 +1149,7 @@ export function createLiveGuard(opts = {}) {
   }
   /** attach eventIdentity(info) to an event when it returns a well-formed keyed identity; anything else is dropped. */
   function withIdentity(ev, info) {
-    if (!eventIdentity || info === undefined) return ev;
+    if (!eventIdentity || info === undefined || ev.identity !== undefined) return ev;  // a quarantine event names its own token
     let r = null, thenable = false;
     try { r = eventIdentity(info); if (r === null || r === undefined) return ev; thenable = typeof r.then === "function"; } catch (e) { onError(e); return ev; }
     if (thenable) {
@@ -1338,7 +1370,14 @@ export function createLiveGuard(opts = {}) {
     c.method = capStr(info.method, 16); c.path = pathOf(info.url); c.at = now();
     const ctx = Object.freeze(c);
     const canary = kind === "canary";
-    if (canary) { const ref = contain.keyFor(decoyId); if (ref) push(contain.call("rotate", ref, [ref, ctx])); }
+    // every action the guard starts is told to the owner as a response event on onEvent (AVAD 0.2 §6 "an owner alert")
+    // ... once the hook SUCCEEDED (a failed, refused or timed-out hook took no action, so no response event); the event's
+    // own onEvent promise is chained into the same task, so a Worker's waitUntil keeps it alive
+    const told = (q, taken) => {
+      if (!q) return;
+      tasks.push(q.then((ok) => { if (ok !== true) return undefined; const inner = []; responseEvent(info, taken, inner); return Promise.all(inner); }).then(undefined, (e) => onError(e)));
+    };
+    if (canary) { const ref = contain.keyFor(decoyId); if (ref) told(contain.call("rotate", ref, [ref, ctx]), "key_rotate"); }
     // a route hit or a honey read acts only for a same-origin script request (never a cross-site link, image,
     // prefetch or form, which carries a real user's cookies). A canary always rotates (above); it isolates or evicts
     // only for a same-origin script request, or for a request with no browser marks at all (no Sec-Fetch-*, Origin,
@@ -1355,9 +1394,41 @@ export function createLiveGuard(opts = {}) {
     const known = id.sessionId !== null || id.userId !== null;
     // a route or honey isolate also needs a verified identity: Sec-Fetch-* is anyone's to send from curl, so the
     // same-origin check alone would let an anonymous client switch a component off
-    if (wantIsolate && (canary || known)) push(contain.call("isolate", comp, [comp, ctx]));
+    if (wantIsolate && (canary || known)) told(contain.call("isolate", comp, [comp, ctx]), "component_isolate");
     // nothing to end without a session or a user; one evict per identity per dedupeSeconds
-    if (contain.hasEvict && known) push(contain.call("evict", identityKey(id.sessionId, id.userId), [id, ctx]));
+    if (contain.hasEvict && known) told(contain.call("evict", identityKey(id.sessionId, id.userId), [id, ctx]), "session_kill");
+  }
+  /** one AVAD response event (type "response", `taken` = the §6 action) on onEvent, with the same request's fields; the
+   *  identity is only the verified one the action used (extra.identity: identity_quarantine), never eventIdentity's. */
+  function responseEvent(info, taken, tasks, extra) {
+    emitEvent(() => {
+      let c = null; try { c = requestContext(info, { inspectBody: false }); } catch { /* fail open */ }
+      const p = c ? ((c.path.startsWith("/") ? c.path : "/").replace(/[^!-~]/g, "").slice(0, 512) || "/") : "/";
+      return { type: "response", action: taken, ruleId: null, ref: null, method: c ? c.method : String(info.method || "").toUpperCase(), path: p, ip: info.ip, asn: info.asn, country: info.country, userAgent: c ? c.header("user-agent").slice(0, 512) : uaOf(info.headers), timestamp: now(), ...(extra || {}) };
+    }, tasks, info, true);
+  }
+  /** QUARANTINE: the keyed identity hash of THIS request (eventIdentity) on the shared list, after the same browser
+   *  checks evict uses. Fails open: a throw or a bad shape = nothing added (onError told). */
+  function quarantineFor(info, kind, basic, tasks) {
+    try {
+      const h = info.headers, canary = kind === "canary";
+      if (!sameOriginScript(h) && !(canary && !basic && !present(h, "cookie") && !browserMarked(h))) return;
+      const r = quarantineIdentity(info);
+      if (r === null || r === undefined) return;
+      if (typeof r === "object" && typeof r.then === "function") { try { r.then(undefined, () => {}); } catch { /* ignore */ } onError(new Error("live guard: quarantineIdentity returned a promise; it must return a keyed hash synchronously; nothing quarantined")); return; }
+      const ok = typeof r === "object" && typeof r.kind === "string" && r.kind !== "" && typeof r.hash_key_id === "string" && r.hash_key_id !== "" && typeof r.hash === "string" && /^[0-9a-f]{64}$/.test(r.hash);
+      if (!ok) { onError(new Error("live guard: quarantineIdentity must return { kind, hash, hash_key_id } with hash = 64 lower-case hex (a keyed HMAC-SHA-256 of a server-verified credential); nothing quarantined")); return; }
+      const hash = r.hash;
+      // the hash is valid here, so a refusal means the list is full of live console-order entries (a local catch
+      // never evicts one): fail open and say so
+      if (identityList.add(hash, quarantineSeconds) !== true) { onError(new Error("live guard: the identity list is full of console-ordered identities; this catch was not quarantined (raise maxEntries)")); return; }
+      // the event names the exact token put on the list (your one-step release is list.remove(token)) and when it
+      // really comes off (the list caps the lifetime at its maxTtlSeconds)
+      let expires = null;
+      try { if (typeof identityList.expiresAt === "function") { const x = identityList.expiresAt(hash); if (Number.isFinite(x)) expires = x; } } catch (e) { onError(e); }
+      if (expires === null) expires = now() + quarantineSeconds * 1000;
+      responseEvent(info, "identity_quarantine", tasks, { expires, identity: Object.freeze({ kind: r.kind, hash, hash_key_id: r.hash_key_id }) });
+    } catch (e) { onError(e); }
   }
   /** one tarpit delay (block mode, contain on): fails open, an error = no delay. */
   async function pause(signal, source) {
@@ -1388,6 +1459,7 @@ export function createLiveGuard(opts = {}) {
       blockIp(info.ip, blockMs);
       if (reporter) { const t = fire(() => decoys.report(id, info)); if (t) tasks.push(t); }  // local-only mode: nothing is reported
       containFor("honey_record", info, id, "record", tasks, req);
+      if (quarantineOn && mode() === "block") quarantineFor(info, "record", false, tasks);
       return { decoyId: id, tasks };
     } catch (e) { onError(e); return null; }
   }
@@ -1430,6 +1502,7 @@ export function createLiveGuard(opts = {}) {
           }, tasks, info);
           if (reporter) { const t = fire(() => decoys.report(hit.decoyId, presented(info, hit))); if (t) tasks.push(t); }  // local-only mode: nothing is reported
           if (blocking) containFor(hit.kind === "route" ? "decoy_route" : "canary_key", info, hit.decoyId, hit.kind, tasks, raw, hit.basic === true);
+          if (blocking && quarantineOn) quarantineFor(info, hit.kind, hit.basic === true, tasks);
           const d = { respond: respond(hit.kind === "route" ? R.decoyRoute : R.decoyCanary), tasks, rule: null };
           if (blocking && tarpit && hit.kind === "route") d.tarpit = true;  // TARPIT: decoy routes only, never a canary's 401
           return d;
@@ -1445,7 +1518,7 @@ export function createLiveGuard(opts = {}) {
         try {
           const raw = await raceIdentity(identityOf(info), identityTimeoutMs);
           if (raw === IDENTITY_TIMEOUT) onError(new Error(`live guard: identityOf timed out after ${identityTimeoutMs}ms`));  // fail open
-          else hit = identityHit(raw, denySet);
+          else hit = (!!denySet && identityHit(raw, denySet)) || (!!identityList && identityHit(raw, identityList));
         } catch (e) { onError(e); hit = false; }
         if (hit) {
           const action = blocking ? "blocked" : "observed";

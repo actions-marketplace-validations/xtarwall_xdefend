@@ -70,6 +70,7 @@ module XDefend
 
     # a decoy touch or a proved-path slam is highest, then a block, then an observe (never above low for an observe)
     def feed_severity(ev)
+      return "high" if g(ev, "type") == "response" # an action the guard took
       if g(ev, "type") == "response_tripwire" # a refused leak is high, a delivered one medium, an unscannable body info (feeds.js)
         return { "not_scannable" => "info", "blocked" => "high" }.fetch(g(ev, "action"), "medium")
       end
@@ -79,9 +80,49 @@ module XDefend
     end
 
     # a short, body-free sentence describing the event
+    RESPONSE_TEXT = { "session_kill" => "ended the session", "key_rotate" => "rotated the exposed key",
+                      "component_isolate" => "isolated the component", "identity_quarantine" => "quarantined the identity" }.freeze
+
+    def response_action(ev)
+      a = g(ev, "action")
+      s = a.is_a?(String) ? a.b.gsub(/[^A-Za-z0-9_.:\-]/n, "")[0, 64].force_encoding(Encoding::UTF_8) : ""
+      s.empty? ? "?" : s
+    end
+
+    # a time in years 1970-9999 (0 .. 253402300799999 ms, the plain ISO form every port writes the same), else nil
+    def response_expires(ev)
+      x = g(ev, "expires")
+      return nil unless finite(x) && x >= 0 && x <= 253_402_300_799_999
+
+      x.is_a?(Float) && x == x.floor ? x.to_i : x
+    end
+
+    def response_identity(ev)
+      i = g(ev, "identity")
+      return nil unless i.is_a?(Hash)
+
+      gi = ->(k) { i.key?(k) ? i[k] : i[k.to_sym] }
+      return nil unless gi.call("hash").is_a?(String) && /\A[0-9a-f]{64}\z/.match?(gi.call("hash"))
+
+      out = {}
+      out["kind"] = gi.call("kind") if gi.call("kind").is_a?(String)
+      out["hash"] = gi.call("hash")
+      out["hash_key_id"] = gi.call("hash_key_id") if gi.call("hash_key_id").is_a?(String)
+      out
+    end
+
+    def alert?(ev)
+      g(ev, "action") == "blocked" || g(ev, "type") == "response"
+    end
+
     def describe_feed_event(ev)
       where = "#{present(g(ev, 'method')) ? g(ev, 'method') : '?'} #{present(g(ev, 'path')) ? g(ev, 'path') : '/'}"
       case g(ev, "type")
+      when "response"
+        act = response_action(ev)
+        x = response_expires(ev)
+        text = RESPONSE_TEXT.key?(act) ? ": #{RESPONSE_TEXT[act]}" : ""
+        "Took response action #{act}#{text}#{x.nil? ? '' : " until #{iso(x)}"} (#{where})."
       when "decoy_hit"
         "Blocked a request that touched decoy #{g(ev, 'ref').nil? ? '?' : g(ev, 'ref')} (#{where})."
       when "slam_blocked"
@@ -163,11 +204,15 @@ module XDefend
       unmapped = { "type" => g(ev, "type"), "action" => g(ev, "action") }
       unmapped["ref"] = ref if present(ref)
       unmapped["repo"] = repo_id if present(repo_id)
+      if g(ev, "type") == "response"
+        unmapped["expires"] = response_expires(ev) unless response_expires(ev).nil?
+        unmapped["identity"] = response_identity(ev) unless response_identity(ev).nil?
+      end
       {
         "activity_id" => 1, "activity_name" => "Create", "category_uid" => 2, "category_name" => "Findings",
         "class_uid" => 2004, "class_name" => "Detection Finding", "type_uid" => 200_401,
         "type_name" => "Detection Finding: Create", "time" => t, "severity_id" => OCSF_SEV_ID[sev],
-        "severity" => OCSF_SEV_NAME[sev], "status_id" => 1, "status" => "New", "is_alert" => g(ev, "action") == "blocked",
+        "severity" => OCSF_SEV_NAME[sev], "status_id" => 1, "status" => "New", "is_alert" => alert?(ev),
         "message" => msg,
         "metadata" => { "version" => "1.10.0", "product" => prod, "uid" => uid, "labels" => [g(ev, "type"), g(ev, "action")] },
         "finding_info" => { "uid" => uid, "title" => msg, "desc" => msg, "types" => types,
@@ -183,7 +228,7 @@ module XDefend
     def to_ecs(ev, product: nil, product_version: nil, repo_id: nil) # rubocop:disable Lint/UnusedMethodArgument
       sev = feed_severity(ev)
       pr = product(product, product_version)
-      is_alert = g(ev, "action") == "blocked"
+      is_alert = alert?(ev)
       rule_id = g(ev, "ruleId")
       ref = g(ev, "ref")
       ip = g(ev, "ip")
@@ -219,6 +264,12 @@ module XDefend
       observer["version"] = pr["version"] if present(pr["version"])
       out["observer"] = observer
       out["tags"] = [g(ev, "type"), g(ev, "action")]
+      if g(ev, "type") == "response" # its expiry and the keyed identity hash, in XDefend's own ECS field set
+        r = { "action" => response_action(ev) }
+        r["expires"] = iso(response_expires(ev)) unless response_expires(ev).nil?
+        r["identity"] = response_identity(ev) unless response_identity(ev).nil?
+        out["xdefend"] = { "response" => r }
+      end
       out
     end
 

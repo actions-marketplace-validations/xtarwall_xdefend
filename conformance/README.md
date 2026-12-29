@@ -172,3 +172,30 @@ reporter hands the decoy guard's reporter, in order (the route, then the canary 
 `presentedScheme`). Replayed by `ruby/test/test_canary_location.rb`, `php/tests/CanaryLocationTest.php` and
 `python/tests/test_canary_location.py` (`*_route_canary_*`); the other ports adopt it later (W13M), so it is a file of
 its own and no existing vector changed.
+
+## AVAD L2/L3 runner (`node scripts/avad-conformance.mjs`)
+
+`avad-l2-l3-checklist.json` lists every MUST of AVAD 0.2 levels L2 and L3 with the evidence that proves it per port:
+`vectors` (ids in `avad-l2-l3-cases.json`), `<port>.tests` (named tests in that port) and `docs` (a line the README must
+hold); a MUST with `gap` holds for no port. The runner runs each wired port and grants a level only when every MUST of
+it (and of L2, for L3) is met. It fails closed and exits 1 when evidence fails, when a port asked for (`--ports`,
+`--port`) gives no report (a wrong pytest path, a crash, output that is not the JSON object), when a port that ran lacks
+a vector or named test its MUSTs need (a renamed test is a failure, not "not run"), or when any README.md in the repo
+claims a level for a port the runner did not grant it. Any wording that names level L2 or L3 right after the spec name
+counts as a claim unless the next words say "not" ("L2 and L3: not claimed"); the claim covers the ports named in its sentence, or every port when it
+names none (a port's own README covers that port).
+
+- JavaScript: in process (vectors regenerated from `identity-list.js` + `avad.js`, named tests via `node --test` TAP).
+- Python: `--pytest "<command>"` (default `python3 -m pytest`, run in `python/`), read from a JUnit report;
+  `test_sequences[<id>]`, `test_orders[<id>]` and `test_responses[<id>]` are the vector results.
+- Every other port: `--port <name>="<command>"`, run in the repo root, printing one JSON object
+  `{ "vectors": { "<id>": true|false }, "tests": { "<name>": true|false } }`. Add the port's test names to the checklist
+  under its key (`go`, `rust`, `php`, `ruby`, `jvm`, `dotnet`). A port not asked for is "not run" and claims nothing.
+- Go, Rust, PHP, Ruby, Java/Kotlin and .NET: `--port <name>="node scripts/avad-port.mjs <name>"` (each port's CI job runs
+  it with `--ports ""`). `scripts/avad-port.mjs` runs that port's identity-list and contain tests with
+  `XDEFEND_AVAD_REPORT=<file>` set; each port's replay writes a vector id to that file only after the last check of that
+  case passed, so a case the port never reached (an earlier failure, a build error) is false. Test names come from the
+  port's own runner: Go `go test -json` (`TestName`), Rust libtest per test file (`<file>::<fn>`), PHP `tests/run.php`
+  (the `T::test` title), Ruby minitest `-v` (`Class#test_name`), JVM surefire reports (`Class#method`), .NET a trx
+  report per target framework (`Class.Method`, passed only when it passed on every framework in
+  `XDEFEND_AVAD_DOTNET_FRAMEWORKS`, default `net8.0,net10.0,net11.0`).

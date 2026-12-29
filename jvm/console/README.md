@@ -91,6 +91,34 @@ DecoyReporter decoys = new DecoyReporter(new DecoyReporter.Settings().reportUrl(
 new Options().decoys(DecoyGuard.builder().route("old-admin", "/old-admin").build()).onEvent(decoys::trip);
 ```
 
+## Exporters: OTLP logs and syslog over TLS (opt-in, default OFF)
+
+`com.xtarwall.xdefend.console.Exporters` sends the guard's events to an OpenTelemetry collector or a syslog server, the
+same way as the JavaScript, Python, Go and Ruby exporters. JDK only (java.net.http, javax.net.ssl), no new dependency.
+Nothing is sent unless you build one and push from `onEvent`:
+
+```java
+Exporters.Exporter otlp = Exporters.otlp(new Exporters.OtlpOptions().endpoint("https://collector:4318/v1/logs")
+        .header("Authorization", "Bearer " + token));
+Exporters.Exporter sys = Exporters.syslog(new Exporters.SyslogOptions().host("siem.example")); // RFC 5424 over TLS, port 6514
+XDefend guard = XDefend.create(new Options().onEvent(ev -> { otlp.push(ev); sys.push(ev); }));
+// at shutdown: otlp.close(); sys.close();
+```
+
+- A bounded queue (`maxQueue`, default 1000) and one daemon sender thread: `push` never blocks; a full queue drops the
+  new event (counted in `stats()`, `onError` told at most once a second). One send at a time; a failed batch is dropped,
+  never retried.
+- Egress only to the endpoint you give: no proxy of any kind, redirects never followed, the certificate and host name
+  always verified and plain http or TCP accepted only for localhost, 127.0.0.1 or ::1. `ca(pem)` trusts a private CA
+  for that exporter only (never the JVM default trust). `otlp` refuses to build when
+  `jdk.internal.httpclient.disableHostnameVerification` is set.
+- One total deadline (`timeoutMs`, default 5000): the OTLP request including connect and TLS, and the syslog connect,
+  handshake and write (the socket is closed when it passes). The collector's response body is never read.
+- By default a record carries only type, action, ruleId, method, path, ip, timestamp, expires and identity.hash, with the
+  path cut from the raw target (`reportPath()`). Your `describe`, `severity` and `fields` functions get that cut path as
+  their second argument: use it, not `ev.path()`. Errors name the host only, never a header, a token or a query string.
+- `Exporters.formatSyslog` gives the same bytes (UTF-8) as the JavaScript `formatSyslog` for the same record.
+
 ## Build and test
 
 `mvn install` in `jvm/` first (the guard), then `mvn verify -Dxdefend.version=<the version in jvm/pom.xml>` here (as

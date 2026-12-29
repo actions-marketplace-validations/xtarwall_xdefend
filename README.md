@@ -447,9 +447,62 @@ the event's `decoyLocation`, and AVAD's optional `decoy.placement`. `mintCanarie
 per location; the value is never stored, only its sha256. No location = exactly as before. See
 [docs/CANARY-LOCATIONS.md](docs/CANARY-LOCATIONS.md).
 
-Not claimed: L2 (session kill and key rotation as AVAD responses, signed reports and orders, an owner alert on every
-action) and L3 (cross-guard quarantine, the evidence chain, packs and an offline verifier). Paths the guard does not see
-(background workers, direct database connections) still honour a stolen token until your app revokes it.
+**One identity list across guards (JavaScript package and front door, off by default).** `createIdentityList()` builds
+one list of opaque identity tokens (the 64-hex HMAC-SHA-256 that `hashIdentity` makes; a raw id or email is refused).
+Hand the SAME list to every guard you run as `identityList`, with that guard's `identityOf`: a token on it is refused
+in block mode and recorded in observe mode, like `denyList`. With `quarantine: true` (or `{ seconds }`), `quarantineIdentity`
+and your own `mode: "block"`, the request that itself touched a decoy route, presented a canary or read a honey record
+puts its keyed hash on the list, after the same browser checks the contain hooks use, so a cross-site page cannot get a
+real user refused. A console that switches the mode to block never switches quarantine on; configured but off, the guard
+tells `onError` once. `quarantineIdentity` is its own hook and quarantine is refused without it: `eventIdentity` (which
+may hash a client-sent id for telemetry) is never used to quarantine. It returns the keyed hash of a credential your
+server verified and the client has to hold (the session token or API key value itself), never an id it can name (a user
+id header, an unverified JWT `sub`): otherwise one anonymous request to a decoy could get any named user refused by
+every guard. `identityOf` on the refusing guards must hash the same credential.
+The list keeps its own bounds: at most `maxEntries` tokens, every entry expires and none lives past `maxTtlSeconds`
+(the quarantine event's `expires` is when the list really lets go). The one way guards share it is your console:
+`applySignedOrder(body, header)` takes a full list your console produced, signed with an order key (`t=<s>,v1=<hex>`,
+300 s window, your org). Orders are sequenced per org by `issuedAt`: one at or below the last applied is a replay and is
+dropped, so an older order never undoes a newer one. Anything that does not verify is dropped and the list keeps its
+last state. `snapshot()` / `load()` are a local restart cache for ONE process: `load()` takes only a snapshot with this
+list's own `origin` (give `originId`, stable and unique per worker, to restore after a restart; another origin is
+refused), merges it so nothing held is erased, and refuses a snapshot whose `generation` is not above one this list
+already made or loaded. A broken list fails open (`onError`
+is told). `remove(token)` is the one-step release: a tombstone held for `maxTtlSeconds` means no copy made before the
+release brings the identity back. Every action
+the guard starts (`key_rotate`, `session_kill`,
+`component_isolate`, `identity_quarantine`) is also told to you, once its hook succeeded, as an `onEvent` event of type `response`, which
+`toAvad` maps to an AVAD `class: "response"` event with `action.taken` and `action.mode`, and the feeds formatters
+rate High as an alert (OCSF `is_alert`, ECS `event.kind` alert with `xdefend.response`: the action and, for
+`identity_quarantine` only, its expiry and the keyed hash of the token put on the list; the other response events carry
+no identity). The front door takes the list
+through `createProxy({ guardOptions: { identityList, identityOf } })` in your own process; the ready-made front door
+image cannot load a list yet, and the console reporter does not fetch identity orders yet. Shared vectors:
+`conformance/avad-l2-l3-cases.json` (`node scripts/gen-avad-l2-l3-cases.mjs`). Python, PHP, Ruby, Go, Rust, Java/Kotlin and .NET have the same list, quarantine and
+response events and pass the same shared vectors.
+
+```js
+import { createLiveGuard, createIdentityList } from "@xtarwall/xdefend";
+const ids = createIdentityList({ maxEntries: 10000, maxTtlSeconds: 86400 });
+const app = createLiveGuard({ mode: "block", decoys, identityList: ids, quarantine: { seconds: 3600 }, quarantineIdentity, identityOf });
+// the front door in the same process: createProxy({ ..., guardOptions: { identityList: ids, identityOf } })
+```
+
+Load the restart cache before you accept orders: a fresh process that has not loaded its own snapshot knows no last
+order, so a captured older order (still inside the 300 s window) is accepted once and undoes a newer one until the next
+pull. Call `load()` first (it carries `orderAt`), then start applying orders. A newer signed order also overrides an
+earlier local release of a token it lists: the console's word wins, so release a console-listed identity in the console.
+
+**AVAD 0.2 L2 and L3: not claimed.** `node scripts/avad-conformance.mjs` checks every L2 and L3 MUST of the spec
+against `conformance/avad-l2-l3-checklist.json` (shared vectors, named tests and documentation per port) and grants a
+level only when every MUST of it holds. Every port is wired into the runner and checked on every CI run: JavaScript,
+Python and Go each meet 13 of 22 (all of the guard-side order checks, bounds, response events and release); PHP, Ruby,
+Java/Kotlin and .NET meet 12 (no named test there yet for "act only on the identity shown on the triggering request");
+Rust meets 11 (that test and the blocking off switch test are still to name). Still open for L2: the console reporter's
+signed and allow-listed reports are not replayed by the runner yet, and nothing refuses an order key equal to the
+report key. Still open for L3: cross-guard quarantine end to end (the list is ready, the console does not deliver identity orders yet), a honey-record response-marker check, `serve_decoys`, the evidence chain, packs and an
+offline verifier (not in these packages). So no port claims more than L1 today. Paths the guard does not see (background workers, direct database connections) still
+honour a stolen token until your app revokes it.
 
 ## Feeds: SIEM, SOAR and identity providers
 
@@ -1147,8 +1200,8 @@ minute caps, a running limit per hook, and one tarpit wait per source; the notes
 
 | Runtime | Contain hooks | Tarpit | Notes |
 |---|---|---|---|
-| JavaScript / TypeScript | yes | yes | the reference (`guard.js`); a hook promise not settled after `trap.hookTimeoutMs` (default 30 s) is counted failed |
-| Python | yes | yes | `contain=True`, `trap={...}` (snake or camel case); see [python/README.md](python/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
+| JavaScript / TypeScript | yes | yes | the reference (`guard.js`); a hook promise not settled after `trap.hookTimeoutMs` (default 30 s) is counted failed and sends no `response` event, even if it completes later (the hook's own logs show the late action) |
+| Python | yes | yes | `contain=True`, `trap={...}` (snake or camel case); a sync hook has no time limit and sends its `response` event when it returns; see [python/README.md](python/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
 | Go | yes | yes | `Contain: true`, `Trap: &xdefend.Trap{...}`; see [go/README.md](go/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
 | Java / Kotlin | yes | yes | `contain(true)`, `trap(new Trap()...)`; the Servlet filter (Spring Boot too) waits sync (`tarpitSyncMax`: 1 at once by default, at most 8), Ktor / coroutines use `tarpitAsync`; see [jvm/README.md](jvm/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
 | .NET | yes | yes | `Contain(true)`, `Trap(new Trap()...)`; async tarpit in the ASP.NET Core middleware (`RequestAborted` ends it); sync `Action` hooks on their own threads (at most 32 at once, 8 kept for rotate); see [dotnet/README.md](dotnet/README.md#contain-hooks-and-tarpit-opt-in-default-off) |

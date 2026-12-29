@@ -54,6 +54,7 @@
     "feeds.js",
     "identity.js",
     "avad.js",
+    "identity-list.js",
     "front/server.js",
     "front/shared.js",
     "front/traps.js",
@@ -78,8 +79,8 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test test/defend-core.test.js test/defend-rules.test.js test/defend-slam.test.js test/defend-contain.test.js test/defend-hints.test.js test/defend-feeds.test.js test/defend-identity.test.js test/defend-tripwire.test.js test/decoy-path.test.js test/exports.test.js test/action-check.test.js test/action-check-timing.test.js test/rules-json.test.js test/conformance.test.js test/http-cases.test.js test/avad.test.js test/canary-location.test.js test/decoy-presented.test.js",
-    "test:front": "node --test --test-concurrency=1 front/test/proxy.test.js front/test/cloudflare.test.js front/test/aws-lambda.test.js front/test/gcp-azure.test.js front/test/regressions.test.js front/test/parity.test.js front/test/auth.test.js front/test/image.test.js front/test/honeytokens.test.js",
+    "test": "node --test test/defend-core.test.js test/defend-rules.test.js test/defend-slam.test.js test/defend-contain.test.js test/defend-hints.test.js test/defend-feeds.test.js test/defend-identity.test.js test/defend-tripwire.test.js test/decoy-path.test.js test/exports.test.js test/action-check.test.js test/action-check-timing.test.js test/rules-json.test.js test/conformance.test.js test/http-cases.test.js test/avad.test.js test/canary-location.test.js test/decoy-presented.test.js test/identity-list.test.js test/avad-conformance.test.js",
+    "test:front": "node --test --test-concurrency=1 front/test/proxy.test.js front/test/cloudflare.test.js front/test/aws-lambda.test.js front/test/gcp-azure.test.js front/test/regressions.test.js front/test/parity.test.js front/test/auth.test.js front/test/image.test.js front/test/honeytokens.test.js front/test/identity-cross-guard.test.js",
     "test:verify": "node --test verify/test/verify.test.mjs",
     "rules:export": "node scripts/export-rules.mjs",
     "conformance:gen": "node scripts/gen-conformance.mjs && node scripts/gen-http-cases.mjs"
