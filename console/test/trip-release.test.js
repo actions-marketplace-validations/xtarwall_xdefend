@@ -119,7 +119,69 @@ test("400 / 404 / 413 / 503 / unreachable / a 200 that does not verify: rejects,
 
 test("too big: refused before sending", async () => {
   const c = fakeConsole([200]);
-  const rows = Array.from({ length: 40 }, () => ({ path: "/" + "x".repeat(100_000) }));
+  const rows = Array.from({ length: 10000 }, (_, i) => ({ at: "2026-12-29T08:00:00.000Z", ip: "203.0.113.7", path: `/p${i}`, userAgent: "u".repeat(300) }));
   await assert.rejects(make(c, { tripRelease: true }).tripRelease(release({ rows })), /too big/);
+  assert.equal(c.calls.length, 0);
+});
+
+// ---- W13U-x6F (AUTO-SEC W13UX6 items 1-3) -------------------------------------------------------------------------
+const OTHER_BUF = "9f8e7d6c-5b4a-4c3d-8e2f-1a0b9c8d7e6f";
+const recordedAnswer = (over) => [200, { orgId: ORG, bufferId: BUF, at: new Date().toISOString(), status: "recorded", releaseId: "r-1", ...over }];
+const hang = () => new Promise(() => {});
+
+test("x6F item 1: a validly signed recorded answer naming another bufferId, no bufferId or an empty releaseId is refused", async () => {
+  const c = fakeConsole([recordedAnswer({ bufferId: OTHER_BUF }), recordedAnswer({ bufferId: undefined }), recordedAnswer({ releaseId: "" }), 200]);
+  const r = make(c, { tripRelease: true });
+  for (let i = 0; i < 3; i++) await assert.rejects(r.tripRelease(release()), /did not verify/);
+  assert.deepEqual(await r.tripRelease(release()), { releaseId: "r-1" }, "the next release still goes through");
+});
+
+test("x6F item 2: a hung fetch, a hung body read or a hung backoff rejects by the deadline; the next release is still sent", async () => {
+  const ok = fakeConsole([200]);
+  const hungBody = { status: 200, headers: new Headers({ [DEFEND_SIGNATURE_HEADER]: `t=${Math.floor(Date.now() / 1000)},v1=` + "0".repeat(64) }), text: hang };
+  const modes = [() => hang(), () => hungBody, () => new Response('{"retryAfterSeconds":1}', { status: 429 })];
+  for (const m of modes) {
+    let n = 0;
+    const fetch = async (url, init) => (n++ === 0 ? m() : ok.fetch(url, init));
+    const r = make({ fetch }, { tripRelease: true, tripReleaseDeadlineMs: 300, sleep: hang });
+    const t0 = Date.now();
+    await assert.rejects(r.tripRelease(release()), /deadline/);
+    assert.ok(Date.now() - t0 < 2000, `settled by the deadline (${Date.now() - t0} ms)`);
+    if (n === 1) assert.deepEqual(await r.tripRelease(release()), { releaseId: "r-1" });
+  }
+  // a 429 asking for longer than the time left gives up at once (never sleeps past the deadline)
+  const waits = [];
+  const r = make(fakeConsole([[429, { retryAfterSeconds: 60 }]]), { tripRelease: true, tripReleaseDeadlineMs: 300, sleep: async (ms) => { waits.push(ms); } });
+  await assert.rejects(r.tripRelease(release()), /deadline/);
+  assert.deepEqual(waits, []);
+});
+
+test("x6F item 2: outstanding releases are capped by count (8) and bytes (8,000,000): over a cap rejects at once", async () => {
+  const r = make({ fetch: hang }, { tripRelease: true, tripReleaseDeadlineMs: 400 });
+  const held = Array.from({ length: 8 }, () => r.tripRelease(release()));
+  await assert.rejects(r.tripRelease(release()), /outstanding/);
+  await Promise.allSettled(held);
+  const big = Array.from({ length: 7000 }, (_, i) => ({ at: "2026-12-29T08:00:00.000Z", ip: "203.0.113.7", path: `/p${i}`, userAgent: "u".repeat(300) }));
+  const h2 = [r.tripRelease(release({ rows: big })), r.tripRelease(release({ rows: big }))];
+  await assert.rejects(r.tripRelease(release({ rows: big })), /outstanding/);
+  await Promise.allSettled(h2);
+  await assert.rejects(r.tripRelease(release()), /deadline/, "the slots came back once they settled");
+});
+
+test("x6F item 3: rows go through the allow-list: unknown keys dropped, path through pathOnly, absent fields null", async () => {
+  const c = fakeConsole([200]);
+  await make(c, { tripRelease: true }).tripRelease(release({ rows: [{ at: "2026-12-29T08:00:00.000Z", ip: "203.0.113.7", path: "/a;jsessionid=S3CR3T/b?token=x", cookie: "sid=1", sessionSha: "b".repeat(64) }] }));
+  assert.deepEqual(JSON.parse(c.calls[0].raw.toString("utf8")).rows, [{ at: "2026-12-29T08:00:00.000Z", ip: "203.0.113.7", method: null, path: "/a/b", status: null, bytes: null, userAgent: null, user: null, sessionSha: "b".repeat(64), provenance: "trip_buffer" }]);
+});
+
+test("x6F item 3: a non-object row or a bad field refuses the whole release before sending", async () => {
+  const c = fakeConsole([200]);
+  const r = make(c, { tripRelease: true });
+  const row = release().rows[0];
+  const bads = ["x", null, 7, [row], { ...row, sessionSha: "abc" }, { ...row, sessionSha: "A".repeat(64) }, { ...row, status: "200" }, { ...row, status: 1000 },
+    { ...row, bytes: -1 }, { ...row, bytes: 1.5 }, { ...row, userAgent: "u".repeat(301) }, { ...row, user: 5 }, { ...row, user: "u".repeat(129) }, { ...row, at: 1 },
+    { ...row, at: "" }, { ...row, ip: "" }, { ...row, ip: "1".repeat(65) }, { ...row, method: "G".repeat(17) }, { ...row, path: "/" + "p".repeat(512) }, { ...row, provenance: "evil" }];
+  for (const bad of bads) await assert.rejects(r.tripRelease(release({ rows: [bad] })), /refused before sending/, JSON.stringify(bad)?.slice(0, 80));
+  await assert.rejects(r.tripRelease(release({ rows: Array(10001).fill(row) })), /refused before sending/);
   assert.equal(c.calls.length, 0);
 });
