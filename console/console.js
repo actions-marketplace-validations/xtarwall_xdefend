@@ -215,7 +215,8 @@ export function createConsoleReporter(opts) {
     try {
       const mac = hex(await crypto.subtle.sign("HMAC", await key(), enc.encode(`${t}.${body}`)));
       const signal = typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined;
-      const res = await doFetch(url, { method: "POST", headers: { "content-type": "application/json", [DEFEND_SIGNATURE_HEADER]: `t=${t},v1=${mac}` }, body, signal });
+      // W13U-x6M: redirect "manual": a 3xx is never followed (the signed body and headers never go to another host)
+      const res = await doFetch(url, { method: "POST", headers: { "content-type": "application/json", [DEFEND_SIGNATURE_HEADER]: `t=${t},v1=${mac}` }, body, signal, redirect: "manual" });
       if (res.status === 200) { try { const a = await applyAnswer(res, held, obj.kind === "pull"); if (a && onAnswer) onAnswer(a); } catch (e) { onError(e); } }
       return res.status;
     } catch (e) { onError(e); return 0; }
@@ -713,7 +714,9 @@ function makeTripRelease(c) {
       const signal = typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(left) : undefined;
       let res;
       try {
-        res = await by(deadline, track(c.doFetch(c.url, { method: "POST", headers: { "content-type": "application/json", [DEFEND_ORG_HEADER]: c.orgId, [DEFEND_SIGNATURE_HEADER]: `t=${t},v1=${mac}` }, body: bytes, signal })));
+        // W13U-x6M: redirect "manual": a 307/308 never re-sends the signed release (visitor IPs, user, user agent,
+        // sessionSha) or the org and signature headers to another host; any 3xx = not recorded (as Go, Python, Rust)
+        res = await by(deadline, track(c.doFetch(c.url, { method: "POST", headers: { "content-type": "application/json", [DEFEND_ORG_HEADER]: c.orgId, [DEFEND_SIGNATURE_HEADER]: `t=${t},v1=${mac}` }, body: bytes, signal, redirect: "manual" })));
       } catch (e) {
         if (e instanceof TripDeadline) throw e;
         throw new Error(`console reporter: trip release not sent (console unreachable: ${e instanceof Error ? e.message : String(e)})`);
@@ -992,7 +995,7 @@ export function createDecoyReporter(opts) {
         // fetch, a resolver that never answers): this reporter has no slot leases, so a never-settling fetch would
         // otherwise hold an outstanding slot forever (W11B item 13)
         const deadline = new Promise((_, no) => { th = setTimeout(() => no(new Error(`decoy reporter: no answer within ${timeoutMs} ms`)), timeoutMs); });
-        const res = await Promise.race([doFetch(o.reportUrl, { method: "POST", headers: { "content-type": "application/json", [DECOY_SIGNATURE_HEADER]: `t=${t},v1=${mac}` }, body, signal }), deadline]);
+        const res = await Promise.race([doFetch(o.reportUrl, { method: "POST", headers: { "content-type": "application/json", [DECOY_SIGNATURE_HEADER]: `t=${t},v1=${mac}` }, body, signal, redirect: "manual" }), deadline]);
         const ra = Number(typeof res.headers?.get === "function" ? res.headers.get("retry-after") : NaN);
         return { status: res.status, retryAfterMs: Number.isFinite(ra) && ra >= 0 ? ra * 1000 : null };
       } catch (e) { onError(e); return { status: 0, retryAfterMs: null }; } finally { if (th !== null) clearTimeout(th); }
@@ -1008,7 +1011,8 @@ export function createDecoyReporter(opts) {
       spent += wait;
       r = await attempt();
     }
-    if (r.status === 429 || r.status === 0 || r.status >= 500) onError(new Error(`decoy reporter: report not accepted (status ${r.status})`));
+    // a 3xx is never followed (redirect: "manual") and never counts as accepted (not retried: the answer is the same)
+    if (r.status === 429 || r.status === 0 || r.status >= 500 || (r.status >= 300 && r.status < 400)) onError(new Error(`decoy reporter: report not accepted (status ${r.status})`));
     return r.status;
   }
   return Object.freeze({ trip });

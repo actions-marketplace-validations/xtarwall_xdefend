@@ -56,7 +56,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test --test-timeout=60000 test/defend-guard.test.js test/defend-slam.test.js test/defend-rising.test.js test/exports.test.js test/console-queue.test.js test/console-workers.test.js test/decoy-presented.test.js test/exporters.test.js test/trip-release.test.js test/login.test.js"
+    "test": "node --test --test-timeout=60000 test/defend-guard.test.js test/defend-slam.test.js test/defend-rising.test.js test/exports.test.js test/console-queue.test.js test/console-workers.test.js test/decoy-presented.test.js test/exporters.test.js test/trip-release.test.js test/login.test.js test/no-redirect.test.js"
   },
   "devDependencies": {
     "@xtarwall/xdefend": "^0.1.2"
