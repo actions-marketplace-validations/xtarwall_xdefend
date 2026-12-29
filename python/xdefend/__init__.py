@@ -17,7 +17,7 @@ from .identity import avad_identity, hash_identity
 from .avad import AVAD_CAPS, AVAD_RESPONSES, AVAD_SPEC, avad_inert, to_avad
 from .identity_list import IDENTITY_LIST_FORMAT, IDENTITY_LIST_LIMITS, IdentityList, create_identity_list, is_identity_token
 
-__version__ = "0.1.12"
+__version__ = "0.1.13"
 __all__ = ["create_guard", "Guard", "create_decoy_guard", "DecoyGuard", "canary_sha256", "mint_canaries", "CANARY_LOCATIONS", "source_key", "source_keys",
            "RULES", "RULE_IDS", "CONSOLE_TOGGLES", "SPEC", "match_rules", "request_context",
            "feed_severity", "describe_feed_event", "to_ocsf", "to_ecs", "to_siem_event", "SIEM_COLUMNS",

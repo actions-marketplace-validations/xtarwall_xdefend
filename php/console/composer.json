@@ -4,7 +4,7 @@
     "type": "library",
     "license": "Apache-2.0",
     "keywords": ["security", "waf", "xdefend", "xtarwall", "console", "honeypot", "decoy", "appsec"],
-    "homepage": "https://xtarwall.com/security/",
+    "homepage": "https://xtarwall.com/defend/",
     "support": {
         "issues": "https://github.com/xtarwall/xdefend/issues",
         "source": "https://github.com/xtarwall/xdefend"
@@ -13,7 +13,7 @@
         "php": ">=8.2",
         "ext-curl": "*",
         "ext-json": "*",
-        "xtarwall/xdefend": ">=0.1.12 <0.2"
+        "xtarwall/xdefend": ">=0.1.13 <0.2"
     },
     "suggest": {
         "ext-openssl": "for the syslog exporter over TLS (XDefend\\Console\\Exporters::syslog)"

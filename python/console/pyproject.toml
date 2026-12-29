@@ -23,7 +23,7 @@ dependencies = ["xdefend>=0.1.10"]
 xdefend = "xdefend_console.__main__:main"
 
 [project.urls]
-Homepage = "https://xtarwall.com/security/"
+Homepage = "https://xtarwall.com/defend/"
 Source = "https://github.com/xtarwall/xdefend"
 Issues = "https://github.com/xtarwall/xdefend/issues"
 

@@ -1,6 +1,6 @@
 {
   "name": "@xtarwall/xdefend",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "description": "In-app request guard for JavaScript servers (the library you import has no network code): ready-made for Express-style middleware and Cloudflare Workers, decide() for other frameworks. Observe or block (403/429), plus decoy routes, canary keys and honey records. No dependencies.",
   "keywords": [
     "javascript",
@@ -18,7 +18,7 @@
     "decoy",
     "appsec"
   ],
-  "homepage": "https://xtarwall.com/security/",
+  "homepage": "https://xtarwall.com/defend/",
   "bugs": {
     "url": "https://github.com/xtarwall/xdefend/issues"
   },

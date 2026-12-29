@@ -4,12 +4,12 @@
     <RootNamespace>Xtarwall.XDefend</RootNamespace>
     <AssemblyName>Xtarwall.XDefend</AssemblyName>
     <PackageId>Xtarwall.XDefend</PackageId>
-    <Version>0.1.12</Version>
+    <Version>0.1.13</Version>
     <RepositoryType>git</RepositoryType>
     <Authors>Bhawesh Tibrewal</Authors>
     <Description>XDefend: an in-process request guard for ASP.NET Core (the same rules and answers as the JavaScript, Python, Go and JVM guards). Observe by default; an error inside the guard is never a silent pass; no network.</Description>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
-    <PackageProjectUrl>https://github.com/xtarwall/xdefend</PackageProjectUrl>
+    <PackageProjectUrl>https://xtarwall.com/defend/</PackageProjectUrl>
     <RepositoryUrl>https://github.com/xtarwall/xdefend</RepositoryUrl>
     <PackageTags>security;waf;aspnetcore;middleware;xdefend;xtarwall</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>

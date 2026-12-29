@@ -160,7 +160,7 @@ What it reads, and its limits:
   certificates and Keynote files use those extensions. If your
   app serves a dot-path of its own, leave the rule out with `disable: ["probe.secret-file"]`.
 
-Licence: Apache-2.0. Homepage: <https://xtarwall.com/security/>.
+Licence: Apache-2.0. Homepage: <https://xtarwall.com/defend/>.
 
 ## What it checks
 
@@ -714,12 +714,12 @@ On Maven Central as `com.xtarwall:xdefend`:
 <dependency>
   <groupId>com.xtarwall</groupId>
   <artifactId>xdefend</artifactId>
-  <version>0.1.12</version>
+  <version>0.1.13</version>
 </dependency>
 ```
 
 ```kotlin
-implementation("com.xtarwall:xdefend:0.1.12") // Gradle
+implementation("com.xtarwall:xdefend:0.1.13") // Gradle
 ```
 
 Or build it from `jvm/` with `mvn install`.
