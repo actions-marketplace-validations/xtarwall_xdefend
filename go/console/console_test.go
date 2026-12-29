@@ -979,7 +979,7 @@ func TestFreshnessPerFieldOlderPullStillAppliesUncarriedFields(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	want := []string{`{"block":["198.51.100.1"],"blockSeconds":60}`, `{"mode":"block","slam":[]}`}
+	want := []string{`{"block":["198.51.100.1"],"blockSeconds":60}`, `{"mode":"block","rising":[],"slam":[]}`} // W13U-x5: a rising-less pull carries rising: []
 	if len(applied) != 2 || applied[0] != want[0] || applied[1] != want[1] {
 		t.Fatalf("applied %v, want %v", applied, want)
 	}
@@ -1027,5 +1027,32 @@ func TestStalePullAnswerAsksForOneEarlyRePull(t *testing.T) {
 	step(30000)
 	if got := len(fc.calls("/api/defend/pull")); got != 3 {
 		t.Fatalf("%d pulls, want 3 (the regular cycle goes on)", got)
+	}
+}
+
+// W13U-x5F (REVIEW-XD-PR136 LOW 4): a pull answer is known from the posted body's kind, never from whether a caller
+// passed an answer callback: an event answer handed a callback still leaves the rising rules alone.
+func TestEventAnswerWithACallbackIsNotAPull(t *testing.T) {
+	n := nowS()
+	fc := newConsole(t, func(p string) (int, string, []byte) {
+		return signedAnswer(n, `{"orgId":"`+org+`","mode":"block"}`)
+	})
+	rep := newRep(t, fc.srv.URL, nil)
+	var mu sync.Mutex
+	var applied []string
+	_ = rep.Attach(xdefend.Sink{Apply: func(j map[string]any) {
+		b, _ := json.Marshal(j)
+		mu.Lock()
+		applied = append(applied, string(b))
+		mu.Unlock()
+	}})
+	called := false
+	rep.post(rep.eventURL, eventBody{V: 1, OrgID: org, RuleID: "probe.secret-file", Action: "observed", Count: 1}, func(bool) { called = true })
+	rep.post(rep.pullURL, pullBody{V: 1, OrgID: org, Kind: "pull"})
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{`{"mode":"block"}`, `{"mode":"block","rising":[]}`}
+	if !called || len(applied) != 2 || applied[0] != want[0] || applied[1] != want[1] {
+		t.Fatalf("called %v, applied %v, want %v", called, applied, want)
 	}
 }

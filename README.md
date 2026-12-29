@@ -1005,6 +1005,20 @@ so the library you import still has no network code. They complement a cloud WAF
 one. Setup for each platform, the client-IP setting to make before block mode, and what is and is not tested:
 [front/README.md](front/README.md). The deploy examples have not been run against real cloud accounts.
 
+## Rising rules
+
+**Rising rules: sent by your console, read only from a verified pull.**
+
+When your org turns on rising rules in the Xtarwall console, each pull answer carries the attack types rising across the shared brain this week. Each rule names the guard rules that see that attack.
+
+- A request one of those guard rules matches is reported twice: once under the guard rule and once under the rising rule id (`g2.v1.<slug>`). Nothing else changes.
+- A rule only blocks when your org also allowed rising blocks in the console. Then a matching request gets 403 even in observe mode. With `allowBlock: false` a rising rule never blocks.
+- A rising block rule also covers a guard rule your org switched off in the console, in observe and block mode alike (as a slam does). A rising observe rule never turns a switched-off rule back on.
+- One matched request gets at most 8 rising tags (the first ones in the list).
+- Known limits: only the decision's matched rule is tagged (a rising rule for a rule that also matched later is not), and on the front door's later body views only slammed rules are tried again, not rising block rules.
+- Each pull replaces the whole list. A pull without the field, a value that is not a list, an id that does not fit `g2.v1.<slug>` and guard rules this version does not ship all mean no rule.
+- `guard.rising()` returns the rules in force. The shared test vectors are in `conformance/rising-cases.json`.
+
 ## Slam
 
 **Slam: off unless you set `trap.slam`; only blocks a path Xtarwall proved for your org.**
