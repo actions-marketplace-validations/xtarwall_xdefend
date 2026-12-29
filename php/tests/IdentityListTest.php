@@ -408,3 +408,88 @@ T::test('identity list: the APCu backend shares the list too (CI php-apcu job)',
     T::ok(IdentityList::create(['sharedState' => $opt])->remove(str_repeat('e', 64)));
     T::ok(!IdentityList::create(['sharedState' => $opt])->has(str_repeat('e', 64)));
 });
+
+// ---- W13M-3b-F (review of PR #128) ----
+
+T::test('identity list: a write the store did not keep is reported (record lock held: add false, remove null, no quarantine event)', static function (): void {
+    $dir = il_dir();
+    $opt = ['dir' => $dir, 'namespace' => 'lk'];
+    $errs = [];
+    $l = IdentityList::create(['sharedState' => $opt, 'onError' => static function (\Throwable $e) use (&$errs): void {
+        $errs[] = $e->getMessage();
+    }]);
+    T::ok($l->add(str_repeat('a', 64), 600), 'seed (makes the record and its lock file)');
+    $lock = glob("$dir/*identity-list.lock")[0] ?? null;
+    T::ok(is_string($lock), 'record lock file');
+    $h = fopen((string) $lock, 'c');
+    T::ok(flock($h, LOCK_EX | LOCK_NB), 'another worker holds the record lock');
+    try {
+        T::eq(false, $l->add(str_repeat('b', 64), 600), 'add the store did not keep = false');
+        T::eq(null, $l->remove(str_repeat('a', 64)), 'remove the store did not keep = null (not false: not-listed)');
+        T::eq(false, $l->remove(str_repeat('d', 64)) === false, 'and never reads as not-listed');
+        T::ok($errs !== [], 'onError told');
+        $ev = [];
+        $g = il_guard(['identityList' => IdentityList::create(['sharedState' => $opt]), 'quarantine' => true,
+            'quarantineIdentity' => static fn (array $i): array => ['kind' => 'session', 'hash' => str_repeat('c', 64), 'hash_key_id' => 'k1'],
+            'onEvent' => static function (array $e) use (&$ev): void {
+                $ev[] = $e['type'] . ':' . ($e['action'] ?? '');
+            }, 'onError' => static function (): void {
+            }]);
+        $g->decide(['method' => 'GET', 'url' => '/admin-old', 'ip' => '203.0.113.9', 'headers' => IL_SCRIPT]);
+        T::eq([], array_values(array_filter($ev, static fn ($x) => strpos($x, 'response:') === 0)), 'no identity_quarantine for a catch the store did not keep');
+    } finally {
+        flock($h, LOCK_UN);
+        fclose($h);
+    }
+    $fresh = IdentityList::create(['sharedState' => $opt]);
+    T::ok(!$fresh->has(str_repeat('b', 64)) && !$fresh->has(str_repeat('c', 64)), 'nothing kept');
+    T::ok($fresh->has(str_repeat('a', 64)), 'the failed release left it listed for every worker (and said so)');
+    T::eq(true, $fresh->remove(str_repeat('a', 64)));
+    T::eq(false, $fresh->remove(str_repeat('a', 64)), 'not listed = false');
+});
+
+T::test('identity list: the order key never shows (print_r, var_dump, a thrown create)', static function (): void {
+    $key = 'order-key-SECRET-never-printed';
+    $l = IdentityList::create(['orgId' => 'org-1', 'orderKey' => $key, 'originId' => 'w1']);
+    T::ok(strpos(print_r($l, true), $key) === false, 'print_r');
+    ob_start();
+    var_dump($l);
+    $d = (string) ob_get_clean();
+    T::ok(strpos($d, $key) === false && strpos($d, 'w1') !== false, 'var_dump shows the origin, not the key');
+    $old = ini_get('zend.exception_ignore_args');
+    ini_set('zend.exception_ignore_args', '0');
+    try {
+        IdentityList::create(['orgId' => 'org-1', 'orderKey' => $key, 'originId' => 'bad origin']);
+        T::ok(false, 'refused');
+    } catch (\InvalidArgumentException $e) {
+        T::ok(strpos(print_r($e->getTrace(), true), $key) === false, 'trace args hide the key');
+        T::ok(strpos((string) $e, $key) === false);
+    } finally {
+        ini_set('zend.exception_ignore_args', (string) $old);
+    }
+});
+
+T::test('identity list: a console order making room evicts local-only entries soonest first (AUTO-SEC 18)', static function (): void {
+    $key = 'order-key-for-room-test-123';
+    $start = 1767000000000;
+    $l = IdentityList::create(['maxEntries' => 3, 'orgId' => 'org-1', 'orderKey' => $key, 'now' => static fn () => $start]);
+    foreach (['a' => 3600, 'b' => 3000, 'c' => 2400] as $k => $ttl) {
+        T::ok($l->add(str_repeat($k, 64), $ttl));
+    }
+    $body = '{"orgId":"org-1","issuedAt":1767000000,"identities":[{"token":"' . str_repeat('e', 64) . '","ttlSeconds":60},{"token":"'
+        . str_repeat('f', 64) . '","ttlSeconds":60},{"token":"' . str_repeat('f', 64) . '","ttlSeconds":60}]}';
+    T::eq(['ok' => true, 'applied' => 2], $l->applySignedOrder($body, il_sign($key, 1767000000, $body)), 'applied = tokens on the list');
+    T::ok($l->has(str_repeat('e', 64)) && $l->has(str_repeat('f', 64)), 'both order tokens held (one never pushes out the other)');
+    T::ok($l->has(str_repeat('a', 64)) && !$l->has(str_repeat('b', 64)) && !$l->has(str_repeat('c', 64)), 'the soonest locals made room');
+});
+
+T::test('identity list: after an order the record outlives the longest cached order entry (maxTtlSeconds)', static function (): void {
+    $dir = il_dir();
+    $key = 'order-key-for-record-ttl-test';
+    $l = IdentityList::create(['sharedState' => ['dir' => $dir, 'namespace' => 'ttl'], 'maxTtlSeconds' => 7200, 'orgId' => 'org-1', 'orderKey' => $key]);
+    $ts = time();
+    $body = json_encode(['orgId' => 'org-1', 'issuedAt' => $ts, 'identities' => []]);
+    T::eq(['ok' => true, 'applied' => 0], $l->applySignedOrder($body, il_sign($key, $ts, $body)));
+    $rec = json_decode((string) file_get_contents(glob("$dir/*identity-list.json")[0]), true);
+    T::ok(($rec['x'] ?? 0) >= 7200, 'x: ' . json_encode($rec['x'] ?? null));
+});

@@ -214,7 +214,9 @@ LIST.apply_signed_order(raw_body, header) # => {"ok"=>true, "applied"=>n} or {"o
   `origin_id`, merges it (an empty or older copy erases nothing) and refuses a generation it already made or loaded.
   `remove` keeps a release for `max_ttl_seconds`, so no older copy brings a released identity back.
 - **Bounds:** at most `max_entries` tokens (default 10000), none lives past `max_ttl_seconds` (default 86400). A local
-  catch never pushes out an identity your console's order holds: at the cap it is refused (`add` returns false).
+  catch never pushes out an identity your console's order holds: at the cap it is refused (`add` returns false). A console
+  order that needs room pushes out local-only catches first (soonest expiry first), never another identity of the same
+  order, and `applied` counts the identities it put on the list.
 - **Threads and forks:** one Mutex per list. A forked worker (Puma, Unicorn) gets a new Mutex and, unless `origin_id`
   was given, a new origin; give each worker its own `origin_id` when you use the restart cache.
 - **Response events:** every action the guard took (`session_kill`, `key_rotate`, `component_isolate`,

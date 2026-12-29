@@ -424,11 +424,16 @@ $list->applySignedOrder($rawBody, $header); // ['ok' => true, 'applied' => n] or
   A record is capped at 256 KB, so a list in the store holds at most `IdentityList::SHARED_MAX_ENTRIES` (1000) tokens
   and as many releases (`maxEntries` above that is lowered, `onError` told). The store failing (busy past its lock budget,
   an unusable record) fails open: the change is kept in that request only, `onError` is told, and an unusable record
-  reads as empty until the next write replaces it; a catch the store did not keep returns false (no quarantine event)
-  and an order it did not keep returns `reason: store`, so your console sends it again. The record lives as long as its
-  latest entry or release (and at least 600 s after an order, so a replay stays refused). One identity check on a full
+  reads as empty until the next write replaces it; a catch the store did not keep returns false (no quarantine event),
+  a release it did not keep returns `null` (not `false`, which means not listed: every worker still blocks it, so send
+  the release again) and an order it did not keep returns `reason: store`, so your console sends it again. The record lives as long as its
+  latest entry or release (and at least `maxTtlSeconds` after an order, so a replay stays refused and an older restart
+  cache never brings back what a clearing order removed). `snapshot()` and `load()` against a failing store keep what
+  they did in that request only. One identity check on a full
   shared list costs about 0.9 ms (one read for every token `identityOf` returns). A local catch never pushes out an
-  identity your console's order holds: at the cap it is refused and `onError` told. Under plain CLI (RoadRunner, Swoole, workers, tests) there is no
+  identity your console's order holds: at the cap it is refused and `onError` told. A console order that needs room pushes
+  out local-only catches first (soonest expiry first), never another identity of the same order, and `applied` counts the
+  identities it put on the list. Under plain CLI (RoadRunner, Swoole, workers, tests) there is no
   store unless you ask for one, and the list is that process's own, in memory.
 - **Quarantine** puts the keyed hash of the request that itself touched a decoy route, presented a canary or read a
   honey record on the list for `seconds` (default 3600; the list caps it). It needs `'quarantineIdentity'` (its own

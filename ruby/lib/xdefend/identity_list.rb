@@ -98,7 +98,7 @@ module XDefend
       @def_ttl = [@max_ttl, c.clamp_int(c.opt(o, "default_ttl_seconds", "defaultTtlSeconds"), l["default_ttl_seconds"]["default"],
                                         l["default_ttl_seconds"]["min"], l["default_ttl_seconds"]["max"])].min
       now = c.opt(o, "now", "now")
-      @now = now.respond_to?(:call) ? now : -> { Time.now.to_f * 1000 }
+      @now = now.respond_to?(:call) ? now : -> { Process.clock_gettime(Process::CLOCK_REALTIME, :millisecond) } # whole ms, as JS and PHP
       key = c.opt(o, "order_key", "orderKey")
       raise ArgumentError, "identity list: order_key must be a string of at least 16 characters" if !key.nil? && (!key.is_a?(String) || c.js_length(key) < 16)
 
@@ -356,7 +356,7 @@ module XDefend
           e[2] = [e[2], t + (ttl * 1000)].max
         end
         @last_order_at = ts
-        { "ok" => true, "applied" => take.size }
+        { "ok" => true, "applied" => take.map(&:first).uniq.count { |k| (@entries[k] || [0, 0, 0])[2] > t } } # AUTO-SEC-W13M 18
       end
     rescue StandardError
       { "ok" => false, "reason" => "error" }
@@ -369,9 +369,9 @@ module XDefend
     def forked
       return if @pid == Process.pid
 
-      @pid = Process.pid
-      @lock = Mutex.new
+      @lock = Mutex.new # before @pid: no thread in the child can see the new pid with the parent's Mutex
       @origin = "o-#{SecureRandom.hex(8)}" unless @origin_given
+      @pid = Process.pid
     end
 
     def sync(&blk)
@@ -409,15 +409,17 @@ module XDefend
       @tombs.delete_if { |_, x| x[1] <= t }
     end
 
-    # at the cap the soonest expiry makes room; for a local catch (local: true) never an entry the console's order
-    # holds (AUTO-SEC-W13M 15): false = no room
+    # at the cap the soonest local-only entry makes room (AUTO-SEC-W13M 18); for a console order or a load, when every
+    # entry is held by the order, the soonest of any; for a local catch (local: true) never an entry the console's
+    # order holds (AUTO-SEC-W13M 15): false = no room
     def make_room(t, local = false)
       return true if @entries.size < @max_entries
 
       purge(t)
       return true if @entries.size < @max_entries
 
-      pool = local ? @entries.reject { |_, e| e[2] > t } : @entries
+      pool = @entries.reject { |_, e| e[2] > t }
+      pool = @entries if pool.empty? && !local
       worst = pool.min_by { |_, e| expiry(e) }
       return false unless worst
 

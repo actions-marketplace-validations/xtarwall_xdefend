@@ -60,18 +60,6 @@ final class Identity
         return ['kind' => $kind, 'hash' => self::hashIdentity($secret, $value), 'hash_key_id' => $keyId];
     }
 
-    /**
-     * True when any opaque token in what identityOf returned (a string, or an array of strings — list or assoc, whose
-     * VALUES are scanned) is on the deny-set. Membership is tested DURING iteration and short-circuits on the first
-     * hit, so a deny-listed token is caught regardless of its position up to IDENTITY_SCAN_CAP examined values;
-     * non-strings and empty strings are skipped but still count toward the cap, so padding cannot make the scan
-     * unbounded. Tokens are compared WHOLE (array-key membership on the full string), never truncated — the F3
-     * truncation-bypass fix. is_string is checked BEFORE the key test so PHP's array-key type juggling (isset($set[123])
-     * matching a stored "123") can never make a non-string value a hit. Reads only what identityOf hands back; never
-     * touches the body or a query string and never records a token (raw or hashed).
-     *
-     * @param array<string,true> $denySet opaque tokens as array keys
-     */
     /** hit() against a shared IdentityList (or any object with has()): the same scan, the same cap */
     public static function hitList($v, object $list): bool
     {
@@ -114,6 +102,18 @@ final class Identity
         return false;
     }
 
+    /**
+     * True when any opaque token in what identityOf returned (a string, or an array of strings — list or assoc, whose
+     * VALUES are scanned) is on the deny-set. Membership is tested DURING iteration and short-circuits on the first
+     * hit, so a deny-listed token is caught regardless of its position up to IDENTITY_SCAN_CAP examined values;
+     * non-strings and empty strings are skipped but still count toward the cap, so padding cannot make the scan
+     * unbounded. Tokens are compared WHOLE (array-key membership on the full string), never truncated — the F3
+     * truncation-bypass fix. is_string is checked BEFORE the key test so PHP's array-key type juggling (isset($set[123])
+     * matching a stored "123") can never make a non-string value a hit. Reads only what identityOf hands back; never
+     * touches the body or a query string and never records a token (raw or hashed).
+     *
+     * @param array<string,true> $denySet opaque tokens as array keys
+     */
     public static function hit($v, array $denySet): bool
     {
         if (is_string($v)) {

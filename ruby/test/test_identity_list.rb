@@ -303,4 +303,28 @@ class TestIdentityList < Minitest::Test
       end
     end
   end
+
+  # a console order making room evicts local-only entries soonest first, never another of its own tokens; applied counts
+  # the tokens on the list (AUTO-SEC-W13M 18)
+  def test_order_making_room_evicts_local_only_soonest_first
+    s = CASES["startMs"] / 1000
+    lst = XDefend.create_identity_list(max_entries: 3, org_id: "org-1", order_key: KEY_O, now: -> { s * 1000 })
+    { "a" => 3600, "b" => 3000, "c" => 2400 }.each { |k, ttl| assert lst.add(k * 64, ttl) }
+    ids = [["e", 60], ["f", 60], ["f", 60]].map { |k, ttl| "{\"token\":\"#{k * 64}\",\"ttlSeconds\":#{ttl}}" }.join(",")
+    body = "{\"orgId\":\"org-1\",\"issuedAt\":#{s},\"identities\":[#{ids}]}"
+    assert_equal({ "ok" => true, "applied" => 2 }, lst.apply_signed_order(body, sign(KEY_O, s, body)))
+    assert lst.has?("e" * 64)
+    assert lst.has?("f" * 64)
+    assert lst.has?("a" * 64)
+    refute lst.has?("b" * 64)
+    refute lst.has?("c" * 64)
+  end
+
+  # the default clock gives whole ms (as JS and PHP), so snapshot and response expiries are Integers
+  def test_default_clock_is_whole_ms
+    lst = XDefend.create_identity_list
+    assert lst.add("a" * 64, 600)
+    assert_kind_of Integer, lst.expires_at("a" * 64)
+    assert_kind_of Integer, lst.snapshot["entries"][0]["expires"]
+  end
 end

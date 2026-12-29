@@ -82,7 +82,7 @@ final class IdentityList
      * restart-cache id; random by default), now (ms since the epoch, tests), sharedState (as the guard's option: give
      * the guard and the list the same value), onError (told when the store fails; never throws into you).
      */
-    public static function create(array $o = []): self
+    public static function create(#[\SensitiveParameter] array $o = []): self
     {
         $unknown = array_diff(array_keys($o), self::KNOWN);
         if ($unknown) {
@@ -91,7 +91,7 @@ final class IdentityList
         return new self($o);
     }
 
-    private function __construct(array $o)
+    private function __construct(#[\SensitiveParameter] array $o)
     {
         $L = self::LIMITS;
         $this->maxEntries = self::clampInt($o['maxEntries'] ?? null, $L['maxEntries']['default'], $L['maxEntries']['min'], $L['maxEntries']['max']);
@@ -133,6 +133,13 @@ final class IdentityList
         }
     }
 
+    /** print_r / var_dump never show the order key (or the tokens): origin, backend and counts only */
+    public function __debugInfo(): array
+    {
+        return ['origin' => $this->origin, 'sharedState' => $this->sharedState(), 'entries' => count($this->entries),
+            'releases' => count($this->tombs), 'maxEntries' => $this->maxEntries, 'orders' => $this->orderKey !== null];
+    }
+
     /** true for a token this list accepts: 64 lower-case hex (an HMAC-SHA-256 from Identity::hashIdentity) */
     public static function isToken($t): bool
     {
@@ -152,7 +159,8 @@ final class IdentityList
         return $this->store !== null ? $this->store->backend() : null;
     }
 
-    /** put one token on the list for $ttlSeconds (default defaultTtlSeconds, capped at maxTtlSeconds). false = refused.
+    /** put one token on the list for $ttlSeconds (default defaultTtlSeconds, capped at maxTtlSeconds). false = refused,
+     *  or the shared store did not keep it (AUTO-SEC-W13M 17: the guard then sends no quarantine event).
      *  A release (tombstone) of that token stays; the new catch is stamped strictly after it. */
     public function add($token, $ttlSeconds = null): bool
     {
@@ -170,7 +178,7 @@ final class IdentityList
             $e[0] = max($e[0], $t + $this->ttlOf($ttlSeconds) * 1000);
             $e[1] = max($e[1], $t, $d !== null ? $d[0] + 1 : 0);
             return true;
-        }, true);
+        }, true, false);
     }
 
     /** true while the token is on the list (any source) and not expired. Never throws. */
@@ -239,20 +247,23 @@ final class IdentityList
     }
 
     /** take one token off every source (your one-step release, AVAD section 6) and keep a tombstone for maxTtlSeconds:
-     *  a restart cache made before the release never brings it back. true = it was on the list. */
-    public function remove($token): bool
+     *  a restart cache made before the release never brings it back. true = it was on the list, false = it was not,
+     *  null = the shared store did not keep the release (every other worker still blocks it; onError told): retry. */
+    public function remove($token): ?bool
     {
         if (!self::isToken($token)) {
             return false;
         }
-        return $this->tx(function () use ($token): bool {
+        $failed = new \stdClass();
+        $r = $this->tx(function () use ($token): bool {
             $t = $this->t();
             $e = $this->entries[$token] ?? null;
             $x = $e !== null ? self::expiry($e) : 0;
             unset($this->entries[$token]);
             $this->tomb($token, $t, $this->capAt($t), $t);
             return $x > $t;
-        }, true);
+        }, true, $failed);
+        return $r === $failed ? null : $r; // AUTO-SEC-W13M 17: store failure is not "not listed"
     }
 
     public function size(): int
@@ -265,7 +276,8 @@ final class IdentityList
 
     /** a LOCAL restart cache of this list, JSON-safe: [format, origin, generation, entries: [{token, expires, at}],
      *  removed: [{token, at, until}], orderAt, orders: [{token, expires}]] (ms epoch; orderAt = issuedAt of the last
-     *  console order applied, null when none). Each call is numbered above any generation this list made or loaded. */
+     *  console order applied, null when none). Each call is numbered above any generation this list made or loaded.
+     *  In the shared store, when the store fails the generation step is kept in this request only (onError told). */
     public function snapshot(): array
     {
         return $this->tx(function (): array {
@@ -305,7 +317,8 @@ final class IdentityList
      * changed. It MERGES: nothing held is erased; its releases drop only entries caught at or before them; an entry
      * caught at or before a known release is skipped; the console part is taken only when its orderAt is newer than the
      * last order applied here (and not more than 300 s ahead). The whole snapshot is validated before anything changes.
-     * Returns how many entries were taken.
+     * Returns how many entries were taken. In the shared store, when the store fails what it took is kept in this
+     * request only (onError told).
      */
     public function load($snap): int
     {
@@ -466,7 +479,13 @@ final class IdentityList
                     $this->entries[$token][2] = max($this->entries[$token][2], $t + $ttl * 1000);
                 }
                 $this->lastOrderAt = $ts;
-                return ['ok' => true, 'applied' => count($take)];
+                $held = [];
+                foreach ($take as [$token]) {
+                    if (($this->entries[$token][2] ?? 0) > $t) {
+                        $held[$token] = true; // AUTO-SEC-W13M 18: count the tokens actually on the list
+                    }
+                }
+                return ['ok' => true, 'applied' => count($held)];
             }, true, ['ok' => false, 'reason' => 'store'], 250000000);
         } catch (\Throwable $e) {
             return ['ok' => false, 'reason' => 'error'];
@@ -541,7 +560,9 @@ final class IdentityList
         }
         $left = max(0, ($last - $t) / 1000);
         if ($this->lastOrderAt !== null) {
-            $left = max($left, 2 * self::LIMITS['orderSkewSeconds']); // the replay watermark outlives the skew window
+            // the replay watermark outlives the skew window and the longest a cached order entry can live (a stale
+            // restart cache never passes the generation check after the record expired)
+            $left = max($left, 2 * self::LIMITS['orderSkewSeconds'], $this->maxTtl);
         }
         // 'x' = seconds the record must live (SharedState::ttl: the APCu TTL), AUTO-SEC-W13M 13
         return ['x' => (int) ceil($left), 'il' => ['origin' => $this->origin, 'generation' => $this->generation, 'orderAt' => $this->lastOrderAt,
@@ -632,7 +653,8 @@ final class IdentityList
         }
     }
 
-    /** at the cap the soonest expiry makes room; for a local catch never an entry the console's order holds
+    /** at the cap the soonest local-only entry makes room (AUTO-SEC-W13M 18); for a console order or a load, when every
+     *  entry is held by the order, the soonest of any; for a local catch never an entry the console's order holds
      *  (AUTO-SEC-W13M 15): false = no room */
     private function makeRoom($t, bool $local = false): bool
     {
@@ -645,14 +667,19 @@ final class IdentityList
         }
         $worst = null;
         $w = INF;
-        foreach ($this->entries as $k => $e) {
-            if ($local && $e[2] > $t) {
-                continue;
+        foreach ([true, false] as $localOnly) {
+            foreach ($this->entries as $k => $e) {
+                if ($localOnly && $e[2] > $t) {
+                    continue;
+                }
+                $x = self::expiry($e);
+                if ($x < $w) {
+                    $w = $x;
+                    $worst = $k;
+                }
             }
-            $x = self::expiry($e);
-            if ($x < $w) {
-                $w = $x;
-                $worst = $k;
+            if ($worst !== null || $local) {
+                break;
             }
         }
         if ($worst === null) {
