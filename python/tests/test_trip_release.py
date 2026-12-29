@@ -351,3 +351,54 @@ def test_x6h_item8_row_path_decoded_once_then_cut_whatever_its_form():
     assert got[5:] == got[:5]
     assert out == {"releaseId": "r-1", "dropped": 0, "pathCut": 6}
     assert b"S3CR3T" not in f.calls[0][2]
+
+
+# ---- W13U-x6J (AUTO-SEC W13UX6 items 9-10) ------------------------------------------------------------------------
+def test_x6j_item9_path_also_cut_at_query_or_fragment_after_decoding_raw_or_nested():
+    f = Fake([200])
+    raw = ["/a%3Ftoken=S3CR3T", "/a%253Ftoken=S3CR3T", "/a%23token=S3CR3T", "/a%25253ftoken=S3CR3T"]
+    dec = ["/a?token=S3CR3T", "/a%3Ftoken=S3CR3T", "/a#token=S3CR3T", "/a%253ftoken=S3CR3T"]
+    out = _rep(f).trip_release(release(rows=[_w(path=p) for p in raw + dec]))
+    assert [x["path"] for x in _sent_rows(f)] == ["/a"] * 8  # the raw and the decoded form give the same path
+    assert out == {"releaseId": "r-1", "dropped": 0, "pathCut": 0}  # no later segment was dropped
+    assert b"S3CR3T" not in f.calls[0][2]
+
+
+def test_x6j_item10_never_settling_hold_reclaimed_after_the_bound_and_a_late_settlement_frees_nothing_twice():
+    evs = []
+    n = [0]
+    clock = [time.time() * 1000]
+
+    def hung(url, h, body, timeout_s):
+        n[0] += 1
+        ev = threading.Event()
+        evs.append(ev)
+        ev.wait(30)
+        return 500, {}, b""
+    r = _rep(hung, trip_release_deadline_ms=100, now=lambda: clock[0])
+    try:
+        for _ in range(8):
+            with pytest.raises(RuntimeError, match="deadline"):
+                r.trip_release(release())
+        with pytest.raises(RuntimeError, match="outstanding"):
+            r.trip_release(release())
+        bound = 100 + 100 + 5000  # deadline + the transport timeout (never past the deadline) + 5 s grace
+        clock[0] += bound - 1
+        with pytest.raises(RuntimeError, match="outstanding"):  # not reclaimed before the bound
+            r.trip_release(release())
+        clock[0] += 1
+        with pytest.raises(RuntimeError, match="deadline"):
+            r.trip_release(release())
+        assert n[0] == 9  # past the bound the 8 never-settling holds are reclaimed: a release is sent again
+        for ev in evs[:8]:  # the 8 reclaimed attempts return late
+            ev.set()
+        time.sleep(0.2)
+        for _ in range(7):
+            with pytest.raises(RuntimeError, match="deadline"):
+                r.trip_release(release())
+        assert n[0] == 16
+        with pytest.raises(RuntimeError, match="outstanding"):  # 1 + 7 held: the late returns freed nothing twice
+            r.trip_release(release())
+    finally:
+        for ev in evs:
+            ev.set()

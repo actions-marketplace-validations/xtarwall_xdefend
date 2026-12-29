@@ -528,6 +528,7 @@ class ConsoleReporter(object):
         self._release_lock = threading.Lock()
         self._release_deadline_s = _clamp(o["trip_release_deadline_ms"], 120000, 100, 600000) / 1000.0
         self._release_count_lock, self._release_out, self._release_out_bytes = threading.Lock(), 0, 0
+        self._release_holds = set()  # W13U-x6J: live _ReleaseHold objects (reclaimed past their bound)
         self._pull_ms = _clamp(o["pull_seconds"], 30, 0, 3600) * 1000
         self._timeout_s = _clamp(o["timeout_ms"], 3000, 100, 30000) / 1000.0
         self._max_in_flight = int(_clamp(o["max_in_flight"], 16, 1, 256))
@@ -666,6 +667,11 @@ class ConsoleReporter(object):
         8 releases and 8,000,000 body bytes outstanding per reporter (past either it raises at once)."""
         if not self._release_on:
             raise RuntimeError("console reporter: trip release is off (set trip_release=True to send TripBuffer releases)")
+        # W13U-x6J (AUTO-SEC W13UX6 10): reclaim holds past their bound, lazily here (no timer to depend on), before the caps
+        now_ms = self._now()
+        with self._release_count_lock:
+            for old in [x for x in self._release_holds if now_ms >= x.reclaim_at]:
+                old.free_locked()
         b, dropped, path_cut = _trip_release.body(release, self._org, _trip_row_path)
         body = _dumps(b)
         if len(body) > _trip_release.MAX_BYTES:
@@ -678,7 +684,10 @@ class ConsoleReporter(object):
                                    % (_trip_release.MAX_OUTSTANDING, _trip_release.MAX_OUTSTANDING_BYTES))
             self._release_out += 1
             self._release_out_bytes += len(body)
-        hold = _ReleaseHold(self, len(body))
+            # bound: the deadline + the transport timeout (never past the deadline) + a grace
+            hold = _ReleaseHold(self, len(body), now_ms + 1000.0 * (self._release_deadline_s + min(max(self._timeout_s, 15.0), self._release_deadline_s)
+                                                                    + _TRIP_RELEASE_HOLD_GRACE_S))
+            self._release_holds.add(hold)
         try:
             # the one-in-flight gate is taken by wall clock: a release ahead of us never holds it past our deadline
             if not self._release_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
@@ -1160,6 +1169,13 @@ def _path_only(url):
     return _NONPRINT.sub("", s if s.startswith("/") else "/") or "/"
 
 
+#: W13U-x6J (AUTO-SEC W13UX6 9): after decoding, a trip row's path is cut at its first ';', '?' or '#', also still encoded
+#: or nested (%3B, %3F, %23, %253F ...): '/a%3Ftoken=S3CR3T' decodes to a query that would otherwise be kept
+_TRIP_PATH_CUT = re.compile(r"[;?#]|%(?:25)*(?:3b|3f|23)", re.I)
+#: W13U-x6J (AUTO-SEC W13UX6 10): a release hold still held this long past its deadline + transport timeout is reclaimed
+_TRIP_RELEASE_HOLD_GRACE_S = 5.0
+
+
 def _trip_row_path(p):
     """W13U-x6H (AUTO-SEC W13UX6 8): (path, cut) for a buffered row's path, the same whatever form it came in (a raw
     request target or an already-decoded path, as the guard matched it): absolute form resolved, query and fragment cut,
@@ -1175,7 +1191,7 @@ def _trip_row_path(p):
     if m:
         s = s[:m.start()]
     s = lenient_decode(s)
-    m = _RAW_PARAM.search(s)
+    m = _TRIP_PATH_CUT.search(s)
     cut = m is not None and "/" in s[m.start():]
     if m:
         s = s[:m.start()]
@@ -1185,10 +1201,22 @@ def _trip_row_path(p):
 class _ReleaseHold(object):
     """W13U-x6H (AUTO-SEC W13UX6 7): one release's outstanding slot (count + body bytes), held by the call and by every
     transport attempt it started; it drops when the last holder lets go, so a caller that gave up at the deadline leaves
-    the abandoned attempt holding the slot until the transport returns (late posts never pile up past the caps)."""
+    the abandoned attempt holding the slot until the transport returns (late posts never pile up past the caps).
+    W13U-x6J (10): bounded: the reporter reclaims it at its next trip_release() once reclaim_at (reporter clock, ms)
+    passed; the slot is given back once per hold, so a late return after a reclaim frees nothing twice."""
 
-    def __init__(self, rep, nbytes):
+    def __init__(self, rep, nbytes, reclaim_at):
         self._rep, self._n, self._held, self._lock = rep, nbytes, 1, threading.Lock()
+        self.reclaim_at, self._freed = reclaim_at, False
+
+    def free_locked(self):
+        """give the slot back (once); the caller holds rep._release_count_lock."""
+        if self._freed:
+            return
+        self._freed = True
+        self._rep._release_holds.discard(self)
+        self._rep._release_out -= 1
+        self._rep._release_out_bytes -= self._n
 
     def take(self):
         with self._lock:
@@ -1200,8 +1228,7 @@ class _ReleaseHold(object):
             last = self._held == 0
         if last:
             with self._rep._release_count_lock:
-                self._rep._release_out -= 1
-                self._rep._release_out_bytes -= self._n
+                self.free_locked()
 
 
 def _touch_path(req):
