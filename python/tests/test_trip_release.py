@@ -73,7 +73,7 @@ def test_off_by_default_raises_and_sends_nothing():
 
 def test_on_one_signed_post_with_org_header_and_allow_listed_body():
     f = Fake([200])
-    assert make(f, trip_release=True).trip_release(release()) == {"releaseId": "r-1", "dropped": 0}
+    assert make(f, trip_release=True).trip_release(release()) == {"releaseId": "r-1", "dropped": 0, "pathCut": 0}
     assert len(f.calls) == 1
     url, h, body, ok = f.calls[0]
     assert url == "https://console.example/api/defend/trip-release"
@@ -112,7 +112,7 @@ def test_bad_shape_refused_before_sending(bad):
 
 def test_429_waits_retry_after_and_resends_same_bytes(waits):
     f = Fake([(429, {"status": "busy", "retryAfterSeconds": 60}), 200])
-    assert make(f, trip_release=True).trip_release(release()) == {"releaseId": "r-1", "dropped": 0}
+    assert make(f, trip_release=True).trip_release(release()) == {"releaseId": "r-1", "dropped": 0, "pathCut": 0}
     assert waits == [60]
     assert len(f.calls) == 2 and all(c[3] for c in f.calls)
     assert f.calls[1][2] == f.calls[0][2]
@@ -183,7 +183,7 @@ def test_x6f_item1_answer_must_name_the_sent_buffer_and_a_release_id():
     for _ in range(3):
         with pytest.raises(RuntimeError, match="did not verify"):
             r.trip_release(release())
-    assert r.trip_release(release()) == {"releaseId": "r-1", "dropped": 0}
+    assert r.trip_release(release()) == {"releaseId": "r-1", "dropped": 0, "pathCut": 0}
 
 
 @pytest.fixture
@@ -207,7 +207,7 @@ def test_x6f_item2_hung_transport_rejects_by_the_deadline_and_the_next_is_sent(g
     with pytest.raises(RuntimeError, match="deadline"):
         r.trip_release(release())
     assert time.time() - t0 < 2
-    assert r.trip_release(release()) == {"releaseId": "r-1", "dropped": 0}
+    assert r.trip_release(release()) == {"releaseId": "r-1", "dropped": 0, "pathCut": 0}
 
 
 def test_x6f_item2_backoff_never_sleeps_past_the_deadline(waits):
@@ -235,6 +235,9 @@ def test_x6f_item2_outstanding_capped_by_count_and_bytes(gate):
     with pytest.raises(RuntimeError, match="outstanding"):
         r.trip_release(release())
     [x.join() for x in ths]
+    gate.set()
+    time.sleep(0.1)
+    gate.clear()
     big = [{"at": "2026-12-29T08:00:00.000Z", "ip": "203.0.113.7", "path": "/p%d" % i, "userAgent": "u" * 300} for i in range(7000)]
     ths = [threading.Thread(target=go, args=(release(rows=big),)) for _ in range(2)]
     [x.start() for x in ths]
@@ -242,9 +245,13 @@ def test_x6f_item2_outstanding_capped_by_count_and_bytes(gate):
     with pytest.raises(RuntimeError, match="outstanding"):
         r.trip_release(release(rows=big))
     [x.join() for x in ths]
+    gate.set()
+    time.sleep(0.1)
+    gate.clear()
     assert all("deadline" in e for e in errs), errs
     with pytest.raises(RuntimeError, match="deadline"):
         r.trip_release(release())
+    gate.set()
 
 
 def test_x6f_item3_rows_through_the_allow_list():
@@ -269,7 +276,7 @@ def test_x6g_item4_over_long_strings_cut_by_code_point_and_sent():
     f = Fake([200])
     out = _rep(f).trip_release(release(rows=[_w(userAgent="\U0001F600" * 301, user="u" * 129, method="G" * 17, path="/" + "p" * 600),
                                              _w(userAgent="u" * 5000000)]))
-    assert out == {"releaseId": "r-1", "dropped": 0}
+    assert out == {"releaseId": "r-1", "dropped": 0, "pathCut": 0}
     a, b = _sent_rows(f)
     assert a["userAgent"] == "\U0001F600" * 300 and a["user"] == "u" * 128 and a["method"] == "G" * 16 and a["path"] == "/" + "p" * 511
     assert b["userAgent"] == "u" * 300
@@ -281,7 +288,7 @@ def test_x6g_item4_malformed_row_dropped_alone_and_counted():
     bads = ["x", None, 7, [row], _w(sessionSha="abc"), _w(sessionSha="A" * 64), _w(status="200"), _w(status=1000), _w(status=True), _w(bytes=-1), _w(bytes=1.5),
             _w(user=5), _w(userAgent={}), _w(method=1), _w(path=7), _w(at=1), _w(at=""), _w(at="1" * 41), _w(ip=""), _w(ip="1" * 65), _w(provenance="evil")]
     out = _rep(f).trip_release(release(rows=[row] + bads + [row]))
-    assert out == {"releaseId": "r-1", "dropped": len(bads)}
+    assert out == {"releaseId": "r-1", "dropped": len(bads), "pathCut": 0}
     assert len(f.calls) == 1
     assert _sent_rows(f) == [row, row]
 
@@ -297,5 +304,50 @@ def test_x6g_item5_path_cut_from_the_first_semicolon_like_touch_path():
     f = Fake([200])
     paths = ["/a;jsessionid=S3CR3T/b", "/a;token=x%2FS3CR3T/.env", "/a;token=x/S3CR3T/.env", "/a%3Btoken=x%2FS3CR3T/.env", "/api/v1;v=S3CR3T?q=S3CR3T"]
     _rep(f).trip_release(release(rows=[_w(path=p) for p in paths]))
-    assert [x["path"] for x in _sent_rows(f)] == ["/a", "/a", "/a", "/a/.env", "/api/v1"]
+    assert [x["path"] for x in _sent_rows(f)] == ["/a", "/a", "/a", "/a", "/api/v1"]  # x6H item 8: decoded once, then cut
+    assert b"S3CR3T" not in f.calls[0][2]
+
+
+# ---- W13U-x6H (AUTO-SEC W13UX6 items 6-8) -------------------------------------------------------------------------
+def test_x6h_item6_percent_before_multibyte_or_sign_is_literal():
+    f = Fake([200])
+    paths = ["/%\u20ac", "/%a\u20ac", "/%\U0001F600", "/%+5", "/%-5", "/%5"]
+    _rep(f).trip_release(release(rows=[_w(path=p) for p in paths]))
+    assert [x["path"] for x in _sent_rows(f)] == ["/%", "/%a", "/%", "/%+5", "/%-5", "/%5"]
+
+
+def test_x6h_item7_abandoned_post_keeps_its_slot_until_the_transport_returns():
+    ev = threading.Event()
+    n = [0]
+
+    def hung(url, h, body, timeout_s):
+        n[0] += 1
+        ev.wait(10)
+        return 500, {}, b""
+    r = _rep(hung, trip_release_deadline_ms=100)
+    try:
+        for _ in range(8):
+            with pytest.raises(RuntimeError, match="deadline"):
+                r.trip_release(release())
+        assert n[0] == 8
+        with pytest.raises(RuntimeError, match="outstanding"):
+            r.trip_release(release())
+        assert n[0] == 8
+    finally:
+        ev.set()
+    time.sleep(0.2)
+    with pytest.raises(RuntimeError, match="status 500"):
+        r.trip_release(release())
+    assert n[0] == 9
+
+
+def test_x6h_item8_row_path_decoded_once_then_cut_whatever_its_form():
+    f = Fake([200])
+    raw = ["/a;x=1/b", "/a%3Bx/b", "/a%2Fb;c", "/a%253Bx=S3CR3T/b", "/ok/path"]
+    dec = ["/a;x=1/b", "/a;x/b", "/a/b;c", "/a%3Bx=S3CR3T/b", "/ok/path"]
+    out = _rep(f).trip_release(release(rows=[_w(path=p) for p in raw + dec]))
+    got = [x["path"] for x in _sent_rows(f)]
+    assert got[:5] == ["/a", "/a", "/a/b", "/a", "/ok/path"]
+    assert got[5:] == got[:5]
+    assert out == {"releaseId": "r-1", "dropped": 0, "pathCut": 6}
     assert b"S3CR3T" not in f.calls[0][2]

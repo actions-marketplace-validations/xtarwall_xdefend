@@ -61,7 +61,7 @@ def row(x, path_only):
             bad.append(k)
         return v
     path = x.get("path")
-    path = cut("path", path_only(path.split(";", 1)[0]) if isinstance(path, str) else path)
+    path = cut("path", path_only(path)[0] if isinstance(path, str) else path)  # W13U-x6H: (path, cut), see _trip_row_path
     out = {"at": required("at"), "ip": required("ip"), "method": cut("method", x.get("method")), "path": path,
            "status": whole("status", 999), "bytes": whole("bytes", 10 ** 15), "userAgent": cut("userAgent", x.get("userAgent")),
            "user": cut("user", x.get("user")), "sessionSha": x.get("sessionSha"), "provenance": x.get("provenance", "trip_buffer")}
@@ -74,7 +74,7 @@ def row(x, path_only):
 
 
 def body(r, org, path_only):
-    """(body, dropped): the release body from an allow-list (anything else in the release is dropped) and how many malformed
+    """(body, dropped, path_cut); path_only(p) -> (path, cut): the release body from an allow-list (anything else in the release is dropped) and how many malformed
     rows were dropped; ValueError on a bad release shape."""
     def bad(w):
         raise ValueError("console reporter: trip release refused before sending: " + w)
@@ -105,11 +105,17 @@ def body(r, org, path_only):
         bad("rows must be an array")
     if len(r["rows"]) > ROW_MAX:
         bad("at most %d rows per release" % ROW_MAX)
-    rows = [y for y in (row(x, path_only) for x in r["rows"]) if y is not None]
+    rows, path_cut = [], 0
+    for x in r["rows"]:
+        y = row(x, path_only)
+        if y is not None:
+            rows.append(y)
+            if isinstance(x.get("path"), str) and path_only(x["path"])[1]:
+                path_cut += 1  # W13U-x6H: kept rows whose path cut dropped later segments
     dropped = len(r["rows"]) - len(rows)  # W13U-x6G: malformed rows, dropped alone
     return {"v": 1, "orgId": org, "kind": "trip_release", "bufferId": r["bufferId"],
             "trip": {"seq": t["seq"], "action": t["action"], "sourceKeySha256": t["sourceKeySha256"],
-                     "source": {"ip": s["ip"], "asn": asn, "country": country}}, "rows": rows}, dropped
+                     "source": {"ip": s["ip"], "asn": asn, "country": country}}, "rows": rows}, dropped, path_cut
 
 
 def retry_after(headers, raw):

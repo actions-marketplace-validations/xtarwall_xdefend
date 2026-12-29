@@ -146,12 +146,17 @@ pub(crate) fn path_only(raw: &str) -> String {
     let mut dec = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(n) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                dec.push(n);
-                i += 3;
-                continue;
-            }
+        // W13U-x6H (AUTO-SEC W13UX6 6): from the bytes, two ASCII hex digits only (a str slice after '%' could split a
+        // multi-byte character and panic; from_str_radix took "+5")
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && b[i + 1].is_ascii_hexdigit()
+            && b[i + 2].is_ascii_hexdigit()
+        {
+            let h = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
+            dec.push((h(b[i + 1]) << 4) | h(b[i + 2]));
+            i += 3;
+            continue;
         }
         dec.push(b[i]);
         i += 1;
@@ -485,6 +490,28 @@ fn send_body(p: &Parts, rel: &TripRelease, b: String) -> Result<String, String> 
             }
             401 => return Err("console reporter: trip release refused (status 401): the trip key was rotated or is wrong; re-pull the trip key from the console".into()),
             s => return Err(format!("console reporter: trip release not recorded (status {})", s)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod x6h_tests {
+    use super::path_only;
+
+    /// W13U-x6H (AUTO-SEC W13UX6 6): a '%' before a multi-byte character never slices a str mid-character (it panicked),
+    /// and only two ASCII hex digits decode ("%+5" is not %05)
+    #[test]
+    fn x6h_item6_percent_before_multibyte_or_sign_is_literal() {
+        for (i, o) in [
+            ("/%\u{20ac}", "/%"),
+            ("/%a\u{20ac}", "/%a"),
+            ("/%\u{1F600}", "/%"),
+            ("/%+5", "/%+5"),
+            ("/%-5", "/%-5"),
+            ("/%5", "/%5"),
+            ("/%41", "/A"),
+        ] {
+            assert_eq!(path_only(i), o, "{:?}", i);
         }
     }
 }

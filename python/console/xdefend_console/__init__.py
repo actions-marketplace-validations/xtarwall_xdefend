@@ -666,7 +666,7 @@ class ConsoleReporter(object):
         8 releases and 8,000,000 body bytes outstanding per reporter (past either it raises at once)."""
         if not self._release_on:
             raise RuntimeError("console reporter: trip release is off (set trip_release=True to send TripBuffer releases)")
-        b, dropped = _trip_release.body(release, self._org, _path_only)
+        b, dropped, path_cut = _trip_release.body(release, self._org, _trip_row_path)
         body = _dumps(b)
         if len(body) > _trip_release.MAX_BYTES:
             raise ValueError("console reporter: trip release refused before sending: too big (%d bytes, at most %d)" % (len(body), _trip_release.MAX_BYTES))
@@ -678,22 +678,22 @@ class ConsoleReporter(object):
                                    % (_trip_release.MAX_OUTSTANDING, _trip_release.MAX_OUTSTANDING_BYTES))
             self._release_out += 1
             self._release_out_bytes += len(body)
+        hold = _ReleaseHold(self, len(body))
         try:
             # the one-in-flight gate is taken by wall clock: a release ahead of us never holds it past our deadline
             if not self._release_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
                 raise late
             try:
-                out = self._trip_release_send(body, b["bufferId"], deadline, late)
+                out = self._trip_release_send(body, b["bufferId"], deadline, late, hold)
                 out["dropped"] = dropped  # W13U-x6G: malformed rows left out
+                out["pathCut"] = path_cut  # W13U-x6H: rows whose path cut dropped later segments
                 return out
             finally:
                 self._release_lock.release()
         finally:
-            with self._release_count_lock:
-                self._release_out -= 1
-                self._release_out_bytes -= len(body)
+            hold.drop()  # W13U-x6H: the call's hold; a still-running attempt keeps its own
 
-    def _trip_release_send(self, body, buffer_id, deadline, late):
+    def _trip_release_send(self, body, buffer_id, deadline, late, hold):
         i = 0
         while True:
             left = deadline - time.monotonic()
@@ -709,8 +709,15 @@ class ConsoleReporter(object):
                     out["r"] = self._transport(self._release_url, h, body, max(0.001, min(max(self._timeout_s, 15.0), left)))
                 except BaseException as e:  # noqa: B902 - reported to the caller below
                     out["e"] = e
+                finally:
+                    hold.drop()  # W13U-x6H: the slot drops only once the transport returned
             th = threading.Thread(target=attempt, name="xdefend-trip-release", daemon=True)
-            th.start()
+            hold.take()
+            try:
+                th.start()
+            except BaseException:
+                hold.drop()
+                raise
             th.join(left)  # the transport call returns its body too, so the body read is inside this race
             if th.is_alive():
                 raise late
@@ -1151,6 +1158,50 @@ def _path_only(url):
         s = "/".join((seg[:mm.start()] if mm else seg) for seg, mm in ((g, _RAW_PARAM.search(g)) for g in s.split("/")))
     s = "/".join(seg.split(";", 1)[0] for seg in lenient_decode(s).split("/"))
     return _NONPRINT.sub("", s if s.startswith("/") else "/") or "/"
+
+
+def _trip_row_path(p):
+    """W13U-x6H (AUTO-SEC W13UX6 8): (path, cut) for a buffered row's path, the same whatever form it came in (a raw
+    request target or an already-decoded path, as the guard matched it): absolute form resolved, query and fragment cut,
+    decoded ONCE, then cut from its first ';' (or a still-encoded %3B, %253B ...: a nested parameter never leaves the
+    server), printable ASCII only. cut = the cut dropped later segments (counted as pathCut)."""
+    s = p or "/"
+    if is_absolute_target(s):
+        try:
+            s = absolute_path_search(s)
+        except Exception:
+            s = "/"
+    m = re.search(r"[?#]", s)
+    if m:
+        s = s[:m.start()]
+    s = lenient_decode(s)
+    m = _RAW_PARAM.search(s)
+    cut = m is not None and "/" in s[m.start():]
+    if m:
+        s = s[:m.start()]
+    return _NONPRINT.sub("", s if s.startswith("/") else "/") or "/", cut
+
+
+class _ReleaseHold(object):
+    """W13U-x6H (AUTO-SEC W13UX6 7): one release's outstanding slot (count + body bytes), held by the call and by every
+    transport attempt it started; it drops when the last holder lets go, so a caller that gave up at the deadline leaves
+    the abandoned attempt holding the slot until the transport returns (late posts never pile up past the caps)."""
+
+    def __init__(self, rep, nbytes):
+        self._rep, self._n, self._held, self._lock = rep, nbytes, 1, threading.Lock()
+
+    def take(self):
+        with self._lock:
+            self._held += 1
+
+    def drop(self):
+        with self._lock:
+            self._held -= 1
+            last = self._held == 0
+        if last:
+            with self._rep._release_count_lock:
+                self._rep._release_out -= 1
+                self._rep._release_out_bytes -= self._n
 
 
 def _touch_path(req):
