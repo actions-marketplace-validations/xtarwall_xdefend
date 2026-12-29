@@ -10,16 +10,19 @@ package console
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // DefendOrgHeader carries the org id (lower case) the console reads before a trip-release body.
@@ -28,7 +31,11 @@ const DefendOrgHeader = "x-xtarwall-defend-org"
 const (
 	tripReleaseMaxBytes = 3_700_000 // below the console's release body cap (3.8 MB answers 413)
 	tripReleaseRetries  = 3
-	maxSafeInt          = 1<<53 - 1
+	// W13U-x6F (AUTO-SEC W13UX6 2): releases outstanding (queued or in flight) per reporter, by count and body bytes
+	tripReleaseMaxOutstanding      = 8
+	tripReleaseMaxOutstandingBytes = 8_000_000
+	tripRowMax                     = 10_000 // the console's per-release row cap
+	maxSafeInt                     = 1<<53 - 1
 )
 
 var hex64Re = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -62,7 +69,199 @@ type tripReleaseBody struct {
 	Kind     string          `json:"kind"`
 	BufferID string          `json:"bufferId"`
 	Trip     TripReleaseTrip `json:"trip"`
-	Rows     []any           `json:"rows"`
+	Rows     []tripRow       `json:"rows"`
+}
+
+// tripRow (W13U-x6F, AUTO-SEC W13UX6 3): one buffered row as sent, from an explicit allow-list; nil is null.
+type tripRow struct {
+	At         string  `json:"at"`
+	IP         string  `json:"ip"`
+	Method     *string `json:"method"`
+	Path       *string `json:"path"`
+	Status     *int64  `json:"status"`
+	Bytes      *int64  `json:"bytes"`
+	UserAgent  *string `json:"userAgent"`
+	User       *string `json:"user"`
+	SessionSha *string `json:"sessionSha"`
+	Provenance string  `json:"provenance"`
+}
+
+var tripRowCaps = map[string]int{"at": 40, "ip": 64, "method": 16, "path": 512, "userAgent": 300, "user": 128}
+
+// wholeOf: a whole number in any of the forms a decoded or hand-built row carries (never a bool), else false.
+func wholeOf(v any) (int64, bool) {
+	switch x := v.(type) {
+	case int:
+		return int64(x), true
+	case int32:
+		return int64(x), true
+	case int64:
+		return x, x <= maxSafeInt && x >= -maxSafeInt
+	case uint32:
+		return int64(x), true
+	case float64:
+		return int64(x), x == math.Trunc(x) && math.Abs(x) <= maxSafeInt
+	case json.Number:
+		n, err := strconv.ParseInt(string(x), 10, 64)
+		return n, err == nil && n <= maxSafeInt && n >= -maxSafeInt
+	}
+	return 0, false
+}
+
+// tripRowOf maps one row through the allow-list (anything else is dropped): every field type-checked and length-capped
+// (in code points), the path cut by tripPathOnly, sessionSha 64 lower-case hex; a non-object row or a bad field refuses.
+func tripRowOf(x any, i int) (tripRow, error) {
+	m, ok := x.(map[string]any)
+	if !ok {
+		return tripRow{}, refusedBeforeSending(fmt.Sprintf("rows[%d] must be an object", i))
+	}
+	bad := func(k, want string) error {
+		return refusedBeforeSending(fmt.Sprintf("rows[%d].%s must be %s", i, k, want))
+	}
+	text := func(k string, required bool) (*string, error) {
+		v, present := m[k]
+		if (!present || v == nil) && !required {
+			return nil, nil
+		}
+		s, ok := v.(string)
+		if !ok || (required && s == "") || utf8.RuneCountInString(s) > tripRowCaps[k] {
+			return nil, bad(k, fmt.Sprintf("a string of at most %d characters", tripRowCaps[k]))
+		}
+		return &s, nil
+	}
+	whole := func(k string, hi int64) (*int64, error) {
+		v, present := m[k]
+		if !present || v == nil {
+			return nil, nil
+		}
+		n, ok := wholeOf(v)
+		if !ok || n < 0 || n > hi {
+			return nil, bad(k, fmt.Sprintf("a whole number 0..%d or null", hi))
+		}
+		return &n, nil
+	}
+	var e tripRow
+	var err error
+	var at, ip *string
+	if at, err = text("at", true); err != nil {
+		return e, err
+	}
+	if ip, err = text("ip", true); err != nil {
+		return e, err
+	}
+	e.At, e.IP = *at, *ip
+	if e.Method, err = text("method", false); err != nil {
+		return e, err
+	}
+	if v, present := m["path"]; present && v != nil {
+		s, ok := v.(string)
+		if !ok {
+			return e, bad("path", "a string or null")
+		}
+		p := tripPathOnly(s)
+		if utf8.RuneCountInString(p) > tripRowCaps["path"] {
+			return e, bad("path", fmt.Sprintf("at most %d characters", tripRowCaps["path"]))
+		}
+		e.Path = &p
+	}
+	if e.Status, err = whole("status", 999); err != nil {
+		return e, err
+	}
+	if e.Bytes, err = whole("bytes", 1e15); err != nil {
+		return e, err
+	}
+	if e.UserAgent, err = text("userAgent", false); err != nil {
+		return e, err
+	}
+	if e.User, err = text("user", false); err != nil {
+		return e, err
+	}
+	if v, present := m["sessionSha"]; present && v != nil {
+		s, ok := v.(string)
+		if !ok || !hex64Re.MatchString(s) {
+			return e, bad("sessionSha", "64 lower-case hex characters or null")
+		}
+		e.SessionSha = &s
+	}
+	e.Provenance = "trip_buffer"
+	if v, present := m["provenance"]; present && v != nil {
+		s, _ := v.(string)
+		if s != "trip_buffer" && s != "customer_logs" {
+			return e, bad("provenance", "trip_buffer or customer_logs")
+		}
+		e.Provenance = s
+	}
+	return e, nil
+}
+
+var tripRawParamRe = regexp.MustCompile(`(?i);|%(?:25)*3b`)
+
+// pctDecodeLenient decodes every valid %XX; anything else stays literal (invalid UTF-8 is dropped with the rest of the
+// non-printable characters by the caller).
+func pctDecodeLenient(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
+	b := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			if n, err := strconv.ParseUint(s[i+1:i+3], 16, 8); err == nil {
+				b = append(b, byte(n))
+				i += 2
+				continue
+			}
+		}
+		b = append(b, s[i])
+	}
+	return string(b)
+}
+
+// tripPathOnly is console/console.js pathOnly: absolute form resolved, query and fragment cut, each raw segment cut at
+// its first raw or encoded ';' before decoding, decoded, any decoded ';' cut too, printable ASCII only ("/" if empty).
+func tripPathOnly(raw string) string {
+	s := raw
+	if s == "" {
+		s = "/"
+	}
+	if l := strings.ToLower(s); strings.HasPrefix(l, "http://") || strings.HasPrefix(l, "https://") {
+		if u, err := url.Parse(s); err == nil {
+			s = u.EscapedPath()
+		} else {
+			s = "/"
+		}
+	}
+	if i := strings.IndexAny(s, "?#"); i >= 0 {
+		s = s[:i]
+	}
+	if tripRawParamRe.MatchString(s) {
+		segs := strings.Split(s, "/")
+		for i, g := range segs {
+			if loc := tripRawParamRe.FindStringIndex(g); loc != nil {
+				segs[i] = g[:loc[0]]
+			}
+		}
+		s = strings.Join(segs, "/")
+	}
+	segs := strings.Split(pctDecodeLenient(s), "/")
+	for i, g := range segs {
+		if j := strings.IndexByte(g, ';'); j >= 0 {
+			segs[i] = g[:j]
+		}
+	}
+	s = strings.Join(segs, "/")
+	if !strings.HasPrefix(s, "/") {
+		s = "/"
+	}
+	out := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c >= '!' && c <= '~' {
+			out = append(out, c)
+		}
+	}
+	if len(out) == 0 {
+		return "/"
+	}
+	return string(out)
 }
 
 func refusedBeforeSending(why string) error {
@@ -95,7 +294,18 @@ func (r *Reporter) tripReleaseBody(rel TripRelease) ([]byte, error) {
 	if rel.Rows == nil {
 		return nil, refusedBeforeSending("rows must be an array")
 	}
-	b, err := marshal(tripReleaseBody{V: 1, OrgID: r.org, Kind: "trip_release", BufferID: rel.BufferID, Trip: t, Rows: rel.Rows})
+	if len(rel.Rows) > tripRowMax {
+		return nil, refusedBeforeSending(fmt.Sprintf("at most %d rows per release", tripRowMax))
+	}
+	rows := make([]tripRow, len(rel.Rows))
+	for i, x := range rel.Rows {
+		e, err := tripRowOf(x, i)
+		if err != nil {
+			return nil, err
+		}
+		rows[i] = e
+	}
+	b, err := marshal(tripReleaseBody{V: 1, OrgID: r.org, Kind: "trip_release", BufferID: rel.BufferID, Trip: t, Rows: rows})
 	if err != nil {
 		return nil, refusedBeforeSending(err.Error())
 	}
@@ -153,7 +363,10 @@ func (r *Reporter) verifiedAnswer(h http.Header, body []byte) map[string]any {
 }
 
 // TripRelease sends one TripBuffer release (see the file comment); off unless Options.TripRelease. One release in
-// flight at a time per reporter.
+// flight at a time per reporter. W13U-x6F: it returns by a wall-clock deadline counted from the call
+// (Options.TripReleaseDeadline, default 120 s): the queue wait, each attempt with its body read (run on its own
+// goroutine, so a RoundTripper that ignores the context cannot hold it) and every 429 backoff; at most 8 releases and
+// 8,000,000 body bytes outstanding per reporter (past either it returns an error at once).
 func (r *Reporter) TripRelease(rel TripRelease) (string, error) {
 	if !r.tripRelease {
 		return "", errors.New("console reporter: trip release is off (set Options.TripRelease to send TripBuffer releases)")
@@ -162,41 +375,99 @@ func (r *Reporter) TripRelease(rel TripRelease) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	r.releaseMu.Lock()
-	defer r.releaseMu.Unlock()
+	r.relCountMu.Lock()
+	if r.relOut+1 > tripReleaseMaxOutstanding || r.relOutBytes+len(body) > tripReleaseMaxOutstandingBytes {
+		r.relCountMu.Unlock()
+		return "", fmt.Errorf("console reporter: trip release not sent: too many releases outstanding (at most %d and %d bytes)", tripReleaseMaxOutstanding, tripReleaseMaxOutstandingBytes)
+	}
+	r.relOut++
+	r.relOutBytes += len(body)
+	r.relCountMu.Unlock()
+	defer func() {
+		r.relCountMu.Lock()
+		r.relOut--
+		r.relOutBytes -= len(body)
+		r.relCountMu.Unlock()
+	}()
+	deadline := time.Now().Add(r.releaseDeadline)
+	late := fmt.Errorf("console reporter: trip release not recorded: no answer by the deadline (%d ms)", r.releaseDeadline.Milliseconds())
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	// the one-in-flight gate is taken by wall clock: a release ahead of us never holds it past our deadline
+	select {
+	case r.releaseGate <- struct{}{}:
+	case <-ctx.Done():
+		return "", late
+	}
+	defer func() { <-r.releaseGate }()
 	c := *r.client
 	if c.Timeout < 15*time.Second {
 		c.Timeout = 15 * time.Second
 	}
+	type result struct {
+		status int
+		header http.Header
+		body   []byte
+		err    error
+	}
 	for i := 0; ; i++ {
 		t := int64(math.Floor(r.stamp() / 1000))
-		req, err := http.NewRequest(http.MethodPost, r.releaseURL, bytes.NewReader(body))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.releaseURL, bytes.NewReader(body))
 		if err != nil {
 			return "", fmt.Errorf("console reporter: trip release not sent: %w", err)
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set(DefendOrgHeader, r.org)
 		req.Header.Set(SignatureHeader, "t="+strconv.FormatInt(t, 10)+",v1="+r.sign(t, body))
-		res, err := c.Do(req)
-		if err != nil {
-			return "", fmt.Errorf("console reporter: trip release not sent (console unreachable: %w)", err)
+		ch := make(chan result, 1)
+		go func() {
+			res, err := c.Do(req)
+			if err != nil {
+				ch <- result{err: err}
+				return
+			}
+			rb, _ := io.ReadAll(io.LimitReader(res.Body, MaxAnswer+1))
+			res.Body.Close()
+			ch <- result{status: res.StatusCode, header: res.Header, body: rb}
+		}()
+		var out result
+		select {
+		case out = <-ch:
+		case <-ctx.Done():
+			return "", late
 		}
-		rb, _ := io.ReadAll(io.LimitReader(res.Body, MaxAnswer+1))
-		res.Body.Close()
+		if out.err != nil {
+			if ctx.Err() != nil {
+				return "", late
+			}
+			return "", fmt.Errorf("console reporter: trip release not sent (console unreachable: %w)", out.err)
+		}
 		switch {
-		case res.StatusCode == http.StatusOK:
-			j := r.verifiedAnswer(res.Header, rb)
+		case out.status == http.StatusOK:
+			j := r.verifiedAnswer(out.header, out.body)
 			id, _ := j["releaseId"].(string)
-			if j == nil || j["status"] != "recorded" || id == "" {
+			buf, _ := j["bufferId"].(string)
+			// W13U-x6F (AUTO-SEC W13UX6 1): the signed answer must name the buffer we sent and a release id
+			if j == nil || j["status"] != "recorded" || id == "" || buf != rel.BufferID {
 				return "", errors.New("console reporter: trip release answer did not verify (not counted as recorded)")
 			}
 			return id, nil
-		case res.StatusCode == http.StatusTooManyRequests && i < tripReleaseRetries:
-			r.sleep(time.Duration(retryAfterSeconds(res.Header, rb) * float64(time.Second)))
+		case out.status == http.StatusTooManyRequests && i < tripReleaseRetries:
+			wait := time.Duration(retryAfterSeconds(out.header, out.body) * float64(time.Second))
+			if !time.Now().Add(wait).Before(deadline) {
+				return "", late
+			}
+			done := make(chan struct{})
+			go func() { r.sleep(wait); close(done) }()
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return "", late
+			}
 			continue
-		case res.StatusCode == http.StatusUnauthorized:
+		case out.status == http.StatusUnauthorized:
 			return "", errors.New("console reporter: trip release refused (status 401): the trip key was rotated or is wrong; re-pull the trip key from the console")
 		}
-		return "", fmt.Errorf("console reporter: trip release not recorded (status %d)", res.StatusCode)
+		return "", fmt.Errorf("console reporter: trip release not recorded (status %d)", out.status)
 	}
 }

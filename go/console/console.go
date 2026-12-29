@@ -121,6 +121,9 @@ type Options struct {
 	// TripRelease (W13U-x6): Reporter.TripRelease sends TripBuffer releases to <console>/api/defend/trip-release.
 	// Default false: TripRelease returns an error and sends nothing.
 	TripRelease bool
+	// TripReleaseDeadline (W13U-x6F): Reporter.TripRelease returns by this wall-clock time after the call, whatever the
+	// console or the network does. Default 120 s; 100 ms to 600 s.
+	TripReleaseDeadline time.Duration
 	// Sleep: how a trip-release 429 retry waits (tests). Default time.Sleep.
 	Sleep func(time.Duration)
 }
@@ -160,11 +163,15 @@ type Reporter struct {
 	// one early re-pull per pull cycle after a stale pull answer (under mu)
 	repulled, earlyNext bool
 
-	// W13U-x6: TripBuffer releases (triprelease.go), one in flight at a time
-	tripRelease bool
-	releaseURL  string
-	releaseMu   sync.Mutex
-	sleep       func(time.Duration)
+	// W13U-x6: TripBuffer releases (triprelease.go), one in flight at a time (releaseGate, taken with a deadline)
+	tripRelease     bool
+	releaseURL      string
+	releaseGate     chan struct{}
+	releaseDeadline time.Duration
+	relCountMu      sync.Mutex
+	relOut          int // releases outstanding (queued or in flight)
+	relOutBytes     int // their body bytes
+	sleep           func(time.Duration)
 }
 
 type entry struct {
@@ -266,6 +273,12 @@ func New(o Options) (*Reporter, error) {
 		delayScale: 1,
 	}
 	r.tripRelease, r.releaseURL, r.sleep = o.TripRelease, base+"/api/defend/trip-release", o.Sleep
+	r.releaseGate = make(chan struct{}, 1)
+	r.releaseDeadline = o.TripReleaseDeadline
+	if r.releaseDeadline == 0 {
+		r.releaseDeadline = 120 * time.Second
+	}
+	r.releaseDeadline = min(max(r.releaseDeadline, 100*time.Millisecond), 600*time.Second)
 	if r.sleep == nil {
 		r.sleep = time.Sleep
 	}
