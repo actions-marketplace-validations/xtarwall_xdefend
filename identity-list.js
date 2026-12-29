@@ -197,6 +197,8 @@ export function createIdentityList(opts = {}) {
       const newerOrder = orderAt !== null && orderAt > lastOrderAt && orderAt <= Math.floor(t / 1000) + L.orderSkewSeconds;
       if (newerOrder) for (const x of (snap.orders || []).slice(0, maxEntries)) {
         if (!x || !isIdentityToken(x.token) || !isTime(x.expires) || x.expires <= t) continue;
+        const d = tombs.get(x.token);
+        if (d && orderAt * 1000 <= d.at) continue;  // released here after that order was issued (seconds vs ms): stale
         ord.push([x.token, Math.min(x.expires, capAt(t))]);
       }
       // validated: now mutate

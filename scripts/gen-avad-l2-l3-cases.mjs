@@ -80,6 +80,10 @@ const SEQUENCES = [
     { at: 2000, op: "load", args: [{ format: FMT, origin: OWN, generation: 1, entries: [{ token: A, expires: T0 + 3_000_000, at: T0 }], removed: [{ token: A, at: T0 + 1000, until: T0 + 3_601_000 }] }] },
     { at: 2000, op: "has", args: [A] }, { at: 2000, op: "expiresAt", args: [A] }, { at: 2000, op: "snapshot", args: [] },
     { at: 3000, op: "remove", args: [A] }, { at: 4000, op: "load", args: [{ format: FMT, origin: OWN, generation: 3, entries: [{ token: A, expires: T0 + 3_000_000, at: T0 + 2999 }] }] }, { at: 4000, op: "has", args: [A] }] },
+  { id: "seq-remove-then-load-order", opts: { maxTtlSeconds: 3600 }, steps: [
+    { at: 0, op: "add", args: [A] }, { at: 0, op: "add", args: [B] }, { at: 60_000, op: "remove", args: [A] }, { at: 60_000, op: "remove", args: [C] },
+    { at: 60_000, op: "load", args: [{ format: FMT, origin: OWN, generation: 1, entries: [], orderAt: S0, orders: [{ token: A, expires: T0 + 600_000 }, { token: B, expires: T0 + 600_000 }, { token: C, expires: T0 + 600_000 }] }] },
+    { at: 60_000, op: "has", args: [A] }, { at: 60_000, op: "has", args: [B] }, { at: 60_000, op: "has", args: [C] }] },
   { id: "seq-cache-future-at", opts: {}, steps: [
     { at: 0, op: "add", args: [A] },
     { at: 1000, op: "load", args: [{ format: FMT, origin: OWN, generation: 3, entries: [{ token: C, expires: T0 + 600_000, at: T0 + 301_001 }, { token: D, expires: T0 + 600_000, at: T0 + 301_000 }],

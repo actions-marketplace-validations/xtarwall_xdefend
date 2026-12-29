@@ -1196,6 +1196,99 @@
       ]
     },
     {
+      "id": "seq-remove-then-load-order",
+      "options": {
+        "originId": "list-under-test",
+        "maxTtlSeconds": 3600
+      },
+      "steps": [
+        {
+          "at": 0,
+          "op": "add",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": true
+        },
+        {
+          "at": 0,
+          "op": "add",
+          "args": [
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          ],
+          "expect": true
+        },
+        {
+          "at": 60000,
+          "op": "remove",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": true
+        },
+        {
+          "at": 60000,
+          "op": "remove",
+          "args": [
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          ],
+          "expect": false
+        },
+        {
+          "at": 60000,
+          "op": "load",
+          "args": [
+            {
+              "format": "xdefend-identity-list/1",
+              "origin": "list-under-test",
+              "generation": 1,
+              "entries": [],
+              "orderAt": 1767000000,
+              "orders": [
+                {
+                  "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "expires": 1767000600000
+                },
+                {
+                  "token": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "expires": 1767000600000
+                },
+                {
+                  "token": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                  "expires": 1767000600000
+                }
+              ]
+            }
+          ],
+          "expect": 0
+        },
+        {
+          "at": 60000,
+          "op": "has",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": false
+        },
+        {
+          "at": 60000,
+          "op": "has",
+          "args": [
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          ],
+          "expect": true
+        },
+        {
+          "at": 60000,
+          "op": "has",
+          "args": [
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          ],
+          "expect": false
+        }
+      ]
+    },
+    {
       "id": "seq-cache-future-at",
       "options": {
         "originId": "list-under-test"

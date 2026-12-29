@@ -344,6 +344,9 @@ class IdentityList:
                 for x in orders[:self._max_entries]:
                     if not isinstance(x, dict) or not is_identity_token(x.get("token")) or not _num(x.get("expires")) or x["expires"] <= t:
                         continue
+                    d = self._tombs.get(x["token"])
+                    if d is not None and int(order_at) * 1000 <= d[0]:
+                        continue  # released here after that order was issued (seconds vs ms): stale
                     ords.append((x["token"], min(x["expires"], self._cap_at(t))))
             # validated: now mutate
             self._generation = int(gen)
