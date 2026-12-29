@@ -439,7 +439,9 @@ jobs:
             CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +stable generate-lockfile
           fi
           cargo +"$TOOLCHAIN" test --no-fail-fast --message-format=short
-          if [ "$TOOLCHAIN" = stable ]; then cargo +stable clippy --all-targets --message-format=short -- -D warnings; fi
+          # the opt-in exporters (feature `exporters`: rustls + webpki-roots); its TLS tests make a throwaway CA with openssl
+          cargo +"$TOOLCHAIN" test --features exporters --no-fail-fast --message-format=short
+          if [ "$TOOLCHAIN" = stable ]; then cargo +stable clippy --all-features --all-targets --message-format=short -- -D warnings; fi
           cargo +stable package --list --allow-dirty > /dev/null
       - name: The Rust IDNA table is what scripts/gen-rust-idna.py writes
         run: python3 scripts/gen-rust-idna.py --check
