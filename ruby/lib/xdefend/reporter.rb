@@ -58,6 +58,7 @@ module XDefend
     end
   end
   RISING_MAX = 64 # the most rising rules a guard keeps from one answer
+  RISING_TAGS_MAX = 8 # the most rising tags (extra events) one matched request gets: the first ones, in list order
   RISING_ID_MAX = 64 # an id longer than this is ignored (the console's column)
   RISING_ID_RE = /\Ag2\.v1\.[a-z0-9](?:[a-z0-9-]{0,78}[a-z0-9])?\z/
 
@@ -503,7 +504,7 @@ module XDefend
     # the rising rule ids that tag a match of rule id
     def rising_tags(st, id)
       return [] if st.rising.empty?
-      st.rising.select { |x| x.match.include?(id) }.map(&:id)
+      st.rising.select { |x| x.match.include?(id) }.first(RISING_TAGS_MAX).map(&:id)
     end
 
     # the rule ids a rising "block" rule covers (none while allow_block is false: then rising rules only tag)
@@ -595,11 +596,12 @@ module XDefend
 
     # the slam work for one request, after the decoys and the identity deny, before the rules. Returns
     # [answer or nil, rules, forced_rules, slam_body]
-    def slam_stage(info, blocking, ib)
-      st = @console_state
+    def slam_stage(info, blocking, ib, st = @console_state)
       sl = active_slams(st)
       rules = @rule_list
-      rules = rules.reject { |x| st.off[x.id] } if sl.empty? && !st.off.empty?
+      # a rising block rule's ids are exempt from the console's disable list in BOTH modes, as slammed rules are (W13U-x5d)
+      rb = rising_block_ids(st) || {}
+      rules = rules.reject { |x| st.off[x.id] && !rb[x.id] } if sl.empty? && !st.off.empty?
       return [nil, rules, [], false, false] if sl.empty?
       url = info["url"].is_a?(String) && !info["url"].empty? ? Rules.to_u(info["url"]) : "/"
       ctx = Rules.request_context(info.merge("body" => nil), inspect_body: false)
@@ -635,7 +637,7 @@ module XDefend
       slam_body = Slam::BODY_RULES.any? { |id| sr[id] }
       slam_ineffective(info, sl, sr) if slam_body && !ib
       forced = @rule_list.select { |x| sr[x.id] }
-      rules = rules.reject { |x| st.off[x.id] && !sr[x.id] } unless st.off.empty?
+      rules = rules.reject { |x| st.off[x.id] && !sr[x.id] && !rb[x.id] } unless st.off.empty?
       # 5th: a slammed rule covers this request (any mode): a regex timeout then refuses it (decide)
       [nil, rules, blocking ? [] : forced, slam_body, !sr.empty?]
     end

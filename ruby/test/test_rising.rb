@@ -42,6 +42,7 @@ class TestRising < Minitest::Test
     l = CASES["limits"]
     assert_equal XDefend::RISING_MAX, l["maxRules"]
     assert_equal XDefend::RISING_ID_MAX, l["maxIdLength"]
+    assert_equal XDefend::RISING_TAGS_MAX, l["maxTagsPerRequest"]
     assert_equal l["idPattern"], XDefend::RISING_ID_RE.source.sub("\\A", "^").sub("\\z", "$")
     assert_operator CASES["parse"].size, :>=, 10
     assert_operator CASES["decide"].size, :>=, 8
@@ -64,7 +65,9 @@ class TestRising < Minitest::Test
       opts[:mode] = o["mode"].to_sym if o["mode"]
       opts[:allow_block] = o["allowBlock"] if o.key?("allowBlock")
       g = XDefend.create(**opts)
-      rep.apply({ "rising" => d["rising"] })
+      ans = { "rising" => d["rising"] }
+      ans["disable"] = d["disable"] if d.key?("disable") # the rules the org switched off in its console (W13U-x5F)
+      rep.apply(ans)
       req = d["request"]
       dec = g.decide({ "method" => req["method"], "url" => req["url"], "ip" => d0["ip"],
                        "headers" => { "user-agent" => d0["userAgent"] } })

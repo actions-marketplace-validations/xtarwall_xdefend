@@ -567,7 +567,7 @@ module XDefend
       # rule blocks even in observe mode; a slammed body-reading rule applies the block-mode body refusals in observe
       # mode too. Checked after the decoys and the identity deny, before the rules.
       rst = @console_state # one console snapshot for the rising rules of this request (W13U-x5)
-      sa, rules, forced_rules, slam_body, slam_covers = slam_stage(info, blocking, ib)
+      sa, rules, forced_rules, slam_body, slam_covers = slam_stage(info, blocking, ib, rst)
       return sa if sa
       slam_closed = slam_covers # the slammed rules are known: fail closed only while one covers this request
       forced_body = !blocking && slam_body
