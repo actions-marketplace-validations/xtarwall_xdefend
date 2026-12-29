@@ -568,8 +568,9 @@ module XDefend
       end
 
       # verify a console answer; hand the guard each field not older than the newest answer that carried it. Returns
-      # {stale: bool}, or nil when refused.
-      def apply_answer(headers, body)
+      # {stale: bool}, or nil when refused. pull = the answer to a pull (a verified pull answer without "rising" carries
+      # rising: [], no rules; W13U-x5).
+      def apply_answer(headers, body, pull = false)
         m = SIG.match((headers || {})[DEFEND_SIGNATURE_HEADER].to_s)
         return nil if m.nil? || body.nil?
         t = m[1].to_i
@@ -584,10 +585,11 @@ module XDefend
           nil
         end
         return nil unless j.is_a?(Hash) && j["orgId"] == @org
+        j["rising"] = [] if pull && !j.key?("rising") # W13U-x5: a verified PULL answer without "rising" = no rising rules
         @answer_lock.synchronize do
           out = {}
           stale = false
-          %w[mode disable block slam].each do |f|
+          %w[mode disable block slam rising].each do |f|
             next unless j.key?(f)
             if @newest.key?(f) && t < @newest[f]
               stale = true
@@ -611,7 +613,7 @@ module XDefend
         status = status.to_i
         if status == 200
           begin
-            a = apply_answer(headers, rbody)
+            a = apply_answer(headers, rbody, !on_answer.nil?) # only the pull passes on_answer
             on_answer&.call(a) if a
           rescue StandardError => e
             on_error(e)

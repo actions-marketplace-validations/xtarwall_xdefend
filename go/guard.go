@@ -1064,6 +1064,8 @@ func (g *Guard) Decide(info Info) (d Decision) {
 	}
 	rules := g.rules
 	var forcedRules []Rule
+	// a rising block rule's ids are exempt from the console's disable list in BOTH modes, as slammed rules are (W13U-x5F)
+	rbAll := g.risingBlockIDs(st)
 	if len(sl) > 0 {
 		sr := g.slamRulesFor(ctx0, sl, slamForms)
 		if len(sr) > 0 && (slamQueryLong(info.URL) || slamAbsoluteSplit(info.URL)) {
@@ -1092,7 +1094,7 @@ func (g *Guard) Decide(info Info) (d Decision) {
 		if len(st.off) > 0 {
 			rules = nil
 			for _, x := range g.rules {
-				if !st.off[x.ID] || sr[x.ID] {
+				if !st.off[x.ID] || sr[x.ID] || rbAll[x.ID] {
 					rules = append(rules, x)
 				}
 			}
@@ -1100,7 +1102,7 @@ func (g *Guard) Decide(info Info) (d Decision) {
 	} else if len(st.off) > 0 {
 		rules = nil
 		for _, x := range g.rules {
-			if !st.off[x.ID] {
+			if !st.off[x.ID] || rbAll[x.ID] {
 				rules = append(rules, x)
 			}
 		}
@@ -1148,6 +1150,22 @@ func (g *Guard) Decide(info Info) (d Decision) {
 		r = match(forcedRules)
 		forced = r != nil
 	}
+	// RISING block rules (W13U-x5): tried first, as a slammed rule is, so an earlier rule's observe-only match never
+	// hides them; they block in observe mode too (an org's allow-block choice), never with AllowBlock false
+	if r == nil && !blocking {
+		if rb := rbAll; len(rb) > 0 {
+			var rr []Rule
+			for _, x := range g.rules {
+				if rb[x.ID] {
+					rr = append(rr, x)
+				}
+			}
+			if len(rr) > 0 {
+				r = match(rr)
+				forced = r != nil
+			}
+		}
+	}
 	if r == nil {
 		r = match(rules)
 		if r == nil && isViews && bv.uninspectable && g.uninspectOn {
@@ -1187,6 +1205,14 @@ func (g *Guard) Decide(info Info) (d Decision) {
 		g.emit(func() Event { return g.buildEvent("rule_match", action, rid, "", info) })
 		if ctx0 != nil {
 			g.report(rid, action, info, ctx0)
+		}
+		// RISING tags (W13U-x5): one more event per rising rule that lists the matched rule, RuleID = the rising id
+		for _, tag := range risingTags(st, rid) {
+			tag := tag
+			g.emit(func() Event { return g.buildEvent("rule_match", action, tag, "", info) })
+			if ctx0 != nil {
+				g.report(tag, action, info, ctx0)
+			}
 		}
 	}
 	if forced || bodyRefused {

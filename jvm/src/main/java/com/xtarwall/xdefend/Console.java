@@ -19,15 +19,17 @@ final class Console {
 
     /** what a verified answer sets that decide reads; immutable */
     static final class State {
-        static final State EMPTY = new State(null, Collections.emptySet(), Collections.emptyList());
+        static final State EMPTY = new State(null, Collections.emptySet(), Collections.emptyList(), Collections.emptyList());
         final Mode mode;            // null = none yet (the local mode applies)
         final Set<String> off;      // the console toggles the org switched off
         final List<Slam.Entry> slams; // the last verified slam list
+        final List<Rising.Rule> rising; // the rising rules of the last verified answer carrying "rising" (W13U-x5)
 
-        State(Mode mode, Set<String> off, List<Slam.Entry> slams) {
+        State(Mode mode, Set<String> off, List<Slam.Entry> slams, List<Rising.Rule> rising) {
             this.mode = mode;
             this.off = off;
             this.slams = slams;
+            this.rising = rising;
         }
     }
 

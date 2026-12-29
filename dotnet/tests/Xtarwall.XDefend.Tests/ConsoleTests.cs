@@ -224,6 +224,34 @@ public class ConsoleTests
         Assert.Equal(40, tr.Of("/event").Length);
     }
 
+    /// <summary>W13U-x5: the reporter forwards rising; a verified pull answer without it = [] (no rules); an event answer
+    /// without it keeps the rules in force</summary>
+    [Fact]
+    public void APullAnswerCarriesRisingAndAPullWithoutItClearsTheRules()
+    {
+        var tr = new FakeTransport();
+        var rep = new ConsoleReporter(new ConsoleSettings { ConsoleUrl = "https://c.example", OrgId = ORG, TripKey = TRIP_KEY, Transport = tr, Now = () => NOW, CoalesceMs = 0, PullSeconds = 30 });
+        rep.delayScale = 0.001f;
+        XDefend g = XDefend.Create(new Options().Reporter(rep).Hints(false).RateLimitOff());
+        long t = (long)(NOW / 1000);
+        string org = "\"orgId\":\"" + ORG + "\"";
+        string rule = "{\"id\":\"g2.v1.cwe-89-sql-injection\",\"match\":[\"sqli.tautology\"],\"action\":\"block\"}";
+        tr.handler = c => Task.FromResult(Answer("{" + org + ",\"mode\":\"observe\"" + (c.url.EndsWith("/pull", StringComparison.Ordinal) ? ",\"rising\":[" + rule + "]}" : "}"), t));
+        rep.Pull();
+        Assert.True(rep.Drain(5000));
+        Assert.Single(g.Rising());
+        var req = Xtarwall.XDefend.Info.Of("GET", "/search?q=%27%20OR%201%3D1--").Header("user-agent", "t").Ip("203.0.113.9");
+        Assert.Equal(403, g.Decide(req).Respond.Status); // a rising block rule blocks in observe mode
+        Assert.True(rep.Drain(5000));
+        Assert.Single(g.Rising()); // an event answer without rising keeps the rules
+        Assert.Contains(tr.Of("/event"), c => c.Json.GetProperty("ruleId").GetString() == "g2.v1.cwe-89-sql-injection");
+        tr.handler = c => Task.FromResult(Answer("{" + org + ",\"mode\":\"observe\"}", t));
+        rep.Pull();
+        Assert.True(rep.Drain(5000));
+        Assert.Empty(g.Rising()); // a pull without rising = no rules
+        Assert.Null(g.Decide(Xtarwall.XDefend.Info.Of("GET", "/search?q=%27%20OR%201%3D1--").Header("user-agent", "t").Ip("203.0.113.10")).Respond);
+    }
+
     [Fact]
     public void StalePullAnswerAsksForOneEarlyRepull()
     {

@@ -76,7 +76,7 @@ public sealed class ConsoleReporter : IReporter, ITrapReporter
     internal const int MAX_SOURCES = 5000, MAX_PER_NETWORK = 312, MAX_PER_WIDE = 500, MAX_TRAPS = 256;
     internal const int EVENT_RETRIES = 3, TRAP_RETRIES = 3, TRAP_COUNT_LIMIT = 100000;
     internal const int IP_MAX = 64, COUNTRY_MAX = 8, UA_MAX = 512, METHOD_MAX = 16, PATH_MAX = 512;
-    private static readonly string[] FIELDS = { "mode", "disable", "block", "slam" };
+    private static readonly string[] FIELDS = { "mode", "disable", "block", "slam", "rising" };
 
     private readonly string org;
     private readonly byte[] key;
@@ -258,7 +258,10 @@ public sealed class ConsoleReporter : IReporter, ITrapReporter
     /// over the exact body in constant time, JSON, our org) and hands the guard each field not older than the newest answer
     /// that carried it, checked and applied under one lock (the same signed second re-applies).
     /// </summary>
-    internal int ApplyAnswer(TransportReply r)
+    internal int ApplyAnswer(TransportReply r) => ApplyAnswer(r, false);
+
+    /// <summary>ApplyAnswer; pull = the answer to a pull (a verified pull answer without "rising" carries rising: [], no rules; W13U-x5)</summary>
+    internal int ApplyAnswer(TransportReply r, bool pull)
     {
         if (r == null || r.Body == null) return 0;
         var vals = r.All(SIGNATURE_HEADER);
@@ -277,6 +280,7 @@ public sealed class ConsoleReporter : IReporter, ITrapReporter
         catch (Wire.NotJson) { return 0; }
         if (!(parsed is Dictionary<string, object> j)) return 0;
         if (!(j.TryGetValue("orgId", out object o) && o is string os && os == org)) return 0;
+        if (pull && !j.ContainsKey("rising")) j["rising"] = new List<object>(); // W13U-x5: a verified PULL answer without "rising" = no rising rules
         ReporterSink s;
         lock (mu) s = sink;
         lock (answerMu)
@@ -318,7 +322,7 @@ public sealed class ConsoleReporter : IReporter, ITrapReporter
             if (r == null) return 0;
             if (r.Status == 200 && r.Body != null)
             {
-                int a = ApplyAnswer(r);
+                int a = ApplyAnswer(r, onAnswer != null); // only the pull passes onAnswer
                 if (a != 0) onAnswer?.Invoke(a);
             }
             return r.Status;

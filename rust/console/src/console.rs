@@ -294,6 +294,11 @@ impl Inner {
     /// exact body in constant time, our org) and hands the guard each field not older than the newest answer that
     /// carried it. Returns (applied, a carried field was dropped as older).
     fn apply_answer_fresh(&self, headers: &[(String, String)], body: &[u8]) -> (bool, bool) {
+        self.apply_answer_as(headers, body, false)
+    }
+
+    /// pull = the answer to a pull: a verified pull answer without "rising" carries rising: [] (no rules, W13U-x5)
+    fn apply_answer_as(&self, headers: &[(String, String)], body: &[u8], pull: bool) -> (bool, bool) {
         let vals = header(headers, SIGNATURE_HEADER);
         if vals.len() != 1 {
             return (false, false);
@@ -323,6 +328,12 @@ impl Inner {
         if j.get("orgId").and_then(|v| v.as_str()) != Some(self.org.as_str()) {
             return (false, false);
         }
+        let mut j = j;
+        if pull && j.get("rising").is_none() {
+            if let JsValue::Obj(p) = &mut j {
+                p.push(("rising".into(), JsValue::Arr(Vec::new()))); // W13U-x5: a pull answer without rising = no rules
+            }
+        }
         // per field: never apply a field older than the newest answer that carried it (a replayed or reordered answer
         // inside the window would roll it back); checked and applied under one lock, so two answers in flight apply in
         // their signed order; the same signed second re-applies (a re-sent answer is idempotent). The sink is read under
@@ -335,7 +346,7 @@ impl Inner {
         };
         let mut ans: Vec<(String, JsValue)> = Vec::new();
         let (mut carried, mut stale) = (0, false);
-        for k in ["mode", "disable", "block", "slam"] {
+        for k in ["mode", "disable", "block", "slam", "rising"] {
             let v = match j.get(k) {
                 Some(v) => v,
                 None => continue,
@@ -372,7 +383,10 @@ impl Inner {
             Ok(Ok(Reply { status, headers, body })) => {
                 if status == 200 {
                     if let Some(b) = body {
-                        let (ok, stale) = self.apply_answer_fresh(&headers, &b);
+                        // a pull answer is known from the posted body's kind (as console.js checks kind === "pull"),
+                        // never from whether a caller passed on_answer
+                        let pull = v.get("kind").and_then(|k| k.as_str()) == Some("pull");
+                        let (ok, stale) = self.apply_answer_as(&headers, &b, pull);
                         if ok || stale {
                             if let Some(f) = on_answer {
                                 f(stale);
@@ -893,5 +907,59 @@ impl xdefend::Reporter for ConsoleReporter {
     /// One signed slam event (rule_slammed / slam_blocked), the same event id on every retry. Queues only.
     fn trap(&self, kind: &str, info: TrapInfo) {
         self.inner.trap(kind, info);
+    }
+}
+
+#[cfg(test)]
+mod pull_kind_tests {
+    // W13U-x5F (REVIEW-XD-PR136 LOW 4): a pull answer is known from the posted body's kind, never from on_answer
+    use super::*;
+    use std::sync::Mutex;
+
+    struct T {
+        key: Mutex<[u8; 32]>,
+        body: Mutex<String>,
+    }
+    impl Transport for T {
+        fn post(&self, _: &str, _: &[(&str, &str)], _: &[u8], _: Duration) -> Result<Reply, String> {
+            let t = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() / 1000) as i64;
+            let b = self.body.lock().unwrap().clone();
+            let sig = sign(&*self.key.lock().unwrap(), t, b.as_bytes());
+            Ok(Reply { status: 200, headers: vec![(SIGNATURE_HEADER.into(), sig)], body: Some(b.into_bytes()) })
+        }
+    }
+
+    #[test]
+    fn an_event_answer_handed_a_callback_keeps_the_rising_rules() {
+        const ORG: &str = "0b7c6a52-1f2e-4d3c-9b8a-7f6e5d4c3b2a";
+        let t = Arc::new(T { key: Mutex::new([0; 32]), body: Mutex::new(String::new()) });
+        let rep = ConsoleReporter::new(ConsoleOptions {
+            console_url: "https://console.example/".into(), org_id: ORG.into(), trip_key: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".into(),
+            transport: Some(t.clone()), ..Default::default()
+        })
+        .unwrap();
+        *t.key.lock().unwrap() = rep.inner.key;
+        let inner = rep.inner.clone();
+        let g = xdefend::XDefend::new(xdefend::Options { reporter: Some(Arc::new(rep)), hints: false, ..Default::default() });
+        let mut b = vec![("v".to_string(), JsValue::Num(1.0)), ("orgId".to_string(), JsValue::Str(ORG.into()))];
+        *t.body.lock().unwrap() = format!(r#"{{"orgId":"{}","rising":[{{"id":"g2.v1.a","match":["sqli.tautology"]}}]}}"#, ORG);
+        b.push(("kind".into(), JsValue::Str("pull".into())));
+        inner.post(&inner.pull_url, &JsValue::Obj(b.clone()), Some(&|_| {}));
+        assert_eq!(g.rising().len(), 1);
+        std::thread::sleep(Duration::from_millis(1100)); // a later signed second
+        *t.body.lock().unwrap() = format!(r#"{{"orgId":"{}","mode":"block"}}"#, ORG);
+        b.pop();
+        b.push(("ruleId".into(), JsValue::Str("probe.secret-file".into())));
+        let called = std::sync::atomic::AtomicBool::new(false);
+        inner.post(&inner.event_url, &JsValue::Obj(b.clone()), Some(&|_| called.store(true, std::sync::atomic::Ordering::SeqCst)));
+        assert!(called.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(g.mode(), xdefend::Mode::Block);
+        assert_eq!(g.rising().len(), 1, "an event answer never clears the rising rules, callback or not");
+        std::thread::sleep(Duration::from_millis(1100));
+        *t.body.lock().unwrap() = format!(r#"{{"orgId":"{}","mode":"observe"}}"#, ORG);
+        b.pop();
+        b.push(("kind".into(), JsValue::Str("pull".into())));
+        inner.post(&inner.pull_url, &JsValue::Obj(b), None);
+        assert!(g.rising().is_empty(), "a pull answer without rising clears them, callback or not");
     }
 }

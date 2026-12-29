@@ -1014,7 +1014,8 @@ def test_xd032b_freshness_per_field_an_older_pull_still_applies_fields_no_newer_
         time.sleep(0.01)
     gate.set()
     assert r.drain(5.0)
-    assert applied == [{"block": ["198.51.100.1"], "blockSeconds": 60}, {"mode": "block", "slam": []}]
+    # W13U-x5: a pull answer without `rising` carries rising: [] (no rules); no newer answer carried it, so it applies
+    assert applied == [{"block": ["198.51.100.1"], "blockSeconds": 60}, {"mode": "block", "slam": [], "rising": []}]
 
 
 def test_xd032b_a_stale_pull_answer_asks_for_one_early_re_pull_never_a_chain():

@@ -170,12 +170,12 @@ export function createConsoleReporter(opts) {
   // newest answer only, PER FIELD: each of mode, disable, block (with its blockSeconds) and slam keeps the signed time
   // of the newest answer that carried it; an answer's field older than that is dropped (a reordered or replayed older
   // answer never rolls it back), the fields it carries that are not older are applied, and only those advance
-  const FRESH_FIELDS = ["mode", "disable", "block", "slam"];
-  const newest = { mode: -Infinity, disable: -Infinity, block: -Infinity, slam: -Infinity };
+  const FRESH_FIELDS = ["mode", "disable", "block", "slam", "rising"];
+  const newest = { mode: -Infinity, disable: -Infinity, block: -Infinity, slam: -Infinity, rising: -Infinity };
   /** verify a console answer (signature over the exact body, inside +-5 minutes, our org) and hand the guard each field
    *  that is not older than the newest answer that carried it. Resolves to { stale } (a carried field was dropped as
    *  older), or null when the answer was refused. */
-  async function applyAnswer(res, held) {
+  async function applyAnswer(res, held, pull = false) {
     const sig = typeof res.headers?.get === "function" ? res.headers.get(DEFEND_SIGNATURE_HEADER) : null;
     const m = /^t=(\d{1,12}),v1=([0-9a-f]{64})$/.exec(sig || "");
     if (!m) return null;
@@ -188,6 +188,8 @@ export function createConsoleReporter(opts) {
     if (!ok) return null;
     let j; try { j = JSON.parse(text); } catch { return null; }
     if (!j || typeof j !== "object" || j.orgId !== o.orgId) return null;
+    // W13U-x5: a verified PULL answer without `rising` (an older console) = no rising rules (an event answer never carries it)
+    if (pull && !Object.prototype.hasOwnProperty.call(j, "rising")) j = { ...j, rising: [] };
     // the async checks above can finish out of order, so the compares, the records and the apply run here in one
     // synchronous step (no await between them); the same signed second re-applies (a re-sent answer is idempotent)
     const out = {}; let stale = false, carried = 0;
@@ -214,7 +216,7 @@ export function createConsoleReporter(opts) {
       const mac = hex(await crypto.subtle.sign("HMAC", await key(), enc.encode(`${t}.${body}`)));
       const signal = typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined;
       const res = await doFetch(url, { method: "POST", headers: { "content-type": "application/json", [DEFEND_SIGNATURE_HEADER]: `t=${t},v1=${mac}` }, body, signal });
-      if (res.status === 200) { try { const a = await applyAnswer(res, held); if (a && onAnswer) onAnswer(a); } catch (e) { onError(e); } }
+      if (res.status === 200) { try { const a = await applyAnswer(res, held, obj.kind === "pull"); if (a && onAnswer) onAnswer(a); } catch (e) { onError(e); } }
       return res.status;
     } catch (e) { onError(e); return 0; }
   }

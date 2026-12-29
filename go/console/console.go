@@ -504,6 +504,11 @@ func (r *Reporter) applyAnswer(h http.Header, body []byte) bool {
 
 // applyAnswerFresh is applyAnswer that also tells whether a carried field was dropped as older (stale).
 func (r *Reporter) applyAnswerFresh(h http.Header, body []byte) (applied, stale bool) {
+	return r.applyAnswerAs(h, body, false)
+}
+
+// applyAnswerAs: pull = the answer to a pull (a verified pull answer without "rising" carries rising: [], no rules).
+func (r *Reporter) applyAnswerAs(h http.Header, body []byte, pull bool) (applied, stale bool) {
 	vals := h.Values(SignatureHeader)
 	if len(vals) != 1 || body == nil {
 		return false, false
@@ -537,6 +542,9 @@ func (r *Reporter) applyAnswerFresh(h http.Header, body []byte) (applied, stale 
 	if org, _ := j["orgId"].(string); org != r.org {
 		return false, false
 	}
+	if _, has := j["rising"]; pull && !has {
+		j["rising"] = []any{} // W13U-x5: a verified PULL answer without "rising" = no rising rules
+	}
 	r.mu.Lock()
 	sink := r.sink
 	r.mu.Unlock()
@@ -551,7 +559,7 @@ func (r *Reporter) applyAnswerFresh(h http.Header, body []byte) (applied, stale 
 	}
 	ans := map[string]any{}
 	carried := 0
-	for _, k := range [...]string{"mode", "disable", "block", "slam"} {
+	for _, k := range [...]string{"mode", "disable", "block", "slam", "rising"} {
 		v, ok := j[k]
 		if !ok {
 			continue
@@ -604,7 +612,10 @@ func (r *Reporter) post(u string, v any, onAnswer ...func(stale bool)) (status i
 	if res.StatusCode == http.StatusOK && res.ContentLength <= MaxAnswer {
 		rb, err := io.ReadAll(io.LimitReader(res.Body, MaxAnswer+1))
 		if err == nil {
-			if ok, stale := r.applyAnswerFresh(res.Header, rb); (ok || stale) && len(onAnswer) > 0 && onAnswer[0] != nil {
+			// a pull answer is known from the posted body's kind (as console.js checks kind === "pull"), never from
+			// whether a caller passed onAnswer
+			pb, isPull := v.(pullBody)
+			if ok, stale := r.applyAnswerAs(res.Header, rb, isPull && pb.Kind == "pull"); (ok || stale) && len(onAnswer) > 0 && onAnswer[0] != nil {
 				onAnswer[0](stale)
 			}
 		}

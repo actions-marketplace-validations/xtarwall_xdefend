@@ -588,7 +588,7 @@ class ConsoleReporter(object):
             except Exception:
                 pass
 
-    def _apply_answer(self, status, headers, body):
+    def _apply_answer(self, status, headers, body, pull=False):
         """verify a console answer (signature over the exact body, inside +-5 minutes, our org); hand the guard each field
         that is not older than the newest answer that carried it. Returns {"stale": a carried field was dropped as older},
         or None when the answer was refused."""
@@ -614,12 +614,14 @@ class ConsoleReporter(object):
             return None
         if not isinstance(j, dict) or j.get("orgId") != self._org:
             return None
+        if pull and "rising" not in j:
+            j = dict(j, rising=[])  # W13U-x5: a verified PULL answer without `rising` = no rising rules
         with self._answer_lock:
             # per field: never apply a field older than the newest answer that carried it (a replayed or reordered answer
             # inside the window would roll it back); the fields it carries that are not older are applied and advance;
             # the same signed second re-applies (a re-sent answer is idempotent)
             out, stale = {}, False
-            for f in ("mode", "disable", "block", "slam"):
+            for f in ("mode", "disable", "block", "slam", "rising"):
                 if f not in j:
                     continue
                 if f in self._newest and t < self._newest[f]:
@@ -645,7 +647,7 @@ class ConsoleReporter(object):
             status = int(status)
             if status == 200:
                 try:
-                    a = self._apply_answer(status, headers, rbody)
+                    a = self._apply_answer(status, headers, rbody, isinstance(obj, dict) and obj.get("kind") == "pull")
                     if a is not None and on_answer is not None:
                         on_answer(a)
                 except Exception as e:
