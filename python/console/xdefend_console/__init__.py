@@ -664,7 +664,7 @@ class ConsoleReporter(object):
         8 releases and 8,000,000 body bytes outstanding per reporter (past either it raises at once)."""
         if not self._release_on:
             raise RuntimeError("console reporter: trip release is off (set trip_release=True to send TripBuffer releases)")
-        b = _trip_release.body(release, self._org, _path_only)
+        b, dropped = _trip_release.body(release, self._org, _path_only)
         body = _dumps(b)
         if len(body) > _trip_release.MAX_BYTES:
             raise ValueError("console reporter: trip release refused before sending: too big (%d bytes, at most %d)" % (len(body), _trip_release.MAX_BYTES))
@@ -681,7 +681,9 @@ class ConsoleReporter(object):
             if not self._release_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
                 raise late
             try:
-                return self._trip_release_send(body, b["bufferId"], deadline, late)
+                out = self._trip_release_send(body, b["bufferId"], deadline, late)
+                out["dropped"] = dropped  # W13U-x6G: malformed rows left out
+                return out
             finally:
                 self._release_lock.release()
         finally:

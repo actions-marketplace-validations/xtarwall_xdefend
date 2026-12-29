@@ -3,8 +3,8 @@
 POST <console>/api/defend/trip-release with the org id (lower case) in x-xtarwall-defend-org, equal to body.orgId, the
 signature over the exact body bytes and the body {v:1, orgId, kind:"trip_release", bufferId, trip:{seq, action,
 sourceKeySha256, source:{ip, asn, country}}, rows} and nothing else. A 429 is retried up to 3 times after its
-retryAfterSeconds; a 401 means the trip key was rotated (re-pull it). Returns {"releaseId"} only when the console
-recorded it; raises on every other outcome, so the buffer keeps its rows."""
+retryAfterSeconds; a 401 means the trip key was rotated (re-pull it). Returns {"releaseId", "dropped"} only when the console
+recorded it (dropped = malformed rows left out); raises on every other outcome, so the buffer keeps its rows."""
 import json
 import re
 
@@ -31,46 +31,51 @@ MAX_OUTSTANDING = 8
 MAX_OUTSTANDING_BYTES = 8000000
 
 
-def row(x, i, bad, path_only):
-    """one buffered row from the allow-list (anything else dropped), absent nullable fields null; bad() on a bad field."""
+def row(x, path_only):
+    """one buffered row from the allow-list (anything else dropped), absent nullable fields None. W13U-x6G (AUTO-SEC W13UX6
+    4-5): the attacker-controlled strings (method, path, userAgent, user) are cut to their caps by code point, never refused;
+    the path first gets _touch_path's req.path handling (cut from its first ';', then path_only). A row still malformed after
+    that (not an object, a bad at/ip/sessionSha/status/bytes/provenance, a string field of the wrong type) is None: the caller
+    drops it alone and counts it, so one hostile request never blocks the release."""
     if not isinstance(x, dict):
-        bad("rows[%d] must be an object" % i)
+        return None
+    bad = []
 
-    def text(k, required):
+    def required(k):
         v = x.get(k)
-        if v is None and not required:
-            return None
-        if not isinstance(v, str) or (required and v == "") or len(v) > ROW_CAPS[k]:
-            bad("rows[%d].%s must be a string of at most %d characters" % (i, k, ROW_CAPS[k]))
+        if not isinstance(v, str) or v == "" or len(v) > ROW_CAPS[k]:
+            bad.append(k)
         return v
+
+    def cut(k, v):
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            bad.append(k)
+            return None
+        return v[:ROW_CAPS[k]]
 
     def whole(k, hi):
         v = x.get(k)
         if v is not None and not (_whole(v) and 0 <= v <= hi):
-            bad("rows[%d].%s must be a whole number 0..%d or null" % (i, k, hi))
+            bad.append(k)
         return v
-    at, ip, method = text("at", True), text("ip", True), text("method", False)
     path = x.get("path")
-    if path is not None:
-        if not isinstance(path, str):
-            bad("rows[%d].path must be a string or null" % i)
-        path = path_only(path)
-        if len(path) > ROW_CAPS["path"]:
-            bad("rows[%d].path must be at most %d characters" % (i, ROW_CAPS["path"]))
-    status, nbytes = whole("status", 999), whole("bytes", 10 ** 15)
-    ua, user = text("userAgent", False), text("user", False)
-    sha = x.get("sessionSha")
+    path = cut("path", path_only(path.split(";", 1)[0]) if isinstance(path, str) else path)
+    out = {"at": required("at"), "ip": required("ip"), "method": cut("method", x.get("method")), "path": path,
+           "status": whole("status", 999), "bytes": whole("bytes", 10 ** 15), "userAgent": cut("userAgent", x.get("userAgent")),
+           "user": cut("user", x.get("user")), "sessionSha": x.get("sessionSha"), "provenance": x.get("provenance", "trip_buffer")}
+    sha, prov = out["sessionSha"], out["provenance"]
     if not (sha is None or (isinstance(sha, str) and _HEX64.match(sha))):
-        bad("rows[%d].sessionSha must be 64 lower-case hex characters or null" % i)
-    prov = x.get("provenance", "trip_buffer")
+        bad.append("sessionSha")
     if not isinstance(prov, str) or prov not in _PROVENANCE:
-        bad("rows[%d].provenance must be trip_buffer or customer_logs" % i)
-    return {"at": at, "ip": ip, "method": method, "path": path, "status": status, "bytes": nbytes, "userAgent": ua, "user": user,
-            "sessionSha": sha, "provenance": prov}
+        bad.append("provenance")
+    return None if bad else out
 
 
 def body(r, org, path_only):
-    """the release body from an allow-list (anything else in the release is dropped); ValueError on a bad shape."""
+    """(body, dropped): the release body from an allow-list (anything else in the release is dropped) and how many malformed
+    rows were dropped; ValueError on a bad release shape."""
     def bad(w):
         raise ValueError("console reporter: trip release refused before sending: " + w)
     if not isinstance(r, dict):
@@ -100,10 +105,11 @@ def body(r, org, path_only):
         bad("rows must be an array")
     if len(r["rows"]) > ROW_MAX:
         bad("at most %d rows per release" % ROW_MAX)
-    rows = [row(x, i, bad, path_only) for i, x in enumerate(r["rows"])]
+    rows = [y for y in (row(x, path_only) for x in r["rows"]) if y is not None]
+    dropped = len(r["rows"]) - len(rows)  # W13U-x6G: malformed rows, dropped alone
     return {"v": 1, "orgId": org, "kind": "trip_release", "bufferId": r["bufferId"],
             "trip": {"seq": t["seq"], "action": t["action"], "sourceKeySha256": t["sourceKeySha256"],
-                     "source": {"ip": s["ip"], "asn": asn, "country": country}}, "rows": rows}
+                     "source": {"ip": s["ip"], "asn": asn, "country": country}}, "rows": rows}, dropped
 
 
 def retry_after(headers, raw):

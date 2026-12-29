@@ -73,7 +73,7 @@ def test_off_by_default_raises_and_sends_nothing():
 
 def test_on_one_signed_post_with_org_header_and_allow_listed_body():
     f = Fake([200])
-    assert make(f, trip_release=True).trip_release(release()) == {"releaseId": "r-1"}
+    assert make(f, trip_release=True).trip_release(release()) == {"releaseId": "r-1", "dropped": 0}
     assert len(f.calls) == 1
     url, h, body, ok = f.calls[0]
     assert url == "https://console.example/api/defend/trip-release"
@@ -112,7 +112,7 @@ def test_bad_shape_refused_before_sending(bad):
 
 def test_429_waits_retry_after_and_resends_same_bytes(waits):
     f = Fake([(429, {"status": "busy", "retryAfterSeconds": 60}), 200])
-    assert make(f, trip_release=True).trip_release(release()) == {"releaseId": "r-1"}
+    assert make(f, trip_release=True).trip_release(release()) == {"releaseId": "r-1", "dropped": 0}
     assert waits == [60]
     assert len(f.calls) == 2 and all(c[3] for c in f.calls)
     assert f.calls[1][2] == f.calls[0][2]
@@ -183,7 +183,7 @@ def test_x6f_item1_answer_must_name_the_sent_buffer_and_a_release_id():
     for _ in range(3):
         with pytest.raises(RuntimeError, match="did not verify"):
             r.trip_release(release())
-    assert r.trip_release(release()) == {"releaseId": "r-1"}
+    assert r.trip_release(release()) == {"releaseId": "r-1", "dropped": 0}
 
 
 @pytest.fixture
@@ -207,7 +207,7 @@ def test_x6f_item2_hung_transport_rejects_by_the_deadline_and_the_next_is_sent(g
     with pytest.raises(RuntimeError, match="deadline"):
         r.trip_release(release())
     assert time.time() - t0 < 2
-    assert r.trip_release(release()) == {"releaseId": "r-1"}
+    assert r.trip_release(release()) == {"releaseId": "r-1", "dropped": 0}
 
 
 def test_x6f_item2_backoff_never_sleeps_past_the_deadline(waits):
@@ -251,25 +251,51 @@ def test_x6f_item3_rows_through_the_allow_list():
     f = Fake([200])
     _rep(f).trip_release(release(rows=[{"at": "2026-12-29T08:00:00.000Z", "ip": "203.0.113.7", "path": "/a;jsessionid=S3CR3T/b?token=x",
                                         "cookie": "sid=1", "sessionSha": "b" * 64}]))
-    assert json.loads(f.calls[0][2])["rows"] == [{"at": "2026-12-29T08:00:00.000Z", "ip": "203.0.113.7", "method": None, "path": "/a/b", "status": None,
+    assert json.loads(f.calls[0][2])["rows"] == [{"at": "2026-12-29T08:00:00.000Z", "ip": "203.0.113.7", "method": None, "path": "/a", "status": None,
                                                   "bytes": None, "userAgent": None, "user": None, "sessionSha": "b" * 64, "provenance": "trip_buffer"}]
 
 
-def test_x6f_item3_bad_rows_refused_before_sending():
-    f = Fake([200])
-    r = _rep(f)
-    row = ROWS[0]
+def _sent_rows(f):
+    return json.loads(f.calls[0][2])["rows"]
 
-    def w(**o):
-        d = dict(row)
-        d.update(o)
-        return d
-    bads = ["x", None, 7, [row], w(sessionSha="abc"), w(sessionSha="A" * 64), w(status="200"), w(status=1000), w(status=True), w(bytes=-1), w(bytes=1.5),
-            w(userAgent="u" * 301), w(user=5), w(user="u" * 129), w(at=1), w(at=""), w(ip=""), w(ip="1" * 65), w(method="G" * 17),
-            w(path="/" + "p" * 512), w(provenance="evil")]
-    for bad in bads:
-        with pytest.raises(ValueError, match="refused before sending"):
-            r.trip_release(release(rows=[bad]))
+
+def _w(**o):
+    d = dict(ROWS[0])
+    d.update(o)
+    return d
+
+
+def test_x6g_item4_over_long_strings_cut_by_code_point_and_sent():
+    f = Fake([200])
+    out = _rep(f).trip_release(release(rows=[_w(userAgent="\U0001F600" * 301, user="u" * 129, method="G" * 17, path="/" + "p" * 600),
+                                             _w(userAgent="u" * 5000000)]))
+    assert out == {"releaseId": "r-1", "dropped": 0}
+    a, b = _sent_rows(f)
+    assert a["userAgent"] == "\U0001F600" * 300 and a["user"] == "u" * 128 and a["method"] == "G" * 16 and a["path"] == "/" + "p" * 511
+    assert b["userAgent"] == "u" * 300
+
+
+def test_x6g_item4_malformed_row_dropped_alone_and_counted():
+    f = Fake([200])
+    row = ROWS[0]
+    bads = ["x", None, 7, [row], _w(sessionSha="abc"), _w(sessionSha="A" * 64), _w(status="200"), _w(status=1000), _w(status=True), _w(bytes=-1), _w(bytes=1.5),
+            _w(user=5), _w(userAgent={}), _w(method=1), _w(path=7), _w(at=1), _w(at=""), _w(at="1" * 41), _w(ip=""), _w(ip="1" * 65), _w(provenance="evil")]
+    out = _rep(f).trip_release(release(rows=[row] + bads + [row]))
+    assert out == {"releaseId": "r-1", "dropped": len(bads)}
+    assert len(f.calls) == 1
+    assert _sent_rows(f) == [row, row]
+
+
+def test_x6g_item4_too_many_rows_still_refused_before_sending():
+    f = Fake([200])
     with pytest.raises(ValueError, match="refused before sending"):
-        r.trip_release(release(rows=[row] * 10001))
+        _rep(f).trip_release(release(rows=[ROWS[0]] * 10001))
     assert f.calls == []
+
+
+def test_x6g_item5_path_cut_from_the_first_semicolon_like_touch_path():
+    f = Fake([200])
+    paths = ["/a;jsessionid=S3CR3T/b", "/a;token=x%2FS3CR3T/.env", "/a;token=x/S3CR3T/.env", "/a%3Btoken=x%2FS3CR3T/.env", "/api/v1;v=S3CR3T?q=S3CR3T"]
+    _rep(f).trip_release(release(rows=[_w(path=p) for p in paths]))
+    assert [x["path"] for x in _sent_rows(f)] == ["/a", "/a", "/a", "/a/.env", "/api/v1"]
+    assert b"S3CR3T" not in f.calls[0][2]
