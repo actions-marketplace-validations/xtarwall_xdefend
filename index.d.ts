@@ -409,6 +409,8 @@ export interface LiveGuard {
   isHeld(ip: string | undefined): boolean;
   /** the rules switched off by the last verified console pull */
   consoleDisabled(): string[];
+  /** the rising rules (W13U-x5) of the last verified console answer carrying them: tag a match of a listed rule; "block" also blocks (never with allowBlock: false) */
+  rising(): { id: string; match: string[]; action: "observe" | "block" }[];
   pull(): Promise<unknown> | null;
   /** wait for every report still queued or in flight (tests; a graceful shutdown) */
   drain(): Promise<void>;

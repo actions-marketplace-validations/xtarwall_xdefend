@@ -161,7 +161,8 @@ test("freshness per field: a later-arriving older pull still applies the fields 
   while (q.length < 2) await sleep(5);
   q[0](answer({ block: ["198.51.100.1"], blockSeconds: 60 }, t)); await sleep(20);  // the event answer, signed later, lands first
   q[1](answer({ mode: "block", slam: [], block: ["198.51.100.2"] }, t - 10_000)); await sleep(20);
-  assert.deepEqual(applied, [{ block: ["198.51.100.1"], blockSeconds: 60 }, { mode: "block", slam: [] }]);
+  // W13U-x5: a pull answer without `rising` carries rising: [] (no rules); no newer answer carried it, so it applies
+  assert.deepEqual(applied, [{ block: ["198.51.100.1"], blockSeconds: 60 }, { mode: "block", slam: [], rising: [] }]);
   await r.drain();
 });
 

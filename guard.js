@@ -694,6 +694,34 @@ function parseSlams(list, t, caseSensitive) {
   return out;
 }
 
+// ---- RISING rules (W13U-x5): the org's brain "rising attack" rules from the VERIFIED pull answer ---------------------
+// The console's signed pull carries `rising`: [{ id: "g2.v1.<slug>", attack, week, match: [rules.js ids], action }].
+// A rule TAGS a request a listed rule of this guard matched (one more event, ruleId = the rising id, same action and
+// source); action "block" (strictly) also blocks such a request even in observe mode (never with allowBlock: false).
+// Shared vectors: conformance/rising-cases.json. Each answer carrying `rising` replaces the whole list; a value that is
+// not an array (or a pull answer without the field) = no rules. An entry is ignored when its id does not fit the brain's
+// pattern (or is over 64 characters, the console's column), repeats an earlier id, or lists no rule this guard ships.
+export const RISING_MAX = 64;
+export const RISING_ID_RE = /^g2\.v1\.[a-z0-9](?:[a-z0-9-]{0,78}[a-z0-9])?$/;
+/** the rising list of a verified console answer, bounded again here; [] for anything that is not an array. */
+export function parseRising(list) {
+  const out = [];
+  if (!Array.isArray(list)) return out;
+  const seen = new Set();
+  for (const r of list.slice(0, RISING_MAX)) {
+    if (!r || typeof r !== "object" || Array.isArray(r)) continue;
+    const id = r.id;
+    if (typeof id !== "string" || id.length > 64 || !RISING_ID_RE.test(id) || seen.has(id)) continue;
+    if (!Array.isArray(r.match)) continue;
+    const match = [];
+    for (const m of r.match.slice(0, RULE_IDS.length * 2)) if (typeof m === "string" && RULE_IDS.includes(m) && !match.includes(m)) match.push(m);
+    if (!match.length) continue;
+    seen.add(id);
+    out.push(Object.freeze({ id, match: Object.freeze(match), action: r.action === "block" ? "block" : "observe" }));
+  }
+  return out;
+}
+
 // ---- CONTAIN (opt-in, OFF by default): no network code; the guard only CALLS the app's own hooks -------------------
 // Nothing here runs unless the app sets contain: true AND mode: "block" itself (a console answer can never arm it) AND
 // supplies the hook. The guard never ends a session, rotates a key or turns anything off on its own: your hook does.
@@ -1297,8 +1325,23 @@ export function createLiveGuard(opts = {}) {
       }
       slams = list;
     }
+    // RISING (W13U-x5), last so a bad value never stops the fields above: the list replaces the old one; anything that
+    // is not an array, or a throw while reading it, = no rules (never the old list)
+    if (Object.prototype.hasOwnProperty.call(j, "rising")) {
+      try { risingRules = parseRising(j.rising); } catch (e) { risingRules = []; onError(e); }
+    }
     return work;
   }
+  let risingRules = [];            // the rising rules of the last verified answer carrying `rising`
+  /** the rising rule ids that tag a match of rule `id` */
+  const risingTags = (id) => (risingRules.length ? risingRules.filter((x) => x.match.includes(id)).map((x) => x.id) : []);
+  /** the rules.js ids a rising "block" rule covers (empty while allowBlock is false: then rising rules only tag) */
+  const risingBlockIds = () => {
+    if (!allowBlock || !risingRules.length) return null;
+    const s = new Set();
+    for (const x of risingRules) if (x.action === "block") for (const m of x.match) s.add(m);
+    return s.size ? s : null;
+  };
   let slams = [];                  // the active slam list (last verified answer carrying `slam`)
   const slamSeen = new Set();      // slam ids already reported as applied
   const activeSlams = () => { if (!slamOn || !allowBlock || !slams.length) return []; const t = now(); return slams.filter((s) => s.until > t); };
@@ -1583,6 +1626,10 @@ export function createLiveGuard(opts = {}) {
       // front/shared.js decideViews, after an observe-only match of an earlier body view: only the slammed rules are
       // tried on this view (nothing else is matched or reported again)
       if (bodyOpt && bodyOpt.slamRulesOnly === true && !r) return { respond: null, tasks, rule: null };
+      // RISING block rules (W13U-x5): tried first, as a slammed rule is, so an earlier rule's observe-only match never
+      // hides them; they block in observe mode too (an org's allow-block choice), never with allowBlock: false
+      const rb = !blocking && !r ? risingBlockIds() : null;
+      if (rb) { r = matchRules(ctx, rules.filter((x) => rb.has(x.id))); forced = !!r; }
       if (!r) r = matchRules(ctx, consoleOff.size ? rules.filter((x) => !consoleOff.has(x.id) || sr.has(x.id)) : rules);
       if (!r) {
         // strict uploads (after every rule, as the ports answer an unread body): an adapter that parsed a raw
@@ -1609,6 +1656,14 @@ export function createLiveGuard(opts = {}) {
       if (reporter) {
         const q = fire(() => reporter.event(r.id, action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), method: ctx.method, path: rpath() }));
         if (q) tasks.push(q);
+      }
+      // RISING tags (W13U-x5): one more event per rising rule that lists the matched rule, ruleId = the rising id
+      for (const tag of risingTags(r.id)) {
+        emitEvent(() => ({ type: "rule_match", action, ruleId: tag, ref: null, method: ctx.method, path, ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), timestamp: now() }), tasks, info);
+        if (reporter) {
+          const q = fire(() => reporter.event(tag, action, { ip: info.ip, asn: info.asn, country: info.country, userAgent: ctx.header("user-agent").slice(0, 512), method: ctx.method, path: rpath() }));
+          if (q) tasks.push(q);
+        }
       }
       if (bodyRefused) return { respond: respond(R.blocked), tasks, rule: r.id };
       if (!blocking && !forced) {
@@ -2111,5 +2166,6 @@ export function createLiveGuard(opts = {}) {
     sources: () => ({ blocked: blocked.size, held: holds.size, counting: counts.size, networks: nets.size, heapNodes: blockHeap.size, overflowTokens: bucket.tokens }),
     isHeld: (ip) => { const k = sourceKey(ip); const h = k ? holds.get(k) : undefined; return h !== undefined && h > now(); },
     trap: () => ({ slam: slamOn, slams: activeSlams().map((s) => ({ ...s })) }),
+    rising: () => risingRules.map((x) => ({ id: x.id, match: [...x.match], action: x.action })),
     rules: rules.map((r) => r.id) };
 }

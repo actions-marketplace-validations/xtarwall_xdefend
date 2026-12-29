@@ -1,0 +1,1506 @@
+{
+ "format": "xdefend-rising-conformance",
+ "formatVersion": 1,
+ "note": "W13U-x5: the `rising` field of the console's signed /api/defend/pull answer (engine rising-rules.ts risingForPull). parse: the guard's own read of the field (every port's parse_rising / parseRising), expect = the kept rules as {id, match, action} in order. decide: a fresh guard (hints off, no rate limit, the defaults' ip) gets ONE verified console answer { rising: <rising> } (mode from options.mode, default observe; options.allowBlock default true), then decides request; expect.status 200 = the request goes through; expect.rule = the decision's rule (null = none); expect.tags = the rising ids reported as extra events (ruleId = the rising id, action = expect.action) after the base rule event.",
+ "limits": {
+  "maxRules": 64,
+  "maxIdLength": 64,
+  "idPattern": "^g2\\.v1\\.[a-z0-9](?:[a-z0-9-]{0,78}[a-z0-9])?$"
+ },
+ "parse": [
+  {
+   "name": "observe and block rules kept; extra fields ignored",
+   "input": [
+    {
+     "id": "g2.v1.sqli-tautology",
+     "attack": "sqli.tautology",
+     "week": "2026-W52",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.cwe-89-sql-injection",
+     "attack": "CWE-89/sql-injection",
+     "week": "2026-W52",
+     "match": [
+      "sqli.tautology",
+      "sqli.union-select",
+      "sqli.stacked-query",
+      "sqli.time-delay"
+     ],
+     "action": "block"
+    }
+   ],
+   "expect": [
+    {
+     "id": "g2.v1.sqli-tautology",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.cwe-89-sql-injection",
+     "match": [
+      "sqli.tautology",
+      "sqli.union-select",
+      "sqli.stacked-query",
+      "sqli.time-delay"
+     ],
+     "action": "block"
+    }
+   ]
+  },
+  {
+   "name": "missing action = observe",
+   "input": [
+    {
+     "id": "g2.v1.xss-script-tag",
+     "match": [
+      "xss.script-tag"
+     ]
+    }
+   ],
+   "expect": [
+    {
+     "id": "g2.v1.xss-script-tag",
+     "match": [
+      "xss.script-tag"
+     ],
+     "action": "observe"
+    }
+   ]
+  },
+  {
+   "name": "any action but the exact string block = observe",
+   "input": [
+    {
+     "id": "g2.v1.a",
+     "match": [
+      "xss.script-tag"
+     ],
+     "action": "BLOCK"
+    },
+    {
+     "id": "g2.v1.b",
+     "match": [
+      "xss.script-tag"
+     ],
+     "action": true
+    },
+    {
+     "id": "g2.v1.c",
+     "match": [
+      "xss.script-tag"
+     ],
+     "action": "deny"
+    }
+   ],
+   "expect": [
+    {
+     "id": "g2.v1.a",
+     "match": [
+      "xss.script-tag"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.b",
+     "match": [
+      "xss.script-tag"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.c",
+     "match": [
+      "xss.script-tag"
+     ],
+     "action": "observe"
+    }
+   ]
+  },
+  {
+   "name": "null = no rules",
+   "input": null,
+   "expect": []
+  },
+  {
+   "name": "a string = no rules",
+   "input": "g2.v1.sqli-tautology",
+   "expect": []
+  },
+  {
+   "name": "an object = no rules",
+   "input": {
+    "id": "g2.v1.sqli-tautology",
+    "match": [
+     "sqli.tautology"
+    ],
+    "action": "block"
+   },
+   "expect": []
+  },
+  {
+   "name": "a number = no rules",
+   "input": 7,
+   "expect": []
+  },
+  {
+   "name": "[] = no rules",
+   "input": [],
+   "expect": []
+  },
+  {
+   "name": "ids that do not fit the pattern are ignored",
+   "input": [
+    {
+     "id": "g2.v1.",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.Bad",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v2.sqli",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "sqli.tautology",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.-x",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.x-",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": 7,
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.ok",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "block"
+    }
+   ],
+   "expect": [
+    {
+     "id": "g2.v1.ok",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "block"
+    }
+   ]
+  },
+  {
+   "name": "an id over 64 characters is ignored (fits the pattern, not the console's column)",
+   "input": [
+    {
+     "id": "g2.v1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "match": [
+      "sqli.tautology"
+     ]
+    }
+   ],
+   "expect": [
+    {
+     "id": "g2.v1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    }
+   ]
+  },
+  {
+   "name": "unknown match ids dropped; an entry with none left (or an empty or missing match) is ignored",
+   "input": [
+    {
+     "id": "g2.v1.a",
+     "match": [
+      "sqli.made-up",
+      "xss.script-tag",
+      7,
+      "xss.script-tag"
+     ],
+     "action": "block"
+    },
+    {
+     "id": "g2.v1.b",
+     "match": [
+      "nope"
+     ],
+     "action": "block"
+    },
+    {
+     "id": "g2.v1.c",
+     "match": [],
+     "action": "block"
+    },
+    {
+     "id": "g2.v1.d",
+     "action": "block"
+    },
+    {
+     "id": "g2.v1.e",
+     "match": "xss.script-tag",
+     "action": "block"
+    }
+   ],
+   "expect": [
+    {
+     "id": "g2.v1.a",
+     "match": [
+      "xss.script-tag"
+     ],
+     "action": "block"
+    }
+   ]
+  },
+  {
+   "name": "a repeated id keeps the first",
+   "input": [
+    {
+     "id": "g2.v1.a",
+     "match": [
+      "xss.script-tag"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.a",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "block"
+    }
+   ],
+   "expect": [
+    {
+     "id": "g2.v1.a",
+     "match": [
+      "xss.script-tag"
+     ],
+     "action": "observe"
+    }
+   ]
+  },
+  {
+   "name": "non-object entries are ignored",
+   "input": [
+    null,
+    "g2.v1.a",
+    [
+     "g2.v1.a"
+    ],
+    3,
+    {
+     "id": "g2.v1.z",
+     "match": [
+      "probe.scanner-ua"
+     ]
+    }
+   ],
+   "expect": [
+    {
+     "id": "g2.v1.z",
+     "match": [
+      "probe.scanner-ua"
+     ],
+     "action": "observe"
+    }
+   ]
+  },
+  {
+   "name": "at most 64 entries are read",
+   "input": [
+    {
+     "id": "g2.v1.r0",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r1",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r2",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r3",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r4",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r5",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r6",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r7",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r8",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r9",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r10",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r11",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r12",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r13",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r14",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r15",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r16",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r17",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r18",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r19",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r20",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r21",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r22",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r23",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r24",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r25",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r26",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r27",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r28",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r29",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r30",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r31",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r32",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r33",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r34",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r35",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r36",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r37",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r38",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r39",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r40",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r41",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r42",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r43",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r44",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r45",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r46",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r47",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r48",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r49",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r50",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r51",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r52",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r53",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r54",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r55",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r56",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r57",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r58",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r59",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r60",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r61",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r62",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r63",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r64",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r65",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r66",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r67",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r68",
+     "match": [
+      "sqli.tautology"
+     ]
+    },
+    {
+     "id": "g2.v1.r69",
+     "match": [
+      "sqli.tautology"
+     ]
+    }
+   ],
+   "expect": [
+    {
+     "id": "g2.v1.r0",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r1",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r2",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r3",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r4",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r5",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r6",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r7",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r8",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r9",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r10",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r11",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r12",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r13",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r14",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r15",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r16",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r17",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r18",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r19",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r20",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r21",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r22",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r23",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r24",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r25",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r26",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r27",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r28",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r29",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r30",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r31",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r32",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r33",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r34",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r35",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r36",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r37",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r38",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r39",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r40",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r41",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r42",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r43",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r44",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r45",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r46",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r47",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r48",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r49",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r50",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r51",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r52",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r53",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r54",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r55",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r56",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r57",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r58",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r59",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r60",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r61",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r62",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.r63",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    }
+   ]
+  }
+ ],
+ "decide": [
+  {
+   "name": "observe rule tags the match, never blocks",
+   "rising": [
+    {
+     "id": "g2.v1.sqli-tautology",
+     "attack": "sqli.tautology",
+     "week": "2026-W52",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    }
+   ],
+   "request": {
+    "method": "GET",
+    "url": "/search?q=%27%20OR%201%3D1--"
+   },
+   "expect": {
+    "status": 200,
+    "rule": "sqli.tautology",
+    "action": "observed",
+    "tags": [
+     "g2.v1.sqli-tautology"
+    ]
+   }
+  },
+  {
+   "name": "block rule blocks in observe mode and tags",
+   "rising": [
+    {
+     "id": "g2.v1.cwe-89-sql-injection",
+     "attack": "CWE-89/sql-injection",
+     "week": "2026-W52",
+     "match": [
+      "sqli.tautology",
+      "sqli.union-select",
+      "sqli.stacked-query",
+      "sqli.time-delay"
+     ],
+     "action": "block"
+    }
+   ],
+   "request": {
+    "method": "GET",
+    "url": "/search?q=%27%20OR%201%3D1--"
+   },
+   "expect": {
+    "status": 403,
+    "rule": "sqli.tautology",
+    "action": "blocked",
+    "tags": [
+     "g2.v1.cwe-89-sql-injection"
+    ]
+   }
+  },
+  {
+   "name": "block rule with allowBlock false only tags",
+   "rising": [
+    {
+     "id": "g2.v1.cwe-89-sql-injection",
+     "attack": "CWE-89/sql-injection",
+     "week": "2026-W52",
+     "match": [
+      "sqli.tautology",
+      "sqli.union-select",
+      "sqli.stacked-query",
+      "sqli.time-delay"
+     ],
+     "action": "block"
+    }
+   ],
+   "options": {
+    "allowBlock": false
+   },
+   "request": {
+    "method": "GET",
+    "url": "/search?q=%27%20OR%201%3D1--"
+   },
+   "expect": {
+    "status": 200,
+    "rule": "sqli.tautology",
+    "action": "observed",
+    "tags": [
+     "g2.v1.cwe-89-sql-injection"
+    ]
+   }
+  },
+  {
+   "name": "block rule wins over an earlier rule's observe-only match",
+   "rising": [
+    {
+     "id": "g2.v1.cwe-89-sql-injection",
+     "attack": "CWE-89/sql-injection",
+     "week": "2026-W52",
+     "match": [
+      "sqli.tautology",
+      "sqli.union-select",
+      "sqli.stacked-query",
+      "sqli.time-delay"
+     ],
+     "action": "block"
+    }
+   ],
+   "request": {
+    "method": "GET",
+    "url": "/.env?q=%27%20OR%201%3D1--"
+   },
+   "expect": {
+    "status": 403,
+    "rule": "sqli.tautology",
+    "action": "blocked",
+    "tags": [
+     "g2.v1.cwe-89-sql-injection"
+    ]
+   }
+  },
+  {
+   "name": "both rules tag the same match",
+   "rising": [
+    {
+     "id": "g2.v1.sqli-tautology",
+     "attack": "sqli.tautology",
+     "week": "2026-W52",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.cwe-89-sql-injection",
+     "attack": "CWE-89/sql-injection",
+     "week": "2026-W52",
+     "match": [
+      "sqli.tautology",
+      "sqli.union-select",
+      "sqli.stacked-query",
+      "sqli.time-delay"
+     ],
+     "action": "block"
+    }
+   ],
+   "request": {
+    "method": "GET",
+    "url": "/search?q=%27%20OR%201%3D1--"
+   },
+   "expect": {
+    "status": 403,
+    "rule": "sqli.tautology",
+    "action": "blocked",
+    "tags": [
+     "g2.v1.sqli-tautology",
+     "g2.v1.cwe-89-sql-injection"
+    ]
+   }
+  },
+  {
+   "name": "a rule for another signature neither tags nor blocks",
+   "rising": [
+    {
+     "id": "g2.v1.xss-script-tag",
+     "match": [
+      "xss.script-tag"
+     ],
+     "action": "block"
+    }
+   ],
+   "request": {
+    "method": "GET",
+    "url": "/search?q=%27%20OR%201%3D1--"
+   },
+   "expect": {
+    "status": 200,
+    "rule": "sqli.tautology",
+    "action": "observed",
+    "tags": []
+   }
+  },
+  {
+   "name": "block mode: the rule blocks and the observe rising rule tags it",
+   "rising": [
+    {
+     "id": "g2.v1.sqli-tautology",
+     "attack": "sqli.tautology",
+     "week": "2026-W52",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    }
+   ],
+   "options": {
+    "mode": "block"
+   },
+   "request": {
+    "method": "GET",
+    "url": "/search?q=%27%20OR%201%3D1--"
+   },
+   "expect": {
+    "status": 403,
+    "rule": "sqli.tautology",
+    "action": "blocked",
+    "tags": [
+     "g2.v1.sqli-tautology"
+    ]
+   }
+  },
+  {
+   "name": "ordinary traffic passes a block rule",
+   "rising": [
+    {
+     "id": "g2.v1.cwe-89-sql-injection",
+     "attack": "CWE-89/sql-injection",
+     "week": "2026-W52",
+     "match": [
+      "sqli.tautology",
+      "sqli.union-select",
+      "sqli.stacked-query",
+      "sqli.time-delay"
+     ],
+     "action": "block"
+    }
+   ],
+   "request": {
+    "method": "GET",
+    "url": "/search?q=hello"
+   },
+   "expect": {
+    "status": 200,
+    "rule": null,
+    "action": null,
+    "tags": []
+   }
+  },
+  {
+   "name": "a malformed rising field = no rules",
+   "rising": {
+    "id": "g2.v1.cwe-89-sql-injection",
+    "match": [
+     "sqli.tautology"
+    ],
+    "action": "block"
+   },
+   "request": {
+    "method": "GET",
+    "url": "/search?q=%27%20OR%201%3D1--"
+   },
+   "expect": {
+    "status": 200,
+    "rule": "sqli.tautology",
+    "action": "observed",
+    "tags": []
+   }
+  },
+  {
+   "name": "an unknown rising id shape is ignored even with block",
+   "rising": [
+    {
+     "id": "g2.v1.Bad",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "block"
+    }
+   ],
+   "request": {
+    "method": "GET",
+    "url": "/search?q=%27%20OR%201%3D1--"
+   },
+   "expect": {
+    "status": 200,
+    "rule": "sqli.tautology",
+    "action": "observed",
+    "tags": []
+   }
+  }
+ ],
+ "defaults": {
+  "ip": "203.0.113.9",
+  "userAgent": "t"
+ }
+}
