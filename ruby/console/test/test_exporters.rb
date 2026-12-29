@@ -268,12 +268,15 @@ class TestExporters < Minitest::Test
   def test_syslog_write_to_a_collector_that_stops_reading_has_a_deadline
     srv = TCPServer.new("127.0.0.1", 0)
     srv.setsockopt(Socket::SOL_SOCKET, Socket::SO_RCVBUF, 4096)
+    srv.listen(1)
     conns = []
-    th = Thread.new { loop { conns << srv.accept } }
+    # accepts ONE connection and never reads it; later connects sit in a full backlog (Linux gives each fresh connection
+    # megabytes of buffer, so a reconnect per failed batch would otherwise soak up the queue)
+    th = Thread.new { conns << srv.accept }
     errs = []
-    x = X.syslog(host: "127.0.0.1", port: srv.addr[1], tls: false, timeout_ms: 300, max_queue: 8000, batch_size: 250,
+    x = X.syslog(host: "127.0.0.1", port: srv.addr[1], tls: false, timeout_ms: 300, max_queue: 8000, batch_size: 50,
                  describe: ->(_) { "x" * 2048 }, on_error: ->(e) { errs << e.message })
-    8000.times { x.push(EV) } # 32 batches x 300 ms: far more than one flush/close limit
+    8000.times { x.push(EV) } # 160 batches x 300 ms: far more than one flush/close limit
     took = []
     done = Thread.new do
       t0 = mono
