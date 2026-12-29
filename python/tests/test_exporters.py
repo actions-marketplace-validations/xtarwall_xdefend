@@ -206,3 +206,47 @@ def test_otlp_ignores_environment_proxies(monkeypatch):
     finally:
         srv.shutdown()
         proxy.shutdown()
+
+
+def test_formatters_see_the_cut_report_path_never_the_raw_path():
+    """AUTO-SEC-W13M 19: default and user-supplied describe/severity/fields get reportPath, never ';jsessionid=...'."""
+    raw = dict(EV, path="/admin-old;jsessionid=SECRET-SID", reportPath="/admin-old")
+    got = []
+    srv = _http(200, got)
+    url = "http://127.0.0.1:%d/v1/logs" % srv.server_address[1]
+    try:
+        x = create_otlp_log_exporter(url)
+        assert x.push(raw) is True
+        assert x.flush(5)
+        x.close()
+        body = json.dumps(got[0]["body"])
+        assert "/admin-old" in body
+        assert "jsessionid" not in body and "SECRET-SID" not in body
+        seen = []
+
+        def describe(e):
+            seen.append(e["path"])
+            return "d " + e["path"]
+
+        def severity(e):
+            seen.append(e["path"])
+            return "high"
+
+        def fields(e):
+            seen.append(e["path"])
+            return {"p": e["path"]}
+
+        y = create_otlp_log_exporter(url, describe=describe, severity=severity, fields=fields)
+        assert y.push(raw) is True
+        assert y.flush(5)
+        y.close()
+        assert seen == ["/admin-old", "/admin-old", "/admin-old"]
+        assert "jsessionid" not in json.dumps(got[1]["body"])
+        assert raw["path"] == "/admin-old;jsessionid=SECRET-SID"  # the caller's event is not changed
+        z = create_otlp_log_exporter(url, fields=fields)
+        z.push(EV)
+        z.flush(5)
+        z.close()
+        assert seen[-1] == "/admin-old"
+    finally:
+        srv.shutdown()

@@ -131,3 +131,34 @@ test("syslog over TLS: an unknown certificate is refused (batch dropped); with i
     } finally { srv.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("formatters see the cut reportPath, never the raw path with a path parameter (AUTO-SEC-W13M 19)", async () => {
+  const raw = { ...EV, path: "/admin-old;jsessionid=SECRET-SID", reportPath: "/admin-old" };
+  const got = [];
+  const srv = createServer((req, res) => { let b = ""; req.on("data", (c) => { b += c; }); req.on("end", () => { got.push(b); res.end("{}"); }); });
+  const port = await listen(srv);
+  try {
+    const x = createOtlpLogExporter({ endpoint: `http://127.0.0.1:${port}/v1/logs` });
+    assert.equal(x.push(raw), true);
+    await x.flush();
+    assert.equal(got.length, 1);
+    assert.ok(got[0].includes("/admin-old"), "the cut path is still sent");
+    assert.ok(!got[0].includes("jsessionid") && !got[0].includes("SECRET-SID"), "default describe/fields never see the raw path");
+    const seen = [];
+    const y = createOtlpLogExporter({
+      endpoint: `http://127.0.0.1:${port}/v1/logs`,
+      describe: (e) => { seen.push(e.path); return `d ${e.path}`; },
+      severity: (e) => { seen.push(e.path); return "high"; },
+      fields: (e) => { seen.push(e.path); return { p: e.path }; },
+    });
+    assert.equal(y.push(raw), true);
+    await y.flush();
+    assert.deepEqual(seen, ["/admin-old", "/admin-old", "/admin-old"]);
+    assert.ok(!got[1].includes("jsessionid"));
+    assert.equal(raw.path, "/admin-old;jsessionid=SECRET-SID", "the caller's event is not changed");
+    // an event without reportPath keeps its path
+    const z = createOtlpLogExporter({ endpoint: `http://127.0.0.1:${port}/v1/logs`, fields: (e) => { seen.push(e.path); return {}; } });
+    z.push(EV); await z.flush();
+    assert.equal(seen.at(-1), "/admin-old");
+  } finally { srv.close(); }
+});

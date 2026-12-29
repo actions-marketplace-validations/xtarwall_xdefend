@@ -76,8 +76,10 @@ function makeQueue(o, name, send) {
         if (t - dropTold >= 1000) { dropTold = t; onError(new Error(`${name}: queue full (${maxQueue}); events dropped (${stats.dropped} so far)`)); }
         return false;
       }
+      // formatters (default and yours) see the path cut from the RAW target (reportPath: no ';jsessionid=...'), never the raw path
+      const safe = typeof ev.reportPath === "string" ? { ...ev, path: ev.reportPath } : ev;
       let sev = "low", f = {}, msg = "";
-      try { sev = String(severity(ev) || "low").toLowerCase(); f = fields(ev) || {}; msg = String(describe(ev) ?? ""); }
+      try { sev = String(severity(safe) || "low").toLowerCase(); f = fields(safe) || {}; msg = String(describe(safe) ?? ""); }
       catch (e) { stats.dropped++; onError(new Error(`${name}: formatter threw; event dropped`)); return false; }
       const ts = typeof ev.timestamp === "number" && Number.isFinite(ev.timestamp) ? ev.timestamp : Date.now();
       q.push({ ts, sev: SEV[sev] ? sev : "low", fields: f, msg: inert(msg, 2048) });

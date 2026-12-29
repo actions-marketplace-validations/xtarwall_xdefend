@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Exporters (JavaScript + Python): every formatter, the default ones and your `describe` / `severity` / `fields`, gets the path cut from the raw request target (`reportPath`), so a path parameter such as `;jsessionid=...` never reaches a SIEM; your event object is not changed.
 - Python console plug-in: the same opt-in exporters in `xdefend_console.exporters` (OTLP/HTTP logs, syslog RFC 5424 over TLS; same queue, TLS and egress rules, same syslog bytes as JavaScript). Tested against local endpoints.
 - Console plug-in: opt-in network exporters `@xtarwall/xdefend-console/exporters` (off by default): OpenTelemetry logs over OTLP/HTTP and syslog RFC 5424 over TLS (certificate always verified). Bounded queue that drops and never blocks, no retries, no redirects, plain http / TCP only to loopback, errors name the host only. Tested against local endpoints.
 - AVAD 0.2 L2/L3 conformance runner: `conformance/avad-l2-l3-checklist.json` maps every L2 and L3 MUST to shared vectors, named tests and documentation per port; `node scripts/avad-conformance.mjs` runs JavaScript and Python (other ports plug in with `--port <name>=<command>`), grants a level only when every MUST holds and fails when README.md claims more. Today JavaScript and Python meet 13 of 22: L2 and L3 are not claimed. New shared vector `seq-order-entry-cap`. Docs: load the restart cache before accepting orders; a timed-out JavaScript hook sends no response event (a Python sync hook has no time limit).

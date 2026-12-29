@@ -106,10 +106,12 @@ class _Exporter:
         try:
             if not isinstance(ev, dict):
                 return False
+            # formatters (default and yours) see the path cut from the RAW target (reportPath: no ';jsessionid=...'), never the raw path
+            safe = dict(ev, path=ev["reportPath"]) if isinstance(ev.get("reportPath"), str) else ev
             try:
-                sev = str(self._severity(ev) or "low").lower()
-                fields = self._fields(ev) or {}
-                msg = _inert(self._describe(ev), 2048)
+                sev = str(self._severity(safe) or "low").lower()
+                fields = self._fields(safe) or {}
+                msg = _inert(self._describe(safe), 2048)
             except Exception:
                 with self._cv:
                     self.stats["dropped"] += 1
