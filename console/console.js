@@ -571,7 +571,7 @@ export function createConsoleReporter(opts) {
     /** optional; the guard calls it only when present (older guards never do). Slam events only. */
     trap,
     /** W13U-x6: send one TripBuffer release (the engine TripBuffer's `send`); off unless tripRelease: true. Resolves
-     *  { releaseId } once the console recorded it; rejects on every other outcome (so the buffer keeps its rows). */
+     *  { releaseId, dropped } once the console recorded it (dropped = malformed rows left out); rejects on every other outcome (so the buffer keeps its rows). */
     tripRelease: makeTripRelease({ on: o.tripRelease === true, url: tripReleaseUrl, orgId: o.orgId.toLowerCase(), now, doFetch, key,
       dropKey: () => { keyP = null; }, sleep: typeof o.sleep === "function" ? o.sleep : later, timeoutMs: Math.max(timeoutMs, 15_000),
       deadlineMs: clamp(o.tripReleaseDeadlineMs, 120_000, 100, 600_000) }),
@@ -586,41 +586,35 @@ const TRIP_RELEASE_MAX_BYTES = 3_700_000;
 const TRIP_RELEASE_ACTIONS = new Set(["defend.incident_opened", "decoy.tripped"]);
 const TRIP_RELEASE_RETRIES = 3;
 const isObj = (x) => !!x && typeof x === "object" && !Array.isArray(x);
-/** W13U-x6F (AUTO-SEC W13UX6 3): one buffered row, mapped through an explicit allow-list (anything else is dropped), every
- *  field type-checked and length-capped (in code points), the path cut by pathOnly (no query, no path parameter); a
- *  non-object row or a bad field refuses the whole release. Absent nullable fields are sent as null. */
+/** W13U-x6F/x6G (AUTO-SEC W13UX6 3-5): one buffered row, mapped through an explicit allow-list (anything else is dropped).
+ *  The attacker-controlled strings (method, path, userAgent, user) are cut to their caps by code point, never refused; the
+ *  path first gets touchPath's req.path handling (everything from its first ';' cut, then pathOnly), since a buffered path
+ *  may already be decoded and an encoded '/' inside a parameter cannot be told from a boundary. A row still malformed after
+ *  that (not an object, a bad at/ip/sessionSha/status/bytes/provenance, a string field of the wrong type) is null: the
+ *  caller drops it alone and counts it, so one hostile request never blocks the release. Absent nullable fields are null. */
 const TRIP_ROW_CAPS = { at: 40, ip: 64, method: 16, path: 512, userAgent: 300, user: 128 };
 const TRIP_ROW_MAX = 10_000;  // the console's per-release row cap
 const TRIP_PROVENANCE = new Set(["trip_buffer", "customer_logs"]);
 const cpLen = (s) => { let n = 0; for (const _ of s) n++; return n; };
-function tripRow(x, i, bad) {
-  if (!isObj(x)) bad(`rows[${i}] must be an object`);
-  const str = (k, required) => {
-    const v = x[k] ?? null;
-    if (v === null && !required) return null;
-    if (typeof v !== "string" || (required && v === "") || cpLen(v) > TRIP_ROW_CAPS[k]) bad(`rows[${i}].${k} must be a string of at most ${TRIP_ROW_CAPS[k]} characters`);
-    return v;
-  };
-  const int = (k, max) => {
-    const v = x[k] ?? null;
-    if (v !== null && !(Number.isSafeInteger(v) && v >= 0 && v <= max)) bad(`rows[${i}].${k} must be a whole number 0..${max} or null`);
-    return v;
-  };
-  const at = str("at", true), ip = str("ip", true), method = str("method", false);
-  let path = x.path ?? null;
-  if (path !== null) {
-    if (typeof path !== "string") bad(`rows[${i}].path must be a string or null`);
-    path = pathOnly(path);
-    if (cpLen(path) > TRIP_ROW_CAPS.path) bad(`rows[${i}].path must be at most ${TRIP_ROW_CAPS.path} characters`);
-  }
-  const status = int("status", 999), bytes = int("bytes", 1e15), userAgent = str("userAgent", false), user = str("user", false);
-  const sessionSha = x.sessionSha ?? null;
-  if (!(sessionSha === null || (typeof sessionSha === "string" && /^[0-9a-f]{64}$/.test(sessionSha)))) bad(`rows[${i}].sessionSha must be 64 lower-case hex characters or null`);
-  const provenance = x.provenance ?? "trip_buffer";
-  if (!TRIP_PROVENANCE.has(provenance)) bad(`rows[${i}].provenance must be trip_buffer or customer_logs`);
-  return { at, ip, method, path, status, bytes, userAgent, user, sessionSha, provenance };
+/** s cut to at most n code points (stops at n: the input may be megabytes). */
+const cpCut = (s, n) => { let i = 0, k = 0; for (const ch of s) { if (k === n) return s.slice(0, i); i += ch.length; k++; } return s; };
+function tripRow(x) {
+  if (!isObj(x)) return null;
+  const val = (k) => x[k] ?? null;
+  const req = (k) => { const v = val(k); return typeof v === "string" && v !== "" && cpLen(v) <= TRIP_ROW_CAPS[k] ? v : undefined; };
+  const cut = (k) => { const v = val(k); return v === null ? null : typeof v === "string" ? cpCut(v, TRIP_ROW_CAPS[k]) : undefined; };
+  const int = (k, max) => { const v = val(k); return v === null || (Number.isSafeInteger(v) && v >= 0 && v <= max) ? v : undefined; };
+  const p = val("path");
+  const path = p === null ? null : typeof p === "string" ? cpCut(pathOnly(p.split(";", 1)[0]), TRIP_ROW_CAPS.path) : undefined;
+  const sha = val("sessionSha");
+  const sessionSha = sha === null || (typeof sha === "string" && /^[0-9a-f]{64}$/.test(sha)) ? sha : undefined;
+  const prov = x.provenance ?? "trip_buffer";
+  const row = { at: req("at"), ip: req("ip"), method: cut("method"), path, status: int("status", 999), bytes: int("bytes", 1e15), userAgent: cut("userAgent"),
+    user: cut("user"), sessionSha, provenance: TRIP_PROVENANCE.has(prov) ? prov : undefined };
+  return Object.values(row).includes(undefined) ? null : row;
 }
-/** the release body, built from an allow-list (anything else in the release is dropped); throws on a bad shape. */
+/** { body, dropped }: the release body, built from an allow-list (anything else in the release is dropped), and how many
+ *  malformed rows were dropped; throws on a bad release shape. */
 function tripReleaseBody(r, orgId) {
   const bad = (w) => { throw new Error(`console reporter: trip release refused before sending: ${w}`); };
   if (!isObj(r)) bad("the release must be an object");
@@ -638,8 +632,10 @@ function tripReleaseBody(r, orgId) {
   if (!(country === null || typeof country === "string")) bad("trip.source.country must be a string or null");
   if (!Array.isArray(r.rows)) bad("rows must be an array");
   if (r.rows.length > TRIP_ROW_MAX) bad(`at most ${TRIP_ROW_MAX} rows per release`);
-  const rows = r.rows.map((x, i) => tripRow(x, i, bad));
-  return { v: 1, orgId, kind: "trip_release", bufferId: r.bufferId, trip: { seq: t.seq, action: t.action, sourceKeySha256: t.sourceKeySha256, source: { ip: s.ip, asn, country } }, rows };
+  const rows = [];
+  let dropped = 0;  // W13U-x6G: malformed rows, dropped alone
+  for (const x of r.rows) { const row = tripRow(x); if (row) rows.push(row); else dropped++; }
+  return { body: { v: 1, orgId, kind: "trip_release", bufferId: r.bufferId, trip: { seq: t.seq, action: t.action, sourceKeySha256: t.sourceKeySha256, source: { ip: s.ip, asn, country } }, rows }, dropped };
 }
 /** W13U-x6F (AUTO-SEC W13UX6 2): releases outstanding (queued or in flight) per reporter, by count and by body bytes;
  *  past either a release is rejected at once (the TripBuffer keeps its rows). */
@@ -710,7 +706,7 @@ function makeTripRelease(c) {
   }
   return async function tripRelease(release) {
     if (!c.on) throw new Error("console reporter: trip release is off (set tripRelease: true to send TripBuffer releases)");
-    const body = tripReleaseBody(release, c.orgId);
+    const { body, dropped } = tripReleaseBody(release, c.orgId);
     const bytes = enc.encode(JSON.stringify(body));
     if (bytes.length > TRIP_RELEASE_MAX_BYTES) throw new Error(`console reporter: trip release refused before sending: too big (${bytes.length} bytes, at most ${TRIP_RELEASE_MAX_BYTES})`);
     if (outstanding + 1 > TRIP_RELEASE_MAX_OUTSTANDING || outstandingBytes + bytes.length > TRIP_RELEASE_MAX_OUTSTANDING_BYTES) {
@@ -722,7 +718,7 @@ function makeTripRelease(c) {
     const p = (async () => {
       try {
         await by(deadline, prev);  // a release ahead of us that overran is passed by wall clock, never waited on forever
-        return await go(bytes, body.bufferId, deadline);
+        return { ...(await go(bytes, body.bufferId, deadline)), dropped };
       } catch (e) {
         if (e instanceof TripDeadline) throw new Error(`console reporter: trip release not recorded: no answer by the deadline (${c.deadlineMs} ms)`);
         throw e;

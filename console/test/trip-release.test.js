@@ -44,7 +44,7 @@ test("on: one signed POST with the org header and exactly the allow-listed body"
   const c = fakeConsole([200]);
   const r = make(c, { tripRelease: true });
   const out = await r.tripRelease(release());
-  assert.deepEqual(out, { releaseId: "r-1" });
+  assert.deepEqual(out, { releaseId: "r-1", dropped: 0 });
   assert.equal(c.calls.length, 1);
   const k = c.calls[0];
   assert.equal(k.url, "https://console.invalid/api/defend/trip-release");
@@ -85,7 +85,7 @@ test("429: waits retryAfterSeconds, re-signs and sends the same body bytes", asy
   const c = fakeConsole([[429, { status: "busy", retryAfterSeconds: 60 }], 200]);
   const waits = [];
   const r = make(c, { tripRelease: true, sleep: async (ms) => { waits.push(ms); } });
-  assert.deepEqual(await r.tripRelease(release()), { releaseId: "r-1" });
+  assert.deepEqual(await r.tripRelease(release()), { releaseId: "r-1", dropped: 0 });
   assert.deepEqual(waits, [60_000]);
   assert.equal(c.calls.length, 2);
   assert.ok(c.calls.every((k) => k.ok));
@@ -133,7 +133,7 @@ test("x6F item 1: a validly signed recorded answer naming another bufferId, no b
   const c = fakeConsole([recordedAnswer({ bufferId: OTHER_BUF }), recordedAnswer({ bufferId: undefined }), recordedAnswer({ releaseId: "" }), 200]);
   const r = make(c, { tripRelease: true });
   for (let i = 0; i < 3; i++) await assert.rejects(r.tripRelease(release()), /did not verify/);
-  assert.deepEqual(await r.tripRelease(release()), { releaseId: "r-1" }, "the next release still goes through");
+  assert.deepEqual(await r.tripRelease(release()), { releaseId: "r-1", dropped: 0 }, "the next release still goes through");
 });
 
 test("x6F item 2: a hung fetch, a hung body read or a hung backoff rejects by the deadline; the next release is still sent", async () => {
@@ -147,7 +147,7 @@ test("x6F item 2: a hung fetch, a hung body read or a hung backoff rejects by th
     const t0 = Date.now();
     await assert.rejects(r.tripRelease(release()), /deadline/);
     assert.ok(Date.now() - t0 < 2000, `settled by the deadline (${Date.now() - t0} ms)`);
-    if (n === 1) assert.deepEqual(await r.tripRelease(release()), { releaseId: "r-1" });
+    if (n === 1) assert.deepEqual(await r.tripRelease(release()), { releaseId: "r-1", dropped: 0 });
   }
   // a 429 asking for longer than the time left gives up at once (never sleeps past the deadline)
   const waits = [];
@@ -171,17 +171,48 @@ test("x6F item 2: outstanding releases are capped by count (8) and bytes (8,000,
 test("x6F item 3: rows go through the allow-list: unknown keys dropped, path through pathOnly, absent fields null", async () => {
   const c = fakeConsole([200]);
   await make(c, { tripRelease: true }).tripRelease(release({ rows: [{ at: "2026-12-29T08:00:00.000Z", ip: "203.0.113.7", path: "/a;jsessionid=S3CR3T/b?token=x", cookie: "sid=1", sessionSha: "b".repeat(64) }] }));
-  assert.deepEqual(JSON.parse(c.calls[0].raw.toString("utf8")).rows, [{ at: "2026-12-29T08:00:00.000Z", ip: "203.0.113.7", method: null, path: "/a/b", status: null, bytes: null, userAgent: null, user: null, sessionSha: "b".repeat(64), provenance: "trip_buffer" }]);
+  assert.deepEqual(JSON.parse(c.calls[0].raw.toString("utf8")).rows, [{ at: "2026-12-29T08:00:00.000Z", ip: "203.0.113.7", method: null, path: "/a", status: null, bytes: null, userAgent: null, user: null, sessionSha: "b".repeat(64), provenance: "trip_buffer" }]);
 });
 
-test("x6F item 3: a non-object row or a bad field refuses the whole release before sending", async () => {
+// ---- W13U-x6G (AUTO-SEC W13UX6 items 4-5) -------------------------------------------------------------------------
+const ROW = release().rows[0];
+const sentRows = (c) => JSON.parse(c.calls[0].raw.toString("utf8")).rows;
+
+test("x6G item 4: over-long userAgent, path, method and user are cut to their caps by code point; the release is still sent", async () => {
   const c = fakeConsole([200]);
-  const r = make(c, { tripRelease: true });
-  const row = release().rows[0];
-  const bads = ["x", null, 7, [row], { ...row, sessionSha: "abc" }, { ...row, sessionSha: "A".repeat(64) }, { ...row, status: "200" }, { ...row, status: 1000 },
-    { ...row, bytes: -1 }, { ...row, bytes: 1.5 }, { ...row, userAgent: "u".repeat(301) }, { ...row, user: 5 }, { ...row, user: "u".repeat(129) }, { ...row, at: 1 },
-    { ...row, at: "" }, { ...row, ip: "" }, { ...row, ip: "1".repeat(65) }, { ...row, method: "G".repeat(17) }, { ...row, path: "/" + "p".repeat(512) }, { ...row, provenance: "evil" }];
-  for (const bad of bads) await assert.rejects(r.tripRelease(release({ rows: [bad] })), /refused before sending/, JSON.stringify(bad)?.slice(0, 80));
-  await assert.rejects(r.tripRelease(release({ rows: Array(10001).fill(row) })), /refused before sending/);
+  const out = await make(c, { tripRelease: true }).tripRelease(release({ rows: [
+    { ...ROW, userAgent: "\u{1F600}".repeat(301), user: "u".repeat(129), method: "G".repeat(17), path: "/" + "p".repeat(600) },
+    { ...ROW, userAgent: "u".repeat(5_000_000) }] }));
+  assert.deepEqual(out, { releaseId: "r-1", dropped: 0 });
+  const [a, b] = sentRows(c);
+  assert.equal(a.userAgent, "\u{1F600}".repeat(300));
+  assert.equal(a.user, "u".repeat(128));
+  assert.equal(a.method, "G".repeat(16));
+  assert.equal(a.path, "/" + "p".repeat(511));
+  assert.equal(b.userAgent, "u".repeat(300));
+});
+
+test("x6G item 4: a row still malformed after that is dropped alone and counted; the rest of the release is sent", async () => {
+  const c = fakeConsole([200]);
+  const bads = ["x", null, 7, [ROW], { ...ROW, sessionSha: "abc" }, { ...ROW, sessionSha: "A".repeat(64) }, { ...ROW, status: "200" }, { ...ROW, status: 1000 },
+    { ...ROW, bytes: -1 }, { ...ROW, bytes: 1.5 }, { ...ROW, user: 5 }, { ...ROW, userAgent: {} }, { ...ROW, method: 1 }, { ...ROW, path: 7 }, { ...ROW, at: 1 },
+    { ...ROW, at: "" }, { ...ROW, at: "1".repeat(41) }, { ...ROW, ip: "" }, { ...ROW, ip: "1".repeat(65) }, { ...ROW, provenance: "evil" }];
+  const out = await make(c, { tripRelease: true }).tripRelease(release({ rows: [ROW, ...bads, ROW] }));
+  assert.deepEqual(out, { releaseId: "r-1", dropped: bads.length });
+  assert.equal(c.calls.length, 1);
+  assert.deepEqual(sentRows(c), [ROW, ROW]);
+});
+
+test("x6G item 4: more than 10,000 rows still refuses the release before sending", async () => {
+  const c = fakeConsole([200]);
+  await assert.rejects(make(c, { tripRelease: true }).tripRelease(release({ rows: Array(10001).fill(ROW) })), /refused before sending/);
   assert.equal(c.calls.length, 0);
+});
+
+test("x6G item 5: row.path gets touchPath's req.path handling (cut from the first ';': matrix params, an encoded '/' in a parameter)", async () => {
+  const c = fakeConsole([200]);
+  const paths = ["/a;jsessionid=S3CR3T/b", "/a;token=x%2FS3CR3T/.env", "/a;token=x/S3CR3T/.env", "/a%3Btoken=x%2FS3CR3T/.env", "/api/v1;v=S3CR3T?q=S3CR3T"];
+  await make(c, { tripRelease: true }).tripRelease(release({ rows: paths.map((path) => ({ ...ROW, path })) }));
+  assert.deepEqual(sentRows(c).map((x) => x.path), ["/a", "/a", "/a", "/a/.env", "/api/v1"]);
+  assert.ok(!c.calls[0].raw.toString("utf8").includes("S3CR3T"));
 });
