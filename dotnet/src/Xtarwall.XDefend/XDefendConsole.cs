@@ -103,12 +103,14 @@ public sealed partial class XDefend
         if (j == null || !SlamCore.isMap(j)) return;
         var fresh = new List<SlamEntry>();
         int refused = 0;
+        Exception risingErr = null;
         lock (applyLock)
         {
             ConsoleState old = cstate;
             Mode? mode = old.mode;
             HashSet<string> off = old.off;
             List<SlamEntry> slams = old.slams;
+            IReadOnlyList<RisingRule> rising = old.rising;
             SlamCore.get(j, "mode", out object m);
             if (m is string ms0 && ms0 == "observe") mode = global::Xtarwall.XDefend.Mode.Observe;
             else if (m is string ms1 && ms1 == "block") mode = global::Xtarwall.XDefend.Mode.Block;
@@ -153,10 +155,25 @@ public sealed partial class XDefend
                 }
                 slams = lst;
             }
-            cstate = new ConsoleState(mode, off, slams);
+            // RISING (W13U-x5), last so a bad value never stops the fields above: the list replaces the old one; anything
+            // that is not a list, or a throw while reading it, = no rules (never the old list)
+            if (SlamCore.get(j, "rising", out object rv))
+            {
+                try
+                {
+                    rising = RisingCore.Parse(rv);
+                }
+                catch (Exception e)
+                {
+                    rising = ConsoleState.EMPTY.rising;
+                    risingErr = e;
+                }
+            }
+            cstate = new ConsoleState(mode, off, slams, rising);
         }
         // reported after the locks: a slow or re-entrant OnError never stalls or deadlocks requests
         if (refused > 0) OnError(new InvalidOperationException("live guard: block table full of longer blocks; " + refused.ToString(CultureInfo.InvariantCulture) + " console blocks not added"));
+        if (risingErr != null) OnError(new InvalidOperationException("live guard: reading the rising rules: " + risingErr.Message, risingErr));
         foreach (SlamEntry e in fresh) trapEvent("rule_slammed", null, e.Path, e.Id);
     }
 
@@ -320,6 +337,9 @@ public sealed partial class XDefend
         return ok;
     }
 
+    /// <summary>The rising rules in force (W13U-x5), from the last verified answer carrying "rising"; read-only.</summary>
+    public IReadOnlyList<RisingRule> Rising() => cstate.rising;
+
     /// <summary>Whether slams are switched on (Trap.Slam) and the slams in force now.</summary>
     public SlamState Slam() => new SlamState(slamOn, activeSlams(cstate));
 
@@ -458,6 +478,19 @@ public sealed partial class XDefend
             r = matchBody(info, bvw, forcedRules);
             forced = r != null;
         }
+        // RISING block rules (W13U-x5): tried first, as a slammed rule is, so an earlier rule's observe-only match never
+        // hides them; they block in observe mode too (an org's allow-block choice), never with AllowBlock false
+        HashSet<string> risingBlock = r == null && !blocking ? RisingCore.BlockIds(st.rising, allowBlock) : null;
+        if (risingBlock != null)
+        {
+            var rr = new List<RulesT.Rule>();
+            foreach (RulesT.Rule x in rules) if (risingBlock.Contains(x.id)) rr.Add(x);
+            if (rr.Count != 0)
+            {
+                r = matchBody(info, bvw, rr);
+                forced = r != null;
+            }
+        }
         if (r == null)
         {
             r = matchBody(info, bvw, active);
@@ -487,6 +520,12 @@ public sealed partial class XDefend
             string rid = r.id;
             emit(() => buildEvent("rule_match", action, rid, null, info));
             report(rid, action, info, ctx0);
+            // RISING tags (W13U-x5): one more event per rising rule that lists the matched rule, ruleId = the rising id
+            foreach (string tag in RisingCore.Tags(st.rising, rid))
+            {
+                emit(() => buildEvent("rule_match", action, tag, null, info));
+                report(tag, action, info, ctx0);
+            }
         }
         if (forced || bodyRefused) return new Decision(BLOCKED, r.id, false, forcedBody);
         if (!blocking) return new Decision(null, r.id, false, forcedBody);
