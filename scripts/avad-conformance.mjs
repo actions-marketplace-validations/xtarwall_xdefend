@@ -116,7 +116,9 @@ export function levels(checklist, statuses) {
 
 export async function run({ ports = ["js", "python"], pytest = "python3 -m pytest", external = {} } = {}) {
   const checklist = loadChecklist();
-  const docOk = (d) => { try { return readFileSync(join(root, d.file), "utf8").includes(d.contains); } catch { return false; } };
+  // whitespace-insensitive: a README line break never decides a MUST
+  const flat = (x) => String(x).replace(/\s+/g, " ");
+  const docOk = (d) => { try { return flat(readFileSync(join(root, d.file), "utf8")).includes(flat(d.contains)); } catch { return false; } };
   const results = {};
   for (const p of PORTS) {
     let res = null;
