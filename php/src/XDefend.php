@@ -1860,7 +1860,9 @@ final class XDefend
         if (Slam::hasPathParam($url, $decoded)) {
             $e['reportPath'] = Slam::reportPath($url, $decoded);
         }
-        if ($this->eventIdentity !== null && $type !== 'response_tripwire') {
+        // AUTO-SEC-W13M 22: never on a response event (it carries only the verified identity its action used, set by
+        // responseEvent: identity_quarantine's token; evict, rotate and isolate none), never on response_tripwire
+        if ($this->eventIdentity !== null && $type !== 'response_tripwire' && $type !== 'response') {
             $id = $this->identityForEvent($info);
             if ($id !== null) {
                 $e['identity'] = $id;

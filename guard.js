@@ -1133,7 +1133,13 @@ export function createLiveGuard(opts = {}) {
    *  request field (e.g. the user-agent header) is read on the match path; when one is, the event is built lazily
    *  INSIDE fire's try, so a throw while building it is caught (onError told) and can never flip decide's response open.
    *  The event is frozen so the sink cannot mutate it into another call. */
-  const emitEvent = (build, tasks, info) => { if (!onEvent) return; const q = fire(() => onEvent(Object.freeze(withIdentity(withReportPath(build(), info), info)))); if (q) tasks.push(q); };
+  // verifiedOnly (response events, AUTO-SEC-W13M 22): never the eventIdentity telemetry hash (it may hash a client-sent id);
+  // the event carries only the verified identity the action itself used (identity_quarantine's), else none
+  const emitEvent = (build, tasks, info, verifiedOnly = false) => {
+    if (!onEvent) return;
+    const q = fire(() => { const ev = withReportPath(build(), info); return onEvent(Object.freeze(verifiedOnly ? ev : withIdentity(ev, info))); });
+    if (q) tasks.push(q);
+  };
   /** when the raw target carries a path parameter (';jsessionid=', '%3Btoken='), add `reportPath`: the path cut from the
    *  RAW target exactly as the console reporter gets it, so toAvad exports that and never the decoded `path` (which keeps
    *  the parameter, as before). Absent otherwise, so ordinary events keep their shape. */
@@ -1392,13 +1398,14 @@ export function createLiveGuard(opts = {}) {
     // nothing to end without a session or a user; one evict per identity per dedupeSeconds
     if (contain.hasEvict && known) told(contain.call("evict", identityKey(id.sessionId, id.userId), [id, ctx]), "session_kill");
   }
-  /** one AVAD response event (type "response", `taken` = the §6 action) on onEvent, with the same request's fields. */
+  /** one AVAD response event (type "response", `taken` = the §6 action) on onEvent, with the same request's fields; the
+   *  identity is only the verified one the action used (extra.identity: identity_quarantine), never eventIdentity's. */
   function responseEvent(info, taken, tasks, extra) {
     emitEvent(() => {
       let c = null; try { c = requestContext(info, { inspectBody: false }); } catch { /* fail open */ }
       const p = c ? ((c.path.startsWith("/") ? c.path : "/").replace(/[^!-~]/g, "").slice(0, 512) || "/") : "/";
       return { type: "response", action: taken, ruleId: null, ref: null, method: c ? c.method : String(info.method || "").toUpperCase(), path: p, ip: info.ip, asn: info.asn, country: info.country, userAgent: c ? c.header("user-agent").slice(0, 512) : uaOf(info.headers), timestamp: now(), ...(extra || {}) };
-    }, tasks, info);
+    }, tasks, info, true);
   }
   /** QUARANTINE: the keyed identity hash of THIS request (eventIdentity) on the shared list, after the same browser
    *  checks evict uses. Fails open: a throw or a bad shape = nothing added (onError told). */
@@ -1412,7 +1419,9 @@ export function createLiveGuard(opts = {}) {
       const ok = typeof r === "object" && typeof r.kind === "string" && r.kind !== "" && typeof r.hash_key_id === "string" && r.hash_key_id !== "" && typeof r.hash === "string" && /^[0-9a-f]{64}$/.test(r.hash);
       if (!ok) { onError(new Error("live guard: quarantineIdentity must return { kind, hash, hash_key_id } with hash = 64 lower-case hex (a keyed HMAC-SHA-256 of a server-verified credential); nothing quarantined")); return; }
       const hash = r.hash;
-      if (identityList.add(hash, quarantineSeconds) !== true) return;
+      // the hash is valid here, so a refusal means the list is full of live console-order entries (a local catch
+      // never evicts one): fail open and say so
+      if (identityList.add(hash, quarantineSeconds) !== true) { onError(new Error("live guard: the identity list is full of console-ordered identities; this catch was not quarantined (raise maxEntries)")); return; }
       // the event names the exact token put on the list (your one-step release is list.remove(token)) and when it
       // really comes off (the list caps the lifetime at its maxTtlSeconds)
       let expires = null;

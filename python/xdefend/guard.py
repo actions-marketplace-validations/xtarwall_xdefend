@@ -1003,7 +1003,9 @@ class Guard(object):
         decoded = info.get("url_decoded") is True
         if isinstance(url, str) and (_RAW_PARAM.search(_raw_path_of(url)) or (decoded and ";" in url)):
             ev["reportPath"] = report_path(url, decoded)
-        if self._event_identity is not None and ev_type != "response_tripwire":
+        # a response event (AUTO-SEC-W13M 22) never gets the event_identity telemetry hash (it may hash a client-sent id):
+        # it carries only the verified identity the action itself used (identity_quarantine's), else none
+        if self._event_identity is not None and ev_type not in ("response_tripwire", "response"):
             self._with_identity(ev, info)
         return ev
 
@@ -1503,6 +1505,8 @@ class Guard(object):
                 self._on_error(ValueError("live guard: quarantine_identity must return {kind, hash, hash_key_id} with hash = 64 lower-case hex (a keyed HMAC-SHA-256 of a server-verified credential); nothing quarantined"))
                 return
             if self._identity_list.add(hv, self._quarantine_s) is not True:
+                # the hash is valid here: a refusal means the list is full of live console-order entries
+                self._on_error(RuntimeError("live guard: the identity list is full of console-ordered identities; this catch was not quarantined (raise max_entries)"))
                 return
             expires = None
             try:

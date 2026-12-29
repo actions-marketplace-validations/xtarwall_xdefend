@@ -266,3 +266,49 @@ def test_response_event_only_after_hook_succeeded(label):
         assert to_avad(resp[0])["signal"] == "response.key_rotate"
     else:
         assert resp == []
+
+
+def test_local_flood_never_evicts_a_console_order():
+    # W13M-3d: dispatcher decision 29 Dec 07:16 (AUTO-SEC-W13M 15)
+    key, org = "order-key-for-eviction-test-0001", "org-evict"
+    lst = create_identity_list(max_entries=2, org_id=org, order_key=key)
+    ts = int(time.time())
+    body = json.dumps({"orgId": org, "issuedAt": ts, "identities": [{"token": h("c1"), "ttlSeconds": 600}, {"token": h("c2"), "ttlSeconds": 600}]})
+    sig = "t=%d,v1=%s" % (ts, hmac.new(key.encode(), ("%d.%s" % (ts, body)).encode(), hashlib.sha256).hexdigest())
+    assert lst.apply_signed_order(body, sig) == {"ok": True, "applied": 2}
+    errs = []
+    g = _route_guard(identity_list=lst, quarantine=True, quarantine_identity=sess, on_error=errs.append)
+    for i in range(20):
+        g.decide({"method": "GET", "url": "/admin-old", "headers": dict(SCRIPT, **{"x-session": "flood-%d" % i}), "ip": "198.51.100.30"})
+    assert lst.has(h("c1")) and lst.has(h("c2")) and lst.size == 2
+    assert any("full of console-ordered" in str(e) for e in errs)
+
+
+def test_response_events_carry_only_the_verified_identity_the_action_used():
+    """AUTO-SEC-W13M 22 (as guard.js): rotate, isolate and evict used no keyed identity, so their response events carry
+    none; identity_quarantine names quarantine_identity's token; event_identity's telemetry hash never rides a response."""
+    lst = create_identity_list()
+    events, isolated, evicted = [], [], []
+
+    def named(info):
+        return {"kind": "user", "hash": "e" * 64, "hash_key_id": "k1"}  # telemetry, client-nameable
+
+    def verified(info):
+        return {"kind": "session", "hash": "f" * 64, "hash_key_id": "k1"}
+
+    g = _route_guard(contain=True, identity_list=lst, event_identity=named, quarantine=True, quarantine_identity=verified,
+                     on_event=events.append, on_error=lambda e: None,
+                     trap={"components": {"old-admin": "admin-panel"}, "isolate_on_route": ["old-admin"],
+                           "identify": lambda r: {"userId": None, "sessionId": (r.get("headers") or {}).get("x-session")},
+                           "on_isolate": lambda c, ctx: isolated.append(c), "on_evict": lambda i, ctx: evicted.append(i)})
+    g.decide({"method": "GET", "url": "/admin-old", "headers": dict(SCRIPT, **{"x-session": "s-B"}), "ip": "198.51.100.13"})
+    g._contain.drain(5.0)
+    assert isolated == ["admin-panel"] and len(evicted) == 1
+    resp = [e for e in events if e["type"] == "response"]
+    assert sorted(e["action"] for e in resp) == ["component_isolate", "identity_quarantine", "session_kill"]
+    for e in resp:
+        if e["action"] == "identity_quarantine":
+            assert e["identity"]["hash"] == "f" * 64
+        else:
+            assert "identity" not in e, e["action"]
+    assert [e for e in events if e["type"] == "decoy_hit"][0]["identity"]["hash"] == "e" * 64

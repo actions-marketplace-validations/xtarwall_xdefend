@@ -473,12 +473,13 @@ release brings the identity back. Every action
 the guard starts (`key_rotate`, `session_kill`,
 `component_isolate`, `identity_quarantine`) is also told to you, once its hook succeeded, as an `onEvent` event of type `response`, which
 `toAvad` maps to an AVAD `class: "response"` event with `action.taken` and `action.mode`, and the feeds formatters
-rate High as an alert (OCSF `is_alert`, ECS `event.kind` alert with `xdefend.response`: the action, its expiry and the
-keyed hash). The front door takes the list
+rate High as an alert (OCSF `is_alert`, ECS `event.kind` alert with `xdefend.response`: the action and, for
+`identity_quarantine` only, its expiry and the keyed hash of the token put on the list; the other response events carry
+no identity). The front door takes the list
 through `createProxy({ guardOptions: { identityList, identityOf } })` in your own process; the ready-made front door
 image cannot load a list yet, and the console reporter does not fetch identity orders yet. Shared vectors:
-`conformance/avad-l2-l3-cases.json` (`node scripts/gen-avad-l2-l3-cases.mjs`). Python has the same list, quarantine and
-response events; the other ports do not have the shared list yet.
+`conformance/avad-l2-l3-cases.json` (`node scripts/gen-avad-l2-l3-cases.mjs`). Python, PHP and Ruby have the same list, quarantine and
+response events and pass the same shared vectors; Go, Rust, Java/Kotlin and .NET do not have the shared list yet.
 
 ```js
 import { createLiveGuard, createIdentityList } from "@xtarwall/xdefend";
@@ -487,9 +488,20 @@ const app = createLiveGuard({ mode: "block", decoys, identityList: ids, quaranti
 // the front door in the same process: createProxy({ ..., guardOptions: { identityList: ids, identityOf } })
 ```
 
-Not claimed: L2 (session kill and key rotation as AVAD responses, signed reports and orders, an owner alert on every
-action) and L3 (cross-guard quarantine, the evidence chain, packs and an offline verifier). Paths the guard does not see
-(background workers, direct database connections) still honour a stolen token until your app revokes it.
+Load the restart cache before you accept orders: a fresh process that has not loaded its own snapshot knows no last
+order, so a captured older order (still inside the 300 s window) is accepted once and undoes a newer one until the next
+pull. Call `load()` first (it carries `orderAt`), then start applying orders. A newer signed order also overrides an
+earlier local release of a token it lists: the console's word wins, so release a console-listed identity in the console.
+
+**AVAD 0.2 L2 and L3: not claimed.** `node scripts/avad-conformance.mjs` checks every L2 and L3 MUST of the spec
+against `conformance/avad-l2-l3-checklist.json` (shared vectors, named tests and documentation per port) and grants a
+level only when every MUST of it holds. Today JavaScript and Python each meet 13 of 22 (all of the guard-side order
+checks, bounds, response events and release). Still open for L2: the console reporter's
+signed and allow-listed reports are not replayed by the runner yet, and nothing refuses an order key equal to the
+report key. Still open for L3: cross-guard quarantine end to end (the list is ready, the console does not deliver identity orders yet), a honey-record response-marker check, `serve_decoys`, the evidence chain, packs and an
+offline verifier (not in these packages). Go, Rust, PHP, Ruby, Java/Kotlin and .NET are not wired into the runner yet,
+so they claim nothing beyond L1. Paths the guard does not see (background workers, direct database connections) still
+honour a stolen token until your app revokes it.
 
 ## Feeds: SIEM, SOAR and identity providers
 
@@ -1187,8 +1199,8 @@ minute caps, a running limit per hook, and one tarpit wait per source; the notes
 
 | Runtime | Contain hooks | Tarpit | Notes |
 |---|---|---|---|
-| JavaScript / TypeScript | yes | yes | the reference (`guard.js`); a hook promise not settled after `trap.hookTimeoutMs` (default 30 s) is counted failed |
-| Python | yes | yes | `contain=True`, `trap={...}` (snake or camel case); see [python/README.md](python/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
+| JavaScript / TypeScript | yes | yes | the reference (`guard.js`); a hook promise not settled after `trap.hookTimeoutMs` (default 30 s) is counted failed and sends no `response` event, even if it completes later (the hook's own logs show the late action) |
+| Python | yes | yes | `contain=True`, `trap={...}` (snake or camel case); a sync hook has no time limit and sends its `response` event when it returns; see [python/README.md](python/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
 | Go | yes | yes | `Contain: true`, `Trap: &xdefend.Trap{...}`; see [go/README.md](go/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
 | Java / Kotlin | yes | yes | `contain(true)`, `trap(new Trap()...)`; the Servlet filter (Spring Boot too) waits sync (`tarpitSyncMax`: 1 at once by default, at most 8), Ktor / coroutines use `tarpitAsync`; see [jvm/README.md](jvm/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
 | .NET | yes | yes | `Contain(true)`, `Trap(new Trap()...)`; async tarpit in the ASP.NET Core middleware (`RequestAborted` ends it); sync `Action` hooks on their own threads (at most 32 at once, 8 kept for rotate); see [dotnet/README.md](dotnet/README.md#contain-hooks-and-tarpit-opt-in-default-off) |
