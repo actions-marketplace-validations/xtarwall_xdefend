@@ -226,7 +226,8 @@ g := xdefend.New(xdefend.Options{
   `New` panics when `Quarantine` is set without a list or without `QuarantineIdentity`.
 - **Response events:** every action the guard took reaches `OnEvent` as `Type: "response"` (`session_kill`,
   `key_rotate`, `component_isolate` once that contain hook returned without an error; `identity_quarantine` with
-  `Expires` and the listed `Identity`). They may arrive on a hook's goroutine, so `OnEvent` must be safe for concurrent
+  `Expires` and the listed `Identity`). A response event names only the verified identity the action used (the
+  `QuarantineIdentity` hash on `identity_quarantine`); the telemetry `EventIdentity` never fills it. They may arrive on a hook's goroutine, so `OnEvent` must be safe for concurrent
   calls. `ToAVAD` maps them to AVAD class `response` (`AvadResponses`), and `ToOCSF` / `ToECS` / `ToSIEMEvent` format
   them as High alerts (golden `python/tests/fixtures/response_feed_golden.json`, 10 of its 11 cases: the one whose
   action is JSON null cannot be a Go `Event`).

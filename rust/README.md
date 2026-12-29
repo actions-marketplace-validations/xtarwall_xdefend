@@ -215,7 +215,8 @@ let guard = XDefend::new(Options {
   quarantine. `XDefend::new` panics when `quarantine` is set without a list or without `quarantine_identity`.
 - **Response events:** every action the guard took reaches `on_event` as kind `"response"` (`session_kill`,
   `key_rotate`, `component_isolate` once that contain hook returned `Ok`; `identity_quarantine` with `expires` and the
-  listed `identity`). They may arrive on a hook's thread. `to_avad` maps them to AVAD class `response`
+  listed `identity`). A response event names only the verified identity the action used (the `quarantine_identity`
+  hash on `identity_quarantine`); the telemetry `event_identity` never fills it. They may arrive on a hook's thread. `to_avad` maps them to AVAD class `response`
   (`AVAD_RESPONSES`), and `to_ocsf` / `to_ecs` / `to_siem_event` format them as High alerts (golden
   `python/tests/fixtures/response_feed_golden.json`, 10 of its 11 cases: the one whose action is JSON null cannot be a
   Rust `Event`).
