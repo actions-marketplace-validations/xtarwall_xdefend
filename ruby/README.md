@@ -354,6 +354,12 @@ guard = XDefend.create(mode: :observe, reporter: reporter, trap: { slam: true })
   cyclic, an opaque binary body or part, a read error, a body already consumed or shorter than its Content-Length
   (403 body.unscanned), also when an operator toggle dropped that answer. `trap: { case_sensitive_paths: true }` keeps
   case. Trap events (`rule_slammed` once per slam, `slam_blocked`) are coalesced one per (kind, source, slam) a minute.
+- Rising rules (as guard.js and every port; `conformance/rising-cases.json` replayed whole): the `rising` list of a
+  verified pull answer. A request a listed guard rule matches is reported once more under the rising rule id
+  (`g2.v1.<slug>`). A rule whose action is exactly `block` also blocks it (403, observe mode too), never with
+  `allow_block: false`. Each pull replaces the list; a pull without the field, a value that is not a list, an id that
+  does not fit `g2.v1.<slug>` (at most 64 characters) and guard rules this version does not ship all mean no rule.
+  `guard.rising` returns the rules in force.
 
 **Mount the guard outermost** (0.1.10 item 21): before any middleware, filter or handler code that reads the request body. An in-app guard sees only the body bytes still unread when it runs. A chunked body (no Content-Length) that earlier code partly read cannot be told from a short body: the guard inspects only the rest and has no way to know bytes are missing, so a slammed body-reading rule cannot refuse it either.
 

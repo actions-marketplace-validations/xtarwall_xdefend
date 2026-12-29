@@ -44,8 +44,42 @@ module XDefend
     end
   end
 
-  ConsoleState = Struct.new(:mode, :off, :slams)
-  EMPTY_CONSOLE = ConsoleState.new(nil, {}.freeze, [].freeze).freeze
+  # rising = the rising rules of the last verified answer carrying "rising" (W13U-x5)
+  ConsoleState = Struct.new(:mode, :off, :slams, :rising)
+  EMPTY_CONSOLE = ConsoleState.new(nil, {}.freeze, [].freeze, [].freeze).freeze
+
+  # ---- RISING rules (W13U-x5; guard.js parseRising, shared vectors conformance/rising-cases.json) -------------------
+  # The console's signed pull carries "rising": [{"id" => "g2.v1.<slug>", "match" => [rule ids], "action" => ...}]. A rule
+  # TAGS a match of a listed rule (one more event, ruleId = the rising id, same action); action "block" (exactly) also
+  # blocks it in observe mode, never with allow_block false. Not a list (or a pull answer without it) = no rules.
+  RisingRule = Struct.new(:id, :match, :action) do
+    def to_h
+      { "id" => id, "match" => match.dup, "action" => action }
+    end
+  end
+  RISING_MAX = 64 # the most rising rules a guard keeps from one answer
+  RISING_ID_MAX = 64 # an id longer than this is ignored (the console's column)
+  RISING_ID_RE = /\Ag2\.v1\.[a-z0-9](?:[a-z0-9-]{0,78}[a-z0-9])?\z/
+
+  # the rising list of a verified console answer bounded again; [] (no rules) for anything that is not a list
+  def self.parse_rising(list)
+    return [] unless list.is_a?(Array)
+    known = Rules::RULE_IDS
+    out = []
+    seen = {}
+    list.first(RISING_MAX).each do |r|
+      next unless r.is_a?(Hash)
+      id = r["id"]
+      next if !id.is_a?(String) || id.length > RISING_ID_MAX || !RISING_ID_RE.match?(id) || seen[id]
+      next unless r["match"].is_a?(Array)
+      match = []
+      r["match"].first(known.size * 2).each { |m| match << m if m.is_a?(String) && known.include?(m) && !match.include?(m) }
+      next if match.empty?
+      seen[id] = true
+      out << RisingRule.new(id.dup.freeze, match.map { |m| m.dup.freeze }.freeze, r["action"] == "block" ? "block" : "observe").freeze
+    end
+    out.freeze
+  end
 
   # The slam comparison (guard.js canonPath / slamPath / slamReadings / slamFolds / cutRawParams / reportPath).
   module Slam
@@ -395,6 +429,11 @@ module XDefend
       { "on" => @slam_on, "slams" => active_slams(@console_state).map(&:to_h) }
     end
 
+    # the rising rules in force (W13U-x5), a copy: [{"id", "match", "action"}]
+    def rising
+      @console_state.rising.map(&:to_h)
+    end
+
     # the rules the org switched off in its console (console toggles only), from the last verified answer
     def console_disabled
       off = @console_state.off
@@ -419,6 +458,7 @@ module XDefend
         mode = old.mode
         off = old.off
         slams = old.slams
+        rising = old.rising
         m = j["mode"]
         mode = m if %w[observe block].include?(m)
         if j["disable"].is_a?(Array)
@@ -443,10 +483,39 @@ module XDefend
           end
           slams = lst
         end
-        @console_state = ConsoleState.new(mode, off, slams).freeze
+        # RISING (W13U-x5), last so a bad value never stops the fields above: the list replaces the old one; anything that
+        # is not a list, or a raise while reading it, = no rules (never the old list)
+        rising = read_rising(j["rising"]) if j.key?("rising")
+        @console_state = ConsoleState.new(mode, off, slams, rising).freeze
       end
       on_error(RuntimeError.new("live guard: block table full of longer blocks; #{refused} console blocks not added")) if refused.positive?
       fresh.each { |s| slam_trap("rule_slammed", {}, s.path, s.id) }
+    end
+
+    # parse_rising for apply_console: a raise while reading = no rules (never the old list), told to on_error
+    def read_rising(v)
+      XDefend.parse_rising(v)
+    rescue StandardError => e
+      on_error(RuntimeError.new("live guard: reading the rising rules: #{e.message}"))
+      [].freeze
+    end
+
+    # the rising rule ids that tag a match of rule id
+    def rising_tags(st, id)
+      return [] if st.rising.empty?
+      st.rising.select { |x| x.match.include?(id) }.map(&:id)
+    end
+
+    # the rule ids a rising "block" rule covers (none while allow_block is false: then rising rules only tag)
+    def rising_block_ids(st)
+      return nil if !@allow_block || st.rising.empty?
+      s = nil
+      st.rising.each do |x|
+        next unless x.action == "block"
+        s ||= {}
+        x.match.each { |m| s[m] = true }
+      end
+      s
     end
 
     def active_slams(st)
