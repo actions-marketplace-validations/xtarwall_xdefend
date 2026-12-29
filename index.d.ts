@@ -219,10 +219,16 @@ export interface LiveGuardBaseOptions {
   /** the SAME list from createIdentityList() handed to every guard you run (off by default): an identityOf token on it
    *  is refused (block mode) or recorded (observe mode), like denyList. */
   identityList?: IdentityList;
-  /** with identityList + eventIdentity + mode "block": the keyed hash of the request that touched a decoy route or
-   *  presented a canary goes on identityList for `seconds` (default 3600). Off by default. eventIdentity MUST then hash a
-   *  credential the client has to hold (session token, API key value), never an id it can name. */
+  /** with identityList + quarantineIdentity + your OWN mode "block" (allowBlock not false): the keyed hash of the
+   *  request that itself touched a decoy route, presented a canary or read a honey record goes on identityList for
+   *  `seconds` (default 3600, capped by the list's maxTtlSeconds). Off by default. A console that switches the mode to
+   *  block never switches quarantine on; configured but off = onError told once at create time. */
   quarantine?: boolean | { seconds?: number };
+  /** required by quarantine (refused at create time without it), never eventIdentity: a SYNC function returning the
+   *  keyed hash { kind, hash, hash_key_id } of a credential your server VERIFIED and the client has to hold (the session
+   *  token or API key value), never an id the client can name (a user id header, an unverified JWT sub). Anything else
+   *  (null, a promise, a wrong shape) quarantines nothing (onError told). */
+  quarantineIdentity?: (info: RequestInfo) => AvadIdentity | null | undefined;
   /** how long (ms) a promise returned by identityOf may take before it is bounded and treated as no identity (fail open,
    *  onError told). Default 50, clamped to [1, 5000]. A synchronous identityOf is never timed. */
   identityTimeoutMs?: number;
@@ -483,13 +489,26 @@ export interface IdentityList {
   readonly format: string;
   add(token: string, ttlSeconds?: number): boolean;
   has(token: string): boolean;
+  /** this list's origin id: every entry it exports carries it (provenance) */
+  readonly origin: string;
+  /** when the token comes off the list (ms epoch), or null when it is not on it */
+  expiresAt(token: string): number | null;
+  /** one-step release; keeps a bounded tombstone (exported in snapshot(), honoured by load()) */
   remove(token: string): boolean;
   readonly size: number;
-  snapshot(): { format: string; entries: { token: string; expires: number }[] };
-  load(snapshot: { format: string; entries: { token: string; expires: number }[] }): number;
+  /** this list's OWN catches and releases only (loaded entries and console orders are never re-exported) */
+  snapshot(): IdentityListSnapshot;
+  /** replaces what this list holds from the snapshot's origin; its releases are honoured; throws on a bad format or origin */
+  load(snapshot: IdentityListSnapshot): number;
   applySignedOrder(rawBody: string, header: string): Promise<{ ok: true; applied: number } | { ok: false; reason: string }>;
 }
-export declare function createIdentityList(opts?: { maxEntries?: number; maxTtlSeconds?: number; defaultTtlSeconds?: number; orgId?: string; orderKey?: string; now?: () => number }): IdentityList;
+export interface IdentityListSnapshot {
+  format: string;
+  origin: string;
+  entries: { token: string; expires: number; at: number }[];
+  removed?: { token: string; at: number; until: number }[];
+}
+export declare function createIdentityList(opts?: { maxEntries?: number; maxTtlSeconds?: number; defaultTtlSeconds?: number; orgId?: string; orderKey?: string; originId?: string; now?: () => number }): IdentityList;
 export declare function isIdentityToken(t: unknown): boolean;
 export declare const IDENTITY_LIST_FORMAT: string;
 export declare const IDENTITY_LIST_LIMITS: { readonly [k: string]: unknown };

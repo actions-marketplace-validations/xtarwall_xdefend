@@ -36,7 +36,7 @@ test("caught in-app, refused at the front door; another identity on the same IP 
   const list = createIdentityList();
   const canary = "ck_cross_guard_canary_1";
   const app = createLiveGuard({ mode: "block", decoys: createDecoyGuard({ canaries: [{ decoyId: "k", sha256: await canarySha256(canary) }] }),
-    identityList: list, quarantine: { seconds: 600 }, eventIdentity: (i) => ({ kind: "session", hash: hash(i.headers["x-session"]), hash_key_id: "k1" }), hints: false });
+    identityList: list, quarantine: { seconds: 600 }, quarantineIdentity: (i) => ({ kind: "session", hash: hash(i.headers["x-session"]), hash_key_id: "k1" }), hints: false });
   const d = await app.decide({ method: "GET", url: "/api", headers: { "x-session": "A", authorization: `Bearer ${canary}` }, ip: "127.0.0.1" });
   assert.equal(d.respond.status, 401);
   const up = await upstream();
@@ -50,6 +50,13 @@ test("caught in-app, refused at the front door; another identity on the same IP 
   other.load(JSON.parse(JSON.stringify(list.snapshot())));
   const port2 = await frontDoor(up, { identityList: other, identityOf });
   assert.equal(await get(port2, "A"), 403);
+  // the owner releases A on the in-app list: the other process honours the release, and the old copy never revives it
+  const stale = JSON.parse(JSON.stringify(list.snapshot()));
+  list.remove(hash("A"));
+  other.load(JSON.parse(JSON.stringify(list.snapshot())));
+  assert.equal(await get(port2, "A"), 200);
+  other.load(stale);
+  assert.equal(await get(port2, "A"), 200, "a stale snapshot never brings a released identity back");
   // default off: the same front door with no list forwards A
   const port3 = await frontDoor(up, { identityOf });
   assert.equal(await get(port3, "A"), 200);

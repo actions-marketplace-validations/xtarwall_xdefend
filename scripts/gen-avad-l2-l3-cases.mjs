@@ -18,7 +18,8 @@ const ORDER_KEY = "test-order-key-not-a-secret-0001";
 const T0 = 1_767_000_000_000;  // ms epoch, the fake clock's start
 const ID = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 
-const TOKENS = [A, "A".repeat(64), "a".repeat(63), "a".repeat(65), "g".repeat(64), "", "user@example.com", " " + "a".repeat(63), "0123456789abcdef".repeat(4)];
+const TOKENS = [A, "A".repeat(64), "a".repeat(63), "a".repeat(65), "g".repeat(64), "", "user@example.com", " " + "a".repeat(63), "0123456789abcdef".repeat(4), A + "\n", "\n" + A, A.slice(0, 63) + "\u0661"];
+const PEER = "peer-1", FMT = IDENTITY_LIST_FORMAT;
 
 // list sequences on ONE list with a fake clock; each step is { at (ms after T0), op, args } and gets its expected result
 const SEQUENCES = [
@@ -35,19 +36,51 @@ const SEQUENCES = [
   { id: "seq-remove-is-release", opts: {}, steps: [
     { at: 0, op: "add", args: [A] }, { at: 0, op: "remove", args: [A] }, { at: 0, op: "has", args: [A] }] },
   { id: "seq-snapshot-load", opts: { maxTtlSeconds: 3600 }, steps: [
-    { at: 0, op: "load", args: [{ format: IDENTITY_LIST_FORMAT, entries: [{ token: A, expires: T0 + 1000 }, { token: "bad", expires: T0 + 9e9 }, { token: B, expires: T0 - 1 }, { token: C, expires: T0 + 9e9 }] }] },
-    { at: 0, op: "has", args: [A] }, { at: 0, op: "has", args: [B] }, { at: 3_599_999, op: "has", args: [C] }, { at: 3_600_000, op: "has", args: [C] },
-    { at: 0, op: "snapshot", args: [] }] },
+    { at: 0, op: "load", args: [{ format: IDENTITY_LIST_FORMAT, entries: [{ token: A, expires: T0 + 1000, at: T0 }, { token: "bad", expires: T0 + 9e9, at: T0 }, { token: B, expires: T0 - 1, at: T0 }, { token: C, expires: T0 + 9e9, at: T0 }, { token: D, expires: T0 + 9e9 }], origin: PEER }] },
+    { at: 0, op: "has", args: [A] }, { at: 0, op: "has", args: [B] }, { at: 0, op: "has", args: [D] }, { at: 3_599_999, op: "has", args: [C] }, { at: 3_600_000, op: "has", args: [C] },
+    { at: 0, op: "add", args: [D, 60] }, { at: 0, op: "snapshot", args: [] }] },
   { id: "seq-load-bad-format-throws", opts: {}, steps: [
     { at: 0, op: "add", args: [A] }, { at: 0, op: "load", args: [{ format: "other/1", entries: [] }] }, { at: 0, op: "has", args: [A] }] },
   { id: "seq-load-keeps-local", opts: {}, steps: [
-    { at: 0, op: "add", args: [A] }, { at: 0, op: "load", args: [{ format: IDENTITY_LIST_FORMAT, entries: [{ token: B, expires: T0 + 5000 }] }] },
-    { at: 0, op: "load", args: [{ format: IDENTITY_LIST_FORMAT, entries: [] }] }, { at: 0, op: "has", args: [A] }, { at: 0, op: "has", args: [B] }] },
+    { at: 0, op: "add", args: [A] }, { at: 0, op: "load", args: [{ format: IDENTITY_LIST_FORMAT, origin: PEER, entries: [{ token: B, expires: T0 + 5000, at: T0 }] }] },
+    { at: 0, op: "load", args: [{ format: IDENTITY_LIST_FORMAT, origin: PEER, entries: [] }] }, { at: 0, op: "has", args: [A] }, { at: 0, op: "has", args: [B] }] },
+  // W13M-2 (AUTO-SEC-W13M 3): provenance, tombstones, one slot per origin; strict ttl; expiresAt
+  { id: "seq-load-needs-origin", opts: {}, steps: [
+    { at: 0, op: "load", args: [{ format: FMT, entries: [{ token: A, expires: T0 + 5000, at: T0 }] }] }, { at: 0, op: "has", args: [A] },
+    { at: 0, op: "load", args: [{ format: FMT, origin: "bad origin!", entries: [] }] }, { at: 0, op: "load", args: [{ format: FMT, origin: PEER, entries: [], removed: {} }] }] },
+  { id: "seq-remove-writes-tombstone", opts: { maxTtlSeconds: 600, defaultTtlSeconds: 300 }, steps: [
+    { at: 0, op: "add", args: [A] }, { at: 1000, op: "remove", args: [A] }, { at: 1000, op: "remove", args: [B] }, { at: 1000, op: "remove", args: ["raw"] },
+    { at: 1000, op: "snapshot", args: [] }, { at: 300_000, op: "snapshot", args: [] }, { at: 601_000, op: "snapshot", args: [] }] },
+  { id: "seq-stale-snapshot-never-revives", opts: { maxTtlSeconds: 3600 }, steps: [
+    { at: 0, op: "load", args: [{ format: FMT, origin: PEER, entries: [{ token: A, expires: T0 + 600_000, at: T0 }] }] }, { at: 0, op: "has", args: [A] },
+    { at: 1000, op: "remove", args: [A] },
+    { at: 2000, op: "load", args: [{ format: FMT, origin: PEER, entries: [{ token: A, expires: T0 + 600_000, at: T0 }] }] }, { at: 2000, op: "has", args: [A] },
+    { at: 3000, op: "load", args: [{ format: FMT, origin: PEER, entries: [{ token: A, expires: T0 + 600_000, at: T0 + 2500 }] }] }, { at: 3000, op: "has", args: [A] }] },
+  { id: "seq-peer-release-honoured", opts: {}, steps: [
+    { at: 0, op: "add", args: [A] }, { at: 0, op: "add", args: [B] },
+    { at: 1000, op: "load", args: [{ format: FMT, origin: PEER, entries: [], removed: [{ token: A, at: T0 + 500, until: T0 + 60_000 }, { token: "raw", at: T0, until: T0 + 60_000 }] }] },
+    { at: 1000, op: "has", args: [A] }, { at: 1000, op: "has", args: [B] }, { at: 1000, op: "snapshot", args: [] },
+    { at: 2000, op: "add", args: [A] }, { at: 2000, op: "has", args: [A] }] },
+  { id: "seq-loaded-not-reexported", opts: {}, steps: [
+    { at: 0, op: "load", args: [{ format: FMT, origin: PEER, entries: [{ token: A, expires: T0 + 60_000, at: T0 }] }] }, { at: 0, op: "add", args: [B, 60] }, { at: 0, op: "snapshot", args: [] }] },
+  { id: "seq-two-origins", opts: {}, steps: [
+    { at: 0, op: "load", args: [{ format: FMT, origin: "p1", entries: [{ token: A, expires: T0 + 60_000, at: T0 }] }] },
+    { at: 0, op: "load", args: [{ format: FMT, origin: "p2", entries: [{ token: B, expires: T0 + 60_000, at: T0 }] }] },
+    { at: 0, op: "load", args: [{ format: FMT, origin: "p1", entries: [] }] }, { at: 0, op: "has", args: [A] }, { at: 0, op: "has", args: [B] }] },
+  { id: "seq-peer-clock-ahead", opts: {}, steps: [
+    { at: 0, op: "load", args: [{ format: FMT, origin: PEER, entries: [{ token: A, expires: T0 + 600_000, at: T0 + 300_000 }, { token: B, expires: T0 + 600_000, at: T0 + 300_001 }] }] },
+    { at: 0, op: "has", args: [A] }, { at: 0, op: "has", args: [B] }] },
+  { id: "seq-ttl-not-a-number", opts: { maxTtlSeconds: 600, defaultTtlSeconds: 60 }, steps: [
+    { at: 0, op: "add", args: [A, "500"] }, { at: 0, op: "add", args: [B, true] }, { at: 0, op: "add", args: [C, null] },
+    { at: 59_999, op: "has", args: [A] }, { at: 60_000, op: "has", args: [A] }, { at: 60_000, op: "has", args: [B] }, { at: 60_000, op: "has", args: [C] }] },
+  { id: "seq-expires-at", opts: { maxTtlSeconds: 600 }, steps: [
+    { at: 0, op: "add", args: [A, 999_999] }, { at: 0, op: "expiresAt", args: [A] }, { at: 0, op: "expiresAt", args: [B] }, { at: 600_000, op: "expiresAt", args: [A] }] },
 ];
 
 const sign = (t, body, key = ORDER_KEY) => `t=${t},v1=${createHmac("sha256", key).update(`${t}.${body}`).digest("hex")}`;
 const S0 = Math.floor(T0 / 1000);
 const body = (o) => JSON.stringify(o);
+const raw = (s) => s;
 const good = body({ orgId: ORG, issuedAt: S0, identities: [{ token: A, ttlSeconds: 120 }, { token: "raw-user-id", ttlSeconds: 120 }, { token: B, ttlSeconds: 99_999_999 }] });
 // signed-order sequences: { at, op: "order", body, header } and has checks; the list is built with ORG + ORDER_KEY
 const ORDERS = [
@@ -64,6 +97,15 @@ const ORDERS = [
     { at: 1000, op: "has", args: [A] }, { at: 1000, op: "has", args: [C] }]; })() },
   { id: "order-bad-header", steps: [{ at: 0, op: "order", body: good, header: "v1=00" }, { at: 0, op: "order", body: good, header: `t=${S0},v1=${"0".repeat(63)}` }] },
   { id: "order-not-json", steps: [{ at: 0, op: "order", body: "{not json", header: sign(S0, "{not json") }] },
+  // W13M-2 hardening: ports must not accept what JavaScript refuses (or the reverse)
+  { id: "order-unicode-digits", steps: [{ at: 0, op: "order", body: good, header: sign(String(S0).replace(/[0-9]/g, (d) => String.fromCharCode(0x0660 + Number(d))), good) }] },
+  { id: "order-header-trailing-newline", steps: [{ at: 0, op: "order", body: good, header: sign(S0, good) + "\n" }, { at: 0, op: "has", args: [A] }] },
+  { id: "order-issued-true", steps: (() => { const b = raw(`{"orgId":"${ORG}","issuedAt":true,"identities":[]}`); return [{ at: 0, op: "order", body: b, header: sign(S0, b) }]; })() },
+  { id: "order-issued-string", steps: (() => { const b = body({ orgId: ORG, issuedAt: String(S0), identities: [] }); return [{ at: 0, op: "order", body: b, header: sign(S0, b) }]; })() },
+  { id: "order-issued-float-literal", steps: (() => { const b = raw(`{"orgId":"${ORG}","issuedAt":${S0}.0,"identities":[{"token":"${A}"}]}`); return [{ at: 0, op: "order", body: b, header: sign(S0, b) }, { at: 0, op: "has", args: [A] }]; })() },
+  { id: "order-ttl-not-a-number", steps: (() => { const b = body({ orgId: ORG, issuedAt: S0, identities: [{ token: A, ttlSeconds: "120" }, { token: B, ttlSeconds: true }] }); return [
+    { at: 0, op: "order", body: b, header: sign(S0, b) }, { at: 3_599_999, op: "has", args: [A] }, { at: 3_600_000, op: "has", args: [A] }, { at: 3_600_000, op: "has", args: [B] }]; })() },
+  { id: "order-over-a-release", steps: [{ at: 0, op: "add", args: [A] }, { at: 0, op: "remove", args: [A] }, { at: 0, op: "order", body: good, header: sign(S0, good) }, { at: 0, op: "has", args: [A] }] },
 ];
 
 // response events -> AVAD (class response); opts.id pins the event id
@@ -85,6 +127,7 @@ async function runSteps(list, clock, steps) {
     else if (s.op === "remove") result = list.remove(...s.args);
     else if (s.op === "size") result = list.size;
     else if (s.op === "snapshot") result = list.snapshot();
+    else if (s.op === "expiresAt") result = list.expiresAt(...s.args);
     else if (s.op === "load") { try { result = list.load(...s.args); } catch { result = "throws"; } }
     else if (s.op === "order") result = await list.applySignedOrder(s.body, s.header);
     out.push({ ...s, expect: result });
@@ -96,13 +139,14 @@ export async function buildCases() {
   const sequences = [];
   for (const q of SEQUENCES) {
     const clock = { t: T0 };
-    const list = createIdentityList({ ...q.opts, now: () => clock.t });
-    sequences.push({ id: q.id, options: q.opts, steps: await runSteps(list, clock, q.steps) });
+    const opts = { originId: "list-under-test", ...q.opts };
+    const list = createIdentityList({ ...opts, now: () => clock.t });
+    sequences.push({ id: q.id, options: opts, steps: await runSteps(list, clock, q.steps) });
   }
   const orders = [];
   for (const q of ORDERS) {
     const clock = { t: T0 };
-    const opts = { orgId: ORG, orderKey: ORDER_KEY, maxTtlSeconds: 86_400 };
+    const opts = { originId: "list-under-test", orgId: ORG, orderKey: ORDER_KEY, maxTtlSeconds: 86_400 };
     const list = createIdentityList({ ...opts, now: () => clock.t });
     orders.push({ id: q.id, options: opts, steps: await runSteps(list, clock, q.steps) });
   }

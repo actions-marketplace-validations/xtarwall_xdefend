@@ -14,6 +14,8 @@ const KEY = "id-key-for-tests";
 const hash = (v) => createHmac("sha256", KEY).update(v).digest("hex");
 const eventIdentity = (info) => { const s = info.headers["x-session"]; return s ? { kind: "session", hash: hash(s), hash_key_id: "k1" } : null; };
 const identityOf = (info) => { const s = info.headers["x-session"]; return s ? hash(s) : null; };
+// the quarantine hook: the keyed hash of the (server-verified) session credential, never a client-nameable id
+const quarantineIdentity = eventIdentity;
 const SCRIPT = { "sec-fetch-site": "same-origin", "sec-fetch-mode": "cors", "sec-fetch-dest": "empty" };
 
 test("the shared vectors are what identity-list.js and avad.js produce (generator --check)", async () => {
@@ -30,12 +32,12 @@ test("response events map to AVAD class response with action.taken and action.mo
   assert.equal(c.responses.find((r) => r.id === "resp-unknown-action").avad.class, "context");
 });
 
-async function setup({ quarantine = true, mode = "block", list } = {}) {
+async function setup({ quarantine = true, mode = "block", list, extra = {} } = {}) {
   const canary = "ck_test_canary_value_123";
   const decoys = createDecoyGuard({ routes: [{ decoyId: "old-admin", path: "/admin-old" }], canaries: [{ decoyId: "key", sha256: await canarySha256(canary) }] });
   const ids = list ?? createIdentityList();
   const events = [];
-  const g = createLiveGuard({ mode, decoys, identityList: ids, identityOf, eventIdentity, ...(quarantine ? { quarantine } : {}), onEvent: (e) => events.push(e), hints: false });
+  const g = createLiveGuard({ mode, decoys, identityList: ids, identityOf, eventIdentity, ...(quarantine ? { quarantine, quarantineIdentity } : {}), onEvent: (e) => events.push(e), hints: false, ...extra });
   return { g, ids, events, canary };
 }
 
@@ -78,7 +80,9 @@ test("a canary from a server-side client quarantines; observe mode never does", 
 test("misconfiguration is refused loudly at build time", () => {
   assert.throws(() => createLiveGuard({ identityList: {} }), /identityList/);
   assert.throws(() => createLiveGuard({ quarantine: true }), /identityList/);
-  assert.throws(() => createLiveGuard({ quarantine: true, identityList: createIdentityList() }), /eventIdentity/);
+  assert.throws(() => createLiveGuard({ quarantine: true, identityList: createIdentityList() }), /quarantineIdentity/);
+  // eventIdentity alone never quarantines (it may hash a client-sent id for telemetry): refused at build time
+  assert.throws(() => createLiveGuard({ quarantine: true, identityList: createIdentityList(), eventIdentity }), /quarantineIdentity/);
 });
 
 test("a throwing list fails open (request passes, onError told)", async () => {
@@ -101,4 +105,133 @@ test("contain actions are told as response events (owner alert on every action)"
   const taken = events.filter((e) => e.type === "response").map((e) => e.action).sort();
   assert.deepEqual(taken, ["key_rotate", "session_kill"]);
   for (const e of events.filter((x) => x.type === "response")) { const a = toAvad(e); assert.equal(a.class, "response"); assert.equal(a.identity.hash, hash("s-A")); }
+});
+
+// ---- W13M-2: AUTO-SEC-W13M 1-3 and the three LOWs ----
+
+test("AUTO-SEC 1: local observe + a console that switches to block never quarantines (told once at build)", async () => {
+  const errs = [];
+  let sink = null;
+  const rep = { attach: (x) => { sink = x; }, event: () => undefined, tick: () => undefined, pull: () => null, drain: async () => {} };
+  const { g, ids } = await setup({ mode: "observe", extra: { reporter: rep, onError: (e) => errs.push(e) } });
+  assert.match(String(errs[0]?.message), /quarantine is configured but off/);
+  sink.apply({ mode: "block" });
+  assert.equal(g.mode(), "block");
+  await g.decide({ method: "GET", url: "/admin-old", headers: { "x-session": "s-A", ...SCRIPT }, ip: "198.51.100.10" });
+  assert.equal(ids.size, 0);
+  // allowBlock: false is off too
+  const e2 = [];
+  await setup({ extra: { allowBlock: false, onError: (e) => e2.push(e) } });
+  assert.match(String(e2[0]?.message), /quarantine is configured but off/);
+});
+
+test("AUTO-SEC 2: the list gets quarantineIdentity's verified hash, never eventIdentity's client-named id", async () => {
+  const decoys = createDecoyGuard({ routes: [{ decoyId: "old-admin", path: "/admin-old" }] });
+  const ids = createIdentityList();
+  const events = [];
+  const named = (info) => ({ kind: "user", hash: hash(`user:${info.headers["x-user"]}`), hash_key_id: "k1" });  // client-sent
+  const verified = (info) => ({ kind: "session", hash: hash(`sess:${info.headers["x-session"]}`), hash_key_id: "k1" });
+  const g = createLiveGuard({ mode: "block", decoys, identityList: ids, eventIdentity: named, quarantine: true, quarantineIdentity: verified, onEvent: (e) => events.push(e), hints: false });
+  await g.decide({ method: "GET", url: "/admin-old", headers: { "x-user": "victim", "x-session": "attacker", ...SCRIPT }, ip: "198.51.100.11" });
+  assert.equal(ids.has(hash("user:victim")), false, "the named victim is never listed");
+  assert.equal(ids.has(hash("sess:attacker")), true);
+  const resp = events.find((e) => e.type === "response" && e.action === "identity_quarantine");
+  assert.equal(resp.identity.hash, hash("sess:attacker"), "the event names the exact token put on the list");
+  // a malformed or async answer quarantines nothing (onError told)
+  const errs = [];
+  const g2 = createLiveGuard({ mode: "block", decoys, identityList: ids, quarantine: true, quarantineIdentity: () => hash("x"), onError: (e) => errs.push(e), hints: false });
+  await g2.decide({ method: "GET", url: "/admin-old", headers: { ...SCRIPT }, ip: "198.51.100.12" });
+  assert.equal(ids.has(hash("x")), false);
+  assert.match(String(errs.at(-1)?.message), /quarantineIdentity must return/);
+});
+
+const T = (c) => c.repeat(64);
+function clockList(opts = {}) { const clock = { t: 1_767_000_000_000 }; const l = createIdentityList({ ...opts, now: () => clock.t }); return { l, clock }; }
+
+test("AUTO-SEC 3: a snapshot exports only this list's own catches, with origin and catch time", () => {
+  const { l: a } = clockList({ originId: "proc-a" });
+  const { l: b } = clockList({ originId: "proc-b" });
+  a.add(T("a"));
+  b.load(a.snapshot());
+  assert.equal(b.has(T("a")), true);
+  b.add(T("b"));
+  const s = b.snapshot();
+  assert.equal(s.origin, "proc-b");
+  assert.deepEqual(s.entries.map((e) => e.token), [T("b")], "a loaded entry is never re-exported");
+  assert.equal(typeof s.entries[0].at, "number");
+});
+
+test("AUTO-SEC 3: remove() leaves a bounded tombstone; a stale snapshot never brings the identity back", () => {
+  const { l: a, clock: ca } = clockList({ originId: "proc-a", maxTtlSeconds: 600, defaultTtlSeconds: 300 });
+  const { l: b, clock: cb } = clockList({ originId: "proc-b", maxTtlSeconds: 600 });
+  a.add(T("a"));
+  const stale = a.snapshot();
+  b.load(stale);
+  ca.t += 1000; cb.t += 1000;
+  b.remove(T("a"));                               // the owner releases it on B
+  assert.equal(b.has(T("a")), false);
+  b.load(stale);                                  // A's old copy arrives again
+  assert.equal(b.has(T("a")), false, "a release is not undone by a stale snapshot");
+  const bs = b.snapshot();
+  assert.deepEqual(bs.removed.map((r) => r.token), [T("a")]);
+  assert.ok(bs.removed[0].until <= cb.t + 600_000, "the tombstone is bounded by maxTtlSeconds");
+  a.load(bs);                                     // A honours B's release of its own catch
+  assert.equal(a.has(T("a")), false);
+  assert.deepEqual(a.snapshot().entries, []);
+  ca.t += 1000; cb.t += 1000;
+  a.add(T("a"));                                  // a NEW catch after the release is new evidence
+  b.load(a.snapshot());
+  assert.equal(b.has(T("a")), true);
+  // the tombstone lapses when the removed entry would have expired
+  const { l: c, clock: cc } = clockList({ originId: "proc-c", defaultTtlSeconds: 60 });
+  c.add(T("c")); c.remove(T("c"));
+  cc.t += 60_000;
+  assert.deepEqual(c.snapshot().removed, []);
+});
+
+test("AUTO-SEC 3: loads from two origins keep each other's entries; a signed console order is applied over a tombstone", async () => {
+  const { l } = clockList({ originId: "me" });
+  const { l: p1 } = clockList({ originId: "p1" }); const { l: p2 } = clockList({ originId: "p2" });
+  p1.add(T("1")); p2.add(T("2"));
+  l.load(p1.snapshot()); l.load(p2.snapshot());
+  assert.equal(l.has(T("1")) && l.has(T("2")), true);
+  l.load({ ...p1.snapshot(), entries: [] });
+  assert.equal(l.has(T("1")), false); assert.equal(l.has(T("2")), true);
+  assert.throws(() => l.load({ format: "xdefend-identity-list/1", entries: [] }), /origin/);
+});
+
+test("LOW: a response event goes out only after the hook succeeded (failed or timed-out hook: none)", async () => {
+  const canary = "ck_test_canary_value_789";
+  const decoys = createDecoyGuard({ canaries: [{ decoyId: "key", sha256: await canarySha256(canary) }] });
+  for (const [label, onRotate] of [["throws", () => { throw new Error("rotate down"); }], ["rejects", async () => { throw new Error("no"); }], ["times out", () => new Promise(() => {})]]) {
+    const events = [];
+    const g = createLiveGuard({ mode: "block", contain: true, decoys, onEvent: (e) => events.push(e), onError: () => {}, hints: false,
+      trap: { keys: { key: "stripe-live" }, onRotate, hookTimeoutMs: 20 } });
+    const d = await g.decide({ method: "GET", url: "/v1/x", headers: { authorization: `Bearer ${canary}` }, ip: "198.51.100.20" });
+    await Promise.all(d.tasks);
+    assert.equal(events.filter((e) => e.type === "response").length, 0, label);
+  }
+});
+
+test("LOW: the quarantine event's expires is what the list really keeps (capped at its maxTtlSeconds)", async () => {
+  const list = createIdentityList({ maxTtlSeconds: 600 });
+  const { g, events } = await setup({ quarantine: { seconds: 86_400 }, list });
+  const t0 = Date.now();
+  await g.decide({ method: "GET", url: "/admin-old", headers: { "x-session": "s-A", ...SCRIPT }, ip: "198.51.100.21" });
+  const resp = events.find((e) => e.action === "identity_quarantine");
+  assert.ok(resp.expires <= Date.now() + 600_000 && resp.expires >= t0 + 599_000, String(resp.expires - t0));
+  assert.equal(resp.expires, list.expiresAt(hash("s-A")));
+});
+
+test("LOW: a honey read by a same-origin script quarantines that identity (block mode only)", async () => {
+  const decoys = createDecoyGuard({ records: [{ decoyId: "honey-user", ref: "user:9999" }] });
+  const ids = createIdentityList();
+  const g = createLiveGuard({ mode: "block", decoys, identityList: ids, quarantine: true, quarantineIdentity, hints: false });
+  const r = g.honeyRead("user:9999", { method: "GET", url: "/api/users/9999", headers: { "x-session": "reader", ...SCRIPT } }, { ip: "198.51.100.22" });
+  assert.equal(r.decoyId, "honey-user");
+  assert.equal(ids.has(hash("reader")), true);
+  const ids2 = createIdentityList();
+  const o = createLiveGuard({ mode: "observe", decoys, identityList: ids2, quarantine: true, quarantineIdentity, onError: () => {}, hints: false });
+  o.honeyRead("user:9999", { method: "GET", url: "/api/users/9999", headers: { "x-session": "reader", ...SCRIPT } }, { ip: "198.51.100.22" });
+  assert.equal(ids2.size, 0);
 });

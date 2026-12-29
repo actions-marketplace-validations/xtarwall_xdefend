@@ -39,12 +39,25 @@
     {
       "token": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
       "accepted": true
+    },
+    {
+      "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+      "accepted": false
+    },
+    {
+      "token": "\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "accepted": false
+    },
+    {
+      "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa١",
+      "accepted": false
     }
   ],
   "sequences": [
     {
       "id": "seq-add-has-expire",
       "options": {
+        "originId": "list-under-test",
         "maxTtlSeconds": 600,
         "defaultTtlSeconds": 60
       },
@@ -100,6 +113,7 @@
     {
       "id": "seq-ttl-capped",
       "options": {
+        "originId": "list-under-test",
         "maxTtlSeconds": 600
       },
       "steps": [
@@ -132,7 +146,9 @@
     },
     {
       "id": "seq-raw-identity-refused",
-      "options": {},
+      "options": {
+        "originId": "list-under-test"
+      },
       "steps": [
         {
           "at": 0,
@@ -161,6 +177,7 @@
     {
       "id": "seq-cap-evicts-soonest",
       "options": {
+        "originId": "list-under-test",
         "maxEntries": 2,
         "maxTtlSeconds": 3600
       },
@@ -226,7 +243,9 @@
     },
     {
       "id": "seq-remove-is-release",
-      "options": {},
+      "options": {
+        "originId": "list-under-test"
+      },
       "steps": [
         {
           "at": 0,
@@ -257,6 +276,7 @@
     {
       "id": "seq-snapshot-load",
       "options": {
+        "originId": "list-under-test",
         "maxTtlSeconds": 3600
       },
       "steps": [
@@ -269,21 +289,30 @@
               "entries": [
                 {
                   "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                  "expires": 1767000001000
+                  "expires": 1767000001000,
+                  "at": 1767000000000
                 },
                 {
                   "token": "bad",
-                  "expires": 1776000000000
+                  "expires": 1776000000000,
+                  "at": 1767000000000
                 },
                 {
                   "token": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                  "expires": 1766999999999
+                  "expires": 1766999999999,
+                  "at": 1767000000000
                 },
                 {
                   "token": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                  "expires": 1776000000000,
+                  "at": 1767000000000
+                },
+                {
+                  "token": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
                   "expires": 1776000000000
                 }
-              ]
+              ],
+              "origin": "peer-1"
             }
           ],
           "expect": 2
@@ -305,6 +334,14 @@
           "expect": false
         },
         {
+          "at": 0,
+          "op": "has",
+          "args": [
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+          ],
+          "expect": false
+        },
+        {
           "at": 3599999,
           "op": "has",
           "args": [
@@ -322,23 +359,37 @@
         },
         {
           "at": 0,
+          "op": "add",
+          "args": [
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            60
+          ],
+          "expect": true
+        },
+        {
+          "at": 0,
           "op": "snapshot",
           "args": [],
           "expect": {
             "format": "xdefend-identity-list/1",
+            "origin": "list-under-test",
             "entries": [
               {
-                "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "expires": 1767000001000
+                "token": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                "expires": 1767000060000,
+                "at": 1767000000000
               }
-            ]
+            ],
+            "removed": []
           }
         }
       ]
     },
     {
       "id": "seq-load-bad-format-throws",
-      "options": {},
+      "options": {
+        "originId": "list-under-test"
+      },
       "steps": [
         {
           "at": 0,
@@ -371,7 +422,9 @@
     },
     {
       "id": "seq-load-keeps-local",
-      "options": {},
+      "options": {
+        "originId": "list-under-test"
+      },
       "steps": [
         {
           "at": 0,
@@ -387,10 +440,12 @@
           "args": [
             {
               "format": "xdefend-identity-list/1",
+              "origin": "peer-1",
               "entries": [
                 {
                   "token": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                  "expires": 1767000005000
+                  "expires": 1767000005000,
+                  "at": 1767000000000
                 }
               ]
             }
@@ -403,6 +458,7 @@
           "args": [
             {
               "format": "xdefend-identity-list/1",
+              "origin": "peer-1",
               "entries": []
             }
           ],
@@ -425,12 +481,637 @@
           "expect": false
         }
       ]
+    },
+    {
+      "id": "seq-load-needs-origin",
+      "options": {
+        "originId": "list-under-test"
+      },
+      "steps": [
+        {
+          "at": 0,
+          "op": "load",
+          "args": [
+            {
+              "format": "xdefend-identity-list/1",
+              "entries": [
+                {
+                  "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "expires": 1767000005000,
+                  "at": 1767000000000
+                }
+              ]
+            }
+          ],
+          "expect": "throws"
+        },
+        {
+          "at": 0,
+          "op": "has",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": false
+        },
+        {
+          "at": 0,
+          "op": "load",
+          "args": [
+            {
+              "format": "xdefend-identity-list/1",
+              "origin": "bad origin!",
+              "entries": []
+            }
+          ],
+          "expect": "throws"
+        },
+        {
+          "at": 0,
+          "op": "load",
+          "args": [
+            {
+              "format": "xdefend-identity-list/1",
+              "origin": "peer-1",
+              "entries": [],
+              "removed": {}
+            }
+          ],
+          "expect": "throws"
+        }
+      ]
+    },
+    {
+      "id": "seq-remove-writes-tombstone",
+      "options": {
+        "originId": "list-under-test",
+        "maxTtlSeconds": 600,
+        "defaultTtlSeconds": 300
+      },
+      "steps": [
+        {
+          "at": 0,
+          "op": "add",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": true
+        },
+        {
+          "at": 1000,
+          "op": "remove",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": true
+        },
+        {
+          "at": 1000,
+          "op": "remove",
+          "args": [
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          ],
+          "expect": false
+        },
+        {
+          "at": 1000,
+          "op": "remove",
+          "args": [
+            "raw"
+          ],
+          "expect": false
+        },
+        {
+          "at": 1000,
+          "op": "snapshot",
+          "args": [],
+          "expect": {
+            "format": "xdefend-identity-list/1",
+            "origin": "list-under-test",
+            "entries": [],
+            "removed": [
+              {
+                "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "at": 1767000001000,
+                "until": 1767000300000
+              },
+              {
+                "token": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "at": 1767000001000,
+                "until": 1767000601000
+              }
+            ]
+          }
+        },
+        {
+          "at": 300000,
+          "op": "snapshot",
+          "args": [],
+          "expect": {
+            "format": "xdefend-identity-list/1",
+            "origin": "list-under-test",
+            "entries": [],
+            "removed": [
+              {
+                "token": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "at": 1767000001000,
+                "until": 1767000601000
+              }
+            ]
+          }
+        },
+        {
+          "at": 601000,
+          "op": "snapshot",
+          "args": [],
+          "expect": {
+            "format": "xdefend-identity-list/1",
+            "origin": "list-under-test",
+            "entries": [],
+            "removed": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "seq-stale-snapshot-never-revives",
+      "options": {
+        "originId": "list-under-test",
+        "maxTtlSeconds": 3600
+      },
+      "steps": [
+        {
+          "at": 0,
+          "op": "load",
+          "args": [
+            {
+              "format": "xdefend-identity-list/1",
+              "origin": "peer-1",
+              "entries": [
+                {
+                  "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "expires": 1767000600000,
+                  "at": 1767000000000
+                }
+              ]
+            }
+          ],
+          "expect": 1
+        },
+        {
+          "at": 0,
+          "op": "has",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": true
+        },
+        {
+          "at": 1000,
+          "op": "remove",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": true
+        },
+        {
+          "at": 2000,
+          "op": "load",
+          "args": [
+            {
+              "format": "xdefend-identity-list/1",
+              "origin": "peer-1",
+              "entries": [
+                {
+                  "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "expires": 1767000600000,
+                  "at": 1767000000000
+                }
+              ]
+            }
+          ],
+          "expect": 0
+        },
+        {
+          "at": 2000,
+          "op": "has",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": false
+        },
+        {
+          "at": 3000,
+          "op": "load",
+          "args": [
+            {
+              "format": "xdefend-identity-list/1",
+              "origin": "peer-1",
+              "entries": [
+                {
+                  "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "expires": 1767000600000,
+                  "at": 1767000002500
+                }
+              ]
+            }
+          ],
+          "expect": 1
+        },
+        {
+          "at": 3000,
+          "op": "has",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": true
+        }
+      ]
+    },
+    {
+      "id": "seq-peer-release-honoured",
+      "options": {
+        "originId": "list-under-test"
+      },
+      "steps": [
+        {
+          "at": 0,
+          "op": "add",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": true
+        },
+        {
+          "at": 0,
+          "op": "add",
+          "args": [
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          ],
+          "expect": true
+        },
+        {
+          "at": 1000,
+          "op": "load",
+          "args": [
+            {
+              "format": "xdefend-identity-list/1",
+              "origin": "peer-1",
+              "entries": [],
+              "removed": [
+                {
+                  "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "at": 1767000000500,
+                  "until": 1767000060000
+                },
+                {
+                  "token": "raw",
+                  "at": 1767000000000,
+                  "until": 1767000060000
+                }
+              ]
+            }
+          ],
+          "expect": 0
+        },
+        {
+          "at": 1000,
+          "op": "has",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": false
+        },
+        {
+          "at": 1000,
+          "op": "has",
+          "args": [
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          ],
+          "expect": true
+        },
+        {
+          "at": 1000,
+          "op": "snapshot",
+          "args": [],
+          "expect": {
+            "format": "xdefend-identity-list/1",
+            "origin": "list-under-test",
+            "entries": [
+              {
+                "token": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "expires": 1767003600000,
+                "at": 1767000000000
+              }
+            ],
+            "removed": []
+          }
+        },
+        {
+          "at": 2000,
+          "op": "add",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": true
+        },
+        {
+          "at": 2000,
+          "op": "has",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": true
+        }
+      ]
+    },
+    {
+      "id": "seq-loaded-not-reexported",
+      "options": {
+        "originId": "list-under-test"
+      },
+      "steps": [
+        {
+          "at": 0,
+          "op": "load",
+          "args": [
+            {
+              "format": "xdefend-identity-list/1",
+              "origin": "peer-1",
+              "entries": [
+                {
+                  "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "expires": 1767000060000,
+                  "at": 1767000000000
+                }
+              ]
+            }
+          ],
+          "expect": 1
+        },
+        {
+          "at": 0,
+          "op": "add",
+          "args": [
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            60
+          ],
+          "expect": true
+        },
+        {
+          "at": 0,
+          "op": "snapshot",
+          "args": [],
+          "expect": {
+            "format": "xdefend-identity-list/1",
+            "origin": "list-under-test",
+            "entries": [
+              {
+                "token": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "expires": 1767000060000,
+                "at": 1767000000000
+              }
+            ],
+            "removed": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "seq-two-origins",
+      "options": {
+        "originId": "list-under-test"
+      },
+      "steps": [
+        {
+          "at": 0,
+          "op": "load",
+          "args": [
+            {
+              "format": "xdefend-identity-list/1",
+              "origin": "p1",
+              "entries": [
+                {
+                  "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "expires": 1767000060000,
+                  "at": 1767000000000
+                }
+              ]
+            }
+          ],
+          "expect": 1
+        },
+        {
+          "at": 0,
+          "op": "load",
+          "args": [
+            {
+              "format": "xdefend-identity-list/1",
+              "origin": "p2",
+              "entries": [
+                {
+                  "token": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "expires": 1767000060000,
+                  "at": 1767000000000
+                }
+              ]
+            }
+          ],
+          "expect": 1
+        },
+        {
+          "at": 0,
+          "op": "load",
+          "args": [
+            {
+              "format": "xdefend-identity-list/1",
+              "origin": "p1",
+              "entries": []
+            }
+          ],
+          "expect": 0
+        },
+        {
+          "at": 0,
+          "op": "has",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": false
+        },
+        {
+          "at": 0,
+          "op": "has",
+          "args": [
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          ],
+          "expect": true
+        }
+      ]
+    },
+    {
+      "id": "seq-peer-clock-ahead",
+      "options": {
+        "originId": "list-under-test"
+      },
+      "steps": [
+        {
+          "at": 0,
+          "op": "load",
+          "args": [
+            {
+              "format": "xdefend-identity-list/1",
+              "origin": "peer-1",
+              "entries": [
+                {
+                  "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "expires": 1767000600000,
+                  "at": 1767000300000
+                },
+                {
+                  "token": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "expires": 1767000600000,
+                  "at": 1767000300001
+                }
+              ]
+            }
+          ],
+          "expect": 1
+        },
+        {
+          "at": 0,
+          "op": "has",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": true
+        },
+        {
+          "at": 0,
+          "op": "has",
+          "args": [
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          ],
+          "expect": false
+        }
+      ]
+    },
+    {
+      "id": "seq-ttl-not-a-number",
+      "options": {
+        "originId": "list-under-test",
+        "maxTtlSeconds": 600,
+        "defaultTtlSeconds": 60
+      },
+      "steps": [
+        {
+          "at": 0,
+          "op": "add",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "500"
+          ],
+          "expect": true
+        },
+        {
+          "at": 0,
+          "op": "add",
+          "args": [
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            true
+          ],
+          "expect": true
+        },
+        {
+          "at": 0,
+          "op": "add",
+          "args": [
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            null
+          ],
+          "expect": true
+        },
+        {
+          "at": 59999,
+          "op": "has",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": true
+        },
+        {
+          "at": 60000,
+          "op": "has",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": false
+        },
+        {
+          "at": 60000,
+          "op": "has",
+          "args": [
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          ],
+          "expect": false
+        },
+        {
+          "at": 60000,
+          "op": "has",
+          "args": [
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          ],
+          "expect": false
+        }
+      ]
+    },
+    {
+      "id": "seq-expires-at",
+      "options": {
+        "originId": "list-under-test",
+        "maxTtlSeconds": 600
+      },
+      "steps": [
+        {
+          "at": 0,
+          "op": "add",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            999999
+          ],
+          "expect": true
+        },
+        {
+          "at": 0,
+          "op": "expiresAt",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": 1767000600000
+        },
+        {
+          "at": 0,
+          "op": "expiresAt",
+          "args": [
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          ],
+          "expect": null
+        },
+        {
+          "at": 600000,
+          "op": "expiresAt",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": null
+        }
+      ]
     }
   ],
   "orders": [
     {
       "id": "order-good",
       "options": {
+        "originId": "list-under-test",
         "orgId": "org-test-1",
         "orderKey": "test-order-key-not-a-secret-0001",
         "maxTtlSeconds": 86400
@@ -489,6 +1170,7 @@
     {
       "id": "order-bad-signature",
       "options": {
+        "originId": "list-under-test",
         "orgId": "org-test-1",
         "orderKey": "test-order-key-not-a-secret-0001",
         "maxTtlSeconds": 86400
@@ -517,6 +1199,7 @@
     {
       "id": "order-body-changed",
       "options": {
+        "originId": "list-under-test",
         "orgId": "org-test-1",
         "orderKey": "test-order-key-not-a-secret-0001",
         "maxTtlSeconds": 86400
@@ -545,6 +1228,7 @@
     {
       "id": "order-stale",
       "options": {
+        "originId": "list-under-test",
         "orgId": "org-test-1",
         "orderKey": "test-order-key-not-a-secret-0001",
         "maxTtlSeconds": 86400
@@ -573,6 +1257,7 @@
     {
       "id": "order-future",
       "options": {
+        "originId": "list-under-test",
         "orgId": "org-test-1",
         "orderKey": "test-order-key-not-a-secret-0001",
         "maxTtlSeconds": 86400
@@ -593,6 +1278,7 @@
     {
       "id": "order-wrong-org",
       "options": {
+        "originId": "list-under-test",
         "orgId": "org-test-1",
         "orderKey": "test-order-key-not-a-secret-0001",
         "maxTtlSeconds": 86400
@@ -621,6 +1307,7 @@
     {
       "id": "order-issued-mismatch",
       "options": {
+        "originId": "list-under-test",
         "orgId": "org-test-1",
         "orderKey": "test-order-key-not-a-secret-0001",
         "maxTtlSeconds": 86400
@@ -641,6 +1328,7 @@
     {
       "id": "order-replay",
       "options": {
+        "originId": "list-under-test",
         "orgId": "org-test-1",
         "orderKey": "test-order-key-not-a-secret-0001",
         "maxTtlSeconds": 86400
@@ -671,6 +1359,7 @@
     {
       "id": "order-empty-clears-console-only",
       "options": {
+        "originId": "list-under-test",
         "orgId": "org-test-1",
         "orderKey": "test-order-key-not-a-secret-0001",
         "maxTtlSeconds": 86400
@@ -725,6 +1414,7 @@
     {
       "id": "order-bad-header",
       "options": {
+        "originId": "list-under-test",
         "orgId": "org-test-1",
         "orderKey": "test-order-key-not-a-secret-0001",
         "maxTtlSeconds": 86400
@@ -755,6 +1445,7 @@
     {
       "id": "order-not-json",
       "options": {
+        "originId": "list-under-test",
         "orgId": "org-test-1",
         "orderKey": "test-order-key-not-a-secret-0001",
         "maxTtlSeconds": 86400
@@ -769,6 +1460,217 @@
             "ok": false,
             "reason": "bad_body"
           }
+        }
+      ]
+    },
+    {
+      "id": "order-unicode-digits",
+      "options": {
+        "originId": "list-under-test",
+        "orgId": "org-test-1",
+        "orderKey": "test-order-key-not-a-secret-0001",
+        "maxTtlSeconds": 86400
+      },
+      "steps": [
+        {
+          "at": 0,
+          "op": "order",
+          "body": "{\"orgId\":\"org-test-1\",\"issuedAt\":1767000000,\"identities\":[{\"token\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"ttlSeconds\":120},{\"token\":\"raw-user-id\",\"ttlSeconds\":120},{\"token\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"ttlSeconds\":99999999}]}",
+          "header": "t=١٧٦٧٠٠٠٠٠٠,v1=5590287326beb7d79e03a09962dbbb776291fafde60d6cd67e8ace4cd72369f8",
+          "expect": {
+            "ok": false,
+            "reason": "bad_signature"
+          }
+        }
+      ]
+    },
+    {
+      "id": "order-header-trailing-newline",
+      "options": {
+        "originId": "list-under-test",
+        "orgId": "org-test-1",
+        "orderKey": "test-order-key-not-a-secret-0001",
+        "maxTtlSeconds": 86400
+      },
+      "steps": [
+        {
+          "at": 0,
+          "op": "order",
+          "body": "{\"orgId\":\"org-test-1\",\"issuedAt\":1767000000,\"identities\":[{\"token\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"ttlSeconds\":120},{\"token\":\"raw-user-id\",\"ttlSeconds\":120},{\"token\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"ttlSeconds\":99999999}]}",
+          "header": "t=1767000000,v1=358000e9a4aa96669a17a58eb50e2b63ce9c099848a5936e67746bbf2cfd8f77\n",
+          "expect": {
+            "ok": true,
+            "applied": 2
+          }
+        },
+        {
+          "at": 0,
+          "op": "has",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": true
+        }
+      ]
+    },
+    {
+      "id": "order-issued-true",
+      "options": {
+        "originId": "list-under-test",
+        "orgId": "org-test-1",
+        "orderKey": "test-order-key-not-a-secret-0001",
+        "maxTtlSeconds": 86400
+      },
+      "steps": [
+        {
+          "at": 0,
+          "op": "order",
+          "body": "{\"orgId\":\"org-test-1\",\"issuedAt\":true,\"identities\":[]}",
+          "header": "t=1767000000,v1=634f2506ac3f6b60496e6615556b96da3caa6a3aec603c202ac764994761835a",
+          "expect": {
+            "ok": false,
+            "reason": "bad_body"
+          }
+        }
+      ]
+    },
+    {
+      "id": "order-issued-string",
+      "options": {
+        "originId": "list-under-test",
+        "orgId": "org-test-1",
+        "orderKey": "test-order-key-not-a-secret-0001",
+        "maxTtlSeconds": 86400
+      },
+      "steps": [
+        {
+          "at": 0,
+          "op": "order",
+          "body": "{\"orgId\":\"org-test-1\",\"issuedAt\":\"1767000000\",\"identities\":[]}",
+          "header": "t=1767000000,v1=712378ca8f81cfc8a9dbd3e017606b229d0f1afb306025fc22a3f395371f8ee1",
+          "expect": {
+            "ok": false,
+            "reason": "bad_body"
+          }
+        }
+      ]
+    },
+    {
+      "id": "order-issued-float-literal",
+      "options": {
+        "originId": "list-under-test",
+        "orgId": "org-test-1",
+        "orderKey": "test-order-key-not-a-secret-0001",
+        "maxTtlSeconds": 86400
+      },
+      "steps": [
+        {
+          "at": 0,
+          "op": "order",
+          "body": "{\"orgId\":\"org-test-1\",\"issuedAt\":1767000000.0,\"identities\":[{\"token\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}]}",
+          "header": "t=1767000000,v1=5bd2273efa93159cbbaba77272b9d8877c19eb84d8c0cbd5e2876e2a0d1910e6",
+          "expect": {
+            "ok": true,
+            "applied": 1
+          }
+        },
+        {
+          "at": 0,
+          "op": "has",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": true
+        }
+      ]
+    },
+    {
+      "id": "order-ttl-not-a-number",
+      "options": {
+        "originId": "list-under-test",
+        "orgId": "org-test-1",
+        "orderKey": "test-order-key-not-a-secret-0001",
+        "maxTtlSeconds": 86400
+      },
+      "steps": [
+        {
+          "at": 0,
+          "op": "order",
+          "body": "{\"orgId\":\"org-test-1\",\"issuedAt\":1767000000,\"identities\":[{\"token\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"ttlSeconds\":\"120\"},{\"token\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"ttlSeconds\":true}]}",
+          "header": "t=1767000000,v1=409698cec38a80273768fb5f8fb04da43571998a49a8e093a13ca442b6d5f8dc",
+          "expect": {
+            "ok": true,
+            "applied": 2
+          }
+        },
+        {
+          "at": 3599999,
+          "op": "has",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": true
+        },
+        {
+          "at": 3600000,
+          "op": "has",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": false
+        },
+        {
+          "at": 3600000,
+          "op": "has",
+          "args": [
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          ],
+          "expect": false
+        }
+      ]
+    },
+    {
+      "id": "order-over-a-release",
+      "options": {
+        "originId": "list-under-test",
+        "orgId": "org-test-1",
+        "orderKey": "test-order-key-not-a-secret-0001",
+        "maxTtlSeconds": 86400
+      },
+      "steps": [
+        {
+          "at": 0,
+          "op": "add",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": true
+        },
+        {
+          "at": 0,
+          "op": "remove",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": true
+        },
+        {
+          "at": 0,
+          "op": "order",
+          "body": "{\"orgId\":\"org-test-1\",\"issuedAt\":1767000000,\"identities\":[{\"token\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"ttlSeconds\":120},{\"token\":\"raw-user-id\",\"ttlSeconds\":120},{\"token\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"ttlSeconds\":99999999}]}",
+          "header": "t=1767000000,v1=358000e9a4aa96669a17a58eb50e2b63ce9c099848a5936e67746bbf2cfd8f77",
+          "expect": {
+            "ok": true,
+            "applied": 2
+          }
+        },
+        {
+          "at": 0,
+          "op": "has",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": true
         }
       ]
     }

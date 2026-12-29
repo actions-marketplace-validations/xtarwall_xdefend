@@ -450,18 +450,24 @@ per location; the value is never stored, only its sha256. No location = exactly 
 **One identity list across guards (JavaScript package and front door, off by default).** `createIdentityList()` builds
 one list of opaque identity tokens (the 64-hex HMAC-SHA-256 that `hashIdentity` makes; a raw id or email is refused).
 Hand the SAME list to every guard you run as `identityList`, with that guard's `identityOf`: a token on it is refused
-in block mode and recorded in observe mode, like `denyList`. With `quarantine: true` (or `{ seconds }`), `eventIdentity`
-and your own `mode: "block"`, the request that itself touched a decoy route or presented a canary puts its keyed hash on
-the list, after the same browser checks the contain hooks use, so a cross-site page cannot get a real user refused.
-With `quarantine` on, `eventIdentity` MUST hash a credential the client has to hold (the session token or API key value
-itself), never an id it can name (a user id header, an unverified JWT `sub`): otherwise one anonymous request to a decoy
-could get any named user refused by every guard. `identityOf` on the refusing guards must hash the same credential.
-The list keeps its own bounds: at most `maxEntries` tokens, every entry expires and none lives past `maxTtlSeconds`.
-`snapshot()` / `load()` share it with another process through your own storage. `applySignedOrder(body, header)`: your
+in block mode and recorded in observe mode, like `denyList`. With `quarantine: true` (or `{ seconds }`), `quarantineIdentity`
+and your own `mode: "block"`, the request that itself touched a decoy route, presented a canary or read a honey record
+puts its keyed hash on the list, after the same browser checks the contain hooks use, so a cross-site page cannot get a
+real user refused. A console that switches the mode to block never switches quarantine on; configured but off, the guard
+tells `onError` once. `quarantineIdentity` is its own hook and quarantine is refused without it: `eventIdentity` (which
+may hash a client-sent id for telemetry) is never used to quarantine. It returns the keyed hash of a credential your
+server verified and the client has to hold (the session token or API key value itself), never an id it can name (a user
+id header, an unverified JWT `sub`): otherwise one anonymous request to a decoy could get any named user refused by
+every guard. `identityOf` on the refusing guards must hash the same credential.
+The list keeps its own bounds: at most `maxEntries` tokens, every entry expires and none lives past `maxTtlSeconds`
+(the quarantine event's `expires` is when the list really lets go). `snapshot()` / `load()` share it with another process
+through your own storage: a snapshot carries only that list's own catches (with its `origin` and catch time) and its own
+releases, so a released identity never comes back from another guard's stale copy. `applySignedOrder(body, header)`: your
 code passes it a full list your console produced, signed with an order key (`t=<s>,v1=<hex>`, 300 s window, your org, newer than the last
 one); anything that does not verify is dropped and the list keeps its last state. A broken list fails open (`onError`
-is told). `remove(token)` is the one-step release. Every action the guard starts (`key_rotate`, `session_kill`,
-`component_isolate`, `identity_quarantine`) is also told to you as an `onEvent` event of type `response`, which
+is told). `remove(token)` is the one-step release (a bounded tombstone travels in the next snapshot). Every action
+the guard starts (`key_rotate`, `session_kill`,
+`component_isolate`, `identity_quarantine`) is also told to you, once its hook succeeded, as an `onEvent` event of type `response`, which
 `toAvad` maps to an AVAD `class: "response"` event with `action.taken` and `action.mode`. The front door takes the list
 through `createProxy({ guardOptions: { identityList, identityOf } })` in your own process; the ready-made front door
 image cannot load a list yet, and the console reporter does not fetch identity orders yet. Shared vectors:
@@ -471,7 +477,7 @@ list yet.
 ```js
 import { createLiveGuard, createIdentityList } from "@xtarwall/xdefend";
 const ids = createIdentityList({ maxEntries: 10000, maxTtlSeconds: 86400 });
-const app = createLiveGuard({ mode: "block", decoys, identityList: ids, quarantine: { seconds: 3600 }, eventIdentity, identityOf });
+const app = createLiveGuard({ mode: "block", decoys, identityList: ids, quarantine: { seconds: 3600 }, quarantineIdentity, identityOf });
 // the front door in the same process: createProxy({ ..., guardOptions: { identityList: ids, identityOf } })
 ```
 
