@@ -5,11 +5,17 @@ import sys
 from xdefend_console.login import LOGIN_USAGE, run_login
 
 
+def _out(s):
+    # flushed at once: the page and code must show even when stdout is a pipe (| tee, a wrapper)
+    sys.stdout.write(s)
+    sys.stdout.flush()
+
+
 def main(argv=None):
     a = sys.argv[1:] if argv is None else list(argv)
     if a[:1] == ["login"]:
         try:
-            return run_login(a[1:], os.environ, sys.stdout.write, sys.stderr.write)
+            return run_login(a[1:], os.environ, _out, sys.stderr.write)
         except KeyboardInterrupt:
             sys.stderr.write("xdefend login: stopped. Nothing was stored.\n")
             return 1

@@ -6,6 +6,8 @@ import { createServer } from "node:http";
 import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { runLogin, LOGIN_USAGE } from "../login.js";
 const DEVICE = "d".repeat(43);
 const NOTICE = "We'll email you about Xtarwall products. Unsubscribe any time.";
@@ -74,7 +76,7 @@ test("happy path: start sends {product:'xdefend'} only, prints the page and code
     assert.match(r.out, /BCDF-GHJK/);
     assert.ok(!/https?:\/\/\S*BCDF-GHJK/.test(r.out + r.err), "no URL carries the user code");
     assert.ok(r.out.includes(NOTICE) && r.out.includes(PRIVACY));
-    assert.match(r.out, /Signed in as dev@example\.com/);
+    assert.match(r.out, /Approved: dev@example\.com is now linked to XDefend in the console\. Nothing was stored on this machine\.\n/);
     assert.ok(!r.out.includes(DEVICE) && !r.err.includes(DEVICE), "device code never printed");
     assert.deepEqual(r.sleeps, [5e3, 5e3]);
     assert.deepEqual(readdirSync(r.home), [], "nothing stored");
@@ -108,7 +110,7 @@ test("slow_down (200 or 429) adds 5 s to the wait; pending keeps it", async () =
     const r = await run(c.origin);
     assert.equal(r.code, 0, r.err);
     assert.deepEqual(r.sleeps, [5e3, 1e4, 15e3, 15e3]);
-    assert.match(r.out, /Signed in as octo/);
+    assert.match(r.out, /Approved: octo is now linked to XDefend/);
   } finally {
     await c.close();
   }
@@ -194,4 +196,77 @@ test("source guard: the login command reads no machine identity (no os, child_pr
   const dh = readFileSync(new URL("../cli.js", import.meta.url), "utf8");
   assert.match(dh, /cmd === "login"/);
   assert.match(dh, /xdefend login/);
+});
+
+// ---- W13Y-2aF: fixes from REVIEW-LOGIN-PR54-138.md ----
+const UA = "xtarwall-login/1";
+
+test("W13Y-2aF item 1: every request carries the one fixed user-agent, nothing about the runtime", async () => {
+  const c = await fakeConsole(startOk, [{ status: 410, json: { status: "expired", interval: 5 } }]);
+  try {
+    const r = await run(c.origin);
+    assert.equal(r.code, 1, r.err);
+    assert.equal(c.seen.length, 2);
+    for (const s of c.seen) assert.equal(s.headers["user-agent"], UA);
+  } finally { await c.close(); }
+});
+
+test("W13Y-2aF item 2: the page printed is always <console>/auth/device, whatever verification_uri says", async () => {
+  for (const v of [(o) => `${o}/auth/device/BCDF%2DGHJK`, (o) => `${o}/auth/device/BCDFGHJK`, (o) => `${o}/other/page`]) {
+    const c = await fakeConsole((o) => { const s = startOk(o); s.json.verification_uri = v(o); return s; }, [{ status: 410, json: { status: "expired", interval: 5 } }]);
+    try {
+      const r = await run(c.origin);
+      assert.equal(r.code, 1);
+      assert.ok(r.out.includes(`:\n  ${c.origin}/auth/device\n`), r.out);
+      assert.ok(!/https?:\/\/\S*BCDF/i.test(r.out + r.err), r.out);
+      assert.ok(!r.out.includes("/other/page"));
+    } finally { await c.close(); }
+  }
+});
+
+test("W13Y-2aF item 3: an endless console body is cut at 64 KB at once, not read until the 15 s timeout", async () => {
+  const srv = createServer((req, res) => {
+    req.resume();
+    res.on("error", () => {});
+    res.writeHead(200, { "content-type": "application/json" });
+    const chunk = "x".repeat(16384);
+    const pump = () => { while (!res.destroyed && res.write(chunk)) { /* fill */ } };
+    res.on("drain", pump);
+    pump();
+  });
+  await new Promise((ok) => srv.listen(0, "127.0.0.1", () => ok()));
+  const a = srv.address();
+  if (!a || typeof a === "string") throw new Error("no port");
+  try {
+    const t0 = Date.now();
+    const r = await run(`http://127.0.0.1:${a.port}`);
+    assert.equal(r.code, 2);
+    assert.match(r.err, /does not understand/);
+    assert.ok(Date.now() - t0 < 10000, "cut early");
+  } finally { srv.closeAllConnections(); await new Promise((ok) => srv.close(() => ok())); }
+});
+
+test("W13Y-2aF items 5 + 8: bidi and invisible characters are stripped; the success line says approved and linked", async () => {
+  const c = await fakeConsole(startOk, [{ status: 200, json: { status: "approved", product: "xdefend", email: "a\u061cb\u200bc\u200dd\u2028e\u2029f\ufeffg@example.com", login: null, notice: NOTICE, privacy: "https://Xtarwall.com/pri vacy/\u00e9" } }]);
+  try {
+    const r = await run(c.origin);
+    assert.equal(r.code, 0, r.err);
+    assert.ok(r.out.includes("Approved: abcdefg@example.com is now linked to XDefend in the console. Nothing was stored on this machine.\n"), JSON.stringify(r.out));
+    assert.ok(!r.out.includes("Signed in"));
+    assert.ok(r.out.includes("Privacy Policy: https://xtarwall.com/pri%20vacy/%C3%A9\n"), "same normalised link as the Python port");
+  } finally { await c.close(); }
+});
+
+test("W13Y-2aF item 10: Ctrl+C in xdefend login (cli.js) prints the Python port's line and exits 1", async () => {
+  const c = await fakeConsole(startOk, []);
+  try {
+    const child = spawn(process.execPath, [fileURLToPath(new URL("../cli.js", import.meta.url)), "login"], { env: { PATH: process.env.PATH ?? "/usr/bin:/bin", XDEFEND_CONSOLE_URL: c.origin }, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "", err = "";
+    child.stdout.on("data", (d) => { out += d; if (out.includes("Waiting for you")) child.kill("SIGINT"); });
+    child.stderr.on("data", (d) => { err += d; });
+    const [code, sig] = await new Promise((ok) => child.on("close", (cd, sg) => ok([cd, sg])));
+    assert.ok(out.includes("Waiting for you"), out + err);
+    assert.equal(code, 1, `code ${code} signal ${sig} ${err}`);
+    assert.ok(err.endsWith("xdefend login: stopped. Nothing was stored.\n"), err);
+  } finally { await c.close(); }
 });

@@ -35,7 +35,7 @@ class Fake:
                     st, js = polls.pop(0) if polls else (200, {"status": "pending", "interval": 5})
                 else:
                     st, js = 404, {"error": "not found"}
-                data = json.dumps(js).encode()
+                data = js if isinstance(js, bytes) else json.dumps(js).encode()
                 self.send_response(st)
                 self.send_header("content-type", "application/json")
                 self.send_header("content-length", str(len(data)))
@@ -76,7 +76,7 @@ def test_happy_path_body_page_code_notice():
         assert all(s[1] == {"device_code": DEVICE} for s in f.seen[1:])
         assert (f.origin + "/auth/device\n") in out and "BCDF-GHJK" in out
         assert not re.search(r"https?://\S*BCDF-GHJK", out + err)
-        assert NOTICE in out and PRIVACY in out and "Signed in as dev@example.com" in out
+        assert NOTICE in out and PRIVACY in out and "Approved: dev@example.com is now linked to XDefend in the console. Nothing was stored on this machine.\n" in out
         assert DEVICE not in out + err
         assert sleeps == [5, 5]
         for s in f.seen:
@@ -107,7 +107,7 @@ def test_slow_down_backoff():
         code, out, err, sleeps = run(f.origin)
         assert code == 0, err
         assert sleeps == [5, 10, 15, 15]
-        assert "Signed in as octo" in out
+        assert "Approved: octo is now linked to XDefend" in out
     finally:
         f.close()
 
@@ -181,3 +181,116 @@ def test_source_guard_no_machine_identity():
     assert not re.search(r"\bimport (os|socket|getpass|platform|subprocess|uuid)\b|from (os|socket|getpass|platform|subprocess|uuid)\b|gethostname|getuser|getnode|\bgit\b|environ\b|(?<![.\w])open\(", code)
     here = os.path.dirname(L.__file__)
     assert "login" in open(os.path.join(here, "__main__.py"), encoding="utf-8").read()
+
+
+# ---- W13Y-2aF: fixes from REVIEW-LOGIN-PR54-138.md ----
+UA = "xtarwall-login/1"
+
+
+def test_w13y2af_item1_fixed_user_agent():
+    f = Fake(start_ok, [(410, {"status": "expired", "interval": 5})])
+    try:
+        code, out, err, _ = run(f.origin)
+        assert code == 1, err
+        assert len(f.seen) == 2
+        for s in f.seen:
+            h = {k.lower(): v for k, v in s[2].items()}
+            assert h.get("user-agent") == UA, h
+    finally:
+        f.close()
+
+
+def test_w13y2af_item2_page_is_always_console_auth_device():
+    for v in ("/auth/device/BCDF%2DGHJK", "/auth/device/BCDFGHJK", "/other/page"):
+        def start(o, v=v):
+            st, js = start_ok(o)
+            js["verification_uri"] = o + v
+            return st, js
+        f = Fake(start, [(410, {"status": "expired", "interval": 5})])
+        try:
+            code, out, err, _ = run(f.origin)
+            assert code == 1
+            assert (":\n  " + f.origin + "/auth/device\n") in out, out
+            assert not re.search(r"https?://\S*BCDF", out + err, re.I), out
+            assert "/other/page" not in out
+        finally:
+            f.close()
+
+
+def test_w13y2af_item4_bad_status_line_and_deep_json_are_plain_messages():
+    import socket
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+
+    def serve():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return
+            c.recv(65536)
+            c.sendall(b"garbage\r\n\r\n")
+            c.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        code, out, err, _ = run("http://127.0.0.1:%d" % srv.getsockname()[1])
+        assert code == 2 and "could not reach" in err, err
+    finally:
+        srv.close()
+    f = Fake(lambda o: (200, b"[" * (64 * 1024)), [])
+    try:
+        code, out, err, _ = run(f.origin)
+        assert code == 2 and "does not understand" in err, err
+    finally:
+        f.close()
+
+
+def test_w13y2af_items5_8_9_strip_wording_privacy():
+    f = Fake(start_ok, [(200, {"status": "approved", "product": "xdefend", "email": "a؜b​c‍d e f﻿g@example.com", "login": None, "notice": NOTICE, "privacy": "https://Xtarwall.com/pri vacy/é"})])
+    try:
+        code, out, err, _ = run(f.origin)
+        assert code == 0, err
+        assert "Approved: abcdefg@example.com is now linked to XDefend in the console. Nothing was stored on this machine.\n" in out, repr(out)
+        assert "Signed in" not in out
+        assert "Privacy Policy: https://xtarwall.com/pri%20vacy/%C3%A9\n" in out, repr(out)
+    finally:
+        f.close()
+
+
+def test_w13y2af_item6_proxy_env_is_ignored(monkeypatch):
+    for k in ("no_proxy", "NO_PROXY", "all_proxy", "ALL_PROXY", "REQUEST_METHOD"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    f = Fake(start_ok, [(410, {"status": "expired", "interval": 5})])
+    try:
+        code, out, err, _ = run(f.origin)
+        assert code == 1, err
+        assert len(f.seen) == 2
+    finally:
+        f.close()
+
+
+def test_w13y2af_item7_main_flushes_stdout_after_each_write(monkeypatch):
+    from xdefend_console import __main__ as M
+    log = []
+
+    class Rec:
+        def write(self, s):
+            log.append(("w", s))
+            return len(s)
+
+        def flush(self):
+            log.append(("f",))
+
+    def stub(args, env, stdout, stderr, **k):
+        stdout("page and code\n")
+        stdout("done\n")
+        return 0
+
+    monkeypatch.setattr(M, "run_login", stub)
+    monkeypatch.setattr(M.sys, "stdout", Rec())
+    assert M.main(["login"]) == 0
+    assert log == [("w", "page and code\n"), ("f",), ("w", "done\n"), ("f",)], log
