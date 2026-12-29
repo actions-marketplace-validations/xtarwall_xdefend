@@ -167,7 +167,8 @@ def _openssl_key(dirname, traditional=False):
     if not shutil.which("openssl"):
         pytest.skip("openssl not available")
     k = os.path.join(dirname, "k.pem")
-    subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", k], check=True, capture_output=True)
+    if subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", k], capture_output=True).returncode != 0:
+        pytest.skip("openssl genpkey not available")
     if traditional:
         t = os.path.join(dirname, "t.pem")
         r = subprocess.run(["openssl", "rsa", "-traditional", "-in", k, "-out", t], capture_output=True)
@@ -330,8 +331,10 @@ def test_cloud_tls_always_verified_and_env_proxy_ignored(monkeypatch):
     d = tempfile.mkdtemp()
     proxied = Fake(lambda h: J(200, {}))
     try:
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost", "-addext",
-                        "subjectAltName=DNS:localhost,IP:127.0.0.1", "-keyout", os.path.join(d, "k.pem"), "-out", os.path.join(d, "c.pem")], check=True, capture_output=True)
+        r0 = subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost", "-addext",
+                             "subjectAltName=DNS:localhost,IP:127.0.0.1", "-keyout", os.path.join(d, "k.pem"), "-out", os.path.join(d, "c.pem")], capture_output=True)
+        if r0.returncode != 0:
+            pytest.skip("openssl req -addext not available")
         got = []
 
         class H(http.server.BaseHTTPRequestHandler):

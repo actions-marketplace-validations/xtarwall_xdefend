@@ -203,11 +203,12 @@ What holds for all three:
 - Each one talks to two hosts fixed when you build it: the token host (`tokenUrl` or `authority`; none for AWS) and
   the API host (`endpoint`). Redirects are refused, environment proxies are ignored and certificates are always
   verified (`NODE_TLS_REJECT_UNAUTHORIZED=0` changes nothing). Plain http only to localhost, 127.0.0.1 or [::1].
-- Tokens are cached until a minute before they expire. A failed token request is not repeated for 30 seconds, and a
-  401 drops the cached token so the next batch asks for a new one.
+- Tokens are cached until a minute before they expire. A failed token request is not repeated for 30 seconds. A 401
+  drops the cached token so the next batch asks for a new one.
 - Errors name the host and the HTTP status only, never a key, a token or a response body.
-- Tested against local fake endpoints that check the request shape of each published API; no test calls a real
-  cloud service.
+- Tests use local fake endpoints only; no test calls a real cloud service. The request shapes follow the published
+  API references (Security Hub BatchImportFindings, Security Command Center v2 findings.create and the Logs
+  Ingestion API tutorial).
 
 ```js
 import { createSecurityHubExporter } from "@xtarwall/xdefend-console/exporters";
