@@ -198,6 +198,14 @@ test("AUTO-SEC 3: loads from two origins keep each other's entries; a signed con
   l.load({ ...p1.snapshot(), entries: [] });
   assert.equal(l.has(T("1")), false); assert.equal(l.has(T("2")), true);
   assert.throws(() => l.load({ format: "xdefend-identity-list/1", entries: [] }), /origin/);
+  // a signed console order is the console's word: applied even over a local release
+  const key = "order-key-for-tests-0001", org = "org-t";
+  const { l: c, clock } = clockList({ originId: "me", orgId: org, orderKey: key });
+  c.add(T("3")); c.remove(T("3"));
+  const ts = Math.floor(clock.t / 1000), body = JSON.stringify({ orgId: org, issuedAt: ts, identities: [{ token: T("3"), ttlSeconds: 60 }] });
+  const r = await c.applySignedOrder(body, `t=${ts},v1=${createHmac("sha256", key).update(`${ts}.${body}`).digest("hex")}`);
+  assert.deepEqual(r, { ok: true, applied: 1 });
+  assert.equal(c.has(T("3")), true);
 });
 
 test("LOW: a response event goes out only after the hook succeeded (failed or timed-out hook: none)", async () => {
@@ -208,7 +216,9 @@ test("LOW: a response event goes out only after the hook succeeded (failed or ti
     const g = createLiveGuard({ mode: "block", contain: true, decoys, onEvent: (e) => events.push(e), onError: () => {}, hints: false,
       trap: { keys: { key: "stripe-live" }, onRotate, hookTimeoutMs: 20 } });
     const d = await g.decide({ method: "GET", url: "/v1/x", headers: { authorization: `Bearer ${canary}` }, ip: "198.51.100.20" });
-    await Promise.all(d.tasks);
+    // the hook timer is unref'd (a stalled hook never holds the process open): keep this test's loop alive meanwhile
+    const keep = setTimeout(() => {}, 5000);
+    try { await Promise.all(d.tasks); } finally { clearTimeout(keep); }
     assert.equal(events.filter((e) => e.type === "response").length, 0, label);
   }
 });

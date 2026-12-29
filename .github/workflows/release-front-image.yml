@@ -36,6 +36,7 @@ on:
       - feeds.js
       - identity.js
       - avad.js
+      - identity-list.js
       - LICENSE
       - NOTICE
       - scripts/front-image-smoke.sh

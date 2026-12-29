@@ -23,6 +23,8 @@ _HASH_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _UUID_RE = re.compile(r"\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
 # the closed canary location list (decoys.py CANARY_LOCATIONS), exported as the spec's optional decoy.placement (s4.1)
 AVAD_PLACEMENTS = ("env_file", "client_bundle", "html_comment", "api_response", "db_row", "log_line", "config_repo", "ci_secret")
+# the closed section 6 response list (AVAD 0.2): an action outside it goes out as x-xtarwall.response_<name> (context)
+AVAD_RESPONSES = ("session_kill", "key_rotate", "component_isolate", "identity_quarantine", "serve_decoys", "path_slam", "request_refuse", "source_refuse")
 _DECOY_SIGNAL = {"route": "decoy.route_touched", "canary": "decoy.canary_used", "honey": "decoy.honey_read"}
 
 
@@ -73,8 +75,21 @@ def avad_signal(ev):
         return "x-xtarwall.slam_blocked", "context", None
     if t == "identity_denied":
         return "x-xtarwall.identity_denied", "context", None
+    if t == "response":
+        a = ev.get("action")
+        if isinstance(a, str) and a in AVAD_RESPONSES:
+            return "response." + a, "response", None
+        clean = re.sub(r"[^a-z0-9_]", "", avad_inert("" if a is None else _js_str(a), AVAD_CAPS["label"])) or "unknown"
+        return "x-xtarwall.response_" + clean, "context", None
     clean = re.sub(r"[^a-z0-9_]", "", avad_inert(t, AVAD_CAPS["label"])) or "unknown"
     return "x-xtarwall." + clean, "context", None
+
+
+def _js_str(v):
+    """String(v) for the values a guard event can carry (True -> "true", None handled by the caller)."""
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    return v if isinstance(v, str) else str(v)
 
 
 def _is_num(v):
@@ -119,6 +134,12 @@ def to_avad(ev, opts=None):
         out["identity"] = ident
     if decoy:
         out["decoy"] = decoy
+    if cls == "response":
+        # action.taken + action.mode (section 4.1, required for class response); the guard acts on its own ("auto");
+        # action.expires (optional) when the action has a time limit
+        out["action"] = {"taken": e.get("action"), "mode": "auto"}
+        if _is_num(e.get("expires")):
+            out["action"]["expires"] = avad_time(e["expires"])
     method = re.sub(r"[a-z]", lambda m: m.group(0).upper(), avad_inert(e.get("method"), AVAD_CAPS["method"]))
     http = {"method": method} if method else {}
     rp = e.get("reportPath")

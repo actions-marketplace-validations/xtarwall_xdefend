@@ -471,8 +471,8 @@ the guard starts (`key_rotate`, `session_kill`,
 `toAvad` maps to an AVAD `class: "response"` event with `action.taken` and `action.mode`. The front door takes the list
 through `createProxy({ guardOptions: { identityList, identityOf } })` in your own process; the ready-made front door
 image cannot load a list yet, and the console reporter does not fetch identity orders yet. Shared vectors:
-`conformance/avad-l2-l3-cases.json` (`node scripts/gen-avad-l2-l3-cases.mjs`). The other ports do not have the shared
-list yet.
+`conformance/avad-l2-l3-cases.json` (`node scripts/gen-avad-l2-l3-cases.mjs`). Python has the same list, quarantine and
+response events; the other ports do not have the shared list yet.
 
 ```js
 import { createLiveGuard, createIdentityList } from "@xtarwall/xdefend";
