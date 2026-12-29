@@ -508,7 +508,9 @@ export interface IdentityList {
    *  another origin, or a generation not above one this list made or loaded. The only cross-guard path is
    *  applySignedOrder. */
   load(snapshot: IdentityListSnapshot): number;
-  /** your console's signed full list; sequenced per org by issuedAt (an equal or older one is a replay and dropped) */
+  /** your console's signed full list; sequenced per org by issuedAt (an equal or older one is a replay and dropped).
+   *  load() your restart cache BEFORE accepting orders: a list that has applied none accepts any valid order in the
+   *  300 s window once. */
   applySignedOrder(rawBody: string, header: string): Promise<{ ok: true; applied: number } | { ok: false; reason: string }>;
 }
 export interface IdentityListSnapshot {

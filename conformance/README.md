@@ -172,3 +172,17 @@ reporter hands the decoy guard's reporter, in order (the route, then the canary 
 `presentedScheme`). Replayed by `ruby/test/test_canary_location.rb`, `php/tests/CanaryLocationTest.php` and
 `python/tests/test_canary_location.py` (`*_route_canary_*`); the other ports adopt it later (W13M), so it is a file of
 its own and no existing vector changed.
+
+## AVAD L2/L3 runner (`node scripts/avad-conformance.mjs`)
+
+`avad-l2-l3-checklist.json` lists every MUST of AVAD 0.2 levels L2 and L3 with the evidence that proves it per port:
+`vectors` (ids in `avad-l2-l3-cases.json`), `<port>.tests` (named tests in that port) and `docs` (a line the README must
+hold); a MUST with `gap` holds for no port. The runner runs each wired port and grants a level only when every MUST of
+it (and of L2, for L3) is met; it exits 1 when evidence that ran fails or README.md claims a level no port met.
+
+- JavaScript: in process (vectors regenerated from `identity-list.js` + `avad.js`, named tests via `node --test` TAP).
+- Python: `--pytest "<command>"` (default `python3 -m pytest`, run in `python/`), read from a JUnit report;
+  `test_sequences[<id>]`, `test_orders[<id>]` and `test_responses[<id>]` are the vector results.
+- Every other port: `--port <name>="<command>"`, run in the repo root, printing one JSON object
+  `{ "vectors": { "<id>": true|false }, "tests": { "<name>": true|false } }`. Add the port's test names to the checklist
+  under its key (`go`, `rust`, `php`, `ruby`, `jvm`, `dotnet`). A port with no command is "not run" and claims nothing.

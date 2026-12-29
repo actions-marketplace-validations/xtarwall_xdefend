@@ -142,6 +142,13 @@ const ORDERS = [
     { at: 50_000, op: "add", args: [D, 100] }, { at: 50_000, op: "has", args: [B] }, { at: 50_000, op: "size", args: [] }] });
 }
 
+// W13M-3d (AVAD 0.2 §4.4 "a cap on entries per order"): an order longer than maxEntries applies only the first maxEntries
+{
+  const o = body({ orgId: ORG, issuedAt: S0, identities: [{ token: A, ttlSeconds: 600 }, { token: B, ttlSeconds: 600 }, { token: C, ttlSeconds: 600 }] });
+  SEQUENCES.push({ id: "seq-order-entry-cap", opts: { maxEntries: 2, maxTtlSeconds: 3600, orgId: ORG, orderKey: ORDER_KEY }, steps: [
+    { at: 0, op: "order", body: o, header: sign(S0, o) }, { at: 0, op: "has", args: [A] }, { at: 0, op: "has", args: [B] }, { at: 0, op: "has", args: [C] }, { at: 0, op: "size", args: [] }] });
+}
+
 // response events -> AVAD (class response); opts.id pins the event id
 const RESPONSES = {
   "resp-session-kill": { ev: { type: "response", action: "session_kill", ruleId: null, ref: null, method: "GET", path: "/admin-old?x=1", ip: "203.0.113.5", userAgent: "agent/2", timestamp: T0, identity: { kind: "session", hash: D, hash_key_id: "k2026-12" } }, opts: { id: ID(101) } },

@@ -1579,6 +1579,58 @@
           "expect": 2
         }
       ]
+    },
+    {
+      "id": "seq-order-entry-cap",
+      "options": {
+        "originId": "list-under-test",
+        "maxEntries": 2,
+        "maxTtlSeconds": 3600,
+        "orgId": "org-test-1",
+        "orderKey": "test-order-key-not-a-secret-0001"
+      },
+      "steps": [
+        {
+          "at": 0,
+          "op": "order",
+          "body": "{\"orgId\":\"org-test-1\",\"issuedAt\":1767000000,\"identities\":[{\"token\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"ttlSeconds\":600},{\"token\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"ttlSeconds\":600},{\"token\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"ttlSeconds\":600}]}",
+          "header": "t=1767000000,v1=5e5f584715bd4ea462c6e3d7e92c11efd04ed06f9f2b9268ed439f24cd75fdb6",
+          "expect": {
+            "ok": true,
+            "applied": 2
+          }
+        },
+        {
+          "at": 0,
+          "op": "has",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": true
+        },
+        {
+          "at": 0,
+          "op": "has",
+          "args": [
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          ],
+          "expect": true
+        },
+        {
+          "at": 0,
+          "op": "has",
+          "args": [
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          ],
+          "expect": false
+        },
+        {
+          "at": 0,
+          "op": "size",
+          "args": [],
+          "expect": 2
+        }
+      ]
     }
   ],
   "orders": [
