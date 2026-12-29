@@ -447,7 +447,9 @@ public final class XDefend {
         // reporter gets it, so Avad.toAvad never exports the decoded path (which keeps it); "" otherwise
         String raw = Slam.rawPath(info.url);
         String rp = Slam.cutRawParams(raw).equals(raw) ? "" : reportPath(info.url);
-        AvadIdentity id = eventIdentity != null && !"response_tripwire".equals(type) ? identityForEvent(info) : null;
+        // a response event never carries the telemetry eventIdentity (it may hash an unverified, client-sent id): it names
+        // only the verified identity its action used (AUTO-SEC-W13M 22), and is built without calling app code
+        AvadIdentity id = eventIdentity != null && !"response_tripwire".equals(type) && !"response".equals(type) ? identityForEvent(info) : null;
         return rp.isEmpty() && id == null ? ev : ev.withAvad("", rp, id);
     }
 
@@ -1153,7 +1155,10 @@ public final class XDefend {
             if (canary) {
                 final String ref = c.keys.get(decoyId);
                 // the rotate is marked in flight HERE, before identify runs app code; the finally below always starts it
-                if (ref != null && c.take("rotate", ref)) calls.add(new Contain.Call("rotate", ref, () -> c.trap.onRotate.call(ref, ctx), () -> responseEvent(info, "key_rotate", Double.NaN, null)));
+                if (ref != null && c.take("rotate", ref)) {
+                    final Event done = responseBase(info, "key_rotate");
+                    calls.add(new Contain.Call("rotate", ref, () -> c.trap.onRotate.call(ref, ctx), () -> emitResponse(done, Double.NaN, null)));
+                }
             }
             Map<String, String> hs = info.headers;
             if (Contain.sameOriginScript(hs) || (canary && !basic && !Contain.present(hs, "cookie") && !Contain.browserMarked(hs))) {
@@ -1161,14 +1166,17 @@ public final class XDefend {
                 boolean wantIsolate = comp != null && (!kind.equals("route") || c.routeIsolate.contains(decoyId));
                 if (wantIsolate || c.has("evict")) {
                     if (c.trap.identify == null) {
-                        if (canary && wantIsolate && c.take("isolate", comp)) calls.add(new Contain.Call("isolate", comp, () -> c.trap.onIsolate.call(comp, ctx), () -> responseEvent(info, "component_isolate", Double.NaN, null)));
+                        if (canary && wantIsolate && c.take("isolate", comp)) isolateCall(calls, c, comp, ctx, info);
                     } else {
                         final Trap.Id id = c.identity(info);
                         boolean known = id != null;
-                        if (wantIsolate && (canary || known) && c.take("isolate", comp)) calls.add(new Contain.Call("isolate", comp, () -> c.trap.onIsolate.call(comp, ctx), () -> responseEvent(info, "component_isolate", Double.NaN, null)));
+                        if (wantIsolate && (canary || known) && c.take("isolate", comp)) isolateCall(calls, c, comp, ctx, info);
                         if (known) {
                             String k = Contain.identityKey(id.sessionId(), id.userId());
-                            if (c.take("evict", k)) calls.add(new Contain.Call("evict", k, () -> c.trap.onEvict.call(id, ctx), () -> responseEvent(info, "session_kill", Double.NaN, null)));
+                            if (c.take("evict", k)) {
+                                final Event done = responseBase(info, "session_kill");
+                                calls.add(new Contain.Call("evict", k, () -> c.trap.onEvict.call(id, ctx), () -> emitResponse(done, Double.NaN, null)));
+                            }
                         }
                     }
                 }
@@ -1180,13 +1188,33 @@ public final class XDefend {
         }
     }
 
-    /** one AVAD response event (type "response", taken = the section 6 action) on onEvent, with the same request's fields;
-     *  identity: the token a quarantine put on the list (else the event's own eventIdentity, if any) */
-    void responseEvent(Info info, String taken, double expires, AvadIdentity identity) {
-        emit(() -> {
-            Event e = buildEvent("response", taken, "", "", info);
-            return e.withResponse(expires, identity != null ? identity : e.identity());
-        });
+    private void isolateCall(java.util.List<Contain.Call> calls, Contain.Hooks c, String comp, Trap.Context ctx, Info info) {
+        final Event done = responseBase(info, "component_isolate");
+        calls.add(new Contain.Call("isolate", comp, () -> c.trap.onIsolate.call(comp, ctx), () -> emitResponse(done, Double.NaN, null)));
+    }
+
+    /**
+     * ON THE REQUEST THREAD: one AVAD response event (type "response", taken = the section 6 action) with this request's
+     * method, path, user-agent and reportPath, built now, because the contain hook runs later on its own thread, when a
+     * servlet container (or Kestrel) may have recycled the request (AUTO-SEC-W13M 21). Null when no onEvent sink is set
+     * (nothing allocated) or the build failed (onError told). Never throws.
+     */
+    Event responseBase(Info info, String taken) {
+        if (onEvent == null) return null;
+        try {
+            return buildEvent("response", taken, "", "", info);
+        } catch (Throwable e) {
+            onError(e instanceof RuntimeException ? e : new IllegalStateException("xdefend: response event: " + e, e));
+            return null;
+        }
+    }
+
+    /** ANY THREAD: stamps a prebuilt response event with the guard's clock now and hands it to onEvent; it never reads
+     *  Info or the native request. identity: the verified keyed identity the action used (the token a quarantine put on
+     *  the list), else null; never the telemetry eventIdentity (AUTO-SEC-W13M 22) */
+    void emitResponse(Event base, double expires, AvadIdentity identity) {
+        if (base == null) return;
+        emit(() -> base.withTimestamp(stamp()).withResponse(expires, identity));
     }
 
     /**
@@ -1215,7 +1243,7 @@ public final class XDefend {
             // really comes off (the list caps the lifetime at its maxTtlSeconds)
             Double x = identityList.expiresAt(hash);
             double expires = x != null ? x : stamp() + quarantineSeconds * 1000;
-            responseEvent(info, "identity_quarantine", expires, new AvadIdentity(r.kind(), hash, r.hashKeyId()));
+            emitResponse(responseBase(info, "identity_quarantine"), expires, new AvadIdentity(r.kind(), hash, r.hashKeyId()));
         } catch (Throwable e) {
             onError(e instanceof RuntimeException ? e : new IllegalStateException("live guard: quarantine failed: " + e, e));
         }

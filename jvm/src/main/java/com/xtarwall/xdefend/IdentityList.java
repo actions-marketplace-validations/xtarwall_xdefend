@@ -93,7 +93,7 @@ public final class IdentityList {
     private final LinkedHashMap<String, double[]> entries = new LinkedHashMap<>();
     // token -> {at, until}: a release made here, held for maxTtlSeconds
     private final LinkedHashMap<String, double[]> tombs = new LinkedHashMap<>();
-    private double lastOrderAt = Double.NEGATIVE_INFINITY; // issuedAt (s) of the last order applied
+    private volatile double lastOrderAt = Double.NEGATIVE_INFINITY; // issuedAt (s) of the last order applied (written under the lock)
     private long generation; // the highest snapshot generation this list made or loaded
 
     /** a list with every default (no console orders, a random origin) */
@@ -467,8 +467,10 @@ public final class IdentityList {
      * Apply your console's signed order: {orgId, issuedAt (unix s), identities: [{token, ttlSeconds}]} with the header
      * "t=&lt;unix s&gt;,v1=&lt;hex HMAC-SHA-256(orderKey, t + "." + rawBody)&gt;". Never throws; on any failure the list
      * is unchanged. The signed order is your console's word: it is applied even over a local release (tombstone).
+     * The header, clock skew, HMAC, JSON parse and validation run OUTSIDE the list's lock: only the replay re-check and
+     * the change itself hold it, so a lookup is never stuck behind an order being checked (a timed-out lookup fails open).
      */
-    public synchronized OrderResult applySignedOrder(String rawBody, String header) {
+    public OrderResult applySignedOrder(String rawBody, String header) {
         try {
             if (orderKey == null || orgId == null) return bad("not_configured");
             if (rawBody == null || rawBody.length() > MAX_ORDER_BYTES || utf8Length(rawBody) > MAX_ORDER_BYTES) return bad("bad_body");
@@ -495,18 +497,21 @@ public final class IdentityList {
             if ((Double) issued <= lastOrderAt) return bad("replay");
             Object ids = field(j, "identities");
             if (!(ids instanceof List)) return bad("bad_body");
-            double t = now.getAsDouble();
             List<Object[]> take = new ArrayList<>();
             for (Object x : slice(ids, maxEntries)) {
                 Object tok = field(x, "token");
                 if (tok instanceof String && isIdentityToken((String) tok)) take.add(new Object[] {tok, ttlOf(field(x, "ttlSeconds"))});
             }
-            clearOrder();
-            for (Object[] x : take) {
-                double[] e = entry((String) x[0], t);
-                if (e != null) e[2] = Math.max(e[2], t + (Double) x[1] * 1000);
+            synchronized (this) {
+                if ((Double) issued <= lastOrderAt) return bad("replay"); // another order landed while this one was checked
+                double t = now.getAsDouble();
+                clearOrder();
+                for (Object[] x : take) {
+                    double[] e = entry((String) x[0], t);
+                    if (e != null) e[2] = Math.max(e[2], t + (Double) x[1] * 1000);
+                }
+                lastOrderAt = (Double) issued;
             }
-            lastOrderAt = (Double) issued;
             return new OrderResult(true, take.size(), null);
         } catch (Throwable e) {
             return bad("error");

@@ -400,4 +400,84 @@ class IdentityListTest {
         Thread.sleep(50);
         assertTrue(responses().isEmpty(), "a failed hook took no action: no response event");
     }
+
+    // AUTO-SEC-W13M 21: the response event's request fields are read on the request thread; the contain worker never
+    // touches Info or the native request (a servlet container recycles it once the request ends)
+    @Test void responseEventIsBuiltOnTheRequestThread() throws Exception {
+        CountDownLatch hold = new CountDownLatch(1);
+        Thread caller = Thread.currentThread();
+        List<String> idThreads = new CopyOnWriteArrayList<>();
+        Trap t = new Trap().identify(i -> { String s = i.headers().get("x-session"); return s == null ? null : Trap.Id.session(s); })
+                .onEvict((id, ctx) -> hold.await());
+        XDefend g = XDefend.create(new Options().mode(Mode.BLOCK).decoys(decoys()).contain(true).trap(t).now(() -> clock[0])
+                .eventIdentity(i -> { idThreads.add(Thread.currentThread() == caller ? "request" : "worker");
+                    if (i.request() == null) throw new IllegalStateException("request recycled"); return new AvadIdentity("session", tok("TELEMETRY"), "k1"); })
+                .onError(errors::add).onEvent(events::add));
+        Object nativeRequest = new Object();
+        Info info = sameOrigin("/admin-old", "S1").header("user-agent", "agent/original").request(nativeRequest);
+        g.decide(info);
+        // the request ends and the container recycles it before the hook returns
+        info.header("user-agent", "agent/recycled").request(null);
+        hold.countDown();
+        await(() -> !responses().isEmpty());
+        assertEquals(1, responses().size());
+        Event r = responses().get(0);
+        assertEquals("session_kill", r.action());
+        assertEquals("agent/original", r.userAgent());
+        assertEquals("/admin-old", r.path());
+        assertNull(r.identity(), "a session_kill carries no telemetry identity");
+        assertFalse(idThreads.contains("worker"), "eventIdentity never runs on the contain worker: " + idThreads);
+        assertTrue(errors.isEmpty(), errors.toString());
+    }
+
+    // AUTO-SEC-W13M 22: a response event names only the verified identity the action used (quarantineIdentity's), else none
+    @Test void responseEventsNeverCarryTheTelemetryIdentity() throws Exception {
+        AvadIdentity telemetry = new AvadIdentity("session", tok("TELEMETRY"), "k1");
+        Trap t = new Trap().identify(i -> Trap.Id.session("S1")).onEvict((id, ctx) -> { });
+        XDefend g = XDefend.create(new Options().mode(Mode.BLOCK).decoys(decoys()).contain(true).trap(t).now(() -> clock[0])
+                .eventIdentity(i -> telemetry).onError(errors::add).onEvent(events::add));
+        g.decide(sameOrigin("/admin-old", "S1"));
+        await(() -> !responses().isEmpty());
+        assertEquals("session_kill", responses().get(0).action());
+        assertNull(responses().get(0).identity(), "never the unverified telemetry identity");
+        assertTrue(events.stream().anyMatch(e -> !e.type().equals("response") && e.identity() != null), "the decoy hit keeps its telemetry identity");
+        events.clear();
+        IdentityList list = new IdentityList();
+        XDefend q = XDefend.create(quarantining(list, Mode.BLOCK).eventIdentity(i -> telemetry));
+        q.decide(sameOrigin("/admin-old", "S2"));
+        List<Event> rs = responses();
+        assertEquals(1, rs.size());
+        assertEquals("identity_quarantine", rs.get(0).action());
+        assertEquals(tok("S2"), rs.get(0).identity().hash(), "the token the quarantine put on the list");
+    }
+
+    // LOW (review PR #131 finding 4): the HMAC and JSON parse of an order run outside the list's lock, so a lookup is never
+    // stuck behind an order being checked (a timed-out lookup fails open for a listed token)
+    @Test void lookupIsNotBlockedByAnOrderBeingChecked() throws Exception {
+        CountDownLatch inCheck = new CountDownLatch(1), release = new CountDownLatch(1);
+        Thread[] orderThread = {null};
+        IdentityList l = new IdentityList(new IdentityList.Options().orgId("org-test-1").orderKey("test-order-key-not-a-secret-0001")
+                .now(() -> {
+                    if (Thread.currentThread() == orderThread[0] && inCheck.getCount() > 0) {
+                        inCheck.countDown();
+                        try { release.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                    }
+                    return 1_767_000_000_000.0;
+                }));
+        String listed = "b".repeat(64);
+        assertTrue(l.add(listed, 600));
+        orderThread[0] = new Thread(() -> l.applySignedOrder("{}", "t=1767000000,v1=" + "c".repeat(64)));
+        orderThread[0].start();
+        assertTrue(inCheck.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        java.util.concurrent.FutureTask<Boolean> look = new java.util.concurrent.FutureTask<>(() -> l.has(listed));
+        new Thread(look).start();
+        try {
+            assertTrue(look.get(2, java.util.concurrent.TimeUnit.SECONDS), "a listed token is found while an order is being checked");
+        } catch (java.util.concurrent.TimeoutException e) {
+            fail("has() waited on the list's lock behind an order's signature check");
+        } finally {
+            release.countDown();
+            orderThread[0].join(5000);
+        }
+    }
 }

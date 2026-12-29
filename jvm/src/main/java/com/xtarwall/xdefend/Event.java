@@ -155,8 +155,24 @@ public final class Event {
         this.fetchSite = e.fetchSite; this.fetchMode = e.fetchMode; this.presentedHeader = e.presentedHeader; this.presentedScheme = e.presentedScheme;
     }
 
-    /** this response event with its expiry (ms; NaN = none) and the keyed identity it acted on (package-private: the
-     *  guard builds every event) */
+    private Event(Event e, double timestamp) {
+        this.type = e.type; this.action = e.action; this.ruleId = e.ruleId; this.ref = e.ref; this.method = e.method;
+        this.path = e.path; this.ip = e.ip; this.asn = e.asn; this.country = e.country; this.userAgent = e.userAgent;
+        this.timestamp = timestamp;
+        this.expires = e.expires;
+        this.reason = e.reason;
+        this.hasRuleId = e.hasRuleId; this.hasRef = e.hasRef; this.hasIp = e.hasIp; this.hasAsn = e.hasAsn;
+        this.decoyKind = e.decoyKind; this.reportPath = e.reportPath; this.identity = e.identity;
+        this.decoyLocation = e.decoyLocation;
+        this.fetchSite = e.fetchSite; this.fetchMode = e.fetchMode; this.presentedHeader = e.presentedHeader; this.presentedScheme = e.presentedScheme;
+    }
+
+    /** this event stamped at another time (package-private: a response event built on the request thread is stamped
+     *  when its contain hook returned) */
+    Event withTimestamp(double timestamp) { return new Event(this, timestamp); }
+
+    /** this response event with its expiry (ms; NaN = none) and the verified keyed identity it acted on, or null
+     *  (package-private: the guard builds every event) */
     Event withResponse(double expires, AvadIdentity identity) { return new Event(this, expires, identity); }
 
     Event withDecoyLocation(String location) { return new Event(this, location, 0); }
