@@ -19,6 +19,7 @@ require_relative "xdefend/tripwire"
 require_relative "xdefend/identity"
 require_relative "xdefend/avad"
 require_relative "xdefend/contain"
+require_relative "xdefend/identity_list"
 require_relative "xdefend/reporter"
 
 module XDefend
