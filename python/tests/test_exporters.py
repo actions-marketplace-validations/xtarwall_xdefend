@@ -187,3 +187,22 @@ def test_syslog_tls_refuses_an_unknown_certificate_and_accepts_its_ca():
                 assert x.stats["failed"] == 1 and bytes(buf) == b"" and "send failed" in str(errs[0])
     finally:
         shutil.rmtree(d, ignore_errors=True)
+
+
+def test_otlp_ignores_environment_proxies(monkeypatch):
+    proxy_hits, got = [], []
+    proxy = _http(200, proxy_hits)
+    srv = _http(200, got)
+    try:
+        for k in ("NO_PROXY", "no_proxy"):
+            monkeypatch.delenv(k, raising=False)
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:%d" % proxy.server_address[1])
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:%d" % proxy.server_address[1])
+        x = create_otlp_log_exporter("http://127.0.0.1:%d/v1/logs" % srv.server_address[1])
+        x.push(EV)
+        assert x.flush(5)
+        x.close()
+        assert len(got) == 1 and proxy_hits == []
+    finally:
+        srv.shutdown()
+        proxy.shutdown()

@@ -219,7 +219,8 @@ def create_otlp_log_exporter(endpoint, headers=None, service_name="xdefend", tim
     timeout = _clamp(timeout_ms, 100, 60_000, 5000) / 1000.0
     service = _inert(service_name, 128) or "xdefend"
     ctx = ssl.create_default_context()
-    opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=ctx))
+    # no environment proxy (HTTP_PROXY / HTTPS_PROXY): egress only to the configured endpoint, as in JavaScript
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, urllib.request.HTTPSHandler(context=ctx))
     where = u.netloc.rsplit("@", 1)[-1]
 
     def attr(k, v):

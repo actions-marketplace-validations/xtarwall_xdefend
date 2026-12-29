@@ -494,10 +494,10 @@ earlier local release of a token it lists: the console's word wins, so release a
 
 **AVAD 0.2 L2 and L3: not claimed.** `node scripts/avad-conformance.mjs` checks every L2 and L3 MUST of the spec
 against `conformance/avad-l2-l3-checklist.json` (shared vectors, named tests and documentation per port) and grants a
-level only when every MUST of it holds. Today JavaScript and Python each meet 14 of 22 (all of the guard-side order
-checks, bounds, response events, release and the cross-guard identity list). Still open for L2: the console reporter's
+level only when every MUST of it holds. Today JavaScript and Python each meet 13 of 22 (all of the guard-side order
+checks, bounds, response events and release). Still open for L2: the console reporter's
 signed and allow-listed reports are not replayed by the runner yet, and nothing refuses an order key equal to the
-report key. Still open for L3: a honey-record response-marker check, `serve_decoys`, the evidence chain, packs and an
+report key. Still open for L3: cross-guard quarantine end to end (the list is ready, the console does not deliver identity orders yet), a honey-record response-marker check, `serve_decoys`, the evidence chain, packs and an
 offline verifier (not in these packages). Go, Rust, PHP, Ruby, Java/Kotlin and .NET are not wired into the runner yet,
 so they claim nothing beyond L1. Paths the guard does not see (background workers, direct database connections) still
 honour a stolen token until your app revokes it.
