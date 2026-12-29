@@ -204,8 +204,10 @@ g := xdefend.New(xdefend.Options{
 ```
 
 - **What it holds:** only keyed hashes (64 lower-case hex, `HashIdentity`); anything else is refused. At most
-  `MaxEntries` tokens (default 10000; the one that expires soonest makes room), none longer than `MaxTtlSeconds`
-  (default 86400, at most 604800). Safe to share between goroutines (one lock per list).
+  `MaxEntries` tokens (default 10000), none longer than `MaxTtlSeconds` (default 86400, at most 604800). A token
+  that needs room evicts the local catch that expires soonest and never a token your console ordered: when only
+  console orders are left, `Add` returns false (quarantine tells `OnError`). Safe to share between goroutines (one
+  lock per list).
 - **Refusing:** an `IdentityOf` token on the list is refused in block mode (403, rule `identity.denied`) and recorded
   in observe mode, like `DenyList`. A list that panics fails open.
 - **Across guards:** your console's signed order is the ONLY cross-guard path. `ApplySignedOrder(rawBody, header)`

@@ -8,8 +8,9 @@ package xdefend
 // What it holds: only keyed identity hashes, the 64 lower-case hex HMAC-SHA-256 tokens HashIdentity makes (AVAD 0.2
 // section 4.2). Anything else is refused, so a raw identity can never sit on the list.
 //
-// Bounds (AVAD section 4.4 and section 6 identity_quarantine): at most MaxEntries tokens (the one that expires soonest
-// makes room), every entry has an expiry and none lives longer than MaxTtlSeconds. A signed order from your console
+// Bounds (AVAD section 4.4 and section 6 identity_quarantine): at most MaxEntries tokens (the local-only entry that
+// expires soonest makes room; a live console-order entry is never evicted, so with only those left a local catch is
+// refused), every entry has an expiry and none lives longer than MaxTtlSeconds. A signed order from your console
 // must verify (HMAC-SHA-256 over "<unix seconds>.<raw body>", header "t=<s>,v1=<hex>"), name your org, be at most
 // 300 s old or ahead and be newer than the last order applied; anything else is dropped and the list keeps its last
 // verified state (fail open: a broken console never empties or fills the list).
@@ -224,29 +225,42 @@ func (l *IdentityList) purge(t float64) {
 	}
 }
 
-func (l *IdentityList) makeRoom(t float64) {
+// makeRoom: room for one more token (the W13M-3d rule, identity-list.js and the Rust port): expired entries go first,
+// then the entry that expires soonest among those with NO live console-order part. A live console-order entry is never
+// evicted to make room (a flood of local catches must never push out a console block, and an order never pushes out
+// its own tokens): when every entry is console-ordered there is no room (false) and a local catch is refused. A
+// console order itself always fits (it is cleared before it is applied and takes at most MaxEntries).
+func (l *IdentityList) makeRoom(t float64) bool {
 	if len(l.entries) < l.maxEntries {
-		return
+		return true
 	}
 	l.purge(t)
 	if len(l.entries) < l.maxEntries {
-		return
+		return true
 	}
 	worst, wAt, wSeq := "", math.Inf(1), uint64(math.MaxUint64)
 	for k, e := range l.entries {
-		if x := ilExpiry(e); x < wAt || (x == wAt && e.seq < wSeq) {
+		if e.order != 0 {
+			continue
+		}
+		if x := ilExpiry(e); worst == "" || x < wAt || (x == wAt && e.seq < wSeq) {
 			worst, wAt, wSeq = k, x, e.seq
 		}
 	}
-	if worst != "" {
-		delete(l.entries, worst)
+	if worst == "" {
+		return false
 	}
+	delete(l.entries, worst)
+	return true
 }
 
+// entry: the token's entry, made (after makeRoom) when it is not on the list yet; nil = no room.
 func (l *IdentityList) entry(token string, t float64) *ilEntry {
 	e := l.entries[token]
 	if e == nil {
-		l.makeRoom(t)
+		if !l.makeRoom(t) {
+			return nil
+		}
 		l.seq++
 		e = &ilEntry{seq: l.seq}
 		l.entries[token] = e
@@ -329,6 +343,9 @@ func (l *IdentityList) add(token string, ttl float64, given bool) bool {
 	defer l.mu.Unlock()
 	t := l.now()
 	e := l.entry(token, t)
+	if e == nil {
+		return false // no room: every entry is a live console order, and a local catch never pushes one out
+	}
 	after := 0.0
 	if d := l.tombs[token]; d != nil {
 		after = d.at + 1
@@ -582,15 +599,18 @@ func (l *IdentityList) Load(data []byte) (int, error) {
 		if d := l.tombs[x.token]; d != nil && x.at <= d.at {
 			continue // caught before a release we know of: stale
 		}
-		e := l.entry(x.token, t)
-		e.local, e.localAt = math.Max(e.local, x.exp), math.Max(e.localAt, x.at)
-		n++
+		// a cached local catch is a local catch: it never pushes out a console order (skipped when no room)
+		if e := l.entry(x.token, t); e != nil {
+			e.local, e.localAt = math.Max(e.local, x.exp), math.Max(e.localAt, x.at)
+			n++
+		}
 	}
 	if newerOrder {
 		l.clearOrder()
 		for _, x := range os {
-			e := l.entry(x.token, t)
-			e.order = math.Max(e.order, x.exp)
+			if e := l.entry(x.token, t); e != nil {
+				e.order = math.Max(e.order, x.exp)
+			}
 		}
 		l.lastOrderAt = orderAt
 	}
@@ -687,8 +707,9 @@ func (l *IdentityList) ApplySignedOrder(rawBody, header string) (res IdentityOrd
 	}
 	l.clearOrder()
 	for _, x := range tk {
-		e := l.entry(x.token, t)
-		e.order = math.Max(e.order, t+x.ttl*1000)
+		if e := l.entry(x.token, t); e != nil {
+			e.order = math.Max(e.order, t+x.ttl*1000)
+		}
 	}
 	l.lastOrderAt = issued
 	return IdentityOrderResult{OK: true, Applied: len(tk)}
