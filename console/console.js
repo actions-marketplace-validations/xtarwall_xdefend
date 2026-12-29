@@ -603,8 +603,10 @@ const cpCut = (s, n) => { let i = 0, k = 0; for (const ch of s) { if (k === n) r
 /** W13U-x6H (AUTO-SEC W13UX6 8): [path, cut] for a buffered row's path, the same whatever form it came in (a raw
  *  request target or an already-decoded path, as the guard matched it): absolute form resolved, query and fragment cut,
  *  decoded ONCE, then cut from its first ';' (or a still-encoded %3B, %253B ...: a nested parameter never leaves the
- *  server), printable ASCII only. cut = the cut dropped later segments (counted as pathCut). */
-const TRIP_PATH_CUT = /;|%(?:25)*3b/i;
+ *  server), printable ASCII only. cut = the cut dropped later segments (counted as pathCut).
+ *  W13U-x6J (AUTO-SEC W13UX6 9): the cut after decoding also takes the first '?' or '#' and their still-encoded or
+ *  nested forms (%3F, %253F, %23 ...): '/a%3Ftoken=S3CR3T' decodes to a query that would otherwise be kept. */
+const TRIP_PATH_CUT = /[;?#]|%(?:25)*(?:3b|3f|23)/i;
 function tripRowPath(p) {
   let s = p || "/";
   if (/^https?:\/\//i.test(s)) { try { s = new URL(s).pathname; } catch { s = "/"; } }
@@ -660,16 +662,24 @@ function tripReleaseBody(r, orgId) {
  *  past either a release is rejected at once (the TripBuffer keeps its rows). */
 const TRIP_RELEASE_MAX_OUTSTANDING = 8;
 const TRIP_RELEASE_MAX_OUTSTANDING_BYTES = 8_000_000;
+/** W13U-x6J (AUTO-SEC W13UX6 10): a hold still unsettled this long after the release's deadline plus its transport
+ *  timeout is reclaimed (a transport that never settles cannot keep its slot forever). */
+const TRIP_RELEASE_HOLD_GRACE_MS = 5000;
 class TripDeadline extends Error {}
 function makeTripRelease(c) {
   let chain = Promise.resolve();  // one release in flight per reporter (the console takes 2 bodies per address at once)
   let outstanding = 0, outstandingBytes = 0;
-  /** p, or a rejection once the wall-clock deadline passes (the timer never keeps the process alive). */
+  const holds = new Set();  // W13U-x6J: live holds { bytes, reclaimAt (reporter clock), freed }
+  /** gives the slot back, once per hold: a late settlement after a reclaim frees nothing twice. */
+  const free = (h) => { if (h.freed) return; h.freed = true; holds.delete(h); outstanding--; outstandingBytes -= h.bytes; };
+  /** p, or a rejection once the wall-clock deadline passes. The timer is NOT unref'd: a caller is always awaiting it, and an
+   *  unref'd one let Node 20 and 22 empty their event loop while a hung transport was awaited (the deadline never fired); it is
+   *  cleared the moment p settles, so it holds a process at most until the deadline. */
   function by(deadline, p) {
     const left = deadline - Date.now();
     if (left <= 0) { Promise.resolve(p).catch(() => {}); return Promise.reject(new TripDeadline()); }
     let timer;
-    const t = new Promise((_, rej) => { timer = setTimeout(() => rej(new TripDeadline()), left); timer.unref?.(); });
+    const t = new Promise((_, rej) => { timer = setTimeout(() => rej(new TripDeadline()), left); });
     return Promise.race([p, t]).finally(() => clearTimeout(timer));
   }
   /** a signed answer of ours, or null. */
@@ -725,6 +735,9 @@ function makeTripRelease(c) {
   }
   return async function tripRelease(release) {
     if (!c.on) throw new Error("console reporter: trip release is off (set tripRelease: true to send TripBuffer releases)");
+    // W13U-x6J (AUTO-SEC W13UX6 10): reclaim holds past their bound, lazily here (no timer to depend on), before the caps
+    const nowMs = c.now();
+    for (const h of holds) if (nowMs >= h.reclaimAt) free(h);
     const { body, dropped, pathCut } = tripReleaseBody(release, c.orgId);
     const bytes = enc.encode(JSON.stringify(body));
     if (bytes.length > TRIP_RELEASE_MAX_BYTES) throw new Error(`console reporter: trip release refused before sending: too big (${bytes.length} bytes, at most ${TRIP_RELEASE_MAX_BYTES})`);
@@ -734,10 +747,14 @@ function makeTripRelease(c) {
     outstanding++; outstandingBytes += bytes.length;
     // W13U-x6H (AUTO-SEC W13UX6 7): the slot is held by the call AND by every transport promise it started (the post and
     // each body read); a caller that gives up at the deadline leaves the abandoned post holding it until that settles,
-    // so late posts can never pile up past the caps
-    let holders = 1;
-    const unhold = () => { if (--holders === 0) { outstanding--; outstandingBytes -= bytes.length; } };
-    const track = (q) => { holders++; Promise.resolve(q).finally(unhold).catch(() => {}); return q; };
+    // so late posts can never pile up past the caps. W13U-x6J (10): bounded: reclaimed at the next call once the
+    // deadline + the transport timeout (it never runs past the deadline) + a grace have passed; each holder lets go once.
+    const hold = { bytes: bytes.length, reclaimAt: nowMs + c.deadlineMs + Math.min(c.timeoutMs, c.deadlineMs) + TRIP_RELEASE_HOLD_GRACE_MS, freed: false };
+    holds.add(hold);
+    let holders = 0;
+    const holder = () => { holders++; let done = false; return () => { if (done) return; done = true; if (--holders === 0) free(hold); }; };
+    const unhold = holder();
+    const track = (q) => { Promise.resolve(q).finally(holder()).catch(() => {}); return q; };
     const deadline = Date.now() + c.deadlineMs;  // wall clock, from the call: the queue wait counts too
     const prev = chain;
     const p = (async () => {

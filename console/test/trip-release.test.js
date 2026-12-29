@@ -257,3 +257,36 @@ test("x6H item 8: row.path is decoded once, then cut from its first ';' whatever
   assert.deepEqual(out, { releaseId: "r-1", dropped: 0, pathCut: 6 });
   assert.ok(!c.calls[0].raw.toString("utf8").includes("S3CR3T"));
 });
+
+// ---- W13U-x6J (AUTO-SEC W13UX6 items 9-10) ------------------------------------------------------------------------
+test("x6J item 9: after decoding, row.path is also cut at its first '?' or '#', raw, decoded or still encoded (nested); the secret never leaves", async () => {
+  const c = fakeConsole([200]);
+  const raw = ["/a%3Ftoken=S3CR3T", "/a%253Ftoken=S3CR3T", "/a%23token=S3CR3T", "/a%25253ftoken=S3CR3T"];
+  const decoded = ["/a?token=S3CR3T", "/a%3Ftoken=S3CR3T", "/a#token=S3CR3T", "/a%253ftoken=S3CR3T"];
+  const out = await make(c, { tripRelease: true }).tripRelease(release({ rows: [...raw, ...decoded].map((path) => ({ ...ROW, path })) }));
+  const got = sentRows(c).map((x) => x.path);
+  assert.deepEqual(got, Array(8).fill("/a"), "the raw and the decoded form give the same path");
+  assert.deepEqual(out, { releaseId: "r-1", dropped: 0, pathCut: 0 }, "no later segment was dropped");
+  assert.ok(!c.calls[0].raw.toString("utf8").includes("S3CR3T"));
+});
+
+test("x6J item 10: a hold whose transport never settles is reclaimed after deadline + timeout + grace; a late settlement never frees a slot twice", async () => {
+  const gates = [];
+  let clock = Date.now();
+  const fetch = () => new Promise((res) => gates.push(() => res(new Response("no", { status: 500 }))));
+  const r = make({ fetch }, { tripRelease: true, tripReleaseDeadlineMs: 100, now: () => clock });
+  for (let i = 0; i < 8; i++) await assert.rejects(r.tripRelease(release()), /deadline/);
+  await assert.rejects(r.tripRelease(release()), /outstanding/);
+  const bound = 100 + 100 + 5000;  // deadline + the transport timeout (never past the deadline) + 5 s grace
+  clock += bound - 1;
+  await assert.rejects(r.tripRelease(release()), /outstanding/, "not reclaimed before the bound");
+  clock += 1;
+  await assert.rejects(r.tripRelease(release()), /deadline/);
+  assert.equal(gates.length, 9, "past the bound the 8 never-settling holds are reclaimed: a release is sent again");
+  gates.splice(0, 8).forEach((g) => g());  // the 8 reclaimed posts settle late
+  await new Promise((res) => setTimeout(res, 20));
+  for (let i = 0; i < 7; i++) await assert.rejects(r.tripRelease(release()), /deadline/);
+  assert.equal(gates.length, 8);
+  await assert.rejects(r.tripRelease(release()), /outstanding/, "1 + 7 held: a late settlement after the reclaim freed nothing twice");
+  gates.splice(0).forEach((g) => g());
+});
