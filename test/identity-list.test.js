@@ -241,3 +241,22 @@ test("LOW: a honey read by a same-origin script quarantines that identity (block
   o.honeyRead("user:9999", { method: "GET", url: "/api/users/9999", headers: { "x-session": "reader", ...SCRIPT } }, { ip: "198.51.100.22" });
   assert.equal(ids2.size, 0);
 });
+
+// ---- W13M-3d: dispatcher decision 29 Dec 07:16 (AUTO-SEC-W13M 15): a local catch never evicts a console block ----
+
+test("a flood of local catches never pushes out a console-ordered identity; the refused catch goes to onError", async () => {
+  const key = "order-key-for-eviction-test-0001", org = "org-evict";
+  let t = Date.now();
+  const ids = createIdentityList({ maxEntries: 2, orgId: org, orderKey: key, now: () => t });
+  const ts = Math.floor(t / 1000);
+  const body = JSON.stringify({ orgId: org, issuedAt: ts, identities: [{ token: hash("c1"), ttlSeconds: 600 }, { token: hash("c2"), ttlSeconds: 600 }] });
+  const sig = `t=${ts},v1=${createHmac("sha256", key).update(`${ts}.${body}`).digest("hex")}`;
+  assert.deepEqual(await ids.applySignedOrder(body, sig), { ok: true, applied: 2 });
+  const errs = [];
+  const { g } = await setup({ list: ids, extra: { onError: (e) => errs.push(e) } });
+  for (let i = 0; i < 20; i++) await g.decide({ method: "GET", url: "/admin-old", headers: { "x-session": `flood-${i}`, ...SCRIPT }, ip: "198.51.100.30" });
+  assert.equal(ids.has(hash("c1")), true);
+  assert.equal(ids.has(hash("c2")), true);
+  assert.equal(ids.size, 2);
+  assert.match(String(errs.find((e) => /full of console-ordered/.test(String(e.message)))?.message), /not quarantined/);
+});

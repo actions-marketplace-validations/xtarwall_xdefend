@@ -266,3 +266,19 @@ def test_response_event_only_after_hook_succeeded(label):
         assert to_avad(resp[0])["signal"] == "response.key_rotate"
     else:
         assert resp == []
+
+
+def test_local_flood_never_evicts_a_console_order():
+    # W13M-3d: dispatcher decision 29 Dec 07:16 (AUTO-SEC-W13M 15)
+    key, org = "order-key-for-eviction-test-0001", "org-evict"
+    lst = create_identity_list(max_entries=2, org_id=org, order_key=key)
+    ts = int(time.time())
+    body = json.dumps({"orgId": org, "issuedAt": ts, "identities": [{"token": h("c1"), "ttlSeconds": 600}, {"token": h("c2"), "ttlSeconds": 600}]})
+    sig = "t=%d,v1=%s" % (ts, hmac.new(key.encode(), ("%d.%s" % (ts, body)).encode(), hashlib.sha256).hexdigest())
+    assert lst.apply_signed_order(body, sig) == {"ok": True, "applied": 2}
+    errs = []
+    g = _route_guard(identity_list=lst, quarantine=True, quarantine_identity=sess, on_error=errs.append)
+    for i in range(20):
+        g.decide({"method": "GET", "url": "/admin-old", "headers": dict(SCRIPT, **{"x-session": "flood-%d" % i}), "ip": "198.51.100.30"})
+    assert lst.has(h("c1")) and lst.has(h("c2")) and lst.size == 2
+    assert any("full of console-ordered" in str(e) for e in errs)

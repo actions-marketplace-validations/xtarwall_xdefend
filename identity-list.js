@@ -8,7 +8,8 @@
 // is indistinguishable, so hash with YOUR secret) is refused, so a raw identity can never sit on the list.
 //
 // Bounds the list keeps whatever it is told (AVAD §4.4 and §6 identity_quarantine): at most maxEntries tokens (the one
-// that expires soonest makes room), every entry has an expiry and none lives longer than maxTtlSeconds. A signed order
+// that expires soonest makes room, but never a live console-order entry: when the list is full of those, a local catch
+// is refused and add() returns false, so the guard tells onError), every entry has an expiry and none lives longer than maxTtlSeconds. A signed order
 // from your console must verify (HMAC-SHA-256 over "<unix seconds>.<raw body>", header "t=<s>,v1=<hex>"), name your org,
 // be at most 300 s old or ahead and be newer than the last order applied; anything else is dropped and the list keeps its
 // last verified state (fail open: a broken console never empties or fills the list).
@@ -75,15 +76,21 @@ export function createIdentityList(opts = {}) {
     }
     for (const [k, x] of tombs) if (x.until <= t) tombs.delete(k);
   }
+  // room for one more token: expired entries go first, then the entry that expires soonest among those with NO live
+  // console-order part. A live console-order entry is never evicted to make room (a flood of local catches must never
+  // push out a console block): when every entry is console-ordered, there is no room (false) and a local catch is
+  // refused. A console order itself always fits (it is cleared before it is applied and takes at most maxEntries).
   function makeRoom(t) {
-    if (entries.size < maxEntries) return;
+    if (entries.size < maxEntries) return true;
     purge(t);
-    if (entries.size < maxEntries) return;
+    if (entries.size < maxEntries) return true;
     let worst = null, wAt = Infinity;
-    for (const [k, e] of entries) { const x = expiryOf(e); if (x < wAt) { wAt = x; worst = k; } }
-    if (worst !== null) entries.delete(worst);
+    for (const [k, e] of entries) { if (e.order > t) continue; const x = expiryOf(e); if (x < wAt) { wAt = x; worst = k; } }
+    if (worst === null) return false;
+    entries.delete(worst);
+    return true;
   }
-  function entry(token, t) { let e = entries.get(token); if (!e) { makeRoom(t); e = fresh(); entries.set(token, e); } return e; }
+  function entry(token, t) { let e = entries.get(token); if (!e) { if (!makeRoom(t)) return null; e = fresh(); entries.set(token, e); } return e; }
   // a ttl that is not a finite number (a string, a boolean, null) gets the default: no coercion, every port the same
   const ttlOf = (v) => (typeof v === "number" && Number.isFinite(v) ? clampInt(v, defTtl, 1, maxTtl) : defTtl);
   function tomb(token, at, until, t) {
@@ -113,6 +120,7 @@ export function createIdentityList(opts = {}) {
       if (!isIdentityToken(token)) return false;
       const t = now();
       const e = entry(token, t);
+      if (!e) return false;  // full of live console-order entries: the new local catch is refused, the orders stay
       const d = tombs.get(token);
       e.local = Math.max(e.local, t + ttlOf(ttlSeconds) * 1000);
       e.localAt = Math.max(e.localAt, t, d ? d.at + 1 : 0);
@@ -209,11 +217,12 @@ export function createIdentityList(opts = {}) {
         const d = tombs.get(token);
         if (d && at <= d.at) continue;  // caught before a release we know of: stale
         const e = entry(token, t);
+        if (!e) continue;  // full of live console-order entries: a cached local catch never evicts one
         e.local = Math.max(e.local, exp); e.localAt = Math.max(e.localAt, at); n++;
       }
       if (newerOrder) {
         clearOrder();
-        for (const [token, exp] of ord) { const e = entry(token, t); e.order = Math.max(e.order, exp); }
+        for (const [token, exp] of ord) { const e = entry(token, t); if (e) e.order = Math.max(e.order, exp); }
         lastOrderAt = orderAt;
       }
       return n;
@@ -243,7 +252,7 @@ export function createIdentityList(opts = {}) {
         const take = [];
         for (const x of j.identities.slice(0, maxEntries)) if (x && isIdentityToken(x.token)) take.push([x.token, ttlOf(x.ttlSeconds)]);
         clearOrder();
-        for (const [token, ttl] of take) { const e = entry(token, t); e.order = Math.max(e.order, t + ttl * 1000); }
+        for (const [token, ttl] of take) { const e = entry(token, t); if (e) e.order = Math.max(e.order, t + ttl * 1000); }
         lastOrderAt = j.issuedAt;
         return { ok: true, applied: take.length };
       } catch { return { ok: false, reason: "error" }; }

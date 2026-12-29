@@ -1412,7 +1412,9 @@ export function createLiveGuard(opts = {}) {
       const ok = typeof r === "object" && typeof r.kind === "string" && r.kind !== "" && typeof r.hash_key_id === "string" && r.hash_key_id !== "" && typeof r.hash === "string" && /^[0-9a-f]{64}$/.test(r.hash);
       if (!ok) { onError(new Error("live guard: quarantineIdentity must return { kind, hash, hash_key_id } with hash = 64 lower-case hex (a keyed HMAC-SHA-256 of a server-verified credential); nothing quarantined")); return; }
       const hash = r.hash;
-      if (identityList.add(hash, quarantineSeconds) !== true) return;
+      // the hash is valid here, so a refusal means the list is full of live console-order entries (a local catch
+      // never evicts one): fail open and say so
+      if (identityList.add(hash, quarantineSeconds) !== true) { onError(new Error("live guard: the identity list is full of console-ordered identities; this catch was not quarantined (raise maxEntries)")); return; }
       // the event names the exact token put on the list (your one-step release is list.remove(token)) and when it
       // really comes off (the list caps the lifetime at its maxTtlSeconds)
       let expires = null;
