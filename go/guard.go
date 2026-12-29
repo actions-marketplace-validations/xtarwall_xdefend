@@ -193,7 +193,8 @@ type Options struct {
 	// QuarantineIdentity: quarantine's OWN hook, never EventIdentity (which may hash a client-sent, unverified id for
 	// telemetry). Return the keyed hash (Kind, Hash = 64 lower-case hex HMAC-SHA-256, HashKeyID) of a credential your
 	// server VERIFIED and the client has to hold (the session token or API key value), never an id the client can name:
-	// otherwise one anonymous decoy touch could lock a named user out. nil answer = nothing quarantined.
+	// otherwise one anonymous decoy touch could lock a named user out. nil answer = nothing quarantined. As with
+	// Trap.Identify, Info.Headers holds lower-case names behind Middleware and HoneyRead (read info.Headers["x-session"]).
 	QuarantineIdentity func(Info) *AvadIdentity
 }
 
