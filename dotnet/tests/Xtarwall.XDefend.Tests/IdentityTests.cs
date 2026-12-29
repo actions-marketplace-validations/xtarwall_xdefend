@@ -153,13 +153,18 @@ public class IdentityTests
         WaitFor(() => Volatile.Read(ref cancelled));
         WaitFor(() => g.identitySlots.CurrentCount == XDefend.IDENTITY_THREAD_SLOTS); // max count 64: a double release would throw
 
-        // a worker that ignores the token keeps its slot only until it returns, then gives it back once
+        // a worker that ignores the token keeps its slot only until it returns, then gives it back once. The worker blocks on
+        // a gate the test opens only after Decide has returned, so it cannot finish inside the 5 ms window however the runner
+        // schedules the threads (a 150 ms sleep did, when the request thread was descheduled past it, and the hit blocked)
+        using var gate = new ManualResetEventSlim(false);
         var (g2, _, errs2) = Guard(o => o.Mode(Mode.Block).IdentityTimeoutMs(5).DenyList(new[] { BAD })
-            .IdentityOf(i => { Thread.Sleep(150); return new[] { BAD }; }));
+            .IdentityOf(i => { gate.Wait(); return new[] { BAD }; }));
         Assert.False(g2.Decide(Req()).Blocked);
-        Assert.Single(errs2);
+        Assert.IsType<TimeoutException>(Assert.Single(errs2));
+        Assert.Equal(XDefend.IDENTITY_THREAD_SLOTS - 1, g2.identitySlots.CurrentCount); // still held: the worker has not returned
+        gate.Set();
         WaitFor(() => g2.identitySlots.CurrentCount == XDefend.IDENTITY_THREAD_SLOTS);
-        Thread.Sleep(50);
+        Thread.Sleep(50); // room for a second release to show; max count 64, so a double release would also throw
         Assert.Equal(XDefend.IDENTITY_THREAD_SLOTS, g2.identitySlots.CurrentCount);
     }
 
