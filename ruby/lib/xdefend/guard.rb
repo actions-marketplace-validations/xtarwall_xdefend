@@ -204,7 +204,9 @@ module XDefend
     "event_identity" => :event_identity, "eventIdentity" => :event_identity,
     "identity_timeout_ms" => :identity_timeout_ms, "identityTimeoutMs" => :identity_timeout_ms,
     "response_tripwire" => :response_tripwire, "responseTripwire" => :response_tripwire, "contain" => :contain,
-    "trap" => :trap, "reporter" => :reporter
+    "trap" => :trap, "reporter" => :reporter,
+    "identity_list" => :identity_list, "identityList" => :identity_list, "quarantine" => :quarantine,
+    "quarantine_identity" => :quarantine_identity, "quarantineIdentity" => :quarantine_identity
   }.freeze
   # deny-set membership is tested during the scan (XDefend.identity_hit), short-circuiting on the first hit, bounded by
   # this many EXAMINED values (guard.js IDENTITY_SCAN_CAP): an intentional DoS bound, a silent short-circuit, never
@@ -346,7 +348,35 @@ module XDefend
         raise ArgumentError, "xdefend: deny_list must hold non-empty strings (received a non-empty list with no valid string tokens)" if seen.positive? && set.empty?
         @deny_set = set.freeze
       end
-      @identity_deny = !@identity_of.nil? && !@deny_set.nil? && !@deny_set.empty?
+      # ONE IDENTITY LIST ACROSS GUARDS (opt-in, default OFF; identity_list.rb): the SAME list from
+      # XDefend.create_identity_list handed to every guard you run; an identity_of token on it is refused (block mode) or
+      # recorded (observe mode), like deny_list. A list that raises fails OPEN (on_error told).
+      il = o[:identity_list]
+      raise ArgumentError, "live guard: identity_list must be a list from XDefend.create_identity_list" if !il.nil? && !il.respond_to?(:include?)
+
+      @identity_list = il
+      # QUARANTINE (opt-in, default OFF; AVAD 0.2 section 6 identity_quarantine, as guard.js): with quarantine: true (or
+      # { seconds: n }), an identity_list that can add, quarantine_identity and the app's OWN mode :block (allow_block not
+      # false), the keyed hash of the request that ITSELF touched a decoy route, presented a canary or read a honey record
+      # goes on the list for `seconds` (default 3600, the list caps it), after the same browser checks evict uses. A console
+      # that switches the mode to block never switches quarantine on. quarantine_identity is its OWN hook, never
+      # event_identity (which may hash a client-sent, unverified id for telemetry): it returns the keyed hash of a
+      # credential your server VERIFIED and the client has to hold (the session token or API key value).
+      qv = o[:quarantine]
+      @quarantine_s = if qv == true then 3600
+                      elsif qv.is_a?(Hash)
+                        sv = qv.key?("seconds") ? qv["seconds"] : qv[:seconds]
+                        IdentityList.num?(sv) ? sv.floor.clamp(1, 604_800) : 3600
+                      else 0
+                      end
+      raise ArgumentError, "live guard: quarantine needs an identity_list from XDefend.create_identity_list" if @quarantine_s.positive? && !(il.respond_to?(:add) && il.respond_to?(:expires_at))
+
+      qi = o[:quarantine_identity]
+      raise ArgumentError, "live guard: quarantine_identity must be callable" if !qi.nil? && !qi.respond_to?(:call)
+      raise ArgumentError, "live guard: quarantine needs quarantine_identity (the keyed hash of a server-verified credential; event_identity is never used to quarantine)" if @quarantine_s.positive? && qi.nil?
+
+      @quarantine_identity = qi
+      @identity_deny = !@identity_of.nil? && ((!@deny_set.nil? && !@deny_set.empty?) || !il.nil?)
       @identity_timeout_ms = XDefend.clamp(o[:identity_timeout_ms], IDENTITY_TIMEOUT_MS) # parity only (see above)
       # CONTAIN (opt-in, OFF by default; contain.rb): the app's own hooks under `trap`, called only with contain: true
       # AND the app's OWN mode :block (allow_block not false) AND the hook supplied
@@ -365,6 +395,8 @@ module XDefend
       @contain = contain_on && tp ? Contain::Hooks.new(tp, method(:on_error), method(:now), slot_now) : nil
       @tarpit = contain_on && (tcfg == true || tcfg.is_a?(Hash)) ? Contain::Tarpit.new(tcfg, XDefend.method(:source_key)) : nil
       on_error(RuntimeError.new('live guard: contain hooks / tarpit are configured but off (they need contain: true, mode: :block and allow_block not false); nothing will be called')) if wants && !contain_on
+      @quarantine_on = @quarantine_s.positive? && @local_mode == "block" && @allow_block
+      on_error(RuntimeError.new('live guard: quarantine is configured but off (it needs mode: :block and allow_block not false); nothing will be quarantined')) if @quarantine_s.positive? && !@quarantine_on
       # CONSOLE (opt-in): reporter: from the xdefend-console gem, trap: { slam: true } for slams (reporter.rb)
       setup_console(o[:reporter], tp)
     end
@@ -503,6 +535,7 @@ module XDefend
           emit { with_location(ev("decoy_hit", "blocked", info, nil, hit["decoyId"], hit["kind"].is_a?(String) ? hit["kind"] : nil), hit) }
           report_decoy(hit, info)
           contain_for(hit["kind"] == "route" ? "decoy_route" : "canary_key", info, hit["decoyId"], hit["kind"], request, hit["basic"] == true) if blocking
+          quarantine_for(info, hit["kind"], hit["basic"] == true) if blocking && @quarantine_on
           d = { "respond" => (hit["kind"] == "route" ? R["decoyRoute"] : R["decoyCanary"]).dup, "rule" => nil }
           d["tarpit"] = true if blocking && @tarpit && hit["kind"] == "route" # TARPIT: decoy routes only, never a canary's 401
           return d
@@ -515,7 +548,9 @@ module XDefend
       # reporter (privacy gate G2).
       if @identity_deny
         found = begin
-          XDefend.identity_hit(@identity_of.call(info), @deny_set)
+          raw = @identity_of.call(info)
+          (!@deny_set.nil? && !@deny_set.empty? && XDefend.identity_hit(raw, @deny_set)) ||
+            (!@identity_list.nil? && XDefend.identity_hit(raw, @identity_list))
         rescue StandardError => e
           on_error(e)
           false
@@ -818,8 +853,53 @@ module XDefend
     # the contain hooks for the request that ITSELF touched a decoy (never a later request from the blocked source)
     def contain_for(reason, info, decoy_id, kind, request, basic = false)
       return if @contain.nil? || mode != "block"
-      Contain.contain_for(@contain, now, reason, info, decoy_id, kind, request, basic)
+      Contain.contain_for(@contain, now, reason, info, decoy_id, kind, request, basic, told: ->(taken) { -> { response_event(info, taken) } })
     rescue StandardError => e
+      on_error(e)
+    end
+
+    # every action the guard took is told to the owner as a "response" event on on_event (AVAD 0.2 section 6 "an owner
+    # alert"), only once it SUCCEEDED (a hook that raised took no action). A quarantine event names its own token (the one
+    # put on the list) and when the list really lets go.
+    def response_event(info, taken, expires = nil, identity = nil)
+      emit do
+        e = ev("response", taken, info, nil, nil)
+        e["expires"] = expires unless expires.nil?
+        e["identity"] = identity unless identity.nil?
+        e
+      end
+    end
+
+    # QUARANTINE: the keyed hash of THIS request (quarantine_identity) on the shared list, after the same browser checks
+    # evict uses. Fails open: a raise or a bad shape = nothing added (on_error told).
+    def quarantine_for(info, kind, basic)
+      h = info["headers"]
+      canary = kind == "canary"
+      return unless Contain.same_origin_script?(h) || (canary && !basic && !Contain.present?(h, "cookie") && !Contain.browser_marked?(h))
+
+      r = @quarantine_identity.call(info)
+      return if r.nil?
+
+      g = ->(k) { r.key?(k) ? r[k] : r[k.to_sym] }
+      ok = r.is_a?(Hash) && g.call("kind").is_a?(String) && !g.call("kind").empty? && g.call("hash_key_id").is_a?(String) &&
+           !g.call("hash_key_id").empty? && IdentityList.token?(g.call("hash"))
+      unless ok
+        on_error(ArgumentError.new("live guard: quarantine_identity must return {kind, hash, hash_key_id} with hash = 64 lower-case hex (a keyed HMAC-SHA-256 of a server-verified credential), synchronously; nothing quarantined"))
+        return
+      end
+      hv = g.call("hash")
+      return unless @identity_list.add(hv, @quarantine_s) == true
+
+      expires = begin
+        x = @identity_list.expires_at(hv)
+        IdentityList.num?(x) ? x : nil
+      rescue StandardError => e
+        on_error(e)
+        nil
+      end
+      expires = now + (@quarantine_s * 1000) if expires.nil?
+      response_event(info, "identity_quarantine", expires, { "kind" => g.call("kind"), "hash" => hv, "hash_key_id" => g.call("hash_key_id") })
+    rescue StandardError => e # never changes the answer
       on_error(e)
     end
 
@@ -881,6 +961,7 @@ module XDefend
         @decoys.send(:report_local, info) # local-only: the decoy guard's own block only, nothing is reported
       end
       contain_for("honey_record", info, id, "record", request)
+      quarantine_for(info, "record", false) if @quarantine_on && mode == "block"
       { "decoyId" => id }
     rescue StandardError => e
       on_error(e)

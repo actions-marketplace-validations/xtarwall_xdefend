@@ -552,14 +552,14 @@ final class Contain
     }
 
     /** queue one hook call for the after-response run (scheduled on the first call, BEFORE identify or any wait) */
-    public function queue(string $kind, string $key, array $args): void
+    public function queue(string $kind, string $key, array $args, ?callable $then = null): void
     {
         $owner = $this->rotating[$kind . "\0" . $key]['owner'] ?? null; // the token take() gave this call
         if (count($this->pending) >= self::PENDING_MAX) {
             $this->notStarted($kind, $key, new \RuntimeException('live guard: ' . self::PENDING_MAX . " contain hook calls already waiting; $kind hook not started"), $owner);
             return;
         }
-        $this->pending[] = [$kind, $key, $args, $owner];
+        $this->pending[] = [$kind, $key, $args, $owner, $then];
         $this->schedule();
     }
 
@@ -625,7 +625,7 @@ final class Contain
             $this->pending = [];
             usort($batch, static fn ($a, $b) => $order[$a[0]] <=> $order[$b[0]]);
             foreach ($batch as $entry) {
-                [$kind, $key, $args, $owner] = $entry + [3 => null];
+                [$kind, $key, $args, $owner, $then] = $entry + [3 => null, 4 => null];
                 if (!$this->start($kind, $key, $owner)) {
                     continue;
                 }
@@ -641,6 +641,13 @@ final class Contain
                     $this->err($e);
                 }
                 $this->done($kind, $key, $ok, $owner);
+                if ($ok && $then !== null) {
+                    try {
+                        $then(); // the hook returned: tell the owner (a response event)
+                    } catch (\Throwable $e) {
+                        $this->err($e);
+                    }
+                }
                 $n++;
             }
         }
@@ -744,8 +751,10 @@ final class Contain
      * request with no browser marks that carries no ambient browser credentials (no Cookie, not HTTP Basic). A route
      * hit or a honey read acts only on a same-origin script request carrying a verified identity.
      */
-    public function containFor(string $reason, array $info, $source, string $decoyId, string $kind, $req, bool $basic = false): void
+    public function containFor(string $reason, array $info, $source, string $decoyId, string $kind, $req, bool $basic = false, ?callable $told = null): void
     {
+        // $told($taken) -> the callable run once that hook SUCCEEDED (a response event); null = nobody told
+        $then = static fn (string $taken): ?callable => $told !== null ? $told($taken) : null;
         $t = (float) ($this->now)();
         $ctx = ['reason' => $reason, 'decoyId' => self::cut($decoyId, 256), 'source' => self::capStr($source, 64),
             'method' => self::capStr($info['method'] ?? null, 16), 'path' => self::pathOf($info['url'] ?? null),
@@ -756,7 +765,7 @@ final class Contain
             // queued (and the after-response run registered) BEFORE identify runs app code: a throw, exit or fatal
             // there never skips the rotate or leaves its key marked rotating (REVIEW-AUTO-XD026 item 2)
             if ($ref !== null && $this->take('rotate', $ref)) {
-                $this->queue('rotate', $ref, [$ref, $ctx]);
+                $this->queue('rotate', $ref, [$ref, $ctx], $then('key_rotate'));
             }
         }
         $h = $info['headers'] ?? null;
@@ -770,19 +779,19 @@ final class Contain
         }
         if ($this->identify === null) {
             if ($canary && $wantIsolate && $this->take('isolate', $comp)) {
-                $this->queue('isolate', $comp, [$comp, $ctx]);
+                $this->queue('isolate', $comp, [$comp, $ctx], $then('component_isolate'));
             }
             return;
         }
         $id = $this->identity($req ?? $info);
         $known = $id['sessionId'] !== null || $id['userId'] !== null;
         if ($wantIsolate && ($canary || $known) && $this->take('isolate', $comp)) {
-            $this->queue('isolate', $comp, [$comp, $ctx]);
+            $this->queue('isolate', $comp, [$comp, $ctx], $then('component_isolate'));
         }
         if ($this->hasEvict() && $known) {
             $k = self::identityKey($id['sessionId'], $id['userId']);
             if ($this->take('evict', $k)) {
-                $this->queue('evict', $k, [$id, $ctx]);
+                $this->queue('evict', $k, [$id, $ctx], $then('session_kill'));
             }
         }
     }
