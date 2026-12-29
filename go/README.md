@@ -260,7 +260,8 @@ g := xdefend.New(xdefend.Options{Reporter: rep, Trap: &xdefend.Trap{Slam: true}}
   kind:"trip_release", bufferId, trip:{seq, action, sourceKeySha256, source:{ip, asn, country}}, rows}` (nothing else) to
   `<console>/api/defend/trip-release` with the org id (lower case) in `x-xtarwall-defend-org` and the signature over the
   exact body bytes. A 429 is retried up to 3 times after its `retryAfterSeconds`; a 401 means the trip key was rotated
-  (re-pull it). It returns the release id only when the console recorded it and an error otherwise.
+  (re-pull it). It returns the release id only when the console recorded it (with the malformed rows dropped and
+  `pathCut`, the rows whose path lost a later segment to the `;`/`?`/`#` cut after its one decode) and an error otherwise.
 - **Signed both ways:** every call carries `x-xtarwall-defend-signature: t=<unix s>,v1=<hex HMAC-SHA256>` with the key
   HMAC-SHA256(trip key, `"dh-defend-v1"`). An answer is applied only when its one signature header verifies over the
   EXACT body bytes (constant-time compare), it was signed within 300 seconds of now, it is at most 1,000,000 bytes

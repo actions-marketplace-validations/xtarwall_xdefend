@@ -169,8 +169,10 @@ type Reporter struct {
 	releaseGate     chan struct{}
 	releaseDeadline time.Duration
 	relCountMu      sync.Mutex
-	relOut          int // releases outstanding (queued or in flight)
-	relOutBytes     int // their body bytes
+	relOut          int                   // releases outstanding (queued or in flight)
+	relOutBytes     int                   // their body bytes
+	relHolds        map[*relHold]struct{} // W13U-x6K (AUTO-SEC W13UX6 7, 10): the shares still held
+	relNow          func() time.Time      // the hold clock (tests); nil is time.Now
 	sleep           func(time.Duration)
 }
 
