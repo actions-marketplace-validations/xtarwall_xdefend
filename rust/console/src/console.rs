@@ -234,8 +234,8 @@ impl ConsoleReporter {
     }
 
     /// W13U-x6: send one TripBuffer release (see trip_release.rs); off unless `ConsoleOptions::trip_release`. The
-    /// release id once the console recorded it; an error on every other outcome (so the buffer keeps its rows).
-    pub fn trip_release(&self, rel: &crate::TripRelease) -> Result<String, String> {
+    /// release id and the malformed rows dropped once the console recorded it; an error on every other outcome (so the buffer keeps its rows).
+    pub fn trip_release(&self, rel: &crate::TripRelease) -> Result<crate::TripReleaseSent, String> {
         let i = &self.inner;
         let now = || i.stamp();
         crate::trip_release::send(

@@ -175,7 +175,10 @@ fn off_by_default_errors_and_sends_nothing() {
 fn wire_is_exact() {
     let f = Fake::new(vec![(200, RECORDED)]);
     assert_eq!(
-        make(&f, true, None).trip_release(&release()).unwrap(),
+        make(&f, true, None)
+            .trip_release(&release())
+            .unwrap()
+            .release_id,
         "r-1"
     );
     let h = f.hits();
@@ -226,7 +229,17 @@ fn bad_shape_refused_before_sending() {
         Box::new(|x| x.trip.action = "defend.other".into()),
         Box::new(|x| x.trip.source_key_sha256 = "zz".into()),
         Box::new(|x| x.trip.source.ip = String::new()),
-        Box::new(|x| x.rows = vec![JsValue::Str("x".repeat(3_800_000))]),
+        // too big (W13U-x6G: a non-object row is now dropped alone, so size it with valid rows)
+        Box::new(|x| {
+            let ua = format!("\"{}\"", "u".repeat(300));
+            let row = JsValue::parse(&x6g_row("userAgent", &ua)).unwrap();
+            let mut big = row.clone();
+            if let JsValue::Obj(p) = &mut big {
+                p.retain(|(k, _)| k != "path");
+                p.push(("path".into(), JsValue::Str(format!("/{}", "p".repeat(511)))));
+            }
+            x.rows = vec![big; 10000];
+        }),
     ];
     for (i, m) in muts.iter().enumerate() {
         let mut r = release();
@@ -247,7 +260,8 @@ fn retries_429_after_retry_after_seconds() {
     assert_eq!(
         make(&f, true, Some(w.clone()))
             .trip_release(&release())
-            .unwrap(),
+            .unwrap()
+            .release_id,
         "r-1"
     );
     assert_eq!(*w.lock().unwrap(), vec![Duration::from_secs(60)]);
@@ -357,7 +371,7 @@ fn x6f_answer_must_name_the_sent_buffer() {
         let e = r.trip_release(&release()).unwrap_err();
         assert!(e.contains("did not verify"), "{}: {}", i, e);
     }
-    assert_eq!(r.trip_release(&release()).unwrap(), "r-1");
+    assert_eq!(r.trip_release(&release()).unwrap().release_id, "r-1");
 }
 
 /// the first `hang` posts never come back in time (3 s); later ones reach `ok`
@@ -423,7 +437,7 @@ fn x6f_hung_request_or_backoff_rejects_by_the_deadline() {
     assert!(e.contains("deadline"), "{}", e);
     assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
     assert_eq!(
-        r.trip_release(&release()).unwrap(),
+        r.trip_release(&release()).unwrap().release_id,
         "r-1",
         "the next release is still sent"
     );
@@ -513,63 +527,144 @@ fn x6f_rows_through_the_allow_list() {
     make(&f, true, None).trip_release(&rel).unwrap();
     let body = String::from_utf8(f.hits()[0].body.clone()).unwrap();
     let want = format!(
-        r#""rows":[{{"at":"2026-12-29T08:00:00.000Z","ip":"203.0.113.7","method":null,"path":"/a/b","status":200,"bytes":12,"userAgent":null,"user":null,"sessionSha":"{}","provenance":"trip_buffer"}}]}}"#,
+        r#""rows":[{{"at":"2026-12-29T08:00:00.000Z","ip":"203.0.113.7","method":null,"path":"/a","status":200,"bytes":12,"userAgent":null,"user":null,"sessionSha":"{}","provenance":"trip_buffer"}}]}}"#,
         sha
     );
     assert!(body.ends_with(&want), "{}", body);
 }
 
+fn x6g_row(k: &str, v: &str) -> String {
+    let mut f = vec![
+        ("at", "\"2026-12-29T08:00:00.000Z\"".to_string()),
+        ("ip", "\"203.0.113.7\"".into()),
+        ("method", "\"GET\"".into()),
+        ("path", "\"/admin\"".into()),
+        ("provenance", "\"trip_buffer\"".into()),
+    ];
+    f.retain(|(n, _)| *n != k);
+    f.push((k, v.to_string()));
+    let kv: Vec<String> = f.iter().map(|(n, v)| format!("\"{}\":{}", n, v)).collect();
+    format!("{{{}}}", kv.join(","))
+}
+
+fn x6g_sent_rows(f: &Arc<Fake>) -> Vec<JsValue> {
+    let h = f.hits();
+    assert_eq!(h.len(), 1);
+    let b = JsValue::parse(&String::from_utf8(h[0].body.clone()).unwrap()).unwrap();
+    b.get("rows").unwrap().as_array().unwrap().clone()
+}
+
+fn x6g_str(r: &JsValue, k: &str) -> String {
+    r.get(k)
+        .and_then(|v| v.as_str())
+        .unwrap_or("<none>")
+        .to_string()
+}
+
 #[test]
-fn x6f_bad_rows_refused_before_sending() {
+fn x6g_over_long_strings_cut_by_code_point_and_sent() {
     let f = Fake::new(vec![(200, RECORDED)]);
-    let r = make(&f, true, None);
-    let w = |k: &str, v: &str| {
-        format!(
-            r#"{{"at":"2026-12-29T08:00:00.000Z","ip":"203.0.113.7","path":"/admin","provenance":"trip_buffer","{}":{}}}"#,
-            k, v
-        )
-    };
+    let mut rel = release();
+    let a = format!(
+        r#"{{"at":"2026-12-29T08:00:00.000Z","ip":"203.0.113.7","userAgent":"{}","user":"{}","method":"{}","path":"/{}"}}"#,
+        "\u{1F600}".repeat(301),
+        "u".repeat(129),
+        "G".repeat(17),
+        "p".repeat(600)
+    );
+    rel.rows = vec![
+        JsValue::parse(&a).unwrap(),
+        JsValue::parse(&x6g_row(
+            "userAgent",
+            &format!("\"{}\"", "u".repeat(5_000_000)),
+        ))
+        .unwrap(),
+    ];
+    let out = make(&f, true, None).trip_release(&rel).unwrap();
+    assert_eq!((out.release_id.as_str(), out.dropped), ("r-1", 0));
+    let rows = x6g_sent_rows(&f);
+    assert_eq!(x6g_str(&rows[0], "userAgent"), "\u{1F600}".repeat(300));
+    assert_eq!(x6g_str(&rows[0], "user"), "u".repeat(128));
+    assert_eq!(x6g_str(&rows[0], "method"), "G".repeat(16));
+    assert_eq!(x6g_str(&rows[0], "path"), format!("/{}", "p".repeat(511)));
+    assert_eq!(x6g_str(&rows[1], "userAgent"), "u".repeat(300));
+}
+
+#[test]
+fn x6g_malformed_row_dropped_alone_and_counted() {
+    let f = Fake::new(vec![(200, RECORDED)]);
     let q = |s: String| format!("\"{}\"", s);
-    let row = w("method", "\"GET\"");
+    let row = x6g_row("user", "null");
     let bads = vec![
         "\"x\"".to_string(),
         "null".into(),
         "7".into(),
         format!("[{}]", row),
-        w("sessionSha", "\"abc\""),
-        w("sessionSha", &q("A".repeat(64))),
-        w("status", "\"200\""),
-        w("status", "1000"),
-        w("status", "true"),
-        w("bytes", "-1"),
-        w("bytes", "1.5"),
-        w("userAgent", &q("u".repeat(301))),
-        w("user", "5"),
-        w("user", &q("u".repeat(129))),
-        w("at", "1"),
-        w("at", "\"\""),
-        w("ip", "\"\""),
-        w("ip", &q("1".repeat(65))),
-        w("method", &q("G".repeat(17))),
-        w("path", &q(format!("/{}", "p".repeat(512)))),
-        w("provenance", "\"evil\""),
+        x6g_row("sessionSha", "\"abc\""),
+        x6g_row("sessionSha", &q("A".repeat(64))),
+        x6g_row("status", "\"200\""),
+        x6g_row("status", "1000"),
+        x6g_row("status", "true"),
+        x6g_row("bytes", "-1"),
+        x6g_row("bytes", "1.5"),
+        x6g_row("user", "5"),
+        x6g_row("userAgent", "{}"),
+        x6g_row("method", "1"),
+        x6g_row("path", "7"),
+        x6g_row("at", "1"),
+        x6g_row("at", "\"\""),
+        x6g_row("at", &q("1".repeat(41))),
+        x6g_row("ip", "\"\""),
+        x6g_row("ip", &q("1".repeat(65))),
+        x6g_row("provenance", "\"evil\""),
     ];
-    for b in &bads {
-        let mut rel = release();
-        rel.rows = vec![JsValue::parse(b).unwrap()];
-        let e = r.trip_release(&rel).unwrap_err();
-        assert!(
-            e.contains("refused before sending"),
-            "{}: {}",
-            &b[..b.len().min(80)],
-            e
-        );
-    }
     let mut rel = release();
-    rel.rows = vec![JsValue::parse(&row).unwrap(); 10001];
-    assert!(r
+    rel.rows = vec![JsValue::parse(&row).unwrap()];
+    rel.rows
+        .extend(bads.iter().map(|b| JsValue::parse(b).unwrap()));
+    rel.rows.push(JsValue::parse(&row).unwrap());
+    let out = make(&f, true, None).trip_release(&rel).unwrap();
+    assert_eq!((out.release_id.as_str(), out.dropped), ("r-1", bads.len()));
+    let rows = x6g_sent_rows(&f);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(x6g_str(&rows[0], "path"), "/admin");
+    assert_eq!(x6g_str(&rows[1], "method"), "GET");
+}
+
+#[test]
+fn x6g_too_many_rows_still_refused_before_sending() {
+    let f = Fake::new(vec![(200, RECORDED)]);
+    let mut rel = release();
+    rel.rows = vec![JsValue::parse(&x6g_row("user", "null")).unwrap(); 10001];
+    assert!(make(&f, true, None)
         .trip_release(&rel)
         .unwrap_err()
         .contains("refused before sending"));
     assert!(f.hits().is_empty());
+}
+
+#[test]
+fn x6g_path_cut_from_the_first_semicolon_like_touch_path() {
+    let f = Fake::new(vec![(200, RECORDED)]);
+    let paths = [
+        "/a;jsessionid=S3CR3T/b",
+        "/a;token=x%2FS3CR3T/.env",
+        "/a;token=x/S3CR3T/.env",
+        "/a%3Btoken=x%2FS3CR3T/.env",
+        "/api/v1;v=S3CR3T?q=S3CR3T",
+    ];
+    let mut rel = release();
+    rel.rows = paths
+        .iter()
+        .map(|p| JsValue::parse(&x6g_row("path", &format!("\"{}\"", p))).unwrap())
+        .collect();
+    make(&f, true, None).trip_release(&rel).unwrap();
+    let got: Vec<String> = x6g_sent_rows(&f)
+        .iter()
+        .map(|r| x6g_str(r, "path"))
+        .collect();
+    assert_eq!(got, vec!["/a", "/a", "/a", "/a/.env", "/api/v1"]);
+    assert!(!String::from_utf8(f.hits()[0].body.clone())
+        .unwrap()
+        .contains("S3CR3T"));
 }

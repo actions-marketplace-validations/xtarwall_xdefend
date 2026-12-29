@@ -48,6 +48,15 @@ pub struct TripReleaseTrip {
     pub source: TripReleaseSource,
 }
 
+/// What `ConsoleReporter::trip_release` returns once the console recorded a release (W13U-x6G).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TripReleaseSent {
+    /// the console's release id
+    pub release_id: String,
+    /// malformed rows left out of the release (each dropped alone)
+    pub dropped: usize,
+}
+
 /// one TripBuffer release (what an engine TripBuffer hands its send)
 #[derive(Clone, Debug, Default)]
 pub struct TripRelease {
@@ -162,65 +171,42 @@ pub(crate) fn path_only(raw: &str) -> String {
     }
 }
 
-/// W13U-x6F (AUTO-SEC W13UX6 3): one buffered row through an explicit allow-list (anything else is dropped), every field
-/// type-checked and length-capped (in code points), the path cut by path_only, sessionSha 64 lower-case hex; absent
-/// nullable fields are null; a non-object row or a bad field refuses the whole release.
-fn row(x: &JsValue, i: usize) -> Result<JsValue, String> {
+/// W13U-x6F/x6G (AUTO-SEC W13UX6 3-5): one buffered row through an explicit allow-list (anything else is dropped),
+/// sessionSha 64 lower-case hex, absent nullable fields null. The attacker-controlled strings (method, path, userAgent,
+/// user) are cut to their caps by code point, never refused; the path first gets touchPath's req.path handling (cut from
+/// its first ';', then path_only). A row still malformed after that (not an object, a bad at/ip/sessionSha/status/bytes/
+/// provenance, a string field of the wrong type) is None: the caller drops it alone and counts it, so one hostile request
+/// never blocks the release.
+fn row(x: &JsValue) -> Option<JsValue> {
     if !matches!(x, JsValue::Obj(_)) {
-        return Err(refused(&format!("rows[{}] must be an object", i)));
+        return None;
     }
     let field = |k: &str| x.get(k).filter(|v| !matches!(v, JsValue::Null));
-    let text = |k: &str, required: bool| -> Result<JsValue, String> {
-        match field(k) {
-            None if !required => Ok(JsValue::Null),
-            Some(JsValue::Str(v))
-                if !(required && v.is_empty()) && v.chars().count() <= cap_of(k) =>
-            {
-                Ok(s(v))
-            }
-            _ => Err(refused(&format!(
-                "rows[{}].{} must be a string of at most {} characters",
-                i,
-                k,
-                cap_of(k)
-            ))),
-        }
+    let cut = |v: &str, n: usize| -> String { v.chars().take(n).collect() };
+    let required = |k: &str| match field(k) {
+        Some(JsValue::Str(v)) if !v.is_empty() && v.chars().count() <= cap_of(k) => Some(s(v)),
+        _ => None,
     };
-    let whole = |k: &str, hi: f64| -> Result<JsValue, String> {
-        match field(k) {
-            None => Ok(JsValue::Null),
-            Some(JsValue::Num(n)) if n.fract() == 0.0 && *n >= 0.0 && *n <= hi => {
-                Ok(JsValue::Num(*n))
-            }
-            _ => Err(refused(&format!(
-                "rows[{}].{} must be a whole number 0..{} or null",
-                i, k, hi
-            ))),
-        }
+    let text = |k: &str| match field(k) {
+        None => Some(JsValue::Null),
+        Some(JsValue::Str(v)) => Some(s(&cut(v, cap_of(k)))),
+        Some(_) => None,
     };
-    let (at, ip, method) = (text("at", true)?, text("ip", true)?, text("method", false)?);
+    let whole = |k: &str, hi: f64| match field(k) {
+        None => Some(JsValue::Null),
+        Some(JsValue::Num(n)) if n.fract() == 0.0 && *n >= 0.0 && *n <= hi => {
+            Some(JsValue::Num(*n))
+        }
+        Some(_) => None,
+    };
     let path = match field("path") {
         None => JsValue::Null,
-        Some(JsValue::Str(v)) => {
-            let p = path_only(v);
-            if p.chars().count() > cap_of("path") {
-                return Err(refused(&format!(
-                    "rows[{}].path must be at most {} characters",
-                    i,
-                    cap_of("path")
-                )));
-            }
-            s(&p)
-        }
-        Some(_) => {
-            return Err(refused(&format!(
-                "rows[{}].path must be a string or null",
-                i
-            )))
-        }
+        Some(JsValue::Str(v)) => s(&cut(
+            &path_only(v.split(';').next().unwrap_or("")),
+            cap_of("path"),
+        )),
+        Some(_) => return None,
     };
-    let (status, bytes) = (whole("status", 999.0)?, whole("bytes", 1e15)?);
-    let (ua, user) = (text("userAgent", false)?, text("user", false)?);
     let sha = match field("sessionSha") {
         None => JsValue::Null,
         Some(JsValue::Str(v))
@@ -230,38 +216,29 @@ fn row(x: &JsValue, i: usize) -> Result<JsValue, String> {
         {
             s(v)
         }
-        Some(_) => {
-            return Err(refused(&format!(
-                "rows[{}].sessionSha must be 64 lower-case hex characters or null",
-                i
-            )))
-        }
+        Some(_) => return None,
     };
     let prov = match field("provenance") {
         None => "trip_buffer",
         Some(JsValue::Str(v)) if v == "trip_buffer" || v == "customer_logs" => v.as_str(),
-        Some(_) => {
-            return Err(refused(&format!(
-                "rows[{}].provenance must be trip_buffer or customer_logs",
-                i
-            )))
-        }
+        Some(_) => return None,
     };
-    Ok(obj(vec![
-        ("at", at),
-        ("ip", ip),
-        ("method", method),
+    Some(obj(vec![
+        ("at", required("at")?),
+        ("ip", required("ip")?),
+        ("method", text("method")?),
         ("path", path),
-        ("status", status),
-        ("bytes", bytes),
-        ("userAgent", ua),
-        ("user", user),
+        ("status", whole("status", 999.0)?),
+        ("bytes", whole("bytes", 1e15)?),
+        ("userAgent", text("userAgent")?),
+        ("user", text("user")?),
         ("sessionSha", sha),
         ("provenance", s(prov)),
     ]))
 }
 
-fn body(org: &str, r: &TripRelease) -> Result<String, String> {
+/// (body, dropped): the release body and how many malformed rows were dropped (W13U-x6G); Err on a bad release shape.
+fn body(org: &str, r: &TripRelease) -> Result<(String, usize), String> {
     if r.org_id.to_lowercase() != org {
         return Err(refused("orgId is not this reporter's organization"));
     }
@@ -297,12 +274,8 @@ fn body(org: &str, r: &TripRelease) -> Result<String, String> {
     if r.rows.len() > ROW_MAX {
         return Err(refused(&format!("at most {} rows per release", ROW_MAX)));
     }
-    let rows = r
-        .rows
-        .iter()
-        .enumerate()
-        .map(|(i, x)| row(x, i))
-        .collect::<Result<Vec<_>, _>>()?;
+    let rows: Vec<JsValue> = r.rows.iter().filter_map(row).collect();
+    let dropped = r.rows.len() - rows.len(); // W13U-x6G: malformed rows, dropped alone
     let src = obj(vec![
         ("ip", s(&t.source.ip)),
         (
@@ -338,7 +311,7 @@ fn body(org: &str, r: &TripRelease) -> Result<String, String> {
             MAX_BYTES
         )));
     }
-    Ok(b)
+    Ok((b, dropped))
 }
 
 /// seconds to wait after a 429: the answer's retryAfterSeconds, else Retry-After, else 1 (1 to 60)
@@ -393,11 +366,19 @@ fn recorded(p: &Parts, r: &Reply, buffer_id: &str) -> Option<String> {
 /// W13U-x6F: `send` returns by a wall-clock deadline counted from the call (`ConsoleOptions::trip_release_deadline`,
 /// default 120 s): the queue wait, each attempt with its body read (on its own thread, so a transport that never returns
 /// cannot hold it) and every 429 backoff; at most 8 releases and 8,000,000 body bytes outstanding per reporter.
-pub(crate) fn send(p: &Parts, rel: &TripRelease) -> Result<String, String> {
+/// It returns the release id and how many malformed rows were dropped (W13U-x6G).
+pub(crate) fn send(p: &Parts, rel: &TripRelease) -> Result<TripReleaseSent, String> {
     if !p.on {
         return Err("console reporter: trip release is off (set ConsoleOptions::trip_release to send TripBuffer releases)".into());
     }
-    let b = body(p.org, rel)?;
+    let (b, dropped) = body(p.org, rel)?;
+    send_body(p, rel, b).map(|release_id| TripReleaseSent {
+        release_id,
+        dropped,
+    })
+}
+
+fn send_body(p: &Parts, rel: &TripRelease, b: String) -> Result<String, String> {
     {
         let mut o = lock(&p.gate.out);
         if o.0 + 1 > MAX_OUTSTANDING || o.1 + b.len() > MAX_OUTSTANDING_BYTES {

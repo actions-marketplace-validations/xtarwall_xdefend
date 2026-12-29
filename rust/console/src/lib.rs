@@ -55,5 +55,7 @@ pub mod exporters;
 pub use console::{ConsoleOptions, ConsoleReporter};
 pub use decoy::{DecoyOptions, DecoyReporter, DecoyTouch};
 pub use transport::{HttpTransport, Reply, Transport};
-pub use trip_release::{TripRelease, TripReleaseSource, TripReleaseTrip, DEFEND_ORG_HEADER};
+pub use trip_release::{
+    TripRelease, TripReleaseSent, TripReleaseSource, TripReleaseTrip, DEFEND_ORG_HEADER,
+};
 pub use wire::{DECOY_SIGNATURE_HEADER, DEFEND_KEY_CONTEXT, MAX_ANSWER, SIGNATURE_HEADER, TOLERANCE_SECONDS};
