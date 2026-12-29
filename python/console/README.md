@@ -67,6 +67,17 @@ Pass the decoy guard to `create_guard(decoys=...)`: its routes are checked only 
 Tests: `python -m pytest` in `python/` runs them with the guard (`tests/test_console.py`, a fake console that checks
 every signature, plus one loopback server for the real timeout).
 
+## Sign this terminal in (`xdefend login`)
+
+`npx @xtarwall/xdefend-console login` (Python: `python -m xdefend_console login`, or the `xdefend` command of the
+xdefend-console dist) signs this terminal in to the Xtarwall console with a device code. It prints the sign-in page and
+a short code to type there (never a link that carries the code), waits while you approve it in the browser, then prints
+the console's notice and the Privacy Policy link. It sends only the product name: no email, git config, host name, user
+name or anything else about your machine, and it stores nothing on disk. The console is `https://console.xtarwall.com`
+unless `XDEFEND_CONSOLE_URL` says otherwise (https only; plain http just for localhost, 127.0.0.1 or [::1]). Exit codes:
+`0` signed in, `1` not signed in (sign-in not open yet, the code expired or was not valid, too many tries), `2` off-line,
+error or bad arguments. The reporters never import `login.py`.
+
 ## A hung DNS lookup and the whole-call deadline, per port
 
 The system resolver (`getaddrinfo`) takes no timeout, so each port's real behaviour is stated here:

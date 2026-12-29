@@ -1,0 +1,13 @@
+#!/usr/bin/env node
+// The xdefend command of @xtarwall/xdefend-console (`npx @xtarwall/xdefend-console login`). One subcommand today:
+//   xdefend login   sign this terminal in to the Xtarwall console (device flow, login.js); sends only the product name.
+import { runLogin, LOGIN_USAGE } from "./login.js";
+
+const [cmd, ...rest] = process.argv.slice(2);
+const io = { stdout: (s) => { process.stdout.write(s); }, stderr: (s) => { process.stderr.write(s); } };
+if (cmd === "login") {
+  process.exitCode = await runLogin(rest, process.env, io);
+} else {
+  (cmd === "help" || cmd === "--help" || cmd === "-h" ? io.stdout : io.stderr)(`XDefend console plug-in.\n${LOGIN_USAGE}\n`);
+  process.exitCode = cmd === "help" || cmd === "--help" || cmd === "-h" ? 0 : 2;
+}

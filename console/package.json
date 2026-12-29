@@ -23,6 +23,9 @@
   "license": "Apache-2.0",
   "type": "module",
   "main": "./index.js",
+  "bin": {
+    "xdefend": "cli.js"
+  },
   "types": "./index.d.ts",
   "exports": {
     ".": {
@@ -41,6 +44,8 @@
     "console.js",
     "exporters.js",
     "exporters.d.ts",
+    "login.js",
+    "cli.js",
     "README.md",
     "LICENSE",
     "NOTICE",
@@ -51,7 +56,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test --test-timeout=60000 test/defend-guard.test.js test/defend-slam.test.js test/exports.test.js test/console-queue.test.js test/console-workers.test.js test/decoy-presented.test.js test/exporters.test.js"
+    "test": "node --test --test-timeout=60000 test/defend-guard.test.js test/defend-slam.test.js test/exports.test.js test/console-queue.test.js test/console-workers.test.js test/decoy-presented.test.js test/exporters.test.js test/login.test.js"
   },
   "devDependencies": {
     "@xtarwall/xdefend": "^0.1.2"

@@ -19,6 +19,9 @@ classifiers = [
 ]
 dependencies = ["xdefend>=0.1.10"]
 
+[project.scripts]
+xdefend = "xdefend_console.__main__:main"
+
 [project.urls]
 Homepage = "https://xtarwall.com/security/"
 Source = "https://github.com/xtarwall/xdefend"
