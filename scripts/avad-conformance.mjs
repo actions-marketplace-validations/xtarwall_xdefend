@@ -207,7 +207,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const opt = (k) => { const i = a.indexOf(k); return i >= 0 ? a[i + 1] : undefined; };
   const external = {};
   a.forEach((x, i) => { if (x === "--port") { const [k, ...v] = (a[i + 1] || "").split("="); if (k) external[k] = v.join("="); } });
-  const out = await run({ ports: (opt("--ports") || "js,python").split(","), pytest: opt("--pytest") || "python3 -m pytest", external });
+  const out = await run({ ports: (opt("--ports") ?? "js,python").split(","), pytest: opt("--pytest") || "python3 -m pytest", external });
   if (a.includes("--json")) console.log(JSON.stringify(out.results, null, 2));
   else {
     for (const [p, r] of Object.entries(out.results)) {

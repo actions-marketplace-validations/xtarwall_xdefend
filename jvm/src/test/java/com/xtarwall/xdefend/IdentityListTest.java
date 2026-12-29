@@ -101,6 +101,20 @@ class IdentityListTest {
             // byte-for-byte against the reference's JSON (key order included: ok first, as identity-list.js writes it)
             assertEquals(Js.jsonStringify(want), canon(got), id + " step " + i + " (" + op + ")");
         }
+        avadMark(id);
+    }
+
+    /** records a shared vector this port replayed with the recorded answer, for scripts/avad-port.mjs (the AVAD L2/L3
+     *  runner): one id per line in $XDEFEND_AVAD_REPORT; unset (every normal run): nothing is written */
+    static synchronized void avadMark(String id) {
+        String p = System.getenv("XDEFEND_AVAD_REPORT");
+        if (p == null || p.isEmpty()) return;
+        try {
+            java.nio.file.Files.writeString(java.nio.file.Path.of(p), id + "\n", java.nio.charset.StandardCharsets.UTF_8,
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
     }
 
     @Test void tokens() throws Exception {
@@ -209,6 +223,7 @@ class IdentityListTest {
             Js.JsObject r = (Js.JsObject) o;
             Map<String, Object> out = Avad.toAvad((Map<String, Object>) plain(r.get("event")), str(r.get("opts"), "id"), false, null);
             assertEquals(Js.jsonStringify(r.get("avad")), canon(out), str(r, "id"));
+            avadMark(str(r, "id"));
         }
     }
 

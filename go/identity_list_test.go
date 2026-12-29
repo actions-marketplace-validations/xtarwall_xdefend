@@ -148,6 +148,26 @@ func replayL2L3(t *testing.T, start float64, c l2l3Case) {
 			t.Errorf("%s step %d (%s): got %s, want %s", c.ID, i, s.Op, g, w)
 		}
 	}
+	if !t.Failed() {
+		avadMark(t, c.ID)
+	}
+}
+
+// avadMark records a shared vector this port replayed with the recorded answer, for scripts/avad-port.mjs (the AVAD L2/L3
+// runner): one id per line in $XDEFEND_AVAD_REPORT. Unset (every normal run): nothing is written.
+func avadMark(t *testing.T, id string) {
+	p := os.Getenv("XDEFEND_AVAD_REPORT")
+	if p == "" {
+		return
+	}
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString(id + "\n"); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestIdentityListTokens(t *testing.T) {
@@ -221,6 +241,8 @@ func TestIdentityListResponsesToAVAD(t *testing.T) {
 		_ = json.Unmarshal(c.Avad, &want)
 		if g, w := canonJSON(t, ToAVAD(eventFromMap(c.Event), &AvadOptions{ID: id})), canonJSON(t, want); g != w {
 			t.Errorf("%s: ToAVAD\n got  %s\n want %s", c.ID, g, w)
+		} else {
+			avadMark(t, c.ID)
 		}
 	}
 }

@@ -79,6 +79,18 @@ public class IdentityListTests
             // byte-for-byte against the reference's JSON (key order included)
             Assert.True(Js.jsonStringify(s.get("expect")) == Canon(got), $"{id} step {i} ({op}): got {Canon(got)}, want {Js.jsonStringify(s.get("expect"))}");
         }
+        AvadMark(id);
+    }
+
+    static readonly object AvadMarkLock = new();
+
+    /// records a shared vector this port replayed with the recorded answer, for scripts/avad-port.mjs (the AVAD L2/L3
+    /// runner): one id per line in $XDEFEND_AVAD_REPORT; unset (every normal run): nothing is written
+    internal static void AvadMark(string id)
+    {
+        var p = System.Environment.GetEnvironmentVariable("XDEFEND_AVAD_REPORT");
+        if (string.IsNullOrEmpty(p)) return;
+        lock (AvadMarkLock) System.IO.File.AppendAllText(p, id + "\n");
     }
 
     [Fact]
@@ -178,6 +190,7 @@ public class IdentityListTests
             var ev = (Js.JsObject)r.get("event");
             AvadEvent got = Avad.Map(ev.get, S(r.get("opts"), "id"), false, null);
             Assert.True(Js.jsonStringify(r.get("avad")) == got.ToJson(), S(r, "id") + ": got " + got.ToJson());
+            AvadMark(S(r, "id"));
         }
     }
 

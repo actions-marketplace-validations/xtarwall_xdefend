@@ -42,6 +42,17 @@ fn avad_responses_replay() {
         let ev = event_of(r.get("event").unwrap()).unwrap();
         let opts = AvadOptions { id: r.get("opts").and_then(|o| st(o.get("id"))), identity: None };
         assert_eq!(to_avad(&ev, &opts).to_json(), r.get("avad").unwrap().to_json(), "{}", st(r.get("id")).unwrap());
+        avad_mark(&st(r.get("id")).unwrap());
+    }
+}
+
+/// Records a shared vector this port replayed with the recorded answer, for scripts/avad-port.mjs (the AVAD L2/L3
+/// runner): one id per line in $XDEFEND_AVAD_REPORT. Unset (every normal run): nothing is written.
+fn avad_mark(id: &str) {
+    if let Some(p) = std::env::var_os("XDEFEND_AVAD_REPORT") {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p).expect("XDEFEND_AVAD_REPORT opens");
+        f.write_all(format!("{}\n", id).as_bytes()).expect("XDEFEND_AVAD_REPORT written");
     }
 }
 
