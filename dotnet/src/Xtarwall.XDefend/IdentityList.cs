@@ -1,10 +1,13 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Specialized;
+using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json.Serialization;
+using System.Threading;
 
 namespace Xtarwall.XDefend;
 
@@ -65,7 +68,10 @@ public sealed class IdentityList
         public double? MaxTtlSeconds { get; set; }
         public double? DefaultTtlSeconds { get; set; }
         public string OrgId { get; set; }
-        public string OrderKey { get; set; }
+        /// <summary>set only: the key is never readable from outside the library, so a serializer, a logger that
+        /// destructures objects or a debugger display cannot print it</summary>
+        [JsonIgnore, DebuggerBrowsable(DebuggerBrowsableState.Never)]
+        public string OrderKey { internal get; set; }
         public string OriginId { get; set; }
         public Func<double> Now { get; set; }
         public override string ToString() => "IdentityList.Options[OriginId=" + OriginId + "]"; // never the order key
@@ -91,7 +97,7 @@ public sealed class IdentityList
     readonly Dictionary<string, Entry> entries = new Dictionary<string, Entry>(StringComparer.Ordinal);
     readonly Dictionary<string, Tomb> tombs = new Dictionary<string, Tomb>(StringComparer.Ordinal);
     long seq;
-    double lastOrderAt = double.NegativeInfinity; // issuedAt (s) of the last order applied
+    double lastOrderAt = double.NegativeInfinity; // issuedAt (s) of the last order applied (written under the lock)
     long generation; // the highest snapshot generation this list made or loaded
 
     /// <summary>A list with every default (no console orders, a random origin).</summary>
@@ -499,41 +505,44 @@ public sealed class IdentityList
             string[] m = ParseOrderHeader(Js.jsTrim(header ?? ""));
             if (m == null) return Bad("bad_signature");
             double ts = double.Parse(m[0], NumberStyles.None, CultureInfo.InvariantCulture);
+            // the skew, HMAC, JSON parse and validation run OUTSIDE the lock: only the replay re-check and the change hold
+            // it, so a lookup is never stuck behind an order being checked (a timed-out lookup fails open)
+            double nowS = Math.Floor(now() / 1000);
+            if (Math.Abs(nowS - ts) > OrderSkewSeconds) return Bad("stale");
+            byte[] sum;
+            using (var h = new HMACSHA256(Encoding.UTF8.GetBytes(orderKey))) sum = h.ComputeHash(Encoding.UTF8.GetBytes(m[0] + "." + rawBody));
+            byte[] want = Encoding.ASCII.GetBytes(Convert.ToHexString(sum).ToLowerInvariant());
+            if (!CryptographicOperations.FixedTimeEquals(want, Encoding.ASCII.GetBytes(m[1]))) return Bad("bad_signature");
+            object j;
+            try
+            {
+                j = Js.jsonParse(rawBody);
+            }
+            catch (Exception)
+            {
+                return Bad("bad_body");
+            }
+            if (!(j is Js.JsObject) || !(Field(j, "orgId") is string og) || og != orgId) return Bad("wrong_org");
+            object issued = Field(j, "issuedAt");
+            if (!IsTime(issued) || (double)issued != Math.Floor((double)issued) || (double)issued != ts) return Bad("bad_body");
+            if ((double)issued <= Volatile.Read(ref lastOrderAt)) return Bad("replay");
+            if (!(Field(j, "identities") is List<object> ids)) return Bad("bad_body");
+            var take = new List<(string token, double ttl)>();
+            foreach (var x in Slice(ids, maxEntries))
+            {
+                if (Field(x, "token") is string tok && IsIdentityToken(tok)) take.Add((tok, TtlOf(Field(x, "ttlSeconds"))));
+            }
             lock (gate)
             {
-                double nowS = Math.Floor(now() / 1000);
-                if (Math.Abs(nowS - ts) > OrderSkewSeconds) return Bad("stale");
-                byte[] sum;
-                using (var h = new HMACSHA256(Encoding.UTF8.GetBytes(orderKey))) sum = h.ComputeHash(Encoding.UTF8.GetBytes(m[0] + "." + rawBody));
-                byte[] want = Encoding.ASCII.GetBytes(Convert.ToHexString(sum).ToLowerInvariant());
-                if (!CryptographicOperations.FixedTimeEquals(want, Encoding.ASCII.GetBytes(m[1]))) return Bad("bad_signature");
-                object j;
-                try
-                {
-                    j = Js.jsonParse(rawBody);
-                }
-                catch (Exception)
-                {
-                    return Bad("bad_body");
-                }
-                if (!(j is Js.JsObject) || !(Field(j, "orgId") is string og) || og != orgId) return Bad("wrong_org");
-                object issued = Field(j, "issuedAt");
-                if (!IsTime(issued) || (double)issued != Math.Floor((double)issued) || (double)issued != ts) return Bad("bad_body");
-                if ((double)issued <= lastOrderAt) return Bad("replay");
-                if (!(Field(j, "identities") is List<object> ids)) return Bad("bad_body");
+                if ((double)issued <= lastOrderAt) return Bad("replay"); // another order landed while this one was checked
                 double t = now();
-                var take = new List<(string token, double ttl)>();
-                foreach (var x in Slice(ids, maxEntries))
-                {
-                    if (Field(x, "token") is string tok && IsIdentityToken(tok)) take.Add((tok, TtlOf(Field(x, "ttlSeconds"))));
-                }
                 ClearOrder();
                 foreach (var x in take)
                 {
                     Entry e = Get(x.token, t);
                     if (e != null) e.order = Math.Max(e.order, t + x.ttl * 1000);
                 }
-                lastOrderAt = (double)issued;
+                Volatile.Write(ref lastOrderAt, (double)issued);
                 return new OrderResult(true, take.Count, null);
             }
         }

@@ -361,4 +361,114 @@ public class IdentityListTests
         Thread.Sleep(50);
         Assert.Empty(Responses());
     }
+
+    // AUTO-SEC-W13M 21: the response event's request fields are read on the request thread; the contain task never touches
+    // Info or the framework request (Kestrel pools and reuses the HttpContext once the request ends)
+    [Fact]
+    public void ResponseEventIsBuiltOnTheRequestThread()
+    {
+        var hold = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int caller = Environment.CurrentManagedThreadId;
+        var idThreads = new ConcurrentQueue<string>();
+        var t = new Trap().Identify(i => i.Headers.TryGetValue("x-session", out string s) ? new Trap.Id(null, s) : null)
+            .OnEvict(async (Trap.Id id, Trap.Context ctx, CancellationToken ct) => { await hold.Task; });
+        var g = XDefend.Create(new Options().Mode(Mode.Block).Decoys(Decoys()).Contain(true).Trap(t).Now(() => clock)
+            .EventIdentity(i =>
+            {
+                idThreads.Enqueue(Environment.CurrentManagedThreadId == caller ? "request" : "worker");
+                if (i.FrameworkRequest == null) throw new InvalidOperationException("request recycled");
+                return new AvadIdentity("session", Tok("TELEMETRY"), "k1");
+            })
+            .OnError(e => errors.Enqueue(e)).OnEvent(e => events.Enqueue(e)));
+        var info = SameOrigin("/admin-old", "S1").Header("user-agent", "agent/original").WithRequest(new object());
+        g.Decide(info);
+        // the request ends and the server reuses it before the hook returns
+        info.Header("user-agent", "agent/recycled").WithRequest(null);
+        hold.SetResult(true);
+        Await(() => Responses().Count > 0);
+        Assert.Single(Responses());
+        var r = Responses()[0];
+        Assert.Equal("session_kill", r.Action);
+        Assert.Equal("agent/original", r.UserAgent);
+        Assert.Equal("/admin-old", r.Path);
+        Assert.Null(r.Identity);
+        Assert.DoesNotContain("worker", idThreads);
+        Assert.Empty(errors);
+    }
+
+    // AUTO-SEC-W13M 22: a response event names only the verified identity the action used (QuarantineIdentity's), else none
+    [Fact]
+    public void ResponseEventsNeverCarryTheTelemetryIdentity()
+    {
+        var telemetry = new AvadIdentity("session", Tok("TELEMETRY"), "k1");
+        var t = new Trap().Identify(i => new Trap.Id(null, "S1")).OnEvict((Trap.Id id, Trap.Context ctx) => { });
+        var g = XDefend.Create(new Options().Mode(Mode.Block).Decoys(Decoys()).Contain(true).Trap(t).Now(() => clock)
+            .EventIdentity(i => telemetry).OnError(e => errors.Enqueue(e)).OnEvent(e => events.Enqueue(e)));
+        g.Decide(SameOrigin("/admin-old", "S1"));
+        Await(() => Responses().Count > 0);
+        Assert.Equal("session_kill", Responses()[0].Action);
+        Assert.Null(Responses()[0].Identity);
+        Assert.Contains(events, e => e.Type != "response" && e.Identity != null); // the decoy hit keeps its telemetry identity
+        events.Clear();
+        var list = new IdentityList();
+        var q = XDefend.Create(Quarantining(list, Mode.Block).EventIdentity(i => telemetry));
+        q.Decide(SameOrigin("/admin-old", "S2"));
+        var rs = Responses();
+        Assert.Single(rs);
+        Assert.Equal("identity_quarantine", rs[0].Action);
+        Assert.Equal(Tok("S2"), rs[0].Identity.Hash);
+    }
+
+    // LOW (review PR #131 finding 4): an order's HMAC and JSON parse run outside the list's lock, so a lookup is never
+    // stuck behind an order being checked (a timed-out lookup fails open for a listed token)
+    [Fact]
+    public void LookupIsNotBlockedByAnOrderBeingChecked()
+    {
+        using var inCheck = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        int orderThread = -1, fired = 0;
+        var l = new IdentityList(new IdentityList.Options
+        {
+            OrgId = "org-test-1", OrderKey = "test-order-key-not-a-secret-0001",
+            Now = () =>
+            {
+                if (Environment.CurrentManagedThreadId == Volatile.Read(ref orderThread) && Interlocked.Exchange(ref fired, 1) == 0)
+                {
+                    inCheck.Set();
+                    release.Wait(5000);
+                }
+                return 1_767_000_000_000;
+            },
+        });
+        string listed = new string('b', 64);
+        Assert.True(l.Add(listed, 600));
+        var order = new Thread(() =>
+        {
+            Volatile.Write(ref orderThread, Environment.CurrentManagedThreadId);
+            l.ApplySignedOrder("{}", "t=1767000000,v1=" + new string('c', 64));
+        });
+        order.Start();
+        try
+        {
+            Assert.True(inCheck.Wait(5000));
+            var look = Task.Run(() => l.Has(listed));
+            Assert.True(look.Wait(2000), "Has() waited on the list's lock behind an order's signature check");
+            Assert.True(look.Result);
+        }
+        finally
+        {
+            release.Set();
+            order.Join(5000);
+        }
+    }
+
+    [Fact]
+    public void OrderKeyIsNotAReadableProperty()
+    {
+        var o = new IdentityList.Options { OrgId = "o", OrderKey = "super-secret-order-key-1", OriginId = "x1" };
+        Assert.Null(typeof(IdentityList.Options).GetProperty("OrderKey").GetGetMethod());
+        Assert.DoesNotContain("super-secret", JsonSerializer.Serialize(o));
+        Assert.Equal("not_configured", new IdentityList(new IdentityList.Options { OrderKey = "super-secret-order-key-1" })
+            .ApplySignedOrder("{}", "t=1,v1=" + new string('a', 64)).Reason); // still used: no org, nothing applied
+    }
 }

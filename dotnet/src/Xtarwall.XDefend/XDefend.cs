@@ -318,7 +318,9 @@ public sealed partial class XDefend
         {
             rp = "/";
         }
-        AvadIdentity id = eventIdentity != null && type != "response_tripwire" ? identityForEvent(info) : null;
+        // a response event never carries the telemetry EventIdentity (it may hash an unverified, client-sent id): it names
+        // only the verified identity its action used (AUTO-SEC-W13M 22), and is built without calling app code
+        AvadIdentity id = eventIdentity != null && type != "response_tripwire" && type != "response" ? identityForEvent(info) : null;
         return rp.Length == 0 && id == null ? ev : ev.WithAvad("", rp, id);
     }
 
@@ -920,7 +922,8 @@ public sealed partial class XDefend
             if (canary && c.keys.TryGetValue(decoyId, out string keyRef) && c.Take("rotate", keyRef))
             {
                 // the rotate is marked in flight HERE, before Identify runs app code; the finally below always starts it
-                calls.Add(new Contain.Call("rotate", keyRef, ct => c.trap.onRotate(keyRef, ctx, ct), () => ResponseEvent(info, "key_rotate", null, null)));
+                Event rotated = ResponseBase(info, "key_rotate");
+                calls.Add(new Contain.Call("rotate", keyRef, ct => c.trap.onRotate(keyRef, ctx, ct), () => EmitResponse(rotated, null, null)));
             }
             var hs = info.headers;
             if (Contain.SameOriginScript(hs) || (canary && !basic && !Contain.Present(hs, "cookie") && !Contain.BrowserMarked(hs)))
@@ -931,17 +934,21 @@ public sealed partial class XDefend
                 {
                     if (c.trap.identify == null)
                     {
-                        if (canary && wantIsolate && c.Take("isolate", comp)) calls.Add(new Contain.Call("isolate", comp, ct => c.trap.onIsolate(comp, ctx, ct), () => ResponseEvent(info, "component_isolate", null, null)));
+                        if (canary && wantIsolate && c.Take("isolate", comp)) IsolateCall(calls, c, comp, ctx, info);
                     }
                     else
                     {
                         Trap.Id id = c.Identity(info);
                         bool known = id != null;
-                        if (wantIsolate && (canary || known) && c.Take("isolate", comp)) calls.Add(new Contain.Call("isolate", comp, ct => c.trap.onIsolate(comp, ctx, ct), () => ResponseEvent(info, "component_isolate", null, null)));
+                        if (wantIsolate && (canary || known) && c.Take("isolate", comp)) IsolateCall(calls, c, comp, ctx, info);
                         if (known)
                         {
                             string k = Contain.IdentityKey(id.SessionId, id.UserId);
-                            if (c.Take("evict", k)) calls.Add(new Contain.Call("evict", k, ct => c.trap.onEvict(id, ctx, ct), () => ResponseEvent(info, "session_kill", null, null)));
+                            if (c.Take("evict", k))
+                            {
+                                Event evicted = ResponseBase(info, "session_kill");
+                                calls.Add(new Contain.Call("evict", k, ct => c.trap.onEvict(id, ctx, ct), () => EmitResponse(evicted, null, null)));
+                            }
                         }
                     }
                 }
@@ -957,15 +964,37 @@ public sealed partial class XDefend
         }
     }
 
-    /// <summary>one AVAD response event (type "response", taken = the section 6 action) on OnEvent, with the same request's
-    /// fields; identity: the token a quarantine put on the list (else the event's own EventIdentity, if any)</summary>
-    internal void ResponseEvent(Info info, string taken, double? expires, AvadIdentity identity)
+    void IsolateCall(List<Contain.Call> calls, Contain.Hooks c, string comp, Trap.Context ctx, Info info)
     {
-        emit(() =>
+        Event isolated = ResponseBase(info, "component_isolate");
+        calls.Add(new Contain.Call("isolate", comp, ct => c.trap.onIsolate(comp, ctx, ct), () => EmitResponse(isolated, null, null)));
+    }
+
+    /// <summary>ON THE REQUEST THREAD: one AVAD response event (type "response", taken = the section 6 action) with this
+    /// request's method, path, user-agent and reportPath, built now, because the contain hook runs later on its own task,
+    /// when Kestrel may have pooled and reused the HttpContext (AUTO-SEC-W13M 21). Null when no OnEvent sink is set
+    /// (nothing allocated) or the build failed (OnError told). Never throws.</summary>
+    internal Event ResponseBase(Info info, string taken)
+    {
+        if (onEvent == null) return null;
+        try
         {
-            Event e = buildEvent("response", taken, null, null, info);
-            return e.WithResponse(expires, identity ?? e.Identity);
-        });
+            return buildEvent("response", taken, null, null, info);
+        }
+        catch (Exception e)
+        {
+            OnError(e);
+            return null;
+        }
+    }
+
+    /// <summary>ANY THREAD: stamps a prebuilt response event with the guard's clock now and hands it to OnEvent; it never
+    /// reads Info or the framework request. identity: the verified keyed identity the action used (the token a quarantine
+    /// put on the list), else null; never the telemetry EventIdentity (AUTO-SEC-W13M 22)</summary>
+    internal void EmitResponse(Event prebuilt, double? expires, AvadIdentity identity)
+    {
+        if (prebuilt == null) return;
+        emit(() => prebuilt.WithTimestamp(stamp()).WithResponse(expires, identity));
     }
 
     /// <summary>QUARANTINE: the keyed identity hash QuarantineIdentity returns for THIS request on the shared list, after the
@@ -995,7 +1024,7 @@ public sealed partial class XDefend
             // the event names the exact token put on the list (your one-step release is list.Remove(token)) and when it
             // really comes off (the list caps the lifetime at its MaxTtlSeconds)
             double expires = identityList.ExpiresAt(hash) ?? stamp() + quarantineSeconds * 1000;
-            ResponseEvent(info, "identity_quarantine", expires, new AvadIdentity(r.Kind, hash, r.HashKeyId));
+            EmitResponse(ResponseBase(info, "identity_quarantine"), expires, new AvadIdentity(r.Kind, hash, r.HashKeyId));
         }
         catch (Exception e)
         {
