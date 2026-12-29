@@ -53,6 +53,43 @@ final class Feeds
         return true;
     }
 
+    private const RESPONSE_TEXT = ['session_kill' => 'ended the session', 'key_rotate' => 'rotated the exposed key',
+        'component_isolate' => 'isolated the component', 'identity_quarantine' => 'quarantined the identity'];
+
+    private static function responseAction(array $ev): string
+    {
+        $a = $ev['action'] ?? null;
+        $s = is_string($a) ? substr((string) preg_replace('/[^A-Za-z0-9_.:\-]/', '', $a), 0, 64) : '';
+        return $s !== '' ? $s : '?';
+    }
+
+    /** a time in years 1970-9999 (0 .. 253402300799999 ms, the plain ISO form every port writes the same), else null */
+    private static function responseExpires(array $ev)
+    {
+        $x = $ev['expires'] ?? null;
+        if (!self::finite($x) || $x < 0 || $x > 253402300799999) {
+            return null;
+        }
+        return is_float($x) && floor($x) === $x ? (int) $x : $x;
+    }
+
+    private static function responseIdentity(array $ev): ?array
+    {
+        $i = $ev['identity'] ?? null;
+        if (!is_array($i) || !is_string($i['hash'] ?? null) || preg_match('/\A[0-9a-f]{64}\z/', $i['hash']) !== 1) {
+            return null;
+        }
+        $out = [];
+        if (is_string($i['kind'] ?? null)) {
+            $out['kind'] = $i['kind'];
+        }
+        $out['hash'] = $i['hash'];
+        if (is_string($i['hash_key_id'] ?? null)) {
+            $out['hash_key_id'] = $i['hash_key_id'];
+        }
+        return $out;
+    }
+
     /** JavaScript Number.isFinite(x): a real int/float (never a bool, never a numeric string), finite. */
     private static function finite($x): bool
     {
@@ -100,6 +137,9 @@ final class Feeds
     public static function feedSeverity(array $ev): string
     {
         $t = $ev['type'] ?? null;
+        if ($t === 'response') {
+            return 'high'; // an action the guard took
+        }
         if ($t === 'response_tripwire') { // a refused leak is high, a delivered one medium, an unscannable body info (feeds.js)
             $a = $ev['action'] ?? null;
             return $a === 'not_scannable' ? 'info' : ($a === 'blocked' ? 'high' : 'medium');
@@ -120,6 +160,12 @@ final class Feeds
         $path = self::truthy($ev['path'] ?? null) ? $ev['path'] : '/';
         $where = $method . ' ' . $path;
         $t = $ev['type'] ?? null;
+        if ($t === 'response') {
+            $act = self::responseAction($ev);
+            $x = self::responseExpires($ev);
+            $text = isset(self::RESPONSE_TEXT[$act]) ? ': ' . self::RESPONSE_TEXT[$act] : '';
+            return 'Took response action ' . $act . $text . ($x !== null ? ' until ' . self::iso((int) $x) : '') . ' (' . $where . ').';
+        }
         if ($t === 'decoy_hit') {
             $ref = $ev['ref'] ?? null;
             return 'Blocked a request that touched decoy ' . ($ref ?? '?') . ' (' . $where . ').';
@@ -194,7 +240,7 @@ final class Feeds
         $sev = self::feedSeverity($ev);
         $pr = self::product($opts);
         $t = self::ms($ev);
-        $isAlert = ($ev['action'] ?? null) === 'blocked';
+        $isAlert = ($ev['action'] ?? null) === 'blocked' || ($ev['type'] ?? null) === 'response';
         $uid = self::eventUid($ev);
         $msg = self::describeFeedEvent($ev);
         $ruleId = $ev['ruleId'] ?? null;
@@ -241,6 +287,14 @@ final class Feeds
         if (self::truthy($repoId)) {
             $unmapped['repo'] = $repoId;
         }
+        if (($ev['type'] ?? null) === 'response') {
+            if (self::responseExpires($ev) !== null) {
+                $unmapped['expires'] = self::responseExpires($ev);
+            }
+            if (self::responseIdentity($ev) !== null) {
+                $unmapped['identity'] = self::responseIdentity($ev);
+            }
+        }
 
         return [
             'activity_id' => 1,
@@ -286,7 +340,7 @@ final class Feeds
     {
         $sev = self::feedSeverity($ev);
         $pr = self::product($opts);
-        $isAlert = ($ev['action'] ?? null) === 'blocked';
+        $isAlert = ($ev['action'] ?? null) === 'blocked' || ($ev['type'] ?? null) === 'response';
         $ruleId = $ev['ruleId'] ?? null;
         $ref = $ev['ref'] ?? null;
         $ip = $ev['ip'] ?? null;
@@ -343,6 +397,16 @@ final class Feeds
         }
         $out['observer'] = $observer;
         $out['tags'] = [$ev['type'] ?? null, $ev['action'] ?? null];
+        if (($ev['type'] ?? null) === 'response') { // its expiry and the keyed identity hash, in XDefend's own ECS field set
+            $r = ['action' => self::responseAction($ev)];
+            if (self::responseExpires($ev) !== null) {
+                $r['expires'] = self::iso((int) self::responseExpires($ev));
+            }
+            if (self::responseIdentity($ev) !== null) {
+                $r['identity'] = self::responseIdentity($ev);
+            }
+            $out['xdefend'] = ['response' => $r];
+        }
         return $out;
     }
 

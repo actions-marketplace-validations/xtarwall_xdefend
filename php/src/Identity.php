@@ -72,6 +72,28 @@ final class Identity
      *
      * @param array<string,true> $denySet opaque tokens as array keys
      */
+    /** hit() against a shared IdentityList (or any object with has()): the same scan, the same cap */
+    public static function hitList($v, object $list): bool
+    {
+        if (is_string($v)) {
+            return $v !== '' && $list->has($v) === true;
+        }
+        if (!is_array($v) && !($v instanceof \stdClass)) {
+            return false;
+        }
+        $seen = 0;
+        foreach ($v as $x) {
+            if ($seen >= self::IDENTITY_SCAN_CAP) {
+                break;
+            }
+            $seen++;
+            if (is_string($x) && $x !== '' && $list->has($x) === true) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public static function hit($v, array $denySet): bool
     {
         if (is_string($v)) {

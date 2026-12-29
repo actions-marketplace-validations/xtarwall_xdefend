@@ -397,6 +397,55 @@ an `identityOf` that blocks forever would block the request, so do not do that. 
 cannot be configured through `prepend.php` / the `XDEFEND_*` environment variables — build the guard explicitly with
 `XDefend\Globals::guard(XDefend\XDefend::create([... 'onEvent' => ...]))`.
 
+## One identity list across guards, and quarantine (opt-in, default OFF)
+
+`IdentityList::create()` builds ONE list of opaque identity tokens (the 64 lower-case hex keyed hashes that
+`Identity::hashIdentity` makes; anything else is refused). Hand it to every guard as `'identityList'` with that guard's
+`'identityOf'`: a token on it is refused in block mode and recorded in observe mode, the same way as `'denyList'`. A
+list that throws fails open (`onError` is told).
+
+```php
+use XDefend\IdentityList;
+use XDefend\XDefend;
+
+$list = IdentityList::create(['orgId' => 'org_123', 'orderKey' => getenv('XDEFEND_ORDER_KEY')]);
+$guard = XDefend::create(['mode' => 'block', 'decoys' => $decoys, 'identityList' => $list, 'identityOf' => $idOf,
+    'quarantine' => ['seconds' => 3600], 'quarantineIdentity' => $verifiedSessionHash]);
+$list->applySignedOrder($rawBody, $header); // ['ok' => true, 'applied' => n] or ['ok' => false, 'reason' => ...]
+```
+
+- **Shared-nothing PHP:** under PHP-FPM, mod_php, CGI, LiteSpeed and `php -S` every request starts fresh, so the list
+  lives in the same shared store the guard uses for decoy blocks (`'sharedState'`: the locked file backend by default,
+  APCu by opt-in; give the list and the guard the same value). It is ONE record of its own (`identity-list`, beside the
+  256 source records, never read by a decoy or rule lookup). Every change is a read-modify-write of that record under its
+  exclusive lock, which is this port's list lock; `has()` reads it without a lock (a reader sees the old record or the
+  new one, never half of one). So a catch made by one worker is refused by every other worker on its next request, and
+  a release reaches them all. One list per store (per app, or per `namespace`): every worker shares it and its origin.
+  A record is capped at 256 KB, so a list in the store holds at most `IdentityList::SHARED_MAX_ENTRIES` (1000) tokens
+  and as many releases (`maxEntries` above that is lowered, `onError` told). The store failing (busy past its lock budget,
+  an unusable record) fails open: the change is kept in that request only, `onError` is told, and an unusable record
+  reads as empty until the next write replaces it. Under plain CLI (RoadRunner, Swoole, workers, tests) there is no
+  store unless you ask for one, and the list is that process's own, in memory.
+- **Quarantine** puts the keyed hash of the request that itself touched a decoy route, presented a canary or read a
+  honey record on the list for `seconds` (default 3600; the list caps it). It needs `'quarantineIdentity'` (its own
+  hook: the keyed hash of a credential your server verified and the client has to hold, such as the session token; never
+  an id the client can name; `eventIdentity` is never used), the guard's own `'mode' => 'block'` and `allowBlock` not
+  false. A console that switches the mode to block never turns it on; configured but off tells `onError`.
+- **Your console's signed order is the only way the list is shared across machines.** `applySignedOrder` checks the
+  HMAC-SHA-256 header `t=<unix s>,v1=<hex>`, your org, a 300 s window and a strictly newer `issuedAt`; anything else is
+  dropped and the list keeps its last verified state.
+- **`snapshot()` / `load()`** are the list's own restart cache (needed only for an in-memory list): `load()` takes only a
+  snapshot with this list's origin, merges it (an empty or older copy erases nothing) and refuses a generation it already
+  made or loaded. `remove()` keeps a release for `maxTtlSeconds`, so no older copy brings a released identity back.
+- **Response events:** every action the guard took (`session_kill`, `key_rotate`, `component_isolate`,
+  `identity_quarantine`) goes to `onEvent` as `['type' => 'response', 'action' => ...]` once it succeeded (a hook that
+  threw took no action). `Avad::toAvad` maps it to AVAD `class: "response"`; the feed formatters write it as a High alert
+  with its expiry and keyed hash.
+
+Tested: `tests/IdentityListTest.php` replays every vector in `conformance/avad-l2-l3-cases.json` (tokens, 18 sequences
+including the raw JSON `loadJson` cases, 19 signed orders, 5 AVAD responses) and the feeds.js response golden, and runs
+the list across fresh objects on the file store (a full list included) and, in the CI `php-apcu` job, on APCu.
+
 ## Response tripwire (opt-in, default OFF)
 
 Plant markers that must never leave the app (a canary API key in a config file, a honey row in a table); the guard

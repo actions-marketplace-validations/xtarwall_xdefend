@@ -33,6 +33,8 @@ final class Avad
     private const HASH_RE = '/\A[0-9a-f]{64}\z/';
     private const UUID_RE = '/\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/i';
     /** the closed canary location list (DecoyGuard::CANARY_LOCATIONS), exported as the spec's optional decoy.placement */
+    /** the closed section 6 response list (AVAD 0.2): an action outside it goes out as x-xtarwall.response_<name> (context) */
+    public const RESPONSES = ['session_kill', 'key_rotate', 'component_isolate', 'identity_quarantine', 'serve_decoys', 'path_slam', 'request_refuse', 'source_refuse'];
     public const PLACEMENTS = ['env_file', 'client_bundle', 'html_comment', 'api_response', 'db_row', 'log_line', 'config_repo', 'ci_secret'];
     private const DECOY_SIGNAL = ['route' => 'decoy.route_touched', 'canary' => 'decoy.canary_used', 'honey' => 'decoy.honey_read'];
 
@@ -108,6 +110,15 @@ final class Avad
         if ($type === 'identity_denied') {
             return ['x-xtarwall.identity_denied', 'context', null];
         }
+        if ($type === 'response') {
+            $a = $ev['action'] ?? null;
+            if (is_string($a) && in_array($a, self::RESPONSES, true)) {
+                return ['response.' . $a, 'response', null];
+            }
+            $s = $a === null ? '' : (is_bool($a) ? ($a ? 'true' : 'false') : (is_scalar($a) ? (string) $a : ''));
+            $c = (string) preg_replace('/[^a-z0-9_]/', '', self::inert($s, self::CAPS['label']));
+            return ['x-xtarwall.response_' . ($c === '' ? 'unknown' : $c), 'context', null];
+        }
         $t = (string) preg_replace('/[^a-z0-9_]/', '', self::inert($type, self::CAPS['label']));
         return ['x-xtarwall.' . ($t === '' ? 'unknown' : $t), 'context', null];
     }
@@ -154,6 +165,15 @@ final class Avad
         }
         if ($decoy !== null) {
             $out['decoy'] = $decoy;
+        }
+        if ($class === 'response') {
+            // action.taken + action.mode (section 4.1, required for class response); the guard acts on its own ("auto");
+            // action.expires (optional) when the action has a time limit
+            $out['action'] = ['taken' => $ev['action'] ?? null, 'mode' => 'auto'];
+            $x = $ev['expires'] ?? null;
+            if (is_int($x) || (is_float($x) && is_finite($x))) {
+                $out['action']['expires'] = self::time($x);
+            }
         }
         $method = strtr(self::inert($ev['method'] ?? null, self::CAPS['method']), 'abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ');
         $http = $method !== '' ? ['method' => $method] : [];
