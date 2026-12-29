@@ -45,6 +45,12 @@ pub struct ConsoleOptions {
     /// multiplies the retry waits (tests shrink them; the waits themselves are the JS ones)
     #[doc(hidden)]
     pub retry_delay_scale: Option<f64>,
+    /// W13U-x6: `trip_release` sends TripBuffer releases to <console>/api/defend/trip-release (default false: it
+    /// returns an error and sends nothing)
+    pub trip_release: bool,
+    /// how a trip-release 429 retry waits (tests); default a thread sleep
+    #[doc(hidden)]
+    pub sleep: Option<Arc<dyn Fn(Duration) + Send + Sync>>,
 }
 
 /// The console reporter: pass it as `xdefend::Options::reporter`. One reporter per live guard: once that guard is dropped
@@ -147,6 +153,11 @@ struct Inner {
     mu: Mutex<St>,
     // per field (mode, disable, block with its blockSeconds, slam): the signed time of the newest answer that carried it
     answer_mu: Mutex<HashMap<&'static str, i64>>,
+    // W13U-x6: TripBuffer releases (trip_release.rs), one in flight at a time
+    trip_release: bool,
+    release_url: String,
+    release_mu: Mutex<()>,
+    sleep: Option<Arc<dyn Fn(Duration) + Send + Sync>>,
 }
 
 impl ConsoleReporter {
@@ -202,6 +213,10 @@ impl ConsoleReporter {
                 early_next: false,
             }),
             answer_mu: Mutex::new(HashMap::new()),
+            trip_release: o.trip_release,
+            release_url: format!("{}/api/defend/trip-release", base),
+            release_mu: Mutex::new(()),
+            sleep: o.sleep,
         };
         Ok(ConsoleReporter { inner: Arc::new(inner) })
     }
@@ -211,6 +226,18 @@ impl ConsoleReporter {
     #[doc(hidden)]
     pub fn apply_answer(&self, headers: &[(String, String)], body: &[u8]) -> bool {
         self.inner.apply_answer_fresh(headers, body).0
+    }
+
+    /// W13U-x6: send one TripBuffer release (see trip_release.rs); off unless `ConsoleOptions::trip_release`. The
+    /// release id once the console recorded it; an error on every other outcome (so the buffer keeps its rows).
+    pub fn trip_release(&self, rel: &crate::TripRelease) -> Result<String, String> {
+        let i = &self.inner;
+        let now = || i.stamp();
+        crate::trip_release::send(
+            &crate::trip_release::Parts { on: i.trip_release, org: &i.org, key: &i.key, url: &i.release_url, transport: &*i.transport,
+                timeout: i.timeout.max(Duration::from_secs(15)), now_ms: &now, sleep: i.sleep.as_ref(), lock: &i.release_mu },
+            rel,
+        )
     }
 }
 
