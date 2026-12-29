@@ -155,13 +155,16 @@ test("one batch of an entry in flight: two failed batches never overwrite each o
 test("freshness per field: a later-arriving older pull still applies the fields no newer answer carried", async () => {
   const applied = []; const t = Date.now(); const q = [];
   const answer = (j, at) => { const b = JSON.stringify({ orgId: ORG, ...j }); return new Response(b, { status: 200, headers: { [DEFEND_SIGNATURE_HEADER]: signAnswer(DKEY, at, b) } }); };
-  const r = rep({ fetch: () => new Promise((res) => q.push(res)), maxInFlight: 4, pullSeconds: 30 });
+  // each answer goes to the POST it answers, by path (the two fetches start in either order; a pull answer is read as one)
+  const r = rep({ fetch: (u) => new Promise((res) => q.push({ pull: String(u).endsWith("/pull"), res })), maxInFlight: 4, pullSeconds: 30 });
   r.attach({ apply: (j) => applied.push(j) });
   ev(r, "203.0.113.1"); r.pull();
   while (q.length < 2) await sleep(5);
-  q[0](answer({ block: ["198.51.100.1"], blockSeconds: 60 }, t)); await sleep(20);  // the event answer, signed later, lands first
-  q[1](answer({ mode: "block", slam: [], block: ["198.51.100.2"] }, t - 10_000)); await sleep(20);
-  assert.deepEqual(applied, [{ block: ["198.51.100.1"], blockSeconds: 60 }, { mode: "block", slam: [] }]);
+  const evQ = q.find((x) => !x.pull), pullQ = q.find((x) => x.pull);
+  evQ.res(answer({ block: ["198.51.100.1"], blockSeconds: 60 }, t)); await sleep(20);  // the event answer, signed later, lands first
+  pullQ.res(answer({ mode: "block", slam: [], block: ["198.51.100.2"] }, t - 10_000)); await sleep(20);
+  // W13U-x5: a pull answer without `rising` carries rising: [] (no rules); no newer answer carried it, so it applies
+  assert.deepEqual(applied, [{ block: ["198.51.100.1"], blockSeconds: 60 }, { mode: "block", slam: [], rising: [] }]);
   await r.drain();
 });
 

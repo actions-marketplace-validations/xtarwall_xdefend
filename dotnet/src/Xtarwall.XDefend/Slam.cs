@@ -53,16 +53,18 @@ public sealed class SlamState
 /// <summary>what a verified answer sets that decide reads; immutable, swapped whole (copy on write)</summary>
 internal sealed class ConsoleState
 {
-    internal static readonly ConsoleState EMPTY = new ConsoleState(null, new HashSet<string>(StringComparer.Ordinal), new List<SlamEntry>());
+    internal static readonly ConsoleState EMPTY = new ConsoleState(null, new HashSet<string>(StringComparer.Ordinal), new List<SlamEntry>(), new List<RisingRule>().AsReadOnly());
     internal readonly Mode? mode;               // null = none yet (the local mode applies)
     internal readonly HashSet<string> off;      // the console toggles the org switched off
     internal readonly List<SlamEntry> slams;    // the last verified slam list
+    internal readonly IReadOnlyList<RisingRule> rising; // the rising rules of the last verified answer carrying "rising" (W13U-x5)
 
-    internal ConsoleState(Mode? mode, HashSet<string> off, List<SlamEntry> slams)
+    internal ConsoleState(Mode? mode, HashSet<string> off, List<SlamEntry> slams, IReadOnlyList<RisingRule> rising)
     {
         this.mode = mode;
         this.off = off;
         this.slams = slams;
+        this.rising = rising;
     }
 }
 

@@ -118,9 +118,32 @@ class TestConsole < Minitest::Test
       rep.pull
       wait_for { rep.drain(0.01) }
     end
-    assert_equal [{ "mode" => "block", "block" => ["1.2.3.4"] }, { "slam" => [] }, { "mode" => "observe" }], applied
+    # W13U-x5: a verified PULL answer without rising carries rising: [] (its own watermark, so the older one is stale)
+    assert_equal [{ "mode" => "block", "block" => ["1.2.3.4"], "rising" => [] }, { "slam" => [] }, { "mode" => "observe", "rising" => [] }],
+                 applied
     # the stale pull answer (mode older) asked for one early re-pull
     assert_raises(RuntimeError) { rep.attach(sink) }
+  end
+
+  # W13U-x5: the reporter forwards rising; a verified pull answer without it = [] (no rules), an event answer without it
+  # keeps the rules in force
+  def test_a_pull_answer_carries_rising_and_a_pull_without_it_clears_the_rules
+    rule = { "id" => "g2.v1.cwe-89-sql-injection", "match" => ["sqli.tautology"], "action" => "block" }
+    queue = [answer({ "mode" => "observe", "rising" => [rule] }), answer({ "mode" => "observe" })]
+    f = Fake.new { |u, _| u.end_with?("/pull") ? (queue.shift || [200, {}, "".b]) : answer({ "mode" => "observe" }) }
+    rep = reporter(f, pull_seconds: 30, coalesce_ms: 0)
+    g = XDefend.create(reporter: rep, hints: false, rate_limit: false)
+    g.pull
+    assert wait_for { g.rising.size == 1 }
+    req = { "method" => "GET", "url" => "/search?q=%27%20OR%201%3D1--", "ip" => "203.0.113.9", "headers" => { "user-agent" => "t" } }
+    assert_equal 403, g.decide(req)["respond"]["status"] # a rising block rule blocks in observe mode
+    assert g.drain(3)
+    assert_equal 1, g.rising.size # an event answer without rising keeps the rules
+    tags = f.bodies("/event").map { |b| b["ruleId"] }
+    assert_includes tags, "g2.v1.cwe-89-sql-injection"
+    g.pull
+    assert wait_for { g.rising.empty? }
+    assert_nil g.decide(req.merge("ip" => "203.0.113.10"))["respond"]
   end
 
   def test_coalescing_retries_keep_event_id_and_one_batch_per_entry
