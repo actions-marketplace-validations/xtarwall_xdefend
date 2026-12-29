@@ -677,3 +677,22 @@ T::test('console exporters: syslog caFile REPLACES the trust: the openssl.capath
     $out = $run($c['cli']);
     T::ok(str_contains($out, '"failed":1'), 'caFile given (a certificate that is not the CA): the ini folder is not trusted next to it: ' . $out);
 });
+
+T::test('console exporters: a response event raised by PHP\'s final output flush (no earlier push) is counted as dropped and told, never lost silently', static function (): void {
+    [$srv, $port] = XE::listen();
+    $log = sys_get_temp_dir() . '/xde-late-' . bin2hex(random_bytes(4));
+    $code = 'require $argv[1] . "/../../src/autoload.php"; require $argv[1] . "/../src/autoload.php";'
+        . ' $log = $argv[3]; $x = XDefend\Console\Exporters::syslog(["host" => "127.0.0.1", "port" => (int) $argv[2], "tls" => false, "backoffMs" => 0,'
+        . ' "onError" => static function (\Throwable $e) use ($log): void { file_put_contents($log, $e->getMessage() . "\n", FILE_APPEND); }]);'
+        . ' ob_start(static function (string $b, int $phase) use ($x): string { if ($phase & PHP_OUTPUT_HANDLER_FINAL) { $x->push(["type" => "response"]); } return $b; });'
+        . ' echo "body";';
+    $p = proc_open([PHP_BINARY, '-r', $code, '--', __DIR__, (string) $port, $log], [['file', '/dev/null', 'r'], ['pipe', 'w'], ['file', '/dev/null', 'w']], $pipes);
+    $out = (string) stream_get_contents($pipes[1]);
+    fclose($pipes[1]);
+    proc_close($p);
+    $told = (string) @file_get_contents($log);
+    @unlink($log);
+    T::eq('body', $out);
+    T::ok(str_contains($told, 'after close'), 'told: ' . $told);
+    fclose($srv);
+});

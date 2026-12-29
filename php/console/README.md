@@ -44,9 +44,9 @@ $guard = XDefend\XDefend::create(['onEvent' => static function (array $ev) use (
   else a 0600 file in the temp dir) and drops events at once, counted as failed and told to `onError`, for
   `backoffMs` (default 30000, doubling per failure up to 5 minutes; 0 turns it off). Then one worker retries and a
   send that works clears the mark. Under FPM also set a lower `timeoutMs` (about 1000).
-- **Late events are counted**: a push after `close()` or after the shutdown flush is dropped and counted. On SAPIs
-  other than FPM, a `response` event raised by PHP's final output flush comes after the shutdown flush and is dropped
-  this way.
+- **Late events are counted**: a push after `close()` or after the shutdown flush is dropped, counted and told to
+  `onError`. A `response` event raised by PHP's final output flush is sent only when an earlier event already started
+  the shutdown flush under PHP-FPM (which finishes the response first); otherwise it is dropped, counted and told.
 - **Long-running servers** (RoadRunner, Swoole, a CLI worker): PHP has no timer and shutdown never comes, so call
   `flush()` after each request or on your own timer. Otherwise the queue fills and drops.
 - **Fork safe**: after a fork the child drops the queue it inherited and sends only its own events. No socket outlives

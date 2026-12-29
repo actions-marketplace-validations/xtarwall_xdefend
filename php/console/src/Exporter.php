@@ -212,6 +212,26 @@ final class Exporter
         $this->close();
     }
 
+    /**
+     * PHP runs destructors after the shutdown functions and BEFORE its final output flush: from here on a push (a
+     * 'response' event raised by that flush, even with no earlier push to register the shutdown flush) is counted as
+     * dropped and told. Anything still queued here is counted as failed (quietly: the shutdown flush already told).
+     */
+    public function __destruct()
+    {
+        try {
+            $this->owner();
+            $this->closed = true;
+            if ($this->q) {
+                $this->stats['failed'] += count($this->q);
+                $this->q = [];
+                $this->stats['queued'] = 0;
+            }
+        } catch (\Throwable $e) {
+            // never break the request's shutdown
+        }
+    }
+
     /** ['queued', 'sent', 'dropped', 'failed'] */
     public function stats(): array
     {
