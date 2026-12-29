@@ -7,10 +7,12 @@ package xdefend
 import (
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -585,5 +587,38 @@ func TestResponseEventOnlyAfterHookSucceeded(t *testing.T) {
 		if !fail && (len(r) != 1 || r[0].Action != "key_rotate" || ToAVAD(r[0], nil)["signal"] != "response.key_rotate") {
 			t.Errorf("rotate response events %+v", r)
 		}
+	}
+}
+
+// ilFullOfOrders: a list of maxEntries 1 holding one live console-order token (signed with a test order key).
+func ilFullOfOrders(t *testing.T) *IdentityList {
+	t.Helper()
+	l := ilList(t, IdentityListOptions{MaxEntries: Num(1), OrgID: "org-t", OrderKey: "test-order-key-not-a-secret"})
+	s := int64(time.Now().Unix())
+	body := `{"orgId":"org-t","issuedAt":` + strconv.FormatInt(s, 10) + `,"identities":[{"token":"` + ilH("console") + `","ttlSeconds":600}]}`
+	m := hmac.New(sha256.New, []byte("test-order-key-not-a-secret"))
+	m.Write([]byte(strconv.FormatInt(s, 10) + "." + body))
+	if r := l.ApplySignedOrder(body, "t="+strconv.FormatInt(s, 10)+",v1="+hex.EncodeToString(m.Sum(nil))); !r.OK || r.Applied != 1 {
+		t.Fatalf("order %+v", r)
+	}
+	return l
+}
+
+func TestQuarantineTellsOnErrorWhenTheListIsFullOfConsoleOrders(t *testing.T) {
+	l := ilFullOfOrders(t)
+	var errs ctErrs
+	var ev ilSink
+	g := ilRouteGuard(func(o *Options) {
+		o.IdentityList, o.Quarantine, o.QuarantineIdentity, o.OnError, o.OnEvent = l, &Quarantine{}, ilSess, errs.add, ev.add
+	})
+	g.Decide(ctInfo("198.51.100.30", "/admin/backup.zip", ilSessHeaders("A")))
+	if l.Has(ilH("A")) || !l.Has(ilH("console")) {
+		t.Fatal("a local catch must never push out a console order")
+	}
+	if errs.has("identity list is full of console orders; nothing quarantined") != 1 {
+		t.Error("OnError not told that nothing was quarantined")
+	}
+	if len(ev.responses()) != 0 {
+		t.Errorf("no identity_quarantine event without a quarantine: %+v", ev.responses())
 	}
 }

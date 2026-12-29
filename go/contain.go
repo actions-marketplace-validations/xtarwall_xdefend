@@ -809,6 +809,8 @@ func (g *Guard) quarantineFor(info Info, kind string, basic bool) {
 		return
 	}
 	if !g.identityList.AddFor(r.Hash, g.quarantineMs/1000) {
+		// the list refuses a local catch only when every entry is a live console order (it never evicts one)
+		g.onError(errors.New("xdefend: identity list is full of console orders; nothing quarantined"))
 		return
 	}
 	exp, ok := g.identityList.ExpiresAt(r.Hash)
