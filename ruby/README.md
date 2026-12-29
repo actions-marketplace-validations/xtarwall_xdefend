@@ -188,6 +188,43 @@ guard = XDefend.create(
   event never holds the token.
 - `Guard#inspect` shows callables as `[callable]` and the deny-list only as a count.
 
+## One identity list across guards, and quarantine (opt-in, off by default)
+
+`XDefend.create_identity_list` builds ONE list of opaque identity tokens (the 64 lower-case hex keyed hashes that
+`XDefend.hash_identity` makes; anything else is refused). Hand the SAME list to every guard in the process as
+`identity_list:` with that guard's `identity_of:`: a token on it is refused in block mode and recorded in observe mode,
+the same way as `deny_list`. A list that raises fails open (`on_error` is told).
+
+```ruby
+LIST = XDefend.create_identity_list(origin_id: "web-1", org_id: "org_123", order_key: ENV["XDEFEND_ORDER_KEY"])
+guard = XDefend.create(mode: :block, decoys: decoys, identity_list: LIST, identity_of: id_of,
+                       quarantine: { seconds: 3600 }, quarantine_identity: verified_session_hash)
+LIST.apply_signed_order(raw_body, header) # => {"ok"=>true, "applied"=>n} or {"ok"=>false, "reason"=>...}
+```
+
+- **Quarantine** puts the keyed hash of the request that itself touched a decoy route, presented a canary or read a
+  honey record on the list for `seconds` (default 3600; the list caps it). It needs `quarantine_identity:` (its own hook:
+  the keyed hash of a credential your server verified and the client has to hold, such as the session token; never an
+  id the client can name; `event_identity` is never used), the guard's own `mode: :block` and `allow_block` not false.
+  A console that switches the mode to block never turns it on; configured but off tells `on_error`.
+- **Your console's signed order is the only way the list is shared across processes.** `apply_signed_order` checks the
+  HMAC-SHA-256 header `t=<unix s>,v1=<hex>`, your org, a 300 s window and a strictly newer `issuedAt`; anything else is
+  dropped and the list keeps its last verified state.
+- **`snapshot` / `load` are this process's own restart cache:** `load` takes only a snapshot with this list's
+  `origin_id`, merges it (an empty or older copy erases nothing) and refuses a generation it already made or loaded.
+  `remove` keeps a release for `max_ttl_seconds`, so no older copy brings a released identity back.
+- **Bounds:** at most `max_entries` tokens (default 10000), none lives past `max_ttl_seconds` (default 86400).
+- **Threads and forks:** one Mutex per list. A forked worker (Puma, Unicorn) gets a new Mutex and, unless `origin_id`
+  was given, a new origin; give each worker its own `origin_id` when you use the restart cache.
+- **Response events:** every action the guard took (`session_kill`, `key_rotate`, `component_isolate`,
+  `identity_quarantine`) goes to `on_event` as `{"type" => "response", "action" => ...}` once it succeeded (a hook that
+  raised took no action). `XDefend.to_avad` maps it to AVAD `class: "response"`; the SIEM formatters write it as a High
+  alert with its expiry and keyed hash.
+
+Tested: `test/test_identity_list.rb` replays every vector in `conformance/avad-l2-l3-cases.json` (tokens, 18 sequences
+including the raw JSON `loadJson` cases, 19 signed orders, 5 AVAD responses) and the feeds.js response golden byte for
+byte.
+
 ## Response tripwire (opt-in, default OFF)
 
 Plant markers that must never leave the app (a canary API key, a honey row); `XDefend::Rack` looks for them in the

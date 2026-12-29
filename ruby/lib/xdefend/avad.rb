@@ -28,6 +28,8 @@ module XDefend
     HASH_RE = /\A[0-9a-f]{64}\z/.freeze
     UUID_RE = /\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/i.freeze
     # the closed canary location list (DecoyGuard::CANARY_LOCATIONS), exported as the spec's optional decoy.placement
+    # the closed section 6 response list (AVAD 0.2): an action outside it goes out as x-xtarwall.response_<name> (context)
+    AVAD_RESPONSES = %w[session_kill key_rotate component_isolate identity_quarantine serve_decoys path_slam request_refuse source_refuse].freeze
     AVAD_PLACEMENTS = %w[env_file client_bundle html_comment api_response db_row log_line config_repo ci_secret].freeze
     DECOY_SIGNAL = { "route" => "decoy.route_touched", "canary" => "decoy.canary_used", "honey" => "decoy.honey_read" }.freeze
 
@@ -101,6 +103,14 @@ module XDefend
         end
       when "slam_blocked" then ["x-xtarwall.slam_blocked", "context", nil]
       when "identity_denied" then ["x-xtarwall.identity_denied", "context", nil]
+      when "response"
+        a = get(ev, "action")
+        next_sig = if a.is_a?(String) && AVAD_RESPONSES.include?(a) then ["response.#{a}", "response", nil]
+                   else
+                     c = inert(a.nil? ? "" : a.to_s, AVAD_CAPS["label"]).gsub(/[^a-z0-9_]/, "")
+                     ["x-xtarwall.response_#{c.empty? ? 'unknown' : c}", "context", nil]
+                   end
+        next_sig
       else
         t = inert(type, AVAD_CAPS["label"]).gsub(/[^a-z0-9_]/, "")
         ["x-xtarwall.#{t.empty? ? 'unknown' : t}", "context", nil]
@@ -140,6 +150,13 @@ module XDefend
       ident = identity_block(key?(o, "identity") ? get(o, "identity") : get(e, "identity"))
       out["identity"] = ident if ident
       out["decoy"] = decoy if decoy
+      if cls == "response"
+        # action.taken + action.mode (section 4.1, required for class response); the guard acts on its own ("auto");
+        # action.expires (optional) when the action has a time limit
+        out["action"] = { "taken" => get(e, "action"), "mode" => "auto" }
+        x = get(e, "expires")
+        out["action"]["expires"] = time(x) if (x.is_a?(Integer) && x.to_f.finite?) || (x.is_a?(Float) && x.finite?)
+      end
       method = inert(get(e, "method"), AVAD_CAPS["method"]).tr("a-z", "A-Z") # ASCII only: every port agrees
       http = method.empty? ? {} : { "method" => method }
       rp = get(e, "reportPath")

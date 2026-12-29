@@ -347,8 +347,8 @@ module XDefend
 
       # run each hook call of one containment on its own thread; calls = [[kind, key, args]]
       def run(calls)
-        calls.each do |kind, key, args|
-          start(kind, key, args)
+        calls.each do |kind, key, args, after|
+          start(kind, key, args, after)
         rescue Exception => e # rubocop:disable Lint/RescueException -- a start failure never escapes the guard
           not_started(kind, key, e.is_a?(StandardError) ? e : RuntimeError.new("live guard: contain #{kind} hook not started: #{e.inspect}"))
         end
@@ -357,7 +357,7 @@ module XDefend
       # order: reclaim (count only), slot cap, alive ceiling, reserve + start; then the freed slots are told ONCE (with
       # the count). Everything after the reservation is under ensure with a started flag, so a raise, a throw or
       # Thread#kill can never leak it (AUTO-SEC-W11A item 8)
-      def start(kind, key, args)
+      def start(kind, key, args, after = nil)
         at = slot_now
         freed = 0
         refuse = nil
@@ -391,7 +391,7 @@ module XDefend
           gate = Queue.new
           th = @spawn.call do
             gate.pop # registered in @live first
-            run_one(kind, key, args, hold)
+            run_one(kind, key, args, hold, after)
           end
           raise RuntimeError, "live guard: contain #{kind} hook not started" unless th.is_a?(Thread)
 
@@ -422,7 +422,7 @@ module XDefend
         nil
       end
 
-      def run_one(kind, key, args, hold = nil)
+      def run_one(kind, key, args, hold = nil, after = nil)
         @lock.synchronize { (s = @per[kind][:seen]).key?(key) && (s[key] = @now.call) } # stamped when it starts
         ok = false
         begin
@@ -436,10 +436,22 @@ module XDefend
           end
         end
         done(kind, key, ok, hold)
+        succeeded(after) if ok
       ensure
         @lock.synchronize do
           @alive_n[kind] -= 1 if @live.delete(Thread.current)
           @live_n[kind] -= 1 if @slots.delete(Thread.current)
+        end
+      end
+
+      # the hook returned: tell the owner (a response event); a raise here never escapes
+      def succeeded(after)
+        after&.call
+      rescue StandardError => e
+        begin
+          @on_error.call(e)
+        rescue StandardError
+          nil
         end
       end
 
@@ -493,7 +505,9 @@ module XDefend
     # read a honey record. A canary always rotates; it isolates or evicts only for a same-origin script request, or a
     # request with no browser marks that carries no ambient browser credentials (no Cookie, not HTTP Basic). A route hit
     # or a honey read acts only on a same-origin script request carrying a verified identity.
-    def self.contain_for(c, now_v, reason, info, decoy_id, kind, req, basic = false)
+    def self.contain_for(c, now_v, reason, info, decoy_id, kind, req, basic = false, told: nil)
+      # told.call(taken) -> the callable run once that hook SUCCEEDED (a response event); nil = nobody told
+      after = ->(taken) { told&.call(taken) }
       return unless decoy_id.is_a?(String)
       at = now_v.is_a?(Float) && now_v.finite? && now_v == now_v.floor ? now_v.to_i : now_v
       ctx = { "reason" => reason, "decoy_id" => decoy_id[0, 256], "source" => cap_str(info["ip"], 64),
@@ -507,7 +521,7 @@ module XDefend
           # leaves its key marked rotating (REVIEW-AUTO-XD026 item 2); inside the begin, so one landing between take
           # and run frees it too (REVIEW-XD-PR84 item 11; a stale hold also expires after ROTATING_MS)
           if ref && c.take("rotate", ref)
-            calls << ["rotate", ref, [ref, ctx]]
+            calls << ["rotate", ref, [ref, ctx], after.call("key_rotate")]
             run, calls = calls, []
             c.run(run)
           end
@@ -518,14 +532,14 @@ module XDefend
           want_isolate = !comp.nil? && (kind != "route" || c.route_isolate.include?(decoy_id))
           if want_isolate || c.evict?
             if c.identify.nil?
-              calls << ["isolate", comp, [comp, ctx]] if canary && want_isolate && c.take("isolate", comp)
+              calls << ["isolate", comp, [comp, ctx], after.call("component_isolate")] if canary && want_isolate && c.take("isolate", comp)
             else
               ident = c.identity(req.nil? ? info : req)
               known = !ident["session_id"].nil? || !ident["user_id"].nil?
-              calls << ["isolate", comp, [comp, ctx]] if want_isolate && (canary || known) && c.take("isolate", comp)
+              calls << ["isolate", comp, [comp, ctx], after.call("component_isolate")] if want_isolate && (canary || known) && c.take("isolate", comp)
               if c.evict? && known
                 k = identity_key(ident["session_id"], ident["user_id"])
-                calls << ["evict", k, [ident, ctx]] if c.take("evict", k)
+                calls << ["evict", k, [ident, ctx], after.call("session_kill")] if c.take("evict", k)
               end
             end
           end
