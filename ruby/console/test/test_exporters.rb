@@ -271,14 +271,24 @@ class TestExporters < Minitest::Test
     conns = []
     th = Thread.new { loop { conns << srv.accept } }
     errs = []
-    x = X.syslog(host: "127.0.0.1", port: srv.addr[1], tls: false, timeout_ms: 300, max_queue: 5000, batch_size: 1000,
+    x = X.syslog(host: "127.0.0.1", port: srv.addr[1], tls: false, timeout_ms: 300, max_queue: 8000, batch_size: 250,
                  describe: ->(_) { "x" * 2048 }, on_error: ->(e) { errs << e.message })
-    4000.times { x.push(EV) }
-    t0 = mono
-    done = Thread.new { x.flush; x.close }
+    8000.times { x.push(EV) } # 32 batches x 300 ms: far more than one flush/close limit
+    took = []
+    done = Thread.new do
+      t0 = mono
+      x.flush
+      took << (mono - t0)
+      t0 = mono
+      x.close
+      took << (mono - t0)
+    end
     assert done.join(8), "flush/close hung on a collector that stopped reading"
-    assert_operator mono - t0, :<, 8
+    limit = (0.3 * 2) + 0.5 # 2 x timeout_ms + 0.5 s
+    assert_operator took[0], :<, limit + 0.3, "flush is bounded"
+    assert_operator took[1], :<, limit + 0.5, "close is bounded by ONE limit (flush + join share it)"
     assert_operator x.stats[:failed], :>=, 1
+    assert_operator x.stats[:dropped], :>=, 1, "close stopped the sender and counted what was left"
     assert_match(/timed out after 300 ms \(127\.0\.0\.1:\d+\)/, errs.join)
   ensure
     done&.kill
@@ -344,6 +354,51 @@ class TestExporters < Minitest::Test
     assert_includes f3, "parent-two"
     assert_equal 0, x.stats[:failed], errs.join
     x.close
+  ensure
+    tcp&.close
+    th&.kill
+    File.delete(ca) if ca && File.exist?(ca)
+  end
+
+  # 4 + 1: OTLP over https verifies the certificate, trusts a private CA only through its own store, sends Host
+  def test_otlp_https_private_ca_and_default_store_untouched
+    cert, key, ca = self_signed
+    ctx = OpenSSL::SSL::SSLContext.new
+    ctx.cert, ctx.key = cert, key
+    tcp = TCPServer.new("127.0.0.1", 0)
+    ssl = OpenSSL::SSL::SSLServer.new(tcp, ctx)
+    got = Queue.new
+    th = Thread.new do
+      loop do
+        c = ssl.accept
+        head = +""
+        head << c.gets until head.end_with?("\r\n\r\n")
+        c.read(head[/content-length: (\d+)/i, 1].to_i)
+        got << head
+        c.write("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+        c.close
+      rescue OpenSSL::SSL::SSLError, IOError, Errno::ECONNRESET, Errno::EPIPE
+        retry unless tcp.closed?
+        break
+      end
+    end
+    url = "https://127.0.0.1:#{tcp.addr[1]}/v1/logs"
+    errs = []
+    x = X.otlp(endpoint: url, timeout_ms: 2000, on_error: ->(e) { errs << e.message })
+    x.push(EV)
+    x.close
+    assert_equal 1, x.stats[:failed]
+    assert_match(/request to 127\.0\.0\.1:\d+ failed/, errs.join)
+    y = X.otlp(endpoint: url, ca_file: ca, timeout_ms: 2000)
+    y.push(EV)
+    y.close
+    assert_equal 1, y.stats[:sent]
+    head = pop_within(got, 5)
+    assert_match(%r{\APOST /v1/logs HTTP/1\.1\r\n}, head)
+    assert_match(/^host: 127\.0\.0\.1:#{tcp.addr[1]}\r$/, head)
+    assert_match(/^accept-encoding: identity\r$/, head)
+    refute OpenSSL::SSL::SSLContext::DEFAULT_CERT_STORE.verify(cert), "the private CA leaked into the default store"
+    assert_raises(ArgumentError) { X.otlp(endpoint: url, headers: { "Content-Length" => "1" }) }
   ensure
     tcp&.close
     th&.kill

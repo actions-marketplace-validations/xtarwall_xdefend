@@ -13,7 +13,8 @@
 # event (counted, on_error told at most once a second). One sender thread, one send at a time; a failed batch is dropped
 # (counted, never retried). Plain http / TCP only to localhost, 127.0.0.1 or ::1. Errors name the host only.
 # Each send (connect + TLS handshake + write + the OTLP status line) has ONE total deadline (timeout_ms, default 5000);
-# flush and close wait at most 2 x timeout_ms + 0.5 s each. A private CA (ca_file) is the ONLY trust for that exporter and
+# (the name lookup included); flush and close each return within 2 x timeout_ms + 0.5 s (close then stops the sender and
+# counts what is still queued as dropped). A private CA (ca_file) is the ONLY trust for that exporter and
 # never touches the process-wide default store. Fork safe (Puma / Unicorn preload): a forked worker gets its own queue and
 # sender thread, opens its own connection (the parent's TLS session is left alone) and sends its own pid as PROCID.
 # Default record fields: type, action, ruleId, method, path, ip, timestamp, expires, identity.hash (the path cut from the
@@ -76,17 +77,38 @@ module XDefend
         ctx
       end
 
-      # TCP connect, then TLS (unless tls is false), all against the one deadline dl
-      def open_conn(host, port, tls:, ca_file:, servername:, dl:)
-        tcp = begin
-          Socket.tcp(host, port, connect_timeout: remaining!(dl), resolv_timeout: remaining!(dl))
+      # the name lookup runs in its own thread so the deadline holds on every platform (Ruby's resolv_timeout works only
+      # where getaddrinfo_a exists); an abandoned lookup finishes on its own
+      def resolve(host, port, dl)
+        return [Addrinfo.tcp(host, port)] if ip_literal?(host)
+
+        t = Thread.new { Addrinfo.getaddrinfo(host, port, nil, :STREAM) }
+        t.report_on_exception = false
+        raise TimedOut unless t.join(remaining!(dl))
+
+        t.value
+      end
+
+      # lookup + connect, each address tried in turn, all inside the one deadline dl
+      def connect_tcp(host, port, dl)
+        last = nil
+        resolve(host, port, dl).each do |ai|
+          return ai.connect(timeout: remaining!(dl))
         rescue Errno::ETIMEDOUT
           raise TimedOut
+        rescue SystemCallError => e
+          last = e
         rescue StandardError => e
           raise TimedOut if defined?(IO::TimeoutError) && e.is_a?(IO::TimeoutError)
 
           raise
         end
+        raise last || SocketError.new("no address")
+      end
+
+      # TCP connect, then TLS (unless tls is false), all against the one deadline dl
+      def open_conn(host, port, tls:, ca_file:, servername:, dl:)
+        tcp = connect_tcp(host, port, dl)
         return tcp unless tls
 
         begin
@@ -346,10 +368,10 @@ module XDefend
           nil
         end
 
-        # waits at most @limit; true when everything pushed before the call was handled
-        def flush
+        # waits at most @limit (or until dl); true when everything pushed before the call was handled
+        def flush(dl = nil)
           fork_check
-          dl = Exporters.mono + @limit
+          dl ||= Exporters.mono + @limit
           @mu.synchronize do
             @flush_gen += 1
             want = @flush_gen
@@ -364,17 +386,18 @@ module XDefend
           end
         end
 
-        # bounded: flush (at most @limit), then the sender gets @limit more to finish, then it is stopped and what is
+        # bounded by ONE @limit shared by the flush and the wait for the sender; then the sender is stopped and what is
         # still queued is counted as dropped
         def close
           fork_check
+          dl = Exporters.mono + @limit
           @mu.synchronize { @closed = true }
-          flush
+          flush(dl)
           t = @thread
-          return if t.nil? || t.join(@limit)
+          return if t.nil? || t.join([dl - Exporters.mono, 0].max)
 
           t.kill
-          t.join(1)
+          t.join(0.2)
           n = @mu.synchronize do
             k = @q.size
             @q.clear
