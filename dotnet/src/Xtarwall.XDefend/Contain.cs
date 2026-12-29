@@ -181,7 +181,10 @@ internal static class Contain
         internal readonly string Kind, Key;
         internal readonly Func<CancellationToken, Task> Run;
 
-        internal Call(string kind, string key, Func<CancellationToken, Task> run) { Kind = kind; Key = key; Run = run; }
+        /// <summary>run once, after the hook returned in time (never after a throw, a cancel or a timeout): the response event</summary>
+        internal readonly Action Then;
+
+        internal Call(string kind, string key, Func<CancellationToken, Task> run, Action then = null) { Kind = kind; Key = key; Run = run; Then = then; }
     }
 
     internal sealed class Hooks
@@ -515,6 +518,12 @@ internal static class Contain
                     Monitor.PulseAll(gate);
                 }
                 cts.Dispose();
+                // the hook SUCCEEDED in time: tell the owner (a failed, refused or timed-out hook took no action)
+                if (ok && !late && c.Then != null)
+                {
+                    try { c.Then(); }
+                    catch (Exception e) { onErr(e); }
+                }
             }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         }
 

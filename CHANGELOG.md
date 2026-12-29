@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- JVM and .NET: shared identity list (`IdentityList`), quarantine via its own `quarantineIdentity` hook (local block mode only), `response` events after a contain hook succeeded, AVAD response class and feed response rows; a local catch never evicts a live console order. Off by default.
 
 - JavaScript + front door: one opaque-token identity list shared by every guard (`createIdentityList`, guard options `identityList` and `quarantine`, both off by default; signed console orders, snapshot / load, entry cap and lifetime cap), response events for every contain action and quarantine (`type: "response"`, mapped by `toAvad` to AVAD `class: "response"`), shared vectors `conformance/avad-l2-l3-cases.json`. Row 55 (other ports: next card).
 - JavaScript identity list hardening (before any release of the list): quarantine needs its own `quarantineIdentity` hook (the keyed hash of a server-verified credential; `eventIdentity` is never used to quarantine) and the guard's own block mode (a console switching to block never turns it on; configured but off tells `onError`); quarantine also fires on a honey read; its event names the listed token and the real expiry (`list.expiresAt`). Snapshots carry only the list's own catches with `origin` and catch time plus its releases; `remove()` keeps a bounded tombstone that `load()` honours; `load()` needs an origin and keeps one slot per origin. Response events go out only after the hook succeeded.

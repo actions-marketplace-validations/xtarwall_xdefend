@@ -337,3 +337,11 @@ var guard = XDefend.Create(new Options()
 - Read `Info.HeaderValues(name)` for any header that can repeat: `Info.Headers` holds the joined form (`"A, B"`).
 - At most 1024 returned values are examined per request: return the value your app authenticates with first.
 - Skip empty values before hashing (`HashIdentity("")` throws, and a throw lets the request through).
+
+## Shared identity list, quarantine and response events (opt-in, off by default)
+
+`IdentityList` is one list of keyed identity hashes (64 lower-case hex, from `Identity.HashIdentity`) that every guard you run can share. Hand the same list to each guard with `Options.IdentityList(list)` next to `IdentityOf`: a listed identity is refused like a `DenyList` entry. The list is thread safe (one lock), never holds a raw identity, caps every entry at `MaxTtlSeconds` and takes your console's signed orders with `ApplySignedOrder(rawBody, header)` (HMAC-SHA-256, 300 s window, replay refused, constant-time compare). A local catch never pushes out a live console-ordered identity: when the list is full of those, the catch is refused and `OnError` is told. `SnapshotJson()` / `Load(json)` are a restart cache for this process only (same `OriginId`).
+
+`Options.Quarantine(true)` (or `Quarantine(seconds)`) with `QuarantineIdentity(info => new AvadIdentity(kind, hash, keyId))` puts the keyed hash of a server-verified credential on the list when that request itself touched a decoy route, presented a canary or read a honey record. It runs only in your own `Mode.Block` with `AllowBlock`, with the same browser checks the evict hook uses; the guard refuses to build without the list or the hook. Every action the guard takes (session_kill, key_rotate, component_isolate, identity_quarantine) reaches `OnEvent` as a `response` event once its hook succeeded; `Avad.ToAvad` maps it to class `response` and the feed formatters write it as a High alert.
+
+Tested against `conformance/avad-l2-l3-cases.json` (12 tokens, 18 sequences, 19 orders, 5 responses) and 10 of the 11 rows in `python/tests/fixtures/response_feed_golden.json` (the row with a null action is skipped: `Event.Action` is a string).

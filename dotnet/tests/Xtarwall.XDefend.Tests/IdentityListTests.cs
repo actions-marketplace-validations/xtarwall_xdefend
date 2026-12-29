@@ -1,7 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Specialized;
+using System.Collections.Concurrent;
+using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Xunit;
@@ -168,5 +173,192 @@ public class IdentityListTests
         });
         Assert.Equal(0, errors);
         Assert.True(l.Size() <= 500);
+    }
+
+    // ---- AVAD response class + feeds response rows -------------------------------------------------------------------
+
+    [Fact]
+    public void AvadResponseVectors()
+    {
+        var rs = ConformanceTests.L(Cases().get("responses"));
+        Assert.Equal(5, rs.Count);
+        foreach (var o in rs)
+        {
+            var r = (Js.JsObject)o;
+            var ev = (Js.JsObject)r.get("event");
+            AvadEvent got = Avad.Map(ev.get, S(r.get("opts"), "id"), false, null);
+            Assert.True(Js.jsonStringify(r.get("avad")) == got.ToJson(), S(r, "id") + ": got " + got.ToJson());
+        }
+    }
+
+    /// python/tests/fixtures/response_feed_golden.json (from feeds.js) byte for byte, 10 of 11: the case with action null is
+    /// skipped (Event.Action is a string; feeds.js writes that null into the OCSF / ECS / Sentinel rows)
+    [Fact]
+    public void ResponseFeedGolden()
+    {
+        using var doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(ConformanceTests.Root(), "python", "tests", "fixtures", "response_feed_golden.json")));
+        int n = 0, i = 0;
+        foreach (var row in doc.RootElement.EnumerateArray())
+        {
+            var e = row.GetProperty("ev");
+            i++;
+            if (!e.TryGetProperty("action", out var act) || act.ValueKind != JsonValueKind.String) continue;
+            string G(JsonElement o, string k) => o.TryGetProperty(k, out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
+            int? asn = e.TryGetProperty("asn", out var a) && a.ValueKind == JsonValueKind.Number ? a.GetInt32() : (int?)null;
+            double ts = e.TryGetProperty("timestamp", out var t) && t.ValueKind == JsonValueKind.Number ? t.GetDouble() : 0;
+            var ev = new Event(G(e, "type"), G(e, "action"), G(e, "ruleId"), G(e, "ref"), G(e, "method"), G(e, "path"), G(e, "ip"), asn, G(e, "country"), G(e, "userAgent"), ts);
+            double? x = e.TryGetProperty("expires", out var xe) && xe.ValueKind == JsonValueKind.Number ? xe.GetDouble() : (double?)null;
+            AvadIdentity id = e.TryGetProperty("identity", out var ie) && ie.ValueKind == JsonValueKind.Object ? new AvadIdentity(G(ie, "kind"), G(ie, "hash"), G(ie, "hash_key_id")) : null;
+            ev.WithResponse(x, id);
+            Assert.Equal(row.GetProperty("severity").GetString(), Feeds.FeedSeverity(ev));
+            Assert.Equal(row.GetProperty("message").GetString(), Feeds.DescribeFeedEvent(ev));
+            Assert.True(JsonSerializer.Serialize(row.GetProperty("ocsf")) == JsonSerializer.Serialize(Feeds.ToOcsf(ev)), i + " ocsf " + JsonSerializer.Serialize(Feeds.ToOcsf(ev)));
+            Assert.True(JsonSerializer.Serialize(row.GetProperty("ecs")) == JsonSerializer.Serialize(Feeds.ToEcs(ev)), i + " ecs " + JsonSerializer.Serialize(Feeds.ToEcs(ev)));
+            Assert.True(JsonSerializer.Serialize(row.GetProperty("siem")) == JsonSerializer.Serialize(Feeds.ToSiemEvent(ev)), i + " siem " + JsonSerializer.Serialize(Feeds.ToSiemEvent(ev)));
+            n++;
+        }
+        Assert.Equal(10, n);
+    }
+
+    // ---- the guard: shared list, quarantine, response events ---------------------------------------------------------
+
+    static string Tok(string v) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(v))).ToLowerInvariant();
+
+    double clock = 1_767_000_000_000;
+    readonly ConcurrentQueue<Exception> errors = new ConcurrentQueue<Exception>();
+    readonly ConcurrentQueue<Event> events = new ConcurrentQueue<Event>();
+
+    static DecoyGuard Decoys() => DecoyGuard.Builder().Route("r1", "/admin-old").Record("h1", "row-77").Build();
+
+    static Info SameOrigin(string target, string session)
+    {
+        var i = Info.Of("GET", target).Ip("203.0.113.5").Header("host", "app.example").Header("sec-fetch-site", "same-origin")
+            .Header("sec-fetch-mode", "cors").Header("sec-fetch-dest", "empty");
+        return session == null ? i : i.Header("x-session", session);
+    }
+
+    Options Quarantining(IdentityList list, Mode mode) => new Options().Mode(mode).Decoys(Decoys()).IdentityList(list).Quarantine(600)
+        .QuarantineIdentity(i => i.Headers.TryGetValue("x-session", out string s) ? new AvadIdentity("session", Tok(s), "k1") : null)
+        .Now(() => clock).OnError(e => errors.Enqueue(e)).OnEvent(e => events.Enqueue(e));
+
+    static IReadOnlyList<string> FromHeader(Info i) => i.Headers.TryGetValue("x-session", out string s) ? new[] { Tok(s) } : null;
+
+    List<Event> Responses() => events.Where(e => e.Type == "response").ToList();
+
+    bool Erred(string part) => errors.Any(e => (e.Message ?? "").Contains(part));
+
+    [Fact]
+    public void OffByDefaultAndRefusedWithoutItsParts()
+    {
+        var list = new IdentityList();
+        Assert.Throws<ArgumentException>(() => XDefend.Create(new Options().Mode(Mode.Block).Quarantine(true).QuarantineIdentity(i => null)));
+        Assert.Throws<ArgumentException>(() => XDefend.Create(new Options().Mode(Mode.Block).IdentityList(list).Quarantine(true)));
+        var g = XDefend.Create(new Options().Mode(Mode.Block).Decoys(Decoys()).IdentityList(list).OnEvent(e => events.Enqueue(e)));
+        g.Decide(SameOrigin("/admin-old", "S1"));
+        Assert.Equal(0, list.Size());
+        Assert.Empty(Responses());
+    }
+
+    [Fact]
+    public void QuarantineCrossGuardAndRelease()
+    {
+        var list = new IdentityList(new IdentityList.Options { MaxTtlSeconds = 300, Now = () => clock });
+        var app = XDefend.Create(Quarantining(list, Mode.Block));
+        var front = XDefend.Create(new Options().Mode(Mode.Block).IdentityOf(FromHeader).IdentityList(list).Now(() => clock));
+        Info Plain() => Info.Of("GET", "/").Ip("198.51.100.7").Header("x-session", "S1");
+        Assert.False(front.Decide(Plain()).Blocked);
+        app.Decide(SameOrigin("/admin-old", "S1"));
+        Assert.True(list.Has(Tok("S1")));
+        Assert.True(front.Decide(Plain()).Blocked);
+        var rs = Responses();
+        Assert.Single(rs);
+        Assert.Equal("identity_quarantine", rs[0].Action);
+        Assert.Equal(Tok("S1"), rs[0].Identity.Hash);
+        Assert.Equal(clock + 300_000, rs[0].Expires.Value);
+        var avad = Avad.ToAvad(rs[0]);
+        Assert.Equal("response.identity_quarantine", avad["signal"]);
+        Assert.Equal("response", avad["class"]);
+        Assert.True(list.Remove(Tok("S1")));
+        Assert.False(front.Decide(Plain()).Blocked);
+        Assert.Empty(errors);
+    }
+
+    [Fact]
+    public void CrossSiteAndAnonymousNeverQuarantine()
+    {
+        var list = new IdentityList();
+        var app = XDefend.Create(Quarantining(list, Mode.Block));
+        app.Decide(Info.Of("GET", "/admin-old").Ip("203.0.113.6").Header("sec-fetch-site", "cross-site").Header("sec-fetch-mode", "navigate").Header("x-session", "VICTIM"));
+        app.Decide(Info.Of("GET", "/admin-old").Ip("203.0.113.8").Header("x-session", "NOMARKS"));
+        app.Decide(SameOrigin("/admin-old", null).Ip("203.0.113.9"));
+        Assert.Equal(0, list.Size());
+        Assert.Empty(Responses());
+    }
+
+    [Fact]
+    public void OnlyInTheAppsOwnBlockMode()
+    {
+        var list = new IdentityList();
+        var app = XDefend.Create(Quarantining(list, Mode.Observe));
+        Assert.True(Erred("quarantine is configured but off"));
+        app.Decide(SameOrigin("/admin-old", "S1"));
+        app.HoneyRead("row-77", SameOrigin("/rows", "S2"));
+        Assert.Equal(0, list.Size());
+    }
+
+    [Fact]
+    public void HoneyReadQuarantinesInBlockMode()
+    {
+        var list = new IdentityList();
+        var app = XDefend.Create(Quarantining(list, Mode.Block));
+        Assert.Equal("h1", app.HoneyRead("row-77", SameOrigin("/rows", "S2")));
+        Assert.True(list.Has(Tok("S2")));
+    }
+
+    [Fact]
+    public void BadHookShapeAndFullListFailOpen()
+    {
+        var list = new IdentityList(new IdentityList.Options { MaxEntries = 1 });
+        var bad = XDefend.Create(Quarantining(list, Mode.Block).QuarantineIdentity(i => new AvadIdentity("session", "raw-user-id", "k1")));
+        bad.Decide(SameOrigin("/admin-old", "S1"));
+        Assert.Equal(0, list.Size());
+        Assert.True(Erred("nothing quarantined"));
+        var full = new IdentityList(new IdentityList.Options { MaxEntries = 1, OrgId = "org-test-1", OrderKey = "test-order-key-not-a-secret-0001", Now = () => 1_767_000_000_000 });
+        string body = "{\"orgId\":\"org-test-1\",\"issuedAt\":1767000000,\"identities\":[{\"token\":\"" + new string('a', 64) + "\",\"ttlSeconds\":600}]}";
+        string mac;
+        using (var h = new HMACSHA256(Encoding.UTF8.GetBytes("test-order-key-not-a-secret-0001"))) mac = Convert.ToHexString(h.ComputeHash(Encoding.UTF8.GetBytes("1767000000." + body))).ToLowerInvariant();
+        Assert.True(full.ApplySignedOrder(body, "t=1767000000,v1=" + mac).Ok);
+        var g = XDefend.Create(Quarantining(full, Mode.Block));
+        g.Decide(SameOrigin("/admin-old", "S9"));
+        Assert.True(full.Has(new string('a', 64)));
+        Assert.False(full.Has(Tok("S9")));
+        Assert.True(Erred("full of console-ordered"));
+    }
+
+    static void Await(Func<bool> ok)
+    {
+        for (int i = 0; i < 200 && !ok(); i++) Thread.Sleep(10);
+    }
+
+    [Fact]
+    public void ResponseEventOnlyAfterTheHookSucceeded()
+    {
+        var good = new Trap().Identify(i => i.Headers.TryGetValue("x-session", out string s) ? new Trap.Id(null, s) : null)
+            .OnEvict((Trap.Id id, Trap.Context ctx) => { });
+        var g = XDefend.Create(new Options().Mode(Mode.Block).Decoys(Decoys()).Contain(true).Trap(good).Now(() => clock)
+            .OnError(e => errors.Enqueue(e)).OnEvent(e => events.Enqueue(e)));
+        g.Decide(SameOrigin("/admin-old", "S1"));
+        Await(() => Responses().Count > 0);
+        Assert.Single(Responses());
+        Assert.Equal("session_kill", Responses()[0].Action);
+        events.Clear();
+        var bad = new Trap().Identify(i => new Trap.Id(null, "S2"))
+            .OnEvict((Trap.Id id, Trap.Context ctx) => throw new InvalidOperationException("hook failed"));
+        var g2 = XDefend.Create(new Options().Mode(Mode.Block).Decoys(Decoys()).Contain(true).Trap(bad).Now(() => clock)
+            .OnError(e => errors.Enqueue(e)).OnEvent(e => events.Enqueue(e)));
+        g2.Decide(SameOrigin("/admin-old", "S2").Ip("203.0.113.77"));
+        Await(() => Erred("hook failed"));
+        Thread.Sleep(50);
+        Assert.Empty(Responses());
     }
 }
