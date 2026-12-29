@@ -20,6 +20,18 @@ export interface ConsoleReporterOptions {
   now?: () => number;
   /** default: the guard's onError */
   onError?: (e: unknown) => void;
+  /** send TripBuffer releases to <console>/api/defend/trip-release (default false: tripRelease() rejects, sends nothing) */
+  tripRelease?: boolean;
+  /** how a 429 retry waits (tests); default a timer */
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/** one TripBuffer release (what an engine TripBuffer hands its `send`); other fields are dropped before sending. */
+export interface TripRelease {
+  orgId: string;
+  bufferId: string;
+  trip: { seq: number; action: "defend.incident_opened" | "decoy.tripped"; sourceKeySha256: string; source: { ip: string; asn: number | null; country: string | null } };
+  rows: unknown[];
 }
 
 export interface ConsoleReporter {
@@ -32,6 +44,9 @@ export interface ConsoleReporter {
   drain(timeoutMs?: number): Promise<boolean>;
   /** a slam action the guard hands over ("rule_slammed" or "slam_blocked"), sent as a minimal signed event to
    *  <console>/api/defend/trap; any other kind is ignored */
+  /** W13U-x6: one signed release to <console>/api/defend/trip-release (header x-xtarwall-defend-org, 429 retried up to 3
+   *  times after retryAfterSeconds); resolves once recorded, rejects on anything else (401: re-pull the trip key) */
+  tripRelease(release: TripRelease): Promise<{ releaseId: string; dropped: number; pathCut: number }>;
   trap(kind: "rule_slammed" | "slam_blocked", info: { ip?: string; asn?: number; country?: string; userAgent?: string; method?: string; path?: string | null; ref?: string | null; count?: number }): Promise<number> | undefined;
 }
 

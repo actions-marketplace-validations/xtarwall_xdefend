@@ -60,6 +60,8 @@ import urllib.request
 from urllib.parse import urlsplit
 
 from xdefend import source_keys
+
+from . import trip_release as _trip_release
 from xdefend.rules import lenient_decode, is_absolute_target, absolute_path_search
 
 __all__ = ["create_console_reporter", "create_decoy_reporter", "DEFEND_KEY_CONTEXT", "DEFEND_SIGNATURE_HEADER",
@@ -79,6 +81,7 @@ _SIG = re.compile(r"t=(\d{1,12}),v1=([0-9a-f]{64})\Z")
 _LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 # retry waits are multiplied by this (tests shrink it; the computed waits, budgets and caps are the JS ones)
 _DELAY_SCALE = 1.0
+_sleep = time.sleep  # how a trip-release 429 retry waits (tests replace it)
 #: string caps on every source field before it is serialised (events, traps and decoy touches alike)
 _CAPS = {"ip": 64, "country": 8, "userAgent": 512, "method": 16, "path": 512}
 #: coalescing table: at most this many (rule, action, source) entries waiting, and at most _NET_SHARE of them from one
@@ -390,11 +393,17 @@ def _urllib_transport(url, headers, body, timeout_s):
     try:
         res = _OPENER.open(req, timeout=timeout_s)
     except urllib.error.HTTPError as e:
+        raw = b""
+        if e.code == 429:  # W13U-x6: a trip-release 429 carries retryAfterSeconds in its body
+            try:
+                raw = e.read(64001) or b""
+            except Exception:
+                raw = b""
         try:
             e.close()
         except Exception:
             pass
-        return e.code, {k.lower(): v for k, v in (e.headers or {}).items()}, b""
+        return e.code, {k.lower(): v for k, v in (e.headers or {}).items()}, raw
     with res:
         h = {k.lower(): v for k, v in res.headers.items()}
         try:
@@ -495,9 +504,10 @@ class ConsoleReporter(object):
     """create_console_reporter(...) returns one; pass it to create_guard(reporter=...). One reporter per guard."""
 
     def __init__(self, console_url=None, org_id=None, trip_key=None, pull_seconds=None, timeout_ms=None, max_in_flight=None,
-                 coalesce_ms=None, transport=None, now=None, on_error=None, **camel):
+                 coalesce_ms=None, transport=None, now=None, on_error=None, trip_release=None, trip_release_deadline_ms=None, **camel):
         alias = {"consoleUrl": "console_url", "orgId": "org_id", "tripKey": "trip_key", "pullSeconds": "pull_seconds",
-                 "timeoutMs": "timeout_ms", "maxInFlight": "max_in_flight", "coalesceMs": "coalesce_ms", "onError": "on_error"}
+                 "timeoutMs": "timeout_ms", "maxInFlight": "max_in_flight", "coalesceMs": "coalesce_ms", "onError": "on_error",
+                 "tripRelease": "trip_release", "tripReleaseDeadlineMs": "trip_release_deadline_ms"}
         unknown = [k for k in camel if k not in alias]
         if unknown:
             raise TypeError("console reporter: unknown option(s): " + ", ".join(sorted(unknown)))
@@ -513,6 +523,12 @@ class ConsoleReporter(object):
         self._key = hmac.new(trip, DEFEND_KEY_CONTEXT.encode(), hashlib.sha256).digest()
         base = o["console_url"].rstrip("/")
         self._event_url, self._pull_url, self._trap_url = base + "/api/defend/event", base + "/api/defend/pull", base + "/api/defend/trap"
+        # W13U-x6: TripBuffer releases, off unless trip_release=True (one in flight at a time)
+        self._release_on, self._release_url = o["trip_release"] is True, base + "/api/defend/trip-release"
+        self._release_lock = threading.Lock()
+        self._release_deadline_s = _clamp(o["trip_release_deadline_ms"], 120000, 100, 600000) / 1000.0
+        self._release_count_lock, self._release_out, self._release_out_bytes = threading.Lock(), 0, 0
+        self._release_holds = set()  # W13U-x6J: live _ReleaseHold objects (reclaimed past their bound)
         self._pull_ms = _clamp(o["pull_seconds"], 30, 0, 3600) * 1000
         self._timeout_s = _clamp(o["timeout_ms"], 3000, 100, 30000) / 1000.0
         self._max_in_flight = int(_clamp(o["max_in_flight"], 16, 1, 256))
@@ -641,6 +657,117 @@ class ConsoleReporter(object):
         except Exception as e:
             self._on_error(e)
             return 0
+
+    def trip_release(self, release):
+        """W13U-x6: send one TripBuffer release (see trip_release.py). Returns {"releaseId": ...} once the console
+        recorded it; raises on every other outcome (RuntimeError; ValueError before sending), so the buffer keeps its
+        rows. Off (the default) it raises and sends nothing. W13U-x6F: it returns or raises by a wall-clock deadline
+        counted from the call (trip_release_deadline_ms, default 120 s): the queue wait, each attempt (run on its own
+        thread, so a transport that never returns cannot hold it), the body read and every 429 backoff; at most
+        8 releases and 8,000,000 body bytes outstanding per reporter (past either it raises at once)."""
+        if not self._release_on:
+            raise RuntimeError("console reporter: trip release is off (set trip_release=True to send TripBuffer releases)")
+        # W13U-x6J (AUTO-SEC W13UX6 10): reclaim holds past their bound, lazily here (no timer to depend on), before the caps
+        now_ms = self._now()
+        with self._release_count_lock:
+            for old in [x for x in self._release_holds if now_ms >= x.reclaim_at]:
+                old.free_locked()
+        b, dropped, path_cut = _trip_release.body(release, self._org, _trip_row_path)
+        body = _dumps(b)
+        if len(body) > _trip_release.MAX_BYTES:
+            raise ValueError("console reporter: trip release refused before sending: too big (%d bytes, at most %d)" % (len(body), _trip_release.MAX_BYTES))
+        deadline = time.monotonic() + self._release_deadline_s
+        late = RuntimeError("console reporter: trip release not recorded: no answer by the deadline (%d ms)" % int(self._release_deadline_s * 1000))
+        with self._release_count_lock:
+            if self._release_out + 1 > _trip_release.MAX_OUTSTANDING or self._release_out_bytes + len(body) > _trip_release.MAX_OUTSTANDING_BYTES:
+                raise RuntimeError("console reporter: trip release not sent: too many releases outstanding (at most %d and %d bytes)"
+                                   % (_trip_release.MAX_OUTSTANDING, _trip_release.MAX_OUTSTANDING_BYTES))
+            self._release_out += 1
+            self._release_out_bytes += len(body)
+            # bound: the deadline + the transport timeout (never past the deadline) + a grace
+            hold = _ReleaseHold(self, len(body), now_ms + 1000.0 * (self._release_deadline_s + min(max(self._timeout_s, 15.0), self._release_deadline_s)
+                                                                    + _TRIP_RELEASE_HOLD_GRACE_S))
+            self._release_holds.add(hold)
+        try:
+            # the one-in-flight gate is taken by wall clock: a release ahead of us never holds it past our deadline
+            if not self._release_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+                raise late
+            try:
+                out = self._trip_release_send(body, b["bufferId"], deadline, late, hold)
+                out["dropped"] = dropped  # W13U-x6G: malformed rows left out
+                out["pathCut"] = path_cut  # W13U-x6H: rows whose path cut dropped later segments
+                return out
+            finally:
+                self._release_lock.release()
+        finally:
+            hold.drop()  # W13U-x6H: the call's hold; a still-running attempt keeps its own
+
+    def _trip_release_send(self, body, buffer_id, deadline, late, hold):
+        i = 0
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise late
+            t = int(self._now() // 1000)
+            mac = hmac.new(self._key, str(t).encode() + b"." + body, hashlib.sha256).hexdigest()
+            h = {"content-type": "application/json", _trip_release.DEFEND_ORG_HEADER: self._org, DEFEND_SIGNATURE_HEADER: "t=%d,v1=%s" % (t, mac)}
+            out = {}
+
+            def attempt():
+                try:
+                    out["r"] = self._transport(self._release_url, h, body, max(0.001, min(max(self._timeout_s, 15.0), left)))
+                except BaseException as e:  # noqa: B902 - reported to the caller below
+                    out["e"] = e
+                finally:
+                    hold.drop()  # W13U-x6H: the slot drops only once the transport returned
+            th = threading.Thread(target=attempt, name="xdefend-trip-release", daemon=True)
+            hold.take()
+            try:
+                th.start()
+            except BaseException:
+                hold.drop()
+                raise
+            th.join(left)  # the transport call returns its body too, so the body read is inside this race
+            if th.is_alive():
+                raise late
+            if "e" in out:
+                raise RuntimeError("console reporter: trip release not sent (console unreachable: %s)" % out["e"])
+            try:
+                status, rh, rb = out["r"]
+                status = int(status)
+            except Exception as e:
+                raise RuntimeError("console reporter: trip release not sent (console unreachable: %s)" % e)
+            if status == 200:
+                j = self._verified(rh, rb)
+                # W13U-x6F (AUTO-SEC W13UX6 1): the signed answer must name the buffer we sent and a release id
+                if (j is None or j.get("status") != "recorded" or j.get("bufferId") != buffer_id
+                        or not isinstance(j.get("releaseId"), str) or j["releaseId"] == ""):
+                    raise RuntimeError("console reporter: trip release answer did not verify (not counted as recorded)")
+                return {"releaseId": j["releaseId"]}
+            if status == 429 and i < _trip_release.RETRIES:
+                i += 1
+                wait = _trip_release.retry_after(rh, rb) * _DELAY_SCALE
+                if time.monotonic() + wait >= deadline:
+                    raise late
+                _sleep(wait)
+                continue
+            if status == 401:
+                raise RuntimeError("console reporter: trip release refused (status 401): the trip key was rotated or is wrong; re-pull the trip key from the console")
+            raise RuntimeError("console reporter: trip release not recorded (status %d)" % status)
+
+    def _verified(self, headers, body):
+        """a signed answer of ours (dict), or None."""
+        m = _SIG.match((headers or {}).get(DEFEND_SIGNATURE_HEADER) or "")
+        if not m or body is None or len(body) > MAX_ANSWER or abs(self._now() / 1000 - int(m.group(1))) > TOLERANCE_S:
+            return None
+        mac = hmac.new(self._key, m.group(1).encode() + b"." + body, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(mac, m.group(2)):
+            return None
+        try:
+            j = json.loads(body.decode("utf-8"))
+        except Exception:
+            return None
+        return j if isinstance(j, dict) and j.get("orgId") == self._org else None
 
     # ---- in-flight slots (events and trap events share them; the pull has its own) --------------------------------
     def _acquire(self, fn, front=False):
@@ -1040,6 +1167,72 @@ def _path_only(url):
         s = "/".join((seg[:mm.start()] if mm else seg) for seg, mm in ((g, _RAW_PARAM.search(g)) for g in s.split("/")))
     s = "/".join(seg.split(";", 1)[0] for seg in lenient_decode(s).split("/"))
     return _NONPRINT.sub("", s if s.startswith("/") else "/") or "/"
+
+
+#: W13U-x6J (AUTO-SEC W13UX6 9): after decoding, a trip row's path is cut at its first ';', '?' or '#', also still encoded
+#: or nested (%3B, %3F, %23, %253F ...): '/a%3Ftoken=S3CR3T' decodes to a query that would otherwise be kept
+#: W13U-x6L (AUTO-SEC W13UX6 11): searched AFTER the printable-ASCII strip; a '%' still left after the one decode cuts too
+_TRIP_PATH_CUT = re.compile(r"[;?#%]")
+#: W13U-x6J (AUTO-SEC W13UX6 10): a release hold still held this long past its deadline + transport timeout is reclaimed
+_TRIP_RELEASE_HOLD_GRACE_S = 5.0
+
+
+def _trip_row_path(p):
+    """W13U-x6H (AUTO-SEC W13UX6 8): (path, cut) for a buffered row's path, the same whatever form it came in (a raw
+    request target or an already-decoded path, as the guard matched it): absolute form resolved, query and fragment cut,
+    decoded ONCE, then cut from its first ';' (or a still-encoded %3B, %253B ...: a nested parameter never leaves the
+    server), printable ASCII only. cut = the cut dropped later segments (counted as pathCut).
+    W13U-x6L (AUTO-SEC W13UX6 11): order fixed: right after the one decode every character outside '!'..'~' is stripped,
+    THEN the path is cut at its first ';', '?', '#' or still-left '%' (a still-encoded character after one decode is never
+    needed in a reported path); nothing is removed after the cut, so '/a%25%003Btoken=S3CR3T' is '/a'."""
+    s = p or "/"
+    if is_absolute_target(s):
+        try:
+            s = absolute_path_search(s)
+        except Exception:
+            s = "/"
+    m = re.search(r"[?#]", s)
+    if m:
+        s = s[:m.start()]
+    s = _NONPRINT.sub("", lenient_decode(s))
+    m = _TRIP_PATH_CUT.search(s)
+    cut = m is not None and "/" in s[m.start():]
+    if m:
+        s = s[:m.start()]
+    return s if s.startswith("/") else "/", cut
+
+
+class _ReleaseHold(object):
+    """W13U-x6H (AUTO-SEC W13UX6 7): one release's outstanding slot (count + body bytes), held by the call and by every
+    transport attempt it started; it drops when the last holder lets go, so a caller that gave up at the deadline leaves
+    the abandoned attempt holding the slot until the transport returns (late posts never pile up past the caps).
+    W13U-x6J (10): bounded: the reporter reclaims it at its next trip_release() once reclaim_at (reporter clock, ms)
+    passed; the slot is given back once per hold, so a late return after a reclaim frees nothing twice."""
+
+    def __init__(self, rep, nbytes, reclaim_at):
+        self._rep, self._n, self._held, self._lock = rep, nbytes, 1, threading.Lock()
+        self.reclaim_at, self._freed = reclaim_at, False
+
+    def free_locked(self):
+        """give the slot back (once); the caller holds rep._release_count_lock."""
+        if self._freed:
+            return
+        self._freed = True
+        self._rep._release_holds.discard(self)
+        self._rep._release_out -= 1
+        self._rep._release_out_bytes -= self._n
+
+    def take(self):
+        with self._lock:
+            self._held += 1
+
+    def drop(self):
+        with self._lock:
+            self._held -= 1
+            last = self._held == 0
+        if last:
+            with self._rep._release_count_lock:
+                self.free_locked()
 
 
 def _touch_path(req):

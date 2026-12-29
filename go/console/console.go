@@ -118,6 +118,14 @@ type Options struct {
 	// RoundTripper (tests, or your own transport): replaces the default transport. The client around it still has no
 	// environment proxy unless your RoundTripper adds one, follows no redirect and keeps the timeout.
 	RoundTripper http.RoundTripper
+	// TripRelease (W13U-x6): Reporter.TripRelease sends TripBuffer releases to <console>/api/defend/trip-release.
+	// Default false: TripRelease returns an error and sends nothing.
+	TripRelease bool
+	// TripReleaseDeadline (W13U-x6F): Reporter.TripRelease returns by this wall-clock time after the call, whatever the
+	// console or the network does. Default 120 s; 100 ms to 600 s.
+	TripReleaseDeadline time.Duration
+	// Sleep: how a trip-release 429 retry waits (tests). Default time.Sleep.
+	Sleep func(time.Duration)
 }
 
 // Reporter is the console reporter; pass it as xdefend.Options.Reporter. Safe for concurrent use.
@@ -154,6 +162,18 @@ type Reporter struct {
 	newest map[string]int64
 	// one early re-pull per pull cycle after a stale pull answer (under mu)
 	repulled, earlyNext bool
+
+	// W13U-x6: TripBuffer releases (triprelease.go), one in flight at a time (releaseGate, taken with a deadline)
+	tripRelease     bool
+	releaseURL      string
+	releaseGate     chan struct{}
+	releaseDeadline time.Duration
+	relCountMu      sync.Mutex
+	relOut          int                   // releases outstanding (queued or in flight)
+	relOutBytes     int                   // their body bytes
+	relHolds        map[*relHold]struct{} // W13U-x6K (AUTO-SEC W13UX6 7, 10): the shares still held
+	relNow          func() time.Time      // the hold clock (tests); nil is time.Now
+	sleep           func(time.Duration)
 }
 
 type entry struct {
@@ -253,6 +273,16 @@ func New(o Options) (*Reporter, error) {
 		perWide:    map[string]int{},
 		lastPull:   math.Inf(-1),
 		delayScale: 1,
+	}
+	r.tripRelease, r.releaseURL, r.sleep = o.TripRelease, base+"/api/defend/trip-release", o.Sleep
+	r.releaseGate = make(chan struct{}, 1)
+	r.releaseDeadline = o.TripReleaseDeadline
+	if r.releaseDeadline == 0 {
+		r.releaseDeadline = 120 * time.Second
+	}
+	r.releaseDeadline = min(max(r.releaseDeadline, 100*time.Millisecond), 600*time.Second)
+	if r.sleep == nil {
+		r.sleep = time.Sleep
 	}
 	r.timeout = time.Duration(clamp(o.TimeoutMs, 3000, 100, 30000) * float64(time.Millisecond))
 	mif := float64(o.MaxInFlight)

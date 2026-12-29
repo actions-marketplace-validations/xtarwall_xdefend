@@ -58,7 +58,8 @@ fn reply_of(res: ureq::Response) -> Reply {
     }
     let declared: Option<u64> = res.header("content-length").and_then(|v| v.trim().parse().ok());
     let mut body = None;
-    if status == 200 && declared.map_or(true, |n| n <= MAX_ANSWER as u64) {
+    // a 429 body too: a trip-release 429 carries retryAfterSeconds (W13U-x6)
+    if (status == 200 || status == 429) && declared.map_or(true, |n| n <= MAX_ANSWER as u64) {
         let mut b = Vec::new();
         // the reader keeps the request's deadline: a console that trickles its body is cut off at the deadline
         if res.into_reader().take(MAX_ANSWER as u64 + 1).read_to_end(&mut b).is_ok() {
