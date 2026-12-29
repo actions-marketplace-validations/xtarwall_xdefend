@@ -265,10 +265,12 @@ impl IdentityList {
         st.tombs.retain(|_, x| x.until > t);
     }
 
-    /// Room for one more entry. `local`: a local catch evicts only an entry with no live console order (the one that
-    /// expires soonest) and gets false when there is none (07:16 decision: a flood of local catches never pushes out a
-    /// console block). A console order evicts the entry that expires soonest, as identity-list.js does.
-    fn make_room(&self, st: &mut Inner, t: f64, local: bool) -> bool {
+    /// Room for one more token (07:16 decision, identity-list.js on W13M-3d): expired entries go first, then the entry
+    /// that expires soonest among those with NO live console-order part. A live console-order entry is never evicted to
+    /// make room (a flood of local catches must never push out a console block): when every entry is console-ordered
+    /// there is no room (false) and a local catch is refused. A console order itself always fits (it is cleared before
+    /// it is applied and takes at most `max_entries`).
+    fn make_room(&self, st: &mut Inner, t: f64) -> bool {
         if st.entries.len() < self.max_entries {
             return true;
         }
@@ -276,7 +278,7 @@ impl IdentityList {
         if st.entries.len() < self.max_entries {
             return true;
         }
-        let worst = st.entries.iter().filter(|(_, e)| !local || e.order == 0.0).min_by(|a, b| expiry(a.1).total_cmp(&expiry(b.1)).then(a.1.seq.cmp(&b.1.seq))).map(|(k, _)| k.clone());
+        let worst = st.entries.iter().filter(|(_, e)| e.order == 0.0).min_by(|a, b| expiry(a.1).total_cmp(&expiry(b.1)).then(a.1.seq.cmp(&b.1.seq))).map(|(k, _)| k.clone());
         match worst {
             Some(k) => {
                 st.entries.remove(&k);
@@ -286,9 +288,9 @@ impl IdentityList {
         }
     }
 
-    fn entry<'a>(&self, st: &'a mut Inner, token: &str, t: f64, local: bool) -> Option<&'a mut Entry> {
+    fn entry<'a>(&self, st: &'a mut Inner, token: &str, t: f64) -> Option<&'a mut Entry> {
         if !st.entries.contains_key(token) {
-            if !self.make_room(st, t, local) {
+            if !self.make_room(st, t) {
                 return None;
             }
             st.seq += 1;
@@ -359,7 +361,7 @@ impl IdentityList {
         let t = self.t();
         let after = st.tombs.get(token).map_or(0.0, |d| d.at + 1.0);
         let ttl = self.ttl_of(ttl);
-        match self.entry(&mut st, token, t, true) {
+        match self.entry(&mut st, token, t) {
             Some(e) => {
                 e.local = e.local.max(t + ttl * 1000.0);
                 e.local_at = e.local_at.max(t.max(after));
@@ -532,7 +534,7 @@ impl IdentityList {
                 continue; // caught before a release we know of: stale
             }
             // a cached local catch is a local catch: it never pushes out a console order (skipped when no room)
-            if let Some(e) = self.entry(&mut st, tok, t, true) {
+            if let Some(e) = self.entry(&mut st, tok, t) {
                 e.local = e.local.max(exp);
                 e.local_at = e.local_at.max(at);
                 n += 1;
@@ -541,7 +543,7 @@ impl IdentityList {
         if let Some(oa) = newer_order {
             Self::clear_order(&mut st);
             for (tok, exp) in ords {
-                if let Some(e) = self.entry(&mut st, tok, t, false) {
+                if let Some(e) = self.entry(&mut st, tok, t) {
                     e.order = e.order.max(exp);
                 }
             }
@@ -604,7 +606,7 @@ impl IdentityList {
         let take: Vec<(&str, f64)> = ids.iter().take(self.max_entries).filter_map(|x| token_of(x).map(|tok| (tok, self.ttl_of(num(x.get("ttlSeconds")))))).collect();
         Self::clear_order(&mut st);
         for (tok, ttl) in &take {
-            if let Some(e) = self.entry(&mut st, tok, t, false) {
+            if let Some(e) = self.entry(&mut st, tok, t) {
                 e.order = e.order.max(t + ttl * 1000.0);
             }
         }
