@@ -91,3 +91,15 @@ The system resolver (`getaddrinfo`) takes no timeout, so each port's real behavi
   resolver blocks until the resolver returns. Bounded only with an asynchronous resolver.
 - **Ruby**: `Net::HTTP`'s `open_timeout` does not reliably interrupt `getaddrinfo` (Ruby 3.3 made name resolution
   interruptible; not tested here): a hung lookup can hold that sender thread until the resolver returns. NOT bounded.
+
+## Network exporters (opt-in, off by default)
+
+`xdefend_console.exporters` ships the guard's events to your log pipeline; nothing is sent until you build an exporter
+and call `push(ev)` from the guard's `on_event`. `create_otlp_log_exporter(endpoint, headers=...)` posts OpenTelemetry
+logs (OTLP/HTTP JSON) to the exact URL you give, redirects refused. `create_syslog_exporter(host, port=6514, ca_file=...)`
+sends syslog RFC 5424 over TLS (RFC 5425 framing) with the certificate always verified; plain TCP (`tls=False`) only to
+localhost, 127.0.0.1 or ::1. Both keep a bounded queue (`max_queue`, default 1000): `push` never blocks or raises, a full
+queue drops the new event (counted in `stats`, `on_error` told at most once a second) and a failed send drops its batch
+(no retry). Errors name the host only. Records match the JavaScript exporter (`console/exporters.js`); pass
+`describe=describe_feed_event, severity=feed_severity, fields=to_siem_event` from `xdefend.feeds` for richer records.
+Security Hub, Google SCC and Sentinel (DCR) exporters are not built yet.

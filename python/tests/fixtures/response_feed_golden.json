@@ -9,12 +9,7 @@
    "path": "/admin-old",
    "ip": "203.0.113.5",
    "userAgent": "agent/2",
-   "timestamp": 1767000000000,
-   "identity": {
-    "kind": "session",
-    "hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-    "hash_key_id": "k2026-12"
-   }
+   "timestamp": 1767000000000
   },
   "severity": "high",
   "message": "Took response action session_kill: ended the session (GET /admin-old).",
@@ -87,12 +82,7 @@
    ],
    "unmapped": {
     "type": "response",
-    "action": "session_kill",
-    "identity": {
-     "kind": "session",
-     "hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-     "hash_key_id": "k2026-12"
-    }
+    "action": "session_kill"
    }
   },
   "ecs": {
@@ -138,12 +128,7 @@
    ],
    "xdefend": {
     "response": {
-     "action": "session_kill",
-     "identity": {
-      "kind": "session",
-      "hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-      "hash_key_id": "k2026-12"
-     }
+     "action": "session_kill"
     }
    }
   },

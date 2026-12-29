@@ -493,3 +493,53 @@ T::test('identity list: after an order the record outlives the longest cached or
     $rec = json_decode((string) file_get_contents(glob("$dir/*identity-list.json")[0]), true);
     T::ok(($rec['x'] ?? 0) >= 7200, 'x: ' . json_encode($rec['x'] ?? null));
 });
+
+// AUTO-SEC-W13M 22 (REVIEW-XD-PR130, as guard.js): evict and isolate used no keyed identity, so their response events
+// carry none; identity_quarantine names quarantineIdentity's token; eventIdentity's telemetry hash never rides a response
+T::test('identity list: response events carry only the verified identity the action used, never eventIdentity\'s', static function (): void {
+    Contain::resetForTests();
+    $runs = [];
+    Contain::$scheduler = static function (callable $r) use (&$runs): void {
+        $runs[] = $r;
+    };
+    $events = [];
+    $isolated = [];
+    $evicted = [];
+    $named = static fn (array $info): array => ['kind' => 'user', 'hash' => str_repeat('e', 64), 'hash_key_id' => 'k1'];
+    $verified = static fn (array $info): array => ['kind' => 'session', 'hash' => str_repeat('f', 64), 'hash_key_id' => 'k1'];
+    $g = il_guard(['contain' => true, 'identityList' => IdentityList::create(), 'eventIdentity' => $named, 'quarantine' => true, 'quarantineIdentity' => $verified,
+        'onEvent' => static function (array $e) use (&$events): void {
+            $events[] = $e;
+        }, 'onError' => static function (): void {
+        },
+        'trap' => ['allowUnshared' => true, 'components' => ['old-admin' => 'admin-panel'], 'isolateOnRoute' => ['old-admin'],
+            'identify' => static fn ($r) => ['userId' => null, 'sessionId' => $r['headers']['x-session'] ?? null],
+            'onIsolate' => static function ($c) use (&$isolated): void {
+                $isolated[] = $c;
+            },
+            'onEvict' => static function ($who) use (&$evicted): void {
+                $evicted[] = $who['sessionId'] ?? null;
+            }]]);
+    $g->decide(il_hit('B', '198.51.100.13'));
+    foreach ($runs as $r) {
+        $r();
+    }
+    Contain::$scheduler = null;
+    Contain::resetForTests();
+    T::eq(['admin-panel'], $isolated);
+    T::eq(['B'], $evicted);
+    $resp = array_values(array_filter($events, static fn ($e) => $e['type'] === 'response'));
+    $acts = array_map(static fn ($e) => $e['action'], $resp);
+    sort($acts);
+    T::eq(['component_isolate', 'identity_quarantine', 'session_kill'], $acts);
+    foreach ($resp as $e) {
+        if ($e['action'] === 'identity_quarantine') {
+            T::eq(str_repeat('f', 64), $e['identity']['hash']);
+        } else {
+            T::ok(!array_key_exists('identity', $e), $e['action'] . ' carries no identity');
+        }
+    }
+    $hit = array_values(array_filter($events, static fn ($e) => $e['type'] === 'decoy_hit'));
+    T::eq(str_repeat('e', 64), $hit[0]['identity']['hash'], 'the non-response events keep the opt-in telemetry identity');
+});
+

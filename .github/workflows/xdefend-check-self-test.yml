@@ -55,6 +55,8 @@ jobs:
           python3 -m venv .venv
           .venv/bin/pip install --quiet pytest
           cd python && ../.venv/bin/python -m pytest -q
+      - name: AVAD 0.2 L2/L3 conformance runner (JavaScript + Python)
+        run: node scripts/avad-conformance.mjs --ports js,python --pytest "../.venv/bin/python -m pytest"
 
   go:
     runs-on: ubuntu-latest

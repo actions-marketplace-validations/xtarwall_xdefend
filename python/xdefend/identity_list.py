@@ -4,7 +4,8 @@ to each guard as ``identity_list`` (with that guard's ``identity_of``).
 
 A token is the 64 lower-case hex HMAC-SHA-256 that ``hash_identity`` makes; a raw id, an email or anything else is
 refused. The list never holds a raw identity. Bounds: at most ``max_entries`` tokens (the soonest expiry is evicted at
-the cap), every entry expires, none lives past ``max_ttl_seconds``.
+the cap, but never a live console-order entry: when the list is full of those, ``add`` refuses the new local catch and
+returns False, so the guard tells on_error), every entry expires, none lives past ``max_ttl_seconds``.
 
 Three sources, kept apart so one never wipes another: ``add`` (a guard that caught an identity on a near-certain decoy
 trigger, or your own code), ``apply_signed_order`` (your console's full list; an empty list clears the console's
@@ -161,23 +162,30 @@ class IdentityList:
             del self._tombs[k]
 
     def _make_room(self, t):
+        # expired entries go first, then the one that expires soonest among those with NO live console-order part; a
+        # live console-order entry is never evicted (False = no room: the local catch is refused)
         if len(self._entries) < self._max_entries:
-            return
+            return True
         self._purge(t)
         if len(self._entries) < self._max_entries:
-            return
+            return True
         worst, w = None, math.inf
         for k, e in self._entries.items():
+            if e["order"] > t:
+                continue
             x = self._expiry(e)
             if x < w:
                 w, worst = x, k
-        if worst is not None:
-            del self._entries[worst]
+        if worst is None:
+            return False
+        del self._entries[worst]
+        return True
 
     def _entry(self, token, t):
         e = self._entries.get(token)
         if e is None:
-            self._make_room(t)
+            if not self._make_room(t):
+                return None
             e = {"local": 0, "local_at": 0, "order": 0}
             self._entries[token] = e
         return e
@@ -227,6 +235,8 @@ class IdentityList:
         with self._lock:
             t = self._now()
             e = self._entry(token, t)
+            if e is None:  # full of live console-order entries: the new local catch is refused, the orders stay
+                return False
             d = self._tombs.get(token)
             e["local"] = max(e["local"], t + self._ttl_of(ttl_seconds) * 1000)
             e["local_at"] = max(e["local_at"], t, d[0] + 1 if d is not None else 0)
@@ -359,13 +369,16 @@ class IdentityList:
                 if d is not None and at <= d[0]:
                     continue  # caught before a release we know of: stale
                 e = self._entry(token, t)
+                if e is None:  # full of live console-order entries: a cached local catch never evicts one
+                    continue
                 e["local"], e["local_at"] = max(e["local"], exp), max(e["local_at"], at)
                 n += 1
             if newer:
                 self._clear_order()
                 for token, exp in ords:
                     e = self._entry(token, t)
-                    e["order"] = max(e["order"], exp)
+                    if e is not None:
+                        e["order"] = max(e["order"], exp)
                 self._last_order_at = int(order_at)
             return n
 
@@ -416,9 +429,12 @@ class IdentityList:
                         del self._entries[k]
                 for token, ttl in take:
                     e = self._entry(token, t)
-                    e["order"] = max(e["order"], t + ttl * 1000)
+                    if e is not None:
+                        e["order"] = max(e["order"], t + ttl * 1000)
                 self._last_order_at = ts
-                return {"ok": True, "applied": len(take)}
+                # AUTO-SEC-W13M 18 (REVIEW-XD-PR130): the distinct tokens actually on the list, never a duplicate twice
+                applied = sum(1 for k in dict.fromkeys(k for k, _ in take) if (self._entries.get(k) or {}).get("order", 0) > t)
+                return {"ok": True, "applied": applied}
         except Exception:
             return {"ok": False, "reason": "error"}
 

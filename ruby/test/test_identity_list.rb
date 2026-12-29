@@ -304,6 +304,35 @@ class TestIdentityList < Minitest::Test
     end
   end
 
+  # AUTO-SEC-W13M 22 (REVIEW-XD-PR130, as guard.js): evict and isolate used no keyed identity, so their response events
+  # carry none; identity_quarantine names quarantine_identity's token; event_identity's hash never rides a response
+  def test_response_events_carry_only_the_verified_identity_the_action_used
+    events = []
+    isolated = []
+    evicted = []
+    named = ->(_info) { { "kind" => "user", "hash" => "e" * 64, "hash_key_id" => "k1" } }
+    verified = ->(_info) { { "kind" => "session", "hash" => "f" * 64, "hash_key_id" => "k1" } }
+    g = route_guard(contain: true, identity_list: XDefend.create_identity_list, event_identity: named, quarantine: true, quarantine_identity: verified,
+                    on_event: ->(e) { events << e }, on_error: ->(_e) {},
+                    trap: { components: { "old-admin" => "admin-panel" }, isolate_on_route: ["old-admin"],
+                            identify: ->(r) { { user_id: nil, session_id: r["headers"]["x-session"] } },
+                            on_isolate: ->(c, _ctx) { isolated << c }, on_evict: ->(who, _ctx) { evicted << (who[:session_id] || who["session_id"]) } })
+    g.decide(hit("B", "198.51.100.13"))
+    g.drain_contain
+    assert_equal ["admin-panel"], isolated
+    assert_equal ["B"], evicted
+    resp = events.select { |e| e["type"] == "response" }
+    assert_equal %w[component_isolate identity_quarantine session_kill], resp.map { |e| e["action"] }.sort
+    resp.each do |e|
+      if e["action"] == "identity_quarantine"
+        assert_equal "f" * 64, e["identity"]["hash"]
+      else
+        refute e.key?("identity"), "#{e['action']} carries no identity"
+      end
+    end
+    assert_equal "e" * 64, events.find { |e| e["type"] == "decoy_hit" }["identity"]["hash"], "non-response events keep the telemetry identity"
+  end
+
   # a console order making room evicts local-only entries soonest first, never another of its own tokens; applied counts
   # the tokens on the list (AUTO-SEC-W13M 18)
   def test_order_making_room_evicts_local_only_soonest_first
