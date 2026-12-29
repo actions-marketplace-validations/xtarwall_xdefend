@@ -815,7 +815,7 @@ mod x6k_tests {
         refused_at_once(&g, &tr, "before the bound");
         *lock(&g.skew) = DEADLINE + Duration::from_secs(20) + Duration::from_millis(100);
         assert_eq!(go(&g, &tr, &rel(&["/admin"])).unwrap().release_id, "r-1");
-        assert_eq!(out(&g), (0, 0, 0));
+        wait_empty(&g); // the post thread lets go of its share just after it answers
         h.open(); // the 8 posts return late, after their reclaim
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(out(&g), (0, 0, 0));
