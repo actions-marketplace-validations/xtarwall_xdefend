@@ -566,7 +566,8 @@ module XDefend
       # SLAM (with a reporter and trap slam: true): a path Xtarwall proved for your org is denied (any mode); a slammed
       # rule blocks even in observe mode; a slammed body-reading rule applies the block-mode body refusals in observe
       # mode too. Checked after the decoys and the identity deny, before the rules.
-      sa, rules, forced_rules, slam_body, slam_covers = slam_stage(info, blocking, ib)
+      rst = @console_state # one console snapshot for the rising rules of this request (W13U-x5)
+      sa, rules, forced_rules, slam_body, slam_covers = slam_stage(info, blocking, ib, rst)
       return sa if sa
       slam_closed = slam_covers # the slammed rules are known: fail closed only while one covers this request
       forced_body = !blocking && slam_body
@@ -579,6 +580,15 @@ module XDefend
         unless forced_rules.empty?
           r = match_info(info, ib, forced_rules)
           forced = !r.nil?
+        end
+        # RISING block rules (W13U-x5): tried first, as a slammed rule is, so an earlier rule's observe-only match never
+        # hides them; they block in observe mode too (an org's allow-block choice), never with allow_block false
+        if r.nil? && !blocking && (rb = rising_block_ids(rst))
+          rr = @rule_list.select { |x| rb[x.id] }
+          unless rr.empty?
+            r = match_info(info, ib, rr)
+            forced = !r.nil?
+          end
         end
         r ||= match_info(info, ib, rules)
       rescue Rules::TIMEOUT_ERROR => e
@@ -611,6 +621,11 @@ module XDefend
         rid = r.id
         emit { ev("rule_match", action, info, rid, nil) }
         report(rid, action, info)
+        # RISING tags (W13U-x5): one more event per rising rule that lists the matched rule, ruleId = the rising id
+        rising_tags(rst, rid).each do |tag|
+          emit { ev("rule_match", action, info, tag, nil) }
+          report(tag, action, info)
+        end
       end
       if forced || body_refused
         refusal = ur && (body_refused || r.equal?(ur)) ? UNREAD_RESPONSES[ur.id] : nil

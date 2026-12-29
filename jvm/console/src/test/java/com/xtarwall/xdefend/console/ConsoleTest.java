@@ -2,6 +2,7 @@ package com.xtarwall.xdefend.console;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -62,6 +63,33 @@ class ConsoleTest {
         Console c = new Console(settings(f));
         XDefend.create(new Options().reporter(c).hints(false));
         assertThrows(IllegalStateException.class, () -> XDefend.create(new Options().reporter(c).hints(false)));
+    }
+
+    /** W13U-x5: the reporter forwards rising; a verified pull answer without it = [] (no rules); an event answer without
+     *  it keeps the rules in force */
+    @Test
+    void aPullAnswerCarriesRisingAndAPullWithoutItClearsTheRules() throws Exception {
+        Fake f = new Fake();
+        Console c = new Console(settings(f).coalesceMs(0));
+        XDefend g = XDefend.create(new Options().reporter(c).hints(false).rateLimitOff());
+        String org = "\"orgId\":\"" + Fake.ORG + "\"";
+        String rule = "{\"id\":\"g2.v1.cwe-89-sql-injection\",\"match\":[\"sqli.tautology\"],\"action\":\"block\"}";
+        f.responder = call -> Fake.answer(t(), "{" + org + ",\"mode\":\"observe\"" + (call.kind().equals("pull") ? ",\"rising\":[" + rule + "]}" : "}"));
+        c.pull();
+        assertTrue(c.drain(5000));
+        assertEquals(1, g.rising().size());
+        Info req = Info.of("GET", "/search?q=%27%20OR%201%3D1--").header("user-agent", "t").ip("203.0.113.9");
+        assertEquals(403, g.decide(req).respond().status()); // a rising block rule blocks in observe mode
+        assertTrue(c.drain(5000));
+        assertEquals(1, g.rising().size()); // an event answer without rising keeps the rules
+        List<Object> ids = new ArrayList<>();
+        for (Fake.Call e : f.calls("event")) ids.add(e.json.get("ruleId"));
+        assertTrue(ids.contains("g2.v1.cwe-89-sql-injection"), ids.toString());
+        f.responder = call -> Fake.answer(t(), "{" + org + ",\"mode\":\"observe\"}");
+        c.pull();
+        assertTrue(c.drain(5000));
+        assertEquals(0, g.rising().size()); // a pull without rising = no rules
+        assertNull(g.decide(Info.of("GET", "/search?q=%27%20OR%201%3D1--").header("user-agent", "t").ip("203.0.113.10")).respond());
     }
 
     @Test
