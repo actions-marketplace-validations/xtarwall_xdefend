@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // The xdefend command of @xtarwall/xdefend-console (`npx @xtarwall/xdefend-console login`). One subcommand today:
-//   xdefend login   sign this terminal in to the Xtarwall console (device flow, login.js); sends only the product name.
+//   xdefend login   link this terminal's sign-in approval to the console account (device flow, login.js); stores nothing; sends only the product name.
 import { runLogin, LOGIN_USAGE } from "./login.js";
 
 const [cmd, ...rest] = process.argv.slice(2);

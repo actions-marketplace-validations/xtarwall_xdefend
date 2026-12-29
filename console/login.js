@@ -1,5 +1,5 @@
-// `xdefend login` (bin of @xtarwall/xdefend-console: `npx @xtarwall/xdefend-console login`): sign this terminal in to the
-// Xtarwall console with the device flow (RFC 8628 style). The same contract and words as `xwatch login`.
+// `xdefend login` (bin of @xtarwall/xdefend-console: `npx @xtarwall/xdefend-console login`): link this terminal's sign-in approval to the
+// Xtarwall console account with the device flow, storing nothing on this machine (RFC 8628 style). The same contract and words as `xwatch login`.
 //
 //   1. POST <console>/api/leads/device/start with {"product":"xdefend"} and nothing else: no email, no git config, no
 //      host name, no user name, no MAC address. Nothing about this machine is read or sent.
@@ -15,7 +15,7 @@
 //
 // Exit codes: 0 signed in, 1 not signed in (not open yet, expired, unknown code, too many tries), 2 error, off-line or
 // bad arguments.
-const LOGIN_USAGE = "usage: xdefend login   (npx @xtarwall/xdefend-console login: signs this terminal in to the Xtarwall console; sends only the product name)";
+const LOGIN_USAGE = "usage: xdefend login   (npx @xtarwall/xdefend-console login: links this terminal's sign-in approval to the console account in the browser; stores nothing on this machine; sends only the product name)";
 const DEFAULT_CONSOLE_URL = "https://console.xtarwall.com";
 const DEFAULT_PRIVACY = "https://xtarwall.com/privacy/";
 const PRODUCT = "xdefend";
