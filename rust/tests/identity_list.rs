@@ -193,3 +193,13 @@ fn shared_between_threads() {
     let snap = l.snapshot().to_json();
     assert!(l.load(&snap).is_err(), "its own snapshot again is not newer than the generation it made");
 }
+
+// `applied` counts the distinct tokens of an order that are on the list, not the rows it carried (AUTO-SEC-W13M 18).
+#[test]
+fn order_applied_counts_tokens_on_the_list() {
+    let l = capped_list();
+    let (b, h) = signed(&[T, T], 1_767_000_000);
+    let r = l.apply_signed_order(&b, &h);
+    assert!(r.ok);
+    assert_eq!((r.applied, l.size()), (1, 1));
+}

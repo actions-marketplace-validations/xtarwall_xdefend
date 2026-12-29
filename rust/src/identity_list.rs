@@ -52,8 +52,8 @@ pub struct IdentityListOptions {
     pub now: Option<Arc<dyn Fn() -> f64 + Send + Sync>>,
 }
 
-/// What `apply_signed_order` returns: `ok` with `applied` (tokens taken), or not ok with `reason` ("not_configured",
-/// "bad_body", "bad_signature", "stale", "wrong_org", "replay", "error").
+/// What `apply_signed_order` returns: `ok` with `applied` (distinct tokens of the order now on the list), or not ok with
+/// `reason` ("not_configured", "bad_body", "bad_signature", "stale", "wrong_org", "replay", "error").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IdentityOrderResult {
     pub ok: bool,
@@ -611,6 +611,9 @@ impl IdentityList {
             }
         }
         st.last_order_at = issued;
-        IdentityOrderResult { ok: true, applied: take.len(), reason: None }
+        // applied = the distinct tokens of this order now on the list (a duplicate or a token with no room is not
+        // counted; AUTO-SEC-W13M 18, as PHP and Ruby)
+        let on: std::collections::HashSet<&str> = take.iter().map(|(tok, _)| *tok).filter(|tok| st.entries.get(*tok).is_some_and(|e| e.order > t)).collect();
+        IdentityOrderResult { ok: true, applied: on.len(), reason: None }
     }
 }
