@@ -46,6 +46,14 @@ class TestIdentityList < Minitest::Test
         assert_equal s["expect"], got, "#{c['id']} step #{i} (#{s['op']})"
       end
     end
+    avad_mark(c["id"])
+  end
+
+  # records a shared vector this port replayed with the recorded answer, for scripts/avad-port.mjs (the AVAD L2/L3
+  # runner): one id per line in $XDEFEND_AVAD_REPORT; unset (every normal run): nothing is written
+  def avad_mark(id)
+    path = ENV["XDEFEND_AVAD_REPORT"]
+    File.open(path, "a") { |f| f.write("#{id}\n") } if path && !path.empty?
   end
 
   def test_tokens
@@ -63,7 +71,10 @@ class TestIdentityList < Minitest::Test
   end
 
   def test_responses_map_to_avad
-    CASES["responses"].each { |c| assert_equal c["avad"], XDefend.to_avad(c["event"], c["opts"]), c["id"] }
+    CASES["responses"].each do |c|
+      assert_equal c["avad"], XDefend.to_avad(c["event"], c["opts"]), c["id"]
+      avad_mark(c["id"])
+    end
   end
 
   def test_response_events_match_node_golden_byte_for_byte

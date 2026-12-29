@@ -81,6 +81,8 @@ jobs:
           go vet ./...
           go test -race -count=1 -v ./...
           test -z "$(gofmt -l .)" || { gofmt -d .; echo "::error::gofmt: run gofmt -w go/"; exit 1; }
+      - name: AVAD 0.2 L2/L3 conformance runner (go evidence through scripts/avad-port.mjs; fails closed)
+        run: node scripts/avad-conformance.mjs --ports "" --port go="node scripts/avad-port.mjs go"
 
   jvm:
     runs-on: ubuntu-latest
@@ -106,6 +108,8 @@ jobs:
           G=org.apache.maven.plugins:maven-dependency-plugin:3.8.1:go-offline  # full coordinates: the "dependency:" prefix lookup failed on Central metadata (19 Dec)
           mvn -B -ntp -q $G || { sleep 15; mvn -B -ntp -q -U $G; } || { sleep 30; mvn -B -ntp -q -U $G; }  # -U: Maven caches a failed download as "absent"; without it a retry never re-asks Central
           mvn -B -ntp install  # verify, then install this build: the console plug-in below compiles and tests against it
+      - name: AVAD 0.2 L2/L3 conformance runner (jvm evidence through scripts/avad-port.mjs; fails closed)
+        run: node scripts/avad-conformance.mjs --ports "" --port jvm="node scripts/avad-port.mjs jvm"
       - name: jvm/console's xdefend.version is not older than the core in jvm/pom.xml
         run: |
           # the console artifact's published POM names this core; an older one (0.1.10 and before on Central) has no Reporter
@@ -159,6 +163,8 @@ jobs:
         run: |
           php -v
           php -n tests/run.php
+      - name: AVAD 0.2 L2/L3 conformance runner (php evidence through scripts/avad-port.mjs; fails closed)
+        run: node scripts/avad-conformance.mjs --ports "" --port php="node scripts/avad-port.mjs php"
       - name: Everything again with the dev dependencies (PSR-15, Symfony HttpKernel, Laravel's illuminate/http)
         working-directory: php
         run: |
@@ -264,6 +270,8 @@ jobs:
           bundle exec ruby -Ilib test/frameworks/test_rails.rb
           bundle exec ruby -Ilib test/frameworks/test_sinatra.rb
           gem build xdefend.gemspec
+      - name: AVAD 0.2 L2/L3 conformance runner (ruby evidence through scripts/avad-port.mjs; fails closed)
+        run: node scripts/avad-conformance.mjs --ports "" --port ruby="node scripts/avad-port.mjs ruby"
       - name: Ruby console gem (xdefend-console) against the core in this checkout
         working-directory: ruby
         run: |
@@ -299,6 +307,11 @@ jobs:
           dotnet pack src/Xtarwall.XDefend/Xtarwall.XDefend.csproj -c Release --no-build -o "$RUNNER_TEMP/nupkg"
           dotnet pack src/Xtarwall.XDefend.Console/Xtarwall.XDefend.Console.csproj -c Release --no-build -o "$RUNNER_TEMP/nupkg"
           ls -l "$RUNNER_TEMP/nupkg"
+      - name: AVAD 0.2 L2/L3 conformance runner (dotnet evidence through scripts/avad-port.mjs; fails closed)
+        env:
+          DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+          DOTNET_NOLOGO: "1"
+        run: node scripts/avad-conformance.mjs --ports "" --port dotnet="node scripts/avad-port.mjs dotnet"
       - name: The core carries the console package's API (core version >= console floor, packed dependency too)
         run: |
           python3 - <<'PY'
@@ -421,6 +434,9 @@ jobs:
           if [ "$TOOLCHAIN" = stable ]; then cargo +stable clippy --all-features --all-targets --message-format=short -- -D warnings; fi
           cargo +"$TOOLCHAIN" test --all-features --no-fail-fast --message-format=short
           cargo +stable package --list --allow-dirty > /dev/null
+      - name: AVAD 0.2 L2/L3 conformance runner (rust evidence through scripts/avad-port.mjs; fails closed)
+        if: matrix.toolchain == 'stable'
+        run: node scripts/avad-conformance.mjs --ports "" --port rust="node scripts/avad-port.mjs rust"
       - name: rust/console's xdefend dependency is not older than the core in rust/Cargo.toml
         run: |
           python3 - <<'PY'
@@ -447,7 +463,9 @@ jobs:
             CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +stable generate-lockfile
           fi
           cargo +"$TOOLCHAIN" test --no-fail-fast --message-format=short
-          if [ "$TOOLCHAIN" = stable ]; then cargo +stable clippy --all-targets --message-format=short -- -D warnings; fi
+          # the opt-in exporters (feature `exporters`: rustls + webpki-roots); its TLS tests make a throwaway CA with openssl
+          cargo +"$TOOLCHAIN" test --features exporters --no-fail-fast --message-format=short
+          if [ "$TOOLCHAIN" = stable ]; then cargo +stable clippy --all-features --all-targets --message-format=short -- -D warnings; fi
           cargo +stable package --list --allow-dirty > /dev/null
       - name: The Rust IDNA table is what scripts/gen-rust-idna.py writes
         run: python3 scripts/gen-rust-idna.py --check

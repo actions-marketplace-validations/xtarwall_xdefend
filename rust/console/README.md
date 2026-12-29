@@ -131,3 +131,22 @@ The system resolver (`getaddrinfo`) takes no timeout, so each port's real behavi
   resolver blocks until the resolver returns. Bounded only with an asynchronous resolver.
 - **Ruby**: `Net::HTTP`'s `open_timeout` does not reliably interrupt `getaddrinfo` (Ruby 3.3 made name resolution
   interruptible; not tested here): a hung lookup can hold that sender thread until the resolver returns. NOT bounded.
+
+## Exporters: OTLP logs and syslog over TLS (cargo feature `exporters`, default OFF)
+
+`xdefend-console = { version = "...", features = ["exporters"] }` adds `xdefend_console::exporters`, which sends the
+guard's events to an OpenTelemetry collector (`otlp_log_exporter`, OTLP/HTTP JSON through ureq) or a syslog server
+(`syslog_exporter`, RFC 5424 over TLS with rustls, port 6514), the same way as the JavaScript, Python, Go, Ruby, JVM
+and .NET exporters. Without the feature nothing of it is compiled in. Nothing is sent unless you build one and call
+`push(&ev)` from `on_event`; `close()` (or drop) at shutdown.
+
+- A bounded queue (`max_queue`, default 1000) and one sender thread: `push` never blocks; a full queue drops the new
+  event (counted in `stats()`, `on_error` told at most once a second). A failed batch is dropped, never retried.
+- Egress only to the endpoint you give: no environment proxy, redirects never followed, the certificate and host name
+  always verified (the webpki roots, or ONLY your private CA through `ca_pem`) and plain http or TCP accepted only for
+  localhost, 127.0.0.1 or ::1.
+- One total deadline (`timeout_ms`, default 5000): the OTLP request, and the syslog connect, handshake and write (the
+  socket is shut down when it passes). The collector's response body is never read.
+- By default a record carries only type, action, ruleId, method, path, ip, timestamp, expires and identity.hash;
+  formatters see the path cut from the raw target (`report_path`). Errors name the host only.
+- `format_syslog` gives the same bytes as the JavaScript `formatSyslog` for the same record.

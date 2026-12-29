@@ -47,6 +47,10 @@ mod sender;
 mod transport;
 mod wire;
 
+/// OTLP/HTTP logs and syslog RFC 5424 over TLS exporters (cargo feature `exporters`, default off).
+#[cfg(feature = "exporters")]
+pub mod exporters;
+
 pub use console::{ConsoleOptions, ConsoleReporter};
 pub use decoy::{DecoyOptions, DecoyReporter, DecoyTouch};
 pub use transport::{HttpTransport, Reply, Transport};

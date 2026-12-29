@@ -191,3 +191,11 @@ names none (a port's own README covers that port).
 - Every other port: `--port <name>="<command>"`, run in the repo root, printing one JSON object
   `{ "vectors": { "<id>": true|false }, "tests": { "<name>": true|false } }`. Add the port's test names to the checklist
   under its key (`go`, `rust`, `php`, `ruby`, `jvm`, `dotnet`). A port not asked for is "not run" and claims nothing.
+- Go, Rust, PHP, Ruby, Java/Kotlin and .NET: `--port <name>="node scripts/avad-port.mjs <name>"` (each port's CI job runs
+  it with `--ports ""`). `scripts/avad-port.mjs` runs that port's identity-list and contain tests with
+  `XDEFEND_AVAD_REPORT=<file>` set; each port's replay writes a vector id to that file only after the last check of that
+  case passed, so a case the port never reached (an earlier failure, a build error) is false. Test names come from the
+  port's own runner: Go `go test -json` (`TestName`), Rust libtest per test file (`<file>::<fn>`), PHP `tests/run.php`
+  (the `T::test` title), Ruby minitest `-v` (`Class#test_name`), JVM surefire reports (`Class#method`), .NET a trx
+  report per target framework (`Class.Method`, passed only when it passed on every framework in
+  `XDEFEND_AVAD_DOTNET_FRAMEWORKS`, default `net8.0,net10.0,net11.0`).

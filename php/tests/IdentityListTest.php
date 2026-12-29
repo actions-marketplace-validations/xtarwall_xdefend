@@ -52,6 +52,17 @@ function il_replay(\stdClass $c, array $extra = []): void
         }
         T::eq($s->expect, $got, "{$c->id} step $i ({$s->op})");
     }
+    il_avad_mark($c->id);
+}
+
+/** records a shared vector this port replayed with the recorded answer, for scripts/avad-port.mjs (the AVAD L2/L3
+ *  runner): one id per line in $XDEFEND_AVAD_REPORT; unset (every normal run): nothing is written */
+function il_avad_mark(string $id): void
+{
+    $p = getenv('XDEFEND_AVAD_REPORT');
+    if (is_string($p) && $p !== '' && file_put_contents($p, $id . "\n", FILE_APPEND | LOCK_EX) === false) {
+        throw new \RuntimeException('XDEFEND_AVAD_REPORT not written');
+    }
 }
 
 T::test('identity list: tokens', static function (): void {
@@ -79,6 +90,7 @@ T::test('identity list: response events map to AVAD class response (avad-l2-l3 v
         $a = json_decode((string) json_encode($c), true);
         T::eq($a['avad'], Avad::toAvad($a['event'], $a['opts']), $c->id);
         T::eq(array_keys($a['avad']), array_keys(Avad::toAvad($a['event'], $a['opts'])), "key order: {$c->id}");
+        il_avad_mark($c->id);
     }
 });
 
