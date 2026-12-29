@@ -759,7 +759,9 @@ module XDefend
           e["reportPath"] = "/"
         end
       end
-      if !@event_identity.nil? && type != "response_tripwire"
+      # AUTO-SEC-W13M 22: never on a response event (it carries only the verified identity its action used, set by
+      # response_event: identity_quarantine's token; evict, rotate and isolate none), never on response_tripwire
+      if !@event_identity.nil? && type != "response_tripwire" && type != "response"
         id = identity_for_event(info)
         e["identity"] = id if id
       end
