@@ -212,8 +212,8 @@ fn cap_of(k: &str) -> usize {
 }
 
 /// console/console.js tripRowPath (W13U-x6K, AUTO-SEC W13UX6 8-9): absolute form resolved, query and fragment cut,
-/// decoded ONCE, then cut at the first ';', '?' or '#' left (raw or still encoded: %3b, %3f, %23 behind any number of %25),
-/// printable ASCII only ("/" if empty). A raw request-target and its decoded form give the same path, and no matrix
+/// decoded ONCE, printable ASCII only (W13U-x6L: stripped BEFORE the cut), then cut at the first ';', '?', '#' or '%' left
+/// (a still-encoded character after one decode is never needed in a reported path; "/" if empty). A raw request-target and its decoded form give the same path, and no matrix
 /// parameter, query or fragment (an encoded one included) reaches the body. The bool: the cut dropped a later segment
 /// (counted as path_cut).
 pub(crate) fn trip_row_path(raw: &str) -> (String, bool) {
@@ -255,29 +255,20 @@ pub(crate) fn trip_row_path(raw: &str) -> (String, bool) {
         dec.push(b[i]);
         i += 1;
     }
-    let at = (0..dec.len()).find(|&i| match dec[i] {
-        b';' | b'?' | b'#' => true,
-        b'%' => {
-            let mut j = i + 1;
-            while j + 1 < dec.len() && dec[j] == b'2' && dec[j + 1] == b'5' {
-                j += 2;
-            }
-            j + 1 < dec.len()
-                && matches!(
-                    (dec[j], dec[j + 1] | 0x20),
-                    (b'3', b'b') | (b'3', b'f') | (b'2', b'3')
-                )
-        }
-        _ => false,
-    });
+    // W13U-x6L (AUTO-SEC W13UX6 11): order fixed: every byte outside '!'..'~' stripped right after the one decode, THEN
+    // the cut at the first ';', '?', '#' or still-left '%' (a still-encoded character after one decode is never needed in
+    // a reported path); nothing is removed after the cut, so the cut sees exactly what is sent
+    dec.retain(|c| (b'!'..=b'~').contains(c));
+    let at = dec
+        .iter()
+        .position(|c| matches!(c, b';' | b'?' | b'#' | b'%'));
     let cut = at.is_some_and(|i| dec[i..].contains(&b'/'));
     if let Some(i) = at {
         dec.truncate(i);
     }
-    let p = String::from_utf8_lossy(&dec).into_owned();
-    let p = if p.starts_with('/') { p } else { "/".into() };
-    let out: String = p.chars().filter(|c| ('!'..='~').contains(c)).collect();
-    (if out.is_empty() { "/".into() } else { out }, cut)
+    // printable ASCII only now: always valid UTF-8
+    let p = String::from_utf8(dec).unwrap_or_default();
+    (if p.starts_with('/') { p } else { "/".into() }, cut)
 }
 
 /// W13U-x6F/x6G (AUTO-SEC W13UX6 3-5): one buffered row through an explicit allow-list (anything else is dropped),
@@ -618,12 +609,14 @@ mod x6h_tests {
     #[test]
     fn x6h_item6_percent_before_multibyte_or_sign_is_literal() {
         for (i, o) in [
-            ("/%\u{20ac}", "/%"),
-            ("/%a\u{20ac}", "/%a"),
-            ("/%\u{1F600}", "/%"),
-            ("/%+5", "/%+5"),
-            ("/%-5", "/%-5"),
-            ("/%5", "/%5"),
+            // W13U-x6L (AUTO-SEC W13UX6 11): a '%' still left after the one decode cuts the trip path
+            // (was "/%", "/%a", "/%", "/%+5", "/%-5", "/%5"); no panic either way
+            ("/%\u{20ac}", "/"),
+            ("/%a\u{20ac}", "/"),
+            ("/%\u{1F600}", "/"),
+            ("/%+5", "/"),
+            ("/%-5", "/"),
+            ("/%5", "/"),
             ("/%41", "/A"),
         ] {
             assert_eq!(path_only(i), o, "{:?}", i);
@@ -896,5 +889,49 @@ mod x6k_tests {
             _ => panic!("no rows"),
         };
         assert_eq!(paths, ["/a", "/a", "/a/b", "/a", "/a", "/a", "/a"]);
+    }
+
+    /// W13U-x6L (AUTO-SEC W13UX6 item 11): the same table in console.js, Python, Go and Rust: a hidden byte (NUL, LF,
+    /// space, a control, non-ASCII) between '%' and the hex digits is stripped BEFORE the cut, and any '%' left after the
+    /// one decode cuts the path; the secret never reaches the body
+    #[test]
+    fn x6l_item11_path_stripped_before_the_cut_then_cut_at_any_remaining_percent() {
+        let table = [
+            ("/a%25%003Btoken=S3CR3T/x", true),
+            ("/a%25%0A3Ftoken=S3CR3T", false),
+            ("/a%\u{20ac}3Btoken=S3CR3T", false),
+            ("/a%25%003F", false),
+            ("/a%25%0A3B", false),
+            ("/a%253%2546", false),
+            ("/a%25%003Bx/S3CR3T", true),
+            ("/a%25%203Ftoken=S3CR3T", false),
+            ("/a%25%013Ftoken=S3CR3T", false),
+            ("/a%25%C3%A93ftoken=x", false),
+        ];
+        for (i, cut) in table {
+            assert_eq!(trip_row_path(i), ("/a".to_string(), cut), "{:?}", i);
+        }
+        let h = Hang::new(0);
+        let tr: Arc<dyn Transport> = h.clone();
+        let g = Gate::default();
+        let paths: Vec<&str> = table.iter().map(|(p, _)| *p).collect();
+        let sent = go(&g, &tr, &rel(&paths)).unwrap();
+        assert_eq!(
+            (sent.release_id.as_str(), sent.dropped, sent.path_cut),
+            ("r-1", 0, 2)
+        );
+        let b = String::from_utf8(lock(&h.sent)[0].clone()).unwrap();
+        assert!(!b.contains("S3CR3T"), "{}", b);
+        let rows = JsValue::parse(&b).unwrap();
+        match rows.get("rows") {
+            Some(JsValue::Arr(a)) => assert!(
+                a.len() == table.len()
+                    && a.iter()
+                        .all(|r| r.get("path").and_then(|v| v.as_str()) == Some("/a")),
+                "{}",
+                b
+            ),
+            _ => panic!("no rows"),
+        }
     }
 }

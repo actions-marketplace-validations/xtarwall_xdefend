@@ -1171,7 +1171,8 @@ def _path_only(url):
 
 #: W13U-x6J (AUTO-SEC W13UX6 9): after decoding, a trip row's path is cut at its first ';', '?' or '#', also still encoded
 #: or nested (%3B, %3F, %23, %253F ...): '/a%3Ftoken=S3CR3T' decodes to a query that would otherwise be kept
-_TRIP_PATH_CUT = re.compile(r"[;?#]|%(?:25)*(?:3b|3f|23)", re.I)
+#: W13U-x6L (AUTO-SEC W13UX6 11): searched AFTER the printable-ASCII strip; a '%' still left after the one decode cuts too
+_TRIP_PATH_CUT = re.compile(r"[;?#%]")
 #: W13U-x6J (AUTO-SEC W13UX6 10): a release hold still held this long past its deadline + transport timeout is reclaimed
 _TRIP_RELEASE_HOLD_GRACE_S = 5.0
 
@@ -1180,7 +1181,10 @@ def _trip_row_path(p):
     """W13U-x6H (AUTO-SEC W13UX6 8): (path, cut) for a buffered row's path, the same whatever form it came in (a raw
     request target or an already-decoded path, as the guard matched it): absolute form resolved, query and fragment cut,
     decoded ONCE, then cut from its first ';' (or a still-encoded %3B, %253B ...: a nested parameter never leaves the
-    server), printable ASCII only. cut = the cut dropped later segments (counted as pathCut)."""
+    server), printable ASCII only. cut = the cut dropped later segments (counted as pathCut).
+    W13U-x6L (AUTO-SEC W13UX6 11): order fixed: right after the one decode every character outside '!'..'~' is stripped,
+    THEN the path is cut at its first ';', '?', '#' or still-left '%' (a still-encoded character after one decode is never
+    needed in a reported path); nothing is removed after the cut, so '/a%25%003Btoken=S3CR3T' is '/a'."""
     s = p or "/"
     if is_absolute_target(s):
         try:
@@ -1190,12 +1194,12 @@ def _trip_row_path(p):
     m = re.search(r"[?#]", s)
     if m:
         s = s[:m.start()]
-    s = lenient_decode(s)
+    s = _NONPRINT.sub("", lenient_decode(s))
     m = _TRIP_PATH_CUT.search(s)
     cut = m is not None and "/" in s[m.start():]
     if m:
         s = s[:m.start()]
-    return _NONPRINT.sub("", s if s.startswith("/") else "/") or "/", cut
+    return s if s.startswith("/") else "/", cut
 
 
 class _ReleaseHold(object):

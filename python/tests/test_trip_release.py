@@ -313,7 +313,9 @@ def test_x6h_item6_percent_before_multibyte_or_sign_is_literal():
     f = Fake([200])
     paths = ["/%\u20ac", "/%a\u20ac", "/%\U0001F600", "/%+5", "/%-5", "/%5"]
     _rep(f).trip_release(release(rows=[_w(path=p) for p in paths]))
-    assert [x["path"] for x in _sent_rows(f)] == ["/%", "/%a", "/%", "/%+5", "/%-5", "/%5"]
+    # W13U-x6L (AUTO-SEC W13UX6 11): a '%' still left after the one decode cuts the trip path
+    # (was "/%", "/%a", "/%", "/%+5", "/%-5", "/%5")
+    assert [x["path"] for x in _sent_rows(f)] == ["/"] * 6
 
 
 def test_x6h_item7_abandoned_post_keeps_its_slot_until_the_transport_returns():
@@ -402,3 +404,19 @@ def test_x6j_item10_never_settling_hold_reclaimed_after_the_bound_and_a_late_set
     finally:
         for ev in evs:
             ev.set()
+
+
+# ---- W13U-x6L (AUTO-SEC W13UX6 item 11) ----------------------------------------------------------------------------
+#: the same table in console.js, Python, Go and Rust: a hidden byte (NUL, LF, space, a control, non-ASCII) between '%' and
+#: the hex digits is stripped BEFORE the cut, and any '%' left after the one decode cuts the path
+X6L_PATHS = ["/a%25%003Btoken=S3CR3T/x", "/a%25%0A3Ftoken=S3CR3T", "/a%\u20ac3Btoken=S3CR3T", "/a%25%003F", "/a%25%0A3B", "/a%253%2546", "/a%25%003Bx/S3CR3T", "/a%25%203Ftoken=S3CR3T", "/a%25%013Ftoken=S3CR3T", "/a%25%C3%A93ftoken=x"]
+
+
+def test_x6l_item11_path_stripped_before_the_cut_then_cut_at_any_remaining_percent():
+    f = Fake([200])
+    out = _rep(f).trip_release(release(rows=[_w(path=p) for p in X6L_PATHS]))
+    assert [x["path"] for x in _sent_rows(f)] == ["/a"] * len(X6L_PATHS)
+    assert out == {"releaseId": "r-1", "dropped": 0, "pathCut": 2}  # only the two rows with a later segment
+    assert b"S3CR3T" not in f.calls[0][2]
+    for i, p in enumerate(X6L_PATHS):
+        assert xdefend_console._trip_row_path(p) == ("/a", i in (0, 6)), p

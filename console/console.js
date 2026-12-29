@@ -605,18 +605,22 @@ const cpCut = (s, n) => { let i = 0, k = 0; for (const ch of s) { if (k === n) r
  *  decoded ONCE, then cut from its first ';' (or a still-encoded %3B, %253B ...: a nested parameter never leaves the
  *  server), printable ASCII only. cut = the cut dropped later segments (counted as pathCut).
  *  W13U-x6J (AUTO-SEC W13UX6 9): the cut after decoding also takes the first '?' or '#' and their still-encoded or
- *  nested forms (%3F, %253F, %23 ...): '/a%3Ftoken=S3CR3T' decodes to a query that would otherwise be kept. */
-const TRIP_PATH_CUT = /[;?#]|%(?:25)*(?:3b|3f|23)/i;
+ *  nested forms (%3F, %253F, %23 ...): '/a%3Ftoken=S3CR3T' decodes to a query that would otherwise be kept.
+ *  W13U-x6L (AUTO-SEC W13UX6 11): order fixed: right after the one decode every character outside '!'..'~' is stripped,
+ *  THEN the path is cut at its first ';', '?' or '#', and at the first '%' still left (a still-encoded character after one
+ *  decode is never needed in a reported path, and '%' + a hidden byte + '3B' can no longer turn into a '%3B' the cut
+ *  missed). Nothing is removed after the cut, so the cut sees exactly what is sent. */
+const TRIP_PATH_CUT = /[;?#%]/;
 function tripRowPath(p) {
   let s = p || "/";
   if (/^https?:\/\//i.test(s)) { try { s = new URL(s).pathname; } catch { s = "/"; } }
   const q = s.search(/[?#]/);
   if (q >= 0) s = s.slice(0, q);
-  s = lenientDecode(s);
-  const m = TRIP_PATH_CUT.exec(s);
-  const cut = m !== null && s.indexOf("/", m.index) >= 0;
-  if (m) s = s.slice(0, m.index);
-  return [(s.startsWith("/") ? s : "/").replace(/[^!-~]/g, "") || "/", cut];
+  s = lenientDecode(s).replace(/[^!-~]/g, "");
+  const i = s.search(TRIP_PATH_CUT);
+  const cut = i >= 0 && s.indexOf("/", i) >= 0;
+  if (i >= 0) s = s.slice(0, i);
+  return [s.startsWith("/") ? s : "/", cut];
 }
 function tripRow(x) {
   if (!isObj(x)) return null;

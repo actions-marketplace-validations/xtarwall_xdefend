@@ -228,7 +228,8 @@ test("x6H item 6: a '%' before a multi-byte character or a sign is kept literal 
   const c = fakeConsole([200]);
   const paths = ["/%\u20AC", "/%a\u20AC", "/%\u{1F600}", "/%+5", "/%-5", "/%5"];
   await make(c, { tripRelease: true }).tripRelease(release({ rows: paths.map((path) => ({ ...ROW, path })) }));
-  assert.deepEqual(sentRows(c).map((x) => x.path), ["/%", "/%a", "/%", "/%+5", "/%-5", "/%5"]);
+  // W13U-x6L (AUTO-SEC W13UX6 11): a '%' still left after the one decode cuts the trip path (was "/%", "/%a", "/%", "/%+5", "/%-5", "/%5")
+  assert.deepEqual(sentRows(c).map((x) => x.path), ["/", "/", "/", "/", "/", "/"]);
 });
 
 test("x6H item 7: a release the caller gave up on keeps its outstanding slot until the transport returns", async () => {
@@ -289,4 +290,16 @@ test("x6J item 10: a hold whose transport never settles is reclaimed after deadl
   assert.equal(gates.length, 8);
   await assert.rejects(r.tripRelease(release()), /outstanding/, "1 + 7 held: a late settlement after the reclaim freed nothing twice");
   gates.splice(0).forEach((g) => g());
+});
+
+// ---- W13U-x6L (AUTO-SEC W13UX6 item 11) -----------------------------------------------------------------------------
+// the same table in console.js, Python, Go and Rust: a hidden byte (NUL, LF, space, a control, non-ASCII) between '%' and
+// the hex digits is stripped BEFORE the cut, and any '%' left after the one decode cuts the path
+const X6L_PATHS = ["/a%25%003Btoken=S3CR3T/x", "/a%25%0A3Ftoken=S3CR3T", "/a%\u20AC3Btoken=S3CR3T", "/a%25%003F", "/a%25%0A3B", "/a%253%2546", "/a%25%003Bx/S3CR3T", "/a%25%203Ftoken=S3CR3T", "/a%25%013Ftoken=S3CR3T", "/a%25%C3%A93ftoken=x"];
+test("x6L item 11: row.path is stripped to printable ASCII BEFORE the cut, then cut at the first ';', '?', '#' or '%'; the secret never leaves", async () => {
+  const c = fakeConsole([200]);
+  const out = await make(c, { tripRelease: true }).tripRelease(release({ rows: X6L_PATHS.map((path) => ({ ...ROW, path })) }));
+  assert.deepEqual(sentRows(c).map((x) => x.path), Array(X6L_PATHS.length).fill("/a"));
+  assert.deepEqual(out, { releaseId: "r-1", dropped: 0, pathCut: 2 }, "only the two rows with a later segment count as cut");
+  assert.ok(!c.calls[0].raw.toString("utf8").includes("S3CR3T"));
 });

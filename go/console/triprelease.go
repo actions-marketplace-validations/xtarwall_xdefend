@@ -192,10 +192,6 @@ func tripRowOf(x any) (tripRow, bool, bool) {
 	return e, pathCut, good
 }
 
-// tripPathCutRe (W13U-x6K, AUTO-SEC W13UX6 8-9): a parameter, query or fragment left in the path after its one decode,
-// raw or still encoded (any number of %25 in front: nested encodings).
-var tripPathCutRe = regexp.MustCompile(`(?i)[;?#]|%(?:25)*(?:3b|3f|23)`)
-
 // pctDecodeLenient decodes every valid %XX; anything else stays literal (invalid UTF-8 is dropped with the rest of the
 // non-printable characters by the caller).
 func pctDecodeLenient(s string) string {
@@ -221,6 +217,10 @@ func pctDecodeLenient(s string) string {
 // printable ASCII only ("/" if empty). A raw request-target and its decoded form give the same path, and no matrix
 // parameter, query or fragment (an encoded one included) reaches the body. cut: the cut dropped a later segment (counted
 // as pathCut).
+// W13U-x6L (AUTO-SEC W13UX6 11): order fixed: right after the one decode every byte outside '!'..'~' is stripped, THEN
+// the path is cut at its first ';', '?', '#' or still-left '%' (a still-encoded character after one decode is never
+// needed in a reported path, and '%' + a hidden byte + "3B" can no longer become a "%3B" the cut missed). Nothing is
+// removed after the cut, so the cut sees exactly what is sent.
 func tripRowPath(raw string) (string, bool) {
 	s := raw
 	if s == "" {
@@ -237,21 +237,18 @@ func tripRowPath(raw string) (string, bool) {
 		s = s[:i]
 	}
 	s = pctDecodeLenient(s)
-	cut := false
-	if loc := tripPathCutRe.FindStringIndex(s); loc != nil {
-		cut = strings.IndexByte(s[loc[0]:], '/') >= 0
-		s = s[:loc[0]]
-	}
-	if !strings.HasPrefix(s, "/") {
-		s = "/"
-	}
 	out := make([]byte, 0, len(s))
 	for i := 0; i < len(s); i++ {
 		if c := s[i]; c >= '!' && c <= '~' {
 			out = append(out, c)
 		}
 	}
-	if len(out) == 0 {
+	cut := false
+	if i := bytes.IndexAny(out, ";?#%"); i >= 0 {
+		cut = bytes.IndexByte(out[i:], '/') >= 0
+		out = out[:i]
+	}
+	if !bytes.HasPrefix(out, []byte("/")) {
 		return "/", cut
 	}
 	return string(out), cut
