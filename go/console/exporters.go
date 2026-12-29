@@ -8,7 +8,7 @@ package console
 //	    HTTPS_PROXY are ignored), certificate always verified (RootCAs for a private CA), nothing kept alive.
 //	NewSyslogExporter(SyslogOptions{Host: "siem.example"})  syslog RFC 5424 over TLS (RFC 5425 octet-counting framing,
 //	    port 6514), certificate always verified (RootCAs for a private CA). The same bytes as the JavaScript and Python
-//	    exporters for the same record.
+//	    exporters for the shared test records (number formatting and a false or missing type can still differ).
 //
 // Every exporter: a bounded queue (MaxQueue, default 1000): Push never blocks and never panics; a full queue DROPS the
 // new event (counted, OnError told at most once a second). One send in flight at a time; a failed send drops that batch
@@ -564,7 +564,7 @@ func fieldString(v any) (string, bool) {
 	return "", false
 }
 
-// FormatSyslog writes one record as an RFC 5424 message (no framing): byte for byte the JavaScript formatSyslog.
+// FormatSyslog writes one record as an RFC 5424 message (no framing): the same bytes as the JavaScript formatSyslog for the shared test records (strings, field names and severities); number formatting and a false or missing type can still differ.
 func FormatSyslog(r Record, f SyslogFormat) string {
 	facility := 13
 	if f.Facility != nil {

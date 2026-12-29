@@ -332,7 +332,7 @@ defer otlp.Close()
   127.0.0.1 or ::1.
 - By default a record carries only type, action, ruleId, method, path, ip, timestamp, expires and identity.hash, with the
   path cut from the raw target (`ReportPath`). Errors name the host only, never a header, a token or a query string.
-- `FormatSyslog` gives the same bytes as the JavaScript `formatSyslog` for the same record.
+- `FormatSyslog` gives the same bytes as the JavaScript `formatSyslog` for the shared test records (strings, field names and severities); number formatting and a false or missing type can still differ.
 
 ## Licence
 

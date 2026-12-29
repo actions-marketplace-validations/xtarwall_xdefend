@@ -7,7 +7,7 @@
 #       POST to the exact endpoint. Redirects are refused, no proxy (HTTP(S)_PROXY ignored), certificate always verified
 #       (ca_file for a private CA).
 #   XDefend::Console::Exporters.syslog(host: "siem.example")  syslog RFC 5424 over TLS (RFC 5425 octet counting, port
-#       6514), certificate always verified. The same bytes as the JavaScript exporter for the same record.
+#       6514), certificate always verified. The same bytes as the JavaScript exporter for the shared test records (strings, field names and severities); number formatting and a false or missing type can still differ.
 #
 # Every exporter: a bounded queue (max_queue, default 1000): push never blocks and never raises; a full queue DROPS the new
 # event (counted, on_error told at most once a second). One sender thread, one send at a time; a failed batch is dropped
@@ -241,7 +241,7 @@ module XDefend
 
       def sd_value(v) = inert(v, 512).gsub(/[\\"\]]/) { |c| "\\#{c}" }
 
-      # one record ({ ts:, sev:, msg:, fields: }) as an RFC 5424 message, no framing: byte for byte the JavaScript formatSyslog
+      # one record ({ ts:, sev:, msg:, fields: }) as an RFC 5424 message, no framing: the JavaScript formatSyslog bytes for the shared test records (strings, field names and severities); number formatting and a false or missing type can still differ
       def format_syslog(r, facility: 13, app_name: "xdefend", hostname: "-", proc_id: "-", sd_id: "xdefend@32473")
         pri = facility * 8 + (SEV[r[:sev]] || SEV["low"])[2]
         time = Time.at(Rational(r[:ts].to_i, 1000)).utc.strftime("%Y-%m-%dT%H:%M:%S.%LZ")
