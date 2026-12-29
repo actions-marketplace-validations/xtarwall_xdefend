@@ -22,7 +22,54 @@ def _whole(v):
     return isinstance(v, int) and not isinstance(v, bool) and -_MAX_SAFE <= v <= _MAX_SAFE
 
 
-def body(r, org):
+#: W13U-x6F (AUTO-SEC W13UX6 3): each row through an explicit allow-list, type-checked and length-capped (code points)
+ROW_CAPS = {"at": 40, "ip": 64, "method": 16, "path": 512, "userAgent": 300, "user": 128}
+ROW_MAX = 10000  # the console's per-release row cap
+_PROVENANCE = frozenset(["trip_buffer", "customer_logs"])
+#: W13U-x6F (AUTO-SEC W13UX6 2): releases outstanding (queued or in flight) per reporter, by count and body bytes
+MAX_OUTSTANDING = 8
+MAX_OUTSTANDING_BYTES = 8000000
+
+
+def row(x, i, bad, path_only):
+    """one buffered row from the allow-list (anything else dropped), absent nullable fields null; bad() on a bad field."""
+    if not isinstance(x, dict):
+        bad("rows[%d] must be an object" % i)
+
+    def text(k, required):
+        v = x.get(k)
+        if v is None and not required:
+            return None
+        if not isinstance(v, str) or (required and v == "") or len(v) > ROW_CAPS[k]:
+            bad("rows[%d].%s must be a string of at most %d characters" % (i, k, ROW_CAPS[k]))
+        return v
+
+    def whole(k, hi):
+        v = x.get(k)
+        if v is not None and not (_whole(v) and 0 <= v <= hi):
+            bad("rows[%d].%s must be a whole number 0..%d or null" % (i, k, hi))
+        return v
+    at, ip, method = text("at", True), text("ip", True), text("method", False)
+    path = x.get("path")
+    if path is not None:
+        if not isinstance(path, str):
+            bad("rows[%d].path must be a string or null" % i)
+        path = path_only(path)
+        if len(path) > ROW_CAPS["path"]:
+            bad("rows[%d].path must be at most %d characters" % (i, ROW_CAPS["path"]))
+    status, nbytes = whole("status", 999), whole("bytes", 10 ** 15)
+    ua, user = text("userAgent", False), text("user", False)
+    sha = x.get("sessionSha")
+    if not (sha is None or (isinstance(sha, str) and _HEX64.match(sha))):
+        bad("rows[%d].sessionSha must be 64 lower-case hex characters or null" % i)
+    prov = x.get("provenance", "trip_buffer")
+    if not isinstance(prov, str) or prov not in _PROVENANCE:
+        bad("rows[%d].provenance must be trip_buffer or customer_logs" % i)
+    return {"at": at, "ip": ip, "method": method, "path": path, "status": status, "bytes": nbytes, "userAgent": ua, "user": user,
+            "sessionSha": sha, "provenance": prov}
+
+
+def body(r, org, path_only):
     """the release body from an allow-list (anything else in the release is dropped); ValueError on a bad shape."""
     def bad(w):
         raise ValueError("console reporter: trip release refused before sending: " + w)
@@ -51,9 +98,12 @@ def body(r, org):
         bad("trip.source.country must be a string or null")
     if not isinstance(r.get("rows"), list):
         bad("rows must be an array")
+    if len(r["rows"]) > ROW_MAX:
+        bad("at most %d rows per release" % ROW_MAX)
+    rows = [row(x, i, bad, path_only) for i, x in enumerate(r["rows"])]
     return {"v": 1, "orgId": org, "kind": "trip_release", "bufferId": r["bufferId"],
             "trip": {"seq": t["seq"], "action": t["action"], "sourceKeySha256": t["sourceKeySha256"],
-                     "source": {"ip": s["ip"], "asn": asn, "country": country}}, "rows": r["rows"]}
+                     "source": {"ip": s["ip"], "asn": asn, "country": country}}, "rows": rows}
 
 
 def retry_after(headers, raw):

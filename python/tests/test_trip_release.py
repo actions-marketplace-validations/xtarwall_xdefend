@@ -155,5 +155,121 @@ def test_unreachable_and_unverified_200_raise():
 def test_too_big_refused_before_sending():
     f = Fake([200])
     with pytest.raises(ValueError, match="too big"):
-        make(f, trip_release=True).trip_release(release(rows=[{"path": "/" + "x" * 100000}] * 40))
+        make(f, trip_release=True).trip_release(release(rows=[{"at": "2026-12-29T08:00:00.000Z", "ip": "203.0.113.7", "path": "/p%d" % i, "userAgent": "u" * 300} for i in range(10000)]))
+    assert f.calls == []
+
+
+# ---- W13U-x6F (AUTO-SEC W13UX6 items 1-3) ----------------------------------------------------------------------------
+import threading
+
+OTHER_BUF = "9f8e7d6c-5b4a-4c3d-8e2f-1a0b9c8d7e6f"
+
+
+def _rep(fake, **over):
+    o = dict(console_url="https://console.invalid", org_id=ORG, trip_key=TRIP, pull_seconds=0, transport=fake, trip_release=True)
+    o.update(over)
+    return create_console_reporter(**o)
+
+
+def _answer(**over):
+    j = {"orgId": ORG, "bufferId": BUF, "status": "recorded", "releaseId": "r-1"}
+    j.update(over)
+    return (200, {k: v for k, v in j.items() if v is not None})
+
+
+def test_x6f_item1_answer_must_name_the_sent_buffer_and_a_release_id():
+    f = Fake([_answer(bufferId=OTHER_BUF), _answer(bufferId=None), _answer(releaseId=""), 200])
+    r = _rep(f)
+    for _ in range(3):
+        with pytest.raises(RuntimeError, match="did not verify"):
+            r.trip_release(release())
+    assert r.trip_release(release()) == {"releaseId": "r-1"}
+
+
+@pytest.fixture
+def gate():
+    ev = threading.Event()
+    yield ev
+    ev.set()
+
+
+def test_x6f_item2_hung_transport_rejects_by_the_deadline_and_the_next_is_sent(gate):
+    ok, n = Fake([200]), [0]
+
+    def t(url, h, body, timeout_s):
+        n[0] += 1
+        if n[0] == 1:
+            gate.wait(10)
+            return 200, {}, b""
+        return ok(url, h, body, timeout_s)
+    r = _rep(t, trip_release_deadline_ms=300)
+    t0 = time.time()
+    with pytest.raises(RuntimeError, match="deadline"):
+        r.trip_release(release())
+    assert time.time() - t0 < 2
+    assert r.trip_release(release()) == {"releaseId": "r-1"}
+
+
+def test_x6f_item2_backoff_never_sleeps_past_the_deadline(waits):
+    r = _rep(Fake([(429, {"retryAfterSeconds": 60})]), trip_release_deadline_ms=300)
+    with pytest.raises(RuntimeError, match="deadline"):
+        r.trip_release(release())
+    assert waits == []
+
+
+def test_x6f_item2_outstanding_capped_by_count_and_bytes(gate):
+    def hung(url, h, body, timeout_s):
+        gate.wait(10)
+        return 200, {}, b""
+    r = _rep(hung, trip_release_deadline_ms=600)
+    errs = []
+
+    def go(rel):
+        try:
+            r.trip_release(rel)
+        except Exception as e:
+            errs.append(str(e))
+    ths = [threading.Thread(target=go, args=(release(),)) for _ in range(8)]
+    [x.start() for x in ths]
+    time.sleep(0.1)
+    with pytest.raises(RuntimeError, match="outstanding"):
+        r.trip_release(release())
+    [x.join() for x in ths]
+    big = [{"at": "2026-12-29T08:00:00.000Z", "ip": "203.0.113.7", "path": "/p%d" % i, "userAgent": "u" * 300} for i in range(7000)]
+    ths = [threading.Thread(target=go, args=(release(rows=big),)) for _ in range(2)]
+    [x.start() for x in ths]
+    time.sleep(0.1)
+    with pytest.raises(RuntimeError, match="outstanding"):
+        r.trip_release(release(rows=big))
+    [x.join() for x in ths]
+    assert all("deadline" in e for e in errs), errs
+    with pytest.raises(RuntimeError, match="deadline"):
+        r.trip_release(release())
+
+
+def test_x6f_item3_rows_through_the_allow_list():
+    f = Fake([200])
+    _rep(f).trip_release(release(rows=[{"at": "2026-12-29T08:00:00.000Z", "ip": "203.0.113.7", "path": "/a;jsessionid=S3CR3T/b?token=x",
+                                        "cookie": "sid=1", "sessionSha": "b" * 64}]))
+    assert json.loads(f.calls[0][2])["rows"] == [{"at": "2026-12-29T08:00:00.000Z", "ip": "203.0.113.7", "method": None, "path": "/a/b", "status": None,
+                                                  "bytes": None, "userAgent": None, "user": None, "sessionSha": "b" * 64, "provenance": "trip_buffer"}]
+
+
+def test_x6f_item3_bad_rows_refused_before_sending():
+    f = Fake([200])
+    r = _rep(f)
+    row = ROWS[0]
+
+    def w(**o):
+        d = dict(row)
+        d.update(o)
+        return d
+    bads = ["x", None, 7, [row], w(sessionSha="abc"), w(sessionSha="A" * 64), w(status="200"), w(status=1000), w(status=True), w(bytes=-1), w(bytes=1.5),
+            w(userAgent="u" * 301), w(user=5), w(user="u" * 129), w(at=1), w(at=""), w(ip=""), w(ip="1" * 65), w(method="G" * 17),
+            w(path="/" + "p" * 512), w(provenance="evil")]
+    for bad in bads:
+        with pytest.raises(ValueError, match="refused before sending"):
+            r.trip_release(release(rows=[bad]))
+    with pytest.raises(ValueError, match="refused before sending"):
+        r.trip_release(release(rows=[row] * 10001))
     assert f.calls == []

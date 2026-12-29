@@ -504,10 +504,10 @@ class ConsoleReporter(object):
     """create_console_reporter(...) returns one; pass it to create_guard(reporter=...). One reporter per guard."""
 
     def __init__(self, console_url=None, org_id=None, trip_key=None, pull_seconds=None, timeout_ms=None, max_in_flight=None,
-                 coalesce_ms=None, transport=None, now=None, on_error=None, trip_release=None, **camel):
+                 coalesce_ms=None, transport=None, now=None, on_error=None, trip_release=None, trip_release_deadline_ms=None, **camel):
         alias = {"consoleUrl": "console_url", "orgId": "org_id", "tripKey": "trip_key", "pullSeconds": "pull_seconds",
                  "timeoutMs": "timeout_ms", "maxInFlight": "max_in_flight", "coalesceMs": "coalesce_ms", "onError": "on_error",
-                 "tripRelease": "trip_release"}
+                 "tripRelease": "trip_release", "tripReleaseDeadlineMs": "trip_release_deadline_ms"}
         unknown = [k for k in camel if k not in alias]
         if unknown:
             raise TypeError("console reporter: unknown option(s): " + ", ".join(sorted(unknown)))
@@ -526,6 +526,8 @@ class ConsoleReporter(object):
         # W13U-x6: TripBuffer releases, off unless trip_release=True (one in flight at a time)
         self._release_on, self._release_url = o["trip_release"] is True, base + "/api/defend/trip-release"
         self._release_lock = threading.Lock()
+        self._release_deadline_s = _clamp(o["trip_release_deadline_ms"], 120000, 100, 600000) / 1000.0
+        self._release_count_lock, self._release_out, self._release_out_bytes = threading.Lock(), 0, 0
         self._pull_ms = _clamp(o["pull_seconds"], 30, 0, 3600) * 1000
         self._timeout_s = _clamp(o["timeout_ms"], 3000, 100, 30000) / 1000.0
         self._max_in_flight = int(_clamp(o["max_in_flight"], 16, 1, 256))
@@ -656,35 +658,82 @@ class ConsoleReporter(object):
     def trip_release(self, release):
         """W13U-x6: send one TripBuffer release (see trip_release.py). Returns {"releaseId": ...} once the console
         recorded it; raises on every other outcome (RuntimeError; ValueError before sending), so the buffer keeps its
-        rows. Off (the default) it raises and sends nothing."""
+        rows. Off (the default) it raises and sends nothing. W13U-x6F: it returns or raises by a wall-clock deadline
+        counted from the call (trip_release_deadline_ms, default 120 s): the queue wait, each attempt (run on its own
+        thread, so a transport that never returns cannot hold it), the body read and every 429 backoff; at most
+        8 releases and 8,000,000 body bytes outstanding per reporter (past either it raises at once)."""
         if not self._release_on:
             raise RuntimeError("console reporter: trip release is off (set trip_release=True to send TripBuffer releases)")
-        body = _dumps(_trip_release.body(release, self._org))
+        b = _trip_release.body(release, self._org, _path_only)
+        body = _dumps(b)
         if len(body) > _trip_release.MAX_BYTES:
             raise ValueError("console reporter: trip release refused before sending: too big (%d bytes, at most %d)" % (len(body), _trip_release.MAX_BYTES))
-        with self._release_lock:
-            i = 0
-            while True:
-                t = int(self._now() // 1000)
-                mac = hmac.new(self._key, str(t).encode() + b"." + body, hashlib.sha256).hexdigest()
-                h = {"content-type": "application/json", _trip_release.DEFEND_ORG_HEADER: self._org, DEFEND_SIGNATURE_HEADER: "t=%d,v1=%s" % (t, mac)}
+        deadline = time.monotonic() + self._release_deadline_s
+        late = RuntimeError("console reporter: trip release not recorded: no answer by the deadline (%d ms)" % int(self._release_deadline_s * 1000))
+        with self._release_count_lock:
+            if self._release_out + 1 > _trip_release.MAX_OUTSTANDING or self._release_out_bytes + len(body) > _trip_release.MAX_OUTSTANDING_BYTES:
+                raise RuntimeError("console reporter: trip release not sent: too many releases outstanding (at most %d and %d bytes)"
+                                   % (_trip_release.MAX_OUTSTANDING, _trip_release.MAX_OUTSTANDING_BYTES))
+            self._release_out += 1
+            self._release_out_bytes += len(body)
+        try:
+            # the one-in-flight gate is taken by wall clock: a release ahead of us never holds it past our deadline
+            if not self._release_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+                raise late
+            try:
+                return self._trip_release_send(body, b["bufferId"], deadline, late)
+            finally:
+                self._release_lock.release()
+        finally:
+            with self._release_count_lock:
+                self._release_out -= 1
+                self._release_out_bytes -= len(body)
+
+    def _trip_release_send(self, body, buffer_id, deadline, late):
+        i = 0
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise late
+            t = int(self._now() // 1000)
+            mac = hmac.new(self._key, str(t).encode() + b"." + body, hashlib.sha256).hexdigest()
+            h = {"content-type": "application/json", _trip_release.DEFEND_ORG_HEADER: self._org, DEFEND_SIGNATURE_HEADER: "t=%d,v1=%s" % (t, mac)}
+            out = {}
+
+            def attempt():
                 try:
-                    status, rh, rb = self._transport(self._release_url, h, body, max(self._timeout_s, 15.0))
-                    status = int(status)
-                except Exception as e:
-                    raise RuntimeError("console reporter: trip release not sent (console unreachable: %s)" % e)
-                if status == 200:
-                    j = self._verified(rh, rb)
-                    if j is None or j.get("status") != "recorded" or not isinstance(j.get("releaseId"), str):
-                        raise RuntimeError("console reporter: trip release answer did not verify (not counted as recorded)")
-                    return {"releaseId": j["releaseId"]}
-                if status == 429 and i < _trip_release.RETRIES:
-                    i += 1
-                    _sleep(_trip_release.retry_after(rh, rb) * _DELAY_SCALE)
-                    continue
-                if status == 401:
-                    raise RuntimeError("console reporter: trip release refused (status 401): the trip key was rotated or is wrong; re-pull the trip key from the console")
-                raise RuntimeError("console reporter: trip release not recorded (status %d)" % status)
+                    out["r"] = self._transport(self._release_url, h, body, max(0.001, min(max(self._timeout_s, 15.0), left)))
+                except BaseException as e:  # noqa: B902 - reported to the caller below
+                    out["e"] = e
+            th = threading.Thread(target=attempt, name="xdefend-trip-release", daemon=True)
+            th.start()
+            th.join(left)  # the transport call returns its body too, so the body read is inside this race
+            if th.is_alive():
+                raise late
+            if "e" in out:
+                raise RuntimeError("console reporter: trip release not sent (console unreachable: %s)" % out["e"])
+            try:
+                status, rh, rb = out["r"]
+                status = int(status)
+            except Exception as e:
+                raise RuntimeError("console reporter: trip release not sent (console unreachable: %s)" % e)
+            if status == 200:
+                j = self._verified(rh, rb)
+                # W13U-x6F (AUTO-SEC W13UX6 1): the signed answer must name the buffer we sent and a release id
+                if (j is None or j.get("status") != "recorded" or j.get("bufferId") != buffer_id
+                        or not isinstance(j.get("releaseId"), str) or j["releaseId"] == ""):
+                    raise RuntimeError("console reporter: trip release answer did not verify (not counted as recorded)")
+                return {"releaseId": j["releaseId"]}
+            if status == 429 and i < _trip_release.RETRIES:
+                i += 1
+                wait = _trip_release.retry_after(rh, rb) * _DELAY_SCALE
+                if time.monotonic() + wait >= deadline:
+                    raise late
+                _sleep(wait)
+                continue
+            if status == 401:
+                raise RuntimeError("console reporter: trip release refused (status 401): the trip key was rotated or is wrong; re-pull the trip key from the console")
+            raise RuntimeError("console reporter: trip release not recorded (status %d)" % status)
 
     def _verified(self, headers, body):
         """a signed answer of ours (dict), or None."""
