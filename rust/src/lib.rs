@@ -51,7 +51,7 @@ pub use identity_list::{is_identity_token, IdentityList, IdentityListOptions, Id
 pub use inspect::{Inspection, Replay, Report, RequestHead};
 pub use json::JsValue;
 pub use multipart::PartReader;
-pub use reporter::{canon_path, report_path, slam_path, ReportInfo, Reporter, Sink, SlamEntry, SlamState, TrapInfo};
+pub use reporter::{canon_path, parse_rising, report_path, rising_id_ok, slam_path, ReportInfo, Reporter, RisingRule, Sink, SlamEntry, SlamState, TrapInfo, RISING_MAX};
 pub use tripwire::ResponseTripwire;
 
 use rules::{match_rules, new_ctx, set_view, Rule};
@@ -1392,6 +1392,11 @@ impl XDefend {
     }
 
     /// Whether slams are switched on (`Trap::slam`), and the slams in force now.
+    /// The rising rules in force (W13U-x5), a copy.
+    pub fn rising(&self) -> Vec<RisingRule> {
+        self.console.snapshot().rising.clone()
+    }
+
     pub fn slam(&self) -> SlamState {
         let st = self.console.snapshot();
         let mut slams = self.console.active_slams(&st);
@@ -1585,6 +1590,18 @@ impl XDefend {
             r = self.match_body(info, views, &forced_rules);
             forced = r.is_some();
         }
+        // RISING block rules (W13U-x5): tried first, as a slammed rule is, so an earlier rule's observe-only match never
+        // hides them; they block in observe mode too (an org's allow-block choice), never with allow_block false
+        if r.is_none() && !blocking {
+            let rb = self.console.rising_block_ids(&cs);
+            if !rb.is_empty() {
+                let rr: Vec<&'static Rule> = self.rules.iter().copied().filter(|x| rb.contains(&x.id)).collect();
+                if !rr.is_empty() {
+                    r = self.match_body(info, views, &rr);
+                    forced = r.is_some();
+                }
+            }
+        }
         let uninspectable = views.is_some_and(|v| v.uninspectable) && self.uninspect_on;
         if r.is_none() {
             r = self.match_body(info, views, rules);
@@ -1616,6 +1633,11 @@ impl XDefend {
         if r.id != UNINSPECTABLE_ID && r.id != TOO_LARGE_ID && r.id != ENCODING_ID {
             self.emit(|| self.build_event("rule_match", action, Some(&r.id), None, info));
             self.report(&r.id, action, info);
+            // RISING tags (W13U-x5): one more event per rising rule that lists the matched rule, rule id = the rising id
+            for x in cs.rising.iter().filter(|x| x.r#match.contains(&r.id)) {
+                self.emit(|| self.build_event("rule_match", action, Some(&x.id), None, info));
+                self.report(&x.id, action, info);
+            }
         }
         if forced || body_refused {
             return (Decision { respond: Some(resp(&s.blocked)), rule: Some(r.id.clone()), tarpit: false }, forced_body);

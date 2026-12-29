@@ -261,6 +261,11 @@ impl Inner {
     /// exact body in constant time, our org) and hands the guard each field not older than the newest answer that
     /// carried it. Returns (applied, a carried field was dropped as older).
     fn apply_answer_fresh(&self, headers: &[(String, String)], body: &[u8]) -> (bool, bool) {
+        self.apply_answer_as(headers, body, false)
+    }
+
+    /// pull = the answer to a pull: a verified pull answer without "rising" carries rising: [] (no rules, W13U-x5)
+    fn apply_answer_as(&self, headers: &[(String, String)], body: &[u8], pull: bool) -> (bool, bool) {
         let vals = header(headers, SIGNATURE_HEADER);
         if vals.len() != 1 {
             return (false, false);
@@ -290,6 +295,12 @@ impl Inner {
         if j.get("orgId").and_then(|v| v.as_str()) != Some(self.org.as_str()) {
             return (false, false);
         }
+        let mut j = j;
+        if pull && j.get("rising").is_none() {
+            if let JsValue::Obj(p) = &mut j {
+                p.push(("rising".into(), JsValue::Arr(Vec::new()))); // W13U-x5: a pull answer without rising = no rules
+            }
+        }
         // per field: never apply a field older than the newest answer that carried it (a replayed or reordered answer
         // inside the window would roll it back); checked and applied under one lock, so two answers in flight apply in
         // their signed order; the same signed second re-applies (a re-sent answer is idempotent). The sink is read under
@@ -302,7 +313,7 @@ impl Inner {
         };
         let mut ans: Vec<(String, JsValue)> = Vec::new();
         let (mut carried, mut stale) = (0, false);
-        for k in ["mode", "disable", "block", "slam"] {
+        for k in ["mode", "disable", "block", "slam", "rising"] {
             let v = match j.get(k) {
                 Some(v) => v,
                 None => continue,
@@ -339,7 +350,7 @@ impl Inner {
             Ok(Ok(Reply { status, headers, body })) => {
                 if status == 200 {
                     if let Some(b) = body {
-                        let (ok, stale) = self.apply_answer_fresh(&headers, &b);
+                        let (ok, stale) = self.apply_answer_as(&headers, &b, on_answer.is_some());
                         if ok || stale {
                             if let Some(f) = on_answer {
                                 f(stale);

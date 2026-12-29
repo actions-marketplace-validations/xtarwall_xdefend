@@ -128,6 +128,85 @@ pub(crate) struct ConsoleState {
     pub mode: Option<crate::Mode>,
     pub off: HashSet<String>,
     pub slams: Vec<SlamEntry>,
+    /// the rising rules of the last verified answer carrying "rising" (W13U-x5)
+    pub rising: Vec<RisingRule>,
+}
+
+/// One rising rule in force (`XDefend::rising()`, W13U-x5): the console's signed pull carries
+/// "rising": [{"id": "g2.v1.<slug>", "match": [rule ids], "action": ...}]. A rule TAGS a match of a listed rule (one more
+/// event, rule id = the rising id, same action); action "block" (exactly) also blocks it in observe mode, never with
+/// allow_block false. Not a list (or a pull answer without it) = no rules. Shared vectors: conformance/rising-cases.json.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RisingRule {
+    pub id: String,
+    pub r#match: Vec<String>,
+    /// "block" or "observe"
+    pub action: String,
+}
+
+/// the most rising rules a guard keeps from one answer
+pub const RISING_MAX: usize = 64;
+
+/// the brain's id pattern ^g2\.v1\.[a-z0-9](?:[a-z0-9-]{0,78}[a-z0-9])?$ and at most 64 characters
+pub fn rising_id_ok(id: &str) -> bool {
+    let rest = match id.strip_prefix("g2.v1.") {
+        Some(r) => r,
+        None => return false,
+    };
+    let b = rest.as_bytes();
+    let alnum = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    id.len() <= 64
+        && !b.is_empty()
+        && b.len() <= 80
+        && alnum(b[0])
+        && alnum(b[b.len() - 1])
+        && b.iter().all(|&c| alnum(c) || c == b'-')
+}
+
+/// parseRising: the rising list of a verified console answer, bounded again; empty for anything that is not a list.
+pub fn parse_rising(v: &JsValue) -> Vec<RisingRule> {
+    let known: HashSet<&str> = crate::rules::all_rules().iter().map(|r| r.id.as_str()).collect();
+    parse_rising_known(v, &known)
+}
+
+fn parse_rising_known(v: &JsValue, known: &HashSet<&str>) -> Vec<RisingRule> {
+    let mut out = Vec::new();
+    let list = match v {
+        JsValue::Arr(l) => l,
+        _ => return out,
+    };
+    let mut seen: HashSet<&str> = HashSet::new();
+    for r in list.iter().take(RISING_MAX) {
+        if !matches!(r, JsValue::Obj(_)) {
+            continue;
+        }
+        let id = match r.get("id") {
+            Some(JsValue::Str(s)) => s.as_str(),
+            _ => continue,
+        };
+        if !rising_id_ok(id) || seen.contains(id) {
+            continue;
+        }
+        let ms = match r.get("match") {
+            Some(JsValue::Arr(m)) => m,
+            _ => continue,
+        };
+        let mut matched: Vec<String> = Vec::new();
+        for m in ms.iter().take(known.len() * 2) {
+            if let JsValue::Str(s) = m {
+                if known.contains(s.as_str()) && !matched.iter().any(|x| x == s) {
+                    matched.push(s.clone());
+                }
+            }
+        }
+        if matched.is_empty() {
+            continue;
+        }
+        seen.insert(id);
+        let action = if matches!(r.get("action"), Some(JsValue::Str(a)) if a == "block") { "block" } else { "observe" };
+        out.push(RisingRule { id: id.to_string(), r#match: matched, action: action.into() });
+    }
+    out
 }
 
 struct TrapSeen {
@@ -226,6 +305,7 @@ impl ConsoleShared {
         let mut mode = old.mode;
         let mut off = old.off.clone();
         let mut slams = old.slams.clone();
+        let mut rising = old.rising.clone();
         if let Some(JsValue::Str(m)) = j.get("mode") {
             match m.as_str() {
                 "observe" => mode = Some(crate::Mode::Observe),
@@ -274,11 +354,30 @@ impl ConsoleShared {
                 slams = lst;
             }
         }
-        *lock(&self.state) = Arc::new(ConsoleState { mode, off, slams });
+        // RISING (W13U-x5), last so a bad value never stops the fields above: the list replaces the old one; anything
+        // that is not a list, or a panic while reading it, = no rules (never the old list)
+        if let Some(v) = j.get("rising") {
+            rising = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parse_rising(v))) {
+                Ok(l) => l,
+                Err(_) => {
+                    self.on_error("live guard: reading the rising rules: panic");
+                    Vec::new()
+                }
+            };
+        }
+        *lock(&self.state) = Arc::new(ConsoleState { mode, off, slams, rising });
         drop(_one);
         for s in fresh {
             self.trap_event("rule_slammed", &Info::default(), s.path.clone(), Some(s.id.clone()));
         }
+    }
+
+    /// the rule ids a rising "block" rule covers (empty while allow_block is false: then rising rules only tag)
+    pub(crate) fn rising_block_ids(&self, st: &ConsoleState) -> HashSet<String> {
+        if !self.allow_block {
+            return HashSet::new();
+        }
+        st.rising.iter().filter(|x| x.action == "block").flat_map(|x| x.r#match.iter().cloned()).collect()
     }
 
     pub(crate) fn active_slams(&self, st: &ConsoleState) -> Vec<SlamEntry> {
