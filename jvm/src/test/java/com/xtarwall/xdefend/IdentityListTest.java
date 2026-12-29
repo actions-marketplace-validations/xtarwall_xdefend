@@ -24,8 +24,8 @@ import org.junit.jupiter.api.Test;
 
 /**
  * Row 55 + AVAD L2/L3 in the JVM port: conformance/avad-l2-l3-cases.json (generated from identity-list.js and avad.js)
- * replayed on IdentityList and Avad.toAvad, plus the two sequences PR #130 adds (identity-list-pending-cases.json, until
- * it merges), then thread safety.
+ * replayed on IdentityList and Avad.toAvad (every sequence and order, incl. seq-local-full-keeps-orders, seq-order-entry-cap
+ * and order-duplicate-token), the response feed golden, then thread safety.
  */
 class IdentityListTest {
     static Js.JsObject read(String path) throws Exception {
@@ -115,23 +115,15 @@ class IdentityListTest {
     @Test void sequences() throws Exception {
         Js.JsObject f = cases();
         List<?> seqs = (List<?>) f.get("sequences");
-        assertTrue(seqs.size() >= 18, "only " + seqs.size() + " sequences");
+        assertTrue(seqs.size() >= 20, "only " + seqs.size() + " sequences");
         for (Object c : seqs) replay((Double) f.get("startMs"), (Js.JsObject) c);
     }
 
     @Test void orders() throws Exception {
         Js.JsObject f = cases();
         List<?> ords = (List<?>) f.get("orders");
-        assertTrue(ords.size() >= 19, "only " + ords.size() + " orders");
+        assertTrue(ords.size() >= 20, "only " + ords.size() + " orders");
         for (Object c : ords) replay((Double) f.get("startMs"), (Js.JsObject) c);
-    }
-
-    /** the 07:16 decision (a local add never evicts a live console-order entry): PR #130's two vectors, verbatim */
-    @Test void localCatchNeverEvictsConsoleOrders() throws Exception {
-        Js.JsObject f = read("src/test/resources/identity-list-pending-cases.json");
-        List<?> seqs = (List<?>) f.get("sequences");
-        assertEquals(2, seqs.size());
-        for (Object c : seqs) replay((Double) f.get("startMs"), (Js.JsObject) c);
     }
 
     @Test void restartRoundTripAndForeignOriginRefused() {

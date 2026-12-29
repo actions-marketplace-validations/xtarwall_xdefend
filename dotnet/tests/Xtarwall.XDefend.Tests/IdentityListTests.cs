@@ -14,8 +14,8 @@ using Xunit;
 namespace Xtarwall.XDefend.Tests;
 
 /// Row 55 + AVAD L2/L3 in the .NET port: conformance/avad-l2-l3-cases.json (generated from identity-list.js and avad.js)
-/// replayed on IdentityList, plus the two sequences PR #130 adds (identity-list-pending-cases.json, until it merges), then
-/// thread safety.
+/// replayed on IdentityList (every sequence and order, incl. seq-local-full-keeps-orders, seq-order-entry-cap and
+/// order-duplicate-token), the response feed golden, then thread safety.
 public class IdentityListTests
 {
     internal static Js.JsObject Cases() => ConformanceTests.O(ConformanceTests.Load("conformance/avad-l2-l3-cases.json"));
@@ -94,7 +94,7 @@ public class IdentityListTests
     {
         var f = Cases();
         var seqs = ConformanceTests.L(f.get("sequences"));
-        Assert.True(seqs.Count >= 18, "only " + seqs.Count + " sequences");
+        Assert.True(seqs.Count >= 20, "only " + seqs.Count + " sequences");
         foreach (var c in seqs) Replay((double)f.get("startMs"), (Js.JsObject)c);
     }
 
@@ -103,18 +103,8 @@ public class IdentityListTests
     {
         var f = Cases();
         var ords = ConformanceTests.L(f.get("orders"));
-        Assert.True(ords.Count >= 19, "only " + ords.Count + " orders");
+        Assert.True(ords.Count >= 20, "only " + ords.Count + " orders");
         foreach (var c in ords) Replay((double)f.get("startMs"), (Js.JsObject)c);
-    }
-
-    /// the 07:16 decision (a local add never evicts a live console-order entry): PR #130's two vectors, verbatim
-    [Fact]
-    public void LocalCatchNeverEvictsConsoleOrders()
-    {
-        var f = ConformanceTests.O(ConformanceTests.Load("dotnet/tests/Xtarwall.XDefend.Tests/identity-list-pending-cases.json"));
-        var seqs = ConformanceTests.L(f.get("sequences"));
-        Assert.Equal(2, seqs.Count);
-        foreach (var c in seqs) Replay((double)f.get("startMs"), (Js.JsObject)c);
     }
 
     [Fact]

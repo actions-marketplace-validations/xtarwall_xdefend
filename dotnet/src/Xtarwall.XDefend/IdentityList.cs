@@ -543,7 +543,15 @@ public sealed class IdentityList
                     if (e != null) e.order = Math.Max(e.order, t + x.ttl * 1000);
                 }
                 Volatile.Write(ref lastOrderAt, (double)issued);
-                return new OrderResult(true, take.Count, null);
+                // Applied = the distinct tokens of the order now on the list (a listed-twice token counts once, a token
+                // with no room counts none), as identity-list.js, PHP and Ruby
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                int applied = 0;
+                foreach (var x in take)
+                {
+                    if (seen.Add(x.token) && entries.TryGetValue(x.token, out Entry e) && e.order > t) applied++;
+                }
+                return new OrderResult(true, applied, null);
             }
         }
         catch (Exception)

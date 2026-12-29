@@ -478,8 +478,8 @@ rate High as an alert (OCSF `is_alert`, ECS `event.kind` alert with `xdefend.res
 no identity). The front door takes the list
 through `createProxy({ guardOptions: { identityList, identityOf } })` in your own process; the ready-made front door
 image cannot load a list yet, and the console reporter does not fetch identity orders yet. Shared vectors:
-`conformance/avad-l2-l3-cases.json` (`node scripts/gen-avad-l2-l3-cases.mjs`). Python, PHP and Ruby have the same list, quarantine and
-response events and pass the same shared vectors; Go, Rust, Java/Kotlin and .NET do not have the shared list yet.
+`conformance/avad-l2-l3-cases.json` (`node scripts/gen-avad-l2-l3-cases.mjs`). Python, PHP, Ruby, Java/Kotlin and .NET have the same list, quarantine and
+response events and pass the same shared vectors; Go and Rust do not have the shared list yet.
 
 ```js
 import { createLiveGuard, createIdentityList } from "@xtarwall/xdefend";

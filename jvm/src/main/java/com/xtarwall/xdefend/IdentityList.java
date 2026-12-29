@@ -511,8 +511,16 @@ public final class IdentityList {
                     if (e != null) e[2] = Math.max(e[2], t + (Double) x[1] * 1000);
                 }
                 lastOrderAt = (Double) issued;
+                // applied = the distinct tokens of the order now on the list (a listed-twice token counts once, a token
+                // with no room counts none), as identity-list.js, PHP and Ruby
+                java.util.Set<String> seen = new java.util.HashSet<>();
+                int applied = 0;
+                for (Object[] x : take) {
+                    double[] e = entries.get((String) x[0]);
+                    if (seen.add((String) x[0]) && e != null && e[2] > t) applied++;
+                }
+                return new OrderResult(true, applied, null);
             }
-            return new OrderResult(true, take.size(), null);
         } catch (Throwable e) {
             return bad("error");
         }
