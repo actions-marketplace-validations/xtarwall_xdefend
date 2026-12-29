@@ -555,3 +555,45 @@ def test_one_overall_deadline_per_request_even_on_a_slow_drip():
     srv.close()
     assert not th.is_alive(), "the request ran past its deadline"
     assert out["t"] < 2.5 and "timed out after 1000 ms" in out["r"], out
+
+
+def test_one_overall_deadline_holds_over_tls_during_a_slow_handshake():
+    """AUTO-SEC-W13UX1 4: the TLS wrap detaches the raw socket, so the deadline must still reach the connection in use"""
+    srv = _socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    stop = threading.Event()
+
+    def drip():
+        c, _ = srv.accept()
+        try:
+            c.recv(65536)
+            c.sendall(b"\x16\x03\x03\x40\x00")  # a handshake record that claims 16 KB, then one byte at a time
+            while not stop.is_set():
+                c.sendall(b"\x00")
+                time.sleep(0.1)
+        except OSError:
+            pass
+        finally:
+            c.close()
+
+    threading.Thread(target=drip, daemon=True).start()
+    out = {}
+
+    def call():
+        t0 = time.monotonic()
+        try:
+            X._make_poster()("https://127.0.0.1:%d/x" % port, "127.0.0.1:%d" % port, {}, b"{}", 1.0)
+            out["r"] = "returned"
+        except Exception as e:
+            out["r"] = getattr(e, "xd_reason", None) or repr(e)
+        out["t"] = time.monotonic() - t0
+
+    th = threading.Thread(target=call, daemon=True)
+    th.start()
+    th.join(4.0)
+    stop.set()
+    srv.close()
+    assert not th.is_alive(), "the TLS request ran past its deadline"
+    assert out["t"] < 2.5 and out["r"] != "returned", out

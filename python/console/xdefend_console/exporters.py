@@ -447,11 +447,14 @@ def _make_poster():
             sock = orig(*a, **k)
             box = getattr(local, "box", None)
             if box is not None:
+                # AUTO-SEC-W13UX1 4: HTTPS wraps (and detaches) this socket, so the timer holds a duplicate descriptor of
+                # the same connection: shutting it down also stops the TLS socket in use. Closed in post()'s finally.
+                dup = sock.dup()
                 with box["lock"]:
-                    box["sock"] = sock
+                    box["sock"] = dup
                     late = box["expired"]
                 if late:
-                    kill(sock)
+                    kill(dup)
             return sock
 
         conn._create_connection = create
@@ -509,6 +512,13 @@ def _make_poster():
         finally:
             timer.cancel()
             local.box = None
+            with box["lock"]:
+                held, box["sock"] = box["sock"], None
+            if held is not None:
+                try:
+                    held.close()
+                except OSError:
+                    pass
         if len(text) > _BODY_CAP:
             raise _reason("response from %s too large" % where)
         return status, text
