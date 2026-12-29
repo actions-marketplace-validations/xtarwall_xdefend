@@ -48,6 +48,9 @@ pub struct ConsoleOptions {
     /// W13U-x6: `trip_release` sends TripBuffer releases to <console>/api/defend/trip-release (default false: it
     /// returns an error and sends nothing)
     pub trip_release: bool,
+    /// W13U-x6F: `trip_release` returns by this wall-clock time after the call, whatever the console or the network
+    /// does (default 120 s; 100 ms to 600 s)
+    pub trip_release_deadline: Option<Duration>,
     /// how a trip-release 429 retry waits (tests); default a thread sleep
     #[doc(hidden)]
     pub sleep: Option<Arc<dyn Fn(Duration) + Send + Sync>>,
@@ -156,7 +159,8 @@ struct Inner {
     // W13U-x6: TripBuffer releases (trip_release.rs), one in flight at a time
     trip_release: bool,
     release_url: String,
-    release_mu: Mutex<()>,
+    release_gate: crate::trip_release::Gate,
+    release_deadline: Duration,
     sleep: Option<Arc<dyn Fn(Duration) + Send + Sync>>,
 }
 
@@ -215,7 +219,8 @@ impl ConsoleReporter {
             answer_mu: Mutex::new(HashMap::new()),
             trip_release: o.trip_release,
             release_url: format!("{}/api/defend/trip-release", base),
-            release_mu: Mutex::new(()),
+            release_gate: Default::default(),
+            release_deadline: o.trip_release_deadline.unwrap_or(Duration::from_secs(120)).clamp(Duration::from_millis(100), Duration::from_secs(600)),
             sleep: o.sleep,
         };
         Ok(ConsoleReporter { inner: Arc::new(inner) })
@@ -234,8 +239,9 @@ impl ConsoleReporter {
         let i = &self.inner;
         let now = || i.stamp();
         crate::trip_release::send(
-            &crate::trip_release::Parts { on: i.trip_release, org: &i.org, key: &i.key, url: &i.release_url, transport: &*i.transport,
-                timeout: i.timeout.max(Duration::from_secs(15)), now_ms: &now, sleep: i.sleep.as_ref(), lock: &i.release_mu },
+            &crate::trip_release::Parts { on: i.trip_release, org: &i.org, key: &i.key, url: &i.release_url, transport: &i.transport,
+                timeout: i.timeout.max(Duration::from_secs(15)), now_ms: &now, sleep: i.sleep.as_ref(), gate: &i.release_gate,
+                deadline: i.release_deadline },
             rel,
         )
     }
