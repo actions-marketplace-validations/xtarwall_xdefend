@@ -47,6 +47,12 @@ Pass the decoy guard to `create_guard(decoys=...)`: its routes are checked only 
   thread). The touch path is built from the raw target with `;params` (raw or encoded `%3B` / `%253B`) cut before
   decoding: `/a;token=x%2FS3CR3T/.env` is sent as `/a/.env`. Every source string is cut
   before it is sent: ip 64, country 8, user agent 512, method 16, path 512 characters.
+- **TripBuffer releases** (`trip_release=True`, default off): `reporter.trip_release(release)` POSTs
+  `{v:1, orgId, kind:"trip_release", bufferId, trip:{seq, action, sourceKeySha256, source:{ip, asn, country}}, rows}`
+  (nothing else) to `<console>/api/defend/trip-release` with the org id (lower case) in `x-xtarwall-defend-org` and the
+  signature over the exact body bytes. A 429 is retried up to 3 times after its `retryAfterSeconds`; a 401 means the trip
+  key was rotated (re-pull it). It returns `{"releaseId": ...}` only when the console recorded the release and raises
+  otherwise. Off, it raises and sends nothing.
 - **Answers** apply only when `x-xtarwall-defend-signature` verifies (HMAC-SHA256 over the exact body, within 5 minutes,
   key `HMAC-SHA256(trip key, "dh-defend-v1")`), the body is at most 1 MB, it names your org; each field it carries (mode,
   toggles, block list with its seconds, slam list) applies only when its signed time is not older than the newest

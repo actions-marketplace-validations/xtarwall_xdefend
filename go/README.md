@@ -256,6 +256,11 @@ g := xdefend.New(xdefend.Options{Reporter: rep, Trap: &xdefend.Trap{Slam: true}}
   agent (512 characters), time. Never a body, a query string, a cookie, a session or any other header. An identity
   deny is never reported (it stays on `OnEvent`). A signed pull goes to `<console>/api/defend/pull` every
   `PullSeconds` (default 30; 0 = never), started from the guard's per-request tick; `g.Pull()` pulls now.
+- **TripBuffer releases** (`Options.TripRelease`, default off): `Reporter.TripRelease(rel)` POSTs `{v:1, orgId,
+  kind:"trip_release", bufferId, trip:{seq, action, sourceKeySha256, source:{ip, asn, country}}, rows}` (nothing else) to
+  `<console>/api/defend/trip-release` with the org id (lower case) in `x-xtarwall-defend-org` and the signature over the
+  exact body bytes. A 429 is retried up to 3 times after its `retryAfterSeconds`; a 401 means the trip key was rotated
+  (re-pull it). It returns the release id only when the console recorded it and an error otherwise.
 - **Signed both ways:** every call carries `x-xtarwall-defend-signature: t=<unix s>,v1=<hex HMAC-SHA256>` with the key
   HMAC-SHA256(trip key, `"dh-defend-v1"`). An answer is applied only when its one signature header verifies over the
   EXACT body bytes (constant-time compare), it was signed within 300 seconds of now, it is at most 1,000,000 bytes

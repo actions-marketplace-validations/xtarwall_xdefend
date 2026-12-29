@@ -118,6 +118,11 @@ type Options struct {
 	// RoundTripper (tests, or your own transport): replaces the default transport. The client around it still has no
 	// environment proxy unless your RoundTripper adds one, follows no redirect and keeps the timeout.
 	RoundTripper http.RoundTripper
+	// TripRelease (W13U-x6): Reporter.TripRelease sends TripBuffer releases to <console>/api/defend/trip-release.
+	// Default false: TripRelease returns an error and sends nothing.
+	TripRelease bool
+	// Sleep: how a trip-release 429 retry waits (tests). Default time.Sleep.
+	Sleep func(time.Duration)
 }
 
 // Reporter is the console reporter; pass it as xdefend.Options.Reporter. Safe for concurrent use.
@@ -154,6 +159,12 @@ type Reporter struct {
 	newest map[string]int64
 	// one early re-pull per pull cycle after a stale pull answer (under mu)
 	repulled, earlyNext bool
+
+	// W13U-x6: TripBuffer releases (triprelease.go), one in flight at a time
+	tripRelease bool
+	releaseURL  string
+	releaseMu   sync.Mutex
+	sleep       func(time.Duration)
 }
 
 type entry struct {
@@ -253,6 +264,10 @@ func New(o Options) (*Reporter, error) {
 		perWide:    map[string]int{},
 		lastPull:   math.Inf(-1),
 		delayScale: 1,
+	}
+	r.tripRelease, r.releaseURL, r.sleep = o.TripRelease, base+"/api/defend/trip-release", o.Sleep
+	if r.sleep == nil {
+		r.sleep = time.Sleep
 	}
 	r.timeout = time.Duration(clamp(o.TimeoutMs, 3000, 100, 30000) * float64(time.Millisecond))
 	mif := float64(o.MaxInFlight)

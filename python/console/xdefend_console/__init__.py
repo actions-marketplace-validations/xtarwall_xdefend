@@ -60,6 +60,8 @@ import urllib.request
 from urllib.parse import urlsplit
 
 from xdefend import source_keys
+
+from . import trip_release as _trip_release
 from xdefend.rules import lenient_decode, is_absolute_target, absolute_path_search
 
 __all__ = ["create_console_reporter", "create_decoy_reporter", "DEFEND_KEY_CONTEXT", "DEFEND_SIGNATURE_HEADER",
@@ -79,6 +81,7 @@ _SIG = re.compile(r"t=(\d{1,12}),v1=([0-9a-f]{64})\Z")
 _LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 # retry waits are multiplied by this (tests shrink it; the computed waits, budgets and caps are the JS ones)
 _DELAY_SCALE = 1.0
+_sleep = time.sleep  # how a trip-release 429 retry waits (tests replace it)
 #: string caps on every source field before it is serialised (events, traps and decoy touches alike)
 _CAPS = {"ip": 64, "country": 8, "userAgent": 512, "method": 16, "path": 512}
 #: coalescing table: at most this many (rule, action, source) entries waiting, and at most _NET_SHARE of them from one
@@ -390,11 +393,17 @@ def _urllib_transport(url, headers, body, timeout_s):
     try:
         res = _OPENER.open(req, timeout=timeout_s)
     except urllib.error.HTTPError as e:
+        raw = b""
+        if e.code == 429:  # W13U-x6: a trip-release 429 carries retryAfterSeconds in its body
+            try:
+                raw = e.read(64001) or b""
+            except Exception:
+                raw = b""
         try:
             e.close()
         except Exception:
             pass
-        return e.code, {k.lower(): v for k, v in (e.headers or {}).items()}, b""
+        return e.code, {k.lower(): v for k, v in (e.headers or {}).items()}, raw
     with res:
         h = {k.lower(): v for k, v in res.headers.items()}
         try:
@@ -495,9 +504,10 @@ class ConsoleReporter(object):
     """create_console_reporter(...) returns one; pass it to create_guard(reporter=...). One reporter per guard."""
 
     def __init__(self, console_url=None, org_id=None, trip_key=None, pull_seconds=None, timeout_ms=None, max_in_flight=None,
-                 coalesce_ms=None, transport=None, now=None, on_error=None, **camel):
+                 coalesce_ms=None, transport=None, now=None, on_error=None, trip_release=None, **camel):
         alias = {"consoleUrl": "console_url", "orgId": "org_id", "tripKey": "trip_key", "pullSeconds": "pull_seconds",
-                 "timeoutMs": "timeout_ms", "maxInFlight": "max_in_flight", "coalesceMs": "coalesce_ms", "onError": "on_error"}
+                 "timeoutMs": "timeout_ms", "maxInFlight": "max_in_flight", "coalesceMs": "coalesce_ms", "onError": "on_error",
+                 "tripRelease": "trip_release"}
         unknown = [k for k in camel if k not in alias]
         if unknown:
             raise TypeError("console reporter: unknown option(s): " + ", ".join(sorted(unknown)))
@@ -513,6 +523,9 @@ class ConsoleReporter(object):
         self._key = hmac.new(trip, DEFEND_KEY_CONTEXT.encode(), hashlib.sha256).digest()
         base = o["console_url"].rstrip("/")
         self._event_url, self._pull_url, self._trap_url = base + "/api/defend/event", base + "/api/defend/pull", base + "/api/defend/trap"
+        # W13U-x6: TripBuffer releases, off unless trip_release=True (one in flight at a time)
+        self._release_on, self._release_url = o["trip_release"] is True, base + "/api/defend/trip-release"
+        self._release_lock = threading.Lock()
         self._pull_ms = _clamp(o["pull_seconds"], 30, 0, 3600) * 1000
         self._timeout_s = _clamp(o["timeout_ms"], 3000, 100, 30000) / 1000.0
         self._max_in_flight = int(_clamp(o["max_in_flight"], 16, 1, 256))
@@ -639,6 +652,53 @@ class ConsoleReporter(object):
         except Exception as e:
             self._on_error(e)
             return 0
+
+    def trip_release(self, release):
+        """W13U-x6: send one TripBuffer release (see trip_release.py). Returns {"releaseId": ...} once the console
+        recorded it; raises on every other outcome (RuntimeError; ValueError before sending), so the buffer keeps its
+        rows. Off (the default) it raises and sends nothing."""
+        if not self._release_on:
+            raise RuntimeError("console reporter: trip release is off (set trip_release=True to send TripBuffer releases)")
+        body = _dumps(_trip_release.body(release, self._org))
+        if len(body) > _trip_release.MAX_BYTES:
+            raise ValueError("console reporter: trip release refused before sending: too big (%d bytes, at most %d)" % (len(body), _trip_release.MAX_BYTES))
+        with self._release_lock:
+            i = 0
+            while True:
+                t = int(self._now() // 1000)
+                mac = hmac.new(self._key, str(t).encode() + b"." + body, hashlib.sha256).hexdigest()
+                h = {"content-type": "application/json", _trip_release.DEFEND_ORG_HEADER: self._org, DEFEND_SIGNATURE_HEADER: "t=%d,v1=%s" % (t, mac)}
+                try:
+                    status, rh, rb = self._transport(self._release_url, h, body, max(self._timeout_s, 15.0))
+                    status = int(status)
+                except Exception as e:
+                    raise RuntimeError("console reporter: trip release not sent (console unreachable: %s)" % e)
+                if status == 200:
+                    j = self._verified(rh, rb)
+                    if j is None or j.get("status") != "recorded" or not isinstance(j.get("releaseId"), str):
+                        raise RuntimeError("console reporter: trip release answer did not verify (not counted as recorded)")
+                    return {"releaseId": j["releaseId"]}
+                if status == 429 and i < _trip_release.RETRIES:
+                    i += 1
+                    _sleep(_trip_release.retry_after(rh, rb) * _DELAY_SCALE)
+                    continue
+                if status == 401:
+                    raise RuntimeError("console reporter: trip release refused (status 401): the trip key was rotated or is wrong; re-pull the trip key from the console")
+                raise RuntimeError("console reporter: trip release not recorded (status %d)" % status)
+
+    def _verified(self, headers, body):
+        """a signed answer of ours (dict), or None."""
+        m = _SIG.match((headers or {}).get(DEFEND_SIGNATURE_HEADER) or "")
+        if not m or body is None or len(body) > MAX_ANSWER or abs(self._now() / 1000 - int(m.group(1))) > TOLERANCE_S:
+            return None
+        mac = hmac.new(self._key, m.group(1).encode() + b"." + body, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(mac, m.group(2)):
+            return None
+        try:
+            j = json.loads(body.decode("utf-8"))
+        except Exception:
+            return None
+        return j if isinstance(j, dict) and j.get("orgId") == self._org else None
 
     # ---- in-flight slots (events and trap events share them; the pull has its own) --------------------------------
     def _acquire(self, fn, front=False):
