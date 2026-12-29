@@ -438,6 +438,40 @@ def _unknown_length(headers, body):
         return True
 
 
+# ---- RISING rules (W13U-x5; guard.js parseRising, shared vectors conformance/rising-cases.json) ----------------------
+# The console's signed pull carries "rising": [{"id": "g2.v1.<slug>", "match": [rule ids], "action": ...}]. A rule TAGS a
+# match of a listed rule (one more event, ruleId = the rising id, same action); action "block" (exactly) also blocks it
+# in observe mode, never with allow_block=False. Not a list (or a pull answer without it) = no rules.
+RISING_MAX = 64
+RISING_ID_RE = re.compile(r"^g2\.v1\.[a-z0-9](?:[a-z0-9-]{0,78}[a-z0-9])?$")
+
+
+def parse_rising(lst):
+    """the rising list of a verified console answer, bounded again here; [] for anything that is not a list."""
+    out = []
+    if not isinstance(lst, list):
+        return out
+    seen = set()
+    for r in lst[:RISING_MAX]:
+        if not isinstance(r, dict):
+            continue
+        rid = r.get("id")
+        if not isinstance(rid, str) or len(rid) > 64 or not RISING_ID_RE.fullmatch(rid) or rid in seen:
+            continue
+        m = r.get("match")
+        if not isinstance(m, list):
+            continue
+        match = []
+        for x in m[:len(RULE_IDS) * 2]:
+            if isinstance(x, str) and x in RULE_IDS and x not in match:
+                match.append(x)
+        if not match:
+            continue
+        seen.add(rid)
+        out.append({"id": rid, "match": tuple(match), "action": "block" if r.get("action") == "block" else "observe"})
+    return out
+
+
 def _parse_slams(lst, t, case_sensitive):
     """the slam list of a verified console answer, bounded again here (guard.js parseSlams): at most SLAM_MAX, uuid
     ids, a known rule id and/or a refused-if-broad path, the one method proven (HEAD read as GET), each for 1 s to a
@@ -569,6 +603,7 @@ class Guard(object):
         self._console_mode = None      # the mode from the last VERIFIED console answer
         self._console_off = frozenset()  # the rules the org switched off in its console (CONSOLE_TOGGLES only)
         self._slams = []               # the active slam list (last verified answer carrying `slam`)
+        self._rising = []              # the rising rules of the last verified answer carrying `rising` (W13U-x5)
         self._slam_seen = set()        # slam ids already reported as applied
         self._slam_warned = set()      # slam ids already warned as unenforceable on the body (slam_ineffective)
         self._trap_seen = {}           # kind|source|ref -> [at, n], insertion order = oldest first
@@ -781,6 +816,26 @@ class Guard(object):
                     self._slam_seen.add(s["id"])
                     self._trap_event("rule_slammed", {}, s["path"], s["id"])
             self._slams = lst
+        # RISING (W13U-x5), last so a bad value never stops the fields above: replaces the list; not a list or an
+        # error while reading = no rules (never the old list)
+        if "rising" in j:
+            try:
+                self._rising = parse_rising(j["rising"])
+            except Exception as e:
+                self._rising = []
+                self._on_error(e)
+
+    def _rising_tags(self, rule_id):
+        return [x["id"] for x in self._rising if rule_id in x["match"]]
+
+    def _rising_block_ids(self):
+        if not self._allow_block:
+            return frozenset()
+        return frozenset(m for x in self._rising if x["action"] == "block" for m in x["match"])
+
+    def rising(self):
+        """the rising rules in force (W13U-x5): [{"id", "match", "action"}]."""
+        return [{"id": x["id"], "match": list(x["match"]), "action": x["action"]} for x in self._rising]
 
     def _slam_ineffective(self, ctx, lst, sr):
         """a slammed body-reading rule covers a request carrying a body (Content-Length > 0 or Transfer-Encoding) while
@@ -1356,7 +1411,16 @@ class Guard(object):
             forced = False
             r = None
             views = info.get("views") if ib else None
-            for pass_rules in ([x for x in self._rules if x.id in sr], rules) if (not blocking and sr) else (rules,):
+            # RISING block rules (W13U-x5): tried first as a slammed rule is (an earlier rule's observe-only match never
+            # hides them); they block in observe mode too, never with allow_block=False
+            rb = self._rising_block_ids() if not blocking else frozenset()
+            passes = []
+            if not blocking and sr:
+                passes.append([x for x in self._rules if x.id in sr])
+            if rb:
+                passes.append([x for x in self._rules if x.id in rb])
+            passes.append(rules)
+            for pass_rules in passes:
                 if isinstance(views, (list, tuple)) and views:
                     # an adapter's body views (adapters.body_views): each runs through the rules whole and on its own,
                     # never joined to another and cut; the first view that matches decides (one block, never counted twice)
@@ -1435,6 +1499,11 @@ class Guard(object):
                 self._emit(lambda: self._ev("rule_match", action, info, rule_id=r.id, ref=None))
                 if ctx0 is not None:
                     self._report_event(r.id, action, info, ctx0, path)
+                # RISING tags (W13U-x5): one more event per rising rule listing the matched rule, ruleId = the rising id
+                for tag in self._rising_tags(r.id):
+                    self._emit(lambda tag=tag: self._ev("rule_match", action, info, rule_id=tag, ref=None))
+                    if ctx0 is not None:
+                        self._report_event(tag, action, info, ctx0, path)
             if body_refused is not None:
                 return {"respond": body_refused, "rule": r.id}
             if forced:
