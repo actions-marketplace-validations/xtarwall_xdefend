@@ -480,3 +480,104 @@ test("cloud exporters: NODE_USE_ENV_PROXY + HTTP(S)_PROXY and NODE_TLS_REJECT_UN
     assert.equal(r.stats.sent, 1);
   } finally { proxy.closeAllConnections?.(); proxy.close(); f.close(); }
 });
+
+// --- W13U-x1F (REVIEW-XD-PR133 items 1-3 + LOWs): strict local fakes that apply each service's published rule ---------
+const SCC_KEY = /^[A-Za-z][A-Za-z0-9_]{0,254}$/;
+const SENTINEL_COL = /^[A-Za-z][A-Za-z0-9_]{0,44}$/;
+/** a fake SCC that refuses (400) a finding whose sourceProperties break Google's key rule, or whose description names
+ *  /poison; /ratelimit gets a 429 */
+function strictScc() {
+  return fake((h, res) => {
+    let fd; try { fd = JSON.parse(h.body); } catch { return json(res, 400, { error: "json" }); }
+    if (Object.keys(fd.sourceProperties || {}).some((k) => !SCC_KEY.test(k))) return json(res, 400, { error: "Invalid property key" });
+    if (/\/poison/.test(fd.description)) return json(res, 400, { error: "poison" });
+    if (/\/ratelimit/.test(fd.description)) return json(res, 429, { error: "slow down" });
+    return json(res, 200, { name: "x" });
+  });
+}
+const KEY_TABLE_FIELDS = { type: "probe", "identity.hash": "a".repeat(64), _private: "v", "1st": "v", "a.b": "v", a_b: "v", "x-y z": "v", "é": "v", "🙂x": "v", "": "v", ["k".repeat(300)]: "v", Message: "v", TimeGenerated: "v" };
+const SCC_KEYS = ["type", "identity_hash", "f__private", "f_1st", "a_b", "a_b_2", "x_y_z", "f__", "f__x", "k".repeat(255), "Message", "TimeGenerated"];
+const SENTINEL_KEYS = ["TimeGenerated", "Severity", "Message", "type", "identity_hash", "f__private", "f_1st", "a_b", "a_b_2", "x_y_z", "f__", "f__x", "k".repeat(45), "Message_2", "TimeGenerated_2"];
+
+test("Google SCC: default fields deliver to a strict fake (identity.hash -> identity_hash); one refused event never drops the rest; 429 stops the batch", async () => {
+  const { sa } = saKey();
+  const tok = await fake((h, res) => json(res, 200, { access_token: "ya29.T", expires_in: 3600 }));
+  const scc = await strictScc();
+  try {
+    const errs = [];
+    const x = createGoogleSccExporter({ source: "organizations/1/sources/2", serviceAccount: sa, tokenUrl: `${tok.base}/token`, endpoint: scc.base, flushMs: 10, onError: (e) => errs.push(e.message) });
+    x.push(EV); x.push({ ...EV, path: "/poison" }); x.push(EV);
+    await x.flush();
+    assert.equal(scc.hits.length, 3);
+    assert.equal(JSON.parse(scc.hits[0].body).sourceProperties.identity_hash, "a".repeat(64));
+    assert.deepEqual(x.stats, { queued: 0, sent: 2, dropped: 0, failed: 1 });
+    x.push({ ...EV, path: "/poison" }); x.push(EV); x.push(EV);
+    await x.flush();
+    assert.equal(scc.hits.length, 6, "a refused FIRST event does not throw the batch away");
+    assert.deepEqual(x.stats, { queued: 0, sent: 4, dropped: 0, failed: 2 });
+    x.push(EV); x.push({ ...EV, path: "/ratelimit" }); x.push(EV); x.push(EV);
+    await x.flush();
+    assert.equal(scc.hits.length, 8, "a 429 stops the batch: nothing more is sent");
+    assert.deepEqual(x.stats, { queued: 0, sent: 5, dropped: 0, failed: 5 });
+    assert.ok(errs.some((m) => /3 of 4 event\(s\) not accepted \(HTTP 429/.test(m)), errs.join("|"));
+    await x.close();
+  } finally { tok.close(); scc.close(); }
+});
+
+test("SCC + Sentinel: one key normaliser ([A-Za-z0-9_], letter first, length cap, collisions counted, reserved columns kept)", async () => {
+  const { sa } = saKey();
+  const tok = await fake((h, res) => json(res, 200, { access_token: "T", expires_in: 3600 }));
+  const scc = await strictScc();
+  const ing = await fake((h, res) => { const recs = JSON.parse(h.body); if (recs.some((r) => Object.keys(r).some((k) => !SENTINEL_COL.test(k)))) { res.writeHead(400); return res.end(); } res.writeHead(204); res.end(); });
+  try {
+    const fields = () => ({ ...KEY_TABLE_FIELDS });
+    const x = createGoogleSccExporter({ source: "organizations/1/sources/2", serviceAccount: sa, tokenUrl: `${tok.base}/token`, endpoint: scc.base, flushMs: 10, fields });
+    x.push(EV); await x.flush();
+    assert.deepEqual(Object.keys(JSON.parse(scc.hits[0].body).sourceProperties), SCC_KEYS);
+    assert.equal(x.stats.sent, 1);
+    const y = createSentinelExporter(sentinelOpts(tok.base, ing.base, { fields }));
+    y.push(EV); await y.flush();
+    assert.deepEqual(Object.keys(JSON.parse(ing.hits[0].body)[0]), SENTINEL_KEYS);
+    assert.equal(JSON.parse(ing.hits[0].body)[0].Message_2, "v");
+    assert.equal(y.stats.sent, 1);
+    await x.close(); await y.close();
+  } finally { tok.close(); scc.close(); ing.close(); }
+});
+
+test("Sentinel: a big batch is split into requests under 1 MB; only a single oversize record is dropped (counted); a failed chunk stops the rest", async () => {
+  const tok = await fake((h, res) => json(res, 200, { access_token: "T", expires_in: 3600 }));
+  let failAt = 0;
+  const ing = await fake((h, res) => {
+    if (Buffer.byteLength(h.body) > 1_000_000) { res.writeHead(413); return res.end(); }
+    if (failAt && ing.hits.length === failAt) { res.writeHead(500); return res.end(); }
+    res.writeHead(204); res.end();
+  });
+  try {
+    const errs = [];
+    const fields = (ev) => (ev.big ? Object.fromEntries(Array.from({ length: 600 }, (_, i) => [`b${i}`, "y".repeat(2048)])) : { n: ev.n, ...Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`f${i}`, "x".repeat(2000)])) });
+    const x = createSentinelExporter(sentinelOpts(tok.base, ing.base, { batchSize: 1000, maxQueue: 2000, fields, onError: (e) => errs.push(e.message) }));
+    for (let n = 0; n < 1000; n++) x.push(n === 500 ? { ...EV, big: true } : { ...EV, n });
+    await x.flush();
+    assert.ok(ing.hits.length >= 20, `chunks: ${ing.hits.length}`);
+    for (const h of ing.hits) assert.ok(Buffer.byteLength(h.body) <= 1_000_000);
+    const got = ing.hits.flatMap((h) => JSON.parse(h.body).map((r) => r.n));
+    assert.deepEqual(got, Array.from({ length: 1000 }, (_, n) => n).filter((n) => n !== 500));
+    assert.equal(tok.hits.length, 1, "one token for the whole batch");
+    assert.deepEqual(x.stats, { queued: 0, sent: 999, dropped: 0, failed: 1 });
+    assert.ok(errs.some((m) => /1 of 1000 event\(s\) not accepted/.test(m)), errs.join("|"));
+    // the 2nd request of the next batch gets a 500: that chunk and every later one count as refused, the 1st was sent
+    const before = ing.hits.length; failAt = before + 2;
+    for (let n = 0; n < 1000; n++) x.push({ ...EV, n });
+    await x.flush();
+    assert.equal(ing.hits.length, before + 2);
+    const firstChunk = JSON.parse(ing.hits[before].body).length;
+    assert.deepEqual(x.stats, { queued: 0, sent: 999 + firstChunk, dropped: 0, failed: 1 + 1000 - firstChunk });
+    await x.close();
+  } finally { tok.close(); ing.close(); }
+});
+
+test("Google SCC: an RSA key under 2048 bits is refused (same as the Python port)", () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 1024 });
+  const sa = { client_email: "xd@proj.iam.gserviceaccount.com", private_key: privateKey.export({ type: "pkcs8", format: "pem" }) };
+  assert.throws(() => createGoogleSccExporter({ source: "organizations/1/sources/2", serviceAccount: sa }), /at least 2048 bits/);
+});

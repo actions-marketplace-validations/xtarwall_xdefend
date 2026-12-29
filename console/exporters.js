@@ -238,6 +238,22 @@ const BODY_CAP = 65536;
 const SAFE_TOKEN = /^[\x21-\x7e]{1,8192}$/;
 const isoTime = (ts) => { const d = new Date(ts); return Number.isNaN(d.getTime()) ? new Date().toISOString() : d.toISOString(); };
 const flatFields = (f) => Object.entries(f || {}).filter(([, v]) => v !== null && v !== undefined && typeof v !== "object");
+/** a field name made safe for a cloud schema (SCC sourceProperties keys, Sentinel columns): only [A-Za-z0-9_], a letter
+ *  first (else an f_ prefix), at most `max` characters; a name already taken gets _2, _3, ... so nothing is overwritten.
+ *  An empty name is skipped (null). The Python port maps every name the same way. */
+function safeKey(k, max, taken) {
+  const raw = inert(k, 512);
+  if (!raw) return null;
+  let s = raw.replace(/[^A-Za-z0-9_]/gu, "_");
+  if (!/^[A-Za-z]/.test(s)) s = `f_${s}`;
+  s = s.slice(0, max);
+  for (let n = 2, c = s; n < 10_000; n++) {
+    if (!taken.has(c)) { taken.add(c); return c; }
+    const suf = `_${n}`;
+    c = s.slice(0, max - suf.length) + suf;
+  }
+  return null;
+}
 
 /** POST with its own agent (no proxy, certificate always verified, no redirects followed, response read up to 64 KiB).
  *  Resolves { status, text }; every failure becomes an error that names the host only. */
@@ -422,6 +438,8 @@ export function createGoogleSccExporter(opts = {}) {
   let key;
   try { key = createPrivateKey({ key: String(sa.private_key), format: "pem" }); } catch { throw new Error(`${name}: serviceAccount.private_key is not a PEM private key`); }
   if (key.asymmetricKeyType !== "rsa") throw new Error(`${name}: serviceAccount.private_key must be an RSA key`);
+  const bits = key.asymmetricKeyDetails && key.asymmetricKeyDetails.modulusLength;
+  if (typeof bits === "number" && bits < 2048) throw new Error(`${name}: serviceAccount.private_key must be an RSA key of at least 2048 bits`);
   const kid = typeof sa.private_key_id === "string" && /^[A-Za-z0-9]{1,128}$/.test(sa.private_key_id) ? sa.private_key_id : undefined;
   const tokenUrl = checkUrl(o.tokenUrl || "https://oauth2.googleapis.com/token", name);
   const base = checkUrl(o.endpoint || "https://securitycenter.googleapis.com", name);
@@ -439,28 +457,36 @@ export function createGoogleSccExporter(opts = {}) {
     return readToken(await post(tokenUrl, { "content-type": "application/x-www-form-urlencoded" }, body, timeoutMs), tokenUrl.host);
   });
   const finding = (r) => {
-    const props = {};
-    for (const [k, v] of flatFields(r.fields).slice(0, 50)) props[inert(k, 100)] = typeof v === "string" ? inert(v, 1024) : v;
+    const props = {}, taken = new Set();
+    for (const [k, v] of flatFields(r.fields).slice(0, 50)) { const c = safeKey(k, 255, taken); if (c) props[c] = typeof v === "string" ? inert(v, 1024) : v; }
     return { state: "ACTIVE", resourceName, category: `XDEFEND_${printUs(r.fields.type || "event", 48, "EVENT").toUpperCase().replace(/[^A-Z0-9_]/g, "_")}`,
       eventTime: isoTime(r.ts), severity: SCC_SEV[r.sev] || "LOW", findingClass: "THREAT", description: inert(r.msg, 1024), sourceProperties: props };
   };
   const send = async (batch) => {
     const deadline = Date.now() + timeoutMs * 2;
     const tok = await tokens.get();
+    let refused = 0, why = "";
     for (let i = 0; i < batch.length; i++) {
+      let r;
       try {
         if (Date.now() > deadline) throw new Error(`batch deadline passed (${base.host})`);
         const u = new URL(`${findingsUrl}?findingId=${randomBytes(16).toString("hex")}`);
-        const r = await post(u, { "content-type": "application/json", authorization: `Bearer ${tok}` }, JSON.stringify(finding(batch[i])), timeoutMs);
-        if (r.status === 401) tokens.drop();
-        if (r.status < 200 || r.status > 299) throw httpError(r, base.host);
+        r = await post(u, { "content-type": "application/json", authorization: `Bearer ${tok}` }, JSON.stringify(finding(batch[i])), timeoutMs);
       } catch (e) {
-        // the rest of this batch is dropped (never retried); what was already created counts as sent
+        // network error or the batch deadline: this event and the rest are not sent (never retried)
         if (i === 0) throw e;
-        return { refused: batch.length - i, why: e && e.message ? e.message : "error" };
+        return { refused: refused + batch.length - i, why: e && e.message ? e.message : "error" };
       }
+      if (r.status >= 200 && r.status <= 299) continue;
+      if (r.status === 401) tokens.drop();
+      const msg = `HTTP ${r.status} from ${base.host}`;
+      // one event's 4xx (400, 404, 409, 413, ...) refuses that event only; the rest of the batch still goes
+      if (r.status >= 400 && r.status <= 499 && r.status !== 401 && r.status !== 403 && r.status !== 429) { refused++; why = msg; continue; }
+      // 401, 403, 429, 5xx or a redirect: stop; this event and the rest are not sent (never retried)
+      if (i === 0) throw httpError(r, base.host);
+      return { refused: refused + batch.length - i, why: msg };
     }
-    return undefined;
+    return refused ? { refused, why } : undefined;
   };
   const qo = { ...o, batchSize: Math.min(20, clampInt(o.batchSize, [1, 1000, 20])) };
   const { push, flush, close, stats } = makeQueue(qo, name, send);
@@ -469,13 +495,15 @@ export function createGoogleSccExporter(opts = {}) {
 
 // --- Microsoft Sentinel (Azure Monitor Logs Ingestion API) ---------------------------------------------------------
 const RESERVED_COLUMNS = new Set(["TimeGenerated", "Severity", "Message"]);
+const SENTINEL_MAX_BODY = 1_000_000;
 
 /**
  * Microsoft Sentinel through the Azure Monitor Logs Ingestion API: POST
  * {endpoint}/dataCollectionRules/{dcrImmutableId}/streams/{streamName}?api-version=2023-01-01 with a JSON array of
  * records (TimeGenerated, Severity, Message and the event fields, names made column-safe), token from the Microsoft
  * Entra client-credentials flow ({authority}/{tenantId}/oauth2/v2.0/token, scope https://monitor.azure.com//.default).
- * Off until built. The client secret comes only from you. A batch over 1 MB is dropped (the API limit).
+ * Off until built. The client secret comes only from you. A batch is split into requests under 1 MB (the API limit);
+ * only a single record over 1 MB on its own is dropped, counted and told.
  * @param {{ endpoint: string, dcrImmutableId: string, streamName: string, tenantId: string, clientId: string,
  *   clientSecret: string, authority?: string, scope?: string, maxQueue?: number, batchSize?: number, flushMs?: number,
  *   timeoutMs?: number, onError?: Function, describe?: Function, severity?: Function, fields?: Function }} opts
@@ -502,16 +530,40 @@ export function createSentinelExporter(opts = {}) {
   });
   const record = (r) => {
     const rec = { TimeGenerated: isoTime(r.ts), Severity: r.sev, Message: inert(r.msg, 2048) };
-    for (const [k, v] of flatFields(r.fields)) { const c = inert(k, 64).replace(/[^A-Za-z0-9_]/g, "_"); if (c && !RESERVED_COLUMNS.has(c) && !(c in rec)) rec[c] = typeof v === "string" ? inert(v, 2048) : v; }
+    const taken = new Set(RESERVED_COLUMNS);
+    for (const [k, v] of flatFields(r.fields)) { const c = safeKey(k, 45, taken); if (c) rec[c] = typeof v === "string" ? inert(v, 2048) : v; }
     return rec;
   };
   const send = async (batch) => {
-    const body = JSON.stringify(batch.map(record));
-    if (Buffer.byteLength(body) > 1_000_000) throw new Error(`batch over 1 MB (${base.host}); lower batchSize`);
+    const deadline = Date.now() + timeoutMs * 2;
+    // each record is serialised once; requests are cut from those same strings, so the size checked is the size sent
+    let refused = 0, why = "", sent = 0, cur = [], size = 2;
+    const chunks = [];
+    for (const r of batch) {
+      const s = JSON.stringify(record(r)), n = Buffer.byteLength(s);
+      if (n + 2 > SENTINEL_MAX_BODY) { refused++; why = `a record over 1 MB was dropped (${target.host})`; continue; }
+      if (cur.length && size + 1 + n > SENTINEL_MAX_BODY) { chunks.push(cur); cur = []; size = 2; }
+      size += (cur.length ? 1 : 0) + n; cur.push(s);
+    }
+    if (cur.length) chunks.push(cur);
+    if (!chunks.length) return refused ? { refused, why } : undefined;
     const tok = await tokens.get();
-    const r = await post(target, { "content-type": "application/json", authorization: `Bearer ${tok}` }, body, timeoutMs);
-    if (r.status === 401) tokens.drop();
-    if (r.status < 200 || r.status > 299) throw httpError(r, target.host);
+    for (let i = 0; i < chunks.length; i++) {
+      let err = null;
+      try {
+        if (Date.now() > deadline) throw new Error(`batch deadline passed (${target.host})`);
+        const r = await post(target, { "content-type": "application/json", authorization: `Bearer ${tok}` }, `[${chunks[i].join(",")}]`, timeoutMs);
+        if (r.status === 401) tokens.drop();
+        if (r.status < 200 || r.status > 299) err = httpError(r, target.host);
+      } catch (e) { err = e; }
+      if (err) {
+        // this request and the ones after it are not sent (never retried); earlier requests count as sent
+        if (!sent && !refused) throw err;
+        return { refused: refused + chunks.slice(i).reduce((a, c) => a + c.length, 0), why: err.message || "error" };
+      }
+      sent += chunks[i].length;
+    }
+    return refused ? { refused, why } : undefined;
   };
   const { push, flush, close, stats } = makeQueue(o, name, send);
   return Object.freeze({ kind: "sentinel", push, flush, close, stats });

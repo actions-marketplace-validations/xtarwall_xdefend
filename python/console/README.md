@@ -112,5 +112,8 @@ client_id, client_secret)` (Microsoft Sentinel through the Azure Monitor Logs In
 Credentials and keys come only from you (a dict, the key JSON text or a callable for rotating AWS keys; never a file
 path or an environment variable). Each talks only to the token host and the API host fixed when you build it, with
 redirects refused, environment proxies ignored and certificates always verified. A failed token request is not
-repeated for 30 seconds. Errors name the host and the HTTP status only. Same records and rules as the JavaScript
-exporters; see `console/README.md`.
+repeated for 30 seconds. Each request has one overall deadline (`timeout_ms`; the name lookup is not bounded by it).
+Field names become valid property keys and columns (letters, digits and underscores, a letter first; `identity.hash`
+becomes `identity_hash`). One Security Command Center finding refused with a 4xx does not drop the rest of the batch,
+and a Sentinel batch is split into requests under 1 MB (only a single record over 1 MB is dropped and counted). Errors
+name the host and the HTTP status only. Same records and rules as the JavaScript exporters; see `console/README.md`.

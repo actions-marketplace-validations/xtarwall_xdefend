@@ -191,11 +191,15 @@ same bounded queue, so `push` never blocks and a failed send is dropped, never r
 - `createGoogleSccExporter({ source: "organizations/ORG/sources/SRC", serviceAccount })`: Google Security Command
   Center, one `findings.create` (API v2, location `global` by default) per event. The access token comes from the
   OAuth 2.0 service account flow (an RS256 JWT sent to `https://oauth2.googleapis.com/token`). Pass the key JSON
-  itself (object or text); a file path is refused and the key's own `token_uri` is ignored.
+  itself (object or text); a file path is refused and the key's own `token_uri` is ignored. One finding refused with a
+  4xx (400, 409, 413 and the like) counts as one failed event and the rest of the batch still goes; a 401, 403, 429,
+  5xx, network error or the batch deadline stops the batch (the rest counted as failed, never retried).
 - `createSentinelExporter({ endpoint, dcrImmutableId, streamName, tenantId, clientId, clientSecret })`: Microsoft
   Sentinel through the Azure Monitor Logs Ingestion API (a data collection rule and its stream, api-version
   2023-01-01). The token comes from the Microsoft Entra client credentials flow. Records carry `TimeGenerated`,
-  `Severity`, `Message` and the event fields with column-safe names (`identity.hash` becomes `identity_hash`).
+  `Severity`, `Message` and the event fields with column-safe names (`identity.hash` becomes `identity_hash`). A batch
+  is split into requests under 1 MB (the API limit); only a single record over 1 MB on its own is dropped and counted.
+  A failed request stops the batch: it and the requests after it count as failed (never retried).
 
 What holds for all three:
 
@@ -205,6 +209,9 @@ What holds for all three:
   verified (`NODE_TLS_REJECT_UNAUTHORIZED=0` changes nothing). Plain http only to localhost, 127.0.0.1 or [::1].
 - Tokens are cached until a minute before they expire. A failed token request is not repeated for 30 seconds. A 401
   drops the cached token so the next batch asks for a new one.
+- Field names become valid property keys and columns: only letters, digits and underscores, a letter first (else an
+  `f_` prefix), at most 255 characters for Security Command Center and 45 for Sentinel; a name that clashes with one
+  already used gets `_2`, `_3` and so on, so nothing is overwritten.
 - Errors name the host and the HTTP status only, never a key, a token or a response body.
 - Tests use local fake endpoints only; no test calls a real cloud service. The request shapes follow the published
   API references (Security Hub BatchImportFindings, Security Command Center v2 findings.create and the Logs

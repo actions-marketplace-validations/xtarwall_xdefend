@@ -26,6 +26,7 @@ formatters).
 import base64
 import collections
 import hashlib
+import http.client
 import hmac
 import json
 import math
@@ -376,6 +377,30 @@ def _flat(fields):
     return [(k, v) for k, v in (fields or {}).items() if v is not None and not isinstance(v, (dict, list, tuple))]
 
 
+_KEY_BAD = re.compile(r"[^A-Za-z0-9_]")
+
+
+def _safe_key(k, max_len, taken):
+    """a field name made safe for a cloud schema (SCC sourceProperties keys, Sentinel columns): only [A-Za-z0-9_], a letter
+    first (else an f_ prefix), at most max_len characters; a name already taken gets _2, _3, ... so nothing is overwritten.
+    An empty name is skipped (None). The JavaScript port maps every name the same way."""
+    raw = _inert(k, 512)
+    if not raw:
+        return None
+    s = _KEY_BAD.sub("_", raw)
+    if not re.match(r"[A-Za-z]", s):
+        s = "f_" + s
+    s = s[:max_len]
+    c = s
+    for n in range(2, 10_000):
+        if c not in taken:
+            taken.add(c)
+            return c
+        suf = "_%d" % n
+        c = s[:max_len - len(suf)] + suf
+    return None
+
+
 def _check(v, pattern, name, what):
     if not isinstance(v, str) or not re.fullmatch(pattern, v):
         raise ValueError("%s: %s" % (name, what))
@@ -401,24 +426,89 @@ def _check_url(endpoint, name):
 
 def _make_poster():
     """POST with no proxy, certificate always verified, no redirect followed, response read up to 64 KiB.
-    Returns (status, bytes); every failure becomes an error that names the host only."""
+    Returns (status, bytes); every failure becomes an error that names the host only.
+    One overall deadline per request (connect, TLS, headers and body), as in the JavaScript port: urllib's timeout only
+    bounds each socket operation, so a timer shuts the socket down when the deadline passes and a slow drip cannot hold
+    the sender thread. The name lookup (DNS) runs before the socket exists and is not bounded by it."""
     ctx = ssl.create_default_context()
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, urllib.request.HTTPSHandler(context=ctx))
+    local = threading.local()
+
+    def kill(sock):
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def track(conn):
+        orig = conn._create_connection
+
+        def create(*a, **k):
+            sock = orig(*a, **k)
+            box = getattr(local, "box", None)
+            if box is not None:
+                with box["lock"]:
+                    box["sock"] = sock
+                    late = box["expired"]
+                if late:
+                    kill(sock)
+            return sock
+
+        conn._create_connection = create
+
+    class _Conn(http.client.HTTPConnection):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            track(self)
+
+    class _SConn(http.client.HTTPSConnection):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            track(self)
+
+    class _Http(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(_Conn, req)
+
+    class _Https(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(_SConn, req, context=self._context)
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _Http(), _Https(context=ctx))
 
     def post(url, where, headers, body, timeout):
+        box = {"lock": threading.Lock(), "sock": None, "expired": False}
+
+        def expire():
+            with box["lock"]:
+                box["expired"] = True
+                sock = box["sock"]
+            if sock is not None:
+                kill(sock)
+
+        late = _reason("timed out after %d ms (%s)" % (round(timeout * 1000), where))
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        local.box = box
+        timer = threading.Timer(timeout, expire)
+        timer.daemon = True
+        timer.start()
         try:
-            with opener.open(req, timeout=timeout) as res:
-                status, text = res.status, res.read(_BODY_CAP + 1)
-        except urllib.error.HTTPError as e:
-            status, text = e.code, b""
             try:
-                e.close()
+                with opener.open(req, timeout=timeout) as res:
+                    status, text = res.status, res.read(_BODY_CAP + 1)
+            except urllib.error.HTTPError as e:
+                status, text = e.code, b""
+                try:
+                    e.close()
+                except Exception:
+                    pass
             except Exception:
-                pass
-        except Exception:
-            raise _reason("request to %s failed" % where)
+                raise late if box["expired"] else _reason("request to %s failed" % where)
+            if box["expired"]:
+                raise late
+        finally:
+            timer.cancel()
+            local.box = None
         if len(text) > _BODY_CAP:
             raise _reason("response from %s too large" % where)
         return status, text
@@ -718,9 +808,11 @@ def create_google_scc_exporter(source, service_account=None, location="global", 
     tokens = _TokenCache(fetch_token)
 
     def finding(r):
-        props = {}
+        props, taken = {}, set()
         for k, v in _flat(r["fields"])[:50]:
-            props[_inert(k, 100)] = _inert(v, 1024) if isinstance(v, str) else v
+            c = _safe_key(k, 255, taken)
+            if c:
+                props[c] = _inert(v, 1024) if isinstance(v, str) else v
         cat = re.sub(r"[^A-Z0-9_]", "_", _print_us(r["fields"].get("type", "event"), 48, "EVENT").upper())
         return {"state": "ACTIVE", "resourceName": rname, "category": "XDEFEND_" + cat, "eventTime": _iso(r["ts"]),
                 "severity": _SCC_SEV.get(r["sev"], "LOW"), "findingClass": "THREAT", "description": _inert(r["msg"], 1024), "sourceProperties": props}
@@ -728,6 +820,7 @@ def create_google_scc_exporter(source, service_account=None, location="global", 
     def send(batch):
         deadline = time.monotonic() + timeout * 2
         tok = tokens.get()
+        refused, why = 0, None
         for i, r in enumerate(batch):
             try:
                 if time.monotonic() > deadline:
@@ -735,15 +828,24 @@ def create_google_scc_exporter(source, service_account=None, location="global", 
                 url = "%s?findingId=%s" % (findings_url, secrets.token_hex(16))
                 status, _ = post(url, where, {"Content-Type": "application/json", "Authorization": "Bearer " + tok},
                                  json.dumps(finding(r), separators=(",", ":")).encode(), timeout)
-                if status == 401:
-                    tokens.drop()
-                if not 200 <= status <= 299:
-                    raise _reason("HTTP %d from %s" % (status, where))
-            except Exception as e:  # the rest of this batch is dropped (never retried); what was created counts as sent
+            except Exception as e:  # network error or the batch deadline: this event and the rest are not sent (never retried)
                 if i == 0:
                     raise
-                return len(batch) - i, getattr(e, "xd_reason", None) or "error"
-        return None
+                return refused + len(batch) - i, getattr(e, "xd_reason", None) or "error"
+            if 200 <= status <= 299:
+                continue
+            if status == 401:
+                tokens.drop()
+            msg = "HTTP %d from %s" % (status, where)
+            if 400 <= status <= 499 and status not in (401, 403, 429):
+                # one event's 4xx (400, 404, 409, 413, ...) refuses that event only; the rest of the batch still goes
+                refused, why = refused + 1, msg
+                continue
+            # 401, 403, 429, 5xx or a redirect: stop; this event and the rest are not sent (never retried)
+            if i == 0:
+                raise _reason(msg)
+            return refused + len(batch) - i, msg
+        return (refused, why) if refused else None
 
     o["batch_size"] = min(20, _clamp(o.get("batch_size"), 1, 1000, 20))
     return _Exporter(name, "googlescc", send, o)
@@ -751,13 +853,15 @@ def create_google_scc_exporter(source, service_account=None, location="global", 
 
 # --- Microsoft Sentinel (Azure Monitor Logs Ingestion API) -----------------------------------------------------------
 _RESERVED_COLUMNS = {"TimeGenerated", "Severity", "Message"}
+_SENTINEL_MAX_BODY = 1_000_000
 
 
 def create_sentinel_exporter(endpoint, dcr_immutable_id=None, stream_name=None, tenant_id=None, client_id=None, client_secret=None,
                              authority=None, scope=None, timeout_ms=5000, **o):
     """Microsoft Sentinel through the Logs Ingestion API (POST {endpoint}/dataCollectionRules/{dcr}/streams/{stream}
     ?api-version=2023-01-01, a JSON array of records), token from the Microsoft Entra client-credentials flow
-    ({authority}/{tenant}/oauth2/v2.0/token). The client secret comes only from you. A batch over 1 MB is dropped."""
+    ({authority}/{tenant}/oauth2/v2.0/token). The client secret comes only from you. A batch is split into requests under
+    1 MB (the API limit); only a single record over 1 MB on its own is dropped, counted and told."""
     name = "sentinel exporter"
     origin, where = _check_url(endpoint, name)
     _check(dcr_immutable_id, r"dcr-[0-9a-f]{32}", name, "dcr_immutable_id must look like dcr-<32 hex>")
@@ -782,21 +886,49 @@ def create_sentinel_exporter(endpoint, dcr_immutable_id=None, stream_name=None, 
 
     def record(r):
         rec = {"TimeGenerated": _iso(r["ts"]), "Severity": r["sev"], "Message": _inert(r["msg"], 2048)}
+        taken = set(_RESERVED_COLUMNS)
         for k, v in _flat(r["fields"]):
-            c = re.sub(r"[^A-Za-z0-9_]", "_", _inert(k, 64))
-            if c and c not in _RESERVED_COLUMNS and c not in rec:
+            c = _safe_key(k, 45, taken)
+            if c:
                 rec[c] = _inert(v, 2048) if isinstance(v, str) else v
         return rec
 
     def send(batch):
-        body = json.dumps([record(r) for r in batch], separators=(",", ":")).encode()
-        if len(body) > 1_000_000:
-            raise _reason("batch over 1 MB (%s); lower batch_size" % where)
+        deadline = time.monotonic() + timeout * 2
+        # each record is serialised once; requests are cut from those same bytes, so the size checked is the size sent
+        refused, why, sent, cur, size, chunks = 0, None, 0, [], 2, []
+        for r in batch:
+            s = json.dumps(record(r), separators=(",", ":")).encode()
+            if len(s) + 2 > _SENTINEL_MAX_BODY:
+                refused, why = refused + 1, "a record over 1 MB was dropped (%s)" % where
+                continue
+            if cur and size + 1 + len(s) > _SENTINEL_MAX_BODY:
+                chunks.append(cur)
+                cur, size = [], 2
+            size += (1 if cur else 0) + len(s)
+            cur.append(s)
+        if cur:
+            chunks.append(cur)
+        if not chunks:
+            return (refused, why) if refused else None
         tok = tokens.get()
-        status, _ = post(target, where, {"Content-Type": "application/json", "Authorization": "Bearer " + tok}, body, timeout)
-        if status == 401:
-            tokens.drop()
-        if not 200 <= status <= 299:
-            raise _reason("HTTP %d from %s" % (status, where))
+        for i, chunk in enumerate(chunks):
+            err = None
+            try:
+                if time.monotonic() > deadline:
+                    raise _reason("batch deadline passed (%s)" % where)
+                status, _ = post(target, where, {"Content-Type": "application/json", "Authorization": "Bearer " + tok}, b"[" + b",".join(chunk) + b"]", timeout)
+                if status == 401:
+                    tokens.drop()
+                if not 200 <= status <= 299:
+                    err = _reason("HTTP %d from %s" % (status, where))
+            except Exception as e:
+                err = e
+            if err is not None:  # this request and the ones after it are not sent (never retried); earlier ones count as sent
+                if not sent and not refused:
+                    raise err
+                return refused + sum(len(c) for c in chunks[i:]), getattr(err, "xd_reason", None) or "error"
+            sent += len(chunk)
+        return (refused, why) if refused else None
 
     return _Exporter(name, "sentinel", send, o)

@@ -376,3 +376,182 @@ def test_cloud_tls_always_verified_and_env_proxy_ignored(monkeypatch):
     finally:
         proxied.close()
         shutil.rmtree(d, ignore_errors=True)
+
+
+# --- W13U-x1F (REVIEW-XD-PR133 items 1-3 + LOWs): strict local fakes that apply each service's published rule ----------
+import re as _re  # noqa: E402
+import socket as _socket  # noqa: E402
+
+SCC_KEY = _re.compile(r"[A-Za-z][A-Za-z0-9_]{0,254}")
+SENTINEL_COL = _re.compile(r"[A-Za-z][A-Za-z0-9_]{0,44}")
+KEY_TABLE_FIELDS = {"type": "probe", "identity.hash": "a" * 64, "_private": "v", "1st": "v", "a.b": "v", "a_b": "v", "x-y z": "v", "é": "v",
+                    "\U0001F642x": "v", "": "v", "k" * 300: "v", "Message": "v", "TimeGenerated": "v"}
+SCC_KEYS = ["type", "identity_hash", "f__private", "f_1st", "a_b", "a_b_2", "x_y_z", "f__", "f__x", "k" * 255, "Message", "TimeGenerated"]
+SENTINEL_KEYS = ["TimeGenerated", "Severity", "Message", "type", "identity_hash", "f__private", "f_1st", "a_b", "a_b_2", "x_y_z", "f__", "f__x",
+                 "k" * 45, "Message_2", "TimeGenerated_2"]
+
+
+def _strict_scc(h):
+    fd = json.loads(h["body"])
+    if any(not SCC_KEY.fullmatch(k) for k in fd.get("sourceProperties", {})):
+        return J(400, {"error": "Invalid property key"})
+    if "/poison" in fd["description"]:
+        return J(400, {"error": "poison"})
+    if "/ratelimit" in fd["description"]:
+        return J(429, {"error": "slow down"})
+    return J(200, {"name": "x"})
+
+
+def test_scc_strict_keys_one_refused_event_never_drops_the_rest():
+    d = tempfile.mkdtemp()
+    tok = Fake(lambda h: J(200, {"access_token": "ya29.T", "expires_in": 3600}))
+    scc = Fake(_strict_scc)
+    try:
+        errs = []
+        sa, _ = _sa(d)
+        x = create_google_scc_exporter("organizations/1/sources/2", sa, token_url=tok.base + "/token", endpoint=scc.base, flush_ms=10, on_error=lambda e: errs.append(str(e)))
+        for ev in (EV, dict(EV, path="/poison"), EV):
+            x.push(ev)
+        assert x.flush(10)
+        assert len(scc.hits) == 3 and json.loads(scc.hits[0]["body"])["sourceProperties"]["identity_hash"] == "a" * 64
+        assert x.stats == {"queued": 0, "sent": 2, "dropped": 0, "failed": 1}
+        for ev in (dict(EV, path="/poison"), EV, EV):
+            x.push(ev)
+        assert x.flush(10)
+        assert len(scc.hits) == 6, "a refused FIRST event does not throw the batch away"
+        assert x.stats == {"queued": 0, "sent": 4, "dropped": 0, "failed": 2}
+        for ev in (EV, dict(EV, path="/ratelimit"), EV, EV):
+            x.push(ev)
+        assert x.flush(10)
+        assert len(scc.hits) == 8, "a 429 stops the batch"
+        assert x.stats == {"queued": 0, "sent": 5, "dropped": 0, "failed": 5}
+        assert any(_re.search(r"3 of 4 event\(s\) not accepted \(HTTP 429", m) for m in errs), errs
+        x.close()
+    finally:
+        tok.close(); scc.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_one_key_normaliser_scc_and_sentinel():
+    d = tempfile.mkdtemp()
+    tok = Fake(lambda h: J(200, {"access_token": "T", "expires_in": 3600}))
+    scc = Fake(_strict_scc)
+    ing = Fake(lambda h: (400, {}, b"") if any(not SENTINEL_COL.fullmatch(k) for r in json.loads(h["body"]) for k in r) else (204, {}, b""))
+    try:
+        sa, _ = _sa(d)
+        fields = lambda ev: dict(KEY_TABLE_FIELDS)  # noqa: E731
+        x = create_google_scc_exporter("organizations/1/sources/2", sa, token_url=tok.base + "/token", endpoint=scc.base, flush_ms=10, fields=fields)
+        x.push(EV)
+        assert x.flush(10)
+        assert list(json.loads(scc.hits[0]["body"])["sourceProperties"]) == SCC_KEYS
+        assert x.stats["sent"] == 1
+        y = _sentinel(tok.base, ing.base, fields=fields)
+        y.push(EV)
+        assert y.flush(10)
+        rec = json.loads(ing.hits[0]["body"])[0]
+        assert list(rec) == SENTINEL_KEYS and rec["Message_2"] == "v"
+        assert y.stats["sent"] == 1
+        x.close(); y.close()
+    finally:
+        tok.close(); scc.close(); ing.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_sentinel_splits_under_1mb_drops_only_the_oversize_record():
+    tok = Fake(lambda h: J(200, {"access_token": "T", "expires_in": 3600}))
+    state = {"fail_at": 0}
+
+    def ing_handler(h):
+        if len(h["body"].encode()) > 1_000_000:
+            return 413, {}, b""
+        if state["fail_at"] and len(ing.hits) == state["fail_at"]:
+            return 500, {}, b""
+        return 204, {}, b""
+
+    ing = Fake(ing_handler)
+    try:
+        errs = []
+
+        def fields(ev):
+            if ev.get("big"):
+                return {"b%d" % i: "y" * 2048 for i in range(600)}
+            return dict({"n": ev["n"]}, **{"f%d" % i: "x" * 2000 for i in range(10)})
+
+        x = _sentinel(tok.base, ing.base, batch_size=1000, max_queue=2000, fields=fields, on_error=lambda e: errs.append(str(e)))
+        for n in range(1000):
+            x.push(dict(EV, big=True) if n == 500 else dict(EV, n=n))
+        assert x.flush(60)
+        assert len(ing.hits) >= 20
+        assert all(len(h["body"].encode()) <= 1_000_000 for h in ing.hits)
+        got = [r["n"] for h in ing.hits for r in json.loads(h["body"])]
+        assert got == [n for n in range(1000) if n != 500]
+        assert len(tok.hits) == 1
+        assert x.stats == {"queued": 0, "sent": 999, "dropped": 0, "failed": 1}
+        assert any("1 of 1000 event(s) not accepted" in m for m in errs), errs
+        before = len(ing.hits)
+        state["fail_at"] = before + 2
+        for n in range(1000):
+            x.push(dict(EV, n=n))
+        assert x.flush(60)
+        assert len(ing.hits) == before + 2
+        first = len(json.loads(ing.hits[before]["body"]))
+        assert x.stats == {"queued": 0, "sent": 999 + first, "dropped": 0, "failed": 1 + 1000 - first}
+        x.close()
+    finally:
+        tok.close(); ing.close()
+
+
+def test_rsa_key_under_2048_bits_refused():
+    d = tempfile.mkdtemp()
+    try:
+        if not shutil.which("openssl"):
+            pytest.skip("openssl not available")
+        k = os.path.join(d, "small.pem")
+        if subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:1024", "-out", k], capture_output=True).returncode != 0:
+            pytest.skip("openssl genpkey not available")
+        with pytest.raises(ValueError):
+            create_google_scc_exporter("organizations/1/sources/2", {"client_email": "xd@proj.iam.gserviceaccount.com", "private_key": open(k).read()})
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_one_overall_deadline_per_request_even_on_a_slow_drip():
+    """each byte arrives well inside the per-socket timeout, so only a whole-request deadline can stop it"""
+    srv = _socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    stop = threading.Event()
+
+    def drip():
+        c, _ = srv.accept()
+        try:
+            c.recv(65536)
+            c.sendall(b"HTTP/1.1 200 OK\r\n")
+            while not stop.is_set():
+                c.sendall(b"X")
+                time.sleep(0.1)
+        except OSError:
+            pass
+        finally:
+            c.close()
+
+    threading.Thread(target=drip, daemon=True).start()
+    out = {}
+
+    def call():
+        t0 = time.monotonic()
+        try:
+            X._make_poster()("http://127.0.0.1:%d/x" % port, "127.0.0.1:%d" % port, {}, b"{}", 1.0)
+            out["r"] = "returned"
+        except Exception as e:
+            out["r"] = getattr(e, "xd_reason", None) or repr(e)
+        out["t"] = time.monotonic() - t0
+
+    th = threading.Thread(target=call, daemon=True)
+    th.start()
+    th.join(4.0)
+    stop.set()
+    srv.close()
+    assert not th.is_alive(), "the request ran past its deadline"
+    assert out["t"] < 2.5 and "timed out after 1000 ms" in out["r"], out
