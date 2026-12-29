@@ -247,3 +247,38 @@ fn response_event_only_after_the_hook_succeeded() {
         }
     }
 }
+
+/// AUTO-SEC-W13M 22: a response event names only the verified identity the action used (quarantine:
+/// quarantine_identity's keyed hash); the telemetry event_identity (it may hash a client-sent, unverified id) never
+/// fills it. Other events keep event_identity.
+#[test]
+fn response_events_carry_only_the_verified_identity() {
+    let l = list();
+    let s = Seen::default();
+    let telemetry = token("telemetry");
+    let t2 = telemetry.clone();
+    let trap = Trap { on_rotate: Some(Arc::new(|_: &str, _: &ContainContext| Ok(()))), keys: HashMap::from([("c1".to_string(), "stripe-live".to_string())]), ..Default::default() };
+    let g = XDefend::new(Options {
+        contain: true,
+        trap: Some(trap),
+        event_identity: Some(Arc::new(move |_: &Info| Some(AvadIdentity { kind: "user".into(), hash: t2.clone(), hash_key_id: "k1".into() }))),
+        ..s.quarantining(Mode::Block, &l)
+    });
+    g.decide(&req("/v1/charges", &[("authorization", &format!("Bearer {}", CANARY))]));
+    let mut q = own_script("/admin-old");
+    q.ip = "198.51.100.8".into(); // a fresh address: the canary's address is already held by contain
+    g.decide(&q);
+    assert!(g.drain_contain(5000));
+    let all = s.events.lock().unwrap().clone();
+    let mut seen = std::collections::BTreeSet::new();
+    for e in &all {
+        seen.insert(format!("{}/{}", e.kind, e.action));
+        let h = e.identity.as_ref().map(|i| i.hash.clone());
+        match (e.kind.as_str(), e.action.as_str()) {
+            ("response", "identity_quarantine") => assert_eq!(h, Some(token(SESSION)), "quarantine names its own verified hash"),
+            ("response", a) => assert_eq!(h, None, "{} response event carries an identity the action did not use", a),
+            (k, a) => assert_eq!(h, Some(telemetry.clone()), "{}/{} event lost its event_identity", k, a),
+        }
+    }
+    assert!(seen.contains("response/key_rotate") && seen.contains("response/identity_quarantine") && seen.len() >= 3, "events seen {:?}", seen);
+}

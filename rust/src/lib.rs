@@ -883,7 +883,10 @@ impl XDefend {
             decoy_kind: None,
             decoy_location: None,
             report_path: if reporter::has_raw_param(&info.url) { Some(reporter::report_path(&info.url)) } else { None },
-            identity: if kind != "response_tripwire" { self.identity_for_event(info) } else { None },
+            // a "response" event (an action the guard took) names only the verified identity that action used, set by
+            // its caller (quarantine: quarantine_identity's keyed hash); the telemetry event_identity, which may hash a
+            // client-sent, unverified id, never fills it (AUTO-SEC-W13M 22)
+            identity: if kind != "response_tripwire" && kind != "response" { self.identity_for_event(info) } else { None },
             expires: None,
         }
     }
