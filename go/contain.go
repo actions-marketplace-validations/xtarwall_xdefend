@@ -268,6 +268,7 @@ func holdKey(kind, key string) string { return kind + "\x00" + key }
 type hookCall struct {
 	kind, key string
 	run       func() error
+	then      func() // run once the hook returned without an error (a response event); nil = nobody told
 }
 
 func containTable(m map[string]string) map[string]string {
@@ -496,6 +497,16 @@ func (c *containHooks) run(calls []hookCall) {
 				return true
 			}()
 			c.done(h.kind, h.key, ok, hold)
+			if ok && h.then != nil {
+				func() {
+					defer func() {
+						if e := recover(); e != nil {
+							c.onErr(fmt.Errorf("xdefend: response event: %v", e))
+						}
+					}()
+					h.then()
+				}()
+			}
 		}(h, hold, slot)
 	}
 }
@@ -637,9 +648,18 @@ func (g *Guard) containFor(reason string, info Info, decoyID, kind string, basic
 		Method: capRunes(info.Method, 16), Path: pathOf(info.URL), At: g.stamp()}
 	canary := kind == "canary"
 	var calls []hookCall
+	// told(action): the response event for that hook, its request fields read HERE on the request goroutine, sent only
+	// once the hook SUCCEEDED (a hook that failed or panicked took no action); nil when no OnEvent sink is set
+	told := func(action string) func() {
+		if g.onEvent == nil {
+			return nil
+		}
+		ev := g.buildEvent("response", action, "", "", info)
+		return func() { g.responseEvent(ev) }
+	}
 	if canary {
 		if ref := c.keys[decoyID]; ref != "" && c.take("rotate", ref) {
-			calls = append(calls, hookCall{"rotate", ref, func() error { return c.trap.OnRotate(ref, ctx) }})
+			calls = append(calls, hookCall{"rotate", ref, func() error { return c.trap.OnRotate(ref, ctx) }, told("key_rotate")})
 		}
 	}
 	host := ""
@@ -656,17 +676,17 @@ func (g *Guard) containFor(reason string, info Info, decoyID, kind string, basic
 		if wantIsolate || c.has("evict") {
 			if c.trap.Identify == nil {
 				if canary && wantIsolate && c.take("isolate", comp) {
-					calls = append(calls, hookCall{"isolate", comp, func() error { return c.trap.OnIsolate(comp, ctx) }})
+					calls = append(calls, hookCall{"isolate", comp, func() error { return c.trap.OnIsolate(comp, ctx) }, told("component_isolate")})
 				}
 			} else {
 				id := c.identity(info)
 				known := id.SessionID != "" || id.UserID != ""
 				if wantIsolate && (canary || known) && c.take("isolate", comp) {
-					calls = append(calls, hookCall{"isolate", comp, func() error { return c.trap.OnIsolate(comp, ctx) }})
+					calls = append(calls, hookCall{"isolate", comp, func() error { return c.trap.OnIsolate(comp, ctx) }, told("component_isolate")})
 				}
 				if known {
 					if k := identityKey(id); c.take("evict", k) {
-						calls = append(calls, hookCall{"evict", k, func() error { return c.trap.OnEvict(id, ctx) }})
+						calls = append(calls, hookCall{"evict", k, func() error { return c.trap.OnEvict(id, ctx) }, told("session_kill")})
 					}
 				}
 			}
@@ -728,7 +748,80 @@ func (g *Guard) HoneyRead(ref string, r *http.Request, ip string) (decoyID strin
 		g.onError(errBlockTableFull)
 	}
 	g.containFor("honey_record", info, id, "record", false)
+	if g.quarantineOn && g.Mode() == Block {
+		g.quarantineFor(info, "record", false)
+	}
 	return id, true
+}
+
+// responseEvent tells OnEvent about an action the guard took (AVAD 0.2 section 6 "an owner alert"), stamped now. It
+// may run on a contain hook's own goroutine (after the hook returned), so OnEvent must be safe for concurrent calls.
+func (g *Guard) responseEvent(ev Event) {
+	g.emit(func() Event {
+		ev.Timestamp = g.stamp()
+		return ev
+	})
+}
+
+// identityListHit: one of the IdentityOf tokens is on the shared list. Fails open (a panic = false, OnError told).
+func (g *Guard) identityListHit(tokens []string) (hit bool) {
+	if g.identityList == nil {
+		return false
+	}
+	defer func() {
+		if e := recover(); e != nil {
+			g.onError(fmt.Errorf("xdefend: IdentityList: %v", e))
+			hit = false
+		}
+	}()
+	for _, t := range tokens {
+		if t != "" && g.identityList.Has(t) {
+			return true
+		}
+	}
+	return false
+}
+
+// quarantineFor: QUARANTINE (block mode, Quarantine on): the keyed hash of THIS request (QuarantineIdentity) on the
+// shared list, after the same browser checks evict uses, then a response event naming the token and when the list
+// really lets go. Fails open: a panic or a bad shape = nothing added (OnError told); never changes the answer.
+func (g *Guard) quarantineFor(info Info, kind string, basic bool) {
+	defer func() {
+		if e := recover(); e != nil {
+			g.onError(fmt.Errorf("xdefend: quarantine: %v", e))
+		}
+	}()
+	host := ""
+	if info.Request != nil {
+		host = info.Request.Host
+	}
+	canary := kind == "canary"
+	if !sameOriginScript(info.Headers, host) &&
+		!(canary && !basic && !hdrPresent(info.Headers, "Cookie") && !browserMarked(info.Headers, host)) {
+		return
+	}
+	r := g.quarantineIdentity(info)
+	if r == nil {
+		return
+	}
+	if r.Kind == "" || r.HashKeyID == "" || !IsIdentityToken(r.Hash) {
+		g.onError(errors.New("live guard: QuarantineIdentity must return {Kind, Hash, HashKeyID} with Hash = 64 lower-case hex (a keyed HMAC-SHA-256 of a server-verified credential); nothing quarantined"))
+		return
+	}
+	if !g.identityList.AddFor(r.Hash, g.quarantineMs/1000) {
+		return
+	}
+	exp, ok := g.identityList.ExpiresAt(r.Hash)
+	if !ok {
+		exp = g.stamp() + g.quarantineMs
+	}
+	id := *r
+	g.emit(func() Event {
+		ev := g.buildEvent("response", "identity_quarantine", "", "", info)
+		ev.Expires = &exp
+		ev.Identity = &id
+		return ev
+	})
 }
 
 // Contain reports whether contain is on, and the tarpit's and the hooks' counters.

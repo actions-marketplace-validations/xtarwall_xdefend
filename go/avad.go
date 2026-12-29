@@ -13,6 +13,7 @@ package xdefend
 import (
 	"crypto/rand"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 )
@@ -81,6 +82,10 @@ func avadIdentityBlock(id *AvadIdentity) map[string]any {
 // avadPlacements: the closed canary location list (CanaryLocations), exported as the spec's optional decoy.placement.
 var avadPlacements = map[string]bool{"env_file": true, "client_bundle": true, "html_comment": true, "api_response": true, "db_row": true, "log_line": true, "config_repo": true, "ci_secret": true}
 
+// AvadResponses: the closed section 6 response list (AVAD 0.2). An action outside it goes out as
+// x-xtarwall.response_<name> (class context), never as a spec response it is not.
+var AvadResponses = []string{"session_kill", "key_rotate", "component_isolate", "identity_quarantine", "serve_decoys", "path_slam", "request_refuse", "source_refuse"}
+
 var avadDecoySignal = map[string]string{"route": "decoy.route_touched", "canary": "decoy.canary_used", "honey": "decoy.honey_read"}
 
 func avadSignal(ev Event) (string, string, map[string]any) {
@@ -110,6 +115,17 @@ func avadSignal(ev Event) (string, string, map[string]any) {
 		return "x-xtarwall.slam_blocked", "context", nil
 	case "identity_denied":
 		return "x-xtarwall.identity_denied", "context", nil
+	case "response":
+		for _, r := range AvadResponses {
+			if ev.Action == r {
+				return "response." + r, "response", nil
+			}
+		}
+		a := avadTypeRe.ReplaceAllString(AvadInert(ev.Action, AvadCaps["label"]), "")
+		if a == "" {
+			a = "unknown"
+		}
+		return "x-xtarwall.response_" + a, "context", nil
 	}
 	t := avadTypeRe.ReplaceAllString(AvadInert(ev.Type, AvadCaps["label"]), "")
 	if t == "" {
@@ -161,6 +177,15 @@ func ToAVAD(ev Event, opts *AvadOptions) map[string]any {
 	}
 	if decoy != nil {
 		out["decoy"] = decoy
+	}
+	if class == "response" {
+		// action.taken + action.mode (section 4.1, required for class response); the guard acts on its own ("auto");
+		// action.expires (optional) when the action has a time limit
+		act := map[string]any{"taken": ev.Action, "mode": "auto"}
+		if ev.Expires != nil && !math.IsNaN(*ev.Expires) && !math.IsInf(*ev.Expires, 0) {
+			act["expires"] = eventISO(*ev.Expires)
+		}
+		out["action"] = act
 	}
 	path := ev.Path
 	if ev.ReportPath != "" { // cut from the RAW target: no path parameter, never the decoded one
