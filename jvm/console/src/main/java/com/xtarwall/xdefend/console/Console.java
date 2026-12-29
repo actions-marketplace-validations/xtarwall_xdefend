@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -70,7 +71,7 @@ public final class Console implements Reporter, TrapReporter {
     static final int MAX_SOURCES = 5000, MAX_PER_NETWORK = 312, MAX_PER_WIDE = 500, MAX_TRAPS = 256;
     static final int EVENT_RETRIES = 3, TRAP_RETRIES = 3, TRAP_COUNT_LIMIT = 100000;
     static final int IP_MAX = 64, COUNTRY_MAX = 8, UA_MAX = 512, METHOD_MAX = 16, PATH_MAX = 512;
-    static final String[] FIELDS = {"mode", "disable", "block", "slam"};
+    static final String[] FIELDS = {"mode", "disable", "block", "slam", "rising"};
 
     /** Settings for {@link Console#Console(Settings)}: consoleUrl, orgId and tripKey are required. */
     public static final class Settings {
@@ -302,7 +303,10 @@ public final class Console implements Reporter, TrapReporter {
      * answer that carried it, checked and applied under one lock (two answers in flight are applied in their signed order;
      * the same signed second re-applies).
      */
-    int applyAnswer(Transport.Reply r) {
+    int applyAnswer(Transport.Reply r) { return applyAnswer(r, false); }
+
+    /** applyAnswer; pull = the answer to a pull (a verified pull answer without "rising" carries rising: [], no rules) */
+    int applyAnswer(Transport.Reply r, boolean pull) {
         if (r == null || r.body == null) return 0;
         List<String> vals = r.all(SIGNATURE_HEADER);
         if (vals.size() != 1 || vals.get(0) == null) return 0;
@@ -331,6 +335,10 @@ public final class Console implements Reporter, TrapReporter {
         @SuppressWarnings("unchecked")
         Map<String, Object> j = (Map<String, Object>) parsed;
         if (!org.equals(j.get("orgId"))) return 0;
+        if (pull && !j.containsKey("rising")) { // W13U-x5: a verified PULL answer without "rising" = no rising rules
+            j = new LinkedHashMap<>(j);
+            j.put("rising", new ArrayList<Object>());
+        }
         Reporter.Sink s;
         synchronized (mu) {
             s = sink;
@@ -367,7 +375,7 @@ public final class Console implements Reporter, TrapReporter {
             Transport.Reply r = transport.post(url, h, body, timeout, MAX_ANSWER);
             if (r == null) return 0;
             if (r.status == 200 && r.body != null) {
-                int a = applyAnswer(r);
+                int a = applyAnswer(r, onAnswer != null); // only the pull passes onAnswer
                 if (a != 0 && onAnswer != null) onAnswer.accept(a);
             }
             return r.status;
