@@ -74,32 +74,132 @@ public class FixRoundTests
         }
     }
 
+    // BodyReadSeconds is an idle limit: every chunk that arrives restarts it, so a steady body that takes longer than the limit
+    // in all is never cut, and a body that goes quiet for the whole limit is. Driven on the guard's own Reader with a manual
+    // clock and a body that hands over a chunk only when told, so no runner load can stretch a gap past the limit (the old
+    // Kestrel version slept 400 ms between chunks against a real 1 s timer and was answered 408 on a loaded runner).
+    // The Reader gets its idle source exactly as the guard builds it: created with the limit, the read token is its token.
     [Fact]
     public async Task SteadySlowBodyIsNeverCut()
     {
-        await using var k = await Kestrel.Start(o => o.Mode(Mode.Block).BodyReadSeconds(1));
-        using var c = new TcpClient();
-        await c.ConnectAsync(IPAddress.Loopback, k.Port);
-        var s = c.GetStream();
-        await s.WriteAsync(Kestrel.Raw("POST", "/body", new List<string[]> { new[] { "Content-Type", "text/plain" }, new[] { "Content-Length", "50" } }, null, false));
-        var body = new byte[50];
-        Array.Fill(body, (byte)'x');
-        for (int i = 0; i < 5; i++) // 2 s in all, 10 bytes every 400 ms: past a 1 s deadline, never idle for 1 s
+        var clock = new ManualClock();
+        using var idle = new CancellationTokenSource(TimeSpan.FromSeconds(1), clock);
+        var body = new ChunkBody();
+        var rd = new XDefend.Reader(body, false, idle.Token, CancellationToken.None, idle, 1000, 0, 0);
+        var buf = new byte[64];
+        int got = 0;
+        for (int i = 0; i < 5; i++) // 10 bytes every 400 ms: 2 s in all, past the 1 s limit, never quiet for 1 s
         {
-            await s.WriteAsync(body.AsMemory(i * 10, 10));
-            await Task.Delay(400);
+            var pending = rd.read(buf, got, buf.Length - got).AsTask();
+            clock.Advance(TimeSpan.FromMilliseconds(400));
+            Assert.False(idle.IsCancellationRequested);
+            body.Send(10);
+            got += await pending.WaitAsync(TimeSpan.FromSeconds(30));
         }
-        var answer = new byte[1024];
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        int n = await s.ReadAsync(answer, cts.Token);
-        string text = Encoding.ASCII.GetString(answer, 0, n);
-        Assert.StartsWith("HTTP/1.1 200", text, StringComparison.Ordinal);
-        if (!text.Contains("len=50;", StringComparison.Ordinal))
+        Assert.Equal(TimeSpan.FromMilliseconds(2000), clock.Now);
+        Assert.Equal(50, got);
+        Assert.False(rd.timedOut);
+        body.End();
+        Assert.Equal(0, await rd.read(buf, got, buf.Length - got).AsTask().WaitAsync(TimeSpan.FromSeconds(30)));
+        Assert.False(idle.IsCancellationRequested);
+    }
+
+    [Fact]
+    public async Task QuietBodyIsCutAtTheIdleLimitNotBefore()
+    {
+        var clock = new ManualClock();
+        using var idle = new CancellationTokenSource(TimeSpan.FromSeconds(1), clock);
+        var body = new ChunkBody();
+        var rd = new XDefend.Reader(body, false, idle.Token, CancellationToken.None, idle, 1000, 0, 0);
+        var buf = new byte[64];
+        var first = rd.read(buf, 0, buf.Length).AsTask();
+        clock.Advance(TimeSpan.FromMilliseconds(900));
+        body.Send(10);
+        Assert.Equal(10, await first.WaitAsync(TimeSpan.FromSeconds(30))); // restarted the window
+        var second = rd.read(buf, 10, buf.Length - 10).AsTask();
+        clock.Advance(TimeSpan.FromMilliseconds(999));
+        Assert.False(idle.IsCancellationRequested); // 1899 ms in all, but only 999 ms quiet
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        Assert.True(idle.IsCancellationRequested);
+        var e = await Assert.ThrowsAsync<IOException>(() => second.WaitAsync(TimeSpan.FromSeconds(30)));
+        Assert.Contains("not received in time", e.Message, StringComparison.Ordinal);
+        Assert.True(rd.timedOut);
+    }
+
+    /// <summary>a clock that moves only when told; its timers fire inside Advance</summary>
+    sealed class ManualClock : TimeProvider
+    {
+        readonly object gate = new object();
+        readonly List<Timer> timers = new List<Timer>();
+        internal TimeSpan Now { get; private set; }
+
+        public override ITimer CreateTimer(TimerCallback callback, object state, TimeSpan dueTime, TimeSpan period)
         {
-            int m = await s.ReadAsync(answer, cts.Token);
-            text += Encoding.ASCII.GetString(answer, 0, m);
+            var t = new Timer(this, callback, state);
+            lock (gate) timers.Add(t);
+            t.Change(dueTime, period);
+            return t;
         }
-        Assert.Contains("len=50;", text, StringComparison.Ordinal);
+
+        internal void Advance(TimeSpan by)
+        {
+            List<Timer> due;
+            lock (gate)
+            {
+                Now += by;
+                due = timers.FindAll(t => t.due != null && t.due <= Now);
+                foreach (var t in due) t.due = null; // one-shot: CancelAfter never sets a period
+            }
+            foreach (var t in due) t.callback(t.state);
+        }
+
+        internal sealed class Timer : ITimer
+        {
+            readonly ManualClock clock;
+            internal readonly TimerCallback callback;
+            internal readonly object state;
+            internal TimeSpan? due;
+
+            internal Timer(ManualClock c, TimerCallback cb, object st) { clock = c; callback = cb; state = st; }
+
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                lock (clock.gate) due = dueTime == Timeout.InfiniteTimeSpan ? null : clock.Now + dueTime;
+                return true;
+            }
+
+            public void Dispose() { lock (clock.gate) { due = null; clock.timers.Remove(this); } }
+
+            public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
+        }
+    }
+
+    /// <summary>a request body that hands over a chunk only when the test says so, and honours the read token</summary>
+    sealed class ChunkBody : Stream
+    {
+        readonly System.Threading.Channels.Channel<int> chunks = System.Threading.Channels.Channel.CreateUnbounded<int>();
+
+        internal void Send(int n) => Assert.True(chunks.Writer.TryWrite(n));
+        internal void End() => chunks.Writer.Complete();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+        {
+            if (!await chunks.Reader.WaitToReadAsync(ct).ConfigureAwait(false)) return 0;
+            Assert.True(chunks.Reader.TryRead(out int n));
+            buffer.Span.Slice(0, n).Fill((byte)'x');
+            return n;
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     // ---- gate-closer: a TOTAL minimum data rate, so a trickle that keeps restarting the idle window is still cut ---------
