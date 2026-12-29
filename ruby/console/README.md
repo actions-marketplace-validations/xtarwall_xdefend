@@ -58,3 +58,11 @@ The system resolver (`getaddrinfo`) takes no timeout, so each port's real behavi
   resolver blocks until the resolver returns. Bounded only with an asynchronous resolver.
 - **Ruby**: `Net::HTTP`'s `open_timeout` does not reliably interrupt `getaddrinfo` (Ruby 3.3 made name resolution
   interruptible; not tested here): a hung lookup can hold that sender thread until the resolver returns. NOT bounded.
+
+## Exporters: OTLP logs and syslog over TLS (opt-in, default OFF)
+
+`require "xdefend/console/exporters"`, then `x = XDefend::Console::Exporters.otlp(endpoint: "https://collector:4318/v1/logs")`
+or `XDefend::Console::Exporters.syslog(host: "siem.example")` (RFC 5424 over TLS, port 6514) and call `x.push(ev)` from
+`on_event`; `x.close` at shutdown. The same rules as the JavaScript exporters: a bounded queue that drops instead of
+blocking, redirects refused, no environment proxy, the certificate always verified (`ca_file` for a private CA), plain
+transport only to loopback, only allow-listed fields with the cut report path, and errors that name the host only.
