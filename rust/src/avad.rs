@@ -100,12 +100,22 @@ fn signal(ev: &Event) -> (String, &'static str, Option<(String, String)>) {
         }
         "slam_blocked" => ("x-xtarwall.slam_blocked".into(), "context", None),
         "identity_denied" => ("x-xtarwall.identity_denied".into(), "context", None),
+        // an action the guard started (AVAD 0.2 section 6, level 2/3): response.<action>, class response
+        "response" if AVAD_RESPONSES.contains(&ev.action.as_str()) => (format!("response.{}", ev.action), "response", None),
+        "response" => {
+            let a: String = avad_inert(&ev.action, CAP_LABEL).chars().filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_').collect();
+            (format!("x-xtarwall.response_{}", if a.is_empty() { "unknown" } else { &a }), "context", None)
+        }
         other => {
             let t: String = avad_inert(other, CAP_LABEL).chars().filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_').collect();
             (format!("x-xtarwall.{}", if t.is_empty() { "unknown" } else { &t }), "context", None)
         }
     }
 }
+
+/// The closed section 6 response list (AVAD 0.2). An action outside it goes out as x-xtarwall.response_<name> (class
+/// context), never as a spec response it is not.
+pub const AVAD_RESPONSES: [&str; 8] = ["session_kill", "key_rotate", "component_isolate", "identity_quarantine", "serve_decoys", "path_slam", "request_refuse", "source_refuse"];
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -161,6 +171,15 @@ pub fn to_avad(ev: &Event, opts: &AvadOptions) -> JsValue {
             }
         }
         out.push(("decoy".into(), JsValue::Obj(d)));
+    }
+    if class == "response" {
+        // action.taken + action.mode (section 4.1, required for class response); the guard acts on its own ("auto");
+        // action.expires (optional) when the action has a time limit
+        let mut act = vec![("taken".to_string(), s(&ev.action)), ("mode".into(), s("auto"))];
+        if let Some(x) = ev.expires.filter(|x| x.is_finite()) {
+            act.push(("expires".into(), JsValue::Str(iso(x))));
+        }
+        out.push(("action".into(), JsValue::Obj(act)));
     }
     // the raw-cut report_path wins (no path parameter); either way each segment is cut at its first ';' or '%3B'
     let from = ev.report_path.as_deref().unwrap_or(&ev.path);

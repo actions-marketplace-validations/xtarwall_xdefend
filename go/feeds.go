@@ -68,6 +68,9 @@ type Event struct {
 	// Identity: set only when Options.EventIdentity returned a well-formed keyed identity for this request (decoy,
 	// rule, slam and identity events; never a response tripwire). Read by ToAVAD (AVAD 0.2 section 4.2).
 	Identity *AvadIdentity `json:",omitempty"`
+	// Expires: on a "response" event for an action with a time limit (identity_quarantine) only, when the guard lets go
+	// (ms since the epoch); nil otherwise. ToAVAD exports it as action.expires, the feeds as the response expiry.
+	Expires *float64 `json:",omitempty"`
 
 	HasRuleID bool `json:",omitempty"` // omitempty: json.Marshal of a guard-built event stays as before
 	HasRef    bool `json:",omitempty"`
@@ -136,6 +139,9 @@ var (
 // FeedSeverity is the severity level for an event: a block is weightier than an observe; a decoy touch or a proved-path
 // slam is highest. Never above Low for an un-acted (observe) rule match — XDefend does not claim a match is real.
 func FeedSeverity(ev Event) string {
+	if ev.Type == "response" { // an action the guard took (AVAD 0.2 section 6 owner alert)
+		return "high"
+	}
 	if ev.Type == "response_tripwire" { // a refused leak is high, a delivered one medium, an unscannable body info (feeds.js)
 		switch ev.Action {
 		case "not_scannable", "late_write_refused": // late_write_refused: a write after done was dropped, nothing left
@@ -167,6 +173,16 @@ func DescribeFeedEvent(ev Event) string {
 	}
 	where := method + " " + path
 	switch ev.Type {
+	case "response":
+		act := responseAction(ev)
+		text, until := "", ""
+		if s, ok := responseText[act]; ok {
+			text = ": " + s
+		}
+		if x, ok := responseExpires(ev); ok {
+			until = " until " + eventISO(x)
+		}
+		return "Took response action " + act + text + until + " (" + where + ")."
 	case "decoy_hit":
 		ref := ev.Ref
 		if !ev.refSet() {
@@ -231,6 +247,56 @@ func DescribeFeedEvent(ev Event) string {
 	return verb + " rule " + rule + " (" + where + ", " + mode + " mode)."
 }
 
+// ---- response events ------------------------------------------------------------------------------------------------
+
+var responseText = map[string]string{"session_kill": "ended the session", "key_rotate": "rotated the exposed key",
+	"component_isolate": "isolated the component", "identity_quarantine": "quarantined the identity"}
+
+var responseNotActionRe = regexp.MustCompile(`[^A-Za-z0-9_.:\-]`)
+
+// responseAction: the action name with everything outside A-Z a-z 0-9 _ . : - dropped, at most 64 characters, "?"
+// when nothing is left.
+func responseAction(ev Event) string {
+	a := responseNotActionRe.ReplaceAllString(ev.Action, "")
+	if len(a) > 64 {
+		a = a[:64]
+	}
+	if a == "" {
+		return "?"
+	}
+	return a
+}
+
+// responseExpires: a time in years 1970-9999 (0 .. 253402300799999 ms, the plain ISO form every port writes the same).
+func responseExpires(ev Event) (float64, bool) {
+	if ev.Expires == nil {
+		return 0, false
+	}
+	x := *ev.Expires
+	if math.IsNaN(x) || math.IsInf(x, 0) || x < 0 || x > 253402300799999 {
+		return 0, false
+	}
+	return x, true
+}
+
+// responseIdentity: the keyed identity hash on a response event (64 lower-case hex only), else nil.
+func responseIdentity(ev Event) map[string]any {
+	i := ev.Identity
+	if i == nil || !avadHashRe.MatchString(i.Hash) {
+		return nil
+	}
+	out := map[string]any{"hash": i.Hash}
+	if i.Kind != "" {
+		out["kind"] = i.Kind
+	}
+	if i.HashKeyID != "" {
+		out["hash_key_id"] = i.HashKeyID
+	}
+	return out
+}
+
+func feedIsAlert(ev Event) bool { return ev.Action == "blocked" || ev.Type == "response" }
+
 // ---- helpers --------------------------------------------------------------------------------------------------------
 
 func eventMs(ev Event) float64 {
@@ -275,7 +341,7 @@ func ToOCSF(ev Event, opts FeedOptions) map[string]any {
 	sev := FeedSeverity(ev)
 	pr := opts.product()
 	t := eventMs(ev)
-	isAlert := ev.Action == "blocked"
+	isAlert := feedIsAlert(ev)
 	uid := eventUID(ev)
 	desc := DescribeFeedEvent(ev)
 
@@ -323,6 +389,14 @@ func ToOCSF(ev Event, opts FeedOptions) map[string]any {
 	}
 	if opts.RepoID != "" {
 		unmapped["repo"] = opts.RepoID
+	}
+	if ev.Type == "response" {
+		if x, ok := responseExpires(ev); ok {
+			unmapped["expires"] = x
+		}
+		if id := responseIdentity(ev); id != nil {
+			unmapped["identity"] = id
+		}
 	}
 
 	return map[string]any{
@@ -373,7 +447,7 @@ func ToOCSF(ev Event, opts FeedOptions) map[string]any {
 func ToECS(ev Event, opts FeedOptions) map[string]any {
 	sev := FeedSeverity(ev)
 	pr := opts.product()
-	isAlert := ev.Action == "blocked"
+	isAlert := feedIsAlert(ev)
 
 	kind, outcome, typ := "event", "unknown", "allowed"
 	if isAlert {
@@ -429,6 +503,16 @@ func ToECS(ev Event, opts FeedOptions) map[string]any {
 	out["source"] = source
 	if ev.UserAgent != "" {
 		out["user_agent"] = map[string]any{"original": ev.UserAgent}
+	}
+	if ev.Type == "response" { // its expiry and the keyed identity hash, in XDefend's own ECS field set
+		r := map[string]any{"action": responseAction(ev)}
+		if x, ok := responseExpires(ev); ok {
+			r["expires"] = eventISO(x)
+		}
+		if id := responseIdentity(ev); id != nil {
+			r["identity"] = id
+		}
+		out["xdefend"] = map[string]any{"response": r}
 	}
 	return out
 }
