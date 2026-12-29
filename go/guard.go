@@ -1148,6 +1148,22 @@ func (g *Guard) Decide(info Info) (d Decision) {
 		r = match(forcedRules)
 		forced = r != nil
 	}
+	// RISING block rules (W13U-x5): tried first, as a slammed rule is, so an earlier rule's observe-only match never
+	// hides them; they block in observe mode too (an org's allow-block choice), never with AllowBlock false
+	if r == nil && !blocking {
+		if rb := g.risingBlockIDs(st); len(rb) > 0 {
+			var rr []Rule
+			for _, x := range g.rules {
+				if rb[x.ID] {
+					rr = append(rr, x)
+				}
+			}
+			if len(rr) > 0 {
+				r = match(rr)
+				forced = r != nil
+			}
+		}
+	}
 	if r == nil {
 		r = match(rules)
 		if r == nil && isViews && bv.uninspectable && g.uninspectOn {
@@ -1187,6 +1203,14 @@ func (g *Guard) Decide(info Info) (d Decision) {
 		g.emit(func() Event { return g.buildEvent("rule_match", action, rid, "", info) })
 		if ctx0 != nil {
 			g.report(rid, action, info, ctx0)
+		}
+		// RISING tags (W13U-x5): one more event per rising rule that lists the matched rule, RuleID = the rising id
+		for _, tag := range risingTags(st, rid) {
+			tag := tag
+			g.emit(func() Event { return g.buildEvent("rule_match", action, tag, "", info) })
+			if ctx0 != nil {
+				g.report(tag, action, info, ctx0)
+			}
 		}
 	}
 	if forced || bodyRefused {

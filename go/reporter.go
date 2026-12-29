@@ -43,7 +43,7 @@ type TrapInfo struct {
 }
 
 // Sink is what a guard hands its Reporter, once, at New: the ONLY way to apply a console answer. Apply takes the
-// fields of an answer the reporter has already verified (decoded JSON: mode, disable, block, blockSeconds, slam) and
+// fields of an answer the reporter has already verified (decoded JSON: mode, disable, block, blockSeconds, slam, rising) and
 // is safe to call from any goroutine; OnError is the guard's OnError.
 type Sink struct {
 	Apply   func(answer map[string]any)
@@ -107,6 +107,8 @@ type consoleState struct {
 	mode  Mode            // "" = none yet (the local mode applies)
 	off   map[string]bool // the console toggles the org switched off
 	slams []SlamEntry     // the last verified slam list
+	// the rising rules of the last verified answer carrying "rising" (W13U-x5)
+	rising []RisingRule
 }
 
 type trapSeen struct {
@@ -350,7 +352,7 @@ func (g *Guard) applyConsole(j map[string]any) {
 	c.applyMu.Lock()
 	defer c.applyMu.Unlock()
 	old := c.state.Load()
-	ns := &consoleState{mode: old.mode, off: old.off, slams: old.slams}
+	ns := &consoleState{mode: old.mode, off: old.off, slams: old.slams, rising: old.rising}
 	if m, _ := j["mode"].(string); m == "observe" || m == "block" {
 		ns.mode = Mode(m)
 	}
@@ -398,10 +400,144 @@ func (g *Guard) applyConsole(j map[string]any) {
 		g.mu.Unlock()
 		ns.slams = lst
 	}
+	// RISING (W13U-x5), last so a bad value never stops the fields above: the list replaces the old one; anything that
+	// is not a list, or a panic while reading it, = no rules (never the old list)
+	if v, has := j["rising"]; has {
+		ns.rising = g.readRising(v)
+	}
 	c.state.Store(ns)
 	for _, s := range fresh {
 		g.trapEvent("rule_slammed", Info{}, s.Path, s.ID)
 	}
+}
+
+// ---- RISING rules (W13U-x5; guard.js parseRising, shared vectors conformance/rising-cases.json) ------------------
+// The console's signed pull carries "rising": [{"id": "g2.v1.<slug>", "match": [rule ids], "action": ...}]. A rule TAGS a
+// match of a listed rule (one more event, RuleID = the rising id, same action); action "block" (exactly) also blocks it
+// in observe mode, never with AllowBlock false. Not a list (or a pull answer without it) = no rules.
+
+// RisingRule is one rising rule in force (Guard.Rising). Action is "block" or "observe".
+type RisingRule struct {
+	ID     string
+	Match  []string
+	Action string
+}
+
+// RisingMax is the most rising rules a guard keeps from one answer.
+const RisingMax = 64
+
+// RisingIDRe is the brain's rising rule id pattern (an id over 64 characters is ignored too).
+var RisingIDRe = regexp.MustCompile(`^g2\.v1\.[a-z0-9](?:[a-z0-9-]{0,78}[a-z0-9])?$`)
+
+// ParseRising bounds the rising list of a verified console answer again; nil (no rules) for anything that is not a list.
+func ParseRising(v any) []RisingRule {
+	list, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	if len(list) > RisingMax {
+		list = list[:RisingMax]
+	}
+	var out []RisingRule
+	seen := map[string]bool{}
+	for _, x := range list {
+		r, ok := x.(map[string]any)
+		if !ok {
+			continue
+		}
+		id, ok := r["id"].(string)
+		if !ok || len(id) > 64 || !RisingIDRe.MatchString(id) || seen[id] {
+			continue
+		}
+		ms, ok := r["match"].([]any)
+		if !ok {
+			continue
+		}
+		if len(ms) > len(allRules)*2 {
+			ms = ms[:len(allRules)*2]
+		}
+		var match []string
+		for _, m := range ms {
+			s, ok := m.(string)
+			if !ok || !knownRule(s) || containsStr(match, s) {
+				continue
+			}
+			match = append(match, s)
+		}
+		if len(match) == 0 {
+			continue
+		}
+		seen[id] = true
+		action := "observe"
+		if a, _ := r["action"].(string); a == "block" {
+			action = "block"
+		}
+		out = append(out, RisingRule{ID: id, Match: match, Action: action})
+	}
+	return out
+}
+
+func containsStr(l []string, s string) bool {
+	for _, x := range l {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+// readRising is ParseRising for applyConsole: a panic while reading = no rules (never the old list), told to OnError.
+func (g *Guard) readRising(v any) (out []RisingRule) {
+	defer func() {
+		if e := recover(); e != nil {
+			out = nil
+			g.onError(errors.New("live guard: reading the rising rules: " + toString(e)))
+		}
+	}()
+	return ParseRising(v)
+}
+
+// Rising is the rising rules in force (W13U-x5), a copy.
+func (g *Guard) Rising() []RisingRule {
+	st := g.console.state.Load()
+	out := []RisingRule{}
+	if st == nil {
+		return out
+	}
+	for _, x := range st.rising {
+		out = append(out, RisingRule{ID: x.ID, Match: append([]string{}, x.Match...), Action: x.Action})
+	}
+	return out
+}
+
+// risingTags: the rising rule ids that tag a match of rule id.
+func risingTags(st *consoleState, id string) []string {
+	var out []string
+	for _, x := range st.rising {
+		if containsStr(x.Match, id) {
+			out = append(out, x.ID)
+		}
+	}
+	return out
+}
+
+// risingBlockIDs: the rule ids a rising "block" rule covers (none while AllowBlock is false: then rising rules only tag).
+func (g *Guard) risingBlockIDs(st *consoleState) map[string]bool {
+	if !g.allowBlock || len(st.rising) == 0 {
+		return nil
+	}
+	var s map[string]bool
+	for _, x := range st.rising {
+		if x.Action == "block" {
+			if s == nil {
+				s = map[string]bool{}
+			}
+			for _, m := range x.Match {
+				s[m] = true
+			}
+		}
+	}
+	return s
 }
 
 func (g *Guard) activeSlams(st *consoleState) []SlamEntry {

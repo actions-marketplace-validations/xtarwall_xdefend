@@ -979,7 +979,7 @@ func TestFreshnessPerFieldOlderPullStillAppliesUncarriedFields(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	want := []string{`{"block":["198.51.100.1"],"blockSeconds":60}`, `{"mode":"block","slam":[]}`}
+	want := []string{`{"block":["198.51.100.1"],"blockSeconds":60}`, `{"mode":"block","rising":[],"slam":[]}`} // W13U-x5: a rising-less pull carries rising: []
 	if len(applied) != 2 || applied[0] != want[0] || applied[1] != want[1] {
 		t.Fatalf("applied %v, want %v", applied, want)
 	}
