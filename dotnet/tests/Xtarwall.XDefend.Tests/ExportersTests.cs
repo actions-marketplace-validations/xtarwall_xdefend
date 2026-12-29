@@ -118,7 +118,10 @@ public class ExportersTests
     }
 
     /// <summary>a throwaway self-signed certificate for 127.0.0.1 (IP SAN only), made in memory</summary>
-    static X509Certificate2 SelfSigned()
+    static X509Certificate2 SelfSigned() => SelfSigned(null);
+
+    /// <summary>the same, with an extended key usage list when one is given (e.g. client-only)</summary>
+    static X509Certificate2 SelfSigned(OidCollection eku)
     {
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var req = new CertificateRequest("CN=xdefend-test", key, HashAlgorithmName.SHA256);
@@ -126,6 +129,7 @@ public class ExportersTests
         san.AddIpAddress(IPAddress.Loopback);
         req.CertificateExtensions.Add(san.Build());
         req.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+        if (eku != null) req.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(eku, false));
         using var cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddDays(1));
 #pragma warning disable SYSLIB0057
         return new X509Certificate2(cert.Export(X509ContentType.Pfx));
@@ -254,6 +258,20 @@ public class ExportersTests
         // the private CA never reached the system trust: a plain client still refuses that server
         using var plain = new System.Net.Http.HttpClient(new System.Net.Http.SocketsHttpHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(3) };
         Assert.ThrowsAny<Exception>(() => plain.Send(new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, Url("127.0.0.1"))));
+    }
+
+    [Fact]
+    public void OtlpPrivateCaRefusesACertificateNotIssuedForServers()
+    {
+        using var cert = SelfSigned(new OidCollection { new Oid("1.3.6.1.5.5.7.3.2") }); // clientAuth only, right name
+        using var srv = new FakeHttp { Cert = cert, Status = 204 };
+        using (var x = Exporters.Otlp(new OtlpExporterOptions { Endpoint = "https://127.0.0.1:" + srv.Port + "/v1/logs", CaCertificates = Ca(cert), OnError = Err }))
+        {
+            x.Push(Ev());
+            x.Flush();
+            Assert.Equal(1, x.Stats.Failed);
+        }
+        Assert.Empty(srv.Hits);
     }
 
     static List<string> Frames(byte[] buf)

@@ -7,6 +7,7 @@ using System.Net.Http;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -397,7 +398,7 @@ public static class Exporters
     }
 
     /// <summary>a server certificate check: the system roots, or ONLY the private CA (a chain built against that CA as a
-    /// custom root, never the system store); a name mismatch or a missing certificate always fails</summary>
+    /// custom root, never the system store); a name mismatch, a missing certificate or a certificate not issued for servers (no serverAuth) always fails</summary>
     internal static RemoteCertificateValidationCallback Verify(X509Certificate2Collection ca)
     {
         if (ca == null || ca.Count == 0) return null; // the platform default: errors must be None
@@ -408,6 +409,7 @@ public static class Exporters
             c.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
             c.ChainPolicy.CustomTrustStore.AddRange(ca);
             c.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+            c.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.1")); // serverAuth: a client-only certificate from the CA is refused
             if (chain != null) foreach (X509ChainElement el in chain.ChainElements) c.ChainPolicy.ExtraStore.Add(el.Certificate);
             using var leaf = new X509Certificate2(cert);
             return c.Build(leaf);
