@@ -183,6 +183,14 @@ final class XE
     }
 }
 
+// the collector-down state goes to a fresh folder per run: never APCu, never a stale file from an earlier run on a reused port
+Exporters::$stateDir = sys_get_temp_dir() . '/xde-state-' . bin2hex(random_bytes(4));
+mkdir(Exporters::$stateDir, 0700);
+register_shutdown_function(static function (): void {
+    array_map('unlink', glob(Exporters::$stateDir . '/*') ?: []);
+    @rmdir(Exporters::$stateDir);
+});
+
 T::test('console exporters: syslog bytes are the JavaScript golden (the 4 Go assertions, surrogate cut, emoji SD name, numbers, invalid byte)', static function (): void {
     $h = str_repeat('a', 64);
     $m = Exporters::formatSyslog(['ts' => 1767000000000, 'sev' => 'high', 'msg' => "line\nbreak", 'fields' => ['type' => 'response', 'path' => '/a"b]c\\', 'identity.hash' => $h]],
@@ -405,7 +413,7 @@ T::test('console exporters: syslog TLS with a private CA: framed bytes arrive; w
     }
     $c = XE::certs();
     [$port, $log] = XE::tlsServer('raw', 'srv');
-    $mk = static fn (array $o) => Exporters::syslog($o + ['host' => '127.0.0.1', 'port' => $port, 'servername' => 'localhost', 'caFile' => $c['ca'], 'timeoutMs' => 3000, 'onError' => XE::onError()]);
+    $mk = static fn (array $o) => Exporters::syslog($o + ['host' => '127.0.0.1', 'port' => $port, 'servername' => 'localhost', 'caFile' => $c['ca'], 'timeoutMs' => 3000, 'onError' => XE::onError(), 'backoffMs' => 0]);
     $x = $mk([]);
     $x->push(XE::EV);
     $x->push(['type' => 'decoy_hit', 'path' => '/wp-admin']);
@@ -415,7 +423,7 @@ T::test('console exporters: syslog TLS with a private CA: framed bytes arrive; w
     T::eq(2, count($f));
     T::ok(str_contains($f[1], ' decoy_hit [xdefend@32473 type="decoy_hit" path="/wp-admin"] '));
     foreach (['wrong name' => ['servername' => 'other.example'], 'default trust (no caFile)' => ['caFile' => null]] as $why => $o) {
-        $y = isset($o['servername']) ? $mk($o) : Exporters::syslog(['host' => '127.0.0.1', 'port' => $port, 'servername' => 'localhost', 'timeoutMs' => 3000, 'onError' => XE::onError()]);
+        $y = isset($o['servername']) ? $mk($o) : Exporters::syslog(['host' => '127.0.0.1', 'port' => $port, 'servername' => 'localhost', 'timeoutMs' => 3000, 'onError' => XE::onError(), 'backoffMs' => 0]);
         $y->push(XE::EV);
         $y->flush();
         T::eq(1, $y->stats()['failed'], $why);
@@ -439,7 +447,7 @@ T::test('console exporters: OTLP posts OTLP JSON to a loopback collector: no env
     }
     $base = Loop::base();
     $hp = substr($base, 7);
-    $mk = static fn (string $p, array $o = []) => Exporters::otlp($o + ['endpoint' => $base . $p, 'headers' => ['Authorization' => 'Bearer TOKEN-1'], 'serviceName' => 'shop', 'timeoutMs' => 3000, 'onError' => XE::onError()]);
+    $mk = static fn (string $p, array $o = []) => Exporters::otlp($o + ['endpoint' => $base . $p, 'headers' => ['Authorization' => 'Bearer TOKEN-1'], 'serviceName' => 'shop', 'timeoutMs' => 3000, 'onError' => XE::onError(), 'backoffMs' => 0]); // one endpoint fails on purpose many times
     $old = getenv('http_proxy');
     putenv('http_proxy=http://127.0.0.1:1');
     try {
@@ -507,4 +515,165 @@ T::test('console exporters: OTLP over https with a private CA; default trust and
     $z->push(XE::EV);
     $z->flush();
     T::eq(1, $z->stats()['failed'], 'a clientAuth-only leaf is refused (serverAuth required)');
+});
+
+T::test('console exporters: a failed send marks the collector down for every worker: the next exporter drops at once without connecting, doubles, one retry after the backoff, a send that works clears it', static function (): void {
+    [$srv, $port] = XE::listen();
+    fclose($srv); // nothing listens: the first send fails
+    $now = 1767000000000;
+    $mk = static function () use (&$now, $port) {
+        return Exporters::syslog(['host' => '127.0.0.1', 'port' => $port, 'tls' => false, 'timeoutMs' => 2000, 'onError' => XE::onError(),
+            'nowMs' => static function () use (&$now): int {
+                return $now;
+            }]);
+    };
+    $a = $mk();
+    $a->push(XE::EV);
+    $a->flush();
+    T::eq(1, $a->stats()['failed'], 'the first send fails (connection refused)');
+    $srv = stream_socket_server('tcp://127.0.0.1:' . $port, $en, $es);
+    T::ok(is_resource($srv), 'the port listens again');
+    $b = $mk(); // the next request (another FPM worker): same destination
+    $b->push(XE::EV);
+    $b->push(XE::EV);
+    $b->flush();
+    T::ok(XE::take($srv, 0.3) === null, 'no connection while the collector is marked down');
+    T::eq(['queued' => 0, 'sent' => 0, 'dropped' => 0, 'failed' => 2], $b->stats());
+    T::ok(str_contains(XE::$errors[0] ?? '', '127.0.0.1:' . $port . ' is marked down') && str_contains(XE::$errors[0], 'next try in about 30 s'), XE::$errors[0] ?? 'no error');
+    $b->close();
+    T::eq(2, $b->stats()['failed'], 'close does not count them again');
+    // the backoff ends, the retry fails: the next wait doubles
+    $now += 30001;
+    fclose($srv);
+    $e = $mk();
+    $e->push(XE::EV);
+    $e->flush();
+    T::eq(1, $e->stats()['failed']);
+    T::ok(!str_contains(XE::$errors[0] ?? '', 'marked down'), 'the retry really tried: ' . (XE::$errors[0] ?? ''));
+    $f = $mk();
+    $f->push(XE::EV);
+    $f->flush();
+    T::ok(str_contains(XE::$errors[0] ?? '', 'next try in about 60 s'), XE::$errors[0] ?? 'no error');
+    // the backoff ends again and the collector is back: the retry sends and clears the mark
+    $now += 60001;
+    $srv = stream_socket_server('tcp://127.0.0.1:' . $port, $en, $es);
+    $c = $mk();
+    $c->push(['type' => 'retry-event']);
+    $c->flush();
+    T::eq(1, $c->stats()['sent'], implode(' | ', XE::$errors));
+    T::ok(str_contains((string) XE::take($srv), 'retry-event'));
+    $g = $mk();
+    $g->push(['type' => 'after-clear']);
+    $g->flush();
+    T::ok(str_contains((string) XE::take($srv), 'after-clear'), 'cleared: the next exporter sends at once');
+    // backoffMs 0 turns it off; state that is not ours (group or world readable) is ignored
+    fclose($srv);
+    $h = Exporters::syslog(['host' => '127.0.0.1', 'port' => $port, 'tls' => false, 'backoffMs' => 0, 'onError' => XE::onError()]);
+    $h->push(XE::EV);
+    $h->flush();
+    $h->push(XE::EV);
+    $h->flush();
+    T::ok(!str_contains(implode(' | ', XE::$errors), 'marked down'), 'backoffMs 0: every flush tries');
+    $state = Exporters::$stateDir . '/xdefend-exporter-' . substr(hash('sha256', 'syslog|127.0.0.1:' . $port), 0, 32) . '.state';
+    $files = glob($state . '*') ?: [];
+    T::eq(0, count($files), 'nothing stored with backoffMs 0 or after a clear');
+    $x = $mk();
+    $x->push(XE::EV);
+    $x->flush(); // marks down
+    $files = glob($state . '*') ?: [];
+    T::eq(1, count($files), 'one state file, no temp file left');
+    T::eq(0600, fileperms($files[0]) & 0777, 'the state file is 0600');
+    chmod($files[0], 0644);
+    $srv = stream_socket_server('tcp://127.0.0.1:' . $port, $en, $es);
+    $y = $mk();
+    $y->push(['type' => 'foreign-state-ignored']);
+    $y->flush();
+    T::ok(str_contains((string) XE::take($srv), 'foreign-state-ignored'), 'a state file others can read or write is ignored (send)');
+    fclose($srv);
+});
+
+T::test('console exporters: the collector-down mark is shared through APCu when it is enabled', static function (): void {
+    if (!(function_exists('apcu_enabled') && apcu_enabled())) {
+        if (getenv('XDEFEND_REQUIRE_APCU') === '1') {
+            throw new \RuntimeException('XDEFEND_REQUIRE_APCU=1 but APCu is not enabled');
+        }
+        echo "     skipped (APCu not enabled)\n";
+        return;
+    }
+    $dir = Exporters::$stateDir;
+    Exporters::$stateDir = null;
+    try {
+        [$srv, $port] = XE::listen();
+        fclose($srv);
+        $a = Exporters::syslog(['host' => '127.0.0.1', 'port' => $port, 'tls' => false, 'onError' => XE::onError()]);
+        $a->push(XE::EV);
+        $a->flush();
+        $srv = stream_socket_server('tcp://127.0.0.1:' . $port, $en, $es);
+        $b = Exporters::syslog(['host' => '127.0.0.1', 'port' => $port, 'tls' => false, 'onError' => XE::onError()]);
+        $b->push(XE::EV);
+        $b->flush();
+        T::ok(XE::take($srv, 0.3) === null, 'no connection while marked down (APCu)');
+        T::ok(str_contains(XE::$errors[0] ?? '', 'is marked down'), XE::$errors[0] ?? 'no error');
+        T::eq(0, count(glob(sys_get_temp_dir() . '/xdefend-exporter-' . substr(hash('sha256', 'syslog|127.0.0.1:' . $port), 0, 32) . '.state*') ?: []), 'no file when APCu is enabled');
+        fclose($srv);
+    } finally {
+        Exporters::$stateDir = $dir;
+    }
+});
+
+T::test('console exporters: a push after close or after the shutdown flush is counted as dropped and told', static function (): void {
+    [$srv, $port] = XE::listen();
+    $x = Exporters::syslog(['host' => '127.0.0.1', 'port' => $port, 'tls' => false, 'onError' => XE::onError()]);
+    $x->close();
+    T::ok(!$x->push(XE::EV));
+    T::eq(1, $x->stats()['dropped']);
+    T::ok(str_contains(XE::$errors[0] ?? '', 'after close'), XE::$errors[0] ?? 'no error');
+    $y = Exporters::syslog(['host' => '127.0.0.1', 'port' => $port, 'tls' => false, 'onError' => XE::onError()]);
+    $y->shutdown(); // nothing queued at shutdown; then PHP's final output flush raises a 'response' event
+    T::ok(!$y->push(['type' => 'response']));
+    T::eq(1, $y->stats()['dropped']);
+    fclose($srv);
+});
+
+T::test('console exporters: OTLP checks the one deadline per record while formatting a batch', static function (): void {
+    $b = [['ts' => 1767000000000, 'sev' => 'low', 'fields' => ['type' => 'x'], 'msg' => 'm']];
+    $threw = null;
+    try {
+        Exporters::otlpBody($b, 's', hrtime(true) - 1, '127.0.0.1:4318');
+    } catch (\RuntimeException $e) {
+        $threw = $e;
+    }
+    T::ok($threw !== null && $threw->getCode() === \XDefend\Console\Exporter::OWN && str_contains($threw->getMessage(), 'timed out (127.0.0.1:4318)'), 'a passed deadline stops the formatting');
+    T::ok(str_contains(Exporters::otlpBody($b, 's'), '"logRecords"'), 'no deadline: formats');
+});
+
+T::test('console exporters: syslog caFile REPLACES the trust: the openssl.capath ini folder is not loaded next to it', static function (): void {
+    if (!XE::needs('openssl')) {
+        return;
+    }
+    $c = XE::certs();
+    $dir = $c['dir'] . '-capath';
+    @mkdir($dir, 0700);
+    copy($c['ca'], $dir . '/' . openssl_x509_parse((string) file_get_contents($c['ca']))['hash'] . '.0');
+    register_shutdown_function(static function () use ($dir): void {
+        array_map('unlink', glob($dir . '/*') ?: []);
+        @rmdir($dir);
+    });
+    [$port] = XE::tlsServer('raw', 'srv');
+    $run = static function (string $ca) use ($dir, $port): string {
+        $code = 'require $argv[1] . "/../../src/autoload.php"; require $argv[1] . "/../src/autoload.php";'
+            . ' $o = ["host" => "127.0.0.1", "port" => (int) $argv[2], "servername" => "localhost", "timeoutMs" => 3000, "backoffMs" => 0];'
+            . ' if ($argv[3] !== "-") { $o["caFile"] = $argv[3]; }'
+            . ' $x = XDefend\Console\Exporters::syslog($o); $x->push(["type" => "t"]); $x->flush(); echo json_encode($x->stats());';
+        $p = proc_open([PHP_BINARY, '-d', 'openssl.capath=' . $dir, '-r', $code, '--', __DIR__, (string) $port, $ca],
+            [['file', '/dev/null', 'r'], ['pipe', 'w'], ['file', '/dev/null', 'w']], $pipes);
+        $out = (string) stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+        proc_close($p);
+        return $out;
+    };
+    $ctl = $run('-');
+    T::ok(str_contains($ctl, '"sent":1'), 'control: the ini folder alone is trusted, so it was loaded: ' . $ctl);
+    $out = $run($c['cli']);
+    T::ok(str_contains($out, '"failed":1'), 'caFile given (a certificate that is not the CA): the ini folder is not trusted next to it: ' . $out);
 });

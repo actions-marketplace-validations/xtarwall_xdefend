@@ -237,6 +237,7 @@ jobs:
           php -r 'echo "apcu ", phpversion("apcu"), " enabled=", var_export(function_exists("apcu_enabled") && apcu_enabled(), true), PHP_EOL;'
           XDEFEND_REQUIRE_APCU=1 php tests/run.php "shared state"
           XDEFEND_REQUIRE_APCU=1 php tests/run.php
+          XDEFEND_REQUIRE_APCU=1 php console/tests/run.php "collector-down mark is shared through APCu"
 
 
   ruby:

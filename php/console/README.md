@@ -27,16 +27,26 @@ $guard = XDefend\XDefend::create(['onEvent' => static function (array $ev) use (
 
 - **OTLP/HTTP JSON logs** (needs ext-curl): POST to the exact endpoint, https only (plain http only to localhost,
   127.0.0.1 or [::1]). No proxy from the environment, no redirect, certificate and name always verified (`caFile` for a
-  private CA) and the answer body is never read.
+  private CA; it then replaces the trusted CAs for that request) and the answer body is never read.
 - **syslog RFC 5424 over TLS** (needs ext-openssl; RFC 5425 octet counting, port 6514): certificate, name and the
-  serverAuth purpose are always verified. `caFile` is trusted for that connection only and never joins the default
-  trust. Plain TCP (`'tls' => false`) only to loopback.
+  serverAuth purpose are always verified. `caFile` replaces the trusted CAs for that connection (no system store and no
+  `openssl.capath` folder next to it) and never joins the default trust. Plain TCP (`'tls' => false`) only to loopback.
 - **Fail closed**: without the extension it needs, an exporter refuses to construct with a clear error. It never falls
   back to plaintext.
 - **Never blocks the request**: `push()` only queues (bounded by `maxQueue`, default 1000; a full queue drops the new
   event and tells `onError` at most once a second). Sending happens in `flush()`, `close()` or at shutdown (after the
-  response under PHP-FPM). One flush runs under ONE deadline (`timeoutMs`, default 5000) over every connect, handshake,
+  response under PHP-FPM and LiteSpeed; mod_php and other SAPIs hold the response until that flush ends, up to
+  `timeoutMs`, so call `flush()` yourself where that matters). One flush runs under ONE deadline (`timeoutMs`, default 5000) over every connect, handshake,
   write and close. A failed batch is dropped and counted, never retried. `stats()` gives queued, sent, dropped and failed.
+- **Collector down (read this under PHP-FPM)**: each request sends its own events at shutdown, so a dead collector
+  would hold every worker that pushed an event for up to `timeoutMs` (twice with both exporters), and attackers can
+  trigger events. After a failed send the exporter marks that host down for every worker (APCu when it is enabled,
+  else a 0600 file in the temp dir) and drops events at once, counted as failed and told to `onError`, for
+  `backoffMs` (default 30000, doubling per failure up to 5 minutes; 0 turns it off). Then one worker retries and a
+  send that works clears the mark. Under FPM also set a lower `timeoutMs` (about 1000).
+- **Late events are counted**: a push after `close()` or after the shutdown flush is dropped and counted. On SAPIs
+  other than FPM, a `response` event raised by PHP's final output flush comes after the shutdown flush and is dropped
+  this way.
 - **Long-running servers** (RoadRunner, Swoole, a CLI worker): PHP has no timer and shutdown never comes, so call
   `flush()` after each request or on your own timer. Otherwise the queue fills and drops.
 - **Fork safe**: after a fork the child drops the queue it inherited and sends only its own events. No socket outlives
@@ -45,7 +55,8 @@ $guard = XDefend\XDefend::create(['onEvent' => static function (array $ev) use (
   identity.hash). Pass `describe`, `severity` and `fields` callables for your own shapes; they see the path cut from the
   raw target (`reportPath`). Errors name the host only.
 - The syslog bytes are the JavaScript exporter's, byte for byte (tested against `console/exporters.js` with node).
-  The host name is looked up by the system resolver, which takes no timeout.
+  The host name is looked up by the system resolver, which takes no timeout: DNS is not covered by `timeoutMs`. Use an
+  IP address or a local resolver for a hard bound.
 
 ## A hung DNS lookup and the whole-call deadline, per port
 

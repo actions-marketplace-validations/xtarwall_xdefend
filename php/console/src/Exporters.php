@@ -15,17 +15,22 @@ namespace XDefend\Console;
  * OTLP/HTTP JSON logs: POST to the exact endpoint (https; plain http only to localhost, 127.0.0.1 or [::1]), no proxy
  * from the environment, no redirect, certificate and name always verified (caFile for a private CA), the response body
  * never read (the transfer stops at the first body byte). syslog RFC 5424 over TLS (RFC 5425 octet counting, port 6514):
- * certificate, name and serverAuth always verified; caFile is used for that connection only and never joins the default
- * trust; plain TCP (tls false) only to loopback. Without the extension the exporter refuses to construct (fail closed,
+ * certificate, name and serverAuth always verified; caFile replaces the trusted CAs for that connection only and never
+ * joins the default trust; plain TCP (tls false) only to loopback. Without the extension the exporter refuses to construct (fail closed,
  * never plaintext to a non-loopback host). Errors name the host only. Same syslog bytes as the JavaScript exporter.
  */
 final class Exporters
 {
     public const LIMITS = ['maxQueue' => [1, 100000, 1000], 'batchSize' => [1, 1000, 100], 'timeoutMs' => [100, 60000, 5000]];
     public const SEV = ['critical' => [21, 'FATAL', 2], 'high' => [17, 'ERROR', 3], 'medium' => [13, 'WARN', 4], 'low' => [9, 'INFO', 5], 'info' => [9, 'INFO', 6]];
+    /** a folder we ship that holds no "<hash>.N" certificate names: the CA folder when caFile must be the only trust */
+    private const NO_CA_DIR = __DIR__;
     private const LOOPBACK = ['localhost', '127.0.0.1', '[::1]', '::1'];
     private const ALLOWED = ['type', 'action', 'ruleId', 'decoyId', 'method', 'path', 'ip', 'timestamp', 'expires'];
     private const UTF8 = '/[\x00-\x7F]|[\xC2-\xDF][\x80-\xBF]|\xE0[\xA0-\xBF][\x80-\xBF]|[\xE1-\xEC\xEE\xEF][\x80-\xBF]{2}|\xED[\x80-\x9F][\x80-\xBF]|\xF0[\x90-\xBF][\x80-\xBF]{2}|[\xF1-\xF3][\x80-\xBF]{3}|\xF4[\x80-\x8F][\x80-\xBF]{2}|[\x80-\xFF]/s';
+
+    /** @internal tests only: the folder for the collector-down state files (set: files there, never APCu) */
+    public static ?string $stateDir = null;
 
     /** @internal tests only: replaces the extension probe (fn (string $ext): bool) */
     public static $probe = null;
@@ -76,7 +81,7 @@ final class Exporters
             $hdr[] = $k . ': ' . $v;
         }
         $send = static function (array $batch, int $stop, &$conn) use ($ep, $hostPort, $hdr, $ca, $service, $timeoutMs): void {
-            $body = self::otlpBody($batch, $service);
+            $body = self::otlpBody($batch, $service, $stop, $hostPort);
             if (hrtime(true) >= $stop) {
                 throw new \RuntimeException('timed out after ' . $timeoutMs . ' ms (' . $hostPort . ')', Exporter::OWN);
             }
@@ -108,6 +113,12 @@ final class Exporters
                 $opts[CURLOPT_CAINFO] = $ca;
             }
             curl_setopt_array($h, $opts);
+            if ($ca !== null) {
+                // caFile REPLACES the trust: no compiled-in CA folder (Debian's /etc/ssl/certs) next to it. This folder
+                // holds no hashed certificate names, so it adds nothing. Set alone: a TLS backend without CA folders
+                // refuses the option, and curl_setopt_array would skip every option after it.
+                @curl_setopt($h, CURLOPT_CAPATH, self::NO_CA_DIR);
+            }
             @curl_exec($h);
             $code = (int) curl_getinfo($h, CURLINFO_RESPONSE_CODE);
             $errno = curl_errno($h);
@@ -125,11 +136,11 @@ final class Exporters
         $done = static function (&$conn): void {
         };
         return new Exporter('otlp', $name, $o, $send, $done, self::clamp($o['maxQueue'] ?? null, self::LIMITS['maxQueue']),
-            self::clamp($o['batchSize'] ?? null, self::LIMITS['batchSize']), $timeoutMs);
+            self::clamp($o['batchSize'] ?? null, self::LIMITS['batchSize']), $timeoutMs, $hostPort);
     }
 
     /** @internal the OTLP/HTTP JSON body for one batch */
-    public static function otlpBody(array $batch, string $service): string
+    public static function otlpBody(array $batch, string $service, int $stop = 0, string $where = ''): string
     {
         $attr = static function (string $k, $v): array {
             if (is_bool($v)) {
@@ -146,6 +157,9 @@ final class Exporters
         $now = (string) (int) floor(microtime(true) * 1000);
         $recs = [];
         foreach ($batch as $r) {
+            if ($stop > 0 && hrtime(true) >= $stop) { // formatting is inside the one deadline too
+                throw new \RuntimeException('timed out (' . $where . ')', Exporter::OWN);
+            }
             $attrs = [];
             foreach (self::entries($r['fields']) as [$k, $v]) {
                 $attrs[] = $attr('xdefend.' . self::inert($k, 64), $v);
@@ -214,6 +228,7 @@ final class Exporters
                 'crypto_method' => STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT];
             if ($ca !== null) {
                 $ssl['cafile'] = $ca; // this connection's trust only: never the process default store
+                $ssl['capath'] = self::NO_CA_DIR; // and it REPLACES the trust: the openssl.capath ini folder is not loaded
             }
             $ctx = stream_context_create(['ssl' => $ssl, 'socket' => ['tcp_nodelay' => true]]);
             $left = max(0.001, ($stop - hrtime(true)) / 1e9);
@@ -297,7 +312,7 @@ final class Exporters
             $conn = null;
         };
         return new Exporter('syslog', $name, $o, $send, $done, self::clamp($o['maxQueue'] ?? null, self::LIMITS['maxQueue']),
-            self::clamp($o['batchSize'] ?? null, self::LIMITS['batchSize']), $timeoutMs);
+            self::clamp($o['batchSize'] ?? null, self::LIMITS['batchSize']), $timeoutMs, $where);
     }
 
     /** one queued record as an RFC 5424 message (no framing): the bytes of the JavaScript formatSyslog */
