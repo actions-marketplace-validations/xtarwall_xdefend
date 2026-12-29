@@ -436,8 +436,13 @@ applied is a replay, so an older order never undoes a newer one; anything that d
 was. `snapshot()` / `load()` are a local restart cache for ONE worker: `load()` takes only a snapshot with this list's
 own `origin` (build the list with the same `origin_id` after a restart), merges it so nothing held is erased and refuses
 a `generation` not above one the list made or loaded. `remove(token)` is the one-step release and keeps a tombstone for
-`max_ttl_seconds`, so no copy made before the release brings the identity back.
+`max_ttl_seconds`, so no copy made before the release brings the identity back. Load the restart cache before you
+accept orders: a fresh worker that has not loaded its snapshot knows no last order, so a captured older order inside the
+300 s window is accepted once. When the list is full of console-ordered identities, a new local catch is refused
+(`add` returns False and the guard tells `on_error`); a console entry is never evicted to make room.
 
 Every action the guard takes (`key_rotate`, `session_kill` and `component_isolate` once the hook returned, plus
 `identity_quarantine`) is told to you as an `on_event` event of type `response`; `to_avad` maps it to an AVAD
-`class: "response"` event with `action.taken`, `action.mode` and (for a quarantine) `action.expires`.
+`class: "response"` event with `action.taken`, `action.mode` and (for a quarantine) `action.expires`. A sync hook has
+no time limit, so its response event always follows its return; in JavaScript a hook that times out sends none, even if
+it completes later.

@@ -153,3 +153,29 @@ The system resolver (`getaddrinfo`) takes no timeout, so each port's real behavi
   resolver blocks until the resolver returns. Bounded only with an asynchronous resolver.
 - **Ruby**: `Net::HTTP`'s `open_timeout` does not reliably interrupt `getaddrinfo` (Ruby 3.3 made name resolution
   interruptible; not tested here): a hung lookup can hold that sender thread until the resolver returns. NOT bounded.
+
+## Network exporters (opt-in, off by default)
+
+`@xtarwall/xdefend-console/exporters` ships the guard's events to your log pipeline. Nothing is sent until you build an
+exporter and call `push(ev)` from the guard's `onEvent`.
+
+- `createOtlpLogExporter({ endpoint, headers })`: OpenTelemetry logs over OTLP/HTTP (JSON) to the exact URL you give
+  (`https://collector:4318/v1/logs`). Redirects are refused, so events never go anywhere else.
+- `createSyslogExporter({ host, port, ca })`: syslog RFC 5424 over TLS (RFC 5425 framing, port 6514). The certificate is
+  always verified; pass `ca` for a private CA. Plain TCP (`tls: false`) only to localhost, 127.0.0.1 or ::1.
+
+Both keep a bounded queue (`maxQueue`, default 1000): `push` never blocks or throws, a full queue drops the new event
+(counted in `stats`, `onError` told at most once a second) and a failed send drops its batch (no retry, so a dead
+collector never grows memory). Errors name the host only, never a header value, token or event. By default a record
+carries an allow-list of fields (type, action, rule, decoy, method, path, ip, times, keyed identity hash); pass the
+formatters of `@xtarwall/xdefend` for richer records. Plain http only to loopback hosts, as for the console URL.
+
+```js
+import { createLiveGuard, describeFeedEvent, feedSeverity, toSiemEvent } from "@xtarwall/xdefend";
+import { createOtlpLogExporter } from "@xtarwall/xdefend-console/exporters";
+const otlp = createOtlpLogExporter({ endpoint: "https://collector.internal:4318/v1/logs", headers: { authorization: `Bearer ${process.env.OTLP_TOKEN}` },
+  describe: describeFeedEvent, severity: feedSeverity, fields: toSiemEvent, onError: console.error });
+const guard = createLiveGuard({ onEvent: (ev) => otlp.push(ev) });
+```
+
+Security Hub, Google SCC and Sentinel (DCR) exporters are not built yet.

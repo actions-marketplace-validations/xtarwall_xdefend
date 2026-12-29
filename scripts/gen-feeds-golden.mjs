@@ -83,7 +83,7 @@ const TRIP_EVENTS = [
 export const RESPONSE_GOLDEN_PATH = "python/tests/fixtures/response_feed_golden.json";
 const H = "d".repeat(64);
 const RESPONSE_EVENTS = [
-  { type: "response", action: "session_kill", ruleId: null, ref: null, method: "GET", path: "/admin-old", ip: "203.0.113.5", userAgent: "agent/2", timestamp: 1767000000000, identity: { kind: "session", hash: H, hash_key_id: "k2026-12" } },
+  { type: "response", action: "session_kill", ruleId: null, ref: null, method: "GET", path: "/admin-old", ip: "203.0.113.5", userAgent: "agent/2", timestamp: 1767000000000 },  // evict used no keyed identity: none on the event (AUTO-SEC-W13M 22)
   { type: "response", action: "key_rotate", ruleId: null, ref: null, method: "POST", path: "/v1/charges", timestamp: 1767000000001 },
   { type: "response", action: "identity_quarantine", ruleId: null, ref: null, method: "GET", path: "/account", ip: "198.51.100.4", asn: 64500, country: "DE", timestamp: 1767000000002, expires: 1767003600002, identity: { kind: "user", hash: H, hash_key_id: "k1" } },
   { type: "response", action: "component_isolate", ruleId: null, ref: null, method: "GET", path: "/", timestamp: 1767000000003 },
