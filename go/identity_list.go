@@ -63,6 +63,29 @@ type IdentityListOptions struct {
 	Now                                          func() float64
 }
 
+// String prints the options without the order key (OrderKey shows as [redacted] when set).
+func (o IdentityListOptions) String() string {
+	key := ""
+	if o.OrderKey != "" {
+		key = "[redacted]"
+	}
+	num := func(p *float64) string {
+		if p == nil {
+			return "default"
+		}
+		return strconv.FormatFloat(*p, 'g', -1, 64)
+	}
+	return "xdefend.IdentityListOptions{MaxEntries: " + num(o.MaxEntries) + ", MaxTtlSeconds: " + num(o.MaxTtlSeconds) +
+		", DefaultTtlSeconds: " + num(o.DefaultTtlSeconds) + ", OrgID: " + strconv.Quote(o.OrgID) + ", OrderKey: " + key +
+		", OriginID: " + strconv.Quote(o.OriginID) + "}"
+}
+
+// GoString is String: %#v never prints the order key either.
+func (o IdentityListOptions) GoString() string { return o.String() }
+
+// Format prints String for every verb (%v, %+v, %#v, %s, %q, %d, %x ...), so no verb reaches the order key.
+func (o IdentityListOptions) Format(f fmt.State, verb rune) { _, _ = io.WriteString(f, o.String()) }
+
 // IdentityOrderResult is what ApplySignedOrder returns: OK with Applied (tokens taken), or not OK with Reason
 // ("not_configured", "bad_body", "bad_signature", "stale", "wrong_org", "replay", "error").
 type IdentityOrderResult struct {
@@ -120,7 +143,7 @@ type IdentityList struct {
 	maxTtl      float64
 	defTtl      float64
 	orgID       string
-	orderKey    string
+	orderKey    *string // behind a pointer: a printed IdentityList value shows an address, never the key
 	origin      string
 	now         func() float64
 	entries     map[string]*ilEntry
@@ -129,6 +152,20 @@ type IdentityList struct {
 	lastOrderAt float64 // issuedAt of the last order applied (s); -Inf = none
 	generation  int64   // the highest snapshot generation this list made or loaded
 }
+
+// String prints the list's origin and bounds, never its order key.
+func (l *IdentityList) String() string {
+	if l == nil {
+		return "xdefend.IdentityList(nil)"
+	}
+	return "xdefend.IdentityList{origin: " + strconv.Quote(l.origin) + ", maxEntries: " + strconv.Itoa(l.maxEntries) + "}"
+}
+
+// GoString is String: %#v never prints the order key either.
+func (l *IdentityList) GoString() string { return l.String() }
+
+// Format prints String for every verb (%v, %+v, %#v, %s, %q, %d, %x ...), so no verb reaches the order key.
+func (l *IdentityList) Format(f fmt.State, verb rune) { _, _ = io.WriteString(f, l.String()) }
 
 // IsIdentityToken is true for a token the list accepts: 64 lower-case hex (an HMAC-SHA-256 from HashIdentity).
 func IsIdentityToken(t string) bool {
@@ -178,7 +215,7 @@ func NewIdentityList(o IdentityListOptions) (*IdentityList, error) {
 		maxEntries:  int(ilClamp(o.MaxEntries, 10000, 1, 100000)),
 		maxTtl:      ilClamp(o.MaxTtlSeconds, 86400, 60, 604800),
 		orgID:       o.OrgID,
-		orderKey:    o.OrderKey,
+		orderKey:    &o.OrderKey,
 		origin:      o.OriginID,
 		now:         o.Now,
 		entries:     map[string]*ilEntry{},
@@ -648,7 +685,7 @@ func (l *IdentityList) ApplySignedOrder(rawBody, header string) (res IdentityOrd
 		}
 	}()
 	bad := func(r string) IdentityOrderResult { return IdentityOrderResult{Reason: r} }
-	if l.orderKey == "" || l.orgID == "" {
+	if *l.orderKey == "" || l.orgID == "" {
 		return bad("not_configured")
 	}
 	if len(rawBody) > identityMaxOrderBytes {
@@ -665,7 +702,7 @@ func (l *IdentityList) ApplySignedOrder(rawBody, header string) (res IdentityOrd
 	if math.Abs(nowS-ts) > identityOrderSkewSeconds {
 		return bad("stale")
 	}
-	m := hmac.New(sha256.New, []byte(l.orderKey))
+	m := hmac.New(sha256.New, []byte(*l.orderKey))
 	m.Write([]byte(digits + "." + rawBody))
 	want := hex.EncodeToString(m.Sum(nil))
 	if !hmac.Equal([]byte(want), []byte(mac)) {

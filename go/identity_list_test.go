@@ -663,3 +663,20 @@ func TestResponseEventsCarryOnlyTheVerifiedIdentity(t *testing.T) {
 		t.Fatalf("events seen %v", seen)
 	}
 }
+
+// The order-signing key never shows when a list or its options are printed (any verb, value or pointer).
+func TestIdentityListNeverPrintsTheOrderKey(t *testing.T) {
+	const key = "order-key-SECRET-0123456789"
+	o := IdentityListOptions{OrgID: "org-t", OrderKey: key, OriginID: "app-1"}
+	l := ilList(t, o)
+	for _, v := range []any{l, o, &o, []any{l, o}, struct{ L *IdentityList }{l}} {
+		for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%d", "%x"} {
+			if out := fmt.Sprintf(verb, v); strings.Contains(out, key) || strings.Contains(out, fmt.Sprintf("%x", key)) {
+				t.Errorf("fmt %s of %T prints the order key: %s", verb, v, out)
+			}
+		}
+	}
+	if out := fmt.Sprint(l); !strings.Contains(out, "app-1") {
+		t.Errorf("the printed list should still name its origin: %s", out)
+	}
+}
