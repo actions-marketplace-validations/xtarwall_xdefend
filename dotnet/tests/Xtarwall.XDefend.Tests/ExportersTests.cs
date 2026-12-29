@@ -373,7 +373,10 @@ public class ExportersTests
         Assert.Contains("127.0.0.1:" + col.Port, Errs());
     }
 
-    // a server that accepts and never reads: the write is cut at the one deadline, flush and close return
+    // a server that accepts and never reads: the write is cut at the one deadline, flush and close return. The deadline is
+    // per send (connect + handshake + write, as the JVM and JavaScript exporters); the batch is formatted before it starts,
+    // so the test sends ONE batch (one fresh connection, ~6 MB, above Linux's 4 MB send-buffer cap) and bounds it by one deadline:
+    // four batches put four formatting passes inside the stopwatch and failed on loaded runners (4731 ms, not a slow write)
     [Fact]
     public void SyslogWriteHasOneDeadline()
     {
@@ -388,14 +391,16 @@ public class ExportersTests
         var x = Exporters.Syslog(new SyslogExporterOptions
         {
             Host = "127.0.0.1", Port = port, PlainTcp = true, Timeout = TimeSpan.FromMilliseconds(500), BatchSize = 1000, MaxQueue = 5000, OnError = Err,
-            Describe = (ev, p) => big, Fields = (ev, p) => M("a", big, "b", big, "c", big, "d", big),
+            FlushInterval = TimeSpan.FromMinutes(1), // no periodic flush splits the batch while it is pushed
+            Describe = (ev, p) => big, Fields = (ev, p) => M("a", big, "b", big, "c", big, "d", big, "e", big, "f", big, "g", big, "h", big),
         });
-        for (int i = 0; i < 4000; i++) x.Push(Ev());
+        const int batches = 1;
+        for (int i = 0; i < batches * 1000; i++) x.Push(Ev());
         var sw = Stopwatch.StartNew();
         x.Flush();
         x.Close();
-        Assert.True(sw.ElapsedMilliseconds < 4 * 500 + 2000, "flush + close bounded: " + sw.ElapsedMilliseconds);
-        Assert.True(x.Stats.Failed > 0, x.Stats.ToString());
+        Assert.True(sw.ElapsedMilliseconds < batches * 500 + 2000, "flush + close bounded: " + sw.ElapsedMilliseconds);
+        Assert.True(x.Stats.Failed == batches * 1000, x.Stats.ToString());
         Assert.Contains("timed out after 500 ms (127.0.0.1:" + port + ")", Errs());
         keep?.Dispose();
         l.Stop();
