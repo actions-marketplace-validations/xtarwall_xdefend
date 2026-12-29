@@ -432,7 +432,9 @@ class IdentityList:
                     if e is not None:
                         e["order"] = max(e["order"], t + ttl * 1000)
                 self._last_order_at = ts
-                return {"ok": True, "applied": len(take)}
+                # AUTO-SEC-W13M 18 (REVIEW-XD-PR130): the distinct tokens actually on the list, never a duplicate twice
+                applied = sum(1 for k in dict.fromkeys(k for k, _ in take) if (self._entries.get(k) or {}).get("order", 0) > t)
+                return {"ok": True, "applied": applied}
         except Exception:
             return {"ok": False, "reason": "error"}
 

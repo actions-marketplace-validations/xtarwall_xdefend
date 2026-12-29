@@ -283,3 +283,15 @@ test("a flood of local catches never pushes out a console-ordered identity; the 
   assert.equal(ids.size, 2);
   assert.match(String(errs.find((e) => /full of console-ordered/.test(String(e.message)))?.message), /not quarantined/);
 });
+
+// REVIEW-XD-PR130 (AUTO-SEC-W13M 18): `applied` counts the distinct tokens actually on the list (as Ruby, PHP, Go, Rust)
+test("a signed order listing a token twice reports it applied once", async () => {
+  const key = "order-key-for-duplicate-test-0001", org = "org-dup";
+  const t = Date.now();
+  const ids = createIdentityList({ orgId: org, orderKey: key, now: () => t });
+  const ts = Math.floor(t / 1000);
+  const body = JSON.stringify({ orgId: org, issuedAt: ts, identities: [{ token: hash("d1"), ttlSeconds: 60 }, { token: hash("d1"), ttlSeconds: 600 }, { token: hash("d2"), ttlSeconds: 60 }] });
+  const sig = `t=${ts},v1=${createHmac("sha256", key).update(`${ts}.${body}`).digest("hex")}`;
+  assert.deepEqual(await ids.applySignedOrder(body, sig), { ok: true, applied: 2 });
+  assert.equal(ids.size, 2);
+});

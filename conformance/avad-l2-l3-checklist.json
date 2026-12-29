@@ -24,7 +24,7 @@
     { "id": "l2-order-verified", "level": "L2", "section": "§4.4", "must": "verify the signature, the organisation and the 300-second window before acting; drop any order that fails",
       "vectors": ["order-bad-signature", "order-body-changed", "order-stale", "order-future", "order-wrong-org", "order-issued-mismatch", "order-bad-header", "order-not-json", "order-unicode-digits", "order-header-trailing-newline", "order-issued-true", "order-issued-string", "order-replay"] },
     { "id": "l2-order-full-list", "level": "L2", "section": "§4.4", "must": "an order carries the full list it replaces; an empty list clears it",
-      "vectors": ["order-good", "order-empty-clears-console-only", "order-issued-float-literal"] },
+      "vectors": ["order-good", "order-empty-clears-console-only", "order-issued-float-literal", "order-duplicate-token"] },
     { "id": "l2-order-entry-cap", "level": "L2", "section": "§4.4", "must": "a cap on entries per order, whatever the order says",
       "vectors": ["seq-order-entry-cap"] },
     { "id": "l2-order-max-lifetime", "level": "L2", "section": "§4.4", "must": "a maximum lifetime per entry, whatever the order says",

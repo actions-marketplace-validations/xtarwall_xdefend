@@ -149,6 +149,14 @@ const ORDERS = [
     { at: 0, op: "order", body: o, header: sign(S0, o) }, { at: 0, op: "has", args: [A] }, { at: 0, op: "has", args: [B] }, { at: 0, op: "has", args: [C] }, { at: 0, op: "size", args: [] }] });
 }
 
+// REVIEW-XD-PR130 (AUTO-SEC-W13M 18): `applied` counts the distinct tokens actually on the list; a token listed twice
+// counts once and keeps the longer ttl
+{
+  const o = body({ orgId: ORG, issuedAt: S0, identities: [{ token: A, ttlSeconds: 60 }, { token: A, ttlSeconds: 600 }, { token: B, ttlSeconds: 60 }] });
+  ORDERS.push({ id: "order-duplicate-token", steps: [{ at: 0, op: "order", body: o, header: sign(S0, o) }, { at: 0, op: "size", args: [] },
+    { at: 60_000, op: "has", args: [A] }, { at: 60_000, op: "has", args: [B] }, { at: 600_000, op: "has", args: [A] }] });
+}
+
 // response events -> AVAD (class response); opts.id pins the event id
 const RESPONSES = {
   "resp-session-kill": { ev: { type: "response", action: "session_kill", ruleId: null, ref: null, method: "GET", path: "/admin-old?x=1", ip: "203.0.113.5", userAgent: "agent/2", timestamp: T0, identity: { kind: "session", hash: D, hash_key_id: "k2026-12" } }, opts: { id: ID(101) } },

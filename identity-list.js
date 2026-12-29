@@ -254,7 +254,10 @@ export function createIdentityList(opts = {}) {
         clearOrder();
         for (const [token, ttl] of take) { const e = entry(token, t); if (e) e.order = Math.max(e.order, t + ttl * 1000); }
         lastOrderAt = j.issuedAt;
-        return { ok: true, applied: take.length };
+        // AUTO-SEC-W13M 18 (REVIEW-XD-PR130): the distinct tokens actually on the list, never a duplicate counted twice
+        let applied = 0;
+        for (const token of new Set(take.map(([k]) => k))) if ((entries.get(token)?.order ?? 0) > t) applied++;
+        return { ok: true, applied };
       } catch { return { ok: false, reason: "error" }; }
     },
   };
