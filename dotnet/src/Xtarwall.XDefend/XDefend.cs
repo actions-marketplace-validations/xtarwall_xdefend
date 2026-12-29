@@ -114,6 +114,12 @@ public sealed partial class XDefend
     /// <summary>AVAD 0.2 eventIdentity (opt-in, default OFF; <see cref="Options.EventIdentity"/>)</summary>
     internal readonly Func<Info, object> eventIdentity;
     internal readonly HashSet<string> denySet;
+    /// <summary>the shared identity list (opt-in), read through identityOf like the deny-set; null = none</summary>
+    internal readonly IdentityList identityList;
+    /// <summary>QUARANTINE (opt-in): seconds on the list (0 = off), on only in the app's own block mode with allowBlock</summary>
+    internal readonly double quarantineSeconds;
+    internal readonly bool quarantineOn;
+    internal readonly Func<Info, AvadIdentity> quarantineIdentity;
     internal readonly bool identityDeny;
     internal readonly double identityTimeoutMs;
     internal readonly SemaphoreSlim identitySlots;
@@ -203,7 +209,19 @@ public sealed partial class XDefend
                 throw new ArgumentException("live guard: denyList must be a list of non-empty strings (received a non-empty list with no valid string tokens)");
         }
         denySet = deny;
-        identityDeny = identityOf != null && denySet != null && denySet.Count != 0;
+        // SHARED IDENTITY LIST (opt-in, default OFF): the SAME list handed to every guard you run, read through identityOf
+        // exactly like denyList. QUARANTINE (opt-in, default OFF): needs the list, QuarantineIdentity (its OWN hook, never
+        // EventIdentity) and the app's OWN mode Block with allowBlock; a console never switches it on.
+        identityList = o.identityList;
+        double qs = 0;
+        if (o.quarantine != null) qs = double.IsNaN(o.quarantine.Value) ? 3600 : Math.Min(604_800, Math.Max(1, Math.Floor(o.quarantine.Value)));
+        if (qs > 0 && identityList == null) throw new ArgumentException("live guard: quarantine needs an IdentityList (new IdentityList())");
+        if (qs > 0 && o.quarantineIdentity == null) throw new ArgumentException("live guard: quarantine needs QuarantineIdentity (the keyed hash of a server-verified credential; EventIdentity is never used to quarantine)");
+        quarantineSeconds = qs;
+        quarantineIdentity = o.quarantineIdentity;
+        quarantineOn = qs > 0 && localMode == Mode.Block && allowBlock;
+        if (qs > 0 && !quarantineOn) OnError(new InvalidOperationException("live guard: quarantine is configured but off (it needs mode Block and AllowBlock not false); nothing will be quarantined"));
+        identityDeny = identityOf != null && ((denySet != null && denySet.Count != 0) || identityList != null);
         identityTimeoutMs = clamp(o.identityTimeoutMs, IDENTITY_TIMEOUT);
         identitySlots = identityDeny ? new SemaphoreSlim(IDENTITY_THREAD_SLOTS, IDENTITY_THREAD_SLOTS) : null;
         // RESPONSE TRIPWIRE (opt-in, default OFF): throws on a misconfigured option (as guard.js does)
@@ -300,7 +318,9 @@ public sealed partial class XDefend
         {
             rp = "/";
         }
-        AvadIdentity id = eventIdentity != null && type != "response_tripwire" ? identityForEvent(info) : null;
+        // a response event never carries the telemetry EventIdentity (it may hash an unverified, client-sent id): it names
+        // only the verified identity its action used (AUTO-SEC-W13M 22), and is built without calling app code
+        AvadIdentity id = eventIdentity != null && type != "response_tripwire" && type != "response" ? identityForEvent(info) : null;
         return rp.Length == 0 && id == null ? ev : ev.WithAvad("", rp, id);
     }
 
@@ -342,6 +362,34 @@ public sealed partial class XDefend
     /// Whether any token is on the deny-set: tested during iteration, first hit wins, at most IDENTITY_SCAN_CAP values
     /// examined (null / empty ones count toward the cap). Tokens are compared whole.
     /// </summary>
+    /// <summary>identityHit against the deny-set and the shared identity list (an error in the list fails open)</summary>
+    internal static bool identityHit(IReadOnlyList<string> tokens, Func<string, bool> listed)
+    {
+        if (tokens == null) return false;
+        int end = Math.Min(tokens.Count, IDENTITY_SCAN_CAP);
+        for (int i = 0; i < end; i++)
+        {
+            string t = tokens[i];
+            if (!string.IsNullOrEmpty(t) && listed(t)) return true;
+        }
+        return false;
+    }
+
+    private bool listed(string t)
+    {
+        if (denySet != null && denySet.Contains(t)) return true;
+        if (identityList == null) return false;
+        try
+        {
+            return identityList.Has(t);
+        }
+        catch (Exception e)
+        {
+            OnError(e);
+            return false;
+        }
+    }
+
     internal static bool identityHit(IReadOnlyList<string> tokens, HashSet<string> deny)
     {
         if (tokens == null) return false;
@@ -384,7 +432,7 @@ public sealed partial class XDefend
         {
             try
             {
-                return identityHit(identityOf(ci, CancellationToken.None), denySet);
+                return identityHit(identityOf(ci, CancellationToken.None), listed);
             }
             catch (Exception e)
             {
@@ -401,7 +449,7 @@ public sealed partial class XDefend
             {
                 try
                 {
-                    if (!token.IsCancellationRequested) run.hit = identityHit(identityOf(ci, token), denySet);
+                    if (!token.IsCancellationRequested) run.hit = identityHit(identityOf(ci, token), listed);
                 }
                 catch (Exception e)
                 {
@@ -874,7 +922,8 @@ public sealed partial class XDefend
             if (canary && c.keys.TryGetValue(decoyId, out string keyRef) && c.Take("rotate", keyRef))
             {
                 // the rotate is marked in flight HERE, before Identify runs app code; the finally below always starts it
-                calls.Add(new Contain.Call("rotate", keyRef, ct => c.trap.onRotate(keyRef, ctx, ct)));
+                Event rotated = ResponseBase(info, "key_rotate");
+                calls.Add(new Contain.Call("rotate", keyRef, ct => c.trap.onRotate(keyRef, ctx, ct), () => EmitResponse(rotated, null, null)));
             }
             var hs = info.headers;
             if (Contain.SameOriginScript(hs) || (canary && !basic && !Contain.Present(hs, "cookie") && !Contain.BrowserMarked(hs)))
@@ -885,17 +934,21 @@ public sealed partial class XDefend
                 {
                     if (c.trap.identify == null)
                     {
-                        if (canary && wantIsolate && c.Take("isolate", comp)) calls.Add(new Contain.Call("isolate", comp, ct => c.trap.onIsolate(comp, ctx, ct)));
+                        if (canary && wantIsolate && c.Take("isolate", comp)) IsolateCall(calls, c, comp, ctx, info);
                     }
                     else
                     {
                         Trap.Id id = c.Identity(info);
                         bool known = id != null;
-                        if (wantIsolate && (canary || known) && c.Take("isolate", comp)) calls.Add(new Contain.Call("isolate", comp, ct => c.trap.onIsolate(comp, ctx, ct)));
+                        if (wantIsolate && (canary || known) && c.Take("isolate", comp)) IsolateCall(calls, c, comp, ctx, info);
                         if (known)
                         {
                             string k = Contain.IdentityKey(id.SessionId, id.UserId);
-                            if (c.Take("evict", k)) calls.Add(new Contain.Call("evict", k, ct => c.trap.onEvict(id, ctx, ct)));
+                            if (c.Take("evict", k))
+                            {
+                                Event evicted = ResponseBase(info, "session_kill");
+                                calls.Add(new Contain.Call("evict", k, ct => c.trap.onEvict(id, ctx, ct), () => EmitResponse(evicted, null, null)));
+                            }
                         }
                     }
                 }
@@ -908,6 +961,74 @@ public sealed partial class XDefend
         finally
         {
             c.Run(calls); // every call taken (a rotate's in-flight mark included) is started or released
+        }
+    }
+
+    void IsolateCall(List<Contain.Call> calls, Contain.Hooks c, string comp, Trap.Context ctx, Info info)
+    {
+        Event isolated = ResponseBase(info, "component_isolate");
+        calls.Add(new Contain.Call("isolate", comp, ct => c.trap.onIsolate(comp, ctx, ct), () => EmitResponse(isolated, null, null)));
+    }
+
+    /// <summary>ON THE REQUEST THREAD: one AVAD response event (type "response", taken = the section 6 action) with this
+    /// request's method, path, user-agent and reportPath, built now, because the contain hook runs later on its own task,
+    /// when Kestrel may have pooled and reused the HttpContext (AUTO-SEC-W13M 21). Null when no OnEvent sink is set
+    /// (nothing allocated) or the build failed (OnError told). Never throws.</summary>
+    internal Event ResponseBase(Info info, string taken)
+    {
+        if (onEvent == null) return null;
+        try
+        {
+            return buildEvent("response", taken, null, null, info);
+        }
+        catch (Exception e)
+        {
+            OnError(e);
+            return null;
+        }
+    }
+
+    /// <summary>ANY THREAD: stamps a prebuilt response event with the guard's clock now and hands it to OnEvent; it never
+    /// reads Info or the framework request. identity: the verified keyed identity the action used (the token a quarantine
+    /// put on the list), else null; never the telemetry EventIdentity (AUTO-SEC-W13M 22)</summary>
+    internal void EmitResponse(Event prebuilt, double? expires, AvadIdentity identity)
+    {
+        if (prebuilt == null) return;
+        emit(() => prebuilt.WithTimestamp(stamp()).WithResponse(expires, identity));
+    }
+
+    /// <summary>QUARANTINE: the keyed identity hash QuarantineIdentity returns for THIS request on the shared list, after the
+    /// same browser checks evict uses. Fails open: a throw, a bad shape or a full list = nothing added (OnError told).</summary>
+    internal void QuarantineFor(Info info, string kind, bool basic)
+    {
+        try
+        {
+            var h = info.headers;
+            bool canary = kind == "canary";
+            if (!Contain.SameOriginScript(h) && !(canary && !basic && !Contain.Present(h, "cookie") && !Contain.BrowserMarked(h))) return;
+            AvadIdentity r = quarantineIdentity(info);
+            if (r == null) return;
+            if (!r.WellFormed())
+            {
+                OnError(new ArgumentException("live guard: QuarantineIdentity must return AvadIdentity(Kind, Hash, HashKeyId) with Hash = 64 lower-case hex (a keyed HMAC-SHA-256 of a server-verified credential); nothing quarantined"));
+                return;
+            }
+            string hash = r.Hash;
+            // the hash is valid here, so a refusal means the list is full of live console-order entries (a local catch
+            // never evicts one): fail open and say so
+            if (!identityList.Add(hash, quarantineSeconds))
+            {
+                OnError(new InvalidOperationException("live guard: the identity list is full of console-ordered identities; this catch was not quarantined (raise MaxEntries)"));
+                return;
+            }
+            // the event names the exact token put on the list (your one-step release is list.Remove(token)) and when it
+            // really comes off (the list caps the lifetime at its MaxTtlSeconds)
+            double expires = identityList.ExpiresAt(hash) ?? stamp() + quarantineSeconds * 1000;
+            EmitResponse(ResponseBase(info, "identity_quarantine"), expires, new AvadIdentity(r.Kind, hash, r.HashKeyId));
+        }
+        catch (Exception e)
+        {
+            OnError(e);
         }
     }
 
@@ -928,6 +1049,7 @@ public sealed partial class XDefend
             }
             emit(() => withFetchMeta(buildEvent("decoy_hit", "blocked", null, id, i, "honey"), i));
             if (Mode == Mode.Block) ContainFor("honey_record", i, id, "record", false);
+            if (quarantineOn && Mode == Mode.Block) QuarantineFor(i, "record", false);
             return id;
         }
         catch (Exception e)
@@ -1044,6 +1166,7 @@ public sealed partial class XDefend
                     return ev;
                 });
                 if (blocking) ContainFor(hit.Kind == "route" ? "decoy_route" : "canary_key", info, decoyId, hit.Kind, hit.Basic);
+                if (blocking && quarantineOn) QuarantineFor(info, hit.Kind, hit.Basic);
                 // TARPIT: decoy routes only, never a canary's 401
                 if (hit.Kind == "route") return new Decision(DECOY_ROUTE, null, blocking && tarpit != null);
                 return new Decision(DECOY_CANARY, null);

@@ -89,6 +89,8 @@ public final class Feeds {
      * highest. Never above Low for an un-acted (observe) rule match — XDefend does not claim a match is real.
      */
     public static String feedSeverity(Event ev) {
+        // a response is an action the guard took after a near-certain trigger (its hook succeeded): High, an alert
+        if (ev.type().equals("response")) return "high";
         // a response tripwire: a refused leak is high, a recorded (delivered) one medium, a body that could not be scanned
         // (compressed) is informational: no marker was found, the operator's mounting needs a look (feeds.js)
         if (ev.type().equals("response_tripwire")) return ev.action().equals("not_scannable") || ev.action().equals("late_write_refused") ? "info" : ev.action().equals("blocked") ? "high" : "medium";
@@ -102,6 +104,12 @@ public final class Feeds {
         String method = ev.method().isEmpty() ? "?" : ev.method();
         String path = ev.path().isEmpty() ? "/" : ev.path();
         String where = method + " " + path;
+        if (ev.type().equals("response")) {
+            String act = responseAction(ev);
+            Double x = responseExpires(ev);
+            String text = RESPONSE_TEXT.containsKey(act) ? ": " + RESPONSE_TEXT.get(act) : "";
+            return "Took response action " + act + text + (x != null ? " until " + iso(x) : "") + " (" + where + ").";
+        }
         if (ev.type().equals("decoy_hit")) {
             String ref = ev.hasRef() ? ev.ref() : "?";
             return "Blocked a request that touched decoy " + ref + " (" + where + ").";
@@ -142,6 +150,36 @@ public final class Feeds {
         return Double.isNaN(t) || Double.isInfinite(t) ? System.currentTimeMillis() : t;
     }
 
+    // response events (type "response"): the action the guard took, its expiry and the keyed identity hash it acted on
+    private static final Map<String, String> RESPONSE_TEXT = Map.of("session_kill", "ended the session", "key_rotate", "rotated the exposed key",
+            "component_isolate", "isolated the component", "identity_quarantine", "quarantined the identity");
+
+    static String responseAction(Event ev) {
+        StringBuilder b = new StringBuilder();
+        String a = ev.action();
+        for (int i = 0; i < a.length() && b.length() < 64; i++) {
+            char c = a.charAt(i);
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == ':' || c == '-') b.append(c);
+        }
+        return b.length() == 0 ? "?" : b.toString();
+    }
+
+    /** an expiry in years 1970-9999 (0 .. 253402300799999 ms): the plain ISO form every port writes the same; else null */
+    static Double responseExpires(Event ev) {
+        double x = ev.expires();
+        return Double.isFinite(x) && x >= 0 && x <= 253402300799999.0 ? x : null;
+    }
+
+    static Map<String, Object> responseIdentity(Event ev) {
+        AvadIdentity i = ev.identity();
+        if (i == null || !IdentityList.isIdentityToken(i.hash())) return null;
+        Map<String, Object> m = new LinkedHashMap<>();
+        if (i.kind() != null) m.put("kind", i.kind());
+        m.put("hash", i.hash());
+        if (i.hashKeyId() != null) m.put("hash_key_id", i.hashKeyId());
+        return m;
+    }
+
     private static String iso(double ms) { return ISO.format(Instant.ofEpochMilli((long) ms)); }
 
 
@@ -171,7 +209,7 @@ public final class Feeds {
         String sev = feedSeverity(ev);
         FeedProduct pr = opts.resolved();
         double t = ms(ev);
-        boolean isAlert = ev.action().equals("blocked");
+        boolean isAlert = ev.action().equals("blocked") || ev.type().equals("response");
         String uid = eventUid(ev);
         String desc = describeFeedEvent(ev);
 
@@ -233,6 +271,8 @@ public final class Feeds {
         unmapped.put("action", ev.action());
         if (!ev.ref().isEmpty()) unmapped.put("ref", ev.ref());
         if (opts.repoId != null && !opts.repoId.isEmpty()) unmapped.put("repo", opts.repoId);
+        if (ev.type().equals("response") && responseExpires(ev) != null) unmapped.put("expires", responseExpires(ev));
+        if (ev.type().equals("response") && responseIdentity(ev) != null) unmapped.put("identity", responseIdentity(ev));
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("activity_id", 1);
@@ -269,7 +309,7 @@ public final class Feeds {
         if (opts == null) opts = DEFAULT_OPTS;
         String sev = feedSeverity(ev);
         FeedProduct pr = opts.resolved();
-        boolean isAlert = ev.action().equals("blocked");
+        boolean isAlert = ev.action().equals("blocked") || ev.type().equals("response");
         String kind = isAlert ? "alert" : "event";
         String outcome = isAlert ? "success" : "unknown";
         String typ = isAlert ? "denied" : "allowed";
@@ -311,6 +351,14 @@ public final class Feeds {
         if (pr.version != null && !pr.version.isEmpty()) observer.put("version", pr.version);
         out.put("observer", observer);
         out.put("tags", list(ev.type(), ev.action()));
+        // a response's expiry and the keyed identity hash it acted on, in XDefend's own ECS field set
+        if (ev.type().equals("response")) {
+            Map<String, Object> r = new LinkedHashMap<>();
+            r.put("action", responseAction(ev));
+            if (responseExpires(ev) != null) r.put("expires", iso(responseExpires(ev)));
+            if (responseIdentity(ev) != null) r.put("identity", responseIdentity(ev));
+            out.put("xdefend", one("response", r));
+        }
         return out;
     }
 

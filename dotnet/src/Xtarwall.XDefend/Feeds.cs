@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Globalization;
+using System.Text;
 
 namespace Xtarwall.XDefend;
 
@@ -80,6 +81,8 @@ public static class Feeds
     /// </summary>
     public static string FeedSeverity(Event ev)
     {
+        // a response is an action the guard took after a near-certain trigger (its hook succeeded): High, an alert
+        if (ev.Type == "response") return "high";
         if (ev.Type == "decoy_hit" || ev.Type == "slam_blocked") return "high";
         // a response tripwire: a refused leak is high, a recorded one medium, an unscannable body info (feeds.js)
         if (ev.Type == "response_tripwire") return ev.Action == "not_scannable" ? "info" : ev.Action == "blocked" ? "high" : "medium";
@@ -91,6 +94,13 @@ public static class Feeds
     public static string DescribeFeedEvent(Event ev)
     {
         string where = (ev.Method.Length == 0 ? "?" : ev.Method) + " " + (ev.Path.Length == 0 ? "/" : ev.Path);
+        if (ev.Type == "response")
+        {
+            string act = ResponseAction(ev);
+            double? x = ResponseExpires(ev);
+            string text = RESPONSE_TEXT.TryGetValue(act, out string rtext) ? ": " + rtext : "";
+            return "Took response action " + act + text + (x != null ? " until " + iso(x.Value) : "") + " (" + where + ").";
+        }
         if (ev.Type == "decoy_hit") return "Blocked a request that touched decoy " + (ev.rf ?? "?") + " (" + where + ").";
         if (ev.Type == "slam_blocked")
         {
@@ -124,6 +134,42 @@ public static class Feeds
     {
         double t = ev.Timestamp;
         return double.IsNaN(t) || double.IsInfinity(t) ? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() : t;
+    }
+
+    // response events (type "response"): the action the guard took, its expiry and the keyed identity hash it acted on
+    private static readonly Dictionary<string, string> RESPONSE_TEXT = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["session_kill"] = "ended the session", ["key_rotate"] = "rotated the exposed key",
+        ["component_isolate"] = "isolated the component", ["identity_quarantine"] = "quarantined the identity",
+    };
+
+    internal static string ResponseAction(Event ev)
+    {
+        var b = new StringBuilder();
+        foreach (char c in ev.Action ?? "")
+        {
+            if (b.Length >= 64) break;
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == ':' || c == '-') b.Append(c);
+        }
+        return b.Length == 0 ? "?" : b.ToString();
+    }
+
+    /// <summary>an expiry in years 1970-9999 (0 .. 253402300799999 ms): the plain ISO form every port writes the same; else null</summary>
+    internal static double? ResponseExpires(Event ev)
+    {
+        if (!(ev.Expires is double x) || double.IsNaN(x) || double.IsInfinity(x) || x < 0 || x > 253402300799999.0) return null;
+        return x;
+    }
+
+    internal static Dictionary<string, object> ResponseIdentity(Event ev)
+    {
+        AvadIdentity i = ev.Identity;
+        if (i == null || !IdentityList.IsIdentityToken(i.Hash)) return null;
+        var m = new Dictionary<string, object>();
+        if (i.Kind != null) m["kind"] = i.Kind;
+        m["hash"] = i.Hash;
+        if (i.HashKeyId != null) m["hash_key_id"] = i.HashKeyId;
+        return m;
     }
 
     private static string iso(double ms)
@@ -193,6 +239,8 @@ public static class Feeds
         var unmapped = new Dictionary<string, object> { ["type"] = ev.Type, ["action"] = ev.Action };
         if (ev.Ref.Length != 0) unmapped["ref"] = ev.Ref;
         if (nz(opts.RepoId)) unmapped["repo"] = opts.RepoId;
+        if (ev.Type == "response" && ResponseExpires(ev) != null) unmapped["expires"] = ResponseExpires(ev).Value;
+        if (ev.Type == "response" && ResponseIdentity(ev) != null) unmapped["identity"] = ResponseIdentity(ev);
 
         return new Dictionary<string, object>
         {
@@ -209,7 +257,7 @@ public static class Feeds
             ["severity"] = ocsfSevName(sev),
             ["status_id"] = 1,
             ["status"] = "New",
-            ["is_alert"] = ev.Action == "blocked",
+            ["is_alert"] = ev.Action == "blocked" || ev.Type == "response",
             ["message"] = desc,
             ["metadata"] = metadata,
             ["finding_info"] = findingInfo,
@@ -228,7 +276,7 @@ public static class Feeds
         opts ??= DEFAULT_OPTS;
         string sev = FeedSeverity(ev);
         FeedProduct pr = opts.resolved();
-        bool isAlert = ev.Action == "blocked";
+        bool isAlert = ev.Action == "blocked" || ev.Type == "response";
         var @event = new Dictionary<string, object>
         {
             ["kind"] = isAlert ? "alert" : "event",
@@ -262,6 +310,14 @@ public static class Feeds
         if (nz(pr.Version)) observer["version"] = pr.Version;
         @out["observer"] = observer;
         @out["tags"] = new List<object> { ev.Type, ev.Action };
+        // a response's expiry and the keyed identity hash it acted on, in XDefend's own ECS field set
+        if (ev.Type == "response")
+        {
+            var r = new Dictionary<string, object> { ["action"] = ResponseAction(ev) };
+            if (ResponseExpires(ev) != null) r["expires"] = iso(ResponseExpires(ev).Value);
+            if (ResponseIdentity(ev) != null) r["identity"] = ResponseIdentity(ev);
+            @out["xdefend"] = one("response", r);
+        }
         return @out;
     }
 

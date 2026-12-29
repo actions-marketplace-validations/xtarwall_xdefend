@@ -163,6 +163,9 @@ public static class Avad
     private static AvadEvent decoy(string kind, string id) => new AvadEvent().Put("kind", kind).Put("id", id);
 
     /// <summary>(signal, class, decoy block or null) for one event, as avad.js avadSignal</summary>
+    /// <summary>the closed section 6 response list (AVAD 0.2)</summary>
+    public static readonly string[] RESPONSES = { "session_kill", "key_rotate", "component_isolate", "identity_quarantine", "serve_decoys", "path_slam", "request_refuse", "source_refuse" };
+
     internal static (string signal, string cls, AvadEvent decoy) Signal(string type, string action, string @ref, string decoyKind, bool hasReason)
     {
         string t = type ?? "";
@@ -185,6 +188,15 @@ public static class Avad
                 return ("x-xtarwall.response_unscanned", "context", null);
             case "slam_blocked": return ("x-xtarwall.slam_blocked", "context", null);
             case "identity_denied": return ("x-xtarwall.identity_denied", "context", null);
+            case "response":
+            {
+                // an action the guard started (AVAD 0.2 section 6, level 2/3): response.<action>, class response; an action
+                // outside the closed section 6 list goes out as x-xtarwall.response_<name> (context), never as a spec response
+                if (action != null && Array.IndexOf(RESPONSES, action) >= 0) return ("response." + action, "response", null);
+                var b = new StringBuilder();
+                foreach (char c in Inert(action ?? "", LABEL)) if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') b.Append(c);
+                return ("x-xtarwall.response_" + (b.Length == 0 ? "unknown" : b.ToString()), "context", null);
+            }
             default:
             {
                 string inert = Inert(t, LABEL);
@@ -260,6 +272,7 @@ public static class Avad
             if (ev.DecoyLocation.Length != 0) m["decoyLocation"] = ev.DecoyLocation;
             if (ev.ipRaw != null) m["ip"] = ev.ipRaw;
             if (ev.hasAsn) m["asn"] = (double)ev.Asn;
+            if (ev.Expires is double ex && !double.IsNaN(ex) && !double.IsInfinity(ex)) m["expires"] = ex;
             m["country"] = ev.Country;
             m["userAgent"] = ev.UserAgent;
             m["timestamp"] = ev.Timestamp;
@@ -313,6 +326,16 @@ public static class Avad
                 }
             }
             o.Put("decoy", sig.decoy);
+        }
+        if (sig.cls == "response")
+        {
+            // action.taken + action.mode (section 4.1, required for class response); the guard acts on its own ("auto");
+            // action.expires (optional) when the action has a time limit
+            var act = new AvadEvent();
+            act.Put("taken", G("action") is string taken ? taken : null);
+            act.Put("mode", "auto");
+            if (G("expires") is double x && !double.IsNaN(x) && !double.IsInfinity(x)) act.Put("expires", Time(x));
+            o.Put("action", act);
         }
         string method = Inert(str(G("method")), 16);
         var mb = new StringBuilder(method.Length);
