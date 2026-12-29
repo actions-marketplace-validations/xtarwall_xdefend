@@ -56,7 +56,7 @@ test("a decoy route touched by a same-origin script quarantines that identity; a
   assert.equal(resp.action, "identity_quarantine");
   assert.equal(resp.identity.hash, hash("s-A"));
   assert.equal(toAvad(resp).signal, "response.identity_quarantine");
-  // a fresh guard sharing the list (another process would load a snapshot): A refused, B on the same IP passes (§3.3)
+  // a fresh guard sharing the same list object (another process gets it from your console's signed order): A refused, B on the same IP passes (§3.3)
   const g2 = createLiveGuard({ mode: "block", identityList: ids, identityOf, hints: false });
   assert.equal((await g2.decide({ method: "GET", url: "/home", headers: { "x-session": "s-A" }, ip: "198.51.100.1" })).respond?.status, 403);
   assert.equal((await g2.decide({ method: "GET", url: "/home", headers: { "x-session": "s-B" }, ip: "198.51.100.1" })).respond, null);
@@ -180,11 +180,12 @@ test("AUTO-SEC 4-7: tombstones last maxTtlSeconds, re-adds are stamped after the
   r.load(s);                                                       // ... then the newer one
   assert.equal(r.has(T("a")), true, "the re-add survives its own release");
   clock.t += 1000;
-  const { l: f } = clockList({ originId: "w2" });                   // 5: a release dated ahead is clamped to now
-  f.load({ format: "xdefend-identity-list/1", origin: "w2", generation: 1, entries: [], removed: [{ token: T("d"), at: 1_767_000_200_000, until: 1_767_000_500_000 }] });
-  f.add(T("d"));
+  const { l: f, clock: cf } = clockList({ originId: "w2" });        // 5: a release dated after now is skipped
+  f.add(T("d"));                                                   // caught after the restart, before the restore
+  cf.t += 1000;
+  f.load({ format: "xdefend-identity-list/1", origin: "w2", generation: 3, entries: [], removed: [{ token: T("d"), at: cf.t + 200_000, until: cf.t + 500_000 }] });
   assert.equal(f.has(T("d")), true, "5: a future-dated release never removes a later catch");
-  assert.equal(f.snapshot().removed[0].at, 1_767_000_000_000);
+  assert.deepEqual(f.snapshot().removed, [], "5: and it is not kept to bite on a later reload");
 });
 
 test("W13M-2F: a signed console order is the cross-guard path; orders survive a restart with their sequence; applied over a tombstone", async () => {

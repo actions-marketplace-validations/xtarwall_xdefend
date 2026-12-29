@@ -167,6 +167,7 @@ def test_cross_guard_refusal_snapshot_and_release():
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="no fork on this platform")
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")  # 3.12+: fork with a thread alive is exactly the case tested
 def test_fork_gives_a_new_lock_and_origin():
     import threading
     lst = create_identity_list()

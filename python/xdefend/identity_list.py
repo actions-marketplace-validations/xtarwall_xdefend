@@ -330,9 +330,9 @@ class IdentityList:
             for r in removed[:self._max_entries]:
                 if not isinstance(r, dict) or not is_identity_token(r.get("token")) or not _num(r.get("at")) or not _num(r.get("until")):
                     continue
-                if r["until"] <= t or r["at"] > t + skew:
+                if r["until"] <= t or r["at"] > t:  # dated after now: skipped, never clamped (never removes a later catch)
                     continue
-                gone.append((r["token"], min(r["at"], t), min(r["until"], self._cap_at(t))))
+                gone.append((r["token"], r["at"], min(r["until"], self._cap_at(t))))
             for x in snap["entries"][:self._max_entries]:
                 if not isinstance(x, dict) or not is_identity_token(x.get("token")) or not _num(x.get("expires")) or x["expires"] <= t:
                     continue

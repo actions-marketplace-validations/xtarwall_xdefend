@@ -110,9 +110,9 @@ def _response_action(ev):
 
 
 def _response_expires(ev):
-    """a number a JS Date can hold (at most 8.64e15 ms either side of the epoch), else None."""
+    """a time in years 1970-9999 (0 .. 253402300799999 ms, the plain ISO form every port writes the same), else None."""
     x = ev.get("expires")
-    if not _finite(x) or abs(x) > 8.64e15:
+    if not _finite(x) or x < 0 or x > 253402300799999:
         return None
     return int(x) if isinstance(x, float) and x.is_integer() else x
 

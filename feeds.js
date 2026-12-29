@@ -61,8 +61,8 @@ const SENTINEL_SEV = Object.freeze({ critical: "High", high: "High", medium: "Me
 // response events (type "response"): the action the guard took, its expiry and the keyed identity hash it acted on
 const RESPONSE_TEXT = Object.freeze({ session_kill: "ended the session", key_rotate: "rotated the exposed key", component_isolate: "isolated the component", identity_quarantine: "quarantined the identity" });
 const responseAction = (ev) => (typeof ev.action === "string" ? ev.action.replace(/[^A-Za-z0-9_.:-]/g, "").slice(0, 64) : "") || "?";
-// a Date can hold at most 8.64e15 ms either side of the epoch; anything else is not an expiry
-const responseExpires = (ev) => (typeof ev.expires === "number" && Number.isFinite(ev.expires) && Math.abs(ev.expires) <= 8.64e15 ? ev.expires : null);
+// an expiry is a time in years 1970-9999 (0 .. 253402300799999 ms): the plain ISO form every port writes the same
+const responseExpires = (ev) => (typeof ev.expires === "number" && Number.isFinite(ev.expires) && ev.expires >= 0 && ev.expires <= 253402300799999 ? ev.expires : null);
 function responseIdentity(ev) {
   const i = ev.identity;
   if (!i || typeof i !== "object" || typeof i.hash !== "string" || !/^[0-9a-f]{64}$/.test(i.hash)) return null;

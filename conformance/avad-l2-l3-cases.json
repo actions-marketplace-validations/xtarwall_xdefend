@@ -1203,47 +1203,47 @@
       "steps": [
         {
           "at": 0,
+          "op": "add",
+          "args": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expect": true
+        },
+        {
+          "at": 1000,
           "op": "load",
           "args": [
             {
               "format": "xdefend-identity-list/1",
               "origin": "list-under-test",
-              "generation": 1,
+              "generation": 3,
               "entries": [
                 {
                   "token": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                   "expires": 1767000600000,
-                  "at": 1767000300001
+                  "at": 1767000301001
                 },
                 {
                   "token": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
                   "expires": 1767000600000,
-                  "at": 1767000300000
+                  "at": 1767000301000
                 }
               ],
               "removed": [
                 {
                   "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                  "at": 1767000300000,
+                  "at": 1767000200000,
                   "until": 1767000600000
                 },
                 {
                   "token": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                  "at": 1767000300001,
+                  "at": 1767000001000,
                   "until": 1767000600000
                 }
               ]
             }
           ],
           "expect": 1
-        },
-        {
-          "at": 1000,
-          "op": "add",
-          "args": [
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-          ],
-          "expect": true
         },
         {
           "at": 1000,
@@ -1270,57 +1270,29 @@
           "expect": true
         },
         {
-          "at": 2000,
-          "op": "load",
-          "args": [
-            {
-              "format": "xdefend-identity-list/1",
-              "origin": "list-under-test",
-              "generation": 1,
-              "entries": [],
-              "removed": [
-                {
-                  "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                  "at": 1767000300000,
-                  "until": 1767000600000
-                }
-              ]
-            }
-          ],
-          "expect": "throws"
-        },
-        {
-          "at": 2000,
-          "op": "has",
-          "args": [
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-          ],
-          "expect": true
-        },
-        {
-          "at": 2000,
+          "at": 1000,
           "op": "snapshot",
           "args": [],
           "expect": {
             "format": "xdefend-identity-list/1",
             "origin": "list-under-test",
-            "generation": 2,
+            "generation": 4,
             "entries": [
               {
                 "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "expires": 1767003601000,
-                "at": 1767000001000
+                "expires": 1767003600000,
+                "at": 1767000000000
               },
               {
                 "token": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
                 "expires": 1767000600000,
-                "at": 1767000300000
+                "at": 1767000301000
               }
             ],
             "removed": [
               {
-                "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "at": 1767000000000,
+                "token": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "at": 1767000001000,
                 "until": 1767000600000
               }
             ],

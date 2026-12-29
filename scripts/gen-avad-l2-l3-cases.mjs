@@ -81,11 +81,11 @@ const SEQUENCES = [
     { at: 2000, op: "has", args: [A] }, { at: 2000, op: "expiresAt", args: [A] }, { at: 2000, op: "snapshot", args: [] },
     { at: 3000, op: "remove", args: [A] }, { at: 4000, op: "load", args: [{ format: FMT, origin: OWN, generation: 3, entries: [{ token: A, expires: T0 + 3_000_000, at: T0 + 2999 }] }] }, { at: 4000, op: "has", args: [A] }] },
   { id: "seq-cache-future-at", opts: {}, steps: [
-    { at: 0, op: "load", args: [{ format: FMT, origin: OWN, generation: 1, entries: [{ token: C, expires: T0 + 600_000, at: T0 + 300_001 }, { token: D, expires: T0 + 600_000, at: T0 + 300_000 }],
-      removed: [{ token: A, at: T0 + 300_000, until: T0 + 600_000 }, { token: B, at: T0 + 300_001, until: T0 + 600_000 }] }] },
-    { at: 1000, op: "add", args: [A] }, { at: 1000, op: "has", args: [A] }, { at: 1000, op: "has", args: [C] }, { at: 1000, op: "has", args: [D] },
-    { at: 2000, op: "load", args: [{ format: FMT, origin: OWN, generation: 1, entries: [], removed: [{ token: A, at: T0 + 300_000, until: T0 + 600_000 }] }] },
-    { at: 2000, op: "has", args: [A] }, { at: 2000, op: "snapshot", args: [] }] },
+    { at: 0, op: "add", args: [A] },
+    { at: 1000, op: "load", args: [{ format: FMT, origin: OWN, generation: 3, entries: [{ token: C, expires: T0 + 600_000, at: T0 + 301_001 }, { token: D, expires: T0 + 600_000, at: T0 + 301_000 }],
+      removed: [{ token: A, at: T0 + 200_000, until: T0 + 600_000 }, { token: B, at: T0 + 1000, until: T0 + 600_000 }] }] },
+    { at: 1000, op: "has", args: [A] }, { at: 1000, op: "has", args: [C] }, { at: 1000, op: "has", args: [D] },
+    { at: 1000, op: "snapshot", args: [] }] },
   { id: "seq-load-oversized-int", opts: {}, steps: [
     { at: 0, op: "loadJson", json: `{"format":"${FMT}","origin":"${OWN}","generation":1,"entries":[{"token":"${A}","expires":1${"0".repeat(400)},"at":${T0}},{"token":"${B}","expires":${T0 + 5000},"at":1${"0".repeat(400)}},{"token":"${C}","expires":${T0 + 5000},"at":${T0}}],"removed":[{"token":"${D}","at":${T0},"until":1${"0".repeat(400)}}]}` },
     { at: 0, op: "has", args: [A] }, { at: 0, op: "has", args: [B] }, { at: 0, op: "has", args: [C] },

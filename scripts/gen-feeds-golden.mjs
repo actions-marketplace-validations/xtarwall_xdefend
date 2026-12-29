@@ -91,6 +91,9 @@ const RESPONSE_EVENTS = [
   { type: "response", action: null, ruleId: null, ref: null, method: "", path: "", timestamp: 1767000000005, expires: "1767003600005", identity: { kind: "user", hash: "not-a-keyed-hash" } },
   { type: "response", action: "identity_quarantine", ruleId: null, ref: null, method: "GET", path: "/x", timestamp: 1767000000006, expires: 9e15, identity: { hash: H, kind: 7 } },
   { type: "response", action: "toString", ruleId: null, ref: null, method: "GET", path: "/y", timestamp: 1767000000007, expires: 1767000000007.9 },
+  { type: "response", action: "identity_quarantine", ruleId: null, ref: null, method: "GET", path: "/z", timestamp: 1767000000008, expires: 3e14 },
+  { type: "response", action: "identity_quarantine", ruleId: null, ref: null, method: "GET", path: "/z", timestamp: 1767000000009, expires: 253402300799999 },
+  { type: "response", action: "identity_quarantine", ruleId: null, ref: null, method: "GET", path: "/z", timestamp: 1767000000010, expires: -1 },
 ];
 
 /** the response-event golden as the exact text the copy holds (1-space JSON + newline). */

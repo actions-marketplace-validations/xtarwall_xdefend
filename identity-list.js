@@ -64,7 +64,7 @@ export function createIdentityList(opts = {}) {
   let lastOrderAt = -Infinity;    // issuedAt of the last order applied (seconds): an older or equal one is a replay
   let generation = 0;             // the highest snapshot generation this list made or loaded
   const capAt = (t) => t + maxTtl * 1000;
-  const skewMs = L.orderSkewSeconds * 1000;  // a cached `at` this far ahead of the clock is accepted (and clamped)
+  const skewMs = L.orderSkewSeconds * 1000;  // a cached entry's `at` this far ahead of the clock is accepted
   const expiryOf = (e) => Math.max(e.local, e.order);
   const fresh = () => ({ local: 0, localAt: 0, order: 0 });
   function purge(t) {
@@ -169,8 +169,8 @@ export function createIdentityList(opts = {}) {
    *  most once) = throws, nothing changed. It MERGES:
      *  nothing the list holds is erased; its releases drop only entries caught at or before them; an entry caught at or
      *  before a known release is skipped; the console part is taken only when its orderAt is newer than the last order
-     *  applied here (and not more than 300 s ahead). A bad entry is skipped; an `at` more than 300 s ahead is skipped (a
-   *  release's `at` up to that is clamped to now, so it never removes a catch made after this load);
+     *  applied here (and not more than 300 s ahead). A bad entry is skipped; an entry's `at` more than 300 s ahead is
+   *  skipped, and a release dated after now is skipped (it never removes a catch made since);
      *  expiries are capped at now + maxTtlSeconds. Returns how many entries were taken. */
     load(snap) {
       if (!snap || typeof snap !== "object" || snap.format !== IDENTITY_LIST_FORMAT || !Array.isArray(snap.entries)) throw new Error(`identity list: load needs a ${IDENTITY_LIST_FORMAT} snapshot`);
@@ -184,8 +184,10 @@ export function createIdentityList(opts = {}) {
       const t = now();
       const gone = [], take = [], ord = [];
       for (const r of (snap.removed || []).slice(0, maxEntries)) {
-        if (!r || !isIdentityToken(r.token) || !isTime(r.at) || !isTime(r.until) || r.until <= t || r.at > t + skewMs) continue;
-        gone.push([r.token, Math.min(r.at, t), Math.min(r.until, capAt(t))]);
+        // a release dated after now (the clock moved back) is skipped, never clamped: the cache's own entries already
+        // leave the released token out, and a catch made since must never be removed by it
+        if (!r || !isIdentityToken(r.token) || !isTime(r.at) || !isTime(r.until) || r.until <= t || r.at > t) continue;
+        gone.push([r.token, r.at, Math.min(r.until, capAt(t))]);
       }
       for (const x of snap.entries.slice(0, maxEntries)) {
         if (!x || !isIdentityToken(x.token) || !isTime(x.expires) || x.expires <= t || !isTime(x.at) || x.at > t + skewMs) continue;

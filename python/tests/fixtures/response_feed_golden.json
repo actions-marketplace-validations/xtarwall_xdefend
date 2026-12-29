@@ -1201,5 +1201,430 @@
    "UserAgent": "",
    "Message": "Took response action toString until 2025-12-29T09:20:00.007Z (GET /y)."
   }
+ },
+ {
+  "ev": {
+   "type": "response",
+   "action": "identity_quarantine",
+   "ruleId": null,
+   "ref": null,
+   "method": "GET",
+   "path": "/z",
+   "timestamp": 1767000000008,
+   "expires": 300000000000000
+  },
+  "severity": "high",
+  "message": "Took response action identity_quarantine: quarantined the identity (GET /z).",
+  "ocsf": {
+   "activity_id": 1,
+   "activity_name": "Create",
+   "category_uid": 2,
+   "category_name": "Findings",
+   "class_uid": 2004,
+   "class_name": "Detection Finding",
+   "type_uid": 200401,
+   "type_name": "Detection Finding: Create",
+   "time": 1767000000008,
+   "severity_id": 4,
+   "severity": "High",
+   "status_id": 1,
+   "status": "New",
+   "is_alert": true,
+   "message": "Took response action identity_quarantine: quarantined the identity (GET /z).",
+   "metadata": {
+    "version": "1.10.0",
+    "product": {
+     "name": "XDefend",
+     "vendor_name": "Xtarwall",
+     "url_string": "https://github.com/xtarwall/xdefend"
+    },
+    "uid": "response:-:-:1767000000008",
+    "labels": [
+     "response",
+     "identity_quarantine"
+    ]
+   },
+   "finding_info": {
+    "uid": "response:-:-:1767000000008",
+    "title": "Took response action identity_quarantine: quarantined the identity (GET /z).",
+    "desc": "Took response action identity_quarantine: quarantined the identity (GET /z).",
+    "types": [
+     "response"
+    ],
+    "analytic": {
+     "name": "response",
+     "type_id": 1,
+     "type": "Rule",
+     "uid": "response/-"
+    }
+   },
+   "evidences": [
+    {
+     "url": {
+      "path": "/z"
+     },
+     "http_request": {
+      "http_method": "GET",
+      "url": {
+       "path": "/z"
+      }
+     }
+    }
+   ],
+   "resources": [
+    {
+     "name": "/z",
+     "uid": "XDefend:/z",
+     "type": "application"
+    }
+   ],
+   "unmapped": {
+    "type": "response",
+    "action": "identity_quarantine"
+   }
+  },
+  "ecs": {
+   "@timestamp": "2025-12-29T09:20:00.008Z",
+   "message": "Took response action identity_quarantine: quarantined the identity (GET /z).",
+   "event": {
+    "kind": "alert",
+    "category": [
+     "intrusion_detection"
+    ],
+    "type": [
+     "denied"
+    ],
+    "action": "response",
+    "outcome": "success",
+    "provider": "xdefend",
+    "module": "xdefend",
+    "dataset": "xdefend.guard",
+    "severity": 4
+   },
+   "source": {},
+   "http": {
+    "request": {
+     "method": "GET"
+    }
+   },
+   "url": {
+    "path": "/z"
+   },
+   "observer": {
+    "vendor": "Xtarwall",
+    "product": "XDefend",
+    "type": "waf"
+   },
+   "tags": [
+    "response",
+    "identity_quarantine"
+   ],
+   "xdefend": {
+    "response": {
+     "action": "identity_quarantine"
+    }
+   }
+  },
+  "siem": {
+   "TimeGenerated": "2025-12-29T09:20:00.008Z",
+   "Tool": "XDefend",
+   "ToolVersion": "",
+   "Type": "response",
+   "Action": "identity_quarantine",
+   "RuleId": "",
+   "Ref": "",
+   "Severity": "High",
+   "Method": "GET",
+   "Path": "/z",
+   "SourceIp": "",
+   "Asn": "",
+   "Country": "",
+   "UserAgent": "",
+   "Message": "Took response action identity_quarantine: quarantined the identity (GET /z)."
+  }
+ },
+ {
+  "ev": {
+   "type": "response",
+   "action": "identity_quarantine",
+   "ruleId": null,
+   "ref": null,
+   "method": "GET",
+   "path": "/z",
+   "timestamp": 1767000000009,
+   "expires": 253402300799999
+  },
+  "severity": "high",
+  "message": "Took response action identity_quarantine: quarantined the identity until 9999-12-31T23:59:59.999Z (GET /z).",
+  "ocsf": {
+   "activity_id": 1,
+   "activity_name": "Create",
+   "category_uid": 2,
+   "category_name": "Findings",
+   "class_uid": 2004,
+   "class_name": "Detection Finding",
+   "type_uid": 200401,
+   "type_name": "Detection Finding: Create",
+   "time": 1767000000009,
+   "severity_id": 4,
+   "severity": "High",
+   "status_id": 1,
+   "status": "New",
+   "is_alert": true,
+   "message": "Took response action identity_quarantine: quarantined the identity until 9999-12-31T23:59:59.999Z (GET /z).",
+   "metadata": {
+    "version": "1.10.0",
+    "product": {
+     "name": "XDefend",
+     "vendor_name": "Xtarwall",
+     "url_string": "https://github.com/xtarwall/xdefend"
+    },
+    "uid": "response:-:-:1767000000009",
+    "labels": [
+     "response",
+     "identity_quarantine"
+    ]
+   },
+   "finding_info": {
+    "uid": "response:-:-:1767000000009",
+    "title": "Took response action identity_quarantine: quarantined the identity until 9999-12-31T23:59:59.999Z (GET /z).",
+    "desc": "Took response action identity_quarantine: quarantined the identity until 9999-12-31T23:59:59.999Z (GET /z).",
+    "types": [
+     "response"
+    ],
+    "analytic": {
+     "name": "response",
+     "type_id": 1,
+     "type": "Rule",
+     "uid": "response/-"
+    }
+   },
+   "evidences": [
+    {
+     "url": {
+      "path": "/z"
+     },
+     "http_request": {
+      "http_method": "GET",
+      "url": {
+       "path": "/z"
+      }
+     }
+    }
+   ],
+   "resources": [
+    {
+     "name": "/z",
+     "uid": "XDefend:/z",
+     "type": "application"
+    }
+   ],
+   "unmapped": {
+    "type": "response",
+    "action": "identity_quarantine",
+    "expires": 253402300799999
+   }
+  },
+  "ecs": {
+   "@timestamp": "2025-12-29T09:20:00.009Z",
+   "message": "Took response action identity_quarantine: quarantined the identity until 9999-12-31T23:59:59.999Z (GET /z).",
+   "event": {
+    "kind": "alert",
+    "category": [
+     "intrusion_detection"
+    ],
+    "type": [
+     "denied"
+    ],
+    "action": "response",
+    "outcome": "success",
+    "provider": "xdefend",
+    "module": "xdefend",
+    "dataset": "xdefend.guard",
+    "severity": 4
+   },
+   "source": {},
+   "http": {
+    "request": {
+     "method": "GET"
+    }
+   },
+   "url": {
+    "path": "/z"
+   },
+   "observer": {
+    "vendor": "Xtarwall",
+    "product": "XDefend",
+    "type": "waf"
+   },
+   "tags": [
+    "response",
+    "identity_quarantine"
+   ],
+   "xdefend": {
+    "response": {
+     "action": "identity_quarantine",
+     "expires": "9999-12-31T23:59:59.999Z"
+    }
+   }
+  },
+  "siem": {
+   "TimeGenerated": "2025-12-29T09:20:00.009Z",
+   "Tool": "XDefend",
+   "ToolVersion": "",
+   "Type": "response",
+   "Action": "identity_quarantine",
+   "RuleId": "",
+   "Ref": "",
+   "Severity": "High",
+   "Method": "GET",
+   "Path": "/z",
+   "SourceIp": "",
+   "Asn": "",
+   "Country": "",
+   "UserAgent": "",
+   "Message": "Took response action identity_quarantine: quarantined the identity until 9999-12-31T23:59:59.999Z (GET /z)."
+  }
+ },
+ {
+  "ev": {
+   "type": "response",
+   "action": "identity_quarantine",
+   "ruleId": null,
+   "ref": null,
+   "method": "GET",
+   "path": "/z",
+   "timestamp": 1767000000010,
+   "expires": -1
+  },
+  "severity": "high",
+  "message": "Took response action identity_quarantine: quarantined the identity (GET /z).",
+  "ocsf": {
+   "activity_id": 1,
+   "activity_name": "Create",
+   "category_uid": 2,
+   "category_name": "Findings",
+   "class_uid": 2004,
+   "class_name": "Detection Finding",
+   "type_uid": 200401,
+   "type_name": "Detection Finding: Create",
+   "time": 1767000000010,
+   "severity_id": 4,
+   "severity": "High",
+   "status_id": 1,
+   "status": "New",
+   "is_alert": true,
+   "message": "Took response action identity_quarantine: quarantined the identity (GET /z).",
+   "metadata": {
+    "version": "1.10.0",
+    "product": {
+     "name": "XDefend",
+     "vendor_name": "Xtarwall",
+     "url_string": "https://github.com/xtarwall/xdefend"
+    },
+    "uid": "response:-:-:1767000000010",
+    "labels": [
+     "response",
+     "identity_quarantine"
+    ]
+   },
+   "finding_info": {
+    "uid": "response:-:-:1767000000010",
+    "title": "Took response action identity_quarantine: quarantined the identity (GET /z).",
+    "desc": "Took response action identity_quarantine: quarantined the identity (GET /z).",
+    "types": [
+     "response"
+    ],
+    "analytic": {
+     "name": "response",
+     "type_id": 1,
+     "type": "Rule",
+     "uid": "response/-"
+    }
+   },
+   "evidences": [
+    {
+     "url": {
+      "path": "/z"
+     },
+     "http_request": {
+      "http_method": "GET",
+      "url": {
+       "path": "/z"
+      }
+     }
+    }
+   ],
+   "resources": [
+    {
+     "name": "/z",
+     "uid": "XDefend:/z",
+     "type": "application"
+    }
+   ],
+   "unmapped": {
+    "type": "response",
+    "action": "identity_quarantine"
+   }
+  },
+  "ecs": {
+   "@timestamp": "2025-12-29T09:20:00.010Z",
+   "message": "Took response action identity_quarantine: quarantined the identity (GET /z).",
+   "event": {
+    "kind": "alert",
+    "category": [
+     "intrusion_detection"
+    ],
+    "type": [
+     "denied"
+    ],
+    "action": "response",
+    "outcome": "success",
+    "provider": "xdefend",
+    "module": "xdefend",
+    "dataset": "xdefend.guard",
+    "severity": 4
+   },
+   "source": {},
+   "http": {
+    "request": {
+     "method": "GET"
+    }
+   },
+   "url": {
+    "path": "/z"
+   },
+   "observer": {
+    "vendor": "Xtarwall",
+    "product": "XDefend",
+    "type": "waf"
+   },
+   "tags": [
+    "response",
+    "identity_quarantine"
+   ],
+   "xdefend": {
+    "response": {
+     "action": "identity_quarantine"
+    }
+   }
+  },
+  "siem": {
+   "TimeGenerated": "2025-12-29T09:20:00.010Z",
+   "Tool": "XDefend",
+   "ToolVersion": "",
+   "Type": "response",
+   "Action": "identity_quarantine",
+   "RuleId": "",
+   "Ref": "",
+   "Severity": "High",
+   "Method": "GET",
+   "Path": "/z",
+   "SourceIp": "",
+   "Asn": "",
+   "Country": "",
+   "UserAgent": "",
+   "Message": "Took response action identity_quarantine: quarantined the identity (GET /z)."
+  }
  }
 ]
