@@ -135,3 +135,13 @@ fn replaced_cleared_and_bounded() {
     rep.apply(&format!("{{\"rising\":[{}]}}", many.join(",")));
     assert_eq!(g.rising().len(), RISING_MAX);
 }
+
+#[test]
+fn duplicate_keys_keep_the_last_as_json_parse_does() {
+    // W13U-x5F (REVIEW-XD-PR136 LOW 3): a signed answer with repeated rising / id / match / action keys decides as
+    // JavaScript, Python and Go read it (the last duplicate wins)
+    let j = json_parse(r#"{"rising":[{"id":"g2.v1.old","match":["sqli.tautology"]}],"rising":[{"id":"g2.v1.a","id":"g2.v1.b","match":["nope"],"match":["xss.script-tag"],"action":"block","action":"observe"}]}"#).unwrap();
+    let r = parse_rising(j.get("rising").unwrap());
+    assert_eq!(r.len(), 1);
+    assert_eq!((r[0].id.as_str(), r[0].r#match.clone(), r[0].action.as_str()), ("g2.v1.b", vec!["xss.script-tag".to_string()], "observe"));
+}
