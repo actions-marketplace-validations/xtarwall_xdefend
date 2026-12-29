@@ -134,6 +134,12 @@ public final class XDefend {
     final java.util.function.Function<Info, AvadIdentity> eventIdentity;
     final Set<String> denySet;
     final boolean identityDeny;
+    /** the shared identity list (opt-in), read through identityOf like the deny-set; null = none */
+    final IdentityList identityList;
+    /** QUARANTINE (opt-in): seconds on the list (0 = off), on only in the app's own block mode with allowBlock */
+    final double quarantineSeconds;
+    final boolean quarantineOn;
+    final java.util.function.Function<Info, AvadIdentity> quarantineIdentity;
     final double identityTimeoutMs;
     final Semaphore identitySlots;
     final Tripwire trip; // the response tripwire; null = off
@@ -233,7 +239,19 @@ public final class XDefend {
             }
         }
         denySet = deny;
-        identityDeny = identityOf != null && denySet != null && !denySet.isEmpty();
+        // SHARED IDENTITY LIST (opt-in, default OFF; IdentityList): the SAME list handed to every guard you run, read
+        // through identityOf exactly like denyList. QUARANTINE (opt-in, default OFF): needs the list, quarantineIdentity
+        // (its OWN hook, never eventIdentity) and the app's OWN mode BLOCK with allowBlock; a console never switches it on.
+        identityList = o.identityList;
+        double qs = 0;
+        if (o.quarantine != null) qs = Double.isNaN(o.quarantine) ? 3600 : Math.min(604_800, Math.max(1, Math.floor(o.quarantine)));
+        if (qs > 0 && identityList == null) throw new IllegalArgumentException("live guard: quarantine needs an identityList (new IdentityList())");
+        if (qs > 0 && o.quarantineIdentity == null) throw new IllegalArgumentException("live guard: quarantine needs quarantineIdentity (the keyed hash of a server-verified credential; eventIdentity is never used to quarantine)");
+        quarantineSeconds = qs;
+        quarantineIdentity = o.quarantineIdentity;
+        quarantineOn = qs > 0 && localMode == Mode.BLOCK && allowBlock;
+        if (qs > 0 && !quarantineOn) onError(new IllegalStateException("live guard: quarantine is configured but off (it needs mode BLOCK and allowBlock not false); nothing will be quarantined"));
+        identityDeny = identityOf != null && ((denySet != null && !denySet.isEmpty()) || identityList != null);
         identityTimeoutMs = clamp(o.identityTimeoutMs, IDENTITY_TIMEOUT);
         identitySlots = identityDeny ? new Semaphore(IDENTITY_THREAD_SLOTS) : null;
         trip = Tripwire.parse(this, o);
@@ -441,6 +459,28 @@ public final class XDefend {
      * IDENTITY_SCAN_CAP examined values; null / empty strings are skipped but still count toward the cap, so padding
      * cannot make the scan unbounded. Tokens are compared WHOLE (no truncation), so a prefix never matches.
      */
+    /** {@link #identityHit(List, Set)} against the deny-set and the shared identity list (an error in the list fails open) */
+    static boolean identityHit(List<String> tokens, java.util.function.Predicate<String> listed) {
+        if (tokens == null) return false;
+        int end = Math.min(tokens.size(), IDENTITY_SCAN_CAP);
+        for (int i = 0; i < end; i++) {
+            String t = tokens.get(i);
+            if (t != null && !t.isEmpty() && listed.test(t)) return true;
+        }
+        return false;
+    }
+
+    private boolean listed(String t) {
+        if (denySet != null && denySet.contains(t)) return true;
+        if (identityList == null) return false;
+        try {
+            return identityList.has(t);
+        } catch (Throwable e) {
+            onError(e instanceof RuntimeException ? e : new IllegalStateException("live guard: identity list failed: " + e, e));
+            return false;
+        }
+    }
+
     static boolean identityHit(List<String> tokens, Set<String> deny) {
         if (tokens == null) return false;
         int end = Math.min(tokens.size(), IDENTITY_SCAN_CAP);
@@ -469,7 +509,7 @@ public final class XDefend {
             // like JS's synchronous identityOf path (guard.js raceIdentity returns a non-thenable as-is) and Python's
             // sync path. An inline throw still fails OPEN with onError told. No permit was taken, so none can leak.
             try {
-                return identityHit(identityOf.apply(ci), denySet);
+                return identityHit(identityOf.apply(ci), this::listed);
             } catch (Throwable e) {
                 onError(e instanceof RuntimeException ? (RuntimeException) e : new RuntimeException("live guard: identityOf failed: " + e, e));
                 return false;
@@ -484,7 +524,7 @@ public final class XDefend {
                 Object[] res;
                 try {
                     List<String> tokens = identityOf.apply(ci);
-                    res = new Object[] {identityHit(tokens, denySet), null};
+                    res = new Object[] {identityHit(tokens, this::listed), null};
                 } catch (Throwable e) {
                     res = new Object[] {null, e};
                 } finally {
@@ -1113,7 +1153,7 @@ public final class XDefend {
             if (canary) {
                 final String ref = c.keys.get(decoyId);
                 // the rotate is marked in flight HERE, before identify runs app code; the finally below always starts it
-                if (ref != null && c.take("rotate", ref)) calls.add(new Contain.Call("rotate", ref, () -> c.trap.onRotate.call(ref, ctx)));
+                if (ref != null && c.take("rotate", ref)) calls.add(new Contain.Call("rotate", ref, () -> c.trap.onRotate.call(ref, ctx), () -> responseEvent(info, "key_rotate", Double.NaN, null)));
             }
             Map<String, String> hs = info.headers;
             if (Contain.sameOriginScript(hs) || (canary && !basic && !Contain.present(hs, "cookie") && !Contain.browserMarked(hs))) {
@@ -1121,14 +1161,14 @@ public final class XDefend {
                 boolean wantIsolate = comp != null && (!kind.equals("route") || c.routeIsolate.contains(decoyId));
                 if (wantIsolate || c.has("evict")) {
                     if (c.trap.identify == null) {
-                        if (canary && wantIsolate && c.take("isolate", comp)) calls.add(new Contain.Call("isolate", comp, () -> c.trap.onIsolate.call(comp, ctx)));
+                        if (canary && wantIsolate && c.take("isolate", comp)) calls.add(new Contain.Call("isolate", comp, () -> c.trap.onIsolate.call(comp, ctx), () -> responseEvent(info, "component_isolate", Double.NaN, null)));
                     } else {
                         final Trap.Id id = c.identity(info);
                         boolean known = id != null;
-                        if (wantIsolate && (canary || known) && c.take("isolate", comp)) calls.add(new Contain.Call("isolate", comp, () -> c.trap.onIsolate.call(comp, ctx)));
+                        if (wantIsolate && (canary || known) && c.take("isolate", comp)) calls.add(new Contain.Call("isolate", comp, () -> c.trap.onIsolate.call(comp, ctx), () -> responseEvent(info, "component_isolate", Double.NaN, null)));
                         if (known) {
                             String k = Contain.identityKey(id.sessionId(), id.userId());
-                            if (c.take("evict", k)) calls.add(new Contain.Call("evict", k, () -> c.trap.onEvict.call(id, ctx)));
+                            if (c.take("evict", k)) calls.add(new Contain.Call("evict", k, () -> c.trap.onEvict.call(id, ctx), () -> responseEvent(info, "session_kill", Double.NaN, null)));
                         }
                     }
                 }
@@ -1137,6 +1177,47 @@ public final class XDefend {
             onError(e instanceof RuntimeException ? e : new IllegalStateException("xdefend: contain: " + e, e)); // never changes the answer
         } finally {
             c.run(calls); // every call taken (a rotate's in-flight mark included) is started or released
+        }
+    }
+
+    /** one AVAD response event (type "response", taken = the section 6 action) on onEvent, with the same request's fields;
+     *  identity: the token a quarantine put on the list (else the event's own eventIdentity, if any) */
+    void responseEvent(Info info, String taken, double expires, AvadIdentity identity) {
+        emit(() -> {
+            Event e = buildEvent("response", taken, "", "", info);
+            return e.withResponse(expires, identity != null ? identity : e.identity());
+        });
+    }
+
+    /**
+     * QUARANTINE: the keyed identity hash quarantineIdentity returns for THIS request on the shared list, after the same
+     * browser checks evict uses. Fails open: a throw, a bad shape or a full list = nothing added (onError told).
+     */
+    void quarantineFor(Info info, String kind, boolean basic) {
+        try {
+            Map<String, String> h = info.headers;
+            boolean canary = kind.equals("canary");
+            if (!Contain.sameOriginScript(h) && !(canary && !basic && !Contain.present(h, "cookie") && !Contain.browserMarked(h))) return;
+            AvadIdentity r = quarantineIdentity.apply(info);
+            if (r == null) return;
+            if (!r.wellFormed()) {
+                onError(new IllegalArgumentException("live guard: quarantineIdentity must return AvadIdentity(kind, hash, hashKeyId) with hash = 64 lower-case hex (a keyed HMAC-SHA-256 of a server-verified credential); nothing quarantined"));
+                return;
+            }
+            String hash = r.hash();
+            // the hash is valid here, so a refusal means the list is full of live console-order entries (a local catch
+            // never evicts one): fail open and say so
+            if (!identityList.add(hash, quarantineSeconds)) {
+                onError(new IllegalStateException("live guard: the identity list is full of console-ordered identities; this catch was not quarantined (raise maxEntries)"));
+                return;
+            }
+            // the event names the exact token put on the list (your one-step release is list.remove(token)) and when it
+            // really comes off (the list caps the lifetime at its maxTtlSeconds)
+            Double x = identityList.expiresAt(hash);
+            double expires = x != null ? x : stamp() + quarantineSeconds * 1000;
+            responseEvent(info, "identity_quarantine", expires, new AvadIdentity(r.kind(), hash, r.hashKeyId()));
+        } catch (Throwable e) {
+            onError(e instanceof RuntimeException ? e : new IllegalStateException("live guard: quarantine failed: " + e, e));
         }
     }
 
@@ -1159,6 +1240,7 @@ public final class XDefend {
             // a honey read carries the reading request's Fetch-Metadata, never a presented header / scheme
             emit(() -> withRequestMeta(buildEvent("decoy_hit", "blocked", "", id, fi, "honey"), fi, null, null));
             if (mode() == Mode.BLOCK) containFor("honey_record", i, id, "record", false);
+            if (quarantineOn && mode() == Mode.BLOCK) quarantineFor(i, "record", false);
             return id;
         } catch (RuntimeException | StackOverflowError e) {
             onError(e);
@@ -1257,6 +1339,7 @@ public final class XDefend {
                 emit(() -> withRequestMeta(loc == null ? buildEvent("decoy_hit", "blocked", "", decoyId, info, decoyKind)
                         : buildEvent("decoy_hit", "blocked", "", decoyId, info, decoyKind).withDecoyLocation(loc), info, ph, ps));
                 if (blocking) containFor(hit.kind.equals("route") ? "decoy_route" : "canary_key", info, decoyId, hit.kind, hit.basic);
+                if (blocking && quarantineOn) quarantineFor(info, hit.kind, hit.basic);
                 // TARPIT: decoy routes only, never a canary's 401
                 if (hit.kind.equals("route")) return new Decision(DECOY_ROUTE, null, blocking && tarpit != null);
                 return new Decision(DECOY_CANARY, null);

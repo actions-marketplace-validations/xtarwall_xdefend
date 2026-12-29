@@ -11,8 +11,13 @@ import static org.junit.jupiter.api.Assertions.fail;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
@@ -184,5 +189,215 @@ class IdentityListTest {
         done.await();
         assertEquals(0, errors.get());
         assertTrue(l.size() <= 500);
+    }
+
+    // ---- AVAD response class + feeds response rows -------------------------------------------------------------------
+
+    static Object plain(Object v) {
+        if (v == null || v == Js.NULL) return null;
+        if (v instanceof Js.JsObject) {
+            Js.JsObject o = (Js.JsObject) v;
+            Map<String, Object> m = new LinkedHashMap<>();
+            for (int i = 0; i < o.size(); i++) m.put(o.keys.get(i), plain(o.vals.get(i)));
+            return m;
+        }
+        if (v instanceof List) {
+            List<Object> l = new ArrayList<>();
+            for (Object x : (List<?>) v) l.add(plain(x));
+            return l;
+        }
+        return v;
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test void avadResponseVectors() throws Exception {
+        List<?> rs = (List<?>) cases().get("responses");
+        assertEquals(5, rs.size());
+        for (Object o : rs) {
+            Js.JsObject r = (Js.JsObject) o;
+            Map<String, Object> out = Avad.toAvad((Map<String, Object>) plain(r.get("event")), str(r.get("opts"), "id"), false, null);
+            assertEquals(Js.jsonStringify(r.get("avad")), canon(out), str(r, "id"));
+        }
+    }
+
+    /** a golden event as the JVM Event (JS null = absent; a non-number expires = none; a non-string kind = none) */
+    static Event goldenEvent(Js.JsObject e) {
+        Object asn = e.get("asn"), ts = e.get("timestamp"), x = e.get("expires"), id = e.get("identity");
+        Event ev = Event.of(str(e, "type"), str(e, "action"), str(e, "ruleId"), str(e, "ref"), str(e, "method"), str(e, "path"),
+                str(e, "ip"), asn instanceof Double ? (Integer) ((Double) asn).intValue() : null, str(e, "country"), str(e, "userAgent"),
+                ts instanceof Double ? (Double) ts : 0);
+        AvadIdentity ai = id instanceof Js.JsObject ? new AvadIdentity(str(id, "kind"), str(id, "hash"), str(id, "hash_key_id")) : null;
+        return ev.withResponse(x instanceof Double ? (Double) x : Double.NaN, ai);
+    }
+
+    /** python/tests/fixtures/response_feed_golden.json (from feeds.js) byte for byte, 10 of 11: the case with action null is
+     *  skipped (Event.action is a String; feeds.js writes that null into the OCSF / ECS / Sentinel rows) */
+    @Test void responseFeedGolden() throws Exception {
+        List<?> rows = (List<?>) Js.jsonParse(new String(Files.readAllBytes(Paths.get("../python/tests/fixtures/response_feed_golden.json")), StandardCharsets.UTF_8));
+        int n = 0;
+        for (int i = 0; i < rows.size(); i++) {
+            Js.JsObject r = (Js.JsObject) rows.get(i), e = (Js.JsObject) r.get("ev");
+            if (!(e.get("action") instanceof String)) continue;
+            Event ev = goldenEvent(e);
+            assertEquals(str(r, "severity"), Feeds.feedSeverity(ev), i + " severity");
+            assertEquals(str(r, "message"), Feeds.describeFeedEvent(ev), i + " message");
+            assertEquals(Js.jsonStringify(r.get("ocsf")), canon(Feeds.toOcsf(ev)), i + " ocsf");
+            assertEquals(Js.jsonStringify(r.get("ecs")), canon(Feeds.toEcs(ev)), i + " ecs");
+            assertEquals(Js.jsonStringify(r.get("siem")), canon(Feeds.toSiemEvent(ev)), i + " siem");
+            n++;
+        }
+        assertEquals(10, n);
+    }
+
+    // ---- the guard: shared list, quarantine, response events ---------------------------------------------------------
+
+    static String tok(String v) {
+        try {
+            StringBuilder b = new StringBuilder();
+            for (byte x : MessageDigest.getInstance("SHA-256").digest(v.getBytes(StandardCharsets.UTF_8))) b.append(String.format("%02x", x));
+            return b.toString();
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    final double[] clock = {1_767_000_000_000.0};
+    final List<Throwable> errors = new CopyOnWriteArrayList<>();
+    final List<Event> events = new CopyOnWriteArrayList<>();
+
+    static DecoyGuard decoys() {
+        return DecoyGuard.builder().route("r1", "/admin-old").record("h1", "row-77").build();
+    }
+
+    static Info sameOrigin(String target, String session) {
+        Info i = Info.of("GET", target).ip("203.0.113.5").header("host", "app.example").header("sec-fetch-site", "same-origin")
+                .header("sec-fetch-mode", "cors").header("sec-fetch-dest", "empty");
+        return session == null ? i : i.header("x-session", session);
+    }
+
+    Options quarantining(IdentityList list, Mode mode) {
+        return new Options().mode(mode).decoys(decoys()).identityList(list).quarantine(600)
+                .quarantineIdentity(i -> { String s = i.headers().get("x-session"); return s == null ? null : new AvadIdentity("session", tok(s), "k1"); })
+                .now(() -> clock[0]).onError(errors::add).onEvent(events::add);
+    }
+
+    static List<String> fromHeader(Info i) { String s = i.headers().get("x-session"); return s == null ? null : List.of(tok(s)); }
+
+    List<Event> responses() {
+        List<Event> out = new ArrayList<>();
+        for (Event e : events) if (e.type().equals("response")) out.add(e);
+        return out;
+    }
+
+    @Test void offByDefaultAndRefusedWithoutItsParts() {
+        IdentityList list = new IdentityList();
+        assertThrows(IllegalArgumentException.class, () -> XDefend.create(new Options().mode(Mode.BLOCK).quarantine(true)
+                .quarantineIdentity(i -> null)), "no list");
+        assertThrows(IllegalArgumentException.class, () -> XDefend.create(new Options().mode(Mode.BLOCK).identityList(list).quarantine(true)), "no quarantineIdentity");
+        // a list without identityOf, and no quarantine: nothing is read, nothing is added
+        XDefend g = XDefend.create(new Options().mode(Mode.BLOCK).decoys(decoys()).identityList(list).onEvent(events::add));
+        g.decide(sameOrigin("/admin-old", "S1"));
+        assertEquals(0, list.size());
+        assertTrue(responses().isEmpty());
+    }
+
+    @Test void quarantineCrossGuardAndRelease() {
+        IdentityList list = new IdentityList(new IdentityList.Options().maxTtlSeconds(300).now(() -> clock[0]));
+        XDefend app = XDefend.create(quarantining(list, Mode.BLOCK));
+        XDefend front = XDefend.create(new Options().mode(Mode.BLOCK).identityOf(IdentityListTest::fromHeader).identityList(list).now(() -> clock[0]));
+        Info plain = Info.of("GET", "/").ip("198.51.100.7").header("x-session", "S1");
+        assertFalse(front.decide(plain).blocked(), "not listed yet");
+        app.decide(sameOrigin("/admin-old", "S1"));
+        assertTrue(list.has(tok("S1")));
+        assertTrue(front.decide(plain).blocked(), "the other guard refuses the quarantined identity");
+        List<Event> rs = responses();
+        assertEquals(1, rs.size());
+        Event q = rs.get(0);
+        assertEquals("identity_quarantine", q.action());
+        assertEquals(tok("S1"), q.identity().hash());
+        assertEquals(clock[0] + 300_000, q.expires(), "expiry capped by the list");
+        Map<String, Object> avad = Avad.toAvad(q);
+        assertEquals("response.identity_quarantine", avad.get("signal"));
+        assertEquals("response", avad.get("class"));
+        assertTrue(list.remove(tok("S1")));
+        assertFalse(front.decide(plain).blocked(), "one-step release");
+        assertTrue(errors.isEmpty(), errors.toString());
+    }
+
+    @Test void crossSiteAndAnonymousNeverQuarantine() {
+        IdentityList list = new IdentityList();
+        XDefend app = XDefend.create(quarantining(list, Mode.BLOCK));
+        app.decide(Info.of("GET", "/admin-old").ip("203.0.113.6").header("sec-fetch-site", "cross-site").header("sec-fetch-mode", "navigate")
+                .header("x-session", "VICTIM"));
+        app.decide(Info.of("GET", "/admin-old").ip("203.0.113.8").header("x-session", "NOMARKS"));
+        app.decide(sameOrigin("/admin-old", null).ip("203.0.113.9"));
+        assertEquals(0, list.size());
+        assertTrue(responses().isEmpty());
+    }
+
+    @Test void onlyInTheAppsOwnBlockMode() {
+        IdentityList list = new IdentityList();
+        XDefend app = XDefend.create(quarantining(list, Mode.OBSERVE));
+        assertTrue(errors.stream().anyMatch(e -> String.valueOf(e.getMessage()).contains("quarantine is configured but off")), errors.toString());
+        app.decide(sameOrigin("/admin-old", "S1"));
+        app.honeyRead("row-77", sameOrigin("/rows", "S2"));
+        assertEquals(0, list.size());
+    }
+
+    @Test void honeyReadQuarantinesInBlockMode() {
+        IdentityList list = new IdentityList();
+        XDefend app = XDefend.create(quarantining(list, Mode.BLOCK));
+        assertEquals("h1", app.honeyRead("row-77", sameOrigin("/rows", "S2")));
+        assertTrue(list.has(tok("S2")));
+    }
+
+    @Test void badHookShapeAndFullListFailOpen() throws Exception {
+        IdentityList list = new IdentityList(new IdentityList.Options().maxEntries(1));
+        XDefend bad = XDefend.create(quarantining(list, Mode.BLOCK).quarantineIdentity(i -> new AvadIdentity("session", "raw-user-id", "k1")));
+        bad.decide(sameOrigin("/admin-old", "S1"));
+        assertEquals(0, list.size());
+        assertTrue(errors.stream().anyMatch(e -> String.valueOf(e.getMessage()).contains("nothing quarantined")));
+        errors.clear();
+        // a list full of console-ordered identities: the local catch is refused and onError is told
+        IdentityList full = new IdentityList(new IdentityList.Options().maxEntries(1).orgId("org-test-1").orderKey("test-order-key-not-a-secret-0001")
+                .now(() -> 1_767_000_000_000.0));
+        String body = "{\"orgId\":\"org-test-1\",\"issuedAt\":1767000000,\"identities\":[{\"token\":\"" + "a".repeat(64) + "\",\"ttlSeconds\":600}]}";
+        assertTrue(full.applySignedOrder(body, "t=1767000000,v1=" + hmac("test-order-key-not-a-secret-0001", "1767000000." + body)).ok());
+        XDefend g = XDefend.create(quarantining(full, Mode.BLOCK));
+        g.decide(sameOrigin("/admin-old", "S9"));
+        assertTrue(full.has("a".repeat(64)), "the console order stays");
+        assertFalse(full.has(tok("S9")));
+        assertTrue(errors.stream().anyMatch(e -> String.valueOf(e.getMessage()).contains("full of console-ordered")), errors.toString());
+    }
+
+    static String hmac(String key, String msg) throws Exception {
+        javax.crypto.Mac m = javax.crypto.Mac.getInstance("HmacSHA256");
+        m.init(new javax.crypto.spec.SecretKeySpec(key.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        StringBuilder b = new StringBuilder();
+        for (byte x : m.doFinal(msg.getBytes(StandardCharsets.UTF_8))) b.append(String.format("%02x", x));
+        return b.toString();
+    }
+
+    void await(java.util.function.BooleanSupplier ok) throws InterruptedException {
+        for (int i = 0; i < 200 && !ok.getAsBoolean(); i++) Thread.sleep(10);
+    }
+
+    @Test void responseEventOnlyAfterTheHookSucceeded() throws Exception {
+        Trap good = new Trap().identify(i -> { String s = i.headers().get("x-session"); return s == null ? null : Trap.Id.session(s); })
+                .onEvict((id, ctx) -> { });
+        XDefend g = XDefend.create(new Options().mode(Mode.BLOCK).decoys(decoys()).contain(true).trap(good).now(() -> clock[0])
+                .onError(errors::add).onEvent(events::add));
+        g.decide(sameOrigin("/admin-old", "S1"));
+        await(() -> !responses().isEmpty());
+        assertEquals(1, responses().size());
+        assertEquals("session_kill", responses().get(0).action());
+        events.clear();
+        Trap bad = new Trap().identify(i -> Trap.Id.session("S2")).onEvict((id, ctx) -> { throw new IllegalStateException("hook failed"); });
+        XDefend g2 = XDefend.create(new Options().mode(Mode.BLOCK).decoys(decoys()).contain(true).trap(bad).now(() -> clock[0])
+                .onError(errors::add).onEvent(events::add));
+        g2.decide(sameOrigin("/admin-old", "S2").ip("203.0.113.77"));
+        await(() -> errors.stream().anyMatch(e -> String.valueOf(e.getMessage()).contains("hook failed")));
+        Thread.sleep(50);
+        assertTrue(responses().isEmpty(), "a failed hook took no action: no response event");
     }
 }

@@ -30,6 +30,8 @@ public final class Event {
     private final String type, action, ruleId, ref, method, path, ip, country, userAgent;
     private final int asn;
     private final double timestamp;
+    /** a response event's expiry (ms since the epoch), NaN when it has none */
+    private final double expires;
     private final String reason;
     // feeds.js keeps an explicit "" apart from null where it reads `??` (ruleId / ref / ip). The guard builds every event
     // with "" for absent, so the existing (package-private) constructor path reads "" as absent; {@link #of} (package-private) marks an
@@ -63,6 +65,7 @@ public final class Event {
         this.country = country == null ? "" : country;
         this.userAgent = userAgent == null ? "" : userAgent;
         this.timestamp = timestamp;
+        this.expires = Double.NaN;
         this.reason = "";
         this.hasRuleId = !this.ruleId.isEmpty();
         this.hasRef = !this.ref.isEmpty();
@@ -79,6 +82,7 @@ public final class Event {
         this.type = e.type; this.action = e.action; this.ruleId = e.ruleId; this.ref = e.ref; this.method = e.method;
         this.path = e.path; this.ip = e.ip; this.asn = e.asn; this.country = e.country; this.userAgent = e.userAgent;
         this.timestamp = e.timestamp;
+        this.expires = e.expires;
         this.reason = e.reason;
         this.hasRuleId = hasRuleId; this.hasRef = hasRef; this.hasIp = hasIp; this.hasAsn = hasAsn;
         this.decoyKind = e.decoyKind; this.reportPath = e.reportPath; this.identity = e.identity;
@@ -90,6 +94,7 @@ public final class Event {
         this.type = e.type; this.action = e.action; this.ruleId = e.ruleId; this.ref = e.ref; this.method = e.method;
         this.path = e.path; this.ip = e.ip; this.asn = e.asn; this.country = e.country; this.userAgent = e.userAgent;
         this.timestamp = e.timestamp;
+        this.expires = e.expires;
         this.reason = reason == null ? "" : reason;
         this.hasRuleId = e.hasRuleId; this.hasRef = e.hasRef; this.hasIp = e.hasIp; this.hasAsn = e.hasAsn;
         this.decoyKind = e.decoyKind; this.reportPath = e.reportPath; this.identity = e.identity;
@@ -101,6 +106,7 @@ public final class Event {
         this.type = e.type; this.action = e.action; this.ruleId = e.ruleId; this.ref = e.ref; this.method = e.method;
         this.path = e.path; this.ip = e.ip; this.asn = e.asn; this.country = e.country; this.userAgent = e.userAgent;
         this.timestamp = e.timestamp;
+        this.expires = e.expires;
         this.reason = e.reason;
         this.hasRuleId = e.hasRuleId; this.hasRef = e.hasRef; this.hasIp = e.hasIp; this.hasAsn = e.hasAsn;
         this.decoyKind = decoyKind == null ? "" : decoyKind;
@@ -114,6 +120,7 @@ public final class Event {
         this.type = e.type; this.action = e.action; this.ruleId = e.ruleId; this.ref = e.ref; this.method = e.method;
         this.path = e.path; this.ip = e.ip; this.asn = e.asn; this.country = e.country; this.userAgent = e.userAgent;
         this.timestamp = e.timestamp;
+        this.expires = e.expires;
         this.reason = e.reason;
         this.hasRuleId = e.hasRuleId; this.hasRef = e.hasRef; this.hasIp = e.hasIp; this.hasAsn = e.hasAsn;
         this.decoyKind = e.decoyKind; this.reportPath = e.reportPath; this.identity = e.identity;
@@ -125,6 +132,7 @@ public final class Event {
         this.type = e.type; this.action = e.action; this.ruleId = e.ruleId; this.ref = e.ref; this.method = e.method;
         this.path = e.path; this.ip = e.ip; this.asn = e.asn; this.country = e.country; this.userAgent = e.userAgent;
         this.timestamp = e.timestamp;
+        this.expires = e.expires;
         this.reason = e.reason;
         this.hasRuleId = e.hasRuleId; this.hasRef = e.hasRef; this.hasIp = e.hasIp; this.hasAsn = e.hasAsn;
         this.decoyKind = e.decoyKind; this.reportPath = e.reportPath; this.identity = e.identity;
@@ -134,6 +142,22 @@ public final class Event {
         this.presentedHeader = presentedHeader == null ? "" : presentedHeader;
         this.presentedScheme = presentedScheme == null ? "" : presentedScheme;
     }
+
+    private Event(Event e, double expires, AvadIdentity identity) {
+        this.type = e.type; this.action = e.action; this.ruleId = e.ruleId; this.ref = e.ref; this.method = e.method;
+        this.path = e.path; this.ip = e.ip; this.asn = e.asn; this.country = e.country; this.userAgent = e.userAgent;
+        this.timestamp = e.timestamp;
+        this.expires = expires;
+        this.reason = e.reason;
+        this.hasRuleId = e.hasRuleId; this.hasRef = e.hasRef; this.hasIp = e.hasIp; this.hasAsn = e.hasAsn;
+        this.decoyKind = e.decoyKind; this.reportPath = e.reportPath; this.identity = identity;
+        this.decoyLocation = e.decoyLocation;
+        this.fetchSite = e.fetchSite; this.fetchMode = e.fetchMode; this.presentedHeader = e.presentedHeader; this.presentedScheme = e.presentedScheme;
+    }
+
+    /** this response event with its expiry (ms; NaN = none) and the keyed identity it acted on (package-private: the
+     *  guard builds every event) */
+    Event withResponse(double expires, AvadIdentity identity) { return new Event(this, expires, identity); }
 
     Event withDecoyLocation(String location) { return new Event(this, location, 0); }
 
@@ -195,6 +219,9 @@ public final class Event {
 
     /** milliseconds since the epoch, from the guard's own clock */
     public double timestamp() { return timestamp; }
+
+    /** a "response" event's expiry (ms since the epoch: when an identity_quarantine comes off the list), NaN when none */
+    public double expires() { return expires; }
 
     /** the decoy kind of a {@code decoy_hit}: {@code "route"}, {@code "canary"} or {@code "honey"}; {@code ""} otherwise */
     public String decoyKind() { return decoyKind; }
