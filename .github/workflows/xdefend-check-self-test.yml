@@ -168,10 +168,18 @@ jobs:
         run: cmp php/resources/idna.txt jvm/src/main/resources/com/xtarwall/xdefend/idna.txt
       - name: PHP console package (xtarwall/xdefend-console, ext-curl) against the core in this checkout
         working-directory: php/console
+        env:
+          # the exporter tests that need ext-curl, ext-openssl or node FAIL here instead of skipping
+          XDEFEND_REQUIRE_EXPORTER_EXT: "1"
         run: |
           php -r 'exit(function_exists("curl_multi_init") ? 0 : 1);'
           php tests/run.php
           composer validate --strict --no-check-lock
+      - name: PHP console exporters with no php.ini extensions (a real refusal to construct must be proven)
+        working-directory: php/console
+        run: |
+          php -n -m | tr '\n' ' '; echo
+          XDEFEND_EXPORTER_BARE=1 php -n tests/run.php exporter
       - name: The console's DECLARED core floor is not older than the core version (lower bound only, never a range max)
         run: |
           python3 - <<'PY'

@@ -36,4 +36,24 @@ if ($p === '/trickle/api/defend/pull') {
     sleep(8);
     exit;
 }
+// exporter tests (ExportersTest.php): an OTLP collector that logs what it got, a redirect, an error, a stall, a huge body
+if (str_starts_with($p, '/v1/')) {
+    $hd = function_exists('getallheaders') ? array_change_key_case(getallheaders()) : [];
+    file_put_contents($log . '.otlp', json_encode(['p' => $p, 'auth' => $hd['authorization'] ?? '', 'ct' => $hd['content-type'] ?? '', 'b' => file_get_contents('php://input')]) . "\n", FILE_APPEND | LOCK_EX);
+    if ($p === '/v1/redir') {
+        header('Location: /v1/stolen', true, 307);
+    } elseif ($p === '/v1/err') {
+        http_response_code(503);
+    } elseif ($p === '/v1/stall') {
+        sleep(8);
+    } elseif ($p === '/v1/big') {
+        header('content-length: 50000000');
+        for ($i = 0; $i < 50; $i++) {
+            echo str_repeat('x', 1000000);
+            flush();
+            usleep(100000);
+        }
+    }
+    exit;
+}
 http_response_code(404);

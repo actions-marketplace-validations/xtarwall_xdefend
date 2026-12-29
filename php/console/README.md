@@ -11,6 +11,40 @@ and the note for long-running servers: the "Console reporting and slam" section 
 
 Tests: `php tests/run.php` (the core checkout next to this folder; one loopback `php -S` server for the curl tests).
 
+## Exporters: OTLP logs and syslog over TLS (opt-in)
+
+`XDefend\Console\Exporters` sends the guard's events to your own collector. It is off until you build one and push
+events into it:
+
+```php
+$otlp = XDefend\Console\Exporters::otlp(['endpoint' => 'https://collector.example:4318/v1/logs', 'headers' => ['authorization' => 'Bearer ...']]);
+$sys = XDefend\Console\Exporters::syslog(['host' => 'siem.example', 'caFile' => '/etc/ssl/private-ca.pem']);
+$guard = XDefend\XDefend::create(['onEvent' => static function (array $ev) use ($otlp, $sys): void {
+    $otlp->push($ev);
+    $sys->push($ev);
+}]);
+```
+
+- **OTLP/HTTP JSON logs** (needs ext-curl): POST to the exact endpoint, https only (plain http only to localhost,
+  127.0.0.1 or [::1]). No proxy from the environment, no redirect, certificate and name always verified (`caFile` for a
+  private CA) and the answer body is never read.
+- **syslog RFC 5424 over TLS** (needs ext-openssl; RFC 5425 octet counting, port 6514): certificate, name and the
+  serverAuth purpose are always verified. `caFile` is trusted for that connection only and never joins the default
+  trust. Plain TCP (`'tls' => false`) only to loopback.
+- **Fail closed**: without the extension it needs, an exporter refuses to construct with a clear error. It never falls
+  back to plaintext.
+- **Never blocks the request**: `push()` only queues (bounded by `maxQueue`, default 1000; a full queue drops the new
+  event and tells `onError` at most once a second). Sending happens in `flush()`, `close()` or at shutdown (after the
+  response under PHP-FPM). One flush runs under ONE deadline (`timeoutMs`, default 5000) over every connect, handshake,
+  write and close. A failed batch is dropped and counted, never retried. `stats()` gives queued, sent, dropped and failed.
+- **Fork safe**: after a fork the child drops the queue it inherited and sends only its own events. No socket outlives
+  a flush, so a child never inherits one.
+- **Allow-listed fields** by default (type, action, ruleId, decoyId, method, path, ip, timestamp, expires,
+  identity.hash). Pass `describe`, `severity` and `fields` callables for your own shapes; they see the path cut from the
+  raw target (`reportPath`). Errors name the host only.
+- The syslog bytes are the JavaScript exporter's, byte for byte (tested against `console/exporters.js` with node).
+  The host name is looked up by the system resolver, which takes no timeout.
+
 ## A hung DNS lookup and the whole-call deadline, per port
 
 The system resolver (`getaddrinfo`) takes no timeout, so each port's real behaviour is stated here:
