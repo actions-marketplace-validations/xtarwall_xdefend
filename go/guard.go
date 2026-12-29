@@ -663,7 +663,10 @@ func (g *Guard) buildEvent(typ, action, ruleID, ref string, info Info) Event {
 	if rawParamRe.MatchString(rawPathOf(info.URL)) { // a path parameter in the raw target: ToAVAD exports the raw-cut path
 		ev.ReportPath = reportPath(info.URL)
 	}
-	if g.eventIdentity != nil && typ != "response_tripwire" {
+	// a "response" event (an action the guard took) names only the verified identity that action used, set by its
+	// caller (quarantine: QuarantineIdentity's keyed hash); the telemetry EventIdentity, which may hash a client-sent,
+	// unverified id, never fills it (AUTO-SEC-W13M 22)
+	if g.eventIdentity != nil && typ != "response_tripwire" && typ != "response" {
 		ev.Identity = g.identityForEvent(info)
 	}
 	return ev

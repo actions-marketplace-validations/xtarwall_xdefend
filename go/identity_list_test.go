@@ -622,3 +622,44 @@ func TestQuarantineTellsOnErrorWhenTheListIsFullOfConsoleOrders(t *testing.T) {
 		t.Errorf("no identity_quarantine event without a quarantine: %+v", ev.responses())
 	}
 }
+
+// AUTO-SEC-W13M 22: a response event names only the verified identity the action used (quarantine: QuarantineIdentity's
+// keyed hash); the telemetry EventIdentity (it may hash a client-sent, unverified id) never fills it. Other events keep
+// EventIdentity.
+func TestResponseEventsCarryOnlyTheVerifiedIdentity(t *testing.T) {
+	telemetry := func(Info) *AvadIdentity { return &AvadIdentity{Kind: "user", Hash: ilH("telemetry"), HashKeyID: "k1"} }
+	var ev ilSink
+	l := ilList(t, IdentityListOptions{})
+	trap := &Trap{Keys: map[string]string{"d-canary": "stripe-live"}, OnRotate: func(string, ContainContext) error { return nil }}
+	g := ctGuard(trap, nil, func(o *Options) {
+		o.OnEvent, o.OnError, o.EventIdentity = ev.add, func(error) {}, telemetry
+		o.IdentityList, o.Quarantine, o.QuarantineIdentity = l, &Quarantine{}, ilSess
+	})
+	g.Decide(ctInfo("198.51.100.31", "/v1/x", map[string]string{"Authorization": "Bearer " + ctCanary, "X-Session": "S", "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors"}))
+	g.Decide(ctInfo("198.51.100.32", "/admin/backup.zip", ilSessHeaders("Q")))
+	settle(g)
+	ev.mu.Lock()
+	all := append([]Event(nil), ev.l...)
+	ev.mu.Unlock()
+	seen := map[string]bool{}
+	for _, e := range all {
+		seen[e.Type+"/"+e.Action] = true
+		switch {
+		case e.Type == "response" && e.Action == "identity_quarantine":
+			if e.Identity == nil || e.Identity.Hash == ilH("telemetry") || (e.Identity.Hash != ilH("Q") && e.Identity.Hash != ilH("S")) {
+				t.Errorf("quarantine event must name the QuarantineIdentity hash: %+v", e.Identity)
+			}
+		case e.Type == "response":
+			if e.Identity != nil {
+				t.Errorf("%s response event carries an identity the action did not use: %+v", e.Action, e.Identity)
+			}
+		default:
+			if e.Identity == nil || e.Identity.Hash != ilH("telemetry") {
+				t.Errorf("%s/%s event lost its EventIdentity: %+v", e.Type, e.Action, e.Identity)
+			}
+		}
+	}
+	if !seen["response/key_rotate"] || !seen["response/identity_quarantine"] || len(seen) < 3 {
+		t.Fatalf("events seen %v", seen)
+	}
+}
