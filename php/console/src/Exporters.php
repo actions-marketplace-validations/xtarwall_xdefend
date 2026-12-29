@@ -21,7 +21,7 @@ namespace XDefend\Console;
  */
 final class Exporters
 {
-    public const LIMITS = ['maxQueue' => [1, 100000, 1000], 'batchSize' => [1, 1000, 100], 'flushMs' => [10, 60000, 1000], 'timeoutMs' => [100, 60000, 5000]];
+    public const LIMITS = ['maxQueue' => [1, 100000, 1000], 'batchSize' => [1, 1000, 100], 'timeoutMs' => [100, 60000, 5000]];
     public const SEV = ['critical' => [21, 'FATAL', 2], 'high' => [17, 'ERROR', 3], 'medium' => [13, 'WARN', 4], 'low' => [9, 'INFO', 5], 'info' => [9, 'INFO', 6]];
     private const LOOPBACK = ['localhost', '127.0.0.1', '[::1]', '::1'];
     private const ALLOWED = ['type', 'action', 'ruleId', 'decoyId', 'method', 'path', 'ip', 'timestamp', 'expires'];
@@ -77,7 +77,12 @@ final class Exporters
         }
         $send = static function (array $batch, int $stop, &$conn) use ($ep, $hostPort, $hdr, $ca, $service, $timeoutMs): void {
             $body = self::otlpBody($batch, $service);
+            if (hrtime(true) >= $stop) {
+                throw new \RuntimeException('timed out after ' . $timeoutMs . ' ms (' . $hostPort . ')', Exporter::OWN);
+            }
             $ms = (int) max(1, ($stop - hrtime(true)) / 1e6);
+            $st = new \stdClass();
+            $st->status = 0;
             $h = curl_init();
             $protocols = CURLPROTO_HTTP | CURLPROTO_HTTPS;
             $opts = [
@@ -87,7 +92,15 @@ final class Exporters
                 CURLOPT_CONNECTTIMEOUT_MS => $ms, CURLOPT_NOSIGNAL => true, CURLOPT_FORBID_REUSE => true, CURLOPT_FRESH_CONNECT => true,
                 CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1, CURLOPT_SSL_VERIFYPEER => true, CURLOPT_SSL_VERIFYHOST => 2,
                 CURLOPT_SSLVERSION => CURL_SSLVERSION_TLSv1_2,
-                CURLOPT_HEADERFUNCTION => static fn ($h, string $line): int => strlen($line),
+                // the blank line after a final status ends the transfer: a collector that stalls after its headers costs nothing
+                CURLOPT_HEADERFUNCTION => static function ($h, string $line) use ($st): int {
+                    if (preg_match('~^HTTP/\S+\s+(\d{3})~', $line, $m) === 1) {
+                        $st->status = (int) $m[1];
+                    } elseif (rtrim($line, "\r\n") === '' && $st->status >= 200) {
+                        return 0;
+                    }
+                    return strlen($line);
+                },
                 // the body is never read: the first body byte ends the transfer (status already known)
                 CURLOPT_WRITEFUNCTION => static fn ($h, string $chunk): int => 0,
             ];
@@ -251,6 +264,9 @@ final class Exporters
             $f = $fmt + ['procId' => (string) getmypid()];
             $data = '';
             foreach ($batch as $r) {
+                if (hrtime(true) >= $stop) { // formatting is inside the one deadline too
+                    throw new \RuntimeException('timed out (' . $where . ')', Exporter::OWN);
+                }
                 $m = self::formatSyslog($r, $f);
                 $data .= strlen($m) . ' ' . $m;
             }

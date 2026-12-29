@@ -37,6 +37,8 @@ $guard = XDefend\XDefend::create(['onEvent' => static function (array $ev) use (
   event and tells `onError` at most once a second). Sending happens in `flush()`, `close()` or at shutdown (after the
   response under PHP-FPM). One flush runs under ONE deadline (`timeoutMs`, default 5000) over every connect, handshake,
   write and close. A failed batch is dropped and counted, never retried. `stats()` gives queued, sent, dropped and failed.
+- **Long-running servers** (RoadRunner, Swoole, a CLI worker): PHP has no timer and shutdown never comes, so call
+  `flush()` after each request or on your own timer. Otherwise the queue fills and drops.
 - **Fork safe**: after a fork the child drops the queue it inherited and sends only its own events. No socket outlives
   a flush, so a child never inherits one.
 - **Allow-listed fields** by default (type, action, ruleId, decoyId, method, path, ip, timestamp, expires,

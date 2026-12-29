@@ -154,14 +154,17 @@ final class XE
                 }
             });
         }
-        for ($i = 0; $i < 100; $i++) {
+        $up = false;
+        for ($i = 0; $i < 100 && !$up; $i++) {
             $t = @stream_socket_client('tcp://127.0.0.1:' . $port, $en, $es, 0.2);
             if ($t) {
                 fclose($t);
-                break;
+                $up = true;
+            } else {
+                usleep(50000);
             }
-            usleep(50000);
         }
+        T::ok($up, "the TLS fake collector ($mode, $leaf) is listening, so a refusal below is TLS, not a dead port");
         return [$port, $log];
     }
 
@@ -358,11 +361,12 @@ T::test('console exporters: after a fork the child drops the inherited queue and
     fclose($srv);
 });
 
-T::test('console exporters: syslog one total deadline: a collector that stops reading', static function (): void {
+T::test('console exporters: syslog one total deadline: a collector that stops reading (ASCII and non-ASCII fields: formatting is inside the deadline)', static function (): void {
+  foreach (['v', XE::u('c3a9')] as $ch) {
     [$srv, $port] = XE::listen(); // never accepted: the kernel buffers fill, then writes stall
     $big = [];
     for ($i = 0; $i < 100; $i++) {
-        $big['f' . $i] = str_repeat('v', 512);
+        $big['f' . $i] = str_repeat($ch, 512);
     }
     $x = Exporters::syslog(['host' => '127.0.0.1', 'port' => $port, 'tls' => false, 'batchSize' => 1000, 'timeoutMs' => 500, 'onError' => XE::onError(),
         'fields' => static fn (array $e): array => $big]);
@@ -376,6 +380,7 @@ T::test('console exporters: syslog one total deadline: a collector that stops re
     T::eq(400, $x->stats()['failed'], 'the stalled batch is dropped, not retried');
     T::ok(str_contains(XE::$errors[0] ?? '', 'timed out (127.0.0.1:' . $port . ')') && !str_contains(XE::$errors[0], 'vvvv'), XE::$errors[0] ?? 'no error');
     fclose($srv);
+  }
 });
 
 T::test('console exporters: syslog TLS handshake that never completes is cut at the deadline', static function (): void {
@@ -421,6 +426,7 @@ T::test('console exporters: syslog TLS with a private CA: framed bytes arrive; w
     $z->push(XE::EV);
     $z->flush();
     T::eq(1, $z->stats()['failed'], 'a clientAuth-only leaf from the private CA with the right name is refused (serverAuth required)');
+    T::ok(str_contains(XE::$errors[0] ?? '', 'TLS handshake with 127.0.0.1:' . $cport . ' failed'), 'refused in the handshake: ' . (XE::$errors[0] ?? ''));
     // the private CA never joined the default trust: a default-trust client still refuses the server after the exporter used it
     $ctx = stream_context_create(['ssl' => ['verify_peer' => true, 'verify_peer_name' => true, 'peer_name' => 'localhost']]);
     $raw = @stream_socket_client('tls://127.0.0.1:' . $port, $en, $es, 3, STREAM_CLIENT_CONNECT, $ctx);
