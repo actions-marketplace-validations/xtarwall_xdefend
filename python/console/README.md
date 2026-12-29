@@ -102,4 +102,15 @@ localhost, 127.0.0.1 or ::1. Both keep a bounded queue (`max_queue`, default 100
 queue drops the new event (counted in `stats`, `on_error` told at most once a second) and a failed send drops its batch
 (no retry). Errors name the host only. Records match the JavaScript exporter (`console/exporters.js`); pass
 `describe=describe_feed_event, severity=feed_severity, fields=to_siem_event` from `xdefend.feeds` for richer records.
-Security Hub, Google SCC and Sentinel (DCR) exporters are not built yet.
+
+Three cloud exporters use the same queue: `create_security_hub_exporter(region, account_id, credentials=...)` (AWS
+Security Hub `BatchImportFindings`, ASFF, signed with SigV4 by `sign_v4`, tested against the published AWS SigV4 test
+vectors), `create_google_scc_exporter(source, service_account=...)` (Google Security Command Center findings, API v2,
+token from the OAuth 2.0 service account flow; RS256 is signed in pure Python because the standard library has no
+RSA, byte for byte equal to OpenSSL) and `create_sentinel_exporter(endpoint, dcr_immutable_id, stream_name, tenant_id,
+client_id, client_secret)` (Microsoft Sentinel through the Azure Monitor Logs Ingestion API, client credentials).
+Credentials and keys come only from you (a dict, the key JSON text or a callable for rotating AWS keys; never a file
+path or an environment variable). Each talks only to the token host and the API host fixed when you build it, with
+redirects refused, environment proxies ignored and certificates always verified. A failed token request is not
+repeated for 30 seconds. Errors name the host and the HTTP status only. Same records and rules as the JavaScript
+exporters; see `console/README.md`.

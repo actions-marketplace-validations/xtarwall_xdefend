@@ -178,4 +178,40 @@ const otlp = createOtlpLogExporter({ endpoint: "https://collector.internal:4318/
 const guard = createLiveGuard({ onEvent: (ev) => otlp.push(ev) });
 ```
 
-Security Hub, Google SCC and Sentinel (DCR) exporters are not built yet.
+### Cloud security services
+
+Three more exporters send the same records to cloud security services. Each is off until you build it and uses the
+same bounded queue, so `push` never blocks and a failed send is dropped, never retried.
+
+- `createSecurityHubExporter({ region, accountId, credentials })`: AWS Security Hub `BatchImportFindings` with
+  findings in the AWS Security Finding Format (ASFF), at most 100 per request. Requests are signed with AWS Signature
+  Version 4 inside this package (no AWS SDK); the signer `signV4` is exported and tested against the published AWS
+  SigV4 test vectors. `credentials` is `{ accessKeyId, secretAccessKey, sessionToken }` or a function returning that
+  (for keys that rotate). Findings Security Hub refuses (`FailedCount`) are counted as failed.
+- `createGoogleSccExporter({ source: "organizations/ORG/sources/SRC", serviceAccount })`: Google Security Command
+  Center, one `findings.create` (API v2, location `global` by default) per event. The access token comes from the
+  OAuth 2.0 service account flow (an RS256 JWT sent to `https://oauth2.googleapis.com/token`). Pass the key JSON
+  itself (object or text); a file path is refused and the key's own `token_uri` is ignored.
+- `createSentinelExporter({ endpoint, dcrImmutableId, streamName, tenantId, clientId, clientSecret })`: Microsoft
+  Sentinel through the Azure Monitor Logs Ingestion API (a data collection rule and its stream, api-version
+  2023-01-01). The token comes from the Microsoft Entra client credentials flow. Records carry `TimeGenerated`,
+  `Severity`, `Message` and the event fields with column-safe names (`identity.hash` becomes `identity_hash`).
+
+What holds for all three:
+
+- Credentials and keys come only from you. Nothing is read from environment variables, files or instance metadata.
+- Each one talks to two hosts fixed when you build it: the token host (`tokenUrl` or `authority`; none for AWS) and
+  the API host (`endpoint`). Redirects are refused, environment proxies are ignored and certificates are always
+  verified (`NODE_TLS_REJECT_UNAUTHORIZED=0` changes nothing). Plain http only to localhost, 127.0.0.1 or [::1].
+- Tokens are cached until a minute before they expire. A failed token request is not repeated for 30 seconds, and a
+  401 drops the cached token so the next batch asks for a new one.
+- Errors name the host and the HTTP status only, never a key, a token or a response body.
+- Tested against local fake endpoints that check the request shape of each published API; no test calls a real
+  cloud service.
+
+```js
+import { createSecurityHubExporter } from "@xtarwall/xdefend-console/exporters";
+const hub = createSecurityHubExporter({ region: "us-east-1", accountId: "111111111111",
+  credentials: async () => myCredentialStore.current(), onError: console.error });
+const guard = createLiveGuard({ onEvent: (ev) => hub.push(ev) });
+```
