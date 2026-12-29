@@ -12,10 +12,15 @@
 # Every exporter: a bounded queue (max_queue, default 1000): push never blocks and never raises; a full queue DROPS the new
 # event (counted, on_error told at most once a second). One sender thread, one send at a time; a failed batch is dropped
 # (counted, never retried). Plain http / TCP only to localhost, 127.0.0.1 or ::1. Errors name the host only.
+# Each send (connect + TLS handshake + write + the OTLP status line) has ONE total deadline (timeout_ms, default 5000);
+# flush and close wait at most 2 x timeout_ms + 0.5 s each. A private CA (ca_file) is the ONLY trust for that exporter and
+# never touches the process-wide default store. Fork safe (Puma / Unicorn preload): a forked worker gets its own queue and
+# sender thread, opens its own connection (the parent's TLS session is left alone) and sends its own pid as PROCID.
 # Default record fields: type, action, ruleId, method, path, ip, timestamp, expires, identity.hash (the path cut from the
 # raw target, reportPath, when the event has one).
+require "io/wait"
+require "ipaddr"
 require "json"
-require "net/http"
 require "openssl"
 require "socket"
 require "uri"
@@ -28,8 +33,116 @@ module XDefend
       ALLOWED = %w[type action ruleId method path ip timestamp expires].freeze
       INVISIBLE = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/.freeze
       MAX_ISO_MS = 253_402_300_799_999
+      RESERVED = %w[content-length transfer-encoding connection accept-encoding te upgrade expect].freeze
+      FORK_MU = Mutex.new
+
+      # raised inside a send step when its one total deadline has passed
+      class TimedOut < StandardError; end
 
       module_function
+
+      def mono = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+      def remaining!(dl)
+        r = dl - mono
+        raise TimedOut if r <= 0
+
+        r
+      end
+
+      def wait_io(io, ev, dl)
+        t = remaining!(dl)
+        raise TimedOut unless ev == :read ? io.to_io.wait_readable(t) : io.to_io.wait_writable(t)
+      end
+
+      def ip_literal?(h)
+        IPAddr.new(h)
+        true
+      rescue ArgumentError
+        false
+      end
+
+      # TLS context: certificate always verified, TLS 1.2+. With ca_file the private CA is the only trust, in a store of its
+      # own (never ctx.ca_file after set_params: that loads the CA into the SHARED OpenSSL DEFAULT_CERT_STORE).
+      def tls_context(ca_file)
+        ctx = OpenSSL::SSL::SSLContext.new
+        params = { verify_mode: OpenSSL::SSL::VERIFY_PEER, min_version: OpenSSL::SSL::TLS1_2_VERSION }
+        if ca_file
+          store = OpenSSL::X509::Store.new
+          store.add_file(ca_file.to_s)
+          params[:cert_store] = store
+        end
+        ctx.set_params(params)
+        ctx
+      end
+
+      # TCP connect, then TLS (unless tls is false), all against the one deadline dl
+      def open_conn(host, port, tls:, ca_file:, servername:, dl:)
+        tcp = begin
+          Socket.tcp(host, port, connect_timeout: remaining!(dl), resolv_timeout: remaining!(dl))
+        rescue Errno::ETIMEDOUT
+          raise TimedOut
+        rescue StandardError => e
+          raise TimedOut if defined?(IO::TimeoutError) && e.is_a?(IO::TimeoutError)
+
+          raise
+        end
+        return tcp unless tls
+
+        begin
+          name = servername || host
+          s = OpenSSL::SSL::SSLSocket.new(tcp, tls_context(ca_file))
+          s.sync_close = true
+          s.hostname = name unless ip_literal?(name)
+          begin
+            s.connect_nonblock
+          rescue IO::WaitReadable
+            wait_io(tcp, :read, dl)
+            retry
+          rescue IO::WaitWritable
+            wait_io(tcp, :write, dl)
+            retry
+          end
+          s.post_connection_check(name)
+          s
+        rescue Exception # rubocop:disable Lint/RescueException
+          tcp.close rescue nil # rubocop:disable Style/RescueModifier
+          raise
+        end
+      end
+
+      # write every byte before dl (a peer that stops reading cannot block the sender)
+      def write_all(io, data, dl)
+        data = data.b
+        until data.empty?
+          n = io.write_nonblock(data, exception: false)
+          case n
+          when :wait_writable then wait_io(io, :write, dl)
+          when :wait_readable then wait_io(io, :read, dl)
+          else data = data.byteslice(n..)
+          end
+        end
+      end
+
+      # the HTTP status code from the status line only: headers and body are never read
+      def read_status(io, dl)
+        buf = +"".b
+        until (i = buf.index("\n"))
+          raise "status line too long" if buf.bytesize > 8192
+
+          r = io.read_nonblock(4096, exception: false)
+          case r
+          when :wait_readable then wait_io(io, :read, dl)
+          when :wait_writable then wait_io(io, :write, dl)
+          when nil then raise EOFError
+          else buf << r
+          end
+        end
+        code = buf.byteslice(0, i)[%r{\AHTTP/1\.[01] (\d{3})(?: |\r?\z)}, 1]
+        raise "bad status line" unless code
+
+        code.to_i
+      end
 
       def clamp(v, lo, hi, d)
         return d unless v.is_a?(Numeric) && v.finite?
@@ -128,8 +241,9 @@ module XDefend
       class Queue
         attr_reader :stats
 
-        def initialize(o, name, &send)
-          @name, @send = name, send
+        def initialize(o, name, step: 5.0, on_fork: nil, &send)
+          @name, @send, @on_fork = name, send, on_fork
+          @limit = (step * 2) + 0.5
           @max = Exporters.clamp(o[:max_queue], 1, 100_000, 1000)
           @batch = Exporters.clamp(o[:batch_size], 1, 1000, 100)
           @every = Exporters.clamp(o[:flush_ms], 10, 60_000, 1000) / 1000.0
@@ -142,7 +256,32 @@ module XDefend
           @drop_told = nil
           @flush_gen = 0
           @done_gen = 0
+          @pid = Process.pid
           @thread = Thread.new { run }
+        end
+
+        # after fork the sender thread is gone and the lock may be held by a thread that no longer exists: a new queue,
+        # lock, condition and thread for this process; the parent's queued events and its connection are not ours
+        def fork_check
+          return if @pid == Process.pid
+
+          FORK_MU.synchronize do
+            return if @pid == Process.pid
+
+            @mu = Mutex.new
+            @cv = ConditionVariable.new
+            @q = []
+            @stats = { queued: 0, sent: 0, dropped: 0, failed: 0 }
+            @drop_told = nil
+            @flush_gen = @done_gen = 0
+            begin
+              @on_fork&.call
+            rescue StandardError
+              nil
+            end
+            @thread = @closed ? nil : Thread.new { run }
+            @pid = Process.pid
+          end
         end
 
         def tell(msg)
@@ -154,6 +293,7 @@ module XDefend
         def push(ev)
           return false unless ev.is_a?(Hash)
 
+          fork_check
           full = @mu.synchronize do
             next :closed if @closed
 
@@ -206,19 +346,43 @@ module XDefend
           nil
         end
 
+        # waits at most @limit; true when everything pushed before the call was handled
         def flush
+          fork_check
+          dl = Exporters.mono + @limit
           @mu.synchronize do
             @flush_gen += 1
             want = @flush_gen
             @cv.signal
-            @cv.wait(@mu, 0.05) while @done_gen < want && @thread.alive?
+            while @done_gen < want && @thread&.alive?
+              left = dl - Exporters.mono
+              break if left <= 0
+
+              @cv.wait(@mu, [left, 0.05].min)
+            end
+            @done_gen >= want
           end
         end
 
+        # bounded: flush (at most @limit), then the sender gets @limit more to finish, then it is stopped and what is
+        # still queued is counted as dropped
         def close
+          fork_check
           @mu.synchronize { @closed = true }
           flush
-          @thread.join
+          t = @thread
+          return if t.nil? || t.join(@limit)
+
+          t.kill
+          t.join(1)
+          n = @mu.synchronize do
+            k = @q.size
+            @q.clear
+            @stats[:dropped] += k
+            @stats[:queued] = 0
+            k
+          end
+          tell("#{@name}: close timed out; #{n} queued event(s) dropped")
         end
 
         private
@@ -287,6 +451,7 @@ module XDefend
           unless k.match?(/\A[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}\z/) && v.is_a?(String) && !v.match?(/[\r\n\0]/)
             raise ArgumentError, "#{name}: header #{k.match?(/\A[\x21-\x7e]{1,128}\z/) ? k : '(bad name)'} is not a valid header"
           end
+          raise ArgumentError, "#{name}: header #{k} is set by the exporter" if RESERVED.include?(k.downcase)
 
           hd[k.downcase] = v
         end
@@ -313,29 +478,28 @@ module XDefend
           end
           body = JSON.generate({ resourceLogs: [{ resource: { attributes: [attr.call("service.name", service)] },
                                                   scopeLogs: [{ scope: { name: "xdefend" }, logRecords: recs }] }] })
-          http = Net::HTTP.new(u.host, u.port, nil) # nil proxy address: HTTP(S)_PROXY never used
-          http.use_ssl = u.scheme == "https"
-          if http.use_ssl?
-            http.verify_mode = OpenSSL::SSL::VERIFY_PEER
-            http.min_version = OpenSSL::SSL::TLS1_2_VERSION
-            http.ca_file = ca_file if ca_file
-          end
-          http.open_timeout = http.read_timeout = http.write_timeout = timeout
+          # our own HTTP/1.1 POST over a socket: no proxy (HTTP(S)_PROXY never read), no redirect followed (a 3xx is an
+          # error below), no gzip asked for, only the status line read (never the headers or body), one total deadline
+          dl = mono + timeout
+          io = nil
           begin
-            req = Net::HTTP::Post.new(u.request_uri, hd)
-            req.body = body
-            res = http.request(req) # Net::HTTP never follows a redirect: a 3xx is an error below
-            code = res.code.to_i
-          rescue Net::OpenTimeout, Net::ReadTimeout, Net::WriteTimeout
+            io = open_conn(u.hostname, u.port, tls: u.scheme == "https", ca_file: ca_file, servername: nil, dl: dl)
+            head = { "host" => u.port == u.default_port ? u.host : "#{u.host}:#{u.port}" }.merge(hd)
+            req = +"POST #{u.request_uri} HTTP/1.1\r\n"
+            head.each { |k, v| req << "#{k}: #{v}\r\n" }
+            req << "accept-encoding: identity\r\ncontent-length: #{body.bytesize}\r\nconnection: close\r\n\r\n"
+            write_all(io, req.b + body.b, dl)
+            code = read_status(io, dl)
+          rescue TimedOut
             raise "timed out after #{(timeout * 1000).round} ms (#{where})"
           rescue StandardError
             raise "request to #{where} failed"
           ensure
-            http.finish if http.started?
+            io&.close rescue nil # rubocop:disable Style/RescueModifier
           end
           raise "HTTP #{code} from #{where}" unless (200..299).cover?(code)
         end
-        Exporter.new("otlp", Queue.new(o, name, &send), nil)
+        Exporter.new("otlp", Queue.new(o, name, step: timeout, &send), nil)
       end
 
       def syslog(host:, port: nil, tls: true, ca_file: nil, servername: nil, facility: 13, app_name: "xdefend", hostname: nil, timeout_ms: nil, **o)
@@ -347,52 +511,32 @@ module XDefend
         raise ArgumentError, "#{name}: plain TCP (tls: false) only for localhost, 127.0.0.1 or ::1; use TLS" if tls == false && !LOOPBACK.include?(host)
 
         port = clamp(port, 1, 65_535, tls == false ? 601 : 6514)
-        fmt = { facility: clamp(facility, 0, 23, 13), app_name: app_name || "xdefend", hostname: hostname || Socket.gethostname || "-", proc_id: Process.pid.to_s }
+        fmt = { facility: clamp(facility, 0, 23, 13), app_name: app_name || "xdefend", hostname: hostname || Socket.gethostname || "-" }
         timeout = clamp(timeout_ms, 100, 60_000, 5000) / 1000.0
         where = "#{host}:#{port}"
         sock = nil
-        open = lambda do
-          tcp = Socket.tcp(h, port, connect_timeout: timeout)
-          next tcp if tls == false
-
-          ctx = OpenSSL::SSL::SSLContext.new
-          ctx.set_params(verify_mode: OpenSSL::SSL::VERIFY_PEER, min_version: OpenSSL::SSL::TLS1_2_VERSION)
-          ctx.ca_file = ca_file if ca_file
-          s = OpenSSL::SSL::SSLSocket.new(tcp, ctx)
-          s.sync_close = true
-          s.hostname = servername || h unless (servername || h).match?(/\A[\d.:]+\z/)
-          begin
-            s.connect_nonblock
-          rescue IO::WaitReadable
-            raise "timed out after #{(timeout * 1000).round} ms (#{where})" unless tcp.wait_readable(timeout)
-
-            retry
-          rescue IO::WaitWritable
-            raise "timed out after #{(timeout * 1000).round} ms (#{where})" unless tcp.wait_writable(timeout)
-
-            retry
-          end
-          s.post_connection_check(servername || h)
-          s
-        end
         send = lambda do |batch|
+          dl = mono + timeout # one deadline for connect + handshake + write
           begin
-            sock ||= open.call
-          rescue RuntimeError => e
-            raise e.message.start_with?("timed out") ? e.message : "connect to #{where} failed"
-          rescue StandardError, OpenSSL::SSL::SSLError
+            sock ||= open_conn(h, port, tls: tls != false, ca_file: ca_file, servername: servername, dl: dl)
+          rescue TimedOut
+            raise "timed out after #{(timeout * 1000).round} ms (#{where})"
+          rescue StandardError
             raise "connect to #{where} failed"
           end
-          data = batch.map { |r| m = format_syslog(r, **fmt); "#{m.bytesize} #{m}" }.join
+          f = fmt.merge(proc_id: Process.pid.to_s) # at send time: a forked worker sends its own pid
+          data = batch.map { |r| m = format_syslog(r, **f); "#{m.bytesize} #{m}" }.join
           begin
-            sock.write(data)
-          rescue StandardError
+            write_all(sock, data, dl)
+          rescue StandardError => e
             sock&.close rescue nil # rubocop:disable Style/RescueModifier
             sock = nil
-            raise "write to #{where} failed"
+            raise e.is_a?(TimedOut) ? "timed out after #{(timeout * 1000).round} ms (#{where})" : "write to #{where} failed"
           end
         end
-        Exporter.new("syslog", Queue.new(o, name, &send), -> { sock&.close rescue nil }) # rubocop:disable Style/RescueModifier
+        # on fork the child forgets the inherited socket without closing it: closing would send TLS close_notify on the
+        # parent's live session
+        Exporter.new("syslog", Queue.new(o, name, step: timeout, on_fork: -> { sock = nil }, &send), -> { sock&.close rescue nil }) # rubocop:disable Style/RescueModifier
       end
     end
   end

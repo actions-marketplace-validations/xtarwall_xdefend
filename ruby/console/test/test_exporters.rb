@@ -176,4 +176,226 @@ class TestExporters < Minitest::Test
     th&.kill
     File.delete(ca) if ca && File.exist?(ca)
   end
+
+  # --- W13U-x2F (REVIEW-XD-PR132 / AUTO-SEC-W13UX2 1-4) ---
+
+  def mono = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+  # Queue#pop(timeout:) is Ruby 3.2+; CI also runs 3.1
+  def pop_within(q, sec)
+    dl = mono + sec
+    loop do
+      return q.pop(true)
+    rescue ThreadError
+      return nil if mono > dl
+
+      sleep 0.01
+    end
+  end
+
+  def self_signed
+    key = OpenSSL::PKey::EC.generate("prime256v1")
+    cert = OpenSSL::X509::Certificate.new
+    cert.version = 2
+    cert.serial = rand(1 << 64)
+    cert.subject = cert.issuer = OpenSSL::X509::Name.parse("/CN=xdefend-private-ca-#{rand(1 << 32)}")
+    cert.public_key = key
+    cert.not_before = Time.now - 60
+    cert.not_after = Time.now + 3600
+    ef = OpenSSL::X509::ExtensionFactory.new(cert, cert)
+    cert.add_extension(ef.create_extension("subjectAltName", "IP:127.0.0.1"))
+    cert.add_extension(ef.create_extension("basicConstraints", "CA:TRUE", true))
+    cert.sign(key, OpenSSL::Digest.new("SHA256"))
+    path = File.join(Dir.tmpdir, "xdefend-ca-#{Process.pid}-#{rand(1 << 32)}.pem")
+    File.write(path, cert.to_pem)
+    [cert, key, path]
+  end
+
+  # a TLS syslog collector on loopback: every frame lands in `frames` as [connection number, frame]
+  def tls_collector(cert, key)
+    ctx = OpenSSL::SSL::SSLContext.new
+    ctx.cert, ctx.key = cert, key
+    tcp = TCPServer.new("127.0.0.1", 0)
+    ssl = OpenSSL::SSL::SSLServer.new(tcp, ctx)
+    frames = Queue.new
+    n = 0
+    th = Thread.new do
+      loop do
+        c = ssl.accept
+        k = (n += 1)
+        Thread.new do
+          loop do
+            len = c.gets(" ")
+            break unless len
+
+            frames << [k, c.read(len.to_i)]
+          end
+        rescue StandardError
+          nil
+        end
+      rescue OpenSSL::SSL::SSLError, IOError, Errno::ECONNRESET
+        retry unless tcp.closed?
+        break
+      end
+    end
+    [tcp, th, frames]
+  end
+
+  # 1 (HIGH): a private CA must never join the process-wide default trust store (the reviewer's probe)
+  def test_private_ca_never_joins_the_default_trust_store
+    cert, key, ca = self_signed
+    default = OpenSSL::SSL::SSLContext::DEFAULT_CERT_STORE
+    refute default.verify(cert), "precondition: the default store does not trust the private CA"
+    tcp, th, frames = tls_collector(cert, key)
+    y = X.syslog(host: "127.0.0.1", port: tcp.addr[1], ca_file: ca, hostname: "web-1")
+    y.push(EV)
+    y.close
+    assert_equal 1, y.stats[:sent]
+    assert pop_within(frames, 5)
+    refute default.verify(cert), "the private CA leaked into OpenSSL::SSL::SSLContext::DEFAULT_CERT_STORE"
+    c = OpenSSL::SSL::SSLContext.new
+    c.set_params(verify_mode: OpenSSL::SSL::VERIFY_PEER)
+    s = OpenSSL::SSL::SSLSocket.new(TCPSocket.new("127.0.0.1", tcp.addr[1]), c)
+    assert_raises(OpenSSL::SSL::SSLError) { s.connect }
+  ensure
+    s&.close rescue nil # rubocop:disable Style/RescueModifier
+    tcp&.close
+    th&.kill
+    File.delete(ca) if ca && File.exist?(ca)
+  end
+
+  # 2 (MEDIUM): a collector that stops reading cannot hang the sender, flush or close
+  def test_syslog_write_to_a_collector_that_stops_reading_has_a_deadline
+    srv = TCPServer.new("127.0.0.1", 0)
+    srv.setsockopt(Socket::SOL_SOCKET, Socket::SO_RCVBUF, 4096)
+    conns = []
+    th = Thread.new { loop { conns << srv.accept } }
+    errs = []
+    x = X.syslog(host: "127.0.0.1", port: srv.addr[1], tls: false, timeout_ms: 300, max_queue: 5000, batch_size: 1000,
+                 describe: ->(_) { "x" * 2048 }, on_error: ->(e) { errs << e.message })
+    4000.times { x.push(EV) }
+    t0 = mono
+    done = Thread.new { x.flush; x.close }
+    assert done.join(8), "flush/close hung on a collector that stopped reading"
+    assert_operator mono - t0, :<, 8
+    assert_operator x.stats[:failed], :>=, 1
+    assert_match(/timed out after 300 ms \(127\.0\.0\.1:\d+\)/, errs.join)
+  ensure
+    done&.kill
+    th&.kill
+    srv&.close
+    conns&.each { |c| c.close rescue nil } # rubocop:disable Style/RescueModifier
+  end
+
+  # 2 (MEDIUM): a TLS handshake that drips bytes gets one total deadline, not a fresh timeout per byte
+  def test_tls_handshake_that_drips_bytes_has_one_total_deadline
+    srv = TCPServer.new("127.0.0.1", 0)
+    th = Thread.new do
+      c = srv.accept
+      c.write([0x16, 0x03, 0x03, 0x40, 0x00].pack("C*")) # a TLS handshake record of 16384 bytes, sent one byte at a time
+      60.times { sleep 0.1; c.write([0].pack("C")) }
+    rescue StandardError
+      nil
+    end
+    errs = []
+    x = X.syslog(host: "127.0.0.1", port: srv.addr[1], timeout_ms: 300, on_error: ->(e) { errs << e.message })
+    x.push(EV)
+    t0 = mono
+    x.flush
+    assert_operator mono - t0, :<, 1.5
+    assert_equal 1, x.stats[:failed]
+    assert_match(/timed out after 300 ms/, errs.join)
+    x.close
+  ensure
+    th&.kill
+    srv&.close
+  end
+
+  # 3 (MEDIUM): a forked worker gets its own sender thread, its own pid as PROCID, and never touches the parent's TLS session
+  def test_fork_child_gets_its_own_sender_and_never_touches_the_parents_session
+    skip "no fork on this platform" unless Process.respond_to?(:fork)
+    cert, key, ca = self_signed
+    tcp, th, frames = tls_collector(cert, key)
+    errs = []
+    x = X.syslog(host: "127.0.0.1", port: tcp.addr[1], ca_file: ca, hostname: "web-1", on_error: ->(e) { errs << e.message })
+    x.push(EV.merge("action" => "parent-one"))
+    x.push(EV.merge("action" => "parent-one"))
+    x.flush
+    c1, f1 = pop_within(frames, 5)
+    assert_includes f1, " xdefend #{Process.pid} "
+    assert_equal c1, pop_within(frames, 5)&.first
+    assert_equal 2, x.stats[:sent]
+    pid = fork do
+      ok = x.push(EV.merge("action" => "child-one"))
+      x.flush
+      x.close
+      exit!(ok && x.stats[:sent] == 1 && x.stats[:failed].zero? ? 0 : 3) # the child's own count, not the parent's 2
+    end
+    _, st = Process.wait2(pid)
+    assert_equal 0, st.exitstatus, "the child's event was never sent (dead sender thread after fork)"
+    c2, f2 = pop_within(frames, 5)
+    refute_equal c1, c2, "the child must open its own connection"
+    assert_includes f2, " xdefend #{pid} "
+    assert_includes f2, "child-one"
+    x.push(EV.merge("action" => "parent-two"))
+    x.flush
+    c3, f3 = pop_within(frames, 5)
+    assert_equal c1, c3, "the parent's session must still be live after the child closed"
+    assert_includes f3, "parent-two"
+    assert_equal 0, x.stats[:failed], errs.join
+    x.close
+  ensure
+    tcp&.close
+    th&.kill
+    File.delete(ca) if ca && File.exist?(ca)
+  end
+
+  # a loopback HTTP server that answers with `status_line` and then drips bytes; returns [server, thread]
+  def dripping_http(first, drip, every: 0.05, total: 5)
+    srv = TCPServer.new("127.0.0.1", 0)
+    th = Thread.new do
+      c = srv.accept
+      head = +""
+      head << c.gets until head.end_with?("\r\n\r\n")
+      c.read(head[/content-length: (\d+)/i, 1].to_i)
+      first.each_char { |ch| c.write(ch); sleep every } if drip == :first
+      c.write(first) unless drip == :first
+      (total / every).to_i.times { sleep every; c.write("x" * 1000) }
+    rescue StandardError
+      nil
+    end
+    [srv, th]
+  end
+
+  # 4 (MEDIUM): OTLP takes the status and never reads the body (an endless body cannot hold the sender)
+  def test_otlp_takes_the_status_and_never_reads_the_body
+    srv, th = dripping_http("HTTP/1.1 200 OK\r\ncontent-length: 100000000\r\n\r\n", :body)
+    x = X.otlp(endpoint: "http://127.0.0.1:#{srv.addr[1]}/v1/logs", timeout_ms: 300)
+    x.push(EV)
+    t0 = mono
+    x.flush
+    assert_operator mono - t0, :<, 1.0
+    assert_equal({ queued: 0, sent: 1, dropped: 0, failed: 0 }, x.stats)
+    x.close
+  ensure
+    th&.kill
+    srv&.close
+  end
+
+  # 4 (MEDIUM): one total request deadline, not a fresh read timeout per dripped byte
+  def test_otlp_status_line_that_drips_has_one_total_deadline
+    srv, th = dripping_http("HTTP/1.1 200 OK\r\n", :first, every: 0.1)
+    errs = []
+    x = X.otlp(endpoint: "http://127.0.0.1:#{srv.addr[1]}/v1/logs", timeout_ms: 300, on_error: ->(e) { errs << e.message })
+    x.push(EV)
+    t0 = mono
+    x.flush
+    assert_operator mono - t0, :<, 1.0
+    assert_equal 1, x.stats[:failed]
+    assert_match(/timed out after 300 ms \(127\.0\.0\.1:\d+\)/, errs.join)
+    x.close
+  ensure
+    th&.kill
+    srv&.close
+  end
 end

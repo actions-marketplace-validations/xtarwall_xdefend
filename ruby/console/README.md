@@ -66,3 +66,8 @@ or `XDefend::Console::Exporters.syslog(host: "siem.example")` (RFC 5424 over TLS
 `on_event`; `x.close` at shutdown. The same rules as the JavaScript exporters: a bounded queue that drops instead of
 blocking, redirects refused, no environment proxy, the certificate always verified (`ca_file` for a private CA), plain
 transport only to loopback, only allow-listed fields with the cut report path, and errors that name the host only.
+Each send (connect, TLS handshake, write and, for OTLP, the status line; the response body is never read) has one total
+deadline (`timeout_ms`, default 5000), and `flush` / `close` wait at most twice that plus half a second. A `ca_file` is the
+only trust for that exporter and never joins OpenSSL's process-wide default store. Fork safe: a Puma or Unicorn worker
+forked after the exporter was built gets its own queue and sender thread, its own connection (the parent's TLS session is
+left alone) and its own pid as the syslog PROCID.
