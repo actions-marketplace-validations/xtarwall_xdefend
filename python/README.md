@@ -412,9 +412,9 @@ ported faithfully from the JS core:
 `create_identity_list()` builds one list of opaque identity tokens (the 64-hex HMAC-SHA-256 that `hash_identity`
 makes; a raw id or email is refused). Hand the SAME list to every guard you run as `identity_list`, with that guard's
 `identity_of`: a token on it is refused in block mode and recorded in observe mode, like `deny_list`. A list that raises
-fails open (`on_error` is told). The list is thread-safe and gives the same answers as the JavaScript one
-(`conformance/avad-l2-l3-cases.json`); its `snapshot()` / `load()` wire format is the JavaScript one, so a snapshot
-moves between ports.
+fails open (`on_error` is told). The list is thread-safe and fork-safe (a forked worker gets a new lock and, unless you
+gave `origin_id`, a new origin; an `origin_id` you give must be unique per worker) and gives the same answers as the
+JavaScript one (`conformance/avad-l2-l3-cases.json`).
 
 ```python
 from xdefend import create_guard, create_identity_list, hash_identity
@@ -429,11 +429,14 @@ touched a decoy route, presented a canary or read a honey record (`honey_read`) 
 the same browser checks the contain hooks use. A console that switches the mode to block never switches quarantine on;
 configured but off, the guard tells `on_error` once. `quarantine_identity` is its own hook and quarantine is refused
 without it: `event_identity` is never used to quarantine. It must return the keyed hash of a credential your server
-verified and the client has to hold (the session token or API key value), never an id the client can name. A snapshot
-carries only that list's own catches (with its `origin` and catch time) and its own releases; `remove(token)` is the
-one-step release and leaves a bounded tombstone, so a stale snapshot never brings a released identity back.
-`apply_signed_order(body, header)` applies a full list your console signed (`t=<s>,v1=<hex>`, 300 s window, your org,
-newer than the last one); anything that does not verify leaves the list as it was.
+verified and the client has to hold (the session token or API key value), never an id the client can name.
+The one way guards share the list is your console: `apply_signed_order(body, header)` applies a full list your console
+signed (`t=<s>,v1=<hex>`, 300 s window, your org). Orders are sequenced per org by `issuedAt`: one at or below the last
+applied is a replay, so an older order never undoes a newer one; anything that does not verify leaves the list as it
+was. `snapshot()` / `load()` are a local restart cache for ONE worker: `load()` takes only a snapshot with this list's
+own `origin` (build the list with the same `origin_id` after a restart), merges it so nothing held is erased and refuses
+a `generation` not above one the list made or loaded. `remove(token)` is the one-step release and keeps a tombstone for
+`max_ttl_seconds`, so no copy made before the release brings the identity back.
 
 Every action the guard takes (`key_rotate`, `session_kill` and `component_isolate` once the hook returned, plus
 `identity_quarantine`) is told to you as an `on_event` event of type `response`; `to_avad` maps it to an AVAD

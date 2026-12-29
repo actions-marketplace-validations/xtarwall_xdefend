@@ -7,10 +7,13 @@ refused. The list never holds a raw identity. Bounds: at most ``max_entries`` to
 the cap), every entry expires, none lives past ``max_ttl_seconds``.
 
 Three sources, kept apart so one never wipes another: ``add`` (a guard that caught an identity on a near-certain decoy
-trigger, or your own code), ``load`` (a snapshot another process exported: the cross-process share through your own
-storage; one slot per origin) and ``apply_signed_order`` (your console's full list; an empty list clears the console's
-entries only). A snapshot carries only the exporting list's OWN catches (with its origin and catch time) plus its own
-releases (tombstones): a removed identity never comes back from another guard's stale copy.
+trigger, or your own code), ``apply_signed_order`` (your console's full list; an empty list clears the console's
+entries only) and ``load`` (THIS process's own restart cache). The ONLY cross-guard path is your console's signed
+order, sequenced per org by issuedAt (one at or below the last applied is a replay): an older order never undoes a newer
+one. ``snapshot`` / ``load`` are a local restart cache: ``load`` takes only this list's own origin (give a stable
+``origin_id``, unique per worker, to restore after a restart), merges (an empty or older copy erases nothing) and
+refuses a generation not above one this list made or loaded. A release keeps a tombstone for max_ttl_seconds.
+Fork-safe: a forked child gets a new lock and, unless origin_id was given, a new origin.
 
 Every answer is the one identity-list.js gives (conformance/avad-l2-l3-cases.json). Times are ms since the epoch and
 the snapshot wire format is the JavaScript one, so a snapshot moves between ports. Thread-safe (one lock).
@@ -24,6 +27,7 @@ import os
 import re
 import threading
 import time
+import weakref
 
 IDENTITY_LIST_FORMAT = "xdefend-identity-list/1"
 IDENTITY_LIST_LIMITS = {
@@ -31,7 +35,6 @@ IDENTITY_LIST_LIMITS = {
     "max_ttl_seconds": {"default": 86_400, "min": 60, "max": 604_800},
     "default_ttl_seconds": {"default": 3_600, "min": 1, "max": 604_800},
     "order_skew_seconds": 300,
-    "max_peers": 64,
     "max_order_bytes": 4 * 1024 * 1024,
 }
 _TOKEN_RE = re.compile(r"[0-9a-f]{64}")
@@ -40,11 +43,32 @@ _HEADER_RE = re.compile(r"t=([0-9]{1,12}),v1=([0-9a-f]{64})")
 # String.prototype.trim's whitespace set (not Python's str.strip set), so every port reads the same header
 _JS_WS = "\t\n\u000b\u000c\r                  　﻿"
 _SURROGATE = re.compile("[\ud800-\udfff]")
+_LISTS = weakref.WeakSet()  # every list in this process, re-armed in a forked child
+
+
+def _after_fork_in_child():
+    for lst in list(_LISTS):
+        lst._after_fork()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
 def _num(v):
-    """a finite number that is not a bool (JavaScript typeof number + Number.isFinite)."""
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    """a finite number that is not a bool (JavaScript typeof number + Number.isFinite). Total: an int too large for a
+    double (JSON.parse makes it Infinity) is not a number, never an OverflowError."""
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return False
+    try:
+        return math.isfinite(v)
+    except OverflowError:
+        return False
+
+
+def _count(v):
+    """a whole number 0..2**53-1 (Number.isSafeInteger and >= 0); 5.0 counts, as JSON.parse reads it as 5."""
+    return _num(v) and float(v).is_integer() and 0 <= v <= 9007199254740991
 
 
 def _clamp_int(v, d, lo, hi):
@@ -98,14 +122,23 @@ class IdentityList:
         if origin is not None and not _is_origin(origin):
             raise ValueError("identity list: origin_id must be 1-64 characters of A-Z a-z 0-9 . _ : -")
         self._order_key, self._org_id = key, org
+        self._origin_given = origin is not None
         self.origin = origin if origin is not None else "o-" + os.urandom(8).hex()
-        # token -> {"local", "local_at", "order", "snap": {origin: (exp, at)}}; ms (0 = none)
+        # token -> {"local", "local_at", "order"}; ms (0 = none)
         self._entries = {}
-        # token -> [at, until, own]: a release seen here (own) or in a loaded snapshot; only own ones are exported
+        # token -> [at, until]: a release made here, held max_ttl_seconds (every entry it can block expires by then)
         self._tombs = {}
-        self._peers = {}  # origin -> last load time (ms), at most max_peers
         self._last_order_at = -math.inf
+        self._generation = 0  # the highest snapshot generation this list made or loaded
         self._lock = threading.RLock()
+        _LISTS.add(self)
+
+    def _after_fork(self):
+        """in a forked child: a new lock (the parent's may have been held by another thread at fork time) and, unless
+        origin_id was given, a new origin (each worker its own; an explicit origin_id must be unique per worker)."""
+        self._lock = threading.RLock()
+        if not self._origin_given:
+            self.origin = "o-" + os.urandom(8).hex()
 
     # ---- internals (call with the lock held) ----
     def _cap_at(self, t):
@@ -113,11 +146,7 @@ class IdentityList:
 
     @staticmethod
     def _expiry(e):
-        x = max(e["local"], e["order"])
-        for exp, _at in e["snap"].values():
-            if exp > x:
-                x = exp
-        return x
+        return max(e["local"], e["order"])
 
     def _purge(self, t):
         for k in list(self._entries):
@@ -126,8 +155,6 @@ class IdentityList:
                 e["local"], e["local_at"] = 0, 0
             if e["order"] <= t:
                 e["order"] = 0
-            for g in [g for g, s in e["snap"].items() if s[0] <= t]:
-                del e["snap"][g]
             if self._expiry(e) == 0:
                 del self._entries[k]
         for k in [k for k, x in self._tombs.items() if x[1] <= t]:
@@ -151,17 +178,17 @@ class IdentityList:
         e = self._entries.get(token)
         if e is None:
             self._make_room(t)
-            e = {"local": 0, "local_at": 0, "order": 0, "snap": {}}
+            e = {"local": 0, "local_at": 0, "order": 0}
             self._entries[token] = e
         return e
 
     def _ttl_of(self, v):
         return _clamp_int(v, self._def_ttl, 1, self._max_ttl) if _num(v) else self._def_ttl
 
-    def _tomb(self, token, at, until, own, t):
+    def _tomb(self, token, at, until, t):
         old = self._tombs.get(token)
         if old is not None:
-            old[0], old[1], old[2] = max(old[0], at), max(old[1], until), old[2] or own
+            old[0], old[1] = max(old[0], at), max(old[1], until)
             return
         if len(self._tombs) >= self._max_entries:
             for k in [k for k, x in self._tombs.items() if x[1] <= t]:
@@ -173,7 +200,7 @@ class IdentityList:
                         w, worst = x[1], k
                 if worst is not None:
                     del self._tombs[worst]
-        self._tombs[token] = [at, until, own]
+        self._tombs[token] = [at, until]
 
     def _honour(self, token, at):
         e = self._entries.get(token)
@@ -181,29 +208,28 @@ class IdentityList:
             return
         if e["local"] and e["local_at"] <= at:
             e["local"], e["local_at"] = 0, 0
-        for g in [g for g, s in e["snap"].items() if s[1] <= at]:
-            del e["snap"][g]
         if self._expiry(e) == 0:
             del self._entries[token]
 
-    def _clear_peer(self, g):
+    def _clear_order(self):
         for k in list(self._entries):
             e = self._entries[k]
-            if e["snap"].pop(g, None) is not None and self._expiry(e) == 0:
+            e["order"] = 0
+            if self._expiry(e) == 0:
                 del self._entries[k]
 
     # ---- the list ----
     def add(self, token, ttl_seconds=None):
         """put one token on the list for ttl_seconds (default default_ttl_seconds, capped at max_ttl_seconds). False =
-        refused. A fresh catch here is new evidence: it clears a release (tombstone) of that token."""
+        refused. A release (tombstone) of that token stays; the new catch is stamped strictly after it."""
         if not is_identity_token(token):
             return False
         with self._lock:
             t = self._now()
             e = self._entry(token, t)
+            d = self._tombs.get(token)
             e["local"] = max(e["local"], t + self._ttl_of(ttl_seconds) * 1000)
-            e["local_at"] = t
-            self._tombs.pop(token, None)
+            e["local_at"] = max(e["local_at"], t, d[0] + 1 if d is not None else 0)
             return True
 
     def has(self, token):
@@ -233,17 +259,15 @@ class IdentityList:
             return x if x > self._now() else None
 
     def remove(self, token):
-        """take one token off every source (your one-step release, AVAD section 6) and keep a bounded tombstone until
-        the removed entry would have expired (at most max_ttl_seconds): exported in snapshot(), honoured by load().
-        True = it was on the list."""
+        """take one token off every source (your one-step release, AVAD section 6) and keep a tombstone for
+        max_ttl_seconds: a restart cache made before the release never brings it back. True = it was on the list."""
         if not is_identity_token(token):
             return False
         with self._lock:
             t = self._now()
             e = self._entries.pop(token, None)
             x = self._expiry(e) if e is not None else 0
-            until = min(x if x > t else self._cap_at(t), self._cap_at(t))
-            self._tomb(token, t, until, True, t)
+            self._tomb(token, t, self._cap_at(t), t)
             return x > t
 
     @property
@@ -256,64 +280,91 @@ class IdentityList:
         return self.size
 
     def snapshot(self):
-        """this list's OWN catches for another process, JSON-safe: {format, origin, entries: [{token, expires, at}],
-        removed: [{token, at, until}]} (ms epoch). Loaded entries and console orders are never exported."""
+        """a LOCAL restart cache of this list, JSON-safe: {format, origin, generation, entries: [{token, expires, at}],
+        removed: [{token, at, until}], orderAt, orders: [{token, expires}]} (ms epoch; orderAt = issuedAt of the last
+        console order applied, None when none). Each call is numbered above any generation this list made or loaded."""
         with self._lock:
             t = self._now()
             self._purge(t)
             out = [{"token": k, "expires": e["local"], "at": e["local_at"]} for k, e in self._entries.items() if e["local"] > t]
-            gone = [{"token": k, "at": x[0], "until": x[1]} for k, x in self._tombs.items() if x[2] and x[1] > t]
-            out.sort(key=lambda r: r["token"])
-            gone.sort(key=lambda r: r["token"])
-            return {"format": IDENTITY_LIST_FORMAT, "origin": self.origin, "entries": out, "removed": gone}
+            ords = [{"token": k, "expires": e["order"]} for k, e in self._entries.items() if e["order"] > t]
+            gone = [{"token": k, "at": x[0], "until": x[1]} for k, x in self._tombs.items() if x[1] > t]
+            for rows in (out, ords, gone):
+                rows.sort(key=lambda r: r["token"])
+            self._generation += 1
+            oa = None if self._last_order_at == -math.inf else self._last_order_at
+            return {"format": IDENTITY_LIST_FORMAT, "origin": self.origin, "generation": self._generation, "entries": out,
+                    "removed": gone, "orderAt": oa, "orders": ords}
 
     def load(self, snap):
-        """take another process's snapshot: it REPLACES what this list holds from that snapshot's origin (other origins,
-        your own catches and console orders stay). Its releases are honoured first; an entry caught at or before a known
-        release of the same token is skipped. Bad format or origin = ValueError (nothing changed); a bad entry is
-        skipped; expiries are capped at now + max_ttl_seconds. Returns how many entries were taken."""
+        """restore this list's OWN snapshot (after a restart: build the list with the same origin_id). Another origin, a
+        bad format, a missing generation or one not above every generation this list made or loaded = ValueError,
+        nothing changed. It MERGES: nothing held is erased; its releases drop only entries caught at or before them; an
+        entry caught at or before a known release is skipped; the console part is taken only when its orderAt is newer
+        than the last order applied here (and not more than 300 s ahead). The whole snapshot is validated before
+        anything changes. Returns how many entries were taken."""
         if not isinstance(snap, dict) or snap.get("format") != IDENTITY_LIST_FORMAT or not isinstance(snap.get("entries"), list):
             raise ValueError("identity list: load needs a %s snapshot" % IDENTITY_LIST_FORMAT)
         if not _is_origin(snap.get("origin")):
             raise ValueError("identity list: load needs a snapshot with an origin")
+        if snap["origin"] != self.origin:
+            raise ValueError("identity list: load takes only this list's own snapshot (same origin_id); share across guards with signed console orders")
         removed = snap.get("removed", [])
         if "removed" in snap and not isinstance(removed, list):
             raise ValueError("identity list: snapshot removed must be a list")
-        g = snap["origin"]
+        orders = snap.get("orders", [])
+        if "orders" in snap and not isinstance(orders, list):
+            raise ValueError("identity list: snapshot orders must be a list")
+        gen = snap.get("generation")
+        if not _count(gen):
+            raise ValueError("identity list: snapshot generation must be a whole number")
+        order_at = snap.get("orderAt")
+        if order_at is not None and not _count(order_at):
+            raise ValueError("identity list: snapshot orderAt must be a whole number or null")
         with self._lock:
+            if gen <= self._generation:
+                raise ValueError("identity list: snapshot is not newer than one this list already made or loaded")
             t = self._now()
             skew = IDENTITY_LIST_LIMITS["order_skew_seconds"] * 1000
+            gone, take, ords = [], [], []
             for r in removed[:self._max_entries]:
                 if not isinstance(r, dict) or not is_identity_token(r.get("token")) or not _num(r.get("at")) or not _num(r.get("until")):
                     continue
                 if r["until"] <= t or r["at"] > t + skew:
                     continue
-                self._tomb(r["token"], r["at"], min(r["until"], self._cap_at(t)), False, t)
-                self._honour(r["token"], r["at"])
-            take = []
+                gone.append((r["token"], min(r["at"], t), min(r["until"], self._cap_at(t))))
             for x in snap["entries"][:self._max_entries]:
                 if not isinstance(x, dict) or not is_identity_token(x.get("token")) or not _num(x.get("expires")) or x["expires"] <= t:
                     continue
                 if not _num(x.get("at")) or x["at"] > t + skew:
                     continue
-                d = self._tombs.get(x["token"])
-                if d is not None and d[1] > t and x["at"] <= d[0]:
-                    continue  # caught before a release we know of: stale
                 take.append((x["token"], min(x["expires"], self._cap_at(t)), x["at"]))
-            self._clear_peer(g)
-            if g not in self._peers and len(self._peers) >= IDENTITY_LIST_LIMITS["max_peers"]:
-                old, w = None, math.inf
-                for k, at in self._peers.items():
-                    if at < w:
-                        w, old = at, k
-                if old is not None:
-                    del self._peers[old]
-                    self._clear_peer(old)
-            self._peers.pop(g, None)
-            self._peers[g] = t
+            newer = order_at is not None and order_at > self._last_order_at and order_at <= math.floor(t / 1000) + IDENTITY_LIST_LIMITS["order_skew_seconds"]
+            if newer:
+                for x in orders[:self._max_entries]:
+                    if not isinstance(x, dict) or not is_identity_token(x.get("token")) or not _num(x.get("expires")) or x["expires"] <= t:
+                        continue
+                    ords.append((x["token"], min(x["expires"], self._cap_at(t))))
+            # validated: now mutate
+            self._generation = int(gen)
+            for token, at, until in gone:
+                self._tomb(token, at, until, t)
+                self._honour(token, at)
+            n = 0
             for token, exp, at in take:
-                self._entry(token, t)["snap"][g] = (exp, at)
-            return len(take)
+                d = self._tombs.get(token)
+                if d is not None and at <= d[0]:
+                    continue  # caught before a release we know of: stale
+                e = self._entry(token, t)
+                e["local"], e["local_at"] = max(e["local"], exp), max(e["local_at"], at)
+                n += 1
+            if newer:
+                self._clear_order()
+                for token, exp in ords:
+                    e = self._entry(token, t)
+                    e["order"] = max(e["order"], exp)
+                self._last_order_at = int(order_at)
+            return n
 
     def apply_signed_order(self, raw_body, header):
         """apply your console's signed order: {orgId, issuedAt (unix s), identities: [{token, ttlSeconds}]} with the

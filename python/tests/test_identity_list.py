@@ -1,7 +1,7 @@
 """Row 55 + AVAD L2/L3 in the Python port: conformance/avad-l2-l3-cases.json (generated from identity-list.js and
 avad.js) replayed on xdefend.identity_list and xdefend.avad, then the guard wiring: the shared list refused across
 guards, quarantine (own hook, own block mode, browser checks, honey read, real expiry), response events only after a
-hook succeeded, snapshots with provenance and tombstones."""
+hook succeeded, the local restart cache, fork safety."""
 
 import hashlib
 import hmac
@@ -40,6 +40,11 @@ def _replay(c, extra=None):
         elif op == "load":
             try:
                 got = lst.load(*args)
+            except ValueError:
+                got = "throws"
+        elif op == "loadJson":  # raw JSON text: an int too large for a double stays a Python int here
+            try:
+                got = lst.load(json.loads(s["json"]))
             except ValueError:
                 got = "throws"
         elif op == "order":
@@ -135,18 +140,57 @@ def test_cross_guard_refusal_snapshot_and_release():
     assert other.decide(req("B")) is None or other.decide(req("B")).get("rule") != "identity.denied"
     obs = create_guard(mode="observe", identity_list=lst, identity_of=identity_of, hints=False)
     assert obs.decide(req("A")) is None or obs.decide(req("A")).get("respond") is None
-    # another process: a snapshot through JSON
-    far = create_identity_list(origin_id="far")
-    far.load(json.loads(json.dumps(lst.snapshot())))
+    # another process: its own list, fed only by the console's signed orders (a peer snapshot is refused)
+    org, okey = "org-cross", "order-key-for-cross-guard-test"
+    sign = lambda ts, body: "t=%d,v1=%s" % (ts, hmac.new(okey.encode(), ("%d.%s" % (ts, body)).encode(), hashlib.sha256).hexdigest())
+    far = create_identity_list(origin_id="far", org_id=org, order_key=okey)
+    with pytest.raises(ValueError, match="own snapshot"):
+        far.load(json.loads(json.dumps(lst.snapshot())))
+    s0 = int(time.time())
+    list_a = json.dumps({"orgId": org, "issuedAt": s0 - 1, "identities": [{"token": h("A"), "ttlSeconds": 600}]})
+    assert far.apply_signed_order(list_a, sign(s0 - 1, list_a)) == {"ok": True, "applied": 1}
     g2 = create_guard(mode="block", identity_list=far, identity_of=identity_of, hints=False)
     assert g2.decide(req("A"))["rule"] == "identity.denied"
-    stale = json.loads(json.dumps(lst.snapshot()))
-    lst.remove(h("A"))
-    far.load(json.loads(json.dumps(lst.snapshot())))
+    empty = json.dumps({"orgId": org, "issuedAt": s0, "identities": []})
+    assert far.apply_signed_order(empty, sign(s0, empty)) == {"ok": True, "applied": 0}
     assert not far.has(h("A"))
-    far.load(stale)
-    assert not far.has(h("A")), "a stale snapshot never brings a released identity back"
-    assert far.snapshot()["entries"] == [], "a loaded entry is never re-exported"
+    assert far.apply_signed_order(list_a, sign(s0 - 1, list_a)) == {"ok": False, "reason": "replay"}
+    assert not far.has(h("A")), "an older order never undoes a newer one"
+    # the same worker after a restart restores its own cache (same origin_id), the release included
+    lst.add(h("C"))
+    lst.remove(h("A"))
+    saved = json.loads(json.dumps(lst.snapshot()))
+    back = create_identity_list(origin_id="app")
+    assert back.load(saved) == 1 and back.has(h("C")) and not back.has(h("A"))
+    with pytest.raises(ValueError, match="not newer"):
+        back.load(saved)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="no fork on this platform")
+def test_fork_gives_a_new_lock_and_origin():
+    import threading
+    lst = create_identity_list()
+    named = create_identity_list(origin_id="worker-1")
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with lst._lock:
+            held.set()
+            release.wait(5)
+
+    th = threading.Thread(target=hold)
+    th.start()
+    held.wait(5)
+    parent = lst.origin
+    pid = os.fork()
+    if pid == 0:  # child: the parent's holder thread does not exist here
+        ok = lst._lock.acquire(timeout=1)
+        code = 0 if ok and lst.add("a" * 64) and lst.origin != parent and named.origin == "worker-1" else 1
+        os._exit(code)
+    release.set()
+    th.join()
+    _, status = os.waitpid(pid, 0)
+    assert os.WEXITSTATUS(status) == 0, "the forked child must get a usable lock and a fresh origin"
 
 
 def test_quarantine_needs_local_block_mode():
