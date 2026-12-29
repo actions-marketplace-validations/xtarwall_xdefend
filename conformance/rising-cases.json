@@ -1,11 +1,12 @@
 {
  "format": "xdefend-rising-conformance",
  "formatVersion": 1,
- "note": "W13U-x5: the `rising` field of the console's signed /api/defend/pull answer (engine rising-rules.ts risingForPull). parse: the guard's own read of the field (every port's parse_rising / parseRising), expect = the kept rules as {id, match, action} in order. decide: a fresh guard (hints off, no rate limit, the defaults' ip) gets ONE verified console answer { rising: <rising> } (mode from options.mode, default observe; options.allowBlock default true), then decides request; expect.status 200 = the request goes through; expect.rule = the decision's rule (null = none); expect.tags = the rising ids reported as extra events (ruleId = the rising id, action = expect.action) after the base rule event.",
+ "note": "W13U-x5: the `rising` field of the console's signed /api/defend/pull answer (engine rising-rules.ts risingForPull). parse: the guard's own read of the field (every port's parse_rising / parseRising), expect = the kept rules as {id, match, action} in order. decide: a fresh guard (hints off, no rate limit, the defaults' ip) gets ONE verified console answer { rising: <rising> } (plus disable: <disable> when the case has a disable list: the rules the org switched off in its console) (mode from options.mode, default observe; options.allowBlock default true), then decides request; expect.status 200 = the request goes through; expect.rule = the decision's rule (null = none); expect.tags = the rising ids reported as extra events (ruleId = the rising id, action = expect.action) after the base rule event. W13U-x5F: a rising block rule is exempt from the console's disable list in both modes (as a slammed rule is); at most limits.maxTagsPerRequest rising tags per request (the first ones in list order).",
  "limits": {
   "maxRules": 64,
   "maxIdLength": 64,
-  "idPattern": "^g2\\.v1\\.[a-z0-9](?:[a-z0-9-]{0,78}[a-z0-9])?$"
+  "idPattern": "^g2\\.v1\\.[a-z0-9](?:[a-z0-9-]{0,78}[a-z0-9])?$",
+  "maxTagsPerRequest": 8
  },
  "parse": [
   {
@@ -1496,6 +1497,161 @@
     "rule": "sqli.tautology",
     "action": "observed",
     "tags": []
+   }
+  },
+  {
+   "name": "a block rule on a console-disabled rule blocks in observe mode",
+   "disable": [
+    "money.negative-amount"
+   ],
+   "rising": [
+    {
+     "id": "g2.v1.money-negative-amount",
+     "attack": "money.negative-amount",
+     "week": "2026-W52",
+     "match": [
+      "money.negative-amount"
+     ],
+     "action": "block"
+    }
+   ],
+   "request": {
+    "method": "GET",
+    "url": "/pay?amount=-5"
+   },
+   "expect": {
+    "status": 403,
+    "rule": "money.negative-amount",
+    "action": "blocked",
+    "tags": [
+     "g2.v1.money-negative-amount"
+    ]
+   }
+  },
+  {
+   "name": "a block rule on a console-disabled rule blocks in block mode too",
+   "disable": [
+    "money.negative-amount"
+   ],
+   "rising": [
+    {
+     "id": "g2.v1.money-negative-amount",
+     "attack": "money.negative-amount",
+     "week": "2026-W52",
+     "match": [
+      "money.negative-amount"
+     ],
+     "action": "block"
+    }
+   ],
+   "options": {
+    "mode": "block"
+   },
+   "request": {
+    "method": "GET",
+    "url": "/pay?amount=-5"
+   },
+   "expect": {
+    "status": 403,
+    "rule": "money.negative-amount",
+    "action": "blocked",
+    "tags": [
+     "g2.v1.money-negative-amount"
+    ]
+   }
+  },
+  {
+   "name": "at most 8 rising tags per request (the first ones)",
+   "rising": [
+    {
+     "id": "g2.v1.t0",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.t1",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.t2",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.t3",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.t4",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.t5",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.t6",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.t7",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.t8",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    },
+    {
+     "id": "g2.v1.t9",
+     "match": [
+      "sqli.tautology"
+     ],
+     "action": "observe"
+    }
+   ],
+   "request": {
+    "method": "GET",
+    "url": "/search?q=%27%20OR%201%3D1--"
+   },
+   "expect": {
+    "status": 200,
+    "rule": "sqli.tautology",
+    "action": "observed",
+    "tags": [
+     "g2.v1.t0",
+     "g2.v1.t1",
+     "g2.v1.t2",
+     "g2.v1.t3",
+     "g2.v1.t4",
+     "g2.v1.t5",
+     "g2.v1.t6",
+     "g2.v1.t7"
+    ]
    }
   }
  ],

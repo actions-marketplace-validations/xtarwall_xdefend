@@ -426,6 +426,9 @@ type RisingRule struct {
 // RisingMax is the most rising rules a guard keeps from one answer.
 const RisingMax = 64
 
+// RisingTagsMax is the most rising tags (extra events) one matched request gets: the first ones, in list order.
+const RisingTagsMax = 8
+
 // RisingIDRe is the brain's rising rule id pattern (an id over 64 characters is ignored too).
 var RisingIDRe = regexp.MustCompile(`^g2\.v1\.[a-z0-9](?:[a-z0-9-]{0,78}[a-z0-9])?$`)
 
@@ -516,6 +519,9 @@ func risingTags(st *consoleState, id string) []string {
 	for _, x := range st.rising {
 		if containsStr(x.Match, id) {
 			out = append(out, x.ID)
+			if len(out) == RisingTagsMax {
+				break
+			}
 		}
 	}
 	return out

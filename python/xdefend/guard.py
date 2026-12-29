@@ -443,6 +443,7 @@ def _unknown_length(headers, body):
 # match of a listed rule (one more event, ruleId = the rising id, same action); action "block" (exactly) also blocks it
 # in observe mode, never with allow_block=False. Not a list (or a pull answer without it) = no rules.
 RISING_MAX = 64
+RISING_TAGS_MAX = 8  # at most this many rising tags (extra events) per matched request, the first ones (W13U-x5F)
 RISING_ID_RE = re.compile(r"^g2\.v1\.[a-z0-9](?:[a-z0-9-]{0,78}[a-z0-9])?$")
 
 
@@ -826,7 +827,7 @@ class Guard(object):
                 self._on_error(e)
 
     def _rising_tags(self, rule_id):
-        return [x["id"] for x in self._rising if rule_id in x["match"]]
+        return [x["id"] for x in self._rising if rule_id in x["match"]][:RISING_TAGS_MAX]
 
     def _rising_block_ids(self):
         if not self._allow_block:
@@ -1406,14 +1407,16 @@ class Guard(object):
             slam_body = any(x in sr for x in SLAM_BODY_RULES)
             forced_body = not blocking and slam_body
             rules = self._rules
+            # a rising block rule's ids are exempt from the console's disable list in BOTH modes, as slammed rules are
+            rb_all = self._rising_block_ids()
             if self._console_off:
-                rules = [x for x in rules if x.id not in self._console_off or x.id in sr]
+                rules = [x for x in rules if x.id not in self._console_off or x.id in sr or x.id in rb_all]
             forced = False
             r = None
             views = info.get("views") if ib else None
             # RISING block rules (W13U-x5): tried first as a slammed rule is (an earlier rule's observe-only match never
             # hides them); they block in observe mode too, never with allow_block=False
-            rb = self._rising_block_ids() if not blocking else frozenset()
+            rb = rb_all if not blocking else frozenset()
             passes = []
             if not blocking and sr:
                 passes.append([x for x in self._rules if x.id in sr])
