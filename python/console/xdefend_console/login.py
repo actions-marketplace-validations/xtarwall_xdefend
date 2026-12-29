@@ -1,4 +1,5 @@
-"""`xdefend login` (python -m xdefend_console login): sign this terminal in to the Xtarwall console with the device flow
+"""`xdefend login` (python -m xdefend_console login): link this terminal's sign-in approval to the Xtarwall console account with the device flow,
+storing nothing on this machine
 (RFC 8628 style). The same contract, words and exit codes as the JS console's login.js and `xwatch login`.
 
   1. POST <console>/api/leads/device/start with {"product": "xdefend"} and nothing else: no email, no git config, no host
@@ -20,7 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-LOGIN_USAGE = "usage: xdefend login   (python -m xdefend_console login: signs this terminal in to the Xtarwall console; sends only the product name)"
+LOGIN_USAGE = "usage: xdefend login   (python -m xdefend_console login: links this terminal's sign-in approval to the console account in the browser; stores nothing on this machine; sends only the product name)"
 DEFAULT_CONSOLE_URL = "https://console.xtarwall.com"
 DEFAULT_PRIVACY = "https://xtarwall.com/privacy/"
 PRODUCT, NAME, CMD, ENV = "xdefend", "XDefend", "xdefend login", "XDEFEND_CONSOLE_URL"
