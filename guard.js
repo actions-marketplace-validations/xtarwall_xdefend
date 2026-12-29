@@ -702,6 +702,8 @@ function parseSlams(list, t, caseSensitive) {
 // not an array (or a pull answer without the field) = no rules. An entry is ignored when its id does not fit the brain's
 // pattern (or is over 64 characters, the console's column), repeats an earlier id, or lists no rule this guard ships.
 export const RISING_MAX = 64;
+/** at most this many rising tags (extra events) per matched request: the first ones, in list order (W13U-x5F) */
+export const RISING_TAGS_MAX = 8;
 export const RISING_ID_RE = /^g2\.v1\.[a-z0-9](?:[a-z0-9-]{0,78}[a-z0-9])?$/;
 /** the rising list of a verified console answer, bounded again here; [] for anything that is not an array. */
 export function parseRising(list) {
@@ -1334,7 +1336,7 @@ export function createLiveGuard(opts = {}) {
   }
   let risingRules = [];            // the rising rules of the last verified answer carrying `rising`
   /** the rising rule ids that tag a match of rule `id` */
-  const risingTags = (id) => (risingRules.length ? risingRules.filter((x) => x.match.includes(id)).map((x) => x.id) : []);
+  const risingTags = (id) => (risingRules.length ? risingRules.filter((x) => x.match.includes(id)).slice(0, RISING_TAGS_MAX).map((x) => x.id) : []);
   /** the rules.js ids a rising "block" rule covers (empty while allowBlock is false: then rising rules only tag) */
   const risingBlockIds = () => {
     if (!allowBlock || !risingRules.length) return null;
@@ -1628,9 +1630,11 @@ export function createLiveGuard(opts = {}) {
       if (bodyOpt && bodyOpt.slamRulesOnly === true && !r) return { respond: null, tasks, rule: null };
       // RISING block rules (W13U-x5): tried first, as a slammed rule is, so an earlier rule's observe-only match never
       // hides them; they block in observe mode too (an org's allow-block choice), never with allowBlock: false
-      const rb = !blocking && !r ? risingBlockIds() : null;
+      // a rising block rule's ids are exempt from the console's disable list in BOTH modes, as slammed rules are (W13U-x5F)
+      const rbAll = risingBlockIds();
+      const rb = !blocking && !r ? rbAll : null;
       if (rb) { r = matchRules(ctx, rules.filter((x) => rb.has(x.id))); forced = !!r; }
-      if (!r) r = matchRules(ctx, consoleOff.size ? rules.filter((x) => !consoleOff.has(x.id) || sr.has(x.id)) : rules);
+      if (!r) r = matchRules(ctx, consoleOff.size ? rules.filter((x) => !consoleOff.has(x.id) || sr.has(x.id) || (rbAll !== null && rbAll.has(x.id))) : rules);
       if (!r) {
         // strict uploads (after every rule, as the ports answer an unread body): an adapter that parsed a raw
         // multipart body (python/, go/) marks info.unscanned when a part could not be fully inspected

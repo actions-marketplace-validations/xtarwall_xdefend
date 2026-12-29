@@ -146,6 +146,8 @@ pub struct RisingRule {
 
 /// the most rising rules a guard keeps from one answer
 pub const RISING_MAX: usize = 64;
+/// The most rising tags (extra events) one matched request gets: the first ones, in list order (W13U-x5F).
+pub const RISING_TAGS_MAX: usize = 8;
 
 /// the brain's id pattern ^g2\.v1\.[a-z0-9](?:[a-z0-9-]{0,78}[a-z0-9])?$ and at most 64 characters
 pub fn rising_id_ok(id: &str) -> bool {

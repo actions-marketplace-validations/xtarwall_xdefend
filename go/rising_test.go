@@ -29,6 +29,7 @@ type risingCases struct {
 	Decide []struct {
 		Name    string
 		Rising  any
+		Disable []string
 		Options struct {
 			Mode       string
 			AllowBlock *bool
@@ -96,7 +97,15 @@ func TestRisingDecideVectors(t *testing.T) {
 			o.Mode = Mode(d.Options.Mode)
 		}
 		g := New(o)
-		rep.apply(map[string]any{"rising": d.Rising})
+		ans := map[string]any{"rising": d.Rising}
+		if d.Disable != nil {
+			dis := []any{}
+			for _, x := range d.Disable {
+				dis = append(dis, x)
+			}
+			ans["disable"] = dis
+		}
+		rep.apply(ans)
 		dec := g.Decide(Info{Method: d.Request.Method, URL: d.Request.URL, IP: c.Defaults.IP,
 			Headers: http.Header{"user-agent": {c.Defaults.UserAgent}}})
 		status := 200

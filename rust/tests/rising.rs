@@ -50,6 +50,7 @@ fn limits_match_the_vectors() {
     let c = cases();
     let l = c.get("limits").unwrap();
     assert_eq!(l.get("maxRules"), Some(&JsValue::Num(RISING_MAX as f64)));
+    assert_eq!(l.get("maxTagsPerRequest"), Some(&JsValue::Num(RISING_TAGS_MAX as f64)));
     assert_eq!(l.get("maxIdLength"), Some(&JsValue::Num(64.0)));
     assert!(rising_id_ok("g2.v1.a") && rising_id_ok("g2.v1.sqli-tautology"));
     assert!(!rising_id_ok("g2.v1.-a") && !rising_id_ok("g2.v1.a-") && !rising_id_ok("g2.v1.") && !rising_id_ok("g2.v1.A"));
@@ -93,7 +94,8 @@ fn decide_vectors() {
             on_event: Some(Arc::new(move |e: &Event| l2.lock().unwrap().push(format!("{}|{}|{}", e.kind, e.rule_id.clone().unwrap_or_default(), e.action)))),
             ..Default::default()
         });
-        rep.apply(&format!("{{\"rising\":{}}}", json_stringify(d.get("rising").unwrap())));
+        let dis = d.get("disable").map(|x| format!(",\"disable\":{}", json_stringify(x))).unwrap_or_default();
+        rep.apply(&format!("{{\"rising\":{}{}}}", json_stringify(d.get("rising").unwrap()), dis));
         let rq = d.get("request").unwrap();
         let info = Info { method: rq.get("method").and_then(|x| x.as_str()).unwrap().into(), url: rq.get("url").and_then(|x| x.as_str()).unwrap().into(),
             ip: ip.clone(), headers: vec![("user-agent".into(), ua.clone())], ..Default::default() };
@@ -132,4 +134,14 @@ fn replaced_cleared_and_bounded() {
     let many: Vec<String> = (0..RISING_MAX + 10).map(|i| format!(r#"{{"id":"g2.v1.r{}","match":["sqli.tautology"]}}"#, i)).collect();
     rep.apply(&format!("{{\"rising\":[{}]}}", many.join(",")));
     assert_eq!(g.rising().len(), RISING_MAX);
+}
+
+#[test]
+fn duplicate_keys_keep_the_last_as_json_parse_does() {
+    // W13U-x5F (REVIEW-XD-PR136 LOW 3): a signed answer with repeated rising / id / match / action keys decides as
+    // JavaScript, Python and Go read it (the last duplicate wins)
+    let j = json_parse(r#"{"rising":[{"id":"g2.v1.old","match":["sqli.tautology"]}],"rising":[{"id":"g2.v1.a","id":"g2.v1.b","match":["nope"],"match":["xss.script-tag"],"action":"block","action":"observe"}]}"#).unwrap();
+    let r = parse_rising(j.get("rising").unwrap());
+    assert_eq!(r.len(), 1);
+    assert_eq!((r[0].id.as_str(), r[0].r#match.clone(), r[0].action.as_str()), ("g2.v1.b", vec!["xss.script-tag".to_string()], "observe"));
 }

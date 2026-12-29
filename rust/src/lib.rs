@@ -51,7 +51,7 @@ pub use identity_list::{is_identity_token, IdentityList, IdentityListOptions, Id
 pub use inspect::{Inspection, Replay, Report, RequestHead};
 pub use json::JsValue;
 pub use multipart::PartReader;
-pub use reporter::{canon_path, parse_rising, report_path, rising_id_ok, slam_path, ReportInfo, Reporter, RisingRule, Sink, SlamEntry, SlamState, TrapInfo, RISING_MAX};
+pub use reporter::{canon_path, parse_rising, report_path, rising_id_ok, slam_path, ReportInfo, Reporter, RisingRule, Sink, SlamEntry, SlamState, TrapInfo, RISING_MAX, RISING_TAGS_MAX};
 pub use tripwire::ResponseTripwire;
 
 use rules::{match_rules, new_ctx, set_view, Rule};
@@ -1562,11 +1562,13 @@ impl XDefend {
             }
         }
         let forced_rules: Vec<&'static Rule> = self.rules.iter().copied().filter(|r| sr.contains(&r.id)).collect();
+        // a rising block rule's ids are exempt from the console's disable list in BOTH modes, as slammed rules are (W13U-x5F)
+        let rb_all = self.console.rising_block_ids(&cs);
         let owned: Vec<&'static Rule>;
         let rules: &[&'static Rule] = if cs.off.is_empty() {
             &self.rules
         } else {
-            owned = self.rules.iter().copied().filter(|r| !cs.off.contains(&r.id) || sr.contains(&r.id)).collect();
+            owned = self.rules.iter().copied().filter(|r| !cs.off.contains(&r.id) || sr.contains(&r.id) || rb_all.contains(&r.id)).collect();
             &owned
         };
         let views = match &info.body {
@@ -1593,7 +1595,7 @@ impl XDefend {
         // RISING block rules (W13U-x5): tried first, as a slammed rule is, so an earlier rule's observe-only match never
         // hides them; they block in observe mode too (an org's allow-block choice), never with allow_block false
         if r.is_none() && !blocking {
-            let rb = self.console.rising_block_ids(&cs);
+            let rb = &rb_all;
             if !rb.is_empty() {
                 let rr: Vec<&'static Rule> = self.rules.iter().copied().filter(|x| rb.contains(&x.id)).collect();
                 if !rr.is_empty() {
@@ -1634,7 +1636,7 @@ impl XDefend {
             self.emit(|| self.build_event("rule_match", action, Some(&r.id), None, info));
             self.report(&r.id, action, info);
             // RISING tags (W13U-x5): one more event per rising rule that lists the matched rule, rule id = the rising id
-            for x in cs.rising.iter().filter(|x| x.r#match.contains(&r.id)) {
+            for x in cs.rising.iter().filter(|x| x.r#match.contains(&r.id)).take(RISING_TAGS_MAX) {
                 self.emit(|| self.build_event("rule_match", action, Some(&x.id), None, info));
                 self.report(&x.id, action, info);
             }

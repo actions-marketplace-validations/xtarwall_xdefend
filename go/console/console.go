@@ -584,7 +584,10 @@ func (r *Reporter) post(u string, v any, onAnswer ...func(stale bool)) (status i
 	if res.StatusCode == http.StatusOK && res.ContentLength <= MaxAnswer {
 		rb, err := io.ReadAll(io.LimitReader(res.Body, MaxAnswer+1))
 		if err == nil {
-			if ok, stale := r.applyAnswerAs(res.Header, rb, len(onAnswer) > 0); (ok || stale) && len(onAnswer) > 0 && onAnswer[0] != nil {
+			// a pull answer is known from the posted body's kind (as console.js checks kind === "pull"), never from
+			// whether a caller passed onAnswer
+			pb, isPull := v.(pullBody)
+			if ok, stale := r.applyAnswerAs(res.Header, rb, isPull && pb.Kind == "pull"); (ok || stale) && len(onAnswer) > 0 && onAnswer[0] != nil {
 				onAnswer[0](stale)
 			}
 		}

@@ -93,7 +93,7 @@ impl Clone for JsValue {
 }
 
 impl JsValue {
-    /// obj[k] (the first property named k).
+    /// obj[k]. A parsed object holds each key once: the parser keeps the LAST duplicate (as JSON.parse does).
     pub fn get(&self, k: &str) -> Option<&JsValue> {
         match self {
             JsValue::Obj(p) => p.iter().find(|(key, _)| key == k).map(|(_, v)| v),

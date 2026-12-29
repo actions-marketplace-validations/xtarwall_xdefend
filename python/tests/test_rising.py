@@ -4,7 +4,7 @@ import json
 import os
 
 from xdefend import create_guard
-from xdefend.guard import RISING_ID_RE, RISING_MAX, parse_rising
+from xdefend.guard import RISING_ID_RE, RISING_MAX, RISING_TAGS_MAX, parse_rising
 
 from conftest import REPO
 from test_console import ORG, FakeConsole, reporter, sign  # noqa: F401  (the same fake console and signing)
@@ -29,6 +29,7 @@ def req(r):
 
 
 def test_limits_match():
+    assert V["limits"]["maxTagsPerRequest"] == RISING_TAGS_MAX
     assert V["limits"]["maxRules"] == RISING_MAX and V["limits"]["idPattern"] == RISING_ID_RE.pattern
 
 
@@ -46,7 +47,10 @@ def test_decide_vectors():
             kw["mode"] = o["mode"]
         if o.get("allowBlock") is False:
             kw["allow_block"] = False
-        g, fake = guard_with({"orgId": ORG, "rising": c["rising"]}, **kw)
+        ans = {"orgId": ORG, "rising": c["rising"]}
+        if "disable" in c:
+            ans["disable"] = c["disable"]
+        g, fake = guard_with(ans, **kw)
         d = g.decide(req(c["request"]))
         g.drain()
         e = c["expect"]

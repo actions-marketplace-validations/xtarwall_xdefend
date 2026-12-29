@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { createLiveGuard, parseRising, RISING_ID_RE, RISING_MAX } from "../guard.js";
+import { createLiveGuard, parseRising, RISING_ID_RE, RISING_MAX, RISING_TAGS_MAX } from "../guard.js";
 
 const V = JSON.parse(readFileSync(new URL("../conformance/rising-cases.json", import.meta.url), "utf8"));
 
@@ -18,6 +18,7 @@ const req = (r) => ({ method: r.method, url: r.url, headers: { "user-agent": V.d
 
 test("rising vectors: limits match the guard's", () => {
   assert.equal(V.limits.maxRules, RISING_MAX);
+  assert.equal(V.limits.maxTagsPerRequest, RISING_TAGS_MAX);
   assert.equal(V.limits.idPattern, RISING_ID_RE.source);
 });
 
@@ -31,7 +32,7 @@ for (const c of V.decide) {
   test(`rising decide: ${c.name}`, async () => {
     const o = c.options ?? {};
     const { g, events, local, apply } = guardWith({ ...(o.mode ? { mode: o.mode } : {}), ...(o.allowBlock === false ? { allowBlock: false } : {}) });
-    apply({ rising: c.rising });
+    apply({ rising: c.rising, ...(c.disable ? { disable: c.disable } : {}) });
     const d = await g.decide(req(c.request));
     assert.equal(d.respond ? d.respond.status : 200, c.expect.status);
     assert.equal(d.rule, c.expect.rule);
