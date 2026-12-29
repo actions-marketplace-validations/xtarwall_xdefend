@@ -460,12 +460,16 @@ server verified and the client has to hold (the session token or API key value i
 id header, an unverified JWT `sub`): otherwise one anonymous request to a decoy could get any named user refused by
 every guard. `identityOf` on the refusing guards must hash the same credential.
 The list keeps its own bounds: at most `maxEntries` tokens, every entry expires and none lives past `maxTtlSeconds`
-(the quarantine event's `expires` is when the list really lets go). `snapshot()` / `load()` share it with another process
-through your own storage: a snapshot carries only that list's own catches (with its `origin` and catch time) and its own
-releases, so a released identity never comes back from another guard's stale copy. `applySignedOrder(body, header)`: your
-code passes it a full list your console produced, signed with an order key (`t=<s>,v1=<hex>`, 300 s window, your org, newer than the last
-one); anything that does not verify is dropped and the list keeps its last state. A broken list fails open (`onError`
-is told). `remove(token)` is the one-step release (a bounded tombstone travels in the next snapshot). Every action
+(the quarantine event's `expires` is when the list really lets go). The one way guards share it is your console:
+`applySignedOrder(body, header)` takes a full list your console produced, signed with an order key (`t=<s>,v1=<hex>`,
+300 s window, your org). Orders are sequenced per org by `issuedAt`: one at or below the last applied is a replay and is
+dropped, so an older order never undoes a newer one. Anything that does not verify is dropped and the list keeps its
+last state. `snapshot()` / `load()` are a local restart cache for ONE process: `load()` takes only a snapshot with this
+list's own `origin` (give `originId`, stable and unique per worker, to restore after a restart; another origin is
+refused), merges it so nothing held is erased, and refuses a snapshot whose `generation` is not above one this list
+already made or loaded. A broken list fails open (`onError`
+is told). `remove(token)` is the one-step release: a tombstone held for `maxTtlSeconds` means no copy made before the
+release brings the identity back. Every action
 the guard starts (`key_rotate`, `session_kill`,
 `component_isolate`, `identity_quarantine`) is also told to you, once its hook succeeded, as an `onEvent` event of type `response`, which
 `toAvad` maps to an AVAD `class: "response"` event with `action.taken` and `action.mode`. The front door takes the list

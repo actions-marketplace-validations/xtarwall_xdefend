@@ -148,64 +148,59 @@ test("AUTO-SEC 2: the list gets quarantineIdentity's verified hash, never eventI
 const T = (c) => c.repeat(64);
 function clockList(opts = {}) { const clock = { t: 1_767_000_000_000 }; const l = createIdentityList({ ...opts, now: () => clock.t }); return { l, clock }; }
 
-test("AUTO-SEC 3: a snapshot exports only this list's own catches, with origin and catch time", () => {
+test("W13M-2F: snapshot/load is a LOCAL restart cache: another origin is refused, the same originId restores after a restart", () => {
   const { l: a } = clockList({ originId: "proc-a" });
   const { l: b } = clockList({ originId: "proc-b" });
   a.add(T("a"));
-  b.load(a.snapshot());
-  assert.equal(b.has(T("a")), true);
-  b.add(T("b"));
-  const s = b.snapshot();
-  assert.equal(s.origin, "proc-b");
-  assert.deepEqual(s.entries.map((e) => e.token), [T("b")], "a loaded entry is never re-exported");
-  assert.equal(typeof s.entries[0].at, "number");
-});
-
-test("AUTO-SEC 3: remove() leaves a bounded tombstone; a stale snapshot never brings the identity back", () => {
-  const { l: a, clock: ca } = clockList({ originId: "proc-a", maxTtlSeconds: 600, defaultTtlSeconds: 300 });
-  const { l: b, clock: cb } = clockList({ originId: "proc-b", maxTtlSeconds: 600 });
-  a.add(T("a"));
-  const stale = a.snapshot();
-  b.load(stale);
-  ca.t += 1000; cb.t += 1000;
-  b.remove(T("a"));                               // the owner releases it on B
+  assert.throws(() => b.load(a.snapshot()), /own snapshot/, "peer snapshots are never merged");
   assert.equal(b.has(T("a")), false);
-  b.load(stale);                                  // A's old copy arrives again
-  assert.equal(b.has(T("a")), false, "a release is not undone by a stale snapshot");
-  const bs = b.snapshot();
-  assert.deepEqual(bs.removed.map((r) => r.token), [T("a")]);
-  assert.ok(bs.removed[0].until <= cb.t + 600_000, "the tombstone is bounded by maxTtlSeconds");
-  a.load(bs);                                     // A honours B's release of its own catch
-  assert.equal(a.has(T("a")), false);
-  assert.deepEqual(a.snapshot().entries, []);
-  ca.t += 1000; cb.t += 1000;
-  a.add(T("a"));                                  // a NEW catch after the release is new evidence
-  b.load(a.snapshot());
-  assert.equal(b.has(T("a")), true);
-  // the tombstone lapses when the removed entry would have expired
-  const { l: c, clock: cc } = clockList({ originId: "proc-c", defaultTtlSeconds: 60 });
-  c.add(T("c")); c.remove(T("c"));
-  cc.t += 60_000;
-  assert.deepEqual(c.snapshot().removed, []);
+  a.add(T("b")); a.remove(T("b"));
+  const saved = JSON.parse(JSON.stringify(a.snapshot()));
+  const { l: a2 } = clockList({ originId: "proc-a" });           // the same worker after a restart
+  a2.add(T("c"));                                                 // caught while booting, before the restore
+  assert.equal(a2.load(saved), 1);
+  assert.equal(a2.has(T("a")), true); assert.equal(a2.has(T("b")), false); assert.equal(a2.has(T("c")), true);
+  assert.deepEqual(a2.snapshot().removed.map((r) => r.token), [T("b")], "the restored release is kept");
+  assert.throws(() => a2.load(saved), /not newer/, "each copy is taken at most once");
 });
 
-test("AUTO-SEC 3: loads from two origins keep each other's entries; a signed console order is applied over a tombstone", async () => {
-  const { l } = clockList({ originId: "me" });
-  const { l: p1 } = clockList({ originId: "p1" }); const { l: p2 } = clockList({ originId: "p2" });
-  p1.add(T("1")); p2.add(T("2"));
-  l.load(p1.snapshot()); l.load(p2.snapshot());
-  assert.equal(l.has(T("1")) && l.has(T("2")), true);
-  l.load({ ...p1.snapshot(), entries: [] });
-  assert.equal(l.has(T("1")), false); assert.equal(l.has(T("2")), true);
-  assert.throws(() => l.load({ format: "xdefend-identity-list/1", entries: [] }), /origin/);
-  // a signed console order is the console's word: applied even over a local release
+test("AUTO-SEC 4-7: tombstones last maxTtlSeconds, re-adds are stamped after them, an older copy never undoes a release", () => {
+  const { l, clock } = clockList({ originId: "w1", maxTtlSeconds: 600, defaultTtlSeconds: 60 });
+  l.add(T("a"));
+  const old = JSON.parse(JSON.stringify(l.snapshot()));            // generation 1, A caught at t0
+  clock.t += 1000; l.remove(T("a"));
+  assert.equal(l.snapshot().removed[0].until, clock.t + 600_000, "4: held for maxTtlSeconds, not the removed entry's ttl");
+  assert.throws(() => l.load(old), /not newer/, "6: an older copy is refused");
+  l.add(T("a"));                                                   // 7: a new catch in the same ms as the release
+  const s = l.snapshot();
+  assert.equal(s.removed.length, 1, "7: add keeps the tombstone");
+  assert.ok(s.entries[0].at > s.removed[0].at, "7: the re-add is stamped strictly after the release");
+  const { l: r } = clockList({ originId: "w1", maxTtlSeconds: 600 });
+  r.load(old);                                                     // restart: the stale copy first ...
+  r.load(s);                                                       // ... then the newer one
+  assert.equal(r.has(T("a")), true, "the re-add survives its own release");
+  clock.t += 1000;
+  const { l: f } = clockList({ originId: "w2" });                   // 5: a release dated ahead is clamped to now
+  f.load({ format: "xdefend-identity-list/1", origin: "w2", generation: 1, entries: [], removed: [{ token: T("d"), at: 1_767_000_200_000, until: 1_767_000_500_000 }] });
+  f.add(T("d"));
+  assert.equal(f.has(T("d")), true, "5: a future-dated release never removes a later catch");
+  assert.equal(f.snapshot().removed[0].at, 1_767_000_000_000);
+});
+
+test("W13M-2F: a signed console order is the cross-guard path; orders survive a restart with their sequence; applied over a tombstone", async () => {
   const key = "order-key-for-tests-0001", org = "org-t";
   const { l: c, clock } = clockList({ originId: "me", orgId: org, orderKey: key });
+  const sign = (ts, body) => `t=${ts},v1=${createHmac("sha256", key).update(`${ts}.${body}`).digest("hex")}`;
   c.add(T("3")); c.remove(T("3"));
   const ts = Math.floor(clock.t / 1000), body = JSON.stringify({ orgId: org, issuedAt: ts, identities: [{ token: T("3"), ttlSeconds: 60 }] });
-  const r = await c.applySignedOrder(body, `t=${ts},v1=${createHmac("sha256", key).update(`${ts}.${body}`).digest("hex")}`);
-  assert.deepEqual(r, { ok: true, applied: 1 });
-  assert.equal(c.has(T("3")), true);
+  assert.deepEqual(await c.applySignedOrder(body, sign(ts, body)), { ok: true, applied: 1 });
+  assert.equal(c.has(T("3")), true, "the console's word stands over a local release");
+  const saved = c.snapshot();
+  assert.equal(saved.orderAt, ts);
+  const { l: c2 } = clockList({ originId: "me", orgId: org, orderKey: key });
+  c2.load(saved);
+  assert.equal(c2.has(T("3")), true);
+  assert.deepEqual(await c2.applySignedOrder(body, sign(ts, body)), { ok: false, reason: "replay" }, "the sequence survives the restart");
 });
 
 test("LOW: a response event goes out only after the hook succeeded (failed or timed-out hook: none)", async () => {

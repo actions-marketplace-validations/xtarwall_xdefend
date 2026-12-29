@@ -14,10 +14,15 @@
 // last verified state (fail open: a broken console never empties or fills the list).
 //
 // Three sources, kept apart so one never wipes another: `add` (a guard that caught an identity on a near-certain decoy
-// trigger, or your own code), `load` (a snapshot another process exported: the cross-process share through your own
-// storage; one slot per origin) and `applySignedOrder` (your console's full list; an empty list clears the console's
-// entries only). A snapshot carries only the exporting list's OWN catches (with its origin and catch time) plus its own
-// releases (tombstones): a removed identity never comes back from another guard's stale copy.
+// trigger, or your own code), `applySignedOrder` (your console's full list; an empty list clears the console's entries
+// only) and `load` (THIS process's own restart cache). The ONLY cross-guard path is your console's signed order: every
+// guard pulls the same order, so there is one source of truth. Orders are sequenced per org by issuedAt (whole seconds):
+// an order with an issuedAt at or below the last one applied is a replay and is dropped, so an older order never undoes
+// a newer one. snapshot() / load() are a LOCAL restart cache: load() takes only a snapshot this list's own origin made
+// (another origin is refused; give a stable `originId`, unique per worker, to restore after a restart), merges it into
+// what the list holds (an empty or older copy never erases newer state), and refuses a snapshot whose generation is
+// below one this list already made or loaded. A release (remove) keeps a tombstone for maxTtlSeconds, so no copy made
+// before the release can bring the identity back.
 
 export const IDENTITY_LIST_FORMAT = "xdefend-identity-list/1";
 export const IDENTITY_LIST_LIMITS = Object.freeze({
@@ -25,7 +30,6 @@ export const IDENTITY_LIST_LIMITS = Object.freeze({
   maxTtlSeconds: Object.freeze({ default: 86_400, min: 60, max: 604_800 }),
   defaultTtlSeconds: Object.freeze({ default: 3_600, min: 1, max: 604_800 }),
   orderSkewSeconds: 300,
-  maxPeers: 64,
   maxOrderBytes: 4 * 1024 * 1024,
 });
 const TOKEN_RE = /^[0-9a-f]{64}$/;
@@ -37,8 +41,9 @@ export function isIdentityToken(t) { return typeof t === "string" && TOKEN_RE.te
 /**
  * Build one shared list. Hand the SAME object to every guard (`createLiveGuard({ identityOf, identityList })`).
  * @param {{ maxEntries?: number, maxTtlSeconds?: number, defaultTtlSeconds?: number, orgId?: string, orderKey?: string,
- *   now?: () => number }} [opts] `orgId` + `orderKey` are needed only for applySignedOrder (the key that signs your
- *   console's orders; never the report key). `now` returns ms since the epoch (tests).
+ *   originId?: string, now?: () => number }} [opts] `orgId` + `orderKey` are needed only for applySignedOrder (the key
+ *   that signs your console's orders; never the report key). `originId` names this list for its restart cache (random by
+ *   default; give a stable one, unique per worker, to load the cache after a restart). `now` returns ms since the epoch.
  */
 export function createIdentityList(opts = {}) {
   const o = opts || {};
@@ -51,22 +56,21 @@ export function createIdentityList(opts = {}) {
   if (o.orgId !== undefined && (typeof o.orgId !== "string" || !o.orgId)) throw new Error("identity list: orgId must be a non-empty string");
   if (o.originId !== undefined && !isOrigin(o.originId)) throw new Error("identity list: originId must be 1-64 characters of A-Z a-z 0-9 . _ : -");
   const origin = o.originId !== undefined ? o.originId : randomOrigin();
-  // token -> { local, localAt, order, snap: Map(origin -> { exp, at }) }; expiries and times in ms (0 = none)
+  // token -> { local, localAt, order }; expiries and times in ms (0 = none)
   const entries = new Map();
-  // token -> { at, until, own }: a release (remove) seen here (own) or in a loaded snapshot (own: false); only own ones
-  // are exported. A snapshot entry caught at or before a tombstone's `at` is stale and never comes back.
+  // token -> { at, until }: a release (remove) made here; held for maxTtlSeconds so an entry caught at or before `at`
+  // (every such entry expires by at + maxTtlSeconds) never comes back from a restart cache
   const tombs = new Map();
-  const peers = new Map();        // origin -> last load time (ms): at most L.maxPeers origins held at once
   let lastOrderAt = -Infinity;    // issuedAt of the last order applied (seconds): an older or equal one is a replay
+  let generation = 0;             // the highest snapshot generation this list made or loaded
   const capAt = (t) => t + maxTtl * 1000;
-  const skewMs = L.orderSkewSeconds * 1000;  // another process's clock may run this far ahead; a later `at` is refused
-  const expiryOf = (e) => { let x = Math.max(e.local, e.order); for (const s of e.snap.values()) if (s.exp > x) x = s.exp; return x; };
-  const fresh = () => ({ local: 0, localAt: 0, order: 0, snap: new Map() });
+  const skewMs = L.orderSkewSeconds * 1000;  // a cached `at` this far ahead of the clock is accepted (and clamped)
+  const expiryOf = (e) => Math.max(e.local, e.order);
+  const fresh = () => ({ local: 0, localAt: 0, order: 0 });
   function purge(t) {
     for (const [k, e] of entries) {
       if (e.local <= t) { e.local = 0; e.localAt = 0; }
       if (e.order <= t) e.order = 0;
-      for (const [g, s] of e.snap) if (s.exp <= t) e.snap.delete(g);
       if (expiryOf(e) === 0) entries.delete(k);
     }
     for (const [k, x] of tombs) if (x.until <= t) tombs.delete(k);
@@ -82,38 +86,36 @@ export function createIdentityList(opts = {}) {
   function entry(token, t) { let e = entries.get(token); if (!e) { makeRoom(t); e = fresh(); entries.set(token, e); } return e; }
   // a ttl that is not a finite number (a string, a boolean, null) gets the default: no coercion, every port the same
   const ttlOf = (v) => (typeof v === "number" && Number.isFinite(v) ? clampInt(v, defTtl, 1, maxTtl) : defTtl);
-  function tomb(token, at, until, own, t) {
+  function tomb(token, at, until, t) {
     const old = tombs.get(token);
-    if (old) { old.at = Math.max(old.at, at); old.until = Math.max(old.until, until); old.own = old.own || own; return; }
+    if (old) { old.at = Math.max(old.at, at); old.until = Math.max(old.until, until); return; }
     if (tombs.size >= maxEntries) {
       for (const [k, x] of tombs) if (x.until <= t) tombs.delete(k);
       if (tombs.size >= maxEntries) { let worst = null, w = Infinity; for (const [k, x] of tombs) if (x.until < w) { w = x.until; worst = k; } if (worst !== null) tombs.delete(worst); }
     }
-    tombs.set(token, { at, until, own });
+    tombs.set(token, { at, until });
   }
-  /** a release (own or a peer's) drops the local and snapshot entries caught at or before `at`; console orders stay */
+  /** a release drops this list's own entry when it was caught at or before `at`; console orders stay */
   function honour(token, at) {
     const e = entries.get(token);
     if (!e) return;
     if (e.local && e.localAt <= at) { e.local = 0; e.localAt = 0; }
-    for (const [g, s] of e.snap) if (s.at <= at) e.snap.delete(g);
     if (expiryOf(e) === 0) entries.delete(token);
   }
   function clearOrder() { for (const [k, e] of entries) { e.order = 0; if (expiryOf(e) === 0) entries.delete(k); } }
-  function clearPeer(g) { for (const [k, e] of entries) { if (e.snap.delete(g) && expiryOf(e) === 0) entries.delete(k); } }
   const list = {
     format: IDENTITY_LIST_FORMAT,
-    /** this list's origin id: every entry it exports carries it (provenance). */
+    /** this list's origin id: its snapshots carry it and load() takes only its own. */
     origin,
     /** put one token on the list for ttlSeconds (default defaultTtlSeconds, capped at maxTtlSeconds). false = refused.
-     *  A fresh catch here is new evidence: it clears a release (tombstone) of that token. */
+     *  A release (tombstone) of that token stays; the new catch is stamped strictly after it, so it survives a reload. */
     add(token, ttlSeconds) {
       if (!isIdentityToken(token)) return false;
       const t = now();
       const e = entry(token, t);
+      const d = tombs.get(token);
       e.local = Math.max(e.local, t + ttlOf(ttlSeconds) * 1000);
-      e.localAt = t;
-      tombs.delete(token);
+      e.localAt = Math.max(e.localAt, t, d ? d.at + 1 : 0);
       return true;
     },
     /** true while the token is on the list (any source) and not expired. Never throws. */
@@ -133,66 +135,84 @@ export function createIdentityList(opts = {}) {
       const x = expiryOf(e);
       return x > now() ? x : null;
     },
-    /** take one token off every source (your release step: AVAD §6 "a one-step release") and keep a bounded
-     *  tombstone until the removed entry would have expired (at most maxTtlSeconds): it is exported in snapshot() and
-     *  a loaded snapshot (yours or another process's) never brings that catch back. true = it was on the list. */
+    /** take one token off every source (your release step: AVAD §6 "a one-step release") and keep a tombstone for
+     *  maxTtlSeconds: a restart cache made before the release never brings that catch back. true = it was on the list. */
     remove(token) {
       if (!isIdentityToken(token)) return false;
       const t = now();
       const e = entries.get(token);
       const x = e ? expiryOf(e) : 0;
-      const until = Math.min(x > t ? x : capAt(t), capAt(t));
       entries.delete(token);
-      tomb(token, t, until, true, t);
+      tomb(token, t, capAt(t), t);
       return x > t;
     },
     get size() { purge(now()); return entries.size; },
-    /** this list's OWN catches for another process, JSON-safe: { format, origin, entries: [{ token, expires, at }],
-     *  removed: [{ token, at, until }] } (ms epoch). Entries loaded from other snapshots or a console order are not
-     *  exported: each catch travels only from the guard that made it, so a stale copy can never revive a release. */
+    /** a LOCAL restart cache of this list, JSON-safe: { format, origin, generation, entries: [{ token, expires, at }],
+     *  removed: [{ token, at, until }], orderAt, orders: [{ token, expires }] } (ms epoch; orderAt = issuedAt of the last
+     *  console order applied, null when none). Each call numbers its snapshot above any this list made or loaded. */
     snapshot() {
       const t = now();
       purge(t);
-      const out = [], gone = [];
-      for (const [token, e] of entries) if (e.local > t) out.push({ token, expires: e.local, at: e.localAt });
-      for (const [token, x] of tombs) if (x.own && x.until > t) gone.push({ token, at: x.at, until: x.until });
+      const out = [], gone = [], ord = [];
+      for (const [token, e] of entries) {
+        if (e.local > t) out.push({ token, expires: e.local, at: e.localAt });
+        if (e.order > t) ord.push({ token, expires: e.order });
+      }
+      for (const [token, x] of tombs) if (x.until > t) gone.push({ token, at: x.at, until: x.until });
       const byToken = (a, b) => (a.token < b.token ? -1 : a.token > b.token ? 1 : 0);
-      out.sort(byToken); gone.sort(byToken);
-      return { format: IDENTITY_LIST_FORMAT, origin, entries: out, removed: gone };
+      out.sort(byToken); gone.sort(byToken); ord.sort(byToken);
+      generation += 1;
+      return { format: IDENTITY_LIST_FORMAT, origin, generation, entries: out, removed: gone, orderAt: lastOrderAt === -Infinity ? null : lastOrderAt, orders: ord };
     },
-    /** take another process's snapshot: it REPLACES what this list holds from that snapshot's origin (other origins,
-     *  your own catches and console orders stay). Its releases are honoured first; an entry caught at or before a
-     *  known release of the same token is skipped. Bad format or origin = throws (nothing changed); a bad entry is
-     *  skipped; expiries are capped at now + maxTtlSeconds. Returns how many entries were taken. */
+    /** restore this list's OWN snapshot (after a restart: give the list the same originId). Another origin, a bad
+     *  format, a missing generation or one not above every generation this list made or loaded (so each copy is taken at
+   *  most once) = throws, nothing changed. It MERGES:
+     *  nothing the list holds is erased; its releases drop only entries caught at or before them; an entry caught at or
+     *  before a known release is skipped; the console part is taken only when its orderAt is newer than the last order
+     *  applied here (and not more than 300 s ahead). A bad entry is skipped; an `at` more than 300 s ahead is skipped (a
+   *  release's `at` up to that is clamped to now, so it never removes a catch made after this load);
+     *  expiries are capped at now + maxTtlSeconds. Returns how many entries were taken. */
     load(snap) {
       if (!snap || typeof snap !== "object" || snap.format !== IDENTITY_LIST_FORMAT || !Array.isArray(snap.entries)) throw new Error(`identity list: load needs a ${IDENTITY_LIST_FORMAT} snapshot`);
       if (!isOrigin(snap.origin)) throw new Error("identity list: load needs a snapshot with an origin");
+      if (snap.origin !== origin) throw new Error("identity list: load takes only this list's own snapshot (same originId); share across guards with signed console orders");
       if (snap.removed !== undefined && !Array.isArray(snap.removed)) throw new Error("identity list: snapshot removed must be a list");
+      if (snap.orders !== undefined && !Array.isArray(snap.orders)) throw new Error("identity list: snapshot orders must be a list");
+      if (!isCount(snap.generation)) throw new Error("identity list: snapshot generation must be a whole number");
+      if (snap.orderAt !== undefined && snap.orderAt !== null && !isCount(snap.orderAt)) throw new Error("identity list: snapshot orderAt must be a whole number or null");
+      if (snap.generation <= generation) throw new Error("identity list: snapshot is not newer than one this list already made or loaded");
       const t = now();
-      const g = snap.origin;
+      const gone = [], take = [], ord = [];
       for (const r of (snap.removed || []).slice(0, maxEntries)) {
         if (!r || !isIdentityToken(r.token) || !isTime(r.at) || !isTime(r.until) || r.until <= t || r.at > t + skewMs) continue;
-        const at = r.at;
-        tomb(r.token, at, Math.min(r.until, capAt(t)), false, t);
-        honour(r.token, at);
+        gone.push([r.token, Math.min(r.at, t), Math.min(r.until, capAt(t))]);
       }
-      const take = [];
       for (const x of snap.entries.slice(0, maxEntries)) {
         if (!x || !isIdentityToken(x.token) || !isTime(x.expires) || x.expires <= t || !isTime(x.at) || x.at > t + skewMs) continue;
-        const at = x.at;
-        const d = tombs.get(x.token);
-        if (d && d.until > t && at <= d.at) continue;  // caught before a release we know of: stale
-        take.push([x.token, Math.min(x.expires, capAt(t)), at]);
+        take.push([x.token, Math.min(x.expires, capAt(t)), x.at]);
       }
-      clearPeer(g);
-      if (!peers.has(g) && peers.size >= L.maxPeers) {
-        let old = null, w = Infinity;
-        for (const [k, at] of peers) if (at < w) { w = at; old = k; }
-        if (old !== null) { peers.delete(old); clearPeer(old); }
+      const orderAt = snap.orderAt ?? null;
+      const newerOrder = orderAt !== null && orderAt > lastOrderAt && orderAt <= Math.floor(t / 1000) + L.orderSkewSeconds;
+      if (newerOrder) for (const x of (snap.orders || []).slice(0, maxEntries)) {
+        if (!x || !isIdentityToken(x.token) || !isTime(x.expires) || x.expires <= t) continue;
+        ord.push([x.token, Math.min(x.expires, capAt(t))]);
       }
-      peers.delete(g); peers.set(g, t);
-      for (const [token, exp, at] of take) entry(token, t).snap.set(g, { exp, at });
-      return take.length;
+      // validated: now mutate
+      generation = snap.generation;
+      for (const [token, at, until] of gone) { tomb(token, at, until, t); honour(token, at); }
+      let n = 0;
+      for (const [token, exp, at] of take) {
+        const d = tombs.get(token);
+        if (d && at <= d.at) continue;  // caught before a release we know of: stale
+        const e = entry(token, t);
+        e.local = Math.max(e.local, exp); e.localAt = Math.max(e.localAt, at); n++;
+      }
+      if (newerOrder) {
+        clearOrder();
+        for (const [token, exp] of ord) { const e = entry(token, t); e.order = Math.max(e.order, exp); }
+        lastOrderAt = orderAt;
+      }
+      return n;
     },
     /** apply your console's signed order: { orgId, issuedAt (unix s), identities: [{ token, ttlSeconds }] } with the
      *  header "t=<unix s>,v1=<hex HMAC-SHA-256(orderKey, t + '.' + rawBody)>". Resolves { ok: true, applied } or
@@ -231,6 +251,7 @@ export function createIdentityList(opts = {}) {
 const ORIGIN_RE = /^[A-Za-z0-9._:-]{1,64}$/;
 const isOrigin = (g) => typeof g === "string" && ORIGIN_RE.test(g);
 const isTime = (v) => typeof v === "number" && Number.isFinite(v);
+const isCount = (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 function randomOrigin() {
   const b = new Uint8Array(8);
   crypto.getRandomValues(b);

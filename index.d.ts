@@ -489,24 +489,33 @@ export interface IdentityList {
   readonly format: string;
   add(token: string, ttlSeconds?: number): boolean;
   has(token: string): boolean;
-  /** this list's origin id: every entry it exports carries it (provenance) */
+  /** this list's origin id: its snapshots carry it and load() takes only its own (give a stable originId, unique per
+   *  worker, to restore after a restart) */
   readonly origin: string;
   /** when the token comes off the list (ms epoch), or null when it is not on it */
   expiresAt(token: string): number | null;
-  /** one-step release; keeps a bounded tombstone (exported in snapshot(), honoured by load()) */
+  /** one-step release; keeps a tombstone for maxTtlSeconds so no copy made before the release brings it back */
   remove(token: string): boolean;
   readonly size: number;
-  /** this list's OWN catches and releases only (loaded entries and console orders are never re-exported) */
+  /** a LOCAL restart cache of this list (its catches, releases and the last console order with its issuedAt); each
+   *  call is numbered above any generation this list made or loaded */
   snapshot(): IdentityListSnapshot;
-  /** replaces what this list holds from the snapshot's origin; its releases are honoured; throws on a bad format or origin */
+  /** restore this list's OWN snapshot by merging (nothing held is erased). Throws (nothing changed) on a bad format,
+   *  another origin, or a generation not above one this list made or loaded. The only cross-guard path is
+   *  applySignedOrder. */
   load(snapshot: IdentityListSnapshot): number;
+  /** your console's signed full list; sequenced per org by issuedAt (an equal or older one is a replay and dropped) */
   applySignedOrder(rawBody: string, header: string): Promise<{ ok: true; applied: number } | { ok: false; reason: string }>;
 }
 export interface IdentityListSnapshot {
   format: string;
   origin: string;
+  generation: number;
   entries: { token: string; expires: number; at: number }[];
   removed?: { token: string; at: number; until: number }[];
+  /** issuedAt (unix s) of the last console order applied, or null */
+  orderAt?: number | null;
+  orders?: { token: string; expires: number }[];
 }
 export declare function createIdentityList(opts?: { maxEntries?: number; maxTtlSeconds?: number; defaultTtlSeconds?: number; orgId?: string; orderKey?: string; originId?: string; now?: () => number }): IdentityList;
 export declare function isIdentityToken(t: unknown): boolean;

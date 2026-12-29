@@ -1,7 +1,8 @@
 // Row 55: an identity caught by one guard is refused by the others. The in-app guard catches a canary presented by
 // session A and quarantines A's keyed hash on the shared list; the front door (front/proxy) built with the SAME list
-// refuses A and never forwards it, while B on the same IP still reaches the app (AVAD 0.2 §3.3). A list exported as a
-// snapshot and loaded in another process does the same. Default off: a front door with no identityList forwards A.
+// refuses A and never forwards it, while B on the same IP still reaches the app (AVAD 0.2 §3.3). Another process (its
+// own list) learns of A only from your console's signed order; a newer order releases A and the older one replayed
+// never brings A back. Default off: a front door with no identityList forwards A.
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -45,18 +46,22 @@ test("caught in-app, refused at the front door; another identity on the same IP 
   assert.equal(await get(port, "A"), 403);
   assert.equal(await get(port, "B"), 200);
   assert.deepEqual(up.seen, ["B"], "the caught identity is never forwarded");
-  // another process: the snapshot loaded into its own list
-  const other = createIdentityList();
-  other.load(JSON.parse(JSON.stringify(list.snapshot())));
+  // another process: its own list, fed only by the console's signed orders (the one cross-guard path)
+  const ORG = "org-cross", OKEY = "order-key-for-cross-guard-test";
+  const sign = (ts, body) => `t=${ts},v1=${createHmac("sha256", OKEY).update(`${ts}.${body}`).digest("hex")}`;
+  const other = createIdentityList({ orgId: ORG, orderKey: OKEY });
+  assert.throws(() => other.load(list.snapshot()), /own snapshot/, "a peer's snapshot is never merged");
+  const s0 = Math.floor(Date.now() / 1000);
+  const listA = JSON.stringify({ orgId: ORG, issuedAt: s0 - 1, identities: [{ token: hash("A"), ttlSeconds: 600 }] });
+  assert.deepEqual(await other.applySignedOrder(listA, sign(s0 - 1, listA)), { ok: true, applied: 1 });
   const port2 = await frontDoor(up, { identityList: other, identityOf });
   assert.equal(await get(port2, "A"), 403);
-  // the owner releases A on the in-app list: the other process honours the release, and the old copy never revives it
-  const stale = JSON.parse(JSON.stringify(list.snapshot()));
-  list.remove(hash("A"));
-  other.load(JSON.parse(JSON.stringify(list.snapshot())));
+  // the console releases A with a newer order; the older order replayed never brings A back
+  const empty = JSON.stringify({ orgId: ORG, issuedAt: s0, identities: [] });
+  assert.deepEqual(await other.applySignedOrder(empty, sign(s0, empty)), { ok: true, applied: 0 });
   assert.equal(await get(port2, "A"), 200);
-  other.load(stale);
-  assert.equal(await get(port2, "A"), 200, "a stale snapshot never brings a released identity back");
+  assert.deepEqual(await other.applySignedOrder(listA, sign(s0 - 1, listA)), { ok: false, reason: "replay" });
+  assert.equal(await get(port2, "A"), 200, "an older order never undoes a newer one");
   // default off: the same front door with no list forwards A
   const port3 = await frontDoor(up, { identityOf });
   assert.equal(await get(port3, "A"), 200);

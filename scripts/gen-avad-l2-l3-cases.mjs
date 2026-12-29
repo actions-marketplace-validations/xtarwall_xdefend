@@ -19,7 +19,8 @@ const T0 = 1_767_000_000_000;  // ms epoch, the fake clock's start
 const ID = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 
 const TOKENS = [A, "A".repeat(64), "a".repeat(63), "a".repeat(65), "g".repeat(64), "", "user@example.com", " " + "a".repeat(63), "0123456789abcdef".repeat(4), A + "\n", "\n" + A, A.slice(0, 63) + "\u0661"];
-const PEER = "peer-1", FMT = IDENTITY_LIST_FORMAT;
+const PEER = "peer-1", OWN = "list-under-test", FMT = IDENTITY_LIST_FORMAT;
+const S0 = Math.floor(T0 / 1000);
 
 // list sequences on ONE list with a fake clock; each step is { at (ms after T0), op, args } and gets its expected result
 const SEQUENCES = [
@@ -35,50 +36,64 @@ const SEQUENCES = [
     { at: 0, op: "has", args: [A] }, { at: 0, op: "has", args: [B] }, { at: 0, op: "has", args: [C] }, { at: 0, op: "size", args: [] }] },
   { id: "seq-remove-is-release", opts: {}, steps: [
     { at: 0, op: "add", args: [A] }, { at: 0, op: "remove", args: [A] }, { at: 0, op: "has", args: [A] }] },
-  { id: "seq-snapshot-load", opts: { maxTtlSeconds: 3600 }, steps: [
-    { at: 0, op: "load", args: [{ format: IDENTITY_LIST_FORMAT, entries: [{ token: A, expires: T0 + 1000, at: T0 }, { token: "bad", expires: T0 + 9e9, at: T0 }, { token: B, expires: T0 - 1, at: T0 }, { token: C, expires: T0 + 9e9, at: T0 }, { token: D, expires: T0 + 9e9 }], origin: PEER }] },
-    { at: 0, op: "has", args: [A] }, { at: 0, op: "has", args: [B] }, { at: 0, op: "has", args: [D] }, { at: 3_599_999, op: "has", args: [C] }, { at: 3_600_000, op: "has", args: [C] },
-    { at: 0, op: "add", args: [D, 60] }, { at: 0, op: "snapshot", args: [] }] },
   { id: "seq-load-bad-format-throws", opts: {}, steps: [
     { at: 0, op: "add", args: [A] }, { at: 0, op: "load", args: [{ format: "other/1", entries: [] }] }, { at: 0, op: "has", args: [A] }] },
-  { id: "seq-load-keeps-local", opts: {}, steps: [
-    { at: 0, op: "add", args: [A] }, { at: 0, op: "load", args: [{ format: IDENTITY_LIST_FORMAT, origin: PEER, entries: [{ token: B, expires: T0 + 5000, at: T0 }] }] },
-    { at: 0, op: "load", args: [{ format: IDENTITY_LIST_FORMAT, origin: PEER, entries: [] }] }, { at: 0, op: "has", args: [A] }, { at: 0, op: "has", args: [B] }] },
-  // W13M-2 (AUTO-SEC-W13M 3): provenance, tombstones, one slot per origin; strict ttl; expiresAt
-  { id: "seq-load-needs-origin", opts: {}, steps: [
-    { at: 0, op: "load", args: [{ format: FMT, entries: [{ token: A, expires: T0 + 5000, at: T0 }] }] }, { at: 0, op: "has", args: [A] },
-    { at: 0, op: "load", args: [{ format: FMT, origin: "bad origin!", entries: [] }] }, { at: 0, op: "load", args: [{ format: FMT, origin: PEER, entries: [], removed: {} }] }] },
-  { id: "seq-remove-writes-tombstone", opts: { maxTtlSeconds: 600, defaultTtlSeconds: 300 }, steps: [
-    { at: 0, op: "add", args: [A] }, { at: 1000, op: "remove", args: [A] }, { at: 1000, op: "remove", args: [B] }, { at: 1000, op: "remove", args: ["raw"] },
-    { at: 1000, op: "snapshot", args: [] }, { at: 300_000, op: "snapshot", args: [] }, { at: 601_000, op: "snapshot", args: [] }] },
-  { id: "seq-stale-snapshot-never-revives", opts: { maxTtlSeconds: 3600 }, steps: [
-    { at: 0, op: "load", args: [{ format: FMT, origin: PEER, entries: [{ token: A, expires: T0 + 600_000, at: T0 }] }] }, { at: 0, op: "has", args: [A] },
-    { at: 1000, op: "remove", args: [A] },
-    { at: 2000, op: "load", args: [{ format: FMT, origin: PEER, entries: [{ token: A, expires: T0 + 600_000, at: T0 }] }] }, { at: 2000, op: "has", args: [A] },
-    { at: 3000, op: "load", args: [{ format: FMT, origin: PEER, entries: [{ token: A, expires: T0 + 600_000, at: T0 + 2500 }] }] }, { at: 3000, op: "has", args: [A] }] },
-  { id: "seq-peer-release-honoured", opts: {}, steps: [
-    { at: 0, op: "add", args: [A] }, { at: 0, op: "add", args: [B] },
-    { at: 1000, op: "load", args: [{ format: FMT, origin: PEER, entries: [], removed: [{ token: A, at: T0 + 500, until: T0 + 60_000 }, { token: "raw", at: T0, until: T0 + 60_000 }] }] },
-    { at: 1000, op: "has", args: [A] }, { at: 1000, op: "has", args: [B] }, { at: 1000, op: "snapshot", args: [] },
-    { at: 2000, op: "add", args: [A] }, { at: 2000, op: "has", args: [A] }] },
-  { id: "seq-loaded-not-reexported", opts: {}, steps: [
-    { at: 0, op: "load", args: [{ format: FMT, origin: PEER, entries: [{ token: A, expires: T0 + 60_000, at: T0 }] }] }, { at: 0, op: "add", args: [B, 60] }, { at: 0, op: "snapshot", args: [] }] },
-  { id: "seq-two-origins", opts: {}, steps: [
-    { at: 0, op: "load", args: [{ format: FMT, origin: "p1", entries: [{ token: A, expires: T0 + 60_000, at: T0 }] }] },
-    { at: 0, op: "load", args: [{ format: FMT, origin: "p2", entries: [{ token: B, expires: T0 + 60_000, at: T0 }] }] },
-    { at: 0, op: "load", args: [{ format: FMT, origin: "p1", entries: [] }] }, { at: 0, op: "has", args: [A] }, { at: 0, op: "has", args: [B] }] },
-  { id: "seq-peer-clock-ahead", opts: {}, steps: [
-    { at: 0, op: "load", args: [{ format: FMT, origin: PEER, entries: [{ token: A, expires: T0 + 600_000, at: T0 + 300_000 }, { token: B, expires: T0 + 600_000, at: T0 + 300_001 }] }] },
-    { at: 0, op: "has", args: [A] }, { at: 0, op: "has", args: [B] }] },
+  // W13M-2: strict ttl; expiresAt. RETIRED in W13M-2F (peer snapshot merging removed; never reuse these ids):
+  // seq-snapshot-load, seq-load-keeps-local, seq-load-needs-origin, seq-remove-writes-tombstone,
+  // seq-stale-snapshot-never-revives, seq-peer-release-honoured, seq-loaded-not-reexported, seq-two-origins, seq-peer-clock-ahead
   { id: "seq-ttl-not-a-number", opts: { maxTtlSeconds: 600, defaultTtlSeconds: 60 }, steps: [
     { at: 0, op: "add", args: [A, "500"] }, { at: 0, op: "add", args: [B, true] }, { at: 0, op: "add", args: [C, null] },
     { at: 59_999, op: "has", args: [A] }, { at: 60_000, op: "has", args: [A] }, { at: 60_000, op: "has", args: [B] }, { at: 60_000, op: "has", args: [C] }] },
   { id: "seq-expires-at", opts: { maxTtlSeconds: 600 }, steps: [
     { at: 0, op: "add", args: [A, 999_999] }, { at: 0, op: "expiresAt", args: [A] }, { at: 0, op: "expiresAt", args: [B] }, { at: 600_000, op: "expiresAt", args: [A] }] },
+  // W13M-2F: snapshot/load is THIS process's restart cache (own origin only, merge, generation, tombstones for maxTtl)
+  { id: "seq-load-own-origin-only", opts: {}, steps: [
+    { at: 0, op: "load", args: [{ format: FMT, origin: PEER, generation: 1, entries: [{ token: A, expires: T0 + 5000, at: T0 }] }] }, { at: 0, op: "has", args: [A] },
+    { at: 0, op: "load", args: [{ format: FMT, generation: 1, entries: [] }] }, { at: 0, op: "load", args: [{ format: FMT, origin: OWN, generation: 1, entries: [], removed: {} }] },
+    { at: 0, op: "load", args: [{ format: FMT, origin: OWN, entries: [] }] }, { at: 0, op: "load", args: [{ format: FMT, origin: OWN, generation: 1.5, entries: [] }] },
+    { at: 0, op: "load", args: [{ format: FMT, origin: OWN, generation: 1, entries: [{ token: A, expires: T0 + 5000, at: T0 }] }] }, { at: 0, op: "has", args: [A] }] },
+  { id: "seq-remove-tombstone-max-ttl", opts: { maxTtlSeconds: 600, defaultTtlSeconds: 300 }, steps: [
+    { at: 0, op: "add", args: [A] }, { at: 1000, op: "remove", args: [A] }, { at: 1000, op: "remove", args: [B] }, { at: 1000, op: "remove", args: ["raw"] },
+    { at: 1000, op: "snapshot", args: [] }, { at: 300_000, op: "snapshot", args: [] }, { at: 600_999, op: "snapshot", args: [] }, { at: 601_000, op: "snapshot", args: [] }] },
+  { id: "seq-restart-roundtrip", opts: { maxTtlSeconds: 3600 }, steps: [
+    { at: 0, op: "load", args: [{ format: FMT, origin: OWN, generation: 4, entries: [{ token: A, expires: T0 + 60_000, at: T0 - 1000 }, { token: "bad", expires: T0 + 60_000, at: T0 }, { token: D, expires: T0 + 9e9, at: T0 - 5 }],
+      removed: [{ token: B, at: T0 - 500, until: T0 + 600_000 }], orderAt: S0 - 10, orders: [{ token: C, expires: T0 + 60_000 }] }] },
+    { at: 0, op: "has", args: [A] }, { at: 0, op: "has", args: [B] }, { at: 0, op: "has", args: [C] }, { at: 3_599_999, op: "has", args: [D] }, { at: 3_600_000, op: "has", args: [D] },
+    { at: 1000, op: "snapshot", args: [] }] },
+  { id: "seq-older-generation-refused", opts: {}, steps: [
+    { at: 0, op: "load", args: [{ format: FMT, origin: OWN, generation: 5, entries: [] }] },
+    { at: 0, op: "load", args: [{ format: FMT, origin: OWN, generation: 4, entries: [{ token: A, expires: T0 + 60_000, at: T0 }] }] },
+    { at: 0, op: "load", args: [{ format: FMT, origin: OWN, generation: 5, entries: [{ token: A, expires: T0 + 60_000, at: T0 }] }] }, { at: 0, op: "has", args: [A] },
+    { at: 0, op: "snapshot", args: [] },
+    { at: 0, op: "load", args: [{ format: FMT, origin: OWN, generation: 6, entries: [{ token: B, expires: T0 + 60_000, at: T0 }] }] },
+    { at: 0, op: "load", args: [{ format: FMT, origin: OWN, generation: 7, entries: [{ token: B, expires: T0 + 60_000, at: T0 }] }] }, { at: 0, op: "has", args: [B] }] },
+  { id: "seq-add-then-load-after-restart", opts: {}, steps: [
+    { at: 0, op: "add", args: [A] }, { at: 0, op: "add", args: [C] },
+    { at: 1000, op: "load", args: [{ format: FMT, origin: OWN, generation: 9, entries: [{ token: B, expires: T0 + 60_000, at: T0 - 9000 }] }] },
+    { at: 1000, op: "has", args: [A] }, { at: 1000, op: "has", args: [B] }, { at: 1000, op: "has", args: [C] }] },
+  { id: "seq-empty-cache-erases-nothing", opts: { orgId: "org-test-1", orderKey: "test-order-key-not-a-secret-0001" }, steps: [
+    { at: 0, op: "add", args: [A] },
+    { at: 0, op: "load", args: [{ format: FMT, origin: OWN, generation: 1, entries: [], removed: [], orderAt: null, orders: [] }] }, { at: 0, op: "has", args: [A] },
+    { at: 0, op: "load", args: [{ format: FMT, origin: OWN, generation: 2, entries: [], orderAt: S0 + 301, orders: [{ token: B, expires: T0 + 60_000 }] }] }, { at: 0, op: "has", args: [B] }] },
+  { id: "seq-cache-release-never-revived", opts: { maxTtlSeconds: 3600 }, steps: [
+    { at: 0, op: "add", args: [A] }, { at: 1000, op: "remove", args: [A] }, { at: 1000, op: "add", args: [A, 600] }, { at: 1000, op: "expiresAt", args: [A] },
+    { at: 2000, op: "load", args: [{ format: FMT, origin: OWN, generation: 1, entries: [{ token: A, expires: T0 + 3_000_000, at: T0 }], removed: [{ token: A, at: T0 + 1000, until: T0 + 3_601_000 }] }] },
+    { at: 2000, op: "has", args: [A] }, { at: 2000, op: "expiresAt", args: [A] }, { at: 2000, op: "snapshot", args: [] },
+    { at: 3000, op: "remove", args: [A] }, { at: 4000, op: "load", args: [{ format: FMT, origin: OWN, generation: 3, entries: [{ token: A, expires: T0 + 3_000_000, at: T0 + 2999 }] }] }, { at: 4000, op: "has", args: [A] }] },
+  { id: "seq-cache-future-at", opts: {}, steps: [
+    { at: 0, op: "load", args: [{ format: FMT, origin: OWN, generation: 1, entries: [{ token: C, expires: T0 + 600_000, at: T0 + 300_001 }, { token: D, expires: T0 + 600_000, at: T0 + 300_000 }],
+      removed: [{ token: A, at: T0 + 300_000, until: T0 + 600_000 }, { token: B, at: T0 + 300_001, until: T0 + 600_000 }] }] },
+    { at: 1000, op: "add", args: [A] }, { at: 1000, op: "has", args: [A] }, { at: 1000, op: "has", args: [C] }, { at: 1000, op: "has", args: [D] },
+    { at: 2000, op: "load", args: [{ format: FMT, origin: OWN, generation: 1, entries: [], removed: [{ token: A, at: T0 + 300_000, until: T0 + 600_000 }] }] },
+    { at: 2000, op: "has", args: [A] }, { at: 2000, op: "snapshot", args: [] }] },
+  { id: "seq-load-oversized-int", opts: {}, steps: [
+    { at: 0, op: "loadJson", json: `{"format":"${FMT}","origin":"${OWN}","generation":1,"entries":[{"token":"${A}","expires":1${"0".repeat(400)},"at":${T0}},{"token":"${B}","expires":${T0 + 5000},"at":1${"0".repeat(400)}},{"token":"${C}","expires":${T0 + 5000},"at":${T0}}],"removed":[{"token":"${D}","at":${T0},"until":1${"0".repeat(400)}}]}` },
+    { at: 0, op: "has", args: [A] }, { at: 0, op: "has", args: [B] }, { at: 0, op: "has", args: [C] },
+    { at: 0, op: "loadJson", json: `{"format":"${FMT}","origin":"${OWN}","generation":1${"0".repeat(400)},"entries":[]}` },
+    { at: 0, op: "loadJson", json: `{"format":"${FMT}","origin":"${OWN}","generation":2,"orderAt":1${"0".repeat(400)},"entries":[]}` }] },
 ];
 
 const sign = (t, body, key = ORDER_KEY) => `t=${t},v1=${createHmac("sha256", key).update(`${t}.${body}`).digest("hex")}`;
-const S0 = Math.floor(T0 / 1000);
 const body = (o) => JSON.stringify(o);
 const raw = (s) => s;
 const good = body({ orgId: ORG, issuedAt: S0, identities: [{ token: A, ttlSeconds: 120 }, { token: "raw-user-id", ttlSeconds: 120 }, { token: B, ttlSeconds: 99_999_999 }] });
@@ -105,6 +120,9 @@ const ORDERS = [
   { id: "order-issued-float-literal", steps: (() => { const b = raw(`{"orgId":"${ORG}","issuedAt":${S0}.0,"identities":[{"token":"${A}"}]}`); return [{ at: 0, op: "order", body: b, header: sign(S0, b) }, { at: 0, op: "has", args: [A] }]; })() },
   { id: "order-ttl-not-a-number", steps: (() => { const b = body({ orgId: ORG, issuedAt: S0, identities: [{ token: A, ttlSeconds: "120" }, { token: B, ttlSeconds: true }] }); return [
     { at: 0, op: "order", body: b, header: sign(S0, b) }, { at: 3_599_999, op: "has", args: [A] }, { at: 3_600_000, op: "has", args: [A] }, { at: 3_600_000, op: "has", args: [B] }]; })() },
+  // W13M-2F (AUTO-SEC 10): a ttl too large for a double is Infinity in JavaScript = not a number = the default ttl
+  { id: "order-oversized-int-ttl", steps: (() => { const b = raw(`{"orgId":"${ORG}","issuedAt":${S0},"identities":[{"token":"${A}","ttlSeconds":1${"0".repeat(400)}}]}`); return [
+    { at: 0, op: "order", body: b, header: sign(S0, b) }, { at: 3_599_999, op: "has", args: [A] }, { at: 3_600_000, op: "has", args: [A] }]; })() },
   { id: "order-over-a-release", steps: [{ at: 0, op: "add", args: [A] }, { at: 0, op: "remove", args: [A] }, { at: 0, op: "order", body: good, header: sign(S0, good) }, { at: 0, op: "has", args: [A] }] },
 ];
 
@@ -129,6 +147,7 @@ async function runSteps(list, clock, steps) {
     else if (s.op === "snapshot") result = list.snapshot();
     else if (s.op === "expiresAt") result = list.expiresAt(...s.args);
     else if (s.op === "load") { try { result = list.load(...s.args); } catch { result = "throws"; } }
+    else if (s.op === "loadJson") { try { result = list.load(JSON.parse(s.json)); } catch { result = "throws"; } }
     else if (s.op === "order") result = await list.applySignedOrder(s.body, s.header);
     out.push({ ...s, expect: result });
   }
