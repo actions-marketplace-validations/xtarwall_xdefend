@@ -663,7 +663,8 @@ fn x6g_path_cut_from_the_first_semicolon_like_touch_path() {
         .iter()
         .map(|r| x6g_str(r, "path"))
         .collect();
-    assert_eq!(got, vec!["/a", "/a", "/a", "/a/.env", "/api/v1"]);
+    // W13U-x6K: decoded once, then cut (was /a/.env), as JS and Python
+    assert_eq!(got, vec!["/a", "/a", "/a", "/a", "/api/v1"]);
     assert!(!String::from_utf8(f.hits()[0].body.clone())
         .unwrap()
         .contains("S3CR3T"));

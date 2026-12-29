@@ -22,12 +22,124 @@ const MAX_OUTSTANDING: usize = 8;
 const MAX_OUTSTANDING_BYTES: usize = 8_000_000;
 const ROW_MAX: usize = 10_000; // the console's per-release row cap
 
-/// the one-in-flight gate (taken with a deadline) and the outstanding (count, bytes)
+/// W13U-x6K (AUTO-SEC W13UX6 10): a share whose post never returns is reclaimed after the deadline + the timeout + this
+const HOLD_GRACE: Duration = Duration::from_secs(1);
+
+/// the one-in-flight gate (taken with a deadline) and the outstanding shares (W13U-x6K: shared with the post threads)
 #[derive(Default)]
 pub(crate) struct Gate {
     busy: Mutex<bool>,
     cv: Condvar,
-    out: Mutex<(usize, usize)>,
+    out: Arc<Mutex<Out>>,
+    #[cfg(test)]
+    skew: Mutex<Duration>,
+}
+
+/// W13U-x6K (AUTO-SEC W13UX6 7 + 10): one release's share of the outstanding caps, held by the caller and by every post
+/// thread that still has its body or connection
+struct Share {
+    id: u64,
+    bytes: usize,
+    start: Instant,
+    holders: usize,
+}
+
+/// releases outstanding (queued or in flight) by count and body bytes, and the shares that hold them
+#[derive(Default)]
+struct Out {
+    count: usize,
+    bytes: usize,
+    next: u64,
+    shares: Vec<Share>,
+}
+
+impl Out {
+    /// drops share `id` once; a reclaimed share is gone, so a late holder changes nothing (never below zero)
+    fn free(&mut self, id: u64) {
+        if let Some(i) = self.shares.iter().position(|s| s.id == id) {
+            let s = self.shares.swap_remove(i);
+            self.count -= 1;
+            self.bytes -= s.bytes;
+        }
+    }
+}
+
+impl Gate {
+    #[cfg(not(test))]
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    #[cfg(test)]
+    fn now(&self) -> Instant {
+        Instant::now() + *lock(&self.skew)
+    }
+
+    /// reclaims (lazily, here) the shares held longer than `stale`, then takes one for `bytes`, or errors past either cap
+    fn take(&self, bytes: usize, stale: Duration) -> Result<Slot, String> {
+        let now = self.now();
+        let mut o = lock(&self.out);
+        let dead: Vec<u64> = o
+            .shares
+            .iter()
+            .filter(|s| now.saturating_duration_since(s.start) > stale)
+            .map(|s| s.id)
+            .collect();
+        for id in dead {
+            o.free(id);
+        }
+        if o.count + 1 > MAX_OUTSTANDING || o.bytes + bytes > MAX_OUTSTANDING_BYTES {
+            return Err(format!("console reporter: trip release not sent: too many releases outstanding (at most {} and {} bytes)", MAX_OUTSTANDING, MAX_OUTSTANDING_BYTES));
+        }
+        o.next += 1;
+        let id = o.next;
+        o.shares.push(Share {
+            id,
+            bytes,
+            start: now,
+            holders: 1,
+        });
+        o.count += 1;
+        o.bytes += bytes;
+        Ok(Slot {
+            out: self.out.clone(),
+            id,
+        })
+    }
+}
+
+/// one holder of a share (the caller, or a post thread it is moved into); dropping it lets go, once
+struct Slot {
+    out: Arc<Mutex<Out>>,
+    id: u64,
+}
+
+impl Slot {
+    /// another holder of the same share
+    fn another(&self) -> Slot {
+        if let Some(s) = lock(&self.out).shares.iter_mut().find(|s| s.id == self.id) {
+            s.holders += 1;
+        }
+        Slot {
+            out: self.out.clone(),
+            id: self.id,
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut o = lock(&self.out);
+        let last = match o.shares.iter_mut().find(|s| s.id == self.id) {
+            Some(s) => {
+                s.holders -= 1;
+                s.holders == 0
+            }
+            None => false,
+        };
+        if last {
+            o.free(self.id);
+        }
+    }
 }
 
 /// the trip's network source; `None` is sent as null
@@ -55,6 +167,8 @@ pub struct TripReleaseSent {
     pub release_id: String,
     /// malformed rows left out of the release (each dropped alone)
     pub dropped: usize,
+    /// W13U-x6K: kept rows whose path lost a later segment to the ';' / '?' / '#' cut after its one decode
+    pub path_cut: usize,
 }
 
 /// one TripBuffer release (what an engine TripBuffer hands its send)
@@ -97,9 +211,12 @@ fn cap_of(k: &str) -> usize {
     }
 }
 
-/// console/console.js pathOnly: absolute form resolved, query and fragment cut, each raw segment cut at its first raw or
-/// encoded ';' before decoding, decoded, any decoded ';' cut too, printable ASCII only ("/" if empty)
-pub(crate) fn path_only(raw: &str) -> String {
+/// console/console.js tripRowPath (W13U-x6K, AUTO-SEC W13UX6 8-9): absolute form resolved, query and fragment cut,
+/// decoded ONCE, then cut at the first ';', '?' or '#' left (raw or still encoded: %3b, %3f, %23 behind any number of %25),
+/// printable ASCII only ("/" if empty). A raw request-target and its decoded form give the same path, and no matrix
+/// parameter, query or fragment (an encoded one included) reaches the body. The bool: the cut dropped a later segment
+/// (counted as path_cut).
+pub(crate) fn trip_row_path(raw: &str) -> (String, bool) {
     let mut s: String = if raw.is_empty() {
         "/".into()
     } else {
@@ -119,31 +236,8 @@ pub(crate) fn path_only(raw: &str) -> String {
     if let Some(i) = s.find(['?', '#']) {
         s.truncate(i);
     }
-    // cut a raw segment at its first ';' or %3b (any number of %25 in between), before decoding
-    let cut_raw = |g: &str| -> String {
-        let b = g.as_bytes();
-        let mut i = 0;
-        while i < b.len() {
-            if b[i] == b';' {
-                return g[..i].to_string();
-            }
-            if b[i] == b'%' {
-                let mut j = i + 1;
-                while j + 1 < b.len() && b[j] == b'2' && b[j + 1] == b'5' {
-                    j += 2;
-                }
-                if j + 1 < b.len() && b[j] == b'3' && (b[j + 1] | 0x20) == b'b' {
-                    return g[..i].to_string();
-                }
-            }
-            i += 1;
-        }
-        g.to_string()
-    };
-    let s: Vec<String> = s.split('/').map(cut_raw).collect();
-    let s = s.join("/");
     let b = s.as_bytes();
-    let mut dec = Vec::with_capacity(b.len());
+    let mut dec: Vec<u8> = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         // W13U-x6H (AUTO-SEC W13UX6 6): from the bytes, two ASCII hex digits only (a str slice after '%' could split a
@@ -161,28 +255,38 @@ pub(crate) fn path_only(raw: &str) -> String {
         dec.push(b[i]);
         i += 1;
     }
-    let dec = String::from_utf8_lossy(&dec).into_owned();
-    let cut: Vec<&str> = dec
-        .split('/')
-        .map(|g| g.split(';').next().unwrap_or(""))
-        .collect();
-    let p = cut.join("/");
+    let at = (0..dec.len()).find(|&i| match dec[i] {
+        b';' | b'?' | b'#' => true,
+        b'%' => {
+            let mut j = i + 1;
+            while j + 1 < dec.len() && dec[j] == b'2' && dec[j + 1] == b'5' {
+                j += 2;
+            }
+            j + 1 < dec.len()
+                && matches!(
+                    (dec[j], dec[j + 1] | 0x20),
+                    (b'3', b'b') | (b'3', b'f') | (b'2', b'3')
+                )
+        }
+        _ => false,
+    });
+    let cut = at.is_some_and(|i| dec[i..].contains(&b'/'));
+    if let Some(i) = at {
+        dec.truncate(i);
+    }
+    let p = String::from_utf8_lossy(&dec).into_owned();
     let p = if p.starts_with('/') { p } else { "/".into() };
     let out: String = p.chars().filter(|c| ('!'..='~').contains(c)).collect();
-    if out.is_empty() {
-        "/".into()
-    } else {
-        out
-    }
+    (if out.is_empty() { "/".into() } else { out }, cut)
 }
 
 /// W13U-x6F/x6G (AUTO-SEC W13UX6 3-5): one buffered row through an explicit allow-list (anything else is dropped),
 /// sessionSha 64 lower-case hex, absent nullable fields null. The attacker-controlled strings (method, path, userAgent,
-/// user) are cut to their caps by code point, never refused; the path first gets touchPath's req.path handling (cut from
-/// its first ';', then path_only). A row still malformed after that (not an object, a bad at/ip/sessionSha/status/bytes/
+/// user) are cut to their caps by code point, never refused; the path first goes through trip_row_path (decoded once,
+/// then cut; the bool: its cut dropped a later segment, W13U-x6K). A row still malformed after that (not an object, a bad at/ip/sessionSha/status/bytes/
 /// provenance, a string field of the wrong type) is None: the caller drops it alone and counts it, so one hostile request
 /// never blocks the release.
-fn row(x: &JsValue) -> Option<JsValue> {
+fn row(x: &JsValue) -> Option<(JsValue, bool)> {
     if !matches!(x, JsValue::Obj(_)) {
         return None;
     }
@@ -204,12 +308,14 @@ fn row(x: &JsValue) -> Option<JsValue> {
         }
         Some(_) => None,
     };
+    let mut path_cut = false;
     let path = match field("path") {
         None => JsValue::Null,
-        Some(JsValue::Str(v)) => s(&cut(
-            &path_only(v.split(';').next().unwrap_or("")),
-            cap_of("path"),
-        )),
+        Some(JsValue::Str(v)) => {
+            let (p, c) = trip_row_path(v);
+            path_cut = c;
+            s(&cut(&p, cap_of("path")))
+        }
         Some(_) => return None,
     };
     let sha = match field("sessionSha") {
@@ -228,7 +334,7 @@ fn row(x: &JsValue) -> Option<JsValue> {
         Some(JsValue::Str(v)) if v == "trip_buffer" || v == "customer_logs" => v.as_str(),
         Some(_) => return None,
     };
-    Some(obj(vec![
+    let o = obj(vec![
         ("at", required("at")?),
         ("ip", required("ip")?),
         ("method", text("method")?),
@@ -239,11 +345,13 @@ fn row(x: &JsValue) -> Option<JsValue> {
         ("user", text("user")?),
         ("sessionSha", sha),
         ("provenance", s(prov)),
-    ]))
+    ]);
+    Some((o, path_cut))
 }
 
-/// (body, dropped): the release body and how many malformed rows were dropped (W13U-x6G); Err on a bad release shape.
-fn body(org: &str, r: &TripRelease) -> Result<(String, usize), String> {
+/// (body, dropped, path_cut): the release body, how many malformed rows were dropped (W13U-x6G) and how many kept rows
+/// had their path cut before a later segment (W13U-x6K); Err on a bad release shape.
+fn body(org: &str, r: &TripRelease) -> Result<(String, usize, usize), String> {
     if r.org_id.to_lowercase() != org {
         return Err(refused("orgId is not this reporter's organization"));
     }
@@ -279,7 +387,12 @@ fn body(org: &str, r: &TripRelease) -> Result<(String, usize), String> {
     if r.rows.len() > ROW_MAX {
         return Err(refused(&format!("at most {} rows per release", ROW_MAX)));
     }
-    let rows: Vec<JsValue> = r.rows.iter().filter_map(row).collect();
+    let mut rows = Vec::with_capacity(r.rows.len());
+    let mut path_cut = 0;
+    for (v, c) in r.rows.iter().filter_map(row) {
+        rows.push(v);
+        path_cut += usize::from(c);
+    }
     let dropped = r.rows.len() - rows.len(); // W13U-x6G: malformed rows, dropped alone
     let src = obj(vec![
         ("ip", s(&t.source.ip)),
@@ -316,7 +429,7 @@ fn body(org: &str, r: &TripRelease) -> Result<(String, usize), String> {
             MAX_BYTES
         )));
     }
-    Ok((b, dropped))
+    Ok((b, dropped, path_cut))
 }
 
 /// seconds to wait after a 429: the answer's retryAfterSeconds, else Retry-After, else 1 (1 to 60)
@@ -376,31 +489,17 @@ pub(crate) fn send(p: &Parts, rel: &TripRelease) -> Result<TripReleaseSent, Stri
     if !p.on {
         return Err("console reporter: trip release is off (set ConsoleOptions::trip_release to send TripBuffer releases)".into());
     }
-    let (b, dropped) = body(p.org, rel)?;
+    let (b, dropped, path_cut) = body(p.org, rel)?;
     send_body(p, rel, b).map(|release_id| TripReleaseSent {
         release_id,
         dropped,
+        path_cut,
     })
 }
 
 fn send_body(p: &Parts, rel: &TripRelease, b: String) -> Result<String, String> {
-    {
-        let mut o = lock(&p.gate.out);
-        if o.0 + 1 > MAX_OUTSTANDING || o.1 + b.len() > MAX_OUTSTANDING_BYTES {
-            return Err(format!("console reporter: trip release not sent: too many releases outstanding (at most {} and {} bytes)", MAX_OUTSTANDING, MAX_OUTSTANDING_BYTES));
-        }
-        o.0 += 1;
-        o.1 += b.len();
-    }
-    struct Release<'a>(&'a Gate, usize);
-    impl Drop for Release<'_> {
-        fn drop(&mut self) {
-            let mut o = lock(&self.0.out);
-            o.0 -= 1;
-            o.1 -= self.1;
-        }
-    }
-    let _out = Release(p.gate, b.len());
+    // W13U-x6K: the caller's hold on its share; each post thread gets its own (see Slot)
+    let slot = p.gate.take(b.len(), p.deadline + p.timeout + HOLD_GRACE)?;
     let deadline = Instant::now() + p.deadline;
     let late = || {
         format!(
@@ -450,7 +549,9 @@ fn send_body(p: &Parts, rel: &TripRelease, b: String) -> Result<String, String> 
             bytes.clone(),
             p.timeout.min(left),
         );
-        std::thread::spawn(move || {
+        let post_slot = slot.another(); // taken before the thread starts: the share drops only when post returns
+        let spawned = std::thread::Builder::new().spawn(move || {
+            let _slot = post_slot;
             let headers = [
                 ("content-type", "application/json"),
                 (DEFEND_ORG_HEADER, org.as_str()),
@@ -461,6 +562,12 @@ fn send_body(p: &Parts, rel: &TripRelease, b: String) -> Result<String, String> 
             }));
             let _ = tx.send(r);
         });
+        if let Err(e) = spawned {
+            return Err(format!(
+                "console reporter: trip release not sent (could not start its thread: {})",
+                e
+            ));
+        }
         let r = match rx.recv_timeout(left) {
             Err(_) => return Err(late()),
             Ok(Ok(Ok(r))) => r,
@@ -477,13 +584,19 @@ fn send_body(p: &Parts, rel: &TripRelease, b: String) -> Result<String, String> 
                 }
                 let (tx, rx) = std::sync::mpsc::channel::<()>();
                 let f = p.sleep.cloned();
-                std::thread::spawn(move || {
+                let spawned = std::thread::Builder::new().spawn(move || {
                     match f {
                         Some(f) => f(d),
                         None => std::thread::sleep(d),
                     }
                     let _ = tx.send(());
                 });
+                if let Err(e) = spawned {
+                    return Err(format!(
+                        "console reporter: trip release not sent (could not start its thread: {})",
+                        e
+                    ));
+                }
                 if rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_err() {
                     return Err(late());
                 }
@@ -496,7 +609,9 @@ fn send_body(p: &Parts, rel: &TripRelease, b: String) -> Result<String, String> 
 
 #[cfg(test)]
 mod x6h_tests {
-    use super::path_only;
+    fn path_only(raw: &str) -> String {
+        super::trip_row_path(raw).0
+    }
 
     /// W13U-x6H (AUTO-SEC W13UX6 6): a '%' before a multi-byte character never slices a str mid-character (it panicked),
     /// and only two ASCII hex digits decode ("%+5" is not %05)
@@ -513,5 +628,273 @@ mod x6h_tests {
         ] {
             assert_eq!(path_only(i), o, "{:?}", i);
         }
+    }
+}
+
+#[cfg(test)]
+mod x6k_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const ORG: &str = "0b7c6c2e-6c55-4b8e-9d0e-2f3a4b5c6d7e";
+    const BUF: &str = "1d2c3b4a-5e6f-4a8b-9c0d-1e2f3a4b5c6d";
+    const KEY: &[u8] = &[7u8; 32];
+    const DEADLINE: Duration = Duration::from_millis(300);
+
+    fn wall_ms() -> f64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64()
+            * 1000.0
+    }
+
+    /// the first `hang` posts never return until `open()`; later ones are recorded
+    struct Hang {
+        hang: usize,
+        n: AtomicUsize,
+        open: Mutex<bool>,
+        cv: Condvar,
+        sent: Mutex<Vec<Vec<u8>>>,
+    }
+    impl Hang {
+        fn new(hang: usize) -> Arc<Hang> {
+            Arc::new(Hang {
+                hang,
+                n: AtomicUsize::new(0),
+                open: Mutex::new(false),
+                cv: Condvar::new(),
+                sent: Mutex::new(vec![]),
+            })
+        }
+        fn open(&self) {
+            *lock(&self.open) = true;
+            self.cv.notify_all();
+        }
+    }
+    impl Transport for Hang {
+        fn post(
+            &self,
+            _url: &str,
+            _h: &[(&str, &str)],
+            body: &[u8],
+            _t: Duration,
+        ) -> Result<Reply, String> {
+            if self.n.fetch_add(1, Ordering::SeqCst) < self.hang {
+                let mut o = lock(&self.open);
+                while !*o {
+                    o = self.cv.wait(o).unwrap_or_else(|e| e.into_inner());
+                }
+                return Err("late".into());
+            }
+            lock(&self.sent).push(body.to_vec());
+            let j = format!(
+                r#"{{"orgId":"{}","status":"recorded","releaseId":"r-1","bufferId":"{}"}}"#,
+                ORG, BUF
+            );
+            let t = (wall_ms() / 1000.0).floor() as i64;
+            Ok(Reply {
+                status: 200,
+                headers: vec![(SIGNATURE_HEADER.to_string(), sign(KEY, t, j.as_bytes()))],
+                body: Some(j.into_bytes()),
+            })
+        }
+    }
+
+    fn rel(paths: &[&str]) -> TripRelease {
+        let rows = paths
+            .iter()
+            .map(|p| {
+                obj(vec![
+                    ("at", s("2026-12-29T08:00:00.000Z")),
+                    ("ip", s("203.0.113.7")),
+                    ("path", s(p)),
+                ])
+            })
+            .collect();
+        TripRelease {
+            org_id: ORG.into(),
+            buffer_id: BUF.into(),
+            trip: TripReleaseTrip {
+                seq: 7,
+                action: "defend.incident_opened".into(),
+                source_key_sha256: "a".repeat(64),
+                source: TripReleaseSource {
+                    ip: "203.0.113.7".into(),
+                    asn: None,
+                    country: None,
+                },
+            },
+            rows,
+        }
+    }
+
+    fn go(
+        gate: &Gate,
+        tr: &Arc<dyn Transport>,
+        r: &TripRelease,
+    ) -> Result<TripReleaseSent, String> {
+        let p = Parts {
+            on: true,
+            org: ORG,
+            key: KEY,
+            url: "https://console.example/api/defend/trip-release",
+            transport: tr,
+            timeout: Duration::from_secs(15),
+            now_ms: &wall_ms,
+            sleep: None,
+            gate,
+            deadline: DEADLINE,
+        };
+        send(&p, r)
+    }
+
+    fn out(g: &Gate) -> (usize, usize, usize) {
+        let o = lock(&g.out);
+        (o.count, o.bytes, o.shares.len())
+    }
+
+    fn eight_hung(g: &Gate, tr: &Arc<dyn Transport>) {
+        for i in 1..=8 {
+            let t0 = Instant::now();
+            let e = go(g, tr, &rel(&["/admin"])).unwrap_err();
+            assert!(e.contains("deadline"), "call {}: {}", i, e);
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "call {} took {:?}",
+                i,
+                t0.elapsed()
+            );
+        }
+    }
+
+    fn refused_at_once(g: &Gate, tr: &Arc<dyn Transport>, why: &str) {
+        let t0 = Instant::now();
+        let e = go(g, tr, &rel(&["/admin"])).unwrap_err();
+        assert!(e.contains("outstanding"), "{}: {}", why, e);
+        assert!(
+            t0.elapsed() < Duration::from_millis(150),
+            "{}: took {:?}",
+            why,
+            t0.elapsed()
+        );
+    }
+
+    fn wait_empty(g: &Gate) {
+        let end = Instant::now() + Duration::from_secs(3);
+        while out(g) != (0, 0, 0) {
+            assert!(Instant::now() < end, "outstanding {:?}", out(g));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// item 7: an abandoned post keeps its share (count and bytes) until post returns, so late posts cannot pass the caps
+    #[test]
+    fn x6k_item7_abandoned_post_keeps_its_slot_until_it_returns() {
+        let h = Hang::new(8);
+        let tr: Arc<dyn Transport> = h.clone();
+        let g = Gate::default();
+        eight_hung(&g, &tr);
+        refused_at_once(&g, &tr, "9th");
+        h.open();
+        wait_empty(&g);
+        assert_eq!(go(&g, &tr, &rel(&["/admin"])).unwrap().release_id, "r-1");
+    }
+
+    /// item 10: a post that never returns is reclaimed (lazily, at the next release) after deadline + timeout + 1 s; its
+    /// late return never takes the counts below zero
+    #[test]
+    fn x6k_item10_never_returning_post_reclaimed_after_the_bound() {
+        let h = Hang::new(8);
+        let tr: Arc<dyn Transport> = h.clone();
+        let g = Gate::default();
+        eight_hung(&g, &tr);
+        refused_at_once(&g, &tr, "9th");
+        *lock(&g.skew) = Duration::from_secs(12); // short of 300 ms + 15 s + 1 s for every share (8 calls take ~2.4 s)
+        refused_at_once(&g, &tr, "before the bound");
+        *lock(&g.skew) = DEADLINE + Duration::from_secs(16) + Duration::from_millis(100);
+        assert_eq!(go(&g, &tr, &rel(&["/admin"])).unwrap().release_id, "r-1");
+        assert_eq!(out(&g), (0, 0, 0));
+        h.open(); // the 8 posts return late, after their reclaim
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(out(&g), (0, 0, 0));
+        assert_eq!(go(&g, &tr, &rel(&["/admin"])).unwrap().release_id, "r-1");
+    }
+
+    /// items 8 and 9: row.path decoded once, then cut at the first ';', '?' or '#' left (raw, encoded or nested); a raw
+    /// request-target and its decoded form agree; path_cut counts the rows whose cut dropped a later segment
+    #[test]
+    fn x6k_item8_item9_row_path_decoded_once_then_cut() {
+        for (i, want, cut) in [
+            ("/a;x=1/b", "/a", true),
+            ("/a%3Bx/b", "/a", true),
+            ("/a%3bx/b", "/a", true),
+            ("/a%2Fb;c", "/a/b", false),
+            ("/a%253Bsecret/S3CR3T", "/a", true),
+            ("/a%25253Bx/S3CR3T", "/a", true),
+            ("/a%3Ftoken=S3CR3T", "/a", false),
+            ("/a%253Ftoken=S3CR3T", "/a", false),
+            ("/a%23token=S3CR3T", "/a", false),
+            ("/a%2523token=S3CR3T", "/a", false),
+            ("/a%3Ftoken=x/S3CR3T", "/a", true),
+            ("https://h.example/a%3Bx/b?q=1", "/a", true),
+            ("/admin", "/admin", false),
+            ("", "/", false),
+            ("/%41", "/A", false),
+        ] {
+            assert_eq!(trip_row_path(i), (want.to_string(), cut), "{:?}", i);
+        }
+        for (raw, dec) in [
+            ("/a;x=1/b", "/a;x=1/b"),
+            ("/a%3Bx/b", "/a;x/b"),
+            ("/a%2Fb;c", "/a/b;c"),
+            ("/a%3Ftoken=S3CR3T", "/a?token=S3CR3T"),
+            ("/a%23token=S3CR3T", "/a#token=S3CR3T"),
+        ] {
+            assert_eq!(
+                trip_row_path(raw).0,
+                trip_row_path(dec).0,
+                "{:?} vs {:?}",
+                raw,
+                dec
+            );
+        }
+        let h = Hang::new(0);
+        let tr: Arc<dyn Transport> = h.clone();
+        let g = Gate::default();
+        let sent = go(
+            &g,
+            &tr,
+            &rel(&[
+                "/a;x=1/b",
+                "/a%3Bx/b",
+                "/a%2Fb;c",
+                "/a%253Bx/S3CR3T",
+                "/a%3Ftoken=S3CR3T",
+                "/a%253Ftoken=S3CR3T",
+                "/a%23token=S3CR3T",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            (sent.release_id.as_str(), sent.dropped, sent.path_cut),
+            ("r-1", 0, 3)
+        );
+        let b = String::from_utf8(lock(&h.sent)[0].clone()).unwrap();
+        assert!(
+            !b.contains("S3CR3T") && !b.to_lowercase().contains("%3b"),
+            "{}",
+            b
+        );
+        let rows = JsValue::parse(&b).unwrap();
+        let paths: Vec<&str> = match rows.get("rows") {
+            Some(JsValue::Arr(a)) => a
+                .iter()
+                .map(|r| r.get("path").and_then(|v| v.as_str()).unwrap())
+                .collect(),
+            _ => panic!("no rows"),
+        };
+        assert_eq!(paths, ["/a", "/a", "/a/b", "/a", "/a", "/a", "/a"]);
     }
 }
