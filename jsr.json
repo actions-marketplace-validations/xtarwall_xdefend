@@ -13,6 +13,7 @@
       "feeds.js",
       "identity.js",
       "avad.js",
+      "identity-list.js",
       "README.md",
       "LICENSE",
       "NOTICE",

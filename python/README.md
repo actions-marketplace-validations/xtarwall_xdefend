@@ -406,3 +406,38 @@ ported faithfully from the JS core:
   driver with **no event loop**, so an `identity_of` that awaits a loop-bound client (`asyncpg`, `aiohttp`,
   `redis.asyncio`) raises and fails open — use a synchronous `identity_of`. In-flight async checks are capped
   (64 worker threads) so a downed identity backend cannot exhaust the process.
+
+## One identity list across guards (opt-in, default OFF)
+
+`create_identity_list()` builds one list of opaque identity tokens (the 64-hex HMAC-SHA-256 that `hash_identity`
+makes; a raw id or email is refused). Hand the SAME list to every guard you run as `identity_list`, with that guard's
+`identity_of`: a token on it is refused in block mode and recorded in observe mode, like `deny_list`. A list that raises
+fails open (`on_error` is told). The list is thread-safe and fork-safe (a forked worker gets a new lock and, unless you
+gave `origin_id`, a new origin; an `origin_id` you give must be unique per worker) and gives the same answers as the
+JavaScript one (`conformance/avad-l2-l3-cases.json`).
+
+```python
+from xdefend import create_guard, create_identity_list, hash_identity
+ids = create_identity_list(max_entries=10000, max_ttl_seconds=86400)
+verified = lambda info: {"kind": "session", "hash": hash_identity(SECRET, verified_session_token(info)), "hash_key_id": "k1"}
+app = create_guard(mode="block", decoys=decoys, identity_list=ids, identity_of=identity_of,
+                   quarantine={"seconds": 3600}, quarantine_identity=verified)
+```
+
+With `quarantine=True` (or `{"seconds": n}`), `quarantine_identity` and your own `mode="block"`, the request that itself
+touched a decoy route, presented a canary or read a honey record (`honey_read`) puts its keyed hash on the list, after
+the same browser checks the contain hooks use. A console that switches the mode to block never switches quarantine on;
+configured but off, the guard tells `on_error` once. `quarantine_identity` is its own hook and quarantine is refused
+without it: `event_identity` is never used to quarantine. It must return the keyed hash of a credential your server
+verified and the client has to hold (the session token or API key value), never an id the client can name.
+The one way guards share the list is your console: `apply_signed_order(body, header)` applies a full list your console
+signed (`t=<s>,v1=<hex>`, 300 s window, your org). Orders are sequenced per org by `issuedAt`: one at or below the last
+applied is a replay, so an older order never undoes a newer one; anything that does not verify leaves the list as it
+was. `snapshot()` / `load()` are a local restart cache for ONE worker: `load()` takes only a snapshot with this list's
+own `origin` (build the list with the same `origin_id` after a restart), merges it so nothing held is erased and refuses
+a `generation` not above one the list made or loaded. `remove(token)` is the one-step release and keeps a tombstone for
+`max_ttl_seconds`, so no copy made before the release brings the identity back.
+
+Every action the guard takes (`key_rotate`, `session_kill` and `component_isolate` once the hook returned, plus
+`identity_quarantine`) is told to you as an `on_event` event of type `response`; `to_avad` maps it to an AVAD
+`class: "response"` event with `action.taken`, `action.mode` and (for a quarantine) `action.expires`.

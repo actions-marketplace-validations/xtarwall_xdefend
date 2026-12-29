@@ -490,9 +490,11 @@ class Contain(object):
                 loop = aio.get_running_loop()
             except RuntimeError:
                 loop = None
-        for kind, key, args in calls:
+        for call in calls:
+            kind, key, args = call[0], call[1], call[2]
+            then = call[3] if len(call) > 3 else None
             try:
-                self._start(loop, kind, key, args)
+                self._start(loop, kind, key, args, then)
             except BaseException as e:  # a start failure never escapes the guard and never leaves the call pending
                 self._not_started(kind, key, e if isinstance(e, Exception) else RuntimeError("live guard: contain %s hook not started: %r" % (kind, e)))
 
@@ -521,17 +523,17 @@ class Contain(object):
                     freed += 1
         return freed
 
-    def _start(self, loop, kind, key, args):
+    def _start(self, loop, kind, key, args, then=None):
         """order: reclaim (count only), slot cap, alive ceiling, reserve + start; the freed slots are told once
         afterwards (a raising on_error can never leak a reservation)"""
         freed = self._reclaim(kind)
         try:
-            self._start_one(loop, kind, key, args)
+            self._start_one(loop, kind, key, args, then)
         finally:
             if freed:
                 self._on_error(RuntimeError("live guard: %d contain %s hook call(s) have not returned after %d s; their running slots are freed (the calls may still be running)" % (freed, kind, ROTATING_MS // 1000)))
 
-    def _start_one(self, loop, kind, key, args):
+    def _start_one(self, loop, kind, key, args, then=None):
         f = self.hooks[kind]
         at = self._slot_at()  # read outside the lock (the clock may be app code)
         with self._lock:  # the hold take() made just now, on this thread
@@ -553,9 +555,9 @@ class Contain(object):
                 self._alive_n[kind] += 1
                 self._live[task] = kind
                 self._slots[task] = (kind, at)
-            task.add_done_callback(lambda t, kind=kind, key=key, hold=hold: self._task_done(kind, key, t, hold))
+            task.add_done_callback(lambda t, kind=kind, key=key, hold=hold, then=then: self._task_done(kind, key, t, hold, then))
             return
-        th = threading.Thread(target=self._run_thread, args=(kind, key, args, hold), name="xdefend-contain", daemon=True)
+        th = threading.Thread(target=self._run_thread, args=(kind, key, args, hold, then), name="xdefend-contain", daemon=True)
         with self._lock:  # check and take one of this hook's LIVE_MAX slots under one lock
             if self._live_n[kind] >= LIVE_MAX:
                 raise self._full(kind)
@@ -586,7 +588,16 @@ class Contain(object):
             if slot is not None:
                 self._live_n[slot[0]] -= 1
 
-    def _task_done(self, kind, key, task, hold=None):
+    def _succeeded(self, then):
+        """the hook returned in time: tell the owner (a response event); a raise here never escapes"""
+        if then is None:
+            return
+        try:
+            then()
+        except Exception as e:
+            self._on_error(e)
+
+    def _task_done(self, kind, key, task, hold=None, then=None):
         """a hook task finished, raised, timed out or was cancelled (also before it ever ran): all bookkeeping here."""
         self._forget(task)
         if task.cancelled():
@@ -600,8 +611,10 @@ class Contain(object):
             self._on_error(e)
             ok = False
         self._done(kind, key, ok, hold)
+        if ok:
+            self._succeeded(then)
 
-    def _run_thread(self, kind, key, args, hold=None):
+    def _run_thread(self, kind, key, args, hold=None, then=None):
         try:
             self._started(kind, key)
             ok = False
@@ -613,6 +626,8 @@ class Contain(object):
             except BaseException as e:  # a hook's raise (SystemExit included) never escapes the guard
                 self._on_error(e)
             self._done(kind, key, ok, hold)
+            if ok:
+                self._succeeded(then)
         finally:
             self._forget(threading.current_thread())
 
@@ -670,7 +685,7 @@ def identity_key(sid, uid):
     return hashlib.sha256(b"|".join(parts)).hexdigest()
 
 
-def contain_for(c, on_error, now, reason, info, decoy_id, kind, req, basic=False):
+def contain_for(c, on_error, now, reason, info, decoy_id, kind, req, basic=False, told=None):
     """CONTAIN, on a high-confidence signal only: the request that ITSELF hit a decoy route, presented a canary key, or
     read a honey record. rotate (a mapped canary), isolate (a mapped decoy), evict (a verified identity); each runs on
     its own. A route hit or a honey read acts only on a same-origin script request carrying a verified identity. A
@@ -690,6 +705,13 @@ def contain_for(c, on_error, now, reason, info, decoy_id, kind, req, basic=False
                             "method": cap_str(info.get("method"), 16), "path": path_of(info.get("url")), "at": at})
     canary = kind == "canary"
     calls = []
+
+    def then(taken):  # told(taken) -> the callback run once that hook SUCCEEDED (a response event); None = nobody told
+        try:
+            return told(taken) if told is not None else None
+        except Exception as e:
+            on_error(e)
+            return None
     try:
         if canary:
             ref = c.keys.get(decoy_id)
@@ -697,7 +719,7 @@ def contain_for(c, on_error, now, reason, info, decoy_id, kind, req, basic=False
             # key marked rotating (REVIEW-AUTO-XD026 item 2); inside the try, so one landing between take and run frees
             # it too (REVIEW-XD-PR84 item 11; a stale hold also expires after ROTATING_MS)
             if ref and c.take("rotate", ref):
-                calls.append(("rotate", ref, (ref, ctx)))
+                calls.append(("rotate", ref, (ref, ctx), then("key_rotate")))
                 run, calls = calls, []
                 c.run(run)
         h = info.get("headers")
@@ -707,21 +729,22 @@ def contain_for(c, on_error, now, reason, info, decoy_id, kind, req, basic=False
             if want_isolate or c.has_evict:
                 if c.identify is None:
                     if canary and want_isolate and c.take("isolate", comp):
-                        calls.append(("isolate", comp, (comp, ctx)))
+                        calls.append(("isolate", comp, (comp, ctx), then("component_isolate")))
                 else:
                     ident = c.identity(req if req is not None else info)
                     known = ident["session_id"] is not None or ident["user_id"] is not None
                     if want_isolate and (canary or known) and c.take("isolate", comp):
-                        calls.append(("isolate", comp, (comp, ctx)))
+                        calls.append(("isolate", comp, (comp, ctx), then("component_isolate")))
                     if c.has_evict and known:
                         k = identity_key(ident["session_id"], ident["user_id"])
                         if c.take("evict", k):
-                            calls.append(("evict", k, (ident, ctx)))
+                            calls.append(("evict", k, (ident, ctx), then("session_kill")))
         run, calls = calls, []
         c.run(run)
     finally:
         # taken but never started (a BaseException between take and run): free its dedupe entry, count it failed
-        for kind_, key_, _ in calls:
+        for call_ in calls:
+            kind_, key_ = call_[0], call_[1]
             try:
                 c._not_started(kind_, key_, RuntimeError("live guard: contain %s hook not started (interrupted)" % kind_))
             except Exception:

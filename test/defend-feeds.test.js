@@ -287,10 +287,24 @@ test("toSiemEvent: a flat row with the stable columns and the Sentinel severity"
 });
 
 test("feeds golden: every committed copy equals what scripts/gen-feeds-golden.mjs builds from feeds.js", async () => {
-  const { buildGolden, GOLDEN_PATHS, buildTripGolden, TRIP_GOLDEN_PATH } = await import("../scripts/gen-feeds-golden.mjs");
+  const { buildGolden, GOLDEN_PATHS, buildTripGolden, TRIP_GOLDEN_PATH, buildResponseGolden, RESPONSE_GOLDEN_PATH } = await import("../scripts/gen-feeds-golden.mjs");
   const want = await buildGolden();
+  assert.equal(readFileSync(new URL(`../${RESPONSE_GOLDEN_PATH}`, import.meta.url), "utf8"), buildResponseGolden(), `${RESPONSE_GOLDEN_PATH} drifted: run node scripts/gen-feeds-golden.mjs`);
   assert.equal(readFileSync(new URL(`../${TRIP_GOLDEN_PATH}`, import.meta.url), "utf8"), buildTripGolden(), `${TRIP_GOLDEN_PATH} drifted: run node scripts/gen-feeds-golden.mjs`);
   for (const p of GOLDEN_PATHS) {
     assert.equal(readFileSync(new URL(`../${p}`, import.meta.url), "utf8"), want, `${p} drifted: run node scripts/gen-feeds-golden.mjs`);
   }
+});
+
+test("feeds: a response event (the guard took an action) is High, an alert, names the action, carries expiry and keyed hash", () => {
+  const ev = { type: "response", action: "identity_quarantine", ruleId: null, ref: null, method: "GET", path: "/account", ip: "198.51.100.4", timestamp: 1767000000000, expires: 1767003600000, identity: { kind: "session", hash: "a".repeat(64), hash_key_id: "k1" } };
+  assert.equal(feedSeverity(ev), "high");
+  assert.equal(describeFeedEvent(ev), "Took response action identity_quarantine: quarantined the identity until 2025-12-29T10:20:00.000Z (GET /account).");
+  const o = toOcsf(ev);
+  assert.equal(o.is_alert, true); assert.equal(o.severity, "High");
+  assert.deepEqual(o.unmapped.identity, ev.identity); assert.equal(o.unmapped.expires, ev.expires);
+  const e = toEcs(ev);
+  assert.equal(e.event.kind, "alert"); assert.notDeepEqual(e.event.type, ["allowed"]);
+  assert.equal(e.xdefend.response.expires, "2025-12-29T10:20:00.000Z"); assert.equal(e.xdefend.response.identity.hash, "a".repeat(64));
+  assert.equal(toSiemEvent(ev).Severity, "High");
 });

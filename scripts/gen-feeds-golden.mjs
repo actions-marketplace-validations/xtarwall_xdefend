@@ -79,6 +79,29 @@ const TRIP_EVENTS = [
   {"type": "response_tripwire", "action": "not_scannable", "ruleId": null, "ref": null, "reason": "buffer", "method": "GET", "path": "/export", "ip": "203.0.113.5", "asn": null, "country": null, "userAgent": "ua", "timestamp": 1766563200000}
 ];
 
+// response events (W13M-2F, AVAD class response): read by the JavaScript and Python feeds tests (other ports: W13M-3)
+export const RESPONSE_GOLDEN_PATH = "python/tests/fixtures/response_feed_golden.json";
+const H = "d".repeat(64);
+const RESPONSE_EVENTS = [
+  { type: "response", action: "session_kill", ruleId: null, ref: null, method: "GET", path: "/admin-old", ip: "203.0.113.5", userAgent: "agent/2", timestamp: 1767000000000, identity: { kind: "session", hash: H, hash_key_id: "k2026-12" } },
+  { type: "response", action: "key_rotate", ruleId: null, ref: null, method: "POST", path: "/v1/charges", timestamp: 1767000000001 },
+  { type: "response", action: "identity_quarantine", ruleId: null, ref: null, method: "GET", path: "/account", ip: "198.51.100.4", asn: 64500, country: "DE", timestamp: 1767000000002, expires: 1767003600002, identity: { kind: "user", hash: H, hash_key_id: "k1" } },
+  { type: "response", action: "component_isolate", ruleId: null, ref: null, method: "GET", path: "/", timestamp: 1767000000003 },
+  { type: "response", action: "Wipe Disk!<script>", ruleId: null, ref: null, method: "GET", path: "/", timestamp: 1767000000004 },
+  { type: "response", action: null, ruleId: null, ref: null, method: "", path: "", timestamp: 1767000000005, expires: "1767003600005", identity: { kind: "user", hash: "not-a-keyed-hash" } },
+  { type: "response", action: "identity_quarantine", ruleId: null, ref: null, method: "GET", path: "/x", timestamp: 1767000000006, expires: 9e15, identity: { hash: H, kind: 7 } },
+  { type: "response", action: "toString", ruleId: null, ref: null, method: "GET", path: "/y", timestamp: 1767000000007, expires: 1767000000007.9 },
+  { type: "response", action: "identity_quarantine", ruleId: null, ref: null, method: "GET", path: "/z", timestamp: 1767000000008, expires: 3e14 },
+  { type: "response", action: "identity_quarantine", ruleId: null, ref: null, method: "GET", path: "/z", timestamp: 1767000000009, expires: 253402300799999 },
+  { type: "response", action: "identity_quarantine", ruleId: null, ref: null, method: "GET", path: "/z", timestamp: 1767000000010, expires: -1 },
+];
+
+/** the response-event golden as the exact text the copy holds (1-space JSON + newline). */
+export function buildResponseGolden() {
+  const rows = RESPONSE_EVENTS.map((ev) => ({ ev, severity: feedSeverity(ev), message: describeFeedEvent(ev), ocsf: toOcsf(ev), ecs: toEcs(ev), siem: toSiemEvent(ev) }));
+  return JSON.stringify(rows, null, 1) + "\n";
+}
+
 /** the response_tripwire golden as the exact text the copy holds (1-space JSON + newline). */
 export function buildTripGolden() {
   const rows = TRIP_EVENTS.map((ev) => ({ ev, severity: feedSeverity(ev), message: describeFeedEvent(ev), ocsf: toOcsf(ev), ecs: toEcs(ev), siem: toSiemEvent(ev) }));
@@ -105,10 +128,11 @@ export async function buildGolden() {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const text = await buildGolden();
   const trip = buildTripGolden();
+  const resp = buildResponseGolden();
   const check = process.argv.includes("--check");
   let drift = 0;
-  for (const p of [...GOLDEN_PATHS, TRIP_GOLDEN_PATH]) {
-    const text2 = p === TRIP_GOLDEN_PATH ? trip : text;
+  for (const p of [...GOLDEN_PATHS, TRIP_GOLDEN_PATH, RESPONSE_GOLDEN_PATH]) {
+    const text2 = p === TRIP_GOLDEN_PATH ? trip : p === RESPONSE_GOLDEN_PATH ? resp : text;
     const file = fileURLToPath(new URL(p, root));
     let cur = null;
     try { cur = readFileSync(file, "utf8"); } catch { /* missing = drift */ }
@@ -117,5 +141,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     else { writeFileSync(file, text2); console.log(`wrote ${p}`); }
   }
   if (drift) process.exit(1);
-  if (check) console.log(`feeds golden: ${GOLDEN_PATHS.length + 1} copies match feeds.js`);
+  if (check) console.log(`feeds golden: ${GOLDEN_PATHS.length + 2} copies match feeds.js`);
 }

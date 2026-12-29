@@ -22,6 +22,7 @@ vendor / url / version), ``product_version`` (feeds.js productVersion) and ``rep
 """
 
 import math
+import re
 import time
 
 # the product every formatter stamps on its output; override any field through the product= / product_version= args.
@@ -97,9 +98,47 @@ def _product(product, product_version):
     }
 
 
+_RESPONSE_TEXT = {"session_kill": "ended the session", "key_rotate": "rotated the exposed key",
+                  "component_isolate": "isolated the component", "identity_quarantine": "quarantined the identity"}
+_NOT_ACTION = re.compile(r"[^A-Za-z0-9_.:\-]")
+_KEYED_HASH = re.compile(r"[0-9a-f]{64}")
+
+
+def _response_action(ev):
+    a = ev.get("action")
+    return (_NOT_ACTION.sub("", a)[:64] if isinstance(a, str) else "") or "?"
+
+
+def _response_expires(ev):
+    """a time in years 1970-9999 (0 .. 253402300799999 ms, the plain ISO form every port writes the same), else None."""
+    x = ev.get("expires")
+    if not _finite(x) or x < 0 or x > 253402300799999:
+        return None
+    return int(x) if isinstance(x, float) and x.is_integer() else x
+
+
+def _response_identity(ev):
+    i = ev.get("identity")
+    if not isinstance(i, dict) or not isinstance(i.get("hash"), str) or _KEYED_HASH.fullmatch(i["hash"]) is None:
+        return None
+    out = {}
+    if isinstance(i.get("kind"), str):
+        out["kind"] = i["kind"]
+    out["hash"] = i["hash"]
+    if isinstance(i.get("hash_key_id"), str):
+        out["hash_key_id"] = i["hash_key_id"]
+    return out
+
+
+def _is_alert(ev):
+    return ev.get("action") == "blocked" or ev.get("type") == "response"
+
+
 def feed_severity(ev):
-    """severity level for an event: a decoy touch or a proved-path slam is highest, then a block, then an observe.
-    Never above low for an un-acted (observe) rule match -- XDefend does not claim a match is real."""
+    """severity level for an event: a response (an action the guard took) and a decoy touch or a proved-path slam are
+    highest, then a block, then an observe. Never above low for an un-acted (observe) rule match."""
+    if ev.get("type") == "response":
+        return "high"
     if ev.get("type") in ("decoy_hit", "slam_blocked"):
         return "high"
     if ev.get("type") == "response_tripwire" and ev.get("reason") == "scan_timeout":
@@ -115,6 +154,11 @@ def describe_feed_event(ev):
     """a short, body-free sentence describing the event (the OCSF/ECS message and the Sentinel row's Message)."""
     where = "%s %s" % (ev.get("method") or "?", ev.get("path") or "/")
     t = ev.get("type")
+    if t == "response":
+        act, x = _response_action(ev), _response_expires(ev)
+        text = ": " + _RESPONSE_TEXT[act] if act in _RESPONSE_TEXT else ""
+        until = " until " + _iso(x) if x is not None else ""
+        return "Took response action %s%s%s (%s)." % (act, text, until, where)
     if t == "decoy_hit":
         ref = ev.get("ref")
         return "Blocked a request that touched decoy %s (%s)." % ("?" if ref is None else ref, where)
@@ -179,7 +223,7 @@ def to_ocsf(ev, product=None, product_version=None, repo_id=None):
     sev = feed_severity(ev)
     pr = _product(product, product_version)
     t = _ms(ev)
-    is_alert = ev.get("action") == "blocked"
+    is_alert = _is_alert(ev)
     uid = _event_uid(ev)
     msg = describe_feed_event(ev)
     rule_id, ref = ev.get("ruleId"), ev.get("ref")
@@ -214,6 +258,11 @@ def to_ocsf(ev, product=None, product_version=None, repo_id=None):
         unmapped["ref"] = ref
     if repo_id:
         unmapped["repo"] = repo_id
+    if ev.get("type") == "response":
+        if _response_expires(ev) is not None:
+            unmapped["expires"] = _response_expires(ev)
+        if _response_identity(ev) is not None:
+            unmapped["identity"] = _response_identity(ev)
 
     return {
         "activity_id": 1,
@@ -256,7 +305,7 @@ def to_ecs(ev, product=None, product_version=None, repo_id=None):
     event.kind "event", outcome "unknown", type "allowed"."""
     sev = feed_severity(ev)
     pr = _product(product, product_version)
-    is_alert = ev.get("action") == "blocked"
+    is_alert = _is_alert(ev)
     rule_id, ref = ev.get("ruleId"), ev.get("ref")
     ip, asn, country = ev.get("ip"), ev.get("asn"), ev.get("country")
 
@@ -301,6 +350,13 @@ def to_ecs(ev, product=None, product_version=None, repo_id=None):
         observer["version"] = pr["version"]
     out["observer"] = observer
     out["tags"] = [ev.get("type"), ev.get("action")]
+    if ev.get("type") == "response":  # its expiry and the keyed identity hash, in XDefend's own ECS field set
+        r = {"action": _response_action(ev)}
+        if _response_expires(ev) is not None:
+            r["expires"] = _iso(_response_expires(ev))
+        if _response_identity(ev) is not None:
+            r["identity"] = _response_identity(ev)
+        out["xdefend"] = {"response": r}
     return out
 
 
