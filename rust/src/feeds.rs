@@ -30,9 +30,11 @@ use crate::json::JsValue;
 #[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct Event {
-    /// "rule_match", "decoy_hit", "identity_denied", "response_tripwire" (or "slam_blocked" from the JavaScript core)
+    /// "rule_match", "decoy_hit", "identity_denied", "response_tripwire", "response" (an action the guard took after a
+    /// near-certain trigger; its hook succeeded) or "slam_blocked"
     pub kind: String,
-    /// "observed" or "blocked"; "not_scannable" for a response_tripwire body that could not be scanned
+    /// "observed" or "blocked"; "not_scannable" for a response_tripwire body that could not be scanned; on a "response"
+    /// event the action taken ("session_kill", "key_rotate", "component_isolate", "identity_quarantine")
     pub action: String,
     /// the matched rule id (rule_match); None otherwise
     pub rule_id: Option<String>,
@@ -68,6 +70,10 @@ pub struct Event {
     /// set only when `Options::event_identity` returned a well-formed keyed identity for this request (decoy, rule,
     /// slam and identity events; never a response tripwire). Read by `to_avad` (AVAD 0.2 section 4.2).
     pub identity: Option<crate::avad::AvadIdentity>,
+    /// a "response" event for an action with a time limit (identity_quarantine) only: when the guard lets go (ms since
+    /// the epoch); None otherwise. `to_avad` exports it as action.expires, the feeds as the response expiry. (New in the
+    /// next minor release; `Event` is `#[non_exhaustive]`, so adding it breaks no build.)
+    pub expires: Option<f64>,
 }
 
 impl Event {
@@ -105,7 +111,8 @@ pub const SIEM_COLUMNS: [&str; 15] = [
 /// "high" for a decoy or slam hit, "medium" for a block, "low" otherwise. A response_tripwire event: "high" for a refused
 /// leak, "medium" for a recorded one (observe), "info" for not_scannable (no marker was found: a configuration warning).
 pub fn feed_severity(ev: &Event) -> &'static str {
-    if ev.kind == "decoy_hit" || ev.kind == "slam_blocked" {
+    // "response": an action the guard took (AVAD 0.2 section 6 owner alert)
+    if ev.kind == "response" || ev.kind == "decoy_hit" || ev.kind == "slam_blocked" {
         "high"
     } else if ev.kind == "response_tripwire" {
         match ev.action.as_str() {
@@ -154,6 +161,18 @@ fn or<'a>(s: &'a str, d: &'a str) -> &'a str {
 /// A short, body-free sentence describing the event.
 pub fn describe_feed_event(ev: &Event) -> String {
     let wh = format!("{} {}", or(&ev.method, "?"), or(&ev.path, "/"));
+    if ev.kind == "response" {
+        let act = response_action(ev);
+        let text = match act.as_str() {
+            "session_kill" => ": ended the session",
+            "key_rotate" => ": rotated the exposed key",
+            "component_isolate" => ": isolated the component",
+            "identity_quarantine" => ": quarantined the identity",
+            _ => "",
+        };
+        let until = response_expires(ev).map(|x| format!(" until {}", iso(x))).unwrap_or_default();
+        return format!("Took response action {}{}{} ({}).", act, text, until, wh);
+    }
     if ev.kind == "decoy_hit" {
         return format!("Blocked a request that touched decoy {} ({}).", ev.ref_id.as_deref().unwrap_or("?"), wh);
     }
@@ -201,6 +220,41 @@ pub fn describe_feed_event(ev: &Event) -> String {
     let blocked = ev.action == "blocked";
     let verb = if blocked { "Blocked a request matching" } else { "Recorded a match for" };
     format!("{} rule {} ({}, {} mode).", verb, ev.rule_id.as_deref().unwrap_or("?"), wh, if blocked { "block" } else { "observe" })
+}
+
+// ---- response events ----------------------------------------------------------------------------------------------
+
+/// the action name with everything outside A-Z a-z 0-9 _ . : - dropped, at most 64 characters, "?" when nothing is left
+fn response_action(ev: &Event) -> String {
+    let a: String = ev.action.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-')).take(64).collect();
+    if a.is_empty() {
+        "?".into()
+    } else {
+        a
+    }
+}
+
+/// a time in years 1970-9999 (0 .. 253402300799999 ms, the plain ISO form every port writes the same)
+fn response_expires(ev: &Event) -> Option<f64> {
+    ev.expires.filter(|x| x.is_finite() && (0.0..=253402300799999.0).contains(x))
+}
+
+/// the keyed identity hash on a response event (64 lower-case hex only), else None; kind / hash_key_id when non-empty
+fn response_identity(ev: &Event) -> Option<JsValue> {
+    let i = ev.identity.as_ref().filter(|i| crate::avad::is_keyed_hash(&i.hash))?;
+    let mut out = Vec::new();
+    if !i.kind.is_empty() {
+        out.push(("kind", s(&i.kind)));
+    }
+    out.push(("hash", s(&i.hash)));
+    if !i.hash_key_id.is_empty() {
+        out.push(("hash_key_id", s(&i.hash_key_id)));
+    }
+    Some(obj(out))
+}
+
+fn is_alert(ev: &Event) -> bool {
+    ev.action == "blocked" || ev.kind == "response"
 }
 
 fn ms(ev: &Event) -> f64 {
@@ -303,6 +357,14 @@ pub fn to_ocsf(ev: &Event, opts: &FeedOptions) -> JsValue {
     if let Some(r) = truthy(&opts.repo_id) {
         unmapped.push(("repo", s(r)));
     }
+    if ev.kind == "response" {
+        if let Some(x) = response_expires(ev) {
+            unmapped.push(("expires", JsValue::Num(x)));
+        }
+        if let Some(id) = response_identity(ev) {
+            unmapped.push(("identity", id));
+        }
+    }
     obj(vec![
         ("activity_id", JsValue::Num(1.0)),
         ("activity_name", s("Create")),
@@ -317,7 +379,7 @@ pub fn to_ocsf(ev: &Event, opts: &FeedOptions) -> JsValue {
         ("severity", s(sev_name(sev))),
         ("status_id", JsValue::Num(1.0)),
         ("status", s("New")),
-        ("is_alert", JsValue::Bool(ev.action == "blocked")),
+        ("is_alert", JsValue::Bool(is_alert(ev))),
         ("message", s(&msg)),
         ("metadata", obj(vec![("version", s("1.10.0")), ("product", obj(prod)), ("uid", s(&uid)), ("labels", JsValue::Arr(vec![s(&ev.kind), s(&ev.action)]))])),
         (
@@ -350,7 +412,7 @@ pub fn to_ocsf(ev: &Event, opts: &FeedOptions) -> JsValue {
 pub fn to_ecs(ev: &Event, opts: &FeedOptions) -> JsValue {
     let sev = feed_severity(ev);
     let pr = product(opts);
-    let alert = ev.action == "blocked";
+    let alert = is_alert(ev);
     let mut out = vec![
         ("@timestamp", s(&iso(ms(ev)))),
         ("message", s(&describe_feed_event(ev))),
@@ -403,6 +465,17 @@ pub fn to_ecs(ev: &Event, opts: &FeedOptions) -> JsValue {
     }
     out.push(("observer", obj(observer)));
     out.push(("tags", JsValue::Arr(vec![s(&ev.kind), s(&ev.action)])));
+    if ev.kind == "response" {
+        // its expiry and the keyed identity hash, in XDefend's own ECS field set
+        let mut r = vec![("action", s(&response_action(ev)))];
+        if let Some(x) = response_expires(ev) {
+            r.push(("expires", s(&iso(x))));
+        }
+        if let Some(id) = response_identity(ev) {
+            r.push(("identity", id));
+        }
+        out.push(("xdefend", obj(vec![("response", obj(r))])));
+    }
     obj(out)
 }
 

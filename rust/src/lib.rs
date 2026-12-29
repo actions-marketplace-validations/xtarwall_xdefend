@@ -22,6 +22,7 @@ mod decoys;
 mod feeds;
 mod host;
 mod identity;
+mod identity_list;
 mod idna_table;
 mod inflate;
 mod inspect;
@@ -43,9 +44,10 @@ pub use contain::{identity_key, AliveStats, ContainContext, ContainStats, HookRe
 pub use decoys::{canary_sha256, Canary, DecoyGuard, DecoyHit, DecoyOptions, DecoyRoute, HoneyRecord, MintOptions, MintedCanaries, PlantedCanary, CANARY_LOCATIONS};
 #[cfg(feature = "mint")]
 pub use decoys::mint_canaries;
-pub use avad::{avad_identity, avad_inert, to_avad, AvadIdentity, AvadOptions, AVAD_PLACEMENTS, AVAD_SPEC};
+pub use avad::{avad_identity, avad_inert, to_avad, AvadIdentity, AvadOptions, AVAD_PLACEMENTS, AVAD_RESPONSES, AVAD_SPEC};
 pub use feeds::{describe_feed_event, feed_severity, to_ecs, to_ocsf, to_siem_event, Event, FeedOptions, Product, SIEM_COLUMNS};
 pub use identity::{hash_identity, IdentityError, IdentityKey, IDENTITY_SCAN_CAP};
+pub use identity_list::{is_identity_token, IdentityList, IdentityListOptions, IdentityOrderResult, IDENTITY_LIST_FORMAT};
 pub use inspect::{Inspection, Replay, Report, RequestHead};
 pub use json::JsValue;
 pub use multipart::PartReader;
@@ -293,8 +295,34 @@ pub struct Options {
     /// list). Its calls never wait on the network in the request path. One reporter per guard (`XDefend::new` panics
     /// when `attach` refuses).
     pub reporter: Option<Arc<dyn Reporter>>,
+    /// opt-in, default None = off: the SAME `Arc<IdentityList>` handed to every guard you run. An `identity_of` token on
+    /// it is refused (block mode) or recorded (observe mode), exactly like `deny_list`; the list is read live, so a
+    /// console order or a quarantine from another guard applies at once. A list that panics fails OPEN.
+    pub identity_list: Option<Arc<IdentityList>>,
+    /// opt-in, default None = off (AVAD 0.2 section 6 identity_quarantine): with `identity_list`,
+    /// `quarantine_identity` and your OWN `Mode::Block` (`allow_block` not false), the keyed hash of the request that
+    /// ITSELF touched a decoy route, presented a canary or read a honey record goes on the list for
+    /// `Quarantine::seconds` (default 3600, at most 604800; the list caps it at its `max_ttl_seconds`), after the same
+    /// browser checks the evict hook uses. A console that switches the mode to block never switches quarantine on
+    /// (`on_error` told at `XDefend::new` when it is off).
+    ///
+    /// # Panics
+    ///
+    /// At `XDefend::new`, when set without `identity_list` or without `quarantine_identity`.
+    pub quarantine: Option<Quarantine>,
+    /// quarantine's OWN hook, never `event_identity` (which may hash a client-sent, unverified id for telemetry). Return
+    /// the keyed hash (kind, hash = 64 lower-case hex HMAC-SHA-256, hash_key_id) of a credential your server VERIFIED
+    /// and the client has to hold (the session token or API key value), never an id the client can name: otherwise one
+    /// anonymous decoy touch could lock a named user out. None = nothing quarantined.
+    pub quarantine_identity: Option<Arc<dyn Fn(&Info) -> Option<AvadIdentity> + Send + Sync>>,
     #[doc(hidden)]
     pub fault_injection: bool,
+}
+
+/// `Options::quarantine`: `seconds` (None, 0 or not finite = the default 3600; at most 604800).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Quarantine {
+    pub seconds: Option<f64>,
 }
 
 impl Default for Options {
@@ -325,6 +353,9 @@ impl Default for Options {
             deny_list: Vec::new(),
             response_tripwire: None,
             reporter: None,
+            identity_list: None,
+            quarantine: None,
+            quarantine_identity: None,
             fault_injection: false,
         }
     }
@@ -560,6 +591,12 @@ pub struct XDefend {
     identity_of: Option<Arc<dyn Fn(&Info) -> Result<Vec<String>, String> + Send + Sync>>,
     event_identity: Option<Arc<dyn Fn(&Info) -> Option<AvadIdentity> + Send + Sync>>,
     deny: HashSet<String>,
+    identity_list: Option<Arc<IdentityList>>,
+    /// quarantine length (ms); 0 = not configured
+    quarantine_ms: f64,
+    quarantine_identity: Option<Arc<dyn Fn(&Info) -> Option<AvadIdentity> + Send + Sync>>,
+    /// configured AND the app's own mode is block (allow_block not false)
+    quarantine_on: bool,
     pub(crate) fault: bool,
     state: Arc<Mutex<State>>,
     console: Arc<reporter::ConsoleShared>,
@@ -670,6 +707,26 @@ impl XDefend {
             }
             None => (None, None),
         };
+        let (quarantine_ms, quarantine_on) = match &o.quarantine {
+            Some(q) => {
+                let secs = match q.seconds {
+                    Some(x) if x.is_finite() && x != 0.0 => x.floor().clamp(1.0, 604800.0),
+                    _ => 3600.0,
+                };
+                if o.identity_list.is_none() {
+                    panic!("live guard: quarantine needs an identity_list (IdentityList::new)");
+                }
+                if o.quarantine_identity.is_none() {
+                    panic!("live guard: quarantine needs quarantine_identity (the keyed hash of a server-verified credential; event_identity is never used to quarantine)");
+                }
+                let on = o.mode == Mode::Block && o.allow_block;
+                if !on {
+                    report("live guard: quarantine is configured but off (it needs Mode::Block and allow_block not false); nothing will be quarantined");
+                }
+                (secs * 1000.0, on)
+            }
+            None => (0.0, false),
+        };
         let max_read = if o.max_read == 0 { g.body_read_cap } else { o.max_read }.min(64 << 20);
         let tables = Arc::new(Mutex::new(State {
             last_now: 0.0,
@@ -718,9 +775,14 @@ impl XDefend {
             clock: o.now.clone(),
             on_err: o.on_error.clone(),
             on_event: o.on_event.clone(),
-            identity_of: if deny.is_empty() { None } else { o.identity_of.clone() },
+            // the identity check stays on with a shared identity list even when the local deny_list is empty
+            identity_of: if deny.is_empty() && o.identity_list.is_none() { None } else { o.identity_of.clone() },
             event_identity: o.event_identity.clone(),
             deny,
+            identity_list: o.identity_list.clone(),
+            quarantine_ms,
+            quarantine_identity: o.quarantine_identity.clone(),
+            quarantine_on,
             fault: o.fault_injection,
             state: tables,
             console,
@@ -821,7 +883,11 @@ impl XDefend {
             decoy_kind: None,
             decoy_location: None,
             report_path: if reporter::has_raw_param(&info.url) { Some(reporter::report_path(&info.url)) } else { None },
-            identity: if kind != "response_tripwire" { self.identity_for_event(info) } else { None },
+            // a "response" event (an action the guard took) names only the verified identity that action used, set by
+            // its caller (quarantine: quarantine_identity's keyed hash); the telemetry event_identity, which may hash a
+            // client-sent, unverified id, never fills it (AUTO-SEC-W13M 22)
+            identity: if kind != "response_tripwire" && kind != "response" { self.identity_for_event(info) } else { None },
+            expires: None,
         }
     }
 
@@ -850,7 +916,7 @@ impl XDefend {
             None => return false,
         };
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(info))) {
-            Ok(Ok(tokens)) => identity::identity_hit(&tokens, &self.deny),
+            Ok(Ok(tokens)) => (!self.deny.is_empty() && identity::identity_hit(&tokens, &self.deny)) || self.identity_list_hit(&tokens),
             Ok(Err(_)) => {
                 self.on_error("xdefend: identity_of returned an error; the request goes on to the ordinary checks");
                 false
@@ -860,6 +926,78 @@ impl XDefend {
                 false
             }
         }
+    }
+
+    /// one of the identity_of tokens (the first IDENTITY_SCAN_CAP) is on the shared list. Fails open (a panic = false,
+    /// on_error told).
+    fn identity_list_hit(&self, tokens: &[String]) -> bool {
+        let l = match &self.identity_list {
+            Some(l) => l,
+            None => return false,
+        };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tokens.iter().take(IDENTITY_SCAN_CAP).any(|t| !t.is_empty() && l.has(t)))).unwrap_or_else(|_| {
+            self.on_error("xdefend: identity_list: panic");
+            false
+        })
+    }
+
+    /// QUARANTINE (block mode, quarantine on): the keyed hash of THIS request (quarantine_identity) on the shared list,
+    /// after the same browser checks evict uses, then a response event naming the token and when the list really lets
+    /// go. Fails open: a panic or a bad shape = nothing added (on_error told); never changes the answer.
+    fn quarantine_for(&self, info: &Info, kind: &str, basic: bool) {
+        if !self.quarantine_on || self.mode() != Mode::Block {
+            return;
+        }
+        let (l, f) = match (&self.identity_list, &self.quarantine_identity) {
+            (Some(l), Some(f)) => (l, f),
+            _ => return,
+        };
+        let canary = kind == "canary";
+        if !contain::same_origin_script(info) && !(canary && !basic && !contain::has_cookie(info) && !contain::browser_marked(info)) {
+            return;
+        }
+        let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(info))) {
+            Ok(Some(r)) => r,
+            Ok(None) => return,
+            Err(_) => {
+                self.on_error("xdefend: quarantine_identity: panic; nothing quarantined");
+                return;
+            }
+        };
+        if r.kind.is_empty() || r.hash_key_id.is_empty() || !is_identity_token(&r.hash) {
+            self.on_error("live guard: quarantine_identity must return { kind, hash, hash_key_id } with hash = 64 lower-case hex (a keyed HMAC-SHA-256 of a server-verified credential); nothing quarantined");
+            return;
+        }
+        let added = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| l.add_for(&r.hash, self.quarantine_ms / 1000.0))).unwrap_or(false);
+        if !added {
+            // the list refuses a local catch only when every entry is a live console order (it never evicts one)
+            self.on_error("xdefend: identity list is full of console orders; nothing quarantined");
+            return;
+        }
+        let exp = l.expires_at(&r.hash).unwrap_or_else(|| {
+            let mut st = self.lock();
+            self.now(&mut st) + self.quarantine_ms
+        });
+        self.emit(|| Event { expires: Some(exp), identity: Some(r.clone()), ..self.build_event("response", "identity_quarantine", None, None, info) });
+    }
+
+    /// told(action): the response event for a contain hook, built HERE on the request thread, sent (stamped then) only
+    /// once the hook SUCCEEDED; None when no on_event sink is set
+    fn told(&self, action: &str, info: &Info) -> Option<Box<dyn FnOnce() + Send>> {
+        let sink = self.on_event.clone()?;
+        let mut ev = self.build_event("response", action, None, None, info);
+        let (clock, state, on_err) = (self.clock.clone(), self.state.clone(), self.on_err.clone());
+        Some(Box::new(move || {
+            ev.timestamp = {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                now_with(&clock, &mut st).trunc()
+            };
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink(&ev))).is_err() {
+                if let Some(f) = &on_err {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f("xdefend: on_event: panic")));
+                }
+            }
+        }))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -1087,7 +1225,7 @@ impl XDefend {
                     // the rotate is marked in flight HERE, before identify runs app code; run() below always starts it
                     if c.take("rotate", r, now(), &err) {
                         let (f, r2, cx) = (c.trap.on_rotate.clone().expect("rotate"), r.clone(), ctx.clone());
-                        calls.push(contain::Call { kind: "rotate", key: r.clone(), run: Box::new(move || f(&r2, &cx)) });
+                        calls.push(contain::Call { kind: "rotate", key: r.clone(), run: Box::new(move || f(&r2, &cx)), then: self.told("key_rotate", info) });
                     }
                 }
             }
@@ -1100,14 +1238,14 @@ impl XDefend {
                     if let Some(comp) = comp.filter(|_| want_isolate && (canary || known)) {
                         if c.take("isolate", &comp, now(), &err) {
                             let (f, cx, k) = (c.trap.on_isolate.clone().expect("isolate"), ctx.clone(), comp.clone());
-                            calls.push(contain::Call { kind: "isolate", key: comp, run: Box::new(move || f(&k, &cx)) });
+                            calls.push(contain::Call { kind: "isolate", key: comp, run: Box::new(move || f(&k, &cx)), then: self.told("component_isolate", info) });
                         }
                     }
                     if let Some(id) = id {
                         let k = contain::identity_key(&id);
                         if c.take("evict", &k, now(), &err) {
                             let (f, cx) = (c.trap.on_evict.clone().expect("evict"), ctx.clone());
-                            calls.push(contain::Call { kind: "evict", key: k, run: Box::new(move || f(&id, &cx)) });
+                            calls.push(contain::Call { kind: "evict", key: k, run: Box::new(move || f(&id, &cx)), then: self.told("session_kill", info) });
                         }
                     }
                 }
@@ -1141,6 +1279,7 @@ impl XDefend {
         self.emit(|| Event { decoy_kind: Some("honey".into()), ..self.build_event("decoy_hit", "blocked", None, Some(&id), info) });
         if self.mode() == Mode::Block {
             self.contain_for("honey_record", info, &id, "record", false);
+            self.quarantine_for(info, "record", false);
         }
         Some(id)
     }
@@ -1350,6 +1489,7 @@ impl XDefend {
                 self.emit(|| Event { decoy_kind: Some(hit.kind.to_string()), decoy_location: loc.clone(), ..self.build_event("decoy_hit", "blocked", None, Some(&hit.decoy_id), info) });
                 if blocking {
                     self.contain_for(if hit.kind == "route" { "decoy_route" } else { "canary_key" }, info, &hit.decoy_id, hit.kind, hit.basic);
+                    self.quarantine_for(info, hit.kind, hit.basic);
                 }
                 if hit.kind == "route" {
                     // TARPIT: decoy routes only, never a canary's 401

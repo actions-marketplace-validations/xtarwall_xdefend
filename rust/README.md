@@ -168,6 +168,59 @@ let guard = xdefend::XDefend::new(xdefend::Options {
 - `IdentityKey`'s Debug output is redacted. A non-empty `deny_list` with no non-empty token panics in `XDefend::new`.
 - The list is read once; to change it, build a new guard.
 
+## Shared identity list and quarantine (opt-in, default OFF)
+
+One opaque-token identity list that every guard you run can share, the Rust port of the JavaScript `createIdentityList`
+(it replays the shared vectors `conformance/avad-l2-l3-cases.json`: 12 tokens, 18 list sequences, 19 signed orders, 5
+AVAD response mappings). Nothing changes unless you build a list and hand the SAME `Arc<IdentityList>` to each guard:
+
+```rust,ignore
+let list = Arc::new(IdentityList::new(IdentityListOptions {
+    org_id: Some("your-org".into()),
+    order_key: std::env::var("XDEFEND_ORDER_KEY").ok(), // only for signed console orders
+    origin_id: Some("web-1".into()),                    // stable and unique per worker: restores its cache
+    ..Default::default()
+})?);
+let guard = XDefend::new(Options {
+    mode: Mode::Block,
+    decoys: Some(decoys),
+    identity_list: Some(list.clone()),
+    identity_of: Some(Arc::new(|i: &Info| Ok(session_token_hash(i).into_iter().collect()))),
+    quarantine: Some(Quarantine { seconds: Some(3600.0) }),
+    quarantine_identity: Some(Arc::new(|i: &Info| verified_session_hash(i))),
+    ..Default::default()
+});
+```
+
+- **What it holds:** only keyed hashes (64 lower-case hex, `hash_identity`); anything else is refused. At most
+  `max_entries` tokens (default 10000), none longer than `max_ttl_seconds` (default 86400, at most 604800). A local
+  catch that needs room evicts the local catch that expires soonest and never a token your console ordered: when only
+  console orders are left, `add` returns false (quarantine tells `on_error`). Safe to share between threads (one lock
+  per list).
+- **Refusing:** an `identity_of` token on the list is refused in block mode (403, rule `identity.denied`) and recorded
+  in observe mode, like `deny_list`. A list that panics fails open.
+- **Across guards:** your console's signed order is the ONLY cross-guard path. `apply_signed_order(raw_body, header)`
+  checks the header `t=<unix s>,v1=<hex HMAC-SHA-256(order_key, t + "." + raw_body)>` (constant-time), your org, a 300 s
+  window and refuses a replay (an `issuedAt` at or below the last one applied), so an older order never undoes a newer
+  one. On any failure the list keeps its last verified state. The signed order wins over an earlier local release.
+- **Restart cache:** `snapshot()` (a `JsValue`: `.to_json()` it) and `load(&json)` restore THIS list after a restart:
+  only its own `origin_id`, merged (an empty or older copy erases nothing), each copy at most once (its `generation`),
+  and a release (`remove`) keeps a tombstone for `max_ttl_seconds` so no older copy brings the identity back.
+- **Quarantine** (AVAD 0.2 section 6 `identity_quarantine`): with `quarantine`, `quarantine_identity` and your OWN
+  `Mode::Block` (`allow_block` not false), the request that itself touched a decoy route, presented a canary or read a
+  honey record (`honey_read`) goes on the list, after the same browser checks the evict hook uses. A console switching
+  the mode to block never turns it on (`on_error` is told at `XDefend::new`). `quarantine_identity` must hash a
+  credential your server verified and the client has to hold (the session token or API key value), never an id the
+  client can name: otherwise one anonymous decoy touch could lock out a named user. `event_identity` is never used to
+  quarantine. `XDefend::new` panics when `quarantine` is set without a list or without `quarantine_identity`.
+- **Response events:** every action the guard took reaches `on_event` as kind `"response"` (`session_kill`,
+  `key_rotate`, `component_isolate` once that contain hook returned `Ok`; `identity_quarantine` with `expires` and the
+  listed `identity`). A response event names only the verified identity the action used (the `quarantine_identity`
+  hash on `identity_quarantine`); the telemetry `event_identity` never fills it. They may arrive on a hook's thread. `to_avad` maps them to AVAD class `response`
+  (`AVAD_RESPONSES`), and `to_ocsf` / `to_ecs` / `to_siem_event` format them as High alerts (golden
+  `python/tests/fixtures/response_feed_golden.json`, 10 of its 11 cases: the one whose action is JSON null cannot be a
+  Rust `Event`).
+
 ## Response tripwire (opt-in, tower layer)
 
 Plant a marker that must never leave the app (a canary API key in a config row, a sentinel line in a secret file) and

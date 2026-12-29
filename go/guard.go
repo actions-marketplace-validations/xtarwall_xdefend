@@ -15,6 +15,7 @@ import (
 	"container/heap"
 	"container/list"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -178,6 +179,28 @@ type Options struct {
 	// (mode, the console toggles, blocks, and the slam list when Trap.Slam is on). Its calls never sit in the request
 	// path. One reporter per guard (New panics when it is already attached to another).
 	Reporter Reporter
+	// IdentityList (opt-in, default nil = off; row 55): the SAME list from NewIdentityList handed to every guard you run.
+	// An IdentityOf token on it is refused (block mode) or recorded (observe mode), exactly like DenyList; the list is
+	// read live, so a console order or a quarantine from another guard applies at once. A list that panics fails OPEN.
+	IdentityList *IdentityList
+	// Quarantine (opt-in, default nil = off; AVAD 0.2 section 6 identity_quarantine): with an IdentityList,
+	// QuarantineIdentity and your OWN Mode: Block (AllowBlock not false), the keyed hash of the request that ITSELF
+	// touched a decoy route, presented a canary or read a honey record goes on the list for Quarantine.Seconds (default
+	// 3600, at most 604800; the list caps it at its MaxTtlSeconds), after the same browser checks the evict hook uses.
+	// A console that switches the mode to block never switches quarantine on (OnError told at New when it is off).
+	// New panics when Quarantine is set without an IdentityList or without QuarantineIdentity.
+	Quarantine *Quarantine
+	// QuarantineIdentity: quarantine's OWN hook, never EventIdentity (which may hash a client-sent, unverified id for
+	// telemetry). Return the keyed hash (Kind, Hash = 64 lower-case hex HMAC-SHA-256, HashKeyID) of a credential your
+	// server VERIFIED and the client has to hold (the session token or API key value), never an id the client can name:
+	// otherwise one anonymous decoy touch could lock a named user out. nil answer = nothing quarantined. As with
+	// Trap.Identify, Info.Headers holds lower-case names behind Middleware and HoneyRead (read info.Headers["x-session"]).
+	QuarantineIdentity func(Info) *AvadIdentity
+}
+
+// Quarantine configures Options.Quarantine: Seconds (0 = the default 3600; at most 604800).
+type Quarantine struct {
+	Seconds float64
 }
 
 // Bool returns a pointer to b, for the optional switches of Options (Hints: xdefend.Bool(false)).
@@ -431,6 +454,10 @@ type Guard struct {
 	contain                 *containHooks                // contain hooks; nil = off
 	tarpit                  *tarpit                      // contain tarpit; nil = off
 	console                 consoleSide                  // reporter, verified console answers, slam (reporter.go)
+	identityList            *IdentityList                // shared identity list; nil = off
+	quarantineMs            float64                      // quarantine length (ms); 0 = not configured
+	quarantineIdentity      func(Info) *AvadIdentity
+	quarantineOn            bool // configured AND the app's own mode is block (allowBlock not false)
 
 	mu       sync.Mutex
 	lastNow  float64
@@ -526,7 +553,26 @@ func New(o Options) *Guard {
 	}
 	g.identityOf = o.IdentityOf
 	g.eventIdentity = o.EventIdentity
-	g.identityDeny = o.IdentityOf != nil && len(g.denySet) > 0
+	g.identityList = o.IdentityList
+	if q := o.Quarantine; q != nil {
+		s := 3600.0
+		if q.Seconds != 0 && !math.IsNaN(q.Seconds) && !math.IsInf(q.Seconds, 0) {
+			s = math.Min(604800, math.Max(1, math.Floor(q.Seconds)))
+		}
+		if o.IdentityList == nil {
+			panic("live guard: Quarantine needs an IdentityList from NewIdentityList")
+		}
+		if o.QuarantineIdentity == nil {
+			panic("live guard: Quarantine needs QuarantineIdentity (the keyed hash of a server-verified credential; EventIdentity is never used to quarantine)")
+		}
+		g.quarantineMs = s * 1000
+		g.quarantineIdentity = o.QuarantineIdentity
+		g.quarantineOn = g.localMode == Block && g.allowBlock
+		if !g.quarantineOn {
+			g.onError(errors.New(`live guard: quarantine is configured but off (it needs Mode: Block and AllowBlock not false); nothing will be quarantined`))
+		}
+	}
+	g.identityDeny = o.IdentityOf != nil && (len(g.denySet) > 0 || g.identityList != nil)
 	g.identityTimeoutMs = clampOpt(o.IdentityTimeoutMs, identityTimeout)
 	g.setupContain(o)
 	g.setupConsole(o)
@@ -617,7 +663,10 @@ func (g *Guard) buildEvent(typ, action, ruleID, ref string, info Info) Event {
 	if rawParamRe.MatchString(rawPathOf(info.URL)) { // a path parameter in the raw target: ToAVAD exports the raw-cut path
 		ev.ReportPath = reportPath(info.URL)
 	}
-	if g.eventIdentity != nil && typ != "response_tripwire" {
+	// a "response" event (an action the guard took) names only the verified identity that action used, set by its
+	// caller (quarantine: QuarantineIdentity's keyed hash); the telemetry EventIdentity, which may hash a client-sent,
+	// unverified id, never fills it (AUTO-SEC-W13M 22)
+	if g.eventIdentity != nil && typ != "response_tripwire" && typ != "response" {
 		ev.Identity = g.identityForEvent(info)
 	}
 	return ev
@@ -940,6 +989,9 @@ func (g *Guard) Decide(info Info) (d Decision) {
 					reason = "decoy_route"
 				}
 				g.containFor(reason, info, hit.DecoyID, hit.Kind, hit.basic)
+				if g.quarantineOn {
+					g.quarantineFor(info, hit.Kind, hit.basic)
+				}
 			}
 			if hit.Kind == "route" {
 				// TARPIT: decoy routes only, never a canary's 401

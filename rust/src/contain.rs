@@ -284,6 +284,8 @@ pub(crate) struct Call {
     pub kind: &'static str,
     pub key: String,
     pub run: Run,
+    /// run once the hook returned Ok (a response event); None = nobody told
+    pub then: Option<Box<dyn FnOnce() + Send>>,
 }
 
 #[derive(Default)]
@@ -574,6 +576,7 @@ impl Hooks {
             let err = on_err.clone();
             let k2 = key.clone();
             let run = c.run;
+            let then = c.then;
             let spawned = std::thread::Builder::new().name("xdefend-contain".into()).spawn(move || {
                 {
                     let mut st = shared.0.lock().unwrap_or_else(|p| p.into_inner());
@@ -594,6 +597,13 @@ impl Hooks {
                         false
                     }
                 };
+                // a response event only after the hook SUCCEEDED (a hook that failed or panicked took no action); told
+                // before the slot is released, so drain() sees it, and in its own catch_unwind
+                if let (true, Some(t)) = (ok, then) {
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(t)).is_err() {
+                        err("xdefend: response event: panic");
+                    }
+                }
                 // decided once: a call the sweep already reported timed out was counted failed then
                 let late = state.compare_exchange(0, 1, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire).is_err();
                 let (m, cv) = &*shared;
